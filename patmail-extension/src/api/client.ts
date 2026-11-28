@@ -21,11 +21,13 @@ import { isTranslationFee, translationWordCount } from '../billing/fee-model'
 import {
   buildExportColumnsXml,
   buildTemplateElementXml,
+  isPatentExportFileGuid,
   type FeeExportConfigRequest,
   type FeeExportConfigResponse,
   type FeeExportRequest,
   type FeeExportTemplate,
-  type FeeExportTemplateColumn
+  type FeeExportTemplateColumn,
+  type PatentExportQueueItem
 } from './fee-export'
 import { NoticeClient } from './notice-client'
 import { FeeReduceClient } from './fee-reduce-client'
@@ -1031,7 +1033,7 @@ export class EasyRuntime {
       return this.transport.post(op, p)
     }
     const [basicRes, branchRes, deptRes, userRes, agentRes, colRes, listColRes, contractRes, customFieldRes, zlLangRes] = await Promise.all([
-      post('basicData', { Call: 'IPGetBasicData' }),
+      post('basicData', { Call: 'IPGetBasicData', CaseType: PATENT_CASE_TYPE_ID }),
       post('deptBranch', { Call: 'GetDeptBranch' }),
       post('deptTree', { Call: 'LoadDeptTree' }),
       post('treeUser', { Call: 'GetTreeUser' }),
@@ -1155,14 +1157,21 @@ export class EasyRuntime {
     const res = await this.transport.post('limitCtrlProc', params)
     if (!res.ok) return res
     const body = isRecord(res.data) ? res.data : {}
-    const rows = Array.isArray(body.CtrlProc) ? body.CtrlProc.filter(isRecord) : []
+    const info = isRecord(body.ClientInfo) ? body.ClientInfo : null
+    if (info?.IsLogin === false) {
+      this.session.expire()
+      return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请重新登录。')
+    }
+    if (!Array.isArray(body.CtrlProc)) return apiError('INVALID_RESPONSE', 'EASY 未返回可识别的处理事项字典。')
+    const rows = body.CtrlProc.filter(isRecord)
     const options: TreeOption[] = rows
       .map(row => {
         const value = typeof row.id === 'string' ? row.id.trim() : typeof row.ctrl_proc_id === 'string' ? row.ctrl_proc_id.trim() : ''
         const label = typeof row.name === 'string' ? row.name.trim() : typeof row.ctrl_proc === 'string' ? row.ctrl_proc.trim() : ''
         if (!value || !label) return null
-        const parent = typeof row.pid === 'string' ? row.pid.trim() : typeof row.parent_id === 'string' ? row.parent_id.trim() : ''
-        return { value, label, ...(parent && parent !== '0' ? { parent } : {}) }
+        const parentValue = row.pId ?? row.pid ?? row.parent_id
+        const parent = typeof parentValue === 'string' ? parentValue.trim() : ''
+        return { value, label, ...(parent && parent !== '0' && parent !== '-1' ? { parent } : {}) }
       })
       .filter((x): x is TreeOption => x !== null)
     return { ok: true, data: options }
@@ -1527,7 +1536,53 @@ export class EasyRuntime {
     return { ok: true, data: { templates, message: '模板更新成功。' } }
   }
 
-  /** 执行原站费用 Excel 导出（对齐 Report.ashx ExcelFeeListByCond / ExcelFeeListByChecked / ExcelFeeListCountByCond）。 */
+  /** 读取 EASY 下载清单中的案件清单导出任务。 */
+  async readPatentExportQueue(): Promise<ApiResult<PatentExportQueueItem[]>> {
+    if (!(await this.confirmAccountRead())) return apiError('SESSION_EXPIRED', '请先连接原 EASY 账号。')
+    const response = await this.transport.post('patentExportQueue', new URLSearchParams({ Call: 'GetDownloadList' }))
+    if (!response.ok) return response
+    const body = isRecord(response.data) ? response.data : {}
+    const info = isRecord(body.ClientInfo) ? body.ClientInfo : null
+    if (info?.IsLogin === false) {
+      this.session.expire()
+      return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请重新登录。')
+    }
+    // GetDownloadList sets Result=false even for an authenticated, populated queue.
+    if (!Array.isArray(body.DownloadList)) {
+      return apiError('INVALID_RESPONSE', '原站未返回可识别的下载清单。')
+    }
+    const items = new Map<string, PatentExportQueueItem>()
+    for (const row of body.DownloadList as unknown[]) {
+      if (!isRecord(row) || typeof row.file_title !== 'string' ||
+          !/^(?:专利)?案件清单$/.test(row.file_title.trim()) || !isPatentExportFileGuid(row.file_id)) continue
+      const fileGuid = row.file_id.toLowerCase()
+      const size = typeof row.file_size === 'number' || typeof row.file_size === 'string' && /^\d+$/.test(row.file_size)
+        ? Number(row.file_size) : NaN
+      const phase = row.status === '1' || row.status === 1 ? 'ready'
+        : row.status === '0' || row.status === 0 ? 'generating'
+          : row.status === '2' || row.status === 2 ? 'export_failed' : 'unknown'
+      items.set(fileGuid, {
+        fileGuid, phase,
+        fileName: typeof row.file_name === 'string' ? row.file_name.trim() : '',
+        submittedAt: typeof row.upload_time === 'string' ? row.upload_time.trim() : '',
+        fileSize: Number.isSafeInteger(size) && size >= 0 ? size : null
+      })
+    }
+    return { ok: true, data: [...items.values()] }
+  }
+
+  async resolvePatentExportDownload(fileGuid: string): ReturnType<EasyRuntime['exportFees']> {
+    const queue = await this.readPatentExportQueue()
+    if (!queue.ok) return queue
+    const item = queue.data.find(row => row.fileGuid === fileGuid.toLowerCase() && row.phase === 'ready')
+    const downloadUrl = item && this.transport.fileDownloadUrl(item.fileGuid, item.fileSize, 'queue')
+    if (!item || !downloadUrl) return apiError('BUSINESS_ERROR', '原站尚未确认这份案件清单可下载。')
+    return { ok: true, data: {
+      async: false, downloadUrl, fileGuid: item.fileGuid, fileSize: item.fileSize, message: '原站已生成案件清单。'
+    } }
+  }
+
+  /** 执行原站费用或专利案件清单 Excel 导出。 */
   async exportFees(request: FeeExportRequest): Promise<ApiResult<{ async: boolean; downloadUrl?: string; fileGuid?: string; fileSize?: number | null; message: string }>> {
     if (!(await this.confirmAccountRead())) {
       return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录并检测登录状态。')
@@ -1598,7 +1653,10 @@ export class EasyRuntime {
         ok: true,
         data: {
           async: true,
-          message: '数据量较大，原站已转为后台异步生成，请前往 EASY「下载清单」页面下载。'
+          ...(request.mode === 'patent' && isPatentExportFileGuid(body.file_guid) ? { fileGuid: body.file_guid.toLowerCase() } : {}),
+          message: request.mode === 'patent'
+            ? '原站已受理，正在后台生成案件清单。'
+            : '数据量较大，原站已转为后台异步生成，请前往 EASY「下载清单」页面下载。'
         }
       }
     }

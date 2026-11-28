@@ -71,6 +71,18 @@ export interface FeeExportResponse {
   message: string
 }
 
+export interface PatentExportQueueItem {
+  fileGuid: string
+  fileName: string
+  submittedAt: string
+  fileSize: number | null
+  phase: 'generating' | 'ready' | 'export_failed' | 'unknown'
+}
+
+export function isPatentExportFileGuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+}
+
 export const TRADEMARK_CASE_TYPE_ID = '0E8A4B7F-E407-4EFF-9562-3809BF484207'
 
 export function belongKeyForMode(mode: FeeExportMode): FeeExportBelongKey {

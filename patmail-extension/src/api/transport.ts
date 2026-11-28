@@ -18,7 +18,7 @@ export type EasyOperation =
   | 'feeSearch' | 'feeSearchAmount' | 'caseFeeList'
   | 'feeSearchInit' | 'feeCustomerTree' | 'feeApplicantTree' | 'feeAgencyList' | 'feeContactInit' | 'feeProducts' | 'feeTechnical'
   | 'feeExportConfig' | 'feeExportConfigSave' | 'feeExportConfigUpdate'
-  | 'feeExportByCond' | 'feeExportByChecked' | 'feeExportCountByCond' | 'patentExport'
+  | 'feeExportByCond' | 'feeExportByChecked' | 'feeExportCountByCond' | 'patentExport' | 'patentExportQueue'
   | 'noticeApplyType' | 'noticeAgency' | 'noticeDirectionType' | 'noticeCountry'
   | 'noticeCpcAccount' | 'noticeCpcTzsDate' | 'noticeNolaiutoCount'
   | 'noticeCheckUserStatus' | 'noticeCpcTzsUser' | 'noticeReplayTzsStatus'
@@ -135,6 +135,7 @@ const ROUTES: Record<EasyOperation, { path: string; call: string }> = {
   feeExportConfigSave: { path: '/AjaxServers/Common.ashx', call: 'UpdateQueryOutConfig' },
   feeExportConfigUpdate: { path: '/AjaxServers/Common.ashx', call: 'UpdateQueryOutConfigNew' },
   patentExport: { path: '/AjaxServers/CaseInfo.ashx', call: 'ICCaseSearchToExcel' },
+  patentExportQueue: { path: '/AjaxServers/BaseInfo.ashx', call: 'GetDownloadList' },
   feeExportByCond: { path: '/AjaxServers/Report.ashx', call: 'ExcelFeeListByCond' },
   feeExportByChecked: { path: '/AjaxServers/Report.ashx', call: 'ExcelFeeListByChecked' },
   feeExportCountByCond: { path: '/AjaxServers/Report.ashx', call: 'ExcelFeeListCountByCond' },
@@ -388,12 +389,13 @@ export class EasyTransport {
   }
 
   /** DownLoad 打包后取压缩包的地址（原站把隐藏 iframe 指到这里，浏览器负责落盘）。 */
-  fileDownloadUrl(fileGuid: string, fileSize: number | null): string | null {
+  fileDownloadUrl(fileGuid: string, fileSize: number | null, kind: 'standard' | 'queue' = 'standard'): string | null {
     if (!this.origin) return null
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileGuid)) return null
     const query = new URLSearchParams({ guid: fileGuid })
     if (fileSize !== null) query.set('file_size', String(fileSize))
-    return `${this.origin}/AjaxServers/FileHandler.ashx?${query.toString()}`
+    const handler = kind === 'queue' ? 'FileHandlerNew.ashx' : 'FileHandler.ashx'
+    return `${this.origin}/AjaxServers/${handler}?${query.toString()}`
   }
 
   /** 用当前页面的登录会话调用文档里的只读接口。入口和 Call 由调用方先校验。 */

@@ -167,8 +167,24 @@ export function createAppMessageHandlers(deps: BackgroundRegistryDeps): AppMessa
   const saveDownloadHandler: AppMessageHandler = {
     domain: 'download',
     canHandle: message => message.type === MessageType.SaveDownload,
-    handle(message) {
-      if (message.type !== MessageType.SaveDownload) return Promise.resolve(err('后台没有处理这条消息。'))
+    async handle(message, sender) {
+      if (message.type !== MessageType.SaveDownload) return err('后台没有处理这条消息。')
+      if (/\/AjaxServers\/FileHandlerNew\.ashx\?/i.test(message.payload.url)) {
+        const origin = trustedOrigin(message.payload.url)
+        await deps.connectionReady
+        const before = deps.getConnectionContext()
+        if (!origin || !before.operatorId || before.sessionStatus !== 'authenticated' ||
+            before.easyTabId !== sender.tab?.id || before.easyOrigin !== origin ||
+            trustedOrigin(sender.url ?? sender.tab?.url ?? '') !== origin) {
+          return err('异步清单只能由当前已绑定的 EASY 账号下载。')
+        }
+        const check = await deps.recheckBoundSession()
+        const after = deps.getConnectionContext()
+        if (check !== 'same' || after.sessionStatus !== 'authenticated' || after.operatorId !== before.operatorId ||
+            after.easyTabId !== before.easyTabId || after.easyOrigin !== before.easyOrigin) {
+          return err('EASY 账号已变化，请重新查看当前账号的下载清单。')
+        }
+      }
       return deps.saveDownload(message.payload)
     },
   }

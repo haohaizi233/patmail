@@ -246,7 +246,8 @@ async function fetchExportedExcelInline(
 /** 将原站生成的 Excel 导出结果交由 Chrome 下载管理器落盘（共用费用/来文 Excel 下载逻辑）。 */
 async function deliverExportedExcel(
   exported: Awaited<ReturnType<EasyRuntime['exportFees']>>,
-  label: string
+  label: string,
+  requireBrowserReceipt = false
 ): Promise<Extract<ContentResponse, { type: 'EXPORT_FEE_RESULT' }>['payload']> {
   if (!exported.ok) return exported
   if (exported.data.async || !exported.data.downloadUrl) {
@@ -255,6 +256,7 @@ async function deliverExportedExcel(
       data: {
         status: 'server_queued',
         async: exported.data.async,
+        ...(exported.data.fileGuid ? { fileGuid: exported.data.fileGuid } : {}),
         message: exported.data.message
       }
     }
@@ -270,7 +272,12 @@ async function deliverExportedExcel(
     saved = null
   }
 
-  // 明确未启动（如权限错误且后台拒绝）：才允许回退到原站隐藏 iframe
+  // 异步清单依赖 Chrome 下载编号继续跟踪，后台明确拒绝时返回原因。
+  if (requireBrowserReceipt && saved?.type === MessageType.Error) {
+    return { ok: false, error: { code: 'BUSINESS_ERROR', message: saved.payload.message } }
+  }
+
+  // 其他导出明确未启动时仍可回退到原站隐藏 iframe。
   const explicitlyNotStarted = saved?.type === MessageType.Error && /权限|没有.*权限/.test(saved.payload.message)
   if (explicitlyNotStarted) {
     startArchiveDownload(document, exported.data.downloadUrl)
@@ -287,7 +294,8 @@ async function deliverExportedExcel(
   }
 
   // 后台受理成功：跟踪真实下载完成状态
-  if (saved?.type === MessageType.SaveDownloadResult && saved.payload.ok) {
+  if (saved?.type === MessageType.SaveDownloadResult && saved.payload.ok &&
+      (!requireBrowserReceipt || typeof saved.payload.downloadId === 'number')) {
     const downloadId = saved.payload.downloadId
     let finalStatus: 'download_started' | 'downloading' | 'download_completed' | 'download_interrupted' = 'download_started'
     let statusMessage = '浏览器已受理下载，正在保存文件…'
@@ -409,14 +417,18 @@ const bridge: MessageBridge = {
       case MessageType.ExportFee: {
         const patent = message.payload.mode === 'patent'
         const exported = await easyRuntime.exportFees(message.payload)
-        if (patent && exported.ok && exported.data.async) {
-          await openEasyTab('DownloadList', '下载清单', 'Ihgforms/DownloadList.aspx').catch(() => null)
-        }
         return {
           type: MessageType.ExportFeeResult,
           payload: await deliverExportedExcel(exported, patent ? '专利' : '费用')
         }
       }
+      case MessageType.ReadPatentExportQueue:
+        return { type: MessageType.ReadPatentExportQueueResult, payload: await easyRuntime.readPatentExportQueue() }
+      case MessageType.DownloadPatentExport:
+        return {
+          type: MessageType.ExportFeeResult,
+          payload: await deliverExportedExcel(await easyRuntime.resolvePatentExportDownload(message.payload.fileGuid), '专利', true)
+        }
       case MessageType.LoadNoticeInit:
         return {
           type: MessageType.LoadNoticeInitResult,

@@ -1,8 +1,49 @@
 import { describe, expect, it, vi } from 'vitest'
 import { EasyRuntime } from '../../../src/api/client'
 import { buildPatentExportGroups, buildPatentExportParams } from '../../../src/api/patent-export'
+import { isWorkspaceForwardRequest, MessageType } from '../../../src/shared/message'
 
 describe('patent list export', () => {
+  it('reads the original download queue and only resolves ready patent files from it', async () => {
+    const ready = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const running = 'bbbbbbbb-2222-4222-8222-222222222222'
+    const failed = 'cccccccc-3333-4333-8333-333333333333'
+    const unrelated = 'dddddddd-4444-4444-8444-444444444444'
+    const unknown = 'eeeeeeee-5555-4555-8555-555555555555'
+    const runtime = new EasyRuntime('http://183.36.43.66:88', {
+      fetcher: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        expect(url).toContain('/AjaxServers/BaseInfo.ashx')
+        const body = typeof init?.body === 'string' || init?.body instanceof URLSearchParams ? init.body : undefined
+        expect(new URLSearchParams(body).get('Call')).toBe('GetDownloadList')
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, DownloadList: [
+          { file_id: ready, file_title: '案件清单', file_name: '案件清单.xlsx', file_size: '42', status: '1' },
+          { file_id: running, file_title: '案件清单', status: 0 },
+          { file_id: failed, file_title: '案件清单', status: '2', remake: '导出失败,请稍后重试!' },
+          { file_id: unknown, file_title: '案件清单', status: 99 },
+          { file_id: unrelated, file_title: '费用清单', status: '1' }
+        ] })
+      }
+    })
+    vi.spyOn(runtime, 'checkSession').mockResolvedValue({
+      ok: true, data: { status: 'authenticated', userId: 'operator', displayName: '操作员', checkedAt: new Date().toISOString() }
+    })
+    expect(await runtime.readPatentExportQueue()).toMatchObject({ ok: true, data: [
+      { fileGuid: ready, phase: 'ready' },
+      { fileGuid: running, phase: 'generating' },
+      { fileGuid: failed, phase: 'export_failed' },
+      { fileGuid: unknown, phase: 'unknown' }
+    ] })
+    expect(await runtime.resolvePatentExportDownload(ready)).toMatchObject({ ok: true, data: {
+      downloadUrl: `http://183.36.43.66:88/AjaxServers/FileHandlerNew.ashx?guid=${ready}&file_size=42`
+    } })
+    expect(await runtime.resolvePatentExportDownload(running)).toMatchObject({ ok: false })
+    expect(await runtime.resolvePatentExportDownload(failed)).toMatchObject({ ok: false })
+    expect(await runtime.resolvePatentExportDownload(unrelated)).toMatchObject({ ok: false })
+    expect(isWorkspaceForwardRequest({ type: MessageType.ReadPatentExportQueue, payload: {} })).toBe(true)
+    expect(isWorkspaceForwardRequest({ type: MessageType.DownloadPatentExport, payload: { fileGuid: ready } })).toBe(true)
+  })
+
   it('keeps the live group order and adds process columns only in process mode', () => {
     const groups = buildPatentExportGroups(false)
     expect(groups.map(group => group.columns.length)).toEqual([55, 48, 35, 16, 23])

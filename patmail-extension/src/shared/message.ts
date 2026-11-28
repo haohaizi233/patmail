@@ -36,6 +36,7 @@ import type { LimitMonitorResult } from '../api/limit-monitor-types'
 import type { FilingSearchResult } from '../api/filing-search-types'
 import type { FeeApplicantItem, FeeCustomerItem, FeeInitData, FeeSearchResult } from '../api/fee-search-types'
 import type { FeeExportConfigRequest, FeeExportConfigResponse, FeeExportRequest, FeeExportResponse } from '../api/fee-export'
+import { isPatentExportFileGuid, type PatentExportQueueItem } from '../api/fee-export'
 import type {
   NoticeActionRequest,
   NoticeActionResult,
@@ -104,6 +105,9 @@ export const MessageType = {
   FeeExportConfigResult: 'FEE_EXPORT_CONFIG_RESULT',
   ExportFee: 'EXPORT_FEE',
   ExportFeeResult: 'EXPORT_FEE_RESULT',
+  ReadPatentExportQueue: 'READ_PATENT_EXPORT_QUEUE',
+  ReadPatentExportQueueResult: 'READ_PATENT_EXPORT_QUEUE_RESULT',
+  DownloadPatentExport: 'DOWNLOAD_PATENT_EXPORT',
   SearchPatent: 'SEARCH_PATENT',
   SearchPatentResult: 'SEARCH_PATENT_RESULT',
   LoadPatentInit: 'LOAD_PATENT_INIT',
@@ -264,6 +268,8 @@ export type ContentRequest =
   | Response<'LOAD_FEE_APPLICANTS', { customerIds: string }>
   | Response<'FEE_EXPORT_CONFIG', FeeExportConfigRequest>
   | Response<'EXPORT_FEE', FeeExportRequest>
+  | Response<'READ_PATENT_EXPORT_QUEUE', Record<string, never>>
+  | Response<'DOWNLOAD_PATENT_EXPORT', { fileGuid: string }>
   | Response<'SEARCH_PATENT', { query: PatentSearchQuery; timeoutMs?: number; batch?: true }>
   | Request<'LOAD_PATENT_INIT'>
   | Response<'LOAD_PATENT_CTRL_PROC', { countryIds: string; procType?: string }>
@@ -535,6 +541,7 @@ export type ContentResponse =
   | Response<'LOAD_FEE_APPLICANTS_RESULT', ApiResult<FeeApplicantItem[]>>
   | Response<'FEE_EXPORT_CONFIG_RESULT', ApiResult<FeeExportConfigResponse>>
   | Response<'EXPORT_FEE_RESULT', ApiResult<FeeExportResponse>>
+  | Response<'READ_PATENT_EXPORT_QUEUE_RESULT', ApiResult<PatentExportQueueItem[]>>
   | Response<'SEARCH_PATENT_RESULT', ApiResult<PatentSearchResult>>
   | Response<'LOAD_PATENT_INIT_RESULT', ApiResult<PatentInitData>>
   | Response<'LOAD_PATENT_CTRL_PROC_RESULT', ApiResult<TreeOption[]>>
@@ -1125,6 +1132,10 @@ export function isMessage(value: unknown): value is AppMessage {
       if (p.columns !== undefined && (!Array.isArray(p.columns) || p.columns.length > 300 || !p.columns.every(c => isRecord(c) && typeof c.value === 'string' && typeof c.text === 'string'))) return false
       return Object.keys(p).every(k => k === 'action' || k === 'belongKey' || k === 'typeId' || k === 'modelName' || k === 'columns')
     }
+    case MessageType.ReadPatentExportQueue:
+      return isRecord(value.payload) && Object.keys(value.payload).length === 0
+    case MessageType.DownloadPatentExport:
+      return isRecord(value.payload) && Object.keys(value.payload).length === 1 && isPatentExportFileGuid(value.payload.fileGuid)
     case MessageType.ExportFee: {
       const p = value.payload
       if (!isRecord(p)) return false
@@ -1212,11 +1223,11 @@ export function isMessage(value: unknown): value is AppMessage {
       return isRecord(value.payload) && Object.keys(value.payload).length === 1 && typeof value.payload.progressId === 'string' && isQueryGuid(value.payload.progressId)
     case MessageType.SaveDownload: {
       const payload = value.payload
-      // 只放行原站 FileHandler.ashx 取件地址（ZIP 打包或 Excel 导出）：后台照着它发起浏览器下载。fileName 为空时沿用服务端 Content-Disposition 文件名。
+      // 只接受原站取件路径和文件编号，空 fileName 保留服务端文件名。
       return isRecord(payload) && (Object.keys(payload).length === 2 || Object.keys(payload).length === 3) &&
         (payload.progressId === undefined || (typeof payload.progressId === 'string' && isQueryGuid(payload.progressId))) &&
         typeof payload.url === 'string' && payload.url.length <= 500 &&
-        /^https?:\/\/[^/?#]+\/AjaxServers\/FileHandler\.ashx\?guid=[0-9a-f-]{36}(&file_size=\d+)?$/i.test(payload.url) &&
+        /^https?:\/\/[^/?#]+\/AjaxServers\/FileHandler(?:New)?\.ashx\?guid=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(&file_size=\d+)?$/i.test(payload.url) &&
         typeof payload.fileName === 'string' && (payload.fileName === '' || /\.(zip|xlsx|xls)$/i.test(payload.fileName)) && payload.fileName.length <= 120 &&
         !payload.fileName.includes('/') && !payload.fileName.includes('\\')
     }
@@ -1277,6 +1288,7 @@ export function isMessage(value: unknown): value is AppMessage {
     case MessageType.LoadFeeApplicantsResult:
     case MessageType.FeeExportConfigResult:
     case MessageType.ExportFeeResult:
+    case MessageType.ReadPatentExportQueueResult:
     case MessageType.LoadNoticeInitResult:
     case MessageType.NoticeActionResult:
     case MessageType.ExportNoticeResult:
@@ -1435,7 +1447,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
     value.type === MessageType.ResolveDownloadNames ||
     value.type === MessageType.DownloadFiles ||
     value.type === MessageType.ExportCaseContacts ||
-    value.type === MessageType.OpenEasyForm ||
+    value.type === MessageType.OpenEasyForm || value.type === MessageType.ReadPatentExportQueue || value.type === MessageType.DownloadPatentExport ||
     value.type === MessageType.ListFlowReviewers ||
     value.type === MessageType.ReadCaseDemands ||
     value.type === MessageType.ReadCaseBusFlow ||
@@ -1471,6 +1483,7 @@ const WRITE_FORWARD = new Set(['CREATE_EASY_MAIL', 'SAVE_EASY_MAIL', 'SAVE_HISTO
 /** 不允许转发时给出原因。写开关关掉时，创建、保存和查询模板写回都停在这里。 */
 export function workspaceForwardBlock(value: unknown): string {
   if (!isContentRequest(value)) return '完整页面不能转发这个请求。'
+  if (value.type === MessageType.ReadPatentExportQueue || value.type === MessageType.DownloadPatentExport) return ''
   if (PAGE_FORWARD.has(value.type)) return ''
   if (value.type === MessageType.NoticeAction) {
     return isWriteNoticeAction(value.payload) && !isWriteSwitchOpen() ? '写开关已关闭。' : ''
