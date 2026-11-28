@@ -159,7 +159,7 @@ onUnmounted(() => window.removeEventListener('hashchange', onHash))
 </script>
 
 <template>
-  <Shell :page="pageName" :items="nav" :profile-name="profileName" :profile-dept="profileDept" :avatar-src="avatarSrc" :show-demo="false" :show-settings="true" :show-mode="true" :mode="mode" :mode-busy="modeBusy" @navigate="go" @settings="onShellSettings" @mode="onMode" @preview="openZoom()">
+  <Shell :page="pageName" :items="nav" :profile-name="profileName" :profile-dept="profileDept" :avatar-src="avatarSrc" :show-demo="false" :show-settings="true" :show-mode="true" :mode="mode" :mode-busy="modeBusy" :workspace-scrollbar="route === '/workflow'" @navigate="go" @settings="onShellSettings" @mode="onMode" @preview="openZoom()">
     <template #top-actions>
       <CheckRainbow />
       <AgentDock />

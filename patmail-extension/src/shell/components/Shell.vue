@@ -1,6 +1,7 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 import Avatar from './Avatar.vue'
+import WorkspaceScrollbar from './WorkspaceScrollbar.vue'
 import { bg, icon } from '../assets'
 import { nav } from '../data'
 
@@ -15,11 +16,14 @@ const props = defineProps({
   showSettings: { type: Boolean, default: true },
   showMode: { type: Boolean, default: false },
   mode: { type: String, default: 'large' },
-  modeBusy: { type: Boolean, default: false }
+  modeBusy: { type: Boolean, default: false },
+  workspaceScrollbar: { type: Boolean, default: false }
 })
 const emit = defineEmits(['navigate', 'settings', 'preview', 'mode'])
 const menu = computed(() => props.items || nav)
 const expanded = ref(false)
+const workspace = ref(null)
+const workspaceId = useId()
 const isQueryPage = computed(() => menu.value.some(item => item.children?.some(child => child.name === props.page)))
 const ICON_CROP = {
   44: { viewBox: '259 282 670 670', size: 1254 },
@@ -46,7 +50,7 @@ const ICON_CROP = {
       </button>
       <img class="daily" :src="bg('今天也要高效发文.png')" alt="今天也要高效发文呀" />
     </header>
-    <div class="frame">
+    <div class="frame" :class="{ 'frame-with-scrollbar': workspaceScrollbar }">
       <aside class="sidebar">
         <nav>
           <div v-for="item in menu" :key="item.name" class="nav-entry">
@@ -85,7 +89,7 @@ const ICON_CROP = {
         </div>
         <button v-if="showDemo" class="float-entry" @click="emit('navigate', '浮窗')">发文浮窗预览</button>
       </aside>
-      <div class="workspace">
+      <div :id="workspaceId" ref="workspace" class="workspace">
         <div class="workspace-body">
           <slot />
         </div>
@@ -94,6 +98,7 @@ const ICON_CROP = {
           <span>Innovation for a Brighter Tomorrow. ♡</span>
         </footer>
       </div>
+      <WorkspaceScrollbar v-if="workspaceScrollbar && workspace" :scroller="workspace" :controls="workspaceId" />
     </div>
   </div>
 </template>

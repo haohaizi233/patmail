@@ -40,6 +40,7 @@ const SUITES = {
   'resume-protocol': { file: 'tests/e2e/resume-protocol.e2e.mjs', needs: [] },
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
+  'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'stream-download': { file: 'tests/e2e/stream-download.e2e.mjs', needs: ['python', 'bridge'] },
   'durable-download': { file: 'tests/e2e/durable-download.e2e.mjs', needs: ['python', 'bridge'] },
   'stream-bridge-unittest': {
@@ -67,6 +68,7 @@ const GROUPS = {
     'resume-protocol',
     'docs',
     'workflow-ocean',
+    'workflow-scroll',
   ],
   legacy: ['stream-download', 'durable-download', 'stream-bridge-unittest'],
 }
