@@ -82,6 +82,121 @@ try {
   assert.equal(await page.locator('[data-testid="workflow-ocean-canvas"]').count(), 0)
   await page.screenshot({ path: path.join(shotsDir, 'after-static.png') })
 
+  // The builder shares the selected ocean background and keeps the scene mounted.
+  const scene = page.getByTestId('workflow-ocean-scene')
+  const addCard = page.getByTestId('workflow-ocean-add-card')
+  const builder = page.locator('.ocean-builder')
+  const workspace = page.locator('.workspace')
+  const backgroundImage = () => workspace.evaluate(el => getComputedStyle(el).backgroundImage)
+  assert.match(await backgroundImage(), /workflow-bg\.jpg/)
+  for (const quality of ['static', 'eco']) {
+    await page.locator(`[data-quality-option="${quality}"]`).click()
+    if (quality === 'eco') {
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="workflow-ocean-scene"]')?.getAttribute('data-ocean-3d') === 'true',
+        null,
+        { timeout: 15000 }
+      )
+    }
+    const sceneNode = await scene.elementHandle()
+    const canvas = await scene.getByTestId('workflow-ocean-canvas').elementHandles()
+    const listBackground = await backgroundImage()
+    await addCard.click()
+    await builder.waitFor()
+    assert.equal(await backgroundImage(), listBackground, `${quality} background must match the list`)
+    assert.equal(await scene.count(), 1)
+    assert.equal(await scene.evaluate((el, previous) => el === previous, sceneNode), true)
+    assert.equal(await scene.getAttribute('data-ocean-quality'), quality)
+    if (canvas.length) {
+      assert.equal(await scene.getByTestId('workflow-ocean-canvas').evaluate((el, previous) => el === previous, canvas[0]), true)
+    }
+    const builderName = builder.getByRole('textbox')
+    await builderName.fill('背景回归')
+    assert.equal(await builderName.inputValue(), '背景回归')
+    await builder.getByRole('button', { name: '回到工作流' }).click()
+    await addCard.waitFor()
+    assert.equal(await backgroundImage(), listBackground)
+    assert.equal(await scene.evaluate((el, previous) => el === previous, sceneNode), true)
+    await sceneNode.dispose()
+    for (const handle of canvas) await handle.dispose()
+  }
+  await page.locator('[data-quality-option="static"]').click()
+
+  // Sample route changes from the first rendered frame through WebGL startup.
+  const workflowNav = page.locator('.sidebar nav button', { hasText: '工作流' })
+  const homeNav = page.locator('.sidebar nav button', { hasText: '首页' })
+  const sampleNavigation = () => page.evaluate(() => {
+    const workspace = document.querySelector('.workspace')
+    const nav = [...document.querySelectorAll('.sidebar nav button')]
+      .find(button => button.textContent.trim() === '工作流')
+    const frames = []
+    function sample() {
+      const root = workspace.querySelector('.route-pane:not(.is-hidden-pane) > .workflow-page-root')
+      const scene = root?.querySelector('[data-testid="workflow-ocean-scene"]')
+      const canvas = scene?.querySelector('canvas')
+      frames.push({
+        mode: root?.dataset.oceanMode ?? null,
+        canvasReady: scene?.getAttribute('data-ocean-3d') === 'true',
+        wallpaper: getComputedStyle(workspace).backgroundImage.includes('workflow-bg.jpg'),
+        active: nav.classList.contains('active'),
+        navWidth: nav.getBoundingClientRect().width,
+        navTransition: nav.getAnimations().some(animation => animation instanceof CSSTransition),
+        canvasClip: canvas ? getComputedStyle(canvas).clipPath : null
+      })
+      window.__oceanSampleFrame = requestAnimationFrame(sample)
+    }
+    window.__oceanNavigationFrames = frames
+    window.__oceanSampleFrame = requestAnimationFrame(sample)
+  })
+  const readNavigation = () => page.evaluate(() => {
+    cancelAnimationFrame(window.__oceanSampleFrame)
+    return window.__oceanNavigationFrames
+  })
+  await homeNav.click()
+  await page.waitForURL('**#/')
+  await page.evaluate(() => localStorage.setItem('patmail.workflow.ocean-quality.v1', 'eco'))
+  await page.reload()
+  await workflowNav.hover()
+  await page.waitForTimeout(180)
+  const navWidthBefore = await workflowNav.evaluate(nav => nav.getBoundingClientRect().width)
+  await sampleNavigation()
+  await workflowNav.click()
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-ocean-scene"]')?.getAttribute('data-ocean-3d') === 'true',
+    null, { timeout: 15000 }
+  )
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const entering = (await readNavigation()).filter(frame => frame.mode === 'sea')
+
+  const oceanCanvas = scene.getByTestId('workflow-ocean-canvas')
+  const retainedCanvas = await oceanCanvas.elementHandle()
+  await sampleNavigation()
+  await page.locator('.fee-reduce-workflow-card .sea-action-primary').click()
+  await page.locator('.fee-reduce-page').waitFor()
+  assert.equal(await scene.getAttribute('data-ocean-rendering'), 'false')
+  await page.locator('.workflow-fee-reduce .workflow-back-btn').click()
+  await scene.waitFor()
+  const keptCanvas = await oceanCanvas.evaluate((canvas, previous) => canvas === previous, retainedCanvas)
+  await retainedCanvas.dispose()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const returning = (await readNavigation()).filter(frame => frame.mode === 'sea')
+
+  await sampleNavigation()
+  await homeNav.click()
+  await page.waitForURL('**#/')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const leaving = await readNavigation()
+  const navigationFailures = []
+  if (!entering.length || entering.some(frame => !frame.active || frame.navTransition || frame.navWidth !== navWidthBefore)) navigationFailures.push('sidebar selection transitioned or shifted during entry')
+  if (!entering.some(frame => frame.canvasReady && frame.canvasClip && frame.canvasClip !== 'none')) navigationFailures.push('WebGL canvas paints beyond the workspace')
+  if (entering.some(frame => frame.wallpaper)) navigationFailures.push('static wallpaper appeared during dynamic startup')
+  if (!keptCanvas || !returning.length || returning.some(frame => !frame.canvasReady || frame.wallpaper)) navigationFailures.push('dynamic frame was lost when returning from the workbench')
+  if (!leaving.some(frame => frame.mode === null && !frame.active) || leaving.some(frame => frame.wallpaper)) navigationFailures.push('a stale workflow background appeared while leaving the route')
+  assert.deepEqual(navigationFailures, [])
+  await workflowNav.click()
+  await scene.waitFor()
+  await page.locator('[data-quality-option="static"]').click()
+
   // Verify all 3D WebP icons loaded (naturalWidth > 0)
   await page.waitForFunction(() => {
     const imgs = [...document.querySelectorAll('.ocean-icon-img')]
@@ -221,6 +336,7 @@ try {
   await page.locator('[data-quality-option="cinema"]').click()
   await page.locator('[data-testid="ocean-fallback-banner"]').waitFor({ state: 'visible', timeout: 5000 })
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-3d'), 'false')
+  assert.match(await backgroundImage(), /workflow-bg\.jpg/)
   assert.equal(await page.locator('.fee-reduce-workflow-card .sea-action-primary').isEnabled(), true)
 
   await page.evaluate(() => { delete window.__patmailOceanTestHooks })
@@ -250,6 +366,7 @@ try {
   await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 10000 })
   await page.waitForTimeout(150)
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-rendering'), 'false')
+  assert.match(await backgroundImage(), /workflow-bg\.jpg/)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.reload()
   await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 10000 })

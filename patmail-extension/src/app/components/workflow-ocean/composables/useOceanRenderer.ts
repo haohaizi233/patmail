@@ -161,7 +161,7 @@ export function useOceanRenderer(options: {
       if (typeof ResizeObserver !== 'undefined' && options.canvasEl.value) {
         resizeObserver = new ResizeObserver(entries => {
           const entry = entries[0]
-          if (entry && engine && !disposed) {
+          if (entry && entry.contentRect.width > 0 && entry.contentRect.height > 0 && engine && !disposed) {
             engine.resize(entry.contentRect.width, entry.contentRect.height)
           }
         })
@@ -198,7 +198,7 @@ export function useOceanRenderer(options: {
 
   watch(
     [options.canvasEl, options.quality, options.renderingActive],
-    ([canvas, q, active]) => {
+    ([canvas, q, active], [, previousQuality]) => {
       if (q === 'static' || !canvas) {
         destroyEngine('uninitialized')
         return
@@ -212,7 +212,7 @@ export function useOceanRenderer(options: {
         }
         return
       }
-      engine.setQuality(q)
+      if (q !== previousQuality) engine.setQuality(q)
       if (stateMachine.state === 'ready' || stateMachine.state === 'paused') {
         stateMachine.transition(active ? 'ready' : 'paused')
         syncStateFromMachine()

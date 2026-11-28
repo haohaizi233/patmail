@@ -40,6 +40,7 @@ const { renderingActive, reducedMotion } = useOceanLifecycle({
 const {
   rendererState,
   canShowCanvas,
+  contextLost,
   fallbackReason: rendererFallbackReason,
   setPointerTarget,
   retry3D
@@ -66,6 +67,13 @@ const mergedFallbackReason = computed(
   () => rendererFallbackReason.value ?? qualityFallbackReason.value
 )
 
+const showWallpaper = computed(() =>
+  quality.value === 'static' ||
+  webglUnavailable.value ||
+  contextLost.value ||
+  (reducedMotion.value && !canShowCanvas.value)
+)
+
 function handleSelectQuality(next: OceanQuality): void {
   if (next !== 'static' && webglUnavailable.value) {
     resetForRetry()
@@ -88,6 +96,7 @@ function handleRetry3D(): void {
     :data-ocean-effective-quality="effectiveQuality"
     :data-ocean-state="rendererState"
     :data-ocean-3d="canShowCanvas ? 'true' : 'false'"
+    :data-ocean-wallpaper="showWallpaper ? 'true' : 'false'"
     :data-ocean-rendering="renderingActive ? 'true' : 'false'"
   >
     <WorkflowOceanCanvas
@@ -96,18 +105,23 @@ function handleRetry3D(): void {
       :class="{ 'is-ready': canShowCanvas }"
     />
     <WorkflowOceanAtmosphere :active="renderingActive" />
-    <WorkflowOceanHero
-      :stats="stats"
-      :quality="quality"
-      :effective-quality="effectiveQuality"
-      :fallback-reason="mergedFallbackReason"
-      @update:quality="handleSelectQuality"
-      @retry3d="handleRetry3D"
-    />
-    <div class="ocean-grid-wrap">
-      <section class="sea ocean-grid" aria-label="工作流列表">
-        <slot />
-      </section>
+    <div v-if="$slots.builder" class="ocean-builder-content">
+      <slot name="builder" />
     </div>
+    <template v-else>
+      <WorkflowOceanHero
+        :stats="stats"
+        :quality="quality"
+        :effective-quality="effectiveQuality"
+        :fallback-reason="mergedFallbackReason"
+        @update:quality="handleSelectQuality"
+        @retry3d="handleRetry3D"
+      />
+      <div class="ocean-grid-wrap">
+        <section class="sea ocean-grid" aria-label="工作流列表">
+          <slot />
+        </section>
+      </div>
+    </template>
   </div>
 </template>

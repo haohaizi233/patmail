@@ -126,6 +126,7 @@ watch(screen, next => {
 }, { immediate: true })
 const mainScreenHidden = computed(() => screen.value === 'jihua' || screen.value === 'hague' || screen.value === 'billing' || screen.value === 'pctNotice' || screen.value === 'feeReduce')
 const oceanMode = computed(() => oceanModeForScreen(screen.value))
+const oceanVisible = computed(() => oceanMode.value !== 'workbench')
 const catalog = ref<WorkflowCatalog>(defaultWorkflowCatalog())
 const oceanCards = computed(() =>
   buildWorkflowOceanCards(catalog.value.workflows, {
@@ -726,16 +727,9 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     :inert="mainScreenHidden"
     :aria-hidden="mainScreenHidden ? 'true' : undefined"
   >
-    <PageHead
-      v-if="screen === 'ocean'"
-      title="工作流"
-      desc="从知识海洋里挑几件会做的事，串成一条你自己的。"
-      :art="bg('专注每一次发文，让知识更有力量.png')"
-    />
-
     <WorkflowOceanScene
-      v-if="screen === 'sea'"
-      :active="screen === 'sea'"
+      v-show="oceanVisible"
+      :active="oceanVisible"
       :stats="oceanStats"
     >
       <WorkflowOceanCard
@@ -749,36 +743,43 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
         @remove="handleOceanRemove"
       />
       <WorkflowOceanAddCard @open="openOcean" />
+
+      <template v-if="screen === 'ocean'" #builder>
+        <PageHead
+          title="工作流"
+          desc="从知识海洋里挑几件会做的事，串成一条你自己的。"
+          :art="bg('专注每一次发文，让知识更有力量.png')"
+        />
+        <section class="card ocean ocean-builder">
+          <button type="button" class="workflow-back-btn" @click="screen = 'sea'">回到工作流</button>
+          <p class="hint">现在会自己跑起来的，是 PCT提醒、PCT鹏城专案和文件管理。新加的会按你排的步骤保存下来。</p>
+          <div class="skill-sea">
+            <button
+              v-for="skill in SKILLS"
+              :key="skill.id"
+              type="button"
+              class="skill-bubble"
+              :class="[skill.tint, { on: picked.includes(skill.id) }]"
+              @click="toggleSkill(skill.id)"
+            >
+              <i v-if="picked.includes(skill.id)">{{ picked.indexOf(skill.id) + 1 }}</i>
+              <b>{{ skill.title }}</b>
+              <small>{{ skill.blurb }}</small>
+            </button>
+          </div>
+          <label class="ocean-name">给这条起个名字
+            <input v-model="newName" type="text" maxlength="40" placeholder="我的工作流" />
+          </label>
+          <div class="flow-actions">
+            <button type="button" class="solid" :disabled="creating" @click="createFromOcean">{{ creating ? '正在放进去…' : '放进我的工作流' }}</button>
+          </div>
+          <p v-if="oceanNotice" class="hint">{{ oceanNotice }}</p>
+        </section>
+      </template>
     </WorkflowOceanScene>
 
-    <section v-else-if="screen === 'ocean'" class="card ocean ocean-builder">
-      <button type="button" class="workflow-back-btn" @click="screen = 'sea'">回到工作流</button>
-      <p class="hint">现在会自己跑起来的，是 PCT提醒、PCT鹏城专案和文件管理。新加的会按你排的步骤保存下来。</p>
-      <div class="skill-sea">
-        <button
-          v-for="skill in SKILLS"
-          :key="skill.id"
-          type="button"
-          class="skill-bubble"
-          :class="[skill.tint, { on: picked.includes(skill.id) }]"
-          @click="toggleSkill(skill.id)"
-        >
-          <i v-if="picked.includes(skill.id)">{{ picked.indexOf(skill.id) + 1 }}</i>
-          <b>{{ skill.title }}</b>
-          <small>{{ skill.blurb }}</small>
-        </button>
-      </div>
-      <label class="ocean-name">给这条起个名字
-        <input v-model="newName" type="text" maxlength="40" placeholder="我的工作流" />
-      </label>
-      <div class="flow-actions">
-        <button type="button" class="solid" :disabled="creating" @click="createFromOcean">{{ creating ? '正在放进去…' : '放进我的工作流' }}</button>
-      </div>
-      <p v-if="oceanNotice" class="hint">{{ oceanNotice }}</p>
-    </section>
-
     <WorkflowWorkspace
-      v-else-if="screen === 'flow' && draft"
+      v-if="screen === 'flow' && draft"
       :workflow-id="draft.id"
       :active="screen === 'flow'"
       v-model:view="flowView"

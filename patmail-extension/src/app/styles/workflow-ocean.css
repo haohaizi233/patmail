@@ -3,11 +3,14 @@
  * 严格作用域：仅当工作流处于 sea / ocean 模式时激活，绝不污染业务工作台或其他路由
  * ========================================================================== */
 
-/* Layer 0：远景知识海洋背景（仅 sea / ocean 模式激活；3D WebGL 激活时隐藏静态壁纸防止双星球重叠） */
-.workspace:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="sea"]),
-.workspace:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="ocean"]) {
+/* 动态首帧就绪前保留底色，只有静态模式和回退状态显示壁纸。 */
+.workspace:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root:is([data-ocean-mode="sea"], [data-ocean-mode="ocean"])) {
   position: relative;
   padding: 12px 22px 18px 20px;
+  background-color: #f4ddf9;
+}
+
+.workspace:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root:is([data-ocean-mode="sea"], [data-ocean-mode="ocean"]) [data-ocean-wallpaper="true"]) {
   background-color: #f6e7fb;
   background-image:
     linear-gradient(
@@ -27,21 +30,16 @@
   background-repeat: no-repeat;
 }
 
-.workspace:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="sea"] [data-ocean-3d="true"]) {
-  background-image: none;
-  background-color: #f4ddf9;
-}
-
 .ocean-webgl-canvas {
   position: fixed;
   inset: 0;
   width: 100%;
   height: 100%;
+  clip-path: inset(var(--shell-topbar-height) 0 0 var(--shell-sidebar-width));
   pointer-events: none;
   z-index: 0;
   display: block;
   opacity: 0;
-  transition: opacity 280ms ease;
 }
 
 .ocean-webgl-canvas.is-ready {
@@ -71,14 +69,12 @@
 
 .shell:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="sea"]) .sidebar,
 .shell:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="ocean"]) .sidebar {
-  position: relative;
-  z-index: 10;
   background: linear-gradient(
     180deg,
     rgba(255, 248, 253, 0.90) 0%,
     rgba(250, 241, 255, 0.86) 100%
   );
-  border-right: 1px solid rgba(242, 208, 232, 0.65);
+  box-shadow: inset -1px 0 rgba(242, 208, 232, 0.65);
 }
 
 .shell:has(.route-pane:not(.is-hidden-pane) > .workflow-page-root[data-ocean-mode="sea"]) .sidebar nav button.active,
@@ -837,6 +833,11 @@
 }
 
 /* 知识能力编排场景 (screen === 'ocean') */
+.ocean-builder-content {
+  position: relative;
+  z-index: 2;
+}
+
 .workflow-page-root[data-ocean-mode="ocean"] .page-copy h1 {
   color: var(--ocean-text);
   text-shadow: 0 1px 12px rgba(255, 255, 255, 0.92);
@@ -849,8 +850,6 @@
 }
 
 .ocean-builder.card.ocean {
-  position: relative;
-  z-index: 2;
   border-radius: 24px;
   border: 1px solid rgba(255, 255, 255, 0.88);
   background: linear-gradient(150deg, rgba(255, 255, 255, 0.86), rgba(249, 234, 253, 0.72));
