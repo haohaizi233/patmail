@@ -21,5 +21,5 @@ const ready = computed(() => connection.value.sessionStatus === 'authenticated')
     <h2>专利查询</h2>
     <p class="empty">尚未连接 EASY。专利查询会通过已绑定的原网站标签页读取会话，不会使用本页地址。</p>
   </section>
-  <PatentSearchQuery v-else :bridge="bridge" :user-id="connection.operatorId" :can-search="true" />
+  <PatentSearchQuery v-else :key="JSON.stringify([connection.easyOrigin, connection.operatorId])" :bridge="bridge" :user-id="connection.operatorId" :can-search="true" />
 </template>

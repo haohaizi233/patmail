@@ -16,7 +16,8 @@ const props = withDefaults(defineProps<{
   leavesOnly?: boolean
   hideParentRadio?: boolean
   multiple?: boolean
-}>(), { modelValue: '', disabled: false, hideParentRadio: false, multiple: true })
+  compactUnresolved?: boolean
+}>(), { modelValue: '', disabled: false, hideParentRadio: false, multiple: true, compactUnresolved: false })
 const emit = defineEmits<{ 'update:modelValue': [value: string]; open: []; retry: [] }>()
 
 const root = ref<HTMLElement | null>(null)
@@ -200,7 +201,15 @@ onBeforeUnmount(() => {
       <span class="theme-select-value" :class="{ 'is-placeholder': summary === '不限' }" v-hint.clip="summary">{{ summary }}</span>
       <svg class="theme-select-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4.2 6 8l4-3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
-    <span v-if="unresolved.length" class="theme-select-unresolved" role="alert">原选项当前不可用：{{ unresolved.join('、') }} <button type="button" @click="emit('update:modelValue', selected.filter(id => !unresolved.includes(id)).join(','))">清除原选项</button></span>
+    <span
+      v-if="unresolved.length && (!compactUnresolved || state === 'ready' || state === 'empty')"
+      class="theme-select-unresolved"
+      :class="{ 'is-compact': compactUnresolved }"
+      role="alert"
+    >
+      {{ compactUnresolved ? `保留了 ${unresolved.length} 项当前不可选的原选项` : `原选项当前不可用：${unresolved.join('、')}` }}
+      <button type="button" @click="emit('update:modelValue', selected.filter(id => !unresolved.includes(id)).join(','))">清除原选项</button>
+    </span>
     <Teleport :to="portal">
       <div v-if="opened && available" ref="menu" class="theme-select-menu theme-tree-menu" role="tree" :style="menuStyle">
         <div class="theme-tree-search">
@@ -221,3 +230,24 @@ onBeforeUnmount(() => {
     </Teleport>
   </span>
 </template>
+
+<style scoped>
+.theme-select-unresolved.is-compact {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  margin-top: 4px;
+  color: var(--sub, #67576a);
+  font-size: 11px;
+}
+.is-compact button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #9a315f;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+</style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, ref, watch } from 'vue'
 import {
   PATENT_CASE_OTHER_PROPS,
   PATENT_CASE_TYPE_ID,
@@ -20,6 +20,7 @@ import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import TreeOptionSelect from '../../shell/components/TreeOptionSelect.vue'
 import { PATENT_EXPORT_WORKFLOW_ID } from '../../api/fee-export'
 import FeeExportModal from './FeeExportModal.vue'
+import PatentExportQueue from './PatentExportQueue.vue'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import { infoDialog } from '../dialog'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
@@ -32,13 +33,29 @@ const props = defineProps<{
 
 const patentExportBridge = createWorkflowBridge(PATENT_EXPORT_WORKFLOW_ID)
 const patentExportQuery = ref<PatentSearchQuery>()
+const exportQueueOpen = ref(false)
+const exportQueueButton = ref<HTMLButtonElement>()
+const exportQueueReceipt = ref<{ fileGuid?: string } | null>(null)
 const exportMessage = ref('')
 const historyExportColumns = ref<string[]>([])
+
+function onPatentQueued(fileGuid: string | undefined): void {
+  exportMessage.value = ''
+  exportQueueReceipt.value = { fileGuid }
+  exportQueueOpen.value = true
+}
+
+async function closeExportQueue(): Promise<void> {
+  exportQueueOpen.value = false
+  await nextTick()
+  exportQueueButton.value?.focus({ preventScroll: true })
+}
 
 function openPatentExport(): void {
   exportMessage.value = ''
   const query = buildQuery()
-  if (!query.is_first) {
+  // 原站打开导出栏位时，默认案件类型也算查询条件。
+  if (!query.is_first && !fields.value.case_type?.trim()) {
     void infoDialog({ title: '提示', message: '请至少输入一个查询条件！' })
     return
   }
@@ -55,6 +72,8 @@ const initLoading = ref(false)
 const initError = ref('')
 const initData = ref<PatentInitData | null>(null)
 const ctrlProcOptions = ref<TreeOption[]>([])
+const ctrlProcStatus = ref<'loading' | 'ready' | 'empty' | 'invalid'>('loading')
+const ctrlProcRetry = ref(0)
 
 // 超时时间
 const queryTimeoutMs = ref<FileSearchTimeoutMs>(60_000)
@@ -250,7 +269,7 @@ function resolveDisplayValues(): Record<string, string> {
     customer_status: data?.customerStatuses ?? [],
     product_name: data?.products ?? [],
     technical_field: data?.technicals ?? [],
-    i_ctrl_proc: ctrlProcOptions.value,
+    i_ctrl_proc: [...(data?.ctrlProcs ?? []), ...ctrlProcOptions.value],
     review_stage: data?.reviewStages ?? [],
     proc_status: data?.procStatuses ?? [],
     related_type: data?.relateTypes ?? [],
@@ -307,7 +326,6 @@ async function loadInit(): Promise<void> {
     const res = await b.request({ type: MessageType.LoadPatentInit })
     if (res.type === MessageType.LoadPatentInitResult && res.payload.ok) {
       initData.value = res.payload.data
-      ctrlProcOptions.value = res.payload.data.ctrlProcs
       if (res.payload.data.caseTypeId) {
         fields.value.case_type = res.payload.data.caseTypeId
       }
@@ -491,20 +509,32 @@ async function deleteHistoryQuery(): Promise<void> {
 }
 
 watch(
-  () => [fields.value.country ?? '', fields.value.proc_type ?? ''] as const,
-  async ([countryIds, procType]) => {
+  [isProc, () => fields.value.country ?? '', () => fields.value.proc_type ?? '', initData, ctrlProcRetry],
+  async ([enabled, countryIds, procType], _, onCleanup) => {
     const b = activeBridge()
-    if (!b || !initData.value) return
-    if (!countryIds.trim() && !procType.trim()) {
-      ctrlProcOptions.value = initData.value.ctrlProcs
+    if (!enabled) return
+    if (!b) {
+      ctrlProcStatus.value = 'invalid'
       return
     }
-    const res = await b.request({
-      type: MessageType.LoadPatentCtrlProc,
-      payload: { countryIds, procType }
-    })
-    if (res.type === MessageType.LoadPatentCtrlProcResult && res.payload.ok && res.payload.data.length) {
+    let current = true
+    onCleanup(() => { current = false })
+    ctrlProcStatus.value = 'loading'
+    ctrlProcOptions.value = []
+    try {
+      const res = await b.request({
+        type: MessageType.LoadPatentCtrlProc,
+        payload: { countryIds, procType }
+      })
+      if (!current) return
+      if (res.type !== MessageType.LoadPatentCtrlProcResult || !res.payload.ok) {
+        ctrlProcStatus.value = 'invalid'
+        return
+      }
       ctrlProcOptions.value = res.payload.data
+      ctrlProcStatus.value = res.payload.data.length ? 'ready' : 'empty'
+    } catch {
+      if (current) ctrlProcStatus.value = 'invalid'
     }
   }
 )
@@ -653,6 +683,14 @@ onMounted(() => {
 
 <template>
   <div class="patent-search-query" @keydown="onFormKeydown">
+    <PatentExportQueue
+      v-if="canSearch"
+      :open="exportQueueOpen"
+      :read-bridge="patentExportBridge"
+      :download-bridge="activeBridge()"
+      :receipt="exportQueueReceipt"
+      @close="void closeExportQueue()"
+    />
     <!-- 条件与历史模板卡片 -->
     <section class="card query-template query-conditions" aria-label="专利查询条件">
       <div class="section-heading template-head-bar">
@@ -1759,7 +1797,15 @@ onMounted(() => {
               <span class="cell-title">处理事项</span>
               <div class="cell-body proc-combo">
                 <ThemeSelect :model-value="fieldVal('proc_type')" :options="PATENT_SELECTS.proc_type" @update:model-value="v => setFieldVal('proc_type', String(v))" />
-                <TreeOptionSelect :model-value="fieldVal('i_ctrl_proc')" :options="ctrlProcOptions" @update:model-value="v => setFieldVal('i_ctrl_proc', v)" />
+                <TreeOptionSelect
+                  :model-value="fieldVal('i_ctrl_proc')"
+                  :options="ctrlProcOptions"
+                  :status="ctrlProcStatus"
+                  compact-unresolved
+                  empty-text="当前筛选条件下没有可选事项"
+                  @retry="ctrlProcRetry++"
+                  @update:model-value="v => setFieldVal('i_ctrl_proc', v)"
+                />
               </div>
             </div>
             <div class="query-cell">
@@ -2129,6 +2175,7 @@ onMounted(() => {
         </div>
         <button type="button" class="ghost" @click="resetForm(true)">重置</button>
         <button type="button" class="ghost" :disabled="!canSearch" @click="openPatentExport">导出清单</button>
+        <button ref="exportQueueButton" type="button" class="ghost" :disabled="!canSearch" aria-haspopup="dialog" @click="exportQueueOpen = true">导出进度</button>
         <button type="button" class="ghost" :disabled="!rows.length" @click="exportCsv">导出当前页 CSV</button>
         <button
           type="button"
@@ -2151,9 +2198,9 @@ onMounted(() => {
       :patent-history-columns="selectedHistoryId ? historyExportColumns : undefined"
       :timeout-ms="queryTimeoutMs"
       @exported="exportMessage = $event"
+      @patent-queued="onPatentQueued"
       @close="patentExportQuery = undefined"
     />
-
     <!-- 查询结果卡片 -->
     <section class="card patent-results-section" aria-label="专利查询结果">
       <div class="section-heading patent-results-toolbar">
@@ -2414,7 +2461,7 @@ onMounted(() => {
 }
 .cell-body.proc-combo {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
 }
 .cell-body.proc-combo > :first-child {

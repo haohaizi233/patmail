@@ -36,6 +36,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   exported: [message: string]
+  patentQueued: [fileGuid: string | undefined]
 }>()
 
 const groups = computed(() =>
@@ -456,7 +457,9 @@ async function submitExport(): Promise<void> {
       const data = resp.payload.data
       emit('exported', data.message)
       emit('close')
-      if (data.status === 'server_queued' || data.async) {
+      if (props.patentQuery && (data.status === 'server_queued' || data.async)) {
+        emit('patentQueued', data.fileGuid)
+      } else if (data.status === 'server_queued' || data.async) {
         await infoDialog({
           title: '已转入原站异步导出',
           message: data.message
