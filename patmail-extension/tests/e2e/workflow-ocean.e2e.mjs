@@ -372,6 +372,7 @@ try {
   await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 10000 })
   await page.waitForFunction(
     () => document.querySelector('[data-testid="workflow-ocean-scene"]')?.getAttribute('data-ocean-3d') === 'true',
+    null,
     { timeout: 10000 }
   )
 
@@ -387,6 +388,17 @@ try {
     { timeout: 10000 }
   )
 
+  // 慢速软渲染首帧未必已把全部几何体上传；等资源计数稳定后再采样，避免把首帧进程误判成泄漏。
+  const waitResourceStable = () => page.waitForFunction(() => {
+    const d = window.__patmailOceanDiagnostics?.()
+    if (!d) return false
+    const key = `${d.geometries}/${d.textures}`
+    const w = window
+    if (w.__oceanResourceSample?.key === key) w.__oceanResourceSample.count += 1
+    else w.__oceanResourceSample = { key, count: 1 }
+    return w.__oceanResourceSample.count >= 3
+  }, null, { polling: 300, timeout: 20000 })
+  await waitResourceStable()
   const loopBefore = await page.evaluate(() => window.__patmailOceanDiagnostics?.() ?? null)
   for (let i = 0; i < 20; i++) {
     await page.locator('.sidebar nav button', { hasText: '首页' }).click()
@@ -397,7 +409,8 @@ try {
     null,
     { timeout: 10000 }
   )
-  await page.waitForTimeout(200)
+  await page.evaluate(() => { window.__oceanResourceSample = undefined })
+  await waitResourceStable()
   const loopAfter = await page.evaluate(() => window.__patmailOceanDiagnostics?.() ?? null)
   assert.ok(loopBefore && loopAfter, 'diagnostics must be present around 20x route switch')
   assert.equal(loopAfter.geometries, loopBefore.geometries, '20x route switches must not leak geometries')
