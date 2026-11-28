@@ -185,13 +185,11 @@ onMounted(() => {
   })
   if (viewport.value) {
     observer.observe(viewport.value)
-    viewport.value.addEventListener('wheel', wheel, { passive: false })
   }
 })
 onBeforeUnmount(() => {
   disposed = true
   observer?.disconnect()
-  viewport.value?.removeEventListener('wheel', wheel)
 })
 </script>
 
@@ -208,7 +206,7 @@ onBeforeUnmount(() => {
       </div>
       <span role="status">{{ storageNotice || (mode === 'free' ? '自由缩放 · ' : '') + '滚轮缩放 · 拖拽移动 · 方向键平移' }}</span>
     </div>
-    <div ref="viewport" class="mermaid-viewport" :class="{ interactive, dragging }" :style="viewportStyle" :tabindex="interactive ? 0 : undefined" aria-label="流程图画布" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @lostpointercapture="up" @keydown="key" @dblclick="interactive && chooseMode('window')">
+    <div ref="viewport" class="mermaid-viewport" :class="{ interactive, dragging }" :style="viewportStyle" :tabindex="interactive ? 0 : undefined" aria-label="流程图画布" v-on="interactive ? { wheel } : {}" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @lostpointercapture="up" @keydown="key" @dblclick="interactive && chooseMode('window')">
       <div ref="content" class="mermaid-content" :style="transform" v-html="scopedSvg"></div>
     </div>
   </div>

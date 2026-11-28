@@ -29,10 +29,10 @@ const {
   billingOwner,
   billingFileSurface,
   legacyBillingFileSurface,
-  billingTenantKey,
   restoring,
   ready,
   selectedTemplateId,
+  selectBillingTemplate,
   currentTemplate,
   headerValues,
   billingOptions,
@@ -60,6 +60,7 @@ const {
   feeQueryRef,
   feeInitialValues,
   feeInitialToken,
+  feeInitialResetToken,
   selectedFeeRows,
   isMideaPct,
   allowMixedCustomers,
@@ -266,10 +267,11 @@ function batchItemStatusLabel(status: string): string {
           :class="{ selected: selectedTemplateId === tpl.id }"
         >
           <input
-            v-model="selectedTemplateId"
             type="radio"
             name="billing_tpl_top"
             :value="tpl.id"
+            :checked="selectedTemplateId === tpl.id"
+            @click.prevent="selectBillingTemplate(tpl.id)"
           />
           <div class="tpl-content">
             <div class="tpl-title-line">
@@ -568,7 +570,7 @@ function batchItemStatusLabel(status: string): string {
 
       <!-- 嵌入文件管理查询面板 -->
       <FileSearchPanel
-        :key="billingTenantKey"
+        :key="billingScope"
         ref="filePanelRef"
         v-model:selected="fileSelection"
         :page-origin="billingOwner.origin"
@@ -624,12 +626,14 @@ function batchItemStatusLabel(status: string): string {
 
       <!-- 嵌入费用查询组件 -->
       <FeeSearchQuery
-        :key="billingTenantKey"
+        :key="billingScope"
         ref="feeQueryRef"
         :user-id="billingOwner.userId"
         :can-search="ready"
         :initial-values="feeInitialValues"
         :initial-token="feeInitialToken"
+        :initial-context="selectedTemplateId"
+        :initial-reset-token="feeInitialResetToken"
         :default-selection-exclusion="defaultSelectionExclusion"
         :include-translation-word-counts="selectedTemplateId !== 'midea-pct'"
         @searched="onFeeSearch"

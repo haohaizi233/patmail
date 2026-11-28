@@ -47,6 +47,7 @@ export interface FileSearchPanelHandle {
   searchError?: string
   canRefresh: boolean
   refresh: (scrollOnSuccess?: boolean) => Promise<void> | void | undefined
+  prepareBillingSurface?: (surface: string, legacySurface: string) => Promise<(() => void) | undefined>
 }
 
 export interface FeeSearchQueryHandle {
@@ -125,7 +126,6 @@ export function useBillingWorkflow(options: {
       ? 'billing-files'
       : '',
   )
-  const billingTenantKey = computed(() => (billingScope.value ? `${billingScope.value}:${selectedTemplateId.value}` : ''))
   const currentTenantScope = computed(() =>
     billingScope.value
       ? templateDraftScope(billingOwner.value.origin, billingOwner.value.userId, selectedTemplateId.value)
@@ -263,6 +263,7 @@ export function useBillingWorkflow(options: {
     ...BILLING_TEMPLATES[0].queryPreset.feeFields,
   })
   const feeInitialToken = ref(1)
+  const feeInitialResetToken = ref(0)
   const selectedFeeRows = shallowRef<FeeSearchRow[]>([])
   const lastAppliedFeeSyncKey = ref('')
   const isMideaPct = computed(() => selectedTemplateId.value === 'midea-pct')
@@ -326,6 +327,7 @@ export function useBillingWorkflow(options: {
       case_volume: volumeText,
     }
     selectedFeeRows.value = []
+    if (force) feeInitialResetToken.value += 1
     feeInitialToken.value += 1
   }
 
@@ -1213,19 +1215,22 @@ export function useBillingWorkflow(options: {
             )
             activePending = pendingDrafts.get(switchedScope)
             if (activePending) state = activePending.snapshot
-            selectedTemplateId.value = legacy.template
-            applyTemplateDefaults(legacy.template, 1)
           }
         }
       }
-      if (state?.version === 1 && isValidBillingTemplateId(state.template)) {
+      const savedState = state?.version === 1 && isValidBillingTemplateId(state.template) ? state : null
+      if (savedState) {
+        if (savedState.template !== initialTemplate) {
+          selectedTemplateId.value = savedState.template
+          applyTemplateDefaults(savedState.template, 1)
+        }
         const finalScopeKey = templateDraftScope(
           billingOwner.value.origin,
           billingOwner.value.userId,
-          state.template,
+          savedState.template,
         )
         activePending = pendingDrafts.get(finalScopeKey) ?? activePending
-        await applyRestoredDraft(state, stillCurrent)
+        await applyRestoredDraft(savedState, stillCurrent)
       }
       if (!stillCurrent()) return
       draftRevision = activePending?.failed && !activePending.conflict ? 1 : 0
@@ -1235,39 +1240,29 @@ export function useBillingWorkflow(options: {
     { immediate: true },
   )
 
-  watch(selectedTemplateId, async (nextId, prevId) => {
-    if (restoring.value || !nextId || nextId === prevId) return
-    flushBilling(prevId)
+  async function selectBillingTemplate(nextId: BillingTemplateId): Promise<void> {
+    if (restoring.value) return
     const generation = ++restoreGeneration
-    const stillCurrent = () => !disposed && generation === restoreGeneration
+    if (nextId === selectedTemplateId.value) return
     const accountScope = billingScope.value
+    const stillCurrent = () => !disposed && generation === restoreGeneration && billingScope.value === accountScope
     const ownerOrigin = billingOwner.value.origin
     const ownerUserId = billingOwner.value.userId
-    if (accountScope) writeSavedActiveTemplate(accountScope, nextId)
-    const fallbackStep: BillingWorkflowStep = currentStep.value === 3 ? 2 : currentStep.value
-    restoring.value = true
-    draftRevision = 0
-    lastFlushedRevision = 0
     const nextTargetScope = accountScope ? templateDraftScope(ownerOrigin, ownerUserId, nextId) : ''
     const pending = nextTargetScope ? pendingDrafts.get(nextTargetScope) : undefined
     if (nextTargetScope && !pending?.failed) {
       setRecoveryNotice(nextTargetScope, '')
       setDraftConflict(nextTargetScope, false)
     }
-    applyTemplateDefaults(nextId, fallbackStep)
-    if (!accountScope) {
-      restoring.value = false
-      return
-    }
     let state: BillingDeskSnapshot | null = pending?.snapshot ?? null
-    if (!pending) {
+    if (accountScope && !pending) {
       state = await service.loadDraft(nextTargetScope).catch(() => {
         if (stillCurrent()) setRecoveryNotice(nextTargetScope, '请款草稿暂时无法读取。')
         return null
       })
       if (!stillCurrent()) return
     }
-    if (!state || !legacyFileSurfaceOwner.value) {
+    if (accountScope && (!state || !legacyFileSurfaceOwner.value)) {
       const legacyLookup = await readLegacyDraftIfNeeded(accountScope)
       if (!stillCurrent()) return
       if (legacyLookup.ok) {
@@ -1277,6 +1272,26 @@ export function useBillingWorkflow(options: {
         }
       }
     }
+    const commitFileSurface = accountScope
+      ? await filePanelRef.value?.prepareBillingSurface?.(
+          `billing-files:${nextId}`,
+          legacyFileSurfaceOwner.value === nextId ? 'billing-files' : '',
+        )
+      : undefined
+    if (!stillCurrent()) return
+    const fallbackStep: BillingWorkflowStep = currentStep.value === 3 ? 2 : currentStep.value
+    flushBilling()
+    stepTransitionGen += 1
+    revalidatingBillsGen += 1
+    revalidatingBillsTask = null
+    revalidatingRecoveredBills.value = false
+    restoring.value = true
+    draftRevision = 0
+    lastFlushedRevision = 0
+    commitFileSurface?.()
+    if (accountScope) writeSavedActiveTemplate(accountScope, nextId)
+    selectedTemplateId.value = nextId
+    applyTemplateDefaults(nextId, fallbackStep)
     if (state?.version === 1 && state.template === nextId) {
       await applyRestoredDraft(state, stillCurrent)
       if (!stillCurrent()) return
@@ -1285,7 +1300,7 @@ export function useBillingWorkflow(options: {
     draftRevision = finalPending?.failed && !finalPending.conflict ? 1 : 0
     lastFlushedRevision = 0
     restoring.value = false
-  }, { flush: 'sync' })
+  }
 
   function onBillingVisibility(): void {
     if (document.visibilityState === 'hidden') {
@@ -1321,10 +1336,10 @@ export function useBillingWorkflow(options: {
     billingOwner,
     billingFileSurface,
     legacyBillingFileSurface,
-    billingTenantKey,
     restoring,
     ready,
     selectedTemplateId,
+    selectBillingTemplate,
     currentTemplate,
     headerValues,
     billingOptions,
@@ -1353,6 +1368,7 @@ export function useBillingWorkflow(options: {
     feeQueryRef,
     feeInitialValues,
     feeInitialToken,
+    feeInitialResetToken,
     selectedFeeRows,
     isMideaPct,
     allowMixedCustomers,

@@ -240,6 +240,7 @@ let recoveryGeneration = 0
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined
 let snapshotScope = ''
 let snapshotOwner: [string, string, string] | null = null
+let preparedSurface: { scope: string; restored: FileQuerySnapshot | null } | null = null
 const snapshotIdentity = computed(() => props.userId && props.origin ? fileQueryScope(props.origin, props.userId, props.recoverySurface) : '')
 function surfaceSnapshot(): FileQuerySnapshot | null {
   if (!snapshotOwner) return null
@@ -254,11 +255,12 @@ async function protectSurface(): Promise<void> {
   if (!recoveryReady || !snapshotScope) throw new Error('恢复账本尚未就绪，当前工作尚未保护。')
   const snapshot = surfaceSnapshot()
   if (!snapshot) throw new Error('尚未确认工作面所属账号。')
+  const scope = snapshotScope
   try {
-    await rememberRecovery('file-query', snapshotScope, snapshot)
-    recoveryNotice.value = ''
+    await rememberRecovery('file-query', scope, snapshot)
+    if (snapshotScope === scope) recoveryNotice.value = ''
   } catch (error) {
-    recoveryNotice.value = error instanceof Error ? error.message : '工作面未保护，请保留本页并重试。'
+    if (snapshotScope === scope) recoveryNotice.value = error instanceof Error ? error.message : '工作面未保护，请保留本页并重试。'
     throw error
   }
 }
@@ -339,7 +341,7 @@ const hasRecoveredQuery = computed(() => needsRevalidation.value && Boolean(last
 const refreshing = computed(() => searchState.value === 'loading')
 const searchError = computed(() => searchState.value === 'error' ? searchMessage.value : '')
 const canRefresh = computed(() => props.canSearch && Boolean(lastQuery.value) && searchState.value !== 'loading' && !selectingAll.value)
-defineExpose({ protectSurface, selectAllPages, getBillingSelectionIssue, hasRecoveredQuery, refreshing, searchError, canRefresh, refresh })
+defineExpose({ protectSurface, prepareBillingSurface, selectAllPages, getBillingSelectionIssue, hasRecoveredQuery, refreshing, searchError, canRefresh, refresh })
 
 function getBillingSelectionIssue(): string {
   if (searchState.value === 'loading' || selectingAll.value) return '账单还在读取，请等待完成。'
@@ -1085,6 +1087,42 @@ async function tryMigrateLegacyFileQuery(
   return migrated
 }
 
+async function prepareBillingSurface(surface: string, legacySurface: string): Promise<() => void> {
+  const { origin, userId } = props
+  const scope = fileQueryScope(origin, userId, surface)
+  let restored: FileQuerySnapshot | null = null
+  let prepared = false
+  try {
+    const saved = await recallRecovery('file-query', scope)
+    restored = restoredFileQuery(saved, origin, userId, surface)
+    if (!hasMeaningfulFileQuery(restored) && legacySurface && legacySurface !== surface) {
+      const legacy = await recallRecovery('file-query', fileQueryScope(origin, userId, legacySurface))
+      const prior = restoredFileQuery(legacy, origin, userId, legacySurface)
+      if (hasMeaningfulFileQuery(prior)) {
+        return closeBillingSurface
+      }
+    }
+    prepared = true
+  } catch {
+    // Let the regular recovery path retry and report any persistent error.
+  }
+  return () => {
+    closeBillingSurface()
+    if (prepared) preparedSurface = { scope, restored }
+  }
+}
+
+function closeBillingSurface(): void {
+  pauseActiveDownload()
+  sealBillingSurface()
+}
+
+function sealBillingSurface(): void {
+  if (recoveryTimer) clearTimeout(recoveryTimer)
+  if (recoveryReady && snapshotScope) void protectSurface().catch(() => {})
+  recoveryReady = false
+}
+
 function canRestoreIdleSurface(currentRecGen: number, initialSearchGen: number): boolean {
   return (
     currentRecGen === recoveryGeneration &&
@@ -1106,21 +1144,33 @@ watch(snapshotIdentity, async scope => {
   downloadWait?.abort()
   downloading.value = false
   if (taskCheckProgress.label === '下载文件') resetTaskCheckProgress()
-  if (recoveryReady && snapshotScope) void protectSurface().catch(() => {})
-  recoveryReady = false
+  sealBillingSurface()
+  const prepared = preparedSurface?.scope === scope ? preparedSurface : null
+  preparedSurface = null
   snapshotScope = scope
   snapshotOwner = scope ? fileQueryOwner(props.origin, props.userId, props.recoverySurface) : null
   if (!scope) return
   clearView()
+  needsRevalidation.value = false
+  recoveryNotice.value = ''
+  downloadConnectionRecovered.value = false
+  pauseConfirmation.value = null
+  downloadSelection.value = null
+  stripAppNoDot.value = true
+  pageSize.value = 100
+  if (activeTask.value) void releaseBrowserDownloadTarget(activeTask.value.id).catch(() => {})
   activeTask.value = null
   exportProgress.value = { named: 0, packed: 0, failed: 0, deduplicated: 0, bytes: 0, totalBytes: 0, startedAt: 0 }
   readPages.value = []
   try {
     const initialGeneration = searchGeneration
-    const saved = await recallRecovery('file-query', scope)
-    if (current !== recoveryGeneration || disposed) return
-    let restored = restoredFileQuery(saved, props.origin, props.userId, props.recoverySurface)
-    if (!hasMeaningfulFileQuery(restored)) {
+    let restored = prepared?.restored ?? null
+    if (!prepared) {
+      const saved = await recallRecovery('file-query', scope)
+      if (current !== recoveryGeneration || disposed) return
+      restored = restoredFileQuery(saved, props.origin, props.userId, props.recoverySurface)
+    }
+    if (!prepared && !hasMeaningfulFileQuery(restored)) {
       const migrated = await tryMigrateLegacyFileQuery(
         props.origin,
         props.userId,
@@ -1222,6 +1272,7 @@ onBeforeUnmount(() => {
       :page-size="pageSize"
       :seed="seed"
       :seed-token="seedToken"
+      :stable-billing-fields="autoSelectBills"
       @search="(query, timeoutMs) => executeSearch(query, 'start', timeoutMs)"
       @download-name="onDownloadName"
       @recovery-change="scheduleSurface"

@@ -178,10 +178,36 @@ try {
   report.pass('step 1 file query form supports one-click default prefill restore')
 
   // 切到美的 PCT：步骤 1 变可选、预填切到官费 + 我方代理费
+  const fileForm = app.locator('.step-1-section .query-template')
+  const feeForm = app.locator('.step-2-section .fee-search-query')
+  const originalFileForm = await fileForm.elementHandle()
+  const originalFeeForm = await feeForm.elementHandle()
+  await fileForm.evaluate(form => {
+    const fieldRows = () => [...form.querySelectorAll('.query-block .query-grid')]
+      .map(grid => grid.children.length).join(',')
+    window.__billingFieldLayouts = new Set([fieldRows()])
+    function sample() {
+      window.__billingFieldLayouts.add(fieldRows())
+      window.__billingFieldFrame = requestAnimationFrame(sample)
+    }
+    window.__billingFieldFrame = requestAnimationFrame(sample)
+  })
   await app.locator('.template-preset-bar').getByText('美的 PCT 费用清单', { exact: true }).click()
   await app.getByRole('button', { name: /跳过文件管理，直接查 PCT 费用/ }).waitFor({ timeout: 15_000 })
   assert.ok((await app.locator('.flow-steps-bar .step-title').first().innerText()).includes('文件管理（可选）'))
   assert.ok((await presetBadge.innerText()).includes('官费 + 我方代理费'))
+  assert.equal(await fileForm.evaluate((el, previous) => el === previous, originalFileForm), true,
+    'changing billing templates must keep the mounted file query form')
+  assert.equal(await feeForm.evaluate((el, previous) => el === previous, originalFeeForm), true,
+    'changing billing templates must keep the mounted fee query form')
+  const fieldLayouts = await app.evaluate(async () => {
+    await new Promise(requestAnimationFrame)
+    cancelAnimationFrame(window.__billingFieldFrame)
+    return [...window.__billingFieldLayouts]
+  })
+  assert.equal(fieldLayouts.length, 1, `file query fields reflowed during the switch: ${fieldLayouts.join(' → ')}`)
+  await originalFileForm.dispose()
+  await originalFeeForm.dispose()
   report.pass('PCT template makes the file step optional and switches the fee preset')
 
   // 快捷进入步骤 2：费用查询面板挂载，导出闸门在 0 行时禁用
@@ -524,6 +550,17 @@ try {
     guideDiagrams,
   )
   assert.equal(await app.locator('.workflow-guide .mermaid-error').count(), 0)
+  const guideSession = await context.newCDPSession(app)
+  try {
+    const { result: { objectId } } = await guideSession.send('Runtime.evaluate', {
+      expression: "document.querySelector('.workflow-guide .mermaid-viewport:not(.interactive)')"
+    })
+    const { listeners } = await guideSession.send('DOMDebugger.getEventListeners', { objectId })
+    assert.ok(listeners.every(listener => listener.type !== 'wheel' || listener.passive),
+      'inline billing diagrams must allow compositor scrolling')
+  } finally {
+    await guideSession.detach()
+  }
   await report.screenshot(app, 'billing-guide.png')
   report.pass('billing guide renders every mermaid diagram without errors')
 

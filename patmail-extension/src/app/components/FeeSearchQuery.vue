@@ -39,6 +39,8 @@ const props = defineProps<{
   manage?: boolean
   initialValues?: Record<string, string>
   initialToken?: number
+  initialContext?: string
+  initialResetToken?: number
   defaultSelectionExclusion?: (row: FeeSearchRow) => string
   includeTranslationWordCounts?: boolean
 }>()
@@ -236,6 +238,7 @@ const quickFeeSelectMode = ref<'' | 'O' | 'A'>('')
 const loadingPickers = ref(false)
 const pickersReady = ref(false)
 const pickerMessage = ref('')
+const showPickerStatus = ref(!props.initialContext)
 const dictionaries = ref<Record<string, NormalizedDictionary>>({})
 const feeInit = ref<FeeInitData | null>(null)
 
@@ -253,6 +256,7 @@ function buildPickerPayload(force: boolean): { kind: 'picker'; force: boolean; c
 async function loadPickers(force = false): Promise<void> {
   const b = activeBridge()
   if (!b) return
+  showPickerStatus.value = force || !props.initialContext
   loadingPickers.value = true
   pickerMessage.value = '正在向原网站读取费用查询字典…'
   try {
@@ -309,7 +313,7 @@ async function refreshCtrlProc(): Promise<void> {
 }
 
 onMounted(() => {
-  void loadPickers()
+  if (!loadingPickers.value && !pickersReady.value) void loadPickers()
 })
 
 watch(() => props.canSearch, ready => {
@@ -646,10 +650,15 @@ function applyInitialValues(): void {
   applyValuesPatch(props.initialValues)
 }
 applyInitialValues()
-watch(() => props.initialToken, () => {
+watch(() => [props.initialToken, props.initialContext, props.initialResetToken, props.initialValues] as const, ([token, context, reset, values], [previousToken, previousContext, previousReset, previousValues]) => {
+  if (token === previousToken) return
+  if (context && context !== previousContext) resetForm()
+  const patch = context && context === previousContext && reset === previousReset
+    ? Object.fromEntries(Object.entries(values ?? {}).filter(([key, value]) => value !== previousValues?.[key]))
+    : values
   invalidateSearch()
   if (!userPickedPageSize.value) pageSize.value = DEFAULT_FEE_PAGE_SIZE
-  applyInitialValues()
+  if (patch) applyValuesPatch(patch)
 })
 
 async function selectAllPages(unrequestedOnly = false): Promise<void> {
@@ -1359,8 +1368,8 @@ defineExpose({
         </span>
       </div>
 
-      <p v-if="loadingPickers && !pickersReady" class="hint">正在向原网站读取下拉字典…</p>
-      <p v-else-if="pickerMessage" class="hint">{{ pickerMessage }}</p>
+      <p v-if="showPickerStatus && loadingPickers && !pickersReady" class="hint">正在向原网站读取下拉字典…</p>
+      <p v-else-if="showPickerStatus && pickerMessage" class="hint">{{ pickerMessage }}</p>
 
       <!-- Row 0: Quick Textarea Row (我方文号, 申请号, PCT申请号) -->
       <div class="query-grid fee-form-grid quick-row">

@@ -395,7 +395,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
     app.mount(root)
     try {
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
-      api.selectedTemplateId.value = 'midea-pct'
+      await api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       api.onFeeSelectionChange([
         feeRow({ feeId: 'cny-1', caseVolume: 'PA01PCT', businessType: 'PCT国际阶段', currency: 'CNY', customerName: '美的小家电事业部' }),
@@ -724,6 +724,8 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
     }
     vi.stubGlobal('localStorage', memoryStorage)
     const wal = new Map<string, BillingDeskSnapshot>()
+    let releaseFirstPctLoad!: () => void
+    const firstPctLoad = new Promise<void>(resolve => { releaseFirstPctLoad = resolve })
     const service = new BillingApplicationService({
       templates: { loadTemplate: () => Promise.resolve(new Uint8Array()) },
       spreadsheet: {
@@ -736,7 +738,10 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
         download: () => Promise.resolve({ status: 'download_started' as const, fileName: 'out.xlsx', blockCount: 1, warnings: [] }),
       },
       recovery: {
-        load: scope => Promise.resolve(wal.get(scope) ?? null),
+        load: async scope => {
+          if (scope.endsWith('"midea-pct"]')) await firstPctLoad
+          return wal.get(scope) ?? null
+        },
         save: (scope, snapshot) => {
           wal.set(scope, structuredClone(snapshot))
           return Promise.resolve()
@@ -796,7 +801,13 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       await nextTick()
 
       // Switch to 美的 PCT: should flush 歌尔 draft to its own scope and load clean 美的 PCT
-      first.api.selectedTemplateId.value = 'midea-pct'
+      const switching = first.api.selectBillingTemplate('midea-pct')
+      await nextTick()
+      expect(first.api.selectedTemplateId.value).toBe('general-foreign')
+      expect(first.api.headerValues.value.title).toBe('歌尔11月请款')
+      expect(first.api.currentStep.value).toBe(2)
+      releaseFirstPctLoad()
+      await switching
       await vi.waitFor(() => expect(first.api.ready.value).toBe(true))
       const goerScope = JSON.stringify([LARGE_CUSTOMER_ORIGIN, '11111111-1111-4111-8111-111111111111', 'general-foreign'])
       const pctScope = JSON.stringify([LARGE_CUSTOMER_ORIGIN, '11111111-1111-4111-8111-111111111111', 'midea-pct'])
@@ -814,7 +825,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       await nextTick()
 
       // Switch back to 歌尔: 美的 PCT flushed to pctScope, 歌尔 restored from goerScope
-      first.api.selectedTemplateId.value = 'general-foreign'
+      await first.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(first.api.ready.value).toBe(true))
       expect(wal.get(pctScope)?.headers.title).toBe('美的PCT 11月')
       expect(wal.get(pctScope)?.extra).toEqual(['PA-PCT-2'])
@@ -835,7 +846,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(second.api.headerValues.value.title).toBe('歌尔11月请款')
       expect(second.api.activeVolumes.value).toEqual(['PA-GOER-1'])
 
-      second.api.selectedTemplateId.value = 'midea-pct'
+      await second.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(second.api.ready.value).toBe(true))
       expect(second.api.headerValues.value.title).toBe('美的PCT 11月')
       expect(second.api.activeVolumes.value).toEqual(['PA-PCT-2'])
@@ -918,7 +929,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(api.activeVolumes.value).toEqual(['PA-LEGACY-1'])
       expect(api.currentStep.value).toBe(2)
       expect(api.legacyBillingFileSurface.value).toBe('billing-files')
-      api.selectedTemplateId.value = 'general-foreign'
+      await api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.legacyBillingFileSurface.value).toBe('')
     } finally {
@@ -973,7 +984,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.selectedTemplateId.value).toBe('general-foreign')
       expect(api.legacyBillingFileSurface.value).toBe('billing-files')
-      api.selectedTemplateId.value = 'midea-pct'
+      await api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.legacyBillingFileSurface.value).toBe('')
     } finally {
@@ -1062,7 +1073,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       await nextTick()
 
       // 切换模板触发异步保存并在失败后，不应在新模板页显示错误提示
-      api.selectedTemplateId.value = 'midea-pct'
+      await api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       await Promise.resolve()
       await nextTick()
@@ -1070,7 +1081,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(api.recoveryNotice.value).toBe('')
 
       // 切回歌尔模板应从待写缓存恢复未落盘的编辑，且保留失败提示直至重试成功
-      api.selectedTemplateId.value = 'general-foreign'
+      await api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.headerValues.value.title).toBe('未落盘歌尔草稿')
       expect(api.activeVolumes.value).toEqual(['PA-PENDING-1'])
@@ -1175,7 +1186,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(api.exportResultNotice.value).toContain('正在按客户流水线并发导出 2 份')
 
       // 导出途中切到美的 PCT，新模板页必须保持干净，不受上一模板在途进度和完成回执影响
-      api.selectedTemplateId.value = 'midea-pct'
+      await api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.exporting.value).toBe(false)
       expect(api.exportProgress.value).toBeNull()
@@ -1195,7 +1206,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(api.exportBatchItems.value).toEqual([])
 
       // 切回歌尔涉外模板后应能看到该次导出的完成回执与分表明细
-      api.selectedTemplateId.value = 'general-foreign'
+      await api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.exporting.value).toBe(false)
       expect(api.exportResultNotice.value).toContain('已按客户分表批量导出 2/2 份')
@@ -1279,17 +1290,17 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect(api.selectedTemplateId.value).toBe('general-foreign')
       expect(api.legacyBillingFileSurface.value).toBe('')
 
-      api.selectedTemplateId.value = 'midea-pct'
+      await api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.legacyBillingFileSurface.value).toBe('')
 
       // 恢复后再次切回/切换模板，才能按实际归属授权对应模板迁移
       legacyReadFails = false
-      api.selectedTemplateId.value = 'midea-foreign'
+      await api.selectBillingTemplate('midea-foreign')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.legacyBillingFileSurface.value).toBe('billing-files')
 
-      api.selectedTemplateId.value = 'general-foreign'
+      await api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(api.ready.value).toBe(true))
       expect(api.legacyBillingFileSurface.value).toBe('')
     } finally {
@@ -1391,14 +1402,14 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       tabA.api.headerValues.value.title = '标签页A第一版'
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await vi.waitFor(async () => {
         const reply = await authority.dispatch({ op: 'get', slot: 'billing-desk', scope: goerScope })
         expect((reply.payload as BillingDeskSnapshot | null)?.headers.title).toBe('标签页A第一版')
       })
 
-      tabA.api.selectedTemplateId.value = 'general-foreign'
+      await tabA.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
 
       // 另一标签页 B 在真实恢复账本推进 goerScope 的修订号
@@ -1417,7 +1428,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       tabA.setFees(['conflict-fee-a'])
       await nextTick()
 
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(tabA.api.hasDraftConflict.value).toBe(false)
@@ -1430,7 +1441,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       expect((afterHidden.payload as BillingDeskSnapshot).headers.title).toBe('标签页B最新保存')
 
       // 切回歌尔模板应保留未保存修改与冲突操作入口
-      tabA.api.selectedTemplateId.value = 'general-foreign'
+      await tabA.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       expect(tabA.api.headerValues.value.title).toBe('标签页A未保存覆盖版')
       expect(tabA.api.activeVolumes.value).toEqual(['PA-CONFLICT-A'])
@@ -1468,11 +1479,11 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
 
       tabA.api.headerValues.value.title = '将被放弃的A本地修改'
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await new Promise(resolve => setTimeout(resolve, 20))
 
-      tabA.api.selectedTemplateId.value = 'general-foreign'
+      await tabA.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       expect(tabA.api.headerValues.value.title).toBe('将被放弃的A本地修改')
       expect(tabA.api.hasDraftConflict.value).toBe(true)
@@ -1488,7 +1499,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       // 对齐修订号后继续编辑切出，可直接无冲突落盘
       tabA.api.headerValues.value.title = '载入后继续编辑保存'
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await vi.waitFor(async () => {
         const finalHead = await authority.dispatch({ op: 'get', slot: 'billing-desk', scope: goerScope })
@@ -1626,12 +1637,12 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       // 标签页 A 本地编辑后切模板触发 RECOVERY_CONFLICT
       tabA.api.headerValues.value.title = '标签页A初始冲突编辑'
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await new Promise(resolve => setTimeout(resolve, 20))
 
       // 切回歌尔模板，显示冲突提示
-      tabA.api.selectedTemplateId.value = 'general-foreign'
+      await tabA.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       expect(tabA.api.hasDraftConflict.value).toBe(true)
 
@@ -1643,7 +1654,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       tabA.api.customVolumeInput.value = 'PA-RACE-SURVIVOR'
       tabA.api.addCustomVolume()
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
 
       // 覆盖保存返回成功
@@ -1662,7 +1673,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       const coldTab = mountTab(createRecoveryClient(request => authority.dispatch(request)))
       try {
         await vi.waitFor(() => expect(coldTab.api.ready.value).toBe(true))
-        coldTab.api.selectedTemplateId.value = 'general-foreign'
+        await coldTab.api.selectBillingTemplate('general-foreign')
         await vi.waitFor(() => expect(coldTab.api.ready.value).toBe(true))
         expect(coldTab.api.headerValues.value.title).toBe('覆盖保存中途最新编辑')
         expect(coldTab.api.activeVolumes.value).toContain('PA-RACE-SURVIVOR')
@@ -1798,12 +1809,12 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       // 标签页 A 本地编辑后切模板触发 RECOVERY_CONFLICT
       tabA.api.headerValues.value.title = '标签页A初始冲突编辑'
       await nextTick()
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       await new Promise(resolve => setTimeout(resolve, 20))
 
       // 切回歌尔模板，显示冲突提示
-      tabA.api.selectedTemplateId.value = 'general-foreign'
+      await tabA.api.selectBillingTemplate('general-foreign')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       expect(tabA.api.hasDraftConflict.value).toBe(true)
 
@@ -1811,7 +1822,7 @@ describe('useBillingWorkflow doExportExcel preconditions', () => {
       const overwritePromise = tabA.api.overwriteConflictedDraft()
 
       // 等待期间切换到模板 B 并编辑（不编辑 A）
-      tabA.api.selectedTemplateId.value = 'midea-pct'
+      await tabA.api.selectBillingTemplate('midea-pct')
       await vi.waitFor(() => expect(tabA.api.ready.value).toBe(true))
       tabA.api.headerValues.value.title = '模板B自动保存内容'
       tabA.api.customVolumeInput.value = 'PA-MIDEA-AUTOSAVE'

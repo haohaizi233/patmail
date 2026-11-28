@@ -50,7 +50,8 @@ const props = withDefaults(defineProps<{
   manage?: boolean
   seed?: Record<string, string> | null
   seedToken?: number
-}>(), { manage: true, seed: null, seedToken: 0 })
+  stableBillingFields?: boolean
+}>(), { manage: true, seed: null, seedToken: 0, stableBillingFields: false })
 const emit = defineEmits<{
   search: [query: FileSearchQuery, timeoutMs: FileSearchTimeoutMs]
   'download-name': [selection: FileDownloadSelection | null, problem: string]
@@ -99,6 +100,7 @@ function defaultOpenExtra(): Record<string, boolean> {
 const openExtra = ref<Record<string, boolean>>(defaultOpenExtra())
 const collapsedByUser = ref<Record<string, boolean>>({})
 const pageFields = ref<FileSearchFormField[] | undefined>(undefined)
+const checkedLayoutFields = ref<FileSearchFormField[] | undefined>(undefined)
 const hotExtra = ref<{ case: QueryCell[]; file: QueryCell[] } | null>(null)
 const hotLoaded = ref(false)
 const hotLoading = ref(false)
@@ -114,7 +116,7 @@ let hotFlight: Promise<void> | null = null
 let hotAbort: AbortController | null = null
 const fallbackTick = ref(0)
 const stopFallbackWatch = subscribeOptionFallback(() => { fallbackTick.value = optionFallbackEpoch() })
-const pageHidden = computed(() => hiddenFormFields(pageFields.value))
+const pageHidden = computed(() => hiddenFormFields(props.stableBillingFields ? checkedLayoutFields.value : pageFields.value))
 const checkMessage = ref('')
 const dictionaryNote = ref('')
 const downloadHint = ref('')
@@ -475,6 +477,7 @@ async function deleteDownloadName(): Promise<void> {
 /** 下载是查询之后才点的：点的一刻再取一次当前值，查询后改模板/固定字符都按新的来。 */
 let recoveredForm = false
 let restoringForm = false
+let seedRevision = 0
 const recoveryRefs = { selectedBaseId, selectedCustomerId, baseFields, displayValues, unknownFields, baseMissing, baseName, temporary, temporaryActive, typedKeys, nameParts, namePartsEdited }
 function recoveryState(): unknown {
   return JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(recoveryRefs).map(([key, value]) => [key, value.value]))))
@@ -908,9 +911,11 @@ function startApply(id: string): void {
   void applyBase(id, loads.begin())
 }
 async function applyBase(id: string, ticket: { id: number; signal: AbortSignal } = loads.begin()): Promise<void> {
+  const revision = seedRevision
+  const isCurrent = () => loads.isCurrent(ticket.id) && revision === seedRevision
   selectedBaseId.value = id
   resetBase()
-  if (!loads.isCurrent(ticket.id) || !id) return
+  if (!isCurrent() || !id) return
   const local = localTemplates.value.find(item => item.id === id)
   if (local) {
     baseFields.value = { ...local.fields }
@@ -918,7 +923,7 @@ async function applyBase(id: string, ticket: { id: number; signal: AbortSignal }
     unknownFields.value = { ...(local.unknownFields ?? {}) }
     baseName.value = local.name
     await loadFileTypes(local.fields.case_type ?? '')
-    cleanFileDescription(baseFields.value)
+    if (isCurrent()) cleanFileDescription(baseFields.value)
     return
   }
   const easy = historyOptions.value.find(item => item.id === id)
@@ -928,7 +933,7 @@ async function applyBase(id: string, ticket: { id: number; signal: AbortSignal }
     return
   }
   const response = await props.bridge.request({ type: MessageType.GetHistoryQuery, payload: { queryId: id } }, ticket.signal)
-  if (!loads.isCurrent(ticket.id)) return
+  if (!isCurrent()) return
   if (response.type !== MessageType.HistoryQueryResult || !response.payload.ok) {
     baseMissing.value = true
     historyMessage.value = response.type === MessageType.HistoryQueryResult && !response.payload.ok
@@ -936,7 +941,7 @@ async function applyBase(id: string, ticket: { id: number; signal: AbortSignal }
     return
   }
   const parsed = parseQueryXml(response.payload.data.queryXml, response.payload.data.name)
-  if (!loads.isCurrent(ticket.id)) return
+  if (!isCurrent()) return
   if (!parsed.ok) {
     baseMissing.value = true
     historyMessage.value = parsed.error.message
@@ -948,7 +953,7 @@ async function applyBase(id: string, ticket: { id: number; signal: AbortSignal }
   parseWarnings.value = parsed.data.warnings
   baseName.value = response.payload.data.name
   await loadFileTypes(parsed.data.fields.case_type ?? '')
-  cleanFileDescription(baseFields.value)
+  if (isCurrent()) cleanFileDescription(baseFields.value)
 }
 
 function openTemplateEditor(template?: QueryTemplate): void {
@@ -1338,12 +1343,12 @@ async function runHotFields(openAfter: boolean): Promise<void> {
       return
     }
     const checked = overlayFieldOptions(response.payload.fields, dictionaryOptions)
-    const fields = checked.length ? mergeFormFields(checked, fallbackFields()) : undefined
+    const fields = checked.length ? mergeFormFields(checked, pageFields.value ?? fallbackFields()) : undefined
     if (fields) pageFields.value = fields
     if (props.userId) rememberFormFields(props.userId, checked.map(field => ({ ...field, id: formFieldKey(field.id) })))
     const live = cellsFromLiveFields(fields ?? checked)
     const count = live.case.length + live.file.length
-    if (count) hotExtra.value = live
+    if (count && !props.stableBillingFields) hotExtra.value = live
     hotLoaded.value = true
     hotNote.value = count
       ? `已从原网站载入 ${count} 个其余查询字段。`
@@ -1499,6 +1504,10 @@ async function checkAgainstPage(): Promise<void> {
     const checked = overlayFieldOptions(response.payload.fields, dictionaryOptions)
     const fields = checked.length ? mergeFormFields(checked, previous) : undefined
     if (fields) pageFields.value = fields
+    if (props.stableBillingFields && fields) {
+      checkedLayoutFields.value = fields
+      hotExtra.value = cellsFromLiveFields(fields)
+    }
     const formChanged = props.userId
       ? rememberFormFields(props.userId, checked.map(field => ({ ...field, id: formFieldKey(field.id) })))
       : []
@@ -1567,6 +1576,7 @@ function applySeed(): void {
 function restoreSeedDefaults(): void {
   const seed = props.seed
   if (!seed || !Object.keys(seed).length) return
+  seedRevision += 1
   selectedBaseId.value = ''
   selectedCustomerId.value = ''
   resetBase()
@@ -1595,6 +1605,8 @@ watch(() => [props.userId, props.mode, props.origin] as const, () => {
   selectedBaseId.value = ''
   openExtra.value = defaultOpenExtra()
   hotExtra.value = null
+  if (props.stableBillingFields) pageFields.value = undefined
+  checkedLayoutFields.value = undefined
   hotLoaded.value = false
   hotNote.value = ''
   saveNameDirty.value = false
@@ -1610,7 +1622,10 @@ watch(() => [props.userId, props.mode, props.origin] as const, () => {
   void loadHistory(false)
   void ensureHotFields(false)
 }, { immediate: true })
-watch(() => props.seedToken, () => { applySeed() })
+watch(() => props.seedToken, () => {
+  if (props.stableBillingFields) restoreSeedDefaults()
+  else applySeed()
+})
 watch(() => [selectedCaseTypeId.value, props.userId, props.origin] as const, ([id]) => { void loadFileTypes(id) }, { immediate: true })
 watch(resolved, (next) => {
   const copy = { ...openExtra.value }
@@ -1740,8 +1755,9 @@ watch(selectedCustomerId, () => {
       <p v-if="hasTemplateEdits && !hasRestorableTemplate" class="hint">
         {{ baseMissing ? '当前模板不可用，已保留你填写的条件。' : '选用查询模板后才能恢复模板值。' }}
       </p>
-      <p class="hint">往下滚动会从原网站读取其余查询字段。保存会同时写入本机和原网站的查询模板。</p>
-      <p v-if="dictionaryNote" class="hint">{{ dictionaryNote }}</p>
+      <p v-if="props.stableBillingFields" class="hint">下拉选项自动同步。点击「校对最新字段」可更新显示的字段。</p>
+      <p v-else class="hint">往下滚动会从原网站读取其余查询字段。保存会同时写入本机和原网站的查询模板。</p>
+      <p v-if="dictionaryNote && !props.stableBillingFields" class="hint">{{ dictionaryNote }}</p>
       <p v-if="mode === 'customer' && selectedCustomer" class="hint">当前客户：{{ selectedCustomer.name }}</p>
       <section v-for="block in formSections" :key="block.title" class="query-block">
         <div class="section-heading">
@@ -1810,7 +1826,7 @@ watch(selectedCustomerId, () => {
           </template>
         </div>
       </section>
-      <p ref="hotSentinel" class="hint">{{ hotLoading ? '正在从原网站读取下面的查询字段…' : hotNote || '继续往下，读取原网站上其余的查询字段。' }}</p>
+      <p v-if="!props.stableBillingFields" ref="hotSentinel" class="hint">{{ hotLoading ? '正在从原网站读取下面的查询字段…' : hotNote || '继续往下，读取原网站上其余的查询字段。' }}</p>
       <p v-if="fileDropNote" class="hint">{{ fileDropNote }}</p>
       <p v-if="checkMessage" class="hint">{{ checkMessage }}</p>
       <p v-if="resolved.warnings.length" class="hint">{{ resolved.warnings[0] }}</p>

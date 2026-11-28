@@ -52,6 +52,8 @@ defineExpose({
   searchError: computed(() => queryRef.value?.searchError ?? ''),
   canRefresh: computed(() => queryRef.value?.canRefresh ?? false),
   refresh: (scrollOnSuccess = true) => queryRef.value?.refresh(scrollOnSuccess),
+  prepareBillingSurface: async (surface: string, legacySurface: string) =>
+    queryRef.value?.prepareBillingSurface(surface, legacySurface),
 })
 const showSelected = ref(false)
 const showMail = ref(false)
