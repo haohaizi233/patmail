@@ -392,6 +392,7 @@ export function isPatentSearchApiResult(value: unknown): value is ApiResult<Pate
 const NOTICE_TABS = new Set<string>(['import', 'download', 'cert', 'replay', 'hand', 'handHis', 'nolaiuto', 'handExcel'])
 const READONLY_NOTICE_ACTIONS = new Set<string>([
   'refreshCounts',
+  'checkReplayAnalysis',
   'importCheck',
   'getNoticeDetail',
   'searchNoticeCases',

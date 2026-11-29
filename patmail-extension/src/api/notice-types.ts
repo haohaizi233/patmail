@@ -166,6 +166,7 @@ export interface NoticeSearchResult {
   pageSize: number
   needCpcLogin?: boolean
   loginMessage?: string
+  confirmedDownloadPage?: true
 }
 
 export interface NoticeCheckNoticeItem {
@@ -204,6 +205,7 @@ export interface NoticeUploadProcessDetailRow {
 
 export type NoticeActionRequest =
   | { action: 'refreshCounts' }
+  | { action: 'checkReplayAnalysis'; fids?: string[] }
   | { action: 'importCheck'; oaIds: string[] }
   | { action: 'importNotice'; oaIds: string[]; mailSales?: 'N' | 'Y'; checkName?: boolean }
   | { action: 'importCloseCase'; oaIds: string[] }
@@ -313,6 +315,7 @@ export interface NoticeActionResult {
   checkWarnings?: string[]
   isErrorFee?: boolean
   statusRows?: Record<string, unknown>[]
+  replayAnalysis?: 'busy' | 'idle' | 'pending'
   uploadProcessRows?: NoticeUploadProcessRow[]
   uploadProcessTotal?: number
   uploadProcessDetailRows?: NoticeUploadProcessDetailRow[]

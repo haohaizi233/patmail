@@ -2,6 +2,13 @@ import { isRecord } from './guards'
 
 export const NOTICE_STATUS_CHANNEL = 'patmail-notice-status'
 
+export function replayRowsComplete(ids: readonly string[], rows: unknown): boolean {
+  if (!Array.isArray(rows)) return false
+  const completed = new Set(rows.flatMap(row => isRecord(row) && typeof row.fid === 'string' &&
+    typeof row.status === 'string' && /^(?:finish|success)$/i.test(row.status.trim()) ? [row.fid.trim()] : []))
+  return ids.length > 0 && ids.every(id => completed.has(id.trim()))
+}
+
 export type NoticeTaskPhase =
   | 'checking_login'
   | 'submitting'

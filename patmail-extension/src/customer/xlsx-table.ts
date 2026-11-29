@@ -175,7 +175,7 @@ function sheetEntries(files: Map<string, string>): Array<{ name: string; path: s
     targets.set(id, path)
   }
   const listed: Array<{ name: string; path: string }> = []
-  for (const match of workbook.matchAll(/<sheet\b([^>]*)\/>/g)) {
+  for (const match of workbook.matchAll(/<sheet\b([^>]*)>/g)) {
     const name = match[1].match(/\bname="([^"]*)"/)?.[1] ?? ''
     const id = match[1].match(/\br:id="([^"]+)"/)?.[1]
     const path = id ? targets.get(id) : undefined

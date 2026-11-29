@@ -24,6 +24,7 @@ export interface MergedReplayCheckRecord {
   caseName: string
   account: string
   importStatus: string
+  crossSystemStatus?: string
 }
 
 export function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -88,31 +89,36 @@ function looksLikeZip(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04
 }
 
+const REPLAY_NAME_HEADERS = ['来文名称', '通知书名称', 'tongzhismc']
+const REPLAY_STATUS_HEADERS = ['是否导入系统', '导入状态', '状态', 'status']
+
 /** 解析原站导出的 Excel 清单（支持 .xlsx、ASP.NET HTML 表格 .xls 与 SpreadsheetML XML .xls）。 */
 export async function parseNoticeExportTable(buffer: ArrayBuffer, mimeType = ''): Promise<string[][]> {
   const bytes = new Uint8Array(buffer)
-  if (bytes.length === 0) return []
+  if (bytes.length === 0) throw new Error('EASY 清单取件返回了空文件（0 字节）。')
+  let rows: string[][]
   if (looksLikeZip(bytes) || /openxmlformats-officedocument\.spreadsheetml/i.test(mimeType)) {
-    return readXlsxRows(buffer)
+    rows = await readXlsxRows(buffer)
+  } else {
+    const text = new TextDecoder('utf-8').decode(bytes)
+    if (/<tr\b/i.test(text) && /<t[hd]\b/i.test(text)) rows = parseHtmlTableRows(text)
+    else if (/<Workbook\b/i.test(text) && /<Row\b/i.test(text)) rows = parseSpreadsheetMlRows(text)
+    else throw new Error('暂不支持的 Excel 导出格式，无法解析核对清单。')
   }
-  const text = new TextDecoder('utf-8').decode(bytes)
-  if (/<tr\b/i.test(text) && /<t[hd]\b/i.test(text)) {
-    return parseHtmlTableRows(text)
-  }
-  if (/<Workbook\b/i.test(text) && /<Row\b/i.test(text)) {
-    return parseSpreadsheetMlRows(text)
-  }
-  throw new Error('暂不支持的 Excel 导出格式，无法解析核对清单。')
+  const header = rows.findIndex(row => findHeaderIndex(row, REPLAY_NAME_HEADERS) >= 0 && findHeaderIndex(row, REPLAY_STATUS_HEADERS) >= 0)
+  if (header < 0) throw new Error('原站清单缺少「来文名称」或「是否导入系统」表头，无法核对未导入记录。')
+  return rows.slice(header)
 }
 
 export function isReplayRowUnimported(statusText: string): boolean {
-  const val = statusText.trim().toLowerCase()
-  if (!val) return true
-  if (val === '已导入' || val === '是' || val === '1' || val === 'true' || val === 'finish' || val === 'success') {
-    return false
-  }
-  if (val.includes('已导入')) return false
-  return val.includes('未导入') || val === '否' || val === '0' || val === 'false' || val === '未处理'
+  return replayImportStatus(statusText) === 'unimported'
+}
+
+export function replayImportStatus(statusText: string): 'imported' | 'unimported' | 'unknown' {
+  const val = statusText.normalize('NFKC').trim().toLowerCase()
+  if (/^已导入(?:系统)?(?:$|:)/.test(val) || ['是', '1', 'true'].includes(val)) return 'imported'
+  if (['未导入', '未导入系统', '否', '0', 'false'].includes(val)) return 'unimported'
+  return 'unknown'
 }
 
 function findHeaderIndex(headers: readonly string[], candidates: readonly string[]): number {
@@ -129,27 +135,26 @@ function findHeaderIndex(headers: readonly string[], candidates: readonly string
   return -1
 }
 
-/** 从解析后的二维表中提取「未导入」行。 */
-export function extractUnimportedReplayRecords(
+/** 保留原站状态，用于在两套系统之间核对同一官文。 */
+export function extractReplayCheckRecords(
   grid: readonly string[][],
   meta: { system: CustomerMode; accountLabel: string }
 ): ReplayCheckRecord[] {
   if (grid.length < 2) return []
   const headers = grid[0]
-  const noticeIdx = findHeaderIndex(headers, ['来文名称', '通知书名称', 'tongzhismc'])
+  const noticeIdx = findHeaderIndex(headers, REPLAY_NAME_HEADERS)
   const xlhIdx = findHeaderIndex(headers, ['发文序列号', '发文序号', 'fawenxlh'])
   const dateIdx = findHeaderIndex(headers, ['官方发文日', '电子发文日', '发文日期', 'dianzifwrq'])
   const appNoIdx = findHeaderIndex(headers, ['申请号', 'cnApplicationnumber'])
   const caseNameIdx = findHeaderIndex(headers, ['发明创造名称', '案件名称', 'famingczmc'])
   const accountIdx = findHeaderIndex(headers, ['账户', '收文账号', '账号', 'account'])
-  const statusIdx = findHeaderIndex(headers, ['是否导入系统', '导入状态', '状态', 'status'])
+  const statusIdx = findHeaderIndex(headers, REPLAY_STATUS_HEADERS)
 
   const records: ReplayCheckRecord[] = []
   for (let i = 1; i < grid.length; i += 1) {
     const row = grid[i]
     if (!row || !row.some(cell => cell.trim())) continue
     const importStatus = statusIdx >= 0 ? (row[statusIdx] ?? '').trim() : ''
-    if (statusIdx >= 0 && !isReplayRowUnimported(importStatus)) continue
     records.push({
       system: meta.system,
       accountLabel: meta.accountLabel,
@@ -159,10 +164,17 @@ export function extractUnimportedReplayRecords(
       applyNo: appNoIdx >= 0 ? (row[appNoIdx] ?? '').trim() : '',
       caseName: caseNameIdx >= 0 ? (row[caseNameIdx] ?? '').trim() : '',
       account: accountIdx >= 0 ? (row[accountIdx] ?? '').trim() : meta.accountLabel,
-      importStatus: importStatus || '未导入'
+      importStatus
     })
   }
   return records
+}
+
+export function extractUnimportedReplayRecords(
+  grid: readonly string[][],
+  meta: { system: CustomerMode; accountLabel: string }
+): ReplayCheckRecord[] {
+  return extractReplayCheckRecords(grid, meta).filter(record => isReplayRowUnimported(record.importStatus))
 }
 
 function recordUnionKey(record: ReplayCheckRecord): string {
@@ -214,7 +226,7 @@ export function formatSystemSetLabel(systems: readonly CustomerMode[]): string {
 }
 
 export function buildUnimportedUnionSheet(rows: readonly MergedReplayCheckRecord[]): string[][] {
-  const header = ['来源系统', '收文账号', '来文名称', '发文序列号', '官方发文日', '申请号', '发明创造名称', '是否导入系统']
+  const header = ['来源系统', '收文账号', '来文名称', '发文序列号', '官方发文日', '申请号', '发明创造名称', '来源系统导入状态', '双系统核对']
   const body = rows.map(row => [
     formatSystemSetLabel(row.systems),
     row.account || row.accountLabels.join('、'),
@@ -223,7 +235,8 @@ export function buildUnimportedUnionSheet(rows: readonly MergedReplayCheckRecord
     row.postDate,
     row.applyNo,
     row.caseName,
-    row.importStatus
+    row.importStatus,
+    row.crossSystemStatus ?? '未核对'
   ])
   return [header, ...body]
 }

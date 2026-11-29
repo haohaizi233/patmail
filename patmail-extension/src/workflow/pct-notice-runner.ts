@@ -12,16 +12,20 @@ import type {
   NoticeSearchResult
 } from '../api/notice-types'
 import { MessageType, type MessageBridge } from '../shared/message'
+import { replayRowsComplete } from '../shared/notice-status'
 import { searchNotices } from '../query/query-requests'
 import type { CustomerMode } from '../settings/customer-mode'
+import { modeLabel } from '../settings/customer-mode'
 import {
   decodeBase64ToArrayBuffer,
-  extractUnimportedReplayRecords,
+  extractReplayCheckRecords,
+  isReplayRowUnimported,
   mergeUnimportedUnion,
   parseNoticeExportTable,
   type MergedReplayCheckRecord,
   type ReplayCheckRecord
 } from './pct-notice-excel'
+import { annotatePctUnion, eligiblePctImportRows, type PctImportClaim, type PctImportEntry } from './pct-notice-import-plan'
 
 export interface UnifiedCpcAccount {
   key: string
@@ -51,6 +55,12 @@ export interface Step1UnionResult {
   mergedRows: MergedReplayCheckRecord[]
 }
 
+export interface Step1SystemExport {
+  summary: Step1SystemSummary
+  records: ReplayCheckRecord[]
+  auditRecords?: ReplayCheckRecord[]
+}
+
 export interface SystemPipelineProgress {
   mode: CustomerMode
   step4Status: PctNoticeStepStatus
@@ -69,6 +79,8 @@ export interface SystemPipelineProgress {
 
 const SEARCH_PAGE_SIZE = 200
 const ACTION_BATCH_SIZE = 50
+
+class ReplayAnalysisPaused extends Error {}
 
 /** 原站行字段可能是字符串或数字，统一转成纯标量文本；对象等其它类型按空串处理。 */
 function fieldText(value: unknown): string {
@@ -220,9 +232,12 @@ export function partitionImportRows(rows: readonly NoticeRow[]): {
 async function searchAllPages(
   bridge: MessageBridge,
   buildReq: (pageIndex: number, pageSize: number) => NoticeSearchRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  requireComplete = false
 ): Promise<NoticeRow[]> {
   const allRows: NoticeRow[] = []
+  const seenImportIds = new Set<string>()
+  let expectedTotal: number | undefined
   let pageIndex = 1
   while (true) {
     throwIfAborted(signal)
@@ -238,8 +253,20 @@ async function searchAllPages(
     if (data.needCpcLogin) {
       throw new Error(data.loginMessage || 'CPC 账号需要前往原站扫码登录后再操作。')
     }
+    if (requireComplete) {
+      expectedTotal ??= data.total
+      if (!Number.isSafeInteger(data.total) || data.total !== expectedTotal || data.total < allRows.length + data.rows.length ||
+          (data.rows.length === 0 && data.total > allRows.length)) {
+        throw new Error('导入来文查询的返回数量与分页不一致，请续办后重新核对。')
+      }
+      for (const row of data.rows) {
+        const id = fieldText(row.oa_id).trim()
+        if (!id || seenImportIds.has(id)) throw new Error('导入来文查询存在缺少标识或重复分页的记录，请重新核对。')
+        seenImportIds.add(id)
+      }
+    }
     allRows.push(...data.rows)
-    if (data.rows.length === 0 || allRows.length >= data.total || data.rows.length < SEARCH_PAGE_SIZE) {
+    if (data.rows.length === 0 || allRows.length >= data.total || (!requireComplete && data.rows.length < SEARCH_PAGE_SIZE)) {
       break
     }
     pageIndex += 1
@@ -283,80 +310,92 @@ function accountsForMode(accounts: readonly UnifiedCpcAccount[], mode: CustomerM
 }
 
 function isEmptyExportMessage(message: string): boolean {
-  return /无可导出数据|未返回有效的导出文件地址/.test(message)
+  return /^(?:当前条件下)?(?:无|没有)可导出(?:的)?数据[。！!\s]*$/.test(message.trim())
 }
 
-async function exportReplayUnimportedForSystem(
+async function readReplayExport(
+  bridge: MessageBridge,
+  account: { id: string; label: string },
+  replayQuery: Omit<NoticeReplayQuery, 'account' | 'pageIndex' | 'pageSize'>,
+  signal?: AbortSignal
+): Promise<string[][] | null> {
+  const response = await bridge.request({
+    type: MessageType.ExportNotice,
+    payload: {
+      tab: 'replay',
+      delivery: 'inline',
+      accountLabel: account.label,
+      query: { ...replayQuery, account: account.id, pageIndex: 1, pageSize: SEARCH_PAGE_SIZE }
+    }
+  }, signal)
+  throwIfAborted(signal)
+  if (response.type === MessageType.ExportNoticeResult && response.payload.ok) {
+    const result = response.payload.data
+    if (result.async) {
+      throw new Error(result.message || '原站未返回同步导出的清单。请缩小发文日期范围后重试。')
+    }
+    if (!result.fileBase64) throw new Error('EASY 清单取件未返回文件内容。')
+    return parseNoticeExportTable(decodeBase64ToArrayBuffer(result.fileBase64), result.mimeType)
+  }
+  const message = response.type === MessageType.Error ? response.payload.message
+    : response.type === MessageType.ExportNoticeResult && !response.payload.ok ? response.payload.error.message
+    : '导出清单返回了意外响应。'
+  if (isEmptyExportMessage(message)) return null
+  throw new Error(message)
+}
+
+export async function exportReplayUnimportedForSystem(
   mode: CustomerMode,
   bridge: MessageBridge,
   accounts: readonly UnifiedCpcAccount[],
   replayQuery: Omit<NoticeReplayQuery, 'account' | 'pageIndex' | 'pageSize'>,
   onLog?: (msg: string) => void,
   signal?: AbortSignal
-): Promise<{ summary: Step1SystemSummary; records: ReplayCheckRecord[] }> {
+): Promise<Step1SystemExport> {
   const sysAccounts = accountsForMode(accounts, mode)
-  const records: ReplayCheckRecord[] = []
+  const auditRecords: ReplayCheckRecord[] = []
   const accountResults: Step1SystemSummary['accountResults'] = []
   let exportedTotal = 0
 
   for (const acc of sysAccounts) {
     throwIfAborted(signal)
     onLog?.(`正在导出「${acc.label}」来文二次下载清单…`)
-    const resp = await bridge.request(
-      {
-        type: MessageType.ExportNotice,
-        payload: {
-          tab: 'replay',
-          delivery: 'inline',
-          accountLabel: acc.label,
-          query: {
-            ...replayQuery,
-            account: acc.id,
-            pageIndex: 1,
-            pageSize: SEARCH_PAGE_SIZE
-          }
-        }
-      },
-      signal
-    )
-    if (resp.type === MessageType.Error) {
-      if (isEmptyExportMessage(resp.payload.message)) {
-        accountResults.push({ label: acc.label, exported: 0, unimported: 0, note: '无可导出数据' })
-        continue
-      }
-      throw new Error(resp.payload.message)
+    let grid: string[][] | null
+    try {
+      grid = await readReplayExport(bridge, acc, replayQuery, signal)
+    } catch (error) {
+      throwIfAborted(signal)
+      const reason = error instanceof Error ? error.message : '导出失败。'
+      const detail = /127\.0\.0\.1:18383\/login\/isLogin\b/i.test(reason)
+        ? 'EASY 返回 CPC 登录服务连接失败（127.0.0.1:18383）。请联系该系统管理员恢复 CPC 服务后重试。'
+        : reason
+      const message = `${modeLabel(mode)}系统收文账号「${acc.label}」导出失败。${detail}`
+      onLog?.(message)
+      throw new Error(message, { cause: error })
     }
-    if (resp.type !== MessageType.ExportNoticeResult) {
-      throw new Error('导出清单返回了意外响应。')
+    if (!grid) {
+      accountResults.push({ label: acc.label, exported: 0, unimported: 0, note: '无可导出数据' })
+      onLog?.(`「${acc.label}」无可导出数据。`)
+      continue
     }
-    if (!resp.payload.ok) {
-      if (isEmptyExportMessage(resp.payload.error.message)) {
-        accountResults.push({ label: acc.label, exported: 0, unimported: 0, note: '无可导出数据' })
-        continue
-      }
-      throw new Error(resp.payload.error.message)
-    }
-    const payload = resp.payload.data
-    if (payload.async || !payload.fileBase64) {
-      throw new Error(payload.message || '原站数据量过大已转为后台异步生成，请缩小发文日期范围后重试。')
-    }
-    const buffer = decodeBase64ToArrayBuffer(payload.fileBase64)
-    const grid = await parseNoticeExportTable(buffer, payload.mimeType)
     const exportedCount = Math.max(0, grid.length - 1)
-    const unimported = extractUnimportedReplayRecords(grid, { system: mode, accountLabel: acc.label })
+    const accountRecords = extractReplayCheckRecords(grid, { system: mode, accountLabel: acc.label })
+    const unimported = accountRecords.filter(row => isReplayRowUnimported(row.importStatus))
     exportedTotal += exportedCount
-    records.push(...unimported)
+    auditRecords.push(...accountRecords)
     accountResults.push({ label: acc.label, exported: exportedCount, unimported: unimported.length })
     onLog?.(`「${acc.label}」导出 ${exportedCount} 条，其中未导入 ${unimported.length} 条。`)
   }
 
+  const records = auditRecords.filter(row => isReplayRowUnimported(row.importStatus))
   return {
     summary: {
       exportedRows: exportedTotal,
       unimportedRows: records.length,
       accountResults
     },
-    records
+    records,
+    auditRecords
   }
 }
 
@@ -369,7 +408,7 @@ export async function runStep1ExportUnimportedUnion(options: {
   onLog?: (mode: CustomerMode, message: string) => void
   signal?: AbortSignal
 }): Promise<Step1UnionResult> {
-  const [largeRes, smeRes] = await Promise.all([
+  const [large, sme] = await Promise.allSettled([
     exportReplayUnimportedForSystem(
       'large',
       options.largeBridge,
@@ -388,12 +427,34 @@ export async function runStep1ExportUnimportedUnion(options: {
     )
   ])
 
-  const mergedRows = mergeUnimportedUnion([...largeRes.records, ...smeRes.records])
-  return {
-    large: largeRes.summary,
-    sme: smeRes.summary,
-    mergedRows
+  throwIfAborted(options.signal)
+  if (large.status === 'rejected' || sme.status === 'rejected') {
+    const failures = [large, sme].flatMap(result => {
+      if (result.status === 'fulfilled') return []
+      const reason: unknown = result.reason
+      return [reason instanceof Error ? reason.message : '来文并集清单导出失败。']
+    })
+    throw new Error(failures.join(' '))
   }
+  return buildStep1UnionResult(large.value, sme.value)
+}
+
+export function buildStep1UnionResult(large: Step1SystemExport, sme: Step1SystemExport): Step1UnionResult {
+  const mergedRows = mergeUnimportedUnion([...large.records, ...sme.records])
+  if (large.auditRecords && sme.auditRecords) {
+    annotatePctUnion([...large.auditRecords, ...sme.auditRecords], mergedRows)
+  }
+  return { large: large.summary, sme: sme.summary, mergedRows }
+}
+
+export function searchPctImportCandidates(
+  bridge: MessageBridge,
+  query: Omit<NoticeImportQuery, 'pageIndex' | 'pageSize'>,
+  signal?: AbortSignal
+): Promise<NoticeRow[]> {
+  return searchAllPages(bridge, (pageIndex, pageSize) => ({
+    tab: 'import', query: { ...query, status: '0', pageIndex, pageSize }
+  }), signal, true)
 }
 
 /** 步骤 4 -> 5 -> 6 单系统顺序管道（由外层对大小客户系统 Promise.all 并行调用）。 */
@@ -406,10 +467,20 @@ export async function runSystemParallelPipeline(options: {
   importQuery: Omit<NoticeImportQuery, 'pageIndex' | 'pageSize'>
   initData: Pick<NoticeInitData, 'closeCaseRule' | 'closeCaseImportNotice'> | null
   onProgress: (progress: SystemPipelineProgress) => void
+  resumeProgress?: SystemPipelineProgress
+  saveCompletedPhase?: () => Promise<void>
+  prepareOnly?: boolean
+  importRound?: 1 | 2
+  importPlan?: {
+    entries: readonly PctImportEntry[]
+    claims: () => readonly PctImportClaim[]
+    saveClaims: (claims: readonly PctImportClaim[]) => Promise<void>
+  }
   signal?: AbortSignal
   walOwner?: PctNoticeRunOwner
 }): Promise<SystemPipelineProgress> {
-  const state = createInitialSystemPipelineProgress(options.mode)
+  const previous = options.resumeProgress?.mode === options.mode ? options.resumeProgress : undefined
+  const state = previous ? { ...previous, logs: [...previous.logs] } : createInitialSystemPipelineProgress(options.mode)
   const emit = (logMsg?: string): void => {
     if (logMsg) state.logs.push(logMsg)
     options.onProgress({ ...state, logs: [...state.logs] })
@@ -419,127 +490,195 @@ export async function runSystemParallelPipeline(options: {
   const sendWrite = (request: NoticeActionRequest, importRound?: 1 | 2) =>
     sendNoticeAction(options.bridge, request, options.signal, options.walOwner && { ...options.walOwner, importRound })
 
-  // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
-  state.step4Status = 'running'
-  state.step4Detail = '正在检索来文下载列表…'
-  emit('开始执行：来文下载删除 PCT/ 开头官文')
-  try {
-    const pctFids = new Set<string>()
-    for (const acc of sysAccounts) {
+  async function waitForReplayAnalysis(fids?: string[]): Promise<void> {
+    for (const interval of [0, 5_000, 10_000, 15_000, 20_000, 25_000]) {
+      if (interval) {
+        await new Promise<void>(resolve => {
+          const signal = options.signal
+          const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }
+          const timer = setTimeout(done, interval)
+          if (signal?.aborted) done()
+          else signal?.addEventListener('abort', done, { once: true })
+        })
+      }
       throwIfAborted(options.signal)
-      emit(`来文下载检索账号「${acc.label}」…`)
-      const rows = await searchAllPages(
-        options.bridge,
-        (pageIndex, pageSize) => ({
-          tab: 'download',
-          query: {
-            ...options.downloadQuery,
-            account: acc.id,
-            pageIndex,
-            pageSize
+      try {
+        const status = await sendNoticeAction(options.bridge, { action: 'checkReplayAnalysis', fids }, options.signal)
+        if (status.ok && status.replayAnalysis === 'idle' && (!fids || replayRowsComplete(fids, status.statusRows))) return
+      } catch (error) {
+        throwIfAborted(options.signal)
+        throw new ReplayAnalysisPaused(error instanceof Error ? error.message : '暂时无法核验 EASY 二次分析，请稍后续办。')
+      }
+    }
+    throw new ReplayAnalysisPaused(fids ? '二次分析已受理，部分目标尚未确认完成。请稍后续办。' : 'EASY 二次分析队列仍忙，本批未受理。请稍后续办。')
+  }
+
+  async function analyzeReplayBatch(request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>): Promise<void> {
+    let result = await sendWrite(request)
+    for (let retry = 0; result.replayAnalysis === 'busy' && retry < 2; retry += 1) {
+      state.step5Detail = `账号「${request.accountLabel}」本批未受理，正在等原站队列空闲。`
+      emit(state.step5Detail)
+      await waitForReplayAnalysis()
+      result = await sendWrite(request)
+    }
+    if (result.replayAnalysis === 'busy') throw new ReplayAnalysisPaused('EASY 仍提示解析队列忙，本批未受理。请稍后续办。')
+    if (result.replayAnalysis === 'pending') {
+      state.step5Detail = `账号「${request.accountLabel}」本批已受理，正在回查逐条状态。`
+      emit(state.step5Detail)
+      await waitForReplayAnalysis(request.fids)
+      if (!options.walOwner) return
+      // WAL verifies this exact pending batch and consumes the receipt without dispatching its targets again.
+      result = await sendWrite(request)
+    }
+    if (!result.ok || result.replayAnalysis === 'pending') throw new Error(result.message || '二次下载分析失败。')
+  }
+
+  async function deletePendingNotices(): Promise<void> {
+    state.deletedPctCount = 0
+    // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
+    state.step4Status = 'running'
+    state.step4Detail = '正在检索来文下载列表…'
+    emit('开始执行：来文下载删除 PCT/ 开头官文')
+    try {
+      const pctFids = new Set<string>()
+      for (const acc of sysAccounts) {
+        throwIfAborted(options.signal)
+        emit(`来文下载检索账号「${acc.label}」…`)
+        const rows = await searchAllPages(
+          options.bridge,
+          (pageIndex, pageSize) => ({
+            tab: 'download',
+            query: {
+              ...options.downloadQuery,
+              account: acc.id,
+              pageIndex,
+              pageSize
+            }
+          }),
+          options.signal
+        )
+        let matchedHere = 0
+        for (const row of rows) {
+          if (!isPctDownloadRow(row)) continue
+          const fid = fieldText(row.fid).trim()
+          if (fid) {
+            pctFids.add(fid)
+            matchedHere += 1
           }
-        }),
-        options.signal
-      )
-      let matchedHere = 0
-      for (const row of rows) {
-        if (!isPctDownloadRow(row)) continue
-        const fid = fieldText(row.fid).trim()
-        if (fid) {
-          pctFids.add(fid)
-          matchedHere += 1
+        }
+        emit(`账号「${acc.label}」共 ${rows.length} 条，命中 PCT/ 官文 ${matchedHere} 条。`)
+      }
+      const fidsList = [...pctFids]
+      if (fidsList.length === 0) {
+        state.step4Status = 'done'
+        state.step4Detail = '未发现 PCT/ 开头官文，无需删除'
+        emit('来文下载未发现 PCT/ 开头官文。')
+      } else {
+        for (const batch of chunkArray(fidsList, ACTION_BATCH_SIZE)) {
+          const res = await sendWrite({ action: 'deleteDownloadOa', fids: batch })
+          if (!res.ok) throw new Error(res.message || '删除 PCT/ 官文失败。')
+          state.deletedPctCount += batch.length
+          state.step4Detail = `已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文`
+          emit(`已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文。`)
+        }
+        state.step4Status = 'done'
+        state.step4Detail = `共删除 ${state.deletedPctCount} 条 PCT/ 官文`
+      }
+    } catch (error) {
+      state.step4Status = 'error'
+      state.step4Detail = error instanceof Error ? error.message : '来文下载删除失败'
+      emit(`步骤 4 失败：${state.step4Detail}`)
+      throw error
+    }
+  }
+
+  async function analyzeReplayNotices(): Promise<void> {
+    state.analyzedReplayCount = 0
+    // 步骤 5：「来文二次下载」分析所有（勾选所有，导入未导入的都要分析）
+    state.step5Status = 'running'
+    state.step5Detail = '正在检索来文二次下载列表…'
+    emit('开始执行：来文二次下载全量分析（含已导入与未导入）')
+    try {
+      for (const acc of sysAccounts) {
+        throwIfAborted(options.signal)
+        emit(`二次下载检索账号「${acc.label}」…`)
+        const rows = await searchAllPages(
+          options.bridge,
+          (pageIndex, pageSize) => ({
+            tab: 'replay',
+            query: {
+              ...options.replayQuery,
+              account: acc.id,
+              pageIndex,
+              pageSize
+            }
+          }),
+          options.signal
+        )
+        const items: Array<{ fid: string; xlh: string }> = []
+        const seenFid = new Set<string>()
+        for (const row of rows) {
+          const fid = fieldText(row.fid).trim()
+          if (!fid || seenFid.has(fid)) continue
+          seenFid.add(fid)
+          items.push({ fid, xlh: fieldText(row.fawenxlh).trim() })
+        }
+        if (items.length === 0) {
+          emit(`账号「${acc.label}」在当前条件下无二次下载记录。`)
+          continue
+        }
+        for (const batch of chunkArray(items, ACTION_BATCH_SIZE)) {
+          await analyzeReplayBatch(
+            {
+              action: 'downloadTzsList',
+              account: acc.id,
+              accountLabel: acc.label,
+              fids: batch.map(i => i.fid),
+              xlh: batch.map(i => i.xlh),
+              startTime: options.replayQuery.startTime,
+              endTime: options.replayQuery.endTime,
+              isReplay: true
+            }
+          )
+          state.analyzedReplayCount += batch.length
+          state.step5Detail = `已分析 ${state.analyzedReplayCount} 条（当前账号 ${acc.label}）`
+          emit(`账号「${acc.label}」完成一批二次分析 ${batch.length} 条，累计 ${state.analyzedReplayCount} 条。`)
         }
       }
-      emit(`账号「${acc.label}」共 ${rows.length} 条，命中 PCT/ 官文 ${matchedHere} 条。`)
+      state.step5Status = 'done'
+      state.step5Detail = state.analyzedReplayCount > 0 ? `共分析 ${state.analyzedReplayCount} 条` : '当前条件下无待分析记录'
+    } catch (error) {
+      state.step5Detail = error instanceof Error ? error.message : '二次下载分析失败'
+      state.step5Status = error instanceof ReplayAnalysisPaused ||
+        state.step5Detail.startsWith('上次工作流写入结果未确认') ? 'paused' : 'error'
+      emit(`步骤 5 ${state.step5Status === 'paused' ? '暂停' : '失败'}：${state.step5Detail}`)
+      throw error
     }
-    const fidsList = [...pctFids]
-    if (fidsList.length === 0) {
-      state.step4Status = 'done'
-      state.step4Detail = '未发现 PCT/ 开头官文，无需删除'
-      emit('来文下载未发现 PCT/ 开头官文。')
-    } else {
-      for (const batch of chunkArray(fidsList, ACTION_BATCH_SIZE)) {
-        const res = await sendWrite({ action: 'deleteDownloadOa', fids: batch })
-        if (!res.ok) throw new Error(res.message || '删除 PCT/ 官文失败。')
-        state.deletedPctCount += batch.length
-        state.step4Detail = `已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文`
-        emit(`已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文。`)
-      }
-      state.step4Status = 'done'
-      state.step4Detail = `共删除 ${state.deletedPctCount} 条 PCT/ 官文`
-    }
-  } catch (error) {
-    state.step4Status = 'error'
-    state.step4Detail = error instanceof Error ? error.message : '来文下载删除失败'
-    emit(`步骤 4 失败：${state.step4Detail}`)
-    throw error
   }
 
-  // 步骤 5：「来文二次下载」分析所有（勾选所有，导入未导入的都要分析）
-  state.step5Status = 'running'
-  state.step5Detail = '正在检索来文二次下载列表…'
-  emit('开始执行：来文二次下载全量分析（含已导入与未导入）')
-  try {
-    for (const acc of sysAccounts) {
-      throwIfAborted(options.signal)
-      emit(`二次下载检索账号「${acc.label}」…`)
-      const rows = await searchAllPages(
-        options.bridge,
-        (pageIndex, pageSize) => ({
-          tab: 'replay',
-          query: {
-            ...options.replayQuery,
-            account: acc.id,
-            pageIndex,
-            pageSize
-          }
-        }),
-        options.signal
-      )
-      const items: Array<{ fid: string; xlh: string }> = []
-      const seenFid = new Set<string>()
-      for (const row of rows) {
-        const fid = fieldText(row.fid).trim()
-        if (!fid || seenFid.has(fid)) continue
-        seenFid.add(fid)
-        items.push({ fid, xlh: fieldText(row.fawenxlh).trim() })
-      }
-      if (items.length === 0) {
-        emit(`账号「${acc.label}」在当前条件下无二次下载记录。`)
-        continue
-      }
-      for (const batch of chunkArray(items, ACTION_BATCH_SIZE)) {
-        const res = await sendWrite(
-          {
-            action: 'downloadTzsList',
-            account: acc.id,
-            accountLabel: acc.label,
-            fids: batch.map(i => i.fid),
-            xlh: batch.map(i => i.xlh),
-            startTime: options.replayQuery.startTime,
-            endTime: options.replayQuery.endTime,
-            isReplay: true
-          }
-        )
-        if (!res.ok) throw new Error(res.message || '二次下载分析失败。')
-        state.analyzedReplayCount += batch.length
-        state.step5Detail = `已分析 ${state.analyzedReplayCount} 条（当前账号 ${acc.label}）`
-        emit(`账号「${acc.label}」完成一批二次分析 ${batch.length} 条，累计 ${state.analyzedReplayCount} 条。`)
-      }
-    }
-    state.step5Status = 'done'
-    state.step5Detail = state.analyzedReplayCount > 0 ? `共分析 ${state.analyzedReplayCount} 条` : '当前条件下无待分析记录'
-  } catch (error) {
-    state.step5Status = 'error'
-    state.step5Detail = error instanceof Error ? error.message : '二次下载分析失败'
-    emit(`步骤 5 失败：${state.step5Detail}`)
-    throw error
+  throwIfAborted(options.signal)
+  if (state.step4Status !== 'done') {
+    await deletePendingNotices()
+    await options.saveCompletedPhase?.()
   }
+  throwIfAborted(options.signal)
+  if (state.step5Status !== 'done') {
+    await analyzeReplayNotices()
+    emit()
+    await options.saveCompletedPhase?.()
+  }
+  if (options.prepareOnly) return state
 
-  // 步骤 6：「导入来文」中两轮全选导入系统
+  // 步骤 6：按跨系统核对计划导入未处理来文。
+  throwIfAborted(options.signal)
+  const plan = options.importPlan
+  const savedClaims = () => plan?.claims().filter(claim => claim.mode === options.mode) ?? []
+  state.importRound1Count = savedClaims().filter(claim => claim.round === 1 && claim.confirmed).length
+  state.importRound2Count = savedClaims().filter(claim => claim.round === 2 && claim.confirmed).length
+  if (options.importRound !== 2) state.nonSystemFilteredCount = 0
   state.step6Status = 'running'
   state.step6Detail = '正在执行第 1 轮导入…'
-  emit('开始执行：导入来文两轮全选导入系统')
+  emit(options.importRound ? `开始执行：第 ${options.importRound} 轮导入来文` : '开始执行：两轮导入来文')
   try {
     const closeRule = options.initData?.closeCaseRule ?? '1'
     const closeImport = options.initData?.closeCaseImportNotice ?? '0'
@@ -547,20 +686,29 @@ export async function runSystemParallelPipeline(options: {
 
     const executeImportRound = async (round: 1 | 2): Promise<void> => {
       throwIfAborted(options.signal)
-      const rows = await searchAllPages(
-        options.bridge,
-        (pageIndex, pageSize) => ({
-          tab: 'import',
-          query: {
-            ...options.importQuery,
-            status: '0',
-            pageIndex,
-            pageSize
-          }
-        }),
-        options.signal
-      )
+      const rows = await searchPctImportCandidates(options.bridge, options.importQuery, options.signal)
       const { nonSystemRows, closedCaseRows, normalRows } = partitionImportRows(rows)
+      const claimById = new Map<string, PctImportClaim>()
+      if (plan) {
+        const claims = savedClaims()
+        const known = new Map(claims.map(claim => [claim.key, claim]))
+        const confirmedIds = new Set(claims.filter(claim => claim.confirmed).map(claim => claim.oaId))
+        const matches = eligiblePctImportRows(rows, plan.entries)
+        for (const [key, match] of matches) {
+          if (match.size !== 1) continue
+          const [oaId, row] = [...match][0]
+          const existing = known.get(key)
+          if (confirmedIds.has(oaId) || existing?.confirmed) continue
+          const action = shouldSplitClosed && Number(row.is_finish) === 1 ? 'importCloseCase' : 'importNotice'
+          if (existing && (existing.oaId !== oaId || existing.round !== round || existing.action !== action)) continue
+          claimById.set(oaId, { key, oaId, action, mode: options.mode, round, confirmed: false })
+        }
+        if (claims.some(claim => !claim.confirmed && claim.round === round && claimById.get(claim.oaId)?.key !== claim.key)) {
+          throw new Error('上次导入回执待核验，原目标已无法按同一条件确认，请在 EASY 核对后续办。')
+        }
+        const held = closedCaseRows.length + normalRows.length - claimById.size
+        if (held > 0) emit(`第 ${round} 轮有 ${held} 条已处理或未通过双系统核对，已跳过。`)
+      }
       if (nonSystemRows.length > 0) {
         state.nonSystemFilteredCount += nonSystemRows.length
         emit(`第 ${round} 轮查询共 ${rows.length} 条，其中 ${nonSystemRows.length} 条无我方文号（非本系统行）已自动跳过。`)
@@ -574,27 +722,56 @@ export async function runSystemParallelPipeline(options: {
         state.step6Detail = `第 ${round} 轮已导入 ${state[field]} 条`
         emit()
       }
-      const importNormal = async (targetRows: readonly NoticeRow[]): Promise<void> => {
-        const oaIds = targetRows.map(r => fieldText(r.oa_id).trim()).filter(Boolean)
-        for (const batch of chunkArray(oaIds, ACTION_BATCH_SIZE)) {
-          const check = await sendNoticeAction(options.bridge, { action: 'importCheck', oaIds: batch }, options.signal)
-          if (check.checkWarnings?.length) {
-            emit(`第 ${round} 轮导入前提示：${check.checkWarnings.join('；')}`)
+      const selectedIds = (items: readonly NoticeRow[]) => items.map(r => fieldText(r.oa_id).trim())
+        .filter(id => id && (!plan || claimById.has(id)))
+      const saveClaims = async (batch: readonly string[], confirmed: boolean) => {
+        if (plan) await plan.saveClaims(batch.map(id => ({ ...claimById.get(id)!, confirmed })))
+      }
+      const checkBatch = async (batch: string[]): Promise<string[]> => {
+        const check = async (oaIds: string[]) => {
+          const result = await sendNoticeAction(options.bridge, { action: 'importCheck', oaIds }, options.signal)
+          if (!result.ok) throw new Error(result.message || '导入前检查未通过。')
+          if (result.checkWarnings?.length) emit(`第 ${round} 轮导入前提示：${result.checkWarnings.join('；')}`)
+          return !result.checkWarnings?.length
+        }
+        if (await check(batch) || !plan) return batch
+        const clear: string[] = []
+        if (batch.length > 1) {
+          for (const id of batch) {
+            if (await check([id])) clear.push(id)
           }
+        }
+        emit(`第 ${round} 轮有 ${batch.length - clear.length} 条存在原站重复或费减提示，已暂缓导入。`)
+        if (savedClaims().some(claim => !claim.confirmed && batch.includes(claim.oaId) && !clear.includes(claim.oaId))) {
+          throw new Error('上次待核验的导入目标出现原站检查提示，请先到 EASY 核对回执。')
+        }
+        return clear
+      }
+      const importNormal = async (targetRows: readonly NoticeRow[]): Promise<void> => {
+        const oaIds = [...new Set(selectedIds(targetRows))]
+        for (const chunk of chunkArray(oaIds, ACTION_BATCH_SIZE)) {
+          const batch = await checkBatch(chunk)
+          if (!batch.length) continue
+          await saveClaims(batch, false)
           const res = await sendWrite(
             { action: 'importNotice', oaIds: batch, mailSales: 'N', checkName: false },
             round
           )
           if (!res.ok) throw new Error(res.message || `第 ${round} 轮导入系统失败。`)
+          await saveClaims(batch, true)
           recordImported(batch.length)
         }
       }
 
       if (shouldSplitClosed && closedCaseRows.length > 0) {
-        const closedIds = closedCaseRows.map(r => fieldText(r.oa_id).trim()).filter(Boolean)
-        for (const batch of chunkArray(closedIds, ACTION_BATCH_SIZE)) {
+        const closedIds = [...new Set(selectedIds(closedCaseRows))]
+        for (const chunk of chunkArray(closedIds, ACTION_BATCH_SIZE)) {
+          const batch = plan ? await checkBatch(chunk) : chunk
+          if (!batch.length) continue
+          await saveClaims(batch, false)
           const res = await sendWrite({ action: 'importCloseCase', oaIds: batch }, round)
           if (!res.ok) throw new Error(res.message || `第 ${round} 轮结案案件导入失败。`)
+          await saveClaims(batch, true)
           recordImported(batch.length)
         }
         if (normalRows.length > 0) {
@@ -606,9 +783,13 @@ export async function runSystemParallelPipeline(options: {
 
     }
 
-    await executeImportRound(1)
-    state.step6Detail = `第 1 轮已导入 ${state.importRound1Count} 条，准备第 2 轮…`
-    emit(`第 1 轮导入完成：${state.importRound1Count} 条。`)
+    if (options.importRound !== 2) {
+      await executeImportRound(1)
+      state.step6Detail = `第 1 轮已导入 ${state.importRound1Count} 条，等待双系统复核。`
+      state.step6Status = 'paused'
+      emit(`第 1 轮导入完成：${state.importRound1Count} 条。`)
+      if (options.importRound === 1) return state
+    }
 
     await executeImportRound(2)
     state.step6Status = 'done'

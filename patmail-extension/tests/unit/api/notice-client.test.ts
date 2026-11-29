@@ -1,7 +1,69 @@
 import { describe, expect, it } from 'vitest'
 import { NoticeClient } from '../../../src/api/notice-client'
 import { createDefaultNoticeCertQuery, createDefaultNoticeReplayQuery } from '../../../src/api/notice-params'
-import type { EasyOperation, EasyTransport } from '../../../src/api/transport'
+import { EasyTransport, type EasyOperation } from '../../../src/api/transport'
+
+it.each([0, '0', 15_046])('uses the native notice download URL when file_size is %s', async fileSize => {
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', {
+      fetcher: async () => new Response(JSON.stringify({
+        ClientInfo: { IsLogin: true, Result: true, Asyn: false },
+        file_guid: '11111111-1111-4111-8111-111111111111', file_size: fileSize
+      }))
+    }),
+    confirmAccountRead: () => Promise.resolve(true),
+    expireSession: () => undefined,
+    isWriteOpen: () => false
+  })
+  const result = await client.exportNoticeExcel({ tab: 'replay', query: createDefaultNoticeReplayQuery() })
+  expect(result.ok).toBe(true)
+  if (!result.ok || !result.data.downloadUrl) throw new Error('Expected a file URL')
+  expect(new URL(result.data.downloadUrl).searchParams.get('file_size')).toBe(Number(fileSize) > 0 ? String(fileSize) : null)
+})
+
+it('labels an empty delete receipt as unconfirmed and preserves explicit business errors', async () => {
+  const messages = ['', '当前用户无删除权限']
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', {
+      fetcher: async (_url, init) => {
+        if (typeof init?.body !== 'string') throw new Error('Expected URL-encoded request body')
+        expect(new URLSearchParams(init.body).get('log_pagename')).toBe('NoticeInfo.aspx')
+        return new Response(JSON.stringify({ ClientInfo: { IsLogin: true, Status: true, Result: false, Message: messages.shift() } }))
+      }
+    }),
+    confirmAccountRead: () => Promise.resolve(true),
+    expireSession: () => undefined,
+    isWriteOpen: () => true
+  })
+  const action = { action: 'deleteDownloadOa' as const, fids: ['目标'] }
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_RESPONSE' } })
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({
+    ok: false, error: { code: 'BUSINESS_ERROR', message: '当前用户无删除权限' }
+  })
+})
+
+it('distinguishes a replay submission refused by the queue from an accepted batch still processing', async () => {
+  let submits = 0
+  let polls = 0
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', { fetcher: async (_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected URL-encoded request body')
+      const call = new URLSearchParams(init.body).get('Call')
+      if (call === 'ProcessTzsListStatus') polls += 1
+      const accepted = call === 'ProcessTzsList' && ++submits > 1
+      const message = call === 'ProcessTzsList' && !accepted ? '通知书后台解析中,请稍后重试' : '通知书处理中，请稍等'
+      return new Response(JSON.stringify({ ClientInfo: { Status: true, IsLogin: true, Result: accepted, Message: message }, rows: [] }))
+    } }),
+    confirmAccountRead: () => Promise.resolve(true), expireSession: () => undefined,
+    isWriteOpen: () => true, sleep: () => Promise.resolve()
+  })
+  const action = { action: 'downloadTzsList' as const, account: '44542', fids: ['a'], xlh: ['01'], isReplay: true }
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({ ok: true, data: { ok: false, replayAnalysis: 'busy' } })
+  expect(polls).toBe(0)
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({ ok: true, data: { ok: true, replayAnalysis: 'pending' } })
+  expect(polls).toBe(25)
+  expect(submits).toBe(2)
+})
 
 describe('NoticeClient concurrency and slow count separation', () => {
   it('loads init dictionaries in staggered waves without calling slow count endpoints or racing same-handler locks', async () => {

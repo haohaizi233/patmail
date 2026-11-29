@@ -44,6 +44,10 @@ function str(value: unknown): string {
   return ''
 }
 
+function isReplayQueueBusy(message: string): boolean {
+  return /^通知书后台解析中[，,]\s*请稍后重试[。！!]?$/u.test(message)
+}
+
 function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
   const clean = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64
   const binary = atob(clean)
@@ -356,6 +360,10 @@ export class NoticeClient {
       }
       consecutiveErrors = 0
       if (!isRecord(res.data) || !isRecord(res.data.ClientInfo)) {
+        if (call === 'ProcessTzsListStatus') {
+          onTick?.('polling', attempt, maxPolls, 'EASY 暂未返回明确的二次解析状态。')
+          continue
+        }
         onTick?.('done', attempt, maxPolls, doneMessage)
         return { result: { ok: true, message: doneMessage }, terminalPhase: 'done' }
       }
@@ -424,6 +432,10 @@ export class NoticeClient {
     }
     const started = this.extractClientMessage(res.data, input.submitOkFallback, input.submitFailFallback)
     if (!started.ok) {
+      if (input.submitCall === 'ProcessTzsList' && isReplayQueueBusy(started.message)) {
+        input.emitStatus({ phase: 'background', call: input.submitCall, serverMessage: started.message })
+        return { ok: true, data: { result: { ok: false, message: started.message, replayAnalysis: 'busy' }, terminalPhase: 'background' } }
+      }
       input.emitStatus({
         phase: started.cpcLogin ? 'need_login' : 'error',
         call: input.submitCall,
@@ -492,6 +504,36 @@ export class NoticeClient {
     if (request.action === 'refreshCounts') {
       const counts = await this.fetchCounts()
       return { ok: true, data: { ok: true, message: '计数已刷新。', counts } }
+    }
+
+    if (request.action === 'checkReplayAnalysis') {
+      const fids = request.fids
+      if (fids !== undefined && (!Array.isArray(fids) || fids.length > 50 ||
+          fids.some(id => typeof id !== 'string' || !id.trim() || id.includes(';')))) {
+        return apiError('INVALID_QUERY', '二次分析核对目标无效。')
+      }
+      const queue = await this.deps.transport.post('noticeProcessTzsListStatus', new URLSearchParams({ Call: 'ProcessTzsListStatus' }))
+      if (!queue.ok) return queue
+      const info = readClientInfo(isRecord(queue.data) ? queue.data.ClientInfo : null)
+      if (info.ok && info.data.IsLogin === false) {
+        this.deps.expireSession()
+        return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
+      }
+      const message = info.ok ? str(info.data.Message) : ''
+      if (info.ok && /请稍等|处理中|下载中|解析中/.test(message)) {
+        return { ok: true, data: { ok: true, message, replayAnalysis: 'busy' } }
+      }
+      if (!info.ok || info.data.Status !== true || info.data.Result !== true) {
+        return apiError('FLOW_STATUS_UNVERIFIED', message || 'EASY 未确认二次分析队列状态。')
+      }
+      if (!fids?.length) return { ok: true, data: { ok: true, message: '二次分析队列已空闲。', replayAnalysis: 'idle' } }
+      const detail = await this.deps.transport.post('noticeReplayTzsStatus', new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: fids.join(';') }))
+      if (!detail.ok) return detail
+      if (!isRecord(detail.data) || !isRecord(detail.data.ClientInfo) || detail.data.ClientInfo.Status !== true ||
+          detail.data.ClientInfo.IsLogin === false || !Array.isArray(detail.data.rows)) {
+        return apiError('FLOW_STATUS_UNVERIFIED', 'EASY 未返回可核验的二次分析逐条回执。')
+      }
+      return { ok: true, data: { ok: true, message: '已回查二次分析状态。', replayAnalysis: 'idle', statusRows: detail.data.rows.filter(isRecord) } }
     }
 
     if (request.action === 'getCpcTzsUser') {
@@ -920,11 +962,21 @@ export class NoticeClient {
         if (!fids) return apiError('INVALID_QUERY', '请先勾选要删除的通知书文件。')
         const res = await this.deps.transport.post(
           'noticeDeleteOaByFids',
-          new URLSearchParams({ Call: 'DeleteOaInfoByFids', fids })
+          new URLSearchParams({ Call: 'DeleteOaInfoByFids', fids, log_pagename: 'NoticeInfo.aspx' })
         )
         if (!res.ok) return res
-        const msgInfo = this.extractClientMessage(res.data, '删除完成，如需重新下载可前往「来文二次下载」。', '删除失败。')
-        return { ok: true, data: { ok: msgInfo.ok, message: msgInfo.message } }
+        if (isSessionExpiredPayload(res.data)) {
+          this.deps.expireSession()
+          return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
+        }
+        const receipt = readClientInfo(isRecord(res.data) ? res.data.ClientInfo : null)
+        if (receipt.ok) {
+          const { Result, Status, Message } = receipt.data
+          if (Result === true && Status !== false) return { ok: true, data: { ok: true, message: str(Message) || '删除完成。' } }
+          const message = str(Message)
+          if (message) return apiError('BUSINESS_ERROR', message)
+        }
+        return apiError('INVALID_RESPONSE', 'EASY 未返回明确的删除回执，请核对待下载列表。')
       }
       case 'fetchTzsList': {
         const taskRes = await this.runCpcPollingTask({
@@ -989,6 +1041,10 @@ export class NoticeClient {
         })
         if (!taskRes.ok) return taskRes
         const polled = taskRes.data.result
+        if (needReplaySync && polled.ok && taskRes.data.terminalPhase === 'background') {
+          polled.replayAnalysis = 'pending'
+          polled.message = 'EASY 已受理，本批通知书仍在后台解析。'
+        }
         if (needReplaySync && polled.ok) {
           emitTaskStatus('downloadTzsList', {
             phase: 'syncing_rows',
@@ -1154,7 +1210,9 @@ export class NoticeClient {
         : typeof body.file_size === 'string' && /^\d+$/.test(body.file_size.trim())
           ? Number(body.file_size.trim())
           : null
-    const downloadUrl = fileGuid ? this.deps.transport.fileDownloadUrl(fileGuid, rawSize) : null
+    // 原站 GetFile 对 0 不传 file_size；显式传 file_size=0 时取件会返回空文件。
+    const fileSize = rawSize !== null && rawSize > 0 ? rawSize : null
+    const downloadUrl = fileGuid ? this.deps.transport.fileDownloadUrl(fileGuid, fileSize) : null
     if (!downloadUrl) {
       return apiError('BUSINESS_ERROR', str(info?.Message) || '原站未返回有效的导出文件地址（可能当前条件下无可导出数据）。')
     }
@@ -1164,7 +1222,7 @@ export class NoticeClient {
         async: false,
         downloadUrl,
         fileGuid,
-        fileSize: rawSize,
+        fileSize,
         message: '原站 Excel 清单已生成，正在通过浏览器下载。'
       }
     }

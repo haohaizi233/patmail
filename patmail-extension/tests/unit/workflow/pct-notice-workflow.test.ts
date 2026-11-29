@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
 import { createDefaultNoticeDownloadQuery, createDefaultNoticeImportQuery } from '../../../src/api/notice-params'
 import type { NoticeInitData } from '../../../src/api/notice-types'
 import { xlsxBytes } from '../../../src/customer/xlsx-table'
@@ -12,6 +13,7 @@ import {
 } from '../../../src/workflow/pct-notice-excel'
 import {
   adaptImportQueryForSystem,
+  createInitialSystemPipelineProgress,
   isPctDownloadRow,
   mergeCpcAccounts,
   partitionImportRows,
@@ -26,7 +28,73 @@ function toBase64(bytes: Uint8Array | ArrayBuffer): string {
   return btoa(binary)
 }
 
+it('reports the failing EASY site and account, and waits for both exports without returning a partial union', async () => {
+  let finishLarge!: (response: ContentResponse) => void
+  const largeResponse = new Promise<ContentResponse>(resolve => { finishLarge = resolve })
+  const logs: string[] = []
+  let settled = false
+  const run = runStep1ExportUnimportedUnion({
+    largeBridge: { request: () => largeResponse },
+    smeBridge: { request: async () => ({
+      type: MessageType.ExportNoticeResult,
+      payload: { ok: false, error: { code: 'BUSINESS_ERROR', message: '接口地址http://127.0.0.1:18383/login/isLogin:无法连接到远程服务器' } }
+    }) },
+    accounts: [{ key: '44287', label: '44287', largeId: 'L', smeId: 'S' }],
+    replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' },
+    onLog: (_, message) => logs.push(message)
+  }).finally(() => { settled = true })
+  const failure = expect(run).rejects.toThrow(/中小客户系统.*44287.*EASY.*18383/)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  try {
+    expect(logs.some(message => message.includes('18383'))).toBe(true)
+    expect(settled).toBe(false)
+  } finally {
+    finishLarge({ type: MessageType.Error, payload: { message: '无可导出数据' } })
+    await failure
+  }
+})
+
 describe('pct-notice-excel', () => {
+  it('does not accept an export with an unspecified missing file as a verified empty list', async () => {
+    await expect(runStep1ExportUnimportedUnion({
+      largeBridge: { request: async () => ({
+        type: MessageType.Error,
+        payload: { message: '原站未返回有效的导出文件地址（可能当前条件下无可导出数据）。' }
+      }) },
+      smeBridge: { request: async () => ({ type: MessageType.Error, payload: { message: '当前条件下没有可导出的数据。' } }) },
+      accounts: [{ key: '44287', label: '44287', largeId: 'L', smeId: 'S' }],
+      replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' }
+    })).rejects.toThrow(/大客户.*未返回有效的导出文件地址/)
+  })
+
+  it('reads EASY workbooks with paired sheet tags', async () => {
+    const writer = new ZipWriter(new Uint8ArrayWriter(), { level: 0, useWebWorkers: false })
+    const xml = {
+      'xl/workbook.xml': '<workbook><sheets><sheet name="sheel" sheetId="1" r:id="rId3"></sheet></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId3" Target="worksheets/sheet1.xml" /></Relationships>',
+      'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>来文名称</t></is></c><c r="B1" t="inlineStr"><is><t>是否导入系统</t></is></c></row></sheetData></worksheet>'
+    }
+    for (const [name, content] of Object.entries(xml)) {
+      await writer.add(name, new Uint8ArrayReader(new TextEncoder().encode(content)))
+    }
+    const bytes = await writer.close()
+    await expect(parseNoticeExportTable(Uint8Array.from(bytes).buffer)).resolves.toEqual([['来文名称', '是否导入系统']])
+  })
+
+  it('recognizes the original title row and rejects a workbook without a reliable import status column', async () => {
+    const original = xlsxBytes([
+      ['二次下载导出清单'],
+      ['来文名称', '发文序列号', '是否导入系统'],
+      ['测试来文', 'XLH001', '未导入']
+    ])
+    const table = await parseNoticeExportTable(original)
+    expect(table[0]).toEqual(['来文名称', '发文序列号', '是否导入系统'])
+    expect(extractUnimportedReplayRecords(table, { system: 'large', accountLabel: '44287' })[0]?.fawenxlh).toBe('XLH001')
+    await expect(parseNoticeExportTable(xlsxBytes([
+      ['来文名称', '发文序列号'], ['测试来文', 'XLH001']
+    ]))).rejects.toThrow('是否导入系统')
+  })
+
   it('parses xlsx, HTML table .xls, and SpreadsheetML XML .xls', async () => {
     const xlsxBuf = xlsxBytes([
       ['来文名称', '发文序列号', '官方发文日', '申请号', '发明创造名称', '账户', '是否导入系统'],
@@ -57,7 +125,7 @@ describe('pct-notice-excel', () => {
 
   it('filters unimported rows and merges dual-system union without duplicates', () => {
     expect(isReplayRowUnimported('未导入')).toBe(true)
-    expect(isReplayRowUnimported('')).toBe(true)
+    expect(isReplayRowUnimported('')).toBe(false)
     expect(isReplayRowUnimported('已导入')).toBe(false)
     expect(isReplayRowUnimported('是')).toBe(false)
 
@@ -93,6 +161,60 @@ describe('pct-notice-excel', () => {
 })
 
 describe('pct-notice-runner', () => {
+  it('waits for a busy queue before retrying, then verifies accepted work before importing', async () => {
+    const calls: string[] = []
+    let submissions = 0
+    const bridge: MessageBridge = { request: async message => {
+      if (message.type === MessageType.SearchNotice) {
+        const tab = message.payload.tab
+        calls.push(tab)
+        const rows = tab === 'replay' ? [{ fid: 'a', fawenxlh: '01' }] : []
+        return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: { tab, rows, total: rows.length, pageIndex: 1, pageSize: 200 } } }
+      }
+      if (message.type !== MessageType.NoticeAction) throw new Error('Unexpected request')
+      if (message.payload.action === 'downloadTzsList') {
+        calls.push('submit')
+        submissions += 1
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+          ok: submissions > 1, message: '二次分析', replayAnalysis: submissions === 1 ? 'busy' : 'pending'
+        } } }
+      }
+      if (message.payload.action !== 'checkReplayAnalysis') throw new Error('Unexpected action')
+      calls.push(message.payload.fids ? 'check rows' : 'check queue')
+      return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, message: '已核验', replayAnalysis: 'idle', statusRows: [{ fid: 'a', status: 'finish' }]
+      } } }
+    } }
+    const result = await runSystemParallelPipeline({
+      mode: 'large', bridge, accounts: [{ key: 'a', label: '44542', largeId: 'a' }], initData: null,
+      replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' },
+      downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done' }, onProgress: () => undefined
+    })
+    expect(calls).toEqual(['replay', 'submit', 'check queue', 'submit', 'check rows', 'import', 'import'])
+    expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
+  })
+
+  it('resumes at import without revisiting download or analysis after those phases were saved', async () => {
+    const calls: string[] = []
+    const outcome = await runSystemParallelPipeline({
+      mode: 'large', accounts: [{ key: 'a', label: 'a', largeId: 'a' }], initData: null,
+      replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' },
+      downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done', step5Status: 'done',
+        deletedPctCount: 1, analyzedReplayCount: 236, logs: ['旧阶段已完成'] },
+      onProgress: () => undefined,
+      bridge: { request: async message => {
+        if (message.type !== MessageType.SearchNotice || message.payload.tab !== 'import') throw new Error('unexpected replay')
+        calls.push(message.payload.tab)
+        return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: { tab: 'import', rows: [], total: 0, pageIndex: 1, pageSize: 200 } } }
+      } }
+    })
+    expect(calls).toEqual(['import', 'import'])
+    expect(outcome).toMatchObject({ deletedPctCount: 1, analyzedReplayCount: 236, step6Status: 'done' })
+    expect(outcome.logs).toContain('旧阶段已完成')
+  })
+
   it('merges CPC accounts by label and adapts import dictionary GUIDs', () => {
     const accounts = mergeCpcAccounts(
       [{ value: 'L1', label: '总部账号' }, { value: 'L2', label: '大客户专属' }],

@@ -1,6 +1,12 @@
 import type { RecoveryTransport } from '../recovery/client'
 import { isRecord } from '../shared/guards'
 
+type WorkflowRecovery<Progress> = {
+  initial: Progress
+  canResume(value: unknown): value is Progress
+  verifyPending?(value: unknown): Promise<Progress | undefined>
+}
+
 /** New workflow writes use this entry point so dispatch always follows a durable intent. */
 export abstract class WorkflowWal<Result, Progress = never> {
   private readonly active = new Set<string>()
@@ -15,7 +21,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
     step: string,
     canDispatch: () => boolean | Promise<boolean>,
     dispatch: (checkpoint: (progress: Progress) => Promise<void>, progress: Progress | undefined) => Promise<Result>,
-    recovery?: { initial: Progress; canResume(value: unknown): value is Progress }
+    recovery?: WorkflowRecovery<Progress>
   ): Promise<Result> {
     if (this.active.has(scope)) throw new Error('该工作流正在执行，请等待当前结果。')
     this.active.add(scope)
@@ -32,7 +38,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
     step: string,
     canDispatch: () => boolean | Promise<boolean>,
     dispatch: (checkpoint: (progress: Progress) => Promise<void>, progress: Progress | undefined) => Promise<Result>,
-    recovery?: { initial: Progress; canResume(value: unknown): value is Progress }
+    recovery?: WorkflowRecovery<Progress>
   ): Promise<Result> {
     const key = { slot: 'workflow-write' as const, scope }
     const head = await this.journal({ ...key, op: 'get' })
@@ -45,7 +51,9 @@ export abstract class WorkflowWal<Result, Progress = never> {
       const resumed = recovery?.canResume(previous.progress) === true
       if (resumed) progress = previous.progress as Progress
       if (previous.state === 'pending' && !resumed) {
-        throw new Error('上次工作流写入结果未确认，已拦截重复执行。请先到 EASY 核对。')
+        const verified = await recovery?.verifyPending?.(previous.progress)
+        if (verified === undefined) throw new Error('上次工作流写入结果未确认，已拦截重复执行。请先到 EASY 核对。')
+        progress = verified
       }
       if (once && previous.state === 'completed') throw new Error('该工作流写入已完成，请刷新状态。')
     }

@@ -277,7 +277,12 @@ export function normalizeNoticeSearchResponse(
       : []
 
   const firstTotal = rows[0]?.TableRowsCount
-  const total = intCount(raw.TableRowsCount ?? raw.total ?? firstTotal, rows.length)
+  const reportedTotal = raw.TableRowsCount ?? raw.total ?? firstTotal
+  const total = intCount(reportedTotal, rows.length)
+  const hasReportedTotal = typeof reportedTotal === 'string' ? /^\d+$/.test(reportedTotal.trim())
+    : typeof reportedTotal === 'number' && Number.isSafeInteger(reportedTotal) && reportedTotal >= 0
+  const confirmedDownloadPage = tab === 'download' && info?.Status === true && info.IsLogin === true &&
+    Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord) && hasReportedTotal
 
   return {
     ok: true,
@@ -286,7 +291,8 @@ export function normalizeNoticeSearchResponse(
       rows,
       total,
       pageIndex,
-      pageSize
+      pageSize,
+      ...(confirmedDownloadPage ? { confirmedDownloadPage: true as const } : {})
     }
   }
 }

@@ -7,6 +7,14 @@ import {
   normalizeUploadProcessDetailList,
   normalizeUploadProcessList
 } from '../../../src/api/notice-normalizer'
+
+it('only marks a download page verifiable when EASY actually reports the rows and total', () => {
+  const ClientInfo = { Status: true, IsLogin: true, Result: false }
+  const page = normalizeNoticeSearchResponse('download', { ClientInfo, TableRows: [], TableRowsCount: '0' }, 1, 200)
+  expect(page).toMatchObject({ ok: true, data: { total: 0, confirmedDownloadPage: true } })
+  const unverified = normalizeNoticeSearchResponse('download', { ClientInfo }, 1, 200)
+  expect(unverified.ok && unverified.data.confirmedDownloadPage).toBeUndefined()
+})
 import { PATENT_CASE_TYPE_ID } from '../../../src/api/notice-params'
 
 describe('notice-normalizer', () => {

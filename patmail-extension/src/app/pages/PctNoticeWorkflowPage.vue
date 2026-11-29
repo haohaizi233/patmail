@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type DirectiveBinding, type ObjectDirective } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import TreeOptionSelect from '../../shell/components/TreeOptionSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
@@ -40,12 +40,23 @@ import {
   type MergedReplayCheckRecord
 } from '../../workflow/pct-notice-excel'
 import {
+  buildPctImportAudit,
+  choosePctImportOwners,
+  narrowPctImportEntries,
+  type PctImportClaim,
+  type PctImportEntry
+} from '../../workflow/pct-notice-import-plan'
+import {
   adaptImportQueryForSystem,
+  buildStep1UnionResult,
   createInitialSystemPipelineProgress,
+  exportReplayUnimportedForSystem,
   mergeCpcAccounts,
   runStep1ExportUnimportedUnion,
   runSystemParallelPipeline,
+  searchPctImportCandidates,
   type PctNoticeStepStatus,
+  type Step1SystemExport,
   type Step1UnionResult,
   type SystemPipelineProgress,
   type UnifiedCpcAccount
@@ -64,6 +75,8 @@ defineEmits<{
 }>()
 
 const STORAGE_KEY = 'patmail.pctNoticeWorkflow.params.v1'
+const DEFAULT_ACCOUNT_KEYS = ['44287', '44542']
+const SYSTEM_MODES = ['large', 'sme'] as const
 
 const largeBridge: MessageBridge = createWorkflowBridge('pct-notice', 'large')
 const smeBridge: MessageBridge = createWorkflowBridge('pct-notice', 'sme')
@@ -77,7 +90,7 @@ const loadingInit = ref(false)
 const initError = ref('')
 
 const syncDownloadDateWithReplay = ref(true)
-const selectedAccountKeys = ref<string[]>([])
+const selectedAccountKeys = ref<string[]>([...DEFAULT_ACCOUNT_KEYS])
 
 const defaultReplay = createDefaultNoticeReplayQuery()
 const replayQuery = reactive<Omit<NoticeReplayQuery, 'account' | 'pageIndex' | 'pageSize'>>({
@@ -117,17 +130,43 @@ type PctBatch = {
   largeRules: CloseRules
   smeRules: CloseRules
   exportDispatched: boolean
+  exports?: Partial<Record<CustomerMode, Step1SystemExport>>
+  importEntries?: PctImportEntry[]
+  importClaims?: PctImportClaim[]
+  importRound1Done?: boolean
   finished?: boolean
-  progress?: { step1Status: PctNoticeStepStatus; step1Detail: string; large: SystemPipelineProgress; sme: SystemPipelineProgress }
+  updatedAt?: number
+  progress?: { step1Status: PctNoticeStepStatus; step1Detail: string; step1Logs?: string[]; error?: string;
+    large: SystemPipelineProgress; sme: SystemPipelineProgress }
 }
+const LOG_LIMIT = 80
 const savedBatch = ref<PctBatch | null>(null)
 const canResumeBatch = computed(() => Boolean(savedBatch.value && !savedBatch.value.finished))
 const starting = ref(false)
 let disposed = false
+let restoredScope: string | null = null
 
 function batchScope(snap: DualSystemStatusSnapshot): string {
   return JSON.stringify(['pct-notice-batch', snap.large.origin, snap.large.operatorId.toLowerCase(),
     snap.sme.origin, snap.sme.operatorId.toLowerCase()])
+}
+
+function exportScope(snap: DualSystemStatusSnapshot): string {
+  return `${batchScope(snap)}:export`
+}
+
+function savedLogs(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((line): line is string => typeof line === 'string').slice(-LOG_LIMIT).map(line => line.slice(0, 500)) : []
+}
+
+function isSavedUnion(value: unknown): value is Step1UnionResult {
+  return isRecord(value) && isRecord(value.large) && isRecord(value.sme) && Array.isArray(value.mergedRows) &&
+    value.mergedRows.every((row: unknown) => isRecord(row) && Array.isArray(row.systems) &&
+      row.systems.every((mode: unknown) => mode === 'large' || mode === 'sme') && Array.isArray(row.accountLabels) &&
+      row.accountLabels.every((label: unknown) => typeof label === 'string') &&
+      ['key', 'noticeName', 'fawenxlh', 'postDate', 'applyNo', 'caseName', 'account', 'importStatus']
+        .every(field => typeof row[field] === 'string') &&
+      (row.crossSystemStatus === undefined || typeof row.crossSystemStatus === 'string'))
 }
 
 function matchesQuery<T extends object>(value: unknown, shape: T): value is T {
@@ -137,6 +176,29 @@ function matchesQuery<T extends object>(value: unknown, shape: T): value is T {
 
 function closeRules(data: NoticeInitData | null): CloseRules {
   return { closeCaseRule: data?.closeCaseRule ?? '1', closeCaseImportNotice: data?.closeCaseImportNotice ?? '0' }
+}
+
+function isSavedSystemExport(value: unknown, mode: CustomerMode): value is Step1SystemExport {
+  const validRecords = (rows: unknown): boolean => Array.isArray(rows) && rows.every((row: unknown) =>
+    isRecord(row) && row.system === mode &&
+    ['accountLabel', 'noticeName', 'fawenxlh', 'postDate', 'applyNo', 'caseName', 'account', 'importStatus']
+      .every(field => typeof row[field] === 'string'))
+  return isRecord(value) && isRecord(value.summary) && typeof value.summary.exportedRows === 'number' &&
+    typeof value.summary.unimportedRows === 'number' && Array.isArray(value.summary.accountResults) &&
+    validRecords(value.records) && (value.auditRecords === undefined ||
+      (validRecords(value.auditRecords) && (value.auditRecords as unknown[]).length === value.summary.exportedRows))
+}
+
+function isSavedImportEntry(value: unknown): value is PctImportEntry {
+  return isRecord(value) && typeof value.key === 'string' && typeof value.serial === 'string' &&
+    Array.isArray(value.fallbacks) && value.fallbacks.every(fallback => typeof fallback === 'string') &&
+    Array.isArray(value.systems) && value.systems.length === 1 && (value.systems[0] === 'large' || value.systems[0] === 'sme')
+}
+
+function isSavedImportClaim(value: unknown): value is PctImportClaim {
+  return isRecord(value) && typeof value.key === 'string' && typeof value.oaId === 'string' &&
+    (value.mode === 'large' || value.mode === 'sme') && (value.round === 1 || value.round === 2) &&
+    (value.action === 'importNotice' || value.action === 'importCloseCase') && typeof value.confirmed === 'boolean'
 }
 
 async function readSavedBatch(snap: DualSystemStatusSnapshot): Promise<PctBatch | null> {
@@ -156,7 +218,25 @@ async function readSavedBatch(snap: DualSystemStatusSnapshot): Promise<PctBatch 
     throw new Error('PCT 批次恢复记录无效，请核对上一次执行。')
   }
   const progress = isRecord(value.progress) ? value.progress : undefined
+  const exports: PctBatch['exports'] = {}
+  if (isRecord(value.exports)) {
+    for (const mode of SYSTEM_MODES) {
+      const saved = value.exports[mode]
+      if (saved === undefined) continue
+      if (!isSavedSystemExport(saved, mode)) throw new Error('PCT 清单恢复记录无效，请核对上一次执行。')
+      exports[mode] = saved
+    }
+  }
+  const entries = value.importEntries
+  const claims = value.importClaims
+  if ((entries !== undefined && (!Array.isArray(entries) || !entries.every(isSavedImportEntry))) ||
+      (claims !== undefined && (!Array.isArray(claims) || !claims.every(isSavedImportClaim) ||
+        !claims.every(claim => entries?.some(entry => entry.key === claim.key && entry.systems[0] === claim.mode))))) {
+    throw new Error('PCT 导入计划恢复记录无效，请核对上一次执行。')
+  }
   return { id: value.id, exportDispatched: value.exportDispatched, accounts: value.accounts,
+    exports, importEntries: entries, importClaims: claims, importRound1Done: value.importRound1Done === true,
+    updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : undefined,
     finished: value.finished === true,
     replay: value.replay, download: value.download, importNotice: value.importNotice,
     smeImportNotice: value.smeImportNotice, largeRules: value.largeRules, smeRules: value.smeRules,
@@ -291,6 +371,10 @@ function selectAllAccounts(): void {
   selectedAccountKeys.value = unifiedAccounts.value.map(a => a.key)
 }
 
+function selectDefaultAccounts(): void {
+  selectedAccountKeys.value = [...DEFAULT_ACCOUNT_KEYS]
+}
+
 function clearAllAccounts(): void {
   selectedAccountKeys.value = []
 }
@@ -322,9 +406,6 @@ async function loadDualInit(force = false): Promise<void> {
         ? `中小客户字典加载失败：${smeRes.payload.message}`
         : '中小客户字典加载失败。'
     }
-    if (selectedAccountKeys.value.length === 0 && unifiedAccounts.value.length > 0) {
-      selectAllAccounts()
-    }
     if (!syncDownloadDateWithReplay.value && !downloadQuery.startTime && largeInit.value?.defaultTzsStartDate) {
       downloadQuery.startTime = largeInit.value.defaultTzsStartDate
     }
@@ -348,14 +429,33 @@ async function silentCheckDualSystems(): Promise<DualSystemStatusSnapshot | null
     dualStatus.value = snap
     if (snap?.allReady) {
       if (scopeChanged || !loadingInit.value) void loadDualInit(false)
-      if (!previous?.allReady || scopeChanged) {
-        savedBatch.value = await readSavedBatch(snap).catch((error: unknown) => {
+      const scope = batchScope(snap)
+      if (restoredScope !== scope) {
+        if (restoredScope !== null) {
+          savedBatch.value = null
+          runError.value = ''
+          restoreBatchProgress(null)
+          restoredScope = null
+        }
+        const batch = await readSavedBatch(snap).catch((error: unknown) => {
           runError.value = error instanceof Error ? error.message : 'PCT 批次账本不可用。'
-          return null
+          return undefined
         })
-        if (!disposed) restoreBatchProgress(savedBatch.value)
+        if (disposed) return null
+        if (batch === undefined) return snap
+        restoredScope = scope
+        savedBatch.value = batch
+        restoreBatchProgress(batch)
+        if (!batch || batch.finished) {
+          const standalone = await recovery.get('workflow-desk', exportScope(snap)).catch(() => null)
+          if (disposed) return null
+          if (!batch || (isRecord(standalone) && typeof standalone.at === 'number' && standalone.at > (batch.updatedAt ?? 0))) {
+            restoreStandaloneExport(standalone)
+          }
+        }
       }
     } else if (scopeChanged) {
+      restoredScope = null
       savedBatch.value = null
       restoreBatchProgress(null)
     }
@@ -377,6 +477,16 @@ const step1Result = ref<Step1UnionResult | null>(null)
 const step1Logs = ref<string[]>([])
 const largeProgress = ref<SystemPipelineProgress>(createInitialSystemPipelineProgress('large'))
 const smeProgress = ref<SystemPipelineProgress>(createInitialSystemPipelineProgress('sme'))
+
+type LogPosition = readonly [active: boolean, length: number, lastLine: string | undefined]
+
+function followLatestLog(element: HTMLElement, { value, oldValue }: DirectiveBinding<LogPosition>): void {
+  if (value[0] && value.some((part, index) => part !== oldValue?.[index])) {
+    element.scrollTop = element.scrollHeight
+  }
+}
+
+const vFollowLog: ObjectDirective<HTMLElement, LogPosition> = { mounted: followLatestLog, updated: followLatestLog }
 let activeController: AbortController | null = null
 let activeRunId: string | null = null
 
@@ -435,8 +545,10 @@ onMounted(() => {
 
 function restoreBatchProgress(batch: PctBatch | null): void {
   const progress = batch?.progress
-  step1Result.value = null
-  step1Logs.value = []
+  const { large, sme } = batch?.exports ?? {}
+  step1Result.value = large && sme ? buildStep1UnionResult(large, sme) : null
+  step1Logs.value = savedLogs(progress?.step1Logs)
+  if (batch || !dualStatus.value?.allReady) runError.value = typeof progress?.error === 'string' ? progress.error : ''
   if (!progress) {
     step1Status.value = 'idle'
     step1Detail.value = batch ? '上次批次已保存；阶段进度不可用，续办前将核验写入回执。' : '等待执行'
@@ -448,6 +560,7 @@ function restoreBatchProgress(batch: PctBatch | null): void {
   step1Detail.value = progress.step1Status === 'running' ? `页面刷新时中断：${progress.step1Detail}` : progress.step1Detail
   const restoreSystem = (saved: SystemPipelineProgress): SystemPipelineProgress => ({
     ...saved,
+    logs: savedLogs(saved.logs),
     step4Status: saved.step4Status === 'running' ? 'paused' : saved.step4Status,
     step5Status: saved.step5Status === 'running' ? 'paused' : saved.step5Status,
     step6Status: saved.step6Status === 'running' ? 'paused' : saved.step6Status,
@@ -459,19 +572,36 @@ function restoreBatchProgress(batch: PctBatch | null): void {
   smeProgress.value = restoreSystem(progress.sme)
 }
 
+function restoreStandaloneExport(value: unknown): void {
+  if (!isRecord(value) || typeof value.detail !== 'string' ||
+      (value.status !== 'done' && value.status !== 'running' && value.status !== 'error')) return
+  step1Status.value = value.status === 'running' ? 'paused' : value.status
+  step1Detail.value = value.status === 'running' ? '独立导出在刷新时中断，可重新发起。' : value.detail
+  step1Logs.value = savedLogs(value.logs)
+  if (isSavedUnion(value.result)) step1Result.value = value.result
+}
+
 function snapshotProgress(): NonNullable<PctBatch['progress']> {
   return { step1Status: step1Status.value, step1Detail: step1Detail.value,
-    large: { ...largeProgress.value, logs: [] }, sme: { ...smeProgress.value, logs: [] } }
+    step1Logs: savedLogs(step1Logs.value), error: runError.value,
+    large: { ...largeProgress.value, logs: savedLogs(largeProgress.value.logs) },
+    sme: { ...smeProgress.value, logs: savedLogs(smeProgress.value.logs) } }
 }
 
 function persistProgress(runId: string, scope: string, batch: PctBatch): void {
   if (activeRunId !== runId) return
-  const next = { ...batch, progress: snapshotProgress() }
+  const next = { ...batch, updatedAt: Date.now(), progress: snapshotProgress() }
   if (JSON.stringify(savedBatch.value?.progress) === JSON.stringify(next.progress)) return
   savedBatch.value = next
   void recovery.put('workflow-desk', scope, next).catch(() => {
     if (activeRunId === runId) runError.value = '阶段进度未能写入恢复账本，刷新后将显示最后一次已保存的进度。'
   })
+}
+
+function saveBatchCheckpoint(scope: string, batch: PctBatch): Promise<void> {
+  const next = { ...batch, updatedAt: Date.now(), progress: snapshotProgress() }
+  savedBatch.value = next
+  return recovery.put('workflow-desk', scope, next)
 }
 
 onBeforeUnmount(() => {
@@ -504,13 +634,19 @@ const parallelStatus = computed<PctNoticeStepStatus>(() => {
   if (stages.includes('running')) return 'running'
   if (stages.includes('error')) return 'error'
   if (stages.includes('paused')) return 'paused'
-  if (channels.every(channel => channel.step6Status === 'done')) return 'done'
+  if (channels.every(channel => channel.step6Status === 'done' || channel.step6Status === 'skipped')) return 'done'
   return 'idle'
 })
 
 const previewRows = computed<MergedReplayCheckRecord[]>(() =>
   step1Result.value ? step1Result.value.mergedRows.slice(0, 200) : []
 )
+const partialExportSummary = computed(() => {
+  const { large, sme } = savedBatch.value?.exports ?? {}
+  if (large && !sme) return `已保存大客户清单，共 ${large.summary.exportedRows} 条，未导入 ${large.summary.unimportedRows} 条。`
+  if (sme && !large) return `已保存中小客户清单，共 ${sme.summary.exportedRows} 条，未导入 ${sme.summary.unimportedRows} 条。`
+  return ''
+})
 
 function downloadUnionExcel(): void {
   if (!step1Result.value) return
@@ -568,14 +704,27 @@ async function runStep1Only(): Promise<void> {
   step1Status.value = 'running'
   step1Detail.value = '正在并行导出双系统来文二次下载清单…'
   step1Logs.value = []
+  step1Result.value = null
+  const saveExport = async (result?: Step1UnionResult): Promise<void> => {
+    try {
+      await recovery.put('workflow-desk', exportScope(snap), { at: Date.now(), status: step1Status.value,
+        detail: step1Detail.value, logs: savedLogs(step1Logs.value), result })
+    } catch {
+      if (!disposed) runError.value ||= '独立导出记录未能保存，刷新后可能需要重新导出。'
+    }
+  }
   try {
+    await saveExport()
+    if (disposed || activeController.signal.aborted) return
     const res = await runStep1ExportUnimportedUnion({
       largeBridge,
       smeBridge,
       accounts: selectedAccounts.value,
       replayQuery: { ...replayQuery },
       onLog: (mode, msg) => {
+        if (disposed) return
         step1Logs.value.push(`[${mode === 'large' ? '大客户' : '中小客户'}] ${msg}`)
+        void saveExport()
       },
       signal: activeController.signal
     })
@@ -583,11 +732,13 @@ async function runStep1Only(): Promise<void> {
     step1Result.value = res
     step1Status.value = 'done'
     step1Detail.value = `大客户未导入 ${res.large.unimportedRows} 条 · 中小客户未导入 ${res.sme.unimportedRows} 条 · 并集 ${res.mergedRows.length} 条`
-    downloadUnionExcel()
+    await saveExport(res)
+    if (!disposed) downloadUnionExcel()
   } catch (error) {
     step1Status.value = 'error'
     runError.value = error instanceof Error ? error.message : '导出未导入并集清单失败。'
     step1Detail.value = runError.value
+    if (!disposed) await saveExport()
   } finally {
     running.value = false
     activeController = null
@@ -637,93 +788,207 @@ async function runFullWorkflow(): Promise<void> {
       smeImportNotice: adaptImportQueryForSystem(importQuery, largeInit.value, smeInit.value),
       largeRules: closeRules(largeInit.value), smeRules: closeRules(smeInit.value), exportDispatched: false
     }
+    if (batch.accounts.some(account => !account.largeId || !account.smeId)) {
+      const configured = new Map(mergeCpcAccounts(largeInit.value?.cpcAccounts ?? [], smeInit.value?.cpcAccounts ?? [])
+        .map(account => [account.key, account]))
+      const accounts = batch.accounts.map(account => ({
+        ...account,
+        largeId: account.largeId || configured.get(account.key)?.largeId,
+        smeId: account.smeId || configured.get(account.key)?.smeId
+      }))
+      if (accounts.some(account => !account.largeId || !account.smeId)) {
+        throw new Error('已选收文账号需要在两套系统均配置，才能执行跨系统核对。')
+      }
+      batch = { ...batch, accounts, exports: {}, exportDispatched: false }
+    }
   } catch (error) {
     runError.value = error instanceof Error ? error.message : 'PCT 批次账本不可用。'
     return
   }
   const confirmed = await confirmDialog({
     title: resuming ? '确认续办上次 PCT 批次？' : '确认执行「pct官文下载上传」全流程？',
-    message: resuming ? `将使用上次确认的条件和 ${batch.accounts.length} 个收文账号续办。已确认的目标会跳过，回执未确认的写操作会停止派发。`
-      : `已勾选 ${batch.accounts.length} 个收文账号，将执行：\n1. 双系统并行导出未导入核对清单并取并集\n2. 双系统并行清理来文下载中 PCT/ 开头官文\n3. 来文二次下载全量分析（含已导入与未导入）\n4. 导入来文两轮全选导入系统`,
+    message: resuming ? `将使用上次确认的条件和 ${batch.accounts.length} 个收文账号续办。已完成的通道会跳过，回执未确认的写操作会停止派发。`
+      : `已勾选 ${batch.accounts.length} 个收文账号。两套清单核对齐备后，才会清理 PCT/ 和全量分析。两边分析完成后，再核对导入状态与归属，按核对结果执行两轮导入。`,
     confirmLabel: resuming ? '续办' : '开始执行',
     cancelLabel: '取消'
   })
   if (!confirmed || disposed || running.value) return
 
   activeController = new AbortController()
+  const { signal } = activeController
   activeRunId = batch.id
   running.value = true
   runError.value = ''
   step1Status.value = 'running'
   step1Detail.value = '正在并行导出双系统来文二次下载清单…'
-  step1Logs.value = []
-  largeProgress.value = createInitialSystemPipelineProgress('large')
-  smeProgress.value = createInitialSystemPipelineProgress('sme')
-  batch = { ...batch, progress: snapshotProgress() }
+  step1Logs.value = savedLogs(batch.progress?.step1Logs)
+  step1Result.value = batch.exports?.large && batch.exports.sme ? buildStep1UnionResult(batch.exports.large, batch.exports.sme) : null
+  const progress = { large: largeProgress, sme: smeProgress }
+  const bridges = { large: largeBridge, sme: smeBridge }
+  const targets = { large: snap.large, sme: snap.sme }
+  const completed = SYSTEM_MODES.filter(mode => batch.progress?.[mode].step6Status === 'done')
+  for (const mode of SYSTEM_MODES) {
+    const cached = batch.progress?.[mode]
+    progress[mode].value = cached ? { ...cached, logs: savedLogs(cached.logs) } : createInitialSystemPipelineProgress(mode)
+  }
+
+  function assertActive(): void {
+    if (activeRunId !== batch.id || signal.aborted) throw new Error('任务已被用户中止。')
+  }
+
+  async function assertSameSessions(): Promise<void> {
+    const current = await checkDualEasySystems()
+    assertActive()
+    if (!current?.allReady || batchScope(current) !== scope || !current.writeSwitchOpen) {
+      throw new Error('EASY 会话或写开关已变化，核对和写入已暂停。')
+    }
+  }
+
+  async function prepareChannel(mode: CustomerMode): Promise<void> {
+    if (batch.exports?.[mode]?.auditRecords) return
+    const exported = await exportReplayUnimportedForSystem(mode, bridges[mode], batch.accounts, batch.replay, message => {
+      if (activeRunId === batch.id) {
+        step1Logs.value.push(`[${mode === 'large' ? '大客户' : '中小客户'}] ${message}`)
+        persistProgress(batch.id, scope, batch)
+      }
+    }, signal)
+    assertActive()
+    batch.exports = { ...batch.exports, [mode]: exported }
+    await saveBatchCheckpoint(scope, batch)
+  }
+
+  const importQueries = { large: batch.importNotice, sme: batch.smeImportNotice }
+
+  async function runChannel(mode: CustomerMode, entries?: readonly PctImportEntry[], round?: 1 | 2): Promise<void> {
+    assertActive()
+    if (completed.includes(mode)) return
+    await runSystemParallelPipeline({
+      mode,
+      bridge: bridges[mode],
+      accounts: batch.accounts,
+      replayQuery: batch.replay,
+      downloadQuery: batch.download,
+      importQuery: importQueries[mode],
+      initData: mode === 'large' ? batch.largeRules : batch.smeRules,
+      walOwner: { runId: batch.id, origin: targets[mode].origin, operatorId: targets[mode].operatorId },
+      onProgress: next => { if (activeRunId === batch.id) { progress[mode].value = next; persistProgress(batch.id, scope, batch) } },
+      resumeProgress: progress[mode].value,
+      prepareOnly: entries === undefined,
+      importRound: round,
+      importPlan: entries && {
+        entries: entries.filter(entry => entry.systems[0] === mode),
+        claims: () => batch.importClaims ?? [],
+        saveClaims: async claims => {
+          assertActive()
+          const updated = new Map((batch.importClaims ?? []).map(claim => [claim.key, claim]))
+          for (const claim of claims) updated.set(claim.key, claim)
+          batch.importClaims = [...updated.values()]
+          await saveBatchCheckpoint(scope, batch)
+        }
+      },
+      saveCompletedPhase: async () => { assertActive(); await saveBatchCheckpoint(scope, batch) },
+      signal
+    })
+    assertActive()
+    await saveBatchCheckpoint(scope, batch)
+  }
+
+  function settledFailures(results: readonly PromiseSettledResult<unknown>[]): string[] {
+    return results.flatMap(result => {
+      if (result.status === 'fulfilled') return []
+      const reason: unknown = result.reason
+      return [reason instanceof Error ? reason.message : 'PCT 通道尚未完成。']
+    })
+  }
 
   let checkpointOpened = false
   try {
-    await recovery.put('workflow-desk', scope, batch)
+    await saveBatchCheckpoint(scope, batch)
     checkpointOpened = true
-    if (activeRunId !== batch.id) return
-    savedBatch.value = batch
-    if (!batch.exportDispatched) {
-      const res = await runStep1ExportUnimportedUnion({
-        largeBridge,
-        smeBridge,
-        accounts: batch.accounts,
-        replayQuery: batch.replay,
-        onLog: (mode, msg) => {
-          if (activeRunId !== batch.id) return
-          step1Logs.value.push(`[${mode === 'large' ? '大客户' : '中小客户'}] ${msg}`)
-        },
-        signal: activeController.signal
-      })
-      if (activeRunId !== batch.id) return
-      step1Result.value = res
-      step1Status.value = 'done'
-      step1Detail.value = `大客户未导入 ${res.large.unimportedRows} 条 · 中小客户未导入 ${res.sme.unimportedRows} 条 · 并集 ${res.mergedRows.length} 条`
-      batch = { ...batch, exportDispatched: true, progress: snapshotProgress() }
-      await recovery.put('workflow-desk', scope, batch)
-      if (activeRunId !== batch.id) return
-      savedBatch.value = batch
-      downloadUnionExcel()
-    } else {
-      step1Status.value = 'skipped'
-      step1Detail.value = '上次批次已启动清单下载，可单独重新导出。'
-      persistProgress(batch.id, scope, batch)
+    assertActive()
+    const exportFailures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(prepareChannel)))
+    assertActive()
+    const { large, sme } = batch.exports ?? {}
+    if (exportFailures.length || !large?.auditRecords || !sme?.auditRecords) {
+      step1Status.value = 'paused'
+      step1Detail.value = '双系统核对清单未齐备。已保存成功的清单，步骤 4–6 等待续办。'
+      for (const mode of SYSTEM_MODES) {
+        if (progress[mode].value.step4Status === 'done') continue
+        progress[mode].value.step4Status = 'paused'
+        progress[mode].value.step4Detail = '等待双系统核对清单。'
+      }
+      throw new Error(exportFailures.join(' ') || step1Detail.value)
     }
+    const audit = buildPctImportAudit([...large.auditRecords, ...sme.auditRecords])
+    await assertSameSessions()
+    const result = buildStep1UnionResult(large, sme)
+    step1Result.value = result
+    step1Status.value = 'done'
+    step1Detail.value = `未导入并集 ${result.mergedRows.length} 条 · 任一系统已导入 ${audit.imported} 条 · 状态或身份待核对 ${audit.uncertain} 条`
+    if (!batch.exportDispatched) {
+      batch.exportDispatched = true
+      try { await saveBatchCheckpoint(scope, batch) } catch (error) { batch.exportDispatched = false; throw error }
+      assertActive()
+      downloadUnionExcel()
+    }
+    const preparationFailures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode))))
+    assertActive()
+    for (const mode of SYSTEM_MODES) {
+      if (completed.includes(mode)) continue
+      progress[mode].value.step6Status = 'paused'
+      progress[mode].value.step6Detail = '等待两套系统完成前置处理。'
+    }
+    await saveBatchCheckpoint(scope, batch)
+    if (preparationFailures.length) throw new Error(preparationFailures.join(' '))
 
-    const results = await Promise.allSettled([
-      runSystemParallelPipeline({
-        mode: 'large',
-        bridge: largeBridge,
-        accounts: batch.accounts,
-        replayQuery: batch.replay,
-        downloadQuery: batch.download,
-        importQuery: batch.importNotice,
-        initData: batch.largeRules,
-        walOwner: { runId: batch.id, origin: snap.large.origin, operatorId: snap.large.operatorId },
-        onProgress: next => { if (activeRunId === batch.id) { largeProgress.value = next; persistProgress(batch.id, scope, batch) } },
-        signal: activeController.signal
-      }),
-      runSystemParallelPipeline({
-        mode: 'sme',
-        bridge: smeBridge,
-        accounts: batch.accounts,
-        replayQuery: batch.replay,
-        downloadQuery: batch.download,
-        importQuery: batch.smeImportNotice,
-        initData: batch.smeRules,
-        walOwner: { runId: batch.id, origin: snap.sme.origin, operatorId: snap.sme.operatorId },
-        onProgress: next => { if (activeRunId === batch.id) { smeProgress.value = next; persistProgress(batch.id, scope, batch) } },
-        signal: activeController.signal
-      })
-    ])
-    if (activeRunId !== batch.id) return
-    const failed = results.find(result => result.status === 'rejected')
-    if (failed) throw failed.reason instanceof Error ? failed.reason : new Error('PCT 批次未全部完成。')
-    const complete = { ...batch, finished: true, progress: snapshotProgress() }
+    async function runImportRound(round: 1 | 2): Promise<void> {
+      const reviewDetail = `正在复核第 ${round} 轮的双系统导入状态与案件归属。`
+      for (const mode of SYSTEM_MODES) {
+        if (!completed.includes(mode) && progress[mode].value.step6Status !== 'done') {
+          progress[mode].value.step6Detail = reviewDetail
+        }
+      }
+      await saveBatchCheckpoint(scope, batch)
+      const readSite = async (mode: CustomerMode) => {
+        const fresh = await exportReplayUnimportedForSystem(mode, bridges[mode], batch.accounts, batch.replay, undefined, signal)
+        if (!fresh.auditRecords) throw new Error('导入前复核缺少原站清单，请续办后重试。')
+        const rows = await searchPctImportCandidates(bridges[mode], importQueries[mode], signal)
+        return { records: fresh.auditRecords, rows }
+      }
+      const [latestLarge, latestSme] = await Promise.allSettled([readSite('large'), readSite('sme')])
+      assertActive()
+      if (latestLarge.status === 'rejected' || latestSme.status === 'rejected') {
+        throw new Error(settledFailures([latestLarge, latestSme]).join(' '))
+      }
+      const freshAudit = buildPctImportAudit([...latestLarge.value.records, ...latestSme.value.records])
+      await assertSameSessions()
+      const checked = narrowPctImportEntries(audit.entries, freshAudit.entries)
+      const eligible = choosePctImportOwners(checked, { large: latestLarge.value.rows, sme: latestSme.value.rows })
+      const owners = new Map((batch.importEntries ?? []).map(entry => [entry.key, entry]))
+      const claims = batch.importClaims ?? []
+      const confirmed = new Set(claims.filter(claim => claim.confirmed).map(claim => claim.key))
+      const assigned = eligible.filter(entry => !confirmed.has(entry.key) &&
+        (!owners.has(entry.key) || owners.get(entry.key)?.systems[0] === entry.systems[0]))
+      const assignedKeys = new Set(assigned.map(entry => entry.key))
+      if (claims.some(claim => !claim.confirmed && !assignedKeys.has(claim.key))) {
+        throw new Error('上次导入仍有回执待核验，最新清单无法确认原目标。请在 EASY 核对该批回执后续办。')
+      }
+      for (const entry of assigned) owners.set(entry.key, entry)
+      batch.importEntries = [...owners.values()]
+      const held = checked.filter(entry => !confirmed.has(entry.key)).length - assigned.length
+      step1Logs.value.push(`第 ${round} 轮导入前复核：大客户分配 ${assigned.filter(entry => entry.systems[0] === 'large').length} 条，中小客户分配 ${assigned.filter(entry => entry.systems[0] === 'sme').length} 条。当前无唯一可写目标 ${held} 条。`)
+      await saveBatchCheckpoint(scope, batch)
+      const failures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode, assigned, round))))
+      assertActive()
+      if (failures.length) throw new Error(failures.join(' '))
+    }
+    if (!batch.importRound1Done) {
+      await runImportRound(1)
+      batch.importRound1Done = true
+      await saveBatchCheckpoint(scope, batch)
+    }
+    await runImportRound(2)
+    const complete = { ...batch, finished: true, updatedAt: Date.now(), progress: snapshotProgress() }
     await recovery.put('workflow-desk', scope, complete)
     if (activeRunId === batch.id) savedBatch.value = complete
   } catch (error) {
@@ -733,7 +998,17 @@ async function runFullWorkflow(): Promise<void> {
       step1Detail.value = error instanceof Error ? error.message : '并集清单导出失败。'
     }
     runError.value = error instanceof Error ? error.message : '工作流执行失败。'
-    if (checkpointOpened) persistProgress(batch.id, scope, batch)
+    for (const mode of SYSTEM_MODES) {
+      const channel = progress[mode].value
+      if (channel.step6Status === 'paused' && channel.step6Detail.startsWith('正在复核')) {
+        channel.step6Detail = '双系统导入复核未完成，等待续办。'
+      }
+    }
+    if (checkpointOpened) {
+      await saveBatchCheckpoint(scope, batch).catch(() => {
+        if (!disposed) runError.value += ' 最新进度未能保存，刷新后会恢复至最后一次已保存的检查点。'
+      })
+    }
   } finally {
     if (activeRunId === batch.id) {
       running.value = false
@@ -809,11 +1084,11 @@ function abortExecution(): void {
           <button type="button" class="ghost tiny" :disabled="!precheckOk || loadingInit || running" @click="loadDualInit(true)">
             {{ loadingInit ? '加载中…' : '刷新账号与字典' }}
           </button>
+          <button type="button" class="ghost tiny" :disabled="unifiedAccounts.length === 0 || running" @click="selectDefaultAccounts">默认勾选</button>
           <button type="button" class="ghost tiny" :disabled="unifiedAccounts.length === 0 || running" @click="selectAllAccounts">全选</button>
-          <button type="button" class="ghost tiny" :disabled="selectedAccountKeys.length === 0 || running" @click="clearAllAccounts">清空</button>
+          <button type="button" class="ghost tiny" :disabled="selectedAccounts.length === 0 || running" @click="clearAllAccounts">清空</button>
         </div>
       </div>
-      <p class="hint">原站为单选下拉框，此处已改为勾选框，运行时将依次遍历所有勾选的收文账号。</p>
       <div v-if="unifiedAccounts.length > 0" class="account-checks">
         <label v-for="acc in unifiedAccounts" :key="acc.key" class="account-chip">
           <input
@@ -909,151 +1184,166 @@ function abortExecution(): void {
       </div>
     </section>
 
-    <section class="card params-card">
-      <div class="section-head">
-        <h3>「导入来文」查询条件（步骤 6 两轮导入）</h3>
+    <section class="card params-card import-card" aria-labelledby="pct-import-heading">
+      <div class="section-head import-head">
+        <h3 id="pct-import-heading">「导入来文」查询条件（步骤 6 两轮导入）</h3>
+        <span class="import-status">处理状态 <strong>未处理</strong></span>
       </div>
-      <div class="form-grid">
-        <label class="field">
-          <span>处理状态</span>
-          <input value="未处理" type="text" readonly />
-        </label>
-        <label class="field">
-          <span>官方发文日</span>
-          <div class="date-pair">
-            <WDatePicker v-model="importQuery.post_date_s" :max="importQuery.post_date_e" placeholder="开始日期" />
-            <span>到</span>
-            <WDatePicker v-model="importQuery.post_date_e" :min="importQuery.post_date_s" placeholder="结束日期" />
-          </div>
-        </label>
-        <label class="field">
-          <span>下载日期</span>
-          <div class="date-pair">
-            <WDatePicker v-model="importQuery.xiazairq_s" :max="importQuery.xiazairq_e" placeholder="开始日期" />
-            <span>到</span>
-            <WDatePicker v-model="importQuery.xiazairq_e" :min="importQuery.xiazairq_s" placeholder="结束日期" />
-          </div>
-        </label>
-        <label class="field">
-          <span>来文分析日期</span>
-          <div class="date-pair">
-            <WDatePicker v-model="importQuery.update_time_s" :max="importQuery.update_time_e" placeholder="开始日期" />
-            <span>到</span>
-            <WDatePicker v-model="importQuery.update_time_e" :min="importQuery.update_time_s" placeholder="结束日期" />
-          </div>
-        </label>
-        <label class="field">
-          <span>申请类型</span>
-          <ThemeSelect
-            :model-value="importQuery.apply_type"
-            :options="applyTypeOptions"
-            :disabled="running"
-            @update:model-value="importQuery.apply_type = String($event)"
-          />
-        </label>
-        <label class="field">
-          <span>来文类型</span>
-          <TreeOptionSelect
-            :model-value="importQuery.filedesc"
-            :options="fileTypeTreeOptions"
-            :status="treeStatus(fileTypeTreeOptions)"
-            empty-text="选择来文类型"
-            @update:model-value="importQuery.filedesc = $event"
-          />
-        </label>
-        <label class="field">
-          <span>申请号</span>
-          <textarea v-model="importQuery.app_no" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
-        </label>
-        <div class="field">
-          <label class="import-field-label" for="pct-import-case-volume">我方文号</label>
-          <div class="textarea-wrap">
+      <div class="import-group">
+        <h4>文号</h4>
+        <div class="import-grid import-identifiers">
+          <div class="field">
+            <div class="import-field-heading">
+              <label class="import-field-label" for="pct-import-case-volume">我方文号</label>
+              <label class="import-check">
+                <input v-model="importQuery.is_fuzzy_query_case_volume" type="checkbox" :disabled="running" />
+                <span>模糊查询</span>
+              </label>
+            </div>
             <textarea id="pct-import-case-volume" v-model="importQuery.case_volume" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
-            <label class="import-check">
-              <input v-model="importQuery.is_fuzzy_query_case_volume" type="checkbox" :disabled="running" />
-              <span>模糊查询</span>
-            </label>
           </div>
-        </div>
-        <label class="field">
-          <span>客户名称</span>
-          <input v-model="importQuery.customer_name" type="text" placeholder="请输入客户名称" :disabled="running" />
-        </label>
-        <label class="field">
-          <span>客户代码</span>
-          <input v-model="importQuery.customer_code" type="text" placeholder="请输入客户代码" :disabled="running" />
-        </label>
-        <label class="field">
-          <span>申请人</span>
-          <input v-model="importQuery.applicant_name" type="text" placeholder="请输入申请人" :disabled="running" />
-        </label>
-        <label class="field">
-          <span>第一申请人行政区划</span>
-          <input v-model="importQuery.app_area_name" type="text" placeholder="例如：广东省深圳市" :disabled="running" />
-        </label>
-        <label class="field">
-          <span>代理机构</span>
-          <ThemeSelect :model-value="importQuery.agency_id" :options="agencyOptions" @update:model-value="importQuery.agency_id = String($event)" />
-        </label>
-        <label class="field">
-          <span>案件流向</span>
-          <TreeOptionSelect :model-value="importQuery.flow_direction" :options="directionTreeOptions" :status="treeStatus(directionTreeOptions)" empty-text="选择案件流向" @update:model-value="importQuery.flow_direction = $event" />
-        </label>
-        <label class="field">
-          <span>分析人员</span>
-          <TreeOptionSelect :model-value="importQuery.assayer" :options="userTreeOptions" :status="treeStatus(userTreeOptions)" empty-text="选择分析人员" @update:model-value="importQuery.assayer = $event" />
-        </label>
-        <label class="field">
-          <span>业务助理</span>
-          <TreeOptionSelect :model-value="importQuery.sales_help" :options="userTreeOptions" :status="treeStatus(userTreeOptions)" empty-text="选择业务助理" @update:model-value="importQuery.sales_help = $event" />
-        </label>
-        <label class="field">
-          <span>所属分部</span>
-          <TreeOptionSelect :model-value="importQuery.branch_dept_id" :options="branchTreeOptions" :status="treeStatus(branchTreeOptions)" empty-text="选择所属分部" @update:model-value="importQuery.branch_dept_id = $event" />
-        </label>
-        <label class="field">
-          <span>专利标签</span>
-          <TreeOptionSelect :model-value="importQuery.apply_tags_id" :options="tagTreeOptions" :status="treeStatus(tagTreeOptions)" empty-text="选择专利标签" @update:model-value="importQuery.apply_tags_id = $event" />
-        </label>
-        <label class="field">
-          <span>客户国家(地区)</span>
-          <TreeOptionSelect :model-value="importQuery.customer_country" :options="countryTreeOptions" :status="treeStatus(countryTreeOptions)" empty-text="选择国家(地区)" @update:model-value="importQuery.customer_country = $event" />
-        </label>
-        <label class="field">
-          <span>外部案源人</span>
-          <input v-model="importQuery.introducer" type="text" placeholder="请输入外部案源人" :disabled="running" />
-        </label>
-        <label class="field">
-          <span>优先审查</span>
-          <ThemeSelect :model-value="importQuery.is_speed_checkd" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.is_speed_checkd = String($event) as '' | '1' | '0'" />
-        </label>
-        <label class="field">
-          <span>预审案件</span>
-          <ThemeSelect :model-value="importQuery.hearing_the_case" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.hearing_the_case = String($event) as '' | '1' | '0'" />
-        </label>
-        <label class="field">
-          <span>案件中是否导入</span>
-          <ThemeSelect :model-value="importQuery.files_is_case" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.files_is_case = String($event) as '' | '1' | '0'" />
-        </label>
-        <label class="field">
-          <span>排序栏位</span>
-          <ThemeSelect :model-value="importQuery.orderby" :options="[...NOTICE_ORDERBY_OPTIONS]" @update:model-value="importQuery.orderby = String($event) as NoticeImportQuery['orderby']" />
-        </label>
-        <div class="field">
-          <span>分析时间（时分秒）</span>
-          <div class="date-pair import-time-pair">
-            <input v-model="importQuery.update_time_shmm" type="text" aria-label="分析开始时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
-            <span>到</span>
-            <input v-model="importQuery.update_time_ehmm" type="text" aria-label="分析结束时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
-          </div>
-        </div>
-        <div class="field">
-          <span>接口接收</span>
-          <label class="import-check">
-            <input v-model="importQuery.is_hz_interfice" type="checkbox" :disabled="running" />
-            <span>光华导入官文</span>
+          <label class="field">
+            <span>申请号</span>
+            <textarea v-model="importQuery.app_no" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
           </label>
         </div>
+      </div>
+      <div class="import-group">
+        <h4>日期与时间</h4>
+        <div class="import-grid import-dates">
+          <label class="field">
+            <span>官方发文日</span>
+            <div class="date-pair">
+              <WDatePicker v-model="importQuery.post_date_s" :max="importQuery.post_date_e" placeholder="开始日期" />
+              <span>到</span>
+              <WDatePicker v-model="importQuery.post_date_e" :min="importQuery.post_date_s" placeholder="结束日期" />
+            </div>
+          </label>
+          <label class="field">
+            <span>下载日期</span>
+            <div class="date-pair">
+              <WDatePicker v-model="importQuery.xiazairq_s" :max="importQuery.xiazairq_e" placeholder="开始日期" />
+              <span>到</span>
+              <WDatePicker v-model="importQuery.xiazairq_e" :min="importQuery.xiazairq_s" placeholder="结束日期" />
+            </div>
+          </label>
+          <label class="field">
+            <span>来文分析日期</span>
+            <div class="date-pair">
+              <WDatePicker v-model="importQuery.update_time_s" :max="importQuery.update_time_e" placeholder="开始日期" />
+              <span>到</span>
+              <WDatePicker v-model="importQuery.update_time_e" :min="importQuery.update_time_s" placeholder="结束日期" />
+            </div>
+          </label>
+          <div class="field">
+            <span>分析时间（时分秒）</span>
+            <div class="date-pair import-time-pair">
+              <input v-model="importQuery.update_time_shmm" type="text" aria-label="分析开始时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
+              <span>到</span>
+              <input v-model="importQuery.update_time_ehmm" type="text" aria-label="分析结束时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="import-group">
+        <h4>来文与案件</h4>
+        <div class="import-grid import-case">
+          <label class="field">
+            <span>来文类型</span>
+            <TreeOptionSelect
+              :model-value="importQuery.filedesc"
+              :options="fileTypeTreeOptions"
+              :status="treeStatus(fileTypeTreeOptions)"
+              empty-text="选择来文类型"
+              @update:model-value="importQuery.filedesc = $event"
+            />
+          </label>
+          <label class="field">
+            <span>申请类型</span>
+            <ThemeSelect
+              :model-value="importQuery.apply_type"
+              :options="applyTypeOptions"
+              :disabled="running"
+              @update:model-value="importQuery.apply_type = String($event)"
+            />
+          </label>
+          <label class="field">
+            <span>案件流向</span>
+            <TreeOptionSelect :model-value="importQuery.flow_direction" :options="directionTreeOptions" :status="treeStatus(directionTreeOptions)" empty-text="选择案件流向" @update:model-value="importQuery.flow_direction = $event" />
+          </label>
+          <label class="field">
+            <span>专利标签</span>
+            <TreeOptionSelect :model-value="importQuery.apply_tags_id" :options="tagTreeOptions" :status="treeStatus(tagTreeOptions)" empty-text="暂无专利标签选项" @update:model-value="importQuery.apply_tags_id = $event" />
+          </label>
+          <label class="field">
+            <span>优先审查</span>
+            <ThemeSelect :model-value="importQuery.is_speed_checkd" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.is_speed_checkd = String($event) as '' | '1' | '0'" />
+          </label>
+          <label class="field">
+            <span>预审案件</span>
+            <ThemeSelect :model-value="importQuery.hearing_the_case" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.hearing_the_case = String($event) as '' | '1' | '0'" />
+          </label>
+          <label class="field">
+            <span>案件中是否导入</span>
+            <ThemeSelect :model-value="importQuery.files_is_case" :options="[...NOTICE_YES_NO_OPTIONS]" @update:model-value="importQuery.files_is_case = String($event) as '' | '1' | '0'" />
+          </label>
+          <label class="field">
+            <span>排序栏位</span>
+            <ThemeSelect :model-value="importQuery.orderby" :options="[...NOTICE_ORDERBY_OPTIONS]" @update:model-value="importQuery.orderby = String($event) as NoticeImportQuery['orderby']" />
+          </label>
+        </div>
+      </div>
+      <div class="import-group">
+        <h4>客户与经办</h4>
+        <div class="import-grid import-people">
+          <label class="field">
+            <span>客户名称</span>
+            <input v-model="importQuery.customer_name" type="text" placeholder="请输入客户名称" :disabled="running" />
+          </label>
+          <label class="field">
+            <span>客户代码</span>
+            <input v-model="importQuery.customer_code" type="text" placeholder="请输入客户代码" :disabled="running" />
+          </label>
+          <label class="field">
+            <span>客户国家(地区)</span>
+            <TreeOptionSelect :model-value="importQuery.customer_country" :options="countryTreeOptions" :status="treeStatus(countryTreeOptions)" empty-text="选择国家(地区)" @update:model-value="importQuery.customer_country = $event" />
+          </label>
+          <label class="field">
+            <span>申请人</span>
+            <input v-model="importQuery.applicant_name" type="text" placeholder="请输入申请人" :disabled="running" />
+          </label>
+          <label class="field">
+            <span>第一申请人行政区划</span>
+            <input v-model="importQuery.app_area_name" type="text" placeholder="例如：广东省深圳市" :disabled="running" />
+          </label>
+          <label class="field">
+            <span>外部案源人</span>
+            <input v-model="importQuery.introducer" type="text" placeholder="请输入外部案源人" :disabled="running" />
+          </label>
+          <label class="field">
+            <span>代理机构</span>
+            <ThemeSelect :model-value="importQuery.agency_id" :options="agencyOptions" @update:model-value="importQuery.agency_id = String($event)" />
+          </label>
+          <label class="field">
+            <span>所属分部</span>
+            <TreeOptionSelect :model-value="importQuery.branch_dept_id" :options="branchTreeOptions" :status="treeStatus(branchTreeOptions)" empty-text="选择所属分部" @update:model-value="importQuery.branch_dept_id = $event" />
+          </label>
+          <label class="field">
+            <span>业务助理</span>
+            <TreeOptionSelect :model-value="importQuery.sales_help" :options="userTreeOptions" :status="treeStatus(userTreeOptions)" empty-text="选择业务助理" @update:model-value="importQuery.sales_help = $event" />
+          </label>
+          <label class="field">
+            <span>分析人员</span>
+            <TreeOptionSelect :model-value="importQuery.assayer" :options="userTreeOptions" :status="treeStatus(userTreeOptions)" empty-text="选择分析人员" @update:model-value="importQuery.assayer = $event" />
+          </label>
+        </div>
+      </div>
+      <div class="import-options">
+        <span class="import-field-label">接口接收</span>
+        <label class="import-check">
+          <input v-model="importQuery.is_hz_interfice" type="checkbox" :disabled="running" />
+          <span>光华导入官文</span>
+        </label>
       </div>
     </section>
 
@@ -1082,7 +1372,9 @@ function abortExecution(): void {
         </div>
       </div>
       <p class="hint">{{ step1Detail }}</p>
-      <div v-if="step1Logs.length" class="log-box">
+      <p v-if="partialExportSummary" class="hint">{{ partialExportSummary }}</p>
+      <p v-if="!precheckOk && !running" class="hint">确认两套 EASY 会话后自动恢复本批次的清单和进度。</p>
+      <div v-if="step1Logs.length" v-follow-log="[isActive, step1Logs.length, step1Logs.at(-1)]" class="log-box" role="region" aria-label="清单导出记录" tabindex="0">
         <div v-for="(line, idx) in step1Logs" :key="idx" class="log-line">{{ line }}</div>
       </div>
       <div v-if="previewRows.length" class="preview-table-wrap">
@@ -1096,7 +1388,8 @@ function abortExecution(): void {
               <th>官方发文日</th>
               <th>申请号</th>
               <th>发明创造名称</th>
-              <th>是否导入系统</th>
+              <th>来源系统导入状态</th>
+              <th>双系统核对</th>
             </tr>
           </thead>
           <tbody>
@@ -1109,6 +1402,7 @@ function abortExecution(): void {
               <td>{{ row.applyNo }}</td>
               <td>{{ row.caseName }}</td>
               <td>{{ row.importStatus }}</td>
+              <td>{{ row.crossSystemStatus ?? '未核对' }}</td>
             </tr>
           </tbody>
         </table>
@@ -1139,7 +1433,7 @@ function abortExecution(): void {
             <span class="step-badge" :class="prog.step6Status">{{ statusBadgeLabel(prog.step6Status) }}</span>
             <small>{{ prog.step6Detail }}</small>
           </div>
-          <div v-if="prog.logs.length" class="log-box">
+          <div v-if="prog.logs.length" v-follow-log="[isActive, prog.logs.length, prog.logs.at(-1)]" class="log-box" role="region" :aria-label="prog.mode === 'large' ? '大客户运行记录' : '中小客户运行记录'" tabindex="0">
             <div v-for="(line, idx) in prog.logs" :key="idx" class="log-line">{{ line }}</div>
           </div>
         </section>
@@ -1171,10 +1465,44 @@ function abortExecution(): void {
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .field > span, .import-field-label { font-weight: 600; color: var(--ink-2, #334155); }
 .date-pair { display: flex; align-items: center; gap: 6px; }
-.import-time-pair input { flex: 1; min-width: 0; }
+.import-card { container: pct-import / inline-size; }
+.import-head { padding-bottom: 14px; }
+.import-head h3 { margin: 0; }
+.import-status { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 999px; background: var(--surface-soft, #f8fafc); color: var(--ink-3, #64748b); font-size: 12px; }
+.import-status strong { color: var(--ink-2, #334155); }
+.import-group, .import-options { border-top: 1px solid var(--line, #e2e8f0); padding-top: 14px; }
+.import-group + .import-group, .import-options { margin-top: 16px; }
+.import-group h4 { margin: 0 0 10px; font-size: 13px; color: var(--ink, #1e293b); }
+.import-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px 14px; }
+.import-grid .field { min-width: 0; }
+.import-grid .field > span, .import-field-heading { min-height: 18px; }
+.import-field-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.import-identifiers textarea { min-height: 60px; resize: vertical; }
+.import-grid input[type="text"], .import-dates :deep(.w-date-picker > input) { min-height: 36px; }
+.import-grid input[type="text"] { padding: 0 10px; }
+.import-dates .date-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+.import-dates .date-pair > span:not(.w-date-picker) { color: var(--ink-3, #64748b); }
+.import-dates :deep(.w-date-picker), .import-time-pair input { width: 100%; min-width: 0; }
+.import-time-pair input { font-variant-numeric: tabular-nums; }
+.import-grid :deep(.theme-select-status) { display: flex; align-items: center; min-height: 36px; padding: 0 10px; border: 1px solid var(--line, #e2e8f0); border-radius: 10px; color: var(--ink-3, #64748b); background: var(--surface-soft, #f8fafc); }
+.import-options { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 13px; }
 .import-check { display: flex; align-items: center; gap: 6px; align-self: flex-start; }
 .import-check input { width: auto; margin: 0; }
-.textarea-wrap { display: flex; flex-direction: column; gap: 6px; }
+@container pct-import (min-width: 460px) {
+  .import-identifiers, .import-case, .import-people { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container pct-import (min-width: 700px) {
+  .import-dates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container pct-import (min-width: 880px) {
+  .import-case { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container pct-import (min-width: 1100px) {
+  .import-people { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+@container pct-import (min-width: 1380px) {
+  .import-dates { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .action-bar { display: flex; flex-direction: column; gap: 8px; }
 .action-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 .dual-progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; margin-top: 12px; }
@@ -1188,8 +1516,11 @@ function abortExecution(): void {
 .step-badge.done { background: #dcfce7; color: #15803d; }
 .step-badge.error { background: #fee2e2; color: #b91c1c; }
 .step-badge.paused { background: #fef3c7; color: #92400e; }
-.log-box { margin-top: 10px; max-height: 180px; overflow-y: auto; background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px; font-size: 12px; font-family: ui-monospace, monospace; }
-.log-line { line-height: 1.5; }
+.log-box { margin-top: 10px; max-height: 180px; overflow-y: auto; scrollbar-color: #edbbd3 transparent; border: 1px solid #f2d6e5; border-radius: 12px; padding: 6px 12px; background: linear-gradient(145deg, #fff5fa, #fffafd); color: #55334b; font-size: 12px; }
+.log-box:focus-visible { outline: 2px solid var(--pink, #d94d8a); outline-offset: 2px; }
+.log-line { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; line-height: 1.55; overflow-wrap: anywhere; }
+.log-line::before { content: ''; flex: 0 0 5px; height: 5px; align-self: flex-start; margin-top: 7px; border-radius: 50%; background: #dd83aa; }
+.log-line + .log-line { border-top: 1px dashed #f3dce9; }
 .preview-table-wrap { margin-top: 12px; max-height: 320px; overflow: auto; }
 .hint.warn { color: #b91c1c; }
 </style>

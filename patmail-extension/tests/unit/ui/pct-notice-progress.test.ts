@@ -18,6 +18,47 @@ vi.mock('../../../src/recovery/client', () => ({
   createRecoveryClient: () => ({ get: read, put })
 }))
 
+it('restores the two default receipt accounts on demand and keeps a cleared selection on refresh', async () => {
+  vi.stubGlobal('localStorage', { getItem: vi.fn(() => null), setItem: vi.fn() })
+  const large = { origin: 'https://large.test', operatorId: 'large-user', ready: true }
+  const sme = { origin: 'https://sme.test', operatorId: 'sme-user', ready: true }
+  checkSystems.mockResolvedValue({ allReady: true, writeSwitchOpen: true, large, sme })
+  request.mockClear()
+  request.mockResolvedValue({ type: 'LOAD_NOTICE_INIT_RESULT', payload: { ok: true, data: {
+    cpcAccounts: ['44287', '44542', '44287_分部'].map((label, index) => ({ label, value: String(index + 1) }))
+  } } })
+  read.mockResolvedValue(null)
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(PctNoticeWorkflowPage)
+  app.directive('hint', {})
+  app.mount(root)
+  const checkedAccounts = () => [...root.querySelectorAll('.account-chip input:checked')]
+    .map(input => input.closest('label')?.querySelector('span')?.textContent)
+  const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+  try {
+    await vi.waitFor(() => expect(root.querySelectorAll('.account-chip')).toHaveLength(3))
+    expect(checkedAccounts()).toEqual(['44287', '44542'])
+    button('清空')?.click()
+    await nextTick()
+    button('刷新账号与字典')?.click()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(4))
+    await vi.waitFor(() => expect(button('刷新账号与字典')?.disabled).toBe(false))
+    expect(checkedAccounts()).toEqual([])
+    button('全选')?.click()
+    await nextTick()
+    expect(checkedAccounts()).toHaveLength(3)
+    expect(button('默认勾选')).toBeDefined()
+    button('默认勾选')?.click()
+    await nextTick()
+    expect(checkedAccounts()).toEqual(['44287', '44542'])
+    expect(root.textContent).not.toContain('默认勾选 44287 和 44542')
+  } finally {
+    app.unmount()
+    root.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('shows every import criterion without expanding the form', () => {
   checkSystems.mockClear()
   const root = document.body.appendChild(document.createElement('div'))
@@ -33,7 +74,7 @@ it('shows every import criterion without expanding the form', () => {
       '外部案源人', '代理机构', '案件流向', '分析人员', '所属分部', '官方发文日', '下载日期',
       '来文分析日期', '专利标签', '预审案件', '案件中是否导入', '分析时间（时分秒）', '接口接收'
     ]) expect(form.textContent).toContain(label)
-    expect(form.querySelector('input[readonly]')).toHaveProperty('value', '未处理')
+    expect(form.querySelector('.import-status')?.textContent).toContain('处理状态 未处理')
     expect(form.textContent).not.toContain('展开更多条件')
   } finally {
     app.unmount()

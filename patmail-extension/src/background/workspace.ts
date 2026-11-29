@@ -24,7 +24,9 @@ import { isWriteSwitchOpen } from '../settings/write-switch'
 import { createLimitMailWriteGuard } from './limit-mail-write-guard'
 import { dispatchRecoveryRequest } from './recovery'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
-import { pctNoticeWal } from './pct-notice-write'
+import { pctNoticeWal, verifyPctNoticeDeletion } from './pct-notice-write'
+import { replayRowsComplete } from '../shared/notice-status'
+import { isRecord } from '../shared/guards'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
 
 const mailJournal = createRecoveryClient(dispatchRecoveryRequest)
@@ -435,7 +437,18 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
             throw new Error('PCT 批次对应的 EASY 账号已变化，写操作没有发送。')
           }
           response = await pctNoticeWal.runAction(message.payload, tag, sameAccount,
-            payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }))
+            payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }),
+            ids => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })),
+            async ids => {
+              if (!await sameAccount()) return false
+              const receipt = await host.sendToTab(target.tabId, {
+                type: MessageType.NoticeAction, payload: { action: 'checkReplayAnalysis', fids: [...ids] }
+              })
+              return isMessage(receipt) && receipt.type === MessageType.NoticeActionResult && receipt.payload.ok &&
+                isRecord(receipt.payload.data) && receipt.payload.data.replayAnalysis === 'idle' &&
+                replayRowsComplete(ids, receipt.payload.data.statusRows) && await sameAccount()
+            })
         } else {
           response = await runWorkflowWrite(write, { easyOrigin: account.origin, operatorId: account.operatorId }, sameAccount, send)
         }
