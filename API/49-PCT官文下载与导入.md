@@ -4,7 +4,7 @@
 
 主要 Handler 为 `POST /AjaxServers/FilingApiAction.ashx` 和 `POST /AjaxServers/Notice.ashx`，页面为 `Forms/Patent/NoticeInfo.aspx`。HTTP 示例逐行展示表单字段，实际使用 `application/x-www-form-urlencoded; charset=UTF-8`；示例 ID 为虚构值。公共字段见 [00-通用约定.md](00-通用约定.md)。
 
-## 第一步 导出并生成未导入核对清单
+## 步骤 2 导出并生成未导入核对清单
 
 ```mermaid
 sequenceDiagram
@@ -36,7 +36,7 @@ sequenceDiagram
 4. `async=true` 或缺少 `fileBase64` 时不能自动合并。原站提示异步生成时可缩小日期范围再执行。当前工作流把「无可导出数据」或「未返回有效的导出文件地址」类错误记为该账号 0 条；取件 HTTP 异常或格式错误会中止本次并集生成。
 5. 从原站表格识别「是否导入系统」列并筛出未导入行。当前解析器遇到缺少状态列的表格时，会把非空行按未导入纳入。并集优先按发文序列号去重，序列号为空时按「申请号、来文名称、发文日」去重。页面生成一份并集 XLSX，并最多预览 200 行。
 
-第一步可单独执行，写开关可保持关闭。全流程在触发浏览器下载前先保存 `exportDispatched`，续办时跳过该次自动下载。这个字段表示下载动作已进入派发阶段，用户仍可通过单独导出取得新文件。[导出解析与去重](../patmail-extension/src/workflow/pct-notice-excel.ts) · [内联文件响应](../patmail-extension/src/content/index.ts)
+步骤 2 可单独执行，写开关可保持关闭。全流程在触发浏览器下载前先保存 `exportDispatched`，续办时跳过该次自动下载。这个字段表示下载动作已进入派发阶段，用户仍可通过单独导出取得新文件。[导出解析与去重](../patmail-extension/src/workflow/pct-notice-excel.ts) · [内联文件响应](../patmail-extension/src/content/index.ts)
 
 ## FilingApiAction.ashx ExportExcelTwoTzsList
 
@@ -369,7 +369,7 @@ log_pagename=NoticeInfo.aspx
 | `WORKSPACE` 的 `openDualLogin` | 传入 `mode: 'large' \| 'sme'`，打开或聚焦对应原站登录页 |
 | `LOAD_NOTICE_INIT` → `LOAD_NOTICE_INIT_RESULT` | 无业务参数，分别发送到两套系统。使用 `data.cpcAccounts`、来文字典、`closeCaseRule` 和 `closeCaseImportNotice`。账号字典原站来源为 `FilingApiAction.ashx / GetCpcNoticeAccount`，结案配置来自 `BaseInfo.ashx / GetPublishConfig` |
 | `SEARCH_NOTICE` → `SEARCH_NOTICE_RESULT` | `payload: { tab, query, timeoutMs? }`。成功响应含 `data: { tab, rows, total, pageIndex, pageSize, needCpcLogin?, loginMessage? }` |
-| `EXPORT_NOTICE` → `EXPORT_NOTICE_RESULT` | 第一步使用 `{ tab: 'replay', delivery: 'inline', accountLabel, query }`。同步取件时返回文件字节；异步排队时返回状态和提示 |
+| `EXPORT_NOTICE` → `EXPORT_NOTICE_RESULT` | 步骤 2 使用 `{ tab: 'replay', delivery: 'inline', accountLabel, query }`。同步取件时返回文件字节；异步排队时返回状态和提示 |
 | `NOTICE_ACTION` → `NOTICE_ACTION_RESULT` | `payload` 为单个来文动作。写操作在消息顶层附加 `pctRun`。外层是 `ApiResult`，动作还另有 `data.ok` 和 `data.message` |
 
 两套桥接分别为 `createWorkflowBridge('pct-notice', 'large')` 和 `createWorkflowBridge('pct-notice', 'sme')`。后台按 `targetMode` 选对应标签页。两站都需通过预准备，步骤 4、5、6 还需打开写开关。页面按清理空白后的名称合并收文账号，保留各系统自己的 `largeId`、`smeId`；某账号在某系统没有对应 ID 时，该系统跳过该账号。CPC 收文账号 ID 只用于查询及分析，WAL 的登录人是 EASY 操作人。
