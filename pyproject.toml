@@ -1,0 +1,93 @@
+# PatMail 多语言工程质量治理：Python 工具链唯一配置真值来源。
+#
+# 设计约束（见 docs/ci/python-quality-gate.md）：
+#   - 全仓只有这一份 Ruff / mypy / coverage / bandit 配置；禁止在 patmail-extension/ 下另起配置。
+#   - 生产运行环境为 Python 3.12（CI Legacy Compatibility）；本机可为 3.13，但 target-version 固定 3.12。
+#   - include 以 Git 跟踪的 Python 资产为准；_diff_tmp/、log/、test-results/ 等本机临时目录一律排除。
+#   - 规则集显式声明，不依赖 Ruff 的隐式默认（不同版本默认值会漂移）。
+
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+# 只治理仓库真实 Python 资产。以下目录是本机生成物 / 临时诊断，不进门禁。
+extend-exclude = [
+  "_diff_tmp",
+  "_diag",
+  "log",
+  "test-results",
+  "node_modules",
+  "dist",
+  ".workbuddy",
+  "__pycache__",
+]
+
+[tool.ruff.lint]
+# 显式规则族；E501 行宽交给 formatter，不重复报；RUF001-003 中文歧义字符对中文项目是误报。
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "C4", "PTH", "RUF", "S", "PERF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+# tmp-db-probe.py 是一次性数据库诊断脚本：硬编码 SQL（S608）与非安全随机无关，且含可连接主机信息，
+# 明确排除在安全规则外；其内容不入生产产物，仅本机使用。
+"tmp-db-probe.py" = ["S608"]
+# pull-sme-customers.py 是授权本地快照工具：SQL 常量来自本脚本、参数由环境变量提供。
+"patmail-extension/scripts/data/pull-sme-customers.py" = ["S608"]
+# 测试文件允许断言式 exception 抑制、硬编码路径等测试惯用法。
+"patmail-extension/tests/*" = ["S101", "S603", "S607"]
+"tests/*" = ["S101", "S603", "S607"]
+
+[tool.ruff.format]
+quote-style = "preserve"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+# 生产桥接与启动器是真正的类型检查对象；研究与诊断脚本不纳入（见资产分类）。
+files = [
+  "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+  "start.py",
+]
+# scripts/stream-download-bridge.py 是 7 行 runpy 兼容转发，无类型边界；
+# 且与原桥接同名会触发 mypy 重复模块错误，明确排除（不是技术债，是无内容可检）。
+exclude = ["patmail-extension/scripts/stream-download-bridge.py"]
+explicit_package_bases = true
+follow_imports = "silent"
+ignore_missing_imports = true
+show_error_codes = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+strict_equality = true
+check_untyped_defs = true
+# 渐进式：暂不对存量函数强制 disallow_untyped_defs，避免为了过门禁编造类型。
+# 新模块与新函数应主动补齐注解，后续按文件收紧。
+
+[tool.coverage.run]
+branch = true
+source = ["patmail-extension/scripts/download/bridge", "patmail-extension/scripts"]
+# 子进程（start_stream_bridge_test.py 通过 launcher 启动桥接）需在测试里显式
+# COVERAGE_PROCESS_START + sitecustomize 才会被采集；见 python-quality-check.mjs。
+omit = [
+  "*/tests/*",
+  "*/__pycache__/*",
+  "pull-sme-customers.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_lines = [
+  "pragma: no cover",
+  "if __name__ == .__main__.:",
+  "if TYPE_CHECKING:",
+]
+
+[tool.bandit]
+# Bandit 与 Ruff S 规则职责划分：Bandit 只跑生产桥接与启动器（发布/运行代码），
+# Ruff S 覆盖全仓（含工具与测试）。两者不互相替代，避免重复治理。
+exclude_dirs = ["tests", "_diff_tmp", "_diag", "log", "test-results", "node_modules"]
+skips = ["B101"]  # assert 仅用于测试；生产断言由 Ruff S101 另行覆盖
+
+[tool.bandit.assert_used]
+skips = ["*test*.py"]
