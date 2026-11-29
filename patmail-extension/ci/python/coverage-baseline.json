@@ -1,0 +1,39 @@
+{
+  "meta": {
+    "note": "Python 覆盖率防退化基线：任何指标低于基线即失败；只允许显式 --update 调整。取 Ubuntu/Python 3.12（CI）与 Windows/Python 3.13（本机）实测的较低值，避免平台/版本差异误报。",
+    "generatedAt": "2026-11-29T16:42:28.664Z",
+    "scope": "生产桥接模块 stream-download-bridge.py（coverage.py 分支覆盖率），独立于 Vitest。",
+    "gateThreshold": "阈值取 Ubuntu/Python3.12(CI) 与 Windows/Python3.13(本机) 实测较低值；total 为生成基线时的真实快照。"
+  },
+  "lines": 85.66,
+  "branches": 79.03,
+  "combined": 85.66,
+  "statements": 88.41,
+  "functions": 0,
+  "total": {
+    "lines": {
+      "pct": 88.41,
+      "covered": 824,
+      "total": 932
+    },
+    "branches": {
+      "pct": 79.3,
+      "covered": 295,
+      "total": 372
+    },
+    "statements": {
+      "pct": 88.41,
+      "covered": 824,
+      "total": 932
+    },
+    "combined": {
+      "pct": 85.81
+    },
+    "functions": {
+      "pct": 0,
+      "covered": 0,
+      "total": 0
+    }
+  },
+  "tests": null
+}

@@ -4,38 +4,70 @@
 
 | 层 | Workflow | 触发 | 内容 |
 | --- | --- | --- | --- |
-| **Fast Gate** | `.github/workflows/ci.yml` | PR、push main、手动 | 静态检查、单测/集成、回归、密钥+许可扫描、构建与产物校验、E2E Smoke、CI Gate |
-| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | 静态检查、密钥与许可检查、三片 Vitest 与合并覆盖率、构建与产物校验、Full E2E、Legacy 桥接兼容、构建可复现性 |
-| **Scheduled Security** | `.github/workflows/security.yml` | 每周一 03:23 UTC、手动、push main | 工作树+Git 历史密钥扫描、pnpm audit、许可策略 |
-| **Release Check** | `.github/workflows/release-check.yml` | 手动、tag `v*` | 版本一致性、可复现构建、产物安全、E2E Smoke、打包归档、SHA-256 清单 |
+| **Fast Gate** | `.github/workflows/ci.yml` | PR、push main、手动 | 静态检查、单测/集成、回归、密钥+许可扫描、**Python Quality（Ruff/Format/mypy/桥接单测）**、构建与产物校验、E2E Smoke、CI Gate |
+| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | 静态检查、密钥与许可检查、三片 Vitest 与合并覆盖率、构建与产物校验、Full E2E、Legacy 桥接兼容、**Python Full Quality（含覆盖率与防退化）+ Python Windows 兼容**、构建可复现性 |
+| **Scheduled Security** | `.github/workflows/security.yml` | 每周一 03:23 UTC、手动、push main | 工作树+Git 历史密钥扫描、pnpm audit、许可策略、**Python Security（pip-audit / Bandit）** |
+| **Release Check** | `.github/workflows/release-check.yml` | 手动、tag `v*` | 版本一致性、可复现构建、产物安全、**Python 质量与安全门禁**、E2E Smoke、打包归档、SHA-256 清单 |
 
-## 2. Job 依赖（ci.yml）
+Python 工具链版本真值来源为仓库根 `requirements-dev.txt`，Python 固定 3.12；详见 [Python 质量门禁](python-quality-gate.md) 与 [CI 证据契约](ci-evidence-contract.md)。
 
-```text
-                Pull Request / Push
-                         |
-        +----------------+----------------+
-        |                |                |
-   Static Checks   Unit & Integration   Regression     Security
-        |                |                |             |
-        +----------------+----------------+             |
-                         |                              |
-              Build & Artifact Verification <───────────┘（并行，无硬依赖）
-                         |
-                     E2E Smoke
-                         |
-                      CI Gate（if: always()，汇总门禁）
+## 2. Job 依赖（Mermaid DAG）
+
+### Fast Gate（ci.yml）
+
+```mermaid
+flowchart TD
+    TRIG[PR / push main / dispatch] --> S[Static Checks]
+    TRIG --> U[Unit & Integration]
+    TRIG --> R[Regression]
+    TRIG --> SEC[Security Secrets/Licenses]
+    TRIG --> PY[Python Quality Fast]
+    S --> B[Build & Artifact]
+    U --> B
+    R --> B
+    B --> E2E[E2E Smoke]
+    S --> G[CI Gate FAST]
+    U --> G
+    R --> G
+    SEC --> G
+    PY --> G
+    E2E --> G
 ```
 
-Security 与构建、E2E 并行。`CI Gate` 汇总所有 Job 结果与报告，任一 Job 非 success 或报告出现 FAIL/BLOCKED 即失败。
+`CI Gate` 的 `needs` 包含全部 Job（含 `python-quality`），`if: always()`；任一 Job 非 success、报告 FAIL/BLOCKED，或 FAST Profile 必需检查缺失即失败。`python-quality` 被跳过/取消时其结果非 success，Gate 拒绝放行。
 
-在 `e2e.yml` 中，构建、可复现性检查、静态检查、安全检查及三个 Vitest 分片可同时启动。浏览器回归依赖构建，覆盖率合并依赖三个 Vitest 分片。Unit、Integration 和 Regression 按合并报告里的测试文件路径归类。Full Gate 要求各 Job 通过且汇总报告齐全。
+### Full Gate（e2e.yml）
+
+```mermaid
+flowchart TD
+    T[push main / dispatch] --> B[Build]
+    T --> C[Checks matrix static/security]
+    T --> CS[Coverage Shard 1/2/3]
+    T --> PY[Python Full Quality]
+    T --> PW[Python Windows Compat]
+    T --> REP[Reproducible Build]
+    B --> EF[E2E Full functional/lifetime]
+    B --> EL[E2E Legacy]
+    CS --> COV[Coverage Merge & Gate]
+    B --> FG[Full Gate FULL]
+    C --> FG
+    EF --> FG
+    EL --> FG
+    PY --> FG
+    PW --> FG
+    COV --> FG
+    REP --> FG
+```
+
+构建、可复现性、静态/安全检查、三个 Vitest 分片、Python Full 与 Python Windows 全部并行启动；浏览器回归依赖构建，覆盖率合并依赖三个分片。Full Gate 的 `needs` 包含 `python-full`、`python-windows`，任一非 success 或 FULL Profile 必需检查缺失即失败。
 
 ## 3. 复用的本地能力（不重复造轮子）
 
 | 能力 | 实现 | Workflow 消费方式 |
 | --- | --- | --- |
-| 工具链安装 | `.github/actions/setup-patmail`（pnpm 锁 packageManager，Node 22，`pnpm install --frozen-lockfile`） | 所有 Job 首步 |
+| 工具链安装 | `.github/actions/setup-patmail`（pnpm 锁 packageManager，Node 22，`pnpm install --frozen-lockfile`） | 所有 Node Job 首步 |
+| Python 工具链安装 | `.github/actions/setup-python-quality`（Python 3.12 + `requirements-dev.txt` 锁定工具 + pip 缓存） | 所有 Python Job 首步 |
+| Python 统一入口 | `scripts/quality/python-quality-check.mjs lint\|format:check\|typecheck\|test\|coverage\|coverage:gate\|security\|check` | 本地 `pnpm python:*` 与 CI 共用同一实现 |
 | 统一门禁 | `scripts/ci/ci-check.mjs --steps a,b,c` | 每个 Job 只跑自己的步骤，结果写 `test-results/ci/steps/<name>.json` |
 | E2E 分组 | `scripts/ci/run-e2e.mjs smoke\|full\|legacy` | E2E Job |
 | 报告汇总 | `scripts/ci/ci-report.mjs [--gate] [--coverage-gate]` | Gate Job / Coverage Job |
@@ -74,16 +106,28 @@ patmail-extension/test-results/
 │   ├── e2e-{smoke,full,legacy}.json   # E2E 分组结果
 │   └── release-report.json            # 发布前校验
 ├── junit/{unit,integration,regression}.xml
-├── coverage/                          # text/json/json-summary/html/lcov
+├── coverage/                          # text/json/json-summary/html/lcov（Vitest）
+├── python/                            # Python 质量独立证据（不与 Vitest 混合）
+│   ├── quality-evidence.json          # 统一入口执行结果 + 工具版本
+│   ├── steps/python-*.json            # 各子命令执行记录
+│   ├── ruff-report.json / mypy-report.json
+│   ├── unittest-summary.json
+│   ├── coverage.json / coverage.xml / coverage-summary.json
+│   ├── coverage-boundary.json         # 子进程覆盖边界（如实记录未采集部分）
+│   ├── security-report.json / bandit-report.json
+│   └── .coverage                      # coverage.py 数据（临时）
 └── extension-*/                       # E2E 隔离扩展副本（不入 Git）
 ```
 
 `test-results/` 由 `.gitignore`（仓库根与 patmail-extension）排除，不进入提交。
+Python 棘轮基线在 `patmail-extension/ci/python/`（`ruff-baseline.json`、`coverage-baseline.json`、`bandit-baseline.json`），属于受版本控制的审计资产，只能显式 `--update` 变更。
 
 普通 CI / E2E 显式设置 `SME_SNAPSHOT_STUB=1`，允许无客户数据的检出生成、校验空占位快照。`GITHUB_ACTIONS` 本身不提供豁免。
 GitHub Release Check 使用干净检出和 `SME_SNAPSHOT_STUB=1`。使用 `--public` 打包、校验时只接受标准空快照，源码包排除本机客户快照。内部交付使用默认的 `pack:delivery` 和 `release:check`，继续拒绝空名单。
 
 ## 7. 报告口径（Phase 10）
 
-`summary.md` 固定包含：Commit、Branch、Node、pnpm、Chromium、Typecheck、Lint、Unit、Integration、Regression、E2E、Coverage、Build、Security、Artifacts、Duration。
+`summary.md` 固定包含：Commit、Branch、Node、pnpm、Chromium、Typecheck、Lint、Format、Unit、Integration、Regression、E2E、Coverage、Build、Security、Artifacts、**Python Ruff/Format/Typecheck/Tests/Coverage/Coverage Gate/Security**、Duration。
 状态口径：**PASS**=已执行且通过；**FAIL**=已执行且失败；**NOT RUN**=本次未执行（绝不显示为 PASS）；**BLOCKED**=前置条件缺失被阻断。
+
+`summary.json` 带 `profile`（FAST/FULL/SECURITY/RELEASE）与 `durationModel=aggregate-compute`；`durationMs` 是检查耗时累计值，**不是**流水线墙钟等待时间（并行 Job 不可相加）。Gate Profile 的必需检查项缺失一律 fail-closed，详见 [CI 证据契约](ci-evidence-contract.md)。

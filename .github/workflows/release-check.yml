@@ -32,6 +32,9 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-patmail
+      - uses: ./.github/actions/setup-python-quality
+      - name: Python 质量与安全门禁（Ruff / Format / mypy / 桥接单测 / pip-audit / Bandit）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test security
       - name: 测试（单元 / 集成 / 回归）
         run: node scripts/ci/ci-check.mjs --steps unit,integration,regression
       - name: 两次构建比对（可复现性）

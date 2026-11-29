@@ -1,9 +1,17 @@
 import os
+
 import pymssql
 
 conn = pymssql.connect(
-    server="183.36.43.66", port="8097", user="sa", password=os.environ["DB_PWD"],
-    database="IPEasy-D", timeout=20, login_timeout=15, tds_version="7.0", charset="utf8",
+    server="183.36.43.66",
+    port="8097",
+    user="sa",
+    password=os.environ["DB_PWD"],
+    database="IPEasy-D",
+    timeout=20,
+    login_timeout=15,
+    tds_version="7.0",
+    charset="utf8",
 )
 cur = conn.cursor()
 

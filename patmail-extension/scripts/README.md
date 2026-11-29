@@ -9,7 +9,7 @@
 | `architecture/` | 应用架构检查和工具链目录、引用、依赖检查 |
 | `build/` | 构建快照准备、Manifest、产物和可复现构建 |
 | `ci/` | 步骤编排、报告汇总、E2E 分组及预检 |
-| `quality/`、`security/` | ESLint 棘轮和豁免、密钥扫描、许可证检查 |
+| `quality/`、`security/` | ESLint 棘轮和豁免、**Python Ruff/mypy/coverage/security 门禁**、密钥扫描、许可证检查 |
 | `release/` | 源码与交付归档、交付路径规则、发布前校验 |
 | `docs/` | 文档链接、目录治理及审计 |
 | `cdp/` | 原生 CDP 观察服务及 CLI |
@@ -43,7 +43,13 @@ CDP 后台进程继续以原生 WebSocket 工作，本机锁和日志位于仓�
 
 Python 和 PowerShell 下载桥接在 [下载桥接](download/bridge/stream-download-bridge.py) 内。PowerShell 从自身目录定位 Python 文件，继续隐藏启动子进程。既有 Windows 计划任务可继续调用旧绝对路径。两份根目录兼容文件只转发，新任务应使用规范位置。迁移既有任务时先在任务计划程序确认当前操作，再把脚本路径改为新路径。本次不修改任何已注册任务。兼容入口保留到已部署任务完成迁移，暂未指定移除版本。
 
-`pnpm live:readonly` 对应实现曾在 `f933b3c` 移除，当前命令依旧缺失实现。另有两个需要授权环境的独立只读审计工具，见 [命名审计](download/audits/live-download-name-editor-audit.mjs)和[分页审计](download/audits/live-file-pagination-audit.mjs)。
+## Python 质量门禁
+
+`scripts/quality/python-quality-check.mjs` 是 Python 检查的统一入口（本地 `pnpm python:*` 与 CI 共用），
+子命令见 [Python 质量门禁](../docs/ci/python-quality-gate.md)。配置真值来源为仓库根 `pyproject.toml`，
+工具版本锁定在 `requirements-dev.txt`；棘轮基线在 `ci/python/`。证据契约见 [CI 证据契约](../docs/ci/ci-evidence-contract.md)。
+
+`pnpm live:readonly` 对应实现已在 `f933b3c` 移除，包命令亦已废弃删除（历史缺口，无等效入口；如需现场只读联调须在授权环境单独审批，不进入普通 CI）。另有两个需要授权环境的独立只读审计工具，见 [命名审计](download/audits/live-download-name-editor-audit.mjs)和[分页审计](download/audits/live-file-pagination-audit.mjs)。
 
 ## 新增脚本
 

@@ -132,8 +132,6 @@ for (const root of [REPO_ROOT, EXTENSION_ROOT]) {
   const pkg = join(root, 'package.json')
   if (!isFile(pkg)) continue
   for (const [name, command] of Object.entries(JSON.parse(readFileSync(pkg, 'utf8')).scripts ?? {})) {
-    // Removed in f933b3c. The old compatibility command is tracked as a pre-existing missing implementation.
-    if (root === EXTENSION_ROOT && name === 'live:readonly' && command === 'node scripts/live-readonly.mjs') continue
     checkCli(command, `package.json#${name}`, root)
   }
 }

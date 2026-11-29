@@ -112,6 +112,12 @@ it('reports Vitest layers from the merged shards and requires complete Full Gate
     writeFileSync(join(reports, 'dist-report.json'), JSON.stringify({ fileCount: 1, problems: [], combinedDigest: 'abcd' }))
     mkdirSync(join(root, 'test-results/coverage'))
     writeFileSync(join(root, 'test-results/coverage/coverage-summary.json'), JSON.stringify({ total: {} }))
+    // 多语言证据完整性：Full Gate 现在还要求 Python 各检查报告（见 ci-evidence-contract.md）。
+    const pySteps = join(root, 'test-results/python/steps')
+    mkdirSync(pySteps, { recursive: true })
+    for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
+      writeFileSync(join(pySteps, `python-${name.replaceAll(':', '-')}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
+    }
     const complete = runGate()
     expect(complete.status, complete.stderr).toBe(0)
   } finally {

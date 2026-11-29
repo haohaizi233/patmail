@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+/**
+ * Python 质量统一入口（本地与 CI 共用同一实现）。
+ *
+ * 子命令：
+ *   lint            Ruff 棘轮门禁（新增诊断失败）
+ *   format:check    Ruff 格式检查（Git 跟踪的 Python 文件）
+ *   typecheck       mypy 硬门禁（生产代码零错误）
+ *   test            unittest 桥接测试 + 结构化报告
+ *   coverage        coverage.py 分支覆盖率 + JSON/XML/summary 报告
+ *   coverage:gate   覆盖率防退化门禁
+ *   security        pip-audit + bandit（见 python-security.mjs）
+ *   check           顺序执行上述全部（失败不中断，最后统一退出码）
+ *
+ * 全部工具从仓库根调用（pyproject.toml 是唯一配置真值来源）；
+ * 范围以 git ls-files '*.py' 为准，确定性且不受本机临时目录干扰。
+ * 工具未安装 / 配置缺失 / 报告损坏一律明确失败，绝不静默跳过。
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { REPO_ROOT, SCRIPTS_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+
+const python = process.env.PYTHON_BIN || 'python'
+const reportDir = join(TEST_RESULTS_ROOT, 'python')
+mkdirSync(reportDir, { recursive: true })
+const stepsDir = join(reportDir, 'steps')
+mkdirSync(stepsDir, { recursive: true })
+
+const trackedPy = () => {
+  const r = spawnSync('git', ['ls-files', '-z', '*.py'], { cwd: REPO_ROOT, encoding: 'utf8' })
+  if (r.status !== 0) throw new Error('git ls-files 失败')
+  const files = r.stdout.split('\0').filter(Boolean)
+  if (!files.length) throw new Error('Git 跟踪范围内没有 Python 文件')
+  return files
+}
+
+function run(cmd, args, { cwd = REPO_ROOT, env = {} } = {}) {
+  return new Promise(resolve => {
+    // 统一 UTF-8：Windows runner 默认 cp1252 会让桥接单测的中文 print 抛 UnicodeEncodeError。
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...env },
+    })
+    let out = '', err = ''
+    child.stdout?.on('data', c => { out += c; process.stdout.write(c) })
+    child.stderr?.on('data', c => { err += c; process.stderr.write(c) })
+    child.on('error', e => resolve({ exitCode: 127, signal: null, stdout: out, stderr: err, spawnError: e.message }))
+    child.on('close', (exitCode, signal) => resolve({ exitCode: exitCode ?? 1, signal, stdout: out, stderr: err }))
+  })
+}
+
+const script = name => join(SCRIPTS_ROOT, 'quality', name)
+
+const COMMANDS = {
+  async lint() {
+    const r = await run(process.execPath, [script('ruff-ratchet.mjs')])
+    return r.exitCode
+  },
+  async 'format:check'() {
+    const files = trackedPy()
+    const r = await run(python, ['-m', 'ruff', 'format', '--check', ...files])
+    return r.exitCode
+  },
+  async typecheck() {
+    const r = await run(process.execPath, [script('mypy-check.mjs')])
+    return r.exitCode
+  },
+  async test() {
+    const r = await run(python, ['-m', 'unittest', 'discover', '-s', 'tests', '-p', '*bridge_test.py'], {
+      cwd: join(REPO_ROOT, 'patmail-extension'),
+    })
+    // 解析 unittest 结果写入结构化报告。
+    const m = /Ran (\d+) test[s]?.*\n(OK|FAILED \(.*\))/s.exec(r.stdout + r.stderr)
+    const summary = {
+      generatedAt: new Date().toISOString(),
+      command: 'python -m unittest discover -s tests -p *bridge_test.py',
+      exitCode: r.exitCode,
+      tests: m ? Number(m[1]) : null,
+      result: m ? m[2] : 'UNKNOWN',
+    }
+    writeFileSync(join(reportDir, 'unittest-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
+    return r.exitCode
+  },
+  async coverage() {
+    const files = trackedPy()
+    const src = files.filter(f => f.includes('scripts/download/bridge/') && !f.includes('/tests/'))
+    // 从仓库根运行，source 与 pyproject.toml [tool.coverage.run] 口径一致。
+    const r = await run(python, [
+      '-m', 'coverage', 'run', '--branch', '--source=patmail-extension/scripts/download/bridge',
+      '-m', 'unittest', 'discover', '-s', 'patmail-extension/tests', '-p', '*bridge_test.py',
+    ], { cwd: REPO_ROOT, env: { COVERAGE_FILE: join(reportDir, '.coverage') } })
+    if (r.exitCode !== 0) return r.exitCode
+    const reports = [
+      ['json', 'coverage.json'],
+      ['xml', 'coverage.xml'],
+    ]
+    for (const [format, name] of reports) {
+      const gen = spawnSync(python, ['-m', 'coverage', format, '-o', join(reportDir, name)], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        env: { ...process.env, COVERAGE_FILE: join(reportDir, '.coverage') },
+      })
+      if (gen.status !== 0) {
+        console.error(`coverage ${format} 生成失败：${gen.stderr || gen.stdout}`)
+        return gen.status ?? 1
+      }
+    }
+    // coverage.py 只提供完整 JSON（无 json-summary 子命令）；由此派生门禁用的 summary 口径。
+    const covJson = JSON.parse(readFileSync(join(reportDir, 'coverage.json'), 'utf8'))
+    const t = covJson.totals ?? {}
+    const round2 = n => Number((Number(n ?? 0)).toFixed(2))
+    const summary = {
+      generatedAt: new Date().toISOString(),
+      tool: 'coverage.py',
+      total: {
+        lines: { pct: round2(t.percent_statements_covered), covered: t.covered_lines ?? 0, total: t.num_statements ?? 0 },
+        branches: { pct: round2(t.percent_branches_covered), covered: t.covered_branches ?? 0, total: t.num_branches ?? 0 },
+        statements: { pct: round2(t.percent_statements_covered), covered: t.covered_lines ?? 0, total: t.num_statements ?? 0 },
+        combined: { pct: round2(t.percent_covered) },
+        functions: { pct: 0, covered: 0, total: 0 },
+      },
+      totals: {
+        lines: { pct: round2(t.percent_statements_covered) },
+        branches: { pct: round2(t.percent_branches_covered) },
+      },
+      files: covJson.files ?? {},
+    }
+    writeFileSync(join(reportDir, 'coverage-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
+    // 如实记录子进程覆盖边界：桥接 main 入口经子进程启动，未纳入本口径分母。
+    const boundary = {
+      subprocessCoverage: 'NOT_COLLECTED',
+      note: 'start_stream_bridge_test 通过 launcher 启动桥接子进程；本口径只统计主进程 import 的桥接模块，子进程 main 入口不计入分母。',
+      filesInScope: src.map(f => f.split('\\').join('/')),
+    }
+    writeFileSync(join(reportDir, 'coverage-boundary.json'), `${JSON.stringify(boundary, null, 2)}\n`)
+    return 0
+  },
+  async 'coverage:gate'() {
+    const r = await run(process.execPath, [script('coverage-gate.mjs')])
+    return r.exitCode
+  },
+  async security() {
+    const r = await run(process.execPath, [script('python-security.mjs')])
+    return r.exitCode
+  },
+}
+
+const requested = process.argv.slice(2).filter(a => !a.startsWith('--'))
+const order = ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']
+const selected = requested.includes('check') || requested.length === 0 ? order : requested
+const unknown = selected.filter(name => !COMMANDS[name])
+if (unknown.length) {
+  console.error(`未知命令：${unknown.join(', ')}（可选：${[...order, 'check'].join(', ')}）`)
+  process.exit(2)
+}
+
+const results = []
+for (const name of selected) {
+  console.log(`\n=== [python:${name}] ===`)
+  const startedAt = new Date().toISOString()
+  const started = Date.now()
+  const code = await COMMANDS[name]()
+  const durationMs = Date.now() - started
+  results.push({ name, exitCode: code, status: code === 0 ? 'pass' : 'fail', durationMs, startedAt, finishedAt: new Date().toISOString() })
+  // 步骤名可能含 ':'（如 format:check / coverage:gate）；Artifact 上传禁止冒号，统一 slug 化。
+  const slug = name.replaceAll(':', '-')
+  writeFileSync(join(stepsDir, `python-${slug}.json`), `${JSON.stringify(results.at(-1), null, 2)}\n`)
+}
+const failed = results.filter(r => r.status === 'fail')
+const evidence = {
+  generatedAt: new Date().toISOString(),
+  toolVersions: {},
+  results,
+  failed: failed.map(r => r.name),
+}
+for (const [tool, args] of [['ruff', ['-m', 'ruff', '--version']], ['mypy', ['-m', 'mypy', '--version']]]) {
+  const v = spawnSync(python, args, { cwd: REPO_ROOT, encoding: 'utf8' })
+  evidence.toolVersions[tool] = v.status === 0 ? (v.stdout || '').trim() : 'UNAVAILABLE'
+}
+writeFileSync(join(reportDir, 'quality-evidence.json'), `${JSON.stringify(evidence, null, 2)}\n`)
+if (failed.length) {
+  console.error(`\nPython 质量检查失败：${failed.map(r => r.name).join(', ')}`)
+  process.exit(1)
+}
+console.log(`\nPython 质量检查通过：${results.length} 项。`)

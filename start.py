@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import shutil
 import signal
@@ -18,14 +19,14 @@ import sys
 import threading
 import time
 import urllib.request
-import json
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent
 EXTENSION = ROOT / "patmail-extension"
 STREAM_BRIDGE_PORT = 42843
 
-processes: list[subprocess.Popen[str]] = []
+processes: list[subprocess.Popen] = []
 stopping = False
 bridge_stop = threading.Event()
 print = functools.partial(print, flush=True)
@@ -58,11 +59,7 @@ def registry_paths() -> list[str]:
         except OSError:
             continue
         if isinstance(value, str):
-            found.extend(
-                os.path.expandvars(part.strip())
-                for part in value.split(os.pathsep)
-                if part.strip()
-            )
+            found.extend(os.path.expandvars(part.strip()) for part in value.split(os.pathsep) if part.strip())
     return found
 
 
@@ -102,7 +99,7 @@ def tool_env() -> dict[str, str]:
     return env
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     print(message, file=sys.stderr)
     reconfigure_output()
     if processes:
@@ -230,22 +227,29 @@ def main() -> None:
 
 def start_stream_bridge() -> None:
     """复用健康桥接；启动子进程后确认就绪再允许下载。"""
+
     def healthy() -> bool:
         try:
             with urllib.request.urlopen(f'http://127.0.0.1:{STREAM_BRIDGE_PORT}/health', timeout=1) as response:
                 info = json.load(response)
-                if info.get('protocol') == 'patmail-stream-v1' and (info.get('version') != 2 or 'metadata-journal' not in info.get('features', [])):
+                if info.get('protocol') == 'patmail-stream-v1' and (
+                    info.get('version') != 2 or 'metadata-journal' not in info.get('features', [])
+                ):
                     raise RuntimeError('检测到旧版下载桥接。请先暂停当前下载，再关闭旧版 start.py 或旧桥接进程并重新启动，以启用增量缓存。')
-                return info.get('protocol') == 'patmail-stream-v1' and info.get('version') == 2
+                return bool(info.get('protocol') == 'patmail-stream-v1' and info.get('version') == 2)
         except (OSError, ValueError):
             return False
 
     if healthy():
         return
     script = EXTENSION / 'scripts' / 'download' / 'bridge' / 'stream-download-bridge.py'
-    proc = subprocess.Popen([sys.executable, str(script), '--port', str(STREAM_BRIDGE_PORT)], cwd=EXTENSION,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+    proc = subprocess.Popen(
+        [sys.executable, str(script), '--port', str(STREAM_BRIDGE_PORT)],
+        cwd=EXTENSION,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+    )
     processes.append(proc)
     deadline = time.monotonic() + 5
     while not bridge_stop.is_set() and time.monotonic() < deadline:
@@ -254,7 +258,7 @@ def start_stream_bridge() -> None:
             return
         if proc.poll() is not None:
             break
-        bridge_stop.wait(.1)
+        bridge_stop.wait(0.1)
     if proc.poll() is None:
         proc.terminate()
         proc.wait(timeout=3)

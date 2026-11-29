@@ -105,6 +105,23 @@ jobs:
             patmail-extension/test-results/ci
           retention-days: 3
 
+  python-quality:
+    name: Python Quality (Fast)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-quality
+      - name: Python Quality（Ruff 棘轮 / 格式 / mypy / 桥接单测）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test
+      - name: 上传 Python 质量报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: report-python
+          path: patmail-extension/test-results/python
+          retention-days: 3
+
   build:
     name: Build & Artifact Verification
     needs: [static, unit-integration, regression]
@@ -173,7 +190,16 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [static, unit-integration, regression, security, build, e2e-smoke]
+    needs:
+      [
+        static,
+        unit-integration,
+        regression,
+        security,
+        python-quality,
+        build,
+        e2e-smoke,
+      ]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -196,8 +222,8 @@ jobs:
           const bad=Object.entries(n).filter(([,v])=>v.result!=='success');
           if(bad.length){console.error('未通过的 Job：'+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
           console.log('全部 Job 通过：'+Object.keys(n).join(', '))"
-      - name: CI 报告与汇总门禁
-        run: node scripts/ci/ci-report.mjs --gate
+      - name: CI 报告与汇总门禁（FAST Profile，fail-closed）
+        run: node scripts/ci/ci-report.mjs --gate --profile=FAST
       - name: 上传最终 CI 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

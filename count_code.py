@@ -1,5 +1,3 @@
-
-
 from __future__ import annotations
 
 import argparse
@@ -15,9 +13,9 @@ import time
 import unicodedata
 import webbrowser
 from collections import defaultdict
+from collections.abc import Sequence
 from html import escape
 from pathlib import Path
-from typing import Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 REPORT_WIDTH = 140
@@ -466,10 +464,7 @@ def _print_fallback_table(title: str, columns: list[tuple[str, str]], rows: list
     print(header_line)
     print(divider_line)
     for row in str_rows:
-        line = sep.join(
-            _pad_cell(row[idx] if idx < len(row) else "", col_widths[idx], "center")
-            for idx in range(len(headers))
-        )
+        line = sep.join(_pad_cell(row[idx] if idx < len(row) else "", col_widths[idx], "center") for idx in range(len(headers)))
         print(line)
 
 
@@ -681,9 +676,8 @@ def _parametrize_case_count(decorator_list: list[ast.expr], module: ast.AST) -> 
         if not isinstance(decorator, ast.Call):
             continue
         func = decorator.func
-        is_parametrize = (
-            (isinstance(func, ast.Attribute) and func.attr == "parametrize")
-            or (isinstance(func, ast.Name) and func.id == "parametrize")
+        is_parametrize = (isinstance(func, ast.Attribute) and func.attr == "parametrize") or (
+            isinstance(func, ast.Name) and func.id == "parametrize"
         )
         if not is_parametrize:
             continue
@@ -750,11 +744,7 @@ def count_test_cases(path: Path) -> int:
 
     if ext in {".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"}:
         cleaned = _strip_js_comments(text)
-        count = (
-            len(_JS_TEST_CALL_RE.findall(cleaned))
-            + len(_JS_TEST_EACH_RE.findall(cleaned))
-            + len(_E2E_CHECK_CALL_RE.findall(cleaned))
-        )
+        count = len(_JS_TEST_CALL_RE.findall(cleaned)) + len(_JS_TEST_EACH_RE.findall(cleaned)) + len(_E2E_CHECK_CALL_RE.findall(cleaned))
         if count == 0 and ".e2e." in path.name.lower():
             return 1
         return count
@@ -895,9 +885,7 @@ _TS_FUNC_START_RE = re.compile(
     r"""(?m)^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>{\n]*>)?\s*\("""
     r"""|^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(?:async\s*)?(?:\([^)\n]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=>\s*\{"""
 )
-_TS_BRANCH_TOKEN_RE = re.compile(
-    r"""\b(?:if|for|while|case|catch)\b|&&|\|\||\?\?|\?(?![.?])"""
-)
+_TS_BRANCH_TOKEN_RE = re.compile(r"""\b(?:if|for|while|case|catch)\b|&&|\|\||\?\?|\?(?![.?])""")
 
 
 def _find_matching_brace(text: str, start_index: int) -> int:
@@ -1041,10 +1029,7 @@ def collect_project_surface(root: Path) -> dict:
             if isinstance(dev_deps, dict):
                 surface["dev_dependencies"] = [f"{k}@{v}" for k, v in dev_deps.items()]
             if isinstance(scripts, dict):
-                surface["scripts"] = [
-                    {"name": str(name), "target": str(target)}
-                    for name, target in scripts.items()
-                ]
+                surface["scripts"] = [{"name": str(name), "target": str(target)} for name, target in scripts.items()]
             return surface
 
     pyproject = root / "pyproject.toml"
@@ -1071,14 +1056,8 @@ def collect_project_surface(root: Path) -> dict:
     surface["optional_dependency_groups"] = len(optional)
     scripts = project.get("scripts") or {}
     gui_scripts = project.get("gui-scripts") or {}
-    surface["scripts"] = [
-        {"name": str(name), "target": str(target)}
-        for name, target in scripts.items()
-    ]
-    surface["gui_scripts"] = [
-        {"name": str(name), "target": str(target)}
-        for name, target in gui_scripts.items()
-    ]
+    surface["scripts"] = [{"name": str(name), "target": str(target)} for name, target in scripts.items()]
+    surface["gui_scripts"] = [{"name": str(name), "target": str(target)} for name, target in gui_scripts.items()]
     return surface
 
 
@@ -1200,10 +1179,7 @@ def scan_project(
         current_path = Path(current_root)
 
         # 阻止进入 .git / node_modules / dist / test-results 等非源码目录
-        dirs[:] = [
-            d for d in dirs
-            if not should_skip_dir(current_path / d, root)
-        ]
+        dirs[:] = [d for d in dirs if not should_skip_dir(current_path / d, root)]
 
         total_dirs += len(dirs)
 
@@ -1241,17 +1217,19 @@ def scan_project(
                 by_suite[suite]["test_cases"] += file_cases
 
             risk = file_risk_level(total_lines=stat["total"], is_test=test_flag)
-            largest_files.append({
-                "path": rel_path,
-                "total": stat["total"],
-                "code": stat["code"],
-                "is_test": test_flag,
-                "lang": lang,
-                "module": module,
-                "suite": suite,
-                "risk": risk,
-                "test_cases": file_cases,
-            })
+            largest_files.append(
+                {
+                    "path": rel_path,
+                    "total": stat["total"],
+                    "code": stat["code"],
+                    "is_test": test_flag,
+                    "lang": lang,
+                    "module": module,
+                    "suite": suite,
+                    "risk": risk,
+                    "test_cases": file_cases,
+                }
+            )
 
             if analyze_complexity and not test_flag and lang in {"TypeScript", "Vue", "JavaScript", "Python"}:
                 for hotspot in analyze_file_complexity(file_path):
@@ -1268,20 +1246,12 @@ def scan_project(
     largest_files.sort(key=lambda item: (-item["total"], item["path"]))
     complexity_hotspots.sort(key=lambda item: (-item["complexity"], item["path"], item["lineno"]))
 
-    ordered_modules = {
-        key: dict(by_module[key])
-        for key in MODULE_BUCKETS
-        if key in by_module
-    }
+    ordered_modules = {key: dict(by_module[key]) for key in MODULE_BUCKETS if key in by_module}
     for key, value in by_module.items():
         if key not in ordered_modules:
             ordered_modules[key] = dict(value)
 
-    ordered_suites = {
-        key: dict(by_suite[key])
-        for key in TEST_SUITE_ROOTS
-        if key in by_suite
-    }
+    ordered_suites = {key: dict(by_suite[key]) for key in TEST_SUITE_ROOTS if key in by_suite}
     for key, value in by_suite.items():
         if key not in ordered_suites:
             ordered_suites[key] = dict(value)
@@ -1605,10 +1575,7 @@ def build_surface_rows(result: dict) -> list[list[object]]:
 def build_delta_rows(result: dict) -> list[list[object]]:
     delta = result.get("history_delta") or {}
     metrics = delta.get("metrics") or []
-    return [
-        [item["label"], item["previous"], item["current"], item["delta"], item["delta_ratio"]]
-        for item in metrics
-    ]
+    return [[item["label"], item["previous"], item["current"], item["delta"], item["delta_ratio"]] for item in metrics]
 
 
 def compute_history_delta(current: dict, previous: dict) -> dict:
@@ -1659,9 +1626,7 @@ def evaluate_gates(
             if (not item.get("is_test")) and int(item.get("total") or 0) > prod_max_lines
         ]
         for item in offenders[:8]:
-            failures.append(
-                f"生产文件超过 {prod_max_lines} 行: {item['path']} ({item['total']})"
-            )
+            failures.append(f"生产文件超过 {prod_max_lines} 行: {item['path']} ({item['total']})")
         if len(offenders) > 8:
             failures.append(f"另有 {len(offenders) - 8} 个生产大文件超限")
     if test_ratio_min is not None:
@@ -1708,11 +1673,7 @@ def save_report_json(result: dict, output_path: str | Path) -> Path:
 def build_language_chart_rows(result: dict, limit: int = 8) -> list[dict]:
     by_all = result["by_language"]["all"]
     ranked = sorted(
-        (
-            {"lang": lang, "code": stat["code"]}
-            for lang, stat in by_all.items()
-            if stat["code"] > 0
-        ),
+        ({"lang": lang, "code": stat["code"]} for lang, stat in by_all.items() if stat["code"] > 0),
         key=lambda item: item["code"],
         reverse=True,
     )[:limit]
@@ -1723,12 +1684,14 @@ def build_language_chart_rows(result: dict, limit: int = 8) -> list[dict]:
         width = percent(item["code"], max_code)
         if item["code"] > 0:
             width = max(width, 3.0)
-        rows.append({
-            "lang": item["lang"],
-            "code": item["code"],
-            "ratio": percent(item["code"], total_code),
-            "width": width,
-        })
+        rows.append(
+            {
+                "lang": item["lang"],
+                "code": item["code"],
+                "ratio": percent(item["code"], total_code),
+                "width": width,
+            }
+        )
     return rows
 
 
@@ -1739,15 +1702,17 @@ def build_largest_chart_rows(result: dict, limit: int = LARGEST_FILES_LIMIT) -> 
     for item in items:
         path = str(item["path"])
         name = path.replace("\\", "/").split("/")[-1]
-        rows.append({
-            "path": path,
-            "name": name,
-            "total": item["total"],
-            "code": item["code"],
-            "is_test": item["is_test"],
-            "type": "TEST" if item["is_test"] else "PROD",
-            "width": percent(item["total"], max_total),
-        })
+        rows.append(
+            {
+                "path": path,
+                "name": name,
+                "total": item["total"],
+                "code": item["code"],
+                "is_test": item["is_test"],
+                "type": "TEST" if item["is_test"] else "PROD",
+                "width": percent(item["total"], max_total),
+            }
+        )
     return rows
 
 
@@ -1997,14 +1962,8 @@ def render_table(title: str, columns: list[tuple[str, str]], rows: list[list[obj
             content = escape(text)
         return f'<td class="{classes}"{title_attr}>{content}</td>'
 
-    header_cells = [
-        f'<th class="{column_classes(index)}">{escape(str(header))}</th>'
-        for index, (header, _justify) in enumerate(columns)
-    ]
-    body_rows = [
-        f"<tr>{''.join(render_cell(value, index) for index, value in enumerate(row))}</tr>"
-        for row in rows
-    ]
+    header_cells = [f'<th class="{column_classes(index)}">{escape(str(header))}</th>' for index, (header, _justify) in enumerate(columns)]
+    body_rows = [f"<tr>{''.join(render_cell(value, index) for index, value in enumerate(row))}</tr>" for row in rows]
 
     return f"""
 <section class="report-section">
@@ -2319,83 +2278,97 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
 </section>
 {render_insights(result)}
 {render_gates_banner(result)}
-{render_table(
-    "总览：含测试 / 排除测试 / 仅测试",
-    [
-        ("统计口径", "center"),
-        ("代码文件数", "center"),
-        ("总行数", "center"),
-        ("空行数", "center"),
-        ("注释行数", "center"),
-        ("有效代码行数", "center"),
-    ],
-    build_total_rows(result),
-)}
-{render_table(
-    "按语言统计：全部 / 排除测试 / 测试",
-    [
-        ("语言", "center"),
-        ("全部文件", "center"),
-        ("全部行", "center"),
-        ("全部代码", "center"),
-        ("生产代码", "center"),
-        ("测试代码", "center"),
-        ("测试文件", "center"),
-    ],
-    build_language_rows(result),
-)}
-{render_optional_table(
-    "按模块统计",
-    [
-        ("模块", "center"),
-        ("文件数", "center"),
-        ("总行数", "center"),
-        ("有效代码", "center"),
-        ("占比", "center"),
-    ],
-    build_module_rows(result),
-)}
-{render_optional_table(
-    "测试套件分布",
-    [
-        ("套件", "center"),
-        ("文件数", "center"),
-        ("用例数", "center"),
-        ("总行数", "center"),
-        ("有效代码", "center"),
-        ("占比", "center"),
-    ],
-    build_suite_rows(result),
-)}
-{render_optional_table(
-    f"代码复杂度热点 Top {COMPLEXITY_HOTSPOT_LIMIT}",
-    [
-        ("复杂度", "center"),
-        ("模块", "center"),
-        ("符号", "center"),
-        ("位置", "center"),
-    ],
-    build_complexity_rows(result),
-)}
-{render_optional_table(
-    "项目表面（package.json）",
-    [
-        ("项", "center"),
-        ("值", "center"),
-    ],
-    build_surface_rows(result),
-)}
-{render_optional_table(
-    "与历史快照对比",
-    [
-        ("指标", "center"),
-        ("上次", "center"),
-        ("本次", "center"),
-        ("变化", "center"),
-        ("变化率", "center"),
-    ],
-    build_delta_rows(result),
-)}
+{
+        render_table(
+            "总览：含测试 / 排除测试 / 仅测试",
+            [
+                ("统计口径", "center"),
+                ("代码文件数", "center"),
+                ("总行数", "center"),
+                ("空行数", "center"),
+                ("注释行数", "center"),
+                ("有效代码行数", "center"),
+            ],
+            build_total_rows(result),
+        )
+    }
+{
+        render_table(
+            "按语言统计：全部 / 排除测试 / 测试",
+            [
+                ("语言", "center"),
+                ("全部文件", "center"),
+                ("全部行", "center"),
+                ("全部代码", "center"),
+                ("生产代码", "center"),
+                ("测试代码", "center"),
+                ("测试文件", "center"),
+            ],
+            build_language_rows(result),
+        )
+    }
+{
+        render_optional_table(
+            "按模块统计",
+            [
+                ("模块", "center"),
+                ("文件数", "center"),
+                ("总行数", "center"),
+                ("有效代码", "center"),
+                ("占比", "center"),
+            ],
+            build_module_rows(result),
+        )
+    }
+{
+        render_optional_table(
+            "测试套件分布",
+            [
+                ("套件", "center"),
+                ("文件数", "center"),
+                ("用例数", "center"),
+                ("总行数", "center"),
+                ("有效代码", "center"),
+                ("占比", "center"),
+            ],
+            build_suite_rows(result),
+        )
+    }
+{
+        render_optional_table(
+            f"代码复杂度热点 Top {COMPLEXITY_HOTSPOT_LIMIT}",
+            [
+                ("复杂度", "center"),
+                ("模块", "center"),
+                ("符号", "center"),
+                ("位置", "center"),
+            ],
+            build_complexity_rows(result),
+        )
+    }
+{
+        render_optional_table(
+            "项目表面（package.json）",
+            [
+                ("项", "center"),
+                ("值", "center"),
+            ],
+            build_surface_rows(result),
+        )
+    }
+{
+        render_optional_table(
+            "与历史快照对比",
+            [
+                ("指标", "center"),
+                ("上次", "center"),
+                ("本次", "center"),
+                ("变化", "center"),
+                ("变化率", "center"),
+            ],
+            build_delta_rows(result),
+        )
+    }
 </main>
 </body>
 </html>
@@ -2469,10 +2442,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gates",
         action="store_true",
-        help=(
-            f"启用默认质量门禁（生产文件 >{DEFAULT_GATE_PROD_MAX_LINES} 行，"
-            f"测试占比 <{DEFAULT_GATE_TEST_RATIO_MIN:.0f}%%）"
-        ),
+        help=(f"启用默认质量门禁（生产文件 >{DEFAULT_GATE_PROD_MAX_LINES} 行，测试占比 <{DEFAULT_GATE_TEST_RATIO_MIN:.0f}%%）"),
     )
     parser.add_argument(
         "--gate-prod-max-lines",

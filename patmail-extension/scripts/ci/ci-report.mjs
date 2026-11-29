@@ -24,6 +24,69 @@ const args = process.argv.slice(2)
 const gate = args.includes('--gate')
 const coverageGate = args.includes('--coverage-gate')
 const requireComplete = args.includes('--require-complete')
+const profileArg = args.find(a => a.startsWith('--profile='))
+const profile = profileArg ? profileArg.slice('--profile='.length).toUpperCase() : null
+
+// Gate Profile：每个门禁定义必需检查项（fail-closed）。Not-applicable 项由 profile 显式排除，
+// 不得通过把失败重分类为 NOT_APPLICABLE 放行。
+const PROFILES = {
+  FAST: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+  ],
+  FULL: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'E2E',
+    'Coverage',
+    'Build',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+    'Python Coverage',
+    'Python Coverage Gate',
+  ],
+  SECURITY: ['Security', 'Python Security'],
+  RELEASE: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'E2E',
+    'Coverage',
+    'Build',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+    'Python Security',
+  ],
+}
+if (profile && !PROFILES[profile]) {
+  console.error(`未知 Gate Profile：${profile}（可选：${Object.keys(PROFILES).join(', ')}）`)
+  process.exit(2)
+}
 
 const readJson = path => {
   try {
@@ -49,7 +112,10 @@ const environment = {
 }
 
 // ---- 各分项 ----
-const step = name => readJson(join(reportDir, 'steps', `${name}.json`))
+// CI merge-multiple 下载时：上传单路径（test-results/ci）的 artifact 内部是扁平文件，
+// 落在 test-results/ 根；上传多路径的 artifact 保留 ci/ 前缀。两种布局都支持，不依赖上传顺序。
+const ciRead = relativePath => readJson(join(reportDir, relativePath)) ?? readJson(join(resultsDir, relativePath))
+const step = name => ciRead(join('steps', `${name}.json`))
 const stepStatus = name => {
   const record = step(name)
   if (!record) return { status: 'NOT RUN', detail: '缺少本次运行的报告' }
@@ -74,7 +140,7 @@ const junit = level => {
   }
   return totals
 }
-const fullVitest = readJson(join(reportDir, 'vitest-full.json'))
+const fullVitest = ciRead('vitest-full.json')
 const fullTestTotals = level => {
   if (!Array.isArray(fullVitest?.testResults)) return null
   const files = fullVitest.testResults.filter(file => file.name.replaceAll('\\', '/').includes(`/tests/${level}/`))
@@ -106,7 +172,7 @@ const testRow = level => {
 const e2eReport = () => {
   const requiredGroups = ['full-functional', 'full-lifetime', 'legacy']
   const groups = (requireComplete ? requiredGroups : ['smoke', 'full', ...requiredGroups, 'all'])
-    .map(group => readJson(join(reportDir, `e2e-${group}.json`)))
+    .map(group => ciRead(`e2e-${group}.json`))
     .filter(Boolean)
   const suites = groups.flatMap(item => item.suites ?? [])
   if (groups.length === 0) return { status: 'NOT RUN', detail: '本次运行没有执行' }
@@ -159,7 +225,7 @@ const coverageReport = () => {
 }
 
 const eslintReport = (() => {
-  const files = readJson(join(reportDir, 'eslint.json'))
+  const files = ciRead('eslint.json')
   if (!Array.isArray(files)) return null
   return files.reduce(
     (sum, file) => ({ errors: sum.errors + file.errorCount, warnings: sum.warnings + file.warningCount }),
@@ -173,11 +239,11 @@ const lintRow = () => {
     : base
 }
 
-const manifestReport = readJson(join(reportDir, 'manifest-report.json'))
-const distReport = readJson(join(reportDir, 'dist-report.json'))
-const reproReport = readJson(join(reportDir, 'repro-report.json'))
-const secretReport = readJson(join(reportDir, 'secret-scan.json'))
-const licenseReport = readJson(join(reportDir, 'license-report.json'))
+const manifestReport = ciRead('manifest-report.json')
+const distReport = ciRead('dist-report.json')
+const reproReport = ciRead('repro-report.json')
+const secretReport = ciRead('secret-scan.json')
+const licenseReport = ciRead('license-report.json')
 
 const securityRow = () => {
   const parts = []
@@ -210,6 +276,32 @@ const artifactRow = () => {
   }
 }
 
+// ---- Python 质量证据（独立于 Vitest）----
+// 本地布局 test-results/python/steps/python-*.json；CI merge-multiple 下载会把
+// report-python artifact 根内容平铺到 test-results/，故兼容扁平布局（不依赖上传顺序）。
+const pythonDir = join(resultsDir, 'python')
+const pyRead = relativePath => readJson(join(pythonDir, relativePath)) ?? readJson(join(resultsDir, relativePath))
+// 步骤报告文件名 slug 化：冒号（如 format:check）在 Artifact 路径中非法。
+const pyStep = name => pyRead(join('steps', `python-${name.replaceAll(':', '-')}.json`))
+const pyStepRow = name => {
+  const record = pyStep(name)
+  if (!record) return { status: 'NOT RUN', detail: '本次运行没有执行' }
+  return {
+    status: record.status === 'pass' ? 'PASS' : 'FAIL',
+    detail: `${(record.durationMs / 1000).toFixed(1)}s，exit=${record.exitCode}`,
+    durationMs: record.durationMs,
+  }
+}
+const pythonRows = () => ({
+  'Python Ruff': pyStepRow('lint'),
+  'Python Format': pyStepRow('format:check'),
+  'Python Typecheck': pyStepRow('typecheck'),
+  'Python Tests': pyStepRow('test'),
+  'Python Coverage': pyStepRow('coverage'),
+  'Python Coverage Gate': pyStepRow('coverage:gate'),
+  'Python Security': pyStepRow('security'),
+})
+
 const rows = {
   Typecheck: stepStatus('typecheck'),
   Lint: lintRow(),
@@ -222,15 +314,19 @@ const rows = {
   Build: stepStatus('build'),
   Security: securityRow(),
   Artifacts: artifactRow(),
+  ...pythonRows(),
 }
 const durationMs =
-  Object.values(rows).reduce((sum, row) => sum + (row.durationMs ?? 0), 0) +
-  (readJson(join(reportDir, 'ci-check.json'))?.totalMs ?? 0)
+  Object.values(rows).reduce((sum, row) => sum + (row.durationMs ?? 0), 0) + (ciRead('ci-check.json')?.totalMs ?? 0)
 
 const summary = {
   generatedAt: new Date().toISOString(),
   environment,
+  profile: profile ?? 'LEGACY',
   rows,
+  // durationMs 是各检查/步骤耗时的累加（aggregate compute duration），不是流水线墙钟等待时间；
+  // 并行 Job 的耗时不可直接相加当作 CI 实际等待（见 docs/ci/ci-evidence-contract.md）。
+  durationModel: 'aggregate-compute',
   durationMs,
   overall: Object.values(rows).some(row => row.status === 'FAIL')
     ? 'FAIL'
@@ -311,12 +407,28 @@ if (coverageGate) {
 
 // ---- 汇总门禁 ----
 if (gate) {
+  // 有 profile 时，NOT RUN 只由下面的 required 检查判定：不属于该 profile 的项（如 FULL 下的
+  // Python Security，属于 SECURITY profile）是合法不适用，不能因 requireComplete 被误判为失败。
   const failing = Object.entries(rows).filter(
-    ([, row]) => row.status === 'FAIL' || row.status === 'BLOCKED' || (requireComplete && row.status === 'NOT RUN'),
+    ([, row]) =>
+      row.status === 'FAIL' || row.status === 'BLOCKED' || (!profile && requireComplete && row.status === 'NOT RUN'),
   )
   if (failing.length > 0) {
     for (const [name, row] of failing) console.error(`✗ ${name}：${row.status}（${row.detail}）`)
     process.exit(1)
   }
-  console.log('CI 汇总门禁通过。')
+  // Gate Profile：必需检查项缺失（NOT RUN / NOT_APPLICABLE）或未通过一律阻断（fail-closed）。
+  // NOT_APPLICABLE 只能由 profile 定义排除，不得由单项自行声明来放行失败。
+  if (profile) {
+    const required = PROFILES[profile]
+    const missing = required.filter(name => !rows[name] || rows[name].status !== 'PASS')
+    if (missing.length) {
+      for (const name of missing)
+        console.error(`✗ [${profile}] 必需检查未通过：${name}（${rows[name]?.status ?? 'MISSING'}）`)
+      process.exit(1)
+    }
+    console.log(`CI 汇总门禁通过（Profile ${profile}，${required.length} 项必需检查全部 PASS）。`)
+  } else {
+    console.log('CI 汇总门禁通过。')
+  }
 }
