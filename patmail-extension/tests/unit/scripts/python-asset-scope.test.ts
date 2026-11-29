@@ -237,7 +237,7 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
 
   it('A11 Bandit 豁免缺 path 身份 fail-closed（basename 旧格式不放行）', () => {
     const result = assertBanditExemptions(
-      [{ testId: 'B603', basename: 'start.py', sourceLine: 'subprocess.run(' }],
+      [{ testId: 'B603', basename: 'start.py', sourceLine: 'subprocess.run(' } as { testId: string; basename: string; sourceLine: string }],
       '2026-11-30',
     )
     expect(result.violations.join('\n')).toMatch(/缺少 path 身份/)

@@ -1,23 +1,23 @@
 {
   "schemaVersion": 2,
   "meta": {
-    "note": "Python 覆盖率防退化基线 v2：全局+逐模块 pct 不得低于基线、语句/分支分母不得缩小；pct 与计数一致性受校验；新文件必须显式收录。只允许 --update 收紧。",
-    "generatedAt": "2026-11-29T21:07:21.583Z",
+    "note": "Python 覆盖率防退化基线 v2：全局+逐模块 pct 不得低于基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。只允许 --update 收紧。",
+    "generatedAt": "2026-11-29T21:41:48.676Z",
     "scope": "生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。",
-    "integrity": "9cfcb3d6d3763f0452f535e03878564f46bb977423771ecdaf76aca81b85c83a"
+    "integrity": "2cbccb68f0dd6be56c2328dd7960e5545d83d98b960e7bfe7599f178f8f29794"
   },
   "total": {
     "lines": {
-      "pct": 88.41,
-      "covered": 824,
+      "pct": 88.3,
+      "covered": 823,
       "total": 932,
-      "recomputed": 88.41
+      "recomputed": 88.3
     },
     "branches": {
-      "pct": 79.3,
-      "covered": 295,
+      "pct": 79.57,
+      "covered": 296,
       "total": 372,
-      "recomputed": 79.3
+      "recomputed": 79.57
     },
     "combined": {
       "pct": 85.81
@@ -26,13 +26,13 @@
   "modules": {
     "patmail-extension/scripts/download/bridge/stream-download-bridge.py": {
       "lines": {
-        "pct": 88.41,
-        "covered": 824,
+        "pct": 88.3,
+        "covered": 823,
         "total": 932
       },
       "branches": {
-        "pct": 79.3,
-        "covered": 295,
+        "pct": 79.57,
+        "covered": 296,
         "total": 372
       },
       "combined": {

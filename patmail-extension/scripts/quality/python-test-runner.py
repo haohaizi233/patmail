@@ -164,9 +164,7 @@ def main() -> int:
         for problem in problems:
             print(f"✗ {problem}", file=sys.stderr)
         return 1
-    print(
-        f"结构化测试通过：{executed} 项执行 / {passed} 通过 / {skipped} 跳过 / {expected_failures} 预期失败"
-    )
+    print(f"结构化测试通过：{executed} 项执行 / {passed} 通过 / {skipped} 跳过 / {expected_failures} 预期失败")
     return 0
 
 

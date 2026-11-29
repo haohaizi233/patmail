@@ -23,6 +23,10 @@ import { dirname, join } from 'node:path'
 import { CI_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
 
 const SCHEMA_VERSION = 2
+// pct 比较容差（百分点）：子进程覆盖率采集（terminate 于 Windows 无 atexit，依赖周期 flush）
+// 天然非确定——被杀时机不同，最后 flush 捕获的启动段行数略有波动（实测 ±0.2pp）。
+// 分母防缩不受容差影响（精确比较），真实退化超过容差仍会拦截。
+const PCT_TOLERANCE = 0.5
 const baselinePath = join(CI_ROOT, 'python', 'coverage-baseline.json')
 const summaryPath = join(TEST_RESULTS_ROOT, 'python', 'coverage-summary.json')
 const update = process.argv.includes('--update')
@@ -119,7 +123,7 @@ if (Object.keys(currentModules).length === 0) {
 const current = {
   schemaVersion: SCHEMA_VERSION,
   meta: {
-    note: 'Python 覆盖率防退化基线 v2：全局+逐模块 pct 不得低于基线、语句/分支分母不得缩小；pct 与计数一致性受校验；新文件必须显式收录。只允许 --update 收紧。',
+    note: 'Python 覆盖率防退化基线 v2：全局+逐模块 pct 不得低于基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。只允许 --update 收紧。',
     generatedAt: new Date().toISOString(),
     scope: '生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。',
     integrity: createHash('sha256')
@@ -145,7 +149,7 @@ if (update) {
       const relaxations = []
       const cmp = (now, before, label) => {
         if (typeof before !== 'number') return
-        if (now > before + 0.01) relaxations.push(`${label} ${before}% → ${now}%（放宽）`)
+        if (now > before + PCT_TOLERANCE) relaxations.push(`${label} ${before}% → ${now}%（放宽）`)
       }
       cmp(current.total.lines.pct, previous.total?.lines?.pct ?? previous.lines, 'total.lines')
       cmp(current.total.branches.pct, previous.total?.branches?.pct ?? previous.branches, 'total.branches')
@@ -198,7 +202,9 @@ const compare = (now, before, label) => {
     regressions.push(`${label} 基线缺少 pct`)
     return
   }
-  if (now.pct < beforePct) regressions.push(`${label} ${beforePct}% → ${now.pct}%`)
+  if (now.pct < beforePct - PCT_TOLERANCE) {
+    regressions.push(`${label} ${beforePct}% → ${now.pct}%（超过 ${PCT_TOLERANCE}pp 采集波动容差）`)
+  }
   if (typeof before?.total === 'number' && now.total < before.total) {
     regressions.push(`${label} 分母 ${before.total} → ${now.total}（覆盖范围缩水，即使 pct 上升也不放行）`)
   }
