@@ -273,10 +273,13 @@ const artifactRow = () => {
   }
 }
 
-// ---- Python 质量证据（独立于 Vitest，来源 test-results/python/）----
+// ---- Python 质量证据（独立于 Vitest）----
+// 本地布局 test-results/python/steps/python-*.json；CI merge-multiple 下载会把
+// report-python artifact 根内容平铺到 test-results/，故兼容扁平布局（不依赖上传顺序）。
 const pythonDir = join(resultsDir, 'python')
+const pyRead = relativePath => readJson(join(pythonDir, relativePath)) ?? readJson(join(resultsDir, relativePath))
 // 步骤报告文件名 slug 化：冒号（如 format:check）在 Artifact 路径中非法。
-const pyStep = name => readJson(join(pythonDir, 'steps', `python-${name.replaceAll(':', '-')}.json`))
+const pyStep = name => pyRead(join('steps', `python-${name.replaceAll(':', '-')}.json`))
 const pyStepRow = name => {
   const record = pyStep(name)
   if (!record) return { status: 'NOT RUN', detail: '本次运行没有执行' }

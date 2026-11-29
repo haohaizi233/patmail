@@ -172,8 +172,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-quality
-      - name: Python 桥接单测（Windows 原生）
-        run: python -m unittest discover -s tests -p "*bridge_test.py"
+      # 只跑 Windows 相关的启动器单测（解释器发现 / 子进程退出码）；完整 34 项桥接测试由 Legacy 与 Python Full（Ubuntu）覆盖。
+      - name: Python 启动器单测（Windows 原生）
+        run: python -m unittest discover -s tests -p "start_stream_bridge_test.py"
       - name: Windows 路径专项（Unicode / 空格 / 原子替换 / 路径穿越）
         run: python -m unittest discover -s tests/windows -p "*_test.py"
       - name: Ruff / mypy（Windows 解释器发现与跨平台类型一致）
