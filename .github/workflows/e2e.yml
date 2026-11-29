@@ -224,8 +224,10 @@ jobs:
       - uses: ./.github/actions/setup-patmail
       - name: 测试分片
         run: >-
-          pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=blob
-          --coverage.reporter=json-summary --outputFile=test-results/vitest/shard-${{ matrix.shard }}.json
+          pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=blob --reporter=json
+          --coverage.reporter=json-summary
+          --outputFile.blob=test-results/vitest/shard-${{ matrix.shard }}.json
+          --outputFile.json=test-results/vitest/shard-${{ matrix.shard }}.evidence.json
       - name: 写分片证据（身份 + 实际执行数量）
         run: node scripts/ci/vitest-evidence.mjs --shard --index=${{ matrix.shard }} --total=3
       - name: 上传测试和覆盖率分片（含证据）
