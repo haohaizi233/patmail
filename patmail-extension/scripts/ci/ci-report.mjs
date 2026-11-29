@@ -112,7 +112,10 @@ const environment = {
 }
 
 // ---- 各分项 ----
-const step = name => readJson(join(reportDir, 'steps', `${name}.json`))
+// CI merge-multiple 下载时：上传单路径（test-results/ci）的 artifact 内部是扁平文件，
+// 落在 test-results/ 根；上传多路径的 artifact 保留 ci/ 前缀。两种布局都支持，不依赖上传顺序。
+const ciRead = relativePath => readJson(join(reportDir, relativePath)) ?? readJson(join(resultsDir, relativePath))
+const step = name => ciRead(join('steps', `${name}.json`))
 const stepStatus = name => {
   const record = step(name)
   if (!record) return { status: 'NOT RUN', detail: '缺少本次运行的报告' }
@@ -137,7 +140,7 @@ const junit = level => {
   }
   return totals
 }
-const fullVitest = readJson(join(reportDir, 'vitest-full.json'))
+const fullVitest = ciRead('vitest-full.json')
 const fullTestTotals = level => {
   if (!Array.isArray(fullVitest?.testResults)) return null
   const files = fullVitest.testResults.filter(file => file.name.replaceAll('\\', '/').includes(`/tests/${level}/`))
@@ -169,7 +172,7 @@ const testRow = level => {
 const e2eReport = () => {
   const requiredGroups = ['full-functional', 'full-lifetime', 'legacy']
   const groups = (requireComplete ? requiredGroups : ['smoke', 'full', ...requiredGroups, 'all'])
-    .map(group => readJson(join(reportDir, `e2e-${group}.json`)))
+    .map(group => ciRead(`e2e-${group}.json`))
     .filter(Boolean)
   const suites = groups.flatMap(item => item.suites ?? [])
   if (groups.length === 0) return { status: 'NOT RUN', detail: '本次运行没有执行' }
@@ -222,7 +225,7 @@ const coverageReport = () => {
 }
 
 const eslintReport = (() => {
-  const files = readJson(join(reportDir, 'eslint.json'))
+  const files = ciRead('eslint.json')
   if (!Array.isArray(files)) return null
   return files.reduce(
     (sum, file) => ({ errors: sum.errors + file.errorCount, warnings: sum.warnings + file.warningCount }),
@@ -236,11 +239,11 @@ const lintRow = () => {
     : base
 }
 
-const manifestReport = readJson(join(reportDir, 'manifest-report.json'))
-const distReport = readJson(join(reportDir, 'dist-report.json'))
-const reproReport = readJson(join(reportDir, 'repro-report.json'))
-const secretReport = readJson(join(reportDir, 'secret-scan.json'))
-const licenseReport = readJson(join(reportDir, 'license-report.json'))
+const manifestReport = ciRead('manifest-report.json')
+const distReport = ciRead('dist-report.json')
+const reproReport = ciRead('repro-report.json')
+const secretReport = ciRead('secret-scan.json')
+const licenseReport = ciRead('license-report.json')
 
 const securityRow = () => {
   const parts = []
@@ -314,8 +317,7 @@ const rows = {
   ...pythonRows(),
 }
 const durationMs =
-  Object.values(rows).reduce((sum, row) => sum + (row.durationMs ?? 0), 0) +
-  (readJson(join(reportDir, 'ci-check.json'))?.totalMs ?? 0)
+  Object.values(rows).reduce((sum, row) => sum + (row.durationMs ?? 0), 0) + (ciRead('ci-check.json')?.totalMs ?? 0)
 
 const summary = {
   generatedAt: new Date().toISOString(),
