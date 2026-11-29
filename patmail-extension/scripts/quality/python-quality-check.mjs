@@ -20,7 +20,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, delimiter, sep } from 'node:path'
 import { EXTENSION_ROOT, REPO_ROOT, SCRIPTS_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
 import { buildEvidenceContext } from '../ci/evidence/context.mjs'
 import { writeEvidenceRecord } from '../ci/evidence/writer.mjs'
@@ -139,37 +139,93 @@ const COMMANDS = {
   },
   async coverage() {
     // 覆盖率范围由资产清单动态派生（P0-02/P1-07）：checks.coverage=true 的文件
-    // 所在目录集合作为 --source，新生产模块自动进入分母，固定列表无法逃逸。
-    // coverage.py 的 --source 只支持目录/包：仓库根单文件无法精确纳管，出现即 fail-closed，
+    // 所在目录集合作为 source，新生产模块自动进入分母，固定列表无法逃逸。
+    // coverage.py 的 source 只支持目录/包：仓库根单文件无法精确纳管，出现即 fail-closed，
     // 不允许静默把整个仓库根当 source（分母会吞下全部根级脚本）。
     const covFiles = assetScope('coverage')
     const { sourceDirs, rootLevel } = deriveCoverageSources(covFiles)
     if (rootLevel.length > 0) {
       console.error(
-        `coverage 范围含仓库根单文件，coverage.py --source 无法精确纳管（需改用子目录或子进程采集口径）：${rootLevel.join(', ')}`,
+        `coverage 范围含仓库根单文件，coverage.py source 无法精确纳管（需改用子目录或子进程采集口径）：${rootLevel.join(', ')}`,
       )
       return 1
     }
+    // 子进程覆盖率采集（P1-07）：launcher 子进程（start.py → python bridge.py）经由
+    // sitecustomize + COVERAGE_PROCESS_START 自动启动测量，全部数据以 parallel 模式落盘，
+    // 测试结束后 coverage combine 合并主进程与全部子进程数据——桥接 main 入口不再逃逸分母。
+    const subprocessDir = join(reportDir, 'subprocess-coverage')
+    const sitecustomizeDir = join(subprocessDir, 'sitecustomize-dir')
+    mkdirSync(sitecustomizeDir, { recursive: true })
+    const dataFile = join(reportDir, '.coverage').split(sep).join('/')
+    const rcPath = join(subprocessDir, 'coveragerc')
+    // source 必须用绝对路径：桥接子进程的 cwd 是 patmail-extension 而非仓库根，
+    // 相对路径在不同 cwd 下解析成不存在的目录 → 子进程静默零数据（fail 不了，必须防）。
+    const sourceAbsolute = sourceDirs.map(dir => join(REPO_ROOT, dir).split(sep).join('/')).join(',')
+    writeFileSync(
+      rcPath,
+      ['[run]', 'parallel = true', 'branch = true', `data_file = ${dataFile}`, `source = ${sourceAbsolute}`].join('\n'),
+    )
+    writeFileSync(
+      join(sitecustomizeDir, 'sitecustomize.py'),
+      // 子进程覆盖率采集（P1-07）。coverage 7.10+ 的 a1_coverage.pth 会在解释器启动时
+      // 自动 process_startup（实例挂在 coverage.process_startup.coverage 属性上）；
+      // sitecustomize 复用该实例并周期性 flush。关键：桥接子进程在测试中被 terminate()
+      // （Windows TerminateProcess）暴力杀死，atexit 不执行——不 flush 数据就全丢。
+      [
+        'import coverage',
+        '',
+        '_cov = coverage.process_startup()',
+        'if _cov is None:',
+        '    _cov = getattr(coverage.process_startup, "coverage", None)',
+        'if _cov is not None:',
+        '    import threading',
+        '',
+        '    def _periodic_save(first_delay, delay):',
+        '        try:',
+        '            _cov.save()',
+        '        except Exception:',
+        '            pass',
+        '        _timer = threading.Timer(first_delay, _periodic_save, args=[delay, delay])',
+        '        _timer.daemon = True',
+        '        _timer.start()',
+        '',
+        '    _timer = threading.Timer(0.1, _periodic_save, args=[0.5, 0.5])',
+        '    _timer.daemon = True',
+        '    _timer.start()',
+      ].join('\n'),
+    )
+    const measureEnv = {
+      ...process.env,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+      COVERAGE_FILE: join(reportDir, '.coverage'),
+      COVERAGE_PROCESS_START: rcPath,
+      PYTHONPATH: process.env.PYTHONPATH
+        ? `${sitecustomizeDir}${delimiter}${process.env.PYTHONPATH}`
+        : sitecustomizeDir,
+    }
     const r = await run(
       python,
-      [
-        '-m',
-        'coverage',
-        'run',
-        '--branch',
-        '--source',
-        sourceDirs.join(','),
-        '-m',
-        'unittest',
-        'discover',
-        '-s',
-        'patmail-extension/tests',
-        '-p',
-        '*bridge_test.py',
-      ],
-      { cwd: REPO_ROOT, env: { COVERAGE_FILE: join(reportDir, '.coverage') } },
+      ['-m', 'unittest', 'discover', '-s', 'patmail-extension/tests', '-p', '*bridge_test.py'],
+      {
+        cwd: REPO_ROOT,
+        env: measureEnv,
+      },
     )
     if (r.exitCode !== 0) return r.exitCode
+    // 合并主进程与子进程的 parallel 数据文件（combine 失败 = 采集链路损坏，fail-closed）。
+    const reportEnv = { ...measureEnv }
+    delete reportEnv.COVERAGE_PROCESS_START
+    reportEnv.PYTHONPATH = process.env.PYTHONPATH
+    const combine = spawnSync(python, ['-m', 'coverage', 'combine', '--keep'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: reportEnv,
+    })
+    if (combine.status !== 0) {
+      console.error(`coverage combine 失败（子进程数据合并不完整）：${combine.stderr || combine.stdout}`)
+      return combine.status ?? 1
+    }
     const reports = [
       ['json', 'coverage.json'],
       ['xml', 'coverage.xml'],
@@ -178,7 +234,7 @@ const COMMANDS = {
       const gen = spawnSync(python, ['-m', 'coverage', format, '-o', join(reportDir, name)], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        env: { ...process.env, COVERAGE_FILE: join(reportDir, '.coverage') },
+        env: reportEnv,
       })
       if (gen.status !== 0) {
         console.error(`coverage ${format} 生成失败：${gen.stderr || gen.stdout}`)
@@ -218,12 +274,15 @@ const COMMANDS = {
       files: covJson.files ?? {},
     }
     writeFileSync(join(reportDir, 'coverage-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
-    // 如实记录子进程覆盖边界：桥接 main 入口经子进程启动，未纳入本口径分母。
+    // 子进程覆盖边界（P1-07）：launcher 子进程经 sitecustomize 采集，与主进程数据合并。
     const boundary = {
-      subprocessCoverage: 'NOT_COLLECTED',
-      note: 'start_stream_bridge_test 通过 launcher 启动桥接子进程；本口径只统计主进程 import 的桥接模块，子进程 main 入口不计入分母。',
+      subprocessCoverage: 'COLLECTED',
+      mechanism: 'sitecustomize + COVERAGE_PROCESS_START（parallel data + coverage combine）',
+      note: 'start_stream_bridge_test 通过 launcher 启动的桥接子进程覆盖与主进程数据一并合并入分母。',
       sourceDirs,
       filesInScope: covFiles,
+      dataFile,
+      rcPath,
     }
     writeFileSync(join(reportDir, 'coverage-boundary.json'), `${JSON.stringify(boundary, null, 2)}\n`)
     stepScope.set('coverage', { sourceDirs, fileCount: covFiles.length, filesInScope: covFiles })
