@@ -45,7 +45,7 @@ def write_snapshot(out: Path, text: str) -> None:
     for attempt in range(5):
         try:
             tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, out)
+            tmp.replace(out)
             return
         except OSError as error:
             last = error

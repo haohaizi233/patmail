@@ -1,14 +1,15 @@
 """启动器在下载间桥接退出后恢复服务；使用独立端口，不碰用户下载。"""
+
 import importlib.util
 import json
 import os
-from pathlib import Path
 import socket
-import threading
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
+from pathlib import Path
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('patmail_launcher', Path(__file__).parents[2] / 'start.py')
@@ -22,9 +23,12 @@ class LauncherBridgeTests(unittest.TestCase):
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
         stop = threading.Event()
-        with tempfile.TemporaryDirectory() as cache_root, patch.dict(os.environ, {'LOCALAPPDATA': cache_root}), patch.object(launcher, 'STREAM_BRIDGE_PORT', port, create=True):
-            monitor = threading.Thread(target=launcher.monitor_stream_bridge,
-                                       args=(stop, .05), daemon=True)
+        with (
+            tempfile.TemporaryDirectory() as cache_root,
+            patch.dict(os.environ, {'LOCALAPPDATA': cache_root}),
+            patch.object(launcher, 'STREAM_BRIDGE_PORT', port, create=True),
+        ):
+            monitor = threading.Thread(target=launcher.monitor_stream_bridge, args=(stop, 0.05), daemon=True)
             try:
                 launcher.start_stream_bridge()
                 first = launcher.processes[-1]
@@ -35,13 +39,13 @@ class LauncherBridgeTests(unittest.TestCase):
                 restored = False
                 while time.monotonic() < deadline:
                     try:
-                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=.3) as response:
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=0.3) as response:
                             restored = json.load(response)['protocol'] == 'patmail-stream-v1'
                         if restored:
                             break
                     except (OSError, ValueError):
                         pass
-                    time.sleep(.05)
+                    time.sleep(0.05)
                 self.assertTrue(restored, '桥接退出后应恢复，下一次下载无需手动重启')
                 self.assertIsNot(launcher.processes[-1], first)
             finally:
