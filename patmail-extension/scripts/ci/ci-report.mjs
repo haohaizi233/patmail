@@ -24,6 +24,69 @@ const args = process.argv.slice(2)
 const gate = args.includes('--gate')
 const coverageGate = args.includes('--coverage-gate')
 const requireComplete = args.includes('--require-complete')
+const profileArg = args.find(a => a.startsWith('--profile='))
+const profile = profileArg ? profileArg.slice('--profile='.length).toUpperCase() : null
+
+// Gate Profile：每个门禁定义必需检查项（fail-closed）。Not-applicable 项由 profile 显式排除，
+// 不得通过把失败重分类为 NOT_APPLICABLE 放行。
+const PROFILES = {
+  FAST: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+  ],
+  FULL: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'E2E',
+    'Coverage',
+    'Build',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+    'Python Coverage',
+    'Python Coverage Gate',
+  ],
+  SECURITY: ['Security', 'Python Security'],
+  RELEASE: [
+    'Typecheck',
+    'Lint',
+    'Format',
+    'Unit',
+    'Integration',
+    'Regression',
+    'E2E',
+    'Coverage',
+    'Build',
+    'Security',
+    'Artifacts',
+    'Python Ruff',
+    'Python Format',
+    'Python Typecheck',
+    'Python Tests',
+    'Python Security',
+  ],
+}
+if (profile && !PROFILES[profile]) {
+  console.error(`未知 Gate Profile：${profile}（可选：${Object.keys(PROFILES).join(', ')}）`)
+  process.exit(2)
+}
 
 const readJson = path => {
   try {
@@ -210,6 +273,28 @@ const artifactRow = () => {
   }
 }
 
+// ---- Python 质量证据（独立于 Vitest，来源 test-results/python/）----
+const pythonDir = join(resultsDir, 'python')
+const pyStep = name => readJson(join(pythonDir, 'steps', `python-${name}.json`))
+const pyStepRow = name => {
+  const record = pyStep(name)
+  if (!record) return { status: 'NOT RUN', detail: '本次运行没有执行' }
+  return {
+    status: record.status === 'pass' ? 'PASS' : 'FAIL',
+    detail: `${(record.durationMs / 1000).toFixed(1)}s，exit=${record.exitCode}`,
+    durationMs: record.durationMs,
+  }
+}
+const pythonRows = () => ({
+  'Python Ruff': pyStepRow('lint'),
+  'Python Format': pyStepRow('format:check'),
+  'Python Typecheck': pyStepRow('typecheck'),
+  'Python Tests': pyStepRow('test'),
+  'Python Coverage': pyStepRow('coverage'),
+  'Python Coverage Gate': pyStepRow('coverage:gate'),
+  'Python Security': pyStepRow('security'),
+})
+
 const rows = {
   Typecheck: stepStatus('typecheck'),
   Lint: lintRow(),
@@ -222,6 +307,7 @@ const rows = {
   Build: stepStatus('build'),
   Security: securityRow(),
   Artifacts: artifactRow(),
+  ...pythonRows(),
 }
 const durationMs =
   Object.values(rows).reduce((sum, row) => sum + (row.durationMs ?? 0), 0) +
@@ -230,7 +316,11 @@ const durationMs =
 const summary = {
   generatedAt: new Date().toISOString(),
   environment,
+  profile: profile ?? 'LEGACY',
   rows,
+  // durationMs 是各检查/步骤耗时的累加（aggregate compute duration），不是流水线墙钟等待时间；
+  // 并行 Job 的耗时不可直接相加当作 CI 实际等待（见 docs/ci/ci-evidence-contract.md）。
+  durationModel: 'aggregate-compute',
   durationMs,
   overall: Object.values(rows).some(row => row.status === 'FAIL')
     ? 'FAIL'
@@ -318,5 +408,18 @@ if (gate) {
     for (const [name, row] of failing) console.error(`✗ ${name}：${row.status}（${row.detail}）`)
     process.exit(1)
   }
-  console.log('CI 汇总门禁通过。')
+  // Gate Profile：必需检查项缺失（NOT RUN / NOT_APPLICABLE）或未通过一律阻断（fail-closed）。
+  // NOT_APPLICABLE 只能由 profile 定义排除，不得由单项自行声明来放行失败。
+  if (profile) {
+    const required = PROFILES[profile]
+    const missing = required.filter(name => !rows[name] || rows[name].status !== 'PASS')
+    if (missing.length) {
+      for (const name of missing)
+        console.error(`✗ [${profile}] 必需检查未通过：${name}（${rows[name]?.status ?? 'MISSING'}）`)
+      process.exit(1)
+    }
+    console.log(`CI 汇总门禁通过（Profile ${profile}，${required.length} 项必需检查全部 PASS）。`)
+  } else {
+    console.log('CI 汇总门禁通过。')
+  }
 }
