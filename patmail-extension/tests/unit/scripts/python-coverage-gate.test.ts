@@ -61,6 +61,22 @@ describe('Python coverage gate CLI（真实脚本 + 隔离目录）', () => {
     expect(result.stderr).toMatch(/覆盖率退化/)
   })
 
+  it('行覆盖率与分支覆盖率达标时仍拦截综合覆盖率下降', () => {
+    writeFileSync(join(root, 'ci/python/coverage-baseline.json'), JSON.stringify({
+      lines: 80, branches: 70, combined: 76,
+    }))
+    writeFileSync(join(root, 'test-results/python/coverage-summary.json'), JSON.stringify({
+      total: {
+        lines: { pct: 80, covered: 80, total: 100 },
+        branches: { pct: 70, covered: 70, total: 100 },
+        combined: { pct: 75 },
+      },
+    }))
+    const result = run()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('combined 76% → 75%')
+  })
+
   it('分母为 0 时拒绝放行（防止生产模块从分母消失）', () => {
     run('--update')
     writeFileSync(

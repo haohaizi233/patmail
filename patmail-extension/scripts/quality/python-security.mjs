@@ -41,7 +41,7 @@ for f in files:
         else: continue
         for m in mods:
             if m not in stdlib: third.append({"file": f, "module": m})
-print(json.dumps({"stdlibOnly": len(third) == 0, "thirdParty": sorted(third)}))
+print(json.dumps({"stdlibOnly": len(third) == 0, "thirdParty": sorted(third, key=lambda item: (item["file"], item["module"]))}))
 `
 const astRun = spawnSync(python, ['-c', stdlibScript], { cwd: REPO_ROOT, encoding: 'utf8' })
 if (astRun.status !== 0) {
@@ -82,13 +82,20 @@ if (!existsSync(reqPath)) {
       failed = true
       data = null
     }
-    const vulns = (data?.dependencies ?? []).flatMap(d => (d.vulns ?? []).map(v => ({ name: d.name, version: d.version, id: v.id })))
-    results.pipAudit = { status: audit.status === 0 ? 'PASS' : 'VULNS_FOUND', exitCode: audit.status, vulnerabilities: vulns }
+    const dependencies = data?.dependencies
+    const validReport = Array.isArray(dependencies) && dependencies.length > 0 &&
+      dependencies.every(d => d && typeof d.name === 'string' && Array.isArray(d.vulns) && !d.skip_reason)
+    const vulns = validReport ? dependencies.flatMap(d => d.vulns.map(v => ({ name: d.name, version: d.version, id: v.id }))) : []
+    const status = vulns.length ? 'VULNS_FOUND' : audit.status === 0 && validReport ? 'PASS' : 'TOOL_ERROR'
+    results.pipAudit = { status, exitCode: audit.status, vulnerabilities: vulns }
     if (vulns.length) {
       for (const v of vulns) console.error(`✗ 依赖漏洞：${v.name}@${v.version} ${v.id}`)
       failed = true
-    } else {
+    } else if (status === 'PASS') {
       console.log('pip-audit：无已知漏洞。')
+    } else {
+      console.error(`pip-audit 未返回完整的审计结果（退出码 ${audit.status}）。`)
+      failed = true
     }
   }
 }
@@ -119,6 +126,12 @@ if (!existsSync(baselinePath)) {
       failed = true
       data = { results: [] }
     }
+    const validReport = Array.isArray(data?.results) && Array.isArray(data?.errors) &&
+      data.errors.length === 0 && (bandit.status === 0 || data.results.length > 0)
+    if (!validReport) {
+      console.error(`Bandit 未返回完整的扫描结果（退出码 ${bandit.status}）。`)
+      failed = true
+    }
     const strip = t => String(t ?? '').replace(/\s+/g, ' ').trim()
     const sourceLineOf = (issue) => {
       // Bandit 的 code 字段形如 "16 import signal\n17 import subprocess\n..."，每行带行号前缀。
@@ -130,7 +143,7 @@ if (!existsSync(baselinePath)) {
     }
     const normalize = issue => `${strip(issue.test_id)}|${basename(issue.filename)}|${sourceLineOf(issue)}`
     const actual = new Map()
-    for (const issue of data.results ?? []) {
+    for (const issue of validReport ? data.results : []) {
       const key = normalize(issue)
       actual.set(key, (actual.get(key) ?? 0) + 1)
     }
@@ -149,7 +162,7 @@ if (!existsSync(baselinePath)) {
       if (now > count) violations.push(`Bandit 告警超出登记 ${key}（${count} → ${now}）`)
     }
     results.bandit = {
-      status: violations.length ? 'FAIL' : 'PASS',
+      status: !validReport ? 'TOOL_ERROR' : violations.length ? 'FAIL' : 'PASS',
       issueCount: (data.results ?? []).length,
       exempted: [...expected.values()].reduce((a, b) => a + b, 0),
       violations,
@@ -157,8 +170,8 @@ if (!existsSync(baselinePath)) {
     if (violations.length) {
       for (const v of violations) console.error(`✗ ${v}`)
       failed = true
-    } else {
-      console.log(`Bandit：${(data.results ?? []).length} 条告警全部在基线登记内，生产桥接零告警。`)
+    } else if (validReport) {
+      console.log(`Bandit：${data.results.length} 条告警全部在基线登记内。`)
     }
     // 保留原始报告供审计。
     writeFileSync(join(reportDir, 'bandit-report.json'), `${JSON.stringify(data, null, 2)}\n`)

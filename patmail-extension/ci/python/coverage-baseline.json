@@ -7,11 +7,12 @@
   },
   "lines": 85.66,
   "branches": 79.03,
+  "combined": 85.66,
   "statements": 88.41,
   "functions": 0,
   "total": {
     "lines": {
-      "pct": 85.81,
+      "pct": 88.41,
       "covered": 824,
       "total": 932
     },
@@ -24,6 +25,9 @@
       "pct": 88.41,
       "covered": 824,
       "total": 932
+    },
+    "combined": {
+      "pct": 85.81
     },
     "functions": {
       "pct": 0,

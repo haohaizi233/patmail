@@ -58,6 +58,7 @@ const current = {
   },
   lines,
   branches,
+  combined: metric('combined'),
   statements: metric('statements'),
   functions: metric('functions'),
   total,
@@ -66,7 +67,8 @@ const current = {
 
 if (update) {
   mkdirSync(dirname(baselinePath), { recursive: true })
-  writeFileSync(baselinePath, `${JSON.stringify(current, null, 2)}\n`)
+  const { combined, ...legacyMetrics } = current
+  writeFileSync(baselinePath, `${JSON.stringify(combined === null ? legacyMetrics : current, null, 2)}\n`)
   console.log(`覆盖率基线已写入（lines=${lines}% branches=${branches}%）。`)
   process.exit(0)
 }
@@ -82,11 +84,17 @@ try {
   process.exit(2)
 }
 const regressions = []
-for (const key of ['lines', 'branches']) {
+const metrics = ['lines', 'branches']
+if (baseline.combined !== undefined) metrics.push('combined')
+for (const key of metrics) {
   const before = baseline[key]
   const now = current[key]
   if (typeof before !== 'number') {
     console.error(`覆盖率基线缺少 ${key} 指标。`)
+    process.exit(2)
+  }
+  if (now === null) {
+    console.error(`覆盖率报告缺少 ${key} 指标。`)
     process.exit(2)
   }
   if (now < before) regressions.push(`${key} ${before}% → ${now}%`)
