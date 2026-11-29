@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "note": "Python 测试数量下限基线：防止测试范围在未批准的情况下意外缩减。调整下限必须显式修改本文件并在 Commit 说明中给出理由。当前下限 = tests/stream_bridge_test.py（33 项）+ tests/start_stream_bridge_test.py（1 项）的实际发现数；tests/windows/windows_path_bridge_test.py 由 Windows Job 单独发现（unittest discover 不递归非包目录），不计入本口径。",
+  "minTests": 34,
+  "testFiles": ["patmail-extension/tests/stream_bridge_test.py", "patmail-extension/tests/start_stream_bridge_test.py"]
+}

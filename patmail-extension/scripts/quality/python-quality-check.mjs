@@ -19,7 +19,9 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { REPO_ROOT, SCRIPTS_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+import { EXTENSION_ROOT, REPO_ROOT, SCRIPTS_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+import { buildEvidenceContext } from '../ci/evidence/context.mjs'
+import { writeEvidenceRecord } from '../ci/evidence/writer.mjs'
 
 const python = process.env.PYTHON_BIN || 'python'
 const reportDir = join(TEST_RESULTS_ROOT, 'python')
@@ -67,19 +69,37 @@ const COMMANDS = {
     return r.exitCode
   },
   async test() {
-    const r = await run(python, ['-m', 'unittest', 'discover', '-s', 'tests', '-p', '*bridge_test.py'], {
-      cwd: join(REPO_ROOT, 'patmail-extension'),
-    })
-    // 解析 unittest 结果写入结构化报告。
-    const m = /Ran (\d+) test[s]?.*\n(OK|FAILED \(.*\))/s.exec(r.stdout + r.stderr)
-    const summary = {
-      generatedAt: new Date().toISOString(),
-      command: 'python -m unittest discover -s tests -p *bridge_test.py',
-      exitCode: r.exitCode,
-      tests: m ? Number(m[1]) : null,
-      result: m ? m[2] : 'UNKNOWN',
+    // 结构化 Runner（P1-06）：发现/执行数量、失败/错误/跳过/unexpected success 全部结构化落盘；
+    // 零测试、全跳过、测试范围意外缩减（低于 test-baseline 下限）一律失败。
+    const runnerPath = join(SCRIPTS_ROOT, 'quality', 'python-test-runner.py')
+    const structuredReportPath = join(reportDir, 'unittest-structured.json')
+    const r = await run(python, [
+      runnerPath,
+      '--start-dir', 'tests',
+      '--pattern', '*bridge_test.py',
+      '--report', structuredReportPath,
+      '--baseline', 'ci/python/test-baseline.json',
+    ], { cwd: EXTENSION_ROOT })
+    // 回填本步骤的证据 scope（供 ci-report 校验「测试类检查必须证明实际执行」）。
+    let structured = null
+    try {
+      structured = JSON.parse(readFileSync(structuredReportPath, 'utf8'))
+    } catch {
+      // 报告缺失/损坏在下方显式失败，不静默。
     }
-    writeFileSync(join(reportDir, 'unittest-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
+    if (!structured || typeof structured.executedTests !== 'number') {
+      console.error('结构化测试报告缺失或损坏，不能放行。')
+      return 1
+    }
+    stepScope.set('test', {
+      discoveredTests: structured.discoveredTests ?? 0,
+      executedTests: structured.executedTests ?? 0,
+      failedTests: structured.failedTests ?? 0,
+      errors: structured.errors ?? 0,
+      skippedTests: structured.skippedTests ?? 0,
+      unexpectedSuccesses: structured.unexpectedSuccesses ?? 0,
+      reportPath: 'test-results/python/unittest-structured.json',
+    })
     return r.exitCode
   },
   async coverage() {
@@ -144,10 +164,36 @@ const COMMANDS = {
     const r = await run(process.execPath, [script('python-security.mjs')])
     return r.exitCode
   },
+  async windows() {
+    // Windows 原生兼容（Phase 8.1）：启动器测试 + Windows 路径专项，独立结构化报告。
+    const runnerPath = join(SCRIPTS_ROOT, 'quality', 'python-test-runner.py')
+    const launcherReport = join(reportDir, 'windows-launcher-structured.json')
+    const pathReport = join(reportDir, 'windows-path-structured.json')
+    const launcher = await run(python, [runnerPath, '--start-dir', 'tests', '--pattern', 'start_stream_bridge_test.py', '--report', launcherReport], { cwd: EXTENSION_ROOT })
+    const paths = launcher.exitCode === 0
+      ? await run(python, [runnerPath, '--start-dir', 'tests/windows', '--pattern', '*_test.py', '--report', pathReport], { cwd: EXTENSION_ROOT })
+      : { exitCode: launcher.exitCode }
+    const readStructured = path => {
+      try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+    }
+    const launcherStructured = readStructured(launcherReport)
+    const pathStructured = paths.exitCode === 0 ? readStructured(pathReport) : null
+    writeFileSync(join(reportDir, 'windows-summary.json'), `${JSON.stringify({
+      schemaVersion: 1,
+      launcher: launcherStructured ? { executedTests: launcherStructured.executedTests, problems: launcherStructured.problems } : { missing: true },
+      paths: pathStructured ? { executedTests: pathStructured.executedTests, problems: pathStructured.problems } : { missing: true },
+      exitCode: paths.exitCode,
+    }, null, 2)}\n`)
+    stepScope.set('windows', {
+      launcherTests: launcherStructured?.executedTests ?? 0,
+      pathTests: pathStructured?.executedTests ?? 0,
+    })
+    return paths.exitCode
+  },
 }
 
 const requested = process.argv.slice(2).filter(a => !a.startsWith('--'))
-const order = ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']
+const order = ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security', 'windows']
 const selected = requested.includes('check') || requested.length === 0 ? order : requested
 const unknown = selected.filter(name => !COMMANDS[name])
 if (unknown.length) {
@@ -156,16 +202,33 @@ if (unknown.length) {
 }
 
 const results = []
+// 证据身份上下文：本进程内所有子命令共享同一身份（同一 Commit / Run / Job 实例）。
+const evidenceContext = buildEvidenceContext()
+// 各子命令回填的检查范围摘要（scopeDigest / checkedFiles / executedTests 等）。
+const stepScope = new Map()
 for (const name of selected) {
   console.log(`\n=== [python:${name}] ===`)
   const startedAt = new Date().toISOString()
   const started = Date.now()
   const code = await COMMANDS[name]()
   const durationMs = Date.now() - started
-  results.push({ name, exitCode: code, status: code === 0 ? 'pass' : 'fail', durationMs, startedAt, finishedAt: new Date().toISOString() })
+  const finishedAt = new Date().toISOString()
+  results.push({ name, exitCode: code, status: code === 0 ? 'pass' : 'fail', durationMs, startedAt, finishedAt })
   // 步骤名可能含 ':'（如 format:check / coverage:gate）；Artifact 上传禁止冒号，统一 slug 化。
   const slug = name.replaceAll(':', '-')
-  writeFileSync(join(stepsDir, `python-${slug}.json`), `${JSON.stringify(results.at(-1), null, 2)}\n`)
+  // 版本化证据：身份（Commit/Run/Attempt/Job）+ 执行（退出码/信号/耗时）+ 范围摘要。
+  writeEvidenceRecord(join(stepsDir, `python-${slug}.json`), {
+    checkId: `python:${name}`,
+    context: evidenceContext,
+    exitCode: code,
+    durationMs,
+    startedAt,
+    finishedAt,
+    tool: 'python-quality-check',
+    command: `python-quality-check.mjs ${name}`,
+    scope: stepScope.get(name) ?? {},
+    extra: { name },
+  })
 }
 const failed = results.filter(r => r.status === 'fail')
 const evidence = {
