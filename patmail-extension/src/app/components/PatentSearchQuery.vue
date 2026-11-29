@@ -26,11 +26,13 @@ import { createWorkflowBridge } from '../services/full-page-bridge'
 import { infoDialog } from '../dialog'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   bridge?: MessageBridge
   userId: string
   canSearch: boolean
-}>()
+  manage?: boolean
+  isActive?: boolean
+}>(), { bridge: undefined, manage: false, isActive: true })
 
 const patentExportBridge = createWorkflowBridge(PATENT_EXPORT_WORKFLOW_ID)
 const patentExportQuery = ref<PatentSearchQuery>()
@@ -213,7 +215,7 @@ function toggleNullCheck(baseKey: string, checked: boolean, pairDate = true, nul
 }
 
 function onFormKeydown(event: KeyboardEvent): void {
-  if (event.key !== 'Enter') return
+  if (props.manage || event.key !== 'Enter') return
   const target = event.target as HTMLElement | null
   if (target?.tagName === 'TEXTAREA') return
   event.preventDefault()
@@ -348,20 +350,29 @@ async function loadInit(): Promise<void> {
   }
 }
 
+let historyListSeq = 0
+
 async function loadHistoryList(force = false): Promise<void> {
   const b = activeBridge()
   if (!b || !props.userId) return
+  const seq = ++historyListSeq
   loadingHistory.value = true
   try {
     const res = await b.request({
       type: MessageType.ListHistoryQueries,
       payload: { force, surface: 'patent' }
     })
+    if (seq !== historyListSeq) return
     if (res.type === MessageType.HistoryQueriesResult && res.payload.ok) {
       historyOptions.value = res.payload.data
+      if (selectedHistoryId.value && !historyOptions.value.some(item => item.id === selectedHistoryId.value)) {
+        selectedHistoryId.value = ''
+        historyExportColumns.value = []
+        historyMessage.value = ''
+      }
     }
   } finally {
-    loadingHistory.value = false
+    if (seq === historyListSeq) loadingHistory.value = false
   }
 }
 
@@ -677,18 +688,22 @@ async function copyVolume(text: string): Promise<void> {
 }
 
 onMounted(() => {
-  void readFilingTimeout().then(value => {
-    queryTimeoutMs.value = value
-  })
+  if (!props.manage) {
+    void readFilingTimeout().then(value => {
+      queryTimeoutMs.value = value
+    })
+  }
   void loadInit()
-  void loadHistoryList(false)
 })
+watch(() => props.isActive, active => {
+  if (active) void loadHistoryList()
+}, { immediate: true })
 </script>
 
 <template>
   <div class="patent-search-query" @keydown="onFormKeydown">
     <PatentExportQueue
-      v-if="canSearch"
+      v-if="!manage && canSearch"
       :open="exportQueueOpen"
       :read-bridge="patentExportBridge"
       :download-bridge="activeBridge()"
@@ -726,7 +741,7 @@ onMounted(() => {
       <div class="section-heading query-section-head">
         <strong>查询条件</strong>
         <span class="inline-actions">
-          <label class="query-timeout">超时时间
+          <label v-if="!manage" class="query-timeout">超时时间
             <ThemeSelect v-model="queryTimeoutMs" :options="timeoutOptions" />
           </label>
           <button type="button" class="text-button" :disabled="initLoading" @click="void loadInit()">
@@ -2178,23 +2193,25 @@ onMounted(() => {
           </button>
         </div>
         <button type="button" class="ghost" @click="resetForm(true)">重置</button>
-        <button type="button" class="ghost" :disabled="!canSearch" @click="openPatentExport">导出清单</button>
-        <button ref="exportQueueButton" type="button" class="ghost" :disabled="!canSearch" aria-haspopup="dialog" @click="exportQueueOpen = true">导出进度</button>
-        <button type="button" class="ghost" :disabled="!rows.length" @click="exportCsv">导出当前页 CSV</button>
-        <button
-          type="button"
-          class="solid primary-search"
-          :disabled="searching || !canSearch"
-          @click="search"
-        >
-          {{ searching ? '正在查询…' : '查询' }}
-        </button>
+        <template v-if="!manage">
+          <button type="button" class="ghost" :disabled="!canSearch" @click="openPatentExport">导出清单</button>
+          <button ref="exportQueueButton" type="button" class="ghost" :disabled="!canSearch" aria-haspopup="dialog" @click="exportQueueOpen = true">导出进度</button>
+          <button type="button" class="ghost" :disabled="!rows.length" @click="exportCsv">导出当前页 CSV</button>
+          <button
+            type="button"
+            class="solid primary-search"
+            :disabled="searching || !canSearch"
+            @click="search"
+          >
+            {{ searching ? '正在查询…' : '查询' }}
+          </button>
+        </template>
       </div>
     </section>
 
     <p v-if="exportMessage" class="hint" role="status">{{ exportMessage }}</p>
     <FeeExportModal
-      v-if="patentExportQuery"
+      v-if="!manage && patentExportQuery"
       :open="true"
       mode="cond"
       :bridge="patentExportBridge"
@@ -2206,7 +2223,7 @@ onMounted(() => {
       @close="patentExportQuery = undefined"
     />
     <!-- 查询结果卡片 -->
-    <section class="card patent-results-section" aria-label="专利查询结果">
+    <section v-if="!manage" class="card patent-results-section" aria-label="专利查询结果">
       <div class="section-heading patent-results-toolbar">
         <span class="sheet-count">
           共 {{ total }} 条专利记录
