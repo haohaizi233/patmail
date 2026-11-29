@@ -63,13 +63,48 @@ if (astRun.status !== 0) {
   }
 }
 
-// ---- 2. pip-audit ----
-const reqPath = join(REPO_ROOT, 'requirements-dev.txt')
-if (!existsSync(reqPath)) {
-  console.error('缺少 requirements-dev.txt：无法审计开发依赖。')
+// ---- 2. 传递依赖锁定一致性 + pip-audit ----
+// 锁文件（requirements-dev-lock.txt，fresh venv freeze）是安装与审计对象（P1-08）；
+// 直接依赖（requirements-dev.txt）的版本必须与锁文件完全一致，漂移即失败——防止
+// 改 requirements-dev.txt 不重新生成锁文件导致 CI 实际安装版本与声明不符。
+const directReqPath = join(REPO_ROOT, 'requirements-dev.txt')
+const lockPath = join(REPO_ROOT, 'requirements-dev-lock.txt')
+if (!existsSync(directReqPath) || !existsSync(lockPath)) {
+  console.error('缺少 requirements-dev.txt 或 requirements-dev-lock.txt：无法审计开发依赖。')
   failed = true
 } else {
-  const audit = spawnSync(python, ['-m', 'pip_audit', '-r', 'requirements-dev.txt', '--format', 'json'], {
+  const parseReq = line => {
+    const m = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9._+!-]+)\s*$/.exec(line)
+    return m ? { name: m[1].toLowerCase().replace(/_/g, '-'), version: m[2] } : null
+  }
+  const directDeps = readFileSync(directReqPath, 'utf8')
+    .split(/\r?\n/)
+    .map(parseReq)
+    .filter(Boolean)
+  const locked = new Map(
+    readFileSync(lockPath, 'utf8')
+      .split(/\r?\n/)
+      .map(parseReq)
+      .filter(Boolean)
+      .map(dep => [dep.name, dep.version]),
+  )
+  if (directDeps.length === 0) {
+    console.error('requirements-dev.txt 解析不到任何 == 锁定依赖。')
+    failed = true
+  }
+  for (const dep of directDeps) {
+    const lockedVersion = locked.get(dep.name)
+    if (lockedVersion === undefined) {
+      console.error(`锁文件缺少直接依赖 ${dep.name}==${dep.version}（请重新生成 requirements-dev-lock.txt）。`)
+      failed = true
+    } else if (lockedVersion !== dep.version) {
+      console.error(
+        `依赖版本漂移：requirements-dev.txt 声明 ${dep.name}==${dep.version}，锁文件是 ${dep.name}==${lockedVersion}。请重新生成锁文件。`,
+      )
+      failed = true
+    }
+  }
+  const audit = spawnSync(python, ['-m', 'pip_audit', '-r', 'requirements-dev-lock.txt', '--format', 'json'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,

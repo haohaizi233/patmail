@@ -1,7 +1,9 @@
 name: Setup Python 质量工具链
 description: >
   统一安装 Python 3.12 与锁定的质量工具（Ruff/mypy/coverage/bandit/pip-audit）。
-  版本真值来源：仓库根 requirements-dev.txt；Python 版本固定 3.12（与 Legacy Compatibility 一致）。
+  传递依赖锁定：仓库根 requirements-dev-lock.txt（fresh venv pip freeze 生成，P1-08）；
+  直接依赖版本真值仍在 requirements-dev.txt，两者漂移由 python-security 校验拦截。
+  Python 版本固定 3.12（与 Legacy Compatibility 一致）。
   不接触任何生产 Secret，不安装 Node.js 依赖（与 setup-patmail 职责分离）。
 inputs:
   python-version:
@@ -21,7 +23,7 @@ runs:
         path: |
           ~/.cache/pip
           ~/AppData/Local/pip/Cache
-        key: pip-quality-${{ runner.os }}-${{ hashFiles('requirements-dev.txt') }}
+        key: pip-quality-${{ runner.os }}-${{ hashFiles('requirements-dev-lock.txt') }}
     - name: 安装锁定版本的质量工具
       shell: bash
-      run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      run: python -m pip install --disable-pip-version-check -r requirements-dev-lock.txt
