@@ -42,6 +42,9 @@ indent-style = "space"
 
 [tool.mypy]
 python_version = "3.12"
+# 固定类型检查平台为 win32：生产桥接与启动器主要运行于 Windows，统一平台避免本机/CI 漂移；
+# 平台专有分支用带理由的局部 ignore 处理（Linux 运行路径由 CI Legacy E2E 实测覆盖）。
+platform = "win32"
 # 生产桥接与启动器是真正的类型检查对象；研究与诊断脚本不纳入（见资产分类）。
 files = [
   "patmail-extension/scripts/download/bridge/stream-download-bridge.py",

@@ -22,7 +22,7 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     writeFileSync(join(ci, 'license-report.json'), JSON.stringify({ results: [], problems: [] }))
     writeFileSync(join(ci, 'dist-report.json'), JSON.stringify({ problems: [], fileCount: 10, combinedDigest: 'abc123' }))
     for (const name of ['lint', 'format:check', 'typecheck', 'test', 'security'])
-      writeFileSync(join(pySteps, `python-${name}.json`), JSON.stringify(step(name, 'pass')))
+      writeFileSync(join(pySteps, `python-${name.replaceAll(':', '-')}.json`), JSON.stringify(step(name, 'pass')))
     // Python Security 仅供 SECURITY profile；FAST 不要求。
     writeFileSync(join(root, 'test-results/python/security-report.json'), JSON.stringify({ pass: true }))
   }

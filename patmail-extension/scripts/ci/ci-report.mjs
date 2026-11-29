@@ -275,7 +275,8 @@ const artifactRow = () => {
 
 // ---- Python 质量证据（独立于 Vitest，来源 test-results/python/）----
 const pythonDir = join(resultsDir, 'python')
-const pyStep = name => readJson(join(pythonDir, 'steps', `python-${name}.json`))
+// 步骤报告文件名 slug 化：冒号（如 format:check）在 Artifact 路径中非法。
+const pyStep = name => readJson(join(pythonDir, 'steps', `python-${name.replaceAll(':', '-')}.json`))
 const pyStepRow = name => {
   const record = pyStep(name)
   if (!record) return { status: 'NOT RUN', detail: '本次运行没有执行' }

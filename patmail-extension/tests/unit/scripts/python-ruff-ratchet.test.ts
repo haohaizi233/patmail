@@ -3,7 +3,12 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { join, relative } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-describe('Ruff 棘轮 CLI（真实脚本 + 真实 Ruff + 隔离 git 仓库）', () => {
+// 该用例使用真实 Ruff（禁止 mock 冒充）。Unit Job 不安装 Python 工具链时跳过；
+// 真实端到端覆盖由 CI 的 Python Quality Job 承担（那里真实运行 ruff-ratchet）。
+const ruffAvailable = spawnSync('python', ['-m', 'ruff', '--version'], { encoding: 'utf8' }).status === 0
+const describeWithRuff = ruffAvailable ? describe : describe.skip
+
+describeWithRuff('Ruff 棘轮 CLI（真实脚本 + 真实 Ruff + 隔离 git 仓库）', () => {
   let root: string
   let pyFile: string
   const run = (...args: string[]) =>

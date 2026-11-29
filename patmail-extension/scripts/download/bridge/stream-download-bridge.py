@@ -407,7 +407,7 @@ class BridgeServer(ThreadingHTTPServer):
             else:
                 import fcntl
 
-                fcntl.flock(  # type: ignore[attr-defined]  # POSIX 专有属性，Windows 类型定义不含
+                fcntl.flock(  # type: ignore[attr-defined]  # POSIX 专有属性，win32 类型定义不含
                     self.cache_lock.fileno(),
                     fcntl.LOCK_EX | fcntl.LOCK_NB,  # type: ignore[attr-defined]
                 )

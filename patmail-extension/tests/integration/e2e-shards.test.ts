@@ -116,7 +116,7 @@ it('reports Vitest layers from the merged shards and requires complete Full Gate
     const pySteps = join(root, 'test-results/python/steps')
     mkdirSync(pySteps, { recursive: true })
     for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
-      writeFileSync(join(pySteps, `python-${name}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
+      writeFileSync(join(pySteps, `python-${name.replaceAll(':', '-')}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
     }
     const complete = runGate()
     expect(complete.status, complete.stderr).toBe(0)

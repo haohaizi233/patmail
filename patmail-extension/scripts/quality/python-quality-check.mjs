@@ -37,7 +37,12 @@ const trackedPy = () => {
 
 function run(cmd, args, { cwd = REPO_ROOT, env = {} } = {}) {
   return new Promise(resolve => {
-    const child = spawn(cmd, args, { cwd, shell: process.platform === 'win32', env: { ...process.env, ...env } })
+    // 统一 UTF-8：Windows runner 默认 cp1252 会让桥接单测的中文 print 抛 UnicodeEncodeError。
+    const child = spawn(cmd, args, {
+      cwd,
+      shell: process.platform === 'win32',
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...env },
+    })
     let out = '', err = ''
     child.stdout?.on('data', c => { out += c; process.stdout.write(c) })
     child.stderr?.on('data', c => { err += c; process.stderr.write(c) })
@@ -158,7 +163,9 @@ for (const name of selected) {
   const code = await COMMANDS[name]()
   const durationMs = Date.now() - started
   results.push({ name, exitCode: code, status: code === 0 ? 'pass' : 'fail', durationMs, startedAt, finishedAt: new Date().toISOString() })
-  writeFileSync(join(stepsDir, `python-${name}.json`), `${JSON.stringify(results.at(-1), null, 2)}\n`)
+  // 步骤名可能含 ':'（如 format:check / coverage:gate）；Artifact 上传禁止冒号，统一 slug 化。
+  const slug = name.replaceAll(':', '-')
+  writeFileSync(join(stepsDir, `python-${slug}.json`), `${JSON.stringify(results.at(-1), null, 2)}\n`)
 }
 const failed = results.filter(r => r.status === 'fail')
 const evidence = {
