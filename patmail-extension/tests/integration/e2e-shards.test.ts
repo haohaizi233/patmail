@@ -70,3 +70,51 @@ it('aggregates both shard reports and rejects failed or blocked shards', () => {
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+it('reports Vitest layers from the merged shards and requires complete Full Gate evidence', () => {
+  const root = mkdtempSync(join(tmpdir(), 'patmail-full-gate-'))
+  try {
+    for (const file of ['scripts/ci/ci-report.mjs', 'scripts/shared/paths.mjs']) {
+      mkdirSync(join(root, file, '..'), { recursive: true })
+      cpSync(join(projectRoot, file), join(root, file))
+    }
+    const reports = join(root, 'test-results/ci')
+    mkdirSync(reports, { recursive: true })
+    writeFileSync(join(reports, 'vitest-full.json'), JSON.stringify({
+      testResults: [
+        { name: '/repo/tests/unit/a.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }, { status: 'pending' }] },
+        { name: '/repo/tests/integration/b.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] },
+        { name: '/repo/tests/regression/c.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] }
+      ]
+    }))
+    const runGate = () => spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate', '--require-complete'], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: '' }
+    })
+    expect(runGate().status).toBe(1)
+    const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as {
+      overall: string
+      rows: Record<string, { status: string; tests?: number; skipped?: number }>
+    }
+    expect(summary.rows.Unit).toMatchObject({ status: 'PASS', tests: 2, skipped: 1 })
+    expect(summary.rows.Integration).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows.Regression).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows.Build.status).toBe('NOT RUN')
+    expect(summary.overall).toBe('PARTIAL')
+    mkdirSync(join(reports, 'steps'))
+    for (const step of ['typecheck', 'lint', 'format', 'build']) {
+      writeFileSync(join(reports, `steps/${step}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
+    }
+    for (const group of ['full-functional', 'full-lifetime', 'legacy']) {
+      writeFileSync(join(reports, `e2e-${group}.json`), JSON.stringify({ group, suites: [{ status: 'pass' }] }))
+    }
+    writeFileSync(join(reports, 'secret-scan.json'), JSON.stringify({ totals: { errors: 0, warnings: 0, allowlisted: 0 } }))
+    writeFileSync(join(reports, 'license-report.json'), JSON.stringify({ results: [], problems: [] }))
+    writeFileSync(join(reports, 'dist-report.json'), JSON.stringify({ fileCount: 1, problems: [], combinedDigest: 'abcd' }))
+    mkdirSync(join(root, 'test-results/coverage'))
+    writeFileSync(join(root, 'test-results/coverage/coverage-summary.json'), JSON.stringify({ total: {} }))
+    const complete = runGate()
+    expect(complete.status, complete.stderr).toBe(0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

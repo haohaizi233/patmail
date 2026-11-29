@@ -23,6 +23,7 @@ const reportDir = join(resultsDir, 'ci')
 const args = process.argv.slice(2)
 const gate = args.includes('--gate')
 const coverageGate = args.includes('--coverage-gate')
+const requireComplete = args.includes('--require-complete')
 
 const readJson = path => {
   try {
@@ -51,7 +52,7 @@ const environment = {
 const step = name => readJson(join(reportDir, 'steps', `${name}.json`))
 const stepStatus = name => {
   const record = step(name)
-  if (!record) return { status: 'NOT RUN', detail: '本次运行没有执行' }
+  if (!record) return { status: 'NOT RUN', detail: '缺少本次运行的报告' }
   return {
     status: record.status === 'pass' ? 'PASS' : 'FAIL',
     detail: `${record.command}（${(record.durationMs / 1000).toFixed(1)}s，exit=${record.exitCode}）`,
@@ -73,30 +74,51 @@ const junit = level => {
   }
   return totals
 }
+const fullVitest = readJson(join(reportDir, 'vitest-full.json'))
+const fullTestTotals = level => {
+  if (!Array.isArray(fullVitest?.testResults)) return null
+  const files = fullVitest.testResults.filter(file => file.name.replaceAll('\\', '/').includes(`/tests/${level}/`))
+  if (!files.length) return null
+  const totals = { tests: 0, failures: 0, errors: 0, skipped: 0 }
+  for (const file of files) {
+    const assertions = file.assertionResults
+    const failures = assertions.filter(test => test.status === 'failed').length
+    totals.tests += assertions.length
+    totals.failures += failures
+    totals.skipped += assertions.filter(test => !['passed', 'failed'].includes(test.status)).length
+    if (file.status === 'failed' && failures === 0) totals.errors += 1
+  }
+  return totals
+}
 const testRow = level => {
-  const totals = junit(level)
+  const totals = fullTestTotals(level) ?? junit(level)
   if (!totals) return { status: 'NOT RUN', detail: '本次运行没有执行' }
   const failed = totals.failures + totals.errors
   return {
     status: failed > 0 ? 'FAIL' : 'PASS',
-    detail: `${totals.tests} 用例：${totals.tests - failed - totals.skipped} 通过 / ${failed} 失败 / ${totals.skipped} 跳过`,
+    detail:
+      `${totals.tests} 用例：${totals.tests - totals.failures - totals.skipped} 通过 / ${totals.failures} 失败 / ${totals.skipped} 跳过` +
+      (totals.errors ? ` / ${totals.errors} 套件错误` : ''),
     ...totals,
   }
 }
 
 const e2eReport = () => {
-  const groups = ['smoke', 'full', 'full-functional', 'full-lifetime', 'legacy', 'all']
+  const requiredGroups = ['full-functional', 'full-lifetime', 'legacy']
+  const groups = (requireComplete ? requiredGroups : ['smoke', 'full', ...requiredGroups, 'all'])
     .map(group => readJson(join(reportDir, `e2e-${group}.json`)))
     .filter(Boolean)
   const suites = groups.flatMap(item => item.suites ?? [])
   if (groups.length === 0) return { status: 'NOT RUN', detail: '本次运行没有执行' }
   const blocked = groups.filter(item => item.status === 'blocked')
   const failed = suites.filter(item => item.status === 'fail')
+  const missing = requireComplete ? requiredGroups.filter(group => !groups.some(item => item.group === group)) : []
   return {
-    status: blocked.length > 0 ? 'BLOCKED' : failed.length > 0 ? 'FAIL' : 'PASS',
+    status: blocked.length > 0 ? 'BLOCKED' : failed.length > 0 ? 'FAIL' : missing.length > 0 ? 'NOT RUN' : 'PASS',
     detail:
       `${groups.map(item => item.group).join('+')}：${suites.filter(item => item.status === 'pass').length}/${suites.length} 场景通过` +
-      (blocked.length > 0 ? `（${blocked.length} 组被前置条件阻断）` : ''),
+      (blocked.length > 0 ? `（${blocked.length} 组被前置条件阻断）` : '') +
+      (missing.length > 0 ? `（缺少 ${missing.join('、')} 报告）` : ''),
     suites: suites.length,
   }
 }
@@ -174,6 +196,9 @@ const securityRow = () => {
     parts.push(`Manifest：${manifestReport.problems.length} 问题 / ${manifestReport.warnings} 审计记录`)
   if (distReport) parts.push(`产物：${distReport.fileCount} 文件，组合摘要 ${distReport.combinedDigest.slice(0, 16)}…`)
   if (reproReport) parts.push(`可复现：${reproReport.reproducible ? '一致' : '不一致'}`)
+  if (requireComplete && (!secretReport || !licenseReport) && status !== 'FAIL') {
+    return { status: 'NOT RUN', detail: '缺少密钥扫描或许可检查报告' }
+  }
   return { status, detail: parts.join('；') || '本次运行没有执行' }
 }
 
@@ -236,12 +261,12 @@ const markdown = [
   '| --- | --- | --- |',
   ...Object.entries(rows).map(([name, row]) => `| ${name} | ${row.status} | ${row.detail.replace(/\|/g, '\\|')} |`),
   '',
-  '> 状态口径：PASS=已执行且通过；FAIL=已执行且失败；NOT RUN=本次没有执行（不等于通过）；BLOCKED=前置条件缺失被阻断。',
+  '> 状态口径：PASS=已执行且通过；FAIL=已执行且失败；NOT RUN=缺少本次执行报告；BLOCKED=前置条件缺失被阻断。',
   '',
 ].join('\n')
 writeFileSync(join(reportDir, 'summary.md'), markdown)
 
-if (process.env.GITHUB_STEP_SUMMARY) {
+if (process.env.GITHUB_STEP_SUMMARY && !coverageGate) {
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`)
 }
 console.log(markdown)
@@ -286,7 +311,9 @@ if (coverageGate) {
 
 // ---- 汇总门禁 ----
 if (gate) {
-  const failing = Object.entries(rows).filter(([, row]) => row.status === 'FAIL' || row.status === 'BLOCKED')
+  const failing = Object.entries(rows).filter(
+    ([, row]) => row.status === 'FAIL' || row.status === 'BLOCKED' || (requireComplete && row.status === 'NOT RUN'),
+  )
   if (failing.length > 0) {
     for (const [name, row] of failing) console.error(`✗ ${name}：${row.status}（${row.detail}）`)
     process.exit(1)

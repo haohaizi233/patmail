@@ -5,7 +5,7 @@
 | 层 | Workflow | 触发 | 内容 |
 | --- | --- | --- | --- |
 | **Fast Gate** | `.github/workflows/ci.yml` | PR、push main、手动 | 静态检查、单测/集成、回归、密钥+许可扫描、构建与产物校验、E2E Smoke、CI Gate |
-| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | Full E2E（下载/取消/续传/故障注入）、Legacy 桥接兼容、覆盖率、构建可复现性、Full Gate |
+| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | 静态检查、密钥与许可检查、三片 Vitest 与合并覆盖率、构建与产物校验、Full E2E、Legacy 桥接兼容、构建可复现性 |
 | **Scheduled Security** | `.github/workflows/security.yml` | 每周一 03:23 UTC、手动、push main | 工作树+Git 历史密钥扫描、pnpm audit、许可策略 |
 | **Release Check** | `.github/workflows/release-check.yml` | 手动、tag `v*` | 版本一致性、可复现构建、产物安全、E2E Smoke、打包归档、SHA-256 清单 |
 
@@ -27,7 +27,9 @@
                       CI Gate（if: always()，汇总门禁）
 ```
 
-说明：Security 与构建/E2E 并行；`CI Gate` 汇总所有 Job 结果与报告，任一 Job 非 success 或报告出现 FAIL/BLOCKED 即失败。E2E Full 的 `Full Gate` 同构。
+Security 与构建、E2E 并行。`CI Gate` 汇总所有 Job 结果与报告，任一 Job 非 success 或报告出现 FAIL/BLOCKED 即失败。
+
+在 `e2e.yml` 中，构建、可复现性检查、静态检查、安全检查及三个 Vitest 分片可同时启动。浏览器回归依赖构建，覆盖率合并依赖三个 Vitest 分片。Unit、Integration 和 Regression 按合并报告里的测试文件路径归类。Full Gate 要求各 Job 通过且汇总报告齐全。
 
 ## 3. 复用的本地能力（不重复造轮子）
 
