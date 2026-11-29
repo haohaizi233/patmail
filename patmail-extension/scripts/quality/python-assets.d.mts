@@ -65,8 +65,18 @@ export function assertBanditScope(
 ): { ok: boolean; message?: string }
 
 export function assertBanditExemptions(
+  // basename 是旧基线格式（无 path 身份）：类型上显式接纳、运行时 fail-closed 拒绝，
+  // 让故障注入测试可以用普通字面量构造旧格式夹具。
   exemptions:
-    ReadonlyArray<{ testId?: string; path?: string; expires?: string; sourceLine?: string }> | undefined | null,
+    | ReadonlyArray<{
+        testId?: string
+        path?: string
+        basename?: string
+        expires?: string
+        sourceLine?: string
+      }>
+    | undefined
+    | null,
   todayISO: string,
 ): { violations: string[]; normalized: Map<string, number> }
 export function deriveCoverageSources(files: readonly string[]): { sourceDirs: string[]; rootLevel: string[] }
