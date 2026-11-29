@@ -63,5 +63,11 @@ export function assertBanditScope(
   registeredFiles: readonly string[] | undefined,
   derivedFiles: readonly string[],
 ): { ok: boolean; message?: string }
+
+export function assertBanditExemptions(
+  exemptions:
+    ReadonlyArray<{ testId?: string; path?: string; expires?: string; sourceLine?: string }> | undefined | null,
+  todayISO: string,
+): { violations: string[]; normalized: Map<string, number> }
 export function deriveCoverageSources(files: readonly string[]): { sourceDirs: string[]; rootLevel: string[] }
 export function checkDependencies(inventory: AssetInventory, repoRoot?: string): DependencyAnalysis

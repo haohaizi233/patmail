@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  assertBanditExemptions,
   assertBanditScope,
   assetScope,
   checkDependencies,
@@ -81,7 +82,10 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
       ],
       categoryDependencies: { production: 'stdlib-only', research: 'tooling-declared' },
     })
-    const inventory = resolveInventory({ policy, files: ['patmail-extension/scripts/download/bridge/stream-download-bridge.py'] })
+    const inventory = resolveInventory({
+      policy,
+      files: ['patmail-extension/scripts/download/bridge/stream-download-bridge.py'],
+    })
     expect(inventory.violations).toHaveLength(1)
     expect(inventory.violations[0]).toContain('分类冲突')
     expect(inventory.violations[0]).toContain('production / research')
@@ -101,13 +105,17 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
     const tooling = inventory.files.find(entry => entry.path.includes('brand-new-tool'))
     expect(tooling?.category).toBe('tooling')
     // 新 tooling 文件零配置进入 dependencyAudit 范围（自动纳管）。
-    expect(assetScope('dependencyAudit', { policy: makePolicy(), files })).toContain('patmail-extension/scripts/quality/brand-new-tool.py')
+    expect(assetScope('dependencyAudit', { policy: makePolicy(), files })).toContain(
+      'patmail-extension/scripts/quality/brand-new-tool.py',
+    )
   })
 
   it('A04 glob 语义：双星后跟斜杠匹配零或多级目录，单星不跨 /', () => {
     expect(matchGlob('patmail-extension/scripts/**/*.py', 'patmail-extension/scripts/tool.py')).toBe(true)
     expect(matchGlob('patmail-extension/scripts/**/*.py', 'patmail-extension/scripts/a/b/c/tool.py')).toBe(true)
-    expect(matchGlob('patmail-extension/scripts/download/bridge/*.py', 'patmail-extension/scripts/download/bridge/a/b.py')).toBe(false)
+    expect(
+      matchGlob('patmail-extension/scripts/download/bridge/*.py', 'patmail-extension/scripts/download/bridge/a/b.py'),
+    ).toBe(false)
     expect(matchGlob('start.py', 'start.py')).toBe(true)
     expect(matchGlob('tests/*.py', 'tests/x/y.py')).toBe(false)
   })
@@ -183,7 +191,10 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
 
   it('A08 Bandit 范围漂移 fail-closed：清单与基线 productionFiles 单侧修改都会暴露', () => {
     const registered = ['start.py', 'patmail-extension/scripts/download/bridge/stream-download-bridge.py']
-    expect(assertBanditScope(registered, ['start.py', 'patmail-extension/scripts/download/bridge/stream-download-bridge.py']).ok).toBe(true)
+    expect(
+      assertBanditScope(registered, ['start.py', 'patmail-extension/scripts/download/bridge/stream-download-bridge.py'])
+        .ok,
+    ).toBe(true)
     // 清单侧缩小范围（悄悄摘掉一个生产文件）。
     const shrunk = assertBanditScope(registered, ['start.py'])
     expect(shrunk.ok).toBe(false)
@@ -216,8 +227,50 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
     const ok = deriveCoverageSources(['patmail-extension/scripts/download/bridge/stream-download-bridge.py'])
     expect(ok.rootLevel).toEqual([])
     expect(ok.sourceDirs).toEqual(['patmail-extension/scripts/download/bridge'])
-    const withRoot = deriveCoverageSources(['start.py', 'patmail-extension/scripts/download/bridge/stream-download-bridge.py'])
+    const withRoot = deriveCoverageSources([
+      'start.py',
+      'patmail-extension/scripts/download/bridge/stream-download-bridge.py',
+    ])
     expect(withRoot.rootLevel).toEqual(['start.py'])
     expect(withRoot.sourceDirs).toEqual(['patmail-extension/scripts/download/bridge'])
+  })
+
+  it('A11 Bandit 豁免缺 path 身份 fail-closed（basename 旧格式不放行）', () => {
+    const result = assertBanditExemptions(
+      [{ testId: 'B603', basename: 'start.py', sourceLine: 'subprocess.run(' }],
+      '2026-11-30',
+    )
+    expect(result.violations.join('\n')).toMatch(/缺少 path 身份/)
+    expect(result.normalized.size).toBe(0)
+  })
+
+  it('A12 Bandit 豁免 expires 到期自动重新失败（强制复审）', () => {
+    const expired = assertBanditExemptions(
+      [{ testId: 'B404', path: 'start.py', sourceLine: 'import subprocess', expires: '2026-01-01' }],
+      '2026-11-30',
+    )
+    expect(expired.violations.join('\n')).toMatch(/豁免已过期/)
+    expect(expired.normalized.size).toBe(0)
+    // 未到期豁免正常归一化。
+    const active = assertBanditExemptions(
+      [{ testId: 'B404', path: 'start.py', sourceLine: 'import subprocess', expires: '2027-05-30' }],
+      '2026-11-30',
+    )
+    expect(active.violations).toEqual([])
+    expect(active.normalized.get('B404|start.py|import subprocess')).toBe(1)
+  })
+
+  it('A13 豁免归一化：路径分隔符/空白统一，重复豁免计数累加', () => {
+    const result = assertBanditExemptions(
+      [
+        { testId: 'B603', path: 'start.py', sourceLine: 'subprocess.run(' },
+        { testId: 'B603', path: 'start.py', sourceLine: 'subprocess.run(' },
+        { testId: 'B310', path: 'patmail-extension\\bridge.py', sourceLine: ' urlopen( ' },
+      ],
+      '2026-11-30',
+    )
+    expect(result.violations).toEqual([])
+    expect(result.normalized.get('B603|start.py|subprocess.run(')).toBe(2)
+    expect(result.normalized.get('B310|patmail-extension/bridge.py|urlopen(')).toBe(1)
   })
 })

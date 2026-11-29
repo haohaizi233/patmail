@@ -95,6 +95,39 @@ export function productionScope(options = {}) {
 }
 
 /**
+ * Bandit 豁免治理校验（P1-03 同族）：path 身份必填、expires 到期自动重新失败。
+ * @param {Array<{testId?: string, path?: string, expires?: string, sourceLine?: string}>} exemptions
+ * @param {string} todayISO YYYY-MM-DD
+ * @returns {{ violations: string[], normalized: Map<string, number> }} violations 非空即失败；
+ *   normalized 键 = testId|path|sourceLine（与扫描端 normalize 对齐）
+ */
+export function assertBanditExemptions(exemptions, todayISO) {
+  const violations = []
+  const normalized = new Map()
+  for (const ex of exemptions ?? []) {
+    if (!ex.path) {
+      violations.push(`Bandit 豁免缺少 path 身份（testId=${ex.testId}）：请以完整相对路径重新登记`)
+      continue
+    }
+    if (ex.expires && String(ex.expires) < todayISO) {
+      violations.push(
+        `Bandit 豁免已过期（testId=${ex.testId} path=${ex.path} expires=${ex.expires}）：复审后更新 expires 或删除该告警`,
+      )
+      continue
+    }
+    const key = [
+      String(ex.testId ?? '').trim(),
+      String(ex.path ?? '')
+        .split('\\')
+        .join('/'),
+      String(ex.sourceLine ?? '').trim(),
+    ].join('|')
+    normalized.set(key, (normalized.get(key) ?? 0) + 1)
+  }
+  return { violations, normalized }
+}
+
+/**
  * Bandit 范围一致性校验：资产清单派生范围必须与基线 productionFiles 登记快照完全一致。
  * 任何一侧单独修改（缩小扫描面或偷偷扩面）都会失败——缩小范围必须先改 asset-policy.json
  * 的 checks 并同步登记基线理由（防篡改，A08 故障注入场景）。

@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CI_ROOT, REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
-import { assertBanditScope, assetScope, productionScope } from './python-assets.mjs'
+import { assertBanditExemptions, assertBanditScope, assetScope, productionScope } from './python-assets.mjs'
 
 const python = process.env.PYTHON_BIN || 'python'
 const reportDir = join(TEST_RESULTS_ROOT, 'python')
@@ -77,10 +77,7 @@ if (!existsSync(directReqPath) || !existsSync(lockPath)) {
     const m = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9._+!-]+)\s*$/.exec(line)
     return m ? { name: m[1].toLowerCase().replace(/_/g, '-'), version: m[2] } : null
   }
-  const directDeps = readFileSync(directReqPath, 'utf8')
-    .split(/\r?\n/)
-    .map(parseReq)
-    .filter(Boolean)
+  const directDeps = readFileSync(directReqPath, 'utf8').split(/\r?\n/).map(parseReq).filter(Boolean)
   const locked = new Map(
     readFileSync(lockPath, 'utf8')
       .split(/\r?\n/)
@@ -214,22 +211,10 @@ if (!existsSync(baselinePath)) {
     const expected = new Map()
     const violations = []
     const today = new Date().toISOString().slice(0, 10)
-    for (const ex of baseline.exemptions) {
-      // path 身份必填（basename 登记一律视为旧格式，拒绝放行直到迁移）。
-      if (!ex.path) {
-        violations.push(`Bandit 豁免缺少 path 身份（testId=${ex.testId}）：请以完整相对路径重新登记`)
-        continue
-      }
-      // expires 到期自动重新失败：豁免必须定期复审，不允许"一次登记永久豁免"。
-      if (ex.expires && String(ex.expires) < today) {
-        violations.push(
-          `Bandit 豁免已过期（testId=${ex.testId} path=${ex.path} expires=${ex.expires}）：复审后更新 expires 或删除该告警`,
-        )
-        continue
-      }
-      const key = `${strip(ex.testId)}|${strip(ex.path).split('\\').join('/')}|${strip(ex.sourceLine)}`
-      expected.set(key, (expected.get(key) ?? 0) + 1)
-    }
+    // 豁免治理校验（可导出单测）：path 身份必填 + expires 到期自动重新失败。
+    const exemptionCheck = assertBanditExemptions(baseline.exemptions, today)
+    violations.push(...exemptionCheck.violations)
+    for (const [key, count] of exemptionCheck.normalized) expected.set(key, (expected.get(key) ?? 0) + count)
     for (const [key, count] of actual) {
       const allowed = expected.get(key) ?? 0
       if (count > allowed) violations.push(`新增 Bandit 告警 ${key}（实际 ${count} > 登记 ${allowed}）`)
