@@ -31,12 +31,12 @@ sequenceDiagram
 ```
 
 1. 每套系统依次处理该系统内已选的 CPC 账号，两站并行。每个账号发送一次 `EXPORT_NOTICE`。请求 `query` 传 `account`、`applyType`（页面默认 `2`）、`applyNo`、`caseName`、`noticeName`、`xlh`、`startTime`、`endTime`，并在扩展消息内提供 `pageIndex=1`、`pageSize=200`。
-2. 原站调用 `POST /AjaxServers/FilingApiAction.ashx`，`Call=ExportExcelTwoTzsList`。传上述查询字段，附 `log_pagename=IhgAdvExport.aspx` 及 `e_coulums` 列定义。该导出请求不使用消息里的分页字段。默认列依次为 `tongzhismc`、`fawenxlh`、`dianzifwrq`、`cnApplicationnumber`、`famingczmc`、`account`、`status`。[高级导出协议](45-清单导出与模板.md)
-3. 同步响应从 `file_guid`、`file_size` 生成 `GET /AjaxServers/FileHandler.ashx?guid={file_guid}&file_size={file_size}`。内容脚本同源取件，`delivery=inline` 将 `fileBase64`、`fileName`、`mimeType`、`fileGuid`、`fileSize` 等交回工作流，不逐个把原站清单保存到下载目录。
+2. 原站调用 `POST /AjaxServers/FilingApiAction.ashx`，`Call=ExportExcelTwoTzsList`。导出接口按请求里的筛选条件生成文件，可以直接调用。另传 `log_pagename=IhgAdvExport.aspx` 及 `e_coulums` 列定义。该请求不使用消息里的分页字段。默认列依次为 `tongzhismc`、`fawenxlh`、`dianzifwrq`、`cnApplicationnumber`、`famingczmc`、`account`、`status`。[高级导出协议](45-清单导出与模板.md)
+3. 同步响应以 `file_guid` 请求 `GET /AjaxServers/FileHandler.ashx?guid={file_guid}`，仅在 `file_size` 为正数时带上该参数。显式传 `file_size=0` 可能收到 HTTP 200 和空文件。内容脚本同源取件，`delivery=inline` 将 `fileBase64`、`fileName`、`mimeType`、`fileGuid`、实际字节数等交回工作流，不逐个把原站清单保存到下载目录。
 4. `async=true` 或缺少 `fileBase64` 时不能自动合并。原站提示异步生成时可缩小日期范围再执行。当前工作流把「无可导出数据」或「未返回有效的导出文件地址」类错误记为该账号 0 条；取件 HTTP 异常或格式错误会中止本次并集生成。
-5. 从原站表格识别「是否导入系统」列并筛出未导入行。当前解析器遇到缺少状态列的表格时，会把非空行按未导入纳入。并集优先按发文序列号去重，序列号为空时按「申请号、来文名称、发文日」去重。页面生成一份并集 XLSX，并最多预览 200 行。
+5. 跳过原站文件的标题行，定位「来文名称」及「是否导入系统」表头后筛出未导入行。缺少表头时中止。并集优先按发文序列号去重，序列号为空时按「申请号、来文名称、发文日」去重。页面生成一份并集 XLSX，并最多预览 200 行。
 
-步骤 2 可单独执行，写开关可保持关闭。全流程在触发浏览器下载前先保存 `exportDispatched`，续办时跳过该次自动下载。这个字段表示下载动作已进入派发阶段，用户仍可通过单独导出取得新文件。[导出解析与去重](../patmail-extension/src/workflow/pct-notice-excel.ts) · [内联文件响应](../patmail-extension/src/content/index.ts)
+步骤 2 可单独执行，写开关可保持关闭。全流程会先保存本站清单，再放行本站后续动作。另一站出错时由原批次续办，已完成的通道跳过。两套清单齐备后，先保存 `exportDispatched`，再触发浏览器下载。续办时跳过该次自动下载，用户仍可通过单独导出取得新文件。[导出解析与去重](../patmail-extension/src/workflow/pct-notice-excel.ts) · [内联文件响应](../patmail-extension/src/content/index.ts)
 
 ## FilingApiAction.ashx ExportExcelTwoTzsList
 
@@ -69,7 +69,7 @@ log_pagename=IhgAdvExport.aspx
 
 ## 步骤 4 至 6 查询与写入
 
-两套系统并行，每套系统按 **4 → 5 → 6** 顺序推进。列表从第 1 页、每页 200 条开始，遇空页、短页（少于 200 条）或累计数量达到 `total` 即停止。每个写动作最多 50 个目标，单系统内逐批等待回执。
+两套核对清单均已获取并可匹配时，才并行执行步骤 **4 → 5**。两边完成分析后进入步骤 **6**。每轮导入前复查两套导出清单及待导入列表，原始核对范围内任一站已导入、状态不明、身份冲突、无法确定唯一归属的记录均不写入。步骤 6 的待导入列表核对 `total` 和每页的 `oa_id`，分页不一致会暂停复核。每个写动作最多 50 个目标，单系统内逐批等待回执。
 
 ### 查询字段
 
@@ -128,7 +128,7 @@ log_pagename=NoticeInfo.aspx
 
 导入时先丢弃没有 `oa_id` 的行，有 `oa_id` 但没有我方文号的行按非本系统记录跳过。若 `closeCaseRule !== '1'`，或 `closeCaseRule === '1'` 且 `closeCaseImportNotice === '1'`，则 `Number(is_finish) === 1` 的行先走 `ImportCloseCase`，剩余行走预检加 `ImportNotice`；其它配置下，两类行都走预检加普通导入。第一轮回执落定后重新查询未处理记录，执行第二轮。预检的警告会记录在进度中，普通导入由实际导入回执判断。
 
-二次分析的状态轮询到达上限时，来文客户端可能返回 `data.ok=true`，并在 `message` 提示原站仍在后台处理；当前 WAL 据这个规范化回执记录该批已受理。逐行状态回查为尽力同步，所以累计「已分析」不等于逐行均已完成。需要核对时，以对应系统的二次下载列表和 `GetReaplyTzsStatus` 行状态为准。[CPC 轮询与动作实现](../patmail-extension/src/api/notice-client.ts) · [工作流查询与批处理](../patmail-extension/src/workflow/pct-notice-runner.ts)
+二次分析的状态轮询到达上限时，来文客户端返回 `replayAnalysis=pending`，WAL 保留待核验目标。插件只读查询 `ProcessTzsListStatus` 和 `GetReaplyTzsStatus`，逐条确认后再推进。若提交直接收到队列占用的拒收回执，WAL 保留已完成的目标，并允许在队列空闲后限次重试本批。仍无法确认的批次保留续办状态。[CPC 轮询与动作实现](../patmail-extension/src/api/notice-client.ts) · [工作流查询与批处理](../patmail-extension/src/workflow/pct-notice-runner.ts)
 
 ## FilingApiAction.ashx ProcessTzsList
 
@@ -253,7 +253,7 @@ fids={待下载记录GUID}
 
 响应：
 
-读取 `ClientInfo.Result`。失败原因来自 `ClientInfo.Message`。
+明确成功及明确失败分别读取 `ClientInfo.Result` 和 `ClientInfo.Message`。回执不明确时，PCT 按原批次的站点、登录人、收文账号及日期范围回查待下载列表。完整回查确认目标已离开列表后才确认 WAL。续办时同样核验本批次旧的待确认删除记录，避免重发删除请求。
 
 
 ## FilingApiAction.ashx ProcessTzsListStatus
@@ -440,11 +440,11 @@ sequenceDiagram
 |---|---|---|
 | 删除待下载 | `deleteDownloadOa` | `fid` |
 | 二次分析 | `downloadTzsList` + CPC 收文账号 | `fid` |
-| 普通与结案导入 | 各自动作 + 轮次，分别记账 | `oa_id` |
+| 普通与结案导入 | 各自动作与轮次分别记账，两轮共享已确认目标 | `oa_id` |
 
 - 派发前写入待确认意图及目标，再复核写开关和登录人。账本提交失败、缺少批次参数或账号发生变化时停止派发。
 - WAL 仅接受 `NOTICE_ACTION_RESULT` 的外层 `payload.ok=true`、内层 `data.ok=true`，同时 `needCpcLogin` 未置真且 `isErrorFee` 不为 `true`。续办会过滤同一 `runId` 中已确认的目标。存在上次未确认的写入时会停止新的派发，先到对应 EASY 核对。旧版在同一站点和账号留下的待确认写入也受保护。
-- 页面恢复账本 `workflow-desk` 使用大客户和中小客户两套站点、两位登录人的组合范围，保存批次 ID、原查询条件、收文账号、结案规则、`exportDispatched`、双通道最近阶段与计数。刷新后将上次仍在执行的阶段标为「已暂停」，并保留已经完成的阶段。每批导入收到回执后更新本轮计数。原始导出文件字节和阶段日志不写入进度快照。
+- 页面恢复账本 `workflow-desk` 按双站点、双登录人保存批次条件、核对清单、导入归属和回执进度。刷新后恢复已完成阶段和近期日志，正在执行的阶段标为「已暂停」。只持久化解析后的清单记录。
 - 「续办上次全流程」由用户确认后，按保存条件重新查询。界面计数反映最近一次执行的阶段进度，确认目标是否已写入以业务 WAL 为准。两条系统管道都正常结束后保存完成快照，下次可以新建批次。
 
 页面等待预算分别为：双系统检测 40 秒、来文字典 70 秒、查询及导出为查询超时档位外加 15 秒、来文动作 120 秒。页面超时或关闭时，已派发的 EASY 请求可能继续处理。恢复入口依据持久化回执决定可续办范围。
