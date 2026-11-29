@@ -17,6 +17,7 @@ import { hasOptionTree } from '../../query/option-tree'
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 存量豁免：保留解构占位与接口形态
 import { activateOptionFallback, hasSavedChoices, hydrateOptionFallback, optionFallbackEpoch, rememberChoices, rememberDictionaries, rememberFormFields, savedChoices, subscribeOptionFallback } from '../../query/option-fallback'
 import { describeOptionPull } from '../../query/option-pull-notes'
+import { searchFilings } from '../../query/query-requests'
 import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
 import { isMultiPickerKey } from '../../shared/picker-modes'
 import { scopeFromConnection, type ExpectedAccountScope } from '../../shared/connection'
@@ -521,10 +522,7 @@ async function executeSearch(query: FilingSearchQuery): Promise<void> {
   searchMessage.value = ''
   result.value = null
   try {
-    const response = await bridge.request({
-      type: MessageType.SearchFiling,
-      payload: { query, timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value) }
-    })
+    const response = await searchFilings(bridge, { query, timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value) })
     if (current !== generation) return
     if (response.type !== MessageType.SearchFilingResult) {
       searchState.value = 'error'
@@ -547,7 +545,8 @@ async function executeSearch(query: FilingSearchQuery): Promise<void> {
   }
 }
 
-function search(): void {
+async function search(): Promise<void> {
+  if (!props.canSearch || searchState.value === 'loading') return
   if (unavailableFields.value.length) { pickerMessage.value = '原选项当前不可用，请重新读取选项或显式清除后查询。'; return }
   const draft = filingDraftFields(values.value)
   if (!Object.keys(draft.fields).length) {
@@ -561,8 +560,9 @@ function search(): void {
   clearSelected()
   failedPages.value = []
   selectionNotice.value = ''
-  void executeSearch({ ...draft, pageIndex: 1, pageSize: pageSize.value })
+  await executeSearch({ ...draft, pageIndex: 1, pageSize: pageSize.value })
 }
+defineExpose({ search })
 function refresh(): void {
   if (lastQuery.value) void executeSearch({ ...lastQuery.value, pageIndex: pageIndex.value })
 }
@@ -659,10 +659,9 @@ type PageFetch = FilingPageResult
 /** 一页只调一次；重试、并行、漏页统计都在 runFilingPages 里。 */
 async function fetchPage(bridge: MessageBridge, query: FilingSearchQuery, page: number, size: number): Promise<PageFetch> {
   try {
-    const response = await bridge.request({
-      type: MessageType.SearchFiling,
-      // batch：批量拉页不占「新查询取消旧查询」的槽，并行几页才不会互相 abort。
-      payload: { query: { ...query, pageIndex: page, pageSize: size }, timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value), batch: true as const }
+    // batch：批量拉页不占「新查询取消旧查询」的槽，并行几页才不会互相 abort。
+    const response = await searchFilings(bridge, {
+      query: { ...query, pageIndex: page, pageSize: size }, timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value), batch: true
     })
     if (response.type === MessageType.SearchFilingResult && response.payload.ok) {
       return { ok: true, rows: response.payload.data.items }

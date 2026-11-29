@@ -11,6 +11,7 @@ import {
   isPatentFieldKey
 } from '../../api/patent-form'
 import type { PatentInitData, PatentOptionItem, PatentSearchQuery, PatentSearchRow } from '../../api/patent-search-types'
+import { searchPatents } from '../../query/query-requests'
 import type { HistoryQueryOption } from '../../api/query-history'
 import { readFilingTimeout, writeFilingTimeout } from '../../api/query-timeout'
 import type { FileSearchTimeoutMs } from '../../api/file-search-params'
@@ -556,10 +557,7 @@ async function runSearch(targetPage = 1): Promise<void> {
   searchError.value = ''
   hasSearched.value = true
   try {
-    const res = await b.request({
-      type: MessageType.SearchPatent,
-      payload: { query: buildQuery(), timeoutMs: queryTimeoutMs.value }
-    })
+    const res = await searchPatents(b, { query: buildQuery(), timeoutMs: queryTimeoutMs.value })
     if (res.type === MessageType.SearchPatentResult && res.payload.ok) {
       rows.value = res.payload.data.rows
       total.value = res.payload.data.total
@@ -576,6 +574,12 @@ async function runSearch(targetPage = 1): Promise<void> {
     searching.value = false
   }
 }
+
+async function search(): Promise<void> {
+  if (!searching.value) await runSearch()
+}
+
+defineExpose({ search })
 
 function resetForm(clearHistory = true): void {
   fields.value = { case_type: initData.value?.caseTypeId || PATENT_CASE_TYPE_ID }
@@ -2181,7 +2185,7 @@ onMounted(() => {
           type="button"
           class="solid primary-search"
           :disabled="searching || !canSearch"
-          @click="void runSearch(1)"
+          @click="search"
         >
           {{ searching ? '正在查询…' : '查询' }}
         </button>

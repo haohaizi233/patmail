@@ -12,6 +12,7 @@ import type {
   NoticeSearchResult
 } from '../api/notice-types'
 import { MessageType, type MessageBridge } from '../shared/message'
+import { searchNotices } from '../query/query-requests'
 import type { CustomerMode } from '../settings/customer-mode'
 import {
   decodeBase64ToArrayBuffer,
@@ -225,7 +226,7 @@ async function searchAllPages(
   let pageIndex = 1
   while (true) {
     throwIfAborted(signal)
-    const resp = await bridge.request({ type: MessageType.SearchNotice, payload: buildReq(pageIndex, SEARCH_PAGE_SIZE) }, signal)
+    const resp = await searchNotices(bridge, buildReq(pageIndex, SEARCH_PAGE_SIZE), signal)
     if (resp.type === MessageType.Error) {
       throw new Error(resp.payload.message)
     }

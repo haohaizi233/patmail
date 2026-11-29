@@ -8,6 +8,7 @@ import {
   readNoticeInitCache,
   saveNoticeInitCache
 } from '../../../query/notice-init-cache'
+import { searchNotices } from '../../../query/query-requests'
 import {
   NOTICE_MAIL_STYLE_OPTIONS,
   NOTICE_TABS,
@@ -511,10 +512,7 @@ async function runSearch(tab: NoticeTabId = activeTab.value, resetPage = false, 
   state.loginMessage = ''
   statusError.value = ''
   try {
-    const resp = await props.bridge.request({
-      type: MessageType.SearchNotice,
-      payload: buildSearchRequest(tab)
-    })
+    const resp = await searchNotices(props.bridge, buildSearchRequest(tab))
     if (resp.type === MessageType.Error) {
       statusError.value = resp.payload.message
       state.errorMessage = resp.payload.message
@@ -543,6 +541,12 @@ async function runSearch(tab: NoticeTabId = activeTab.value, resetPage = false, 
     if (!state.loadingLabel.trim()) state.loading = false
   }
 }
+
+function search(): Promise<void> {
+  return runSearch(activeTab.value, true)
+}
+
+defineExpose({ search })
 
 function selectTab(tab: NoticeTabId): void {
   activeTab.value = tab
@@ -1708,7 +1712,7 @@ onBeforeUnmount(() => {
       :hand-his-query="queries.handHis"
       :nolaiuto-query="queries.nolaiuto"
       :hand-excel-query="queries.handExcel"
-      @search="runSearch(activeTab, true)"
+      @search="search"
       @reset="resetTabQuery"
       @refresh-init="loadInit({ silent: false })"
       @upload-excel="handleExcelUpload"

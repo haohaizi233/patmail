@@ -5,6 +5,7 @@ import type { NormalizedDictionary } from '../../api/dictionaries'
 import { choicesFromDictionary } from '../../api/dictionaries/picker-catalog'
 import { isUnrequestedFee } from '../../application/billing/billing-validation'
 import type { FeeSearchQuery } from '../../api/fee-search-params'
+import { searchFees } from '../../query/query-requests'
 import type { FeeApplicantItem, FeeInitData, FeeOptionItem, FeeSearchResult, FeeSearchRow } from '../../api/fee-search-types'
 import { runPagedFetch } from '../page-pool'
 import { paintTaskCheckProgress, resetTaskCheckProgress, type TaskCheckStatus, taskCheckProgress } from '../check-progress'
@@ -724,13 +725,10 @@ async function readSelectionPages(pages: number[]): Promise<void> {
   try {
     const missed = await runPagedFetch<FeeSearchRow>(pages, async page => {
       try {
-        const resp = await b.request({
-          type: MessageType.SearchFee,
-          payload: {
-            query: { ...query, pageIndex: page },
-            timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value),
-            batch: true
-          }
+        const resp = await searchFees(b, {
+          query: { ...query, pageIndex: page },
+          timeoutMs: fileSearchTimeoutMs(queryTimeoutMs.value),
+          batch: true
         }, signal)
         if (!signal.aborted && resp.type === MessageType.SearchFeeResult && resp.payload.ok && resp.payload.data.total === total) {
           const { rows } = resp.payload.data
@@ -870,13 +868,7 @@ async function doSearch(page = 1, newSearch = true): Promise<void> {
   searchMessage.value = ''
 
   try {
-    const resp = await b.request({
-      type: MessageType.SearchFee,
-      payload: {
-        query: q,
-        timeoutMs: queryTimeoutMs.value
-      }
-    }, signal)
+    const resp = await searchFees(b, { query: q, timeoutMs: queryTimeoutMs.value }, signal)
 
     if (gen !== currentSearchGeneration.value) return
 
@@ -1304,7 +1296,12 @@ function restoreBillingSnapshot(state: ReturnType<typeof billingSnapshot>): void
   if (searchState.value === 'error') searchMessage.value = '上次费用查询未完成，请重新查询。'
 }
 
+async function search(): Promise<void> {
+  if (props.canSearch && searchState.value !== 'loading') await doSearch()
+}
+
 defineExpose({
+  search,
   billingSnapshot,
   restoreBillingSnapshot,
   snapshotRevision,
@@ -1825,7 +1822,7 @@ defineExpose({
           >
             导出汇总数据
           </button>
-          <button class="solid primary-search" type="button" :disabled="!canSearch || searchState === 'loading'" @click="doSearch(1)">
+          <button class="solid primary-search" type="button" :disabled="!canSearch || searchState === 'loading'" @click="search">
             {{ searchState === 'loading' ? '正在查询…' : '查询' }}
           </button>
         </template>

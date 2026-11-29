@@ -17,6 +17,8 @@ const props = defineProps<{ bridge?: MessageBridge; userId: string }>()
 const exportRows = shallowRef<FilingSearchRow[]>([])
 const exportToken = ref(0)
 const downloadToken = ref(0)
+const queryRef = ref<InstanceType<typeof FilingSearchQuery> | null>(null)
+defineExpose({ search: async () => { await queryRef.value?.search() } })
 
 function startExport(rows: FilingSearchRow[]): void {
   if (!rows.length) return
@@ -34,7 +36,7 @@ function startExport(rows: FilingSearchRow[]): void {
 
 <template>
   <div class="filing-export-panel">
-    <FilingSearchQuery :bridge="bridge" :user-id="userId" :can-search="true" @export="startExport" />
+    <FilingSearchQuery ref="queryRef" :bridge="bridge" :user-id="userId" :can-search="true" @export="startExport" />
     <FilingExportPreview
       v-if="exportRows.length"
       :bridge="bridge"
