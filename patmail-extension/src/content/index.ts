@@ -176,7 +176,13 @@ function parseContentDispositionFileName(header: string | null): string {
   const raw = (plain?.[1] ?? plain?.[2] ?? '').trim()
   if (!raw) return ''
   try {
-    return decodeURIComponent(raw)
+    const decoded = decodeURIComponent(raw)
+    if (decoded !== raw) return decoded
+    // EASY 会在普通 filename 中直接写 UTF-8，Fetch 将头部读成逐字节字符。
+    if (/[\u0080-\u00ff]/.test(raw) && !/[\u0100-\uffff]/.test(raw)) {
+      return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(raw, c => c.charCodeAt(0)))
+    }
+    return raw
   } catch {
     return raw
   }
@@ -217,6 +223,9 @@ async function fetchExportedExcelInline(
       }
     }
     const buffer = await resp.arrayBuffer()
+    if (buffer.byteLength === 0) {
+      return apiError('BUSINESS_ERROR', 'EASY 清单取件返回了空文件（0 字节）。')
+    }
     const fileName = parseContentDispositionFileName(resp.headers.get('content-disposition')) || 'notice-replay-export.xls'
     const mimeType = resp.headers.get('content-type') ?? ''
     return {
@@ -225,7 +234,7 @@ async function fetchExportedExcelInline(
         status: 'download_completed',
         async: false,
         fileGuid: exported.data.fileGuid,
-        fileSize: exported.data.fileSize ?? buffer.byteLength,
+        fileSize: buffer.byteLength,
         fileBase64: arrayBufferToBase64(buffer),
         fileName,
         mimeType,
