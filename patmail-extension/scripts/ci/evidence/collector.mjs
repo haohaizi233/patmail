@@ -28,11 +28,24 @@ const readJsonSafe = path => {
 }
 
 /**
+ * vitest 夹具工作区前缀（各测试用 mkdtempSync 在 test-results/ 下创建的临时仓库根）。
+ * 测试进程被信号终止时 afterEach 清理不会执行，残留目录会带旧身份的夹具证据留在
+ * 报告根里；收集器跳过它们 —— 跳过方向安全：只会让对应检查变成 NOT RUN（fail-closed），
+ * 绝不会把残留夹具当作通过依据。
+ */
+const TEST_WORKSPACE_DIR = /^(evidence|cov-gate|ruff-ratchet|lint-gate)-/
+
+/**
  * 判断一个 JSON 对象是否是证据记录（由 writer 产出）。
  */
 export const isEvidenceRecord = value =>
-  value && typeof value === 'object' && !Array.isArray(value) &&
-  typeof value.schemaVersion === 'number' && typeof value.checkId === 'string' && !!value.identity && !!value.execution
+  value &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  typeof value.schemaVersion === 'number' &&
+  typeof value.checkId === 'string' &&
+  !!value.identity &&
+  !!value.execution
 
 /**
  * 递归收集目录下的全部证据记录。
@@ -48,11 +61,16 @@ export function collectEvidence(reportsRoot) {
       const abs = join(dir, entry.name)
       if (entry.isDirectory()) {
         if (entry.name === '__pycache__' || entry.name === 'coverage' || entry.name === '.git') continue
+        if (TEST_WORKSPACE_DIR.test(entry.name)) continue
         walk(abs, namespace)
       } else if (entry.isFile() && entry.name.endsWith('.json')) {
         // 只把「steps 步骤报告」与「顶层检查 JSON」视为证据；coverage-summary 等数据文件不是证据。
         const isStep = /(^|[/\\])steps[/\\]/.test(abs.slice(reportsRoot.length))
-        const isCheckJson = !isStep && /^(ci-check|secret-scan|license-report|manifest-report|dist-report|repro-report|unittest-structured)\.json$/.test(entry.name)
+        const isCheckJson =
+          !isStep &&
+          /^(ci-check|secret-scan|license-report|manifest-report|dist-report|repro-report|unittest-structured)\.json$/.test(
+            entry.name,
+          )
         if (!isStep && !isCheckJson) continue
         const parsed = readJsonSafe(abs)
         if (parsed.error) {
@@ -69,7 +87,9 @@ export function collectEvidence(reportsRoot) {
     }
   }
   // 布局判定：reportsRoot 下若有命名空间子目录，逐个作为命名空间遍历；否则整体作为单一命名空间。
-  const hasNamespaces = readdirSync(reportsRoot, { withFileTypes: true }).some(e => e.isDirectory() && e.name.startsWith('report-'))
+  const hasNamespaces = readdirSync(reportsRoot, { withFileTypes: true }).some(
+    e => e.isDirectory() && e.name.startsWith('report-'),
+  )
   if (hasNamespaces) {
     for (const entry of readdirSync(reportsRoot, { withFileTypes: true })) {
       if (entry.isDirectory() && entry.name.startsWith('report-')) walk(join(reportsRoot, entry.name), entry.name)
@@ -82,14 +102,16 @@ export function collectEvidence(reportsRoot) {
     const strayTop = readdirSync(reportsRoot, { withFileTypes: true }).filter(
       e => e.isFile() && e.name.endsWith('.json') && isEvidenceRecordName(e.name),
     )
-    for (const item of strayTop) corrupted.push(`${join(reportsRoot, item.name)}（布局冲突：命名空间布局下混入根层检查 JSON，来源不明）`)
+    for (const item of strayTop)
+      corrupted.push(`${join(reportsRoot, item.name)}（布局冲突：命名空间布局下混入根层检查 JSON，来源不明）`)
   } else {
     walk(reportsRoot, 'flat')
   }
   return { entries, corrupted }
 }
 
-const EVIDENCE_TOP_JSON = /^(ci-check|secret-scan|license-report|manifest-report|dist-report|repro-report|unittest-structured)\.json$/
+const EVIDENCE_TOP_JSON =
+  /^(ci-check|secret-scan|license-report|manifest-report|dist-report|repro-report|unittest-structured)\.json$/
 const isEvidenceRecordName = name => EVIDENCE_TOP_JSON.test(name)
 
 /**

@@ -49,18 +49,31 @@ const EXPECTED = {
   checkId: 'python:lint',
   jobInstanceIds: new Set(['python-quality']),
 }
-const PASS = { exitCode: 0, durationMs: 1000, startedAt: '2026-11-30T00:00:00.000Z', finishedAt: '2026-11-30T00:00:01.000Z' }
+const PASS = {
+  exitCode: 0,
+  durationMs: 1000,
+  startedAt: '2026-11-30T00:00:00.000Z',
+  finishedAt: '2026-11-30T00:00:01.000Z',
+}
 
 describe('Evidence Contract 故障注入（E01-E17）', () => {
   let workspace: string
   let record: EvidenceRecord
   beforeEach(() => {
     workspace = mkdtempSync(join(tmpdir(), 'evidence-'))
-    record = buildEvidenceRecord({ checkId: 'python:lint', context: CONTEXT, ...PASS, tool: 'python-quality-check' }).record
+    record = buildEvidenceRecord({
+      checkId: 'python:lint',
+      context: CONTEXT,
+      ...PASS,
+      tool: 'python-quality-check',
+    }).record
   })
   afterEach(() => rmSync(workspace, { recursive: true, force: true }))
 
-  const validated = (mutate: (t: Record<string, unknown>) => void = () => {}, expected: ExpectedIdentity = EXPECTED) => {
+  const validated = (
+    mutate: (t: Record<string, unknown>) => void = () => {},
+    expected: ExpectedIdentity = EXPECTED,
+  ) => {
     const target = JSON.parse(JSON.stringify(record)) as Record<string, unknown>
     mutate(target)
     return validateEvidence(target as unknown as EvidenceRecord, expected)
@@ -94,37 +107,65 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
   })
 
   it('E04 未知 Schema 版本 → FAIL', () => {
-    expect(validated(t => { t.schemaVersion = 99 }).ok).toBe(false)
-    expect(validated(t => { (t as { schemaVersion: unknown }).schemaVersion = '1' }).ok).toBe(false)
+    expect(
+      validated(t => {
+        t.schemaVersion = 99
+      }).ok,
+    ).toBe(false)
+    expect(
+      validated(t => {
+        ;(t as { schemaVersion: unknown }).schemaVersion = '1'
+      }).ok,
+    ).toBe(false)
   })
 
   it('E05 错误 Commit SHA → FAIL（旧 Commit 报告）', () => {
-    const result = validated(t => { (t.identity as Record<string, unknown>).commitSha = 'b'.repeat(40) })
+    const result = validated(t => {
+      ;(t.identity as Record<string, unknown>).commitSha = 'b'.repeat(40)
+    })
     expect(result.ok).toBe(false)
     expect(result.violations.join()).toContain('commitSha')
   })
 
   it('E06 错误 Run ID → FAIL', () => {
-    const result = validated(t => { (t.identity as Record<string, unknown>).runId = '999' })
+    const result = validated(t => {
+      ;(t.identity as Record<string, unknown>).runId = '999'
+    })
     expect(result.ok).toBe(false)
     expect(result.violations.join()).toContain('runId')
   })
 
   it('E07 错误 Run Attempt → FAIL（旧 attempt 证据不得静默接收）', () => {
-    expect(validated(t => { (t.identity as Record<string, unknown>).runAttempt = 2 }).ok).toBe(false)
+    expect(
+      validated(t => {
+        ;(t.identity as Record<string, unknown>).runAttempt = 2
+      }).ok,
+    ).toBe(false)
     // rerun-failed-jobs 显式扩权后才允许旧 attempt
-    const widened = validated(t => { (t.identity as Record<string, unknown>).runAttempt = 2 }, { ...EXPECTED, allowedAttempts: new Set([1, 2]) })
+    const widened = validated(
+      t => {
+        ;(t.identity as Record<string, unknown>).runAttempt = 2
+      },
+      { ...EXPECTED, allowedAttempts: new Set([1, 2]) },
+    )
     expect(widened.ok).toBe(true)
   })
 
   it('E08 错误 Job 身份（matrix 实例不匹配）→ FAIL', () => {
-    const result = validated(t => { (t.identity as Record<string, unknown>).jobInstanceId = 'other-job'; t.jobInstanceId = 'other-job' })
+    const result = validated(t => {
+      ;(t.identity as Record<string, unknown>).jobInstanceId = 'other-job'
+      t.jobInstanceId = 'other-job'
+    })
     expect(result.ok).toBe(false)
     expect(result.violations.join()).toContain('jobInstanceId')
   })
 
   it('E09 同一检查出现重复成功证据 → FAIL', () => {
-    const other = buildEvidenceRecord({ checkId: 'python:lint', context: { ...CONTEXT, jobInstanceId: 'python-windows' }, ...PASS }).record
+    const other = buildEvidenceRecord({
+      checkId: 'python:lint',
+      context: { ...CONTEXT, jobInstanceId: 'python-windows' },
+      ...PASS,
+    }).record
     const collection = {
       entries: [
         { record, sourcePath: 'ns-a/steps/python-lint.json' },
@@ -134,8 +175,20 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
     }
     expect(validateEvidenceCollection(collection.entries).ok).toBe(false)
     // 非 pass 记录不参与重复判定
-    const failRecord = buildEvidenceRecord({ checkId: 'python:lint', context: { ...CONTEXT, jobInstanceId: 'python-windows' }, exitCode: 1, durationMs: 10, startedAt: PASS.startedAt, finishedAt: PASS.finishedAt }).record
-    expect(validateEvidenceCollection([{ record, sourcePath: 'a' }, { record: failRecord, sourcePath: 'b' }]).ok).toBe(true)
+    const failRecord = buildEvidenceRecord({
+      checkId: 'python:lint',
+      context: { ...CONTEXT, jobInstanceId: 'python-windows' },
+      exitCode: 1,
+      durationMs: 10,
+      startedAt: PASS.startedAt,
+      finishedAt: PASS.finishedAt,
+    }).record
+    expect(
+      validateEvidenceCollection([
+        { record, sourcePath: 'a' },
+        { record: failRecord, sourcePath: 'b' },
+      ]).ok,
+    ).toBe(true)
   })
 
   it('E10 status=pass + exitCode=1 → FAIL（虚假成功证据）', () => {
@@ -171,7 +224,11 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
     expect(result.violations.join()).toContain('SHA-256')
     // 摘要与大小一致时通过
     const goodSha = createHash('sha256').update('payload').digest('hex')
-    expect(validated(t => { t.artifacts = [{ path: artifactPath, size: 7, sha256: goodSha }] }).ok).toBe(true)
+    expect(
+      validated(t => {
+        t.artifacts = [{ path: artifactPath, size: 7, sha256: goodSha }]
+      }).ok,
+    ).toBe(true)
   })
 
   it('E13 必需 Artifact 缺失 → FAIL', () => {
@@ -194,10 +251,25 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
 
   it('E15 合法 Profile 不适用项（fail/blocked 不误判为通过；not_run 不在证据层拦截）', () => {
     // fail 证据本身结构合法（是否阻断由 profile 门禁决定）
-    const failed = buildEvidenceRecord({ checkId: 'python:lint', context: CONTEXT, exitCode: 1, durationMs: 10, startedAt: PASS.startedAt, finishedAt: PASS.finishedAt }).record
+    const failed = buildEvidenceRecord({
+      checkId: 'python:lint',
+      context: CONTEXT,
+      exitCode: 1,
+      durationMs: 10,
+      startedAt: PASS.startedAt,
+      finishedAt: PASS.finishedAt,
+    }).record
     expect(validateEvidence(failed, EXPECTED).ok).toBe(true)
     // blocked（信号终止）结构合法
-    const blocked = buildEvidenceRecord({ checkId: 'python:lint', context: CONTEXT, exitCode: null, signal: 'SIGTERM', durationMs: 10, startedAt: PASS.startedAt, finishedAt: PASS.finishedAt }).record
+    const blocked = buildEvidenceRecord({
+      checkId: 'python:lint',
+      context: CONTEXT,
+      exitCode: null,
+      signal: 'SIGTERM',
+      durationMs: 10,
+      startedAt: PASS.startedAt,
+      finishedAt: PASS.finishedAt,
+    }).record
     expect(validateEvidence(blocked, EXPECTED).ok).toBe(true)
     expect(blocked.execution.status).toBe('blocked')
   })
@@ -207,8 +279,16 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
     mkdirSync(join(workspace, 'steps'), { recursive: true })
     const ctxA = { ...CONTEXT, jobInstanceId: 'python-full' }
     const ctxB = { ...CONTEXT, jobInstanceId: 'python-quality' }
-    writeEvidenceRecord(join(workspace, 'report-python', 'steps', 'python-lint.json'), { checkId: 'python:lint', context: ctxA, ...PASS })
-    writeEvidenceRecord(join(workspace, 'steps', 'python-lint.json'), { checkId: 'python:lint', context: ctxB, ...PASS })
+    writeEvidenceRecord(join(workspace, 'report-python', 'steps', 'python-lint.json'), {
+      checkId: 'python:lint',
+      context: ctxA,
+      ...PASS,
+    })
+    writeEvidenceRecord(join(workspace, 'steps', 'python-lint.json'), {
+      checkId: 'python:lint',
+      context: ctxB,
+      ...PASS,
+    })
     const collection = collectEvidence(workspace)
     expect(collection.entries).toHaveLength(1)
     const result = validateCollectedEvidence(collection)
@@ -227,18 +307,58 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
     expect(result.violations.join()).toContain('冒充')
   })
 
+  it('E18 vitest 夹具残留工作区不进入证据收集（被中断测试的旧身份证据不污染报告）', () => {
+    // 模拟被信号终止的测试留下的 mkdtemp 残留：夹具证据身份完整合法，但来自旧 Commit/旧 Run。
+    for (const prefix of ['evidence-', 'cov-gate-', 'ruff-ratchet-', 'lint-gate-']) {
+      const staleCtx = { ...CONTEXT, commitSha: 'b'.repeat(40), runId: '9999999999', jobInstanceId: 'python-quality' }
+      writeEvidenceRecord(
+        step(join(workspace, `${prefix}DEADBEEF`, 'patmail-extension', 'test-results'), 'python-lint.json'),
+        { checkId: 'python:lint', context: staleCtx, ...PASS },
+      )
+    }
+    // 同根下的真实平铺证据必须照常收集 —— 跳过仅针对夹具前缀，不做全树放行。
+    writeEvidenceRecord(step(workspace, 'python-lint.json'), { checkId: 'python:lint', context: CONTEXT, ...PASS })
+    const collection = collectEvidence(workspace)
+    expect(collection.entries).toHaveLength(1)
+    expect(collection.corrupted).toHaveLength(0)
+    expect(collection.entries[0].sourcePath).not.toContain('DEADBEEF')
+    expect(validateCollectedEvidence(collection, EXPECTED).ok).toBe(true)
+  })
+
   it('写入端 fail-closed：本地上下文与 CI 断言矛盾在写入端即暴露', () => {
-    const localContext: EvidenceContext = { ...CONTEXT, executionEnvironment: 'local', runId: 'local-run', runAttempt: 0, repository: 'local/patmail' }
+    const localContext: EvidenceContext = {
+      ...CONTEXT,
+      executionEnvironment: 'local',
+      runId: 'local-run',
+      runAttempt: 0,
+      repository: 'local/patmail',
+    }
     const built = buildEvidenceRecord({ checkId: 'python:lint', context: localContext, ...PASS })
     expect(built.record.identity.executionEnvironment).toBe('local')
     expect(built.record.identity.repository).toBe('local/patmail')
   })
 
   it('耗时与时间戳：负数/非法时间戳被 schema 拒绝', () => {
-    expect(validated(t => { (t.execution as Record<string, unknown>).durationMs = -1 }).ok).toBe(false)
-    expect(validated(t => { (t.execution as Record<string, unknown>).durationMs = Number.NaN }).ok).toBe(false)
-    expect(validated(t => { (t.execution as Record<string, unknown>).startedAt = 'not-a-date' }).ok).toBe(false)
-    expect(validated(t => { (t.execution as Record<string, unknown>).finishedAt = '2020-01-01T00:00:00.000Z' }).ok).toBe(false)
+    expect(
+      validated(t => {
+        ;(t.execution as Record<string, unknown>).durationMs = -1
+      }).ok,
+    ).toBe(false)
+    expect(
+      validated(t => {
+        ;(t.execution as Record<string, unknown>).durationMs = Number.NaN
+      }).ok,
+    ).toBe(false)
+    expect(
+      validated(t => {
+        ;(t.execution as Record<string, unknown>).startedAt = 'not-a-date'
+      }).ok,
+    ).toBe(false)
+    expect(
+      validated(t => {
+        ;(t.execution as Record<string, unknown>).finishedAt = '2020-01-01T00:00:00.000Z'
+      }).ok,
+    ).toBe(false)
   })
 })
 
@@ -266,9 +386,17 @@ describe('Evidence Manifest（P1-05 Phase 2.2）', () => {
   })
 
   it('路径穿越 / 绝对路径 → FAIL', () => {
-    const malicious = { schemaVersion: 1, jobInstanceId: 'x', files: [{ path: '../outside.txt', size: 1, sha256: '0'.repeat(64) }] }
+    const malicious = {
+      schemaVersion: 1,
+      jobInstanceId: 'x',
+      files: [{ path: '../outside.txt', size: 1, sha256: '0'.repeat(64) }],
+    }
     expect(verifyManifest(dir, malicious).ok).toBe(false)
-    const absolute = { schemaVersion: 1, jobInstanceId: 'x', files: [{ path: '/etc/passwd', size: 1, sha256: '0'.repeat(64) }] }
+    const absolute = {
+      schemaVersion: 1,
+      jobInstanceId: 'x',
+      files: [{ path: '/etc/passwd', size: 1, sha256: '0'.repeat(64) }],
+    }
     expect(verifyManifest(dir, absolute).ok).toBe(false)
   })
 
@@ -281,7 +409,9 @@ describe('Evidence Manifest（P1-05 Phase 2.2）', () => {
 
   it('读取端：manifest 校验通过的工作区可完整收集', () => {
     writeManifest(dir, 'python-full')
-    const manifest = JSON.parse(readFileSync(join(dir, 'evidence-manifest.json'), 'utf8')) as Parameters<typeof verifyManifest>[1]
+    const manifest = JSON.parse(readFileSync(join(dir, 'evidence-manifest.json'), 'utf8')) as Parameters<
+      typeof verifyManifest
+    >[1]
     expect(verifyManifest(dir, manifest).ok).toBe(true)
   })
 })
