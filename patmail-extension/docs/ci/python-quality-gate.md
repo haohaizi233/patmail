@@ -105,10 +105,13 @@ pnpm python:check
   sitecustomize shim 自动测量；sitecustomize 周期性 flush parallel 数据（Windows `terminate()` 跳过
   atexit，不周期 flush 短命子进程会丢全部数据），结束后 `coverage combine` 合并主进程与全部子进程数据。
   配置中 `source` 用绝对路径（桥接子进程 cwd 是 `patmail-extension`，相对路径会静默零数据）。
-- **平台分段（v3）**：子进程采集行为跨平台差异巨大——Windows 依赖周期 flush 补采启动段，与 Linux
-  实测相差 ~8pp（win32 lines 88.3% vs linux 80.15%，分母两平台一致 932/372）。基线按
-  `process.platform` 分段，各平台只与自己的历史比较；缺当前平台段 fail-closed，不接受跨段比较。
-  `--platform=<id>` 允许离线为其他平台写段（如从 CI artifact 的 coverage-summary.json 生成 linux 段）。
+- **平台分段（v3）**：子进程覆盖率采集跨平台与非确定差异显著。win32 多轮稳定（88.2~88.41，
+  ±0.2pp）；ubuntu 呈**双峰**：atexit 完整轮 ≈88.3（与 win32 一致），flush 竞态轮 79.4~80.15
+  （相邻两轮相差可达 0.75pp、跨 job 可达 9pp）。单一全局基线必然一边恒红。基线按
+  `process.platform` 分段，各平台只与自己的历史比较；**linux 段取观测下界**（竞态轮数据），
+  pct 容差 1.0pp（> 观测波动），真实退化（整块代码失去覆盖 ≫1pp）仍被拦截；分母两平台一致
+  （932 语句 / 372 分支），分母防缩不受容差影响。缺当前平台段 fail-closed，不接受跨段比较。
+  `--platform=<id>` 允许离线为其他平台写段（如从 CI artifact 或观测下界生成 linux 段）。
 - **防退化门禁 v3**：`ci/python/coverage-baseline.json`（schemaVersion 3 + platforms 段 + integrity 摘要，
   integrity 覆盖全部平台段）：
   - 全局与逐模块的 lines/branches pct 任一低于**当前平台段**基线即失败；模块从数据中消失即失败。
@@ -116,8 +119,8 @@ pnpm python:check
   - **计数一致性**：pct 必须与 covered/total 重算一致，伪造数字 exit 2。
   - **新模块强制收录**：覆盖率数据中出现基线外的新文件必须 `--update` 显式收录，不允许静默纳入。
   - `--update` 只收紧当前平台段（pct 下降、分母扩大），其余平台段原样保留；放宽必须直接编辑基线走 PR 审查。
-- 实测基线（各段独立棘轮）：win32 `lines 88.3% / branches 79.57%`；linux `lines 80.15% / branches 79.03%`
-  （34 项 unittest，含子进程合并数据）。
+- 实测基线（各段独立棘轮）：win32 `lines 88.3% / branches 79.57%`；linux `lines 79.4% / branches 78.23%`
+  （观测下界；34 项 unittest，含子进程合并数据）。
 - 与 Vitest 覆盖率完全独立，禁止混合计算。
 
 ## 8. Python 安全

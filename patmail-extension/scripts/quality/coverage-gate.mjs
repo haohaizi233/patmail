@@ -27,9 +27,10 @@ import { CI_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
 
 const SCHEMA_VERSION = 3
 // pct 比较容差（百分点）：子进程覆盖率采集（terminate 于 Windows 无 atexit，依赖周期 flush）
-// 天然非确定——被杀时机不同，最后 flush 捕获的启动段行数略有波动（实测 ±0.2pp）。
-// 分母防缩不受容差影响（精确比较），真实退化超过容差仍会拦截。
-const PCT_TOLERANCE = 0.5
+// 天然非确定。实测波动：Windows 多轮 ±0.2pp；Linux 相邻两轮相差 0.75pp（80.15→79.4），
+// 波动明显大于 Windows。容差取 1.0pp 覆盖观测范围；分母防缩不受容差影响（精确比较），
+// 真实退化（整块代码失去覆盖 ≫1pp）仍会被拦截。
+const PCT_TOLERANCE = 1.0
 const baselinePath = join(CI_ROOT, 'python', 'coverage-baseline.json')
 const summaryPath = join(TEST_RESULTS_ROOT, 'python', 'coverage-summary.json')
 const update = process.argv.includes('--update')

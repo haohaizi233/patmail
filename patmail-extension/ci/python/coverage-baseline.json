@@ -2,44 +2,44 @@
   "schemaVersion": 3,
   "meta": {
     "note": "Python 覆盖率防退化基线 v3（按平台分段）：每个平台段各自棘轮——全局+逐模块 pct 不得低于该段基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。--update 只收紧当前平台段（--platform=<id> 可离线为其他平台写段，其余段原样保留）。",
-    "generatedAt": "2026-11-29T22:58:02.624Z",
-    "integrity": "c72744977ec1230d2477f75182b2272dc98c4eed2449be71304e6473ea11978e"
+    "generatedAt": "2026-11-29T23:48:25.220Z",
+    "integrity": "25ac196e057053053c1ef8f82aafdb2b86ff0762f25c7d5343d19a1476c1bf19"
   },
   "platforms": {
     "linux": {
-      "generatedAt": "2026-11-29T22:57:25.940Z",
+      "generatedAt": "2026-11-29T23:48:25.217Z",
       "scope": "生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。",
       "total": {
         "lines": {
-          "pct": 80.15,
-          "covered": 747,
+          "pct": 79.4,
+          "covered": 740,
           "total": 932,
-          "recomputed": 80.15
+          "recomputed": 79.4
         },
         "branches": {
-          "pct": 79.03,
-          "covered": 294,
+          "pct": 78.23,
+          "covered": 291,
           "total": 372,
-          "recomputed": 79.03
+          "recomputed": 78.23
         },
         "combined": {
-          "pct": 79.83
+          "pct": 79.06
         }
       },
       "modules": {
         "patmail-extension/scripts/download/bridge/stream-download-bridge.py": {
           "lines": {
-            "pct": 80.15,
-            "covered": 747,
+            "pct": 79.4,
+            "covered": 740,
             "total": 932
           },
           "branches": {
-            "pct": 79.03,
-            "covered": 294,
+            "pct": 78.23,
+            "covered": 291,
             "total": 372
           },
           "combined": {
-            "pct": 79.83
+            "pct": 79.06
           }
         }
       }

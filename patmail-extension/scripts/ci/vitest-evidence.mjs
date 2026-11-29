@@ -21,8 +21,12 @@ import { writeEvidenceRecord } from './evidence/writer.mjs'
 import { validateEvidence } from './evidence/validator.mjs'
 
 const args = process.argv.slice(2)
+// blob 目录必须纯净（merge-reports 要求目录内全部是 blob reporter 产物，混入其他文件
+// 直接 TypeError）；json 报告与身份证据放在独立的 vitest-evidence/ 目录。
 const vitestDir = join(TEST_RESULTS_ROOT, 'vitest')
-const evidenceDir = join(vitestDir, 'evidence')
+const evidenceJsonDir = join(TEST_RESULTS_ROOT, 'vitest-evidence')
+const evidenceDir = join(evidenceJsonDir, 'evidence')
+mkdirSync(evidenceJsonDir, { recursive: true })
 mkdirSync(evidenceDir, { recursive: true })
 
 const fail = message => {
@@ -52,7 +56,7 @@ if (args.includes('--shard')) {
   // blob（superjson 内部编码）只作为 merge-reports 的输入，不解析；测试结果来自
   // 同 run 的 json reporter（jest 兼容格式，含 testResults/assertionResults）。
   const blobPath = join(vitestDir, `shard-${index}.json`)
-  const evidencePath = join(vitestDir, `shard-${index}.evidence.json`)
+  const evidencePath = join(evidenceJsonDir, `shard-${index}.evidence.json`)
   if (!existsSync(blobPath)) fail(`分片 blob 缺失：${blobPath}`)
   if (!existsSync(evidencePath))
     fail(`分片 json 报告缺失：${evidencePath}（vitest 必须 --reporter=blob --reporter=json 双输出）`)
@@ -115,7 +119,7 @@ if (args.includes('--merged')) {
     if (scope.shardIndex !== index)
       problems.push(`分片 ${index} 证据的 shardIndex=${scope.shardIndex}（身份冒充：重复分片冒充其他分片）`)
     if (scope.shardTotal !== total) problems.push(`分片 ${index} 证据的 shardTotal=${scope.shardTotal}，期望 ${total}`)
-    const evidencePath = join(vitestDir, `shard-${index}.evidence.json`)
+    const evidencePath = join(evidenceJsonDir, `shard-${index}.evidence.json`)
     if (!existsSync(evidencePath)) {
       problems.push(`缺少分片 json 报告：shard-${index}.evidence.json（分片 Job 未双 reporter 输出或上传被覆盖）`)
       continue

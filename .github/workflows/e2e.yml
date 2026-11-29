@@ -227,7 +227,7 @@ jobs:
           pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=blob --reporter=json
           --coverage.reporter=json-summary
           --outputFile.blob=test-results/vitest/shard-${{ matrix.shard }}.json
-          --outputFile.json=test-results/vitest/shard-${{ matrix.shard }}.evidence.json
+          --outputFile.json=test-results/vitest-evidence/shard-${{ matrix.shard }}.evidence.json
       - name: 写分片证据（身份 + 实际执行数量）
         run: node scripts/ci/vitest-evidence.mjs --shard --index=${{ matrix.shard }} --total=3
       - name: 上传测试和覆盖率分片（含证据）
@@ -235,7 +235,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vitest-full-${{ matrix.shard }}
-          path: patmail-extension/test-results/vitest
+          path: |
+            patmail-extension/test-results/vitest
+            patmail-extension/test-results/vitest-evidence
           if-no-files-found: error
           retention-days: 3
 
