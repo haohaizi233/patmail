@@ -47,7 +47,10 @@ Python 和 PowerShell 下载桥接在 [下载桥接](download/bridge/stream-down
 
 `scripts/quality/python-quality-check.mjs` 是 Python 检查的统一入口（本地 `pnpm python:*` 与 CI 共用），
 子命令见 [Python 质量门禁](../docs/ci/python-quality-gate.md)。配置真值来源为仓库根 `pyproject.toml`，
-工具版本锁定在 `requirements-dev.txt`；棘轮基线在 `ci/python/`。证据契约见 [CI 证据契约](../docs/ci/ci-evidence-contract.md)。
+检查范围由 `ci/python/asset-policy.json` 资产清单动态裁决；直接依赖锁定在 `requirements-dev.txt`、
+传递依赖锁定在 `requirements-dev-lock.txt`（fresh venv freeze 生成，改声明必须同轮重生成）；
+棘轮/覆盖率/Bandit 基线在 `ci/python/`（schemaVersion 2 + integrity 校验，`--update` 只收紧）。
+证据契约见 [CI 证据契约](../docs/ci/ci-evidence-contract.md)。
 
 `pnpm live:readonly` 对应实现已在 `f933b3c` 移除，包命令亦已废弃删除（历史缺口，无等效入口；如需现场只读联调须在授权环境单独审批，不进入普通 CI）。另有两个需要授权环境的独立只读审计工具，见 [命名审计](download/audits/live-download-name-editor-audit.mjs)和[分页审计](download/audits/live-file-pagination-audit.mjs)。
 

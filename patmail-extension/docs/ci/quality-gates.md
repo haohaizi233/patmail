@@ -17,8 +17,10 @@ GitHub Actions 按步骤拆并行 Job：`node scripts/ci/ci-check.mjs --steps <a
 | 密钥扫描 | `pnpm scan:secrets` | 工作树（Git 口径）凭据类 error=0 | error>0 失败；warn 仅登记 |
 | 许可策略 | `pnpm licenses:check` | 直接依赖许可 ∈ 允许清单或登记例外（未过期） | 未知许可/过期例外 → 失败 |
 | 可复现构建 | `pnpm verify:repro` | 两次构建逐文件 SHA-256 一致 | 不一致即失败并列出差异文件 |
+| Python 资产纳管 | `pnpm python:assets` | `ci/python/asset-policy.json` 分类唯一、依赖策略零违约 | 未分类/冲突/依赖违约 → 失败 |
+| Python 全套 | `pnpm python:check` | Ruff 棘轮/格式/mypy/结构化测试/覆盖率 v2/依赖锁+审计/Bandit（详见 `docs/ci/python-quality-gate.md`） | 任一子命令失败 → 失败 |
 | E2E | `pnpm test:e2e:smoke\|full\|legacy` | 分组场景全绿（`docs/ci/e2e-matrix.md`） | 失败/前置缺失（BLOCKED）→ 失败 |
-| 汇总门禁 | `pnpm ci:report -- --gate` | summary 中无 FAIL/BLOCKED | 有则失败 |
+| 汇总门禁 | `pnpm ci:report -- --gate --profile=<FAST\|FULL\|SECURITY\|RELEASE>` | 当前 Profile 必需项全部 PASS（`ci/gate-profiles.json` 单一真值来源，checkId 单一命名空间；证据身份/授权/完整性校验详见 `docs/ci/ci-evidence-contract.md`） | 必需项缺失/FAIL/BLOCKED → 失败 |
 
 ## ESLint 棘轮（2026-11-14 清零，转为硬门禁）
 
