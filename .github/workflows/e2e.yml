@@ -37,6 +37,44 @@ jobs:
           name: extension-dist
           path: patmail-extension/dist
           retention-days: 1
+      - name: 上传构建校验报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-full-build
+          path: |
+            patmail-extension/test-results
+            !patmail-extension/test-results/ci/ci-check.json
+          retention-days: 3
+
+  checks:
+    name: Full Checks (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: static
+            steps: typecheck,architecture,lint,format
+          - group: security
+            steps: secrets,licenses
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-patmail
+      - name: 执行检查
+        run: node scripts/ci/ci-check.mjs --steps ${{ matrix.steps }}
+      - name: 文档检查
+        if: matrix.group == 'static'
+        run: pnpm docs:check
+      - name: 上传检查报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-full-${{ matrix.group }}
+          path: |
+            patmail-extension/test-results
+            !patmail-extension/test-results/ci/ci-check.json
+          retention-days: 3
 
   e2e-full:
     name: E2E Full (${{ matrix.group }})
@@ -124,15 +162,48 @@ jobs:
             patmail-extension/test-results/*.json
           retention-days: 3
 
+  coverage-shard:
+    name: Vitest (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-patmail
+      - name: 测试分片
+        run: >-
+          pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=blob
+          --coverage.reporter=json-summary --outputFile=test-results/vitest/shard-${{ matrix.shard }}.json
+      - name: 上传测试和覆盖率分片
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitest-full-${{ matrix.shard }}
+          path: patmail-extension/test-results/vitest/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 3
+
   coverage:
     name: Coverage
-    needs: [build]
+    needs: [coverage-shard]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
-      - name: 全量测试 + 覆盖率
-        run: pnpm test:coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vitest-full-*
+          merge-multiple: true
+          path: patmail-extension/test-results/vitest
+      - name: 合并测试和覆盖率
+        run: |
+          for shard in 1 2 3; do
+            test -s "test-results/vitest/shard-$shard.json" || exit 1
+          done
+          pnpm test:coverage --merge-reports=test-results/vitest --reporter=json --reporter=junit --outputFile.json=test-results/ci/vitest-full.json --outputFile.junit=test-results/junit/full.xml
       - name: 覆盖率防退化门禁
         run: node scripts/ci/ci-report.mjs --coverage-gate
       - name: 上传覆盖率
@@ -143,7 +214,8 @@ jobs:
           name: report-coverage
           path: |
             patmail-extension/test-results/coverage
-            patmail-extension/test-results/ci
+            patmail-extension/test-results/ci/vitest-full.json
+            patmail-extension/test-results/junit/full.xml
           retention-days: 3
 
   reproducible-build:
@@ -161,12 +233,21 @@ jobs:
         with:
           name: report-repro
           path: |
-            patmail-extension/test-results/ci
+            patmail-extension/test-results
           retention-days: 3
 
   e2e-gate:
     name: Full Gate
-    needs: [build, e2e-full, e2e-legacy, coverage, reproducible-build]
+    needs:
+      [
+        build,
+        checks,
+        e2e-full,
+        e2e-legacy,
+        coverage-shard,
+        coverage,
+        reproducible-build,
+      ]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -189,7 +270,8 @@ jobs:
           if(bad.length){console.error('未通过的 Job：'+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
           console.log('全部 Job 通过：'+Object.keys(n).join(', '))"
       - name: CI 报告与汇总门禁
-        run: node scripts/ci/ci-report.mjs --gate
+        if: always()
+        run: node scripts/ci/ci-report.mjs --gate --require-complete
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         if: always()
