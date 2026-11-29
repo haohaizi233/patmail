@@ -9,14 +9,14 @@
  *   - Bandit 只跑资产清单 checks.bandit=true 的生产运行文件；范围与豁免基线的
  *     productionFiles 登记快照做强一致校验（缩小范围必须先改策略并登记理由，防篡改）。
  *     Ruff S 覆盖全仓（含工具/测试），两者不互相替代。
- *   - Bandit 告警必须完全被 ci/python/bandit-baseline.json 登记（按 test_id+basename+触发行源码
+ *   - Bandit 告警必须完全被 ci/python/bandit-baseline.json 登记（按 test_id+完整相对路径+触发行源码
  *     归一化，行号无关）；出现未登记告警即失败，登记数多于实际提示可收紧。
  *
  * 用法：node scripts/quality/python-security.mjs
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { CI_ROOT, REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
 import { assertBanditScope, assetScope, productionScope } from './python-assets.mjs'
 
@@ -162,18 +162,39 @@ if (!existsSync(baselinePath)) {
       const line = lines.find(l => prefix.test(l))
       return strip(line ? line.replace(prefix, '') : (lines[1] ?? lines[0] ?? ''))
     }
-    const normalize = issue => `${strip(issue.test_id)}|${basename(issue.filename)}|${sourceLineOf(issue)}`
+    // 指纹身份 = test_id + 完整相对路径 + 触发行源码（P1-03 同族治理：basename 跨目录同名会混淆）。
+    const relPathOf = filename => {
+      const rel = String(filename ?? '')
+        .split('\\')
+        .join('/')
+      const idx = rel.indexOf('patmail-extension/')
+      return idx >= 0 ? rel.slice(idx) : rel.replace(/^\.\//, '')
+    }
+    const normalize = issue => `${strip(issue.test_id)}|${relPathOf(issue.filename)}|${sourceLineOf(issue)}`
     const actual = new Map()
     for (const issue of validReport ? data.results : []) {
       const key = normalize(issue)
       actual.set(key, (actual.get(key) ?? 0) + 1)
     }
     const expected = new Map()
+    const violations = []
+    const today = new Date().toISOString().slice(0, 10)
     for (const ex of baseline.exemptions) {
-      const key = `${strip(ex.testId)}|${strip(ex.basename)}|${strip(ex.sourceLine)}`
+      // path 身份必填（basename 登记一律视为旧格式，拒绝放行直到迁移）。
+      if (!ex.path) {
+        violations.push(`Bandit 豁免缺少 path 身份（testId=${ex.testId}）：请以完整相对路径重新登记`)
+        continue
+      }
+      // expires 到期自动重新失败：豁免必须定期复审，不允许"一次登记永久豁免"。
+      if (ex.expires && String(ex.expires) < today) {
+        violations.push(
+          `Bandit 豁免已过期（testId=${ex.testId} path=${ex.path} expires=${ex.expires}）：复审后更新 expires 或删除该告警`,
+        )
+        continue
+      }
+      const key = `${strip(ex.testId)}|${strip(ex.path).split('\\').join('/')}|${strip(ex.sourceLine)}`
       expected.set(key, (expected.get(key) ?? 0) + 1)
     }
-    const violations = []
     for (const [key, count] of actual) {
       const allowed = expected.get(key) ?? 0
       if (count > allowed) violations.push(`新增 Bandit 告警 ${key}（实际 ${count} > 登记 ${allowed}）`)

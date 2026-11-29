@@ -13,7 +13,14 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, relative } from 'node:path'
 import { CI_ROOT, REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
-import { compareFingerprints, describe, fingerprintSet } from './python-ratchet.mjs'
+import {
+  RATCHET_SCHEMA_VERSION,
+  baselineIntegrity,
+  compareFingerprints,
+  describe,
+  fingerprintSet,
+  verifyBaselineIntegrity,
+} from './python-ratchet.mjs'
 
 const baselinePath = join(CI_ROOT, 'python', 'ruff-baseline.json')
 const reportDir = join(TEST_RESULTS_ROOT, 'python')
@@ -94,9 +101,11 @@ const diagnostics = raw.map(item => {
 
 const currentSet = fingerprintSet(diagnostics)
 const current = {
+  schemaVersion: RATCHET_SCHEMA_VERSION,
   meta: {
-    note: 'Ruff 存量诊断基线：指纹不含行号，含源码行与 basename。新增诊断阻断；基线只能显式 --update 收紧或更新。',
+    note: 'Ruff 存量诊断基线（指纹 v2）：身份 = code+message+完整相对路径+源码行（不含行号，basename 不参与身份）。新增诊断阻断；已修复诊断必须同轮 --update 收紧（技术债单调递减）；复活已修复诊断会被再次阻断。基线受 verifyBaselineIntegrity 自洽校验保护。',
     generatedAt: new Date().toISOString(),
+    integrity: baselineIntegrity(currentSet),
   },
   tool: 'ruff',
   count: diagnostics.length,
@@ -111,21 +120,46 @@ if (!existsSync(baselinePath) && !update) {
 }
 if (update) {
   mkdirSync(join(CI_ROOT, 'python'), { recursive: true })
+  // v2 基线 --update 永远只收紧；v1（basename 指纹）或更早语义的基线允许一次性迁移重写
+  //（人工显式操作，变更在 PR diff 中审查），避免语义升级死锁。
+  if (existsSync(baselinePath)) {
+    try {
+      const previous = JSON.parse(readFileSync(baselinePath, 'utf8'))
+      if (previous.schemaVersion === RATCHET_SCHEMA_VERSION) {
+        const previousSet = new Set(previous.fingerprints ?? [])
+        const expanded = [...currentSet].filter(fp => !previousSet.has(fp))
+        if (expanded.length > 0) {
+          console.error(`--update 将向基线新增 ${expanded.length} 条诊断指纹（拒绝扩大技术债）。`)
+          console.error(
+            '如确需新增豁免，请在 PR 描述中逐条给出理由并直接编辑基线文件供审查；棘轮 --update 仅用于收紧。',
+          )
+          process.exit(1)
+        }
+      } else {
+        console.log(`检测到旧语义基线（schemaVersion=${previous.schemaVersion}），执行一次性迁移重写（请审查 diff）。`)
+      }
+    } catch (error) {
+      console.error(`旧基线解析失败，拒绝盲目覆盖：${error.message}`)
+      process.exit(2)
+    }
+  }
   writeFileSync(baselinePath, `${JSON.stringify(current, null, 2)}\n`)
-  console.log(`Ruff 基线已写入 ${relative(REPO_ROOT, baselinePath)}（${diagnostics.length} 条存量诊断）。`)
+  console.log(
+    `Ruff 基线已写入 ${relative(REPO_ROOT, baselinePath)}（${diagnostics.length} 条存量诊断，schemaVersion ${RATCHET_SCHEMA_VERSION}）。`,
+  )
   process.exit(0)
 }
 
 const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'))
-if (!Array.isArray(baseline.fingerprints)) {
-  console.error('Ruff 基线结构损坏：fingerprints 缺失。')
+const integrityProblems = verifyBaselineIntegrity(baseline)
+if (integrityProblems.length > 0) {
+  for (const problem of integrityProblems) console.error(`✗ Ruff 基线完整性校验失败：${problem}`)
+  console.error('基线不可信，不得作为放行依据；请用 --update 重新生成并走代码审查。')
   process.exit(2)
 }
 const result = compareFingerprints(currentSet, new Set(baseline.fingerprints))
 console.log(`Ruff 棘轮：本次 ${diagnostics.length} 条诊断，基线 ${baseline.fingerprints.length} 条。`)
-if (result.fixedDiagnostics.length) {
-  console.log(`  ↓ 已修复 ${result.fixedDiagnostics.length} 条，可运行 --update 收紧基线。`)
-}
+// 新增与未收紧可以同时发生（修一条旧、增一条新）：两类问题全部列出后统一失败。
 if (!result.pass) {
   for (const fp of result.newDiagnostics) {
     const detail = diagnostics.find(d => fingerprintSet([d]).has(fp))
@@ -134,4 +168,15 @@ if (!result.pass) {
   console.error('Ruff 棘轮失败：新增诊断不得进入仓库。')
   process.exit(1)
 }
-console.log('Ruff 棘轮通过。')
+if (result.fixedDiagnostics.length) {
+  // 技术债单调递减（P1-03）：修复必须同轮收紧基线，否则已修复指纹留在基线里，
+  // 同一条诊断日后"复活"会被静默放行。这里强制同轮收紧，杜绝无授权复活窗口。
+  for (const fp of result.fixedDiagnostics) {
+    const detail = baseline.details?.find(item => fingerprintSet([item]).has(fp))
+    console.error(`  ↓ 已修复未收紧：${detail ? describe(detail) : fp}`)
+  }
+  console.error(`Ruff 棘轮失败：${result.fixedDiagnostics.length} 条诊断已修复但基线未收紧。`)
+  console.error('请运行 ruff-ratchet --update 收紧基线并随本次修改一并提交（技术债只能单调递减）。')
+  process.exit(1)
+}
+console.log('Ruff 棘轮通过（基线自洽，技术债无新增）。')
