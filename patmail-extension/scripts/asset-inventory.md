@@ -55,4 +55,4 @@
 | `E/scripts/verify-reproducible.mjs` | `E/scripts/build/verify-reproducible.mjs` | build / CLI | JavaScript | Node / 任意 | `.github/workflows/e2e.yml`、`.github/workflows/release-check.yml`、`E/package.json` | `../shared/paths.mjs`、`pnpm build:ci` | 构建命令、隔离快照标志 | test-results/ci/repro-report.json | 包命令稳定；执行两次构建；写摘要 |
 | `scripts/cleanup-c-drive.ps1` | 原位 | 本机维护 CLI | PowerShell | PowerShell / 保持原约定 | 手工 | PowerShell 系统工具 | 用户选项 | 磁盘维护报告 | 可能清理用户指定文件，此次只盘点 |
 | `start.py` | 原位 | 桌面启动器 | Python | Python / 启动器目录 | 用户启动 | 构建、Python 桥接 | 本机环境 | 应用启动状态 | 保留入口，仅更新桥接目标 |
-| `E/scripts/live-readonly.mjs` | 缺失 | 已移除的现场诊断 CLI | JavaScript | Node | 包命令 `live:readonly` | 未运行 | 未核对 | 未核对 | 由 `f933b3c` 移除，当前既无文件也无忽略规则，保留命令及存量问题记录 |
+| `E/scripts/live-readonly.mjs` | 缺失 | 已移除的现场诊断 CLI | JavaScript | Node | 原包命令 `live:readonly`（已废弃删除） | 未运行 | 未核对 | 未核对 | 由 `f933b3c` 移除，包命令与布局豁免已同步废弃；无等效入口，现场只读联调须在授权环境单独审批 |

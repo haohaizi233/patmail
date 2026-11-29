@@ -6,7 +6,7 @@
 
 ## 本次执行
 
-命令：`pnpm live:readonly`。
+命令：`pnpm live:readonly`（该命令及其实现已于 `f933b3c` / 后续治理中移除，本文为历史联调记录，命令已不可执行）。
 
 隔离 Chrome 配置加载当前 `dist`，打开 `http://183.36.43.66:88/` 和扩展 `app.html`。脚本在登录页填入环境变量里的账号密码并点击登录，没有读取或导出 Cookie。会话结果：`AUTHENTICATED`。观察到的写请求：0。
 
