@@ -1,0 +1,309 @@
+{
+  "meta": {
+    "note": "Ruff 存量诊断基线：指纹不含行号，含源码行与 basename。新增诊断阻断；基线只能显式 --update 收紧或更新。",
+    "generatedAt": "2026-11-29T16:35:11.463Z"
+  },
+  "tool": "ruff",
+  "count": 27,
+  "fingerprints": [
+    "052c572315cf3c632ec0ea4c5f15946ee4e5c945372f0a98d3e612e2cd39294f",
+    "0db1835679dc80e3b74223302a378d888954ed6be8b0118c7e64ec9de7fb1beb",
+    "1ee5f08a7872a4572b7b86d694ab073ecfab64663becd55f99cf3ddd5fb6cc31",
+    "2bcf58ffeefe31cbde6b3ed9c83c9110e6ea2d1cb599de1900633dda60c9b5c7",
+    "2eb5da7fe5903d10ec7a3ebdb3c66ce4ef48a57b9b330e174684a70280811732",
+    "2f46195ee67675aac1b8ab7b77a3c8e6c9b8491610b859b277ca0fea58597aa7",
+    "35a0aa405937a37317217d084fbb75a8ea357defeb5759d28413a1e9323c8767",
+    "3a2826cd29a10b216590d2ae43b0c2a9d4305c8fa65b5506288e470326389d0a",
+    "3aa7512b00e6a946ec4acd7048c43c3ea7e3595d5a970edfbe4d3bd4f9820343",
+    "3eadbc29c77f9f23ed55341b3d9a198a18967cf731f8e62bd1b779edd4200bde",
+    "517efee8eee617f2e2efbe92902a6992a8b7f40efb8b278a09d9fd2e40ff8f1d",
+    "5a64b25b4bc11fb1931064af0a24a7afd8c52470b4ba9dd5d9fd0b8f6c38cd82",
+    "5bb7642056594291fa6f0438804626c38a3bac81cb9eff53db036a78fbef2735",
+    "6c266fd1e074416141c79f5450b8e18cfe25cc969a1ccbad17aa095f47a4d92c",
+    "77ab6d1ff9e539f7ce7bb1fc76d997437c142af98974fe3da1ce71a65e9dbf10",
+    "8fe0193bafd0025b1f2c4f705683fbecf5341aca8a5f1f7f509d0e603e99243d",
+    "97eac4e87d5970fcd16c917e1e91e838b297ca9afb8a93dfccb33cc92c161c6a",
+    "9f5e9956ba15a96af68238be468a6eda1fad22580e830df4d961729e9e440d67",
+    "a52c1b815d98fbea4230ab636b0bef8e30ceb7644e5978987a063d9f83fac2f7",
+    "aea6588ac824bb3681d842a387eba70a762ab08308f961f68918704215dde371",
+    "b7029add16771d50e95da3e2b4996f4a70245097ba468c3450f9f4bafbb4456a",
+    "bd24bd6af19c2c60012022352411d1fdde671d3871f89842a5d749dca73a510b",
+    "bef769f0ab295ad1889fd35e50e9cbcb9fedf788931e5b3767b5e8725977f807",
+    "c766dff56d6beb1f9e55596c044340a13744042c059ff5e482ce628db3a9fb52",
+    "d6f9410a1e4c200440c7cbd08ba0d305e2def22894571d992027f92fe96f541f",
+    "d7a6a2e6a72f0e21b944a856b7dc9116049516b62d1c9db68827d5fa813687c8",
+    "da4334c5ee6de40a1e1aea5bbe0a8d4dfbc563802deb6138edb8599025174099"
+  ],
+  "details": [
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(ValueError, OSError)` instead of `try`-`except`-`pass`",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 104,
+      "column": 13,
+      "sourceLine": "            try:",
+      "description": "SIM105 count_code.py Use `contextlib.suppress(ValueError, OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "S607",
+      "message": "Starting a process with a partial executable path",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 243,
+      "column": 13,
+      "sourceLine": "            [\"git\", \"config\", \"--get\", \"remote.origin.url\"],",
+      "description": "S607 count_code.py Starting a process with a partial executable path"
+    },
+    {
+      "code": "SIM103",
+      "message": "Return the negated condition directly",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 532,
+      "column": 9,
+      "sourceLine": "        if any(part in CODE_TREE_ROOTS for part in ancestors):",
+      "description": "SIM103 count_code.py Return the negated condition directly"
+    },
+    {
+      "code": "SIM103",
+      "message": "Return the condition directly",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 584,
+      "column": 5,
+      "sourceLine": "    if ext in {\".java\", \".cs\", \".go\", \".rs\", \".kt\"} and stem.endswith(\"test\"):",
+      "description": "SIM103 count_code.py Return the condition directly"
+    },
+    {
+      "code": "SIM102",
+      "message": "Use a single `if` statement instead of nested `if` statements",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 670,
+      "column": 17,
+      "sourceLine": "                if any(isinstance(target, ast.Name) and target.id == node.id for target in stmt.targets):",
+      "description": "SIM102 count_code.py Use a single `if` statement instead of nested `if` statements"
+    },
+    {
+      "code": "PERF401",
+      "message": "Use `list.extend` to create a transformed list",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 1236,
+      "column": 21,
+      "sourceLine": "                    complexity_hotspots.append(",
+      "description": "PERF401 count_code.py Use `list.extend` to create a transformed list"
+    },
+    {
+      "code": "PERF401",
+      "message": "Use `list.extend` to create a transformed list",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 1569,
+      "column": 9,
+      "sourceLine": "        rows.append([f\"script:{item['name']}\", item[\"target\"]])",
+      "description": "PERF401 count_code.py Use `list.extend` to create a transformed list"
+    },
+    {
+      "code": "PERF401",
+      "message": "Use `list.extend` to create a transformed list",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 1571,
+      "column": 9,
+      "sourceLine": "        rows.append([f\"gui:{item['name']}\", item[\"target\"]])",
+      "description": "PERF401 count_code.py Use `list.extend` to create a transformed list"
+    },
+    {
+      "code": "PERF401",
+      "message": "Use `list.extend` to create a transformed list",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 1629,
+      "column": 13,
+      "sourceLine": "            failures.append(f\"生产文件超过 {prod_max_lines} 行: {item['path']} ({item['total']})\")",
+      "description": "PERF401 count_code.py Use `list.extend` to create a transformed list"
+    },
+    {
+      "code": "SIM108",
+      "message": "Use ternary operator `content = f'<span class=\"badge {badge_map[text]}\">{escape(text)}</span>' if text in badge_map else escape(text)` instead of `if`-`else`-block",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 1959,
+      "column": 9,
+      "sourceLine": "        if text in badge_map:",
+      "description": "SIM108 count_code.py Use ternary operator `content = f'<span class=\"badge {badge_map[text]}\">{escape(text)}</span>' if text in badge_map else escape(text)` instead of `if`-`else`-block"
+    },
+    {
+      "code": "SIM109",
+      "message": "Use `html_path in (json_path, history_path)` instead of multiple equality comparisons",
+      "basename": "count_code.py",
+      "path": "count_code.py",
+      "row": 2485,
+      "column": 8,
+      "sourceLine": "    if html_path == json_path or html_path == history_path:",
+      "description": "SIM109 count_code.py Use `html_path in (json_path, history_path)` instead of multiple equality comparisons"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 245,
+      "column": 13,
+      "sourceLine": "            try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 273,
+      "column": 17,
+      "sourceLine": "                try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 467,
+      "column": 21,
+      "sourceLine": "                    try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 477,
+      "column": 21,
+      "sourceLine": "                    try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 524,
+      "column": 9,
+      "sourceLine": "        try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`",
+      "basename": "stream-download-bridge.py",
+      "path": "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
+      "row": 566,
+      "column": 13,
+      "sourceLine": "            try:",
+      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(ValueError, OSError)` instead of `try`-`except`-`pass`",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 39,
+      "column": 13,
+      "sourceLine": "            try:",
+      "description": "SIM105 start.py Use `contextlib.suppress(ValueError, OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "SIM112",
+      "message": "Use capitalized environment variable `PROGRAMFILES` instead of `ProgramFiles`",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 69,
+      "column": 36,
+      "sourceLine": "    program_files = os.environ.get(\"ProgramFiles\", r\"C:\\Program Files\")",
+      "description": "SIM112 start.py Use capitalized environment variable `PROGRAMFILES` instead of `ProgramFiles`"
+    },
+    {
+      "code": "SIM112",
+      "message": "Use capitalized environment variable `PROGRAMFILES(X86)` instead of `ProgramFiles(x86)`",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 70,
+      "column": 40,
+      "sourceLine": "    program_files_x86 = os.environ.get(\"ProgramFiles(x86)\", r\"C:\\Program Files (x86)\")",
+      "description": "SIM112 start.py Use capitalized environment variable `PROGRAMFILES(X86)` instead of `ProgramFiles(x86)`"
+    },
+    {
+      "code": "SIM105",
+      "message": "Use `contextlib.suppress(EOFError)` instead of `try`-`except`-`pass`",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 108,
+      "column": 9,
+      "sourceLine": "        try:",
+      "description": "SIM105 start.py Use `contextlib.suppress(EOFError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "S603",
+      "message": "`subprocess` call: check for execution of untrusted input",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 126,
+      "column": 13,
+      "sourceLine": "            subprocess.run(",
+      "description": "S603 start.py `subprocess` call: check for execution of untrusted input"
+    },
+    {
+      "code": "S607",
+      "message": "Starting a process with a partial executable path",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 127,
+      "column": 17,
+      "sourceLine": "                [\"taskkill\", \"/F\", \"/T\", \"/PID\", str(proc.pid)],",
+      "description": "S607 start.py Starting a process with a partial executable path"
+    },
+    {
+      "code": "S603",
+      "message": "`subprocess` call: check for execution of untrusted input",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 170,
+      "column": 14,
+      "sourceLine": "    result = subprocess.run(",
+      "description": "S603 start.py `subprocess` call: check for execution of untrusted input"
+    },
+    {
+      "code": "S603",
+      "message": "`subprocess` call: check for execution of untrusted input",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 185,
+      "column": 19,
+      "sourceLine": "        install = subprocess.run(",
+      "description": "S603 start.py `subprocess` call: check for execution of untrusted input"
+    },
+    {
+      "code": "S603",
+      "message": "`subprocess` call: check for execution of untrusted input",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 195,
+      "column": 13,
+      "sourceLine": "    build = subprocess.run(",
+      "description": "S603 start.py `subprocess` call: check for execution of untrusted input"
+    },
+    {
+      "code": "S603",
+      "message": "`subprocess` call: check for execution of untrusted input",
+      "basename": "start.py",
+      "path": "start.py",
+      "row": 246,
+      "column": 12,
+      "sourceLine": "    proc = subprocess.Popen(",
+      "description": "S603 start.py `subprocess` call: check for execution of untrusted input"
+    }
+  ]
+}

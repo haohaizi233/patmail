@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+/**
+ * Python 安全治理：pip-audit（依赖漏洞）+ Bandit（生产代码静态分析）。
+ *
+ * 职责边界：
+ *   - 生产 Python 代码经 AST 验证为标准库-only（无第三方生产依赖），pip-audit 审计
+ *     requirements-dev.txt 的开发工具链；审计服务不可访问（退出码非 0/1）明确报错，
+ *     绝不把网络失败伪装成零漏洞。
+ *   - Bandit 只跑生产运行代码（桥接 + 启动器）；Ruff S 覆盖全仓（含工具/测试），两者不互相替代。
+ *   - Bandit 告警必须完全被 ci/python/bandit-baseline.json 登记（按 test_id+basename+触发行源码
+ *     归一化，行号无关）；出现未登记告警即失败，登记数多于实际提示可收紧。
+ *
+ * 用法：node scripts/quality/python-security.mjs
+ */
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { CI_ROOT, REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+
+const python = process.env.PYTHON_BIN || 'python'
+const reportDir = join(TEST_RESULTS_ROOT, 'python')
+mkdirSync(reportDir, { recursive: true })
+
+const results = { generatedAt: new Date().toISOString(), pipAudit: null, bandit: null, stdlibOnly: null, pass: true }
+let failed = false
+
+// ---- 1. 生产依赖事实：AST 验证 stdout-only ----
+const stdlibScript = `
+import ast, sys, json
+files = ${JSON.stringify(['patmail-extension/scripts/download/bridge/stream-download-bridge.py', 'start.py', 'patmail-extension/scripts/stream-download-bridge.py'])}
+stdlib = set(sys.stdlib_module_names)
+third = []
+for f in files:
+    try:
+        tree = ast.parse(open(f, encoding="utf-8").read())
+    except Exception as e:
+        print(json.dumps({"error": str(e)})); sys.exit(2)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import): mods = [a.name.split(".")[0] for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module: mods = [n.module.split(".")[0]]
+        else: continue
+        for m in mods:
+            if m not in stdlib: third.append({"file": f, "module": m})
+print(json.dumps({"stdlibOnly": len(third) == 0, "thirdParty": sorted(third)}))
+`
+const astRun = spawnSync(python, ['-c', stdlibScript], { cwd: REPO_ROOT, encoding: 'utf8' })
+if (astRun.status !== 0) {
+  console.error(`生产依赖 AST 解析失败：${astRun.stderr || astRun.stdout}`)
+  failed = true
+} else {
+  results.stdlibOnly = JSON.parse(astRun.stdout.trim())
+  if (!results.stdlibOnly.stdlibOnly) {
+    console.error(`生产代码存在第三方运行依赖：${JSON.stringify(results.stdlibOnly.thirdParty)}`)
+    failed = true
+  } else {
+    console.log('生产 Python 代码：标准库-only（无第三方生产依赖）。')
+  }
+}
+
+// ---- 2. pip-audit ----
+const reqPath = join(REPO_ROOT, 'requirements-dev.txt')
+if (!existsSync(reqPath)) {
+  console.error('缺少 requirements-dev.txt：无法审计开发依赖。')
+  failed = true
+} else {
+  const audit = spawnSync(python, ['-m', 'pip_audit', '-r', 'requirements-dev.txt', '--format', 'json'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  if (audit.status !== 0 && audit.status !== 1) {
+    // pip-audit：0=无漏洞，1=发现漏洞，其他=网络/基础设施/工具错误。
+    console.error(`pip-audit 执行失败（退出码 ${audit.status}），不得视为零漏洞：${audit.stderr || audit.stdout}`)
+    results.pipAudit = { status: 'TOOL_ERROR', exitCode: audit.status }
+    failed = true
+  } else {
+    let data
+    try {
+      data = JSON.parse(audit.stdout.trim())
+    } catch (error) {
+      console.error(`pip-audit JSON 解析失败：${error.message}`)
+      failed = true
+      data = null
+    }
+    const vulns = (data?.dependencies ?? []).flatMap(d => (d.vulns ?? []).map(v => ({ name: d.name, version: d.version, id: v.id })))
+    results.pipAudit = { status: audit.status === 0 ? 'PASS' : 'VULNS_FOUND', exitCode: audit.status, vulnerabilities: vulns }
+    if (vulns.length) {
+      for (const v of vulns) console.error(`✗ 依赖漏洞：${v.name}@${v.version} ${v.id}`)
+      failed = true
+    } else {
+      console.log('pip-audit：无已知漏洞。')
+    }
+  }
+}
+
+// ---- 3. Bandit ----
+const baselinePath = join(CI_ROOT, 'python', 'bandit-baseline.json')
+if (!existsSync(baselinePath)) {
+  console.error('缺少 Bandit 基线 ci/python/bandit-baseline.json。')
+  failed = true
+} else {
+  const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'))
+  const files = baseline.productionFiles
+  const bandit = spawnSync(python, ['-m', 'bandit', '-q', '-f', 'json', ...files], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  if (bandit.status !== 0 && bandit.status !== 1) {
+    console.error(`Bandit 未正常完成（退出码 ${bandit.status}）：${bandit.stderr || bandit.stdout}`)
+    results.bandit = { status: 'TOOL_ERROR', exitCode: bandit.status }
+    failed = true
+  } else {
+    let data
+    try {
+      data = JSON.parse(bandit.stdout.trim())
+    } catch (error) {
+      console.error(`Bandit JSON 解析失败：${error.message}`)
+      failed = true
+      data = { results: [] }
+    }
+    const strip = t => String(t ?? '').replace(/\s+/g, ' ').trim()
+    const sourceLineOf = (issue) => {
+      // Bandit 的 code 字段形如 "16 import signal\n17 import subprocess\n..."，每行带行号前缀。
+      // 取触发行号对应的行并去掉行号前缀，得到纯源码（与基线登记一致）。
+      const lines = String(issue.code ?? '').split(/\r?\n/)
+      const prefix = new RegExp(`^\\s*${issue.line_number}\\s+`)
+      const line = lines.find(l => prefix.test(l))
+      return strip(line ? line.replace(prefix, '') : (lines[1] ?? lines[0] ?? ''))
+    }
+    const normalize = issue => `${strip(issue.test_id)}|${basename(issue.filename)}|${sourceLineOf(issue)}`
+    const actual = new Map()
+    for (const issue of data.results ?? []) {
+      const key = normalize(issue)
+      actual.set(key, (actual.get(key) ?? 0) + 1)
+    }
+    const expected = new Map()
+    for (const ex of baseline.exemptions) {
+      const key = `${strip(ex.testId)}|${strip(ex.basename)}|${strip(ex.sourceLine)}`
+      expected.set(key, (expected.get(key) ?? 0) + 1)
+    }
+    const violations = []
+    for (const [key, count] of actual) {
+      const allowed = expected.get(key) ?? 0
+      if (count > allowed) violations.push(`新增 Bandit 告警 ${key}（实际 ${count} > 登记 ${allowed}）`)
+    }
+    for (const [key, count] of expected) {
+      const now = actual.get(key) ?? 0
+      if (now > count) violations.push(`Bandit 告警超出登记 ${key}（${count} → ${now}）`)
+    }
+    results.bandit = {
+      status: violations.length ? 'FAIL' : 'PASS',
+      issueCount: (data.results ?? []).length,
+      exempted: [...expected.values()].reduce((a, b) => a + b, 0),
+      violations,
+    }
+    if (violations.length) {
+      for (const v of violations) console.error(`✗ ${v}`)
+      failed = true
+    } else {
+      console.log(`Bandit：${(data.results ?? []).length} 条告警全部在基线登记内，生产桥接零告警。`)
+    }
+    // 保留原始报告供审计。
+    writeFileSync(join(reportDir, 'bandit-report.json'), `${JSON.stringify(data, null, 2)}\n`)
+  }
+}
+
+results.pass = !failed
+writeFileSync(join(reportDir, 'security-report.json'), `${JSON.stringify(results, null, 2)}\n`)
+if (failed) {
+  console.error('Python 安全治理失败。')
+  process.exit(1)
+}
+console.log('Python 安全治理通过。')
