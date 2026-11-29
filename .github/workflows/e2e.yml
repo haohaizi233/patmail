@@ -162,6 +162,36 @@ jobs:
             patmail-extension/test-results/*.json
           retention-days: 3
 
+  python-windows:
+    name: Python Windows Compatibility（桥接单测 + 中文/空格路径）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-quality
+      - name: Python 桥接单测（Windows 原生）
+        run: python -m unittest discover -s tests -p "*bridge_test.py"
+      - name: Windows 路径专项（Unicode / 空格 / 原子替换 / 路径穿越）
+        run: python -m unittest discover -s tests/windows -p "*_test.py"
+      - name: Ruff / mypy（Windows 解释器发现与跨平台类型一致）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck
+
+  python-full:
+    name: Python Full Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-quality
+      - name: Python 全质量门禁（Ruff / Format / mypy / 测试 / 覆盖率 / 防退化）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test coverage coverage:gate
+      - name: 上传 Python 报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: report-python-full
+          path: patmail-extension/test-results/python
+          retention-days: 3
+
   coverage-shard:
     name: Vitest (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
@@ -244,6 +274,8 @@ jobs:
         checks,
         e2e-full,
         e2e-legacy,
+        python-full,
+        python-windows,
         coverage-shard,
         coverage,
         reproducible-build,
@@ -269,9 +301,9 @@ jobs:
           const bad=Object.entries(n).filter(([,v])=>v.result!=='success');
           if(bad.length){console.error('未通过的 Job：'+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
           console.log('全部 Job 通过：'+Object.keys(n).join(', '))"
-      - name: CI 报告与汇总门禁
+      - name: CI 报告与汇总门禁（FULL Profile，fail-closed）
         if: always()
-        run: node scripts/ci/ci-report.mjs --gate --require-complete
+        run: node scripts/ci/ci-report.mjs --gate --require-complete --profile=FULL
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         if: always()
