@@ -224,22 +224,26 @@ describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
   })
 
   it('--platform 离线写段且 --update 保留其他平台段（各段独立棘轮）', () => {
-    // 1) 离线写 linux 段（模拟从 CI artifact 生成）。
-    expect(run('--update', '--platform=linux').status).toBe(0)
-    // 2) 宿主平台段随后建立，linux 段必须原样保留。
+    // 平台选择与宿主解耦：离线写「非宿主」段（win32 宿主→linux，linux 宿主→win32），
+    // 再建宿主段，两段必须共存（在任一宿主平台上语义对称）。
+    const host = process.platform
+    const other = host === 'win32' ? 'linux' : 'win32'
+    // 1) 离线写 other 段（模拟从 CI artifact 生成）。
+    expect(run('--update', `--platform=${other}`).status).toBe(0)
+    // 2) 宿主平台段随后建立，other 段必须原样保留。
     expect(run('--update').status).toBe(0)
     const baseline = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
       platforms: Record<string, { total: { lines: { pct: number } } }>
       meta: { integrity: string }
     }
-    expect(Object.keys(baseline.platforms).sort()).toEqual(['linux', process.platform].sort())
-    // 3) 各段独立：宿主段 pct 上升被拒（只收紧针对当前段），linux 段不受影响。
+    expect(Object.keys(baseline.platforms).sort()).toEqual([host, other].sort())
+    // 3) 各段独立：宿主段 pct 上升被拒（只收紧针对当前段），other 段不受影响。
     writeSummary({ covered: 930, statements: 932, branchesCovered: 371, branches: 372 })
     expect(run('--update').status).toBe(1)
     const after = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
       platforms: Record<string, { total: { lines: { pct: number } } }>
     }
-    expect(after.platforms.linux.total.lines.pct).toBe(baseline.platforms.linux.total.lines.pct)
+    expect(after.platforms[other].total.lines.pct).toBe(baseline.platforms[other].total.lines.pct)
     // 4) 两段共存时宿主门禁仍按宿主段判定。
     writeSummary(MODULE)
     expect(run().status).toBe(0)
