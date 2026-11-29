@@ -407,8 +407,11 @@ if (coverageGate) {
 
 // ---- 汇总门禁 ----
 if (gate) {
+  // 有 profile 时，NOT RUN 只由下面的 required 检查判定：不属于该 profile 的项（如 FULL 下的
+  // Python Security，属于 SECURITY profile）是合法不适用，不能因 requireComplete 被误判为失败。
   const failing = Object.entries(rows).filter(
-    ([, row]) => row.status === 'FAIL' || row.status === 'BLOCKED' || (requireComplete && row.status === 'NOT RUN'),
+    ([, row]) =>
+      row.status === 'FAIL' || row.status === 'BLOCKED' || (!profile && requireComplete && row.status === 'NOT RUN'),
   )
   if (failing.length > 0) {
     for (const [name, row] of failing) console.error(`✗ ${name}：${row.status}（${row.detail}）`)
