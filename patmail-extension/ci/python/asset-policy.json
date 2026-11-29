@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "note": "Python 资产单一真值来源（P0-02 Phase 3.1）。资产发现以 git ls-files -z '*.py' 为基础，每个文件必须唯一命中一条分类规则；未分类文件 fail-closed（不允许静默跳过）。带 fallback:true 的宽泛规则只作兜底：仅当文件没有命中任何具体规则时才生效，因此具体规则永远优先、不会与 fallback 规则构成冲突；多个非 fallback 规则命中不同 category 仍视为冲突并失败。checks 决定该类文件进入哪些门禁范围（ruff/format/mypy/coverage/bandit/dependencyAudit）；排除任何检查必须在本文件给出可审计 reason。categoryDependencies 把分类映射到依赖策略：stdlib-only 由 AST 强制（标准库模块自动豁免），tooling-declared 允许下方逐项登记的第三方依赖（仅开发环境，绝不入生产扩展）；相对导入与 exec 等动态导入无法静态验证，一律 fail-closed。",
+  "categories": {
+    "production": "生产运行代码（桥接等），全部检查默认开启",
+    "launcher": "本机启动器（start.py），全部检查默认开启",
+    "bridge": "兼容转发/协议垫片，按注释逐项说明排除项",
+    "tooling": "仓库工具脚本（质量工具/数据快照/统计），开发环境运行",
+    "research": "一次性诊断与研究脚本，本机使用，不入产物",
+    "tests": "测试代码"
+  },
+  "rules": [
+    {
+      "pattern": "patmail-extension/scripts/download/bridge/*.py",
+      "category": "production",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": true,
+        "coverage": true,
+        "bandit": true,
+        "dependencyAudit": true
+      },
+      "reason": "生产桥接（标准库-only），全检查强制。"
+    },
+    {
+      "pattern": "start.py",
+      "category": "launcher",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": true,
+        "coverage": false,
+        "bandit": true,
+        "dependencyAudit": true
+      },
+      "reason": "本机启动器（标准库-only），除 coverage 外全检查强制。coverage 排除理由：coverage.py --source 不支持仓库根单文件，且启动器经 start_stream_bridge_test 以子进程端到端实测（windows/tests），主进程 import 口径不适用（与 bridge 转发器同模式）；子进程覆盖率采集落地后可评估纳入。"
+    },
+    {
+      "pattern": "patmail-extension/scripts/stream-download-bridge.py",
+      "category": "bridge",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": true,
+        "dependencyAudit": true
+      },
+      "reason": "7 行 runpy 兼容转发，无类型边界；与原桥接同名会触发 mypy 重复模块错误——不是技术债，是无内容可检（docs/ci/python-quality-gate.md 同口径）。coverage 不计：转发体不构成可测逻辑，子进程真实入口在 production 桥接内。"
+    },
+    {
+      "pattern": "patmail-extension/scripts/**/*.py",
+      "category": "tooling",
+      "fallback": true,
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "仓库工具（质量工具/数据快照）：开发环境运行、不入生产扩展。mypy 暂缓=渐进式类型治理（新工具应主动补注解）；bandit 由 Ruff S 规则族覆盖全仓等效项；coverage 不适用（非生产面）。fallback 兜底：新增工具脚本自动纳管，特殊文件用更具体规则覆盖。"
+    },
+    {
+      "pattern": "count_code.py",
+      "category": "tooling",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "仓库根统计脚本（rich/tomli 仅本地统计用），同 tooling 策略。"
+    },
+    {
+      "pattern": "tmp-db-probe.py",
+      "category": "research",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "一次性数据库诊断脚本（pymssql 连本机库），pyproject per-file-ignores 已登记 S608 例外；不入产物、不进 Bandit（Ruff S 覆盖）。如转为长期工具必须升级为 tooling 并补注解。"
+    },
+    {
+      "pattern": "patmail-extension/tests/**/*.py",
+      "category": "tests",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "测试代码：Ruff（含 per-file-ignores）+ Format + 依赖策略；类型检查与覆盖率不适用。"
+    },
+    {
+      "pattern": "tests/*.py",
+      "category": "tests",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "仓库根 tests/（count_code 的测试）。"
+    }
+  ],
+  "categoryDependencies": {
+    "production": "stdlib-only",
+    "launcher": "stdlib-only",
+    "bridge": "stdlib-only",
+    "tooling": "tooling-declared",
+    "research": "tooling-declared",
+    "tests": "tests-stdlib"
+  },
+  "dependencyPolicies": {
+    "stdlib-only": {
+      "allowedThirdParty": {},
+      "reason": "生产桥接与启动器只依赖 Python 标准库；出现任何第三方 import 即失败。"
+    },
+    "tests-stdlib": {
+      "allowedThirdParty": {},
+      "reason": "测试只依赖标准库与项目内部模块（如 count_code）；第三方测试框架必须先登记。"
+    },
+    "tooling-declared": {
+      "allowedThirdParty": {
+        "rich": "count_code.py 本地统计输出美化；仅开发环境使用。",
+        "tomli": "count_code.py 解析 pyproject.toml（Python<3.11 兼容）；仅开发环境使用。",
+        "pymssql": "pull-sme-customers.py 授权本地快照工具与 tmp-db-probe.py 一次性诊断的数据库驱动；仅开发环境使用，绝不入生产扩展。"
+      }
+    }
+  }
+}

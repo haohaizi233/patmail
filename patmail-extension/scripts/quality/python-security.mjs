@@ -3,10 +3,12 @@
  * Python 安全治理：pip-audit（依赖漏洞）+ Bandit（生产代码静态分析）。
  *
  * 职责边界：
- *   - 生产 Python 代码经 AST 验证为标准库-only（无第三方生产依赖），pip-audit 审计
- *     requirements-dev.txt 的开发工具链；审计服务不可访问（退出码非 0/1）明确报错，
- *     绝不把网络失败伪装成零漏洞。
- *   - Bandit 只跑生产运行代码（桥接 + 启动器）；Ruff S 覆盖全仓（含工具/测试），两者不互相替代。
+ *   - 生产 Python 代码（资产清单 stdlib-only 策略文件，P0-02 动态派生）经 AST 验证为
+ *     标准库-only（无第三方生产依赖），pip-audit 审计 requirements-dev.txt 的开发工具链；
+ *     审计服务不可访问（退出码非 0/1）明确报错，绝不把网络失败伪装成零漏洞。
+ *   - Bandit 只跑资产清单 checks.bandit=true 的生产运行文件；范围与豁免基线的
+ *     productionFiles 登记快照做强一致校验（缩小范围必须先改策略并登记理由，防篡改）。
+ *     Ruff S 覆盖全仓（含工具/测试），两者不互相替代。
  *   - Bandit 告警必须完全被 ci/python/bandit-baseline.json 登记（按 test_id+basename+触发行源码
  *     归一化，行号无关）；出现未登记告警即失败，登记数多于实际提示可收紧。
  *
@@ -16,6 +18,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { CI_ROOT, REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+import { assertBanditScope, assetScope, productionScope } from './python-assets.mjs'
 
 const python = process.env.PYTHON_BIN || 'python'
 const reportDir = join(TEST_RESULTS_ROOT, 'python')
@@ -24,10 +27,11 @@ mkdirSync(reportDir, { recursive: true })
 const results = { generatedAt: new Date().toISOString(), pipAudit: null, bandit: null, stdlibOnly: null, pass: true }
 let failed = false
 
-// ---- 1. 生产依赖事实：AST 验证 stdout-only ----
+// ---- 1. 生产依赖事实：AST 验证 stdlib-only（范围由资产清单动态派生，P0-02）----
+const productionFiles = productionScope()
 const stdlibScript = `
 import ast, sys, json
-files = ${JSON.stringify(['patmail-extension/scripts/download/bridge/stream-download-bridge.py', 'start.py', 'patmail-extension/scripts/stream-download-bridge.py'])}
+files = ${JSON.stringify(productionFiles)}
 stdlib = set(sys.stdlib_module_names)
 third = []
 for f in files:
@@ -41,7 +45,7 @@ for f in files:
         else: continue
         for m in mods:
             if m not in stdlib: third.append({"file": f, "module": m})
-print(json.dumps({"stdlibOnly": len(third) == 0, "thirdParty": sorted(third, key=lambda item: (item["file"], item["module"]))}))
+print(json.dumps({"stdlibOnly": len(third) == 0, "checkedFiles": files, "thirdParty": sorted(third, key=lambda item: (item["file"], item["module"]))}))
 `
 const astRun = spawnSync(python, ['-c', stdlibScript], { cwd: REPO_ROOT, encoding: 'utf8' })
 if (astRun.status !== 0) {
@@ -53,7 +57,9 @@ if (astRun.status !== 0) {
     console.error(`生产代码存在第三方运行依赖：${JSON.stringify(results.stdlibOnly.thirdParty)}`)
     failed = true
   } else {
-    console.log('生产 Python 代码：标准库-only（无第三方生产依赖）。')
+    console.log(
+      `生产 Python 代码：标准库-only（无第三方生产依赖，范围 ${productionFiles.length} 个文件，来自资产清单）。`,
+    )
   }
 }
 
@@ -83,9 +89,13 @@ if (!existsSync(reqPath)) {
       data = null
     }
     const dependencies = data?.dependencies
-    const validReport = Array.isArray(dependencies) && dependencies.length > 0 &&
+    const validReport =
+      Array.isArray(dependencies) &&
+      dependencies.length > 0 &&
       dependencies.every(d => d && typeof d.name === 'string' && Array.isArray(d.vulns) && !d.skip_reason)
-    const vulns = validReport ? dependencies.flatMap(d => d.vulns.map(v => ({ name: d.name, version: d.version, id: v.id }))) : []
+    const vulns = validReport
+      ? dependencies.flatMap(d => d.vulns.map(v => ({ name: d.name, version: d.version, id: v.id })))
+      : []
     const status = vulns.length ? 'VULNS_FOUND' : audit.status === 0 && validReport ? 'PASS' : 'TOOL_ERROR'
     results.pipAudit = { status, exitCode: audit.status, vulnerabilities: vulns }
     if (vulns.length) {
@@ -100,14 +110,19 @@ if (!existsSync(reqPath)) {
   }
 }
 
-// ---- 3. Bandit ----
+// ---- 3. Bandit（范围由资产清单动态派生；与基线 productionFiles 快照强一致，防篡改）----
 const baselinePath = join(CI_ROOT, 'python', 'bandit-baseline.json')
 if (!existsSync(baselinePath)) {
   console.error('缺少 Bandit 基线 ci/python/bandit-baseline.json。')
   failed = true
 } else {
   const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'))
-  const files = baseline.productionFiles
+  const files = assetScope('bandit')
+  const scopeCheck = assertBanditScope(baseline.productionFiles, files)
+  if (!scopeCheck.ok) {
+    console.error(scopeCheck.message)
+    failed = true
+  }
   const bandit = spawnSync(python, ['-m', 'bandit', '-q', '-f', 'json', ...files], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
@@ -126,14 +141,20 @@ if (!existsSync(baselinePath)) {
       failed = true
       data = { results: [] }
     }
-    const validReport = Array.isArray(data?.results) && Array.isArray(data?.errors) &&
-      data.errors.length === 0 && (bandit.status === 0 || data.results.length > 0)
+    const validReport =
+      Array.isArray(data?.results) &&
+      Array.isArray(data?.errors) &&
+      data.errors.length === 0 &&
+      (bandit.status === 0 || data.results.length > 0)
     if (!validReport) {
       console.error(`Bandit 未返回完整的扫描结果（退出码 ${bandit.status}）。`)
       failed = true
     }
-    const strip = t => String(t ?? '').replace(/\s+/g, ' ').trim()
-    const sourceLineOf = (issue) => {
+    const strip = t =>
+      String(t ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    const sourceLineOf = issue => {
       // Bandit 的 code 字段形如 "16 import signal\n17 import subprocess\n..."，每行带行号前缀。
       // 取触发行号对应的行并去掉行号前缀，得到纯源码（与基线登记一致）。
       const lines = String(issue.code ?? '').split(/\r?\n/)
@@ -163,6 +184,7 @@ if (!existsSync(baselinePath)) {
     }
     results.bandit = {
       status: !validReport ? 'TOOL_ERROR' : violations.length ? 'FAIL' : 'PASS',
+      checkedFiles: files,
       issueCount: (data.results ?? []).length,
       exempted: [...expected.values()].reduce((a, b) => a + b, 0),
       violations,

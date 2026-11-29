@@ -3,33 +3,37 @@
  * mypy 静态类型硬门禁（当前零错误，无需基线）。
  *
  * 用法：node scripts/quality/mypy-check.mjs
- * 依赖 pyproject.toml 的 [tool.mypy]（唯一配置真值来源），范围由 files 固定为生产桥接与启动器。
+ * 依赖 pyproject.toml 的 [tool.mypy]（唯一配置真值来源）；检查范围由 Python 资产清单
+ * （ci/python/asset-policy.json）动态裁决：checks.mypy=true 的文件全部进入检查，
+ * 新增生产模块自动纳管，不存在固定列表逃逸（P0-02）。
  * mypy 崩溃 / 配置错误 / 任何 error 都失败；不解析失败时绝不静默放行。
  */
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { REPO_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
+import { assetScope } from './python-assets.mjs'
 
 const python = process.env.PYTHON_BIN || 'python'
 const reportDir = join(TEST_RESULTS_ROOT, 'python')
 mkdirSync(reportDir, { recursive: true })
 
-const run = spawnSync(python, ['-m', 'mypy', '--no-error-summary'], {
+// 范围裁决 fail-closed：清单违规（未分类/冲突）直接终止，不静默缩小检查面。
+const files = assetScope('mypy')
+const run = spawnSync(python, ['-m', 'mypy', '--no-error-summary', ...files], {
   cwd: REPO_ROOT,
   encoding: 'utf8',
   maxBuffer: 32 * 1024 * 1024,
 })
 const stdout = run.stdout ?? ''
 const stderr = run.stderr ?? ''
-const errors = (stdout + stderr)
-  .split(/\r?\n/)
-  .filter(line => /error:/.test(line))
+const errors = (stdout + stderr).split(/\r?\n/).filter(line => /error:/.test(line))
 
 const report = {
   generatedAt: new Date().toISOString(),
   tool: 'mypy',
-  command: 'python -m mypy --no-error-summary',
+  command: `python -m mypy --no-error-summary ${files.length} file(s)`,
+  checkedFiles: files,
   exitCode: run.status,
   errorCount: errors.length,
   errors,
@@ -51,4 +55,6 @@ if (run.status !== 0) {
   console.error('mypy 退出码非 0，不能放行。')
   process.exit(2)
 }
-console.log(`mypy 硬门禁通过：0 类型错误${/Success:/.test(stdout) ? '' : '（缓存命中）'}`)
+console.log(
+  `mypy 硬门禁通过：0 类型错误（范围 ${files.length} 个文件，来自资产清单）${/Success:/.test(stdout) ? '' : '（缓存命中）'}`,
+)
