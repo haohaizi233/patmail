@@ -33,16 +33,18 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-patmail
       - uses: ./.github/actions/setup-python-quality
-      - name: Python 质量与安全门禁（Ruff / Format / mypy / 桥接单测 / pip-audit / Bandit）
-        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test security
+      - name: 静态检查（Typecheck / Lint / Format）
+        run: node scripts/ci/ci-check.mjs --steps typecheck,lint,format
+      - name: Python 全量质量门禁（Ruff / Format / mypy / 桥接单测 / 覆盖率 / 防退化 / pip-audit / Bandit）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test coverage coverage:gate security
       - name: 测试（单元 / 集成 / 回归）
         run: node scripts/ci/ci-check.mjs --steps unit,integration,regression
       - name: 两次构建比对（可复现性）
         run: node scripts/build/verify-reproducible.mjs
-      - name: Manifest 与构建产物校验
-        run: node scripts/ci/ci-check.mjs --steps manifest,dist
-      - name: 密钥扫描（交付前最后一次）
-        run: node scripts/security/scan-secrets.mjs
+      - name: Manifest 与构建产物校验（含 build 证据）
+        run: node scripts/ci/ci-check.mjs --steps build,manifest,dist
+      - name: 密钥扫描与许可策略（交付前最后一次）
+        run: node scripts/ci/ci-check.mjs --steps secrets,licenses
       - name: 缓存 Playwright 浏览器
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -63,6 +65,9 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: node scripts/release/release-check.mjs --public ${RELEASE_TAG:+--tag $RELEASE_TAG}
+      - name: Release Gate（RELEASE Profile，fail-closed）
+        if: always()
+        run: node scripts/ci/ci-report.mjs --gate --profile=RELEASE
       - name: 上传发布校验产物
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -71,6 +76,8 @@ jobs:
           path: |
             patmail-extension/test-results/delivery/patmail-source.zip
             patmail-extension/test-results/delivery/patmail-delivery.zip
+            patmail-extension/test-results/ci/summary.json
+            patmail-extension/test-results/ci/summary.md
             patmail-extension/test-results/ci
           if-no-files-found: error
           retention-days: 7

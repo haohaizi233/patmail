@@ -18,9 +18,27 @@ import { EXTENSION_ROOT, SCRIPTS_ROOT } from '../shared/paths.mjs'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { buildEvidenceContext } from './evidence/context.mjs'
 
 const root = EXTENSION_ROOT
 const reportDir = join(root, 'test-results', 'ci')
+// 证据身份（P0-01）：E2E 组报告携带 Commit/Run/Attempt 身份，供 CI 汇总门禁校验。
+const evidenceContext = buildEvidenceContext()
+const identityBlock = {
+  schemaVersion: evidenceContext.schemaVersion,
+  identity: {
+    executionEnvironment: evidenceContext.executionEnvironment,
+    repository: evidenceContext.repository,
+    commitSha: evidenceContext.commitSha,
+    gitRef: evidenceContext.gitRef,
+    workflow: evidenceContext.workflow,
+    runId: evidenceContext.runId,
+    runAttempt: evidenceContext.runAttempt,
+    jobId: evidenceContext.jobId,
+    jobInstanceId: evidenceContext.jobInstanceId,
+    runnerOs: evidenceContext.runnerOs,
+  },
+}
 
 // needs：python = 需要 python 命令（ZIP 校验 / 桥接）；bridge = 需要 scripts/download/bridge/stream-download-bridge.py。
 const SUITES = {
@@ -122,7 +140,7 @@ if (problems.length > 0) {
   mkdirSync(reportDir, { recursive: true })
   writeFileSync(
     join(reportDir, `e2e-${group}.json`),
-    `${JSON.stringify({ generatedAt: new Date().toISOString(), group, status: 'blocked', problems, suites: [] }, null, 2)}\n`,
+    `${JSON.stringify({ generatedAt: new Date().toISOString(), group, status: 'blocked', problems, suites: [], ...identityBlock }, null, 2)}\n`,
   )
   console.error('E2E 前置条件不满足，记为 BLOCKED，不能当作通过。')
   process.exit(1)
@@ -161,6 +179,7 @@ const report = {
   passed: results.length - failed.length,
   failed: failed.length,
   suites: results,
+  ...identityBlock,
 }
 mkdirSync(reportDir, { recursive: true })
 writeFileSync(join(reportDir, `e2e-${group}.json`), `${JSON.stringify(report, null, 2)}\n`)
