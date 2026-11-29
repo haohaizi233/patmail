@@ -37,10 +37,14 @@ const trackedPy = () => {
 
 function run(cmd, args, { cwd = REPO_ROOT, env = {} } = {}) {
   return new Promise(resolve => {
+    // Windows 用 shell 解析 PATH 命令（python）；process.execPath 常含空格（C:\Program Files\...），
+    // 必须整体加引号，否则 cmd 会把路径截断成 'C:\Program'。
+    const useShell = process.platform === 'win32'
+    const safeCmd = useShell && /\s/.test(cmd) && !/^["']/.test(cmd) ? `"${cmd}"` : cmd
     // 统一 UTF-8：Windows runner 默认 cp1252 会让桥接单测的中文 print 抛 UnicodeEncodeError。
-    const child = spawn(cmd, args, {
+    const child = spawn(safeCmd, args, {
       cwd,
-      shell: process.platform === 'win32',
+      shell: useShell,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...env },
     })
     let out = '', err = ''
