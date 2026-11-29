@@ -5,10 +5,11 @@ import { spawnSync } from 'node:child_process'
 
 type ModuleMetrics = { covered: number; statements: number; branchesCovered: number; branches: number }
 
-// 覆盖率门禁 CLI 故障注入（P1-07，coverage-gate v2）：全局+逐模块防退化、
-// pct 与计数一致性、分母防缩、新模块强制收录、基线 integrity 防篡改、--update 只收紧。
+// 覆盖率门禁 CLI 故障注入（P1-07，coverage-gate v3 平台分段）：全局+逐模块防退化、
+// pct 与计数一致性、分母防缩、新模块强制收录、基线 integrity 防篡改、--update 只收紧、
+// 缺当前平台段 fail-closed、--platform 离线写段且保留其他平台段。
 // coverage-gate.mjs 以 paths.mjs 常量定位报告与基线；夹具构造同构目录隔离运行。
-describe('Python coverage gate v2（真实脚本 + 隔离目录）', () => {
+describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
   let root: string
   let workspace: string
   const run = (...args: string[]) =>
@@ -80,18 +81,23 @@ describe('Python coverage gate v2（真实脚本 + 隔离目录）', () => {
     expect(result.stderr).toMatch(/缺少覆盖率基线/)
   })
 
-  it('--update 显式建立基线后放行（v2 结构含逐模块数据）', () => {
+  it('--update 显式建立基线后放行（v3 平台分段结构含逐模块数据）', () => {
     expect(run('--update').status).toBe(0)
     const result = run()
     expect(result.status).toBe(0)
     expect(result.stdout).toMatch(/逐模块 1 个全部达标/)
     const baseline = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
       schemaVersion: number
-      modules: Record<string, { lines: { pct: number } }>
+      platforms: Record<
+        string,
+        { total: { lines: { pct: number } }; modules: Record<string, { lines: { pct: number } }> }
+      >
       meta: { integrity: string }
     }
-    expect(baseline.schemaVersion).toBe(2)
-    expect(Object.keys(baseline.modules)).toContain(
+    expect(baseline.schemaVersion).toBe(3)
+    const host = process.platform
+    expect(Object.keys(baseline.platforms)).toEqual([host])
+    expect(Object.keys(baseline.platforms[host].modules)).toContain(
       'patmail-extension/scripts/download/bridge/stream-download-bridge.py',
     )
     expect(baseline.meta.integrity).toBeTruthy()
@@ -162,16 +168,18 @@ describe('Python coverage gate v2（真实脚本 + 隔离目录）', () => {
     // 基线未被覆盖，门禁仍按旧基线判定（900/932 > 基线 → 放行，但基线没被偷偷抬高）。
     expect(run().status).toBe(0)
     const baseline = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
-      total: { lines: { pct: number } }
+      platforms: Record<string, { total: { lines: { pct: number } } }>
     }
-    expect(baseline.total.lines.pct).toBeLessThan(97)
+    expect(baseline.platforms[process.platform].total.lines.pct).toBeLessThan(97)
   })
 
   it('基线被手工篡改（integrity 不匹配）exit 2 拒绝放行', () => {
     run('--update')
     const baselinePath = join(root, 'ci/python/coverage-baseline.json')
-    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8')) as { total: { lines: { pct: number } } }
-    baseline.total.lines.pct = 99
+    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8')) as {
+      platforms: Record<string, { total: { lines: { pct: number } } }>
+    }
+    baseline.platforms[process.platform].total.lines.pct = 99
     writeFileSync(baselinePath, JSON.stringify(baseline))
     const result = run()
     expect(result.status).toBe(2)
@@ -203,5 +211,37 @@ describe('Python coverage gate v2（真实脚本 + 隔离目录）', () => {
     run('--update')
     writeFileSync(join(root, 'test-results/python/coverage-summary.json'), '{ broken json')
     expect(run().status).toBe(2)
+  })
+
+  it('基线缺当前平台段时 fail-closed（不接受跨平台比较）', () => {
+    run('--update') // 只建宿主平台段
+    // 用一个确定与宿主不同的平台探测缺段拦截（CI 宿主只有 linux/win32，互为对方）。
+    const otherPlatform = process.platform === 'win32' ? 'linux' : 'win32'
+    const result = run(`--platform=${otherPlatform}`)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toMatch(/缺少平台/)
+    expect(result.stderr).toMatch(/不接受跨段比较/)
+  })
+
+  it('--platform 离线写段且 --update 保留其他平台段（各段独立棘轮）', () => {
+    // 1) 离线写 linux 段（模拟从 CI artifact 生成）。
+    expect(run('--update', '--platform=linux').status).toBe(0)
+    // 2) 宿主平台段随后建立，linux 段必须原样保留。
+    expect(run('--update').status).toBe(0)
+    const baseline = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
+      platforms: Record<string, { total: { lines: { pct: number } } }>
+      meta: { integrity: string }
+    }
+    expect(Object.keys(baseline.platforms).sort()).toEqual(['linux', process.platform].sort())
+    // 3) 各段独立：宿主段 pct 上升被拒（只收紧针对当前段），linux 段不受影响。
+    writeSummary({ covered: 930, statements: 932, branchesCovered: 371, branches: 372 })
+    expect(run('--update').status).toBe(1)
+    const after = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
+      platforms: Record<string, { total: { lines: { pct: number } } }>
+    }
+    expect(after.platforms.linux.total.lines.pct).toBe(baseline.platforms.linux.total.lines.pct)
+    // 4) 两段共存时宿主门禁仍按宿主段判定。
+    writeSummary(MODULE)
+    expect(run().status).toBe(0)
   })
 })

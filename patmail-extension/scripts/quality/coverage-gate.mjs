@@ -7,12 +7,15 @@
  *   node scripts/quality/coverage-gate.mjs --update   # 显式重建基线（需审查 diff）
  *
  * 治理规则：
- *   - 全局 + 逐模块：total 与每个生产模块的 lines/branches/combined 都不得低于基线。
+ *   - 平台分段（v3）：子进程覆盖率采集行为跨平台差异巨大（Windows 周期 flush 补采启动段，
+ *     与 Linux 实测相差 ~8pp），基线按 process.platform 分段、各平台只与自己的历史比较；
+ *     缺当前平台段 fail-closed（不接受跨段比较）。--platform=<id> 可离线为其他平台写段。
+ *   - 全局 + 逐模块：total 与每个生产模块的 lines/branches/combined 都不得低于该段基线。
  *   - 计数一致性：pct 必须与 covered/total 重算一致（防止只改 pct 伪造）。
  *   - 分母防缩：任何模块的语句/分支总数低于基线视为覆盖范围缩水（即使 pct 上升也失败）；
  *     基线 modules 之外的"新文件"必须显式 --update 收录，不允许静默纳入。
- *   - 基线完整性：schemaVersion 2 + 结构/自洽/integrity 校验（同棘轮模式）；
- *     --update 只收紧（pct 不升、分母不减），扩面需要直接编辑基线走审查。
+ *   - 基线完整性：schemaVersion 3 + platforms 段 + integrity 校验（同棘轮模式）；
+ *     --update 只收紧当前平台段（pct 不升、分母不减），扩面需要直接编辑基线走审查。
  *
  * 与 Vitest 覆盖率完全独立：数据来自 coverage.py 的 coverage-summary.json。
  * 基线缺失 / 报告缺失 / 分母为 0 / 结构损坏一律失败，绝不自动重建。
@@ -22,7 +25,7 @@ import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { CI_ROOT, TEST_RESULTS_ROOT } from '../shared/paths.mjs'
 
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 // pct 比较容差（百分点）：子进程覆盖率采集（terminate 于 Windows 无 atexit，依赖周期 flush）
 // 天然非确定——被杀时机不同，最后 flush 捕获的启动段行数略有波动（实测 ±0.2pp）。
 // 分母防缩不受容差影响（精确比较），真实退化超过容差仍会拦截。
@@ -30,6 +33,12 @@ const PCT_TOLERANCE = 0.5
 const baselinePath = join(CI_ROOT, 'python', 'coverage-baseline.json')
 const summaryPath = join(TEST_RESULTS_ROOT, 'python', 'coverage-summary.json')
 const update = process.argv.includes('--update')
+// 平台分段：子进程采集行为跨平台差异巨大（Windows 周期 flush 补采启动段，实测与 Linux
+// 相差 ~8pp），单一全局基线必然一边恒红。v3 起基线按 process.platform 分段，各平台
+// 只与自己的历史比较（分母两平台实测一致，不受影响）。--platform=<id> 允许离线为其他
+// 平台写段（如从 CI artifact 的 coverage-summary.json 生成 linux 段）。
+const platformArg = process.argv.find(a => a.startsWith('--platform='))
+const platform = platformArg ? platformArg.slice('--platform='.length) : process.platform
 
 if (!existsSync(summaryPath)) {
   console.error(`缺少覆盖率报告 ${summaryPath}，不能放行。`)
@@ -120,22 +129,17 @@ if (Object.keys(currentModules).length === 0) {
   process.exit(2)
 }
 
-const current = {
-  schemaVersion: SCHEMA_VERSION,
-  meta: {
-    note: 'Python 覆盖率防退化基线 v2：全局+逐模块 pct 不得低于基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。只允许 --update 收紧。',
-    generatedAt: new Date().toISOString(),
-    scope: '生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。',
-    integrity: createHash('sha256')
-      .update(JSON.stringify([lines, branches, currentModules]))
-      .digest('hex'),
-  },
+// 当前平台的基线段（v3 顶层按 platforms 分段；integrity 覆盖全部平台段）。
+const currentSection = {
+  generatedAt: new Date().toISOString(),
+  scope: '生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。',
   total: { lines, branches, combined: { pct: round2(total.combined?.pct) } },
   modules: currentModules,
 }
 
 if (update) {
   mkdirSync(dirname(baselinePath), { recursive: true })
+  let previousPlatforms = {}
   if (existsSync(baselinePath)) {
     let previous
     try {
@@ -145,27 +149,44 @@ if (update) {
       process.exit(2)
     }
     if (previous.schemaVersion === SCHEMA_VERSION) {
-      // --update 只收紧：pct 不得上升、分母不得缩小（否则就是放宽要求）。
-      const relaxations = []
-      const cmp = (now, before, label) => {
-        if (typeof before !== 'number') return
-        if (now > before + PCT_TOLERANCE) relaxations.push(`${label} ${before}% → ${now}%（放宽）`)
-      }
-      cmp(current.total.lines.pct, previous.total?.lines?.pct ?? previous.lines, 'total.lines')
-      cmp(current.total.branches.pct, previous.total?.branches?.pct ?? previous.branches, 'total.branches')
-      const prevDenom = previous.total?.lines?.total
-      if (typeof prevDenom === 'number' && lines.total < prevDenom)
-        relaxations.push(`total 语句分母 ${prevDenom} → ${lines.total}（缩小）`)
-      if (relaxations.length > 0) {
-        for (const line of relaxations) console.error(`✗ --update 拒绝放宽：${line}`)
-        console.error('覆盖率基线只允许收紧（pct 降低/分母扩大）；如需放宽请直接编辑基线文件并走 PR 审查。')
-        process.exit(1)
-      }
+      previousPlatforms = previous.platforms ?? {}
+    } else if (previous.schemaVersion !== undefined) {
+      console.error(
+        `覆盖率基线 schemaVersion=${previous.schemaVersion} 不受支持（当前 v${SCHEMA_VERSION}）；请人工迁移后重试。`,
+      )
+      process.exit(2)
+    }
+    // --update 只收紧：当前平台段 pct 不得上升、分母不得缩小（否则就是放宽要求）。
+    const previousSection = previousPlatforms[platform]
+    const relaxations = []
+    const cmp = (now, before, label) => {
+      if (typeof before !== 'number') return
+      if (now > before + PCT_TOLERANCE) relaxations.push(`${label} ${before}% → ${now}%（放宽）`)
+    }
+    cmp(currentSection.total.lines.pct, previousSection?.total?.lines?.pct, 'total.lines')
+    cmp(currentSection.total.branches.pct, previousSection?.total?.branches?.pct, 'total.branches')
+    const prevDenom = previousSection?.total?.lines?.total
+    if (typeof prevDenom === 'number' && lines.total < prevDenom)
+      relaxations.push(`total 语句分母 ${prevDenom} → ${lines.total}（缩小）`)
+    if (relaxations.length > 0) {
+      for (const line of relaxations) console.error(`✗ --update 拒绝放宽：${line}`)
+      console.error('覆盖率基线只允许收紧（pct 降低/分母扩大）；如需放宽请直接编辑基线文件并走 PR 审查。')
+      process.exit(1)
     }
   }
-  writeFileSync(baselinePath, `${JSON.stringify(current, null, 2)}\n`)
+  const platforms = { ...previousPlatforms, [platform]: currentSection }
+  const doc = {
+    schemaVersion: SCHEMA_VERSION,
+    meta: {
+      note: 'Python 覆盖率防退化基线 v3（按平台分段）：每个平台段各自棘轮——全局+逐模块 pct 不得低于该段基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。--update 只收紧当前平台段（--platform=<id> 可离线为其他平台写段，其余段原样保留）。',
+      generatedAt: new Date().toISOString(),
+      integrity: createHash('sha256').update(JSON.stringify(platforms)).digest('hex'),
+    },
+    platforms,
+  }
+  writeFileSync(baselinePath, `${JSON.stringify(doc, null, 2)}\n`)
   console.log(
-    `覆盖率基线已写入（lines=${lines.pct}% branches=${branches.pct}%，模块 ${Object.keys(currentModules).length} 个）。`,
+    `覆盖率基线段 [${platform}] 已写入（lines=${lines.pct}% branches=${branches.pct}%，模块 ${Object.keys(currentModules).length} 个；平台段 ${Object.keys(platforms).join('/')}）。`,
   )
   process.exit(0)
 }
@@ -187,12 +208,23 @@ if (baseline.schemaVersion !== SCHEMA_VERSION) {
   )
   process.exit(2)
 }
-const integrity = createHash('sha256')
-  .update(JSON.stringify([baseline.total?.lines, baseline.total?.branches, baseline.modules]))
-  .digest('hex')
-if (baseline.meta?.integrity && baseline.meta.integrity !== integrity) {
-  console.error('覆盖率基线 integrity 摘要不匹配（基线被手工修改未走重新生成），不得作为放行依据。')
-  process.exit(2)
+if (baseline.meta?.integrity) {
+  const integrity = createHash('sha256')
+    .update(JSON.stringify(baseline.platforms ?? {}))
+    .digest('hex')
+  if (baseline.meta.integrity !== integrity) {
+    console.error('覆盖率基线 integrity 摘要不匹配（基线被手工修改未走重新生成），不得作为放行依据。')
+    process.exit(2)
+  }
+}
+const section = baseline.platforms?.[platform]
+if (!section || typeof section !== 'object') {
+  console.error(
+    `覆盖率基线缺少平台 [${platform}] 的分段（现有：${Object.keys(baseline.platforms ?? {}).join(', ') || '无'}）；` +
+      '子进程采集行为跨平台差异大，不接受跨段比较。请在该平台运行 coverage:gate --update 生成该段（或用 --platform=<id> 离线写入 CI 产物数据）。' +
+      `当前 --platform=${platform}。`,
+  )
+  process.exit(1)
 }
 
 const regressions = []
@@ -209,11 +241,11 @@ const compare = (now, before, label) => {
     regressions.push(`${label} 分母 ${before.total} → ${now.total}（覆盖范围缩水，即使 pct 上升也不放行）`)
   }
 }
-compare(current.total.lines, baseline.total?.lines, 'total.lines')
-compare(current.total.branches, baseline.total?.branches, 'total.branches')
+compare(currentSection.total.lines, section.total?.lines, 'total.lines')
+compare(currentSection.total.branches, section.total?.branches, 'total.branches')
 
 // 逐模块防退化 + 分母防缩 + 新文件强制收录。
-const baselineModules = baseline.modules ?? {}
+const baselineModules = section.modules ?? {}
 for (const [path, before] of Object.entries(baselineModules)) {
   const now = currentModules[path]
   if (!now) {
@@ -233,5 +265,5 @@ if (regressions.length > 0) {
   process.exit(1)
 }
 console.log(
-  `覆盖率防退化门禁通过：lines ${lines.pct}%（基线 ${baseline.total?.lines?.pct}%），branches ${branches.pct}%（基线 ${baseline.total?.branches?.pct}%），逐模块 ${Object.keys(currentModules).length} 个全部达标。`,
+  `覆盖率防退化门禁通过 [${platform}]：lines ${lines.pct}%（基线 ${section.total?.lines?.pct}%），branches ${branches.pct}%（基线 ${section.total?.branches?.pct}%），逐模块 ${Object.keys(currentModules).length} 个全部达标。`,
 )

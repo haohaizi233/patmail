@@ -34,7 +34,7 @@ pnpm python:check
 | `pnpm python:typecheck` | `typecheck` | mypy 硬门禁（范围由资产清单动态派生） |
 | `pnpm python:test` | `test` | unittest 桥接测试 + 结构化报告（零测试/全跳过阻断） |
 | `pnpm python:coverage` | `coverage` | coverage.py 分支覆盖率（含子进程采集合并）+ JSON/XML/summary |
-| `pnpm python:coverage:gate` | `coverage:gate` | 覆盖率防退化门禁 v2（全局+逐模块） |
+| `pnpm python:coverage:gate` | `coverage:gate` | 覆盖率防退化门禁 v3（平台分段 + 全局+逐模块） |
 | `pnpm python:security` | `security` | 依赖锁一致性 + pip-audit + Bandit |
 | `pnpm python:windows` | `windows` | Windows 原生兼容（启动器 + 路径专项，独立结构化报告） |
 | `pnpm python:check` | `check` | 以上全部 |
@@ -97,7 +97,7 @@ pnpm python:check
   `warn_redundant_casts`、`strict_equality`；**当前 0 错误（硬门禁，无 mypy 基线）**。
 - 未启用 `disallow_untyped_defs` 全局：避免为存量函数编造类型；新模块/新函数应主动补齐注解，后续按文件收紧。
 
-## 7. Python 覆盖率口径（v2，P1-07）
+## 7. Python 覆盖率口径（v3，P1-07）
 
 - 工具：coverage.py，分支覆盖率（`branch=true`）。
 - 分母：资产清单 `checks.coverage=true` 动态派生的目录集合（当前为生产桥接模块）。
@@ -105,13 +105,19 @@ pnpm python:check
   sitecustomize shim 自动测量；sitecustomize 周期性 flush parallel 数据（Windows `terminate()` 跳过
   atexit，不周期 flush 短命子进程会丢全部数据），结束后 `coverage combine` 合并主进程与全部子进程数据。
   配置中 `source` 用绝对路径（桥接子进程 cwd 是 `patmail-extension`，相对路径会静默零数据）。
-- **防退化门禁 v2**：`ci/python/coverage-baseline.json`（schemaVersion 2 + integrity 摘要）：
-  - 全局与逐模块的 lines/branches pct 任一低于基线即失败；模块从数据中消失即失败。
+- **平台分段（v3）**：子进程采集行为跨平台差异巨大——Windows 依赖周期 flush 补采启动段，与 Linux
+  实测相差 ~8pp（win32 lines 88.3% vs linux 80.15%，分母两平台一致 932/372）。基线按
+  `process.platform` 分段，各平台只与自己的历史比较；缺当前平台段 fail-closed，不接受跨段比较。
+  `--platform=<id>` 允许离线为其他平台写段（如从 CI artifact 的 coverage-summary.json 生成 linux 段）。
+- **防退化门禁 v3**：`ci/python/coverage-baseline.json`（schemaVersion 3 + platforms 段 + integrity 摘要，
+  integrity 覆盖全部平台段）：
+  - 全局与逐模块的 lines/branches pct 任一低于**当前平台段**基线即失败；模块从数据中消失即失败。
   - **分母防缩**：任何模块的语句/分支总数低于基线即失败（覆盖范围缩水即使 pct 上升也不放行）。
   - **计数一致性**：pct 必须与 covered/total 重算一致，伪造数字 exit 2。
   - **新模块强制收录**：覆盖率数据中出现基线外的新文件必须 `--update` 显式收录，不允许静默纳入。
-  - `--update` 只收紧（pct 下降、分母扩大）；放宽必须直接编辑基线走 PR 审查。
-- 实测基线：`lines 88.41% / branches 79.3%`（34 项 unittest，含子进程合并数据）。
+  - `--update` 只收紧当前平台段（pct 下降、分母扩大），其余平台段原样保留；放宽必须直接编辑基线走 PR 审查。
+- 实测基线（各段独立棘轮）：win32 `lines 88.3% / branches 79.57%`；linux `lines 80.15% / branches 79.03%`
+  （34 项 unittest，含子进程合并数据）。
 - 与 Vitest 覆盖率完全独立，禁止混合计算。
 
 ## 8. Python 安全
