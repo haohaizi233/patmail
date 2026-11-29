@@ -81,11 +81,11 @@ it('aggregates both shard reports and rejects failed or blocked shards', () => {
       const result = spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate'], {
         cwd: root, encoding: 'utf8', env: { ...process.env, ...GH_ENV, GITHUB_STEP_SUMMARY: '' },
       })
-      const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as { rows: { E2E: { status: string; detail: string; suites: number } } }
+      const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as { rows: { e2e: { status: string; detail: string; suites: number } } }
       expect(result.status).toBe(status === 'pass' ? 0 : 1)
-      expect(summary.rows.E2E.status).toBe(status === 'pass' ? 'PASS' : status === 'blocked' ? 'BLOCKED' : 'FAIL')
-      expect(summary.rows.E2E.detail).toContain('full-functional+full-lifetime')
-      expect(summary.rows.E2E.suites).toBe(status === 'blocked' ? 1 : 2)
+      expect(summary.rows.e2e.status).toBe(status === 'pass' ? 'PASS' : status === 'blocked' ? 'BLOCKED' : 'FAIL')
+      expect(summary.rows.e2e.detail).toContain('full-functional+full-lifetime')
+      expect(summary.rows.e2e.suites).toBe(status === 'blocked' ? 1 : 2)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -132,7 +132,7 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
     writeE2EReport({ root, relPath: `${ns('e2e-legacy')}/e2e-legacy.json`, group: 'legacy', context: contextFor(root, { jobInstanceId: 'e2e-legacy' }) })
     // ---- python-full：Python 全质量 ----
     const pyCtx = contextFor(root, { jobInstanceId: 'python-full' })
-    for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate']) {
+    for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
       const scope = name === 'test' ? { discoveredTests: 34, executedTests: 34, failedTests: 0, skippedTests: 0 } : {}
       writePassEvidence({ root, relPath: `${ns('python-full')}/steps/python-${name.replaceAll(':', '-')}.json`, checkId: `python:${name}`, context: pyCtx, scope })
     }
@@ -155,10 +155,11 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
       rows: Record<string, { status: string; tests?: number; skipped?: number }>
     }
     expect(summary.profileStatus).toBe('PASS')
-    expect(summary.rows.Unit).toMatchObject({ status: 'PASS', tests: 2, skipped: 1 })
-    expect(summary.rows.Integration).toMatchObject({ status: 'PASS', tests: 1 })
-    expect(summary.rows.Regression).toMatchObject({ status: 'PASS', tests: 1 })
-    expect(summary.rows['Windows Compatibility'].status).toBe('PASS')
+    expect(summary.rows.unit).toMatchObject({ status: 'PASS', tests: 2, skipped: 1 })
+    expect(summary.rows.integration).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows.regression).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows['vitest:full'].status).toBe('PASS')
+    expect(summary.rows['windows:tests'].status).toBe('PASS')
 
     // ---- 身份/授权故障注入：vitest:full 记录来自未授权实例 → FULL 门禁阻断 ----
     const vitestFullPath = join(root, ns('coverage'), 'steps', 'vitest-full.json')

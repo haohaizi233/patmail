@@ -198,8 +198,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-quality
-      - name: Python 全质量门禁（Ruff / Format / mypy / 测试 / 覆盖率 / 防退化）
-        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test coverage coverage:gate
+      - name: Python 全质量门禁（Ruff / Format / mypy / 测试 / 覆盖率 / 防退化 / 安全）
+        run: node scripts/quality/python-quality-check.mjs lint format:check typecheck test coverage coverage:gate security
       - name: 上传 Python 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

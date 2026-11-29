@@ -9,7 +9,7 @@ const readWorkflow = (name: string) => readFileSync(workflowPath(name), 'utf8')
 interface ProfilesDoc {
   schemaVersion: number
   profiles: Record<string, { description: string; required: string[]; authority: Record<string, string[]> }>
-  checks: Record<string, string>
+  checks: Record<string, { label: string; description: string }>
 }
 
 const profilesDoc: ProfilesDoc = JSON.parse(readFileSync(join(root, 'ci', 'gate-profiles.json'), 'utf8')) as ProfilesDoc

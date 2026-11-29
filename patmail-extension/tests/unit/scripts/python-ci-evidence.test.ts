@@ -125,7 +125,7 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     rmSync(join(root, 'test-results/reports/report-python/steps/python-typecheck.json'))
     const result = run('--gate', '--profile=FAST')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Python Typecheck/)
+    expect(result.stderr).toMatch(/python:typecheck/)
   })
 
   it('Python Tests 零测试证据不得放行（P1-06）', () => {
@@ -136,7 +136,7 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`)
     const result = run('--gate', '--profile=FAST')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Python Tests/)
+    expect(result.stderr).toMatch(/python:test/)
   })
 
   it('SECURITY profile 合法不要求 Unit/E2E，缺失也不阻断', () => {
@@ -155,7 +155,7 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`)
     const result = run('--gate', '--profile=SECURITY')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Python Security/)
+    expect(result.stderr).toMatch(/python:security/)
   })
 
   it('未知 profile 直接失败', () => {
@@ -200,7 +200,7 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`)
     const result = run('--gate', '--profile=FAST')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Typecheck/)
+    expect(result.stderr).toMatch(/typecheck/)
   })
 
   it('同一检查出现两份成功证据（同名覆盖）不得放行（E09/P1-05）', () => {
@@ -211,13 +211,13 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     writeFileSync(join(dupDir, 'typecheck.json'), source)
     const result = run('--gate', '--profile=FAST')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Typecheck/)
+    expect(result.stderr).toMatch(/typecheck/)
   })
 
   it('损坏的证据 JSON 阻断门禁（E03）', () => {
     writeFileSync(join(root, 'test-results/reports/report-static/steps/typecheck.json'), '{ "schemaVersion": 1, broken')
     const result = run('--gate', '--profile=FAST')
     expect(result.status).toBe(1)
-    expect(result.stderr).toMatch(/Typecheck|损坏/)
+    expect(result.stderr).toMatch(/typecheck|损坏/)
   })
 })

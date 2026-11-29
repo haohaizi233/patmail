@@ -53,6 +53,11 @@ const PROFILES = Object.fromEntries(Object.entries(profilesDoc.profiles).map(([n
 const AUTHORITY = Object.fromEntries(
   Object.entries(profilesDoc.profiles).map(([name, def]) => [name, def.authority ?? {}]),
 )
+// checkId → 展示名（报告行 label）。契约（schemaVersion 2）统一 checkId 单一命名空间，
+// 展示名由 checks 注册表承载；未注册 checkId 视为契约漂移。
+const CHECK_LABELS = Object.fromEntries(
+  Object.entries(profilesDoc.checks ?? {}).map(([checkId, def]) => [checkId, def.label ?? checkId]),
+)
 if (profile && !PROFILES[profile]) {
   console.error(`未知 Gate Profile：${profile}（可选：${Object.keys(PROFILES).join(', ')}）`)
   process.exit(2)
@@ -235,7 +240,7 @@ const fullTestTotals = level => {
 // 测试类检查：PASS 必须证明实际执行了测试（零执行阻断，P1-06 同语义）。
 // FULL Profile 下单测证据来自 coverage Job 的 vitest:full 合并记录（三分片证据链）；
 // FAST/RELEASE 下是各测试 Job 的 ci-check 步骤证据；LEGACY 模式允许 vitest:full 兜底。
-const testRow = (name, level) => {
+const testRow = level => {
   let base = ciStep(level)
   if (base.status !== 'PASS' && (profile === 'FULL' || !profile)) {
     const merged = selectEvidence('vitest:full', ['vitest-full'])
@@ -360,39 +365,38 @@ const reproReport = ciRead('repro-report.json')
 const secretReport = ciRead('secret-scan.json')
 const licenseReport = ciRead('license-report.json')
 
-const securityRow = () => {
-  const step = ciStep('secrets')
+// 密钥行：报告数据 + 步骤证据（secrets）都可信才 PASS。
+const secretsRow = () => {
+  const base = ciStep('secrets')
   const parts = []
-  let status = 'NOT RUN'
+  let status = base.status
   if (secretReport) {
     parts.push(
       `密钥扫描：${secretReport.totals.errors} error / ${secretReport.totals.warnings} warn / ${secretReport.totals.allowlisted} 例外`,
     )
-    status = secretReport.totals.errors > 0 ? 'FAIL' : 'PASS'
+    status = secretReport.totals.errors > 0 ? 'FAIL' : base.status
   }
+  if (base.status === 'FAIL') return { status: 'FAIL', detail: `${parts.join('；') || base.detail}；${base.detail}` }
+  if (requireComplete && !secretReport && status !== 'FAIL') {
+    return { status: 'NOT RUN', detail: '缺少密钥扫描报告' }
+  }
+  return { status, detail: parts.join('；') || base.detail }
+}
+
+// 许可行：报告数据 + 步骤证据（licenses）都可信才 PASS。
+const licensesRow = () => {
+  const base = ciStep('licenses')
+  const parts = []
+  let status = base.status
   if (licenseReport) {
     parts.push(`许可：${licenseReport.results.length} 直接依赖，${licenseReport.problems.length} 问题`)
-    status = licenseReport.problems.length > 0 ? 'FAIL' : status === 'NOT RUN' ? 'PASS' : status
+    status = licenseReport.problems.length > 0 ? 'FAIL' : base.status
   }
-  if (manifestReport)
-    parts.push(`Manifest：${manifestReport.problems.length} 问题 / ${manifestReport.warnings} 审计记录`)
-  if (distReport) parts.push(`产物：${distReport.fileCount} 文件，组合摘要 ${distReport.combinedDigest.slice(0, 16)}…`)
-  if (requireComplete && (!secretReport || !licenseReport) && status !== 'FAIL') {
-    return { status: 'NOT RUN', detail: '缺少密钥扫描或许可检查报告' }
+  if (base.status === 'FAIL') return { status: 'FAIL', detail: `${parts.join('；') || base.detail}；${base.detail}` }
+  if (requireComplete && !licenseReport && status !== 'FAIL') {
+    return { status: 'NOT RUN', detail: '缺少许可检查报告' }
   }
-  // 步骤证据（secrets/licenses）身份校验：报告数据与步骤证据都可信才 PASS。
-  if (status === 'PASS') {
-    const secretsEvidence = ciStep('secrets')
-    const licensesEvidence = ciStep('licenses')
-    if (secretsEvidence.status === 'FAIL')
-      return { status: 'FAIL', detail: `${parts.join('；')}；${secretsEvidence.detail}` }
-    if (licensesEvidence.status === 'FAIL')
-      return { status: 'FAIL', detail: `${parts.join('；')}；${licensesEvidence.detail}` }
-    if (secretsEvidence.status === 'NOT RUN' || licensesEvidence.status === 'NOT RUN') {
-      return { status: 'NOT RUN', detail: '缺少 secrets/licenses 步骤证据' }
-    }
-  }
-  return { status, detail: parts.join('；') || step.detail }
+  return { status, detail: parts.join('；') || base.detail }
 }
 
 const artifactRow = () => {
@@ -402,19 +406,22 @@ const artifactRow = () => {
     status:
       distReport.problems.length > 0 || step.status === 'FAIL' ? 'FAIL' : step.status === 'PASS' ? 'PASS' : 'NOT RUN',
     detail:
-      step.status === 'PASS' ? `${distReport.fileCount} 文件，SHA-256 清单见 artifact-manifest.json` : step.detail,
+      step.status === 'PASS'
+        ? `${distReport.fileCount} 文件，SHA-256 清单见 artifact-manifest.json` +
+          (manifestReport ? `（${manifestReport.problems.length} 问题 / ${manifestReport.warnings} 审计记录）` : '')
+        : step.detail,
   }
 }
 
-// ---- Python 质量证据 ----
+// ---- Python 质量证据（键 = 证据 checkId，与 gate-profiles.json 契约一致）----
 const pythonRows = () => ({
-  'Python Ruff': pyStep('lint'),
-  'Python Format': pyStep('format:check'),
-  'Python Typecheck': pyStep('typecheck'),
-  'Python Tests': pyStep('test'),
-  'Python Coverage': pyStep('coverage'),
-  'Python Coverage Gate': pyStep('coverage:gate'),
-  'Python Security': pyStep('security'),
+  'python:lint': pyStep('lint'),
+  'python:format:check': pyStep('format:check'),
+  'python:typecheck': pyStep('typecheck'),
+  'python:test': pyStep('test'),
+  'python:coverage': pyStep('coverage'),
+  'python:coverage:gate': pyStep('coverage:gate'),
+  'python:security': pyStep('security'),
 })
 
 // Python Tests 必须证明实际执行（scope.executedTests>0），零测试不得放行（P1-06）。
@@ -476,22 +483,27 @@ const reproRow = () => {
   }
 }
 
+// 报告行键 = 证据 checkId（契约唯一命名空间）；展示名由 CHECK_LABELS 承载。
 const rows = {
-  Typecheck: ciStep('typecheck'),
-  Lint: lintRow(ciStep('lint')),
-  Format: ciStep('format'),
-  Unit: testRow('Unit', 'unit'),
-  Integration: testRow('Integration', 'integration'),
-  Regression: testRow('Regression', 'regression'),
-  E2E: e2eReport(),
-  Coverage: coverageRow(),
-  Build: ciStep('build'),
-  Security: securityRow(),
-  Artifacts: artifactRow(),
-  'Reproducible Build': reproRow(),
-  'Windows Compatibility': windowsRow(),
+  typecheck: ciStep('typecheck'),
+  lint: lintRow(ciStep('lint')),
+  format: ciStep('format'),
+  unit: testRow('unit'),
+  integration: testRow('integration'),
+  regression: testRow('regression'),
+  e2e: e2eReport(),
+  // Vitest 三分片合并证据独立成行（FULL 必需）：unit/integration/regression 行在 FULL
+  // 下会兜底消费同一证据，但契约要求它本身可被单独裁决（防分片覆盖/旧数据混入）。
+  'vitest:full': selectEvidence('vitest:full', ['vitest-full']),
+  'vitest:coverage-gate': coverageRow(),
+  build: ciStep('build'),
+  secrets: secretsRow(),
+  licenses: licensesRow(),
+  dist: artifactRow(),
+  repro: reproRow(),
+  'windows:tests': windowsRow(),
   ...pythonRows(),
-  'Python Tests': pythonTestsRow(),
+  'python:test': pythonTestsRow(),
 }
 
 // ---- 耗时审计（P1-09）----
@@ -565,7 +577,9 @@ const markdown = [
   '',
   '| 指标 | 状态 | 内容 |',
   '| --- | --- | --- |',
-  ...Object.entries(rows).map(([name, row]) => `| ${name} | ${row.status} | ${row.detail.replace(/\|/g, '\\|')} |`),
+  ...Object.entries(rows).map(
+    ([checkId, row]) => `| ${CHECK_LABELS[checkId] ?? checkId} | ${row.status} | ${row.detail.replace(/\|/g, '\\|')} |`,
+  ),
   '',
   '> 状态口径：PASS=已执行且通过（含身份校验）；FAIL=已执行但失败或证据身份矛盾；NOT RUN=缺少本次执行报告；BLOCKED=工具被信号终止或前置条件缺失。',
   '> 证据身份：Commit / Run ID / Run Attempt / Job 实例与当前门禁运行不一致的证据一律 FAIL，不得作为通过依据。',
@@ -580,7 +594,7 @@ console.log(markdown)
 
 // ---- 覆盖率防退化门禁 ----
 if (coverageGate) {
-  const coverage = rows.Coverage
+  const coverage = rows['vitest:coverage-gate']
   const baselinePath = join(root, 'ci', 'coverage-baseline.json')
   if (coverage.status === 'NOT RUN') {
     console.error('覆盖率门禁：本次没有覆盖率数据，不能放行。')
