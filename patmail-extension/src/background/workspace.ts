@@ -547,7 +547,7 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
     }
     return workspaceResult({
       ok: true,
-      message: `已打开${modeLabel(action.mode)}登录页面，登录后请回到工作台重新检测。`,
+      message: `已打开${modeLabel(action.mode)}登录页面，登录后回到工作台将自动检测。`,
       connection: host.connection.context
     })
   }

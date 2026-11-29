@@ -91,14 +91,7 @@ try {
     }
 
     if (workflow === 'pct-notice-workflow-card') {
-      const previousMax = Number(await rail.getAttribute('aria-valuemax'))
-      await activePane.getByRole('button', { name: '展开更多条件' }).click()
-      await page.waitForFunction(previous => {
-        const scrollbar = document.querySelector('.workspace-scrollbar')
-        return Number(scrollbar?.getAttribute('aria-valuemax')) > previous
-      }, previousMax)
-      await rail.press('End')
-      await assertAtBottom(workflow, 'End after expanding filters')
+      await activePane.getByText('第一申请人行政区划', { exact: true }).waitFor()
 
       await rail.press('Home')
       const thumb = rail.locator('.workspace-scrollbar-thumb')

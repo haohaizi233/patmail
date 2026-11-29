@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import TreeOptionSelect from '../../shell/components/TreeOptionSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import { isEasyOrigin } from '../../api/config'
 import {
   NOTICE_ORDERBY_OPTIONS,
   NOTICE_REPLAY_APPLY_TYPE_OPTIONS,
@@ -23,9 +24,11 @@ import { isQueryGuid } from '../../query/query-validator'
 import { createRecoveryClient } from '../../recovery/client'
 import type { TreeOption } from '../../query/option-tree'
 import { isRecord } from '../../shared/guards'
+import { tabOrigin } from '../../shared/connection'
 import { MessageType, type DualSystemStatusSnapshot, type MessageBridge } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { confirmDialog, infoDialog } from '../dialog'
+import { useWorkspace } from '../composables/useWorkspace'
 import {
   checkDualEasySystems,
   createWorkflowBridge,
@@ -64,6 +67,7 @@ const STORAGE_KEY = 'patmail.pctNoticeWorkflow.params.v1'
 
 const largeBridge: MessageBridge = createWorkflowBridge('pct-notice', 'large')
 const smeBridge: MessageBridge = createWorkflowBridge('pct-notice', 'sme')
+const { connection } = useWorkspace()
 
 const checkingSystems = ref(false)
 const dualStatus = ref<DualSystemStatusSnapshot | null>(null)
@@ -73,7 +77,6 @@ const loadingInit = ref(false)
 const initError = ref('')
 
 const syncDownloadDateWithReplay = ref(true)
-const showMoreImportFields = ref(false)
 const selectedAccountKeys = ref<string[]>([])
 
 const defaultReplay = createDefaultNoticeReplayQuery()
@@ -293,7 +296,9 @@ function clearAllAccounts(): void {
 }
 
 async function loadDualInit(force = false): Promise<void> {
-  if (!dualStatus.value?.allReady) return
+  const snap = dualStatus.value
+  if (!snap?.allReady) return
+  const scope = batchScope(snap)
   if (!force && largeInit.value && smeInit.value) return
   loadingInit.value = true
   initError.value = ''
@@ -302,6 +307,7 @@ async function loadDualInit(force = false): Promise<void> {
       largeBridge.request({ type: MessageType.LoadNoticeInit }),
       smeBridge.request({ type: MessageType.LoadNoticeInit })
     ])
+    if (disposed || !dualStatus.value?.allReady || batchScope(dualStatus.value) !== scope) return
     if (largeRes.type === MessageType.LoadNoticeInitResult && largeRes.payload.ok) {
       largeInit.value = largeRes.payload.data
     } else {
@@ -334,21 +340,22 @@ async function silentCheckDualSystems(): Promise<DualSystemStatusSnapshot | null
     const snap = await checkDualEasySystems()
     if (disposed) return null
     const previous = dualStatus.value
-    if (previous && snap && batchScope(previous) !== batchScope(snap)) {
+    const scopeChanged = previous && (!snap || batchScope(previous) !== batchScope(snap))
+    if (scopeChanged) {
       largeInit.value = null
       smeInit.value = null
     }
     dualStatus.value = snap
     if (snap?.allReady) {
-      void loadDualInit(false)
-      if (!running.value) {
+      if (scopeChanged || !loadingInit.value) void loadDualInit(false)
+      if (!previous?.allReady || scopeChanged) {
         savedBatch.value = await readSavedBatch(snap).catch((error: unknown) => {
           runError.value = error instanceof Error ? error.message : 'PCT 批次账本不可用。'
           return null
         })
-        restoreBatchProgress(savedBatch.value)
+        if (!disposed) restoreBatchProgress(savedBatch.value)
       }
-    } else if (previous && snap && batchScope(previous) !== batchScope(snap)) {
+    } else if (scopeChanged) {
       savedBatch.value = null
       restoreBatchProgress(null)
     }
@@ -362,21 +369,6 @@ async function openLogin(mode: CustomerMode): Promise<void> {
   await openDualEasyLogin(mode)
 }
 
-onMounted(() => {
-  if (props.isActive) {
-    void silentCheckDualSystems()
-  }
-})
-
-watch(
-  () => props.isActive,
-  active => {
-    if (active && !checkingSystems.value) {
-      void silentCheckDualSystems()
-    }
-  }
-)
-
 const running = ref(false)
 const runError = ref('')
 const step1Status = ref<PctNoticeStepStatus>('idle')
@@ -387,6 +379,59 @@ const largeProgress = ref<SystemPipelineProgress>(createInitialSystemPipelinePro
 const smeProgress = ref<SystemPipelineProgress>(createInitialSystemPipelineProgress('sme'))
 let activeController: AbortController | null = null
 let activeRunId: string | null = null
+
+let checkTimer: ReturnType<typeof setTimeout> | undefined
+let checkPending = false
+const checkBlocked = computed(() => checkingSystems.value || running.value || starting.value)
+const browserTabs = typeof chrome === 'undefined' ? undefined : chrome.tabs
+
+function flushSystemCheck(): void {
+  if (!checkPending || !props.isActive || checkBlocked.value || disposed) return
+  checkPending = false
+  void silentCheckDualSystems()
+}
+
+function scheduleSystemCheck(): void {
+  if (!props.isActive || disposed || checkTimer !== undefined) return
+  checkTimer = setTimeout(() => {
+    checkTimer = undefined
+    checkPending = true
+    flushSystemCheck()
+  }, 200)
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === 'visible') scheduleSystemCheck()
+}
+
+function onEasyTabRemoved(tabId: number): void {
+  if (dualStatus.value?.large.tabId === tabId || dualStatus.value?.sme.tabId === tabId) scheduleSystemCheck()
+}
+
+const onEasyTabUpdated: Parameters<typeof chrome.tabs.onUpdated.addListener>[0] = (tabId, change, tab) => {
+  if (change.status !== 'complete') return
+  const origin = tabOrigin(tab.url)
+  if (origin && isEasyOrigin(origin)) scheduleSystemCheck()
+  else onEasyTabRemoved(tabId)
+}
+
+watch(checkBlocked, flushSystemCheck)
+watch(() => props.isActive, active => {
+  if (active) scheduleSystemCheck()
+})
+watch([
+  () => connection.value.sessionStatus,
+  () => connection.value.connectionVersion,
+  () => connection.value.operatorId
+], scheduleSystemCheck)
+
+onMounted(() => {
+  window.addEventListener('focus', scheduleSystemCheck)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  browserTabs?.onUpdated?.addListener(onEasyTabUpdated)
+  browserTabs?.onRemoved?.addListener(onEasyTabRemoved)
+  if (props.isActive) void silentCheckDualSystems()
+})
 
 function restoreBatchProgress(batch: PctBatch | null): void {
   const progress = batch?.progress
@@ -431,12 +476,37 @@ function persistProgress(runId: string, scope: string, batch: PctBatch): void {
 
 onBeforeUnmount(() => {
   disposed = true
+  clearTimeout(checkTimer)
+  window.removeEventListener('focus', scheduleSystemCheck)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  browserTabs?.onUpdated?.removeListener(onEasyTabUpdated)
+  browserTabs?.onRemoved?.removeListener(onEasyTabRemoved)
   activeRunId = null
   activeController?.abort()
 })
 
 const precheckOk = computed(() => Boolean(dualStatus.value?.allReady))
 const writeOpen = computed(() => Boolean(dualStatus.value?.writeSwitchOpen))
+const executionHint = computed(() => {
+  if (starting.value || running.value) return ''
+  if (checkingSystems.value) return '正在检查两套 EASY 会话。'
+  if (!precheckOk.value) return '请先在步骤 1 确认两套 EASY 系统均在线。'
+  if (!canResumeBatch.value && !selectedAccounts.value.length) return loadingInit.value
+    ? '正在加载收文账号。'
+    : '请至少勾选一个收文账号。'
+  if (!writeOpen.value) return '只读模式下可导出清单。全流程需在「系统设置」开启写开关。'
+  if (canResumeBatch.value) return '有未完成的批次，续办沿用该批次的账号和查询条件。'
+  return ''
+})
+const parallelStatus = computed<PctNoticeStepStatus>(() => {
+  const channels = [largeProgress.value, smeProgress.value]
+  const stages = channels.flatMap(channel => [channel.step4Status, channel.step5Status, channel.step6Status])
+  if (stages.includes('running')) return 'running'
+  if (stages.includes('error')) return 'error'
+  if (stages.includes('paused')) return 'paused'
+  if (channels.every(channel => channel.step6Status === 'done')) return 'done'
+  return 'idle'
+})
 
 const previewRows = computed<MergedReplayCheckRecord[]>(() =>
   step1Result.value ? step1Result.value.mergedRows.slice(0, 200) : []
@@ -660,7 +730,7 @@ async function runFullWorkflow(): Promise<void> {
     if (activeRunId !== batch.id) return
     if (step1Status.value === 'running') {
       step1Status.value = 'error'
-      step1Detail.value = error instanceof Error ? error.message : '第一步执行失败'
+      step1Detail.value = error instanceof Error ? error.message : '并集清单导出失败。'
     }
     runError.value = error instanceof Error ? error.message : '工作流执行失败。'
     if (checkpointOpened) persistProgress(batch.id, scope, batch)
@@ -684,8 +754,8 @@ function abortExecution(): void {
     <section class="card precheck-card">
       <div class="section-head">
         <div>
-          <h3>预准备检查（后台静默检测）</h3>
-          <p class="hint">工作流要求大客户与中小客户系统同时在线；执行全流程需开启写开关。</p>
+          <h3>步骤 1 · 双系统预检</h3>
+          <p class="hint">自动检测两套 EASY 会话，执行前会再次核验。</p>
         </div>
         <button type="button" class="ghost" :disabled="checkingSystems || running || starting" @click="silentCheckDualSystems">
           {{ checkingSystems ? '正在检测…' : '重新检测' }}
@@ -720,13 +790,13 @@ function abortExecution(): void {
             <b>全局写开关</b>
             <span class="pill">{{ writeOpen ? '已开启' : '未开启' }}</span>
           </div>
-          <p>{{ writeOpen ? '可执行删除 PCT/、二次分析与导入系统。' : '当前为只读模式：可先导出第一步并集清单；执行全流程需到「系统设置」开启写开关。' }}</p>
+          <p>{{ writeOpen ? '可执行删除 PCT/、二次分析与导入系统。' : '开启后可执行步骤 4–6。' }}</p>
         </div>
       </div>
 
       <div v-if="dualStatus && !dualStatus.allReady" class="guide-banner">
         <strong>预准备不通过指引：</strong>
-        <span>请分别点击上方未就绪系统的「打开登录」按钮完成登录（或刷新已打开的 EASY 页面），然后点击「重新检测」。</span>
+        <span>请登录上方未就绪的 EASY 系统。完成登录后，回到工作台会自动检测。</span>
       </div>
       <p v-if="initError" class="hint warn">{{ initError }}</p>
     </section>
@@ -734,7 +804,7 @@ function abortExecution(): void {
     <!-- 参数配置区 -->
     <section class="card params-card">
       <div class="section-head">
-        <h3>1. 收文账号（多选遍历）</h3>
+        <h3>收文账号（可多选）</h3>
         <div class="inline-actions">
           <button type="button" class="ghost tiny" :disabled="!precheckOk || loadingInit || running" @click="loadDualInit(true)">
             {{ loadingInit ? '加载中…' : '刷新账号与字典' }}
@@ -761,9 +831,9 @@ function abortExecution(): void {
     </section>
 
     <section class="card params-card">
-      <h3>2. 「来文二次下载」与「来文下载」查询条件</h3>
+      <h3>「来文二次下载」与「来文下载」查询条件</h3>
       <div class="sub-block">
-        <h4>来文二次下载条件（用于步骤 1 导出并集 &amp; 步骤 5 全量分析）</h4>
+        <h4>来文二次下载条件（步骤 2 导出并集、步骤 5 全量分析）</h4>
         <div class="form-grid">
           <label class="field">
             <span>申请类型</span>
@@ -841,12 +911,13 @@ function abortExecution(): void {
 
     <section class="card params-card">
       <div class="section-head">
-        <h3>3. 「导入来文」查询条件（步骤 6 两轮导入，固定查未处理）</h3>
-        <button type="button" class="ghost tiny" @click="showMoreImportFields = !showMoreImportFields">
-          {{ showMoreImportFields ? '收起更多条件' : '展开更多条件' }}
-        </button>
+        <h3>「导入来文」查询条件（步骤 6 两轮导入）</h3>
       </div>
       <div class="form-grid">
+        <label class="field">
+          <span>处理状态</span>
+          <input value="未处理" type="text" readonly />
+        </label>
         <label class="field">
           <span>官方发文日</span>
           <div class="date-pair">
@@ -894,19 +965,16 @@ function abortExecution(): void {
           <span>申请号</span>
           <textarea v-model="importQuery.app_no" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
         </label>
-        <label class="field">
-          <span>我方文号</span>
+        <div class="field">
+          <label class="import-field-label" for="pct-import-case-volume">我方文号</label>
           <div class="textarea-wrap">
-            <textarea v-model="importQuery.case_volume" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
-            <label class="page-check">
+            <textarea id="pct-import-case-volume" v-model="importQuery.case_volume" rows="2" placeholder="多个用分号/空格/换行分隔" :disabled="running" />
+            <label class="import-check">
               <input v-model="importQuery.is_fuzzy_query_case_volume" type="checkbox" :disabled="running" />
               <span>模糊查询</span>
             </label>
           </div>
-        </label>
-      </div>
-
-      <div v-if="showMoreImportFields" class="form-grid extra-grid">
+        </div>
         <label class="field">
           <span>客户名称</span>
           <input v-model="importQuery.customer_name" type="text" placeholder="请输入客户名称" :disabled="running" />
@@ -971,6 +1039,21 @@ function abortExecution(): void {
           <span>排序栏位</span>
           <ThemeSelect :model-value="importQuery.orderby" :options="[...NOTICE_ORDERBY_OPTIONS]" @update:model-value="importQuery.orderby = String($event) as NoticeImportQuery['orderby']" />
         </label>
+        <div class="field">
+          <span>分析时间（时分秒）</span>
+          <div class="date-pair import-time-pair">
+            <input v-model="importQuery.update_time_shmm" type="text" aria-label="分析开始时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
+            <span>到</span>
+            <input v-model="importQuery.update_time_ehmm" type="text" aria-label="分析结束时间" placeholder="yyyy-MM-dd HH:mm:ss" :disabled="running" />
+          </div>
+        </div>
+        <div class="field">
+          <span>接口接收</span>
+          <label class="import-check">
+            <input v-model="importQuery.is_hz_interfice" type="checkbox" :disabled="running" />
+            <span>光华导入官文</span>
+          </label>
+        </div>
       </div>
     </section>
 
@@ -978,20 +1061,21 @@ function abortExecution(): void {
     <section class="card action-bar">
       <div class="action-buttons">
         <button type="button" class="ghost" :disabled="starting || checkingSystems || running || !precheckOk || selectedAccounts.length === 0" @click="executeStep1Only">
-          仅导出未导入并集清单（第一步）
+          仅导出并集清单
         </button>
         <button type="button" class="solid" :disabled="starting || checkingSystems || running || !precheckOk || !writeOpen || (!canResumeBatch && selectedAccounts.length === 0)" @click="executeFullWorkflow">
-          {{ running ? '正在执行…' : canResumeBatch ? '续办上次全流程' : '开始执行全流程（1 → 4 → 5 → 6）' }}
+          {{ running ? '正在执行…' : starting ? '正在准备…' : canResumeBatch ? '续办上次全流程' : '开始执行全流程' }}
         </button>
         <button v-if="running" type="button" class="ghost warn-btn" @click="abortExecution">中止执行</button>
       </div>
       <p v-if="runError" class="hint warn">{{ runError }}</p>
+      <p v-else-if="executionHint" class="hint">{{ executionHint }}</p>
     </section>
 
-    <!-- 第一步结果与预览 -->
+    <!-- 并集清单结果与预览 -->
     <section class="card progress-card">
       <div class="section-head">
-        <h3>第一步：来文二次下载未导入并集清单</h3>
+        <h3>步骤 2 · 导出未导入并集清单</h3>
         <div class="inline-actions">
           <span class="step-badge" :class="step1Status">{{ statusBadgeLabel(step1Status) }}</span>
           <button v-if="step1Result" type="button" class="ghost tiny" @click="downloadUnionExcel">重新下载并集 Excel</button>
@@ -1032,29 +1116,35 @@ function abortExecution(): void {
     </section>
 
     <!-- 双系统并行进度监控 -->
-    <div class="dual-progress-grid">
-      <section v-for="prog in [largeProgress, smeProgress]" :key="prog.mode" class="card progress-card">
-        <h3>{{ prog.mode === 'large' ? '大客户系统并行通道' : '中小客户系统并行通道' }}</h3>
-        <div class="step-row">
-          <span>步骤 4 · 来文下载删 PCT/</span>
-          <span class="step-badge" :class="prog.step4Status">{{ statusBadgeLabel(prog.step4Status) }}</span>
-          <small>{{ prog.step4Detail }}</small>
-        </div>
-        <div class="step-row">
-          <span>步骤 5 · 来文二次下载全量分析</span>
-          <span class="step-badge" :class="prog.step5Status">{{ statusBadgeLabel(prog.step5Status) }}</span>
-          <small>{{ prog.step5Detail }}</small>
-        </div>
-        <div class="step-row">
-          <span>步骤 6 · 导入来文两轮全选导入</span>
-          <span class="step-badge" :class="prog.step6Status">{{ statusBadgeLabel(prog.step6Status) }}</span>
-          <small>{{ prog.step6Detail }}</small>
-        </div>
-        <div v-if="prog.logs.length" class="log-box">
-          <div v-for="(line, idx) in prog.logs" :key="idx" class="log-line">{{ line }}</div>
-        </div>
-      </section>
-    </div>
+    <section class="card progress-card" aria-labelledby="pct-parallel-heading">
+      <div class="section-head">
+        <h3 id="pct-parallel-heading">步骤 3 · 双系统并行处理</h3>
+        <span class="step-badge" :class="parallelStatus" role="status">{{ statusBadgeLabel(parallelStatus) }}</span>
+      </div>
+      <div class="dual-progress-grid">
+        <section v-for="prog in [largeProgress, smeProgress]" :key="prog.mode" class="system-progress">
+          <h4>{{ prog.mode === 'large' ? '大客户系统' : '中小客户系统' }}</h4>
+          <div class="step-row">
+            <span>步骤 4 · 删除 PCT/ 待下载官文</span>
+            <span class="step-badge" :class="prog.step4Status">{{ statusBadgeLabel(prog.step4Status) }}</span>
+            <small>{{ prog.step4Detail }}</small>
+          </div>
+          <div class="step-row">
+            <span>步骤 5 · 来文二次下载全量分析</span>
+            <span class="step-badge" :class="prog.step5Status">{{ statusBadgeLabel(prog.step5Status) }}</span>
+            <small>{{ prog.step5Detail }}</small>
+          </div>
+          <div class="step-row">
+            <span>步骤 6 · 两轮导入来文</span>
+            <span class="step-badge" :class="prog.step6Status">{{ statusBadgeLabel(prog.step6Status) }}</span>
+            <small>{{ prog.step6Detail }}</small>
+          </div>
+          <div v-if="prog.logs.length" class="log-box">
+            <div v-for="(line, idx) in prog.logs" :key="idx" class="log-line">{{ line }}</div>
+          </div>
+        </section>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -1078,14 +1168,19 @@ function abortExecution(): void {
 .sub-block { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line, #e2e8f0); }
 .sub-block h4 { margin: 0 0 10px; font-size: 14px; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-.extra-grid { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line, #e2e8f0); }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
-.field > span { font-weight: 600; color: var(--ink-2, #334155); }
+.field > span, .import-field-label { font-weight: 600; color: var(--ink-2, #334155); }
 .date-pair { display: flex; align-items: center; gap: 6px; }
+.import-time-pair input { flex: 1; min-width: 0; }
+.import-check { display: flex; align-items: center; gap: 6px; align-self: flex-start; }
+.import-check input { width: auto; margin: 0; }
 .textarea-wrap { display: flex; flex-direction: column; gap: 6px; }
 .action-bar { display: flex; flex-direction: column; gap: 8px; }
 .action-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
-.dual-progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.dual-progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; margin-top: 12px; }
+.system-progress { min-width: 0; padding: 12px; border: 1px solid var(--line, #e2e8f0); border-radius: 10px; background: var(--surface-soft, #f8fafc); }
+.system-progress h4 { margin: 0 0 4px; font-size: 14px; }
+.system-progress .step-row:last-of-type { border-bottom: 0; }
 .step-row { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 8px 0; border-bottom: 1px solid var(--line, #f1f5f9); align-items: center; }
 .step-row small { grid-column: 1 / -1; color: var(--ink-3, #64748b); }
 .step-badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #f1f5f9; color: #475569; }
