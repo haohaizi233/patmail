@@ -1081,6 +1081,9 @@ watch([currentAccount, inspecting, executing, restoring, () => props.isActive], 
 .fr-label-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; color: #3d2f47; }
 .fr-count-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; background: #ffe8f2; color: #d93b7a; font-size: 11px; font-weight: 600; }
 .fr-input-box textarea { flex: 1; width: 100%; min-height: 156px; padding: 10px 12px; border-radius: 10px; border: 1px solid #eadff0; background: #fff; font-family: monospace; font-size: 13px; line-height: 1.55; resize: vertical; }
+.fr-input-box textarea::-webkit-scrollbar,
+.fr-input-box textarea::-webkit-scrollbar-track,
+.fr-input-box textarea::-webkit-scrollbar-thumb { cursor: default; }
 .fr-upload-btn { position: relative; overflow: hidden; display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid #f3c4da; background: #fff; color: #c44b7e; cursor: pointer; font-size: 12px; font-weight: 600; transition: background .14s ease, border-color .14s ease; }
 .fr-upload-btn:hover { background: #fff0f6; border-color: #ff8ab8; }
 .fr-upload-btn input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }

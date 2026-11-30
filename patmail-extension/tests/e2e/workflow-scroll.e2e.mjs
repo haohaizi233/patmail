@@ -108,7 +108,28 @@ try {
     await activePane.locator('.workflow-back-btn:visible').click()
   }
 
-  console.log('Workflow scroll passed: PCT notices, billing, Jihua')
+  await page.locator('.fee-reduce-workflow-card .sea-action-primary').click()
+  const volumes = activePane.getByRole('textbox', { name: '我方文号' })
+  await volumes.fill(Array.from({ length: 1848 }, (_, index) => `PE${26115584 + index}CND`).join('\n'))
+  const scrollbarCursors = await volumes.evaluate(el =>
+    ['::-webkit-scrollbar', '::-webkit-scrollbar-track', '::-webkit-scrollbar-thumb'].map(part =>
+      getComputedStyle(el, part).cursor))
+  assert.deepEqual(scrollbarCursors, ['default', 'default', 'default'],
+    'the case-number scrollbar should show the arrow cursor')
+  assert.equal(await volumes.evaluate(el => getComputedStyle(el).cursor), 'text',
+    'the case-number input should keep the text cursor')
+  await volumes.evaluate(el => { el.scrollTop = 0 })
+  const { x, y, width } = await volumes.boundingBox()
+  const thumbX = x + width - 8
+  await page.mouse.move(thumbX, y + 12)
+  await page.mouse.down()
+  await page.mouse.move(thumbX, y + 72, { steps: 6 })
+  await page.mouse.up()
+  await page.evaluate(() => new Promise(requestAnimationFrame))
+  assert.ok(await volumes.evaluate(el => el.scrollTop > el.clientHeight * 5),
+    'the case-number thumb should remain draggable with 1848 lines')
+
+  console.log('Workflow scroll passed: PCT notices, billing, Jihua, fee reduction')
 } finally {
   await context.close()
 }
