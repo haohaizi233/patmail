@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type Direct
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import TreeOptionSelect from '../../shell/components/TreeOptionSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
 import { isEasyOrigin } from '../../api/config'
 import {
   NOTICE_ORDERBY_OPTIONS,
@@ -25,6 +26,7 @@ import { createRecoveryClient } from '../../recovery/client'
 import type { TreeOption } from '../../query/option-tree'
 import { isRecord } from '../../shared/guards'
 import { tabOrigin } from '../../shared/connection'
+import { isPctReplayHold, type PctReplayHold } from '../../shared/pct-notice-run'
 import { MessageType, type DualSystemStatusSnapshot, type MessageBridge } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { confirmDialog, infoDialog } from '../dialog'
@@ -36,12 +38,13 @@ import {
 } from '../services/full-page-bridge'
 import {
   buildUnimportedUnionSheet,
-  formatSystemSetLabel,
   type MergedReplayCheckRecord
 } from '../../workflow/pct-notice-excel'
 import {
   buildPctImportAudit,
   choosePctImportOwners,
+  enrichReplayHolds,
+  filterPctEntriesForReplayHolds,
   narrowPctImportEntries,
   type PctImportClaim,
   type PctImportEntry
@@ -133,6 +136,7 @@ type PctBatch = {
   exports?: Partial<Record<CustomerMode, Step1SystemExport>>
   importEntries?: PctImportEntry[]
   importClaims?: PctImportClaim[]
+  partialReplayHolds?: Record<CustomerMode, PctReplayHold[]>
   importRound1Done?: boolean
   finished?: boolean
   updatedAt?: number
@@ -229,13 +233,19 @@ async function readSavedBatch(snap: DualSystemStatusSnapshot): Promise<PctBatch 
   }
   const entries = value.importEntries
   const claims = value.importClaims
+  const holds = value.partialReplayHolds
   if ((entries !== undefined && (!Array.isArray(entries) || !entries.every(isSavedImportEntry))) ||
       (claims !== undefined && (!Array.isArray(claims) || !claims.every(isSavedImportClaim) ||
         !claims.every(claim => entries?.some(entry => entry.key === claim.key && entry.systems[0] === claim.mode))))) {
     throw new Error('PCT 导入计划恢复记录无效，请核对上一次执行。')
   }
+  if (holds !== undefined && (!isRecord(holds) || !Array.isArray(holds.large) || !holds.large.every(isPctReplayHold) ||
+      !Array.isArray(holds.sme) || !holds.sme.every(isPctReplayHold))) {
+    throw new Error('PCT 待核验记录不完整，请核对上一次执行。')
+  }
   return { id: value.id, exportDispatched: value.exportDispatched, accounts: value.accounts,
     exports, importEntries: entries, importClaims: claims, importRound1Done: value.importRound1Done === true,
+    partialReplayHolds: holds as PctBatch['partialReplayHolds'],
     updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : undefined,
     finished: value.finished === true,
     replay: value.replay, download: value.download, importNotice: value.importNotice,
@@ -638,9 +648,33 @@ const parallelStatus = computed<PctNoticeStepStatus>(() => {
   return 'idle'
 })
 
-const previewRows = computed<MergedReplayCheckRecord[]>(() =>
-  step1Result.value ? step1Result.value.mergedRows.slice(0, 200) : []
-)
+const PREVIEW_PAGE_SIZE = 25
+const previewPage = ref(1)
+const previewTotal = computed(() => Math.min(step1Result.value?.mergedRows.length ?? 0, 200))
+const previewPages = computed(() => Math.ceil(previewTotal.value / PREVIEW_PAGE_SIZE))
+const previewRows = computed<MergedReplayCheckRecord[]>(() => {
+  const start = (previewPage.value - 1) * PREVIEW_PAGE_SIZE
+  return step1Result.value?.mergedRows.slice(start, Math.min(start + PREVIEW_PAGE_SIZE, previewTotal.value)) ?? []
+})
+const previewSheet = computed(() => buildUnimportedUnionSheet(previewRows.value))
+const previewTableHost = ref<HTMLElement | null>(null)
+watch(step1Result, () => { previewPage.value = 1 })
+watch(previewPage, () => {
+  if (previewTableHost.value) previewTableHost.value.scrollTop = 0
+}, { flush: 'post' })
+const { colWidths: previewWidths, tableStyle: previewTableStyle } = useFitColumns({
+  host: previewTableHost,
+  watchSource: previewSheet,
+  autoMode: true,
+  columns: (): FitColumnDefinition[] => {
+    const [headings, ...rows] = previewSheet.value
+    return headings.map((title, index) => ({
+      title,
+      values: rows.map(row => row[index]),
+      mode: [2, 6, 8].includes(index) ? 'grow' : undefined
+    }))
+  }
+})
 const partialExportSummary = computed(() => {
   const { large, sme } = savedBatch.value?.exports ?? {}
   if (large && !sme) return `已保存大客户清单，共 ${large.summary.exportedRows} 条，未导入 ${large.summary.unimportedRows} 条。`
@@ -858,6 +892,7 @@ async function runFullWorkflow(): Promise<void> {
   }
 
   const importQueries = { large: batch.importNotice, sme: batch.smeImportNotice }
+  const replayHolds: Record<CustomerMode, PctReplayHold[]> = { large: [], sme: [] }
 
   async function runChannel(mode: CustomerMode, entries?: readonly PctImportEntry[], round?: 1 | 2): Promise<void> {
     assertActive()
@@ -874,6 +909,9 @@ async function runFullWorkflow(): Promise<void> {
       onProgress: next => { if (activeRunId === batch.id) { progress[mode].value = next; persistProgress(batch.id, scope, batch) } },
       resumeProgress: progress[mode].value,
       prepareOnly: entries === undefined,
+      onReplayHold: holds => { replayHolds[mode] = holds },
+      hadReplayHolds: Boolean(batch.partialReplayHolds?.[mode].length),
+      importDuringReplayHold: entries !== undefined && !!batch.partialReplayHolds,
       importRound: round,
       importPlan: entries && {
         entries: entries.filter(entry => entry.systems[0] === mode),
@@ -919,7 +957,8 @@ async function runFullWorkflow(): Promise<void> {
       }
       throw new Error(exportFailures.join(' ') || step1Detail.value)
     }
-    const audit = buildPctImportAudit([...large.auditRecords, ...sme.auditRecords])
+    const auditRecords = [...large.auditRecords, ...sme.auditRecords]
+    const audit = buildPctImportAudit(auditRecords)
     await assertSameSessions()
     const result = buildStep1UnionResult(large, sme)
     step1Result.value = result
@@ -940,6 +979,13 @@ async function runFullWorkflow(): Promise<void> {
     }
     await saveBatchCheckpoint(scope, batch)
     if (preparationFailures.length) throw new Error(preparationFailures.join(' '))
+    for (const mode of SYSTEM_MODES) replayHolds[mode] = enrichReplayHolds(replayHolds[mode], auditRecords)
+    const heldReplay = [...replayHolds.large, ...replayHolds.sme]
+    batch.partialReplayHolds = heldReplay.length ? replayHolds : undefined
+    if (heldReplay.length) {
+      step1Logs.value.push(`已隔离 ${heldReplay.length} 条缺少分析回执的官文及其关联案件，其余记录继续双系统复核和导入。`)
+      await saveBatchCheckpoint(scope, batch)
+    }
 
     async function runImportRound(round: 1 | 2): Promise<void> {
       const reviewDetail = `正在复核第 ${round} 轮的双系统导入状态与案件归属。`
@@ -960,9 +1006,12 @@ async function runFullWorkflow(): Promise<void> {
       if (latestLarge.status === 'rejected' || latestSme.status === 'rejected') {
         throw new Error(settledFailures([latestLarge, latestSme]).join(' '))
       }
-      const freshAudit = buildPctImportAudit([...latestLarge.value.records, ...latestSme.value.records])
+      const freshRecords = [...latestLarge.value.records, ...latestSme.value.records]
+      const freshAudit = buildPctImportAudit(freshRecords)
       await assertSameSessions()
-      const checked = narrowPctImportEntries(audit.entries, freshAudit.entries)
+      for (const mode of SYSTEM_MODES) replayHolds[mode] = enrichReplayHolds(replayHolds[mode], freshRecords)
+      const checked = filterPctEntriesForReplayHolds(narrowPctImportEntries(audit.entries, freshAudit.entries),
+        [...replayHolds.large, ...replayHolds.sme])
       const eligible = choosePctImportOwners(checked, { large: latestLarge.value.rows, sme: latestSme.value.rows })
       const owners = new Map((batch.importEntries ?? []).map(entry => [entry.key, entry]))
       const claims = batch.importClaims ?? []
@@ -984,10 +1033,19 @@ async function runFullWorkflow(): Promise<void> {
     }
     if (!batch.importRound1Done) {
       await runImportRound(1)
-      batch.importRound1Done = true
+      if (!heldReplay.length) batch.importRound1Done = true
       await saveBatchCheckpoint(scope, batch)
     }
     await runImportRound(2)
+    if (heldReplay.length) {
+      for (const mode of SYSTEM_MODES) {
+        if (completed.includes(mode)) continue
+        progress[mode].value.step6Status = 'paused'
+        progress[mode].value.step6Detail = `已处理通过复核的记录，隔离案件等 ${heldReplay.length} 条分析回执后续办。`
+      }
+      await saveBatchCheckpoint(scope, batch)
+      return
+    }
     const complete = { ...batch, finished: true, updatedAt: Date.now(), progress: snapshotProgress() }
     await recovery.put('workflow-desk', scope, complete)
     if (activeRunId === batch.id) savedBatch.value = complete
@@ -1377,35 +1435,29 @@ function abortExecution(): void {
       <div v-if="step1Logs.length" v-follow-log="[isActive, step1Logs.length, step1Logs.at(-1)]" class="log-box" role="region" aria-label="清单导出记录" tabindex="0">
         <div v-for="(line, idx) in step1Logs" :key="idx" class="log-line">{{ line }}</div>
       </div>
-      <div v-if="previewRows.length" class="preview-table-wrap">
-        <table class="grid">
+      <div v-if="previewRows.length" ref="previewTableHost" class="preview-table-wrap" role="region" aria-label="未导入并集预览" tabindex="0">
+        <table class="grid preview-table" :style="previewTableStyle">
+          <colgroup>
+            <col v-for="(width, index) in previewWidths" :key="index" :style="{ width: width + 'px' }" />
+          </colgroup>
           <thead>
             <tr>
-              <th>来源系统</th>
-              <th>收文账号</th>
-              <th>来文名称</th>
-              <th>发文序列号</th>
-              <th>官方发文日</th>
-              <th>申请号</th>
-              <th>发明创造名称</th>
-              <th>来源系统导入状态</th>
-              <th>双系统核对</th>
+              <th v-for="heading in previewSheet[0]" :key="heading" scope="col">{{ heading }}</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in previewRows" :key="row.key">
-              <td>{{ formatSystemSetLabel(row.systems) }}</td>
-              <td>{{ row.account || row.accountLabels.join('、') }}</td>
-              <td>{{ row.noticeName }}</td>
-              <td>{{ row.fawenxlh }}</td>
-              <td>{{ row.postDate }}</td>
-              <td>{{ row.applyNo }}</td>
-              <td>{{ row.caseName }}</td>
-              <td>{{ row.importStatus }}</td>
-              <td>{{ row.crossSystemStatus ?? '未核对' }}</td>
+            <tr v-for="(row, index) in previewRows" :key="row.key">
+              <td v-for="(cell, column) in previewSheet[index + 1]" :key="column">
+                <span class="preview-cell" v-hint.clip="cell">{{ cell }}</span>
+              </td>
             </tr>
           </tbody>
         </table>
+      </div>
+      <div v-if="previewPages > 1" class="inline-actions preview-pager">
+        <span class="hint">预览 {{ previewPage }}/{{ previewPages }} 页 · {{ previewTotal }} 条</span>
+        <button type="button" class="ghost tiny" :disabled="previewPage <= 1" @click="previewPage--">上一页</button>
+        <button type="button" class="ghost tiny" :disabled="previewPage >= previewPages" @click="previewPage++">下一页</button>
       </div>
     </section>
 
@@ -1516,11 +1568,15 @@ function abortExecution(): void {
 .step-badge.done { background: #dcfce7; color: #15803d; }
 .step-badge.error { background: #fee2e2; color: #b91c1c; }
 .step-badge.paused { background: #fef3c7; color: #92400e; }
-.log-box { margin-top: 10px; max-height: 180px; overflow-y: auto; scrollbar-color: #edbbd3 transparent; border: 1px solid #f2d6e5; border-radius: 12px; padding: 6px 12px; background: linear-gradient(145deg, #fff5fa, #fffafd); color: #55334b; font-size: 12px; }
+.log-box { margin-top: 10px; max-height: 180px; overflow: hidden auto; contain: paint; overflow-anchor: none; border: 1px solid #f2d6e5; border-radius: 12px; padding: 6px 12px; background: linear-gradient(145deg, #fff5fa, #fffafd); color: #55334b; font-size: 12px; }
 .log-box:focus-visible { outline: 2px solid var(--pink, #d94d8a); outline-offset: 2px; }
 .log-line { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; line-height: 1.55; overflow-wrap: anywhere; }
 .log-line::before { content: ''; flex: 0 0 5px; height: 5px; align-self: flex-start; margin-top: 7px; border-radius: 50%; background: #dd83aa; }
 .log-line + .log-line { border-top: 1px dashed #f3dce9; }
-.preview-table-wrap { margin-top: 12px; max-height: 320px; overflow: auto; }
+.preview-table-wrap { margin-top: 12px; min-width: 0; max-height: 320px; overflow: hidden auto; contain: paint; overflow-anchor: none; }
+.preview-pager { justify-content: flex-end; margin-top: 8px; }
+.preview-table { width: 100%; table-layout: fixed; }
+.preview-table th { overflow-wrap: anywhere; }
+.preview-cell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint.warn { color: #b91c1c; }
 </style>
