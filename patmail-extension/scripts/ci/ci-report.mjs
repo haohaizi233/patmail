@@ -475,11 +475,13 @@ const windowsRow = () => {
 // 可复现构建独立行（RELEASE 必需）。
 const reproRow = () => {
   if (!reproReport) return { status: 'NOT RUN', detail: '本次运行没有执行' }
+  // verify-reproducible 的 combinedDigest 是 { first, second }（两次构建各自的摘要）；
+  // 旧格式是字符串。reproducible=true 意味着两者一致，展示任一即可。
+  const digest =
+    typeof reproReport.combinedDigest === 'string' ? reproReport.combinedDigest : reproReport.combinedDigest?.first
   return {
     status: reproReport.reproducible ? 'PASS' : 'FAIL',
-    detail: reproReport.reproducible
-      ? `两次独立构建一致（${reproReport.combinedDigest?.slice(0, 16) ?? ''}…）`
-      : '两次构建不一致',
+    detail: reproReport.reproducible ? `两次独立构建一致（${String(digest ?? '').slice(0, 16)}…）` : '两次构建不一致',
   }
 }
 

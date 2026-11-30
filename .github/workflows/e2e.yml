@@ -230,14 +230,20 @@ jobs:
           --outputFile.json=test-results/vitest-evidence/shard-${{ matrix.shard }}.evidence.json
       - name: 写分片证据（身份 + 实际执行数量）
         run: node scripts/ci/vitest-evidence.mjs --shard --index=${{ matrix.shard }} --total=3
-      - name: 上传测试和覆盖率分片（含证据）
+      - name: 上传测试 blob 分片（merge-reports 输入，目录必须纯净）
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vitest-full-${{ matrix.shard }}
-          path: |
-            patmail-extension/test-results/vitest
-            patmail-extension/test-results/vitest-evidence
+          path: patmail-extension/test-results/vitest
+          if-no-files-found: error
+          retention-days: 3
+      - name: 上传分片证据（json 报告 + 身份记录）
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitest-evidence-${{ matrix.shard }}
+          path: patmail-extension/test-results/vitest-evidence
           if-no-files-found: error
           retention-days: 3
 
@@ -254,6 +260,11 @@ jobs:
           pattern: vitest-full-*
           merge-multiple: true
           path: patmail-extension/test-results/vitest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vitest-evidence-*
+          merge-multiple: true
+          path: patmail-extension/test-results/vitest-evidence
       - name: 合并测试和覆盖率
         run: |
           for shard in 1 2 3; do
