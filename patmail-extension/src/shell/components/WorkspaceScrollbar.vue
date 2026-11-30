@@ -3,6 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 
 const props = defineProps<{ scroller: HTMLElement; controls: string }>()
 
+const THUMB_HIT_TOLERANCE = 1
+const TRACK_END_TOLERANCE = 3
+
 const track = ref<HTMLElement | null>(null)
 const thumb = ref<HTMLElement | null>(null)
 const geometry = shallowRef({ height: 0, width: 0, range: 0 })
@@ -75,19 +78,26 @@ onBeforeUnmount(() => {
 })
 
 function startDrag(event: PointerEvent): void {
-  if (!event.isPrimary || event.button !== 0 || thumbTravel.value <= 0) return
+  if (!event.isPrimary || event.button !== 0 || !thumb.value) return
+  measure()
+  if (thumbTravel.value <= 0) return
   const track = event.currentTarget as HTMLElement
+  // scrollTop can change before the next frame paints the thumb. Hit-test
+  // the visible thumb so a quick re-grab still starts a drag.
+  const thumbRect = thumb.value.getBoundingClientRect()
+  const grabOffset = event.clientY - thumbRect.top
   event.preventDefault()
   track.focus({ preventScroll: true })
-  measure()
-  const trackTop = track.getBoundingClientRect().top
-  const grabOffset = event.clientY - trackTop - positionOfThumb(readScrollTop())
-  if (grabOffset < 0 || grabOffset > thumbHeight.value) {
+  if (grabOffset < -THUMB_HIT_TOLERANCE || grabOffset > thumbRect.height + THUMB_HIT_TOLERANCE) {
     props.scroller.scrollBy({ top: Math.sign(grabOffset) * geometry.value.height })
     return
   }
   track.setPointerCapture(event.pointerId)
-  drag = { pointerId: event.pointerId, grabFraction: grabOffset / thumbHeight.value, trackTop }
+  drag = {
+    pointerId: event.pointerId,
+    grabFraction: Math.max(0, Math.min(1, grabOffset / thumbRect.height)),
+    trackTop: track.getBoundingClientRect().top
+  }
 }
 
 function moveThumb(event: PointerEvent): void {
@@ -95,7 +105,8 @@ function moveThumb(event: PointerEvent): void {
   const offset = event.clientY - drag.trackTop
   const { height, range } = geometry.value
   const fraction = (offset - drag.grabFraction * thumbHeight.value) / thumbTravel.value
-  pendingDragTop = offset <= 1 ? 0 : offset >= height - 1 ? range : fraction * range
+  pendingDragTop = offset <= TRACK_END_TOLERANCE ? 0
+    : offset >= height - TRACK_END_TOLERANCE ? range : fraction * range
   scheduleScrollFrame()
 }
 
