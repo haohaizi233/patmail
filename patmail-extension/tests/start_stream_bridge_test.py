@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -23,9 +24,12 @@ class LauncherBridgeTests(unittest.TestCase):
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
         stop = threading.Event()
+        # 使用真实的解释器进程，避免 Windows venv 转发器代替被测桥接持有 Popen 句柄。
+        bridge_python = getattr(sys, '_base_executable', None) or sys.executable
         with (
             tempfile.TemporaryDirectory() as cache_root,
             patch.dict(os.environ, {'LOCALAPPDATA': cache_root}),
+            patch.object(launcher.sys, 'executable', bridge_python),
             patch.object(launcher, 'STREAM_BRIDGE_PORT', port, create=True),
         ):
             monitor = threading.Thread(target=launcher.monitor_stream_bridge, args=(stop, 0.05), daemon=True)
