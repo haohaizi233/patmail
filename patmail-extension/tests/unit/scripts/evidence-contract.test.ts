@@ -149,6 +149,9 @@ describe('Evidence Contract 故障注入（E01-E17）', () => {
       { ...EXPECTED, allowedAttempts: new Set([1, 2]) },
     )
     expect(widened.ok).toBe(true)
+    const retry = validated(() => {}, { ...EXPECTED, runAttempt: 2 })
+    expect(retry.ok).toBe(false)
+    expect(retry.violations.join()).toContain('Re-run all jobs')
   })
 
   it('E08 错误 Job 身份（matrix 实例不匹配）→ FAIL', () => {

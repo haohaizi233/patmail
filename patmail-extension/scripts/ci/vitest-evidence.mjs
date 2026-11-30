@@ -42,6 +42,37 @@ const readJson = path => {
   }
 }
 
+function readTestReport(path) {
+  const report = readJson(path)
+  if (report?.__parseError) fail(`Vitest 报告读取失败：${path}（${report.__parseError}）`)
+  if (report?.success !== true || !Array.isArray(report.testResults)) {
+    fail(`Vitest 报告未通过或结构异常：${path}`)
+  }
+  const files = new Map()
+  let discoveredTests = 0
+  let executedTests = 0
+  for (const file of report.testResults) {
+    if (typeof file?.name !== 'string' || !file.name.trim() || !Array.isArray(file.assertionResults)) {
+      fail(`Vitest 文件结果结构异常：${path}`)
+    }
+    const name = file.name.replaceAll('\\', '/')
+    if (files.has(name)) fail(`Vitest 报告重复记录同一文件：${name}`)
+    const cases = file.assertionResults.map(test => {
+      if (typeof test?.fullName !== 'string' ||
+          !['passed', 'failed', 'skipped', 'pending', 'todo', 'disabled'].includes(test.status)) {
+        fail(`Vitest 用例结果结构异常：${name}`)
+      }
+      if (test.status === 'failed') fail(`Vitest 用例失败：${name} · ${test.fullName}`)
+      if (test.status === 'passed') executedTests += 1
+      return [test.fullName, test.status]
+    })
+    discoveredTests += cases.length
+    files.set(name, JSON.stringify(cases.map(test => JSON.stringify(test)).sort()))
+  }
+  if (!executedTests) fail(`Vitest 未执行任何测试，不得放行：${path}`)
+  return { files, counts: { discoveredTests, executedTests, testFiles: files.size } }
+}
+
 const context = buildEvidenceContext()
 const startedAt = new Date().toISOString()
 
@@ -52,7 +83,9 @@ if (args.includes('--shard')) {
   if (!indexArg || !totalArg) fail('vitest-evidence --shard 需要 --index=N --total=3')
   const index = Number(indexArg.split('=')[1])
   const total = Number(totalArg.split('=')[1])
-  if (!Number.isInteger(index) || index < 1 || index > total) fail(`非法分片索引：${indexArg}`)
+  if (total !== 3 || !Number.isInteger(index) || index < 1 || index > total) {
+    fail(`非法分片索引或总数：${indexArg} ${totalArg}`)
+  }
   // blob（superjson 内部编码）只作为 merge-reports 的输入，不解析；测试结果来自
   // 同 run 的 json reporter（jest 兼容格式，含 testResults/assertionResults）。
   const blobPath = join(vitestDir, `shard-${index}.json`)
@@ -60,15 +93,7 @@ if (args.includes('--shard')) {
   if (!existsSync(blobPath)) fail(`分片 blob 缺失：${blobPath}`)
   if (!existsSync(evidencePath))
     fail(`分片 json 报告缺失：${evidencePath}（vitest 必须 --reporter=blob --reporter=json 双输出）`)
-  const report = readJson(evidencePath)
-  if (report.__parseError) fail(`分片 json 报告解析失败：${report.__parseError}`)
-  const testResults = Array.isArray(report.testResults) ? report.testResults : null
-  if (!testResults) fail(`分片 ${index} json 报告结构异常（缺少 testResults）`)
-  const executed = testResults.reduce(
-    (sum, file) => sum + (Array.isArray(file.assertionResults) ? file.assertionResults.length : 0),
-    0,
-  )
-  if (executed === 0) fail(`分片 ${index} 未执行任何测试，不得放行`)
+  const { counts } = readTestReport(evidencePath)
   const record = writeEvidenceRecord(join(evidenceDir, `shard-${index}.identity.json`), {
     checkId: 'vitest:shard',
     context,
@@ -78,10 +103,10 @@ if (args.includes('--shard')) {
     finishedAt: new Date().toISOString(),
     tool: 'vitest-evidence',
     command: `vitest-evidence --shard --index=${index} --total=${total}`,
-    scope: { shardIndex: index, shardTotal: total, executedTests: executed, testFiles: testResults.length },
+    scope: { shardIndex: index, shardTotal: total, ...counts },
   })
   console.log(
-    `分片 ${index}/${total} 证据已写入：${executed} 断言 / ${testResults.length} 文件（${record.identity.commitSha.slice(0, 12)}）`,
+    `分片 ${index}/${total} 证据已写入：${counts.executedTests}/${counts.discoveredTests} 用例 / ${counts.testFiles} 文件（${record.identity.commitSha.slice(0, 12)}）`,
   )
   process.exit(0)
 }
@@ -112,6 +137,9 @@ if (args.includes('--merged')) {
       runAttempt: context.runAttempt,
       checkId: 'vitest:shard',
       requireTests: true,
+      ...(context.executionEnvironment === 'github-actions'
+        ? { jobInstanceIds: new Set([`vitest-shard-${index}-of-${total}`]) }
+        : {}),
     }
     const result = validateEvidence(record, expected)
     for (const violation of result.violations) problems.push(`分片 ${index}：${violation}`)
@@ -124,25 +152,21 @@ if (args.includes('--merged')) {
       problems.push(`缺少分片 json 报告：shard-${index}.evidence.json（分片 Job 未双 reporter 输出或上传被覆盖）`)
       continue
     }
-    const report = readJson(evidencePath)
-    if (report.__parseError) {
-      problems.push(`分片 ${index} json 报告解析失败：${report.__parseError}`)
-      continue
+    const { files, counts } = readTestReport(evidencePath)
+    for (const [metric, count] of Object.entries(counts)) {
+      if (scope[metric] !== count) problems.push(`分片 ${index} 的 ${metric} 与原始报告不一致`)
     }
-    shards.push({
-      index,
-      files: (Array.isArray(report.testResults) ? report.testResults : [])
-        .map(file => String(file.name ?? '').replaceAll('\\', '/'))
-        .filter(Boolean),
-    })
+    shards.push({ index, files })
   }
   // 分片没有相互覆盖：同一测试文件出现在两个分片 → 覆盖冲突
   const fileOwner = new Map()
+  const expectedFiles = new Map()
   for (const shard of shards) {
-    for (const file of shard.files) {
+    for (const [file, cases] of shard.files) {
       if (fileOwner.has(file))
         problems.push(`测试文件 ${file} 同时出现在分片 ${fileOwner.get(file)} 与 ${shard.index}（分片相互覆盖）`)
       else fileOwner.set(file, shard.index)
+      expectedFiles.set(file, cases)
     }
   }
   if (problems.length > 0) {
@@ -151,15 +175,12 @@ if (args.includes('--merged')) {
     process.exit(1)
   }
   // 写 vitest:full 合并证据（测试范围与执行数量来自合并后的 vitest-full.json）
-  const fullJson = readJson(join(TEST_RESULTS_ROOT, 'ci', 'vitest-full.json'))
-  const assertionCount = Array.isArray(fullJson?.testResults)
-    ? fullJson.testResults.reduce(
-        (sum, file) => sum + (Array.isArray(file.assertionResults) ? file.assertionResults.length : 0),
-        0,
-      )
-    : 0
-  if (!Array.isArray(fullJson?.testResults) || assertionCount === 0) {
-    fail('vitest-full.json 缺失或未包含任何测试结果，合并失败')
+  const { files, counts } = readTestReport(join(TEST_RESULTS_ROOT, 'ci', 'vitest-full.json'))
+  for (const [file, cases] of expectedFiles) {
+    if (files.get(file) !== cases) fail(`Vitest 合并报告缺少文件或用例结果与分片不一致：${file}`)
+  }
+  for (const file of files.keys()) {
+    if (!expectedFiles.has(file)) fail(`Vitest 合并报告包含分片中不存在的文件：${file}`)
   }
   writeEvidenceRecord(join(TEST_RESULTS_ROOT, 'ci', 'steps', 'vitest-full.json'), {
     checkId: 'vitest:full',
@@ -173,15 +194,14 @@ if (args.includes('--merged')) {
     scope: {
       shardIndexes: shards.map(s => s.index).sort(),
       shardTotal: total,
-      executedTests: assertionCount,
-      testFiles: fullJson.testResults.length,
+      ...counts,
     },
   })
   console.log(
     `Vitest 分片完整性通过：分片 ${shards
       .map(s => s.index)
       .sort()
-      .join(',')} / 合并 ${assertionCount} 断言 / ${fullJson.testResults.length} 文件。`,
+      .join(',')} / 合并 ${counts.executedTests}/${counts.discoveredTests} 用例 / ${counts.testFiles} 文件。`,
   )
   process.exit(0)
 }

@@ -67,6 +67,9 @@ authority 实例真实存在、matrix 显式 `EVIDENCE_JOB_INSTANCE`、下载侧
   + `path: patmail-extension/test-results/reports`，每个 Artifact 落在独立 `report-*/` 目录，
   同名覆盖物理不可能。
 - collector 同时兼容旧平铺布局；命名空间布局下根层混入 steps/ 或检查 JSON 判为 corrupted（fail-closed）。
+- Release 等单 Job 的本地报告保留原目录布局。只有 `reports/` 下实际存在 `report-*` 目录时才选择命名空间布局。
+- GitHub Actions 的证据门禁要求同一轮次的报告。需要重跑时使用 **Re-run all jobs**，让所有生产报告的 Job 重建证据。各 Job 重传时覆盖同名 Artifact。
+- Vitest 分别记录发现数与执行数。合并检查比对各分片与最终报告的文件、用例名称、状态和重复次数。
 - Python 证据落在独立目录 `test-results/python/`，与 `test-results/ci/`、`test-results/coverage/`（Vitest）物理隔离，禁止混算。
 - Python 棘轮/覆盖率/Bandit 基线（`ci/python/*.json`）受版本控制，门禁只读，不能由 CI 自动改写。
 - Artifact 目录可附带 `evidence-manifest.json`（文件清单 + SHA-256），`verifyManifest` 校验路径穿越、

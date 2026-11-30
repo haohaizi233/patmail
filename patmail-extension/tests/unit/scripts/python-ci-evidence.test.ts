@@ -103,6 +103,24 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     expect(result.stdout).toMatch(/Profile FAST/)
   })
 
+  it('保留与截图同在的平铺步骤证据', () => {
+    const results = join(root, 'test-results')
+    rmSync(join(results, 'reports'), { recursive: true })
+    mkdirSync(join(results, 'reports'))
+    writeFileSync(join(results, 'reports/panel.png'), '')
+    writePassEvidence({
+      root,
+      relPath: 'test-results/ci/steps/typecheck.json',
+      checkId: 'typecheck',
+      context: contextFor(root, { jobInstanceId: 'static' }),
+    })
+    expect(run().status).toBe(0)
+    const summary = JSON.parse(readFileSync(join(results, 'ci/summary.json'), 'utf8')) as {
+      rows: Record<string, { status: string }>
+    }
+    expect(summary.rows.typecheck.status).toBe('PASS')
+  })
+
   it('summary.json 含 profileStatus 与 overallAvailableEvidenceStatus（Phase 6.6）', () => {
     run('--gate', '--profile=FAST')
     const summary = JSON.parse(readFileSync(join(root, 'test-results/ci/summary.json'), 'utf8')) as {

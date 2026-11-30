@@ -41,6 +41,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-secret-scan
           path: patmail-extension/test-results/ci
           retention-days: 7
@@ -63,6 +64,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-dependency-audit
           path: patmail-extension/test-results/ci
           retention-days: 7
@@ -80,6 +82,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-python-security
           path: patmail-extension/test-results/python
           retention-days: 7
@@ -117,6 +120,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: security-gate-summary
           path: |
             patmail-extension/test-results/ci/summary.json

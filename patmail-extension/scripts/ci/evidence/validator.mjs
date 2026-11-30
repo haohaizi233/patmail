@@ -57,7 +57,10 @@ export function validateEvidence(record, expected) {
   if (expected.runAttempt !== undefined) {
     const allowedAttempts = expected.allowedAttempts ?? new Set([expected.runAttempt])
     if (!allowedAttempts.has(identity.runAttempt)) {
-      violations.push(`runAttempt=${identity.runAttempt} 不在允许集合 ${[...allowedAttempts].sort().join(',')}（旧 attempt 的报告）`)
+      const recovery = identity.executionEnvironment === 'github-actions' && identity.runAttempt < expected.runAttempt
+        ? '。请在 GitHub Actions 选择 Re-run all jobs，重新生成同一 attempt 的全部证据'
+        : ''
+      violations.push(`runAttempt=${identity.runAttempt} 不在允许集合 ${[...allowedAttempts].sort().join(',')}（旧 attempt 的报告）${recovery}`)
     }
   }
   // 6. jobInstanceId：matrix 实例身份必须命中预期集合。
