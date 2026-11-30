@@ -14,6 +14,8 @@ import { spawn } from 'node:child_process'
 // eslint-disable-next-line no-unused-vars -- 存量豁免：保留解构占位与接口形态
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { buildEvidenceContext } from './evidence/context.mjs'
+import { writeEvidenceRecord } from './evidence/writer.mjs'
 
 const root = EXTENSION_ROOT
 const reportDir = join(root, 'test-results', 'ci')
@@ -96,6 +98,8 @@ function runStep(step) {
 }
 
 const results = []
+// 证据身份上下文：本进程内所有步骤共享同一身份（同一 Commit / Run / Job 实例）。
+const evidenceContext = buildEvidenceContext()
 for (const name of selected) {
   const step = STEPS.find(item => item.name === name)
   console.log(`\n=== [${step.name}] ${step.description} ===`)
@@ -118,7 +122,19 @@ for (const name of selected) {
     finishedAt: new Date().toISOString(),
   }
   results.push(result)
-  writeFileSync(join(stepsDir, `${step.name}.json`), `${JSON.stringify(result, null, 2)}\n`)
+  // 版本化证据（P0-01）：旧字段平铺保留，身份/执行块供 ci-report 校验。
+  writeEvidenceRecord(join(stepsDir, `${step.name}.json`), {
+    checkId: step.name,
+    context: evidenceContext,
+    exitCode: run.exitCode,
+    signal: run.signal ?? null,
+    durationMs,
+    startedAt,
+    finishedAt: result.finishedAt,
+    tool: 'ci-check',
+    command: step.command,
+    extra: { name: step.name, spawnError: run.spawnError ?? null, failureKind: run.failureKind ?? null },
+  })
   console.log(`=== [${step.name}] ${status.toUpperCase()}（${(durationMs / 1000).toFixed(1)}s）===`)
 }
 

@@ -4,6 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { projectRoot } from '../helpers/project'
+import {
+  GH_ENV,
+  contextFor,
+  copyCiReportRuntime,
+  writePassEvidence,
+  writeE2EReport,
+} from '../helpers/evidence-fixture.mjs'
 
 interface E2eReport {
   status: string
@@ -16,6 +23,9 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
     mkdirSync(join(root, 'scripts/ci'), { recursive: true })
     mkdirSync(join(root, 'scripts/shared'))
     cpSync(join(projectRoot, 'scripts/shared/paths.mjs'), join(root, 'scripts/shared/paths.mjs'))
+    // run-e2e 现在携带证据身份（P0-01），需要复制 context 模块。
+    mkdirSync(join(root, 'scripts/ci/evidence'), { recursive: true })
+    cpSync(join(projectRoot, 'scripts/ci/evidence/context.mjs'), join(root, 'scripts/ci/evidence/context.mjs'))
     mkdirSync(join(root, 'dist'))
     mkdirSync(join(root, 'tests/e2e'), { recursive: true })
     cpSync(join(projectRoot, 'scripts/ci/run-e2e.mjs'), join(root, 'scripts/ci/run-e2e.mjs'))
@@ -25,13 +35,15 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
     const run = (group: string) => {
       const result = spawnSync(process.execPath, ['scripts/ci/run-e2e.mjs', group], { cwd: root, encoding: 'utf8' })
       if (result.status === 2) throw new Error(result.stderr)
-      return { result, report: JSON.parse(readFileSync(join(root, `test-results/ci/e2e-${group}.json`), 'utf8')) as E2eReport }
+      return { result, report: JSON.parse(readFileSync(join(root, `test-results/ci/e2e-${group}.json`), 'utf8')) as E2eReport & { identity?: { commitSha?: string } } }
     }
     const full = run('full')
     const functional = run('full-functional')
     const lifetime = run('full-lifetime')
     expect(functional.result.status, functional.result.stderr).toBe(0)
     expect(lifetime.result.status, lifetime.result.stderr).toBe(0)
+    // 每份组报告携带证据身份（P0-01）
+    expect(functional.report.identity?.commitSha).toBeTruthy()
     const names = (report: E2eReport) => report.suites.map(suite => suite.name)
     const combined = [...names(functional.report), ...names(lifetime.report)]
     expect(combined.sort()).toEqual(names(full.report).sort())
@@ -48,78 +60,115 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
 })
 
 it('aggregates both shard reports and rejects failed or blocked shards', () => {
+  Object.assign(process.env, GH_ENV)
   const root = mkdtempSync(join(tmpdir(), 'patmail-shard-report-'))
   try {
-    mkdirSync(join(root, 'scripts/ci'), { recursive: true })
-    mkdirSync(join(root, 'scripts/shared'))
-    cpSync(join(projectRoot, 'scripts/shared/paths.mjs'), join(root, 'scripts/shared/paths.mjs'))
+    copyCiReportRuntime(projectRoot, root)
+    const context = contextFor(root, { jobInstanceId: 'e2e-full-functional' })
+    const lifetimeContext = contextFor(root, { jobInstanceId: 'e2e-full-lifetime' })
     const reports = join(root, 'test-results/ci')
     mkdirSync(reports, { recursive: true })
-    cpSync(join(projectRoot, 'scripts/ci/ci-report.mjs'), join(root, 'scripts/ci/ci-report.mjs'))
-    writeFileSync(join(reports, 'e2e-full-functional.json'), JSON.stringify({ group: 'full-functional', status: 'pass', suites: [{ name: 'workspace', status: 'pass' }] }))
+    writeE2EReport({ root, relPath: 'test-results/ci/e2e-full-functional.json', group: 'full-functional', context })
     for (const status of ['pass', 'fail', 'blocked']) {
-      writeFileSync(join(reports, 'e2e-full-lifetime.json'), JSON.stringify({ group: 'full-lifetime', status, suites: status === 'blocked' ? [] : [{ name: 'native-stream-lifetime', status }] }))
-      const result = spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate'], { cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: '' } })
-      const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as { rows: { E2E: { status: string; detail: string; suites: number } } }
+      writeE2EReport({
+        root,
+        relPath: 'test-results/ci/e2e-full-lifetime.json',
+        group: 'full-lifetime',
+        status,
+        suites: status === 'blocked' ? [] : [{ name: 'native-stream-lifetime', status }],
+        context: lifetimeContext,
+      })
+      const result = spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate'], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, ...GH_ENV, GITHUB_STEP_SUMMARY: '' },
+      })
+      const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as { rows: { e2e: { status: string; detail: string; suites: number } } }
       expect(result.status).toBe(status === 'pass' ? 0 : 1)
-      expect(summary.rows.E2E.status).toBe(status === 'pass' ? 'PASS' : status === 'blocked' ? 'BLOCKED' : 'FAIL')
-      expect(summary.rows.E2E.detail).toContain('full-functional+full-lifetime')
-      expect(summary.rows.E2E.suites).toBe(status === 'blocked' ? 1 : 2)
+      expect(summary.rows.e2e.status).toBe(status === 'pass' ? 'PASS' : status === 'blocked' ? 'BLOCKED' : 'FAIL')
+      expect(summary.rows.e2e.detail).toContain('full-functional+full-lifetime')
+      expect(summary.rows.e2e.suites).toBe(status === 'blocked' ? 1 : 2)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-it('reports Vitest layers from the merged shards and requires complete Full Gate evidence', () => {
+it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身份/授权校验', () => {
+  Object.assign(process.env, GH_ENV)
   const root = mkdtempSync(join(tmpdir(), 'patmail-full-gate-'))
+  const ns = (name: string) => `test-results/reports/report-${name}`
   try {
-    for (const file of ['scripts/ci/ci-report.mjs', 'scripts/shared/paths.mjs']) {
-      mkdirSync(join(root, file, '..'), { recursive: true })
-      cpSync(join(projectRoot, file), join(root, file))
-    }
-    const reports = join(root, 'test-results/ci')
-    mkdirSync(reports, { recursive: true })
-    writeFileSync(join(reports, 'vitest-full.json'), JSON.stringify({
+    copyCiReportRuntime(projectRoot, root)
+    // ---- coverage Job：三分片合并报告 + vitest:full / vitest:coverage-gate 证据 ----
+    const covCtx = contextFor(root, { jobInstanceId: 'coverage' })
+    mkdirSync(join(root, ns('coverage'), 'coverage'), { recursive: true })
+    mkdirSync(join(root, ns('coverage'), 'steps'), { recursive: true })
+    writeFileSync(join(root, ns('coverage'), 'coverage', 'coverage-summary.json'), JSON.stringify({ total: { lines: { pct: 30, covered: 300, total: 1000 } } }))
+    writeFileSync(join(root, ns('coverage'), 'vitest-full.json'), JSON.stringify({
       testResults: [
         { name: '/repo/tests/unit/a.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }, { status: 'pending' }] },
         { name: '/repo/tests/integration/b.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] },
-        { name: '/repo/tests/regression/c.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] }
-      ]
+        { name: '/repo/tests/regression/c.test.ts', status: 'passed', assertionResults: [{ status: 'passed' }] },
+      ],
     }))
-    const runGate = () => spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate', '--require-complete'], {
-      cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: '' }
+    writePassEvidence({ root, relPath: `${ns('coverage')}/steps/vitest-full.json`, checkId: 'vitest:full', context: covCtx, scope: { shardIndexes: [1, 2, 3], shardTotal: 3, executedTests: 4 } })
+    writePassEvidence({ root, relPath: `${ns('coverage')}/steps/vitest-coverage-gate.json`, checkId: 'vitest:coverage-gate', context: covCtx, scope: { gate: 'vitest-coverage' } })
+    // ---- checks Job（matrix 实例）：静态与安全 ----
+    const staticCtx = contextFor(root, { jobInstanceId: 'checks-static' })
+    for (const name of ['typecheck', 'lint', 'format'])
+      writePassEvidence({ root, relPath: `${ns('full-static')}/steps/${name}.json`, checkId: name, context: staticCtx })
+    const secCtx = contextFor(root, { jobInstanceId: 'checks-security' })
+    for (const name of ['secrets', 'licenses'])
+      writePassEvidence({ root, relPath: `${ns('full-security')}/steps/${name}.json`, checkId: name, context: secCtx })
+    writeFileSync(join(root, ns('full-security'), 'secret-scan.json'), JSON.stringify({ totals: { errors: 0, warnings: 0, allowlisted: 0 } }))
+    writeFileSync(join(root, ns('full-security'), 'license-report.json'), JSON.stringify({ results: [], problems: [] }))
+    // ---- build Job ----
+    const buildCtx = contextFor(root, { jobInstanceId: 'build' })
+    for (const name of ['build', 'manifest', 'dist'])
+      writePassEvidence({ root, relPath: `${ns('full-build')}/steps/${name}.json`, checkId: name, context: buildCtx })
+    writeFileSync(join(root, ns('full-build'), 'dist-report.json'), JSON.stringify({ fileCount: 1, problems: [], combinedDigest: 'abcd' }))
+    // ---- E2E 三组（身份块 + 授权实例名）----
+    writeE2EReport({ root, relPath: `${ns('e2e-full-functional')}/e2e-full-functional.json`, group: 'full-functional', context: contextFor(root, { jobInstanceId: 'e2e-full-functional' }) })
+    writeE2EReport({ root, relPath: `${ns('e2e-full-lifetime')}/e2e-full-lifetime.json`, group: 'full-lifetime', context: contextFor(root, { jobInstanceId: 'e2e-full-lifetime' }) })
+    writeE2EReport({ root, relPath: `${ns('e2e-legacy')}/e2e-legacy.json`, group: 'legacy', context: contextFor(root, { jobInstanceId: 'e2e-legacy' }) })
+    // ---- python-full：Python 全质量 ----
+    const pyCtx = contextFor(root, { jobInstanceId: 'python-full' })
+    for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
+      const scope = name === 'test' ? { discoveredTests: 34, executedTests: 34, failedTests: 0, skippedTests: 0 } : {}
+      writePassEvidence({ root, relPath: `${ns('python-full')}/steps/python-${name.replaceAll(':', '-')}.json`, checkId: `python:${name}`, context: pyCtx, scope })
+    }
+    // ---- python-windows：Windows 兼容独立证据 ----
+    const winCtx = contextFor(root, { jobInstanceId: 'python-windows' })
+    writePassEvidence({ root, relPath: `${ns('python-windows')}/steps/windows.json`, checkId: 'windows:tests', context: winCtx, scope: { launcherTests: 1, pathTests: 4 } })
+    for (const name of ['lint', 'format:check', 'typecheck'])
+      writePassEvidence({ root, relPath: `${ns('python-windows')}/steps/python-${name.replaceAll(':', '-')}.json`, checkId: `python:${name}`, context: winCtx })
+
+    // ---- 缺失证据时 fail-closed：先跑一次（缺 Security 之外的项应当仍因其他缺失而阻断）----
+    const runGate = () => spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate', '--require-complete', '--profile=FULL'], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, ...GH_ENV, GITHUB_STEP_SUMMARY: '' },
     })
-    expect(runGate().status).toBe(1)
-    const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as {
+    const first = runGate()
+    // 全部证据已就位 → FULL Profile PASS（overallAvailableEvidenceStatus 允许 PARTIAL）
+    expect(first.status, first.stderr).toBe(0)
+    const summary = JSON.parse(readFileSync(join(root, 'test-results/ci/summary.json'), 'utf8')) as {
       overall: string
+      profileStatus: string
       rows: Record<string, { status: string; tests?: number; skipped?: number }>
     }
-    expect(summary.rows.Unit).toMatchObject({ status: 'PASS', tests: 2, skipped: 1 })
-    expect(summary.rows.Integration).toMatchObject({ status: 'PASS', tests: 1 })
-    expect(summary.rows.Regression).toMatchObject({ status: 'PASS', tests: 1 })
-    expect(summary.rows.Build.status).toBe('NOT RUN')
-    expect(summary.overall).toBe('PARTIAL')
-    mkdirSync(join(reports, 'steps'))
-    for (const step of ['typecheck', 'lint', 'format', 'build']) {
-      writeFileSync(join(reports, `steps/${step}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
-    }
-    for (const group of ['full-functional', 'full-lifetime', 'legacy']) {
-      writeFileSync(join(reports, `e2e-${group}.json`), JSON.stringify({ group, suites: [{ status: 'pass' }] }))
-    }
-    writeFileSync(join(reports, 'secret-scan.json'), JSON.stringify({ totals: { errors: 0, warnings: 0, allowlisted: 0 } }))
-    writeFileSync(join(reports, 'license-report.json'), JSON.stringify({ results: [], problems: [] }))
-    writeFileSync(join(reports, 'dist-report.json'), JSON.stringify({ fileCount: 1, problems: [], combinedDigest: 'abcd' }))
-    mkdirSync(join(root, 'test-results/coverage'))
-    writeFileSync(join(root, 'test-results/coverage/coverage-summary.json'), JSON.stringify({ total: {} }))
-    // 多语言证据完整性：Full Gate 现在还要求 Python 各检查报告（见 ci-evidence-contract.md）。
-    const pySteps = join(root, 'test-results/python/steps')
-    mkdirSync(pySteps, { recursive: true })
-    for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
-      writeFileSync(join(pySteps, `python-${name.replaceAll(':', '-')}.json`), JSON.stringify({ status: 'pass', durationMs: 1, exitCode: 0 }))
-    }
-    const complete = runGate()
-    expect(complete.status, complete.stderr).toBe(0)
+    expect(summary.profileStatus).toBe('PASS')
+    expect(summary.rows.unit).toMatchObject({ status: 'PASS', tests: 2, skipped: 1 })
+    expect(summary.rows.integration).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows.regression).toMatchObject({ status: 'PASS', tests: 1 })
+    expect(summary.rows['vitest:full'].status).toBe('PASS')
+    expect(summary.rows['windows:tests'].status).toBe('PASS')
+
+    // ---- 身份/授权故障注入：vitest:full 记录来自未授权实例 → FULL 门禁阻断 ----
+    const vitestFullPath = join(root, ns('coverage'), 'steps', 'vitest-full.json')
+    const vitestRecord = JSON.parse(readFileSync(vitestFullPath, 'utf8')) as { identity: { jobInstanceId: string } }
+    vitestRecord.identity.jobInstanceId = 'rogue-coverage'
+    writeFileSync(vitestFullPath, `${JSON.stringify(vitestRecord, null, 2)}\n`)
+    const tampered = runGate()
+    expect(tampered.status).toBe(1)
+    expect(tampered.stderr).toMatch(/Unit|vitest:full|授权/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

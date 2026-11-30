@@ -1,60 +1,98 @@
 # CI 证据契约
 
 `scripts/ci/ci-report.mjs` 汇总各 Job 的真实产出，生成 `test-results/ci/summary.json` 与 `summary.md`。
-核心原则：**没有本次执行报告的检查一律 NOT RUN，绝不显示为 PASS**。
+核心原则：**没有本次执行报告的检查一律 NOT RUN，绝不显示为 PASS**；
+**门禁只由可验证的版本化证据裁决，任何身份矛盾或格式不明的证据一律 FAIL/BLOCKED**。
 
-## 1. Gate Profile
+## 1. 版本化证据记录（P0-01）
 
-`--profile=<FAST|FULL|SECURITY|RELEASE>` 定义必需检查项（required checks），缺失即 fail-closed。
-合法的不适用项由 profile 显式排除，不得由单项把失败重分类为 `NOT_APPLICABLE` 放行。
+每份步骤证据都是 `scripts/ci/evidence/` 写入端产出的版本化记录：
 
-| Profile | 必需检查 |
-| --- | --- |
-| FAST | Typecheck, Lint, Format, Unit, Integration, Regression, Security, Artifacts, Python Ruff/Format/Typecheck/Tests |
-| FULL | FAST 全部 + E2E, Coverage, Build, Python Coverage, Python Coverage Gate |
-| SECURITY | Security, Python Security |
-| RELEASE | FULL 主要项 + Python Security（发布前安全复核） |
+```json
+{
+  "schemaVersion": 1,
+  "checkId": "python:typecheck",
+  "status": "pass",
+  "exitCode": 0,
+  "durationMs": 18500,
+  "startedAt": "…ISO…",
+  "finishedAt": "…ISO…",
+  "identity": {
+    "executionEnvironment": "github-actions | local",
+    "repository": "…",
+    "commitSha": "…（实际检出 Commit 优先于 GITHUB_SHA）",
+    "runId": "…",
+    "runAttempt": 1,
+    "jobInstanceId": "python-full（matrix 用 EVIDENCE_JOB_INSTANCE 显式命名）"
+  },
+  "execution": { "exitCode": 0, "signal": null, "status": "pass" },
+  "scope": { "executedTests": 34, "discoveredTests": 34 }
+}
+```
 
-- `ci.yml` 的 CI Gate 用 `--gate --profile=FAST`；`e2e.yml` 的 Full Gate 用 `--gate --require-complete --profile=FULL`。
-- Profile 未指定时保持向后兼容（只按 FAIL/BLOCKED 与 `--require-complete` 判定）。
+- **写入端 fail-closed**：`status=pass` 必须 `exitCode=0` 且无 signal；signal 终止 → `BLOCKED`；
+  schema 非法即抛错，不落盘坏证据。
+- **校验端 18 条规则**（`tests/unit/scripts/evidence-contract.test.ts` E01–E17）：旧 Commit、
+  run/attempt 不一致、未授权 Job 实例、PASS 与 exitCode 矛盾、同一 Job 实例内重复成功证据、
+  损坏 JSON 等全部阻断；`validateEvidenceCollection` 对重复成功证据 fail-closed。
+- **Authority**：`ci/gate-profiles.json` 以证据 `checkId` 映射允许产生该证据的 Job 实例；
+  本地执行（非 GitHub Actions 环境）authority 放宽为任意实例，身份仍强制 local 语义。
 
-## 2. 证据身份与完整性
+## 2. Gate Profile（单一真值来源）
 
-对每个必需检查，门禁要求同时满足：
+`ci/gate-profiles.json`（schemaVersion 2）以**证据 checkId 单一命名空间**定义
+`checks`（注册表 + 展示名 label）、`required`（必需检查）、`authority`（checkId → 授权 Job 实例）。
+三者键空间完全一致，杜绝行名与 checkId 双命名空间漂移；工作流漂移由
+`tests/unit/scripts/gate-profiles.test.ts` 检测（gate job 存在、`--profile=` 调用一致、
+authority 实例真实存在、matrix 显式 `EVIDENCE_JOB_INSTANCE`、下载侧 `merge-multiple: false`）。
 
-1. 对应 Job 结果为 success（由 Workflow 的 `needs` 与 `toJSON(needs)` 检查保证）。
-2. 报告存在且可解析（JSON 损坏 → 失败而非忽略）。
-3. 检查项身份合法且不重复（汇总行键唯一）。
-4. 状态明确（PASS/FAIL/BLOCKED/NOT RUN）；`exitCode` 与状态一致。
-5. Commit SHA 记录于 `summary.environment.commit`，与当前检出一致。
-6. 所需 Artifact 存在（上传步骤失败可能连坐，但 Python 报告走独立目录与独立 Artifact）。
+| Profile | workflow / gate job | 必需检查（checkId） |
+| --- | --- | --- |
+| FAST | ci.yml / ci-gate | typecheck, lint, format, unit, integration, regression, secrets, licenses, dist, e2e, python:lint/format/typecheck/test |
+| FULL | e2e.yml / e2e-gate | FAST 主体 + vitest:full, vitest:coverage-gate, build, python:coverage, python:coverage:gate, python:security, windows:tests |
+| SECURITY | security.yml / security-gate | secrets, licenses, python:security |
+| RELEASE | release-check.yml / release-check | FAST 主体 + build, repro, python:coverage, python:coverage:gate, python:security |
 
-以下情况阻断：报告缺失、损坏、为空、旧 Commit 报告、必需项被跳过、工具崩溃、分片不足或重复。
+- `ci.yml` 的 CI Gate 用 `--gate --profile=FAST`；`e2e.yml` 用 `--gate --require-complete --profile=FULL`；
+  `security.yml` 用 `--gate --profile=SECURITY`；`release-check.yml` 用 `--gate --profile=RELEASE`。
+- Profile 模式下门禁只由必需项裁决（SECURITY 不被无关 Unit 失败阻断）；非必需项的 FAIL 仍完整呈现。
+- `profileStatus`（必需项是否全 PASS）与 `overallAvailableEvidenceStatus`（全部已见证据状态）分离。
 
-## 3. 报告目录隔离（重名防护）
+## 3. Artifact 命名空间（P1-05）
 
-不同 Job 可能生成同名 `ci-check.json`/`summary.json`。约定：
+不同 Job 可能生成同名报告。约定：
 
-- 各 Job 的报告上传使用独立 Artifact 名（`report-static`、`report-python`、`report-python-full`、
-  `report-python-security`、`report-e2e-*` 等），下载侧 `merge-multiple: true` 合并。
+- 各 Job 上传独立 Artifact（`report-static`、`report-python`、`report-python-full`、
+  `report-python-security`、`report-e2e-*`、`report-repro` 等）；门禁下载 `merge-multiple: false`
+  + `path: patmail-extension/test-results/reports`，每个 Artifact 落在独立 `report-*/` 目录，
+  同名覆盖物理不可能。
+- collector 同时兼容旧平铺布局；命名空间布局下根层混入 steps/ 或检查 JSON 判为 corrupted（fail-closed）。
 - Python 证据落在独立目录 `test-results/python/`，与 `test-results/ci/`、`test-results/coverage/`（Vitest）物理隔离，禁止混算。
-- Python 棘轮基线（`ci/python/*.json`）受版本控制，门禁只读，不能由 CI 自动改写。
+- Python 棘轮/覆盖率/Bandit 基线（`ci/python/*.json`）受版本控制，门禁只读，不能由 CI 自动改写。
+- Artifact 目录可附带 `evidence-manifest.json`（文件清单 + SHA-256），`verifyManifest` 校验路径穿越、
+  重复路径、大小与摘要，防传输截断与篡改。
 
 ## 4. Python 证据结构
 
 `test-results/python/quality-evidence.json` 记录工具版本与各子命令执行结果；
-`steps/python-*.json` 记录单项 `status/exitCode/durationMs`。
-`summary.json` 的 Python 行（Python Ruff / Format / Typecheck / Tests / Coverage / Coverage Gate / Security）
-由这些报告派生，未执行即 NOT RUN。
+`steps/python-*.json` 为版本化证据记录（含 scope：`executedTests/discoveredTests`、
+`checkedFiles/fileCount`（mypy）、`sourceDirs/fileCount`（coverage）、`banditCheckedFiles`、
+`scopeDigest`（assets）等）。`summary.json` 的报告行键 = 证据 checkId（展示名由 checks 注册表
+label 承载），未执行即 NOT RUN；`python:test` 行额外强制 `scope.executedTests>0`（零测试/全跳过阻断）。
 
 ## 5. 耗时口径
 
 - `summary.json.durationMs` 是各检查/步骤耗时的**累计计算耗时**（`durationModel=aggregate-compute`）。
 - 它不是流水线墙钟等待时间：并行 Job 的耗时不能相加当作 CI 实际等待。
-- 如需墙钟/排队时间，应从 GitHub Actions API 的 run/job `started_at`/`completed_at` 读取，当前报告不提供该指标（不编造）。
+- `ci-check.json` 的 `totalMs` 本身即步骤耗时之和，汇总侧不再叠加（防双重计数）。
+- 墙钟/排队耗时（`workflowWallClockMs/jobDurationMs/runnerQueueMs`）如实标注 `unavailable`，
+  需从 GitHub Actions API 读取；报告不估算伪装。
 
 ## 6. 故障注入验收
 
-见 `tests/unit/scripts/python-quality-gates.test.ts`、`python-coverage-gate.test.ts`、
-`python-ruff-ratchet.test.ts`、`python-ci-evidence.test.ts`：用真实脚本 + 隔离目录验证
-棘轮新增阻断、覆盖率退化阻断、报告缺失/损坏 fail-closed、Profile 必需项缺失阻断。
+- Evidence Contract：`tests/unit/scripts/evidence-contract.test.ts`（E01–E17 + manifest）。
+- Profile 门禁与授权漂移：`tests/unit/scripts/python-ci-evidence.test.ts`、`tests/integration/e2e-shards.test.ts`。
+- 契约/工作流漂移：`tests/unit/scripts/gate-profiles.test.ts`。
+- Python 资产纳管：`tests/unit/scripts/python-asset-scope.test.ts`（A01–A13）。
+- 棘轮与覆盖率门禁：`tests/unit/scripts/python-quality-gates.test.ts`、`python-ruff-ratchet.test.ts`、
+  `python-coverage-gate.test.ts`。

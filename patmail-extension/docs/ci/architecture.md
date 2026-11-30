@@ -66,8 +66,8 @@ flowchart TD
 | 能力 | 实现 | Workflow 消费方式 |
 | --- | --- | --- |
 | 工具链安装 | `.github/actions/setup-patmail`（pnpm 锁 packageManager，Node 22，`pnpm install --frozen-lockfile`） | 所有 Node Job 首步 |
-| Python 工具链安装 | `.github/actions/setup-python-quality`（Python 3.12 + `requirements-dev.txt` 锁定工具 + pip 缓存） | 所有 Python Job 首步 |
-| Python 统一入口 | `scripts/quality/python-quality-check.mjs lint\|format:check\|typecheck\|test\|coverage\|coverage:gate\|security\|check` | 本地 `pnpm python:*` 与 CI 共用同一实现 |
+| Python 工具链安装 | `.github/actions/setup-python-quality`（Python 3.12 + `requirements-dev-lock.txt` 传递锁定安装 + pip 缓存） | 所有 Python Job 首步 |
+| Python 统一入口 | `scripts/quality/python-quality-check.mjs assets\|lint\|format:check\|typecheck\|test\|coverage\|coverage:gate\|security\|windows\|check` | 本地 `pnpm python:*` 与 CI 共用同一实现 |
 | 统一门禁 | `scripts/ci/ci-check.mjs --steps a,b,c` | 每个 Job 只跑自己的步骤，结果写 `test-results/ci/steps/<name>.json` |
 | E2E 分组 | `scripts/ci/run-e2e.mjs smoke\|full\|legacy` | E2E Job |
 | 报告汇总 | `scripts/ci/ci-report.mjs [--gate] [--coverage-gate]` | Gate Job / Coverage Job |
@@ -109,13 +109,14 @@ patmail-extension/test-results/
 ├── coverage/                          # text/json/json-summary/html/lcov（Vitest）
 ├── python/                            # Python 质量独立证据（不与 Vitest 混合）
 │   ├── quality-evidence.json          # 统一入口执行结果 + 工具版本
-│   ├── steps/python-*.json            # 各子命令执行记录
+│   ├── steps/python-*.json            # 各子命令版本化证据记录（含 scope 摘要）
 │   ├── ruff-report.json / mypy-report.json
 │   ├── unittest-summary.json
 │   ├── coverage.json / coverage.xml / coverage-summary.json
-│   ├── coverage-boundary.json         # 子进程覆盖边界（如实记录未采集部分）
+│   ├── coverage-boundary.json         # 子进程覆盖边界（COLLECTED：sitecustomize + combine）
 │   ├── security-report.json / bandit-report.json
-│   └── .coverage                      # coverage.py 数据（临时）
+│   ├── asset-inventory.json           # Python 资产清单盘点（scopeDigest + 分类计数）
+│   └── .coverage / .coverage.*        # coverage.py parallel 数据（combine 后合并）
 └── extension-*/                       # E2E 隔离扩展副本（不入 Git）
 ```
 
@@ -127,7 +128,10 @@ GitHub Release Check 使用干净检出和 `SME_SNAPSHOT_STUB=1`。使用 `--pub
 
 ## 7. 报告口径（Phase 10）
 
-`summary.md` 固定包含：Commit、Branch、Node、pnpm、Chromium、Typecheck、Lint、Format、Unit、Integration、Regression、E2E、Coverage、Build、Security、Artifacts、**Python Ruff/Format/Typecheck/Tests/Coverage/Coverage Gate/Security**、Duration。
-状态口径：**PASS**=已执行且通过；**FAIL**=已执行且失败；**NOT RUN**=本次未执行（绝不显示为 PASS）；**BLOCKED**=前置条件缺失被阻断。
+`summary.md` 报告行键 = 证据 checkId（展示名由 `ci/gate-profiles.json` checks 注册表 label 承载），
+固定包含：Typecheck、Lint、Format、Unit、Integration、Regression、E2E、Vitest Full（合并）、Coverage、
+Build、Secrets、Licenses、Artifacts、Reproducible Build、Windows Compatibility、
+Python Ruff/Format/Typecheck/Tests/Coverage/Coverage Gate/Security、Duration。
+状态口径：**PASS**=已执行且通过；**FAIL**=已执行且失败或证据身份矛盾；**NOT RUN**=本次未执行（绝不显示为 PASS）；**BLOCKED**=工具被信号终止或前置条件缺失被阻断。
 
 `summary.json` 带 `profile`（FAST/FULL/SECURITY/RELEASE）与 `durationModel=aggregate-compute`；`durationMs` 是检查耗时累计值，**不是**流水线墙钟等待时间（并行 Job 不可相加）。Gate Profile 的必需检查项缺失一律 fail-closed，详见 [CI 证据契约](ci-evidence-contract.md)。

@@ -31,8 +31,9 @@ jobs:
         with:
           fetch-depth: 0 # 历史扫描需要完整提交历史
       - uses: ./.github/actions/setup-patmail
-      - name: 工作树扫描
-        run: node scripts/security/scan-secrets.mjs
+      # ci-check secrets 步骤 = 工作树扫描 + 版本化证据记录（Security Profile 必需）。
+      - name: 工作树扫描（含证据记录）
+        run: node scripts/ci/ci-check.mjs --steps secrets
       - name: Git 历史扫描（指纹登记见 ci/secret-allowlist.json）
         run: node scripts/security/scan-secrets.mjs --history
       - name: 上传扫描报告
@@ -54,8 +55,9 @@ jobs:
         run: pnpm audit:deps
       - name: 锁文件完整性（--frozen-lockfile 已在安装阶段校验）
         run: node -e "console.log('lockfile ok:', require('./package.json').packageManager)"
-      - name: 直接依赖许可策略
-        run: node scripts/security/license-check.mjs
+      # ci-check licenses 步骤 = 许可策略 + 版本化证据记录（Security Profile 必需）。
+      - name: 直接依赖许可策略（含证据记录）
+        run: node scripts/ci/ci-check.mjs --steps licenses
       - name: 上传审计报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -80,4 +82,43 @@ jobs:
         with:
           name: report-python-security
           path: patmail-extension/test-results/python
+          retention-days: 7
+
+  security-gate:
+    name: Security Gate（SECURITY Profile，fail-closed）
+    needs: [secret-scan, dependency-audit, python-security]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: 汇总安全 Job 报告（命名空间隔离）
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: report-*
+          merge-multiple: false
+          path: patmail-extension/test-results/reports
+      - name: 全部安全 Job 必须 success
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: >-
+          node -e "const n=JSON.parse(process.env.NEEDS_JSON);
+          const bad=Object.entries(n).filter(([,v])=>v.result!=='success');
+          if(bad.length){console.error('未通过的 Job：'+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
+          console.log('全部安全 Job 通过：'+Object.keys(n).join(', '))"
+      - name: Security Gate（安全扫描报告完整 + 证据身份校验）
+        if: always()
+        run: node scripts/ci/ci-report.mjs --gate --profile=SECURITY
+      - name: 上传 Security Gate 报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: security-gate-summary
+          path: |
+            patmail-extension/test-results/ci/summary.json
+            patmail-extension/test-results/ci/summary.md
           retention-days: 7

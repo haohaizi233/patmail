@@ -1,38 +1,43 @@
 {
+  "schemaVersion": 2,
   "meta": {
-    "note": "Ruff 存量诊断基线：指纹不含行号，含源码行与 basename。新增诊断阻断；基线只能显式 --update 收紧或更新。",
-    "generatedAt": "2026-11-29T16:35:11.463Z"
+    "note": "Ruff 存量诊断基线（指纹 v2）：身份 = code+message+完整相对路径+源码行（不含行号，basename 不参与身份）。新增诊断阻断；已修复诊断必须同轮 --update 收紧（技术债单调递减）；复活已修复诊断会被再次阻断。基线受 verifyBaselineIntegrity 自洽校验保护。",
+    "generatedAt": "2026-11-29T20:39:45.300Z",
+    "integrity": "1981eab85ed0d8ab558b2e543ac355afc9b97dfa2937d51e6a631c1fb4b6b55a"
   },
   "tool": "ruff",
-  "count": 27,
+  "count": 30,
   "fingerprints": [
     "052c572315cf3c632ec0ea4c5f15946ee4e5c945372f0a98d3e612e2cd39294f",
     "0db1835679dc80e3b74223302a378d888954ed6be8b0118c7e64ec9de7fb1beb",
+    "0f48159cab4dc77fed1cdd1bf1532bc17243c153e7bc8ad3cd414ed18378790e",
     "1ee5f08a7872a4572b7b86d694ab073ecfab64663becd55f99cf3ddd5fb6cc31",
-    "2bcf58ffeefe31cbde6b3ed9c83c9110e6ea2d1cb599de1900633dda60c9b5c7",
-    "2eb5da7fe5903d10ec7a3ebdb3c66ce4ef48a57b9b330e174684a70280811732",
-    "2f46195ee67675aac1b8ab7b77a3c8e6c9b8491610b859b277ca0fea58597aa7",
+    "2c0623ffda13a5618be0d5cf56a1bc098e614b7afaa75560f9b50a64190bb50d",
     "35a0aa405937a37317217d084fbb75a8ea357defeb5759d28413a1e9323c8767",
     "3a2826cd29a10b216590d2ae43b0c2a9d4305c8fa65b5506288e470326389d0a",
     "3aa7512b00e6a946ec4acd7048c43c3ea7e3595d5a970edfbe4d3bd4f9820343",
     "3eadbc29c77f9f23ed55341b3d9a198a18967cf731f8e62bd1b779edd4200bde",
+    "4bee9353c859fbfd2cc751be4ea273c9d936bb51abbb07b2a179bf9b21a3d410",
     "517efee8eee617f2e2efbe92902a6992a8b7f40efb8b278a09d9fd2e40ff8f1d",
-    "5a64b25b4bc11fb1931064af0a24a7afd8c52470b4ba9dd5d9fd0b8f6c38cd82",
     "5bb7642056594291fa6f0438804626c38a3bac81cb9eff53db036a78fbef2735",
     "6c266fd1e074416141c79f5450b8e18cfe25cc969a1ccbad17aa095f47a4d92c",
+    "703c40bc3fa0699c416b500289fd105a0cfe732b6d5e15b21808a08160e46fcd",
+    "74eeea80c7d4be79c61497c889af9dc30fb626e5914becbc80d3dbb5bd0a6566",
     "77ab6d1ff9e539f7ce7bb1fc76d997437c142af98974fe3da1ce71a65e9dbf10",
+    "8c1de102b54c43ba7506d32d3059bee928b202076ea0d1b3e9dde92210f966f4",
     "8fe0193bafd0025b1f2c4f705683fbecf5341aca8a5f1f7f509d0e603e99243d",
+    "914cccd0b69584009b51766d71a5dfd33c99b5634b260849b23ca7d9cf435596",
     "97eac4e87d5970fcd16c917e1e91e838b297ca9afb8a93dfccb33cc92c161c6a",
     "9f5e9956ba15a96af68238be468a6eda1fad22580e830df4d961729e9e440d67",
     "a52c1b815d98fbea4230ab636b0bef8e30ceb7644e5978987a063d9f83fac2f7",
+    "ae2cf006e0944c67e3143a7b5c28024ba4dc5ba7749d519622616e22dbaa317d",
     "aea6588ac824bb3681d842a387eba70a762ab08308f961f68918704215dde371",
+    "aff32943b019b85253bedb0dfd24ff7b64cd9bab905672e36b750ebfae70f5db",
     "b7029add16771d50e95da3e2b4996f4a70245097ba468c3450f9f4bafbb4456a",
-    "bd24bd6af19c2c60012022352411d1fdde671d3871f89842a5d749dca73a510b",
     "bef769f0ab295ad1889fd35e50e9cbcb9fedf788931e5b3767b5e8725977f807",
     "c766dff56d6beb1f9e55596c044340a13744042c059ff5e482ce628db3a9fb52",
     "d6f9410a1e4c200440c7cbd08ba0d305e2def22894571d992027f92fe96f541f",
-    "d7a6a2e6a72f0e21b944a856b7dc9116049516b62d1c9db68827d5fa813687c8",
-    "da4334c5ee6de40a1e1aea5bbe0a8d4dfbc563802deb6138edb8599025174099"
+    "d7a6a2e6a72f0e21b944a856b7dc9116049516b62d1c9db68827d5fa813687c8"
   ],
   "details": [
     {
@@ -153,7 +158,7 @@
       "row": 245,
       "column": 13,
       "sourceLine": "            try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
     },
     {
       "code": "SIM105",
@@ -163,7 +168,7 @@
       "row": 273,
       "column": 17,
       "sourceLine": "                try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
     },
     {
       "code": "SIM105",
@@ -173,7 +178,7 @@
       "row": 467,
       "column": 21,
       "sourceLine": "                    try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
     },
     {
       "code": "SIM105",
@@ -183,7 +188,7 @@
       "row": 477,
       "column": 21,
       "sourceLine": "                    try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
     },
     {
       "code": "SIM105",
@@ -193,7 +198,7 @@
       "row": 524,
       "column": 9,
       "sourceLine": "        try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
     },
     {
       "code": "SIM105",
@@ -203,7 +208,37 @@
       "row": 566,
       "column": 13,
       "sourceLine": "            try:",
-      "description": "SIM105 stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+      "description": "SIM105 patmail-extension/scripts/download/bridge/stream-download-bridge.py Use `contextlib.suppress(OSError)` instead of `try`-`except`-`pass`"
+    },
+    {
+      "code": "UP017",
+      "message": "Use `datetime.UTC` alias",
+      "basename": "python-test-runner.py",
+      "path": "patmail-extension/scripts/quality/python-test-runner.py",
+      "row": 75,
+      "column": 35,
+      "sourceLine": "    started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()",
+      "description": "UP017 patmail-extension/scripts/quality/python-test-runner.py Use `datetime.UTC` alias"
+    },
+    {
+      "code": "UP017",
+      "message": "Use `datetime.UTC` alias",
+      "basename": "python-test-runner.py",
+      "path": "patmail-extension/scripts/quality/python-test-runner.py",
+      "row": 93,
+      "column": 49,
+      "sourceLine": "        report[\"finishedAt\"] = _dt.datetime.now(_dt.timezone.utc).isoformat()",
+      "description": "UP017 patmail-extension/scripts/quality/python-test-runner.py Use `datetime.UTC` alias"
+    },
+    {
+      "code": "UP017",
+      "message": "Use `datetime.UTC` alias",
+      "basename": "python-test-runner.py",
+      "path": "patmail-extension/scripts/quality/python-test-runner.py",
+      "row": 142,
+      "column": 36,
+      "sourceLine": "    finished_at = _dt.datetime.now(_dt.timezone.utc).isoformat()",
+      "description": "UP017 patmail-extension/scripts/quality/python-test-runner.py Use `datetime.UTC` alias"
     },
     {
       "code": "SIM105",

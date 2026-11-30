@@ -45,7 +45,10 @@ python_version = "3.12"
 # 固定类型检查平台为 win32：生产桥接与启动器主要运行于 Windows，统一平台避免本机/CI 漂移；
 # 平台专有分支用带理由的局部 ignore 处理（Linux 运行路径由 CI Legacy E2E 实测覆盖）。
 platform = "win32"
-# 生产桥接与启动器是真正的类型检查对象；研究与诊断脚本不纳入（见资产分类）。
+# 检查范围的唯一真值来源是 ci/python/asset-policy.json（P0-02）：mypy 入口
+# （scripts/quality/mypy-check.mjs）按 checks.mypy=true 动态派生文件列表传入命令行，
+# 新增生产模块自动纳管。下方 files 仅为 IDE 本地参考，与资产清单当前派生保持一致；
+# 两者漂移时以资产清单为准。
 files = [
   "patmail-extension/scripts/download/bridge/stream-download-bridge.py",
   "start.py",
@@ -68,7 +71,10 @@ check_untyped_defs = true
 
 [tool.coverage.run]
 branch = true
-source = ["patmail-extension/scripts/download/bridge", "patmail-extension/scripts"]
+# 覆盖率口径的唯一真值来源是 ci/python/asset-policy.json（P0-02/P1-07）：
+# python-quality-check coverage 子命令按 checks.coverage=true 动态派生 --source 目录传入，
+# pyproject source 仅为 IDE 本地参考，与资产清单当前派生保持一致。
+source = ["patmail-extension/scripts/download/bridge"]
 # 子进程（start_stream_bridge_test.py 通过 launcher 启动桥接）需在测试里显式
 # COVERAGE_PROCESS_START + sitecustomize 才会被采集；见 python-quality-check.mjs。
 omit = [

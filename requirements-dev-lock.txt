@@ -1,0 +1,46 @@
+# PatMail Python 开发工具链传递依赖锁定（P1-08）。
+# 由 fresh venv 全量安装 requirements-dev.txt 后 `pip freeze` 生成：
+#   python -m venv <tmp> && <tmp>/Scripts|bin/python -m pip install -r requirements-dev.txt
+#   <tmp>/Scripts|bin/python -m pip freeze --exclude pip --exclude setuptools > requirements-dev-lock.txt
+# 直接依赖的版本真值仍在 requirements-dev.txt；两者不一致时 python-security 的校验会失败。
+# CI 由 .github/actions/setup-python-quality 安装本文件（hashFiles 缓存键同步更新）。
+# pip-audit 审计对象为本文件（传递依赖全部纳入漏洞扫描）。
+ast_serialize==0.13.1
+bandit==1.9.3
+boolean.py==5.0
+CacheControl==0.15.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+colorama==0.4.6
+coverage==7.13.4
+cyclonedx-python-lib==11.13.0
+defusedxml==0.7.1
+filelock==4.3.2
+idna==3.20
+librt==0.17.0
+license-expression==30.4.4
+markdown-it-py==4.3.0
+mdurl==0.1.2
+msgpack==1.2.4
+mypy==2.4.1
+mypy_extensions==1.2.0
+packageurl-python==0.17.6
+packaging==26.4
+pathspec==1.1.1
+pip-requirements-parser==32.0.1
+pip_api==0.0.35
+pip_audit==2.10.0
+platformdirs==4.14.9
+py-serializable==2.2.0
+Pygments==2.21.0
+pyparsing==3.3.3
+PyYAML==6.0.4
+requests==2.34.2
+rich==15.0.0
+ruff==0.17.4
+sortedcontainers==2.4.0
+stevedore==5.10.0
+tomli==2.5.0
+tomli_w==1.2.0
+typing_extensions==4.16.0
+urllib3==2.8.0
