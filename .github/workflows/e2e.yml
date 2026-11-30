@@ -34,6 +34,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: extension-dist
           path: patmail-extension/dist
           retention-days: 1
@@ -41,6 +42,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: report-full-build
           path: |
             patmail-extension/test-results
@@ -73,6 +75,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: report-full-${{ matrix.group }}
           path: |
             patmail-extension/test-results
@@ -116,6 +119,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-e2e-${{ matrix.group }}
           path: |
             patmail-extension/test-results/ci
@@ -159,6 +163,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-e2e-legacy
           path: |
             patmail-extension/test-results/ci
@@ -188,6 +193,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: report-python-windows
           path: patmail-extension/test-results/python
           retention-days: 3
@@ -205,6 +211,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-python-full
           path: patmail-extension/test-results/python
           retention-days: 3
@@ -234,6 +241,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: vitest-full-${{ matrix.shard }}
           path: patmail-extension/test-results/vitest
           if-no-files-found: error
@@ -242,6 +250,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: vitest-evidence-${{ matrix.shard }}
           path: patmail-extension/test-results/vitest-evidence
           if-no-files-found: error
@@ -282,6 +291,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-coverage
           path: |
             patmail-extension/test-results/coverage
@@ -302,6 +312,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-repro
           path: |
             patmail-extension/test-results
@@ -351,6 +362,7 @@ jobs:
         continue-on-error: true
         if: always()
         with:
+          overwrite: true
           name: full-gate-summary
           path: |
             patmail-extension/test-results/ci/summary.json

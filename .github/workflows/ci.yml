@@ -44,6 +44,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-static
           path: |
             patmail-extension/test-results/ci
@@ -62,6 +63,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-unit
           path: |
             patmail-extension/test-results/ci
@@ -81,6 +83,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-regression
           path: |
             patmail-extension/test-results/ci
@@ -100,6 +103,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-security
           path: |
             patmail-extension/test-results/ci
@@ -118,6 +122,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-python
           path: patmail-extension/test-results/python
           retention-days: 3
@@ -136,6 +141,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: extension-dist
           path: patmail-extension/dist
           retention-days: 1
@@ -144,6 +150,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-build
           path: |
             patmail-extension/test-results/ci
@@ -180,6 +187,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: report-e2e-smoke
           path: |
             patmail-extension/test-results/ci
@@ -231,6 +239,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
+          overwrite: true
           name: ci-summary
           path: |
             patmail-extension/test-results/ci/summary.json
