@@ -159,10 +159,13 @@ def user_env_value(name: str) -> str:
 
 def pull_sme_customers() -> None:
     """设了 DB_PWD 就每次启动前拉一份中小客户名单快照；没设或失败就沿用现有文件。"""
-    script = EXTENSION / "scripts" / "pull-sme-customers.py"
+    script = EXTENSION / "scripts" / "data" / "pull-sme-customers.py"
     stored = os.environ.get("DB_PWD") or user_env_value("DB_PWD")
-    if not script.is_file() or not stored:
+    if not stored:
         print("没有设置 DB_PWD，跳过中小客户名单快照拉取，编译沿用现有快照文件。")
+        return
+    if not script.is_file():
+        print(f"找不到中小客户快照脚本：{script}。编译沿用现有快照文件。")
         return
     print("拉取中小客户名单快照...")
     env = tool_env()

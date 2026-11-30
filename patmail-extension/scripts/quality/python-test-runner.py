@@ -35,7 +35,16 @@ class StructuredResult(unittest.TextTestResult):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.cases: list[dict[str, str]] = []
-        self.unexpected_successes: list[str] = []
+        self.whole_test_skips = 0
+        self.active_test: unittest.TestCase | None = None
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        super().startTest(test)
+        self.active_test = test
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        super().stopTest(test)
+        self.active_test = None
 
     def addSuccess(self, test: unittest.TestCase) -> None:
         super().addSuccess(test)
@@ -51,7 +60,15 @@ class StructuredResult(unittest.TextTestResult):
 
     def addSkip(self, test: unittest.TestCase, reason: str) -> None:
         super().addSkip(test, reason)
+        if test is self.active_test:
+            self.whole_test_skips += 1
         self.cases.append({"name": str(test), "status": "skipped", "reason": reason})
+
+    def addSubTest(self, test: unittest.TestCase, subtest: unittest.TestCase, err: Any) -> None:
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            status = "failed" if issubclass(err[0], test.failureException) else "error"
+            self.cases.append({"name": str(subtest), "status": status})
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
         super().addExpectedFailure(test, err)
@@ -60,7 +77,6 @@ class StructuredResult(unittest.TextTestResult):
     def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
         super().addUnexpectedSuccess(test)
         self.cases.append({"name": str(test), "status": "unexpected_success"})
-        self.unexpected_successes.append(str(test))
 
 
 def main() -> int:
@@ -96,30 +112,28 @@ def main() -> int:
         print(f"测试发现异常：{exc}", file=sys.stderr)
         return 1
     discovery_errors = list(loader.errors)
+    discovered = suite.countTestCases()
 
     runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=StructuredResult, verbosity=1)
     result: StructuredResult = runner.run(suite)
 
-    executed = result.testsRun
+    executed = result.testsRun - result.whole_test_skips
     passed = sum(1 for c in result.cases if c["status"] == "passed")
-    failed = sum(1 for c in result.cases if c["status"] == "failed")
-    errors = sum(1 for c in result.cases if c["status"] == "error")
-    skipped = sum(1 for c in result.cases if c["status"] == "skipped")
-    expected_failures = sum(1 for c in result.cases if c["status"] == "expected_failure")
-    unexpected = len(result.unexpected_successes)
+    failed = len(result.failures)
+    errors = len(result.errors)
+    skipped = len(result.skipped)
+    expected_failures = len(result.expectedFailures)
+    unexpected = len(result.unexpectedSuccesses)
 
     problems: list[str] = []
     if discovery_errors:
         problems.append(f"测试发现存在收集错误：{discovery_errors}")
-    if executed == 0 or len(result.cases) == 0:
+    if discovered == 0 or executed == 0:
         problems.append("发现/执行的测试数量为 0，不得放行")
-    non_skipped = executed - skipped
-    if executed > 0 and non_skipped <= 0:
-        problems.append("全部测试被跳过，等价于零执行，不得放行")
     if failed + errors > 0:
         problems.append(f"存在 {failed} 失败 / {errors} 错误")
     if unexpected > 0:
-        problems.append(f"存在 {unexpected} 个 unexpected success（预期失败却通过，按失败处理）：{result.unexpected_successes}")
+        problems.append(f"存在 {unexpected} 个 unexpected success（预期失败却通过，按失败处理）：{result.unexpectedSuccesses}")
 
     if args.baseline:
         baseline_path = Path(args.baseline)
@@ -134,15 +148,13 @@ def main() -> int:
                 min_tests = baseline.get("minTests")
                 if not isinstance(min_tests, int) or min_tests <= 0:
                     problems.append("测试基线缺少合法 minTests")
-                elif len(result.cases) < min_tests:
-                    problems.append(
-                        f"测试数量 {len(result.cases)} 低于下限 {min_tests}（测试范围意外缩减；调整需显式更新 {baseline_path}）"
-                    )
+                elif discovered < min_tests:
+                    problems.append(f"测试数量 {discovered} 低于下限 {min_tests}（测试范围意外缩减；调整需显式更新 {baseline_path}）")
 
     finished_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
     report.update(
         {
-            "discoveredTests": len(result.cases) + len(discovery_errors),
+            "discoveredTests": discovered,
             "executedTests": executed,
             "passedTests": passed,
             "failedTests": failed,
