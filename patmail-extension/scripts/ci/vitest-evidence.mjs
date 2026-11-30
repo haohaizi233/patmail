@@ -78,7 +78,15 @@ if (args.includes('--shard')) {
     finishedAt: new Date().toISOString(),
     tool: 'vitest-evidence',
     command: `vitest-evidence --shard --index=${index} --total=${total}`,
-    scope: { shardIndex: index, shardTotal: total, executedTests: executed, testFiles: testResults.length },
+    // P1-06：测试类证据必须证明实际执行。json 报告的 assertionResults 即「发现即执行」
+    // 的断言集（vitest run 不存在只发现不执行的用例），两者相等。
+    scope: {
+      shardIndex: index,
+      shardTotal: total,
+      discoveredTests: executed,
+      executedTests: executed,
+      testFiles: testResults.length,
+    },
   })
   console.log(
     `分片 ${index}/${total} 证据已写入：${executed} 断言 / ${testResults.length} 文件（${record.identity.commitSha.slice(0, 12)}）`,
@@ -173,6 +181,7 @@ if (args.includes('--merged')) {
     scope: {
       shardIndexes: shards.map(s => s.index).sort(),
       shardTotal: total,
+      discoveredTests: assertionCount,
       executedTests: assertionCount,
       testFiles: fullJson.testResults.length,
     },

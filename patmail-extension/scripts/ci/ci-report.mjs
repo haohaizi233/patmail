@@ -95,7 +95,13 @@ const ciRead = relativePath => {
 // ---- 证据选择与校验（P0-01）----
 // 门禁进程自身的身份即「期望身份」：本地执行 → local 身份；GitHub Actions → Run/Attempt/Commit。
 const evidenceContext = buildEvidenceContext()
-const collection = existsSync(namespacedRoot) ? collectEvidence(namespacedRoot) : collectEvidence(resultsDir)
+// 命名空间布局的判定标准是「reports/ 下存在 report-* 命名空间」，不是目录本身存在——
+// 其他步骤会往 test-results/reports/ 写无关产物（如 E2E 面板截图），若按目录存在判定，
+// 会在空命名空间模式下收集不到任何证据，导致全部检查 NOT RUN。
+const hasReportNamespaces =
+  existsSync(namespacedRoot) &&
+  readdirSync(namespacedRoot, { withFileTypes: true }).some(e => e.isDirectory() && e.name.startsWith('report-'))
+const collection = hasReportNamespaces ? collectEvidence(namespacedRoot) : collectEvidence(resultsDir)
 
 // checkId → 允许产生证据的 job 实例（当前 profile 的 authority）。本地执行没有 GitHub Job
 // 概念，authority 放宽为任意实例（身份校验仍强制 local 身份，不得冒充 CI 报告）。
