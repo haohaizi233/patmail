@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
 import { createDefaultNoticeDownloadQuery, createDefaultNoticeImportQuery } from '../../../src/api/notice-params'
 import type { NoticeInitData } from '../../../src/api/notice-types'
@@ -161,6 +161,39 @@ describe('pct-notice-excel', () => {
 })
 
 describe('pct-notice-runner', () => {
+  it('retries only the timed-out replay page and resumes a fenced write in the same run', async () => {
+    vi.useFakeTimers()
+    try {
+      const calls: string[] = []
+      const bridge: MessageBridge = { request: async message => {
+        if (message.type === MessageType.SearchNotice && message.payload.tab === 'replay') {
+          const { pageIndex } = message.payload.query
+          calls.push(`page:${pageIndex}`)
+          if (calls.length === 2) return { type: MessageType.Error, payload: { message: '扩展后台没有在时限内返回。' } }
+          const rows = pageIndex === 1 ? Array.from({ length: 200 }, (_, i) => ({ fid: String(i), fawenxlh: String(i) }))
+            : [{ fid: '200', fawenxlh: '200' }]
+          return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: { tab: 'replay', rows, total: 201, pageIndex, pageSize: 200 } } }
+        }
+        if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') throw new Error('Unexpected operation')
+        calls.push(`write:${message.payload.fids?.[0]}`)
+        if (calls.length === 4) return { type: MessageType.Error, payload: { message: '上次工作流写入结果未确认，已拦截重复执行。请先到 EASY 核对。' } }
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '' } } }
+      } }
+      const run = runSystemParallelPipeline({
+        mode: 'sme', bridge, accounts: [{ key: 'a', label: 'a', smeId: 'a' }], initData: null,
+        replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' },
+        downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+        resumeProgress: { ...createInitialSystemPipelineProgress('sme'), step4Status: 'done' },
+        prepareOnly: true, onProgress: () => undefined, walOwner: { runId: 'run', origin: 'origin', operatorId: 'owner' }
+      })
+      const done = expect(run).resolves.toMatchObject({ step5Status: 'done', analyzedReplayCount: 201 })
+      await vi.runAllTimersAsync()
+      await done
+      expect(calls).toEqual(['page:1', 'page:2', 'page:2', 'write:0', 'write:0', 'write:50', 'write:100', 'write:150', 'write:200'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('waits for a busy queue before retrying, then verifies accepted work before importing', async () => {
     const calls: string[] = []
     let submissions = 0
@@ -213,6 +246,50 @@ describe('pct-notice-runner', () => {
     expect(calls).toEqual(['import', 'import'])
     expect(outcome).toMatchObject({ deletedPctCount: 1, analyzedReplayCount: 236, step6Status: 'done' })
     expect(outcome.logs).toContain('旧阶段已完成')
+  })
+
+  it.each([false, true])('finishes replay batches and isolates held receipts when enabled (%s)', async isolate => {
+    const progress = vi.fn()
+    const onReplayHold = vi.fn()
+    const batches: number[] = []
+    const rows = Array.from({ length: 51 }, (_, index) => ({
+      fid: String(index), fawenxlh: String(index), cnApplicationnumber: `PCT/CN/TEST${index}`
+    }))
+    const pendingReplayIds = rows.slice(0, 14).map(row => row.fid)
+    const run = runSystemParallelPipeline({
+      mode: 'large', accounts: [{ key: 'a', label: 'a', largeId: 'a' }], initData: null,
+      replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' },
+      downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done' },
+      onProgress: progress,
+      ...(isolate ? { prepareOnly: true, onReplayHold } : {}),
+      bridge: { request: async message => {
+        if (message.type === MessageType.SearchNotice && message.payload.tab === 'replay') {
+          return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+            tab: 'replay', rows, total: rows.length, pageIndex: 1, pageSize: 200
+          } } }
+        }
+        if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') {
+          throw new Error('Import must wait for the remaining receipts')
+        }
+        batches.push(message.payload.fids?.length ?? 0)
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+          ok: true, message: '', pendingReplayCount: 14, pendingReplayIds, skippedReplayCount: batches.length === 1 ? 14 : 0
+        } } }
+      } }
+    })
+    if (isolate) {
+      await expect(run).resolves.toMatchObject({ step5Status: 'paused' })
+      expect(onReplayHold).toHaveBeenCalledExactlyOnceWith(rows.slice(0, 14).map(row => ({
+        fid: row.fid, serial: row.fawenxlh, applications: [row.cnApplicationnumber]
+      })))
+    } else {
+      await expect(run).rejects.toThrow('仍有 14 条缺少回执')
+    }
+    expect(batches).toEqual([50, 1])
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({
+      step5Status: 'paused', analyzedReplayCount: 37, step6Status: 'idle'
+    }))
   })
 
   it('merges CPC accounts by label and adapts import dictionary GUIDs', () => {

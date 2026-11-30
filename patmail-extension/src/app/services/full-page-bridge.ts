@@ -3,8 +3,13 @@ import type { CustomerMode } from '../../settings/customer-mode'
 import { fileSearchTimeoutMs } from '../../api/file-search-params'
 import { sendToBackground } from '../../utils/runtime'
 import { waitForDownloadJob } from '../../utils/download-job'
+import { PCT_NOTICE_WRITE_TIMEOUT_MS } from '../../shared/pct-notice-run'
 
-function forwardTimeoutMs(message: ContentRequest): number {
+function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number {
+  if (workflowId === 'pct-notice' && message.type === MessageType.NoticeAction && message.pctRun &&
+      (message.payload.action === 'deleteDownloadOa' || message.payload.action === 'downloadTzsList')) {
+    return PCT_NOTICE_WRITE_TIMEOUT_MS
+  }
   const lookupFlow = message.type === MessageType.LookupIcFlow
   const contactExport = message.type === MessageType.ExportCaseContacts
   // 提交一封信要串完建单、联系人、保存和提交流程，并成几件的信更长。原站高峰期 30 秒不够，放宽到 3 分钟。
@@ -51,7 +56,7 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
           type: MessageType.Workspace,
           payload: { action: 'forward', message, ...(targetMode ? { targetMode } : {}), ...(workflowId ? { workflowId } : {}) }
         },
-        forwardTimeoutMs(message)
+        forwardTimeoutMs(message, workflowId)
       )
       const feeSubmit = message.type === MessageType.SubmitFeeReduceFiling
       if (response?.type === MessageType.Error) return feeSubmit

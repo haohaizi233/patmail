@@ -1,5 +1,6 @@
 import type { NoticeRow } from '../api/notice-types'
 import type { CustomerMode } from '../settings/customer-mode'
+import type { PctReplayHold } from '../shared/pct-notice-run'
 import { replayImportStatus, type MergedReplayCheckRecord, type ReplayCheckRecord } from './pct-notice-excel'
 
 interface NoticeIdentity {
@@ -28,6 +29,39 @@ export interface PctImportClaim {
 function normalized(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number'
     ? String(value).normalize('NFKC').trim().toUpperCase() : ''
+}
+
+export function replayHoldIdentity(row: NoticeRow): PctReplayHold | undefined {
+  const fid = typeof row.fid === 'string' ? row.fid.trim() : ''
+  const serial = normalized(row.fawenxlh || row.FaWenXLH)
+  const applications = [...new Set([row.cnApplicationnumber, row.internationalApplicationnumber, row.ShenQingH,
+    row.cn_applicationnumber].map(value => normalized(value).replace(/\s+/g, '')).filter(Boolean))]
+  return fid && serial && applications.length ? { fid, serial, applications } : undefined
+}
+
+export function enrichReplayHolds(holds: readonly PctReplayHold[], records: readonly ReplayCheckRecord[]): PctReplayHold[] {
+  const applications = new Map<string, Set<string>>()
+  for (const hold of holds) {
+    const known = applications.get(hold.serial) ?? new Set<string>()
+    for (const app of hold.applications) known.add(app)
+    applications.set(hold.serial, known)
+  }
+  for (const row of records) {
+    const app = normalized(row.applyNo).replace(/\s+/g, '')
+    if (app) applications.get(normalized(row.fawenxlh))?.add(app)
+  }
+  return holds.map(hold => ({ ...hold, applications: [...(applications.get(hold.serial) ?? hold.applications)] }))
+}
+
+export function filterPctEntriesForReplayHolds(entries: readonly PctImportEntry[], holds: readonly PctReplayHold[]): PctImportEntry[] {
+  if (!holds.length) return [...entries]
+  const blockedSerials = new Set(holds.map(hold => hold.serial))
+  const blockedApplications = new Set(holds.flatMap(hold => hold.applications))
+  return entries.filter(entry => entry.serial && !blockedSerials.has(entry.serial) && entry.fallbacks.length > 0 &&
+    entry.fallbacks.every(fallback => {
+      const parts: unknown = JSON.parse(fallback)
+      return Array.isArray(parts) && typeof parts[0] === 'string' && Boolean(parts[0]) && !blockedApplications.has(parts[0])
+    }))
 }
 
 function identity(serial: unknown, application: unknown, name: unknown, date: unknown): NoticeIdentity {

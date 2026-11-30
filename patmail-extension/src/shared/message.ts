@@ -1,6 +1,6 @@
 import { isFileMailConfig, type FileMailConfig } from '../customer/file-mail-config'
 import type { PageInfo, PageSnapshot } from './types'
-import type { PctNoticeWriteTag } from './pct-notice-run'
+import { isPctReplayHold, type PctNoticeWriteTag } from './pct-notice-run'
 import { isPageInfo, isPageSnapshot, isRecord } from './guards'
 import { isEasyOrigin } from '../api/config'
 import { isCustomerMode, type CustomerMode } from '../settings/customer-mode'
@@ -1102,7 +1102,9 @@ export function isMessage(value: unknown): value is AppMessage {
         isRecord(value.pctRun) && typeof value.pctRun.runId === 'string' && isQueryGuid(value.pctRun.runId) &&
         typeof value.pctRun.origin === 'string' && isEasyOrigin(value.pctRun.origin) &&
         typeof value.pctRun.operatorId === 'string' && isQueryGuid(value.pctRun.operatorId) &&
-        (value.pctRun.importRound === undefined || value.pctRun.importRound === 1 || value.pctRun.importRound === 2)
+        (value.pctRun.importRound === undefined || value.pctRun.importRound === 1 || value.pctRun.importRound === 2) &&
+        (value.pctRun.replayIdentities === undefined || Array.isArray(value.pctRun.replayIdentities) &&
+          value.pctRun.replayIdentities.length <= 50 && value.pctRun.replayIdentities.every(isPctReplayHold))
       ))
     case MessageType.ExportNotice:
       return isNoticeExportRequest(value.payload)

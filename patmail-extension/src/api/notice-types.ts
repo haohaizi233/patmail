@@ -1,3 +1,5 @@
+import type { PctReplayHold } from '../shared/pct-notice-run'
+
 export type NoticeTabId =
   | 'import'
   | 'download'
@@ -205,7 +207,7 @@ export interface NoticeUploadProcessDetailRow {
 
 export type NoticeActionRequest =
   | { action: 'refreshCounts' }
-  | { action: 'checkReplayAnalysis'; fids?: string[] }
+  | { action: 'checkReplayAnalysis'; fids?: string[]; receiptsOnly?: true }
   | { action: 'importCheck'; oaIds: string[] }
   | { action: 'importNotice'; oaIds: string[]; mailSales?: 'N' | 'Y'; checkName?: boolean }
   | { action: 'importCloseCase'; oaIds: string[] }
@@ -315,7 +317,12 @@ export interface NoticeActionResult {
   checkWarnings?: string[]
   isErrorFee?: boolean
   statusRows?: Record<string, unknown>[]
-  replayAnalysis?: 'busy' | 'idle' | 'pending'
+  replayAnalysis?: 'busy' | 'idle' | 'pending' | 'unknown'
+  replayQueueIdle?: true
+  pendingReplayCount?: number
+  pendingReplayIds?: string[]
+  pendingReplayIdentities?: PctReplayHold[]
+  skippedReplayCount?: number
   uploadProcessRows?: NoticeUploadProcessRow[]
   uploadProcessTotal?: number
   uploadProcessDetailRows?: NoticeUploadProcessDetailRow[]

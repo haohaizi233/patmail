@@ -3,10 +3,19 @@ import { isRecord } from './guards'
 export const NOTICE_STATUS_CHANNEL = 'patmail-notice-status'
 
 export function replayRowsComplete(ids: readonly string[], rows: unknown): boolean {
-  if (!Array.isArray(rows)) return false
-  const completed = new Set(rows.flatMap(row => isRecord(row) && typeof row.fid === 'string' &&
-    typeof row.status === 'string' && /^(?:finish|success)$/i.test(row.status.trim()) ? [row.fid.trim()] : []))
-  return ids.length > 0 && ids.every(id => completed.has(id.trim()))
+  return ids.length > 0 && successfulReplayIds(ids, rows).length === ids.length
+}
+
+export function successfulReplayIds(ids: readonly string[], rows: unknown): string[] {
+  if (!Array.isArray(rows)) return []
+  const results = new Map<string, boolean>()
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.fid !== 'string') continue
+    const id = row.fid.trim()
+    const success = typeof row.status === 'string' && /^(?:finish|success)$/i.test(row.status.trim())
+    results.set(id, results.get(id) !== false && success)
+  }
+  return ids.map(id => id.trim()).filter(id => results.get(id) === true)
 }
 
 export type NoticeTaskPhase =

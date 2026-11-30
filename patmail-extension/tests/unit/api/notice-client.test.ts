@@ -42,6 +42,52 @@ it('labels an empty delete receipt as unconfirmed and preserves explicit busines
   })
 })
 
+it('keeps a replay batch pending until every requested row has a successful receipt', async () => {
+  let rows = [{ fid: 'a', status: 'finish' }]
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', { fetcher: async (_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected URL-encoded request body')
+      const call = new URLSearchParams(init.body).get('Call')
+      return new Response(JSON.stringify(call === 'GetReaplyTzsStatus'
+        ? { rows, ...(rows.length < 2 ? { ClientInfo: { Status: true, IsLogin: true, Result: false } } : {}) }
+        : { ClientInfo: { Status: true, IsLogin: true, Result: true } }))
+    } }),
+    confirmAccountRead: () => Promise.resolve(true),
+    expireSession: () => undefined, isWriteOpen: () => true, sleep: () => Promise.resolve()
+  })
+  const action = { action: 'downloadTzsList' as const, account: '44287', fids: ['a', 'b'], xlh: ['01', '02'], isReplay: true }
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({
+    ok: true, data: { replayAnalysis: 'pending', replayQueueIdle: true }
+  })
+  rows = [...rows, { fid: 'b', status: 'success' }]
+  await expect(client.executeNoticeAction(action)).resolves.toMatchObject({ ok: true, data: { ok: true, statusRows: rows } })
+  await expect(client.executeNoticeAction({ action: 'checkReplayAnalysis', fids: action.fids }))
+    .resolves.toMatchObject({ ok: true, data: { replayAnalysis: 'idle', statusRows: rows } })
+})
+
+it('reads exact replay receipts even when queue status is busy or unavailable', async () => {
+  let busy = true
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', { fetcher: async (_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected URL-encoded form')
+      const call = new URLSearchParams(init.body).get('Call')
+      if (call === 'ProcessTzsListStatus') return busy ? new Response(JSON.stringify({
+        ClientInfo: { Status: true, IsLogin: true, Result: false, Message: '通知书处理中，请稍等' }
+      })) : new Response('', { status: 503 })
+      return new Response(JSON.stringify({ rows: [{ fid: 'a', status: 'finish' }] }))
+    } }),
+    confirmAccountRead: () => Promise.resolve(true), expireSession: () => undefined, isWriteOpen: () => false
+  })
+  const request = { action: 'checkReplayAnalysis' as const, fids: ['a'] }
+  await expect(client.executeNoticeAction(request)).resolves.toMatchObject({ ok: true, data: {
+    replayAnalysis: 'busy', statusRows: [{ fid: 'a', status: 'finish' }]
+  } })
+  busy = false
+  await expect(client.executeNoticeAction(request)).resolves.toMatchObject({ ok: true, data: {
+    replayAnalysis: 'unknown', statusRows: [{ fid: 'a', status: 'finish' }]
+  } })
+})
+
 it('distinguishes a replay submission refused by the queue from an accepted batch still processing', async () => {
   let submits = 0
   let polls = 0
@@ -625,7 +671,10 @@ describe('NoticeClient concurrency and slow count separation', () => {
           if (call === 'ProcessTzsListStatus') {
             return Promise.resolve({ ok: true, data: { ClientInfo: { Result: true, Message: '通知书分析下载完成。' } } })
           }
-          return Promise.resolve({ ok: true, data: { ClientInfo: { Result: true, Message: '状态已更新' } } })
+          return Promise.resolve({ ok: true, data: {
+            ClientInfo: { IsLogin: true, Status: true, Result: true, Message: '状态已更新' },
+            rows: [{ fid: 'fid-1', status: 'finish' }, { fid: 'fid-2', status: 'success' }]
+          } })
         }
       } as unknown as Deps['transport'],
       confirmAccountRead: () => Promise.resolve(true),

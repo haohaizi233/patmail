@@ -28,7 +28,7 @@ import type {
 } from './notice-types'
 import { apiError, type ApiResult } from './types'
 import { newUuid } from '../utils/uuid'
-import type { NoticeTaskAction, NoticeTaskStatusEvent } from '../shared/notice-status'
+import { replayRowsComplete, type NoticeTaskAction, type NoticeTaskStatusEvent } from '../shared/notice-status'
 
 export interface NoticeClientDeps {
   transport: EasyTransport
@@ -46,6 +46,16 @@ function str(value: unknown): string {
 
 function isReplayQueueBusy(message: string): boolean {
   return /^通知书后台解析中[，,]\s*请稍后重试[。！!]?$/u.test(message)
+}
+
+function replayStatusRows(raw: unknown): Record<string, unknown>[] | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.rows)) return undefined
+  if (raw.ClientInfo !== undefined) {
+    const info = readClientInfo(raw.ClientInfo)
+    // EASY can return Result=false with successful receipts for part of a batch.
+    if (!info.ok || info.data.IsLogin === false || info.data.Status === false) return undefined
+  }
+  return raw.rows.filter(isRecord)
 }
 
 function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
@@ -512,28 +522,37 @@ export class NoticeClient {
           fids.some(id => typeof id !== 'string' || !id.trim() || id.includes(';')))) {
         return apiError('INVALID_QUERY', '二次分析核对目标无效。')
       }
-      const queue = await this.deps.transport.post('noticeProcessTzsListStatus', new URLSearchParams({ Call: 'ProcessTzsListStatus' }))
-      if (!queue.ok) return queue
-      const info = readClientInfo(isRecord(queue.data) ? queue.data.ClientInfo : null)
+      if (request.receiptsOnly && !fids?.length) return apiError('INVALID_QUERY', '逐条核验需要指定目标。')
+      const [queue, detail] = await Promise.all([
+        request.receiptsOnly ? undefined : this.deps.transport.post('noticeProcessTzsListStatus',
+          new URLSearchParams({ Call: 'ProcessTzsListStatus' })),
+        fids?.length ? this.deps.transport.post('noticeReplayTzsStatus',
+          new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: fids.join(';') })) : undefined
+      ])
+      const info = readClientInfo(queue?.ok && isRecord(queue.data) ? queue.data.ClientInfo : null)
       if (info.ok && info.data.IsLogin === false) {
         this.deps.expireSession()
         return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
       }
+      if (detail?.ok && isSessionExpiredPayload(detail.data)) {
+        this.deps.expireSession()
+        return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
+      }
+      if (queue && !queue.ok && queue.error.code === 'SESSION_EXPIRED') return queue
+      if (detail && !detail.ok && detail.error.code === 'SESSION_EXPIRED') return detail
       const message = info.ok ? str(info.data.Message) : ''
-      if (info.ok && /请稍等|处理中|下载中|解析中/.test(message)) {
-        return { ok: true, data: { ok: true, message, replayAnalysis: 'busy' } }
+      const replayAnalysis = /请稍等|处理中|下载中|解析中/.test(message) ? 'busy'
+        : info.ok && info.data.Status === true && info.data.Result === true ? 'idle' : 'unknown'
+      const statusRows = detail?.ok ? replayStatusRows(detail.data) : undefined
+      if (statusRows) {
+        return { ok: true, data: { ok: true, message: '已回查二次分析逐条状态。', replayAnalysis, statusRows } }
       }
-      if (!info.ok || info.data.Status !== true || info.data.Result !== true) {
-        return apiError('FLOW_STATUS_UNVERIFIED', message || 'EASY 未确认二次分析队列状态。')
+      if (replayAnalysis === 'busy' || !fids?.length && replayAnalysis === 'idle') {
+        return { ok: true, data: { ok: true, message: message || '已核对二次分析队列。', replayAnalysis } }
       }
-      if (!fids?.length) return { ok: true, data: { ok: true, message: '二次分析队列已空闲。', replayAnalysis: 'idle' } }
-      const detail = await this.deps.transport.post('noticeReplayTzsStatus', new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: fids.join(';') }))
-      if (!detail.ok) return detail
-      if (!isRecord(detail.data) || !isRecord(detail.data.ClientInfo) || detail.data.ClientInfo.Status !== true ||
-          detail.data.ClientInfo.IsLogin === false || !Array.isArray(detail.data.rows)) {
-        return apiError('FLOW_STATUS_UNVERIFIED', 'EASY 未返回可核验的二次分析逐条回执。')
-      }
-      return { ok: true, data: { ok: true, message: '已回查二次分析状态。', replayAnalysis: 'idle', statusRows: detail.data.rows.filter(isRecord) } }
+      if (detail && !detail.ok) return detail
+      if (queue && !queue.ok) return queue
+      return apiError('FLOW_STATUS_UNVERIFIED', message || 'EASY 未返回可核验的二次分析状态。')
     }
 
     if (request.action === 'getCpcTzsUser') {
@@ -1055,11 +1074,17 @@ export class NoticeClient {
             'noticeReplayTzsStatus',
             new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: joinIds(request.fids ?? []) })
           )
-          if (replayStatus.ok && isRecord(replayStatus.data) && Array.isArray(replayStatus.data.rows)) {
-            polled.statusRows = replayStatus.data.rows.filter(isRecord)
+          const statusRows = replayStatus.ok ? replayStatusRows(replayStatus.data) : undefined
+          if (statusRows) {
+            polled.statusRows = statusRows
+            if (taskRes.data.terminalPhase === 'done') polled.replayQueueIdle = true
+          }
+          if (!replayRowsComplete(request.fids ?? [], polled.statusRows)) {
+            polled.replayAnalysis = 'pending'
+            polled.message = 'EASY 已受理，本批还有通知书缺少成功回执。'
           }
           emitTaskStatus('downloadTzsList', {
-            phase: taskRes.data.terminalPhase === 'background' ? 'background' : 'done',
+            phase: polled.replayAnalysis === 'pending' ? 'background' : 'done',
             call: 'GetReaplyTzsStatus',
             serverMessage: polled.message
           })
