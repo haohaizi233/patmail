@@ -404,11 +404,18 @@ function isPatMailAppTarget(target, knownExtensionIds = new Set([DEFAULT_PATMAIL
   }
 }
 
+const EASY_OBSERVER_ORIGINS = new Set([
+  'http://183.36.43.66:88',
+  'http://183.36.43.44:88',
+  'http://d.hiseeip.com:88',
+  'http://z.hiseeip.com:88',
+])
+
 function isEasyTarget(target) {
   if (!target || (target.type && target.type !== 'page') || typeof target.url !== 'string') return false
   try {
     const url = new URL(target.url)
-    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname === '183.36.43.66'
+    return EASY_OBSERVER_ORIGINS.has(url.origin) && !url.username && !url.password
   } catch {
     return false
   }
