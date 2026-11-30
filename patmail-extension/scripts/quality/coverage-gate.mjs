@@ -15,7 +15,7 @@
  *   - 分母防缩：任何模块的语句/分支总数低于基线视为覆盖范围缩水（即使 pct 上升也失败）；
  *     基线 modules 之外的"新文件"必须显式 --update 收录，不允许静默纳入。
  *   - 基线完整性：schemaVersion 3 + platforms 段 + integrity 校验（同棘轮模式）；
- *     --update 只收紧当前平台段（pct 不升、分母不减），扩面需要直接编辑基线走审查。
+ *     --update 只收紧当前平台段（pct 不降、分母不减），可显式收录新增模块。
  *
  * 与 Vitest 覆盖率完全独立：数据来自 coverage.py 的 coverage-summary.json。
  * 基线缺失 / 报告缺失 / 分母为 0 / 结构损坏一律失败，绝不自动重建。
@@ -58,6 +58,16 @@ if (!total || typeof total !== 'object') {
   process.exit(2)
 }
 const round2 = n => Number(Number(n ?? 0).toFixed(2))
+const metrics = ['lines', 'branches', 'combined']
+const platformIntegrity = platforms => createHash('sha256').update(JSON.stringify(platforms)).digest('hex')
+
+function verifyIntegrity(baseline) {
+  if (!baseline.platforms || typeof baseline.platforms !== 'object' ||
+      baseline.meta?.integrity !== platformIntegrity(baseline.platforms)) {
+    console.error('覆盖率基线 integrity 摘要不匹配或缺失，不得作为放行或重建依据。')
+    process.exit(2)
+  }
+}
 
 /** pct 与 covered/total 重算一致性（防伪造）。返回 null 表示结构不完整。 */
 const metric = (block, name) => {
@@ -66,15 +76,15 @@ const metric = (block, name) => {
   const denominator = m.total
   const numerator = m.covered
   if (
-    typeof denominator !== 'number' ||
-    typeof numerator !== 'number' ||
+    !Number.isSafeInteger(denominator) ||
+    !Number.isSafeInteger(numerator) ||
     denominator < 0 ||
     numerator < 0 ||
     numerator > denominator
   ) {
     return null
   }
-  const recomputed = denominator === 0 ? 0 : round2((numerator / denominator) * 100)
+  const recomputed = denominator === 0 ? (m.pct === 100 ? 100 : 0) : round2((numerator / denominator) * 100)
   return { pct: round2(m.pct), covered: numerator, total: denominator, recomputed }
 }
 const lines = metric(total, 'lines')
@@ -83,22 +93,32 @@ if (!lines || !branches) {
   console.error('覆盖率报告缺少结构完整的 lines/branches（pct + covered/total）指标。')
   process.exit(2)
 }
-const consistency = []
-for (const [name, m] of [
-  ['lines', lines],
-  ['branches', branches],
-]) {
-  if (Math.abs(m.pct - m.recomputed) > 0.01) {
-    consistency.push(`${name} pct=${m.pct}% 与 covered/total 重算 ${m.recomputed}% 不一致（数据被伪造或口径漂移）`)
-  }
-}
-if (consistency.length > 0) {
-  for (const line of consistency) console.error(`✗ 覆盖率计数一致性失败：${line}`)
-  process.exit(2)
-}
 if (lines.total === 0) {
   console.error('覆盖率分母为 0：生产模块没有被纳入统计，不能放行。')
   process.exit(1)
+}
+
+const consistency = []
+function checkedMetrics(block, label) {
+  const lines = metric(block, 'lines')
+  const branches = metric(block, 'branches')
+  if (!lines || !branches) {
+    consistency.push(`${label} 缺少结构完整的 lines/branches`)
+    return null
+  }
+  const combined = metric({ combined: {
+    pct: block.combined?.pct,
+    covered: lines.covered + branches.covered,
+    total: lines.total + branches.total,
+  } }, 'combined')
+  const values = { lines, branches, combined }
+  for (const [name, value] of Object.entries(values)) {
+    if (!value) consistency.push(`${label}.${name} 缺少有效指标`)
+    else if (Math.abs(value.pct - value.recomputed) > 0.01) {
+      consistency.push(`${label}.${name} pct=${value.pct}% 与 covered/total 重算 ${value.recomputed}% 不一致`)
+    }
+  }
+  return values
 }
 
 // 逐模块数据：coverage-summary.json 的 files 段（coverage.py JSON 的 files），路径归一化为 POSIX。
@@ -107,26 +127,24 @@ const moduleKey = path =>
     .split('\\')
     .join('/')
     .replace(/.*patmail-extension\//, 'patmail-extension/')
-const currentModules = {}
+const currentModules = Object.create(null)
 for (const [path, block] of Object.entries(summary.files ?? {})) {
-  const modLines = {
-    pct: round2(block.summary?.percent_statements_covered),
-    covered: block.summary?.covered_lines ?? 0,
-    total: block.summary?.num_statements ?? 0,
-  }
-  const modBranches = {
-    pct: round2(block.summary?.percent_branches_covered),
-    covered: block.summary?.covered_branches ?? 0,
-    total: block.summary?.num_branches ?? 0,
-  }
-  currentModules[moduleKey(path)] = {
-    lines: modLines,
-    branches: modBranches,
-    combined: { pct: round2(block.summary?.percent_covered) },
-  }
+  const key = moduleKey(path)
+  if (Object.hasOwn(currentModules, key)) consistency.push(`模块 ${key} 重复`)
+  const data = block?.summary
+  currentModules[key] = checkedMetrics({
+    lines: { pct: data?.percent_statements_covered, covered: data?.covered_lines, total: data?.num_statements },
+    branches: { pct: data?.percent_branches_covered, covered: data?.covered_branches, total: data?.num_branches },
+    combined: { pct: data?.percent_covered },
+  }, key)
 }
 if (Object.keys(currentModules).length === 0) {
   console.error('覆盖率报告 files 段为空：没有逐模块数据，不能放行。')
+  process.exit(2)
+}
+const currentTotal = checkedMetrics(total, 'total')
+if (consistency.length > 0) {
+  for (const line of consistency) console.error(`✗ 覆盖率计数一致性失败：${line}`)
   process.exit(2)
 }
 
@@ -134,7 +152,7 @@ if (Object.keys(currentModules).length === 0) {
 const currentSection = {
   generatedAt: new Date().toISOString(),
   scope: '生产桥接模块（coverage.py 分支覆盖率，含子进程采集合并），独立于 Vitest。',
-  total: { lines, branches, combined: { pct: round2(total.combined?.pct) } },
+  total: currentTotal,
   modules: currentModules,
 }
 
@@ -150,28 +168,34 @@ if (update) {
       process.exit(2)
     }
     if (previous.schemaVersion === SCHEMA_VERSION) {
-      previousPlatforms = previous.platforms ?? {}
+      verifyIntegrity(previous)
+      previousPlatforms = previous.platforms
     } else if (previous.schemaVersion !== undefined) {
       console.error(
         `覆盖率基线 schemaVersion=${previous.schemaVersion} 不受支持（当前 v${SCHEMA_VERSION}）；请人工迁移后重试。`,
       )
       process.exit(2)
     }
-    // --update 只收紧：当前平台段 pct 不得上升、分母不得缩小（否则就是放宽要求）。
+    // 持久化基线时不使用运行容差，避免连续重建逐步降低阈值。
     const previousSection = previousPlatforms[platform]
     const relaxations = []
-    const cmp = (now, before, label) => {
-      if (typeof before !== 'number') return
-      if (now > before + PCT_TOLERANCE) relaxations.push(`${label} ${before}% → ${now}%（放宽）`)
+    const compareBaseline = (now, before, label) => {
+      for (const metric of metrics) {
+        const old = before?.[metric]
+        if (Number.isFinite(old?.pct) && now[metric].pct < old.pct)
+          relaxations.push(`${label}.${metric} ${old.pct}% → ${now[metric].pct}%（阈值降低）`)
+        if (Number.isSafeInteger(old?.total) && now[metric].total < old.total)
+          relaxations.push(`${label}.${metric} 分母 ${old.total} → ${now[metric].total}（缩小）`)
+      }
     }
-    cmp(currentSection.total.lines.pct, previousSection?.total?.lines?.pct, 'total.lines')
-    cmp(currentSection.total.branches.pct, previousSection?.total?.branches?.pct, 'total.branches')
-    const prevDenom = previousSection?.total?.lines?.total
-    if (typeof prevDenom === 'number' && lines.total < prevDenom)
-      relaxations.push(`total 语句分母 ${prevDenom} → ${lines.total}（缩小）`)
+    compareBaseline(currentSection.total, previousSection?.total, 'total')
+    for (const [path, before] of Object.entries(previousSection?.modules ?? {})) {
+      if (!currentModules[path]) relaxations.push(`模块 ${path} 从覆盖率数据中消失`)
+      else compareBaseline(currentModules[path], before, path)
+    }
     if (relaxations.length > 0) {
       for (const line of relaxations) console.error(`✗ --update 拒绝放宽：${line}`)
-      console.error('覆盖率基线只允许收紧（pct 降低/分母扩大）；如需放宽请直接编辑基线文件并走 PR 审查。')
+      console.error('覆盖率基线只允许收紧（pct 不降、分母不减）。')
       process.exit(1)
     }
   }
@@ -179,9 +203,9 @@ if (update) {
   const doc = {
     schemaVersion: SCHEMA_VERSION,
     meta: {
-      note: 'Python 覆盖率防退化基线 v3（按平台分段）：每个平台段各自棘轮——全局+逐模块 pct 不得低于该段基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。--update 只收紧当前平台段（--platform=<id> 可离线为其他平台写段，其余段原样保留）。',
+      note: `Python 覆盖率防退化基线 v3（按平台分段）。运行门禁允许 ${PCT_TOLERANCE}pp 采集波动，覆盖范围不得缩小。--update 仅允许提高阈值或扩展覆盖范围。`,
       generatedAt: new Date().toISOString(),
-      integrity: createHash('sha256').update(JSON.stringify(platforms)).digest('hex'),
+      integrity: platformIntegrity(platforms),
     },
     platforms,
   }
@@ -209,15 +233,7 @@ if (baseline.schemaVersion !== SCHEMA_VERSION) {
   )
   process.exit(2)
 }
-if (baseline.meta?.integrity) {
-  const integrity = createHash('sha256')
-    .update(JSON.stringify(baseline.platforms ?? {}))
-    .digest('hex')
-  if (baseline.meta.integrity !== integrity) {
-    console.error('覆盖率基线 integrity 摘要不匹配（基线被手工修改未走重新生成），不得作为放行依据。')
-    process.exit(2)
-  }
-}
+verifyIntegrity(baseline)
 const section = baseline.platforms?.[platform]
 if (!section || typeof section !== 'object') {
   console.error(
@@ -244,6 +260,7 @@ const compare = (now, before, label) => {
 }
 compare(currentSection.total.lines, section.total?.lines, 'total.lines')
 compare(currentSection.total.branches, section.total?.branches, 'total.branches')
+compare(currentSection.total.combined, section.total?.combined, 'total.combined')
 
 // 逐模块防退化 + 分母防缩 + 新文件强制收录。
 const baselineModules = section.modules ?? {}
@@ -255,6 +272,7 @@ for (const [path, before] of Object.entries(baselineModules)) {
   }
   compare(now.lines, before.lines, `module ${path}.lines`)
   compare(now.branches, before.branches, `module ${path}.branches`)
+  compare(now.combined, before.combined, `module ${path}.combined`)
 }
 const added = Object.keys(currentModules).filter(path => !(path in baselineModules))
 if (added.length > 0) {

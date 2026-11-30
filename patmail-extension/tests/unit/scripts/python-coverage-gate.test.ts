@@ -149,7 +149,7 @@ describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
     expect(run().status).toBe(2)
     // 3) 恢复正常并新增一个未收录模块。
     writeSummary(MODULE, {
-      'patmail-extension/scripts/download/bridge/new-module.py': { summary: MODULE },
+      'patmail-extension/scripts/download/bridge/new-module.py': Object.values(summaryFor(MODULE).files)[0],
     })
     const added = run()
     expect(added.status).toBe(1)
@@ -159,18 +159,31 @@ describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
     expect(run().status).toBe(0)
   })
 
-  it('--update 只收紧：pct 上升的重建被拒绝', () => {
+  it('--update 拒绝用更低的覆盖率重建现有基线', () => {
     run('--update')
-    writeSummary({ covered: 900, statements: 932, branchesCovered: 340, branches: 372 })
+    writeSummary({ ...MODULE, covered: 823 })
     const result = run('--update')
     expect(result.status).toBe(1)
     expect(result.stderr).toMatch(/拒绝放宽/)
-    // 基线未被覆盖，门禁仍按旧基线判定（900/932 > 基线 → 放行，但基线没被偷偷抬高）。
-    expect(run().status).toBe(0)
     const baseline = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
       platforms: Record<string, { total: { lines: { pct: number } } }>
     }
-    expect(baseline.platforms[process.platform].total.lines.pct).toBeLessThan(97)
+    expect(baseline.platforms[process.platform].total.lines.pct).toBe(summaryFor(MODULE).total.lines.pct)
+    writeSummary({ ...MODULE, covered: 840 })
+    expect(run('--update').status).toBe(0)
+  })
+
+  it('重算整个报告和每个模块的综合覆盖率', () => {
+    run('--update')
+    const path = join(root, 'test-results/python/coverage-summary.json')
+    const summary = summaryFor(MODULE)
+    summary.total.combined.pct = 99
+    Object.values(summary.files)[0].summary.percent_covered = 99
+    writeFileSync(path, JSON.stringify(summary))
+    const result = run()
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('total.combined')
+    expect(result.stderr).toContain('stream-download-bridge.py.combined')
   })
 
   it('基线被手工篡改（integrity 不匹配）exit 2 拒绝放行', () => {
@@ -184,6 +197,7 @@ describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
     const result = run()
     expect(result.status).toBe(2)
     expect(result.stderr).toMatch(/integrity 摘要不匹配/)
+    expect(run('--update').status).toBe(2)
   })
 
   it('分母为 0 时拒绝放行（防止生产模块从分母消失）', () => {
@@ -237,8 +251,8 @@ describe('Python coverage gate v3（真实脚本 + 隔离目录）', () => {
       meta: { integrity: string }
     }
     expect(Object.keys(baseline.platforms).sort()).toEqual([host, other].sort())
-    // 3) 各段独立：宿主段 pct 上升被拒（只收紧针对当前段），other 段不受影响。
-    writeSummary({ covered: 930, statements: 932, branchesCovered: 371, branches: 372 })
+    // 3) 各段独立：宿主段 pct 下降被拒，other 段不受影响。
+    writeSummary({ ...MODULE, covered: 820 })
     expect(run('--update').status).toBe(1)
     const after = JSON.parse(readFileSync(join(root, 'ci/python/coverage-baseline.json'), 'utf8')) as {
       platforms: Record<string, { total: { lines: { pct: number } } }>

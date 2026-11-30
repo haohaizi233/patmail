@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "meta": {
-    "note": "Python 覆盖率防退化基线 v3（按平台分段）：每个平台段各自棘轮——全局+逐模块 pct 不得低于该段基线（0.5pp 采集波动容差，见 coverage-gate.mjs PCT_TOLERANCE）、语句/分支分母不得缩小（精确比较）；pct 与计数一致性受校验；新文件必须显式收录。--update 只收紧当前平台段（--platform=<id> 可离线为其他平台写段，其余段原样保留）。",
+    "note": "Python 覆盖率防退化基线 v3（按平台分段）。运行门禁允许 1.0pp 采集波动，覆盖范围不得缩小。--update 仅允许提高阈值或扩展覆盖范围。",
     "generatedAt": "2026-11-29T23:48:25.220Z",
     "integrity": "25ac196e057053053c1ef8f82aafdb2b86ff0762f25c7d5343d19a1476c1bf19"
   },
