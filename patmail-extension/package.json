@@ -79,7 +79,7 @@
     "saxes": "6.0.0",
     "sql.js": "^1.16.0",
     "three": "^0.187.0",
-    "vue": "^3.5.45"
+    "vue": "^3.5.46"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
