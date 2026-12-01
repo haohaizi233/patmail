@@ -42,6 +42,20 @@ it('labels an empty delete receipt as unconfirmed and preserves explicit busines
   })
 })
 
+it('requires the original site to explicitly confirm a notice rematch', async () => {
+  const payloads = [{}, { ClientInfo: { Result: false } }, { ClientInfo: { Result: true } }]
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', {
+      fetcher: async () => new Response(JSON.stringify(payloads.shift()))
+    }),
+    confirmAccountRead: () => Promise.resolve(true), expireSession: () => undefined, isWriteOpen: () => true
+  })
+  const request = { action: 'reMatchNotice' as const, oaIds: ['oa'] }
+  await expect(client.executeNoticeAction(request)).resolves.toMatchObject({ ok: false, error: { code: 'FLOW_STATUS_UNVERIFIED' } })
+  await expect(client.executeNoticeAction(request)).resolves.toMatchObject({ ok: true, data: { ok: false } })
+  await expect(client.executeNoticeAction(request)).resolves.toMatchObject({ ok: true, data: { ok: true } })
+})
+
 it('keeps a replay batch pending until every requested row has a successful receipt', async () => {
   let rows = [{ fid: 'a', status: 'finish' }]
   const client = new NoticeClient({

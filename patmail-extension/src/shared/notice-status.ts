@@ -18,6 +18,18 @@ export function successfulReplayIds(ids: readonly string[], rows: unknown): stri
   return ids.map(id => id.trim()).filter(id => results.get(id) === true)
 }
 
+/** Explicit terminal failures are receipts too; keep them distinct from missing or still-running rows. */
+export function failedReplayIds(ids: readonly string[], rows: unknown): string[] {
+  if (!Array.isArray(rows)) return []
+  const failures = new Set<string>()
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.fid !== 'string' || typeof row.status !== 'string') continue
+    if (/^(?:fail|failed|failure|error)$/i.test(row.status.trim())) failures.add(row.fid.trim())
+  }
+  const successful = new Set(successfulReplayIds(ids, rows))
+  return ids.map(id => id.trim()).filter(id => failures.has(id) && !successful.has(id))
+}
+
 export type NoticeTaskPhase =
   | 'checking_login'
   | 'submitting'

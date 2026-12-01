@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
-import { createDefaultNoticeDownloadQuery, createDefaultNoticeImportQuery } from '../../../src/api/notice-params'
+import { createDefaultNoticeDownloadQuery, createDefaultNoticeImportQuery, createDefaultNoticeReplayQuery } from '../../../src/api/notice-params'
 import type { NoticeInitData } from '../../../src/api/notice-types'
 import { xlsxBytes } from '../../../src/customer/xlsx-table'
 import { MessageType, type ContentRequest, type ContentResponse, type MessageBridge } from '../../../src/shared/message'
@@ -17,6 +17,7 @@ import {
   isPctDownloadRow,
   mergeCpcAccounts,
   partitionImportRows,
+  readPctCompletedImportIds,
   runStep1ExportUnimportedUnion,
   runSystemParallelPipeline
 } from '../../../src/workflow/pct-notice-runner'
@@ -161,6 +162,21 @@ describe('pct-notice-excel', () => {
 })
 
 describe('pct-notice-runner', () => {
+  it('recovers only exact OA IDs in a verified completed import list', async () => {
+    let verified = false
+    const bridge: MessageBridge = { request: async message => {
+      if (message.type !== MessageType.SearchNotice || message.payload.tab !== 'import') throw new Error('Unexpected request')
+      expect(message.payload.query).toMatchObject({ status: '1', app_no: 'PCT/CN2026/1' })
+      return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+        tab: 'import', rows: [{ oa_id: 'A' }, { oa_id: 'unrelated' }], total: 2, pageIndex: 1, pageSize: 200,
+        ...(verified ? { confirmedCompletedImportPage: true } : {})
+      } } }
+    } }
+    const read = () => readPctCompletedImportIds(bridge, 'sme', 'PCT/CN2026/1', ['a', 'b'])
+    await expect(read()).rejects.toThrow('原站未明确确认')
+    verified = true
+    await expect(read()).resolves.toEqual(['a'])
+  })
   it('retries only the timed-out replay page and resumes a fenced write in the same run', async () => {
     vi.useFakeTimers()
     try {
@@ -228,6 +244,37 @@ describe('pct-notice-runner', () => {
     expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
   })
 
+  it('asks the WAL to retry explicit replay failures during the first run before proceeding', async () => {
+    const retries: Array<true | undefined> = []
+    const result = await runSystemParallelPipeline({
+      mode: 'large', accounts: [{ key: 'cpc', label: '44542', largeId: 'cpc' }], initData: null,
+      replayQuery: createDefaultNoticeReplayQuery(),
+      downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done' },
+      prepareOnly: true, onProgress: () => undefined,
+      walOwner: { runId: 'run', origin: 'https://large.test', operatorId: 'operator' },
+      bridge: { request: async message => {
+        if (message.type === MessageType.SearchNotice && message.payload.tab === 'replay') return {
+          type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+            tab: 'replay', rows: [{ fid: 'failed', fawenxlh: '01', cnApplicationnumber: 'PCT/CN/1' }],
+            total: 1, pageIndex: 1, pageSize: 200
+          } }
+        }
+        if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') {
+          throw new Error('Unexpected request')
+        }
+        retries.push(message.pctRun?.retryFailedReplay)
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+          ok: true, message: '', ...(message.pctRun?.retryFailedReplay ? {} : {
+            pendingReplayCount: 1, pendingReplayIds: ['failed'], failedReplayCount: 1, failedReplayIds: ['failed']
+          })
+        } } }
+      } }
+    })
+    expect(retries).toEqual([undefined, true])
+    expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
+  })
+
   it('resumes at import without revisiting download or analysis after those phases were saved', async () => {
     const calls: string[] = []
     const outcome = await runSystemParallelPipeline({
@@ -274,17 +321,20 @@ describe('pct-notice-runner', () => {
         }
         batches.push(message.payload.fids?.length ?? 0)
         return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
-          ok: true, message: '', pendingReplayCount: 14, pendingReplayIds, skippedReplayCount: batches.length === 1 ? 14 : 0
+          ok: true, message: '', pendingReplayCount: 14, pendingReplayIds, failedReplayCount: 1,
+          skippedReplayCount: batches.length === 1 ? 14 : 0
         } } }
       } }
     })
     if (isolate) {
-      await expect(run).resolves.toMatchObject({ step5Status: 'paused' })
+      const state = await run
+      expect(state.step5Status).toBe('paused')
+      expect(state.step5Detail).toContain('原站明确失败 1 条，回执待核验 13 条')
       expect(onReplayHold).toHaveBeenCalledExactlyOnceWith(rows.slice(0, 14).map(row => ({
         fid: row.fid, serial: row.fawenxlh, applications: [row.cnApplicationnumber]
       })))
     } else {
-      await expect(run).rejects.toThrow('仍有 14 条缺少回执')
+      await expect(run).rejects.toThrow('原站明确失败 1 条，回执待核验 13 条')
     }
     expect(batches).toEqual([50, 1])
     expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({

@@ -6,6 +6,9 @@ import type { ReplayCheckRecord } from '../../../src/workflow/pct-notice-excel'
 import {
   buildPctImportAudit,
   choosePctImportOwners,
+  choosePctRematchTargets,
+  confirmPctImportClaims,
+  matchPctImportRows,
   narrowPctImportEntries,
   type PctImportClaim
 } from '../../../src/workflow/pct-notice-import-plan'
@@ -20,6 +23,19 @@ const candidate = (id: string, app = 'PCT/CN2026/123') => ({
 })
 
 describe('PCT dual-site import plan', () => {
+  it('requires the original site and an unambiguous imported row for export-based recovery', () => {
+    const entries = buildPctImportAudit([record()]).entries
+    const claim: PctImportClaim = {
+      key: entries[0].key, mode: 'large', oaId: 'original', round: 1, action: 'importNotice', confirmed: false
+    }
+    const success = record({ importStatus: '已导入' })
+    expect(confirmPctImportClaims([claim], entries, [success])).toEqual([
+      { ...claim, confirmed: true, confirmedFromReadback: true }
+    ])
+    expect(confirmPctImportClaims([claim], entries, [{ ...success, system: 'sme' }])).toEqual([claim])
+    expect(confirmPctImportClaims([claim], entries, [success, record()])).toEqual([claim])
+    expect(confirmPctImportClaims([claim], entries, [{ ...success, applyNo: 'another-app' }])).toEqual([claim])
+  })
   it('excludes an import seen on either site, including when linked by the fallback fields', () => {
     const audit = buildPctImportAudit([
       record(), record({ system: 'sme', fawenxlh: '', importStatus: '已导入：文号' }),
@@ -39,6 +55,22 @@ describe('PCT dual-site import plan', () => {
       .toEqual([])
   })
 
+  it('tracks an in-batch unlinked notice as unresolved without assigning a write', () => {
+    const entries = buildPctImportAudit([record()]).entries
+    const rows = [{ ...candidate('local'), case_volume: '', case_id: '' }, candidate('other', 'another-app')]
+    expect([...matchPctImportRows(rows, entries).get(entries[0].key)?.keys() ?? []]).toEqual(['local'])
+    expect(choosePctImportOwners(entries, { large: rows, sme: [] })).toEqual([])
+  })
+
+  it('only proposes original-site rematching when one unlinked target exists on one site', () => {
+    const entries = buildPctImportAudit([record(), record({ system: 'sme' })]).entries
+    const row = { ...candidate('one'), case_volume: '', case_id: '' }
+    expect(choosePctRematchTargets(entries, { large: [row], sme: [] })).toEqual({ large: ['one'], sme: [] })
+    expect(choosePctRematchTargets(entries, { large: [row], sme: [{ ...row, oa_id: 'two' }] })).toEqual({ large: [], sme: [] })
+    expect(choosePctRematchTargets(entries, { large: [{ ...row, case_id: 'assigned' }], sme: [] })).toEqual({ large: [], sme: [] })
+    expect(choosePctRematchTargets(entries, { large: [row, { ...row, oa_id: 'two' }], sme: [] })).toEqual({ large: [], sme: [] })
+  })
+
   it('holds conflicting serials and rejects a record that has no usable cross-site identity', () => {
     expect(buildPctImportAudit([record(), record({ system: 'sme', fawenxlh: 'XLH2' })]).uncertain).toBe(1)
     expect(() => buildPctImportAudit([record({ fawenxlh: '', postDate: '' })])).toThrow('无法完成双系统核对')
@@ -47,6 +79,7 @@ describe('PCT dual-site import plan', () => {
   it('checkpoints the target before each send and skips the same notice in round two and on resume', async () => {
     const entries = buildPctImportAudit([record()]).entries
     const writes: string[][] = []
+    let recover = false
     let rows = [candidate('one'), candidate('outside', 'not-in-export')]
     let claims: PctImportClaim[] = []
     const bridge: MessageBridge = {
@@ -59,6 +92,8 @@ describe('PCT dual-site import plan', () => {
           if (message.payload.action === 'importNotice') {
             expect(claims).toContainEqual(expect.objectContaining({ oaId: 'one', confirmed: false, round: 1 }))
             writes.push(message.payload.oaIds)
+            if (recover) return { type: MessageType.NoticeActionResult, payload: { ok: true,
+              data: { ok: false, message: '共选择1笔来文,成功导入1笔,失败0笔。<br />' } } }
           }
           return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: 'ok' } } }
         }
@@ -80,5 +115,15 @@ describe('PCT dual-site import plan', () => {
     const done = await runSystemParallelPipeline({ ...options, importRound: 2 })
     expect(writes).toEqual([['one']])
     expect(done).toMatchObject({ step6Status: 'done', importRound1Count: 1, importRound2Count: 0 })
+
+    claims = []
+    writes.length = 0
+    rows = [candidate('one')]
+    recover = true
+    const recovered = await runSystemParallelPipeline({ ...options, importPlan: { ...options.importPlan,
+      recoverClaims: async () => { claims = claims.map(claim => ({ ...claim, confirmed: true, confirmedFromReadback: true })) }
+    } })
+    expect(writes).toEqual([['one']])
+    expect(recovered).toMatchObject({ step6Status: 'done', importRound1Count: 1, importRound2Count: 0 })
   })
 })

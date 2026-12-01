@@ -1,4 +1,17 @@
+import { sameOperatorId } from './connection'
 import { isRecord } from './guards'
+
+export const PCT_SAME_OPERATOR_REQUIRED = '请用同一人的 EASY 账号登录两端，再执行或续办全流程。'
+
+type PctOperator = { operatorId: string; loginName?: string }
+
+export function samePctNoticeOperator(left: PctOperator, right: PctOperator): boolean {
+  if (!left.operatorId || !right.operatorId) return false
+  const first = left.loginName?.trim().toLowerCase()
+  const second = right.loginName?.trim().toLowerCase()
+  // Login names can match even when each EASY system assigns a different user GUID.
+  return first && second ? first === second : sameOperatorId(left.operatorId, right.operatorId)
+}
 
 export interface PctNoticeRunOwner {
   runId: string
@@ -9,6 +22,9 @@ export interface PctNoticeRunOwner {
 export interface PctNoticeWriteTag extends PctNoticeRunOwner {
   importRound?: 1 | 2
   replayIdentities?: PctReplayHold[]
+  deleteIdentities?: PctReplayHold[]
+  reconcileImportOnly?: true
+  retryFailedReplay?: true
 }
 
 export const PCT_NOTICE_WRITE_TIMEOUT_MS = 30 * 60_000

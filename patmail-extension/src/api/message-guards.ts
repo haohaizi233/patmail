@@ -135,7 +135,7 @@ function isSessionSummary(value: unknown): value is SessionSummary {
   return isRecord(value) &&
     ['unknown', 'checking', 'authenticated', 'unauthenticated', 'expired', 'error'].includes(String(value.status)) &&
     typeof value.checkedAt === 'string' && optionalString(value.displayName) &&
-    optionalString(value.userId) && optionalString(value.message)
+    optionalString(value.userId) && optionalString(value.loginName) && optionalString(value.message)
 }
 
 const OPTIONAL_FILE_KEYS = [

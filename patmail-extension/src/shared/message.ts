@@ -418,6 +418,7 @@ export interface DualSystemNodeStatus {
   origin: string
   loginUrl: string
   operatorId: string
+  loginName?: string
   displayName: string
   reason: DualSystemNodeReason
   message: string
@@ -1103,6 +1104,13 @@ export function isMessage(value: unknown): value is AppMessage {
         typeof value.pctRun.origin === 'string' && isEasyOrigin(value.pctRun.origin) &&
         typeof value.pctRun.operatorId === 'string' && isQueryGuid(value.pctRun.operatorId) &&
         (value.pctRun.importRound === undefined || value.pctRun.importRound === 1 || value.pctRun.importRound === 2) &&
+        (value.pctRun.reconcileImportOnly === undefined || value.pctRun.reconcileImportOnly === true &&
+          (value.pctRun.importRound === 1 || value.pctRun.importRound === 2)) &&
+        (value.pctRun.retryFailedReplay === undefined || value.pctRun.retryFailedReplay === true &&
+          value.payload.action === 'downloadTzsList' && value.payload.isReplay === true && value.pctRun.importRound === undefined) &&
+        (value.pctRun.deleteIdentities === undefined || value.payload.action === 'deleteDownloadOa' &&
+          Array.isArray(value.pctRun.deleteIdentities) && value.pctRun.deleteIdentities.length <= 50 &&
+          value.pctRun.deleteIdentities.every(isPctReplayHold)) &&
         (value.pctRun.replayIdentities === undefined || Array.isArray(value.pctRun.replayIdentities) &&
           value.pctRun.replayIdentities.length <= 50 && value.pctRun.replayIdentities.every(isPctReplayHold))
       ))
@@ -1538,6 +1546,7 @@ function isDualSystemNodeStatus(value: unknown): value is DualSystemNodeStatus {
     typeof value.origin === 'string' &&
     typeof value.loginUrl === 'string' &&
     typeof value.operatorId === 'string' &&
+    (value.loginName === undefined || typeof value.loginName === 'string') &&
     typeof value.displayName === 'string' &&
     isDualSystemNodeReason(value.reason) &&
     typeof value.message === 'string'

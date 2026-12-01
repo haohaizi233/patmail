@@ -9,7 +9,7 @@ import { runWorkflowWrite, workflowWriteStep } from '../../../src/background/wor
 import { handleWorkspaceMessage, type WorkspaceHost } from '../../../src/background/workspace'
 import { EasyConnectionController, scopeFromConnection, type BrowserTabRef } from '../../../src/shared/connection'
 import { FEE_REDUCE_CHECKPOINT } from '../../../src/shared/fee-reduce-checkpoint'
-import { isContentRequest, isMessage, MessageType, workspaceForwardBlock, type AppMessage, type BackgroundResponse } from '../../../src/shared/message'
+import { isContentRequest, isMessage, MessageType, workspaceForwardBlock, type AppMessage, type BackgroundResponse, type ContentRequest } from '../../../src/shared/message'
 
 const OP_LARGE = '11111111-1111-4111-8111-111111111111'
 const OP_SME = '22222222-2222-4222-8222-222222222222'
@@ -61,6 +61,29 @@ function makeHost(tabs: BrowserTabRef[], sendToTab: WorkspaceHost['sendToTab']):
 }
 
 describe('dual-system workspace support for pct-notice workflow', () => {
+  it('reads the replay queue even while the account write journal is unavailable', async () => {
+    const journal = vi.mocked(dispatchRecoveryRequest)
+    journal.mockReset()
+    journal.mockRejectedValue(new Error('Write journal unavailable'))
+    const tab = { id: 101, url: `${LARGE_CUSTOMER_ORIGIN}/Index.aspx` }
+    const result = {
+      type: MessageType.NoticeActionResult,
+      payload: { ok: true, data: { ok: true, message: '', replayAnalysis: 'idle' } }
+    }
+    const send = vi.fn(async (_tabId: number, message: AppMessage) => message.type === MessageType.CheckSession ? {
+      type: MessageType.SessionResult,
+      payload: { ok: true, data: { status: 'authenticated', userId: OP_LARGE, checkedAt: '2026-11-27T07:00:00.000Z' } }
+    } : result)
+    const message: ContentRequest = { type: MessageType.NoticeAction, payload: { action: 'checkReplayAnalysis', fids: ['a'] } }
+    const response = await handleWorkspaceMessage({
+      type: MessageType.Workspace,
+      payload: { action: 'forward', targetMode: 'large', workflowId: 'pct-notice', message }
+    }, makeHost([tab], send))
+    expect(response).toMatchObject({ payload: { ok: true, forwarded: result } })
+    expect(send).toHaveBeenCalledWith(tab.id, message)
+    expect(journal).not.toHaveBeenCalled()
+  })
+
   it('protects new workflow commands without a per-command WAL registration', async () => {
     const journal = vi.mocked(dispatchRecoveryRequest)
     journal.mockReset()
@@ -129,6 +152,31 @@ describe('dual-system workspace support for pct-notice workflow', () => {
       expectedRevision: 1
     })
     expect(journalEntry?.payload).toMatchObject({ state: 'completed' })
+  })
+
+  it('blocks a tagged PCT write when the other EASY system is signed in to a different account', async () => {
+    const journal = vi.mocked(dispatchRecoveryRequest)
+    journal.mockReset()
+    const send = vi.fn(async (tabId: number, message: AppMessage) => {
+      if (message.type !== MessageType.CheckSession) throw new Error('Unexpected business request')
+      return { type: MessageType.SessionResult, payload: { ok: true, data: {
+        status: 'authenticated', checkedAt: '2026-12-01T00:00:00.000Z',
+        userId: tabId === 101 ? OP_LARGE : OP_SME, loginName: tabId === 101 ? 'HC001' : 'HC002', displayName: '同名人员'
+      } } }
+    })
+    const host = makeHost([
+      { id: 101, url: `${LARGE_CUSTOMER_ORIGIN}/Index.aspx` },
+      { id: 202, url: `${SME_CUSTOMER_ORIGIN}/Index.aspx` }
+    ], send)
+    const response = await handleWorkspaceMessage({
+      type: MessageType.Workspace, payload: { action: 'forward', targetMode: 'large', workflowId: 'pct-notice',
+        message: { type: MessageType.NoticeAction, payload: { action: 'deleteDownloadOa', fids: ['fid-1'] },
+          pctRun: { origin: LARGE_CUSTOMER_ORIGIN, operatorId: OP_LARGE, runId: '33333333-3333-4333-8333-333333333333' } }
+      }
+    }, host)
+    expect(responseMessage(response)).toContain('请用同一人的 EASY 账号登录两端')
+    expect(journal).not.toHaveBeenCalled()
+    expect(send.mock.calls.every(([, message]) => message.type === MessageType.CheckSession)).toBe(true)
   })
 
   it('does not forward a fee reduction again when the process already has a WAL intent', async () => {

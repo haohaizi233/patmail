@@ -5,7 +5,7 @@ import type { EasyTransport } from './transport'
 const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** 只提取已在现场响应中确认的展示字段，不保留 SessionId、菜单或完整用户模型。 */
-function sessionIdentity(data: Record<string, unknown>): Pick<SessionSummary, 'displayName' | 'userId'> {
+function sessionIdentity(data: Record<string, unknown>): Pick<SessionSummary, 'displayName' | 'userId' | 'loginName'> {
   if (!isRecord(data.UserModel)) return {}
   const model = data.UserModel
   const name = typeof model.Name === 'string' ? model.Name.trim() : ''
@@ -13,6 +13,7 @@ function sessionIdentity(data: Record<string, unknown>): Pick<SessionSummary, 'd
   const userId = typeof model.user_id === 'string' && USER_ID.test(model.user_id.trim()) ? model.user_id.trim() : ''
   return {
     ...(name || account ? { displayName: (name || account).slice(0, 80) } : {}),
+    ...(account && account.length <= 80 ? { loginName: account } : {}),
     ...(userId ? { userId } : {})
   }
 }
@@ -24,6 +25,7 @@ export interface SessionSummary {
   status: SessionStatus
   displayName?: string
   userId?: string
+  loginName?: string
   checkedAt: string
   message?: string
 }

@@ -166,6 +166,7 @@ export interface SessionObservation {
   ok: boolean
   status?: string
   userId?: string
+  loginName?: string
   displayName?: string
   checkedAt?: string
   message?: string

@@ -59,6 +59,30 @@ it('restores the two default receipt accounts on demand and keeps a cleared sele
   }
 })
 
+it('blocks execution for different EASY accounts even when the display names match', async () => {
+  checkSystems.mockResolvedValue({ allReady: true, writeSwitchOpen: true,
+    large: { origin: 'https://large.test', operatorId: 'large-user', loginName: 'HC0001', displayName: '同名人员', ready: true },
+    sme: { origin: 'https://sme.test', operatorId: 'sme-user', loginName: 'HC0002', displayName: '同名人员', ready: true }
+  })
+  request.mockResolvedValue({ type: 'LOAD_NOTICE_INIT_RESULT', payload: { ok: true, data: {
+    cpcAccounts: [{ label: '44287', value: '1' }]
+  } } })
+  read.mockResolvedValue(null)
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(PctNoticeWorkflowPage)
+  app.directive('hint', {})
+  app.mount(root)
+  const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+  try {
+    await vi.waitFor(() => expect(button('仅导出并集清单')?.disabled).toBe(false))
+    expect(button('开始执行全流程')?.disabled).toBe(true)
+    expect(root.textContent).toContain('请用同一人的 EASY 账号登录两端')
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
 it('shows every import criterion without expanding the form', () => {
   checkSystems.mockClear()
   const root = document.body.appendChild(document.createElement('div'))

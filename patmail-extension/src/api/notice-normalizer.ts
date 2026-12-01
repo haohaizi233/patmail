@@ -242,7 +242,8 @@ export function normalizeNoticeSearchResponse(
   tab: NoticeTabId,
   raw: unknown,
   pageIndex: number,
-  pageSize: number
+  pageSize: number,
+  completedImport = false
 ): ApiResult<NoticeSearchResult> {
   if (!isRecord(raw)) {
     return apiError('INVALID_RESPONSE', '来文列表响应格式无效。')
@@ -283,6 +284,8 @@ export function normalizeNoticeSearchResponse(
     : typeof reportedTotal === 'number' && Number.isSafeInteger(reportedTotal) && reportedTotal >= 0
   const confirmedDownloadPage = tab === 'download' && info?.Status === true && info.IsLogin === true &&
     Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord) && hasReportedTotal
+  const confirmedCompletedImportPage = tab === 'import' && completedImport && info?.Status === true &&
+    info.IsLogin !== false && Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord)
 
   return {
     ok: true,
@@ -292,7 +295,8 @@ export function normalizeNoticeSearchResponse(
       total,
       pageIndex,
       pageSize,
-      ...(confirmedDownloadPage ? { confirmedDownloadPage: true as const } : {})
+      ...(confirmedDownloadPage ? { confirmedDownloadPage: true as const } : {}),
+      ...(confirmedCompletedImportPage ? { confirmedCompletedImportPage: true as const } : {})
     }
   }
 }

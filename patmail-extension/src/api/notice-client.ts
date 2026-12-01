@@ -253,7 +253,8 @@ export class NoticeClient {
       request.tab,
       response.data,
       request.query.pageIndex,
-      request.query.pageSize
+      request.query.pageSize,
+      request.tab === 'import' && request.query.status === '1'
     )
     if (!normalized.ok && normalized.error.code === 'SESSION_EXPIRED') {
       this.deps.expireSession()
@@ -883,7 +884,12 @@ export class NoticeClient {
         )
         if (!res.ok) return res
         const msgInfo = this.extractClientMessage(res.data, '重新匹配完成。', '重新匹配失败。')
-        return { ok: true, data: { ok: msgInfo.ok, message: msgInfo.message } }
+        const info = readClientInfo(isRecord(res.data) ? res.data.ClientInfo : undefined)
+        if (!info.ok || info.data.Result === undefined) {
+          return apiError('FLOW_STATUS_UNVERIFIED', 'EASY 未返回明确的案件匹配回执。')
+        }
+        const ok = msgInfo.ok && info.data.Result === true && info.data.Status !== false && info.data.IsLogin !== false
+        return { ok: true, data: { ok, message: ok ? msgInfo.message : str(info.data.Message) || '重新匹配失败。' } }
       }
       case 'updateProcessStatus': {
         const oaIds = joinIds(request.oaIds)

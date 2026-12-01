@@ -26,8 +26,8 @@ vi.mock('../../../src/workflow/pct-notice-runner', async importOriginal => {
 
 it('waits for both exports before writes, then restores the healthy export and reverifies both import rounds', async () => {
   check.mockResolvedValue({ allReady: true, writeSwitchOpen: true,
-    large: { origin: 'https://large.test', operatorId: 'large-user', ready: true },
-    sme: { origin: 'https://sme.test', operatorId: 'sme-user', ready: true }
+    large: { origin: 'https://large.test', operatorId: 'large-user', loginName: 'HC0001', displayName: '当前操作员', ready: true },
+    sme: { origin: 'https://sme.test', operatorId: 'sme-user', loginName: 'hc0001', displayName: '当前操作员', ready: true }
   })
   let checkpoint: unknown = null
   read.mockImplementation(() => Promise.resolve(structuredClone(checkpoint)))
@@ -72,7 +72,11 @@ it('waits for both exports before writes, then restores the healthy export and r
     onProgress(state)
     return state
   })
-  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => undefined })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => key === 'patmail.pctNoticeWorkflow.params.v1'
+      ? JSON.stringify({ importQuery: { assayer: 'old-manual-selection' } }) : null,
+    setItem: () => undefined
+  })
   const host = document.body.appendChild(document.createElement('div'))
   const logHeight = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
     return this.classList.contains('log-box') ? this.childElementCount * 25 : 0
@@ -98,6 +102,13 @@ it('waits for both exports before writes, then restores the healthy export and r
     expect(exportLog.scrollTop).toBe(exportLog.scrollHeight)
     expect(pipeline).not.toHaveBeenCalled()
     expect(host.textContent).toContain('等待双系统核对清单')
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="分析人员"]')?.value).toBe('当前操作员')
+    expect(checkpoint).toMatchObject({ importNotice: { assayer: 'large-user' }, smeImportNotice: { assayer: 'sme-user' } })
+    // A same-account legacy batch can have stale analyst filters in its recovery checkpoint.
+    Object.assign(checkpoint as object, {
+      importNotice: { ...(checkpoint as { importNotice: object }).importNotice, assayer: 'legacy-large' },
+      smeImportNotice: { ...(checkpoint as { smeImportNotice: object }).smeImportNotice, assayer: 'legacy-sme' }
+    })
     app.unmount()
     app = mountPage()
     await vi.waitFor(() => expect(button('续办上次全流程')?.disabled).toBe(false))
@@ -111,6 +122,12 @@ it('waits for both exports before writes, then restores the healthy export and r
       ['large', undefined], ['sme', undefined], ['large', 1], ['sme', 1], ['large', 2], ['sme', 2]
     ])
     expect(requests.large.mock.calls.filter(([message]) => message.type === MessageType.ExportNotice)).toHaveLength(3)
+    for (const mode of ['large', 'sme'] as const) {
+      const searches = requests[mode].mock.calls.flatMap(([message]) =>
+        message.type === MessageType.SearchNotice && message.payload.tab === 'import' ? [message.payload.query] : [])
+      expect(searches).toHaveLength(2)
+      expect(searches.every(query => query.assayer === `${mode}-user`)).toBe(true)
+    }
     const largeLog = host.querySelector<HTMLElement>('[aria-label="大客户运行记录"]')!
     expect(largeLog.scrollTop).toBe(largeLog.scrollHeight)
     expect(download).toHaveBeenCalledTimes(1)

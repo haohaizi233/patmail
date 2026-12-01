@@ -169,6 +169,7 @@ export interface NoticeSearchResult {
   needCpcLogin?: boolean
   loginMessage?: string
   confirmedDownloadPage?: true
+  confirmedCompletedImportPage?: true
 }
 
 export interface NoticeCheckNoticeItem {
@@ -322,7 +323,11 @@ export interface NoticeActionResult {
   pendingReplayCount?: number
   pendingReplayIds?: string[]
   pendingReplayIdentities?: PctReplayHold[]
+  failedReplayCount?: number
+  failedReplayIds?: string[]
   skippedReplayCount?: number
+  skippedDeleteCount?: number
+  historicalReplayCount?: number
   uploadProcessRows?: NoticeUploadProcessRow[]
   uploadProcessTotal?: number
   uploadProcessDetailRows?: NoticeUploadProcessDetailRow[]

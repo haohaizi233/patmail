@@ -34,10 +34,10 @@ export function workflowWriteStep(message: ContentRequest, targeted: boolean, wo
   if ((targeted || workflowId) && message.type === MessageType.NoticeAction) {
     const { action } = message.payload
     if (action === 'deleteDownloadOa' || action === 'downloadTzsList' ||
-        action === 'importNotice' || action === 'importCloseCase') {
+        action === 'importNotice' || action === 'importCloseCase' || (workflowId === 'pct-notice' && action === 'reMatchNotice')) {
       return { workflow: 'pct-notice', step: action, target: '', once: false, requestType }
     }
-    if (action === 'importCheck') return null
+    if (action === 'importCheck' || action === 'checkReplayAnalysis') return null
     if (workflowId) return { workflow: workflowId, step: action, target: '', once: false, requestType }
   }
   if (message.type === MessageType.FeeExportConfig && message.payload.belongKey === 'ICSearch') {

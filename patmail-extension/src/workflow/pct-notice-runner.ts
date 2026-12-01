@@ -1,5 +1,6 @@
 import { PCT_NOTICE_SME_LIST_TIMEOUT_MS, type PctNoticeRunOwner, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
 import type { ApiErrorCode } from '../api/types'
+import { createDefaultNoticeImportQuery } from '../api/notice-params'
 import type {
   NoticeActionRequest,
   NoticeActionResult,
@@ -13,7 +14,7 @@ import type {
   NoticeSearchResult
 } from '../api/notice-types'
 import { MessageType, type MessageBridge } from '../shared/message'
-import { replayRowsComplete } from '../shared/notice-status'
+import { failedReplayIds, replayRowsComplete } from '../shared/notice-status'
 import { searchNotices } from '../query/query-requests'
 import type { CustomerMode } from '../settings/customer-mode'
 import { modeLabel } from '../settings/customer-mode'
@@ -67,6 +68,7 @@ export interface SystemPipelineProgress {
   step4Status: PctNoticeStepStatus
   step4Detail: string
   deletedPctCount: number
+  deferredDeleteCount?: number
   step5Status: PctNoticeStepStatus
   step5Detail: string
   analyzedReplayCount: number
@@ -82,6 +84,8 @@ const SEARCH_PAGE_SIZE = 200
 const ACTION_BATCH_SIZE = 50
 
 class ReplayAnalysisPaused extends Error {}
+
+class ReplayAnalysisFailed extends Error {}
 
 class NoticeActionError extends Error {
   constructor(message: string, readonly code: ApiErrorCode) { super(message) }
@@ -293,6 +297,9 @@ async function searchAllPages(
       throw new Error(data.loginMessage || 'CPC 账号需要前往原站扫码登录后再操作。')
     }
     if (requireComplete) {
+      if (request.tab === 'import' && request.query.status === '1' && data.confirmedCompletedImportPage !== true) {
+        throw new Error('原站未明确确认已完成来文清单。')
+      }
       expectedTotal ??= data.total
       if (!Number.isSafeInteger(data.total) || data.total !== expectedTotal || data.total < allRows.length + data.rows.length ||
           (data.rows.length === 0 && data.total > allRows.length)) {
@@ -313,7 +320,7 @@ async function searchAllPages(
   return allRows
 }
 
-async function sendNoticeAction(bridge: MessageBridge, req: NoticeActionRequest, signal?: AbortSignal, pctRun?: PctNoticeWriteTag): Promise<NoticeActionResult> {
+export async function sendNoticeAction(bridge: MessageBridge, req: NoticeActionRequest, signal?: AbortSignal, pctRun?: PctNoticeWriteTag): Promise<NoticeActionResult> {
   throwIfAborted(signal)
   const resp = await bridge.request({ type: MessageType.NoticeAction, payload: req, ...(pctRun ? { pctRun } : {}) }, signal)
   if (resp.type === MessageType.Error) {
@@ -496,6 +503,18 @@ export function searchPctImportCandidates(
   }), signal, true)
 }
 
+export async function readPctCompletedImportIds(
+  bridge: MessageBridge, mode: CustomerMode, appNo: string, ids: readonly string[], signal?: AbortSignal
+): Promise<string[]> {
+  const query = createDefaultNoticeImportQuery()
+  const rows = await searchAllPages(bridge, (pageIndex, pageSize) => ({
+    tab: 'import', query: { ...query, status: '1', app_no: appNo, pageIndex, pageSize },
+    ...(mode === 'sme' ? { timeoutMs: PCT_NOTICE_SME_LIST_TIMEOUT_MS } : {})
+  }), signal, true)
+  const completed = new Set(rows.map(row => fieldText(row.oa_id).trim().toUpperCase()))
+  return ids.filter(id => completed.has(id.trim().toUpperCase()))
+}
+
 /** 步骤 4 -> 5 -> 6 单系统顺序管道（由外层对大小客户系统 Promise.all 并行调用）。 */
 export async function runSystemParallelPipeline(options: {
   mode: CustomerMode
@@ -517,6 +536,7 @@ export async function runSystemParallelPipeline(options: {
     entries: readonly PctImportEntry[]
     claims: () => readonly PctImportClaim[]
     saveClaims: (claims: readonly PctImportClaim[]) => Promise<void>
+    recoverClaims?: () => Promise<void>
   }
   signal?: AbortSignal
   walOwner?: PctNoticeRunOwner
@@ -529,8 +549,9 @@ export async function runSystemParallelPipeline(options: {
   }
 
   const sysAccounts = accountsForMode(options.accounts, options.mode)
-  const sendWrite = (request: NoticeActionRequest, importRound?: 1 | 2, replayIdentities?: PctReplayHold[]) =>
-    sendNoticeAction(options.bridge, request, options.signal, options.walOwner && { ...options.walOwner, importRound, replayIdentities })
+  const sendWrite = (request: NoticeActionRequest, importRound?: 1 | 2,
+    identities?: Pick<PctNoticeWriteTag, 'replayIdentities' | 'deleteIdentities' | 'retryFailedReplay'>) =>
+    sendNoticeAction(options.bridge, request, options.signal, options.walOwner && { ...options.walOwner, importRound, ...identities })
 
   async function waitForReplayAnalysis(fids?: string[]): Promise<void> {
     for (const interval of [0, 5_000, 10_000, 15_000, 20_000, 25_000]) {
@@ -538,9 +559,16 @@ export async function runSystemParallelPipeline(options: {
       throwIfAborted(options.signal)
       try {
         const status = await sendNoticeAction(options.bridge, { action: 'checkReplayAnalysis', fids }, options.signal)
-        if (status.ok && status.replayAnalysis === 'idle' && (!fids || replayRowsComplete(fids, status.statusRows))) return
+        if (status.ok && status.replayAnalysis === 'idle') {
+          const explicitFailures = fids ? failedReplayIds(fids, status.statusRows) : []
+          if (explicitFailures.length) {
+            throw new ReplayAnalysisFailed(`原站明确失败 ${explicitFailures.length} 条二次分析，已停止自动重试。`)
+          }
+          if (!fids || replayRowsComplete(fids, status.statusRows)) return
+        }
       } catch (error) {
         throwIfAborted(options.signal)
+        if (error instanceof ReplayAnalysisFailed) throw error
         if (isPendingWrite(error) || error instanceof NoticeActionError && isTransientRead(error.code)) continue
         throw new ReplayAnalysisPaused(error instanceof Error ? error.message : '暂时无法核验 EASY 二次分析，请稍后续办。')
       }
@@ -551,9 +579,12 @@ export async function runSystemParallelPipeline(options: {
   async function analyzeReplayBatch(
     request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>, identities: PctReplayHold[]
   ): Promise<NoticeActionResult> {
+    let retryAfterFailure = false
     const submitOrReconcile = async () => {
+      const tag = { replayIdentities: identities,
+        ...(options.hadReplayHolds || retryAfterFailure ? { retryFailedReplay: true as const } : {}) }
       for (const interval of [5_000, 15_000]) {
-        try { return await sendWrite(request, undefined, identities) } catch (error) {
+        try { return await sendWrite(request, undefined, tag) } catch (error) {
           if (!options.walOwner || !(isPendingWrite(error) || error instanceof NoticeActionError && isTransientRead(error.code) ||
             error instanceof Error && error.message === '该工作流正在执行，请等待当前结果。')) throw error
           state.step5Detail = `账号「${request.accountLabel}」正在自动复核本批回执，已确认进度已保留。`
@@ -561,7 +592,7 @@ export async function runSystemParallelPipeline(options: {
           await waitForRetry(interval, options.signal)
         }
       }
-      return sendWrite(request, undefined, identities)
+      return sendWrite(request, undefined, tag)
     }
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const result = await submitOrReconcile()
@@ -579,6 +610,14 @@ export async function runSystemParallelPipeline(options: {
         return result
       }
       if (!result.ok) throw new Error(result.message || '二次下载分析失败。')
+      const failedInBatch = result.failedReplayIds?.filter(id => request.fids?.includes(id)) ?? []
+      if (options.walOwner && !retryAfterFailure && failedInBatch.length) {
+        retryAfterFailure = true
+        state.step5Detail = `账号「${request.accountLabel}」正在回查并补跑原站明确失败的 ${failedInBatch.length} 条官文。`
+        emit(state.step5Detail)
+        attempt = -1 // Give the retry its own receipt-verification window.
+        continue
+      }
       return result
     }
     throw new ReplayAnalysisPaused('本批超过自动复核次数，已保留进度和待核验目标。')
@@ -586,12 +625,14 @@ export async function runSystemParallelPipeline(options: {
 
   async function deletePendingNotices(): Promise<void> {
     state.deletedPctCount = 0
+    state.deferredDeleteCount = 0
     // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
     state.step4Status = 'running'
     state.step4Detail = '正在检索来文下载列表…'
     emit('开始执行：来文下载删除 PCT/ 开头官文')
     try {
       const pctFids = new Set<string>()
+      const identities = new Map<string, PctReplayHold>()
       for (const acc of sysAccounts) {
         throwIfAborted(options.signal)
         emit(`来文下载检索账号「${acc.label}」…`)
@@ -615,6 +656,8 @@ export async function runSystemParallelPipeline(options: {
           const fid = fieldText(row.fid).trim()
           if (fid) {
             pctFids.add(fid)
+            const identity = replayHoldIdentity(row)
+            if (identity) identities.set(fid, identity)
             matchedHere += 1
           }
         }
@@ -626,15 +669,23 @@ export async function runSystemParallelPipeline(options: {
         state.step4Detail = '未发现 PCT/ 开头官文，无需删除'
         emit('来文下载未发现 PCT/ 开头官文。')
       } else {
+        let skipped = 0
         for (const batch of chunkArray(fidsList, ACTION_BATCH_SIZE)) {
-          const res = await sendWrite({ action: 'deleteDownloadOa', fids: batch })
+          const deleteIdentities = batch.flatMap(id => {
+            const identity = identities.get(id)
+            return identity ? [identity] : []
+          })
+          const res = await sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities })
           if (!res.ok) throw new Error(res.message || '删除 PCT/ 官文失败。')
-          state.deletedPctCount += batch.length
-          state.step4Detail = `已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文`
-          emit(`已删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文。`)
+          const deferred = res.skippedDeleteCount ?? 0
+          skipped += deferred
+          state.deferredDeleteCount = skipped
+          state.deletedPctCount += batch.length - deferred
+          state.step4Detail = `已确认删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文${skipped ? `，${skipped} 条隔离待核验` : ''}`
+          emit(`${state.step4Detail}。`)
         }
         state.step4Status = 'done'
-        state.step4Detail = `共删除 ${state.deletedPctCount} 条 PCT/ 官文`
+        state.step4Detail = `共确认删除 ${state.deletedPctCount} 条 PCT/ 官文${skipped ? `，${skipped} 条隔离待核验` : ''}`
       }
     } catch (error) {
       state.step4Status = isPendingWrite(error) ? 'paused' : 'error'
@@ -652,6 +703,7 @@ export async function runSystemParallelPipeline(options: {
     state.analyzedReplayCount = 0
     let pendingReplayCount = 0
     let pendingReplayIds: string[] = []
+    let failedReplayCount = 0
     let gotReplayReceipt = false
     const holdIdentities = new Map<string, PctReplayHold>()
     // 步骤 5：「来文二次下载」分析所有（勾选所有，导入未导入的都要分析）
@@ -718,6 +770,7 @@ export async function runSystemParallelPipeline(options: {
           gotReplayReceipt = true
           pendingReplayCount = result.pendingReplayCount ?? 0
           pendingReplayIds = result.pendingReplayIds ?? []
+          failedReplayCount = result.failedReplayCount ?? 0
           for (const identity of result.pendingReplayIdentities ?? []) {
             const current = holdIdentities.get(identity.fid)
             if (!current) holdIdentities.set(identity.fid, identity)
@@ -731,13 +784,19 @@ export async function runSystemParallelPipeline(options: {
           }
           state.analyzedReplayCount += verified
           state.step5Detail = `已分析 ${state.analyzedReplayCount} 条（当前账号 ${acc.label}）`
-          emit(`账号「${acc.label}」本批已确认 ${verified} 条，累计 ${state.analyzedReplayCount} 条${pendingReplayCount ? `，另有 ${pendingReplayCount} 条回执待核验` : ''}。`)
+          const historical = result.historicalReplayCount ? `（含原站既有成功 ${result.historicalReplayCount} 条）` : ''
+          emit(`账号「${acc.label}」本批已确认 ${verified} 条${historical}，累计 ${state.analyzedReplayCount} 条${pendingReplayCount ? `，另有 ${pendingReplayCount} 条回执待核验` : ''}。`)
         }
       }
       if (options.hadReplayHolds && !gotReplayReceipt) {
         throw new ReplayAnalysisPaused('待核验批次未出现在当前原站回查结果中，请续办复核。')
       }
       if (pendingReplayCount) {
+        const missingCount = pendingReplayCount - failedReplayCount
+        const unresolved = [
+          failedReplayCount ? `原站明确失败 ${failedReplayCount} 条` : '',
+          missingCount ? `回执待核验 ${missingCount} 条` : ''
+        ].filter(Boolean).join('，')
         const holds = pendingReplayIds.flatMap(id => {
           const identity = holdIdentities.get(id)
           return identity?.serial ? [identity] : []
@@ -745,11 +804,11 @@ export async function runSystemParallelPipeline(options: {
         if (options.prepareOnly && options.onReplayHold && holds.length === pendingReplayCount) {
           options.onReplayHold(holds)
           state.step5Status = 'paused'
-          state.step5Detail = `已确认 ${state.analyzedReplayCount} 条，另有 ${holds.length} 条单独待核验。`
+          state.step5Detail = `已确认 ${state.analyzedReplayCount} 条，已隔离${unresolved}。`
           emit(`步骤 5：${state.step5Detail}`)
           return
         }
-        throw new ReplayAnalysisPaused(`已确认 ${state.analyzedReplayCount} 条二次分析，仍有 ${pendingReplayCount} 条缺少回执。续办会优先回查这些记录。`)
+        throw new ReplayAnalysisPaused(`已确认 ${state.analyzedReplayCount} 条二次分析，${unresolved}。续办会优先回查这些记录。`)
       }
       state.step5Status = 'done'
       state.step5Detail = state.analyzedReplayCount > 0 ? `共分析 ${state.analyzedReplayCount} 条` : '当前条件下无待分析记录'
@@ -772,7 +831,13 @@ export async function runSystemParallelPipeline(options: {
     emit()
     await options.saveCompletedPhase?.()
   }
-  if (options.prepareOnly) return state
+  if (options.prepareOnly) {
+    if (state.step5Status === 'done' && state.deferredDeleteCount) {
+      await deletePendingNotices()
+      await options.saveCompletedPhase?.()
+    }
+    return state
+  }
 
   // 步骤 6：按跨系统核对计划导入未处理来文。
   throwIfAborted(options.signal)
@@ -782,7 +847,7 @@ export async function runSystemParallelPipeline(options: {
   state.importRound2Count = savedClaims().filter(claim => claim.round === 2 && claim.confirmed).length
   if (options.importRound !== 2) state.nonSystemFilteredCount = 0
   state.step6Status = 'running'
-  state.step6Detail = '正在执行第 1 轮导入…'
+    state.step6Detail = `正在执行第 ${options.importRound ?? 1} 轮导入…`
   emit(options.importRound ? `开始执行：第 ${options.importRound} 轮导入来文` : '开始执行：两轮导入来文')
   try {
     const closeRule = options.initData?.closeCaseRule ?? '1'
@@ -816,7 +881,7 @@ export async function runSystemParallelPipeline(options: {
       }
       if (nonSystemRows.length > 0) {
         state.nonSystemFilteredCount += nonSystemRows.length
-        emit(`第 ${round} 轮查询共 ${rows.length} 条，其中 ${nonSystemRows.length} 条无我方文号（非本系统行）已自动跳过。`)
+        emit(`第 ${round} 轮查询共 ${rows.length} 条，其中 ${nonSystemRows.length} 条原站未返回我方文号，暂未导入。`)
       } else {
         emit(`第 ${round} 轮查询共 ${rows.length} 条待导入记录。`)
       }
@@ -831,6 +896,26 @@ export async function runSystemParallelPipeline(options: {
         .filter(id => id && (!plan || claimById.has(id)))
       const saveClaims = async (batch: readonly string[], confirmed: boolean) => {
         if (plan) await plan.saveClaims(batch.map(id => ({ ...claimById.get(id)!, confirmed })))
+      }
+      const writeImportBatch = async (request: Extract<NoticeActionRequest, { action: 'importNotice' | 'importCloseCase' }>) => {
+        const ids = request.oaIds
+        await saveClaims(ids, false)
+        try {
+          const result = await sendWrite(request, round)
+          if (!result.ok) throw new Error(result.message || `第 ${round} 轮导入失败。`)
+        } catch (error) {
+          throwIfAborted(options.signal)
+          if (!plan?.recoverClaims) throw error
+          emit(`第 ${round} 轮导入回执未确认，正在回查原站已完成清单。`)
+          await plan.recoverClaims()
+          const verified = new Set(savedClaims().filter(claim => claim.confirmed && claim.confirmedFromReadback).map(claim => claim.oaId))
+          const count = ids.filter(id => verified.has(id)).length
+          if (count) recordImported(count)
+          if (count !== ids.length) throw new ReplayAnalysisPaused(`第 ${round} 轮已回查确认 ${count}/${ids.length} 条导入，其余回执待核验。`)
+          return
+        }
+        await saveClaims(ids, true)
+        recordImported(ids.length)
       }
       const checkBatch = async (batch: string[]): Promise<string[]> => {
         const check = async (oaIds: string[]) => {
@@ -857,14 +942,7 @@ export async function runSystemParallelPipeline(options: {
         for (const chunk of chunkArray(oaIds, ACTION_BATCH_SIZE)) {
           const batch = await checkBatch(chunk)
           if (!batch.length) continue
-          await saveClaims(batch, false)
-          const res = await sendWrite(
-            { action: 'importNotice', oaIds: batch, mailSales: 'N', checkName: false },
-            round
-          )
-          if (!res.ok) throw new Error(res.message || `第 ${round} 轮导入系统失败。`)
-          await saveClaims(batch, true)
-          recordImported(batch.length)
+          await writeImportBatch({ action: 'importNotice', oaIds: batch, mailSales: 'N', checkName: false })
         }
       }
 
@@ -873,11 +951,7 @@ export async function runSystemParallelPipeline(options: {
         for (const chunk of chunkArray(closedIds, ACTION_BATCH_SIZE)) {
           const batch = plan ? await checkBatch(chunk) : chunk
           if (!batch.length) continue
-          await saveClaims(batch, false)
-          const res = await sendWrite({ action: 'importCloseCase', oaIds: batch }, round)
-          if (!res.ok) throw new Error(res.message || `第 ${round} 轮结案案件导入失败。`)
-          await saveClaims(batch, true)
-          recordImported(batch.length)
+          await writeImportBatch({ action: 'importCloseCase', oaIds: batch })
         }
         if (normalRows.length > 0) {
           await importNormal(normalRows)
@@ -892,18 +966,18 @@ export async function runSystemParallelPipeline(options: {
       await executeImportRound(1)
       state.step6Detail = `第 1 轮已导入 ${state.importRound1Count} 条，等待双系统复核。`
       state.step6Status = 'paused'
-      emit(`第 1 轮导入完成：${state.importRound1Count} 条。`)
+      emit(`第 1 轮处理结束，账本已确认导入 ${state.importRound1Count} 条。`)
       if (options.importRound === 1) return state
     }
 
     await executeImportRound(2)
     state.step6Status = options.importDuringReplayHold ? 'paused' : 'done'
     state.step6Detail = `第 1 轮 ${state.importRound1Count} 条 · 第 2 轮 ${state.importRound2Count} 条`
-    emit(`第 2 轮导入完成：${state.importRound2Count} 条。`)
+    emit(`第 2 轮处理结束，账本已确认导入 ${state.importRound2Count} 条。`)
   } catch (error) {
-    state.step6Status = 'error'
+    state.step6Status = error instanceof ReplayAnalysisPaused ? 'paused' : 'error'
     state.step6Detail = error instanceof Error ? error.message : '导入来文失败'
-    emit(`步骤 6 失败：${state.step6Detail}`)
+    emit(`步骤 6 ${state.step6Status === 'paused' ? '暂停' : '失败'}：${state.step6Detail}`)
     throw error
   }
 

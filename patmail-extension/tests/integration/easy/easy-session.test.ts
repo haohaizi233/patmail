@@ -51,6 +51,7 @@ describe('GetUserModel 会话判断', () => {
       data: {
         status: 'authenticated',
         displayName: '测试员',
+        loginName: 'tester',
         userId: '11111111-1111-1111-1111-111111111111'
       }
     })

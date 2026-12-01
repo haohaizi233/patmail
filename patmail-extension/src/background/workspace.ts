@@ -11,6 +11,7 @@ import { chooseAppTab, EasyConnectionController, emptyConnection, accountScopeMa
 import { caseContactExportBlock } from '../customer/skills'
 import { appendFileManageRun, enqueueFileManageWrite, fileManageRunKey, parseFileManageRuns } from '../customer/file-manage-runs'
 import { isMessage, workspaceForwardBlock, MessageType, type AppMessage, type BackgroundResponse, type ContentRequest, type CreatedTaskResult, type DualSystemNodeStatus, type DualSystemStatusSnapshot, type FeeBatchPause, type FileManageRun } from '../shared/message'
+import { PCT_SAME_OPERATOR_REQUIRED, samePctNoticeOperator } from '../shared/pct-notice-run'
 import { loadAccount, deleteCustomerAccount, deleteQueryTemplateAccount, refreshStaleTasks, saveCustomerAccount, saveQueryTemplateAccount, saveRuleAccount, type LocalArea } from './account-data'
 import { observeSearchPage, resolveSelectedFiles, toQueryObservation, type QueryObservationResult } from '../automation/file-search-snapshot'
 import { rememberFileTypeTree } from '../automation/file-description-resolver'
@@ -24,7 +25,7 @@ import { isWriteSwitchOpen } from '../settings/write-switch'
 import { createLimitMailWriteGuard } from './limit-mail-write-guard'
 import { dispatchRecoveryRequest } from './recovery'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
-import { pctNoticeWal, readPctReplayBaseline, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
+import { pctNoticeWal, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
 
 const mailJournal = createRecoveryClient(dispatchRecoveryRequest)
@@ -302,6 +303,7 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
       origin: found.tab.origin,
       loginUrl: `${found.tab.origin}/`,
       operatorId,
+      loginName: found.observation.loginName,
       displayName,
       reason: 'ready',
       message: displayName ? `已在线（${displayName}）` : '已在线'
@@ -434,6 +436,13 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
           if (tag.origin !== account.origin || !sameOperatorId(tag.operatorId, account.operatorId)) {
             throw new Error('PCT 批次对应的 EASY 账号已变化，写操作没有发送。')
           }
+          const [local, peer] = await Promise.all([
+            observeTab(host, target.tabId), probeSystemMode(host, targetMode === 'large' ? 'sme' : 'large')
+          ])
+          if (!local?.ok || local.status !== 'authenticated' || !sameOperatorId(local.userId ?? '', tag.operatorId) ||
+              !peer.ready || !samePctNoticeOperator({ operatorId: tag.operatorId, loginName: local.loginName }, peer)) {
+            throw new Error(PCT_SAME_OPERATOR_REQUIRED)
+          }
           response = await pctNoticeWal.runAction(message.payload, tag, sameAccount,
             payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }),
             ids => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
@@ -441,7 +450,10 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
             ids => readPctReplayReceipts(ids, sameAccount,
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })),
             async ids => await sameAccount() ? readPctReplayBaseline(ids,
-              payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })) : undefined)
+              payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })) : undefined,
+            oaId => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload: { action: 'getNoticeDetail', oaId } }),
+            (account, identities) => readPctReplayListSuccesses(tag, targetMode, account, identities, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })))
         } else {
           response = await runWorkflowWrite(write, { easyOrigin: account.origin, operatorId: account.operatorId }, sameAccount, send)
         }
@@ -1131,6 +1143,7 @@ async function observeTab(host: WorkspaceHost, tabId: number): Promise<SessionOb
       ok: true,
       status: response.payload.data.status,
       userId: response.payload.data.userId,
+      loginName: response.payload.data.loginName,
       displayName: response.payload.data.displayName,
       checkedAt: response.payload.data.checkedAt,
       message: response.payload.data.message
