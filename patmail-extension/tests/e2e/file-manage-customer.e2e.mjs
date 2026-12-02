@@ -311,6 +311,12 @@ try {
   assert.ok(boxes.every(b => Math.abs(b.top - boxes[0].top) < 2))
   checks.push('three-column layout; no customer title/type overrides')
   for (const [field, label] of [
+    ['sender', '默认：全局发件人<global@example.com>'],
+    ['reviewer', '默认：全局审核人'],
+    ['signature', '默认：客户签名'],
+  ]) await app.locator(`[data-field=${field}] [role=combobox]`).getByText(label, { exact: true }).waitFor()
+  checks.push('inherited sender, reviewer and signature display their effective names before opening the menus')
+  for (const [field, label] of [
     ['sender', '客户发件人<sender@example.com>'],
     ['reviewer', '客户审核人'],
     ['signature', '客户签名'],

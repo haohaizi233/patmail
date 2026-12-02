@@ -1,23 +1,32 @@
 <script setup lang="ts">
-import { computed, inject, ref } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import { cloneFileMailConfig, type FileMailConfig } from '../../customer/file-mail-config'
 import { fetchMailSenders } from '../../customer/mailset-load'
-import { fetchMailboxSignature } from '../../mail/signature-load'
+import { fetchMailboxSignature, type LoadedSignature } from '../../mail/signature-load'
+import { defaultSignatureChoice, signatureChoices, signatureKey } from '../../mail/signature-catalog'
+import type { MailRuleBundle } from '../../mail/types'
 import { appendRecipientField } from '../../mail/easy/contracts'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { isQueryGuid } from '../../query/query-validator'
+import { sameOptionValue } from '../../shell/components/theme-select'
 
 const props = withDefaults(
   defineProps<{
     modelValue?: FileMailConfig
     customerId: string
     defaults?: FileMailConfig
+    signatureRules?: Pick<MailRuleBundle, 'defaultSignatureId' | 'signatures'> | null
+    operatorId?: string
+    ready?: boolean
     section?: 'all' | 'contacts' | 'people'
   }>(),
   {
     modelValue: undefined,
     defaults: undefined,
+    signatureRules: null,
+    operatorId: '',
+    ready: false,
     section: 'all'
   }
 )
@@ -35,6 +44,15 @@ const options = ref<Record<string, Array<{ value: string; label: string }>>>({})
 const messages = ref<Record<string, string>>({})
 const loading = ref<Record<string, boolean>>({})
 const directory = ref<Array<{ name: string; email: string }>>([])
+const siteSignatures = ref<LoadedSignature | null>(null)
+const availableSignatures = computed(() => signatureChoices(
+  siteSignatures.value?.items ?? [], props.signatureRules?.signatures ?? [], props.operatorId
+))
+const defaultSignature = computed(() => defaultSignatureChoice(
+  availableSignatures.value,
+  props.signatureRules?.defaultSignatureId ?? null,
+  siteSignatures.value?.reserved?.id ?? null
+))
 const config = computed(() => props.modelValue ?? {})
 const cc = computed(() => config.value.cc ?? { sender: true, sales: true })
 function patch(key: Field, value: unknown): void {
@@ -44,14 +62,28 @@ function patch(key: Field, value: unknown): void {
   emit('update:modelValue', Object.keys(next).length ? next : undefined)
 }
 function choices(key: Field): Array<{ value: string; label: string }> {
-  const list = [...(options.value[key] ?? [])]
+  const list = key === 'signature' ? availableSignatures.value.map(signature => ({
+    value: signature.key, label: signature.source === 'diy' ? `${signature.name}（操作员）` : signature.name
+  })) : [...(options.value[key] ?? [])]
   const saved = config.value[key]
-  if (saved && typeof saved === 'object' && 'id' in saved && !list.some(x => x.value === saved.id)) {
-    list.unshift({ value: saved.id, label: 'label' in saved ? saved.label : saved.name })
+  const value = selectedValue(key)
+  if (saved && typeof saved === 'object' && 'id' in saved && !list.some(x => sameOptionValue(x.value, value))) {
+    list.unshift({ value, label: 'label' in saved ? saved.label : saved.name })
   }
   const fallback = props.defaults?.[key]
-  const label = fallback && typeof fallback === 'object' && 'id' in fallback ? ('label' in fallback ? fallback.label : fallback.name) : ''
-  return [{ value: '', label: label ? `默认：${label}` : '使用默认' }, ...list]
+  const label = key === 'signature' ? defaultSignature.value?.name :
+    fallback && typeof fallback === 'object' && 'id' in fallback ? ('label' in fallback ? fallback.label : fallback.name) : ''
+  const empty = key === 'signature' && !siteSignatures.value
+    ? loading.value.signature ? '读取中…' : messages.value.signature ? '签名读取失败' : '签名待读取'
+    : '未设置'
+  return [{ value: '', label: `默认：${label?.trim() || empty}` }, ...list]
+}
+function selectedValue(key: Field): string {
+  const saved = config.value[key]
+  if (key === 'signature' && config.value.signature) {
+    return signatureKey(config.value.signature.source ?? 'site', config.value.signature.id)
+  }
+  return saved && typeof saved === 'object' && 'id' in saved ? saved.id : ''
 }
 function addressChoices(key: 'sender' | 'sales'): Array<{ value: string; label: string }> {
   const list = [...(key === 'sender' ? options.value.senderAddresses ?? [] : options.value.contacts ?? [])]
@@ -60,6 +92,14 @@ function addressChoices(key: 'sender' | 'sales'): Array<{ value: string; label: 
   return [{ value: '', label: key === 'sender' ? '本封使用的发件人' : '原站按本封案件返回的商务' }, ...list]
 }
 function select(key: Field, value: string): void {
+  if (key === 'signature') {
+    if (!value || props.signatureRules?.defaultSignatureId === value) patch(key, undefined)
+    else {
+      const signature = availableSignatures.value.find(item => sameOptionValue(item.key, value))
+      if (signature) patch(key, { id: signature.id, name: signature.name, source: signature.source })
+    }
+    return
+  }
   const fallback = props.defaults?.[key]
   if (fallback && typeof fallback === 'object' && 'id' in fallback && fallback.id === value) { patch(key, undefined); return }
   const row = options.value[key]?.find(x => x.value === value)
@@ -95,7 +135,7 @@ async function load(kind: string, force = false): Promise<void> {
       if (!result.message) loaded.add(kind)
     } else if (kind === 'signature') {
       const result = await fetchMailboxSignature(bridge, force)
-      options.value.signature = (result.data?.items ?? []).map(x => ({ value: x.id, label: x.name }))
+      siteSignatures.value = result.data
       messages.value[kind] = result.message
       if (result.data) loaded.add(kind)
     } else if (kind === 'reviewer') {
@@ -120,6 +160,10 @@ async function load(kind: string, force = false): Promise<void> {
   } catch { messages.value[kind] = '读取失败，请重新读取。' }
   finally { loading.value[kind] = false }
 }
+
+watch(() => props.ready && props.section !== 'contacts', ready => {
+  if (ready) void load('signature')
+}, { immediate: true })
 </script>
 
 <template>
@@ -130,7 +174,7 @@ async function load(kind: string, force = false): Promise<void> {
     <div v-for="field in visibleFields" :key="field.key" class="mail-setting stack-form" :class="{ 'is-wide': field.key === 'to' || field.key === 'cc' }" :data-field="field.key">
       <div class="mail-setting-title"><strong>{{ field.label }}</strong><span class="hint">{{ config[field.key] !== undefined ? '已自定义' : '默认' }}</span></div>
         <template v-if="['sender', 'reviewer', 'signature'].includes(field.key)">
-          <ThemeSelect :model-value="(config[field.key] as { id?: string } | undefined)?.id ?? ''" :options="choices(field.key)" placeholder="留空使用默认" @open="load(field.key)" @update:model-value="select(field.key, String($event))" />
+          <ThemeSelect :model-value="selectedValue(field.key)" :options="choices(field.key)" placeholder="留空使用默认" @open="load(field.key)" @update:model-value="select(field.key, String($event))" />
           <button type="button" class="text-button" @click="load(field.key, true)">重新读取{{ field.label }}</button>
           <p class="hint load-note" role="status">{{ messages[field.key] || ' ' }}</p>
         </template>

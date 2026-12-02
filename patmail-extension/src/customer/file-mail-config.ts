@@ -1,11 +1,12 @@
 import { isRecord } from '../api/response-guards'
 import { isQueryGuid } from '../query/query-validator'
 import { appendRecipientField } from '../mail/easy/contracts'
+import type { SignatureSource } from '../mail/signature-catalog'
 
 export interface FileMailConfig {
   sender?: { id: string; label: string }
   reviewer?: { id: string; name: string }
-  signature?: { id: string; name: string }
+  signature?: { id: string; name: string; source?: SignatureSource }
   /** 追加到案件联系人。 */
   to?: string
   /** 缺省继承；显式关闭两个来源允许不抄送。 */
@@ -28,7 +29,9 @@ export function isFileMailConfig(value: unknown): value is FileMailConfig {
     const item = value[key]
     if (item === undefined) continue
     const label = key === 'sender' ? 'label' : 'name'
-    if (!isRecord(item) || !Object.keys(item).every(k => k === 'id' || k === label) || !isQueryGuid(String(item.id)) || typeof item[label] !== 'string' || !String(item[label]).trim() || String(item[label]).length > 200) return false
+    if (!isRecord(item) || !Object.keys(item).every(k => k === 'id' || k === label || key === 'signature' && k === 'source') ||
+        !isQueryGuid(String(item.id)) || typeof item[label] !== 'string' || !String(item[label]).trim() || String(item[label]).length > 200) return false
+    if (key === 'signature' && item.source !== undefined && item.source !== 'site' && item.source !== 'diy') return false
   }
   if (value.title !== undefined && (typeof value.title !== 'string' || !value.title.trim() || value.title.length > 500)) return false
   if (value.to !== undefined && !validAddressList(value.to)) return false

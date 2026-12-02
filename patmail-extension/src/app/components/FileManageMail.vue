@@ -19,7 +19,7 @@ import { fileDescriptionBase, fileDescriptionSuffix } from '../../mail/rules/fil
 import { useMailSubmission } from '../composables/useMailSubmission'
 import type { CustomerQueryProfile } from '../../customer/types'
 import type { MailSignatureItem } from '../../mail/easy/signature-read'
-import { defaultSignatureChoice, signatureChoices } from '../../mail/signature-catalog'
+import { defaultSignatureChoice, signatureChoices, signatureKey } from '../../mail/signature-catalog'
 import { fetchMailboxSignature } from '../../mail/signature-load'
 import type { MailRuleBundle } from '../../mail/types'
 import { isQueryGuid } from '../../query/query-validator'
@@ -81,7 +81,7 @@ const reviewer = computed(() => {
 const signatureChoice = computed(() => {
   const custom = customer.value?.fileMailConfig?.signature
   const choices = signatureChoices(siteSignatures.value, props.rules?.signatures ?? [], connection.value.operatorId)
-  if (custom) return choices.find(item => item.source === 'site' && item.id === custom.id) ?? null
+  if (custom) return choices.find(item => sameOptionValue(item.key, signatureKey(custom.source ?? 'site', custom.id))) ?? null
   return defaultSignatureChoice(choices, props.rules?.defaultSignatureId ?? null, reservedSignatureId.value || null)
 })
 const readyLetters = computed(() => letters.value.filter(item => !item.blocked && item.mailTypeId && item.subject))
