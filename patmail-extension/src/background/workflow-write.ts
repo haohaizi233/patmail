@@ -21,7 +21,7 @@ class EasyWorkflowWal extends WorkflowWal<{ result: unknown; requestType: string
 const wal = new EasyWorkflowWal(dispatchRecoveryRequest)
 
 const READ_ONLY_WORKFLOW_REQUESTS = new Set<ContentRequest['type']>([
-  MessageType.LoadNoticeInit, MessageType.SearchNotice, MessageType.ExportNotice,
+  MessageType.LoadNoticeInit, MessageType.SearchNotice, MessageType.ExportNotice, MessageType.SearchPatent,
   MessageType.ReadPatentExportQueue,
   MessageType.InspectFeeReduceCases, MessageType.ReadFeeReduceReviewers
 ])

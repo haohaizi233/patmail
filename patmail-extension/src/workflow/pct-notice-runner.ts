@@ -15,7 +15,8 @@ import type {
 } from '../api/notice-types'
 import { MessageType, type MessageBridge } from '../shared/message'
 import { failedReplayIds, replayRowsComplete } from '../shared/notice-status'
-import { searchNotices } from '../query/query-requests'
+import { searchNotices, searchPatents } from '../query/query-requests'
+import { isQueryGuid } from '../query/query-validator'
 import type { CustomerMode } from '../settings/customer-mode'
 import { modeLabel } from '../settings/customer-mode'
 import {
@@ -100,6 +101,10 @@ function isPendingWrite(error: unknown): boolean {
 function isTransientRead(code: ApiErrorCode, status?: number): boolean {
   return code === 'NETWORK_ERROR' || code === 'REQUEST_TIMEOUT' ||
     code === 'HTTP_ERROR' && (status === undefined || status === 429 || status >= 500)
+}
+
+function isPeerBusyTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('会话核验超时')
 }
 
 /** 原站行字段可能是字符串或数字，统一转成纯标量文本；对象等其它类型按空串处理。 */
@@ -365,7 +370,7 @@ async function readReplayExport(
   replayQuery: Omit<NoticeReplayQuery, 'account' | 'pageIndex' | 'pageSize'>,
   signal?: AbortSignal
 ): Promise<string[][] | null> {
-  const response = await bridge.request({
+  const sendExport = () => bridge.request({
     type: MessageType.ExportNotice,
     payload: {
       tab: 'replay',
@@ -374,6 +379,16 @@ async function readReplayExport(
       query: { ...replayQuery, account: account.id, pageIndex: 1, pageSize: SEARCH_PAGE_SIZE }
     }
   }, signal)
+  let response = await sendExport()
+  for (const interval of [2_000, 6_000]) {
+    const retry = response.type === MessageType.Error
+      ? response.payload.message === '扩展后台没有在时限内返回。'
+      : response.type === MessageType.ExportNoticeResult && !response.payload.ok &&
+        isTransientRead(response.payload.error.code, response.payload.error.status)
+    if (!retry) break
+    await waitForRetry(interval, signal)
+    response = await sendExport()
+  }
   throwIfAborted(signal)
   if (response.type === MessageType.ExportNoticeResult && response.payload.ok) {
     const result = response.payload.data
@@ -503,6 +518,60 @@ export function searchPctImportCandidates(
   }), signal, true)
 }
 
+export function pctInternationalApplication(value: unknown): string {
+  const app = fieldText(value).normalize('NFKC').replace(/\s+/g, '').toUpperCase()
+  return /^PCT\/[A-Z]{2}\d{4}\/\d+$/.test(app) ? app : ''
+}
+
+export async function readPctCaseCatalog(bridge: MessageBridge, applications: readonly string[], signal?: AbortSignal) {
+  const matches = new Map<string, Set<string>>()
+  const requested = [...new Set(applications.map(pctInternationalApplication).filter(Boolean))]
+  for (const group of chunkArray(requested, 25)) {
+    const appNumbers = group.join('\n')
+    const groupMatches = new Map(group.map(app => [app, new Set<string>()]))
+    const readField = async (key: 'pct_app_no' | 'app_no'): Promise<boolean> => {
+      let expectedTotal: number | undefined
+      const seen = new Set<string>()
+      for (let pageIndex = 1; pageIndex <= 6; pageIndex++) {
+        throwIfAborted(signal)
+        const read = () => searchPatents(bridge, { batch: true, query: {
+          fields: { [key]: appNumbers }, pageIndex, pageSize: 100,
+          colsel: ';case_id;case_volume;app_no;pct_app_no;'
+        } }, signal)
+        let reply = await read().catch(() => undefined)
+        const retry = !reply || reply.type === MessageType.Error && isPendingWrite(new Error(reply.payload.message)) ||
+          reply.type === MessageType.SearchPatentResult && !reply.payload.ok &&
+          isTransientRead(reply.payload.error.code, reply.payload.error.status)
+        if (retry) {
+          await waitForRetry(1_000, signal)
+          reply = await read().catch(() => undefined)
+        }
+        throwIfAborted(signal)
+        if (reply?.type !== MessageType.SearchPatentResult || !reply.payload.ok) return false
+        const { total, rows, confirmedCatalogPage } = reply.payload.data
+        expectedTotal ??= total
+        if (confirmedCatalogPage !== true || reply.payload.data.pageIndex !== pageIndex ||
+            total !== expectedTotal || seen.size + rows.length > total) return false
+        for (const row of rows) {
+          const app = pctInternationalApplication(key === 'pct_app_no' ? row.pctAppNo : row.appNo)
+          const caseId = row.caseId.toLowerCase()
+          const signature = JSON.stringify([app, caseId])
+          if (!groupMatches.has(app) || !isQueryGuid(caseId) || !row.caseVolume || seen.has(signature)) return false
+          seen.add(signature)
+          groupMatches.get(app)?.add(caseId)
+        }
+        if (seen.size === total) return true
+        if (!rows.length) return false
+      }
+      return false
+    }
+    if (await readField('pct_app_no') && await readField('app_no')) {
+      for (const [app, cases] of groupMatches) matches.set(app, cases)
+    }
+  }
+  return matches
+}
+
 export async function readPctCompletedImportIds(
   bridge: MessageBridge, mode: CustomerMode, appNo: string, ids: readonly string[], signal?: AbortSignal
 ): Promise<string[]> {
@@ -585,7 +654,8 @@ export async function runSystemParallelPipeline(options: {
         ...(options.hadReplayHolds || retryAfterFailure ? { retryFailedReplay: true as const } : {}) }
       for (const interval of [5_000, 15_000]) {
         try { return await sendWrite(request, undefined, tag) } catch (error) {
-          if (!options.walOwner || !(isPendingWrite(error) || error instanceof NoticeActionError && isTransientRead(error.code) ||
+          if (!options.walOwner || !(isPendingWrite(error) || isPeerBusyTimeout(error) ||
+            error instanceof NoticeActionError && isTransientRead(error.code) ||
             error instanceof Error && error.message === '该工作流正在执行，请等待当前结果。')) throw error
           state.step5Detail = `账号「${request.accountLabel}」正在自动复核本批回执，已确认进度已保留。`
           emit(state.step5Detail)
@@ -675,7 +745,19 @@ export async function runSystemParallelPipeline(options: {
             const identity = identities.get(id)
             return identity ? [identity] : []
           })
-          const res = await sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities })
+          const sendDelete = () => sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities })
+          let res: NoticeActionResult | undefined
+          for (const interval of [5_000, 15_000]) {
+            try {
+              res = await sendDelete()
+              break
+            } catch (error) {
+              if (!(isPeerBusyTimeout(error) || error instanceof NoticeActionError && isTransientRead(error.code))) throw error
+              emit(`删除回执或对端核验繁忙，正在自动重试：${error instanceof Error ? error.message : '请稍候'}`)
+              await waitForRetry(interval, options.signal)
+            }
+          }
+          res ??= await sendDelete()
           if (!res.ok) throw new Error(res.message || '删除 PCT/ 官文失败。')
           const deferred = res.skippedDeleteCount ?? 0
           skipped += deferred

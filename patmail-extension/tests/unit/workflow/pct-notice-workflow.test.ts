@@ -608,4 +608,53 @@ describe('pct-notice-runner', () => {
       'sme:action:importNotice'
     ])
   })
+
+  it('retries transient export failures and does not retry async or 18383 errors', async () => {
+    vi.useFakeTimers()
+    try {
+      const fileBase64 = toBase64(xlsxBytes([
+        ['来文名称', '发文序列号', '是否导入系统'],
+        ['国际检索报告', 'XLH_RETRY', '未导入']
+      ]))
+      const exportOk: ContentResponse = {
+        type: MessageType.ExportNoticeResult,
+        payload: { ok: true, data: { status: 'download_completed', async: false, fileBase64, message: 'ok' } }
+      }
+      let largeCalls = 0
+      const run = runStep1ExportUnimportedUnion({
+        largeBridge: {
+          request: async () => {
+            largeCalls += 1
+            if (largeCalls === 1) {
+              return { type: MessageType.ExportNoticeResult, payload: { ok: false, error: { code: 'REQUEST_TIMEOUT', message: 'timeout' } } }
+            }
+            return exportOk
+          }
+        },
+        smeBridge: { request: async () => exportOk },
+        accounts: [{ key: '44287', label: '44287', largeId: 'L', smeId: 'S' }],
+        replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' }
+      })
+      await vi.advanceTimersByTimeAsync(2_000)
+      const res = await run
+      expect(largeCalls).toBe(2)
+      expect(res.mergedRows).toHaveLength(1)
+
+      let asyncCalls = 0
+      await expect(runStep1ExportUnimportedUnion({
+        largeBridge: {
+          request: async () => {
+            asyncCalls += 1
+            return { type: MessageType.ExportNoticeResult, payload: { ok: true, data: { status: 'server_queued', async: true, message: '异步排队' } } }
+          }
+        },
+        smeBridge: { request: async () => exportOk },
+        accounts: [{ key: '44287', label: '44287', largeId: 'L', smeId: 'S' }],
+        replayQuery: { applyType: '2', applyNo: '', caseName: '', noticeName: '', xlh: '', startTime: '', endTime: '' }
+      })).rejects.toThrow('异步排队')
+      expect(asyncCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

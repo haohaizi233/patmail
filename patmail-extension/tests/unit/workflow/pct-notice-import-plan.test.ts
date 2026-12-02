@@ -12,7 +12,8 @@ import {
   narrowPctImportEntries,
   type PctImportClaim
 } from '../../../src/workflow/pct-notice-import-plan'
-import { createInitialSystemPipelineProgress, runSystemParallelPipeline } from '../../../src/workflow/pct-notice-runner'
+import { createInitialSystemPipelineProgress, readPctCaseCatalog, runSystemParallelPipeline } from '../../../src/workflow/pct-notice-runner'
+import { normalizePatentSearch } from '../../../src/api/patent-search-normalizer'
 
 const record = (overrides: Partial<ReplayCheckRecord> = {}): ReplayCheckRecord => ({
   system: 'large', accountLabel: '44287', noticeName: '通知书', fawenxlh: 'XLH1',
@@ -23,6 +24,27 @@ const candidate = (id: string, app = 'PCT/CN2026/123') => ({
 })
 
 describe('PCT dual-site import plan', () => {
+  it('uses exact patent catalogue rows and retains an empty result only for a complete response', async () => {
+    const first = 'PCT/CN2026/123', second = 'PCT/CN2026/124'
+    const caseId = '11111111-1111-4111-8111-111111111111'
+    let total = 1
+    const bridge: MessageBridge = {
+      async request(message) {
+        if (message.type !== MessageType.SearchPatent) throw new Error('Unexpected request')
+        const field = Object.keys(message.payload.query.fields)[0]
+        expect(message.payload.query.fields[field]).toBe(`${first}\n${second}`)
+        return { type: MessageType.SearchPatentResult, payload: normalizePatentSearch({
+          ClientInfo: { Status: true, IsLogin: true },
+          TableRows: [{ case_id: caseId, case_volume: 'P001', [field]: first }], TableRowsCount: total
+        }, message.payload.query) }
+      }
+    }
+    const matches = await readPctCaseCatalog(bridge, [first, second])
+    expect([...matches.get(first) ?? []]).toEqual([caseId])
+    expect(matches.get(second)?.size).toBe(0)
+    total = 2
+    expect((await readPctCaseCatalog(bridge, [first, second])).size).toBe(0)
+  })
   it('requires the original site and an unambiguous imported row for export-based recovery', () => {
     const entries = buildPctImportAudit([record()]).entries
     const claim: PctImportClaim = {

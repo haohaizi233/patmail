@@ -96,4 +96,5 @@ export interface PatentSearchResult {
   pageIndex: number
   pageSize: number
   totalPages: number
+  confirmedCatalogPage?: true
 }

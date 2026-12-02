@@ -226,7 +226,8 @@ export function normalizePatentSearch(raw: unknown, query: PatentSearchQuery): A
       total,
       pageIndex: query.pageIndex,
       pageSize: query.pageSize,
-      totalPages
+      totalPages,
+      ...(clientInfo?.Status === true && clientInfo.IsLogin !== false ? { confirmedCatalogPage: true as const } : {})
     }
   }
 }
