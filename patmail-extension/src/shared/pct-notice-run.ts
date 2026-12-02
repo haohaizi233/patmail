@@ -20,11 +20,34 @@ export interface PctNoticeRunOwner {
 }
 
 export interface PctNoticeWriteTag extends PctNoticeRunOwner {
+  progressId?: string
   importRound?: 1 | 2
   replayIdentities?: PctReplayHold[]
   deleteIdentities?: PctReplayHold[]
+  reconcileDeleteOnly?: true
   reconcileImportOnly?: true
   retryFailedReplay?: true
+}
+
+export const PCT_DELETION_PROGRESS_CHANNEL = 'patmail-pct-deletion-progress'
+
+export interface PctDeletionReadbackProgress {
+  phase: 'reading' | 'waiting' | 'received' | 'failed'
+  query: 'application' | 'original'
+  accountIndex: number
+  accountCount: number
+  pageIndex: number
+  elapsedMs: number
+}
+
+export function isPctDeletionReadbackProgress(value: unknown): value is PctDeletionReadbackProgress {
+  if (!isRecord(value)) return false
+  const { phase, query, accountIndex, accountCount, pageIndex, elapsedMs } = value
+  const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0
+  return (phase === 'reading' || phase === 'waiting' || phase === 'received' || phase === 'failed') &&
+    (query === 'application' || query === 'original') && isCount(accountIndex) && isCount(accountCount) &&
+    accountIndex <= accountCount && isCount(pageIndex) && pageIndex <= 50 &&
+    typeof elapsedMs === 'number' && Number.isSafeInteger(elapsedMs) && elapsedMs >= 0
 }
 
 export const PCT_NOTICE_WRITE_TIMEOUT_MS = 30 * 60_000

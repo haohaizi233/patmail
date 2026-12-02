@@ -11,7 +11,7 @@ import { chooseAppTab, EasyConnectionController, emptyConnection, accountScopeMa
 import { caseContactExportBlock } from '../customer/skills'
 import { appendFileManageRun, enqueueFileManageWrite, fileManageRunKey, parseFileManageRuns } from '../customer/file-manage-runs'
 import { isMessage, workspaceForwardBlock, MessageType, type AppMessage, type BackgroundResponse, type ContentRequest, type CreatedTaskResult, type DualSystemNodeStatus, type DualSystemStatusSnapshot, type FeeBatchPause, type FileManageRun } from '../shared/message'
-import { PCT_SAME_OPERATOR_REQUIRED, samePctNoticeOperator } from '../shared/pct-notice-run'
+import { PCT_SAME_OPERATOR_REQUIRED, samePctNoticeOperator, type PctDeletionReadbackProgress } from '../shared/pct-notice-run'
 import { loadAccount, deleteCustomerAccount, deleteQueryTemplateAccount, refreshStaleTasks, saveCustomerAccount, saveQueryTemplateAccount, saveRuleAccount, type LocalArea } from './account-data'
 import { observeSearchPage, resolveSelectedFiles, toQueryObservation, type QueryObservationResult } from '../automation/file-search-snapshot'
 import { rememberFileTypeTree } from '../automation/file-description-resolver'
@@ -88,6 +88,7 @@ export interface WorkspaceHost {
   focusTab(tabId: number, windowId?: number): Promise<void>
   openApp(): Promise<{ tabId: number; created: boolean }>
   sendToTab(tabId: number, message: AppMessage): Promise<unknown>
+  publishPctDeletionProgress?(id: string, progress: PctDeletionReadbackProgress): void
   limitMailWriteGuard?: typeof guardLimitMail
   persist?(context: EasyConnectionContext): void
 }
@@ -508,6 +509,7 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
         }
         if (message.type === MessageType.NoticeAction && message.pctRun) {
           const tag = message.pctRun
+          const progressId = tag.progressId
           if (tag.origin !== account.origin || !sameOperatorId(tag.operatorId, account.operatorId)) {
             throw new Error('PCT 批次对应的 EASY 账号已变化，写操作没有发送。')
           }
@@ -533,7 +535,8 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
           response = await pctNoticeWal.runAction(message.payload, tag, sameAccount,
             payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }),
             (ids, targetApps) => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
-              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetApps),
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetApps,
+              progressId && host.publishPctDeletionProgress ? progress => host.publishPctDeletionProgress?.(progressId, progress) : undefined),
             ids => readPctReplayReceipts(ids, sameAccount,
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })),
             async ids => await sameAccount() ? readPctReplayBaseline(ids,

@@ -7,6 +7,7 @@ import type { EasyConnectionContext } from '../shared/connection'
 import { DOCUMENT_EXPORT_CHANNEL } from '../shared/document-export'
 import { DOWNLOAD_PROGRESS_CHANNEL, DOWNLOAD_RESULT_CHANNEL } from '../shared/download-progress'
 import { NOTICE_STATUS_CHANNEL } from '../shared/notice-status'
+import { PCT_DELETION_PROGRESS_CHANNEL } from '../shared/pct-notice-run'
 import { EASY_PAGE_WORLD_CHANNEL } from '../shared/easy-page-world'
 import { isRecord } from '../shared/guards'
 import { MessageType, type AppMessage, type BackgroundResponse } from '../shared/message'
@@ -23,6 +24,7 @@ const IGNORED_CHANNELS = new Set<string>([
   DOWNLOAD_PROGRESS_CHANNEL,
   DOWNLOAD_RESULT_CHANNEL,
   NOTICE_STATUS_CHANNEL,
+  PCT_DELETION_PROGRESS_CHANNEL,
 ])
 
 const AUTHORITY_WRITES = new Set<string>([

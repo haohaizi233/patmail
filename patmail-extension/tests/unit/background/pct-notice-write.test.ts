@@ -3,6 +3,7 @@ import type { NoticeActionRequest, NoticeSearchRequest } from '../../../src/api/
 import { PctNoticeWal, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from '../../../src/background/pct-notice-write'
 import type { RecoveryReply, RecoveryTransport } from '../../../src/recovery/client'
 import { MessageType } from '../../../src/shared/message'
+import type { PctDeletionReadbackProgress } from '../../../src/shared/pct-notice-run'
 
 const owner = {
   origin: 'http://183.36.43.66:88',
@@ -364,6 +365,74 @@ describe('PCT notice write recovery', () => {
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(false)
     search.mockResolvedValueOnce(await page([], 0, false))
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(false)
+  })
+
+  it('falls back to the saved query when narrowed deletion readback is incomplete', async () => {
+    const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
+    const journal: RecoveryTransport = async () => ({ payload: [{ scope, payload: {
+      id: owner.runId, accounts: [{ largeId: 'cpc' }],
+      download: { casename: '', appno: '', startTime: '2026-11-03', endTime: '', status: 'unprocess' }
+    } }] })
+    let broadRows = [{ fid: 'other' }]
+    const search = vi.fn(async (request: NoticeSearchRequest) => {
+      const narrowed = request.tab === 'download' && Boolean(request.query.appno)
+      return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+        tab: 'download', pageIndex: 1, rows: narrowed ? [] : broadRows, total: narrowed ? 0 : broadRows.length,
+        confirmedDownloadPage: narrowed ? undefined : true
+      } } }
+    })
+    const verify = () => verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal, ['PCT/CN2026/001'])
+    await expect(verify()).resolves.toBe(true)
+    expect(search.mock.calls.map(([request]) => request.query)).toEqual([
+      expect.objectContaining({ appno: 'PCT/CN2026/001', status: '' }),
+      expect.objectContaining({ appno: '', status: '', startTime: '2026-11-03' })
+    ])
+    broadRows = [{ fid: 'target' }]
+    await expect(verify()).resolves.toBe(false)
+  })
+
+  it('reports a slow readback while a page is pending and stops reporting when it returns', async () => {
+    vi.useFakeTimers()
+    try {
+      const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
+      const journal: RecoveryTransport = async () => ({ payload: [{ scope, payload: {
+        id: owner.runId, accounts: [{ largeId: 'cpc' }],
+        download: { casename: '', appno: '', startTime: '', endTime: '', status: 'unprocess' }
+      } }] })
+      const report = vi.fn<(event: PctDeletionReadbackProgress) => void>()
+      const raw = new Promise(resolve => setTimeout(() => resolve({
+        type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+          tab: 'download', pageIndex: 1, rows: [], total: 0, confirmedDownloadPage: true
+        } }
+      }), 31_000))
+      const run = verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, () => raw, journal, undefined, report)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(report.mock.calls.map(([event]) => event.phase)).toEqual(['reading', 'waiting'])
+      expect(report.mock.calls[1][0]).toMatchObject({ accountIndex: 1, accountCount: 1, pageIndex: 1, query: 'original', elapsedMs: 15_000 })
+      await vi.advanceTimersByTimeAsync(46_000)
+      await expect(run).resolves.toBe(true)
+      expect(report.mock.calls.map(([event]) => event.phase)).toEqual(['reading', 'waiting', 'waiting', 'received'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles a saved delete without a new target list or another dispatch', async () => {
+    const journal = makeJournal()
+    const send = vi.fn(async () => ({ type: MessageType.NoticeActionResult,
+      payload: { ok: false, error: { code: 'INVALID_RESPONSE', message: 'unknown' } } }))
+    const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const tag = { ...owner, deleteIdentities: [{ fid: 'old', serial: 'S', applications: ['PCT/CN2026/001'] }] }
+    await new PctNoticeWal(journal).runAction({ action: 'deleteDownloadOa', fids: ['old'] }, tag, stillBound, send, verify)
+    const reconcile = () => new PctNoticeWal(journal).runAction({ action: 'deleteDownloadOa', fids: [] },
+      { ...owner, reconcileDeleteOnly: true }, stillBound, send, verify)
+    await expect(reconcile()).rejects.toThrow('未确认')
+    await expect(reconcile()).resolves.toMatchObject({ payload: { ok: true, data: { ok: true } } })
+    expect(verify).toHaveBeenLastCalledWith(['old'], ['PCT/CN2026/001'])
+    expect(send).toHaveBeenCalledOnce()
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
+      pending: null, confirmed: { deleteDownloadOa: ['old'] }
+    } } })
   })
 
   it('resumes from receipts even if targets are regrouped and keeps replay numbers paired', async () => {

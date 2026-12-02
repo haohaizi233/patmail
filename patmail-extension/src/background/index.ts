@@ -11,6 +11,7 @@ import { scopeExtensionPageMessage } from './scope'
 import { EasyConnectionController, sameConnectionSnapshot, tabOrigin, type ConnectionSnapshot } from '../shared/connection'
 import { handleWorkspaceMessage, hasActiveForwards, openWorkspaceTab, recheckBoundSession, resumeEasySession, type WorkspaceHost } from './workspace'
 import { isRecord } from '../shared/guards'
+import { PCT_DELETION_PROGRESS_CHANNEL } from '../shared/pct-notice-run'
 import { browserDownloadName } from '../shared/download-file-name'
 import { prepareForwardedSearch } from '../api/message-guards'
 import { downloadFilesRequestIssue, isMessage, MessageType, type AppMessage, type BackgroundResponse } from '../shared/message'
@@ -128,6 +129,11 @@ const host: WorkspaceHost = {
     })
   },
   sendToTab,
+  publishPctDeletionProgress: (id, progress) => {
+    try {
+      chrome.runtime.sendMessage({ channel: PCT_DELETION_PROGRESS_CHANNEL, id, progress }, () => { void chrome.runtime.lastError })
+    } catch { /* 工作台已离开，回查仍由 WAL 处理。 */ }
+  },
   persist: persistConnection
 }
 

@@ -1103,7 +1103,11 @@ export function isMessage(value: unknown): value is AppMessage {
         isRecord(value.pctRun) && typeof value.pctRun.runId === 'string' && isQueryGuid(value.pctRun.runId) &&
         typeof value.pctRun.origin === 'string' && isEasyOrigin(value.pctRun.origin) &&
         typeof value.pctRun.operatorId === 'string' && isQueryGuid(value.pctRun.operatorId) &&
+        (value.pctRun.progressId === undefined || typeof value.pctRun.progressId === 'string' && isQueryGuid(value.pctRun.progressId)) &&
         (value.pctRun.importRound === undefined || value.pctRun.importRound === 1 || value.pctRun.importRound === 2) &&
+        (value.pctRun.reconcileDeleteOnly === undefined || value.pctRun.reconcileDeleteOnly === true &&
+          value.payload.action === 'deleteDownloadOa' && value.pctRun.importRound === undefined &&
+          value.pctRun.reconcileImportOnly === undefined) &&
         (value.pctRun.reconcileImportOnly === undefined || value.pctRun.reconcileImportOnly === true &&
           (value.pctRun.importRound === 1 || value.pctRun.importRound === 2)) &&
         (value.pctRun.retryFailedReplay === undefined || value.pctRun.retryFailedReplay === true &&

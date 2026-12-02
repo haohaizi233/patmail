@@ -1,4 +1,6 @@
-import { PCT_NOTICE_SME_LIST_TIMEOUT_MS, type PctNoticeRunOwner, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
+import { isPctDeletionReadbackProgress, PCT_DELETION_PROGRESS_CHANNEL, PCT_NOTICE_SME_LIST_TIMEOUT_MS, type PctNoticeRunOwner, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
+import { isRecord } from '../shared/guards'
+import { newUuid } from '../utils/uuid'
 import type { ApiErrorCode } from '../api/types'
 import { createDefaultNoticeImportQuery } from '../api/notice-params'
 import type {
@@ -618,9 +620,41 @@ export async function runSystemParallelPipeline(options: {
   }
 
   const sysAccounts = accountsForMode(options.accounts, options.mode)
-  const sendWrite = (request: NoticeActionRequest, importRound?: 1 | 2,
-    identities?: Pick<PctNoticeWriteTag, 'replayIdentities' | 'deleteIdentities' | 'retryFailedReplay'>) =>
-    sendNoticeAction(options.bridge, request, options.signal, options.walOwner && { ...options.walOwner, importRound, ...identities })
+  async function sendWrite(request: NoticeActionRequest, importRound?: 1 | 2,
+    recovery?: Pick<PctNoticeWriteTag, 'replayIdentities' | 'deleteIdentities' | 'retryFailedReplay' | 'reconcileDeleteOnly'>) {
+    const tag = options.walOwner && { ...options.walOwner, importRound, ...recovery }
+    const runtime = globalThis.chrome?.runtime
+    if (!tag || !runtime?.onMessage) return sendNoticeAction(options.bridge, request, options.signal, tag)
+    const progressId = newUuid()
+    const onReadback = (packet: unknown, sender: chrome.runtime.MessageSender) => {
+      if (options.signal?.aborted || sender.id !== runtime.id || !isRecord(packet) ||
+          packet.channel !== PCT_DELETION_PROGRESS_CHANNEL || packet.id !== progressId ||
+          !isPctDeletionReadbackProgress(packet.progress)) return
+      const { accountIndex, accountCount, query, pageIndex, phase, elapsedMs } = packet.progress
+      const scope = query === 'application' ? '按申请号' : '按原查询范围'
+      const seconds = (elapsedMs / 1000).toFixed(1)
+      const status = phase === 'reading' ? '正在查询'
+        : phase === 'waiting' ? `仍在等待 EASY 响应，已等 ${seconds} 秒`
+          : phase === 'received' ? `已返回，耗时 ${seconds} 秒` : `未取得可核验结果，耗时 ${seconds} 秒`
+      const detail = `核验删除回执 · 收文账号 ${accountIndex}/${accountCount} · ${scope}查第 ${pageIndex} 页：${status}`
+      if (request.action === 'deleteDownloadOa') state.step4Detail = detail
+      else if (request.action === 'downloadTzsList') state.step5Detail = detail
+      else state.step6Detail = detail
+      emit(`${new Date().toLocaleTimeString('zh-CN', { hour12: false })} ${detail}`)
+    }
+    runtime.onMessage.addListener(onReadback)
+    try {
+      return await sendNoticeAction(options.bridge, request, options.signal, { ...tag, progressId })
+    } finally {
+      runtime.onMessage.removeListener(onReadback)
+    }
+  }
+
+  async function reconcileDeletion(fids: string[], deleteIdentities?: PctReplayHold[]): Promise<NoticeActionResult> {
+    const result = await sendWrite({ action: 'deleteDownloadOa', fids }, undefined, { reconcileDeleteOnly: true, deleteIdentities })
+    if (!result.ok) throw new NoticeActionError(result.message || '删除回执仍待核验。', 'FLOW_STATUS_UNVERIFIED')
+    return result
+  }
 
   async function waitForReplayAnalysis(fids?: string[]): Promise<void> {
     for (const interval of [0, 5_000, 10_000, 15_000, 20_000, 25_000]) {
@@ -694,6 +728,7 @@ export async function runSystemParallelPipeline(options: {
   }
 
   async function deletePendingNotices(): Promise<void> {
+    const continuing = state.step4Status !== 'idle' && state.step4Status !== 'done'
     state.deletedPctCount = 0
     state.deferredDeleteCount = 0
     // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
@@ -701,6 +736,11 @@ export async function runSystemParallelPipeline(options: {
     state.step4Detail = '正在检索来文下载列表…'
     emit('开始执行：来文下载删除 PCT/ 开头官文')
     try {
+      if (continuing && options.walOwner) {
+        state.step4Detail = '正在核验上次删除的回执…'
+        emit(state.step4Detail)
+        await reconcileDeletion([])
+      }
       const pctFids = new Set<string>()
       const identities = new Map<string, PctReplayHold>()
       for (const acc of sysAccounts) {
@@ -746,18 +786,28 @@ export async function runSystemParallelPipeline(options: {
             return identity ? [identity] : []
           })
           const sendDelete = () => sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities })
-          let res: NoticeActionResult | undefined
-          for (const interval of [5_000, 15_000]) {
-            try {
-              res = await sendDelete()
-              break
-            } catch (error) {
-              if (!(isPeerBusyTimeout(error) || error instanceof NoticeActionError && isTransientRead(error.code))) throw error
-              emit(`删除回执或对端核验繁忙，正在自动重试：${error instanceof Error ? error.message : '请稍候'}`)
-              await waitForRetry(interval, options.signal)
+          async function dispatchDeletion(): Promise<NoticeActionResult> {
+            for (const interval of [5_000, 15_000]) {
+              try {
+                return await sendDelete()
+              } catch (error) {
+                if (!(isPeerBusyTimeout(error) || error instanceof NoticeActionError && isTransientRead(error.code))) throw error
+                emit(`删除回执或对端核验繁忙，正在自动重试：${error instanceof Error ? error.message : '请稍候'}`)
+                await waitForRetry(interval, options.signal)
+              }
             }
+            return sendDelete()
           }
-          res ??= await sendDelete()
+          let res: NoticeActionResult
+          try {
+            res = await dispatchDeletion()
+          } catch (error) {
+            if (!options.walOwner || !isPendingWrite(error)) throw error
+            state.step4Detail = '删除回执待核验，正在回查本批原目标…'
+            emit(state.step4Detail)
+            await waitForRetry(5_000, options.signal)
+            res = await reconcileDeletion(batch, deleteIdentities)
+          }
           if (!res.ok) throw new Error(res.message || '删除 PCT/ 官文失败。')
           const deferred = res.skippedDeleteCount ?? 0
           skipped += deferred

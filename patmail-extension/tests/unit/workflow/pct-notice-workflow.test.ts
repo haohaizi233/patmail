@@ -4,6 +4,7 @@ import { createDefaultNoticeDownloadQuery, createDefaultNoticeImportQuery, creat
 import type { NoticeInitData } from '../../../src/api/notice-types'
 import { xlsxBytes } from '../../../src/customer/xlsx-table'
 import { MessageType, type ContentRequest, type ContentResponse, type MessageBridge } from '../../../src/shared/message'
+import { PCT_DELETION_PROGRESS_CHANNEL } from '../../../src/shared/pct-notice-run'
 import {
   buildUnimportedUnionSheet,
   extractUnimportedReplayRecords,
@@ -242,6 +243,92 @@ describe('pct-notice-runner', () => {
     })
     expect(calls).toEqual(['replay', 'submit', 'check queue', 'submit', 'check rows', 'import', 'import'])
     expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
+  })
+
+  it.each([false, true])('verifies saved deletes before analysis (resuming: %s)', async resuming => {
+    vi.useFakeTimers()
+    try {
+      const calls: string[] = []
+      const run = runSystemParallelPipeline({
+        mode: 'sme', accounts: [{ key: 'cpc', label: 'a', smeId: 'cpc' }], initData: null,
+        replayQuery: createDefaultNoticeReplayQuery(),
+        downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+        resumeProgress: resuming ? { ...createInitialSystemPipelineProgress('sme'), step4Status: 'paused' } : undefined,
+        prepareOnly: true, onProgress: () => undefined,
+        walOwner: { runId: 'run', origin: 'https://sme.test', operatorId: 'operator' },
+        bridge: { request: async message => {
+          if (message.type === MessageType.SearchNotice) {
+            const { tab } = message.payload
+            calls.push(tab)
+            const rows = tab === 'download' && !resuming ? [{ fid: 'a', ShenQingH: 'PCT/CN/1' }] : []
+            return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+              tab, rows, total: rows.length, pageIndex: 1, pageSize: 200
+            } } }
+          }
+          if (message.type !== MessageType.NoticeAction || message.payload.action !== 'deleteDownloadOa') {
+            throw new Error('Unexpected request')
+          }
+          if (message.pctRun?.reconcileDeleteOnly) {
+            calls.push(`verify:${message.payload.fids.join(',')}`)
+            return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '' } } }
+          }
+          calls.push('delete')
+          return { type: MessageType.NoticeActionResult, payload: { ok: false, error: {
+            code: 'FLOW_STATUS_UNVERIFIED', message: '删除回执待核验。'
+          } } }
+        } }
+      })
+      const done = expect(run).resolves.toMatchObject({ step4Status: 'done', step5Status: 'done' })
+      await vi.runAllTimersAsync()
+      await done
+      expect(calls).toEqual(resuming ? ['verify:', 'download', 'replay'] : ['download', 'delete', 'verify:a', 'replay'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('adds live readback messages for the matching step 5 request to the saved log source', async () => {
+    type Listener = (packet: unknown, sender: { id: string }) => void
+    const listeners = new Set<Listener>()
+    vi.stubGlobal('chrome', { runtime: { id: 'ext', onMessage: {
+      addListener: (listener: Listener) => listeners.add(listener),
+      removeListener: (listener: Listener) => listeners.delete(listener)
+    } } })
+    try {
+      const onProgress = vi.fn()
+      const result = await runSystemParallelPipeline({
+        mode: 'sme', accounts: [{ key: 'cpc', label: 'cpc', smeId: 'cpc' }], initData: null,
+        replayQuery: createDefaultNoticeReplayQuery(),
+        downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+        resumeProgress: { ...createInitialSystemPipelineProgress('sme'), step4Status: 'done' },
+        prepareOnly: true, onProgress, walOwner: { runId: 'run', origin: 'https://sme.test', operatorId: 'operator' },
+        bridge: { request: async message => {
+          if (message.type === MessageType.SearchNotice) return {
+            type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+              tab: 'replay', rows: [{ fid: 'target', fawenxlh: '01' }], total: 1, pageIndex: 1, pageSize: 200
+            } }
+          }
+          if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') {
+            throw new Error('Unexpected request')
+          }
+          const progress = { phase: 'waiting', query: 'original', accountIndex: 1, accountCount: 2, pageIndex: 16, elapsedMs: 15_000 }
+          for (const listener of listeners) {
+            const packet = { channel: PCT_DELETION_PROGRESS_CHANNEL, id: message.pctRun?.progressId, progress }
+            listener({ ...packet, id: 'old-request', progress: { ...progress, pageIndex: 7 } }, { id: 'ext' })
+            listener(packet, { id: 'ext' })
+          }
+          return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '' } } }
+        } }
+      })
+      const detailMatcher = expect.stringContaining('按原查询范围查第 16 页：仍在等待 EASY 响应，已等 15.0 秒') as unknown as string
+      expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ step5Detail: detailMatcher }))
+      expect(result.logs.filter(line => line.includes('核验删除回执'))).toEqual([
+        expect.stringContaining('收文账号 1/2 · 按原查询范围查第 16 页')
+      ])
+      expect(listeners.size).toBe(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('asks the WAL to retry explicit replay failures during the first run before proceeding', async () => {
