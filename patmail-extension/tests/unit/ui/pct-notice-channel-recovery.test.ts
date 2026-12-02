@@ -143,3 +143,101 @@ it('waits for both exports before writes, then restores the healthy export and r
     vi.unstubAllGlobals()
   }
 })
+
+it('skips non-system rows with no local case without triggering rematch or blocking batch completion', async () => {
+  check.mockResolvedValue({
+    allReady: true,
+    writeSwitchOpen: true,
+    large: { origin: 'https://large.test', operatorId: 'large-user', loginName: 'HC0001', displayName: '当前操作员', ready: true },
+    sme: { origin: 'https://sme.test', operatorId: 'sme-user', loginName: 'hc0001', displayName: '当前操作员', ready: true }
+  })
+  let checkpoint: Record<string, unknown> | undefined
+  read.mockImplementation(() => Promise.resolve(structuredClone(checkpoint ?? null)))
+  put.mockImplementation((_slot: string, _scope: string, value: unknown) => {
+    checkpoint = structuredClone(value) as Record<string, unknown>
+    return Promise.resolve()
+  })
+  const fileBase64 = btoa(String.fromCharCode(...new Uint8Array(xlsxBytes([
+    ['来文名称', '发文序列号', '官方发文日', '申请号', '是否导入系统'],
+    ['收到检索本的通知书', 'XLH_XSITE', '2026-11-17', 'PCT/CN2026/134767', '未导入']
+  ]))))
+  const exportOk: ContentResponse = {
+    type: MessageType.ExportNoticeResult,
+    payload: { ok: true, data: { status: 'download_completed', async: false, fileBase64, message: '已返回原站清单' } }
+  }
+  const rematchCalls: string[] = []
+  for (const mode of ['large', 'sme'] as const) {
+    requests[mode].mockImplementation(async message => {
+      if (message.type === MessageType.LoadNoticeInit) {
+        return {
+          type: MessageType.LoadNoticeInitResult,
+          payload: {
+            ok: true,
+            data: {
+              applyTypes: [], agencies: [], directions: [], branches: [], users: [], countries: [], applyTags: [], fileTypes: [],
+              cpcAccounts: [{ label: '44287', value: mode }], defaultTzsStartDate: '', handCount: 0, nolaiutoCount: 0,
+              warnings: [], closeCaseRule: '1', closeCaseImportNotice: '0'
+            }
+          }
+        }
+      }
+      if (message.type === MessageType.ExportNotice) return exportOk
+      if (message.type === MessageType.SearchNotice) {
+        return {
+          type: MessageType.SearchNoticeResult,
+          payload: {
+            ok: true,
+            data: {
+              tab: 'import',
+              rows: mode === 'sme'
+                ? [{ oa_id: 'sme-nonsys-1', ShenQingH: 'PCT/CN2026/134767', oa_name: '收到检索本的通知书', FaWenRQ: '2026-11-17', case_volume: '', case_id: '' }]
+                : [],
+              total: mode === 'sme' ? 1 : 0,
+              pageIndex: 1,
+              pageSize: 200
+            }
+          }
+        }
+      }
+      if (message.type === MessageType.SearchPatent) {
+        return {
+          type: MessageType.SearchPatentResult,
+          payload: { ok: true, data: { total: 0, totalPages: 0, pageIndex: 1, pageSize: 100, rows: [], confirmedCatalogPage: true } }
+        }
+      }
+      if (message.type === MessageType.NoticeAction && message.payload.action === 'reMatchNotice') {
+        rematchCalls.push(mode)
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: 'ok' } } }
+      }
+      throw new Error(`Unexpected ${message.type}`)
+    })
+  }
+  const pipeline = vi.mocked(runSystemParallelPipeline)
+  pipeline.mockImplementation(async ({ mode, onProgress, prepareOnly, importRound }) => {
+    const state: ReturnType<typeof createInitialSystemPipelineProgress> = {
+      ...createInitialSystemPipelineProgress(mode),
+      step4Status: 'done',
+      step5Status: 'done',
+      step6Status: prepareOnly ? 'idle' : importRound === 1 ? 'paused' : 'done'
+    }
+    onProgress(state)
+    return state
+  })
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => undefined })
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp(PctNoticeWorkflowPage)
+  app.directive('hint', {})
+  app.mount(host)
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+  try {
+    await vi.waitFor(() => expect(button('开始执行全流程')?.disabled).toBe(false))
+    button('开始执行全流程')?.click()
+    await vi.waitFor(() => expect(checkpoint?.finished).toBe(true))
+    expect(rematchCalls).toEqual([])
+    expect(checkpoint?.importReviewBlocked).toBe(false)
+  } finally {
+    app.unmount()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

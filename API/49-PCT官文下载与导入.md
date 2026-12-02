@@ -126,7 +126,7 @@ log_pagename=NoticeInfo.aspx
 | `{ action: 'importNotice', oaIds, mailSales: 'N', checkName: false }` | `Notice.ashx / ImportNotice` | 传 `oa_ids`、`mail_sales=N`、`checkname=false`、`log_pagename=NoticeInfo.aspx`。「失败原因」「更新失败」的回执按业务失败处理；`ISErrorFee` 归一为 `isErrorFee` |
 | `{ action: 'importCloseCase', oaIds }` | `Notice.ashx / ImportCloseCase` | 用 `ids` 传结案行的 `oa_id`，`log_pagename=NoticeInfo.aspx`。走结案只导文件分支 |
 
-导入时先丢弃没有 `oa_id` 的行，有 `oa_id` 但没有我方文号的行按非本系统记录跳过。若 `closeCaseRule !== '1'`，或 `closeCaseRule === '1'` 且 `closeCaseImportNotice === '1'`，则 `Number(is_finish) === 1` 的行先走 `ImportCloseCase`，剩余行走预检加 `ImportNotice`；其它配置下，两类行都走预检加普通导入。第一轮回执落定后重新查询未处理记录，执行第二轮。预检的警告会记录在进度中，普通导入由实际导入回执判断。
+导入时先丢弃没有 `oa_id` 的行，有 `oa_id` 但没有我方文号（`case_volume` 为空）的行按非本系统记录跳过，不计入本系统待核对阻断（`deferredImports`）；若其申请号在本站案件库（`caseCatalog`）中存在 0 条案件，则跳过本站 `ReMatchNotice`，仅当本站案件库存在匹配案件且当前来文未绑定我方文号时才触发 `ReMatchNotice`，原站明确返回无匹配失败回执时清理 WAL `pending` 状态。若 `closeCaseRule !== '1'`，或 `closeCaseRule === '1'` 且 `closeCaseImportNotice === '1'`，则 `Number(is_finish) === 1` 的行先走 `ImportCloseCase`，剩余行走预检加 `ImportNotice`；其它配置下，两类行都走预检加普通导入。第一轮回执落定后重新查询未处理记录，执行第二轮。预检的警告会记录在进度中，普通导入由实际导入回执判断。
 
 二次分析的状态轮询到达上限时，来文客户端返回 `replayAnalysis=pending`，WAL 保留待核验目标。插件只读查询 `ProcessTzsListStatus` 和 `GetReaplyTzsStatus`，逐条确认后再推进。若提交直接收到队列占用的拒收回执，WAL 保留已完成的目标，并允许在队列空闲后限次重试本批。仍无法确认的批次保留续办状态。[CPC 轮询与动作实现](../patmail-extension/src/api/notice-client.ts) · [工作流查询与批处理](../patmail-extension/src/workflow/pct-notice-runner.ts)
 
