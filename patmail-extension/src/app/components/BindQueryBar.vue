@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import { sameOptionValue } from '../../shell/components/theme-select'
 import EmptyGuide from './EmptyGuide.vue'
@@ -8,6 +8,8 @@ import { downloadNameText, type FileDownloadSelection } from '../../mail/downloa
 import type { QuerySurfaceId } from '../../customer/types'
 import { scopeFromConnection } from '../../shared/connection'
 import { useWorkspace } from '../composables/useWorkspace'
+import { confirmDialog } from '../dialog'
+import { queryBindingOrigin } from '../services/query-binding-navigation'
 
 const props = withDefaults(defineProps<{
   surface: QuerySurfaceId
@@ -21,11 +23,14 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ load: [fields: Record<string, string>] }>()
 
 const { connection, customers, call } = useWorkspace()
+const activeRoute = inject('activeRoute', ref(''))
 const picked = ref('')
 const message = ref('')
 const saving = ref(false)
 
-watch(customers, () => {
+watch([customers, activeRoute], ([, route], previous) => {
+  const origin = queryBindingOrigin(props.surface)
+  if (origin && route !== previous?.[1]) picked.value = origin.customerId
   const hit = customers.value.find(item => sameOptionValue(item.id, picked.value))
   if (picked.value && hit) {
     if (hit.id !== picked.value) picked.value = hit.id
@@ -50,6 +55,7 @@ function loadBound(): void {
 }
 
 async function bind(): Promise<void> {
+  if (saving.value) return
   message.value = ''
   if (props.surface === 'file' && props.downloadNameProblem) { message.value = props.downloadNameProblem; return }
   const profile = current.value
@@ -57,6 +63,8 @@ async function bind(): Promise<void> {
   if (!ready.value) { message.value = '还没有可绑定的条件。先选择处理事项或填入我方文号，也可以传入 PCT 表格。'; return }
   const scope = scopeFromConnection(connection.value)
   if (!scope) { message.value = '还没确认当前登录的人，没有绑定。'; return }
+  const bindingPage = location.href
+  const bindingOrigin = queryBindingOrigin(props.surface)
   saving.value = true
   const next = applyBoundQuery(profile, {
     surface: props.surface,
@@ -77,6 +85,15 @@ async function bind(): Promise<void> {
   }
   sessionStorage.setItem(PENDING_CUSTOMER_KEY, profile.id)
   message.value = `已把这次查询条件绑定到${profile.name}。勾选结果可以留到以后再用来发文。`
+  if (bindingOrigin && location.href === bindingPage) {
+    const confirmed = await confirmDialog({
+      title: '查询条件已绑定',
+      message: `已保存「${profile.name}」的查询条件。现在返回${bindingOrigin.label}吗？`,
+      confirmLabel: `返回${bindingOrigin.label}`,
+      cancelLabel: '留在查询页'
+    })
+    if (confirmed && location.href === bindingPage) history.back()
+  }
 }
 </script>
 

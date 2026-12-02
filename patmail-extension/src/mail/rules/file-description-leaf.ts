@@ -7,6 +7,10 @@ export function fileDescriptionBase(value?: string): string {
   return (value ?? '').trim().replace(NUMBER_SUFFIX, '')
 }
 
+export function fileDescriptionSuffix(value?: string): string {
+  return (value ?? '').trim().match(NUMBER_SUFFIX)?.[0].trim() ?? ''
+}
+
 export function createFileDescriptionLeafResolver(nodes: TreeOption[]) {
   const byId = new Map<string, TreeOption[]>()
   const parents = new Set(nodes.map(node => node.parent?.toLowerCase()).filter(Boolean))

@@ -1,5 +1,5 @@
 import { isQueryGuid } from '../query/query-validator'
-import { createFileDescriptionLeafResolver } from '../mail/rules/file-description-leaf'
+import { createFileDescriptionLeafResolver, fileDescriptionBase, fileDescriptionSuffix } from '../mail/rules/file-description-leaf'
 import { pageSelectOptions } from '../query/form-page'
 import type { TreeOption } from '../query/option-tree'
 import { buildSubject } from '../mail/rules/subject-builder'
@@ -32,6 +32,7 @@ export interface FileManageLetterPlan {
   mailTypeName: string
   subject: string
   descriptionFallback?: string
+  differingSuffixes?: string[]
   descriptionConflict?: string
   mappingChoices?: FileManageMappingChoice[]
   selectedMappingKey?: string
@@ -124,6 +125,7 @@ export function planFileManageLetters(input: {
   mappings: DescriptionMailTypeMapping[]
   descriptionNodes?: TreeOption[]
   mappingSelections?: Record<string, string>
+  suffixMatching?: 'exact' | 'fuzzy'
   subject: SubjectRule | null
   hasSender: boolean
   hasReviewer: boolean
@@ -144,21 +146,25 @@ export function planFileManageLetters(input: {
   if (others) notes.push(`有 ${others} 个文件不是这位客户，没有放进来。`)
   const resolveLeaf = createFileDescriptionLeafResolver(input.descriptionNodes ?? pageSelectOptions('filetype') ?? [])
   const rulesByLeaf = new Map<string, DescriptionMailTypeMapping[]>()
+  const rulesByBase = new Map<string, DescriptionMailTypeMapping[]>()
   for (const rule of input.mappings) {
     if (!rule.enabled || !isQueryGuid(rule.mailTypeId)) continue
     const id = rule.fileDescriptionId?.trim().toLowerCase() ||
       resolveLeaf({ fileDescription: rule.fileDescriptionText }).leaf?.id
-    if (!id) continue
-    const rules = rulesByLeaf.get(id) ?? []
+    const base = !id && !fileDescriptionSuffix(rule.fileDescriptionText) ? fileDescriptionBase(rule.fileDescriptionText) : ''
+    if (!id && !base) continue
+    const index = id ? rulesByLeaf : rulesByBase
+    const key = id || base
+    const rules = index.get(key) ?? []
     rules.push(rule)
-    rulesByLeaf.set(id, rules)
+    index.set(key, rules)
   }
   type Leaf = NonNullable<ReturnType<typeof resolveLeaf>['leaf']>
-  function choicesFor(leaf: Leaf): FileManageMappingChoice[] {
+  function choicesFor(leaf: Leaf, includeBase = false): FileManageMappingChoice[] {
     const candidates = rulesByLeaf.get(leaf.id) ?? []
     const explicit = candidates.filter(rule => rule.fileDescriptionId?.trim())
     const choices = new Map<string, FileManageMappingChoice>()
-    for (const rule of explicit.length ? explicit : candidates) {
+    for (const rule of explicit.length ? explicit : [...candidates, ...(includeBase ? rulesByBase.get(leaf.base) ?? [] : [])]) {
       const key = `${leaf.id}/${rule.mailTypeId.toLowerCase()}`
       if (!choices.has(key)) choices.set(key, {
         key, descriptionId: leaf.id, descriptionPath: leaf.path,
@@ -174,15 +180,47 @@ export function planFileManageLetters(input: {
     descriptionConflict?: string
     mappingChoices?: FileManageMappingChoice[]
     selectedMappingKey?: string
+    differingSuffixes: Set<string>
   }>()
   for (const file of kept) {
-    const resolved = resolveLeaf(file)
-    const choices = resolved.candidates.flatMap(choicesFor)
-    const ambiguous = resolved.ambiguous || choices.length > 1
+    const fileSuffix = fileDescriptionSuffix(file.fileDescription)
+    const fileCode = file.fileDescriptionCode?.trim().toUpperCase() || ''
+    const displayCode = fileSuffix.slice(1, -1).toUpperCase()
+    const suffixCode = fileCode || displayCode
+    let resolved = resolveLeaf(fileSuffix ? { ...file, fileDescription: fileDescriptionBase(file.fileDescription),
+      fileDescriptionCode: suffixCode } : file)
+    const exactCandidates = input.suffixMatching === 'exact' && fileCode && displayCode && fileCode !== displayCode
+      ? [] : resolved.candidates.filter(leaf => (leaf.code ?? '') === suffixCode)
+    if (input.suffixMatching === 'exact' || exactCandidates.length || (suffixCode && !resolved.ambiguous)) {
+      resolved = { candidates: exactCandidates, leaf: exactCandidates.length === 1 ? exactCandidates[0] : null,
+        ambiguous: exactCandidates.length > 1 }
+    }
+    let choices = resolved.candidates.flatMap(leaf => choicesFor(leaf))
+    let fuzzy = false
+    const base = fileDescriptionBase(file.fileDescription)
+    if (input.suffixMatching !== 'exact' && (!choices.length || (resolved.ambiguous && !suffixCode))) {
+      if (base) {
+        const candidates = resolveLeaf({ fileDescription: base }).candidates
+        const variants = new Set(candidates.map(leaf => leaf.code)).size > 1
+        const mapped = candidates.flatMap(leaf => choicesFor(leaf, variants))
+        const fallback = { candidates, leaf: candidates.length === 1 ? candidates[0] : null, ambiguous: candidates.length > 1 }
+        if (variants || (!resolved.ambiguous && mapped.length && (suffixCode || file.fileType || candidates.length === 1))) {
+          fuzzy = true
+          choices = mapped
+          resolved = fallback
+        } else if (!resolved.leaf && !choices.length && fallback.ambiguous) {
+          choices = mapped
+          resolved = fallback
+        }
+      }
+    }
+    const sameType = fuzzy && choices.length > 0 && choices.every(choice => choice.mailTypeId.toLowerCase() === choices[0].mailTypeId.toLowerCase())
+    const ambiguous = !sameType && (choices.length > 1 || (!fuzzy && resolved.ambiguous))
     const chosen = ambiguous ? choices.find(choice => choice.key === input.mappingSelections?.[file.fileId.toLowerCase()]) : undefined
-    const leaf = chosen ? resolved.candidates.find(item => item.id === chosen.descriptionId) ?? null : resolved.leaf
+    const selected = chosen ?? (sameType ? choices[0] : undefined)
+    const leaf = selected ? resolved.candidates.find(item => item.id === selected.descriptionId) ?? null : resolved.leaf
     const matched = ambiguous ? chosen : choices[0]
-    const descriptionConflict = !ambiguous || chosen ? undefined : resolved.ambiguous
+    const descriptionConflict = !ambiguous || chosen ? undefined : resolved.ambiguous && !fuzzy
       ? '这个文件描述在原站树里有多个叶子候选，文书编号或所属分支不足以区分。'
       : '这个文件描述对上了多种发文类型，没有创建。'
     const key = input.mailStyle === 'single_file' || !leaf || ambiguous
@@ -191,13 +229,17 @@ export function planFileManageLetters(input: {
     const bucket = buckets.get(key) ?? {
       files: [], leaf, matched, descriptionConflict,
       mappingChoices: ambiguous && choices.length ? choices : undefined,
-      selectedMappingKey: chosen?.key
+      selectedMappingKey: chosen?.key, differingSuffixes: new Set<string>()
     }
     bucket.files.push(file)
+    if (fuzzy && matched && (displayCode || fileCode) !== (leaf?.code ?? '')) {
+      const difference = fileSuffix || (fileCode ? `(${fileCode})` : fileDescriptionSuffix(leaf?.label))
+      if (difference) bucket.differingSuffixes.add(difference)
+    }
     buckets.set(key, bucket)
   }
   const letters: FileManageLetterPlan[] = []
-  for (const [key, { files, leaf, matched, descriptionConflict, mappingChoices, selectedMappingKey }] of buckets) {
+  for (const [key, { files, leaf, matched, descriptionConflict, mappingChoices, selectedMappingKey, differingSuffixes }] of buckets) {
     const description = files[0]?.fileDescription.trim() ?? ''
     const applicationType = [...new Set(files.map(file => file.applicationType?.trim() || '—'))].join('、')
     const fileBlock = files.map(blockFile).find(Boolean) ?? ''
@@ -223,6 +265,7 @@ export function planFileManageLetters(input: {
       mailTypeName,
       subject: subject.text,
       ...(descriptionFallback ? { descriptionFallback } : {}),
+      ...(differingSuffixes.size ? { differingSuffixes: [...differingSuffixes] } : {}),
       ...(descriptionConflict ? { descriptionConflict } : {}),
       ...(mappingChoices ? { mappingChoices } : {}),
       ...(selectedMappingKey ? { selectedMappingKey } : {}),

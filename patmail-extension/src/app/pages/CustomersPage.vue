@@ -35,6 +35,7 @@ import { confirmDialog } from '../dialog'
 import { useQuerySurfaces } from '../composables/useQuerySurfaces'
 import { useWorkflowCatalog } from '../composables/useWorkflowCatalog'
 import { useWorkspace } from '../composables/useWorkspace'
+import { openQueryBinding } from '../services/query-binding-navigation'
 
 const bridge = inject<MessageBridge>('bridge')
 const demandText = ref('')
@@ -70,11 +71,9 @@ const mailStyle = ref('')
 const fileMailConfig = ref<FileMailConfig>()
 const fileMailDefaults = computed<FileMailConfig>(() => {
   const bundle = rules.value
-  const signatureId = bundle?.defaultSignatureId?.startsWith('site:') ? bundle.defaultSignatureId.slice(5) : ''
   return {
     ...(bundle?.defaultSender ? { sender: { id: bundle.defaultSender.mailsetId, label: bundle.defaultSender.label } } : {}),
     ...(bundle?.defaultReviewer ? { reviewer: { id: bundle.defaultReviewer.userId, name: bundle.defaultReviewer.name } } : {}),
-    ...(signatureId ? { signature: { id: signatureId, name: '发文映射默认签名' } } : {}),
   }
 })
 
@@ -396,8 +395,7 @@ async function remove(id: string): Promise<void> {
 }
 
 function openQuery(id: string, surfaceId: QuerySurfaceId | undefined): void {
-  sessionStorage.setItem(PENDING_CUSTOMER_KEY, id)
-  location.hash = querySurfaceOf(surfaceId).hash
+  openQueryBinding(id, surfaceId)
 }
 
 function openContacts(id: string): void {
@@ -649,7 +647,7 @@ watch(() => `${connection.value.easyOrigin}\n${connection.value.operatorId}`, (n
         <p class="hint">可留空。写上一句，表格里就能看出这一条是哪一套。</p>
       </div>
       <FileMailConfigEditor section="contacts" v-if="surface === 'file' && workflow === 'file-manage'" :key="`${editingId}|${customerPick}|${connection.easyOrigin}|${connection.operatorId}`" v-model="fileMailConfig" :customer-id="keptCustomerId || customerPick" :defaults="fileMailDefaults" />
-      <FileMailConfigEditor section="people" v-if="surface === 'file' && workflow === 'file-manage'" :key="`people|${editingId}|${customerPick}|${connection.easyOrigin}|${connection.operatorId}`" v-model="fileMailConfig" :customer-id="keptCustomerId || customerPick" :defaults="fileMailDefaults" />
+      <FileMailConfigEditor section="people" v-if="surface === 'file' && workflow === 'file-manage'" :key="`people|${editingId}|${customerPick}|${connection.easyOrigin}|${connection.operatorId}`" v-model="fileMailConfig" :customer-id="keptCustomerId || customerPick" :defaults="fileMailDefaults" :signature-rules="rules" :operator-id="connection.operatorId" :ready="ready" />
       </div>
       <div v-if="editingId" class="hint">
         <p>客户要求按原网站客户编号读取，只在这里看，不会改原网站。</p>

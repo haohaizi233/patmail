@@ -33,6 +33,83 @@ function mapping(text: string, mailTypeId: string): DescriptionMailTypeMapping {
 }
 
 describe('文件管理工作流规划', () => {
+  it('模糊匹配可以跨分支，优先使用本节点映射，多种发文类型需手选', () => {
+    const name = '同名通知书'
+    const first = { value: testDescriptionNodes[0].value, label: `${name}(210401)`, parent: 'branch-a' }
+    const second = { value: '22222222-2222-4222-8222-222222222222', label: `${name}(210402)`, parent: 'branch-b' }
+    const input = {
+      customerName: '甲', mailStyle: 'single_file' as const,
+      files: [{ fileId, fileName: '通知书.pdf', fileDescription: `${name}(219999)`, customerName: '甲' }],
+      descriptionNodes: [first, second, { value: 'branch-a', label: '原分支' }, { value: 'branch-b', label: '另一分支' }],
+      mappings: [mapping(second.label, typeId)], subject, hasSender: true, hasReviewer: true, hasSignature: true
+    }
+    const unknown = planFileManageLetters(input).letters[0]
+    expect(unknown).toMatchObject({ mailTypeId: typeId, differingSuffixes: ['(219999)'] })
+    const known = [{ ...input.files[0], fileDescription: first.label, fileType: '原分支' }]
+    expect(planFileManageLetters({ ...input, files: known }).letters[0].mailTypeId).toBe(typeId)
+    expect(planFileManageLetters({ ...input, files: known, suffixMatching: 'exact' }).letters[0].mailTypeId).toBe('')
+    const mappings = [...input.mappings, mapping(first.label, otherType)]
+    expect(planFileManageLetters({ ...input, files: known, mappings }).letters[0].mailTypeId).toBe(otherType)
+    const conflict = planFileManageLetters({ ...input, mappings }).letters[0]
+    expect(conflict.mailTypeId).toBe('')
+    expect(conflict.mappingChoices).toHaveLength(2)
+  })
+
+  it('无编号的精确规则优先，精确模式拦截互相矛盾的编号', () => {
+    const name = '同名通知书'
+    const plain = { value: testDescriptionNodes[0].value, label: name }
+    const numbered = { value: '22222222-2222-4222-8222-222222222222', label: `${name}(210402)` }
+    const file = { fileId, fileName: '通知书.pdf', fileDescription: name, customerName: '甲' }
+    const input = {
+      customerName: '甲', mailStyle: 'single_file' as const, files: [file],
+      descriptionNodes: [plain, numbered], mappings: [
+        { ...mapping(name, typeId), fileDescriptionId: plain.value }, mapping(numbered.label, otherType)
+      ], subject, hasSender: true, hasReviewer: true, hasSignature: true
+    }
+    expect(planFileManageLetters(input).letters[0].mailTypeId).toBe(typeId)
+    const conflict = [{ ...file, fileDescription: `${name}(210401)`, fileDescriptionCode: '210402' }]
+    expect(planFileManageLetters({ ...input, files: conflict, suffixMatching: 'exact' }).letters[0].mailTypeId).toBe('')
+  })
+  it('同分支的无编号首通按实际映射决定，没有映射时报告缺失', () => {
+    const name = '第一次审查意见通知书'
+    const first = { value: testDescriptionNodes[0].value, label: `${name}(210401)` }
+    const second = { value: '22222222-2222-4222-8222-222222222222', label: `${name}(210402)` }
+    const input = {
+      customerName: '甲', mailStyle: 'single_file' as const,
+      files: [{ fileId, fileName: '首通.pdf', fileDescription: name, customerName: '甲' }],
+      descriptionNodes: [first, second], mappings: [mapping(name, typeId)],
+      subject, hasSender: true, hasReviewer: true, hasSignature: true
+    }
+    expect(planFileManageLetters(input).letters[0]).toMatchObject({ mailTypeId: typeId, blocked: '' })
+    expect(planFileManageLetters({ ...input, mappings: [mapping(first.label, typeId)] }).letters[0])
+      .toMatchObject({ mailTypeId: typeId, differingSuffixes: ['(210401)'], blocked: '' })
+    const missing = planFileManageLetters({ ...input, mappings: [] }).letters[0]
+    expect(missing.descriptionConflict).toBeUndefined()
+    expect(missing.blocked).toContain('没有这个文件描述的可用叶子规则')
+    const conflict = planFileManageLetters({ ...input, mappings: [mapping(first.label, typeId), mapping(second.label, otherType)] }).letters[0]
+    expect(conflict.descriptionConflict).toContain('多种发文类型')
+    expect(conflict.mappingChoices).toHaveLength(2)
+  })
+  it('默认兼容相同描述主体的不同文书后缀，切到精确时保留编号限制', () => {
+    const input = {
+      customerName: '甲', mailStyle: 'single_file' as const,
+      files: [{ fileId, fileName: '甲.pdf', fileDescription: '发明专利证书(签章)（499999ZZ）', customerName: '甲' }],
+      descriptionNodes: [{ ...testDescriptionNodes[0], label: '发明专利证书(签章)(400001CA)' }],
+      mappings: [mapping('发明专利证书(签章)(400001CA)', typeId)],
+      subject, hasSender: true, hasReviewer: true, hasSignature: true
+    }
+    expect(planFileManageLetters(input).letters[0]).toMatchObject({
+      mailTypeId: typeId, blocked: '', differingSuffixes: ['（499999ZZ）'],
+      subject: '甲-发明专利证书(签章)（499999ZZ）-专利电子证书'
+    })
+    expect(planFileManageLetters({ ...input, suffixMatching: 'exact' }).letters[0]?.mailTypeId).toBe('')
+    const exact = [{ ...input.files[0], fileDescription: '发明专利证书(签章)（400001CA）' }]
+    expect(planFileManageLetters({ ...input, files: exact, suffixMatching: 'exact' }).letters[0]?.mailTypeId).toBe(typeId)
+    const differentBase = [{ ...input.files[0], fileDescription: '发明专利证书(499999ZZ)' }]
+    expect(planFileManageLetters({ ...input, files: differentBase }).letters[0]?.mailTypeId).toBe('')
+    const codeOnly = [{ ...input.files[0], fileDescription: '发明专利证书(签章)', fileDescriptionCode: '499999ZZ' }]
+    expect(planFileManageLetters({ ...input, files: codeOnly }).letters[0]?.differingSuffixes).toEqual(['(499999ZZ)'])
+  })
   it('同名叶子按查询返回的文书编号和文件分支分开匹配和合并', () => {
     const description = '按照条约第19条修改的权利要求书'
     const label = description + '(150127)'
@@ -121,15 +198,14 @@ describe('文件管理工作流规划', () => {
 
   it.each([
     ['驳回决定(200305)', [mapping('驳回决定(200305)', typeId), mapping('驳回决定(210407)', otherType)], typeId],
-    ['驳回决定', [mapping('驳回决定(200305)', typeId)], '']
-  ] as const)('保留精确编号，描述树有多候选时不猜测 %s', (fileDescription, mappings, expected) => {
+    ['驳回决定', [mapping('驳回决定(200305)', typeId)], typeId]
+  ] as const)('保留精确编号优先级，无编号时允许同分支的唯一发文类型 %s', (fileDescription, mappings, expected) => {
     const plan = planFileManageLetters({
       customerName: '甲', mailStyle: 'single_file',
       files: [{ fileId, fileName: '甲.pdf', fileDescription, customerName: '甲' }],
       mappings: [...mappings], subject, hasSender: true, hasReviewer: true, hasSignature: true
     })
     expect(plan.letters[0]?.mailTypeId).toBe(expected)
-    if (!expected) expect(plan.letters[0]?.descriptionConflict).toContain('多个叶子候选')
   })
 
   it('旧客户类型覆盖不能绕过固定映射缺失检查', () => {

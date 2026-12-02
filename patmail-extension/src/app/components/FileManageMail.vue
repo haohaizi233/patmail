@@ -15,6 +15,7 @@ import { type FileManageFile, type FileManageLetterPlan } from '../../customer/f
 import { fileManageRunStatus } from '../../customer/file-manage-runs'
 import type { FileManageSubmitItem } from '../../customer/file-manage-submit'
 import { fileMailIds, fileMailSenderAddress, planFileMail, prepareFileMail, splitFileMailBatch } from '../../application/mail/mail-letter-usecases'
+import { fileDescriptionBase, fileDescriptionSuffix } from '../../mail/rules/file-description-leaf'
 import { useMailSubmission } from '../composables/useMailSubmission'
 import type { CustomerQueryProfile } from '../../customer/types'
 import type { MailSignatureItem } from '../../mail/easy/signature-read'
@@ -28,6 +29,7 @@ import { sceneOwnerChanged, scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { useMailConcurrency } from '../../settings/use-mail-concurrency'
 import { useWorkspace } from '../composables/useWorkspace'
+import { openQueryBinding } from '../services/query-binding-navigation'
 import { beginProgress, classifySubmitText, endProgress, logProgress, noteProgress, progressSummaryLine, tallyProgress } from '../dialog'
 
 const props = defineProps<{
@@ -53,6 +55,7 @@ const foundFiles = ref<FileManageFile[]>([])
 const descriptionNodes = ref<TreeOption[]>()
 const picked = ref<string[]>([])
 const mappingSelections = ref<Record<string, string>>({})
+const fuzzySuffixMatching = ref(true)
 
 const bound = computed(() => props.customers.filter(item => item.enabled !== false && item.workflowId === 'file-manage' && (item.querySurface ?? 'file') === 'file'))
 const options = computed(() => bound.value.map(item => ({
@@ -274,16 +277,20 @@ function rebuild(files: FileManageFile[]): void {
     mappings: props.rules?.mappings ?? [],
     descriptionNodes: descriptionNodes.value,
     mappingSelections: mappingSelections.value,
+    suffixMatching: fuzzySuffixMatching.value ? 'fuzzy' : 'exact',
     subject: props.rules?.subject ?? null,
     hasSender: Boolean(pickedSender.value),
     hasReviewer: Boolean(reviewer.value),
     hasSignature: Boolean(signatureToken())
   })
-  const previousTypes = new Map(letters.value.map(item => [item.key, item.mailTypeId]))
+  const selectionIdentity = (letter: FileManageLetterPlan) => JSON.stringify([
+    letter.mailTypeId, letter.files.map(file => file.fileId).sort()
+  ])
+  const previousSelections = new Map(letters.value.map(item => [item.key, selectionIdentity(item)]))
   letters.value = planned.letters
   notes.value = planned.notes
-  const ready = new Map(planned.letters.filter(item => !item.blocked && item.mailTypeId && item.subject).map(item => [item.key, item.mailTypeId]))
-  picked.value = picked.value.filter(key => ready.has(key) && previousTypes.get(key) === ready.get(key))
+  const ready = new Map(planned.letters.filter(item => !item.blocked && item.mailTypeId && item.subject).map(item => [item.key, selectionIdentity(item)]))
+  picked.value = picked.value.filter(key => ready.has(key) && previousSelections.get(key) === ready.get(key))
 }
 
 async function search(): Promise<void> {
@@ -547,6 +554,18 @@ function mappingOptions(letter: FileManageLetterPlan): Array<{ value: string; la
   })
 }
 
+function setSuffixMatching(enabled: boolean): void {
+  fuzzySuffixMatching.value = enabled
+  mappingSelections.value = {}
+  picked.value = []
+  if (foundFiles.value.length) rebuild(foundFiles.value)
+}
+
+function descriptionText(letter: FileManageLetterPlan): string {
+  return letter.differingSuffixes?.includes(fileDescriptionSuffix(letter.description))
+    ? fileDescriptionBase(letter.description) : letter.description
+}
+
 function chooseMapping(letter: FileManageLetterPlan, key: string): void {
   const fileId = letter.files[0]?.fileId.toLowerCase()
   if (searching.value || sending.value || !fileId || (key && !letter.mappingChoices?.some(choice => choice.key === key))) return
@@ -576,7 +595,14 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
         <p v-if="!reviewer" class="hint">审核人未设置，请在客户配置或发文映射中检查。</p>
         <p v-if="!rules?.subject.template.trim()" class="hint">还没有标题模板。到发文映射里写一条。</p>
         <p v-if="!signatureChoice" class="hint">签名未设置或客户选择已失效，请在客户配置或发文映射中检查。</p>
-        <button type="button" class="solid" :disabled="searching || sending" @click="search">{{ searching ? '正在查询…' : '按绑定条件查询' }}</button>
+        <div class="file-manage-actions">
+          <button type="button" class="solid" :disabled="searching || sending" @click="search">{{ searching ? '正在查询…' : '按绑定条件查询' }}</button>
+          <button type="button" class="ghost" :disabled="searching || sending" @click="openQueryBinding(customer.id, 'file')">绑定查询条件</button>
+          <label class="suffix-matching-switch">
+            <input type="checkbox" role="switch" aria-label="文件描述后缀模糊匹配" :checked="fuzzySuffixMatching" :disabled="searching || sending" @change="setSuffixMatching(($event.target as HTMLInputElement).checked)" />
+            {{ fuzzySuffixMatching ? '后缀模糊匹配' : '精确匹配' }}
+          </label>
+        </div>
       </template>
       <p v-if="notice" class="hint">{{ notice }}</p>
       <p v-for="note in notes" :key="note" class="hint">{{ note }}</p>
@@ -607,8 +633,9 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
             <td class="pick"><input type="checkbox" :aria-label="letterLabel(letter)" :checked="picked.includes(letter.key)" :disabled="sending || Boolean(letter.blocked) || !letter.mailTypeId || !letter.subject" @change="toggleLetter(letter.key)" /></td>
             <td class="files"><span class="clip wrap" v-hint.clip="fileNames(letter)">{{ fileNames(letter) }}</span></td>
             <td class="desc">
-              <span class="clip wrap" v-hint.clip="letter.description || '没有描述'">{{ letter.description || '没有描述' }}</span>
-              <small v-if="letter.descriptionFallback" class="hint description-match-note">编号兼容匹配：{{ letter.descriptionFallback }}</small>
+              <span class="clip wrap" v-hint.clip="letter.description || '没有描述'">{{ descriptionText(letter) || '没有描述' }}</span>
+              <mark v-for="suffix in letter.differingSuffixes" :key="suffix" class="description-suffix" title="按文件描述主体匹配">{{ suffix }}</mark>
+              <small v-if="letter.descriptionFallback && !letter.differingSuffixes?.length" class="hint description-match-note">编号兼容匹配：{{ letter.descriptionFallback }}</small>
             </td>
             <td class="application-type"><span class="clip wrap" v-hint.clip="letter.applicationType || '—'">{{ letter.applicationType || '—' }}</span></td>
             <td class="type">
@@ -650,6 +677,27 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
   display: grid;
   gap: 0.25rem;
   min-width: 0;
+}
+.file-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-block: 12px 10px;
+}
+.suffix-matching-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.description-suffix {
+  display: inline-block;
+  margin-inline-start: 4px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: #fff0b8;
+  color: #714307;
 }
 .mapping-choice .text-button {
   justify-self: start;
