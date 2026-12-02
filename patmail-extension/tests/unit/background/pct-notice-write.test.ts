@@ -412,4 +412,54 @@ describe('PCT notice write recovery', () => {
     await wal.runAction(action, owner, stillBound, send)
     expect(send).toHaveBeenCalledOnce()
   })
+
+  it('clears pending WAL intent when reMatchNotice receives an explicit business non-success response', async () => {
+    const journal = makeJournal()
+    const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
+    const deskJournal: RecoveryTransport = req => req.op === 'heads'
+      ? Promise.resolve({ payload: [{ scope, payload: { id: owner.runId, rematchTargets: { large: ['oa-1'], sme: [] } } }] })
+      : journal(req)
+    const wal = new PctNoticeWal(deskJournal)
+    const failed = { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: false, message: '未匹配到案件' } } }
+    const send = vi.fn().mockResolvedValueOnce(failed).mockResolvedValueOnce(confirmed)
+    const action = { action: 'reMatchNotice' as const, oaIds: ['oa-1'] }
+    await expect(wal.runAction(action, owner, stillBound, send)).resolves.toMatchObject({ payload: { data: { ok: false } } })
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: { pending: null } } })
+    await expect(wal.runAction(action, owner, stillBound, send)).resolves.toMatchObject({ payload: { data: { ok: true } } })
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it('narrows delete verification by targetApps and persists deleteApps in pending WAL', async () => {
+    const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
+    const search = vi.fn<(request: NoticeSearchRequest) => Promise<unknown>>(() => Promise.resolve({
+      type: MessageType.SearchNoticeResult,
+      payload: { ok: true, data: { tab: 'download', rows: [], total: 0, pageIndex: 1, pageSize: 200, confirmedDownloadPage: true } }
+    }))
+    const deskJournal: RecoveryTransport = () => Promise.resolve({
+      payload: [{
+        scope,
+        payload: {
+          id: owner.runId,
+          accounts: [{ largeId: '44542' }],
+          download: { casename: '', appno: '', startTime: '2026-11-03', endTime: '', status: 'unprocess' }
+        }
+      }]
+    })
+    await expect(verifyPctNoticeDeletion(owner, 'large', ['f1', 'f2'], stillBound, search, deskJournal, ['PCT/CN2026/001', 'PCT/CN2026/002'])).resolves.toBe(true)
+    expect(search).toHaveBeenCalledTimes(2)
+    expect(search.mock.calls[0][0]).toMatchObject({ query: { appno: 'PCT/CN2026/001', status: '' } })
+    expect(search.mock.calls[1][0]).toMatchObject({ query: { appno: 'PCT/CN2026/002', status: '' } })
+
+    const journal = makeJournal()
+    const wal = new PctNoticeWal(journal)
+    const verify = vi.fn(async () => true)
+    await expect(wal.runAction(
+      { action: 'deleteDownloadOa', fids: ['f1'] },
+      { ...owner, deleteIdentities: [{ fid: 'f1', serial: 'S1', applications: ['PCT/CN2026/001'] }] },
+      stillBound,
+      async () => ({ type: MessageType.NoticeActionResult, payload: { ok: false, error: { code: 'INVALID_RESPONSE', message: 'unconfirmed' } } }),
+      verify
+    )).resolves.toMatchObject({ payload: { ok: true, data: { ok: true } } })
+    expect(verify).toHaveBeenCalledWith(['f1'], ['PCT/CN2026/001'])
+  })
 })

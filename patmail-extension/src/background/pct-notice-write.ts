@@ -15,7 +15,7 @@ import { dispatchRecoveryRequest } from './recovery'
 interface PctWriteProgress {
   runId: string
   confirmed: Record<string, string[]>
-  pending: { step: string; ids: string[]; baselineCaptured?: true } | null
+  pending: { step: string; ids: string[]; baselineCaptured?: true; deleteApps?: string[] } | null
   // A settled queue may have partial receipts. Keep the unresolved targets fenced while other replay batches proceed.
   heldReplay?: Record<string, string[]>
   failedReplay?: Record<string, string[]>
@@ -48,7 +48,19 @@ function hasResumableProgress(value: unknown): value is PctWriteProgress {
     (value.replayIdentities === undefined || Array.isArray(value.replayIdentities) && value.replayIdentities.every(isPctReplayHold))
 }
 
-type VerifyDeletion = (ids: readonly string[]) => Promise<boolean>
+type VerifyDeletion = (ids: readonly string[], targetApps?: readonly string[]) => Promise<boolean>
+
+function extractDeleteApps(ids: readonly string[], identities?: readonly PctReplayHold[]): string[] | undefined {
+  if (!identities?.length) return undefined
+  const byId = new Map(identities.map(identity => [identity.fid.trim(), identity.applications]))
+  const apps = new Set<string>()
+  for (const rawId of ids) {
+    const idApps = byId.get(rawId.trim())?.map(app => app.trim()).filter(Boolean) ?? []
+    if (!idApps.length) return undefined
+    for (const app of idApps) apps.add(app)
+  }
+  return apps.size ? [...apps] : undefined
+}
 
 function withConfirmedTargets(progress: PctWriteProgress, step: string, ids: readonly string[]): PctWriteProgress {
   return { ...progress, pending: null, confirmed: { ...progress.confirmed,
@@ -286,7 +298,8 @@ export async function verifyPctNoticeDeletion(
   ids: readonly string[],
   sameAccount: () => Promise<boolean>,
   search: (request: NoticeSearchRequest) => Promise<unknown>,
-  journal: RecoveryTransport = dispatchRecoveryRequest
+  journal: RecoveryTransport = dispatchRecoveryRequest,
+  targetApps?: readonly string[]
 ): Promise<boolean> {
   if (!ids.length || !await sameAccount()) return false
   const deadline = Date.now() + PCT_NOTICE_WRITE_TIMEOUT_MS - 180_000
@@ -299,29 +312,33 @@ export async function verifyPctNoticeDeletion(
   const accounts = new Set((saved.accounts as unknown[]).flatMap(item => isRecord(item) &&
     typeof item[accountKey] === 'string' && item[accountKey] ? [item[accountKey]] : []))
   if (!accounts.size) return false
+  const normalizedTargetApps = [...new Set((targetApps ?? []).map(app => app.trim()).filter(Boolean))]
+  const appQueries = !appno.trim() && normalizedTargetApps.length ? normalizedTargetApps : [appno]
   const targets = new Set(ids)
   for (const account of accounts) {
-    const seen = new Set<string>()
-    let total: number | undefined
-    for (let pageIndex = 1; total === undefined || seen.size < total; pageIndex += 1) {
-      const timeLeft = deadline - Date.now()
-      if (pageIndex > 50 || timeLeft < FILE_SEARCH_TIMEOUT_MS[0]) return false
-      const timeoutMs = mode === 'sme' ? FILE_SEARCH_TIMEOUT_MS.filter(limit => limit <= timeLeft).at(-1) : undefined
-      const response = await search({ tab: 'download', ...(timeoutMs ? { timeoutMs } : {}), query: {
-        account, casename, appno, startTime, endTime, status: '', pageIndex, pageSize: 200
-      } })
-      if (!isMessage(response) || response.type !== MessageType.SearchNoticeResult || !response.payload.ok) return false
-      const data = response.payload.data
-      if (data.tab !== 'download' || data.needCpcLogin || data.confirmedDownloadPage !== true || data.pageIndex !== pageIndex ||
-          !Number.isSafeInteger(data.total) || data.total < 0 || (total !== undefined && data.total !== total)) return false
-      total = data.total
-      for (const row of data.rows) {
-        if (typeof row.fid !== 'string' || !row.fid.trim()) return false
-        const id = row.fid.trim()
-        if (targets.has(id) || seen.has(id)) return false
-        seen.add(id)
+    for (const queryAppNo of appQueries) {
+      const seen = new Set<string>()
+      let total: number | undefined
+      for (let pageIndex = 1; total === undefined || seen.size < total; pageIndex += 1) {
+        const timeLeft = deadline - Date.now()
+        if (pageIndex > 50 || timeLeft < FILE_SEARCH_TIMEOUT_MS[0]) return false
+        const timeoutMs = mode === 'sme' ? FILE_SEARCH_TIMEOUT_MS.filter(limit => limit <= timeLeft).at(-1) : undefined
+        const response = await search({ tab: 'download', ...(timeoutMs ? { timeoutMs } : {}), query: {
+          account, casename, appno: queryAppNo, startTime, endTime, status: '', pageIndex, pageSize: 200
+        } })
+        if (!isMessage(response) || response.type !== MessageType.SearchNoticeResult || !response.payload.ok) return false
+        const data = response.payload.data
+        if (data.tab !== 'download' || data.needCpcLogin || data.confirmedDownloadPage !== true || data.pageIndex !== pageIndex ||
+            !Number.isSafeInteger(data.total) || data.total < 0 || (total !== undefined && data.total !== total)) return false
+        total = data.total
+        for (const row of data.rows) {
+          if (typeof row.fid !== 'string' || !row.fid.trim()) return false
+          const id = row.fid.trim()
+          if (targets.has(id) || seen.has(id)) return false
+          seen.add(id)
+        }
+        if (seen.size > total || (!data.rows.length && seen.size < total)) return false
       }
-      if (seen.size > total || (!data.rows.length && seen.size < total)) return false
     }
   }
   return sameAccount()
@@ -543,7 +560,8 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
           [targets.key]: [...(progress.retriedReplay?.[targets.key] ?? []), ...retried] } } : {}),
         ...(identities?.length ? { replayIdentities: [...(progress.replayIdentities ?? []), ...identities] } : {})
       }
-      await save({ ...prepared, pending: { step: targets.key, ids, ...(baseline ? { baselineCaptured: true } : {}) } })
+      const deleteApps = isDelete ? extractDeleteApps(ids, tag.deleteIdentities) : undefined
+      await save({ ...prepared, pending: { step: targets.key, ids, ...(baseline ? { baselineCaptured: true } : {}), ...(deleteApps ? { deleteApps } : {}) } })
       if (!isWriteSwitchOpen() || !await sameAccount().catch(() => false) || !isWriteSwitchOpen()) {
         await save(progress)
         throw new Error('PCT 写开关或原 EASY 账号已变化，本批请求没有发送。')
@@ -572,12 +590,18 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
         if (held.size && isMessage(result) && result.type === MessageType.NoticeActionResult && result.payload.ok) {
           return { ...result, payload: { ...result.payload, data: { ...result.payload.data, ...receiptCounts } } }
         }
+      } else if (request.action === 'reMatchNotice' && isMessage(result) && result.type === MessageType.NoticeActionResult &&
+          result.payload.ok && isRecord(result.payload.data) && result.payload.data.ok === false && !result.payload.data.needCpcLogin) {
+        await save(progress)
       } else if (request.action === 'downloadTzsList' && isMessage(result) && result.type === MessageType.NoticeActionResult &&
           result.payload.ok && isRecord(result.payload.data) && result.payload.data.ok === false && result.payload.data.replayAnalysis === 'busy') {
         await save(progress)
       } else if (request.action === 'deleteDownloadOa' && isMessage(result) && result.type === MessageType.NoticeActionResult &&
           !result.payload.ok && ['INVALID_RESPONSE', 'UNEXPECTED_HTML', 'NETWORK_ERROR', 'REQUEST_TIMEOUT', 'HTTP_ERROR'].includes(result.payload.error.code)) {
-        if (await verifyDeletion?.(ids).catch(() => false)) {
+        const verified = deleteApps?.length
+          ? await verifyDeletion?.(ids, deleteApps).catch(() => false)
+          : await verifyDeletion?.(ids).catch(() => false)
+        if (verified) {
           await save(withConfirmedTargets(progress, targets.key, ids))
           return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true,
             message: '已回查 EASY：目标已不在来文下载列表。', ...receiptCounts } } }
@@ -599,7 +623,14 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
         const cleared: unknown = { ...value, pending: null }
         const ids = value.pending.ids.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
         if (!ids.length || ids.length !== value.pending.ids.length || !hasResumableProgress(cleared)) return undefined
-        if (step === 'deleteDownloadOa' && await verifyDeletion?.(ids).catch(() => false)) {
+        const pendingApps = Array.isArray(value.pending.deleteApps)
+          ? value.pending.deleteApps.filter((app: unknown): app is string => typeof app === 'string' && Boolean(app.trim()))
+          : undefined
+        const resolvedApps = pendingApps?.length ? pendingApps : extractDeleteApps(ids, tag.deleteIdentities)
+        const pendingVerified = resolvedApps?.length
+          ? await verifyDeletion?.(ids, resolvedApps).catch(() => false)
+          : await verifyDeletion?.(ids).catch(() => false)
+        if (step === 'deleteDownloadOa' && pendingVerified) {
           return withConfirmedTargets(cleared, step, ids)
         }
         if (step === 'reMatchNotice' && ids.length === 1 && readRematch && await sameAccount().catch(() => false)) {

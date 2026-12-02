@@ -247,12 +247,32 @@ async function recheckTasks(host: WorkspaceHost, frozen: AccountContextSnapshot)
   await refreshStaleTasks(host.tasks, frozen.easyOrigin, frozen.operatorId, account.rules, account.customers, account.templates)
 }
 const activeForwards = new WeakMap<WorkspaceHost, number>()
+interface DualTabCacheEntry {
+  tabId: number
+  origin: string
+  operatorId: string
+  loginName?: string
+  displayName: string
+  verifiedAt: number
+}
+
 const dualTabCache = new WeakMap<
   WorkspaceHost,
-  Partial<Record<CustomerMode, { tabId: number; origin: string; operatorId: string; displayName: string }>>
+  Partial<Record<CustomerMode, DualTabCacheEntry>>
 >()
+const activeModeForwards = new WeakMap<WorkspaceHost, Record<CustomerMode, number>>()
 
-function rememberDualTab(host: WorkspaceHost, mode: CustomerMode, entry: { tabId: number; origin: string; operatorId: string; displayName: string } | null): void {
+function bumpModeForward(host: WorkspaceHost, mode: CustomerMode, delta: 1 | -1): void {
+  const counts = activeModeForwards.get(host) ?? { large: 0, sme: 0 }
+  counts[mode] = Math.max(0, counts[mode] + delta)
+  activeModeForwards.set(host, counts)
+}
+
+function activeModeForwardCount(host: WorkspaceHost, mode: CustomerMode): number {
+  return activeModeForwards.get(host)?.[mode] ?? 0
+}
+
+function rememberDualTab(host: WorkspaceHost, mode: CustomerMode, entry: DualTabCacheEntry | null): void {
   const map = dualTabCache.get(host) ?? {}
   if (entry) map[mode] = entry
   else delete map[mode]
@@ -294,7 +314,14 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
     const found = loggedIn[0]
     const operatorId = found.observation.userId ?? ''
     const displayName = found.observation.displayName ?? ''
-    rememberDualTab(host, mode, { tabId: found.tab.id, origin: found.tab.origin, operatorId, displayName })
+    rememberDualTab(host, mode, {
+      tabId: found.tab.id,
+      origin: found.tab.origin,
+      operatorId,
+      loginName: found.observation.loginName,
+      displayName,
+      verifiedAt: Date.now()
+    })
     return {
       mode,
       label,
@@ -310,8 +337,8 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
     }
   }
 
-  rememberDualTab(host, mode, null)
   if (operators.size > 1) {
+    rememberDualTab(host, mode, null)
     return {
       mode,
       label,
@@ -326,6 +353,7 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
     }
   }
   if (seen.some(item => !item.observation.ok && item.observation.status === 'expired')) {
+    rememberDualTab(host, mode, null)
     return {
       mode,
       label,
@@ -339,7 +367,10 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
       message: `${label}登录会话已过期，请在原站页面重新登录。`
     }
   }
-  if (seen.length === 0) {
+  if (seen.length === 0 || seen.every(item => !item.observation.ok && item.observation.status === 'error')) {
+    if (activeModeForwardCount(host, mode) === 0) {
+      rememberDualTab(host, mode, null)
+    }
     return {
       mode,
       label,
@@ -350,9 +381,12 @@ async function probeSystemMode(host: WorkspaceHost, mode: CustomerMode): Promise
       operatorId: '',
       displayName: '',
       reason: 'unreachable',
-      message: `已找到${label}页面，但内容脚本未响应，请刷新该页面。`
+      message: seen.length === 0
+        ? `已找到${label}页面，但内容脚本未响应，请刷新该页面。`
+        : `${label}页面网络或会话检测超时，请稍后再试。`
     }
   }
+  rememberDualTab(host, mode, null)
   return {
     mode,
     label,
@@ -386,7 +420,13 @@ async function resolveDualTargetTab(host: WorkspaceHost, mode: CustomerMode): Pr
       const tab = await host.getTab(conn.easyTabId)
       const origin = tabOrigin(tab.url)
       if (typeof tab.id === 'number' && origin && originMatchesMode(origin, mode)) {
-        rememberDualTab(host, mode, { tabId: tab.id, origin, operatorId: conn.operatorId, displayName: conn.displayName })
+        rememberDualTab(host, mode, {
+          tabId: tab.id,
+          origin,
+          operatorId: conn.operatorId,
+          displayName: conn.displayName,
+          verifiedAt: Date.now()
+        })
         return { ok: true, tabId: tab.id }
       }
     } catch { /* ignore */ }
@@ -396,6 +436,40 @@ async function resolveDualTargetTab(host: WorkspaceHost, mode: CustomerMode): Pr
     return { ok: true, tabId: probed.tabId }
   }
   return { ok: false, message: probed.message }
+}
+
+const PEER_CACHE_FRESH_MS = 30_000
+const PEER_CACHE_BUSY_MS = 30 * 60_000
+
+async function verifyPeerSession(host: WorkspaceHost, peerMode: CustomerMode): Promise<DualSystemNodeStatus> {
+  const cached = dualTabCache.get(host)?.[peerMode]
+  if (cached) {
+    const age = Date.now() - cached.verifiedAt
+    const peerBusy = activeModeForwardCount(host, peerMode) > 0
+    if (age < PEER_CACHE_FRESH_MS || (peerBusy && age < PEER_CACHE_BUSY_MS)) {
+      try {
+        const tab = await host.getTab(cached.tabId)
+        if (tabOrigin(tab.url) === cached.origin) {
+          return {
+            mode: peerMode,
+            label: modeLabel(peerMode),
+            ready: true,
+            tabId: cached.tabId,
+            origin: cached.origin,
+            loginUrl: `${cached.origin}/`,
+            operatorId: cached.operatorId,
+            loginName: cached.loginName,
+            displayName: cached.displayName,
+            reason: 'ready',
+            message: cached.displayName ? `已在线（${cached.displayName}）` : '已在线'
+          }
+        }
+      } catch {
+        // Tab disappeared or changed; fall through to live probe.
+      }
+    }
+  }
+  return probeSystemMode(host, peerMode)
 }
 
 async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode, message: ContentRequest, workflowId?: string): Promise<BackgroundResponse> {
@@ -412,6 +486,7 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
   }
   try {
     activeForwards.set(host, (activeForwards.get(host) ?? 0) + 1)
+    bumpModeForward(host, targetMode, 1)
     let response: unknown
     try {
       const send = () => host.sendToTab(target.tabId, stripSearchContinuation(message))
@@ -436,17 +511,29 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
           if (tag.origin !== account.origin || !sameOperatorId(tag.operatorId, account.operatorId)) {
             throw new Error('PCT 批次对应的 EASY 账号已变化，写操作没有发送。')
           }
+          const peerMode: CustomerMode = targetMode === 'large' ? 'sme' : 'large'
           const [local, peer] = await Promise.all([
-            observeTab(host, target.tabId), probeSystemMode(host, targetMode === 'large' ? 'sme' : 'large')
+            observeTab(host, target.tabId), verifyPeerSession(host, peerMode)
           ])
-          if (!local?.ok || local.status !== 'authenticated' || !sameOperatorId(local.userId ?? '', tag.operatorId) ||
-              !peer.ready || !samePctNoticeOperator({ operatorId: tag.operatorId, loginName: local.loginName }, peer)) {
+          if (!local?.ok || local.status !== 'authenticated') {
+            throw new Error(local?.message || `${modeLabel(targetMode)}登录会话不可用，请检查原站登录状态。`)
+          }
+          if (!sameOperatorId(local.userId ?? '', tag.operatorId)) {
+            throw new Error('PCT 批次对应的 EASY 账号已变化，写操作没有发送。')
+          }
+          if (!peer.ready) {
+            if (peer.reason === 'unreachable') {
+              throw new Error(`${modeLabel(peerMode)}会话核验超时（对端原站繁忙），请稍后重试。`)
+            }
+            throw new Error(peer.message || `${modeLabel(peerMode)}未就绪，请检查原站登录状态。`)
+          }
+          if (!samePctNoticeOperator({ operatorId: tag.operatorId, loginName: local.loginName }, peer)) {
             throw new Error(PCT_SAME_OPERATOR_REQUIRED)
           }
           response = await pctNoticeWal.runAction(message.payload, tag, sameAccount,
             payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }),
-            ids => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
-              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })),
+            (ids, targetApps) => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetApps),
             ids => readPctReplayReceipts(ids, sameAccount,
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })),
             async ids => await sameAccount() ? readPctReplayBaseline(ids,
@@ -461,6 +548,7 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
         response = await send()
       }
     } finally {
+      bumpModeForward(host, targetMode, -1)
       activeForwards.set(host, Math.max(0, (activeForwards.get(host) ?? 0) - 1))
     }
     if (!isMessage(response) || response.type === MessageType.Workspace || response.type === MessageType.WorkspaceResult) {

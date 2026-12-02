@@ -447,4 +447,101 @@ describe('dual-system workspace support for pct-notice workflow', () => {
     expect(rSme.type).toBe(MessageType.WorkspaceResult)
     expect(routed.sort()).toEqual([101, 202])
   })
+
+  it('reuses cached peer session without probing peer tab and distinguishes peer timeout from operator mismatch', async () => {
+    const journal = vi.mocked(dispatchRecoveryRequest)
+    journal.mockReset()
+    journal.mockResolvedValue({ revision: 0 })
+    let smeCheckCalls = 0
+    let failSmeSession = false
+    const send = vi.fn(async (tabId: number, message: AppMessage) => {
+      if (message.type === MessageType.CheckSession) {
+        if (tabId === 202) {
+          smeCheckCalls += 1
+          if (failSmeSession) throw new Error('timeout')
+        }
+        return {
+          type: MessageType.SessionResult,
+          payload: { ok: true, data: { status: 'authenticated', checkedAt: '2026-12-01T00:00:00.000Z', userId: OP_LARGE, loginName: 'HC001' } }
+        }
+      }
+      return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: 'ok' } } }
+    })
+    const host = makeHost([
+      { id: 101, url: `${LARGE_CUSTOMER_ORIGIN}/Index.aspx` },
+      { id: 202, url: `${SME_CUSTOMER_ORIGIN}/Index.aspx` }
+    ], send)
+
+    // Warm dualTabCache via checkDualSystems
+    await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'checkDualSystems' } }, host)
+    expect(smeCheckCalls).toBe(1)
+
+    // Tagged PCT write to large should reuse fresh SME cache without probing tab 202 again
+    const res = await handleWorkspaceMessage({
+      type: MessageType.Workspace,
+      payload: {
+        action: 'forward',
+        targetMode: 'large',
+        workflowId: 'pct-notice',
+        message: {
+          type: MessageType.NoticeAction,
+          payload: { action: 'deleteDownloadOa', fids: ['fid-1'] },
+          pctRun: { origin: LARGE_CUSTOMER_ORIGIN, operatorId: OP_LARGE, runId: '33333333-3333-4333-8333-333333333333' }
+        }
+      }
+    }, host)
+    expect(res).toMatchObject({ payload: { ok: true } })
+    expect(smeCheckCalls).toBe(1)
+
+    // When peer is not cached and CheckSession times out (unreachable), report transient timeout instead of same-operator mismatch
+    const hostTimeout = makeHost([
+      { id: 101, url: `${LARGE_CUSTOMER_ORIGIN}/Index.aspx` },
+      { id: 202, url: `${SME_CUSTOMER_ORIGIN}/Index.aspx` }
+    ], send)
+    failSmeSession = true
+    const timeoutRes = await handleWorkspaceMessage({
+      type: MessageType.Workspace,
+      payload: {
+        action: 'forward',
+        targetMode: 'large',
+        workflowId: 'pct-notice',
+        message: {
+          type: MessageType.NoticeAction,
+          payload: { action: 'deleteDownloadOa', fids: ['fid-2'] },
+          pctRun: { origin: LARGE_CUSTOMER_ORIGIN, operatorId: OP_LARGE, runId: '33333333-3333-4333-8333-333333333333' }
+        }
+      }
+    }, hostTimeout)
+    expect(responseMessage(timeoutRes)).toContain('会话核验超时')
+    expect(responseMessage(timeoutRes)).not.toContain('请用同一人的 EASY 账号登录两端')
+
+    // Also when CheckSession returns SessionResult ok:false status:'error' (transport timeout), report transient timeout
+    const sendErrorStatus = vi.fn(async (tabId: number, message: AppMessage) => {
+      if (message.type === MessageType.CheckSession && tabId === 202) {
+        return {
+          type: MessageType.SessionResult,
+          payload: { ok: false, error: { code: 'REQUEST_TIMEOUT', message: '请求超时' } }
+        }
+      }
+      return send(tabId, message)
+    })
+    const hostErrorStatus = makeHost([
+      { id: 101, url: `${LARGE_CUSTOMER_ORIGIN}/Index.aspx` },
+      { id: 202, url: `${SME_CUSTOMER_ORIGIN}/Index.aspx` }
+    ], sendErrorStatus)
+    const errStatusRes = await handleWorkspaceMessage({
+      type: MessageType.Workspace,
+      payload: {
+        action: 'forward',
+        targetMode: 'large',
+        workflowId: 'pct-notice',
+        message: {
+          type: MessageType.NoticeAction,
+          payload: { action: 'deleteDownloadOa', fids: ['fid-3'] },
+          pctRun: { origin: LARGE_CUSTOMER_ORIGIN, operatorId: OP_LARGE, runId: '33333333-3333-4333-8333-333333333333' }
+        }
+      }
+    }, hostErrorStatus)
+    expect(responseMessage(errStatusRes)).toContain('会话核验超时')
+  })
 })
