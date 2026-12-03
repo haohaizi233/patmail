@@ -15,6 +15,22 @@ it('only marks a download page verifiable when EASY actually reports the rows an
   const unverified = normalizeNoticeSearchResponse('download', { ClientInfo }, 1, 200)
   expect(unverified.ok && unverified.data.confirmedDownloadPage).toBeUndefined()
 })
+
+it('verifies the live EASY empty download envelope on the first page only', () => {
+  const ClientInfo = { Status: true, IsLogin: true, Result: true }
+  const empty = { ClientInfo, TableRows: null, TableRowsCount: '0' }
+  expect(normalizeNoticeSearchResponse('download', empty, 1, 200))
+    .toMatchObject({ ok: true, data: { rows: [], total: 0, confirmedDownloadPage: true } })
+  for (const result of [
+    normalizeNoticeSearchResponse('download', empty, 2, 200),
+    normalizeNoticeSearchResponse('download', { ...empty, TableRowsCount: '1' }, 1, 200),
+    normalizeNoticeSearchResponse('download', { ...empty, TableRows: undefined }, 1, 200),
+    normalizeNoticeSearchResponse('download', { ...empty, TableRowsCount: undefined }, 1, 200),
+    normalizeNoticeSearchResponse('download', { ...empty, ClientInfo: { ...ClientInfo, Result: false } }, 1, 200)
+  ]) {
+    expect(result.ok && result.data.confirmedDownloadPage).toBeUndefined()
+  }
+})
 import { PATENT_CASE_TYPE_ID } from '../../../src/api/notice-params'
 
 describe('notice-normalizer', () => {
