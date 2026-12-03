@@ -52,6 +52,7 @@ export function isPctDeletionReadbackProgress(value: unknown): value is PctDelet
 }
 
 export const PCT_NOTICE_WRITE_TIMEOUT_MS = 30 * 60_000
+export const PCT_REPLAY_RETRY_LIMIT = 5
 export const PCT_NOTICE_SME_LIST_TIMEOUT_MS = 600_000
 
 export interface PctReplayHold {

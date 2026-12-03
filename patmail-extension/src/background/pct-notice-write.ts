@@ -6,7 +6,7 @@ import { isRecord } from '../shared/guards'
 import { isQueryGuid } from '../query/query-validator'
 import { isMessage, MessageType } from '../shared/message'
 import { failedReplayIds, successfulReplayIds } from '../shared/notice-status'
-import { isPctReplayHold, PCT_NOTICE_WRITE_TIMEOUT_MS, type PctDeletionReadbackProgress, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
+import { isPctReplayHold, PCT_NOTICE_WRITE_TIMEOUT_MS, PCT_REPLAY_RETRY_LIMIT, type PctDeletionReadbackProgress, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
 import type { CustomerMode } from '../settings/customer-mode'
 import { WorkflowWal } from '../workflow/wal'
 import { filterPctEntriesForReplayHolds, type PctImportEntry } from '../workflow/pct-notice-import-plan'
@@ -21,6 +21,7 @@ interface PctWriteProgress {
   failedReplay?: Record<string, string[]>
   historicalReplay?: Record<string, string[]>
   isolatedReplayRetries?: Record<string, string[]>
+  replayRetryCounts?: Record<string, Record<string, number>>
   replayBaselineBlocked?: string[]
   replayIdentities?: PctReplayHold[]
 }
@@ -43,6 +44,9 @@ function hasResumableProgress(value: unknown): value is PctWriteProgress {
     (value.failedReplay === undefined || validTargets(value.failedReplay)) &&
     (value.historicalReplay === undefined || validTargets(value.historicalReplay)) &&
     (value.isolatedReplayRetries === undefined || validTargets(value.isolatedReplayRetries)) &&
+    (value.replayRetryCounts === undefined || isRecord(value.replayRetryCounts) &&
+      Object.values(value.replayRetryCounts).every(counts => isRecord(counts) &&
+        Object.values(counts).every(count => typeof count === 'number' && Number.isInteger(count) && count >= 1 && count <= PCT_REPLAY_RETRY_LIMIT))) &&
     (value.replayBaselineBlocked === undefined || Array.isArray(value.replayBaselineBlocked) &&
       value.replayBaselineBlocked.every(id => typeof id === 'string')) &&
     (value.replayIdentities === undefined || Array.isArray(value.replayIdentities) && value.replayIdentities.every(isPctReplayHold))
@@ -91,13 +95,20 @@ function missingHeldReplayIds(progress: PctWriteProgress): string[] {
   return [...new Set(Object.values(progress.heldReplay ?? {}).flat().filter(id => !failed.has(id)))]
 }
 
-function replayHoldCounts(progress: PctWriteProgress, requested: readonly string[]): Partial<NoticeActionResult> {
+function replayRetryCount(progress: PctWriteProgress, step: string, id: string): number {
+  const counts = progress.replayRetryCounts?.[step]
+  return counts && Object.hasOwn(counts, id) ? counts[id] : Number(progress.isolatedReplayRetries?.[step]?.includes(id) ?? false)
+}
+
+function replayHoldCounts(progress: PctWriteProgress, requested: readonly string[], step: string): Partial<NoticeActionResult> {
   const held = new Set(Object.values(progress.heldReplay ?? {}).flat())
   const failed = new Set(failedHeldReplayIds(progress))
   const historical = new Set(Object.values(progress.historicalReplay ?? {}).flat())
   const historicalReplayCount = requested.filter(id => historical.has(id.trim())).length
   return { ...(historicalReplayCount ? { historicalReplayCount } : {}), ...(failed.size ? {
-    failedReplayCount: failed.size, failedReplayIds: [...failed]
+    failedReplayCount: failed.size, failedReplayIds: [...failed],
+    retryableReplayIds: (progress.failedReplay?.[step] ?? []).filter(id => held.has(id) &&
+      replayRetryCount(progress, step, id) < PCT_REPLAY_RETRY_LIMIT)
   } : {}), ...(held.size ? {
     pendingReplayCount: held.size,
     pendingReplayIds: [...held],
@@ -498,6 +509,7 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
       const isReplay = request.action === 'downloadTzsList'
       const isRematch = request.action === 'reMatchNotice'
       const isDelete = request.action === 'deleteDownloadOa'
+      const isolatedRetry = isReplay && tag.retryFailedReplay === true
       if (isRematch) {
         const desks = await Promise.all((['large', 'sme'] as const).map(async mode => {
           const saved = await readPctDesk(tag, mode, this.recoveryJournal)
@@ -511,11 +523,11 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
             targets.ids.some(id => !progress.confirmed[targets.key]?.includes(id.trim()))) {
           throw new Error('上次工作流写入结果未确认，导入回执仍待核验。')
         }
-        const counts = replayHoldCounts(progress, [])
+        const counts = replayHoldCounts(progress, [], targets.key)
         return { type: MessageType.NoticeActionResult,
           payload: { ok: true, data: { ok: true, message: '原导入批次已核验。', ...counts } } }
       }
-      if (verifyReplay && !isDelete) {
+      if (verifyReplay && !isDelete && !isolatedRetry) {
         const requested = new Set(targets.ids.map(id => id.trim()))
         for (const [step, ids] of Object.entries(progress.heldReplay ?? {})) {
           if (isReplay && !ids.some(id => requested.has(id))) continue
@@ -536,8 +548,8 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
       }
       const blockedDeletes = isDelete ? fencedDeletionTargets(targets.ids, held, progress, tag.deleteIdentities) : new Set<string>()
       const failedHeld = failedHeldReplayIds(progress)
-      const receiptCounts = isDelete ? { skippedDeleteCount: blockedDeletes.size }
-        : isReplay ? replayHoldCounts(progress, targets.ids) : held.size && !isRematch ? {
+      const receiptCounts: Partial<NoticeActionResult> = isDelete ? { skippedDeleteCount: blockedDeletes.size }
+        : isReplay ? replayHoldCounts(progress, targets.ids, targets.key) : held.size && !isRematch ? {
           pendingReplayCount: held.size,
           ...(failedHeld.length ? { failedReplayCount: failedHeld.length, failedReplayIds: failedHeld } : {})
         } : {}
@@ -547,11 +559,10 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
           /^\["import(?:Notice|CloseCase)",[12]\]$/.test(step) ? ids : [])
         : [])
       const selected = new Set(known)
-      const isolatedRetry = isReplay && tag.retryFailedReplay === true
-      const retryable = new Set(isolatedRetry && targets.ids.length === 1 && openReplayRetryContext
-        ? (progress.failedReplay?.[targets.key] ?? []).filter(id => !progress.isolatedReplayRetries?.[targets.key]?.includes(id))
+      const retryable = new Set(isolatedRetry && openReplayRetryContext
+        ? receiptCounts.retryableReplayIds
         : [])
-      const indices = targets.ids.flatMap((id, index) => {
+      let indices = targets.ids.flatMap((id, index) => {
         const key = id.trim()
         if (isolatedRetry && !retryable.has(key)) return []
         if ((held.has(key) && !retryable.has(key)) || blockedDeletes.has(key) || selected.has(key) || confirmedImports.has(key)) return []
@@ -562,27 +573,28 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
         type: MessageType.NoticeActionResult,
         payload: { ok: true, data: { ok: true,
           message: failedHeld.length === held.size && held.size ? '原站明确失败的目标已保留，本批不会自动重发。'
-            : held.size ? '未成功的目标已保留待核验，本批没有重发。' : '本批次已确认完成这些目标。', ...receiptCounts } }
+            : held.size ? '未成功的目标已保留待核验，本批没有重发。' : '本批次已确认完成这些目标。',
+          ...(isReplay ? replayHoldCounts(progress, targets.ids, targets.key) : receiptCounts) } }
       })
       if (!indices.length) return heldResult()
-      const ids = indices.map(index => targets.ids[index].trim())
+      let ids = indices.map(index => targets.ids[index].trim())
       const retryContext = isolatedRetry ? await openReplayRetryContext?.().catch(() => undefined) : undefined
       if (isolatedRetry && !retryContext) return heldResult()
       if (retryContext) {
         const receipt = await retryContext.verify(ids).catch(() => undefined)
-        if (readbackSettled(receipt) && ids.every(id => readbackSuccesses(receipt).includes(id))) {
-          await retryContext.close()
-          const reconciled = reconcileReplay(progress, targets.key, progress.heldReplay?.[targets.key] ?? ids,
-            [], [], ids)
-          await save(reconciled)
-          return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
-            ok: true, message: '新上下文已核验原站既有成功。', ...replayHoldCounts(reconciled, targets.ids)
-          } } }
-        }
-        if (!readbackSettled(receipt) || !ids.every(id => readbackFailures(receipt).includes(id))) {
+        if (!readbackSettled(receipt)) {
           await retryContext.close()
           return heldResult()
         }
+        const successes = ids.filter(id => readbackSuccesses(receipt).includes(id))
+        if (successes.length) {
+          progress = reconcileReplay(progress, targets.key, progress.heldReplay?.[targets.key] ?? ids, [], [], successes)
+          try { await save(progress) } catch (error) { await retryContext.close(); throw error }
+        }
+        const failures = new Set(readbackFailures(receipt))
+        indices = indices.filter(index => failures.has(targets.ids[index].trim()) && !successes.includes(targets.ids[index].trim()))
+        ids = indices.map(index => targets.ids[index].trim())
+        if (!ids.length) { await retryContext.close(); return heldResult() }
       }
       const baseline = isReplay ? await (retryContext?.baseline ?? readBaseline)?.(ids).catch(() => undefined) : undefined
       if (retryContext && (!baseline || baseline.some(id => ids.includes(id)))) {
@@ -607,8 +619,10 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
           ...(progress.replayBaselineBlocked ?? []).filter(id => !retried.includes(id)), ...baseline
         ])] } : {}),
         ...(retried.length ? {
-          isolatedReplayRetries: { ...progress.isolatedReplayRetries,
-            [targets.key]: [...(progress.isolatedReplayRetries?.[targets.key] ?? []), ...retried] },
+          replayRetryCounts: { ...progress.replayRetryCounts, [targets.key]: {
+            ...progress.replayRetryCounts?.[targets.key],
+            ...Object.fromEntries(retried.map(id => [id, replayRetryCount(progress, targets.key, id) + 1]))
+          } },
           failedReplay: { ...progress.failedReplay,
             [targets.key]: (progress.failedReplay?.[targets.key] ?? []).filter(id => !retried.includes(id)) }
         } : {}),
@@ -639,7 +653,7 @@ export class PctNoticeWal extends WorkflowWal<unknown, PctWriteProgress> {
         const reconciled = reconcileReplay(prepared, targets.key, allHeld, successes, failures)
         await save(reconciled)
         return { ...result, payload: { ...result.payload, data: {
-          ...result.payload.data, replayAnalysis: 'idle', ...replayHoldCounts(reconciled, targets.ids)
+          ...result.payload.data, replayAnalysis: 'idle', ...replayHoldCounts(reconciled, targets.ids, targets.key)
         } } }
       }
       if (isReplay && baseline && hasWriteReceipt(result)) {

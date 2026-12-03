@@ -18,10 +18,25 @@ import {
   isPctDownloadRow,
   mergeCpcAccounts,
   partitionImportRows,
+  readPctCaseCatalog,
   readPctCompletedImportIds,
   runStep1ExportUnimportedUnion,
   runSystemParallelPipeline
 } from '../../../src/workflow/pct-notice-runner'
+
+it('splits an incomplete case-catalog batch and keeps only proven results', async () => {
+  const first = 'PCT/CN2026/1'
+  const second = 'PCT/CN2026/2'
+  const request: MessageBridge['request'] = async message => {
+    if (message.type !== MessageType.SearchPatent) throw new Error('Unexpected request')
+    const { pct_app_no, app_no } = message.payload.query.fields
+    return { type: MessageType.SearchPatentResult, payload: { ok: true, data: {
+      total: 0, totalPages: 0, pageIndex: 1, pageSize: 100, rows: [],
+      ...((pct_app_no || app_no) === first ? { confirmedCatalogPage: true as const } : {})
+    } } }
+  }
+  expect(await readPctCaseCatalog({ request }, [first, second])).toEqual(new Map([[first, new Set()]]))
+})
 
 function toBase64(bytes: Uint8Array | ArrayBuffer): string {
   const arr = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes
@@ -334,6 +349,26 @@ describe('pct-notice-runner', () => {
     }
   })
 
+  it('labels post-analysis reviews as checks and preserves confirmed deletions', async () => {
+    const request = vi.fn<MessageBridge['request']>(async message => {
+      if (message.type !== MessageType.SearchNotice) throw new Error('Unexpected write')
+      return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+        tab: message.payload.tab, rows: [], total: 0, pageIndex: 1, pageSize: 200
+      } } }
+    })
+    const result = await runSystemParallelPipeline({
+      mode: 'large', bridge: { request }, accounts: [{ key: 'cpc', label: '44542', largeId: 'cpc' }], initData: null,
+      replayQuery: createDefaultNoticeReplayQuery(), downloadQuery: createDefaultNoticeDownloadQuery(),
+      importQuery: createDefaultNoticeImportQuery(), prepareOnly: true, onProgress: () => undefined,
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done',
+        step5Status: 'done', deletedPctCount: 2, deferredDeleteCount: 1 }
+    })
+    expect(request).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({ step4Status: 'done', deletedPctCount: 2, deferredDeleteCount: 0 })
+    expect(result.logs).toContain('步骤 4 · 二次分析后复查：检查上次隔离的待下载官文。')
+    expect(result.logs).toContain('复查未发现仍待清理的 PCT/ 官文，本次未发起删除。')
+  })
+
   it('asks the WAL to retry explicit replay failures during the first run before proceeding', async () => {
     const batches: Array<{ retry: true | undefined; ids: string[] | undefined; serials: string[] | undefined }> = []
     const result = await runSystemParallelPipeline({
@@ -359,14 +394,14 @@ describe('pct-notice-runner', () => {
         return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
           ok: true, message: '', ...(batches.length === 1 ? {
             pendingReplayCount: 2, pendingReplayIds: ['failed', 'failed-again'],
-            failedReplayCount: 2, failedReplayIds: ['failed', 'failed-again']
-          } : {})
+            failedReplayCount: 2, failedReplayIds: ['failed', 'failed-again'], retryableReplayIds: ['failed', 'failed-again']
+          } : batches.length === 2 ? { retryableReplayIds: ['failed-again'] } : {})
         } } }
       } }
     })
     expect(batches).toEqual([
       { retry: undefined, ids: ['failed', 'failed-again', 'done'], serials: ['1', '2', '3'] },
-      { retry: true, ids: ['failed'], serials: ['1'] },
+      { retry: true, ids: ['failed', 'failed-again'], serials: ['1', '2'] },
       { retry: true, ids: ['failed-again'], serials: ['2'] },
       { retry: undefined, ids: ['failed', 'failed-again', 'done'], serials: ['1', '2', '3'] }
     ])

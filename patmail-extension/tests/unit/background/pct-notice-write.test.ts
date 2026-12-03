@@ -66,7 +66,7 @@ describe('PCT notice write recovery', () => {
     expect(send).toHaveBeenCalledOnce()
   })
 
-  it('retries only a freshly confirmed failure once on resume and fences the missing receipt across restart', async () => {
+  it('caps freshly verified failure retries at five across restarts and fences missing receipts', async () => {
     const journal = makeJournal()
     const request = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc',
       fids: ['failed', 'missing', 'done'], xlh: ['1', '2', '3'] }
@@ -82,7 +82,7 @@ describe('PCT notice write recovery', () => {
     await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, absent, baseline)
     expect(send).toHaveBeenCalledOnce()
     const close = vi.fn(async () => {})
-    const isolatedSend = vi.fn(() => Promise.resolve(idle))
+    const isolatedSend = vi.fn((_request: NoticeActionRequest) => Promise.resolve(idle))
     const isolated = vi.fn(async () => ({
       sameAccount: stillBound, verify: failure, baseline, send: isolatedSend, close
     }))
@@ -99,9 +99,13 @@ describe('PCT notice write recovery', () => {
     expect(send).toHaveBeenCalledOnce()
     expect(isolatedSend).toHaveBeenCalledExactlyOnceWith(single)
     expect(close).toHaveBeenCalledOnce()
-    await new PctNoticeWal(journal).runAction(single, retry, stillBound, send, undefined, failure, baseline,
-      undefined, undefined, isolated)
-    expect(isolated).toHaveBeenCalledOnce()
+    for (let index = 0; index < 5; index++) {
+      await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, failure, baseline,
+        undefined, undefined, isolated)
+    }
+    expect(isolated).toHaveBeenCalledTimes(5)
+    expect(isolatedSend).toHaveBeenCalledTimes(5)
+    expect(isolatedSend.mock.calls.every(([action]) => action.action === 'downloadTzsList' && action.fids?.length === 1)).toBe(true)
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
       heldReplay: { '["downloadTzsList","cpc"]': ['failed', 'missing'] }
     } } })

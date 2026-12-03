@@ -325,6 +325,7 @@ export interface NoticeActionResult {
   pendingReplayIdentities?: PctReplayHold[]
   failedReplayCount?: number
   failedReplayIds?: string[]
+  retryableReplayIds?: string[]
   skippedReplayCount?: number
   skippedDeleteCount?: number
   historicalReplayCount?: number

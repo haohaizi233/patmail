@@ -1,4 +1,4 @@
-import { isPctDeletionReadbackProgress, PCT_DELETION_PROGRESS_CHANNEL, PCT_NOTICE_SME_LIST_TIMEOUT_MS, type PctNoticeRunOwner, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
+import { isPctDeletionReadbackProgress, PCT_DELETION_PROGRESS_CHANNEL, PCT_NOTICE_SME_LIST_TIMEOUT_MS, PCT_REPLAY_RETRY_LIMIT, type PctNoticeRunOwner, type PctNoticeWriteTag, type PctReplayHold } from '../shared/pct-notice-run'
 import { isRecord } from '../shared/guards'
 import { newUuid } from '../utils/uuid'
 import type { ApiErrorCode } from '../api/types'
@@ -528,7 +528,7 @@ export function pctInternationalApplication(value: unknown): string {
 export async function readPctCaseCatalog(bridge: MessageBridge, applications: readonly string[], signal?: AbortSignal) {
   const matches = new Map<string, Set<string>>()
   const requested = [...new Set(applications.map(pctInternationalApplication).filter(Boolean))]
-  for (const group of chunkArray(requested, 25)) {
+  async function readGroup(group: string[], retries = 2): Promise<void> {
     const appNumbers = group.join('\n')
     const groupMatches = new Map(group.map(app => [app, new Set<string>()]))
     const readField = async (key: 'pct_app_no' | 'app_no'): Promise<boolean> => {
@@ -569,8 +569,13 @@ export async function readPctCaseCatalog(bridge: MessageBridge, applications: re
     }
     if (await readField('pct_app_no') && await readField('app_no')) {
       for (const [app, cases] of groupMatches) matches.set(app, cases)
+    } else if (group.length > 1 && retries > 0) {
+      const midpoint = Math.ceil(group.length / 2)
+      await readGroup(group.slice(0, midpoint), retries - 1)
+      await readGroup(group.slice(midpoint), retries - 1)
     }
   }
+  for (const group of chunkArray(requested, 25)) await readGroup(group)
   return matches
 }
 
@@ -683,9 +688,10 @@ export async function runSystemParallelPipeline(options: {
     request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>, identities: PctReplayHold[],
     isolatedRetry = false
   ): Promise<NoticeActionResult> {
+    let retryFailed = isolatedRetry
     const submitOrReconcile = async () => {
       const tag = { replayIdentities: identities,
-        ...(isolatedRetry ? { retryFailedReplay: true as const } : {}) }
+        ...(retryFailed ? { retryFailedReplay: true as const } : {}) }
       for (const interval of [5_000, 15_000]) {
         try { return await sendWrite(request, undefined, tag) } catch (error) {
           if (!options.walOwner || !(isPendingWrite(error) || isPeerBusyTimeout(error) ||
@@ -709,7 +715,10 @@ export async function runSystemParallelPipeline(options: {
       if (result.replayAnalysis === 'pending') {
         state.step5Detail = `账号「${request.accountLabel}」本批已受理，正在回查逐条状态。`
         emit(state.step5Detail)
-        if (options.walOwner) continue // The next WAL call verifies the saved targets before any dispatch.
+        if (options.walOwner) {
+          retryFailed = false // Settle this round before opening another context.
+          continue
+        }
         await waitForReplayAnalysis(request.fids)
         return result
       }
@@ -725,27 +734,30 @@ export async function runSystemParallelPipeline(options: {
     const initial = await submitReplayBatch(request, identities)
     const { fids, xlh } = request
     if (!options.walOwner || !fids || !xlh) return initial
-    const failures = new Set(initial.failedReplayIds)
-    const failed = fids.flatMap((id, index) => failures.has(id) ? [{ id, serial: xlh[index] }] : [])
-    if (!failed.length) return initial
     let result = initial
-    for (const [index, { id, serial }] of failed.entries()) {
+    let retried = false
+    for (let round = 1; round <= PCT_REPLAY_RETRY_LIMIT; round++) {
+      const failures = new Set(result.retryableReplayIds)
+      const failed = fids.flatMap((id, index) => failures.has(id) ? [{ id, serial: xlh[index] }] : [])
+      if (!failed.length) break
       throwIfAborted(options.signal)
-      emit(`账号「${request.accountLabel}」正在新上下文复核并单独补跑第 ${index + 1}/${failed.length} 条分析失败的官文。`)
-      result = await submitReplayBatch({ ...request, fids: [id], xlh: [serial] },
-        identities.filter(identity => identity.fid === id), true)
+      emit(`账号「${request.accountLabel}」正在新上下文复核并补跑第 ${round}/${PCT_REPLAY_RETRY_LIMIT} 轮（${failed.length} 条）。`)
+      result = await submitReplayBatch({ ...request, fids: failed.map(item => item.id), xlh: failed.map(item => item.serial) },
+        identities.filter(identity => failures.has(identity.fid)), true)
+      retried = true
     }
-    return fids.length === 1 ? result : submitReplayBatch(request, identities)
+    return retried && fids.length > 1 ? submitReplayBatch(request, identities) : result
   }
 
-  async function deletePendingNotices(): Promise<void> {
+  async function deletePendingNotices(afterAnalysis = false): Promise<void> {
     const continuing = state.step4Status !== 'idle' && state.step4Status !== 'done'
-    state.deletedPctCount = 0
+    const previouslyConfirmed = afterAnalysis ? state.deletedPctCount : 0
+    state.deletedPctCount = previouslyConfirmed
     state.deferredDeleteCount = 0
     // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
     state.step4Status = 'running'
-    state.step4Detail = '正在检索来文下载列表…'
-    emit('开始执行：来文下载删除 PCT/ 开头官文')
+    state.step4Detail = afterAnalysis ? '二次分析完成，正在复查待下载列表…' : '正在检查待下载列表中的 PCT/ 官文…'
+    emit(afterAnalysis ? '步骤 4 · 二次分析后复查：检查上次隔离的待下载官文。' : '步骤 4 · 检查待下载列表中的 PCT/ 官文。')
     try {
       if (continuing && options.walOwner) {
         state.step4Detail = '正在核验上次删除的回执…'
@@ -791,8 +803,10 @@ export async function runSystemParallelPipeline(options: {
       const fidsList = [...pctFids]
       if (fidsList.length === 0) {
         state.step4Status = 'done'
-        state.step4Detail = '未发现 PCT/ 开头官文，无需删除'
-        emit('来文下载未发现 PCT/ 开头官文。')
+        const detail = afterAnalysis ? '复查未发现仍待清理的 PCT/ 官文，本次未发起删除。'
+          : '待下载列表没有命中 PCT/ 官文，无需删除。'
+        state.step4Detail = previouslyConfirmed ? `${detail}此前已确认删除 ${previouslyConfirmed} 条。` : detail
+        emit(detail)
       } else {
         let skipped = 0
         for (const batch of chunkArray(fidsList, ACTION_BATCH_SIZE)) {
@@ -828,12 +842,20 @@ export async function runSystemParallelPipeline(options: {
           const deferred = res.skippedDeleteCount ?? 0
           skipped += deferred
           state.deferredDeleteCount = skipped
-          state.deletedPctCount += batch.length - deferred
-          state.step4Detail = `已确认删除 ${state.deletedPctCount}/${fidsList.length} 条 PCT/ 官文${skipped ? `，${skipped} 条隔离待核验` : ''}`
+          const confirmed = batch.length - deferred
+          state.deletedPctCount += confirmed
+          const details = [
+            confirmed ? `本批确认删除 ${confirmed} 条 PCT/ 官文` : '',
+            deferred ? `${deferred} 条暂未删除，继续隔离核验` : ''
+          ].filter(Boolean)
+          state.step4Detail = details.join('，')
           emit(`${state.step4Detail}。`)
         }
         state.step4Status = 'done'
-        state.step4Detail = `共确认删除 ${state.deletedPctCount} 条 PCT/ 官文${skipped ? `，${skipped} 条隔离待核验` : ''}`
+        state.step4Detail = [
+          state.deletedPctCount ? `累计确认删除 ${state.deletedPctCount} 条 PCT/ 官文` : '',
+          skipped ? `${skipped} 条暂未删除，仍在隔离核验` : ''
+        ].filter(Boolean).join('，')
       }
     } catch (error) {
       state.step4Status = isPendingWrite(error) ? 'paused' : 'error'
@@ -981,7 +1003,7 @@ export async function runSystemParallelPipeline(options: {
   }
   if (options.prepareOnly) {
     if (state.step5Status === 'done' && state.deferredDeleteCount) {
-      await deletePendingNotices()
+      await deletePendingNotices(true)
       await options.saveCompletedPhase?.()
     }
     return state
