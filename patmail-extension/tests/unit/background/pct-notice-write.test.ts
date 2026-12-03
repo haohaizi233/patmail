@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NoticeActionRequest, NoticeSearchRequest } from '../../../src/api/notice-types'
+import { normalizeNoticeSearchResponse } from '../../../src/api/notice-normalizer'
 import { PctNoticeWal, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from '../../../src/background/pct-notice-write'
 import type { RecoveryReply, RecoveryTransport } from '../../../src/recovery/client'
 import { MessageType } from '../../../src/shared/message'
@@ -376,6 +377,11 @@ describe('PCT notice write recovery', () => {
     expect(search).toHaveBeenCalledTimes(2)
     expect(search.mock.calls[0][0]).toMatchObject({ query: { status: 'unprocess', account: '44287' } })
     expect(search.mock.calls[1][0]).toMatchObject({ query: { status: 'unprocess', account: '44542' } })
+    search.mockResolvedValueOnce({ type: MessageType.SearchNoticeResult,
+      payload: normalizeNoticeSearchResponse('download', {
+        ClientInfo: { Status: true, IsLogin: true, Result: true }, TableRows: null, TableRowsCount: '0'
+      }, 1, 200) })
+    await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(true)
     search.mockResolvedValueOnce(await page([{ fid: 'target' }]))
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(false)
     search.mockResolvedValueOnce(await page([], 1))
