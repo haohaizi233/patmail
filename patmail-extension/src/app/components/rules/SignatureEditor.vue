@@ -67,7 +67,7 @@ function add(): void {
       <label class="span-row">签名名称 <input v-model="name" type="text" maxlength="80" /></label>
       <label class="span-row">签名内容 <textarea v-model="content" rows="6" maxlength="4000"></textarea></label>
       <button type="button" class="solid" @click="add">添加操作员签名</button>
-      <button type="button" class="text-button" @click="emit('reload')">重新读取原站签名</button>
+      <button type="button" class="text-button" @click="emit('reload')">重新读取签名</button>
     </div>
     <p v-if="signatures.length === 0" class="empty">还没有操作员签名。在上面写好名称和内容，再点添加。</p>
     <ul v-else class="signature-list">

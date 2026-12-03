@@ -8,6 +8,7 @@ import { defaultSignatureChoice, signatureChoices, signatureKey } from '../../ma
 import type { MailRuleBundle } from '../../mail/types'
 import { appendRecipientField } from '../../mail/easy/contracts'
 import { MessageType, type MessageBridge } from '../../shared/message'
+import { useWorkspace } from '../composables/useWorkspace'
 import { isQueryGuid } from '../../query/query-validator'
 import { sameOptionValue } from '../../shell/components/theme-select'
 
@@ -134,9 +135,13 @@ async function load(kind: string, force = false): Promise<void> {
       messages.value[kind] = result.message
       if (!result.message) loaded.add(kind)
     } else if (kind === 'signature') {
-      const result = await fetchMailboxSignature(bridge, force)
+      const canReloadRules = force && typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id)
+      const [result] = await Promise.all([
+        fetchMailboxSignature(bridge, force),
+        canReloadRules ? useWorkspace().call({ action: 'load' }) : Promise.resolve(null)
+      ])
       siteSignatures.value = result.data
-      messages.value[kind] = result.message
+      messages.value[kind] = result.data?.items.length === 0 && availableSignatures.value.length > 0 ? '' : result.message
       if (result.data) loaded.add(kind)
     } else if (kind === 'reviewer') {
       const result = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'reviewer', force } })

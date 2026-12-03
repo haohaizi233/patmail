@@ -286,10 +286,16 @@ async function loadSenders(force: boolean): Promise<void> {
 
 async function loadSignatures(force: boolean): Promise<void> {
   if (!bridge || !ready.value) return
-  const loaded = await fetchMailboxSignature(bridge, force)
+  const [loaded] = await Promise.all([
+    fetchMailboxSignature(bridge, force),
+    force ? call({ action: 'load' }) : Promise.resolve(null)
+  ])
   siteSignatures.value = loaded.data?.items ?? []
   siteReservedId.value = loaded.data?.reserved?.id ?? ''
-  signatureNotice.value = loaded.data ? loaded.data.note : loaded.message
+  const hasCustom = (rules.value?.signatures ?? []).some(item => item.enabled && item.operatorId === connection.value.operatorId && item.name.trim() && item.content.trim())
+  signatureNotice.value = loaded.data
+    ? (loaded.data.items.length === 0 && hasCustom ? '' : loaded.data.note)
+    : loaded.message
 }
 
 function chooseSignature(value: string): void {

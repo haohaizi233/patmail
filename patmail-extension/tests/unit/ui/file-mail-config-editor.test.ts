@@ -79,4 +79,34 @@ describe('客户发文设置编辑器', () => {
     area.value = ''; area.dispatchEvent(new Event('input', { bubbles: true })); await settle()
     expect(model.value).toBeUndefined()
   })
+
+  it('原站无有效签名但存在自定义操作员签名时，下拉仍展示操作员签名且不提示无有效签名', async () => {
+    const request = vi.fn(async (message: { payload: { kind?: string } }) => ({
+      type: MessageType.DictionaryResult,
+      payload: {
+        ok: true,
+        data: { kind: message.payload.kind, items: [], reserved: null, note: '当前登录账号没有有效的邮件签名。' }
+      }
+    }))
+    const el = document.createElement('div'); document.body.appendChild(el)
+    const app = createApp({
+      setup: () => () => h(FileMailConfigEditor, {
+        section: 'people',
+        customerId: id,
+        operatorId: id,
+        ready: true,
+        signatureRules: {
+          defaultSignatureId: 'diy:sig-1',
+          signatures: [{ id: 'sig-1', operatorId: id, name: '111', content: '111', enabled: true, isDefault: true, version: 1, updatedAt: '2026-12-02T00:00:00.000Z' }]
+        }
+      })
+    })
+    app.provide('bridge', { request }); app.mount(el)
+    cleanup.push(() => { app.unmount(); el.remove() })
+    await settle()
+    const select = el.querySelector<HTMLElement>('[data-field=signature]')!.querySelector('select')!
+    expect(select.textContent).toContain('默认：111')
+    expect(select.textContent).toContain('111（操作员）')
+    expect(el.textContent).not.toContain('当前登录账号没有有效的邮件签名。')
+  })
 })

@@ -158,11 +158,17 @@ async function loadSenders(force: boolean): Promise<void> {
 
 async function loadSignatures(force: boolean): Promise<void> {
   if (!bridge || !ready.value) return
-  signatureNotice.value = '正在读取个人设置里的邮件签名…'
-  const loaded = await fetchMailboxSignature(bridge, force)
+  signatureNotice.value = '正在读取原站与操作员签名…'
+  const [loaded] = await Promise.all([
+    fetchMailboxSignature(bridge, force),
+    force ? call({ action: 'load' }) : Promise.resolve(null)
+  ])
   signatureReserved.value = loaded.data?.reserved ?? null
   signatureItems.value = loaded.data?.items ?? []
-  signatureNotice.value = loaded.data ? loaded.data.note : loaded.message
+  const hasCustom = (draft.value?.signatures ?? []).some(item => item.enabled && item.operatorId === connection.value.operatorId && item.name.trim() && item.content.trim())
+  signatureNotice.value = loaded.data
+    ? (loaded.data.items.length === 0 && hasCustom ? '原站暂无有效邮件签名，当前可使用已添加的操作员签名。' : loaded.data.note)
+    : loaded.message
 }
 
 async function loadMailTypes(force: boolean): Promise<void> {
@@ -324,6 +330,9 @@ async function saveSignature(input: { name: string; content: string }): Promise<
       updatedAt: new Date().toISOString()
     })
   })
+  if (signatureItems.value.length === 0 && signatureNotice.value === '当前登录账号没有有效的邮件签名。') {
+    signatureNotice.value = '原站暂无有效邮件签名，当前可使用已添加的操作员签名。'
+  }
 }
 
 async function removeSignature(id: string): Promise<void> {
