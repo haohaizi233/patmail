@@ -1158,15 +1158,15 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       }
       let review = await reviewSites()
       const previouslyClaimed = new Set(batch.importClaims?.map(claim => claim.key))
-      const rematch = choosePctRematchTargets(review.checked.filter(entry => !previouslyClaimed.has(entry.key)), review.rows)
-      for (const mode of SYSTEM_MODES) rematch[mode] = rematch[mode].filter(id => !rematchChecked[mode].has(id))
+      const rematchEntries = review.checked.filter(entry => !previouslyClaimed.has(entry.key))
       const rematchApps = { large: new Map<string, string>(), sme: new Map<string, string>() }
       for (const mode of SYSTEM_MODES) {
-        const ids = new Set(rematch[mode])
-        for (const row of review.rows[mode]) {
-          const oaId = String(row.oa_id ?? '').trim()
-          const app = pctInternationalApplication(row.ShenQingH || row.cn_applicationnumber)
-          if (ids.has(oaId) && app) rematchApps[mode].set(oaId, app)
+        for (const records of matchPctImportRows(review.rows[mode], rematchEntries).values()) {
+          for (const [oaId, row] of records) {
+            if (String(row.case_volume ?? '').trim() || String(row.case_id ?? '').trim()) continue
+            const app = pctInternationalApplication(row.ShenQingH || row.cn_applicationnumber)
+            if (app) rematchApps[mode].set(oaId, app)
+          }
         }
       }
       const applications = [...new Set([...rematchApps.large.values(), ...rematchApps.sme.values()])]
@@ -1179,28 +1179,14 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
         await assertSameSessions()
         for (const mode of SYSTEM_MODES) {
           const other = mode === 'large' ? 'sme' : 'large'
-          const unverified = rematch[mode].filter(id => {
-            const app = rematchApps[mode].get(id)
-            return app && (!caseCatalog[mode].has(app) || !caseCatalog[other].has(app))
-          })
+          const apps = [...rematchApps[mode].values()]
+          const unverified = apps.filter(app => !caseCatalog[mode].has(app) || !caseCatalog[other].has(app))
           if (unverified.length) {
-            const deferred = new Set(unverified)
-            rematch[mode] = rematch[mode].filter(id => !deferred.has(id))
             step1Logs.value.push(`${mode === 'large' ? '大客户' : '中小客户'}有 ${unverified.length} 条官文的案件查询未得到完整回执，暂缓重新匹配。`)
           }
-          const missingLocalCase = rematch[mode].filter(id => {
-            const app = rematchApps[mode].get(id)
-            return app && caseCatalog[mode].get(app)?.size === 0
-          })
-          if (!missingLocalCase.length) continue
-          const deferred = new Set(missingLocalCase)
-          rematch[mode] = rematch[mode].filter(id => !deferred.has(id))
-          missingLocalCase.forEach(id => rematchChecked[mode].add(id))
-          const otherOnly = missingLocalCase.filter(id => {
-            const app = rematchApps[mode].get(id)
-            return app && (caseCatalog[other].get(app)?.size ?? 0) > 0
-          }).length
-          const neitherSite = missingLocalCase.length - otherOnly
+          const missingLocalCase = apps.filter(app => caseCatalog[mode].get(app)?.size === 0)
+          const otherOnly = missingLocalCase.filter(app => (caseCatalog[other].get(app)?.size ?? 0) > 0).length
+          const neitherSite = missingLocalCase.filter(app => caseCatalog[other].get(app)?.size === 0).length
           if (otherOnly) {
             step1Logs.value.push(`${otherOnly} 条官文的案件仅在${other === 'large' ? '大客户' : '中小客户'}站，已跳过${mode === 'large' ? '大客户' : '中小客户'}站重新匹配。`)
           }
@@ -1208,6 +1194,20 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
             step1Logs.value.push(`${neitherSite} 条官文的案件在双系统均未建案，已跳过${mode === 'large' ? '大客户' : '中小客户'}站重新匹配。`)
           }
         }
+      }
+      // A copy proven to have no local case must not block a unique rematch on the owning site.
+      const rematchRows = Object.fromEntries(SYSTEM_MODES.map(mode => [mode, review.rows[mode].filter(row => {
+        const app = rematchApps[mode].get(String(row.oa_id ?? '').trim())
+        return !app || caseCatalog[mode].get(app)?.size !== 0
+      })])) as typeof review.rows
+      const rematch = choosePctRematchTargets(rematchEntries, rematchRows)
+      for (const mode of SYSTEM_MODES) {
+        const other = mode === 'large' ? 'sme' : 'large'
+        rematch[mode] = rematch[mode].filter(id => {
+          const app = rematchApps[mode].get(id)
+          return !rematchChecked[mode].has(id) && Boolean(app &&
+            caseCatalog[mode].get(app)?.size === 1 && caseCatalog[other].get(app)?.size === 0)
+        })
       }
       if (rematch.large.length || rematch.sme.length) {
         batch.rematchTargets = rematch
@@ -1246,6 +1246,12 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
         large: eligiblePctImportRows(rows.large, current),
         sme: eligiblePctImportRows(rows.sme, current)
       }
+      const noLocalCase = (mode: CustomerMode, row: (typeof rows.large)[number]) => {
+        const app = pctInternationalApplication(row.ShenQingH || row.cn_applicationnumber)
+        return Boolean(app) && caseCatalog[mode].get(app)?.size === 0
+      }
+      const unresolvedLinks = (mode: CustomerMode) => [...visibleTargets[mode]].flatMap(([key, records]) =>
+        !actionableTargets[mode].has(key) && [...records.values()].some(row => !noLocalCase(mode, row)) ? [key] : [])
       const eligible = choosePctImportOwners(checked, rows)
       const owners = new Map((batch.importEntries ?? []).map(entry => [entry.key, entry]))
       const claims = batch.importClaims ?? []
@@ -1260,10 +1266,9 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       batch.importEntries = [...owners.values()]
       const held = new Set([...actionableTargets.large.keys(), ...actionableTargets.sme.keys()]
         .filter(key => !confirmed.has(key) && !assignedKeys.has(key))).size
-      const nonSystemCount = new Set([
-        ...[...visibleTargets.large.keys()].filter(key => !actionableTargets.large.has(key) && !confirmed.has(key)),
-        ...[...visibleTargets.sme.keys()].filter(key => !actionableTargets.sme.has(key) && !confirmed.has(key))
-      ]).size
+      const nonSystemCount = new Set(SYSTEM_MODES.flatMap(mode => [...visibleTargets[mode]].flatMap(([key, records]) =>
+        !actionableTargets[mode].has(key) && !confirmed.has(key) &&
+        [...records.values()].every(row => noLocalCase(mode, row)) ? [key] : []))).size
       step1Logs.value.push(`第 ${round} 轮导入前复核：大客户分配 ${assigned.filter(entry => entry.systems[0] === 'large').length} 条，中小客户分配 ${assigned.filter(entry => entry.systems[0] === 'sme').length} 条。当前无唯一可写目标 ${held} 条${nonSystemCount ? `（另有 ${nonSystemCount} 条无我方文号的非本系统记录已跳过）` : ''}。`)
       await saveBatchCheckpoint(scope, batch)
       const failures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode, assigned, round))))
@@ -1273,8 +1278,8 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       const imported = new Set(allClaims.filter(claim => claim.confirmed).map(claim => claim.key))
       const unconfirmedFor = (mode: CustomerMode) => allClaims.filter(claim => !claim.confirmed && claim.mode === mode).map(claim => claim.key)
       return {
-        large: new Set([...[...actionableTargets.large.keys()].filter(key => !imported.has(key)), ...unconfirmedFor('large')]).size,
-        sme: new Set([...[...actionableTargets.sme.keys()].filter(key => !imported.has(key)), ...unconfirmedFor('sme')]).size
+        large: new Set([...[...actionableTargets.large.keys(), ...unresolvedLinks('large')].filter(key => !imported.has(key)), ...unconfirmedFor('large')]).size,
+        sme: new Set([...[...actionableTargets.sme.keys(), ...unresolvedLinks('sme')].filter(key => !imported.has(key)), ...unconfirmedFor('sme')]).size
       }
     }
     if (!batch.importRound1Done) {
@@ -1290,8 +1295,9 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       for (const mode of SYSTEM_MODES) {
         if (completed.includes(mode)) continue
         const channel = progress[mode].value
-        if (deferredImports[mode] || heldReplay.length || channel.deferredDeleteCount) channel.step6Status = 'paused'
-        if (deferredImports[mode]) channel.step6Detail += ` · 双系统清单确认未导入 ${deferredImports[mode]} 条`
+        if (deferredImports[mode] || replayHolds[mode].length || channel.deferredDeleteCount) channel.step6Status = 'paused'
+        if (deferredImports[mode]) channel.step6Detail += ` · 尚有 ${deferredImports[mode]} 条待核验导入或案件关联`
+        if (replayHolds[mode].length) channel.step6Detail += ` · 本系统有 ${replayHolds[mode].length} 条分析待复核`
       }
       await saveBatchCheckpoint(scope, batch)
       return

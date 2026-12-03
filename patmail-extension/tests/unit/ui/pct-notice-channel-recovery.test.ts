@@ -144,7 +144,7 @@ it('waits for both exports before writes, then restores the healthy export and r
   }
 })
 
-it('skips non-system rows with no local case without triggering rematch or blocking batch completion', async () => {
+it.each([true, false])('only skips rows when absence from the local case catalog is proven (%s)', async confirmedCatalog => {
   check.mockResolvedValue({
     allReady: true,
     writeSwitchOpen: true,
@@ -202,7 +202,8 @@ it('skips non-system rows with no local case without triggering rematch or block
       if (message.type === MessageType.SearchPatent) {
         return {
           type: MessageType.SearchPatentResult,
-          payload: { ok: true, data: { total: 0, totalPages: 0, pageIndex: 1, pageSize: 100, rows: [], confirmedCatalogPage: true } }
+          payload: { ok: true, data: { total: 0, totalPages: 0, pageIndex: 1, pageSize: 100, rows: [],
+            ...(confirmedCatalog ? { confirmedCatalogPage: true as const } : {}) } }
         }
       }
       if (message.type === MessageType.NoticeAction && message.payload.action === 'reMatchNotice') {
@@ -232,9 +233,10 @@ it('skips non-system rows with no local case without triggering rematch or block
   try {
     await vi.waitFor(() => expect(button('开始执行全流程')?.disabled).toBe(false))
     button('开始执行全流程')?.click()
-    await vi.waitFor(() => expect(checkpoint?.finished).toBe(true))
+    if (confirmedCatalog) await vi.waitFor(() => expect(checkpoint?.finished).toBe(true))
+    else await vi.waitFor(() => expect(checkpoint?.deferredImports).toEqual({ large: 0, sme: 1 }))
     expect(rematchCalls).toEqual([])
-    expect(checkpoint?.importReviewBlocked).toBe(false)
+    expect(checkpoint?.importReviewBlocked).toBe(!confirmedCatalog)
   } finally {
     app.unmount()
     host.remove()
