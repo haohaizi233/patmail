@@ -106,12 +106,45 @@ async function sendToTab(tabId: number, message: AppMessage): Promise<unknown> {
   }
 }
 
+const replayRetryTabs = new Set<number>()
+
+async function openReplayRetryTab(origin: string) {
+  const { id } = await chrome.tabs.create({ url: 'about:blank', active: false })
+  if (id == null) throw new Error('无法打开二次分析临时页。')
+  replayRetryTabs.add(id)
+  const close = async () => {
+    await chrome.tabs.remove(id).catch(() => undefined)
+    replayRetryTabs.delete(id)
+  }
+  try {
+    await chrome.tabs.update(id, { url: `${origin}/` })
+    for (const deadline = Date.now() + 20_000; Date.now() < deadline;) {
+      const tab = await chrome.tabs.get(id)
+      if (tab.status === 'complete' && tabOrigin(tab.url) === origin) {
+        const frame = await chrome.webNavigation.getFrame({ tabId: id, frameId: 0 })
+        if (frame?.documentId && tabOrigin(frame.url) === origin) {
+          const documentId = frame.documentId
+          return {
+            send: (message: AppMessage) => chrome.tabs.sendMessage(id, message, { documentId }),
+            close
+          }
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250))
+    }
+    throw new Error('二次分析临时页加载超时。')
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
+
 const host: WorkspaceHost = {
   connection,
   area: chrome.storage.local,
   tasks,
   evidence,
-  queryTabs: () => chrome.tabs.query({}),
+  queryTabs: async () => (await chrome.tabs.query({})).filter(tab => tab.id == null || !replayRetryTabs.has(tab.id)),
   getTab: (tabId) => chrome.tabs.get(tabId),
   createTab: async (url) => { await chrome.tabs.create({ url, active: true }) },
   focusTab: async (tabId, windowId) => {
@@ -129,6 +162,7 @@ const host: WorkspaceHost = {
     })
   },
   sendToTab,
+  openReplayRetryTab,
   publishPctDeletionProgress: (id, progress) => {
     try {
       chrome.runtime.sendMessage({ channel: PCT_DELETION_PROGRESS_CHANNEL, id, progress }, () => { void chrome.runtime.lastError })
@@ -196,6 +230,7 @@ function scheduleSessionRead(tabId: number): void {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (replayRetryTabs.has(tabId)) return
   if (info.url && tabOrigin(info.url)!==connection.context.easyOrigin) {
     connection.observeNavigation(tabId, info.url ?? tab.url)
     if (connection.context.easyTabId === tabId && !originMatchesMode(connection.context.easyOrigin)) {

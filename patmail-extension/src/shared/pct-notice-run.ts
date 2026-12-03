@@ -24,6 +24,7 @@ export interface PctNoticeWriteTag extends PctNoticeRunOwner {
   importRound?: 1 | 2
   replayIdentities?: PctReplayHold[]
   deleteIdentities?: PctReplayHold[]
+  deleteAccounts?: string[]
   reconcileDeleteOnly?: true
   reconcileImportOnly?: true
   retryFailedReplay?: true

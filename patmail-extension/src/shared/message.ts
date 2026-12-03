@@ -1115,6 +1115,10 @@ export function isMessage(value: unknown): value is AppMessage {
         (value.pctRun.deleteIdentities === undefined || value.payload.action === 'deleteDownloadOa' &&
           Array.isArray(value.pctRun.deleteIdentities) && value.pctRun.deleteIdentities.length <= 50 &&
           value.pctRun.deleteIdentities.every(isPctReplayHold)) &&
+        (value.pctRun.deleteAccounts === undefined || value.payload.action === 'deleteDownloadOa' &&
+          Array.isArray(value.pctRun.deleteAccounts) && value.pctRun.deleteAccounts.length > 0 &&
+          value.pctRun.deleteAccounts.length <= 50 &&
+          value.pctRun.deleteAccounts.every((account: unknown) => typeof account === 'string' && Boolean(account.trim()))) &&
         (value.pctRun.replayIdentities === undefined || Array.isArray(value.pctRun.replayIdentities) &&
           value.pctRun.replayIdentities.length <= 50 && value.pctRun.replayIdentities.every(isPctReplayHold))
       ))

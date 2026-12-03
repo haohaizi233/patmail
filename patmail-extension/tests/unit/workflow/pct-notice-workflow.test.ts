@@ -250,7 +250,7 @@ describe('pct-notice-runner', () => {
     try {
       const calls: string[] = []
       const run = runSystemParallelPipeline({
-        mode: 'sme', accounts: [{ key: 'cpc', label: 'a', smeId: 'cpc' }], initData: null,
+        mode: 'sme', accounts: [{ key: 'empty', label: 'empty', smeId: 'empty' }, { key: 'cpc', label: 'a', smeId: 'cpc' }], initData: null,
         replayQuery: createDefaultNoticeReplayQuery(),
         downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
         resumeProgress: resuming ? { ...createInitialSystemPipelineProgress('sme'), step4Status: 'paused' } : undefined,
@@ -260,7 +260,8 @@ describe('pct-notice-runner', () => {
           if (message.type === MessageType.SearchNotice) {
             const { tab } = message.payload
             calls.push(tab)
-            const rows = tab === 'download' && !resuming ? [{ fid: 'a', ShenQingH: 'PCT/CN/1' }] : []
+            const rows = message.payload.tab === 'download' && message.payload.query.account === 'cpc' && !resuming
+              ? [{ fid: 'a', ShenQingH: 'PCT/CN/1' }] : []
             return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
               tab, rows, total: rows.length, pageIndex: 1, pageSize: 200
             } } }
@@ -273,6 +274,7 @@ describe('pct-notice-runner', () => {
             return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '' } } }
           }
           calls.push('delete')
+          expect(message.pctRun?.deleteAccounts).toEqual(['cpc'])
           return { type: MessageType.NoticeActionResult, payload: { ok: false, error: {
             code: 'FLOW_STATUS_UNVERIFIED', message: '删除回执待核验。'
           } } }
@@ -281,7 +283,8 @@ describe('pct-notice-runner', () => {
       const done = expect(run).resolves.toMatchObject({ step4Status: 'done', step5Status: 'done' })
       await vi.runAllTimersAsync()
       await done
-      expect(calls).toEqual(resuming ? ['verify:', 'download', 'replay'] : ['download', 'delete', 'verify:a', 'replay'])
+      expect(calls).toEqual(resuming ? ['verify:', 'download', 'download', 'replay', 'replay']
+        : ['download', 'download', 'delete', 'verify:a', 'replay', 'replay'])
     } finally {
       vi.useRealTimers()
     }
@@ -332,7 +335,7 @@ describe('pct-notice-runner', () => {
   })
 
   it('asks the WAL to retry explicit replay failures during the first run before proceeding', async () => {
-    const retries: Array<true | undefined> = []
+    const batches: Array<{ retry: true | undefined; ids: string[] | undefined; serials: string[] | undefined }> = []
     const result = await runSystemParallelPipeline({
       mode: 'large', accounts: [{ key: 'cpc', label: '44542', largeId: 'cpc' }], initData: null,
       replayQuery: createDefaultNoticeReplayQuery(),
@@ -343,23 +346,31 @@ describe('pct-notice-runner', () => {
       bridge: { request: async message => {
         if (message.type === MessageType.SearchNotice && message.payload.tab === 'replay') return {
           type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
-            tab: 'replay', rows: [{ fid: 'failed', fawenxlh: '01', cnApplicationnumber: 'PCT/CN/1' }],
-            total: 1, pageIndex: 1, pageSize: 200
+            tab: 'replay', rows: ['failed', 'failed-again', 'done'].map((fid, index) => ({
+              fid, fawenxlh: String(index + 1), cnApplicationnumber: 'PCT/CN/1'
+            })),
+            total: 3, pageIndex: 1, pageSize: 200
           } }
         }
         if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') {
           throw new Error('Unexpected request')
         }
-        retries.push(message.pctRun?.retryFailedReplay)
+        batches.push({ retry: message.pctRun?.retryFailedReplay, ids: message.payload.fids, serials: message.payload.xlh })
         return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
-          ok: true, message: '', ...(message.pctRun?.retryFailedReplay ? {} : {
-            pendingReplayCount: 1, pendingReplayIds: ['failed'], failedReplayCount: 1, failedReplayIds: ['failed']
-          })
+          ok: true, message: '', ...(batches.length === 1 ? {
+            pendingReplayCount: 2, pendingReplayIds: ['failed', 'failed-again'],
+            failedReplayCount: 2, failedReplayIds: ['failed', 'failed-again']
+          } : {})
         } } }
       } }
     })
-    expect(retries).toEqual([undefined, true])
-    expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
+    expect(batches).toEqual([
+      { retry: undefined, ids: ['failed', 'failed-again', 'done'], serials: ['1', '2', '3'] },
+      { retry: true, ids: ['failed'], serials: ['1'] },
+      { retry: true, ids: ['failed-again'], serials: ['2'] },
+      { retry: undefined, ids: ['failed', 'failed-again', 'done'], serials: ['1', '2', '3'] }
+    ])
+    expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 3 })
   })
 
   it('resumes at import without revisiting download or analysis after those phases were saved', async () => {

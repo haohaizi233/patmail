@@ -80,11 +80,27 @@ describe('PCT notice write recovery', () => {
     const retry = { ...owner, retryFailedReplay: true as const }
     await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, absent, baseline)
     expect(send).toHaveBeenCalledOnce()
-    await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, failure, baseline)
-    expect(send).toHaveBeenCalledTimes(2)
-    expect(send).toHaveBeenLastCalledWith({ ...request, fids: ['failed'], xlh: ['1'] })
-    await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, failure, baseline)
-    expect(send).toHaveBeenCalledTimes(2)
+    const close = vi.fn(async () => {})
+    const isolatedSend = vi.fn(() => Promise.resolve(idle))
+    const isolated = vi.fn(async () => ({
+      sameAccount: stillBound, verify: failure, baseline, send: isolatedSend, close
+    }))
+    const single = { ...request, fids: ['failed'], xlh: ['1'] }
+    const noFreshFailure = async () => ({ ...(await isolated()), verify: absent })
+    await new PctNoticeWal(journal).runAction(single, retry, stillBound, send, undefined, failure, baseline,
+      undefined, undefined, noFreshFailure)
+    expect(isolatedSend).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledOnce()
+    isolated.mockClear()
+    close.mockClear()
+    await new PctNoticeWal(journal).runAction(single, retry, stillBound, send, undefined, failure, baseline,
+      undefined, undefined, isolated)
+    expect(send).toHaveBeenCalledOnce()
+    expect(isolatedSend).toHaveBeenCalledExactlyOnceWith(single)
+    expect(close).toHaveBeenCalledOnce()
+    await new PctNoticeWal(journal).runAction(single, retry, stillBound, send, undefined, failure, baseline,
+      undefined, undefined, isolated)
+    expect(isolated).toHaveBeenCalledOnce()
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
       heldReplay: { '["downloadTzsList","cpc"]': ['failed', 'missing'] }
     } } })
@@ -358,7 +374,8 @@ describe('PCT notice write recovery', () => {
     const search = vi.fn<(request: NoticeSearchRequest) => Promise<unknown>>(() => page([{ fid: 'other' }]))
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(true)
     expect(search).toHaveBeenCalledTimes(2)
-    expect(search.mock.calls[0][0]).toMatchObject({ query: { status: '' } })
+    expect(search.mock.calls[0][0]).toMatchObject({ query: { status: 'unprocess', account: '44287' } })
+    expect(search.mock.calls[1][0]).toMatchObject({ query: { status: 'unprocess', account: '44542' } })
     search.mockResolvedValueOnce(await page([{ fid: 'target' }]))
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(false)
     search.mockResolvedValueOnce(await page([], 1))
@@ -367,28 +384,29 @@ describe('PCT notice write recovery', () => {
     await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal)).resolves.toBe(false)
   })
 
-  it('falls back to the saved query when narrowed deletion readback is incomplete', async () => {
+  it('reuses the original filters and skips accounts without delete targets', async () => {
     const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
     const journal: RecoveryTransport = async () => ({ payload: [{ scope, payload: {
-      id: owner.runId, accounts: [{ largeId: 'cpc' }],
-      download: { casename: '', appno: '', startTime: '2026-11-03', endTime: '', status: 'unprocess' }
+      id: owner.runId, accounts: [{ largeId: 'empty' }, { largeId: 'cpc' }],
+      download: { casename: '案例', appno: 'PCT/CN2026/001', startTime: '2026-11-03', endTime: '2026-11-30', status: 'unprocess' }
     } }] })
     let broadRows = [{ fid: 'other' }]
-    const search = vi.fn(async (request: NoticeSearchRequest) => {
-      const narrowed = request.tab === 'download' && Boolean(request.query.appno)
+    const search = vi.fn(async (_request: NoticeSearchRequest) => {
       return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
-        tab: 'download', pageIndex: 1, rows: narrowed ? [] : broadRows, total: narrowed ? 0 : broadRows.length,
-        confirmedDownloadPage: narrowed ? undefined : true
+        tab: 'download', pageIndex: 1, rows: broadRows, total: broadRows.length, confirmedDownloadPage: true
       } } }
     })
-    const verify = () => verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal, ['PCT/CN2026/001'])
+    const verify = () => verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal, ['cpc'])
     await expect(verify()).resolves.toBe(true)
     expect(search.mock.calls.map(([request]) => request.query)).toEqual([
-      expect.objectContaining({ appno: 'PCT/CN2026/001', status: '' }),
-      expect.objectContaining({ appno: '', status: '', startTime: '2026-11-03' })
+      { account: 'cpc', appno: 'PCT/CN2026/001', casename: '案例', status: 'unprocess',
+        startTime: '2026-11-03', endTime: '2026-11-30', pageIndex: 1, pageSize: 200 }
     ])
     broadRows = [{ fid: 'target' }]
     await expect(verify()).resolves.toBe(false)
+    await expect(verifyPctNoticeDeletion(owner, 'large', ['target'], stillBound, search, journal, ['foreign']))
+      .resolves.toBe(false)
+    expect(search).toHaveBeenCalledTimes(2)
   })
 
   it('reports a slow readback while a page is pending and stops reporting when it returns', async () => {
@@ -422,13 +440,13 @@ describe('PCT notice write recovery', () => {
     const send = vi.fn(async () => ({ type: MessageType.NoticeActionResult,
       payload: { ok: false, error: { code: 'INVALID_RESPONSE', message: 'unknown' } } }))
     const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
-    const tag = { ...owner, deleteIdentities: [{ fid: 'old', serial: 'S', applications: ['PCT/CN2026/001'] }] }
+    const tag = { ...owner, deleteAccounts: ['44542'] }
     await new PctNoticeWal(journal).runAction({ action: 'deleteDownloadOa', fids: ['old'] }, tag, stillBound, send, verify)
     const reconcile = () => new PctNoticeWal(journal).runAction({ action: 'deleteDownloadOa', fids: [] },
       { ...owner, reconcileDeleteOnly: true }, stillBound, send, verify)
     await expect(reconcile()).rejects.toThrow('未确认')
     await expect(reconcile()).resolves.toMatchObject({ payload: { ok: true, data: { ok: true } } })
-    expect(verify).toHaveBeenLastCalledWith(['old'], ['PCT/CN2026/001'])
+    expect(verify).toHaveBeenLastCalledWith(['old'], ['44542'])
     expect(send).toHaveBeenCalledOnce()
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
       pending: null, confirmed: { deleteDownloadOa: ['old'] }
@@ -498,7 +516,7 @@ describe('PCT notice write recovery', () => {
     expect(send).toHaveBeenCalledTimes(2)
   })
 
-  it('narrows delete verification by targetApps and persists deleteApps in pending WAL', async () => {
+  it('passes the target accounts to immediate deletion verification', async () => {
     const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
     const search = vi.fn<(request: NoticeSearchRequest) => Promise<unknown>>(() => Promise.resolve({
       type: MessageType.SearchNoticeResult,
@@ -514,21 +532,20 @@ describe('PCT notice write recovery', () => {
         }
       }]
     })
-    await expect(verifyPctNoticeDeletion(owner, 'large', ['f1', 'f2'], stillBound, search, deskJournal, ['PCT/CN2026/001', 'PCT/CN2026/002'])).resolves.toBe(true)
-    expect(search).toHaveBeenCalledTimes(2)
-    expect(search.mock.calls[0][0]).toMatchObject({ query: { appno: 'PCT/CN2026/001', status: '' } })
-    expect(search.mock.calls[1][0]).toMatchObject({ query: { appno: 'PCT/CN2026/002', status: '' } })
+    await expect(verifyPctNoticeDeletion(owner, 'large', ['f1', 'f2'], stillBound, search, deskJournal, ['44542'])).resolves.toBe(true)
+    expect(search).toHaveBeenCalledOnce()
+    expect(search.mock.calls[0][0]).toMatchObject({ query: { account: '44542', appno: '', status: 'unprocess' } })
 
     const journal = makeJournal()
     const wal = new PctNoticeWal(journal)
     const verify = vi.fn(async () => true)
     await expect(wal.runAction(
       { action: 'deleteDownloadOa', fids: ['f1'] },
-      { ...owner, deleteIdentities: [{ fid: 'f1', serial: 'S1', applications: ['PCT/CN2026/001'] }] },
+      { ...owner, deleteAccounts: ['44542'] },
       stillBound,
       async () => ({ type: MessageType.NoticeActionResult, payload: { ok: false, error: { code: 'INVALID_RESPONSE', message: 'unconfirmed' } } }),
       verify
     )).resolves.toMatchObject({ payload: { ok: true, data: { ok: true } } })
-    expect(verify).toHaveBeenCalledWith(['f1'], ['PCT/CN2026/001'])
+    expect(verify).toHaveBeenCalledWith(['f1'], ['44542'])
   })
 })

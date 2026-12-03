@@ -621,7 +621,7 @@ export async function runSystemParallelPipeline(options: {
 
   const sysAccounts = accountsForMode(options.accounts, options.mode)
   async function sendWrite(request: NoticeActionRequest, importRound?: 1 | 2,
-    recovery?: Pick<PctNoticeWriteTag, 'replayIdentities' | 'deleteIdentities' | 'retryFailedReplay' | 'reconcileDeleteOnly'>) {
+    recovery?: Pick<PctNoticeWriteTag, 'replayIdentities' | 'deleteIdentities' | 'deleteAccounts' | 'retryFailedReplay' | 'reconcileDeleteOnly'>) {
     const tag = options.walOwner && { ...options.walOwner, importRound, ...recovery }
     const runtime = globalThis.chrome?.runtime
     if (!tag || !runtime?.onMessage) return sendNoticeAction(options.bridge, request, options.signal, tag)
@@ -679,13 +679,13 @@ export async function runSystemParallelPipeline(options: {
     throw new ReplayAnalysisPaused(fids ? '二次分析已受理，部分目标尚未确认完成。请稍后续办。' : 'EASY 二次分析队列仍忙，本批未受理。请稍后续办。')
   }
 
-  async function analyzeReplayBatch(
-    request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>, identities: PctReplayHold[]
+  async function submitReplayBatch(
+    request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>, identities: PctReplayHold[],
+    isolatedRetry = false
   ): Promise<NoticeActionResult> {
-    let retryAfterFailure = false
     const submitOrReconcile = async () => {
       const tag = { replayIdentities: identities,
-        ...(options.hadReplayHolds || retryAfterFailure ? { retryFailedReplay: true as const } : {}) }
+        ...(isolatedRetry ? { retryFailedReplay: true as const } : {}) }
       for (const interval of [5_000, 15_000]) {
         try { return await sendWrite(request, undefined, tag) } catch (error) {
           if (!options.walOwner || !(isPendingWrite(error) || isPeerBusyTimeout(error) ||
@@ -714,17 +714,28 @@ export async function runSystemParallelPipeline(options: {
         return result
       }
       if (!result.ok) throw new Error(result.message || '二次下载分析失败。')
-      const failedInBatch = result.failedReplayIds?.filter(id => request.fids?.includes(id)) ?? []
-      if (options.walOwner && !retryAfterFailure && failedInBatch.length) {
-        retryAfterFailure = true
-        state.step5Detail = `账号「${request.accountLabel}」正在回查并补跑原站明确失败的 ${failedInBatch.length} 条官文。`
-        emit(state.step5Detail)
-        attempt = -1 // Give the retry its own receipt-verification window.
-        continue
-      }
       return result
     }
     throw new ReplayAnalysisPaused('本批超过自动复核次数，已保留进度和待核验目标。')
+  }
+
+  async function analyzeReplayBatch(
+    request: Extract<NoticeActionRequest, { action: 'downloadTzsList' }>, identities: PctReplayHold[]
+  ): Promise<NoticeActionResult> {
+    const initial = await submitReplayBatch(request, identities)
+    const { fids, xlh } = request
+    if (!options.walOwner || !fids || !xlh) return initial
+    const failures = new Set(initial.failedReplayIds)
+    const failed = fids.flatMap((id, index) => failures.has(id) ? [{ id, serial: xlh[index] }] : [])
+    if (!failed.length) return initial
+    let result = initial
+    for (const [index, { id, serial }] of failed.entries()) {
+      throwIfAborted(options.signal)
+      emit(`账号「${request.accountLabel}」正在新上下文复核并单独补跑第 ${index + 1}/${failed.length} 条分析失败的官文。`)
+      result = await submitReplayBatch({ ...request, fids: [id], xlh: [serial] },
+        identities.filter(identity => identity.fid === id), true)
+    }
+    return fids.length === 1 ? result : submitReplayBatch(request, identities)
   }
 
   async function deletePendingNotices(): Promise<void> {
@@ -743,6 +754,7 @@ export async function runSystemParallelPipeline(options: {
       }
       const pctFids = new Set<string>()
       const identities = new Map<string, PctReplayHold>()
+      const accountsByFid = new Map<string, Set<string>>()
       for (const acc of sysAccounts) {
         throwIfAborted(options.signal)
         emit(`来文下载检索账号「${acc.label}」…`)
@@ -766,6 +778,9 @@ export async function runSystemParallelPipeline(options: {
           const fid = fieldText(row.fid).trim()
           if (fid) {
             pctFids.add(fid)
+            const accounts = accountsByFid.get(fid) ?? new Set<string>()
+            accounts.add(acc.id)
+            accountsByFid.set(fid, accounts)
             const identity = replayHoldIdentity(row)
             if (identity) identities.set(fid, identity)
             matchedHere += 1
@@ -785,7 +800,8 @@ export async function runSystemParallelPipeline(options: {
             const identity = identities.get(id)
             return identity ? [identity] : []
           })
-          const sendDelete = () => sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities })
+          const deleteAccounts = [...new Set(batch.flatMap(id => [...(accountsByFid.get(id) ?? [])]))]
+          const sendDelete = () => sendWrite({ action: 'deleteDownloadOa', fids: batch }, undefined, { deleteIdentities, deleteAccounts })
           async function dispatchDeletion(): Promise<NoticeActionResult> {
             for (const interval of [5_000, 15_000]) {
               try {

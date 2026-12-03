@@ -1,3 +1,4 @@
+import type { NoticeActionRequest } from '../api/notice-types'
 import { LiveEasyAcceptanceRunner } from '../automation/acceptance-runner'
 import { acceptanceBlockReason, blockedAcceptance } from '../automation/acceptance-context'
 import { isReadonlyProbe } from '../automation/acceptance-trust'
@@ -88,6 +89,7 @@ export interface WorkspaceHost {
   focusTab(tabId: number, windowId?: number): Promise<void>
   openApp(): Promise<{ tabId: number; created: boolean }>
   sendToTab(tabId: number, message: AppMessage): Promise<unknown>
+  openReplayRetryTab?(origin: string): Promise<{ send(message: AppMessage): Promise<unknown>; close(): Promise<void> }>
   publishPctDeletionProgress?(id: string, progress: PctDeletionReadbackProgress): void
   limitMailWriteGuard?: typeof guardLimitMail
   persist?(context: EasyConnectionContext): void
@@ -534,8 +536,8 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
           }
           response = await pctNoticeWal.runAction(message.payload, tag, sameAccount,
             payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }),
-            (ids, targetApps) => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
-              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetApps,
+            (ids, targetAccounts) => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetAccounts,
               progressId && host.publishPctDeletionProgress ? progress => host.publishPctDeletionProgress?.(progressId, progress) : undefined),
             ids => readPctReplayReceipts(ids, sameAccount,
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })),
@@ -543,7 +545,23 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })) : undefined,
             oaId => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload: { action: 'getNoticeDetail', oaId } }),
             (account, identities) => readPctReplayListSuccesses(tag, targetMode, account, identities, sameAccount,
-              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })))
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })),
+            host.openReplayRetryTab && (async () => {
+              const fresh = await host.openReplayRetryTab!(account.origin)
+              const freshAccount = async () => {
+                const reply = await fresh.send({ type: MessageType.CheckSession })
+                return isMessage(reply) && reply.type === MessageType.SessionResult && reply.payload.ok &&
+                  reply.payload.data.status === 'authenticated' &&
+                  sameOperatorId(reply.payload.data.userId ?? '', account.operatorId)
+              }
+              const send = (payload: NoticeActionRequest) => fresh.send({ type: MessageType.NoticeAction, payload })
+              return {
+                sameAccount: freshAccount,
+                verify: (ids: readonly string[]) => readPctReplayReceipts(ids, freshAccount, send),
+                baseline: async (ids: readonly string[]) => await freshAccount() ? readPctReplayBaseline(ids, send) : undefined,
+                send, close: () => fresh.close()
+              }
+            }))
         } else {
           response = await runWorkflowWrite(write, { easyOrigin: account.origin, operatorId: account.operatorId }, sameAccount, send)
         }
