@@ -26,7 +26,7 @@ import { createRecoveryClient } from '../../recovery/client'
 import type { TreeOption } from '../../query/option-tree'
 import { isRecord } from '../../shared/guards'
 import { tabOrigin } from '../../shared/connection'
-import { isPctReplayHold, PCT_SAME_OPERATOR_REQUIRED, samePctNoticeOperator, type PctReplayHold } from '../../shared/pct-notice-run'
+import { isPctReplayHold, isPctReplayQueueWait, isPctReplayRetryLimit, PCT_REPLAY_QUEUE_WAIT_DEFAULT, PCT_REPLAY_QUEUE_WAIT_MINUTES, PCT_REPLAY_RETRY_LIMIT, PCT_REPLAY_RETRY_MAX, PCT_SAME_OPERATOR_REQUIRED, samePctNoticeOperator, type PctReplayHold } from '../../shared/pct-notice-run'
 import { MessageType, type DualSystemStatusSnapshot, type MessageBridge } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { confirmDialog, infoDialog } from '../dialog'
@@ -103,6 +103,12 @@ const initError = ref('')
 
 const syncDownloadDateWithReplay = ref(true)
 const selectedAccountKeys = ref<string[]>([...DEFAULT_ACCOUNT_KEYS])
+const replayQueueWaitMinutes = ref<number>(PCT_REPLAY_QUEUE_WAIT_DEFAULT)
+const replayRetryLimit = ref(PCT_REPLAY_RETRY_LIMIT)
+const replayQueueWaitOptions = PCT_REPLAY_QUEUE_WAIT_MINUTES.map(value => ({ value, label: `${value} 分钟` }))
+const replayRetryOptions = Array.from({ length: PCT_REPLAY_RETRY_MAX + 1 }, (_, value) => ({
+  value, label: value ? `${value} 次` : '关闭'
+}))
 
 const defaultReplay = createDefaultNoticeReplayQuery()
 const replayQuery = reactive<Omit<NoticeReplayQuery, 'account' | 'pageIndex' | 'pageSize'>>({
@@ -285,6 +291,8 @@ function loadSavedParams(): void {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return
     const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (isPctReplayQueueWait(parsed.replayQueueWaitMinutes)) replayQueueWaitMinutes.value = parsed.replayQueueWaitMinutes
+    if (isPctReplayRetryLimit(parsed.replayRetryLimit)) replayRetryLimit.value = parsed.replayRetryLimit
     if (Array.isArray(parsed.selectedAccountKeys)) {
       selectedAccountKeys.value = parsed.selectedAccountKeys.filter((v): v is string => typeof v === 'string')
     }
@@ -309,6 +317,8 @@ function saveParams(): void {
       STORAGE_KEY,
       JSON.stringify({
         selectedAccountKeys: selectedAccountKeys.value,
+        replayQueueWaitMinutes: replayQueueWaitMinutes.value,
+        replayRetryLimit: replayRetryLimit.value,
         syncDownloadDateWithReplay: syncDownloadDateWithReplay.value,
         replayQuery: { ...replayQuery },
         downloadQuery: { ...downloadQuery },
@@ -319,7 +329,8 @@ function saveParams(): void {
 }
 
 loadSavedParams()
-watch([selectedAccountKeys, syncDownloadDateWithReplay, replayQuery, downloadQuery, importQuery], saveParams, { deep: true })
+watch([selectedAccountKeys, syncDownloadDateWithReplay, replayQuery, downloadQuery, importQuery,
+  replayQueueWaitMinutes, replayRetryLimit], saveParams, { deep: true })
 
 watch(
   [() => replayQuery.startTime, () => replayQuery.endTime, syncDownloadDateWithReplay],
@@ -924,6 +935,7 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
   const progress = { large: largeProgress, sme: smeProgress }
   const bridges = { large: largeBridge, sme: smeBridge }
   const targets = { large: snap.large, sme: snap.sme }
+  const replaySettings = { replayQueueWaitMinutes: replayQueueWaitMinutes.value, replayRetryLimit: replayRetryLimit.value }
   const completed = batch.partialReplayHolds || batch.deferredImports || batch.importReviewBlocked
     ? [] : SYSTEM_MODES.filter(mode => batch.progress?.[mode].step6Status === 'done')
   batch.importReviewBlocked = false
@@ -967,6 +979,7 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
     if (completed.includes(mode)) return
     await runSystemParallelPipeline({
       mode,
+      ...replaySettings,
       bridge: bridges[mode],
       accounts: batch.accounts,
       replayQuery: batch.replay,
@@ -1269,7 +1282,12 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       const nonSystemCount = new Set(SYSTEM_MODES.flatMap(mode => [...visibleTargets[mode]].flatMap(([key, records]) =>
         !actionableTargets[mode].has(key) && !confirmed.has(key) &&
         [...records.values()].every(row => noLocalCase(mode, row)) ? [key] : []))).size
-      step1Logs.value.push(`第 ${round} 轮导入前复核：大客户分配 ${assigned.filter(entry => entry.systems[0] === 'large').length} 条，中小客户分配 ${assigned.filter(entry => entry.systems[0] === 'sme').length} 条。当前无唯一可写目标 ${held} 条${nonSystemCount ? `（另有 ${nonSystemCount} 条无我方文号的非本系统记录已跳过）` : ''}。`)
+      const siteCounts = SYSTEM_MODES.map(mode => {
+        const name = mode === 'large' ? '大客户' : '中小客户'
+        const assignedCount = assigned.filter(entry => entry.systems[0] === mode).length
+        return `${name}原站查到 ${rows[mode].length} 条，本批匹配 ${visibleTargets[mode].size} 条，分配导入 ${assignedCount} 条`
+      })
+      step1Logs.value.push(`第 ${round} 轮导入前复核：${siteCounts.join('；')}。当前无唯一可写目标 ${held} 条${nonSystemCount ? `（另有 ${nonSystemCount} 条无我方文号的非本系统记录已跳过）` : ''}。`)
       await saveBatchCheckpoint(scope, batch)
       const failures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode, assigned, round))))
       assertActive()
@@ -1725,7 +1743,27 @@ function abortExecution(): void {
     <section class="card progress-card" aria-labelledby="pct-parallel-heading">
       <div class="section-head">
         <h3 id="pct-parallel-heading">步骤 3 · 双系统并行处理</h3>
-        <span class="step-badge" :class="parallelStatus" role="status">{{ !running && importReviewBlocked ? '已复核 · 批次未完成' : statusBadgeLabel(parallelStatus) }}</span>
+        <div class="parallel-recovery-settings">
+          <label>
+            <span>队列空闲等待</span>
+            <ThemeSelect v-model="replayQueueWaitMinutes" :options="replayQueueWaitOptions" :disabled="running || starting" aria-label="队列空闲等待" />
+          </label>
+          <label>
+            <span>失败后新窗口补跑</span>
+            <ThemeSelect v-model="replayRetryLimit" :options="replayRetryOptions" :disabled="running || starting" aria-label="失败后新窗口补跑" />
+          </label>
+        </div>
+        <div class="inline-actions">
+          <button v-if="canResumeBatch" type="button" class="solid tiny"
+            :disabled="starting || checkingSystems || running || !operatorMatches || !writeOpen" @click="executeFullWorkflow()">
+            {{ running ? '正在执行…' : starting ? '正在准备…' : importReviewBlocked ? '复核待处理记录' : '续办上次全流程' }}
+          </button>
+          <button v-if="canResumeBatch" type="button" class="ghost tiny"
+            :disabled="starting || checkingSystems || running || !operatorMatches || !writeOpen" @click="executeFullWorkflow(true)">
+            重新办
+          </button>
+          <span class="step-badge" :class="parallelStatus" role="status">{{ !running && importReviewBlocked ? '已复核 · 批次未完成' : statusBadgeLabel(parallelStatus) }}</span>
+        </div>
       </div>
       <div class="dual-progress-grid">
         <section v-for="prog in [largeProgress, smeProgress]" :key="prog.mode" class="system-progress">
@@ -1757,6 +1795,9 @@ function abortExecution(): void {
 <style scoped>
 .pct-notice-page { display: flex; flex-direction: column; gap: 16px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.parallel-recovery-settings { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 18px; }
+.parallel-recovery-settings label { display: flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; }
+.parallel-recovery-settings :deep(.theme-select) { min-width: 92px; }
 .inline-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .precheck-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 12px; }
 .precheck-item { border: 1px solid var(--line, #e2e8f0); border-radius: 10px; padding: 12px; background: var(--surface-soft, #f8fafc); }

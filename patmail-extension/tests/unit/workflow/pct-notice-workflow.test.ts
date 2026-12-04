@@ -207,7 +207,7 @@ describe('pct-notice-runner', () => {
           return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: { tab: 'replay', rows, total: 201, pageIndex, pageSize: 200 } } }
         }
         if (message.type !== MessageType.NoticeAction || message.payload.action !== 'downloadTzsList') throw new Error('Unexpected operation')
-        calls.push(`write:${message.payload.fids?.[0]}`)
+        calls.push(`write:${message.payload.fids?.length}`)
         if (calls.length === 4) return { type: MessageType.Error, payload: { message: '上次工作流写入结果未确认，已拦截重复执行。请先到 EASY 核对。' } }
         return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '' } } }
       } }
@@ -221,7 +221,7 @@ describe('pct-notice-runner', () => {
       const done = expect(run).resolves.toMatchObject({ step5Status: 'done', analyzedReplayCount: 201 })
       await vi.runAllTimersAsync()
       await done
-      expect(calls).toEqual(['page:1', 'page:2', 'page:2', 'write:0', 'write:0', 'write:50', 'write:100', 'write:150', 'write:200'])
+      expect(calls).toEqual(['page:1', 'page:2', 'page:2', 'write:201', 'write:201'])
     } finally {
       vi.useRealTimers()
     }
@@ -258,6 +258,43 @@ describe('pct-notice-runner', () => {
     })
     expect(calls).toEqual(['replay', 'submit', 'check queue', 'submit', 'check rows', 'import', 'import'])
     expect(result).toMatchObject({ step5Status: 'done', analyzedReplayCount: 1 })
+  })
+
+  it('honors the configured five-minute queue budget and performs eleven read-only checks', async () => {
+    vi.useFakeTimers()
+    try {
+      let checks = 0
+      let submissions = 0
+      const bridge: MessageBridge = { request: async message => {
+        if (message.type === MessageType.SearchNotice) return {
+          type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+            tab: 'replay', rows: [{ fid: 'a', fawenxlh: '01' }], total: 1, pageIndex: 1, pageSize: 200
+          } }
+        }
+        if (message.type !== MessageType.NoticeAction) throw new Error('Unexpected request')
+        const checking = message.payload.action === 'checkReplayAnalysis'
+        if (checking) checks++
+        else submissions++
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+          ok: checking, message: '原站队列繁忙', replayAnalysis: 'busy'
+        } } }
+      } }
+      const run = runSystemParallelPipeline({
+        mode: 'large', bridge, accounts: [{ key: 'a', label: '44542', largeId: 'a' }], initData: null,
+        replayQuery: createDefaultNoticeReplayQuery(), downloadQuery: createDefaultNoticeDownloadQuery(),
+        importQuery: createDefaultNoticeImportQuery(), prepareOnly: true, replayQueueWaitMinutes: 5,
+        resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done' }, onProgress: () => undefined
+      })
+      const done = expect(run).rejects.toThrow('5 分钟')
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(checks).toBe(10)
+      await vi.advanceTimersByTimeAsync(1)
+      await done
+      expect(checks).toBe(11)
+      expect(submissions).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([false, true])('verifies saved deletes before analysis (resuming: %s)', async resuming => {
@@ -426,6 +463,7 @@ describe('pct-notice-runner', () => {
     expect(calls).toEqual(['import', 'import'])
     expect(outcome).toMatchObject({ deletedPctCount: 1, analyzedReplayCount: 236, step6Status: 'done' })
     expect(outcome.logs).toContain('旧阶段已完成')
+    expect(outcome.logs).toContain('第 2 轮结果：原站查到 0 条，可导入 0 条，本次确认成功 0 条。')
   })
 
   it.each([false, true])('finishes replay batches and isolates held receipts when enabled (%s)', async isolate => {
@@ -469,7 +507,7 @@ describe('pct-notice-runner', () => {
     } else {
       await expect(run).rejects.toThrow('原站明确失败 1 条，回执待核验 13 条')
     }
-    expect(batches).toEqual([50, 1])
+    expect(batches).toEqual([51])
     expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({
       step5Status: 'paused', analyzedReplayCount: 37, step6Status: 'idle'
     }))
@@ -707,12 +745,14 @@ describe('pct-notice-runner', () => {
     expect(largeProg.importRound1Count).toBe(1)
     expect(largeProg.importRound2Count).toBe(1)
     expect(largeProg.nonSystemFilteredCount).toBe(2)
+    expect(largeProg.logs).toContain('第 1 轮结果：原站查到 2 条，可导入 1 条，本次确认成功 1 条。')
 
     expect(smeProg.deletedPctCount).toBe(1)
     expect(smeProg.analyzedReplayCount).toBe(2)
     expect(smeProg.importRound1Count).toBe(1)
     expect(smeProg.importRound2Count).toBe(1)
     expect(smeProg.nonSystemFilteredCount).toBe(2)
+    expect(smeProg.logs).toContain('第 2 轮结果：原站查到 2 条，可导入 1 条，本次确认成功 1 条。')
 
     expect(largeCalls).toEqual([
       'large:export:L_ACC',

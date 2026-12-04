@@ -74,7 +74,7 @@ it('waits for both exports before writes, then restores the healthy export and r
   })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => key === 'patmail.pctNoticeWorkflow.params.v1'
-      ? JSON.stringify({ importQuery: { assayer: 'old-manual-selection' } }) : null,
+      ? JSON.stringify({ importQuery: { assayer: 'old-manual-selection' }, replayQueueWaitMinutes: 20, replayRetryLimit: 0 }) : null,
     setItem: () => undefined
   })
   const host = document.body.appendChild(document.createElement('div'))
@@ -89,7 +89,12 @@ it('waits for both exports before writes, then restores the healthy export and r
   }
   let app = mountPage()
   const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+  const parallelButton = (label: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="pct-parallel-heading"] button')]
+      .find(item => item.textContent?.trim() === label)
   try {
+    expect(host.querySelector('[aria-label="队列空闲等待"]')?.textContent).toContain('20 分钟')
+    expect(host.querySelector('[aria-label="失败后新窗口补跑"]')?.textContent).toContain('关闭')
     await vi.waitFor(() => expect(button('开始执行全流程')?.disabled).toBe(false))
     button('开始执行全流程')?.click()
     await vi.waitFor(() => expect(host.textContent).toContain('已保存大客户清单'))
@@ -99,6 +104,10 @@ it('waits for both exports before writes, then restores the healthy export and r
     exportLog.scrollTop = 0
     failSme({ type: MessageType.Error, payload: { message: '接口地址http://127.0.0.1:18383/login/isLogin:无法连接到远程服务器' } })
     await vi.waitFor(() => expect(button('续办上次全流程')?.disabled).toBe(false))
+    expect(button('续办上次全流程')?.closest('section')?.classList.contains('action-bar')).toBe(true)
+    expect(button('重新办')?.closest('section')?.classList.contains('action-bar')).toBe(true)
+    expect(parallelButton('续办上次全流程')?.disabled).toBe(false)
+    expect(parallelButton('重新办')?.disabled).toBe(false)
     expect(exportLog.scrollTop).toBe(exportLog.scrollHeight)
     expect(pipeline).not.toHaveBeenCalled()
     expect(host.textContent).toContain('等待双系统核对清单')
@@ -116,7 +125,7 @@ it('waits for both exports before writes, then restores the healthy export and r
     expect(host.textContent).toContain('18383')
     const restoredLog = host.querySelector<HTMLElement>('[aria-label="清单导出记录"]')!
     expect(restoredLog.scrollTop).toBe(restoredLog.scrollHeight)
-    button('续办上次全流程')?.click()
+    parallelButton('续办上次全流程')?.click()
     await vi.waitFor(() => expect(button('开始执行全流程')?.disabled).toBe(false))
     expect(pipeline.mock.calls.map(([args]) => [args.mode, args.importRound])).toEqual([
       ['large', undefined], ['sme', undefined], ['large', 1], ['sme', 1], ['large', 2], ['sme', 2]
