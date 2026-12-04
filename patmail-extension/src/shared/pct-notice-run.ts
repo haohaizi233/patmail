@@ -28,6 +28,7 @@ export interface PctNoticeWriteTag extends PctNoticeRunOwner {
   reconcileDeleteOnly?: true
   reconcileImportOnly?: true
   retryFailedReplay?: true
+  replayRetryLimit?: number
 }
 
 export const PCT_DELETION_PROGRESS_CHANNEL = 'patmail-pct-deletion-progress'
@@ -53,6 +54,19 @@ export function isPctDeletionReadbackProgress(value: unknown): value is PctDelet
 
 export const PCT_NOTICE_WRITE_TIMEOUT_MS = 30 * 60_000
 export const PCT_REPLAY_RETRY_LIMIT = 5
+export const PCT_REPLAY_RETRY_MAX = 10
+export const PCT_REPLAY_RECEIPT_BATCH_SIZE = 50
+export const PCT_REPLAY_QUEUE_WAIT_MINUTES = [5, 10, 20] as const
+export const PCT_REPLAY_QUEUE_WAIT_DEFAULT = 10
+export const PCT_REPLAY_QUEUE_CHECK_INTERVAL_MS = 30_000
+
+export function isPctReplayRetryLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= PCT_REPLAY_RETRY_MAX
+}
+
+export function isPctReplayQueueWait(value: unknown): value is typeof PCT_REPLAY_QUEUE_WAIT_MINUTES[number] {
+  return PCT_REPLAY_QUEUE_WAIT_MINUTES.some(minutes => minutes === value)
+}
 export const PCT_NOTICE_SME_LIST_TIMEOUT_MS = 600_000
 
 export interface PctReplayHold {

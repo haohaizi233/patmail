@@ -1,6 +1,6 @@
 import { isFileMailConfig, type FileMailConfig } from '../customer/file-mail-config'
 import type { PageInfo, PageSnapshot } from './types'
-import { isPctReplayHold, type PctNoticeWriteTag } from './pct-notice-run'
+import { isPctReplayHold, isPctReplayRetryLimit, type PctNoticeWriteTag } from './pct-notice-run'
 import { isPageInfo, isPageSnapshot, isRecord } from './guards'
 import { isEasyOrigin } from '../api/config'
 import { isCustomerMode, type CustomerMode } from '../settings/customer-mode'
@@ -1112,6 +1112,8 @@ export function isMessage(value: unknown): value is AppMessage {
           (value.pctRun.importRound === 1 || value.pctRun.importRound === 2)) &&
         (value.pctRun.retryFailedReplay === undefined || value.pctRun.retryFailedReplay === true &&
           value.payload.action === 'downloadTzsList' && value.payload.isReplay === true && value.pctRun.importRound === undefined) &&
+        (value.pctRun.replayRetryLimit === undefined || isPctReplayRetryLimit(value.pctRun.replayRetryLimit) &&
+          value.payload.action === 'downloadTzsList' && value.payload.isReplay === true && value.pctRun.importRound === undefined) &&
         (value.pctRun.deleteIdentities === undefined || value.payload.action === 'deleteDownloadOa' &&
           Array.isArray(value.pctRun.deleteIdentities) && value.pctRun.deleteIdentities.length <= 50 &&
           value.pctRun.deleteIdentities.every(isPctReplayHold)) &&
@@ -1119,8 +1121,9 @@ export function isMessage(value: unknown): value is AppMessage {
           Array.isArray(value.pctRun.deleteAccounts) && value.pctRun.deleteAccounts.length > 0 &&
           value.pctRun.deleteAccounts.length <= 50 &&
           value.pctRun.deleteAccounts.every((account: unknown) => typeof account === 'string' && Boolean(account.trim()))) &&
-        (value.pctRun.replayIdentities === undefined || Array.isArray(value.pctRun.replayIdentities) &&
-          value.pctRun.replayIdentities.length <= 50 && value.pctRun.replayIdentities.every(isPctReplayHold))
+        (value.pctRun.replayIdentities === undefined || value.payload.action === 'downloadTzsList' &&
+          value.payload.isReplay === true && Array.isArray(value.payload.fids) && Array.isArray(value.pctRun.replayIdentities) &&
+          value.pctRun.replayIdentities.length <= value.payload.fids.length && value.pctRun.replayIdentities.every(isPctReplayHold))
       ))
     case MessageType.ExportNotice:
       return isNoticeExportRequest(value.payload)

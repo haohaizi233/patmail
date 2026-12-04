@@ -29,6 +29,7 @@ import type {
 import { apiError, type ApiResult } from './types'
 import { newUuid } from '../utils/uuid'
 import { replayRowsComplete, type NoticeTaskAction, type NoticeTaskStatusEvent } from '../shared/notice-status'
+import { PCT_REPLAY_RECEIPT_BATCH_SIZE } from '../shared/pct-notice-run'
 
 export interface NoticeClientDeps {
   transport: EasyTransport
@@ -488,6 +489,34 @@ export class NoticeClient {
     return { ok: true, data: polled }
   }
 
+  private async readReplayRows(fids: readonly string[], requireAll: boolean): Promise<ApiResult<Record<string, unknown>[]>> {
+    const rows: Record<string, unknown>[] = []
+    let readAny = false
+    for (let offset = 0; offset < fids.length; offset += PCT_REPLAY_RECEIPT_BATCH_SIZE) {
+      const group = fids.slice(offset, offset + PCT_REPLAY_RECEIPT_BATCH_SIZE)
+      const result = await this.deps.transport.post('noticeReplayTzsStatus',
+        new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: group.join(';') }))
+      if (!result.ok) {
+        if (requireAll || result.error.code === 'SESSION_EXPIRED') return result
+        continue
+      }
+      if (isSessionExpiredPayload(result.data)) {
+        this.deps.expireSession()
+        return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
+      }
+      const groupRows = replayStatusRows(result.data)
+      if (!groupRows) {
+        if (requireAll) return apiError('FLOW_STATUS_UNVERIFIED', 'EASY 未返回可核验的二次分析状态。')
+        continue
+      }
+      const targets = new Set(group)
+      rows.push(...groupRows.filter(row => typeof row.fid === 'string' && targets.has(row.fid.trim())))
+      readAny = true
+    }
+    return readAny ? { ok: true, data: rows }
+      : apiError('FLOW_STATUS_UNVERIFIED', 'EASY 未返回可核验的二次分析状态。')
+  }
+
   async executeNoticeAction(
     request: NoticeActionRequest,
     onStatus?: (event: NoticeTaskStatusEvent) => void
@@ -519,7 +548,7 @@ export class NoticeClient {
 
     if (request.action === 'checkReplayAnalysis') {
       const fids = request.fids
-      if (fids !== undefined && (!Array.isArray(fids) || fids.length > 50 ||
+      if (fids !== undefined && (!Array.isArray(fids) ||
           fids.some(id => typeof id !== 'string' || !id.trim() || id.includes(';')))) {
         return apiError('INVALID_QUERY', '二次分析核对目标无效。')
       }
@@ -527,15 +556,10 @@ export class NoticeClient {
       const [queue, detail] = await Promise.all([
         request.receiptsOnly ? undefined : this.deps.transport.post('noticeProcessTzsListStatus',
           new URLSearchParams({ Call: 'ProcessTzsListStatus' })),
-        fids?.length ? this.deps.transport.post('noticeReplayTzsStatus',
-          new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: fids.join(';') })) : undefined
+        fids?.length ? this.readReplayRows(fids.map(id => id.trim()), request.receiptsOnly === true) : undefined
       ])
       const info = readClientInfo(queue?.ok && isRecord(queue.data) ? queue.data.ClientInfo : null)
       if (info.ok && info.data.IsLogin === false) {
-        this.deps.expireSession()
-        return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
-      }
-      if (detail?.ok && isSessionExpiredPayload(detail.data)) {
         this.deps.expireSession()
         return apiError('SESSION_EXPIRED', 'EASY 登录状态已失效，请在原网站重新登录。')
       }
@@ -544,7 +568,7 @@ export class NoticeClient {
       const message = info.ok ? str(info.data.Message) : ''
       const replayAnalysis = /请稍等|处理中|下载中|解析中/.test(message) ? 'busy'
         : info.ok && info.data.Status === true && info.data.Result === true ? 'idle' : 'unknown'
-      const statusRows = detail?.ok ? replayStatusRows(detail.data) : undefined
+      const statusRows = detail?.ok ? detail.data : undefined
       if (statusRows) {
         return { ok: true, data: { ok: true, message: '已回查二次分析逐条状态。', replayAnalysis, statusRows } }
       }
@@ -1039,7 +1063,7 @@ export class NoticeClient {
         })
         if (request.fids?.length) {
           p.set('fids', joinIds(request.fids))
-          p.set('xlh', joinIds(request.xlh ?? []))
+          p.set('xlh', request.isReplay ? (request.xlh ?? []).map(value => value.trim()).join(';') : joinIds(request.xlh ?? []))
         } else {
           p.set('casename', (request.casename ?? '').trim())
           p.set('appno', (request.appno ?? '').trim())
@@ -1076,11 +1100,8 @@ export class NoticeClient {
             call: 'GetReaplyTzsStatus',
             serverMessage: '正在同步二次下载解析状态明细…'
           })
-          const replayStatus = await this.deps.transport.post(
-            'noticeReplayTzsStatus',
-            new URLSearchParams({ Call: 'GetReaplyTzsStatus', fids: joinIds(request.fids ?? []) })
-          )
-          const statusRows = replayStatus.ok ? replayStatusRows(replayStatus.data) : undefined
+          const replayStatus = await this.readReplayRows((request.fids ?? []).map(id => id.trim()), false)
+          const statusRows = replayStatus.ok ? replayStatus.data : undefined
           if (statusRows) {
             polled.statusRows = statusRows
             if (taskRes.data.terminalPhase === 'done') polled.replayQueueIdle = true

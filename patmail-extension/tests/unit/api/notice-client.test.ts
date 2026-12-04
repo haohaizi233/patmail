@@ -102,6 +102,41 @@ it('reads exact replay receipts even when queue status is busy or unavailable', 
   } })
 })
 
+it('submits all selected notices once and reads their receipts in groups of 50', async () => {
+  const fids = Array.from({ length: 121 }, (_, index) => `fid-${index}`)
+  const xlh = fids.map((id, index) => index === 10 ? '' : `serial-${id}`)
+  const submissions: URLSearchParams[] = []
+  const receiptGroups: number[] = []
+  let queueChecks = 0
+  const client = new NoticeClient({
+    transport: new EasyTransport('http://183.36.43.66:88', { fetcher: async (_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected URL-encoded form')
+      const form = new URLSearchParams(init.body)
+      const call = form.get('Call')
+      if (call === 'ProcessTzsList') submissions.push(form)
+      if (call === 'ProcessTzsListStatus') queueChecks++
+      if (call === 'GetReaplyTzsStatus') {
+        const group = form.get('fids')?.split(';') ?? []
+        receiptGroups.push(group.length)
+        return new Response(JSON.stringify({ rows: group.map(fid => ({ fid, status: 'finish' })) }))
+      }
+      return new Response(JSON.stringify({ ClientInfo: { Status: true, IsLogin: true, Result: true } }))
+    } }),
+    confirmAccountRead: () => Promise.resolve(true),
+    expireSession: () => undefined, isWriteOpen: () => true, sleep: () => Promise.resolve()
+  })
+  const result = await client.executeNoticeAction({ action: 'downloadTzsList', account: '44542', fids, xlh, isReplay: true })
+  expect(result).toMatchObject({ ok: true, data: { replayQueueIdle: true, statusRows: fids.map(fid => ({ fid, status: 'finish' })) } })
+  expect(submissions).toHaveLength(1)
+  expect(submissions[0].get('fids')?.split(';')).toEqual(fids)
+  expect(submissions[0].get('xlh')?.split(';')).toEqual(xlh)
+  expect(receiptGroups).toEqual([50, 50, 21])
+  const check = await client.executeNoticeAction({ action: 'checkReplayAnalysis', fids })
+  expect(check).toMatchObject({ ok: true, data: { replayAnalysis: 'idle', statusRows: fids.map(fid => ({ fid, status: 'finish' })) } })
+  expect(queueChecks).toBe(2)
+  expect(receiptGroups).toEqual([50, 50, 21, 50, 50, 21])
+})
+
 it('distinguishes a replay submission refused by the queue from an accepted batch still processing', async () => {
   let submits = 0
   let polls = 0

@@ -111,6 +111,21 @@ describe('PCT notice write recovery', () => {
     } } })
   })
 
+  it('respects a configured retry limit of zero without opening a new EASY context', async () => {
+    const wal = new PctNoticeWal(makeJournal())
+    const action = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc', fids: ['failed'], xlh: ['1'] }
+    const send = vi.fn(async () => ({ type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+      ok: true, replayQueueIdle: true, statusRows: [{ fid: 'failed', status: 'fail' }]
+    } } }))
+    await wal.runAction(action, owner, stillBound, send)
+    const open = vi.fn(async () => { throw new Error('Unexpected context') })
+    const disabled = { ...owner, retryFailedReplay: true as const, replayRetryLimit: 0 }
+    await expect(wal.runAction(action, disabled, stillBound, send, undefined, undefined, undefined,
+      undefined, undefined, open)).resolves.toMatchObject({ payload: { data: { retryableReplayIds: [] } } })
+    expect(open).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it('continues restarted cleanup while replay holds only fence related or unidentified deletions', async () => {
     const journal = makeJournal()
     const wal = new PctNoticeWal(journal)
@@ -176,20 +191,25 @@ describe('PCT notice write recovery', () => {
       .rejects.toThrow('待核验')
     expect(send).not.toHaveBeenCalled()
   })
-  it('saves fresh receipts while busy and classifies historical success separately once idle', async () => {
+  it('isolates only unconfirmed targets in an accepted batch while the queue is still busy', async () => {
     const journal = makeJournal()
     const wal = new PctNoticeWal(journal)
     const request = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc', fids: ['old', 'new', 'missing'], xlh: ['1', '2', '3'] }
     const savedIdentity = { fid: 'missing', serial: '3', applications: ['PCT/CN2026/1'] }
     const tag = { ...owner, replayIdentities: [savedIdentity] }
-    const send = vi.fn(() => Promise.resolve({
+    const send = vi.fn((_request: NoticeActionRequest) => Promise.resolve({
       type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '', replayAnalysis: 'pending' } }
     }))
     await wal.runAction(request, tag, stillBound, send, undefined, undefined, () => Promise.resolve(['old']))
+    expect(send).toHaveBeenCalledExactlyOnceWith({ ...request, fids: ['new', 'missing'], xlh: ['2', '3'] })
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
+      pending: { ids: ['new', 'missing'] }, historicalReplay: { '["downloadTzsList","cpc"]': ['old'] }
+    } } })
     await expect(wal.runAction(request, owner, stillBound, send, undefined,
-      () => Promise.resolve({ successes: ['old', 'new'] }))).rejects.toThrow('已保存逐条回执')
+      () => Promise.resolve({ successes: ['old', 'new'], failures: ['missing'] })))
+      .resolves.toMatchObject({ payload: { data: { historicalReplayCount: 1, pendingReplayIds: ['missing'] } } })
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { state: 'pending', progress: {
-      pending: { ids: ['old', 'new', 'missing'] }, confirmed: { '["downloadTzsList","cpc"]': ['new'] }
+      pending: null, confirmed: { '["downloadTzsList","cpc"]': ['new'] }, failedReplay: {}
     } } })
     await expect(new PctNoticeWal(journal).runAction(request, owner, stillBound, send, undefined, () => Promise.resolve(['old'])))
       .resolves.toMatchObject({ payload: { data: { historicalReplayCount: 1, pendingReplayIds: ['missing'], pendingReplayIdentities: [savedIdentity] } } })
@@ -198,7 +218,26 @@ describe('PCT notice write recovery', () => {
     } } })
     expect(send).toHaveBeenCalledOnce()
   })
-  it('checks large held sets in groups of 50 without treating failure or missing rows as success', async () => {
+
+  it('records a fully historical batch without submitting or polling the queue', async () => {
+    const journal = makeJournal()
+    const request = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc',
+      fids: ['first', 'second'], xlh: ['01', '02'] }
+    const send = vi.fn(async () => confirmed)
+    const baseline = vi.fn(async () => ['first', 'second', 'unrequested'])
+    const verify = vi.fn(async () => { throw new Error('Unexpected queue read') })
+    await expect(new PctNoticeWal(journal).runAction(request, owner, stillBound, send, undefined, verify, baseline))
+      .resolves.toMatchObject({ payload: { data: { ok: true, historicalReplayCount: 2 } } })
+    await expect(new PctNoticeWal(journal).runAction(request, owner, stillBound, send, undefined, verify, baseline))
+      .resolves.toMatchObject({ payload: { data: { ok: true, historicalReplayCount: 2 } } })
+    expect(baseline).toHaveBeenCalledExactlyOnceWith(['first', 'second'])
+    expect(send).not.toHaveBeenCalled()
+    expect(verify).not.toHaveBeenCalled()
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { state: 'completed', progress: {
+      pending: null, historicalReplay: { '["downloadTzsList","cpc"]': ['first', 'second'] }
+    } } })
+  })
+  it('checks a large held set in one logical call without treating failure or missing rows as success', async () => {
     const ids = Array.from({ length: 101 }, (_, index) => String(index))
     const read = vi.fn((request: NoticeActionRequest) => Promise.resolve({
       type: MessageType.NoticeActionResult, payload: { ok: true, data: {
@@ -209,7 +248,7 @@ describe('PCT notice write recovery', () => {
     await expect(readPctReplayReceipts(ids, stillBound, read)).resolves.toEqual({
       successes: ids.filter(id => id !== '49' && id !== '100'), failures: ['49'], queueSettled: true
     })
-    expect(read.mock.calls.map(([request]) => request.action === 'checkReplayAnalysis' && request.fids?.length)).toEqual([50, 50, 1])
+    expect(read.mock.calls.map(([request]) => request.action === 'checkReplayAnalysis' && request.fids?.length)).toEqual([101])
   })
   it('rechecks the same receipt IDs after a busy queue and a transient read error', async () => {
     const read = vi.fn<() => Promise<unknown>>()
@@ -224,6 +263,17 @@ describe('PCT notice write recovery', () => {
     })
     expect(pause.mock.calls).toEqual([[2_000], [6_000]])
     expect(read.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ action: 'checkReplayAnalysis', fids: ['a', 'b'] }]))
+  })
+
+  it('uses all exact success receipts immediately even while the shared queue is busy', async () => {
+    const read = vi.fn(async () => ({ type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+      ok: true, replayAnalysis: 'busy', statusRows: [{ fid: 'a', status: 'finish' }, { fid: 'b', status: 'finish' }]
+    } } }))
+    const pause = vi.fn(async () => {})
+    await expect(readPctReplayReceipts(['a', 'b'], stillBound, read, pause))
+      .resolves.toEqual({ successes: ['a', 'b'] })
+    expect(read).toHaveBeenCalledOnce()
+    expect(pause).not.toHaveBeenCalled()
   })
   it('records partial receipts immediately and only sends the next disjoint batch', async () => {
     const journal = makeJournal()
