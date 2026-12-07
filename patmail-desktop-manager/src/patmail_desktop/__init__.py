@@ -1,0 +1,1 @@
+"""Patmail Desktop Manager."""
