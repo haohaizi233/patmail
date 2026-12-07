@@ -325,6 +325,7 @@ export interface NoticeActionResult {
   pendingReplayIdentities?: PctReplayHold[]
   failedReplayCount?: number
   failedReplayIds?: string[]
+  /** Held targets eligible for fresh-context readback and resubmission once failure is confirmed. */
   retryableReplayIds?: string[]
   skippedReplayCount?: number
   skippedDeleteCount?: number

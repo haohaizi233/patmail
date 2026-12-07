@@ -26,7 +26,7 @@ import { isWriteSwitchOpen } from '../settings/write-switch'
 import { createLimitMailWriteGuard } from './limit-mail-write-guard'
 import { dispatchRecoveryRequest } from './recovery'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
-import { pctNoticeWal, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
+import { pctNoticeWal, readPctPendingDownloadIds, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
 
 const mailJournal = createRecoveryClient(dispatchRecoveryRequest)
@@ -539,8 +539,8 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
             (ids, targetAccounts) => verifyPctNoticeDeletion(tag, targetMode, ids, sameAccount,
               payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload }), undefined, targetAccounts,
               progressId && host.publishPctDeletionProgress ? progress => host.publishPctDeletionProgress?.(progressId, progress) : undefined),
-            ids => readPctReplayReceipts(ids, sameAccount,
-              payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })),
+            (ids, waitForRows) => readPctReplayReceipts(ids, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload }), undefined, waitForRows),
             async ids => await sameAccount() ? readPctReplayBaseline(ids,
               payload => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload })) : undefined,
             oaId => host.sendToTab(target.tabId, { type: MessageType.NoticeAction, payload: { action: 'getNoticeDetail', oaId } }),
@@ -561,7 +561,9 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
                 baseline: async (ids: readonly string[]) => await freshAccount() ? readPctReplayBaseline(ids, send) : undefined,
                 send, close: () => fresh.close()
               }
-            }))
+            }),
+            (cpcAccount, identities) => readPctPendingDownloadIds(tag, targetMode, cpcAccount, identities, sameAccount,
+              payload => host.sendToTab(target.tabId, { type: MessageType.SearchNotice, payload })))
         } else {
           response = await runWorkflowWrite(write, { easyOrigin: account.origin, operatorId: account.operatorId }, sameAccount, send)
         }

@@ -63,7 +63,7 @@ describe('PCT dual-site import plan', () => {
       record(), record({ system: 'sme', fawenxlh: '', importStatus: '已导入：文号' }),
       record({ fawenxlh: 'XLH2', applyNo: 'other', importStatus: '没有上传文件' })
     ])
-    expect(audit).toEqual({ entries: [], imported: 1, uncertain: 1 })
+    expect(audit).toMatchObject({ entries: [], receiptOnly: [{ key: 's:XLH2' }], imported: 1, uncertain: 1 })
   })
 
   it('assigns only when one site has one eligible row, and drops newly imported entries during recheck', () => {

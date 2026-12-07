@@ -125,6 +125,7 @@ export function buildPctImportAudit(records: readonly ReplayCheckRecord[]) {
   }
   const seen = new Set<typeof rows[number]>()
   const entries: PctImportEntry[] = []
+  const receiptOnly: PctImportEntry[] = []
   let imported = 0
   let uncertain = 0
   for (const row of rows) {
@@ -147,16 +148,20 @@ export function buildPctImportAudit(records: readonly ReplayCheckRecord[]) {
     const serials = [...new Set(group.map(member => member.serial).filter(Boolean))]
     if (statuses.includes('imported')) {
       imported += 1
-    } else if (statuses.includes('unknown') || serials.length > 1) {
+    } else if (serials.length > 1) {
       uncertain += 1
     } else {
       const fallbacks = [...new Set(group.map(member => member.fallback).filter(Boolean))].sort()
       const serial = serials[0] ?? ''
-      entries.push({ key: serial ? `s:${serial}` : `f:${fallbacks[0]}`, serial, fallbacks,
-        systems: [...new Set(group.map(member => member.record.system))] })
+      const entry = { key: serial ? `s:${serial}` : `f:${fallbacks[0]}`, serial, fallbacks,
+        systems: [...new Set(group.map(member => member.record.system))] }
+      if (statuses.includes('unknown')) {
+        uncertain += 1
+        receiptOnly.push(entry)
+      } else entries.push(entry)
     }
   }
-  return { entries, imported, uncertain }
+  return { entries, receiptOnly, imported, uncertain }
 }
 
 export function pctImportMatcher(entries: readonly PctImportEntry[]) {

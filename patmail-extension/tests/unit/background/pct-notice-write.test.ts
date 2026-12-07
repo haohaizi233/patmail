@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NoticeActionRequest, NoticeSearchRequest } from '../../../src/api/notice-types'
 import { normalizeNoticeSearchResponse } from '../../../src/api/notice-normalizer'
-import { PctNoticeWal, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from '../../../src/background/pct-notice-write'
+import { PctNoticeWal, readPctPendingDownloadIds, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from '../../../src/background/pct-notice-write'
 import type { RecoveryReply, RecoveryTransport } from '../../../src/recovery/client'
 import { MessageType } from '../../../src/shared/message'
 import type { PctDeletionReadbackProgress } from '../../../src/shared/pct-notice-run'
@@ -100,7 +100,7 @@ describe('PCT notice write recovery', () => {
     expect(isolatedSend).toHaveBeenCalledExactlyOnceWith(single)
     expect(close).toHaveBeenCalledOnce()
     for (let index = 0; index < 5; index++) {
-      await new PctNoticeWal(journal).runAction(request, retry, stillBound, send, undefined, failure, baseline,
+      await new PctNoticeWal(journal).runAction(single, retry, stillBound, send, undefined, failure, baseline,
         undefined, undefined, isolated)
     }
     expect(isolated).toHaveBeenCalledTimes(5)
@@ -109,6 +109,38 @@ describe('PCT notice write recovery', () => {
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
       heldReplay: { '["downloadTzsList","cpc"]': ['failed', 'missing'] }
     } } })
+  })
+
+  it('checks missing receipts together in a fresh context and resubmits only newly proven failures', async () => {
+    const wal = new PctNoticeWal(makeJournal())
+    const action = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc',
+      fids: ['late', 'failed', 'unknown'], xlh: ['L', 'F', 'U'] }
+    const send = vi.fn(async () => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, replayQueueIdle: true, statusRows: [] } }
+    }))
+    await expect(wal.runAction(action, owner, stillBound, send)).resolves.toMatchObject({
+      payload: { data: { retryableReplayIds: ['late', 'failed', 'unknown'] } }
+    })
+    const sendInContext = vi.fn(async (_request: NoticeActionRequest) => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, replayQueueIdle: true, statusRows: [{ fid: 'failed', status: 'finish' }]
+      } }
+    }))
+    const verify = vi.fn(async (_ids: readonly string[]) => ({
+      successes: ['late'], failures: ['failed'], queueSettled: true
+    }))
+    const close = vi.fn(async () => {})
+    const open = vi.fn(async () => ({ sameAccount: stillBound, verify,
+      baseline: async () => [], send: sendInContext, close }))
+    await expect(wal.runAction(action, { ...owner, retryFailedReplay: true }, stillBound, send,
+      undefined, undefined, undefined, undefined, undefined, open)).resolves.toMatchObject({
+      payload: { data: { pendingReplayIds: ['unknown'], retryableReplayIds: ['unknown'] } }
+    })
+    expect(open).toHaveBeenCalledOnce()
+    expect(verify).toHaveBeenCalledExactlyOnceWith(action.fids)
+    expect(sendInContext).toHaveBeenCalledExactlyOnceWith({ ...action, fids: ['failed'], xlh: ['F'] })
+    expect(send).toHaveBeenCalledOnce()
+    expect(close).toHaveBeenCalledOnce()
   })
 
   it('respects a configured retry limit of zero without opening a new EASY context', async () => {
@@ -147,6 +179,116 @@ describe('PCT notice write recovery', () => {
       .resolves.toMatchObject({ payload: { data: { ok: true, skippedDeleteCount: 1 } } })
     expect(send).toHaveBeenCalledOnce()
     await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: { heldReplay: { '["downloadTzsList","cpc"]': ['held'] } } } })
+  })
+
+  it('recovers exact replay proofs before deletion and leaves unresolved targets fenced', async () => {
+    const journal = makeJournal()
+    const wal = new PctNoticeWal(journal)
+    const identities = ['detail', 'list', 'unknown'].map(fid => ({
+      fid, serial: `S-${fid}`, applications: [`PCT/CN/TEST-${fid}`]
+    }))
+    const replay = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc',
+      fids: identities.map(row => row.fid), xlh: identities.map(row => row.serial) }
+    await wal.runAction(replay, { ...owner, replayIdentities: identities }, stillBound, async () => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, replayQueueIdle: true, statusRows: [] } }
+    }))
+    const action = { action: 'deleteDownloadOa' as const, fids: replay.fids }
+    const send = vi.fn(async (_request: NoticeActionRequest) => confirmed)
+    const receipts = vi.fn(async (_ids: readonly string[]) => ['detail'])
+    const list = vi.fn(async (_account: string, _ids: Readonly<typeof identities>) => ['list', 'unrelated'])
+    await expect(wal.runAction(action, { ...owner, deleteIdentities: identities }, stillBound, send,
+      undefined, undefined, receipts, undefined, list)).resolves.toMatchObject({ payload: { data: { skippedDeleteCount: 1 } } })
+    expect(receipts).toHaveBeenCalledExactlyOnceWith(replay.fids)
+    expect(list).toHaveBeenCalledExactlyOnceWith('cpc', identities.slice(1))
+    expect(send).toHaveBeenCalledExactlyOnceWith({ ...action, fids: ['detail', 'list'] })
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
+      heldReplay: { '["downloadTzsList","cpc"]': ['unknown'] },
+      confirmed: { deleteDownloadOa: ['detail', 'list'] }
+    } } })
+  })
+
+  it('deletes exact downloaded-but-unanalyzed rows only after current pending-list proof and keeps analysis unresolved', async () => {
+    const journal = makeJournal()
+    const wal = new PctNoticeWal(journal)
+    const [ready, unknown, unproven] = ['downloaded', 'unknown', 'not-in-list'].map(fid => ({
+      fid, serial: `S-${fid}`, applications: [`PCT/CN/TEST-${fid}`]
+    }))
+    const identities = [ready, unknown, unproven]
+    const replay = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc',
+      fids: identities.map(row => row.fid), xlh: identities.map(row => row.serial) }
+    await wal.runAction(replay, { ...owner, replayIdentities: identities }, stillBound, async () => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, replayQueueIdle: true, statusRows: [] } }
+    }))
+    const deletion = { action: 'deleteDownloadOa' as const, fids: replay.fids }
+    const tag = { ...owner, deleteIdentities: identities, deleteAccounts: ['cpc'] }
+    const send = vi.fn(async (_request: NoticeActionRequest) => confirmed)
+    const verifyList = vi.fn(async (_account: string, pending: readonly typeof ready[]) =>
+      pending.filter(identity => identity.fid === ready.fid).map(identity => identity.fid))
+    const receipt = (queueSettled: boolean) => async () => ({
+      successes: [], queueSettled, downloadedWithoutAnalysis: [ready.fid, unproven.fid]
+    })
+    await wal.runAction(deletion, tag, stillBound, send, undefined, receipt(false),
+      undefined, undefined, undefined, undefined, verifyList)
+    expect(send).not.toHaveBeenCalled()
+    await expect(wal.runAction(deletion, tag, stillBound, send, undefined, receipt(true),
+      undefined, undefined, undefined, undefined, verifyList))
+      .resolves.toMatchObject({ payload: { data: { skippedDeleteCount: 2 } } })
+    expect(send).toHaveBeenCalledExactlyOnceWith({ ...deletion, fids: [ready.fid] })
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
+      heldReplay: { '["downloadTzsList","cpc"]': replay.fids },
+      confirmed: { deleteDownloadOa: [ready.fid] },
+      replayCleanupConfirmed: [ready.fid]
+    } } })
+    const sendReplay = vi.fn(async (_request: NoticeActionRequest) => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, replayQueueIdle: true, statusRows: [{ fid: ready.fid, status: 'finish' }]
+      } }
+    }))
+    await wal.runAction(replay, { ...owner, retryFailedReplay: true }, stillBound, send, undefined,
+      undefined, undefined, undefined, undefined, async () => ({ sameAccount: stillBound,
+        verify: async () => ({ successes: [], queueSettled: true, unreportedIds: [ready.fid, unproven.fid] }),
+        baseline: async () => [], send: sendReplay, close: async () => {} }))
+    expect(sendReplay).toHaveBeenCalledExactlyOnceWith({ ...replay, fids: [ready.fid], xlh: [ready.serial] })
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { progress: {
+      heldReplay: { '["downloadTzsList","cpc"]': [unknown.fid, unproven.fid] }, replayCleanupConfirmed: []
+    } } })
+  })
+
+  it('uses only original-site download-only receipts from an idle queue as cleanup evidence', async () => {
+    const read = vi.fn(async (_request: NoticeActionRequest) => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, replayAnalysis: 'idle', statusRows: [
+          { fid: 'downloaded', status: null, remark: '通知书下载成功' },
+          { fid: 'busy', status: 'running', remark: '通知书下载成功' },
+          { fid: 'empty', status: null, remark: '' },
+          { fid: 'duplicate', status: null, remark: '通知书下载成功' },
+          { fid: 'duplicate', status: 'running', remark: '通知书下载成功' }
+        ]
+      } }
+    }))
+    await expect(readPctReplayReceipts(['downloaded', 'busy', 'empty', 'duplicate', 'absent'], stillBound, read))
+      .resolves.toEqual({ successes: [], failures: [], queueSettled: true,
+        downloadedWithoutAnalysis: ['downloaded'], unreportedIds: ['absent'] })
+  })
+
+  it('requires the exact pending row in a confirmed page from the saved CPC account', async () => {
+    const scope = JSON.stringify(['pct-notice-batch', owner.origin, owner.operatorId, 'https://sme.test', 'sme-user'])
+    const journal: RecoveryTransport = () => Promise.resolve({ payload: [{ scope, payload: {
+      id: owner.runId, accounts: [{ largeId: 'cpc' }],
+      download: { casename: '', appno: '', startTime: '', endTime: '', status: '' }
+    } }] })
+    const identities = ['exact', 'wrong-serial'].map(fid => ({ fid, serial: fid, applications: ['PCT/CN/123'] }))
+    const search = vi.fn(async (_request: NoticeSearchRequest) => ({
+      type: MessageType.SearchNoticeResult, payload: { ok: true, data: { tab: 'download', pageIndex: 1, total: 2,
+        confirmedDownloadPage: true, rows: [
+          { fid: 'exact', fawenxlh: 'exact', ShenQingH: 'PCT/CN/123' },
+          { fid: 'wrong-serial', fawenxlh: 'different', ShenQingH: 'PCT/CN/123' }
+        ]
+      } }
+    }))
+    await expect(readPctPendingDownloadIds(owner, 'large', 'cpc', identities, stillBound, search, journal)).resolves.toEqual(['exact'])
+    expect(search).toHaveBeenCalledOnce()
+    expect(search.mock.calls[0][0]).toMatchObject({ tab: 'download', query: { account: 'cpc', status: 'unprocess' } })
   })
   it('isolates an unknown rematch and only clears it on exact case-link readback', async () => {
     const journals = new Map<string, RecoveryTransport>()
@@ -249,6 +391,40 @@ describe('PCT notice write recovery', () => {
       successes: ids.filter(id => id !== '49' && id !== '100'), failures: ['49'], queueSettled: true
     })
     expect(read.mock.calls.map(([request]) => request.action === 'checkReplayAnalysis' && request.fids?.length)).toEqual([101])
+  })
+
+  it('keeps waiting for a large accepted batch when EASY reports idle before its rows are published', async () => {
+    const ids = Array.from({ length: 51 }, (_, index) => String(index))
+    const reply = (finished: string[]) => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, replayAnalysis: 'idle', statusRows: finished.map(fid => ({ fid, status: 'finish' }))
+      } }
+    })
+    const read = vi.fn(async () => reply(ids)).mockResolvedValueOnce(reply([])).mockResolvedValueOnce(reply(ids.slice(0, 20)))
+    const pause = vi.fn(async () => {})
+    await expect(readPctReplayReceipts(ids, stillBound, read, pause, true)).resolves.toEqual(ids)
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(pause.mock.calls).toEqual([[2_000], [6_000]])
+  })
+
+  it('reconciles a large accepted submission with incomplete idle receipts without resending', async () => {
+    const journal = makeJournal()
+    const fids = Array.from({ length: 51 }, (_, index) => String(index))
+    const request = { action: 'downloadTzsList' as const, isReplay: true, account: 'cpc', fids, xlh: fids }
+    const baseline = async () => []
+    const send = vi.fn(async () => ({
+      type: MessageType.NoticeActionResult, payload: { ok: true, data: {
+        ok: true, replayQueueIdle: true, statusRows: [{ fid: '0', status: 'finish' }]
+      } }
+    }))
+    await expect(new PctNoticeWal(journal).runAction(request, owner, stillBound, send, undefined, undefined, baseline))
+      .resolves.toMatchObject({ payload: { data: { replayAnalysis: 'pending' } } })
+    const verify = vi.fn(async () => fids)
+    await expect(new PctNoticeWal(journal).runAction(request, owner, stillBound, send, undefined, verify, baseline))
+      .resolves.toMatchObject({ payload: { data: { ok: true } } })
+    expect(verify).toHaveBeenCalledExactlyOnceWith(fids, true)
+    expect(send).toHaveBeenCalledOnce()
+    await expect(journal({ op: 'get' })).resolves.toMatchObject({ payload: { state: 'completed', progress: { pending: null } } })
   })
   it('rechecks the same receipt IDs after a busy queue and a transient read error', async () => {
     const read = vi.fn<() => Promise<unknown>>()

@@ -283,12 +283,14 @@ export function normalizeNoticeSearchResponse(
   const hasReportedTotal = typeof reportedTotal === 'string' ? /^\d+$/.test(reportedTotal.trim())
     : typeof reportedTotal === 'number' && Number.isSafeInteger(reportedTotal) && reportedTotal >= 0
   // EASY uses a null row set for a successful empty first page.
-  const confirmedEmptyDownload = pageIndex === 1 && info?.Result === true && raw.TableRows === null &&
+  const confirmedEmptyPage = pageIndex === 1 && info?.Result === true && raw.TableRows === null &&
     hasReportedTotal && total === 0 && rows.length === 0
   const confirmedDownloadPage = tab === 'download' && info?.Status === true && info.IsLogin === true &&
-    (confirmedEmptyDownload || Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord) && hasReportedTotal)
+    (confirmedEmptyPage || Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord) && hasReportedTotal)
   const confirmedCompletedImportPage = tab === 'import' && completedImport && info?.Status === true &&
-    info.IsLogin !== false && Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord)
+    info.IsLogin !== false && (confirmedEmptyPage && info.IsLogin === true ||
+      Array.isArray(raw.TableRows) && raw.TableRows.every(isRecord) && hasReportedTotal &&
+        (rows.length > 0 || pageIndex === 1 && total === 0 && info.IsLogin === true && info.Result === true))
 
   return {
     ok: true,

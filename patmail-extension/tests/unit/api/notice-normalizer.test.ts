@@ -266,3 +266,16 @@ describe('notice-normalizer', () => {
     expect(nodes[5]?.parentId).toBe('BS-1')
   })
 })
+it('accepts only an authenticated, explicitly successful empty completed-import page', () => {
+  const raw = { ClientInfo: { Status: true, Result: true, IsLogin: true }, TableRows: null, TableRowsCount: '0' }
+  expect(normalizeNoticeSearchResponse('import', raw, 1, 50, true))
+    .toMatchObject({ ok: true, data: { rows: [], total: 0, confirmedCompletedImportPage: true } })
+  for (const result of [
+    normalizeNoticeSearchResponse('import', { ...raw, TableRowsCount: undefined }, 1, 50, true),
+    normalizeNoticeSearchResponse('import', { ...raw, ClientInfo: { ...raw.ClientInfo, Result: false } }, 1, 50, true),
+    normalizeNoticeSearchResponse('import', { ...raw, ClientInfo: { Status: true, Result: true } }, 1, 50, true),
+    normalizeNoticeSearchResponse('import', raw, 2, 50, true)
+  ]) {
+    expect(result.ok && result.data.confirmedCompletedImportPage).toBeUndefined()
+  }
+})
