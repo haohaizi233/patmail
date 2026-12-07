@@ -1,0 +1,20 @@
+name: Security
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "31 21 * * 1"
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade 'pip>=26.2'
+      - run: python -m pip install -e '.[dev,build]'
+      - run: pip-audit
