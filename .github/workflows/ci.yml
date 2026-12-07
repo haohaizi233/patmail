@@ -127,6 +127,30 @@ jobs:
           path: patmail-extension/test-results/python
           retention-days: 3
 
+  desktop-python-quality:
+    name: Desktop Python Quality
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: patmail-desktop-manager
+        shell: pwsh
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade 'pip>=26.2'
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - run: python -m mypy src native_host scripts
+      - name: Test desktop application
+        run: python -m pytest --cov=patmail_desktop --cov-report=term
+      - name: Audit desktop dependencies
+        run: python -m pip_audit
+
   build:
     name: Build & Artifact Verification
     needs: [static, unit-integration, regression]
@@ -205,6 +229,7 @@ jobs:
         regression,
         security,
         python-quality,
+        desktop-python-quality,
         build,
         e2e-smoke,
       ]

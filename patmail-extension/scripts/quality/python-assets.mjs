@@ -220,7 +220,7 @@ export function resolveInventory(options = {}) {
   return { files: entries, violations, scopeDigest, counts }
 }
 
-/** 依赖策略校验：对每个文件做 AST 导入分析并与策略比对。 */
+/** 依赖策略校验：对资产策略纳入扩展依赖审计的文件做 AST 分析。 */
 export function checkDependencies(inventory, repoRoot = REPO_ROOT) {
   const policy = loadPolicy()
   const policies = policy.dependencyPolicies ?? {}
@@ -257,7 +257,8 @@ for f in sys.argv[1:]:
     out[f] = {"modules": mods, "dynamic": sorted(set(dynamic))}
 print(json.dumps(out))
 `
-  const targets = inventory.files.map(entry => entry.path)
+  const auditedFiles = inventory.files.filter(entry => entry.checks?.dependencyAudit !== false)
+  const targets = auditedFiles.map(entry => entry.path)
   const run = spawnSync('python', ['-c', script, ...targets], {
     cwd: repoRoot,
     encoding: 'utf8',
@@ -276,7 +277,7 @@ print(json.dumps(out))
     return { violations, thirdParty: [], analyzed: 0 }
   }
   const thirdParty = []
-  for (const entry of inventory.files) {
+  for (const entry of auditedFiles) {
     const info = parsed[entry.path]
     if (!info) violations.push(`依赖分析缺少结果：${entry.path}`)
     else if (info.error) violations.push(`AST 解析失败：${entry.path}（${info.error}）`)
@@ -284,7 +285,7 @@ print(json.dumps(out))
       const allowed = Object.keys(policies[entry.dependencyPolicy]?.allowedThirdParty ?? {})
       for (const [module, isStdlib] of Object.entries(info.modules ?? {})) {
         if (isStdlib) continue
-        const internal = inventory.files.some(other => other.path.split('/').pop().replace(/\.py$/, '') === module)
+        const internal = auditedFiles.some(other => other.path.split('/').pop().replace(/\.py$/, '') === module)
         if (internal) continue
         if (module === 'python') continue
         if (allowed.includes(module)) continue
@@ -298,7 +299,7 @@ print(json.dumps(out))
       }
     }
   }
-  return { violations, thirdParty, analyzed: inventory.files.length }
+  return { violations, thirdParty, analyzed: auditedFiles.length }
 }
 
 const main = () => {
