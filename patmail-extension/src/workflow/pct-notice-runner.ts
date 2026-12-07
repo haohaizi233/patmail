@@ -87,6 +87,7 @@ const SEARCH_PAGE_SIZE = 200
 const ACTION_BATCH_SIZE = 50
 
 class ReplayAnalysisPaused extends Error {}
+export class PctSessionProbeUnavailable extends Error {}
 
 class ReplayAnalysisFailed extends Error {}
 
@@ -124,7 +125,7 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-async function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+export async function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
   throwIfAborted(signal)
   await new Promise<void>(resolve => {
     const done = () => {
@@ -579,14 +580,20 @@ export async function readPctCaseCatalog(bridge: MessageBridge, applications: re
   return matches
 }
 
-export async function readPctCompletedImportIds(
-  bridge: MessageBridge, mode: CustomerMode, appNo: string, ids: readonly string[], signal?: AbortSignal
-): Promise<string[]> {
+export function readPctCompletedImportRows(
+  bridge: MessageBridge, mode: CustomerMode, appNo: string, signal?: AbortSignal
+): Promise<NoticeRow[]> {
   const query = createDefaultNoticeImportQuery()
-  const rows = await searchAllPages(bridge, (pageIndex, pageSize) => ({
+  return searchAllPages(bridge, (pageIndex, pageSize) => ({
     tab: 'import', query: { ...query, status: '1', app_no: appNo, pageIndex, pageSize },
     ...(mode === 'sme' ? { timeoutMs: PCT_NOTICE_SME_LIST_TIMEOUT_MS } : {})
   }), signal, true)
+}
+
+export async function readPctCompletedImportIds(
+  bridge: MessageBridge, mode: CustomerMode, appNo: string, ids: readonly string[], signal?: AbortSignal
+): Promise<string[]> {
+  const rows = await readPctCompletedImportRows(bridge, mode, appNo, signal)
   const completed = new Set(rows.map(row => fieldText(row.oa_id).trim().toUpperCase()))
   return ids.filter(id => completed.has(id.trim().toUpperCase()))
 }
@@ -753,13 +760,13 @@ export async function runSystemParallelPipeline(options: {
     let result = initial
     let retried = false
     for (let round = 1; round <= replayRetryLimit; round++) {
-      const failures = new Set(result.retryableReplayIds)
-      const failed = fids.flatMap((id, index) => failures.has(id) ? [{ id, serial: xlh[index] }] : [])
-      if (!failed.length) break
+      const eligible = new Set(result.retryableReplayIds)
+      const pending = fids.flatMap((id, index) => eligible.has(id) ? [{ id, serial: xlh[index] }] : [])
+      if (!pending.length) break
       throwIfAborted(options.signal)
-      emit(`账号「${request.accountLabel}」正在新上下文复核并补跑第 ${round}/${replayRetryLimit} 轮（${failed.length} 条）。`)
-      result = await submitReplayBatch({ ...request, fids: failed.map(item => item.id), xlh: failed.map(item => item.serial) },
-        identities.filter(identity => failures.has(identity.fid)), true)
+      emit(`账号「${request.accountLabel}」正在新窗口复核第 ${round}/${replayRetryLimit} 轮（${pending.length} 条），确认失败后补跑。`)
+      result = await submitReplayBatch({ ...request, fids: pending.map(item => item.id), xlh: pending.map(item => item.serial) },
+        identities.filter(identity => eligible.has(identity.fid)), true)
       retried = true
     }
     return retried && fids.length > 1 ? submitReplayBatch(request, identities) : result
@@ -772,7 +779,7 @@ export async function runSystemParallelPipeline(options: {
     state.deferredDeleteCount = 0
     // 步骤 4：在「来文下载」中删除所有「PCT/」开头的官文
     state.step4Status = 'running'
-    state.step4Detail = afterAnalysis ? '二次分析完成，正在复查待下载列表…' : '正在检查待下载列表中的 PCT/ 官文…'
+    state.step4Detail = afterAnalysis ? '二次分析回执复核后，正在重查待下载列表…' : '正在检查待下载列表中的 PCT/ 官文…'
     emit(afterAnalysis ? '步骤 4 · 二次分析后复查：检查上次隔离的待下载官文。' : '步骤 4 · 检查待下载列表中的 PCT/ 官文。')
     try {
       if (continuing && options.walOwner) {
@@ -862,7 +869,7 @@ export async function runSystemParallelPipeline(options: {
           state.deletedPctCount += confirmed
           const details = [
             confirmed ? `本批确认删除 ${confirmed} 条 PCT/ 官文` : '',
-            deferred ? `${deferred} 条暂未删除，继续隔离核验` : ''
+            deferred ? `${deferred} 条因关联二次分析回执待核验，暂缓发送删除` : ''
           ].filter(Boolean)
           state.step4Detail = details.join('，')
           emit(`${state.step4Detail}。`)
@@ -870,8 +877,9 @@ export async function runSystemParallelPipeline(options: {
         state.step4Status = 'done'
         state.step4Detail = [
           state.deletedPctCount ? `累计确认删除 ${state.deletedPctCount} 条 PCT/ 官文` : '',
-          skipped ? `${skipped} 条暂未删除，仍在隔离核验` : ''
+          skipped ? `${skipped} 条等待关联二次分析回执核验后再尝试删除` : ''
         ].filter(Boolean).join('，')
+        emit()
       }
     } catch (error) {
       state.step4Status = isPendingWrite(error) ? 'paused' : 'error'
@@ -1016,7 +1024,7 @@ export async function runSystemParallelPipeline(options: {
     await options.saveCompletedPhase?.()
   }
   if (options.prepareOnly) {
-    if (state.step5Status === 'done' && state.deferredDeleteCount) {
+    if (state.deferredDeleteCount && (state.step5Status === 'done' || state.step5Status === 'paused')) {
       await deletePendingNotices(true)
       await options.saveCompletedPhase?.()
     }
@@ -1164,7 +1172,7 @@ export async function runSystemParallelPipeline(options: {
     state.step6Detail = `第 1 轮账本确认 ${state.importRound1Count} 条 · 第 2 轮：${summary}。`
     emit()
   } catch (error) {
-    state.step6Status = error instanceof ReplayAnalysisPaused ? 'paused' : 'error'
+    state.step6Status = error instanceof ReplayAnalysisPaused || error instanceof PctSessionProbeUnavailable ? 'paused' : 'error'
     state.step6Detail = error instanceof Error ? error.message : '导入来文失败'
     emit(`步骤 6 ${state.step6Status === 'paused' ? '暂停' : '失败'}：${state.step6Detail}`)
     throw error

@@ -301,12 +301,16 @@ describe('pct-notice-runner', () => {
     vi.useFakeTimers()
     try {
       const calls: string[] = []
+      const completedSnapshots: string[] = []
+      let displayedStep4 = 'idle'
       const run = runSystemParallelPipeline({
         mode: 'sme', accounts: [{ key: 'empty', label: 'empty', smeId: 'empty' }, { key: 'cpc', label: 'a', smeId: 'cpc' }], initData: null,
         replayQuery: createDefaultNoticeReplayQuery(),
         downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
         resumeProgress: resuming ? { ...createInitialSystemPipelineProgress('sme'), step4Status: 'paused' } : undefined,
-        prepareOnly: true, onProgress: () => undefined,
+        prepareOnly: true,
+        onProgress: progress => { displayedStep4 = progress.step4Status },
+        saveCompletedPhase: async () => { completedSnapshots.push(displayedStep4) },
         walOwner: { runId: 'run', origin: 'https://sme.test', operatorId: 'operator' },
         bridge: { request: async message => {
           if (message.type === MessageType.SearchNotice) {
@@ -335,6 +339,7 @@ describe('pct-notice-runner', () => {
       const done = expect(run).resolves.toMatchObject({ step4Status: 'done', step5Status: 'done' })
       await vi.runAllTimersAsync()
       await done
+      expect(completedSnapshots).toEqual(['done', 'done'])
       expect(calls).toEqual(resuming ? ['verify:', 'download', 'download', 'replay', 'replay']
         : ['download', 'download', 'delete', 'verify:a', 'replay', 'replay'])
     } finally {
@@ -404,6 +409,39 @@ describe('pct-notice-runner', () => {
     expect(result).toMatchObject({ step4Status: 'done', deletedPctCount: 2, deferredDeleteCount: 0 })
     expect(result.logs).toContain('步骤 4 · 二次分析后复查：检查上次隔离的待下载官文。')
     expect(result.logs).toContain('复查未发现仍待清理的 PCT/ 官文，本次未发起删除。')
+  })
+
+  it('rechecks deferred deletions after partial replay recovery before preparing imports', async () => {
+    const calls: string[] = []
+    const row = { fid: 'still-held', fawenxlh: '02', cnApplicationnumber: 'PCT/CN/TEST02' }
+    const result = await runSystemParallelPipeline({
+      mode: 'large', accounts: [{ key: 'cpc', label: '44287', largeId: 'cpc' }], initData: null,
+      replayQuery: createDefaultNoticeReplayQuery(),
+      downloadQuery: createDefaultNoticeDownloadQuery(), importQuery: createDefaultNoticeImportQuery(),
+      prepareOnly: true, onReplayHold: vi.fn(), onProgress: () => undefined,
+      resumeProgress: { ...createInitialSystemPipelineProgress('large'), step4Status: 'done',
+        step5Status: 'paused', deletedPctCount: 2, deferredDeleteCount: 2 },
+      bridge: { request: async message => {
+        if (message.type === MessageType.SearchNotice) {
+          const tab = message.payload.tab
+          calls.push(tab)
+          const rows = tab === 'replay' ? [row] : [row, { ...row, fid: 'released', fawenxlh: '01', cnApplicationnumber: 'PCT/CN/TEST01' }]
+          return { type: MessageType.SearchNoticeResult, payload: { ok: true, data: {
+            tab, rows, total: rows.length, pageIndex: 1, pageSize: 200
+          } } }
+        }
+        if (message.type !== MessageType.NoticeAction) throw new Error('Unexpected request')
+        const { action } = message.payload
+        calls.push(action)
+        if (action === 'deleteDownloadOa') expect(message.payload.fids).toEqual(['still-held', 'released'])
+        return { type: MessageType.NoticeActionResult, payload: { ok: true, data: { ok: true, message: '',
+          ...(action === 'deleteDownloadOa' ? { skippedDeleteCount: 1 }
+            : { pendingReplayCount: 1, pendingReplayIds: [row.fid], skippedReplayCount: 1 })
+        } } }
+      } }
+    })
+    expect(calls).toEqual(['replay', 'downloadTzsList', 'download', 'deleteDownloadOa'])
+    expect(result).toMatchObject({ step5Status: 'paused', deletedPctCount: 3, deferredDeleteCount: 1 })
   })
 
   it('asks the WAL to retry explicit replay failures during the first run before proceeding', async () => {
