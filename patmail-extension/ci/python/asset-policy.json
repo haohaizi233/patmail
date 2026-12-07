@@ -7,9 +7,23 @@
     "bridge": "兼容转发/协议垫片，按注释逐项说明排除项",
     "tooling": "仓库工具脚本（质量工具/数据快照/统计），开发环境运行",
     "research": "一次性诊断与研究脚本，本机使用，不入产物",
-    "tests": "测试代码"
+    "tests": "测试代码",
+    "desktop": "Windows 桌面管理器，使用独立项目环境与质量门禁"
   },
   "rules": [
+    {
+      "pattern": "patmail-desktop-manager/**/*.py",
+      "category": "desktop",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": false
+      },
+      "reason": "桌面项目使用自己的 pyproject.toml 和 Windows 依赖。类型检查、覆盖率和依赖审计由根 CI 的 desktop-python-quality Job 执行；扩展的 stdlib-only AST 检查和 Bandit 基线限于原有扩展运行面。"
+    },
     {
       "pattern": "patmail-extension/scripts/download/bridge/*.py",
       "category": "production",
@@ -122,9 +136,14 @@
     "bridge": "stdlib-only",
     "tooling": "tooling-declared",
     "research": "tooling-declared",
-    "tests": "tests-stdlib"
+    "tests": "tests-stdlib",
+    "desktop": "desktop-project"
   },
   "dependencyPolicies": {
+    "desktop-project": {
+      "allowedThirdParty": {},
+      "reason": "桌面项目的依赖声明在 patmail-desktop-manager/pyproject.toml，Windows CI 安装并使用 pip-audit 扫描其独立环境。"
+    },
     "stdlib-only": {
       "allowedThirdParty": {},
       "reason": "生产桥接与启动器只依赖 Python 标准库；出现任何第三方 import 即失败。"

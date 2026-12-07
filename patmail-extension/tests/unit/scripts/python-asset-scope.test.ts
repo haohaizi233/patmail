@@ -189,6 +189,35 @@ describe('Python 资产纳管门禁（A01-A10 故障注入）', () => {
     }
   })
 
+  it('由桌面项目审计的文件不能使扩展第三方依赖被判为内部模块', () => {
+    const root = mkdtempSync(join(tmpdir(), 'patmail-assets-'))
+    try {
+      mkdirSync(join(root, 'desktop'))
+      writeFileSync(join(root, 'start.py'), 'import desktop_only\n')
+      writeFileSync(join(root, 'desktop', 'desktop_only.py'), 'import PySide6\n')
+      const base = makePolicy()
+      const policy = makePolicy({
+        rules: [
+          ...base.rules,
+          {
+            pattern: 'desktop/*.py',
+            category: 'desktop',
+            checks: { ruff: true, format: true, mypy: false, coverage: false, bandit: false, dependencyAudit: false },
+          },
+        ],
+        categoryDependencies: { ...base.categoryDependencies, desktop: 'desktop-project' },
+      })
+      const inventory = resolveInventory({ policy, files: ['start.py', 'desktop/desktop_only.py'] })
+      expect(inventory.violations).toEqual([])
+      const result = checkDependencies(inventory, root)
+      expect(result.analyzed).toBe(1)
+      expect(result.thirdParty).toEqual([{ file: 'start.py', module: 'desktop_only', policy: 'stdlib-only' }])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+
   it('A08 Bandit 范围漂移 fail-closed：清单与基线 productionFiles 单侧修改都会暴露', () => {
     const registered = ['start.py', 'patmail-extension/scripts/download/bridge/stream-download-bridge.py']
     expect(
