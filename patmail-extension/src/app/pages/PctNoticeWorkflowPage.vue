@@ -61,12 +61,15 @@ import {
   exportReplayUnimportedForSystem,
   mergeCpcAccounts,
   pctInternationalApplication,
+  PctSessionProbeUnavailable,
   readPctCaseCatalog,
   readPctCompletedImportIds,
+  readPctCompletedImportRows,
   runStep1ExportUnimportedUnion,
   runSystemParallelPipeline,
   searchPctImportCandidates,
   sendNoticeAction,
+  waitForRetry,
   type PctNoticeStepStatus,
   type Step1SystemExport,
   type Step1UnionResult,
@@ -102,6 +105,7 @@ const loadingInit = ref(false)
 const initError = ref('')
 
 const syncDownloadDateWithReplay = ref(true)
+const useCurrentAssayer = ref(false)
 const selectedAccountKeys = ref<string[]>([...DEFAULT_ACCOUNT_KEYS])
 const replayQueueWaitMinutes = ref<number>(PCT_REPLAY_QUEUE_WAIT_DEFAULT)
 const replayRetryLimit = ref(PCT_REPLAY_RETRY_LIMIT)
@@ -151,6 +155,7 @@ type PctBatch = {
   exports?: Partial<Record<CustomerMode, Step1SystemExport>>
   importEntries?: PctImportEntry[]
   importClaims?: PctImportClaim[]
+  completedReceiptKeys?: string[]
   partialReplayHolds?: Record<CustomerMode, PctReplayHold[]>
   importRound1Done?: boolean
   importReviewBlocked?: boolean
@@ -273,6 +278,8 @@ async function readSavedBatch(snap: DualSystemStatusSnapshot): Promise<PctBatch 
   }
   return { id: value.id, exportDispatched: value.exportDispatched, accounts: value.accounts,
     exports, importEntries: entries, importClaims: claims, importRound1Done: value.importRound1Done === true,
+    completedReceiptKeys: Array.isArray(value.completedReceiptKeys)
+      ? value.completedReceiptKeys.filter((key): key is string => typeof key === 'string') : undefined,
     partialReplayHolds: holds as PctBatch['partialReplayHolds'],
     importReviewBlocked: value.importReviewBlocked === true || value.importsCompleteWithHolds === true,
     deferredImports: isRecord(value.deferredImports) && typeof value.deferredImports.large === 'number' &&
@@ -299,6 +306,7 @@ function loadSavedParams(): void {
     if (typeof parsed.syncDownloadDateWithReplay === 'boolean') {
       syncDownloadDateWithReplay.value = parsed.syncDownloadDateWithReplay
     }
+    useCurrentAssayer.value = parsed.useCurrentAssayer === true
     if (parsed.replayQuery && typeof parsed.replayQuery === 'object') {
       Object.assign(replayQuery, parsed.replayQuery)
     }
@@ -306,7 +314,11 @@ function loadSavedParams(): void {
       Object.assign(downloadQuery, parsed.downloadQuery)
     }
     if (parsed.importQuery && typeof parsed.importQuery === 'object') {
-      Object.assign(importQuery, parsed.importQuery, { status: '0', assayer: '' })
+      const savedAssayer = isRecord(parsed.importQuery) && typeof parsed.importQuery.assayer === 'string'
+        ? parsed.importQuery.assayer.split(',').map(id => id.trim()).filter(Boolean) : []
+      Object.assign(importQuery, parsed.importQuery, {
+        status: '0', assayer: savedAssayer.every(isQueryGuid) ? savedAssayer.join(',') : ''
+      })
     }
   } catch { /* ignore */ }
 }
@@ -320,6 +332,7 @@ function saveParams(): void {
         replayQueueWaitMinutes: replayQueueWaitMinutes.value,
         replayRetryLimit: replayRetryLimit.value,
         syncDownloadDateWithReplay: syncDownloadDateWithReplay.value,
+        useCurrentAssayer: useCurrentAssayer.value,
         replayQuery: { ...replayQuery },
         downloadQuery: { ...downloadQuery },
         importQuery: { ...importQuery, status: '0' }
@@ -329,7 +342,7 @@ function saveParams(): void {
 }
 
 loadSavedParams()
-watch([selectedAccountKeys, syncDownloadDateWithReplay, replayQuery, downloadQuery, importQuery,
+watch([selectedAccountKeys, syncDownloadDateWithReplay, useCurrentAssayer, replayQuery, downloadQuery, importQuery,
   replayQueueWaitMinutes, replayRetryLimit], saveParams, { deep: true })
 
 watch(
@@ -338,6 +351,8 @@ watch(
     if (!synced) return
     downloadQuery.startTime = start
     downloadQuery.endTime = end
+    importQuery.post_date_s = start
+    importQuery.post_date_e = end
   },
   { immediate: true }
 )
@@ -667,11 +682,39 @@ const operatorMatches = computed(() => {
   const snap = dualStatus.value
   return Boolean(snap?.allReady && samePctNoticeOperator(snap.large, snap.sme))
 })
-const analystName = computed(() => {
+const analystTreeOptions = computed(() => {
   const snap = dualStatus.value
-  if (!snap || !operatorMatches.value) return ''
-  return snap.large.displayName || snap.sme.displayName || snap.large.loginName || snap.large.operatorId
+  const options = userTreeOptions.value
+  if (!snap || !operatorMatches.value || options.some(option => option.value === snap.large.operatorId)) return options
+  return [...options, { value: snap.large.operatorId,
+    label: snap.large.displayName || snap.large.loginName || '当前分析人' }]
 })
+const selectedAssayer = computed(() => useCurrentAssayer.value && operatorMatches.value
+  ? dualStatus.value?.large.operatorId ?? '' : importQuery.assayer)
+
+function selectAssayer(value: string): void {
+  const suggestedId = useCurrentAssayer.value ? dualStatus.value?.large.operatorId : undefined
+  importQuery.assayer = suggestedId
+    ? value.split(',').filter(id => id !== suggestedId).join(',')
+    : value
+  useCurrentAssayer.value = false
+}
+
+function resolveAssayers(snap: DualSystemStatusSnapshot): Record<CustomerMode, string> {
+  if (useCurrentAssayer.value) return { large: snap.large.operatorId, sme: snap.sme.operatorId }
+  const ids = [...new Set(importQuery.assayer.split(',').map(id => id.trim()).filter(Boolean))]
+  const mapped = ids.map(id => {
+    if (id === snap.large.operatorId) return snap.sme.operatorId
+    const source = largeInit.value?.users.find(node => node.id === id && node.selectable !== false)
+    const users = (smeInit.value?.users ?? []).filter(node => node.selectable !== false)
+    const name = source?.name.normalize('NFKC').trim()
+    const matches = name ? users.filter(node => node.name.normalize('NFKC').trim() === name) : []
+    const target = source && (matches.find(node => node.id === source.id) ?? (matches.length === 1 ? matches[0] : undefined))
+    if (!target) throw new Error(`无法在中小客户系统唯一匹配分析人员「${source?.name || '原选择'}」，请重新选择分析人员或清除筛选。`)
+    return target.id
+  })
+  return { large: ids.join(','), sme: mapped.join(',') }
+}
 const writeOpen = computed(() => Boolean(dualStatus.value?.writeSwitchOpen))
 const executionHint = computed(() => {
   if (starting.value || running.value) return ''
@@ -879,11 +922,17 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       smeImportNotice: adaptImportQueryForSystem(importQuery, largeInit.value, smeInit.value),
       largeRules: closeRules(largeInit.value), smeRules: closeRules(smeInit.value), exportDispatched: false
     }
-    if (batch.importNotice.assayer !== snap.large.operatorId || batch.smeImportNotice.assayer !== snap.sme.operatorId) {
+    const assayers = resolveAssayers(snap)
+    const linkedDates = syncDownloadDateWithReplay.value
+      ? { post_date_s: batch.replay.startTime, post_date_e: batch.replay.endTime }
+      : { post_date_s: batch.importNotice.post_date_s, post_date_e: batch.importNotice.post_date_e }
+    if (batch.importNotice.assayer !== assayers.large || batch.smeImportNotice.assayer !== assayers.sme ||
+        batch.importNotice.post_date_s !== linkedDates.post_date_s || batch.importNotice.post_date_e !== linkedDates.post_date_e ||
+        batch.smeImportNotice.post_date_s !== linkedDates.post_date_s || batch.smeImportNotice.post_date_e !== linkedDates.post_date_e) {
       batch = {
         ...batch,
-        importNotice: { ...batch.importNotice, assayer: snap.large.operatorId },
-        smeImportNotice: { ...batch.smeImportNotice, assayer: snap.sme.operatorId },
+        importNotice: { ...batch.importNotice, ...linkedDates, assayer: assayers.large },
+        smeImportNotice: { ...batch.smeImportNotice, ...linkedDates, assayer: assayers.sme },
         importRound1Done: false,
         importReviewBlocked: Boolean(previous)
       }
@@ -907,12 +956,13 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
   }
   const replayReview = SYSTEM_MODES.some(mode => batch.partialReplayHolds?.[mode].length)
     ? '将回查未确认的分析项，原站明确失败的记录由账本控制补跑。' : ''
+  const assayerLabel = useCurrentAssayer.value ? '仅查询当前分析人。' : batch.importNotice.assayer ? '按所选分析人员查询。' : '不限分析人。'
   const confirmed = await confirmDialog({
     title: restart ? '确认从步骤 1 重新办理 PCT 批次？'
       : resuming ? '确认续办上次 PCT 批次？' : '确认执行「pct官文下载上传」全流程？',
-    message: restart ? `将沿用 ${batch.accounts.length} 个收文账号，重新查询并导出清单，再从头核对各步骤。两端导入均按当前登录人查询。已确认的写入会跳过，待核验的写入先回查原站。${replayReview}`
-      : resuming ? `将沿用 ${batch.accounts.length} 个收文账号续办，两端导入均按当前登录人查询。已确认的写入会保留，待核验记录先回查原站。${replayReview}`
-      : `已勾选 ${batch.accounts.length} 个收文账号。两套清单核对齐备后，才会清理 PCT/ 和全量分析。两边分析完成后，再核对导入状态与归属，按核对结果执行两轮导入。`,
+    message: restart ? `将沿用 ${batch.accounts.length} 个收文账号，重新查询并导出清单，再从头核对各步骤。${assayerLabel}已确认的写入会跳过，待核验的写入先回查原站。${replayReview}`
+      : resuming ? `将沿用 ${batch.accounts.length} 个收文账号续办。${assayerLabel}已确认的写入会保留，待核验记录先回查原站。${replayReview}`
+      : `已勾选 ${batch.accounts.length} 个收文账号。${assayerLabel}两套清单核对齐备后，才会清理 PCT/ 和全量分析。两边分析完成后，再核对导入状态与归属，按核对结果执行两轮导入。`,
     confirmLabel: restart ? '重新办' : resuming ? '续办' : '开始执行',
     cancelLabel: '取消'
   })
@@ -937,24 +987,61 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
   const targets = { large: snap.large, sme: snap.sme }
   const replaySettings = { replayQueueWaitMinutes: replayQueueWaitMinutes.value, replayRetryLimit: replayRetryLimit.value }
   const completed = batch.partialReplayHolds || batch.deferredImports || batch.importReviewBlocked
-    ? [] : SYSTEM_MODES.filter(mode => batch.progress?.[mode].step6Status === 'done')
+    ? [] : SYSTEM_MODES.filter(mode => {
+      const saved = batch.progress?.[mode]
+      return saved?.step4Status === 'done' && saved.step5Status === 'done' && saved.step6Status === 'done' && !saved.deferredDeleteCount
+    })
   batch.importReviewBlocked = false
   for (const mode of SYSTEM_MODES) {
     const cached = batch.progress?.[mode]
     progress[mode].value = cached ? { ...cached, logs: savedLogs(cached.logs) } : createInitialSystemPipelineProgress(mode)
+    if (completed.includes(mode)) continue
+    progress[mode].value.step6Status = 'idle'
+    progress[mode].value.step6Detail = '等待双系统完成步骤 4、5。'
   }
 
   function assertActive(): void {
     if (activeRunId !== batch.id || signal.aborted) throw new Error('任务已被用户中止。')
   }
 
-  async function assertSameSessions(): Promise<void> {
-    const current = await checkDualEasySystems()
-    assertActive()
-    if (!current?.allReady || batchScope(current) !== scope || !current.writeSwitchOpen) {
-      throw new Error('EASY 会话或写开关已变化，核对和写入已暂停。')
+  let sessionVerification: Promise<void> | undefined
+  function assertSameSessions(): Promise<void> {
+    return sessionVerification ??= verifySessions().finally(() => { sessionVerification = undefined })
+  }
+
+  async function verifySessions(): Promise<void> {
+    let unavailable = '双系统'
+    for (const delay of [0, 0, 2_000]) {
+      if (delay) await waitForRetry(delay, signal)
+      assertActive()
+      const current = await checkDualEasySystems()
+      assertActive()
+      if (!current) {
+        unavailable = '双系统'
+        continue
+      }
+      if (!current.writeSwitchOpen) throw new Error('EASY 写开关已关闭，导入已暂停。')
+      const timedOut: string[] = []
+      for (const mode of SYSTEM_MODES) {
+        const name = mode === 'large' ? '大客户系统' : '中小客户系统'
+        const node = current[mode]
+        if (!node.ready && node.reason === 'unreachable') {
+          timedOut.push(name)
+          continue
+        }
+        if (!node.ready) throw new Error(`${name}会话未就绪，导入已暂停。 ${node.message}`)
+        const expected = targets[mode]
+        if (node.origin !== expected.origin || node.operatorId.toLowerCase() !== expected.operatorId.toLowerCase()) {
+          throw new Error(`${name}登录账号或站点已变化，导入已暂停。`)
+        }
+      }
+      if (!timedOut.length) {
+        if (!samePctNoticeOperator(current.large, current.sme)) throw new Error(PCT_SAME_OPERATOR_REQUIRED)
+        return
+      }
+      unavailable = timedOut.join('与')
     }
-    if (!samePctNoticeOperator(current.large, current.sme)) throw new Error(PCT_SAME_OPERATOR_REQUIRED)
+    throw new PctSessionProbeUnavailable(`EASY ${unavailable}会话核验暂未响应，已保留确认进度，续办会继续核验。`)
   }
 
   async function prepareChannel(mode: CustomerMode): Promise<void> {
@@ -1123,13 +1210,21 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
     await recoverPriorImportReceipts()
     const preparationFailures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode))))
     assertActive()
-    for (const mode of SYSTEM_MODES) {
-      if (completed.includes(mode)) continue
-      progress[mode].value.step6Status = 'paused'
-      progress[mode].value.step6Detail = '等待两套系统完成前置处理。'
+    const incompleteChannels = SYSTEM_MODES.filter(mode => {
+      const channel = progress[mode].value
+      return channel.step4Status !== 'done' || channel.step5Status !== 'done' && !replayHolds[mode].length
+    })
+    if (!preparationFailures.length && incompleteChannels.length) {
+      preparationFailures.push('双系统前置步骤尚未确认完成，导入未开始。请续办复核。')
     }
-    await saveBatchCheckpoint(scope, batch)
-    if (preparationFailures.length) throw new Error(preparationFailures.join(' '))
+    if (preparationFailures.length) {
+      for (const mode of SYSTEM_MODES) {
+        if (completed.includes(mode)) continue
+        progress[mode].value.step6Status = 'paused'
+        progress[mode].value.step6Detail = '前置步骤尚未完成，等待续办。'
+      }
+      throw new Error(preparationFailures.join(' '))
+    }
     for (const mode of SYSTEM_MODES) replayHolds[mode] = enrichReplayHolds(replayHolds[mode], auditRecords)
     const heldReplay = [...replayHolds.large, ...replayHolds.sme]
     batch.partialReplayHolds = heldReplay.length ? replayHolds : undefined
@@ -1140,10 +1235,11 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
 
     const rematchChecked = { large: new Set<string>(), sme: new Set<string>() }
     const caseCatalog = { large: new Map<string, Set<string>>(), sme: new Map<string, Set<string>>() }
-    async function runImportRound(round: 1 | 2): Promise<Record<CustomerMode, number>> {
+    async function runImportRound(round: 1 | 2): Promise<{ deferred: Record<CustomerMode, number>; unlocated: number }> {
       const reviewDetail = `正在复核第 ${round} 轮的双系统导入状态与案件归属。`
       for (const mode of SYSTEM_MODES) {
-        if (!completed.includes(mode) && progress[mode].value.step6Status !== 'done') {
+        if (!completed.includes(mode)) {
+          progress[mode].value.step6Status = 'running'
           progress[mode].value.step6Detail = reviewDetail
         }
       }
@@ -1166,8 +1262,11 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
         await recoverPriorImportReceipts(records)
         for (const mode of SYSTEM_MODES) replayHolds[mode] = enrichReplayHolds(replayHolds[mode], records)
         const current = narrowPctImportEntries(audit.entries, freshAudit.entries)
+        const currentKeys = new Set(current.map(entry => entry.key))
+        const receiptOnly = narrowPctImportEntries([...audit.entries, ...audit.receiptOnly],
+          [...freshAudit.entries, ...freshAudit.receiptOnly]).filter(entry => !currentKeys.has(entry.key))
         const checked = filterPctEntriesForReplayHolds(current, [...replayHolds.large, ...replayHolds.sme])
-        return { rows: { large: large.value.rows, sme: sme.value.rows }, current, checked }
+        return { rows: { large: large.value.rows, sme: sme.value.rows }, current, checked, receiptOnly }
       }
       let review = await reviewSites()
       const previouslyClaimed = new Set(batch.importClaims?.map(claim => claim.key))
@@ -1255,6 +1354,40 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
         large: matchPctImportRows(rows.large, current),
         sme: matchPctImportRows(rows.sme, current)
       }
+      const completedElsewhere = new Set(batch.completedReceiptKeys)
+      const receiptBlocked = new Set<string>()
+      const visible = new Set([...visibleTargets.large.keys(), ...visibleTargets.sme.keys()])
+      const knownConfirmed = new Set(batch.importClaims?.filter(claim => claim.confirmed).map(claim => claim.key))
+      const byApplication = new Map<string, PctImportEntry[]>()
+      for (const entry of [...current, ...review.receiptOnly]) {
+        if (knownConfirmed.has(entry.key) || completedElsewhere.has(entry.key)) continue
+        const app = pctImportApplication(entry)
+        if (!app) {
+          receiptBlocked.add(entry.key)
+          continue
+        }
+        const group = byApplication.get(app) ?? []
+        group.push(entry)
+        byApplication.set(app, group)
+      }
+      await Promise.all(SYSTEM_MODES.map(async mode => {
+        for (const [app, entries] of byApplication) {
+          assertActive()
+          try {
+            const completedRows = await readPctCompletedImportRows(bridges[mode], mode, app, signal)
+            for (const key of matchPctImportRows(completedRows, entries).keys()) completedElsewhere.add(key)
+          } catch {
+            assertActive()
+            for (const entry of entries) receiptBlocked.add(entry.key)
+          }
+        }
+      }))
+      if (byApplication.size) await assertSameSessions()
+      if (completedElsewhere.size) batch.completedReceiptKeys = [...completedElsewhere]
+      for (const key of completedElsewhere) receiptBlocked.delete(key)
+      if (completedElsewhere.size || receiptBlocked.size) {
+        step1Logs.value.push(`第 ${round} 轮已完成清单核验：双站已导入 ${completedElsewhere.size} 条，回执待核验 ${receiptBlocked.size} 条。`)
+      }
       const actionableTargets = {
         large: eligiblePctImportRows(rows.large, current),
         sme: eligiblePctImportRows(rows.sme, current)
@@ -1268,11 +1401,11 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       const eligible = choosePctImportOwners(checked, rows)
       const owners = new Map((batch.importEntries ?? []).map(entry => [entry.key, entry]))
       const claims = batch.importClaims ?? []
-      const confirmed = new Set(claims.filter(claim => claim.confirmed).map(claim => claim.key))
-      const assigned = eligible.filter(entry => !confirmed.has(entry.key) &&
+      const confirmed = new Set([...knownConfirmed, ...completedElsewhere])
+      const assigned = eligible.filter(entry => !confirmed.has(entry.key) && !receiptBlocked.has(entry.key) &&
         (!owners.has(entry.key) || owners.get(entry.key)?.systems[0] === entry.systems[0]))
       const assignedKeys = new Set(assigned.map(entry => entry.key))
-      if (claims.some(claim => !claim.confirmed && !assignedKeys.has(claim.key))) {
+      if (claims.some(claim => !claim.confirmed && !assignedKeys.has(claim.key) && !receiptBlocked.has(claim.key))) {
         throw new Error('上次导入仍有回执待核验，最新清单无法确认原目标。请在 EASY 核对该批回执后续办。')
       }
       for (const entry of assigned) owners.set(entry.key, entry)
@@ -1289,15 +1422,34 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       })
       step1Logs.value.push(`第 ${round} 轮导入前复核：${siteCounts.join('；')}。当前无唯一可写目标 ${held} 条${nonSystemCount ? `（另有 ${nonSystemCount} 条无我方文号的非本系统记录已跳过）` : ''}。`)
       await saveBatchCheckpoint(scope, batch)
-      const failures = settledFailures(await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode, assigned, round))))
+      const outcomes = await Promise.allSettled(SYSTEM_MODES.map(mode => runChannel(mode, assigned, round)))
       assertActive()
-      if (failures.length) throw new Error(failures.join(' '))
+      const failures = settledFailures(outcomes)
+      if (failures.length) {
+        for (const [index, mode] of SYSTEM_MODES.entries()) {
+          if (outcomes[index].status !== 'fulfilled' || completed.includes(mode)) continue
+          const peer = mode === 'large' ? '中小客户系统' : '大客户系统'
+          const channel = progress[mode].value
+          channel.step6Detail = channel.step6Detail.replace(/等待双系统复核。$/, '') +
+            ` 本轮已确认的导入进度已保存，等待${peer}完成第 ${round} 轮后汇总。`
+        }
+        throw new Error(failures.join(' '))
+      }
       const allClaims = batch.importClaims ?? []
-      const imported = new Set(allClaims.filter(claim => claim.confirmed).map(claim => claim.key))
+      const imported = new Set([...completedElsewhere, ...allClaims.filter(claim => claim.confirmed).map(claim => claim.key)])
       const unconfirmedFor = (mode: CustomerMode) => allClaims.filter(claim => !claim.confirmed && claim.mode === mode).map(claim => claim.key)
+      const unlocated = new Set([
+        ...current.filter(entry => pctImportApplication(entry) && !visible.has(entry.key)),
+        ...review.receiptOnly
+      ].map(entry => entry.key).filter(key => !imported.has(key))).size
+      const remaining = (mode: CustomerMode) => new Set([
+        ...[...actionableTargets[mode].keys(), ...unresolvedLinks(mode),
+          ...[...visibleTargets[mode].keys()].filter(key => receiptBlocked.has(key))].filter(key => !imported.has(key)),
+        ...unconfirmedFor(mode)
+      ]).size
       return {
-        large: new Set([...[...actionableTargets.large.keys(), ...unresolvedLinks('large')].filter(key => !imported.has(key)), ...unconfirmedFor('large')]).size,
-        sme: new Set([...[...actionableTargets.sme.keys(), ...unresolvedLinks('sme')].filter(key => !imported.has(key)), ...unconfirmedFor('sme')]).size
+        unlocated,
+        deferred: { large: remaining('large'), sme: remaining('sme') }
       }
     }
     if (!batch.importRound1Done) {
@@ -1305,15 +1457,17 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
       if (!heldReplay.length) batch.importRound1Done = true
       await saveBatchCheckpoint(scope, batch)
     }
-    const deferredImports = await runImportRound(2)
+    const { deferred: deferredImports, unlocated } = await runImportRound(2)
     batch.deferredImports = deferredImports.large || deferredImports.sme ? deferredImports : undefined
     const deferredDeletes = SYSTEM_MODES.some(mode => Boolean(progress[mode].value.deferredDeleteCount))
-    if (heldReplay.length || batch.deferredImports || deferredDeletes) {
+    if (heldReplay.length || batch.deferredImports || deferredDeletes || unlocated) {
       batch.importReviewBlocked = true
+      if (unlocated) step1Logs.value.push(`双站仍有 ${unlocated} 条官文未确认导入入口或完成回执，等待续办复核。`)
       for (const mode of SYSTEM_MODES) {
         if (completed.includes(mode)) continue
         const channel = progress[mode].value
-        if (deferredImports[mode] || replayHolds[mode].length || channel.deferredDeleteCount) channel.step6Status = 'paused'
+        if (deferredImports[mode] || replayHolds[mode].length || channel.deferredDeleteCount || unlocated) channel.step6Status = 'paused'
+        if (unlocated) channel.step6Detail += ` · 双站有 ${unlocated} 条本批官文未确认导入入口或完成回执`
         if (deferredImports[mode]) channel.step6Detail += ` · 尚有 ${deferredImports[mode]} 条待核验导入或案件关联`
         if (replayHolds[mode].length) channel.step6Detail += ` · 本系统有 ${replayHolds[mode].length} 条分析待复核`
       }
@@ -1332,7 +1486,8 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
     runError.value = error instanceof Error ? error.message : '工作流执行失败。'
     for (const mode of SYSTEM_MODES) {
       const channel = progress[mode].value
-      if (channel.step6Status === 'paused' && channel.step6Detail.startsWith('正在复核')) {
+      if (channel.step6Status === 'running' && channel.step6Detail.startsWith('正在复核')) {
+        channel.step6Status = 'paused'
         channel.step6Detail = '双系统导入复核未完成，等待续办。'
       }
     }
@@ -1484,7 +1639,7 @@ function abortExecution(): void {
           <h4>来文下载条件（用于步骤 4 删除 PCT/ 开头官文）</h4>
           <label class="page-check">
             <input v-model="syncDownloadDateWithReplay" type="checkbox" :disabled="running" />
-            <span>发文日期与「来文二次下载」同步</span>
+            <span>同步二次下载、待下载和导入来文的发文日期</span>
           </label>
         </div>
         <div class="form-grid">
@@ -1500,9 +1655,9 @@ function abortExecution(): void {
           <label class="field">
             <span>发文日期</span>
             <div class="date-pair">
-              <WDatePicker v-model="downloadQuery.startTime" :max="downloadQuery.endTime" placeholder="开始日期" />
+              <WDatePicker v-model="downloadQuery.startTime" :disabled="running || syncDownloadDateWithReplay" :max="downloadQuery.endTime" placeholder="开始日期" />
               <span>到</span>
-              <WDatePicker v-model="downloadQuery.endTime" :min="downloadQuery.startTime" placeholder="结束日期" />
+              <WDatePicker v-model="downloadQuery.endTime" :disabled="running || syncDownloadDateWithReplay" :min="downloadQuery.startTime" placeholder="结束日期" />
             </div>
           </label>
           <label class="field">
@@ -1520,6 +1675,10 @@ function abortExecution(): void {
     <section class="card params-card import-card" aria-labelledby="pct-import-heading">
       <div class="section-head import-head">
         <h3 id="pct-import-heading">「导入来文」查询条件（步骤 6 两轮导入）</h3>
+        <label class="page-check">
+          <input v-model="useCurrentAssayer" type="checkbox" :disabled="running" />
+          <span>仅查当前分析人</span>
+        </label>
         <span class="import-status">处理状态 <strong>未处理</strong></span>
       </div>
       <div class="import-group">
@@ -1547,9 +1706,9 @@ function abortExecution(): void {
           <label class="field">
             <span>官方发文日</span>
             <div class="date-pair">
-              <WDatePicker v-model="importQuery.post_date_s" :max="importQuery.post_date_e" placeholder="开始日期" />
+              <WDatePicker v-model="importQuery.post_date_s" :disabled="running || syncDownloadDateWithReplay" :max="importQuery.post_date_e" placeholder="开始日期" />
               <span>到</span>
-              <WDatePicker v-model="importQuery.post_date_e" :min="importQuery.post_date_s" placeholder="结束日期" />
+              <WDatePicker v-model="importQuery.post_date_e" :disabled="running || syncDownloadDateWithReplay" :min="importQuery.post_date_s" placeholder="结束日期" />
             </div>
           </label>
           <label class="field">
@@ -1667,7 +1826,14 @@ function abortExecution(): void {
           </label>
           <label class="field">
             <span>分析人员</span>
-            <input :value="analystName" type="text" aria-label="分析人员" placeholder="双端账号一致后自动填写" readonly />
+            <TreeOptionSelect
+              :model-value="selectedAssayer"
+              :options="analystTreeOptions"
+              :status="treeStatus(analystTreeOptions)"
+              :disabled="running || starting"
+              empty-text="暂无人员字典"
+              @update:model-value="selectAssayer"
+            />
           </label>
         </div>
       </div>
@@ -1770,7 +1936,7 @@ function abortExecution(): void {
           <h4>{{ prog.mode === 'large' ? '大客户系统' : '中小客户系统' }}</h4>
           <div class="step-row">
             <span>步骤 4 · 删除 PCT/ 待下载官文</span>
-            <span class="step-badge" :class="prog.step4Status">{{ statusBadgeLabel(prog.step4Status) }}</span>
+            <span class="step-badge" :class="prog.step4Status">{{ prog.step4Status === 'running' && prog.step5Status === 'done' ? '复查中' : statusBadgeLabel(prog.step4Status) }}</span>
             <small>{{ prog.step4Detail }}</small>
           </div>
           <div class="step-row">

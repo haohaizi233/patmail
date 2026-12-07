@@ -85,7 +85,7 @@ flowchart TD
   hasRows -->|无| step6
   analyze --> poll{"ProcessTzsListStatus 的回执"}
   poll -->|处理中且轮询有余量| poll
-  poll -->|完成| sync["每 50 条调用 GetReaplyTzsStatus 核验回执"]
+  poll -->|完成| sync["每 50 条调用 GetReaplyTzsStatus 核验回执<br/>大批次行状态未齐时继续只读回查"]
   poll -->|上限后原站仍在处理| background["记录原站已受理<br/>尝试回查，逐行结果可能仍在更新"]
   poll -->|业务失败或需要登录| stop["停止该系统的后续步骤"]
   sync & background --> more{"还有分析批次？"}
