@@ -1,6 +1,7 @@
 import type { PackagedWorkflow } from '../customer/mail-flow'
 import { inventorCustomers } from '../customer/pct-recipients'
 import { isQueryGuid } from '../query/query-validator'
+import type { ParameterBinding, WorkflowInputSpec } from './capabilities/types'
 import { PCT_CUSTOMER_VOLUME_TYPE_NAME, PCT_OUR_VOLUME_TYPE_NAME, resolvePctRuntime, type PctRuntimeConfig, type PctRuntimeInput } from './pct-config'
 import { isSkillId, skillById } from './skills'
 
@@ -20,6 +21,10 @@ export interface WorkflowStep {
   params: WorkflowParam[]
   /** 这一步用的是哪一项本领。 */
   skillId?: string
+  /** 开放能力契约标识与结构化数据绑定。 */
+  capabilityId?: string
+  capabilityVersion?: number
+  bindings?: Record<string, ParameterBinding>
 }
 
 export interface CustomWorkflowMetadata {
@@ -34,6 +39,9 @@ export interface WorkflowDefinition {
   label: string
   summary: string
   steps: WorkflowStep[]
+  /** 工作流级输入声明与共享变量。 */
+  inputs?: WorkflowInputSpec[]
+  variables?: Record<string, unknown>
   /** 系统自带的。页面上不能改，只能复制成副本。 */
   system?: boolean
 }
@@ -404,7 +412,20 @@ function cleanCustomStep(raw: unknown): WorkflowStep | null {
       ? stepFromSkill(raw.id, skill.id)
       : { id: raw.id, title: '补充说明', detail: '', params: [] }
   const merged = mergeStep(base, raw)
-  return skill ? { ...merged, skillId: skill.id } : { ...merged, skillId: undefined }
+  const capabilityId = typeof raw.capabilityId === 'string' && /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(raw.capabilityId)
+    ? raw.capabilityId
+    : undefined
+  const capabilityVersion = typeof raw.capabilityVersion === 'number' && Number.isSafeInteger(raw.capabilityVersion) && raw.capabilityVersion > 0
+    ? raw.capabilityVersion
+    : undefined
+  const bindings = isRecord(raw.bindings) ? (structuredClone(raw.bindings) as Record<string, ParameterBinding>) : undefined
+  return {
+    ...merged,
+    skillId: skill ? skill.id : undefined,
+    ...(capabilityId ? { capabilityId } : {}),
+    ...(capabilityVersion ? { capabilityVersion } : {}),
+    ...(bindings ? { bindings } : {}),
+  }
 }
 
 const STALE_YES = new Set(['有', '无', '是', '否'])
@@ -465,6 +486,8 @@ function parseExtraWorkflow(raw: unknown): WorkflowDefinition | null {
       customerNames: workflowMetadataList(raw.workspace.customerNames),
       aliases: workflowMetadataList(raw.workspace.aliases)
     } } : {}),
+    ...(Array.isArray(raw.inputs) ? { inputs: structuredClone(raw.inputs) as WorkflowInputSpec[] } : {}),
+    ...(isRecord(raw.variables) ? { variables: structuredClone(raw.variables) } : {}),
     label: clip(raw.label, 40) || raw.id,
     summary: clip(raw.summary, 400),
     system: false,
