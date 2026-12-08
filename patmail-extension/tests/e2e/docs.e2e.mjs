@@ -21,6 +21,10 @@ assert.deepEqual(
     '海牙新申请.md',
     '请款.md',
     '请求费用减缓.md',
+    '360转文自动化.md',
+    '货不对板筛查.md',
+    '吉利新建提案.md',
+    '招商官文转文.md',
   ].sort(),
 )
 const context = await launchExtensionContext(dist, { viewport: { width: 1440, height: 1000 } })
