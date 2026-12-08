@@ -24,6 +24,7 @@ const viewports = [
 const context = await chromium.launchPersistentContext('', {
   channel: 'chromium',
   headless: true,
+  ignoreDefaultArgs: ['--hide-scrollbars'],
   viewport: { width: 1920, height: 1080 },
   ...(process.env.OCEAN_RECORD_VIDEO === '1'
     ? { recordVideo: { dir: resultDir, size: { width: 1280, height: 720 } } }
@@ -75,12 +76,32 @@ try {
   const loadMs = Date.now() - t0
 
   // 1. Default quality is 'static' (0 WebGL init)
-  assert.equal(await page.locator('.sea-card').count(), 10)
+  assert.equal(await page.locator('.sea-card').count(), 14)
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-quality'), 'static')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-3d'), 'false')
   assert.equal(await page.locator('[data-testid="workflow-ocean-canvas"]').count(), 0)
   await page.screenshot({ path: path.join(shotsDir, 'after-static.png') })
+
+  // Live search must preserve the layout when the page stops needing a scrollbar.
+  await page.setViewportSize({ width: 1920, height: 820 })
+  const search = page.getByRole('searchbox', { name: '搜索工作流' })
+  const workspaceSize = () => page.locator('.workspace').evaluate(el => ({
+    width: el.clientWidth,
+    scrollable: el.scrollHeight > el.clientHeight
+  }))
+  const beforeSearch = await workspaceSize()
+  assert.equal(beforeSearch.scrollable, true)
+  await search.pressSequentially('pct')
+  assert.ok(await page.locator('.ocean-card').count() > 1)
+  await search.pressSequentially(' 官文')
+  assert.deepEqual(await page.locator('.ocean-card-title-row b').allTextContents(), ['PCT官文下载上传'])
+  assert.deepEqual(await workspaceSize(), { width: beforeSearch.width, scrollable: false })
+  await page.getByRole('button', { name: '清空搜索' }).click()
+  assert.equal(await page.locator('.sea-card').count(), 14)
+  assert.deepEqual(await workspaceSize(), beforeSearch)
+  await search.blur()
+  await page.setViewportSize({ width: 1920, height: 1080 })
 
   // The builder shares the selected ocean background and keeps the scene mounted.
   const scene = page.getByTestId('workflow-ocean-scene')
@@ -199,9 +220,12 @@ try {
 
   // Verify all 3D WebP icons loaded (naturalWidth > 0)
   await page.waitForFunction(() => {
-    const imgs = [...document.querySelectorAll('.ocean-icon-img')]
-    return imgs.length === 10 && imgs.every(img => img.complete && img.naturalWidth > 0)
-  }, { timeout: 10000 })
+    const cards = [...document.querySelectorAll('.sea-card')]
+    return cards.length > 0 && cards.every(card => {
+      const img = card.querySelector('.ocean-icon-img')
+      return img?.complete && img.naturalWidth > 0
+    })
+  }, null, { timeout: 10000 })
 
   // 2. Switch to 'balanced' -> verify WebGL 3D ready, sidebar hit-testable, diagnostics non-null
   await page.locator('[data-quality-option="balanced"]').click()
