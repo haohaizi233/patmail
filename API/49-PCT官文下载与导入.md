@@ -1,6 +1,6 @@
 # PCT 官文下载与导入
 
-本章记录 PatMail 的「PCT 官文下载上传」如何调用大客户与中小客户 EASY、如何识别成功回执，以及如何续办。接口行为以当前运行代码为依据。原站来文管理通用字段与动作另见 [来文管理接口](47-来文管理.md)。页面操作另见 [PCT 工作流使用说明](../patmail-extension/docs/workflows/pct官文下载上传.md)。
+本章记录 PatMail 的「PCT 官文下载上传」如何调用大客户与中小客户 EASY、如何识别成功回执，以及如何续办。接口行为以当前运行代码为依据。原站来文管理通用字段与动作另见 [来文管理接口](47-来文管理.md)。页面操作另见 [PCT 工作流使用说明](../patmail-extension/docs/workflows/PCT官文下载上传.md)。
 
 主要 Handler 为 `POST /AjaxServers/FilingApiAction.ashx` 和 `POST /AjaxServers/Notice.ashx`，页面为 `Forms/Patent/NoticeInfo.aspx`。HTTP 示例逐行展示表单字段，实际使用 `application/x-www-form-urlencoded; charset=UTF-8`；示例 ID 为虚构值。公共字段见 [00-通用约定.md](00-通用约定.md)。
 

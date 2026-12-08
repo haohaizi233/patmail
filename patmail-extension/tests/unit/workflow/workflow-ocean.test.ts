@@ -41,7 +41,7 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       hasGuide: flow => ['pct-reminder', 'pct-pengcheng', 'file-manage', 'filing-export'].includes(flow.id)
     })
 
-    expect(cards).toHaveLength(10)
+    expect(cards).toHaveLength(14)
     expect(cards.map(c => c.id)).toEqual([
       'pct-reminder',
       'pct-pengcheng',
@@ -52,15 +52,23 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       'jihua',
       'billing',
       'pctNotice',
-      'feeReduce'
+      'feeReduce',
+      'mismatchCheck',
+      'geelyProposal',
+      'cmbTransfer',
+      'qihu360Transfer'
     ])
     expect(cards[0]).toMatchObject({ icon: 'pct-bell', tone: 'rose', canUse: true, canCopy: true, canRemove: false })
     expect(cards[2]).toMatchObject({ icon: 'file-folder', tone: 'peach', canUse: false, canGuide: true, canCopy: true, canRemove: false })
     expect(cards[4]).toMatchObject({ id: custom.id, icon: 'custom-crystal', tone: 'prism', canUse: false, canCopy: true, canRemove: true })
     expect(cards[9]).toMatchObject({ icon: 'fee-shield', tone: 'sakura', canUse: true, canGuide: true, canCopy: false, canRemove: false })
+    expect(cards[10]).toMatchObject({ icon: 'file-folder', tone: 'glacier', canUse: true, canGuide: true, canCopy: false, canRemove: false })
+    expect(cards[11]).toMatchObject({ icon: 'file-folder', tone: 'peach', canUse: true, canGuide: true, canCopy: false, canRemove: false })
+    expect(cards[12]).toMatchObject({ icon: 'file-folder', tone: 'rose', canUse: true, canGuide: true, canCopy: false, canRemove: false })
+    expect(cards[13]).toMatchObject({ icon: 'file-folder', tone: 'sky', canUse: true, canGuide: true, canCopy: false, canRemove: false })
 
     const stats = buildWorkflowOceanStats(cards)
-    expect(stats).toEqual({ total: 10, systemAndTool: 9, custom: 1 })
+    expect(stats).toEqual({ total: 14, systemAndTool: 13, custom: 1 })
   })
 
   it('resolves ocean theme mode strictly per workflow screen', () => {
@@ -72,6 +80,10 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
     expect(oceanModeForScreen('billing')).toBe('workbench')
     expect(oceanModeForScreen('pctNotice')).toBe('workbench')
     expect(oceanModeForScreen('feeReduce')).toBe('workbench')
+    expect(oceanModeForScreen('mismatchCheck')).toBe('workbench')
+    expect(oceanModeForScreen('geelyProposal')).toBe('workbench')
+    expect(oceanModeForScreen('cmbTransfer')).toBe('workbench')
+    expect(oceanModeForScreen('qihu360Transfer')).toBe('workbench')
   })
 
   it('tracks and disposes all 3D crystal model resources cleanly', () => {
@@ -204,7 +216,7 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       app.mount(host)
       await nextTick()
 
-      expect(host.querySelectorAll('.sea-card')).toHaveLength(10)
+      expect(host.querySelectorAll('.sea-card')).toHaveLength(14)
       expect(host.querySelector('.ocean-atmosphere')?.getAttribute('aria-hidden')).toBe('true')
       expect(host.querySelectorAll('button button')).toHaveLength(0)
       expect(host.querySelector('.workflow-ocean')?.getAttribute('data-ocean-quality')).toBe('static')

@@ -14,7 +14,7 @@ assert.deepEqual(
     'PCT提醒.md',
     'PCT鹏城专案.md',
     'README.md',
-    'pct官文下载上传.md',
+    'PCT官文下载上传.md',
     '文件管理.md',
     '递交管理-已完成导出.md',
     '季华实验室-文件导入.md',
@@ -227,7 +227,7 @@ try {
     await docs.getByRole('heading', { name: '工作流索引', exact: true }).waitFor()
   }
   for (const [file, heading] of [
-    ['pct官文下载上传.md', 'pct官文下载上传'],
+    ['PCT官文下载上传.md', 'PCT官文下载上传'],
     ['请求费用减缓.md', '请求费用减缓'],
   ]) {
     await docs.getByRole('link', { name: file, exact: true }).click()

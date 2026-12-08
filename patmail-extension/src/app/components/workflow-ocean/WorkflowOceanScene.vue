@@ -116,7 +116,9 @@ function handleRetry3D(): void {
         :fallback-reason="mergedFallbackReason"
         @update:quality="handleSelectQuality"
         @retry3d="handleRetry3D"
-      />
+      >
+        <template #search><slot name="search" /></template>
+      </WorkflowOceanHero>
       <div class="ocean-grid-wrap">
         <section class="sea ocean-grid" aria-label="工作流列表">
           <slot />

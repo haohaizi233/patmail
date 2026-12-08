@@ -959,7 +959,7 @@ async function runFullWorkflow(restart: boolean): Promise<void> {
   const assayerLabel = useCurrentAssayer.value ? '仅查询当前分析人。' : batch.importNotice.assayer ? '按所选分析人员查询。' : '不限分析人。'
   const confirmed = await confirmDialog({
     title: restart ? '确认从步骤 1 重新办理 PCT 批次？'
-      : resuming ? '确认续办上次 PCT 批次？' : '确认执行「pct官文下载上传」全流程？',
+      : resuming ? '确认续办上次 PCT 批次？' : '确认执行「PCT官文下载上传」全流程？',
     message: restart ? `将沿用 ${batch.accounts.length} 个收文账号，重新查询并导出清单，再从头核对各步骤。${assayerLabel}已确认的写入会跳过，待核验的写入先回查原站。${replayReview}`
       : resuming ? `将沿用 ${batch.accounts.length} 个收文账号续办。${assayerLabel}已确认的写入会保留，待核验记录先回查原站。${replayReview}`
       : `已勾选 ${batch.accounts.length} 个收文账号。${assayerLabel}两套清单核对齐备后，才会清理 PCT/ 和全量分析。两边分析完成后，再核对导入状态与归属，按核对结果执行两轮导入。`,

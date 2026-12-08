@@ -154,7 +154,7 @@ img { max-width: 100%; }
 .mode-switch button:disabled { cursor: wait; opacity: .7; }
 .mode-switch button:focus-visible { outline: none; box-shadow: 0 0 0 2px #ffd6e8; }
 .float-entry { border: 0; background: transparent; color: #e45b92; font-weight: 700; display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; margin-top: auto; }
-.workspace { flex: 1; min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 8px 18px 16px 4px; }
+.workspace { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: auto; overscroll-behavior: contain; will-change: scroll-position; display: flex; flex-direction: column; padding: 8px 18px 16px 4px; }
 .workspace-body { flex: 1 0 auto; }
 .site-foot { display: flex; justify-content: space-between; gap: 16px; flex: none; color: #9aa6bd; font-size: 12px; padding: 18px 6px 2px; }
 
@@ -651,5 +651,8 @@ button.home-tool-btn:disabled { opacity: .5; cursor: not-allowed; }
   padding: 0 !important;
   border: 0 !important;
   overflow: hidden !important;
+  contain: strict !important;
+  clip-path: inset(100%) !important;
+  transform: translate3d(-200vw, 0, 0) !important;
   pointer-events: none !important;
 }

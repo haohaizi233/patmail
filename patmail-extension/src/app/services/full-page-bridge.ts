@@ -38,26 +38,60 @@ function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number 
         : submitWait || downloadWait || noticeLongTask || searchWait || (slow ? 70_000 : 30_000)
 }
 
+const ABORTED_SENTINEL = Symbol('aborted')
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | typeof ABORTED_SENTINEL> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(ABORTED_SENTINEL)
+  return new Promise<T | typeof ABORTED_SENTINEL>((resolve, reject) => {
+    const onAbort = (): void => resolve(ABORTED_SENTINEL)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    )
+  })
+}
+
 function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBridge {
   const bridge: MessageBridge = {
     async request(message, signal): Promise<ContentResponse> {
+      if (signal?.aborted) {
+        return { type: MessageType.Error, payload: { message: '请求已取消。' } }
+      }
       if (!workflowId && (message.type === MessageType.DiscardDownload || message.type === MessageType.PauseDownload)) {
-        const response = await sendToBackground(message)
-        return response?.type === MessageType.DiscardDownloadResult || response?.type === MessageType.PauseDownloadResult || response?.type === MessageType.Error
-          ? response : { type: MessageType.Error, payload: { message: '本机下载任务没有响应。' } }
+        const raced = await raceWithSignal(sendToBackground(message), signal)
+        if (raced === ABORTED_SENTINEL) {
+          return { type: MessageType.Error, payload: { message: '请求已取消。' } }
+        }
+        return raced?.type === MessageType.DiscardDownloadResult || raced?.type === MessageType.PauseDownloadResult || raced?.type === MessageType.Error
+          ? raced : { type: MessageType.Error, payload: { message: '本机下载任务没有响应。' } }
       }
       if (message.type === MessageType.DownloadFiles && message.payload.progressId && !message.payload.detached) {
         return waitForDownloadJob(message.payload.progressId, () => bridge.request({
           ...message, payload: { ...message.payload, detached: true }
         }), signal)
       }
-      const response = await sendToBackground(
-        {
-          type: MessageType.Workspace,
-          payload: { action: 'forward', message, ...(targetMode ? { targetMode } : {}), ...(workflowId ? { workflowId } : {}) }
-        },
-        forwardTimeoutMs(message, workflowId)
+      const raced = await raceWithSignal(
+        sendToBackground(
+          {
+            type: MessageType.Workspace,
+            payload: { action: 'forward', message, ...(targetMode ? { targetMode } : {}), ...(workflowId ? { workflowId } : {}) }
+          },
+          forwardTimeoutMs(message, workflowId)
+        ),
+        signal
       )
+      if (raced === ABORTED_SENTINEL) {
+        return { type: MessageType.Error, payload: { message: '请求已取消。' } }
+      }
+      const response = raced
       const feeSubmit = message.type === MessageType.SubmitFeeReduceFiling
       if (response?.type === MessageType.Error) return feeSubmit
         ? { ...response, payload: { ...response.payload, feeBatchPause: 'verify' } } : response
