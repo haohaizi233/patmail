@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-chrome108/
 __pycache__/
 *.pyc
 # 本地对照用的参考克隆，不纳入本仓库

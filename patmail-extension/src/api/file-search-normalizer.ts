@@ -16,6 +16,7 @@ const OPTIONAL_FIELDS = {
   app_no: 'applicationNo',
   apply_type: 'applicationType',
   customer_name: 'customerName',
+  case_status: 'caseStatus',
   ctrl_proc_name: 'ctrlProc',
   upload_time: 'uploadTime',
   post_date: 'officialPostDate'
