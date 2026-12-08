@@ -1,5 +1,15 @@
 export type DragPhase = 'idle' | 'armed' | 'dragging' | 'settling' | 'cancelled'
 
+export type SortInteractionMode =
+  | 'idle'
+  | 'pointer-armed'
+  | 'pointer-dragging'
+  | 'pointer-settling'
+  | 'pointer-reverting'
+  | 'keyboard-sorting'
+
+export type SortTransactionSource = 'pointer' | 'keyboard' | 'button' | 'edge'
+
 export interface Point2D {
   x: number
   y: number
@@ -91,4 +101,15 @@ export interface AnchorMoveOp {
   movedId: string
   previousNeighborId: string | null
   nextNeighborId: string | null
+}
+
+export interface SortTransaction {
+  operationId: string
+  sessionId: number
+  groupId: string
+  activeId: string
+  initialOrder: string[]
+  targetOrder: string[]
+  anchor: AnchorMoveOp | null
+  source: SortTransactionSource
 }

@@ -30,16 +30,22 @@ export function useGridReorderAnimation(container: Ref<HTMLElement | null>) {
     releaseHint = null
   }
 
-  function clearRunningStyles(): void {
-    for (const item of running) {
+  function restoreItems(items: readonly ActiveAnim[], cancelAnimations: boolean): void {
+    for (const item of items) {
       item.el.style.zIndex = item.prevZIndex
       item.el.style.willChange = item.prevWillChange
-      try {
-        item.animation.cancel()
-      } catch {
-        /* ignore */
+      if (cancelAnimations) {
+        try {
+          item.animation.cancel()
+        } catch {
+          /* ignore */
+        }
       }
     }
+  }
+
+  function clearRunningStyles(): void {
+    restoreItems(running, true)
     running = []
   }
 
@@ -70,98 +76,94 @@ export function useGridReorderAnimation(container: Ref<HTMLElement | null>) {
       return
     }
 
-    // Suppress hover hints during programmatic swap and capture live mid-flight coordinates.
-    clearSuppression()
-    releaseHint = acquireHintSuppression(root)
-    const firstRects = measureRects(root)
-
-    // Cancel prior animations cleanly AFTER reading live visual coordinates so redirection
-    // starts smoothly from the current interpolated position.
-    clearRunningStyles()
-
-    await applyOrder()
-    await nextTick()
-    if (token !== animToken) return
-
-    if (prefersReducedMotion()) {
+    const localRunning: ActiveAnim[] = []
+    try {
+      // Suppress hover hints during programmatic swap and capture live mid-flight coordinates.
       clearSuppression()
-      isReorderAnimating.value = false
-      return
-    }
+      releaseHint = acquireHintSuppression(root)
+      const firstRects = measureRects(root)
 
-    const lastRects = measureRects(root)
-    const nextRunning: ActiveAnim[] = []
-    const settledPromises: Array<Promise<unknown>> = []
+      // Cancel prior animations cleanly AFTER reading live visual coordinates so redirection
+      // starts smoothly from the current interpolated position.
+      clearRunningStyles()
 
-    for (const el of root.querySelectorAll<HTMLElement>('[data-drag-id]')) {
-      const id = el.dataset.dragId
-      if (!id || typeof el.animate !== 'function') continue
-      const first = firstRects.get(id)
-      const last = lastRects.get(id)
-      if (!first || !last) continue
-      const dx = first.left - last.left
-      const dy = first.top - last.top
-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue
+      await applyOrder()
+      await nextTick()
+      if (token !== animToken) return
 
-      const isActive = id === request.activeId
-      const isCrossRow =
-        Math.abs(dy) > Math.max(24, last.height * 0.45) &&
-        Math.abs(dx) > Math.max(24, last.width * 0.45)
-      const duration = isCrossRow || request.reason === 'edge' ? 320 : 260
+      if (prefersReducedMotion()) {
+        return
+      }
 
-      const prevZIndex = el.style.zIndex
-      const prevWillChange = el.style.willChange
-      el.style.willChange = 'transform'
-      if (isActive) el.style.zIndex = '10'
+      const lastRects = measureRects(root)
+      const settledPromises: Array<Promise<unknown>> = []
 
-      const keyframes: Keyframe[] = isActive
-        ? [
-            { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)` },
-            {
-              transform: `translate3d(${dx * 0.45}px, ${dy * 0.45 - (isCrossRow ? 10 : 4)}px, 0) scale(1.022)`,
-              offset: 0.48,
-            },
-            { transform: 'translate3d(0px, 0px, 0) scale(1)' },
-          ]
-        : isCrossRow
+      for (const el of root.querySelectorAll<HTMLElement>('[data-drag-id]')) {
+        const id = el.dataset.dragId
+        if (!id || typeof el.animate !== 'function') continue
+        const first = firstRects.get(id)
+        const last = lastRects.get(id)
+        if (!first || !last) continue
+        const dx = first.left - last.left
+        const dy = first.top - last.top
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue
+
+        const isActive = id === request.activeId
+        const isCrossRow =
+          Math.abs(dy) > Math.max(24, last.height * 0.45) &&
+          Math.abs(dx) > Math.max(24, last.width * 0.45)
+        const duration = isCrossRow || request.reason === 'edge' ? 320 : 260
+
+        const prevZIndex = el.style.zIndex
+        const prevWillChange = el.style.willChange
+        el.style.willChange = 'transform'
+        if (isActive) el.style.zIndex = '10'
+
+        const keyframes: Keyframe[] = isActive
           ? [
-              { transform: `translate3d(${dx}px, ${dy}px, 0)` },
-              { transform: `translate3d(${dx * 0.5}px, ${dy * 0.5 + 8}px, 0)`, offset: 0.5 },
-              { transform: 'translate3d(0px, 0px, 0)' },
+              { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)` },
+              {
+                transform: `translate3d(${dx * 0.45}px, ${dy * 0.45 - (isCrossRow ? 10 : 4)}px, 0) scale(1.022)`,
+                offset: 0.48,
+              },
+              { transform: 'translate3d(0px, 0px, 0) scale(1)' },
             ]
-          : [
-              { transform: `translate3d(${dx}px, ${dy}px, 0)` },
-              { transform: 'translate3d(0px, 0px, 0)' },
-            ]
+          : isCrossRow
+            ? [
+                { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                { transform: `translate3d(${dx * 0.5}px, ${dy * 0.5 + 8}px, 0)`, offset: 0.5 },
+                { transform: 'translate3d(0px, 0px, 0)' },
+              ]
+            : [
+                { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+                { transform: 'translate3d(0px, 0px, 0)' },
+              ]
 
-      const animation = el.animate(keyframes, {
-        duration,
-        easing: 'cubic-bezier(0.2, 0.75, 0.2, 1)',
-        fill: 'none',
-      })
-      nextRunning.push({ el, animation, prevZIndex, prevWillChange })
-      settledPromises.push(animation.finished.catch(() => undefined))
+        const animation = el.animate(keyframes, {
+          duration,
+          easing: 'cubic-bezier(0.2, 0.75, 0.2, 1)',
+          fill: 'none',
+        })
+        localRunning.push({ el, animation, prevZIndex, prevWillChange })
+        settledPromises.push(animation.finished.catch(() => undefined))
+      }
+
+      if (!localRunning.length) {
+        return
+      }
+
+      running = localRunning
+      isReorderAnimating.value = true
+
+      await Promise.allSettled(settledPromises)
+    } finally {
+      restoreItems(localRunning, token !== animToken)
+      if (token === animToken) {
+        running = []
+        clearSuppression()
+        isReorderAnimating.value = false
+      }
     }
-
-    if (!nextRunning.length) {
-      clearSuppression()
-      isReorderAnimating.value = false
-      return
-    }
-
-    running = nextRunning
-    isReorderAnimating.value = true
-
-    await Promise.all(settledPromises)
-    if (token !== animToken) return
-
-    for (const item of nextRunning) {
-      item.el.style.zIndex = item.prevZIndex
-      item.el.style.willChange = item.prevWillChange
-    }
-    running = []
-    clearSuppression()
-    isReorderAnimating.value = false
   }
 
   onBeforeUnmount(cancelReorderAnimation)

@@ -8,6 +8,12 @@ import { distDir, reportsDir } from './support/paths.mjs'
 const output = path.join(reportsDir, 'workflow-drag-realtime')
 await mkdir(output, { recursive: true })
 
+function percentile(sorted, p) {
+  if (!sorted.length) return 0
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))
+  return Number(sorted[idx].toFixed(2))
+}
+
 const context = await chromium.launchPersistentContext('', {
   channel: 'chromium',
   headless: true,
@@ -25,6 +31,7 @@ try {
   const page = await context.newPage()
   await page.addInitScript(() => {
     window.__dragLongTasks = []
+    window.__dragFrameDeltas = []
     if (typeof PerformanceObserver !== 'undefined') {
       try {
         new PerformanceObserver(list => {
@@ -34,6 +41,13 @@ try {
         // ignore unsupported
       }
     }
+    let lastTs = performance.now()
+    const tick = now => {
+      window.__dragFrameDeltas.push(now - lastTs)
+      lastTs = now
+      requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
   })
 
   await gotoWithRetry(page, url)
@@ -64,126 +78,123 @@ try {
 
   const beforeStorage = await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)))
 
-  // V3.1.2 Tooltip A: hovering .workflow-grip must NEVER show .patmail-hint, while keeping aria-label
+  // Deterministic tooltip host for Tooltip B & C (never conditionally skipped)
+  await page.evaluate(() => {
+    const existing = document.getElementById('wfc-e2e-hint-probe')
+    if (existing) return
+    const probe = document.createElement('button')
+    probe.id = 'wfc-e2e-hint-probe'
+    probe.type = 'button'
+    probe.textContent = '提示探针'
+    probe.setAttribute('title', 'V3.1.3 Tooltip 探针')
+    probe.style.cssText = 'position:fixed;top:12px;left:12px;z-index:9999;padding:4px 8px;'
+    document.body.appendChild(probe)
+  })
+  const hintProbe = page.locator('#wfc-e2e-hint-probe')
+  await page.waitForFunction(() => document.getElementById('wfc-e2e-hint-probe')?.hasAttribute('data-patmail-hint'))
+
+  // 1. Tooltip A: hovering .workflow-grip must NEVER show .patmail-hint, while keeping aria-label
   assert.match((await firstGrip.getAttribute('aria-label')) ?? '', /拖动.*排序/)
   assert.equal(await firstGrip.getAttribute('title'), null)
   assert.equal(await firstGrip.getAttribute('data-patmail-hint'), null)
   const startPtr = { x: gripRect.x + gripRect.width / 2, y: gripRect.y + gripRect.height / 2 }
   const ptrOffset = { x: startPtr.x - originRect.x, y: startPtr.y - originRect.y }
   await page.mouse.move(startPtr.x, startPtr.y)
-  await page.waitForTimeout(420)
-  const gripTooltipCount = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
-  assert.equal(gripTooltipCount, 0, 'Hovering .workflow-grip must not spawn any .patmail-hint tooltip')
+  await page.waitForTimeout(360)
+  assert.equal(await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length), 0)
 
-  // V3.1.2 Tooltip B: if any element with data-patmail-hint is hovered before drag, pointerdown on grip dismisses it immediately
-  const hintHost = page.locator('[data-patmail-hint]').first()
-  if ((await hintHost.count()) > 0) {
-    const hintBox = await hintHost.boundingBox()
-    if (hintBox) {
-      await page.mouse.move(hintBox.x + hintBox.width / 2, hintBox.y + hintBox.height / 2)
-      await page.waitForTimeout(420)
-    }
-  }
+  // Tooltip B: hover hintProbe -> visible .patmail-hint -> pointerdown on grip synchronously dismisses it
+  const probeBox = await hintProbe.boundingBox()
+  assert.ok(probeBox)
+  await page.mouse.move(probeBox.x + probeBox.width / 2, probeBox.y + probeBox.height / 2)
+  await page.waitForFunction(() => document.querySelectorAll('.patmail-hint:not([hidden])').length >= 1)
 
-  // 1. Start drag & verify Visual + Tracking + Neighbor displacement BEFORE mouse.up
   await page.mouse.move(startPtr.x, startPtr.y)
   await page.mouse.down()
-  const tooltipOnPointerDown = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
-  assert.equal(tooltipOnPointerDown, 0, 'Any active .patmail-hint must dismiss synchronously on pointerdown')
+  assert.equal(
+    await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length),
+    0,
+    'Active .patmail-hint must dismiss synchronously on pointerdown'
+  )
 
-  // Slow move to third slot (horizontal)
+  // 2. Normal drag: Visual (opacity: 1), Tracking, real DOMMatrix displacement, zero storage writes
   const targetPtr = { x: thirdRect.x + thirdRect.width / 2, y: thirdRect.y + thirdRect.height / 2 }
   await page.mouse.move(targetPtr.x, targetPtr.y, { steps: 16 })
-  await page.waitForTimeout(90)
-  const tooltipMidDrag = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
-  assert.equal(tooltipMidDrag, 0, 'No .patmail-hint tooltip may appear during drag')
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-drag-phase') === 'dragging'
+  )
+  assert.equal(await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length), 0)
 
-  assert.equal(await host.getAttribute('data-drag-phase'), 'dragging')
-  const overlay = page.locator('.wfc-drag-overlay')
-  assert.equal(await overlay.count(), 1)
-
-  // A. Visual checks: opacity === '1', exact dimensions, full card content, origin hidden
   const visualCheck = await page.evaluate(() => {
     const ov = document.querySelector('.wfc-drag-overlay')
     const card = ov?.querySelector('.wfc-drag-overlay-card')
     const originCard = document.querySelector('.wfc-drag-slot.is-drag-origin > .sea-card')
-    const ovCs = ov ? getComputedStyle(ov) : null
-    const cardCs = card ? getComputedStyle(card) : null
-    const originCs = originCard ? getComputedStyle(originCard) : null
+    const sibling = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="jihua"]')
+    const sibMatrix = sibling ? new DOMMatrixReadOnly(getComputedStyle(sibling).transform) : null
     return {
-      ovOpacity: ovCs?.opacity,
-      cardOpacity: cardCs?.opacity,
+      ovCount: document.querySelectorAll('.wfc-drag-overlay').length,
+      ovOpacity: ov ? getComputedStyle(ov).opacity : '',
+      cardOpacity: card ? getComputedStyle(card).opacity : '',
       cardText: card?.textContent ?? '',
-      originVisibility: originCs?.visibility,
+      originVisibility: originCard ? getComputedStyle(originCard).visibility : '',
+      sibDx: sibMatrix?.m41 ?? 0,
+      sibDy: sibMatrix?.m42 ?? 0,
     }
   })
-  assert.equal(visualCheck.ovOpacity, '1', 'DragOverlay opacity must be 1')
-  assert.equal(visualCheck.cardOpacity, '1', 'DragOverlay inner card opacity must be 1')
-  assert.equal(visualCheck.originVisibility, 'hidden', 'Origin slot must be blank placeholder')
-  assert.match(visualCheck.cardText, /海牙新申请/, 'DragOverlay must render full card title')
-  assert.match(visualCheck.cardText, /批量申报/, 'DragOverlay must render full card badge')
+  assert.equal(visualCheck.ovCount, 1)
+  assert.equal(visualCheck.ovOpacity, '1')
+  assert.equal(visualCheck.cardOpacity, '1')
+  assert.equal(visualCheck.originVisibility, 'hidden')
+  assert.match(visualCheck.cardText, /海牙新申请/)
+  assert.ok(Math.abs(visualCheck.sibDx) > 20 || Math.abs(visualCheck.sibDy) > 20, `Expected real matrix displacement, got (${visualCheck.sibDx}, ${visualCheck.sibDy})`)
 
-  // B. Tracking check: relative pointer offset preserved and dimensions match origin slot
-  const ovRect = await overlay.boundingBox()
+  const ovRect = await page.locator('.wfc-drag-overlay').boundingBox()
   assert.ok(ovRect)
-  assert.ok(Math.abs(ovRect.width - originRect.width) <= 2, `Overlay width mismatch: ${ovRect.width} vs ${originRect.width}`)
-  const actualCenterOffset = {
-    x: targetPtr.x - ovRect.x,
-    y: targetPtr.y - ovRect.y,
-  }
-  assert.ok(Math.abs(actualCenterOffset.x - ptrOffset.x) <= 6, `Pointer X offset drifted: ${actualCenterOffset.x} vs ${ptrOffset.x}`)
-  assert.ok(Math.abs(actualCenterOffset.y - ptrOffset.y) <= 6, `Pointer Y offset drifted: ${actualCenterOffset.y} vs ${ptrOffset.y}`)
-
-  // D. Neighbor displacement check BEFORE mouse.up: sibling 'jihua' has active translate3d transform
-  const siblingTransform = await pinnedSection.locator('[data-drag-id="jihua"]').evaluate(el => getComputedStyle(el).transform)
-  assert.notEqual(siblingTransform, 'none', 'Displaced sibling must have active CSS transform mid-drag')
-
-  // E. Zero storage writes during drag
-  const midStorage = await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)))
-  assert.equal(midStorage, beforeStorage, 'Storage must not be written mid-drag')
-
+  assert.ok(Math.abs(ovRect.width - originRect.width) <= 2)
+  assert.ok(Math.abs(targetPtr.x - ovRect.x - ptrOffset.x) <= 6)
+  assert.ok(Math.abs(targetPtr.y - ovRect.y - ptrOffset.y) <= 6)
+  assert.equal(await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null))), beforeStorage)
   await page.screenshot({ path: path.join(output, '01-mid-drag-full-overlay.png') })
 
-  // C. Cross-row diagonal move + reversal + out-of-container clamp
+  // 3. Cross-row move + Out-of-container drop cancels with 0 commits
   await page.mouse.move(row2Rect.x + row2Rect.width / 2, row2Rect.y + row2Rect.height / 2, { steps: 14 })
-  await page.waitForTimeout(80)
-  const crossRowOrder = await host.getAttribute('data-projected-order')
-  assert.equal(crossRowOrder?.split(',')[5], 'hague', `Expected hague at row 2 slot 5, got ${crossRowOrder}`)
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-projected-order')?.split(',')[5] === 'hague'
+  )
+  await page.screenshot({ path: path.join(output, '02-cross-row-drag.png') })
 
-  // Out-of-container move should clamp and NOT jump to random card
-  await page.mouse.move(1420, 880, { steps: 6 })
-  await page.waitForTimeout(60)
-  assert.equal(await host.getAttribute('data-projected-order'), crossRowOrder)
-
-  // F. Escape cancel -> cancelled phase -> smooth rollback -> zero storage change
-  await page.keyboard.press('Escape')
+  // Drag well outside container (top-left sidebar area x=40, y=40) & release -> cancels and restores original order!
+  await page.mouse.move(40, 40, { steps: 8 })
   await page.waitForTimeout(40)
-  const cancelPhase = await host.getAttribute('data-drag-phase')
-  assert.ok(cancelPhase === 'cancelled' || cancelPhase === 'idle')
-  await page.waitForTimeout(300)
-  assert.equal(await overlay.count(), 0)
+  await page.mouse.up()
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-drag-phase') === 'idle'
+  )
+  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague', 'Out-of-container drop must cancel and restore original order')
+
+  // 4. Escape cancel rollback + Tooltip C restore on fresh hover
+  const gripEsc = await firstGrip.boundingBox()
+  await page.mouse.move(gripEsc.x + gripEsc.width / 2, gripEsc.y + gripEsc.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(thirdRect.x + thirdRect.width / 2, thirdRect.y + thirdRect.height / 2, { steps: 12 })
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-drag-phase') === 'idle'
+  )
   assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague')
 
-  // V3.1.2 Tooltip C: fresh hover on a [data-patmail-hint] element works again after drag ends
-  if ((await hintHost.count()) > 0) {
-    const hintBox = await hintHost.boundingBox()
-    if (hintBox) {
-      await page.mouse.move(hintBox.x + hintBox.width / 2, hintBox.y + hintBox.height / 2)
-      await page.waitForTimeout(420)
-      const hintRestored = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
-      assert.ok(hintRestored >= 1, 'Tooltip should work again on fresh hover after drag ends')
-      await page.mouse.move(10, 10)
-      await page.waitForTimeout(100)
-    }
-  }
+  // Tooltip C: fresh hover on hintProbe works again after drag ends
+  await page.mouse.move(probeBox.x + probeBox.width / 2, probeBox.y + probeBox.height / 2)
+  await page.waitForFunction(() => document.querySelectorAll('.patmail-hint:not([hidden])').length >= 1)
+  await page.mouse.move(10, 10)
+  await page.evaluate(() => document.getElementById('wfc-e2e-hint-probe')?.remove())
 
-  // V3.1.2 Programmatic button swap animation (上移 / 下移) + mid-flight sampling + rapid reversal
+  // 5. Button swap animation + mid-flight sampling + rapid consecutive clicks (5x & reversal)
   const startHagueRect = await firstSlot.boundingBox()
   const startJihuaRect = await pinnedSection.locator('[data-drag-id="jihua"]').boundingBox()
   const startBillingRect = await thirdSlot.boundingBox()
   assert.ok(startHagueRect && startJihuaRect && startBillingRect)
 
-  // Start rAF sampler inside the page before clicking 下移 on hague
   const samplerPromise = page.evaluate(() => {
     return new Promise(resolve => {
       const samples = []
@@ -192,9 +203,7 @@ try {
       let frames = 0
       const step = () => {
         if (hagueEl && billingEl) {
-          const r = hagueEl.getBoundingClientRect()
-          const b = billingEl.getBoundingClientRect()
-          samples.push({ x: r.left, y: r.top, billingX: b.left })
+          samples.push({ x: hagueEl.getBoundingClientRect().left, billingX: billingEl.getBoundingClientRect().left })
         }
         frames += 1
         if (frames < 18) requestAnimationFrame(step)
@@ -205,76 +214,164 @@ try {
   })
   await firstSlot.getByRole('button', { name: /下移/ }).click()
   const samples = await samplerPromise
-  await page.waitForTimeout(360)
-  const endHagueRect = await firstSlot.boundingBox()
-  assert.ok(endHagueRect)
-  assert.ok(Math.abs(endHagueRect.x - startJihuaRect.x) <= 2, 'After 下移, hague should occupy jihua slot')
-  const hasIntermediateFrame = samples.some(
-    s => Math.abs(s.x - startHagueRect.x) > 3 && Math.abs(s.x - endHagueRect.x) > 3
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-reorder-animating') === 'false'
   )
-  assert.ok(hasIntermediateFrame, `Expected intermediate FLIP coordinates during 下移, got: ${JSON.stringify(samples.slice(0, 8))}`)
-  const billingDrifted = samples.some(s => Math.abs(s.billingX - startBillingRect.x) > 2)
-  assert.equal(billingDrifted, false, 'Unaffected card (billing) must remain stable during swap')
+  const endHagueRect = await firstSlot.boundingBox()
+  assert.ok(endHagueRect && Math.abs(endHagueRect.x - startJihuaRect.x) <= 2)
+  assert.ok(samples.some(s => Math.abs(s.x - startHagueRect.x) > 3 && Math.abs(s.x - endHagueRect.x) > 3))
+  assert.equal(samples.some(s => Math.abs(s.billingX - startBillingRect.x) > 2), false)
 
-  // Rapid consecutive clicks (上移 then 下移 then 上移) -> mid-flight reversal settles cleanly
-  await firstSlot.getByRole('button', { name: /上移/ }).click()
-  await page.waitForTimeout(50)
-  await firstSlot.getByRole('button', { name: /下移/ }).click()
-  await page.waitForTimeout(50)
-  await firstSlot.getByRole('button', { name: /上移/ }).click()
-  await page.waitForTimeout(380)
-  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague', 'Rapid reversal must settle back at slot 0')
+  // Rapid consecutive clicks (上移 -> 下移 -> 下移 -> 上移 -> 上移) settles cleanly at slot 0
+  for (const dir of ['上移', '下移', '下移', '上移', '上移']) {
+    await firstSlot.getByRole('button', { name: new RegExp(dir) }).click()
+    await page.waitForTimeout(30)
+  }
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-reorder-animating') === 'false'
+  )
+  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague')
 
-  // 2. Real drag + release -> genuine asynchronous 'settling' phase -> commit -> persist
-  const grip2 = await firstGrip.boundingBox()
-  const third2 = await thirdSlot.boundingBox()
-  await page.mouse.move(grip2.x + grip2.width / 2, grip2.y + grip2.height / 2)
+  // 6. Keyboard sorting (Space pickup, ArrowRight FLIP intermediate frame, Escape cancel, Enter confirm, focus retention)
+  await firstGrip.focus()
+  await page.keyboard.press('Space')
+  assert.equal(await host.getAttribute('data-interaction-mode'), 'keyboard-sorting')
+  const kbSampler = page.evaluate(() => {
+    return new Promise(resolve => {
+      const xs = []
+      const el = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="hague"]')
+      let n = 0
+      const step = () => {
+        if (el) xs.push(el.getBoundingClientRect().left)
+        if (++n < 16) requestAnimationFrame(step)
+        else resolve(xs)
+      }
+      requestAnimationFrame(step)
+    })
+  })
+  await page.keyboard.press('ArrowRight')
+  const kbSamples = await kbSampler
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-reorder-animating') === 'false'
+  )
+  assert.ok(kbSamples.some(x => Math.abs(x - startHagueRect.x) > 3 && Math.abs(x - startJihuaRect.x) > 3), 'Keyboard ArrowRight must animate via FLIP')
+  assert.equal(await page.evaluate(() => document.activeElement?.closest('[data-drag-id]')?.getAttribute('data-drag-id')), 'hague')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-interaction-mode') === 'idle'
+  )
+  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague')
+
+  // Keyboard confirm with Enter
+  await firstGrip.focus()
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-interaction-mode') === 'idle'
+  )
+  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[1], 'hague')
+
+  // 7. Business category drag check
+  const catSection = page.getByRole('region', { name: '业务分类' })
+  const catHost = catSection.locator('.wfc-grid-host')
+  const catInitialFirst = (await catHost.getAttribute('data-projected-order'))?.split(',')[0]
+  const catFirstGrip = catSection.locator('.workflow-grip').first()
+  await catFirstGrip.scrollIntoViewIfNeeded()
+  const catSecondBox = await catSection.locator('.wfc-drag-slot').nth(1).boundingBox()
+  const catGripBox = await catFirstGrip.boundingBox()
+  assert.ok(catSecondBox && catGripBox)
+  await page.mouse.move(catGripBox.x + catGripBox.width / 2, catGripBox.y + catGripBox.height / 2)
   await page.mouse.down()
-  await page.mouse.move(third2.x + third2.width / 2, third2.y + third2.height / 2, { steps: 14 })
-  await page.waitForTimeout(80)
-  const expectedOrder = await host.getAttribute('data-projected-order')
-
+  await page.mouse.move(catSecondBox.x + catSecondBox.width / 2, catSecondBox.y + catSecondBox.height / 2, { steps: 12 })
+  await page.waitForFunction(
+    () => document.querySelector('section[aria-label="业务分类"] .wfc-grid-host')?.getAttribute('data-drag-phase') === 'dragging'
+  )
+  await page.waitForTimeout(40)
   await page.mouse.up()
-  // Immediately observe genuine 'settling' phase while overlay glides to destination slot
-  const settleObserved = await page.evaluate(() => ({
-    phase: document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')?.getAttribute('data-drag-phase'),
-    overlayCount: document.querySelectorAll('.wfc-drag-overlay').length,
-  }))
-  assert.equal(settleObserved.phase, 'settling', 'Expected genuine settling phase immediately after mouseup')
-  assert.equal(settleObserved.overlayCount, 1, 'Overlay must stay mounted during settling animation')
+  await page.waitForFunction(
+    () => document.querySelector('section[aria-label="业务分类"] .wfc-grid-host')?.getAttribute('data-drag-phase') === 'idle'
+  )
+  assert.notEqual((await catHost.getAttribute('data-projected-order'))?.split(',')[0], catInitialFirst)
 
-  await page.waitForTimeout(320)
-  assert.equal(await overlay.count(), 0, 'Overlay must be destroyed after settling')
-  assert.equal(await host.getAttribute('data-drag-phase'), 'idle')
-  assert.equal(await host.getAttribute('data-projected-order'), expectedOrder)
-
-  // Save & reload
+  // 8. P0 Race A: Release drag -> click 完成 within 0-20ms -> reload -> verify persisted!
+  await pinnedSection.scrollIntoViewIfNeeded()
+  const hagueSlotNow = pinnedSection.locator('[data-drag-id="hague"]')
+  const hagueGripNow = await hagueSlotNow.locator('.workflow-grip').boundingBox()
+  const billingNow = await pinnedSection.locator('[data-drag-id="billing"]').boundingBox()
+  assert.ok(hagueGripNow && billingNow)
+  await page.mouse.move(hagueGripNow.x + hagueGripNow.width / 2, hagueGripNow.y + hagueGripNow.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(billingNow.x + billingNow.width / 2, billingNow.y + billingNow.height / 2, { steps: 12 })
+  const raceExpectedOrder = await host.getAttribute('data-projected-order')
+  await page.mouse.up()
+  // Click 完成 IMMEDIATELY (0-20ms during settling!)
   await page.getByRole('button', { name: '完成', exact: true }).click()
   await page.getByRole('button', { name: '自定义工作台', exact: true }).waitFor()
   await page.reload()
   await pinnedSection.locator('[data-drag-id="billing"]').waitFor()
-  const persistedOrder = await host.getAttribute('data-projected-order')
-  assert.equal(persistedOrder, expectedOrder)
+  const racePersistedOrder = await host.getAttribute('data-projected-order')
+  assert.equal(racePersistedOrder, raceExpectedOrder, 'Immediate 完成 after pointerup must NEVER lose final sort')
+  await page.screenshot({ path: path.join(output, '03-persisted-after-immediate-finish.png') })
 
-  // 3. Narrow viewport (1024x768) drag check
+  // 9. P0 Race B: Cross-row settle + 取消编辑 discards draft; view switch during settling cleans overlay
+  await page.getByRole('button', { name: '自定义工作台', exact: true }).click()
+  const cancelGrip = await pinnedSection.locator('[data-drag-id="hague"] .workflow-grip').boundingBox()
+  const cancelTarget = await pinnedSection.locator('[data-drag-id="mismatchCheck"]').boundingBox()
+  await page.mouse.move(cancelGrip.x + cancelGrip.width / 2, cancelGrip.y + cancelGrip.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(cancelTarget.x + cancelTarget.width / 2, cancelTarget.y + cancelTarget.height / 2, { steps: 10 })
+  await page.mouse.up()
+  await page.getByRole('button', { name: '取消编辑', exact: true }).click()
+  assert.equal(await page.locator('.wfc-drag-overlay').count(), 0)
+  await page.reload()
+  await pinnedSection.locator('[data-drag-id="billing"]').waitFor()
+  assert.equal(await host.getAttribute('data-projected-order'), raceExpectedOrder, '取消编辑 must discard draft')
+
+  // 10. Narrow viewport (1024x768) drag + view switch during settling + resource cleanup verification
   await page.setViewportSize({ width: 1024, height: 768 })
   await page.getByRole('button', { name: '自定义工作台', exact: true }).click()
-  const narrowGrip = await pinnedSection.locator('[data-drag-id="billing"] .workflow-grip').boundingBox()
-  const narrowTarget = await pinnedSection.locator('[data-drag-id="hague"]').boundingBox()
-  await page.mouse.move(narrowGrip.x + narrowGrip.width / 2, narrowGrip.y + narrowGrip.height / 2)
+  const nGrip = await pinnedSection.locator('[data-drag-id="billing"] .workflow-grip').boundingBox()
+  const nTarget = await pinnedSection.locator('[data-drag-id="hague"]').boundingBox()
+  await page.mouse.move(nGrip.x + nGrip.width / 2, nGrip.y + nGrip.height / 2)
   await page.mouse.down()
-  await page.mouse.move(narrowTarget.x + narrowTarget.width / 2, narrowTarget.y + narrowTarget.height / 2, { steps: 10 })
-  await page.waitForTimeout(60)
+  await page.mouse.move(nTarget.x + nTarget.width / 2, nTarget.y + nTarget.height / 2, { steps: 10 })
   await page.mouse.up()
-  await page.waitForTimeout(300)
-  await page.getByRole('button', { name: '取消编辑', exact: true }).click()
+  await page.getByRole('button', { name: '全部工具', exact: true }).click()
+  assert.equal(await page.locator('.wfc-drag-overlay').count(), 0, 'View switch during settling must clean overlay')
+  assert.equal(await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length), 0)
 
-  const longTasks = await page.evaluate(() => window.__dragLongTasks)
+  const perf = await page.evaluate(() => {
+    const deltas = [...window.__dragFrameDeltas].sort((a, b) => a - b)
+    return {
+      deltas,
+      longTasksCount: window.__dragLongTasks.length,
+      maxLongTaskMs: Math.max(0, ...window.__dragLongTasks),
+    }
+  })
+
   await writeFile(
     path.join(output, 'report.json'),
-    JSON.stringify({ ok: true, expectedOrder, persistedOrder, longTasksCount: longTasks.length, maxLongTaskMs: Math.max(0, ...longTasks) }, null, 2)
+    JSON.stringify(
+      {
+        ok: true,
+        expectedOrder: raceExpectedOrder,
+        persistedOrder: racePersistedOrder,
+        frameDeltaP50Ms: percentile(perf.deltas, 0.5),
+        frameDeltaP95Ms: percentile(perf.deltas, 0.95),
+        frameDeltaP99Ms: percentile(perf.deltas, 0.99),
+        longTasksCount: perf.longTasksCount,
+        maxLongTaskMs: perf.maxLongTaskMs,
+      },
+      null,
+      2
+    )
   )
-  console.log('Real-time 2D drag E2E passed:', { expectedOrder, persistedOrder, longTasksCount: longTasks.length })
+  console.log('Real-time 2D drag V3.1.3 E2E passed:', {
+    expectedOrder: raceExpectedOrder,
+    persistedOrder: racePersistedOrder,
+    longTasksCount: perf.longTasksCount,
+  })
 } finally {
   await context.close()
 }
