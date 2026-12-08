@@ -30,41 +30,68 @@
   display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
   max-width: 100%;
-  padding: 4px 12px 4px 5px;
+  min-height: 40px;
+  padding: 4px 16px 4px 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.62);
-  border: 1px solid rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(10px);
-  box-shadow: 0 4px 14px rgba(130, 88, 173, 0.08);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.84), rgba(252, 239, 250, 0.74));
+  border: 1.5px solid rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 6px 18px rgba(130, 88, 173, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+.workflow-category-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(217, 134, 184, 0.55);
+  background: linear-gradient(135deg, #fff5fa, #f6eaff);
+  color: #5b2e78;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(173, 102, 168, 0.14);
+  transition: transform .16s cubic-bezier(.34, 1.56, .64, 1), background .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+.workflow-category-back:hover {
+  transform: translateY(-1px);
+  border-color: rgba(196, 104, 166, 0.78);
+  background: linear-gradient(135deg, #ffeaf5, #eeddff);
+  box-shadow: 0 4px 12px rgba(173, 102, 168, 0.22);
+}
+.workflow-category-back:focus-visible {
+  outline: 2px solid #774aaa;
+  outline-offset: 2px;
 }
 .workflow-category-bar h2 {
   margin: 0;
   white-space: nowrap;
   flex-shrink: 0;
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 700;
   color: var(--ocean-text);
 }
 .workflow-crumb-sep {
-  font-size: 12px;
+  font-size: 14px;
+  font-weight: 600;
   flex-shrink: 0;
-  color: rgba(117, 91, 138, 0.5);
-}
-.workflow-button-sm {
-  min-height: 24px !important;
-  padding: 2px 10px !important;
-  font-size: 12px !important;
-  white-space: nowrap;
-  flex-shrink: 0;
+  color: rgba(130, 88, 173, 0.42);
 }
 .workflow-category-bar .workflow-count-pill {
   flex-shrink: 0;
+  padding: 3px 10px;
+  font-size: 12px;
 }
 .workflow-inline-desc {
-  font-size: 12px;
-  color: var(--ocean-muted, #6a567b);
+  font-size: 13px;
+  color: #5b486e;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -356,7 +356,12 @@ watch(ready, value => {
   <WorkflowOceanScene :active="active" :building="building" :stats="stats">
     <template #heading-extra>
       <div v-if="activeCategory" class="workflow-category-bar">
-        <button type="button" class="workflow-button workflow-button-sm" @click="navigate('workspace')">← 返回工作台</button>
+        <button type="button" class="workflow-category-back" @click="navigate('workspace')">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>返回工作台</span>
+        </button>
         <span class="workflow-crumb-sep" aria-hidden="true">/</span>
         <h2>{{ activeCategory.name }}</h2>
         <span class="workflow-count-pill">{{ registry.byCategory(activeCategory.id).length }} 项</span>
