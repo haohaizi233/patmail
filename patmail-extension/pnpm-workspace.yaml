@@ -3,6 +3,8 @@ packages:
 
 allowBuilds:
   esbuild: true
+  # pdfjs-dist 的可选依赖 canvas 需要原生编译且本仓库不使用；显式拒绝避免 pnpm 12 的 ERR_PNPM_IGNORED_BUILDS。
+  canvas: false
 
 # 安全审计（pnpm audit --prod --audit-level high）漏洞修复：
 # dompurify >=3.4.17（GHSA-mrv2-3pqr-j5jr 等）、source-map-js >=1.2.2（GHSA-68fv-2mgg-jv7q）、
