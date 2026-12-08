@@ -12,6 +12,7 @@ import type { WorkflowOceanHeroStats } from './workflow-ocean.types'
 
 const props = defineProps<{
   active: boolean
+  building?: boolean
   stats: WorkflowOceanHeroStats
 }>()
 
@@ -105,10 +106,10 @@ function handleRetry3D(): void {
       :class="{ 'is-ready': canShowCanvas }"
     />
     <WorkflowOceanAtmosphere :active="renderingActive" />
-    <div v-if="$slots.builder" class="ocean-builder-content">
+    <div v-if="building" class="ocean-builder-content">
       <slot name="builder" />
     </div>
-    <template v-else>
+    <div v-show="!building">
       <WorkflowOceanHero
         :stats="stats"
         :quality="quality"
@@ -120,10 +121,8 @@ function handleRetry3D(): void {
         <template #search><slot name="search" /></template>
       </WorkflowOceanHero>
       <div class="ocean-grid-wrap">
-        <section class="sea ocean-grid" aria-label="工作流列表">
-          <slot />
-        </section>
+        <slot />
       </div>
-    </template>
+    </div>
   </div>
 </template>

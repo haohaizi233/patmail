@@ -41,6 +41,6 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
   feeReduce: { categoryId: 'patent-application', operationType: 'hybrid', platforms: ['EASY'], aliases: ['费减'], applicableRoles: ['国内流程专员'], inputs: ['我方文号'], outputs: ['费减递交'] },
   mismatchCheck: { categoryId: 'quality-inspection', operationType: 'readonly', platforms: ['EASY'], applicableRoles: ['国内流程专员'], inputs: ['申请附件'], outputs: ['异常清单'] },
   geelyProposal: { categoryId: 'proposal-management', operationType: 'readonly', customerIds: ['geely'], platforms: ['EASY'], applicableRoles: ['客户专案人员'], inputs: ['委托邮件'], outputs: ['建案核对清单'] },
-  cmbTransfer: { categoryId: 'official-transfer', operationType: 'unknown', customerIds: ['cmb'], platforms: ['EASY'], aliases: ['招行', '招商'], patentTypes: ['CPC'], applicableRoles: ['国内流程专员', '客户专案人员'], inputs: ['CPC 官文'], outputs: ['转文计划'] },
+  cmbTransfer: { categoryId: 'official-transfer', operationType: 'readonly', customerIds: ['cmb'], platforms: ['EASY'], aliases: ['招行', '招商'], patentTypes: ['CPC'], applicableRoles: ['国内流程专员', '客户专案人员'], inputs: ['CPC 官文'], outputs: ['转文计划'] },
   qihu360Transfer: { categoryId: 'official-transfer', operationType: 'hybrid', customerIds: ['qihu360'], platforms: ['EASY', 'IPMS'], aliases: ['360', '奇虎'], tags: ['跨平台协同'], patentTypes: ['CPC'], applicableRoles: ['国内流程专员', '客户专案人员'], inputs: ['CPC 官文'], outputs: ['转文计划', '提交回执'] }
 }
