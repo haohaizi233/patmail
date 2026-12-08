@@ -1,0 +1,35 @@
+{
+  "format": "patmail.workspace-template",
+  "schemaVersion": 1,
+  "template": {
+    "id": "tpl-customer-jihua",
+    "name": "季华实验室专案工作台",
+    "description": "聚焦季华实验室文件导入与协同工作的快照模板",
+    "domain": "客户平台协同",
+    "applicableRoles": ["客户专案人员"],
+    "customerIds": ["jihua"],
+    "tags": ["文件上传", "季华实验室"],
+    "icon": "jihua-flask",
+    "tone": "lavender",
+    "source": "custom",
+    "mode": "snapshot",
+    "version": 1,
+    "schemaVersion": 1,
+    "readonly": false,
+    "layout": {
+      "preferredLandingView": "workspace",
+      "categoryOrder": ["customer-collaboration", "quality-inspection"],
+      "hiddenCategoryIds": [],
+      "workflowOrderByCategory": {
+        "customer-collaboration": ["jihua"]
+      },
+      "flatWorkflowOrder": ["jihua"],
+      "pinnedWorkflowIds": ["jihua"],
+      "favoriteWorkflowIds": ["jihua"],
+      "favoriteOrder": ["jihua"],
+      "hiddenWorkflowIds": [],
+      "showRecent": false,
+      "showRecommendations": false
+    }
+  }
+}

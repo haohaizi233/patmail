@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import type { WorkflowRecord, WorkflowSearchResult } from '../../../workflow/registry/types'
@@ -40,7 +40,7 @@ const pageOffset = computed(() => page.value * effectivePageSize.value)
 const baseVisibleRecords = computed(() => props.records.slice(pageOffset.value, pageOffset.value + effectivePageSize.value))
 const recordMap = computed(() => new Map(props.records.map(r => [r.metadata.id, r])))
 
-const drag = useRealtimeGridDrag({
+const drag = reactive(useRealtimeGridDrag({
   groupId: props.groupId,
   container: gridHost,
   getOrder: () => baseVisibleRecords.value.map(r => r.metadata.id),
@@ -54,7 +54,7 @@ const drag = useRealtimeGridDrag({
     ]
     emit('commitOrder', movedId, nextFull, anchor)
   },
-})
+}))
 
 const visibleOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
 const visibleRecords = computed(() =>
@@ -63,7 +63,7 @@ const visibleRecords = computed(() =>
     return rec ? [rec] : []
   })
 )
-const activeOverlayRecord = computed(() => (drag.activeId.value ? recordMap.value.get(drag.activeId.value) ?? null : null))
+const activeOverlayRecord = computed(() => (drag.activeId ? recordMap.value.get(drag.activeId) ?? null : null))
 
 watch(pageCount, count => {
   page.value = Math.min(page.value, Math.max(0, count - 1))
@@ -99,11 +99,11 @@ function moveEdge(id: string, target: 'start' | 'end'): void {
   <div
     ref="gridHost"
     class="wfc-grid-host"
-    :data-drag-phase="drag.phase.value"
+    :data-drag-phase="drag.phase"
     :data-projected-order="visibleOrderIds.join(',')"
   >
-    <span class="wfc-sr-only" aria-live="polite">{{ drag.liveAnnouncement.value }}</span>
-    <TransitionGroup tag="div" name="wfc-reorder" class="sea ocean-grid" :data-workflow-result-total="records.length">
+    <span class="wfc-sr-only" aria-live="polite">{{ drag.liveAnnouncement }}</span>
+    <TransitionGroup tag="div" name="wfc-reorder" :css="Boolean(sortable)" class="sea ocean-grid" :data-workflow-result-total="records.length">
       <WorkflowOceanCard
         v-for="(workflow, index) in visibleRecords"
         :key="workflow.metadata.id"
@@ -111,7 +111,7 @@ function moveEdge(id: string, target: 'start' | 'end'): void {
         :card="workflow.card"
         :class="{
           'workflow-card-selected': selected === workflow.metadata.id,
-          'is-drag-placeholder': drag.phase.value === 'dragging' && drag.activeId.value === workflow.metadata.id,
+          'is-drag-placeholder': drag.phase === 'dragging' && drag.activeId === workflow.metadata.id,
         }"
         :management-only="editing"
         @open="cardAction(workflow, 'open')"
@@ -187,10 +187,10 @@ function moveEdge(id: string, target: 'start' | 'end'): void {
 
     <Teleport to="body">
       <div
-        v-if="drag.phase.value === 'dragging' && activeOverlayRecord"
+        v-if="drag.phase === 'dragging' && activeOverlayRecord"
         class="wfc-drag-overlay sea-card"
         :data-tone="activeOverlayRecord.card.tone"
-        :style="drag.overlayStyle.value"
+        :style="drag.overlayStyle"
         aria-hidden="true"
       >
         <div class="wfc-drag-overlay-head">

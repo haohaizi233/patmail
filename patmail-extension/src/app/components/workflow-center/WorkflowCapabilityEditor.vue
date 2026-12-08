@@ -159,6 +159,17 @@ async function runWorkflow(): Promise<void> {
         progress.value = p
       },
     })
+  } catch (err) {
+    runResult.value = {
+      runId: `run-err-${Date.now()}`,
+      workflowId: props.workflow.id,
+      ok: false,
+      cancelled: false,
+      error: err instanceof Error ? err.message : String(err),
+      stepSnapshots: [],
+      artifacts: [],
+      finalOutput: null,
+    }
   } finally {
     running.value = false
     controller = null

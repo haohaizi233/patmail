@@ -27,6 +27,7 @@ try {
 
   // Create a custom workflow and compose Scenario A via UI
   await page.getByTestId('workflow-ocean-add-card').click()
+  await page.locator('.skill-bubble').first().click()
   await page.getByPlaceholder('我的工作流').fill('场景A-查询去重导出')
   await page.getByRole('button', { name: '放进我的工作流', exact: true }).click()
   await page.getByRole('button', { name: '套用场景A：查询过滤去重导出 Excel', exact: true }).waitFor()
@@ -38,12 +39,13 @@ try {
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByRole('tab', { name: '开始使用', exact: true }).click()
   await page.getByRole('button', { name: '立即运行工作流', exact: true }).click()
-  await page.locator('[data-run-ok="true"]').waitFor()
+  await page.locator('[data-run-ok]').waitFor()
+  assert.equal(await page.locator('[data-run-ok]').getAttribute('data-run-ok'), 'true', await page.locator('[data-run-ok]').innerText())
   assert.match(await page.locator('[data-run-ok="true"]').innerText(), /workflow-query-export\.xlsx/)
   await page.screenshot({ path: path.join(output, '01-scenario-a-run.png') })
 
   // Switch back to steps, apply Scenario B, save & execute
-  await page.getByRole('tab', { name: '流程步骤', exact: true }).click()
+  await page.getByRole('tab', { name: '步骤流程', exact: true }).click()
   await page.getByRole('button', { name: '套用场景B：文件解析与文号核对', exact: true }).click()
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByRole('tab', { name: '开始使用', exact: true }).click()

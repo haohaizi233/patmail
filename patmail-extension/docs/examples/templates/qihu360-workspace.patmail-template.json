@@ -1,0 +1,49 @@
+{
+  "format": "patmail.workspace-template",
+  "schemaVersion": 1,
+  "template": {
+    "id": "tpl-customer-qihu360",
+    "name": "360 专案工作台",
+    "description": "面向 360 知识产权业务的动态工作台模板",
+    "domain": "官文转文",
+    "applicableRoles": ["客户专案人员", "国内流程专员"],
+    "customerIds": ["qihu360"],
+    "tags": ["官文转文", "客户专案", "奇虎360"],
+    "icon": "pct-layers",
+    "tone": "sky",
+    "source": "custom",
+    "mode": "dynamic",
+    "version": 1,
+    "schemaVersion": 1,
+    "readonly": false,
+    "layout": {
+      "preferredLandingView": "workspace",
+      "categoryOrder": ["official-transfer", "official-sync"],
+      "hiddenCategoryIds": [],
+      "workflowOrderByCategory": {
+        "official-transfer": ["qihu360Transfer", "cmbTransfer"]
+      },
+      "flatWorkflowOrder": ["qihu360Transfer", "cmbTransfer"],
+      "pinnedWorkflowIds": ["qihu360Transfer"],
+      "favoriteWorkflowIds": ["qihu360Transfer"],
+      "favoriteOrder": ["qihu360Transfer"],
+      "hiddenWorkflowIds": [],
+      "showRecent": false,
+      "showRecommendations": false
+    },
+    "rules": {
+      "categoryIds": [],
+      "customerIds": ["qihu360"],
+      "applicableRoles": [],
+      "platforms": [],
+      "tags": [],
+      "patentTypes": [],
+      "operationTypes": [],
+      "sources": [],
+      "includeWorkflowIds": [],
+      "excludeWorkflowIds": [],
+      "pinnedWorkflowIds": ["qihu360Transfer"],
+      "defaultSort": "personal"
+    }
+  }
+}

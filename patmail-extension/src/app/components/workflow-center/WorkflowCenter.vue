@@ -56,6 +56,7 @@ const searchField = ref<HTMLInputElement>()
 const filters = ref<WorkflowSearchFilters>({})
 const sort = ref('personal')
 const hiddenOnly = ref(false)
+const searchScope = ref<'global' | 'category' | 'favorites'>('global')
 const selection = ref(-1)
 const editing = ref(false)
 const saving = ref(false)
@@ -67,7 +68,15 @@ const scopeLandingCache = new Map<string, Landing>()
 let navSeq = 0
 let userNavigated = false
 const categoryGridHost = ref<HTMLElement | null>(null)
-const categoryDrag = useRealtimeGridDrag({
+const {
+  phase: categoryDragPhase,
+  activeId: categoryDragActiveId,
+  overlayStyle: categoryDragOverlayStyle,
+  liveAnnouncement: categoryDragLive,
+  onHandlePointerDown: onCategoryPointerDown,
+  onHandleKeyDown: onCategoryKeyDown,
+  displayOrder: displayCategoryOrder,
+} = useRealtimeGridDrag({
   groupId: 'categories',
   container: categoryGridHost,
   getOrder: () => categoryList.value.map(item => item.id),
@@ -78,14 +87,14 @@ const categoryDrag = useRealtimeGridDrag({
 })
 const displayCategories = computed(() => {
   const map = new Map(categoryList.value.map(item => [item.id, item]))
-  return categoryDrag.displayOrder(categoryList.value.map(item => item.id))
+  return displayCategoryOrder(categoryList.value.map(item => item.id))
     .flatMap(id => {
       const cat = map.get(id)
       return cat ? [cat] : []
     })
 })
 const activeCategoryOverlay = computed(() =>
-  categoryDrag.activeId.value ? categoryList.value.find(c => c.id === categoryDrag.activeId.value) ?? null : null
+  categoryDragActiveId.value ? categoryList.value.find(c => c.id === categoryDragActiveId.value) ?? null : null
 )
 
 const search = computed(() => buildWorkflowSearch(props.registry))
@@ -162,11 +171,15 @@ const categoryCustomerPreviews = computed(() => new Map(props.registry.categorie
   item.id, [...new Set(props.registry.byCategory(item.id).flatMap(record => record.metadata.customerNames))].slice(0, 3).join(' · ')
 ])))
 const hiddenCategories = computed(() => props.registry.categories.filter(item => effective.value.hiddenCategoryIds.includes(item.id)))
-const searchResults = computed(() => search.value(query.value, {
-  ...filters.value,
-  categoryId: searching.value ? filters.value.categoryId : category.value || filters.value.categoryId
-}).filter(({ workflow }) => (!hiddenOnly.value || effective.value.hiddenWorkflowIds.includes(workflow.metadata.id))
-  && (view.value !== 'favorites' || effective.value.favoriteWorkflowIds.includes(workflow.metadata.id))))
+const searchResults = computed(() => {
+  const activeScope = searching.value ? searchScope.value : 'global'
+  const scopedCategory = activeScope === 'category' && category.value ? category.value : filters.value.categoryId
+  return search.value(query.value, {
+    ...filters.value,
+    categoryId: searching.value ? scopedCategory : category.value || filters.value.categoryId
+  }).filter(({ workflow }) => (!hiddenOnly.value || effective.value.hiddenWorkflowIds.includes(workflow.metadata.id))
+    && ((activeScope !== 'favorites' && view.value !== 'favorites') || effective.value.favoriteWorkflowIds.includes(workflow.metadata.id)))
+})
 const resultMap = computed(() => new Map(searchResults.value.map(result => [result.workflow.metadata.id, result])))
 const filteredRecords = computed(() => searchResults.value.map(result => result.workflow))
 const classicRecords = computed(() => sortRecords(
@@ -501,8 +514,13 @@ watch(ready, value => {
 
       <section v-if="searching" class="workflow-group" aria-label="搜索结果">
         <div class="workflow-section-heading" role="status">
-          <h2>{{ view === 'favorites' ? '收藏搜索结果' : '搜索结果' }}</h2>
+          <h2>{{ searchScope === 'favorites' || view === 'favorites' ? '收藏搜索结果' : searchScope === 'category' && activeCategory ? `${activeCategory.name} · 搜索结果` : '全局搜索结果' }}</h2>
           <span class="workflow-count-pill">{{ filteredRecords.length }} 项</span>
+          <div class="workflow-actions" role="group" aria-label="搜索范围">
+            <button type="button" class="workflow-button" :aria-pressed="searchScope === 'global'" @click="searchScope = 'global'">全局</button>
+            <button v-if="category" type="button" class="workflow-button" :aria-pressed="searchScope === 'category'" @click="searchScope = 'category'">当前分类</button>
+            <button type="button" class="workflow-button" :aria-pressed="searchScope === 'favorites'" @click="searchScope = 'favorites'">我的收藏</button>
+          </div>
         </div>
         <WorkflowToolGrid
           v-if="filteredRecords.length"
@@ -545,10 +563,10 @@ watch(ready, value => {
           <div
             ref="categoryGridHost"
             class="wfc-grid-host"
-            :data-drag-phase="categoryDrag.phase.value"
+            :data-drag-phase="categoryDragPhase"
             :data-projected-order="displayCategories.map(c => c.id).join(',')"
           >
-            <span class="wfc-sr-only" aria-live="polite">{{ categoryDrag.liveAnnouncement.value }}</span>
+            <span class="wfc-sr-only" aria-live="polite">{{ categoryDragLive }}</span>
             <TransitionGroup tag="div" name="wfc-reorder" class="sea ocean-grid">
               <article
                 v-for="(item, index) in displayCategories"
@@ -558,7 +576,7 @@ watch(ready, value => {
                 :class="[
                   `ocean-tone-${item.tone}`,
                   {
-                    'is-drag-placeholder': categoryDrag.phase.value === 'dragging' && categoryDrag.activeId.value === item.id,
+                    'is-drag-placeholder': categoryDragPhase === 'dragging' && categoryDragActiveId === item.id,
                   }
                 ]"
               >
@@ -583,8 +601,8 @@ watch(ready, value => {
                     :label="item.name"
                     :first="index === 0"
                     :last="index === displayCategories.length - 1"
-                    @dragstart="categoryDrag.onHandlePointerDown($event, item.id)"
-                    @dragkey="categoryDrag.onHandleKeyDown($event, item.id)"
+                    @dragstart="onCategoryPointerDown($event, item.id)"
+                    @dragkey="onCategoryKeyDown($event, item.id)"
                     @move="delta => { const destination = displayCategories[index + delta]; if (destination) change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), item.id, destination.id) })) }"
                   />
                 </div>
@@ -592,10 +610,10 @@ watch(ready, value => {
             </TransitionGroup>
             <Teleport to="body">
               <div
-                v-if="categoryDrag.phase.value === 'dragging' && activeCategoryOverlay"
+                v-if="categoryDragPhase === 'dragging' && activeCategoryOverlay"
                 class="wfc-drag-overlay sea-card workflow-category-card"
                 :data-tone="activeCategoryOverlay.tone"
-                :style="categoryDrag.overlayStyle.value"
+                :style="categoryDragOverlayStyle"
                 aria-hidden="true"
               >
                 <div class="wfc-drag-overlay-head">

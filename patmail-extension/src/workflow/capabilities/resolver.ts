@@ -164,7 +164,7 @@ export function resolveStepParameters(
 
     const err = validateParameterValue(schema, value)
     if (err) errors.push({ key: schema.key, message: err })
-    params[schema.key] = structuredClone(value)
+    params[schema.key] = value === undefined ? undefined : JSON.parse(JSON.stringify(value))
   }
 
   return { params, errors }
