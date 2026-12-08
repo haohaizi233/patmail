@@ -1,0 +1,549 @@
+import type { PatentFile } from '../api/file-search-types'
+
+export interface CmbFileRecord {
+  fileId: string
+  fileNo?: string
+  fileName: string
+  fileDescription: string
+  fileStatus?: string
+  caseId?: string
+  caseName?: string
+  caseVolume: string
+  customerVolume?: string
+  applicationNo?: string
+  customerName?: string
+  uploadTime?: string
+  officialPostDate?: string
+}
+
+export interface CmbSendBranch {
+  id: string
+  index: number
+  label: string
+  matchMode: 'keyword' | 'pair'
+  keywords: readonly string[]
+  mailTypeKeyword: string
+  mailTypeId: string
+  mailTypeName: string
+  needAttachments: boolean
+  attachmentKeyword?: string
+  replaceReplyText: boolean
+  note: string
+}
+
+export interface CmbSendTask {
+  taskKey: string
+  branchId: string
+  branchIndex: number
+  branchLabel: string
+  caseVolume: string
+  customerVolume: string
+  caseName: string
+  applicationNo: string
+  mailTypeId: string
+  mailTypeName: string
+  paired: boolean
+  needAttachments: boolean
+  attachmentKeyword?: string
+  replaceReplyText: boolean
+  files: CmbFileRecord[]
+  fileDescriptions: string
+  uploadTime: string
+}
+
+export interface CmbMailConfig {
+  fixedSender: string
+  fixedTo: string
+  fixedCcFirst: string
+  fixedBcc: readonly string[]
+  signatureName: string
+  postFileTempText: string
+  targetFileDesc: string
+  salutationFrom: string
+  salutationTo: string
+  replyReplacement: string
+}
+
+export interface CmbTransferPlan {
+  markFnRows: CmbFileRecord[]
+  sendTasks: CmbSendTask[]
+  unpairedNoticeRows: CmbFileRecord[]
+  unmatchedRows: CmbFileRecord[]
+}
+
+export interface CmbSheetSpec {
+  name: string
+  rows: string[][]
+}
+
+export const CMB_DEFAULT_QUERY = {
+  customerName: '招商银行',
+  flowDirection: 'II,OI',
+  fileClass: 'cpc',
+  fileStatus: 'UN',
+  updateStart: '2025-07-01',
+} as const
+
+export const CMB_MARK_FN_KEYWORDS: readonly string[] = [
+  '驳回决定',
+  '缴纳申请费通知书',
+  '补正通知书',
+  '第N次审查意见通知书',
+  '第一次审查意见通知书',
+  '第二次审查意见通知书',
+]
+
+export const CMB_PAIR_LEFT = '发明专利申请公布通知书'
+export const CMB_PAIR_RIGHT = '发明专利申请进入实质审查阶段通知书'
+
+export const CMB_SEND_BRANCHES: readonly CmbSendBranch[] = [
+  {
+    id: 'branch-1-acceptance',
+    index: 1,
+    label: '专利申请受理通知书',
+    matchMode: 'keyword',
+    keywords: ['专利申请受理通知书'],
+    mailTypeKeyword: '递交报告',
+    mailTypeId: 'd805399d-005d-45c1-ba67-ccad04cd9b1f',
+    mailTypeName: '递交报告',
+    needAttachments: true,
+    attachmentKeyword: '递交文件合并档',
+    replaceReplyText: false,
+    note: '需从案件所有附件中补挂「递交文件合并档」（模板：招商官文）',
+  },
+  {
+    id: 'branch-2-preliminary',
+    index: 2,
+    label: '发明专利申请初步审查合格通知书',
+    matchMode: 'keyword',
+    keywords: ['发明专利申请初步审查合格通知书'],
+    mailTypeKeyword: '初步审查',
+    mailTypeId: '18b1ec7f-08aa-495a-b013-02123c141c93',
+    mailTypeName: '发明专利申请初步审查合格通知书转达',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '不需要额外选附件',
+  },
+  {
+    id: 'branch-3-pub-substantive',
+    index: 3,
+    label: '发明专利申请公布 + 进入实质审查（按文号配对）',
+    matchMode: 'pair',
+    keywords: [CMB_PAIR_LEFT, CMB_PAIR_RIGHT],
+    mailTypeKeyword: '实审',
+    mailTypeId: '4e4c56bd-7f9f-4bb0-93c8-ae355865da67',
+    mailTypeName: '发明专利公布及进入实审通知书&进入实审通知书',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '按我方文号两两配对，合并为一封发文；缺另一份时留在未配对列表',
+  },
+  {
+    id: 'branch-4-certificate',
+    index: 4,
+    label: '专利证书',
+    matchMode: 'keyword',
+    keywords: ['专利证书'],
+    mailTypeKeyword: '专利电子证书',
+    mailTypeId: '9b7e5dbf-86eb-4ea6-b283-8076caa59b0e',
+    mailTypeName: '专利电子证书',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '匹配「专利证书」及「发明专利证书(签章)」',
+  },
+  {
+    id: 'branch-5-expiration',
+    index: 5,
+    label: '专利权届满终止通知书',
+    matchMode: 'keyword',
+    keywords: ['专利权届满终止通知书'],
+    mailTypeKeyword: '届满',
+    mailTypeId: 'daacc3c1-f9f5-456c-a557-d98e6656a44b',
+    mailTypeName: '专利权终止通知书（届满）',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '不需要额外选附件',
+  },
+  {
+    id: 'branch-6-registration',
+    index: 6,
+    label: '办理登记手续通知书',
+    matchMode: 'keyword',
+    keywords: ['办理登记手续通知书'],
+    mailTypeKeyword: '办登',
+    mailTypeId: '3B0B391D-D2EE-4671-9C0A-B919554C0E35',
+    mailTypeName: '办登授权转达-客户自缴',
+    needAttachments: false,
+    replaceReplyText: true,
+    note: '发文正文需替换回复提示语',
+  },
+  {
+    id: 'branch-7-reexamination',
+    index: 7,
+    label: '复审决定书',
+    matchMode: 'keyword',
+    keywords: ['复审决定书'],
+    mailTypeKeyword: '复审决定',
+    mailTypeId: 'e240b2db-249e-4748-a176-8d5059d4a13b',
+    mailTypeName: '复审决定书',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '不需要额外选附件',
+  },
+  {
+    id: 'branch-8-formality',
+    index: 8,
+    label: '手续合格通知书',
+    matchMode: 'keyword',
+    keywords: ['手续合格通知书'],
+    mailTypeKeyword: '手续合格',
+    mailTypeId: 'c49e85bb-4d78-4cea-b331-d6addd6f9f88',
+    mailTypeName: '手续合格通知书转达',
+    needAttachments: false,
+    replaceReplyText: false,
+    note: '不需要额外选附件',
+  },
+]
+
+export const CMB_MAIL_DEFAULTS: CmbMailConfig = {
+  fixedSender: 'sjhcip23@centips.com<sjhcip23@centips.com>',
+  fixedTo: 'zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>',
+  fixedCcFirst: 'miaoyang_sz@cmbchina.com<miaoyang_sz@cmbchina.com>',
+  fixedBcc: [
+    'csm24@centips.com<csm24@centips.com>',
+    'sjhcip23@centips.com<sjhcip23@centips.com>',
+  ],
+  signatureName: '张志梅',
+  postFileTempText: '招商官文',
+  targetFileDesc: '递交文件合并档',
+  salutationFrom: '敬启者',
+  salutationTo: '张老师',
+  replyReplacement: '请查收办登通知书，如需我所代缴办登费请及时回复确认。',
+}
+
+export function patentFileToCmbRecord(file: PatentFile): CmbFileRecord {
+  return {
+    fileId: file.fileId,
+    fileNo: file.fileNo ?? '',
+    fileName: file.fileName,
+    fileDescription: (file.fileDescription ?? '').trim(),
+    fileStatus: file.fileStatus ?? '',
+    caseId: file.caseId ?? '',
+    caseName: file.caseName ?? '',
+    caseVolume: (file.caseVolume ?? '').trim(),
+    customerVolume: (file.customerVolume ?? '').trim(),
+    applicationNo: (file.applicationNo ?? '').trim(),
+    customerName: (file.customerName ?? '').trim(),
+    uploadTime: (file.uploadTime ?? '').trim(),
+    officialPostDate: (file.officialPostDate ?? '').trim(),
+  }
+}
+
+function matchesKeyword(desc: string, keyword: string): boolean {
+  return desc.includes(keyword)
+}
+
+function makeTask(branch: CmbSendBranch, files: CmbFileRecord[], paired: boolean): CmbSendTask {
+  const first = files[0]
+  return {
+    taskKey: `${branch.id}:${files.map(f => f.fileId).join(';')}`,
+    branchId: branch.id,
+    branchIndex: branch.index,
+    branchLabel: branch.label,
+    caseVolume: first.caseVolume,
+    customerVolume: first.customerVolume ?? '',
+    caseName: first.caseName ?? '',
+    applicationNo: first.applicationNo ?? '',
+    mailTypeId: branch.mailTypeId,
+    mailTypeName: branch.mailTypeName,
+    paired,
+    needAttachments: branch.needAttachments,
+    attachmentKeyword: branch.attachmentKeyword,
+    replaceReplyText: branch.replaceReplyText,
+    files,
+    fileDescriptions: files.map(f => f.fileDescription || f.fileName).join(' + '),
+    uploadTime: first.uploadTime ?? '',
+  }
+}
+
+export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPlan {
+  const markFnRows: CmbFileRecord[] = []
+  const sendTasks: CmbSendTask[] = []
+  const unpairedNoticeRows: CmbFileRecord[] = []
+  const unmatchedRows: CmbFileRecord[] = []
+
+  const pairLeftByVol = new Map<string, CmbFileRecord[]>()
+  const pairRightByVol = new Map<string, CmbFileRecord[]>()
+  const pairBranch = CMB_SEND_BRANCHES.find(b => b.matchMode === 'pair')!
+  const singleBranches = CMB_SEND_BRANCHES.filter(b => b.matchMode === 'keyword')
+
+  for (const row of rows) {
+    const desc = row.fileDescription.trim()
+    if (!desc) {
+      unmatchedRows.push(row)
+      continue
+    }
+
+    if (CMB_MARK_FN_KEYWORDS.some(kw => matchesKeyword(desc, kw))) {
+      markFnRows.push(row)
+      continue
+    }
+
+    if (matchesKeyword(desc, CMB_PAIR_LEFT)) {
+      const vol = row.caseVolume.trim()
+      if (!vol) {
+        unpairedNoticeRows.push(row)
+      } else {
+        const list = pairLeftByVol.get(vol) ?? []
+        list.push(row)
+        pairLeftByVol.set(vol, list)
+      }
+      continue
+    }
+
+    if (matchesKeyword(desc, CMB_PAIR_RIGHT)) {
+      const vol = row.caseVolume.trim()
+      if (!vol) {
+        unpairedNoticeRows.push(row)
+      } else {
+        const list = pairRightByVol.get(vol) ?? []
+        list.push(row)
+        pairRightByVol.set(vol, list)
+      }
+      continue
+    }
+
+    const matchedBranch = singleBranches.find(branch =>
+      branch.keywords.some(kw => matchesKeyword(desc, kw))
+    )
+    if (matchedBranch) {
+      sendTasks.push(makeTask(matchedBranch, [row], false))
+      continue
+    }
+
+    unmatchedRows.push(row)
+  }
+
+  const allVolumes = new Set([...pairLeftByVol.keys(), ...pairRightByVol.keys()])
+  for (const vol of allVolumes) {
+    const lefts = pairLeftByVol.get(vol) ?? []
+    const rights = pairRightByVol.get(vol) ?? []
+    const pairCount = Math.min(lefts.length, rights.length)
+    for (let i = 0; i < pairCount; i += 1) {
+      sendTasks.push(makeTask(pairBranch, [lefts[i], rights[i]], true))
+    }
+    for (let i = pairCount; i < lefts.length; i += 1) {
+      unpairedNoticeRows.push(lefts[i])
+    }
+    for (let i = pairCount; i < rights.length; i += 1) {
+      unpairedNoticeRows.push(rights[i])
+    }
+  }
+
+  sendTasks.sort((a, b) => a.branchIndex - b.branchIndex || a.caseVolume.localeCompare(b.caseVolume))
+  return { markFnRows, sendTasks, unpairedNoticeRows, unmatchedRows }
+}
+
+function extractEmailAddress(entry: string): string {
+  const match = entry.match(/<([^>]+)>/)
+  return (match ? match[1] : entry).trim().toLowerCase()
+}
+
+function formatRecipientEntry(name: string | undefined, email: string): string {
+  const cleanEmail = email.trim()
+  const cleanName = (name ?? '').trim()
+  if (!cleanEmail) return ''
+  if (cleanEmail.includes('<') && cleanEmail.includes('>')) return cleanEmail
+  return cleanName ? `${cleanName}<${cleanEmail}>` : cleanEmail
+}
+
+export function buildCmbRecipients(
+  caseContacts: readonly { name?: string; email: string }[],
+  config: CmbMailConfig = CMB_MAIL_DEFAULTS
+): { to: string[]; cc: string[]; bcc: string[] } {
+  const to = config.fixedTo.trim() ? [config.fixedTo.trim()] : []
+  const cc: string[] = []
+  const ccSeen = new Set<string>()
+
+  const pushCc = (entry: string) => {
+    const trimmed = entry.trim()
+    const addr = extractEmailAddress(trimmed)
+    if (!addr || ccSeen.has(addr)) return
+    ccSeen.add(addr)
+    cc.push(trimmed)
+  }
+
+  if (config.fixedCcFirst.trim()) {
+    pushCc(config.fixedCcFirst)
+  }
+  for (const contact of caseContacts) {
+    const formatted = formatRecipientEntry(contact.name, contact.email)
+    if (formatted) pushCc(formatted)
+  }
+
+  const bcc: string[] = []
+  const bccSeen = new Set<string>()
+  for (const item of config.fixedBcc) {
+    const trimmed = item.trim()
+    const addr = extractEmailAddress(trimmed)
+    if (!addr || bccSeen.has(addr)) continue
+    bccSeen.add(addr)
+    bcc.push(trimmed)
+  }
+
+  return { to, cc, bcc }
+}
+
+function stripHtmlCellText(cellHtml: string): string {
+  return cellHtml
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .trim()
+}
+
+function pruneEmptyTableColumns(html: string): string {
+  return html.replace(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi, (fullTable, attrs: string, inner: string) => {
+    const rowMatches = [...inner.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)]
+    if (rowMatches.length === 0) return fullTable
+
+    const parsedRows = rowMatches.map(m => {
+      const cells = [...m[0].matchAll(/<(td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>/gi)].map(c => c[0])
+      return { raw: m[0], cells }
+    })
+
+    const colCount = parsedRows[0]?.cells.length ?? 0
+    if (colCount <= 1 || parsedRows.some(r => r.cells.length !== colCount)) {
+      return fullTable
+    }
+
+    const keepCol = new Array<boolean>(colCount).fill(false)
+    for (let c = 0; c < colCount; c += 1) {
+      keepCol[c] = parsedRows.some(r => stripHtmlCellText(r.cells[c]) !== '')
+    }
+    if (keepCol.every(Boolean)) return fullTable
+
+    let rebuilt = inner
+    for (const row of parsedRows) {
+      const keptCells = row.cells.filter((_, idx) => keepCol[idx]).join('')
+      const openTag = row.raw.match(/^<tr\b[^>]*>/i)?.[0] ?? '<tr>'
+      rebuilt = rebuilt.replace(row.raw, `${openTag}${keptCells}</tr>`)
+    }
+    return `<table${attrs}>${rebuilt}</table>`
+  })
+}
+
+export function transformCmbMailBody(
+  html: string,
+  options: {
+    replaceSalutation?: boolean
+    salutationFrom?: string
+    salutationTo?: string
+    removeEmptyColumns?: boolean
+    replaceReplyText?: boolean
+    replyReplacement?: string
+  } = {}
+): string {
+  let next = html
+  const {
+    replaceSalutation = true,
+    salutationFrom = CMB_MAIL_DEFAULTS.salutationFrom,
+    salutationTo = CMB_MAIL_DEFAULTS.salutationTo,
+    removeEmptyColumns = true,
+    replaceReplyText = false,
+    replyReplacement = CMB_MAIL_DEFAULTS.replyReplacement,
+  } = options
+
+  if (replaceSalutation && salutationFrom && salutationTo) {
+    next = next.split(salutationFrom).join(salutationTo)
+  }
+  if (removeEmptyColumns) {
+    next = pruneEmptyTableColumns(next)
+  }
+  if (replaceReplyText && replyReplacement) {
+    next = next.replace(/请[在按于][^。<\n]*回复[^。<\n]*[。]?/g, replyReplacement)
+  }
+  return next
+}
+
+export function buildCmbPlanSheets(plan: CmbTransferPlan): CmbSheetSpec[] {
+  const fnRows: string[][] = [
+    ['我方文号', '客户文号', '申请号', '案件名称', '文件描述', '文件名', '文件状态', '上传时间', '文件ID'],
+    ...plan.markFnRows.map(r => [
+      r.caseVolume,
+      r.customerVolume ?? '',
+      r.applicationNo ?? '',
+      r.caseName ?? '',
+      r.fileDescription,
+      r.fileName,
+      r.fileStatus ?? '',
+      r.uploadTime ?? '',
+      r.fileId,
+    ]),
+  ]
+
+  const sendRows: string[][] = [
+    [
+      '分支序号',
+      '分支名称',
+      '是否配对',
+      '我方文号',
+      '客户文号',
+      '申请号',
+      '案件名称',
+      '文件描述',
+      'EASY发文类型',
+      'MailTypeGUID',
+      '需补挂附件',
+      '替换办登回复语',
+      '上传时间',
+      '文件ID列表',
+    ],
+    ...plan.sendTasks.map(t => [
+      String(t.branchIndex),
+      t.branchLabel,
+      t.paired ? '两两配对' : '单文件',
+      t.caseVolume,
+      t.customerVolume,
+      t.applicationNo,
+      t.caseName,
+      t.fileDescriptions,
+      t.mailTypeName,
+      t.mailTypeId,
+      t.needAttachments ? (t.attachmentKeyword ?? '递交文件合并档') : '否',
+      t.replaceReplyText ? '是' : '否',
+      t.uploadTime,
+      t.files.map(f => f.fileId).join(';'),
+    ]),
+  ]
+
+  const restRows: string[][] = [
+    ['分类', '我方文号', '客户文号', '申请号', '案件名称', '文件描述', '文件名', '上传时间', '文件ID'],
+    ...plan.unpairedNoticeRows.map(r => [
+      '公布/实审未成对',
+      r.caseVolume,
+      r.customerVolume ?? '',
+      r.applicationNo ?? '',
+      r.caseName ?? '',
+      r.fileDescription,
+      r.fileName,
+      r.uploadTime ?? '',
+      r.fileId,
+    ]),
+    ...plan.unmatchedRows.map(r => [
+      '其他未匹配规则',
+      r.caseVolume,
+      r.customerVolume ?? '',
+      r.applicationNo ?? '',
+      r.caseName ?? '',
+      r.fileDescription,
+      r.fileName,
+      r.uploadTime ?? '',
+      r.fileId,
+    ]),
+  ]
+
+  return [
+    { name: '待标FN清单', rows: fnRows },
+    { name: '8分支发文计划', rows: sendRows },
+    { name: '未配对及其他', rows: restRows },
+  ]
+}
