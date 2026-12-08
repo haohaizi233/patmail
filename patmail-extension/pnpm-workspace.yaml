@@ -13,3 +13,5 @@ overrides:
   dompurify: ">=3.4.17"
   source-map-js: ">=1.2.2"
   katex: ">=0.18.2"
+  # pdfjs-dist 的可选 canvas 链路带入旧版 tar（GHSA-23hp-3jrh-7fpw 等），钉到安全版本。
+  tar: ">=7.5.19"

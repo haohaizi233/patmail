@@ -80,7 +80,7 @@
     "dompurify": "^3.5.0",
     "marked": "^18.2.0",
     "mermaid": "^12",
-    "pdfjs-dist": "3.11.174",
+    "pdfjs-dist": "4.2.67",
     "saxes": "6.0.0",
     "sql.js": "^1.17.0",
     "three": "^0.187.0",
