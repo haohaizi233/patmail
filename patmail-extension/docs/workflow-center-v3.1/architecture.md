@@ -57,7 +57,24 @@ flowchart LR
 
 ---
 
-## 6. 已知限制与后续规划
+## 6. V3.1.3 稳定性收口与模块复用规范
 
-- 涉及原站写操作的能力（如直接提交 EASY / IPMS）当前仍保持 `write` 安全隔离，需通过既有业务适配器与 WAL 确认门禁逐步开放。
-- 跨分页拖动目前通过「移至首位 / 移至末位 / 上移 / 下移」完成，后续可扩展拖拽边缘定时翻页预览。
+1. **拖拽引擎职责（`useRealtimeGridDrag.ts`）**：管理 Pointer 捕获（`armed → dragging → settling / cancelled → idle`）、5px 启动阈值、RAF 合并帧、容器边界自动滚动与异常退出清理。
+2. **FLIP 动画引擎职责（`useGridReorderAnimation.ts`）**：基于 WAAPI `el.animate()` 为按钮换位（`button`）、首尾移动（`edge`）与键盘方向键预览（`keyboard`）提供平滑动画，支持飞行中读取 live `getBoundingClientRect()` 重定向及异常 `finally` 令牌清理。
+3. **稳定槽位碰撞算法（`workflow/drag/collision.ts`）**：`buildLayoutSlots()` 从自然布局构建无固定列数假设的二维槽位；`resolveInsertionSlot()` 结合 `22%` 滞回区间、方向偏置与 `CONTAINER_OUTSIDE_TOLERANCE = 48` 越界判定，防止边缘抖动与越界误吸附。
+4. **逻辑排序与视觉布局分离**：拖拽激活与 `settling` 期间渲染冻结的 `visualSnapshotOrder`，被拖节点保持 `.is-drag-origin` 占位，视觉浮层（`.wfc-drag-overlay`）以 `opacity: 1` 通过 `Teleport` 独立跟随；`settling` 结束后于 `nextTick()` 原子交接为真实逻辑顺序。
+5. **动画生命周期屏障（`dragAnimationBarrier.ts`）**：`waitForTransitionBarrier()` 通过 `Promise.allSettled` 等待本次交互所有目标（240ms 浮层 + 260ms/320ms 相邻卡片 `transitionend`/`transitioncancel` + 有限超时兜底），支持 `AbortController` 取消，杜绝浮层先完成导致跨行卡片最后帧吸附。
+6. **编辑草稿及排序事务**：合法 `pointerup` 时立即生成单次 `SortTransaction` 并通过 `onCommit` 纳入 `WorkflowCenter.vue` 的 `updates` 草稿，实现“松手即确认事务、动画仅作视觉呈现”；`WorkflowCenter` 通过 `SORT_BARRIER_KEY` 在 `finishEdit()` 前调用 `flushAllSorts()`，确保“松手后 0–20ms 立即点击完成”零丢单、不重复提交，并受 `editSessionId` 与 `scope` 隔离保护。
+7. **Tooltip 互斥协议（`hint.ts`）**：保留全局 `.patmail-hint` 气泡与原生 `title` 接管；拖拽手柄移除静态 `title` 保留 `aria-label`；`acquireHintSuppression()` 通过 `Document / ShadowRoot` 级引用计数与 `dismissActiveHint()` 在 `pointerdown` 同步隐藏旧气泡并阻止新悬停/焦点触发，释放令牌后仅允许新悬停重新触发，并在 `hideBubble()`/`showBubble()` 中清理旧 `scroll` 监听。
+8. **键盘排序机制**：`Space / Enter` 拾取并激活 `keyboard-sorting` 会话，方向键经 `onKeyboardAnimate` 调用 WAAPI FLIP 动画并保持 `.workflow-grip` 焦点，`Escape` 回退预览且不落盘，`Enter / Space` 提交一次事务。
+9. **异常退出与资源清理**：覆盖 `pointercancel`、`lostpointercapture`（按 `pointerId` 与 `isReleasingCapture` 防重入）、`blur`、`visibilitychange`、页面切换、分页/筛选/搜索变更、`sortable=false`、卡片移除与账号切换，幂等释放监听、RAF、`ResizeObserver`、动画屏障与 Tooltip 抑制令牌。
+10. **新模块复用接入方式**：
+    - 拖拽排序：挂载 `useRealtimeGridDrag({ groupId, container, getOrder, isEnabled, onCommit, onKeyboardAnimate })`，在宿主容器绑定 `data-drag-id` 槽位与 `.wfc-drag-overlay[data-drag-group]`，可选注入 `SORT_BARRIER_KEY` 注册 `{ flush, cancel }` 参与页面保存屏障。
+    - 按钮/键盘 FLIP：挂载 `useGridReorderAnimation(container)`，通过 `animateReorder({ activeId, previousOrder, nextOrder, reason }, applyOrder)` 包裹逻辑变更函数。
+11. **测试命令与性能验证方式**：
+    - 静态与架构门禁：`pnpm --dir patmail-extension typecheck`、`lint`、`format:check`、`architecture:check`
+    - 单元测试：`pnpm --dir patmail-extension test:unit`
+    - 浏览器 E2E 与性能：`pnpm --dir patmail-extension test:e2e:smoke`、`node patmail-extension/scripts/ci/run-e2e.mjs workflow-drag-realtime`、`workflow-center-performance`
+12. **已知限制**：
+    - 跨分页拖动仍通过「移至首位 / 移至末位 / 上移 / 下移」完成，暂未开放拖拽边缘自动翻页。
+    - 涉及原站写操作的能力仍保持 `write` 安全隔离，需经既有业务适配器与 WAL 确认门禁执行。

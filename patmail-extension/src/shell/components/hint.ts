@@ -42,6 +42,7 @@ const CLIP_SELECTOR = '.clip, .col-name-clip, .picked-name, .theme-select-value,
 const installedHosts = new WeakSet<HintHost>()
 const activeDelegated = new WeakMap<HintHost, HTMLElement>()
 const suppressionCounts = new WeakMap<HintHost, number>()
+const scrollHandlers = new WeakMap<HintHost, () => void>()
 
 function isIgnoredTitleElement(el: Element): boolean {
   return (
@@ -166,12 +167,19 @@ function ensureStyle(root: HintHost): void {
   parent.appendChild(style)
 }
 
+function findDirectBubble(parent: ParentNode): HTMLElement | null {
+  for (const child of Array.from(parent.children)) {
+    if (child instanceof HTMLElement && child.classList.contains('patmail-hint')) return child
+  }
+  return null
+}
+
 function bubbleOf(root: HintHost): HTMLElement | null {
   ensureStyle(root)
   const parent = parentOf(root)
   if (!parent) return null
-  const found = parent.querySelector(':scope > .patmail-hint')
-  if (found instanceof HTMLElement) return found
+  const found = findDirectBubble(parent)
+  if (found) return found
   const bubble = document.createElement('div')
   bubble.className = 'patmail-hint'
   bubble.setAttribute('role', 'tooltip')
@@ -181,10 +189,15 @@ function bubbleOf(root: HintHost): HTMLElement | null {
 }
 
 function hideBubble(root: HintHost): void {
+  const existingScroll = scrollHandlers.get(root)
+  if (existingScroll && typeof window !== 'undefined') {
+    window.removeEventListener('scroll', existingScroll, true)
+    scrollHandlers.delete(root)
+  }
   const parent = parentOf(root)
   if (!parent) return
-  const found = parent.querySelector(':scope > .patmail-hint')
-  if (found instanceof HTMLElement) found.hidden = true
+  const found = findDirectBubble(parent)
+  if (found) found.hidden = true
 }
 
 export function dismissActiveHint(target: HintHost | Element = document): void {
@@ -231,7 +244,16 @@ function showBubble(el: HTMLElement, text: string): void {
   bubble.style.setProperty('--patmail-hint-arrow', `${Math.round(arrowOffset)}px`)
   bubble.style.left = `${Math.round(left)}px`
   bubble.style.top = `${Math.round(fitsBelow ? rect.bottom + gap : Math.max(8, rect.top - box.height - gap))}px`
-  window.addEventListener('scroll', () => hideBubble(root), { capture: true, once: true })
+  const prevScroll = scrollHandlers.get(root)
+  if (prevScroll) {
+    window.removeEventListener('scroll', prevScroll, true)
+  }
+  const onScroll = () => {
+    scrollHandlers.delete(root)
+    hideBubble(root)
+  }
+  scrollHandlers.set(root, onScroll)
+  window.addEventListener('scroll', onScroll, { capture: true, once: true })
 }
 
 /**

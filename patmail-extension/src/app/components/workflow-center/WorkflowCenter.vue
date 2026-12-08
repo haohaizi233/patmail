@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, provide, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../../dialog'
 import type { useWorkflowPreferences } from '../../composables/useWorkflowPreferences'
@@ -17,6 +17,7 @@ import WorkflowOrderControl from './WorkflowOrderControl.vue'
 import WorkflowRoleTemplate from './WorkflowRoleTemplate.vue'
 import WorkflowToolGrid from './WorkflowToolGrid.vue'
 import WorkflowViewNav from './WorkflowViewNav.vue'
+import { SORT_BARRIER_KEY, type SortParticipant } from './sort-barrier'
 import './workflow-center.css'
 
 const props = defineProps<{ registry: WorkflowRegistry; state: ReturnType<typeof useWorkflowPreferences>; active: boolean; building: boolean }>()
@@ -67,7 +68,18 @@ const updates = ref<PreferenceUpdate[]>([])
 const viewMemory = new Map<string, { scrollTop: number; filters: WorkflowSearchFilters; sort: string; hiddenOnly: boolean }>()
 const scopeLandingCache = new Map<string, Landing>()
 let navSeq = 0
+let editSessionId = 0
 let userNavigated = false
+const sortParticipants = new Set<SortParticipant>()
+provide(SORT_BARRIER_KEY, {
+  register(participant) {
+    sortParticipants.add(participant)
+    return () => {
+      sortParticipants.delete(participant)
+    }
+  },
+})
+
 const categoryGridHost = ref<HTMLElement | null>(null)
 const {
   isReorderAnimating: categoryReorderAnimating,
@@ -77,12 +89,17 @@ const {
 const {
   phase: categoryDragPhase,
   activeId: categoryDragActiveId,
+  keyboardActiveId: categoryKeyboardActiveId,
+  interactionMode: categoryInteractionMode,
+  isPointerActive: isCategoryPointerActive,
+  projectedOrder: categoryRawProjectedOrder,
   overlayStyle: categoryDragOverlayStyle,
   liveAnnouncement: categoryDragLive,
   slotStyle: categoryDragSlotStyle,
   onHandlePointerDown: onCategoryPointerDown,
   onHandleKeyDown: onCategoryKeyDown,
   displayOrder: displayCategoryOrder,
+  flushPendingSort: flushCategoryDrag,
   cancelDrag: cancelCategoryDrag,
 } = useRealtimeGridDrag({
   groupId: 'categories',
@@ -90,13 +107,16 @@ const {
   getOrder: () => categoryList.value.map(item => item.id),
   isEnabled: () => sortable.value,
   onBeforeDragStart: () => cancelCategoryReorder(),
+  onKeyboardAnimate: (req, apply) => animateCategoryReorder(req, apply),
   onCommit: (movedId, projected, anchor) => {
     commitOrder('categories', movedId, projected, anchor)
   },
 })
-const isCategorySortActive = computed(() => categoryDragPhase.value !== 'idle' || categoryReorderAnimating.value)
+const isCategorySortActive = computed(
+  () => categoryDragPhase.value !== 'idle' || Boolean(categoryKeyboardActiveId.value) || categoryReorderAnimating.value
+)
 function moveCategoryAnimated(id: string, delta: -1 | 1): void {
-  if (!sortable.value || isCategoryPointerActive.value) return
+  if (!sortable.value || isCategoryPointerActive.value || Boolean(categoryKeyboardActiveId.value)) return
   const prev = categoryList.value.map(c => c.id)
   const idx = prev.indexOf(id)
   const target = prev[idx + delta]
@@ -110,18 +130,32 @@ function moveCategoryAnimated(id: string, delta: -1 | 1): void {
     }))
   )
 }
-const isCategoryPointerActive = computed(() =>
-  categoryDragPhase.value === 'dragging' || categoryDragPhase.value === 'settling' || categoryDragPhase.value === 'cancelled'
+const categoryDisplayIds = computed(() => displayCategoryOrder(categoryList.value.map(item => item.id)))
+const categoryProjectedOrder = computed(() =>
+  isCategoryPointerActive.value || categoryKeyboardActiveId.value
+    ? categoryRawProjectedOrder.value
+    : categoryList.value.map(item => item.id)
 )
-const categoryProjectedOrder = computed(() => displayCategoryOrder(categoryList.value.map(item => item.id)))
 const displayCategories = computed(() => {
-  if (isCategoryPointerActive.value) return categoryList.value
   const map = new Map(categoryList.value.map(item => [item.id, item]))
-  return categoryProjectedOrder.value.flatMap(id => {
+  return categoryDisplayIds.value.flatMap(id => {
     const cat = map.get(id)
     return cat ? [cat] : []
   })
 })
+function flushAllSorts(): void {
+  flushCategoryDrag()
+  for (const participant of sortParticipants) {
+    participant.flush()
+  }
+}
+function cancelAllSorts(): void {
+  cancelCategoryDrag()
+  cancelCategoryReorder()
+  for (const participant of sortParticipants) {
+    participant.cancel()
+  }
+}
 const activeCategoryOverlay = computed(() =>
   categoryDragActiveId.value ? categoryList.value.find(c => c.id === categoryDragActiveId.value) ?? null : null
 )
@@ -323,6 +357,7 @@ function currentLocation(): string { return category.value ? `category:${categor
 async function navigate(next: Landing, nextCategory = '', remember = true): Promise<void> {
   const seq = ++navSeq
   if (remember) userNavigated = true
+  cancelAllSorts()
   const scroller = document.querySelector<HTMLElement>('.workspace')
   if (scroller) viewMemory.set(currentLocation(), { scrollTop: scroller.scrollTop, filters: { ...filters.value }, sort: sort.value, hiddenOnly: hiddenOnly.value })
   view.value = next
@@ -366,15 +401,20 @@ function setDisplay(field: 'showRecent' | 'showRecommendations', event: Event): 
   change(() => ({ [field]: checked }))
 }
 function edit(): void {
+  editSessionId += 1
   editing.value = true
   notice.value = ''
 }
 function cancelEdit(): void {
+  editSessionId += 1
+  cancelAllSorts()
   editing.value = false
   updates.value = []
 }
 async function finishEdit(): Promise<void> {
   if (saving.value) return
+  flushAllSorts()
+  const sessionAtStart = editSessionId
   const queued = [...updates.value]
   if (!queued.length) { cancelEdit(); return }
   const target = scope.value
@@ -385,7 +425,7 @@ async function finishEdit(): Promise<void> {
       for (const update of queued) Object.assign(patch, update({ ...current, ...patch }))
       return patch
     })
-    if (saved && target === scope.value) cancelEdit()
+    if (saved && target === scope.value && sessionAtStart === editSessionId) cancelEdit()
   } finally { saving.value = false }
 }
 async function resetLayout(): Promise<void> {
@@ -401,9 +441,19 @@ async function clearHistory(): Promise<void> {
   if (ok && target === scope.value) change(() => ({ recentWorkflowIds: [], usageStatistics: {} }))
 }
 watch(searchResults, () => { selection.value = searching.value ? 0 : -1 })
+watch([sortable, view, category, query, hiddenOnly, sort], ([canSort]) => {
+  if (!canSort) {
+    cancelCategoryDrag()
+    cancelCategoryReorder()
+  }
+})
+watch(() => categoryList.value.map(c => c.id).join(','), () => {
+  if (isCategoryPointerActive.value && categoryDragActiveId.value && !categoryList.value.some(c => c.id === categoryDragActiveId.value)) {
+    cancelCategoryDrag()
+  }
+})
 watch(scope, nextScope => {
-  cancelCategoryDrag()
-  cancelCategoryReorder()
+  cancelAllSorts()
   navSeq += 1
   userNavigated = false
   cancelEdit()
@@ -595,6 +645,7 @@ watch(ready, value => {
             ref="categoryGridHost"
             class="wfc-grid-host"
             :data-drag-phase="categoryDragPhase"
+            :data-interaction-mode="categoryInteractionMode"
             :data-reorder-animating="categoryReorderAnimating ? 'true' : 'false'"
             :data-sort-active="isCategorySortActive ? 'true' : 'false'"
             :data-projected-order="categoryProjectedOrder.join(',')"
@@ -647,6 +698,7 @@ watch(ready, value => {
               <div v-if="isCategoryPointerActive && activeCategoryOverlay" class="wfc-drag-portal workflow-ocean workflow-center" aria-hidden="true">
                 <div
                   class="wfc-drag-overlay"
+                  data-drag-group="categories"
                   :data-phase="categoryDragPhase"
                   :style="categoryDragOverlayStyle"
                 >

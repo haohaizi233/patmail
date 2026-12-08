@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useGridReorderAnimation } from '../../composables/useGridReorderAnimation'
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
@@ -7,6 +7,7 @@ import type { WorkflowRecord, WorkflowSearchResult } from '../../../workflow/reg
 import type { UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import WorkflowOceanCard from '../workflow-ocean/WorkflowOceanCard.vue'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
+import { SORT_BARRIER_KEY } from './sort-barrier'
 
 const props = withDefaults(defineProps<{
   groupId?: string
@@ -48,6 +49,7 @@ const drag = reactive(useRealtimeGridDrag({
   getOrder: () => baseVisibleRecords.value.map(r => r.metadata.id),
   isEnabled: () => Boolean(props.sortable),
   onBeforeDragStart: () => reorder.cancelReorderAnimation(),
+  onKeyboardAnimate: (req, apply) => reorder.animateReorder(req, apply),
   onCommit: (movedId, projectedPageOrder, anchor) => {
     const fullIds = props.records.map(r => r.metadata.id)
     const nextFull = [
@@ -59,17 +61,30 @@ const drag = reactive(useRealtimeGridDrag({
   },
 }))
 
-const isPointerActive = computed(() => drag.phase === 'dragging' || drag.phase === 'settling' || drag.phase === 'cancelled')
-const isSortInteractionActive = computed(() => drag.phase !== 'idle' || reorder.isReorderAnimating)
-const projectedOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
-const visibleRecords = computed(() => {
-  // Keep DOM slot order stable while pointer drag is active; siblings move via translate3d.
-  if (isPointerActive.value) return baseVisibleRecords.value
-  return projectedOrderIds.value.flatMap(id => {
+const barrier = inject(SORT_BARRIER_KEY, null)
+const unregisterBarrier = barrier?.register({
+  flush: () => drag.flushPendingSort(),
+  cancel: () => {
+    drag.cancelDrag()
+    reorder.cancelReorderAnimation()
+  },
+})
+onBeforeUnmount(() => unregisterBarrier?.())
+
+const isPointerActive = computed(() => drag.isPointerActive)
+const isSortInteractionActive = computed(() => drag.phase !== 'idle' || Boolean(drag.keyboardActiveId) || reorder.isReorderAnimating)
+const displayOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
+const projectedOrderIds = computed(() =>
+  isPointerActive.value || drag.keyboardActiveId
+    ? drag.projectedOrder
+    : baseVisibleRecords.value.map(r => r.metadata.id)
+)
+const visibleRecords = computed(() =>
+  displayOrderIds.value.flatMap(id => {
     const rec = recordMap.value.get(id)
     return rec ? [rec] : []
   })
-})
+)
 const activeOverlayRecord = computed(() => (drag.activeId ? recordMap.value.get(drag.activeId) ?? null : null))
 
 watch(pageCount, count => {
@@ -80,8 +95,8 @@ watch(() => [props.selected, props.records, effectivePageSize.value] as const, (
   const index = props.records.findIndex(record => record.metadata.id === selected)
   if (index >= 0) page.value = Math.floor(index / effectivePageSize.value)
 })
-watch(() => props.sortable, enabled => {
-  if (!enabled) {
+watch([() => props.sortable, page], ([enabled], [, prevPage]) => {
+  if (!enabled || page.value !== prevPage) {
     drag.cancelDrag()
     reorder.cancelReorderAnimation()
   }
@@ -97,7 +112,7 @@ function cardAction(workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' |
 }
 
 function moveBy(id: string, delta: -1 | 1): void {
-  if (!props.sortable || isPointerActive.value) return
+  if (!props.sortable || isPointerActive.value || Boolean(drag.keyboardActiveId)) return
   const previousOrder = props.records.map(r => r.metadata.id)
   const currentIndex = previousOrder.indexOf(id)
   const targetId = previousOrder[currentIndex + delta]
@@ -111,7 +126,7 @@ function moveBy(id: string, delta: -1 | 1): void {
 }
 
 function moveEdge(id: string, target: 'start' | 'end'): void {
-  if (!props.sortable || isPointerActive.value) return
+  if (!props.sortable || isPointerActive.value || Boolean(drag.keyboardActiveId)) return
   const previousOrder = props.records.map(r => r.metadata.id)
   const targetRecord = target === 'start' ? props.records[0] : props.records[props.records.length - 1]
   if (!targetRecord || targetRecord.metadata.id === id) return
@@ -140,6 +155,7 @@ function chipsFor(workflow: WorkflowRecord): string[] {
     ref="gridHost"
     class="wfc-grid-host"
     :data-drag-phase="drag.phase"
+    :data-interaction-mode="drag.interactionMode"
     :data-reorder-animating="reorder.isReorderAnimating ? 'true' : 'false'"
     :data-sort-active="isSortInteractionActive ? 'true' : 'false'"
     :data-projected-order="projectedOrderIds.join(',')"
@@ -229,6 +245,7 @@ function chipsFor(workflow: WorkflowRecord): string[] {
       <div v-if="isPointerActive && activeOverlayRecord" class="wfc-drag-portal workflow-ocean workflow-center" aria-hidden="true">
         <div
           class="wfc-drag-overlay"
+          :data-drag-group="props.groupId"
           :data-phase="drag.phase"
           :style="drag.overlayStyle"
         >
