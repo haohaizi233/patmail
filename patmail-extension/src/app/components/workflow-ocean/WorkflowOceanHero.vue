@@ -31,7 +31,10 @@ const QUALITY_OPTIONS: ReadonlyArray<{ value: OceanQuality; label: string }> = [
       </div>
       <div class="ocean-hero-copy">
         <span class="ocean-hero-eyebrow">PatMail · Knowledge Ocean</span>
-        <h1 class="ocean-hero-title">工作流 · 知识海洋</h1>
+        <div class="ocean-hero-title-row">
+          <h1 class="ocean-hero-title">工作流 · 知识海洋</h1>
+          <slot name="heading-extra" />
+        </div>
         <p class="ocean-hero-subtitle">让知识在海洋中流动，让重复工作变得简单。</p>
         <div class="ocean-hero-stats" aria-label="工作流概览">
           <span class="ocean-stat-pill">全部工作流 <strong>{{ stats.total }}</strong> 条</span>

@@ -118,6 +118,7 @@ function handleRetry3D(): void {
         @update:quality="handleSelectQuality"
         @retry3d="handleRetry3D"
       >
+        <template #heading-extra><slot name="heading-extra" /></template>
         <template #search><slot name="search" /></template>
       </WorkflowOceanHero>
       <div class="ocean-grid-wrap">

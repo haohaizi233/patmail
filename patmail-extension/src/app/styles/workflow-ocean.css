@@ -237,7 +237,8 @@
   display: flex;
   align-items: center;
   gap: 18px;
-  max-width: min(740px, 100%);
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .ocean-hero-mascot {
@@ -295,6 +296,8 @@
 
 .ocean-hero-title {
   margin: 0;
+  white-space: nowrap;
+  flex-shrink: 0;
   font-size: clamp(28px, 2.3vw, 34px);
   line-height: 1.18;
   font-weight: 800;
