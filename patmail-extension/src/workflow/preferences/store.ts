@@ -30,7 +30,7 @@ export function preferenceScope(input?: { easyOrigin?: string; operatorId?: stri
 export function defaultWorkspacePreferences(userScope = LOCAL_SCOPE): UserWorkspacePreferences {
   return {
     schemaVersion: 1, userScope, revision: 0, updatedAt: new Date(0).toISOString(),
-    categoryOrder: [], hiddenCategoryIds: [], workflowOrderByCategory: {}, hiddenWorkflowIds: [],
+    categoryOrder: [], hiddenCategoryIds: [], workflowOrderByCategory: {}, flatWorkflowOrder: [], hiddenWorkflowIds: [],
     pinnedWorkflowIds: [], favoriteWorkflowIds: [], favoriteOrder: [], recentWorkflowIds: [],
     usageStatistics: {}, preferredLandingView: 'workspace', showRecent: false,
     showRecommendations: false, selectedRoleTemplate: null
@@ -74,6 +74,7 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
   return {
     ...base, revision: count(value.revision), updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : base.updatedAt,
     categoryOrder: unique(value.categoryOrder), hiddenCategoryIds: unique(value.hiddenCategoryIds), workflowOrderByCategory: order,
+    flatWorkflowOrder: unique(value.flatWorkflowOrder),
     hiddenWorkflowIds: unique(value.hiddenWorkflowIds), pinnedWorkflowIds: unique(value.pinnedWorkflowIds),
     favoriteWorkflowIds: unique(value.favoriteWorkflowIds), favoriteOrder: unique(value.favoriteOrder),
     recentWorkflowIds: unique(value.recentWorkflowIds, 10), usageStatistics: stats,

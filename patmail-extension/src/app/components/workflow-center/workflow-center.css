@@ -307,13 +307,69 @@
 .workflow-center .workflow-alarm { color: #852e48; font-weight: 600; }
 
 .workflow-center .workflow-template {
-  width: min(420px, calc(100vw - 32px));
+  width: min(860px, calc(100vw - 32px));
   max-width: 100%;
   background: rgba(255, 251, 255, .96);
   color: var(--ocean-text);
+  border-radius: 20px;
 }
 .workflow-center .workflow-template::backdrop { background: rgba(31, 20, 49, .45); }
 .workflow-center .workflow-template form { display: grid; gap: 12px; }
+.wft-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.wft-header h2 { margin: 0; font-size: 18px; }
+.wft-library, .wft-import, .wft-apply { display: grid; gap: 12px; }
+.wft-toolbar { gap: 8px; }
+.wft-input {
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(183, 146, 224, 0.52);
+  background: rgba(255, 255, 255, .92);
+  color: var(--ocean-text);
+  font: inherit;
+  font-size: 13px;
+}
+.wft-search { flex: 1 1 200px; min-width: 160px; }
+.wft-file-hidden { display: none; }
+.wft-list { display: grid; gap: 8px; max-height: 420px; overflow: auto; }
+.wft-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(206, 178, 236, 0.55);
+  background: rgba(255, 255, 255, .86);
+}
+.wft-item-main { min-width: 220px; flex: 1 1 240px; display: grid; gap: 3px; }
+.wft-item-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wft-meta { font-size: 12px; color: #6b567c; }
+.wft-editor { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(240px, 1fr); gap: 14px; align-items: start; }
+.wft-editor-form { display: grid; gap: 10px; }
+.wft-editor-preview {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(196, 152, 224, 0.45);
+  background: rgba(248, 240, 255, 0.72);
+}
+.wft-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.wft-rule-box, .wft-preview-block {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(206, 178, 236, 0.45);
+  background: rgba(255, 255, 255, .72);
+}
+.wft-chip-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wft-sub-label { font-size: 12px; font-weight: 600; color: #5e4478; }
+.wft-toggles { display: flex; flex-wrap: wrap; gap: 8px; }
+.wft-issues { margin: 0; padding-left: 18px; color: #852e48; font-size: 13px; }
+@media (max-width: 720px) { .wft-editor, .wft-grid-2 { grid-template-columns: 1fr; } }
 .workflow-field-stack { display: grid; gap: 4px; font-size: 12px; }
 .workflow-field-stack > span { font-weight: 600; color: #5e4478; }
 .workflow-metadata-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-block: 10px; }

@@ -438,7 +438,7 @@ watch(ready, value => {
         <p v-if="!sortable" class="workflow-hint-line">清除筛选并选择个人顺序后可调整排序。</p>
       </section>
 
-      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" @apply="patch => change(() => patch)" />
+      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" :preferences="effective" :scope="scope" @apply="patch => change(() => patch)" />
 
       <div v-if="searching || category || view !== 'workspace'" class="workflow-filters workflow-panel workflow-panel-compact">
         <label v-if="searching || !category" class="workflow-inline-select">
