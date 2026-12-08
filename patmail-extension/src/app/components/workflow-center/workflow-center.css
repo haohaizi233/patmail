@@ -1,3 +1,6 @@
+.workspace {
+  scrollbar-gutter: stable;
+}
 .workflow-center {
   display: grid;
   gap: 16px;
@@ -115,6 +118,16 @@
   border: 1px solid rgba(183, 146, 224, 0.45);
 }
 
+.wfc-view-nav {
+  flex-shrink: 0;
+  gap: 10px;
+}
+.workflow-center .wfc-nav-btn {
+  font-weight: 600;
+  min-height: 34px;
+  border-width: 1px;
+  transition: transform .16s cubic-bezier(.34, 1.56, .64, 1), border-color .16s ease, box-shadow .16s ease;
+}
 .workflow-center .workflow-button {
   min-height: 32px;
   padding: 5px 12px;

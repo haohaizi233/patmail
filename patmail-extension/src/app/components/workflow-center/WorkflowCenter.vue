@@ -15,6 +15,7 @@ import WorkflowOceanScene from '../workflow-ocean/WorkflowOceanScene.vue'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
 import WorkflowRoleTemplate from './WorkflowRoleTemplate.vue'
 import WorkflowToolGrid from './WorkflowToolGrid.vue'
+import WorkflowViewNav from './WorkflowViewNav.vue'
 import './workflow-center.css'
 
 const props = defineProps<{ registry: WorkflowRegistry; state: ReturnType<typeof useWorkflowPreferences>; active: boolean; building: boolean }>()
@@ -62,6 +63,9 @@ const notice = ref('')
 const panel = ref<InstanceType<typeof WorkflowRoleTemplate>>()
 const updates = ref<PreferenceUpdate[]>([])
 const viewMemory = new Map<string, { scrollTop: number; filters: WorkflowSearchFilters; sort: string; hiddenOnly: boolean }>()
+const scopeLandingCache = new Map<string, Landing>()
+let navSeq = 0
+let userNavigated = false
 const categoryGridHost = ref<HTMLElement | null>(null)
 const categoryDrag = useRealtimeGridDrag({
   groupId: 'categories',
@@ -275,6 +279,8 @@ function commitOrder(group: SortGroup | 'categories', movedId: string, projected
 }
 function currentLocation(): string { return category.value ? `category:${category.value}` : view.value }
 async function navigate(next: Landing, nextCategory = '', remember = true): Promise<void> {
+  const seq = ++navSeq
+  if (remember) userNavigated = true
   const scroller = document.querySelector<HTMLElement>('.workspace')
   if (scroller) viewMemory.set(currentLocation(), { scrollTop: scroller.scrollTop, filters: { ...filters.value }, sort: sort.value, hiddenOnly: hiddenOnly.value })
   view.value = next
@@ -284,11 +290,12 @@ async function navigate(next: Landing, nextCategory = '', remember = true): Prom
   filters.value = saved?.filters ?? {}
   hiddenOnly.value = saved?.hiddenOnly ?? false
   sort.value = saved?.sort ?? 'personal'
+  if (!nextCategory) scopeLandingCache.set(scope.value, next)
   if (remember && !editing.value && ready.value && !nextCategory && preferences.value.preferredLandingView !== next) {
     void persist(() => ({ preferredLandingView: next }))
   }
   await nextTick()
-  if (scroller) scroller.scrollTop = saved?.scrollTop ?? 0
+  if (seq === navSeq && scroller) scroller.scrollTop = saved?.scrollTop ?? 0
 }
 function clearSearch(): void {
   query.value = ''
@@ -352,12 +359,14 @@ async function clearHistory(): Promise<void> {
   if (ok && target === scope.value) change(() => ({ recentWorkflowIds: [], usageStatistics: {} }))
 }
 watch(searchResults, () => { selection.value = searching.value ? 0 : -1 })
-watch(scope, () => {
+watch(scope, nextScope => {
+  navSeq += 1
+  userNavigated = false
   cancelEdit()
   notice.value = ''
   panel.value?.close()
   viewMemory.clear()
-  view.value = 'workspace'
+  view.value = scopeLandingCache.get(nextScope) ?? 'workspace'
   category.value = ''
   query.value = ''
   filters.value = {}
@@ -366,9 +375,12 @@ watch(scope, () => {
   nextTick(() => document.querySelector<HTMLElement>('.workspace')?.scrollTo(0, 0))
 }, { flush: 'sync' })
 watch(ready, value => {
-  if (!value) return
+  if (!value || userNavigated) return
   const landing = preferences.value.preferredLandingView
-  if (landing === 'classic' || landing === 'all' || landing === 'favorites') void navigate(landing, '', false)
+  scopeLandingCache.set(scope.value, landing)
+  if (landing !== view.value && (landing === 'classic' || landing === 'all' || landing === 'favorites')) {
+    void navigate(landing, '', false)
+  }
 }, { immediate: true })
 </script>
 
@@ -405,16 +417,7 @@ watch(ready, value => {
     </template>
     <div class="workflow-center">
       <header class="workflow-toolbar">
-        <nav class="workflow-actions" aria-label="工作流视图">
-          <button
-            v-for="item in views"
-            :key="item.id"
-            type="button"
-            class="workflow-button"
-            :aria-current="view === item.id && !category ? 'page' : undefined"
-            @click="navigate(item.id)"
-          >{{ item.label }}</button>
-        </nav>
+        <WorkflowViewNav :views="views" :active-view="view" :in-category="Boolean(category)" @select="navigate($event)" />
         <div class="workflow-actions">
           <button
             v-if="!searching && !editing"
