@@ -122,6 +122,7 @@ function mount(hash = '#/workflow'): void {
   window.location.hash = hash
   host = document.body.appendChild(document.createElement('div'))
   app = createApp(AppRoot)
+  app.directive('hint', {})
   app.mount(host)
 }
 
@@ -164,6 +165,8 @@ describe('季华实验室上传入口', () => {
 
   it('opens from the workflow card and keeps the same upload runtime when returning and reactivating the workflow', async () => {
     mount()
+    await settle()
+    clickButton('全部工具')
     await settle()
 
     const entry = [...(host?.querySelectorAll<HTMLButtonElement>('.sea-open') ?? [])]
@@ -208,6 +211,8 @@ describe('季华实验室上传入口', () => {
   it('provides a direct use entry and preserves the mounted task across guide and use tabs', async () => {
     mount()
     await settle()
+    clickButton('全部工具')
+    await settle()
     clickButton('开始使用', host!.querySelector('.jihua-upload-card')!)
     await settle()
     const tabs = host!.querySelector('[role="tablist"]')!
@@ -235,6 +240,8 @@ describe('季华实验室上传入口', () => {
 
   it('supports keyboard switching with one selected and tabbable view', async () => {
     mount()
+    await settle()
+    clickButton('全部工具')
     await settle()
     clickButton('流程说明', host!.querySelector('.jihua-upload-card')!)
     await settle()

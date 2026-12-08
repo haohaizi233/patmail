@@ -151,6 +151,7 @@ try {
   await app.getByText('测试员', { exact: true }).waitFor({ timeout: 15_000 })
 
   // 工作台卡片「请款」→ 请款工作流（默认歌尔涉外模板 + 步骤 1）
+  await app.getByRole('button', { name: '全部工具' }).click()
   await app.locator('.billing-workflow-card .sea-open').click()
   await app.locator('.billing-workflow-page').waitFor({ timeout: 15_000 })
   report.pass('billing workflow opens from the workflow catalogue card')

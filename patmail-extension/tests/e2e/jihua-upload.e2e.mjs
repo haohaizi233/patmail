@@ -284,6 +284,7 @@ try {
   const extensionId = new URL(worker.url()).host
   app = await context.newPage()
   await app.goto(`chrome-extension://${extensionId}/app.html#/workflow`)
+  await app.getByRole('button', { name: '全部工具' }).click()
   await app.locator('.jihua-upload-card .sea-open').click()
   await app.getByRole('tab', { name: '流程说明', exact: true }).waitFor()
   assert.equal(await app.getByRole('tab', { name: '流程说明', exact: true }).getAttribute('aria-selected'), 'true')
@@ -592,6 +593,23 @@ try {
   await withTimeout(heldUploadReached, 30000, 'Synthetic cancellation multipart did not reach the held route')
   assert.equal(report.uploadRequests, uploadsBeforeCancellation + 1)
 
+  // Exercise directory-only settings while this single fixture multipart remains held.
+  await app.getByRole('button', { name: '回到工作流', exact: true }).click()
+  await app.getByRole('button', { name: '我的工作台', exact: true }).click()
+  await app.getByRole('button', { name: '自定义工作台', exact: true }).click()
+  await app.getByRole('button', { name: '上移客户平台协同', exact: true }).click()
+  await app.locator('[data-category-id="customer-collaboration"]').click()
+  const activeUploadCard = app.locator('.jihua-upload-card')
+  await activeUploadCard.getByRole('button', { name: '收藏季华实验室-文件导入', exact: true }).click()
+  await activeUploadCard.getByRole('button', { name: '隐藏季华实验室-文件导入', exact: true }).click()
+  await app.getByRole('button', { name: '完成', exact: true }).click()
+  await app.getByRole('searchbox', { name: '搜索工作流' }).fill('季华 上传')
+  await activeUploadCard.getByText('已隐藏', { exact: true }).waitFor()
+  await activeUploadCard.getByRole('button', { name: '开始使用', exact: true }).click()
+  assert.equal(heldUploadActive, true, 'Organizing the workspace must keep the original upload running')
+  assert.equal(report.uploadRequests, uploadsBeforeCancellation + 1, 'Workspace changes must not replay the multipart')
+  await app.getByRole('button', { name: '暂停上传', exact: true }).waitFor()
+
   const cancelStartedAt = Date.now()
   await app.getByRole('button', { name: '取消任务', exact: true }).click()
   await waitForPageCondition(
@@ -618,6 +636,7 @@ try {
   assert.ok(controlsAvailable, 'Task controls should be available promptly after cancellation')
   report.cancellation = {
     routeHeldThroughCancel: heldUploadActive,
+    survivedWorkspaceChanges: true,
     cancelLatencyMs,
     controlsAvailable,
     uploadsBefore: uploadsBeforeCancellation,
