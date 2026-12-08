@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, BinaryIO
 
 MAX_MESSAGE = 64 * 1024
-ALLOWED = {"hello", "heartbeat", "status", "prepare", "reload", "restore"}
+ALLOWED = {"hello", "heartbeat", "status", "prepare", "reload", "restore", "poll_commands", "ack_command"}
 
 
 def read_message(stream: BinaryIO) -> dict[str, Any] | None:
@@ -54,7 +54,11 @@ def main() -> int:
         while (request := read_message(sys.stdin.buffer)) is not None:
             request["extensionId"] = origin[1]
             request_id = request.get("requestId")
-            if request.get("protocolVersion") != 1 or not isinstance(request_id, str) or len(request_id) > 64:
+            if (
+                request.get("protocolVersion") not in {1, 2}
+                or not isinstance(request_id, str)
+                or len(request_id) > 64
+            ):
                 return 2
             try:
                 response = dispatch(request, transport.request)
@@ -63,7 +67,7 @@ def main() -> int:
             write_message(
                 sys.stdout.buffer,
                 {
-                    "protocolVersion": 1,
+                    "protocolVersion": request["protocolVersion"],
                     "requestId": request_id,
                     "messageType": request["command"] + "_result",
                     "timestamp": datetime.now(UTC).isoformat(),
