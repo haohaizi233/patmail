@@ -8,7 +8,9 @@ import { bg } from '../../shell/assets'
 import WorkflowWorkspace from '../components/WorkflowWorkspace.vue'
 import WorkflowMailEntry from '../components/WorkflowMailEntry.vue'
 import WorkflowCenter from '../components/workflow-center/WorkflowCenter.vue'
+import WorkflowCapabilityEditor from '../components/workflow-center/WorkflowCapabilityEditor.vue'
 import WorkflowMetadataFields from '../components/workflow-center/WorkflowMetadataFields.vue'
+import { getCapability } from '../../workflow/capabilities/registry'
 import { oceanModeForScreen } from '../components/workflow-ocean/workflow-ocean-presentation'
 import type { WorkflowToolTarget } from '../../workflow/registry/presentation-types'
 import type { WorkflowRecord } from '../../workflow/registry/types'
@@ -233,7 +235,136 @@ function flowGuideFor(flow: { id?: string } | null | undefined): string {
 }
 
 function canUseFlow(flow: WorkflowDefinition | null | undefined): boolean {
-  return Boolean(flow && (isRunnableWorkflow(flow) || flow.id === FILE_MANAGE_ID || flow.id === FILING_EXPORT_ID))
+  return Boolean(
+    flow && (isRunnableWorkflow(flow) || flow.id === FILE_MANAGE_ID || flow.id === FILING_EXPORT_ID || flow.steps.some(step => Boolean(step.capabilityId)))
+  )
+}
+function hasCapabilitySteps(flow: WorkflowDefinition | null | undefined): boolean {
+  return Boolean(flow?.steps.some(step => Boolean(step.capabilityId)))
+}
+function addCapabilityStep(capabilityId: string): void {
+  if (!draft.value || locked.value) return
+  const cap = getCapability(capabilityId)
+  if (!cap) return
+  const id = nextExtraId(draft.value.steps.map(s => s.id), 'step')
+  const bindings: Record<string, { source: 'const'; value: unknown }> = {}
+  for (const p of cap.parameterSchema) {
+    if (p.defaultValue !== undefined) bindings[p.key] = { source: 'const', value: p.defaultValue }
+  }
+  draft.value.steps.push({
+    id,
+    title: cap.title,
+    detail: cap.description,
+    params: [],
+    capabilityId: cap.id,
+    capabilityVersion: cap.version,
+    bindings,
+  })
+  selectedId.value = id
+  dirty.value = true
+}
+function applyStarterPipeline(kind: 'scenario-a' | 'scenario-b'): void {
+  if (!draft.value || locked.value) return
+  if (kind === 'scenario-a') {
+    draft.value.inputs = [
+      { name: 'customer', label: '客户名称', type: 'string', required: false, defaultValue: '奇虎360' },
+      {
+        name: 'records',
+        label: '案件记录 JSON',
+        type: 'array',
+        required: true,
+        defaultValue: [
+          { caseVolume: 'PA20260001CN', customerName: '奇虎360', status: '已公开' },
+          { caseVolume: 'PA20260001CN', customerName: '奇虎360', status: '已公开' },
+          { caseVolume: 'PA20260002CN', customerName: '奇虎360', status: '草稿' },
+        ],
+      },
+    ]
+    draft.value.steps = [
+      {
+        id: 'extra-step-query',
+        title: '案件查询',
+        detail: '按客户过滤案件记录',
+        params: [],
+        capabilityId: 'easy.query-records',
+        capabilityVersion: 1,
+        bindings: { customer: { source: 'input', name: 'customer' }, records: { source: 'input', name: 'records' } },
+      },
+      {
+        id: 'extra-step-filter',
+        title: '状态过滤',
+        detail: '过滤已公开记录',
+        params: [],
+        capabilityId: 'data.filter-records',
+        capabilityVersion: 1,
+        bindings: {
+          records: { source: 'step', stepId: 'extra-step-query', path: 'records' },
+          field: { source: 'const', value: 'status' },
+          equals: { source: 'const', value: '已公开' },
+        },
+      },
+      {
+        id: 'extra-step-dedupe',
+        title: '按文号去重',
+        detail: '按 caseVolume 去重',
+        params: [],
+        capabilityId: 'data.deduplicate-records',
+        capabilityVersion: 1,
+        bindings: {
+          records: { source: 'step', stepId: 'extra-step-filter', path: 'records' },
+          keyField: { source: 'const', value: 'caseVolume' },
+        },
+      },
+      {
+        id: 'extra-step-export',
+        title: '导出 Excel',
+        detail: '生成标准 XLSX 产物',
+        params: [],
+        capabilityId: 'excel.export-sheet',
+        capabilityVersion: 1,
+        bindings: {
+          records: { source: 'step', stepId: 'extra-step-dedupe', path: 'records' },
+          filename: { source: 'const', value: 'workflow-query-export.xlsx' },
+          sheetName: { source: 'const', value: '导出清单' },
+        },
+      },
+    ]
+  } else {
+    draft.value.inputs = [
+      {
+        name: 'rawText',
+        label: '文件清单 CSV',
+        type: 'string',
+        required: true,
+        defaultValue: 'caseVolume,customerVolume,fileName,customerName\nPA22105057CN,20220001,PA22105057CN-审查意见通知书.pdf,360\nPA22105058CN,20220002,PA99999999CN-错误文件.pdf,360',
+      },
+    ]
+    draft.value.steps = [
+      {
+        id: 'extra-step-parse',
+        title: '解析文件清单',
+        detail: '将 CSV/TSV 解析为结构化记录',
+        params: [],
+        capabilityId: 'file.parse-table',
+        capabilityVersion: 1,
+        bindings: { rawText: { source: 'input', name: 'rawText' } },
+      },
+      {
+        id: 'extra-step-screen',
+        title: '文号提取与核对',
+        detail: '复用货不对板算法校验文号',
+        params: [],
+        capabilityId: 'file.extract-wenhao',
+        capabilityVersion: 1,
+        bindings: {
+          records: { source: 'step', stepId: 'extra-step-parse', path: 'records' },
+          systemMode: { source: 'const', value: 'large' },
+        },
+      },
+    ]
+  }
+  selectedId.value = draft.value.steps[0]?.id ?? ''
+  dirty.value = true
 }
 
 function availableFlowViews(flow: WorkflowDefinition | null | undefined): WorkflowViewTab[] {
@@ -947,6 +1078,24 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
           </div>
         </template>
         <template v-if="!locked">
+          <h3>开放能力组合模板（V3.1）</h3>
+          <div class="flow-actions">
+            <button type="button" class="ghost" @click="applyStarterPipeline('scenario-a')">套用场景A：查询过滤去重导出 Excel</button>
+            <button type="button" class="ghost" @click="applyStarterPipeline('scenario-b')">套用场景B：文件解析与文号核对</button>
+          </div>
+        </template>
+        <WorkflowCapabilityEditor
+          v-if="!locked || hasCapabilitySteps(draft)"
+          :workflow="draft"
+          :selected-step="selected"
+          :locked="locked"
+          mode="edit"
+          @update="dirty = true"
+          @add-step="addCapabilityStep"
+          @update-bindings="(stepId, bindings) => { const target = draft?.steps.find(s => s.id === stepId); if (target) { target.bindings = bindings; dirty = true } }"
+          @update-inputs="inputs => { if (draft) { draft.inputs = inputs; dirty = true } }"
+        />
+        <template v-if="!locked">
           <h3>再加一件会做的事</h3>
           <div class="skill-sea slim">
             <button v-for="skill in SKILLS" :key="skill.id" type="button" class="skill-bubble" :class="skill.tint" @click="addSkillStep(skill.id)">
@@ -964,7 +1113,13 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       </section>
     </div>
       </template>
+      <WorkflowCapabilityEditor
+        v-if="hasCapabilitySteps(draft)"
+        :workflow="draft"
+        mode="run"
+      />
       <WorkflowMailEntry
+        v-else
         :key="draft.id"
         :locked-workflow-id="draft.id"
         :customers="workspaceCustomers"

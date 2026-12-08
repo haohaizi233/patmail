@@ -424,6 +424,22 @@
 .wft-toggles { display: flex; flex-wrap: wrap; gap: 8px; }
 .wft-issues { margin: 0; padding-left: 18px; color: #852e48; font-size: 13px; }
 @media (max-width: 720px) { .wft-editor, .wft-grid-2 { grid-template-columns: 1fr; } }
+
+.wfc-cap-panel { display: grid; gap: 12px; margin-top: 12px; padding: 14px; border-radius: 16px; border: 1px solid rgba(196, 152, 224, 0.45); background: rgba(255, 255, 255, 0.86); }
+.wfc-cap-head, .wfc-cap-row, .wfc-cap-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wfc-cap-head h3 { margin: 0; font-size: 16px; }
+.wfc-cap-section { display: grid; gap: 8px; padding-top: 8px; border-top: 1px dashed rgba(196, 152, 224, 0.45); }
+.wfc-cap-fields, .wfc-cap-runner, .wfc-cap-json { display: grid; gap: 10px; }
+.wfc-cap-field { display: grid; gap: 6px; padding: 8px 10px; border-radius: 12px; background: rgba(248, 240, 255, 0.48); }
+.wfc-cap-field input, .wfc-cap-field textarea, .wfc-cap-json textarea, .wfc-cap-input-row input {
+  padding: 6px 10px; border-radius: 10px; border: 1px solid rgba(183, 146, 224, 0.55); background: #fff; font: inherit; font-size: 13px;
+}
+.wfc-cap-input-row, .wfc-cap-step-bind { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.wfc-cap-palette { display: flex; flex-wrap: wrap; gap: 6px; }
+.wfc-cap-diag { margin: 0; padding-left: 18px; color: #852e48; font-size: 12px; }
+.wfc-cap-result { display: grid; gap: 8px; padding: 10px; border-radius: 12px; background: rgba(255, 255, 255, 0.9); border: 1px solid rgba(183, 146, 224, 0.45); }
+.wfc-cap-output { margin: 0; max-height: 240px; overflow: auto; font-size: 12px; background: #faf5ff; padding: 8px; border-radius: 8px; }
+.wfc-ok { margin: 0; color: #2f6f4e; font-weight: 600; }
 .workflow-field-stack { display: grid; gap: 4px; font-size: 12px; }
 .workflow-field-stack > span { font-weight: 600; color: #5e4478; }
 .workflow-metadata-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-block: 10px; }
