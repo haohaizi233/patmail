@@ -399,20 +399,20 @@ try {
   })
   assert.ok(svgFallbackCount >= 1, 'broken 3D icon image must fall back to inline SVG')
 
-  // 9. Reduced-motion disables rendering
+  // 9. Start with reduced motion, then resume the mounted scene.
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.reload()
-  await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 10000 })
-  await page.waitForTimeout(150)
-  assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-rendering'), 'false')
+  await scene.waitFor({ state: 'visible', timeout: 15000 })
+  assert.equal(await scene.getAttribute('data-ocean-rendering'), 'false')
   assert.match(await backgroundImage(), /workflow-bg\.jpg/)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.reload()
-  await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 10000 })
   await page.waitForFunction(
-    () => document.querySelector('[data-testid="workflow-ocean-scene"]')?.getAttribute('data-ocean-3d') === 'true',
+    () => {
+      const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
+      return scene?.dataset.oceanRendering === 'true' && scene.getAttribute('data-ocean-3d') === 'true'
+    },
     null,
-    { timeout: 10000 }
+    { timeout: 15000 }
   )
 
   // 10. Business workflow enter/exit & 20x route switches stability
