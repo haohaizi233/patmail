@@ -5,6 +5,7 @@ import type { WorkflowOceanCardView } from './workflow-ocean.types'
 defineProps<{
   card: WorkflowOceanCardView
   managementOnly?: boolean
+  presentationOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,13 +21,21 @@ const emit = defineEmits<{
   <article
     class="sea-card ocean-card"
     :class="[`ocean-tone-${card.tone}`, card.cardClass]"
-    :data-workflow-id="card.id"
+    :data-workflow-id="presentationOnly ? undefined : card.id"
+    :inert="presentationOnly || undefined"
+    :aria-hidden="presentationOnly ? 'true' : undefined"
   >
     <div class="ocean-card-stage" aria-hidden="true">
       <div class="ocean-card-glass" />
       <div class="ocean-card-sheen" />
     </div>
-    <button type="button" class="sea-open" :disabled="managementOnly" @click="emit('open', card)">
+    <button
+      type="button"
+      class="sea-open"
+      :disabled="managementOnly || presentationOnly"
+      :tabindex="presentationOnly ? -1 : undefined"
+      @click="!presentationOnly && emit('open', card)"
+    >
       <div class="ocean-card-head">
         <span class="ocean-icon-wrap ocean-card-visual" aria-hidden="true">
           <WorkflowOceanIcon :icon="card.icon" />

@@ -12,6 +12,24 @@ export interface RectBox {
   height: number
 }
 
+export type ContainerBounds = RectBox
+
+export interface SlotGeometry extends RectBox {
+  slotIndex: number
+  centerX: number
+  centerY: number
+  row: number
+  col: number
+}
+
+export interface InsertionTarget {
+  slotIndex: number
+  row: number
+  col: number
+}
+
+export type VisualTransformMap = Readonly<Record<string, { dx: number; dy: number }>>
+
 export type DragDirection = 'up' | 'down' | 'left' | 'right' | 'none'
 
 export interface DragSessionState {
@@ -49,6 +67,14 @@ export interface CollisionProjectionResult {
   projectedOrder: string[]
   direction: DragDirection
   changed: boolean
+}
+
+export interface SlotResolutionResult {
+  targetSlotIndex: number
+  target: InsertionTarget
+  direction: DragDirection
+  changed: boolean
+  outsideContainer: boolean
 }
 
 export interface AnchorMoveOp {

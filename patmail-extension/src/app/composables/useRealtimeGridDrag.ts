@@ -1,7 +1,20 @@
 import { onBeforeUnmount, ref, type Ref } from 'vue'
 import { buildAnchorMove } from '../../workflow/drag/anchor'
-import { projectGridOrder } from '../../workflow/drag/collision'
-import type { AnchorMoveOp, DragPhase, Point2D, RectBox } from '../../workflow/drag/types'
+import {
+  buildLayoutSlots,
+  computeProjectedOrder,
+  computeVisualTransforms,
+  resolveInsertionSlot,
+} from '../../workflow/drag/collision'
+import type {
+  AnchorMoveOp,
+  ContainerBounds,
+  DragPhase,
+  Point2D,
+  RectBox,
+  SlotGeometry,
+  VisualTransformMap,
+} from '../../workflow/drag/types'
 
 export interface UseRealtimeGridDragOptions {
   groupId: string
@@ -16,14 +29,20 @@ export interface UseRealtimeGridDragOptions {
 const ACTIVATION_DISTANCE_SQ = 25 // 5px threshold
 const EDGE_SCROLL_ZONE = 64
 const MAX_SCROLL_SPEED = 18
+const SETTLE_DURATION_MS = 240
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+}
 
 export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   const phase = ref<DragPhase>('idle')
   const activeId = ref('')
   const initialOrder = ref<string[]>([])
   const projectedOrder = ref<string[]>([])
+  const targetSlotIndex = ref(0)
+  const visualTransforms = ref<VisualTransformMap>({})
   const overlayStyle = ref<Record<string, string>>({})
-  const overlaySize = ref<{ width: number; height: number }>({ width: 0, height: 0 })
   const liveAnnouncement = ref('')
 
   let armedPointerId: number | null = null
@@ -32,42 +51,92 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   let lastPoint: Point2D = { x: 0, y: 0 }
   let latestPoint: Point2D = { x: 0, y: 0 }
   let pointerOffset: Point2D = { x: 0, y: 0 }
-  let activeRect: RectBox = { left: 0, top: 0, width: 0, height: 0 }
-  let previousTargetId: string | null = null
-  let rectCache = new Map<string, RectBox>()
-  let rectsDirty = true
+  let initialIndex = 0
+  let layoutSlots: SlotGeometry[] = []
+  let containerBounds: ContainerBounds | null = null
+  let overlaySize: { width: number; height: number } = { width: 0, height: 0 }
+  let slotsDirty = false
   let rafId = 0
   let scrollRafId = 0
+  let settleTimer: ReturnType<typeof setTimeout> | null = null
   let resizeObserver: ResizeObserver | null = null
   let scrollContainer: HTMLElement | null = null
   let keyboardActiveId = ''
 
-  function measureRects(): void {
+  /**
+   * Measure natural (untransformed) slot geometry from .wfc-drag-slot nodes.
+   * Subtracting any active visualTransform guarantees mid-animation rects never
+   * corrupt collision geometry.
+   */
+  function measureSlots(): void {
     const root = options.container.value
     if (!root) return
-    const next = new Map<string, RectBox>()
-    const nodes = root.querySelectorAll<HTMLElement>('[data-drag-id]')
-    for (const node of nodes) {
-      const id = node.dataset.dragId
-      if (!id) continue
-      const r = node.getBoundingClientRect()
-      next.set(id, { left: r.left, top: r.top, width: r.width, height: r.height })
+    const order = initialOrder.value
+    const rects: RectBox[] = []
+    for (const id of order) {
+      const el = root.querySelector<HTMLElement>(`[data-drag-id="${CSS.escape(id)}"]`)
+      if (!el) {
+        rects.push({ left: 0, top: 0, width: 0, height: 0 })
+        continue
+      }
+      const r = el.getBoundingClientRect()
+      const t = visualTransforms.value[id]
+      rects.push({
+        left: r.left - (t?.dx ?? 0),
+        top: r.top - (t?.dy ?? 0),
+        width: r.width,
+        height: r.height,
+      })
     }
-    rectCache = next
-    rectsDirty = false
+    layoutSlots = buildLayoutSlots(rects)
+    const gridEl = root.querySelector<HTMLElement>('.ocean-grid') ?? root
+    const cr = gridEl.getBoundingClientRect()
+    containerBounds = { left: cr.left, top: cr.top, width: cr.width, height: cr.height }
+    slotsDirty = false
   }
 
-  function invalidateRects(): void {
-    rectsDirty = true
+  function invalidateSlots(): void {
+    slotsDirty = true
   }
 
-  function updateOverlayTransform(pointer: Point2D): void {
-    const x = Math.round(pointer.x - pointerOffset.x)
-    const y = Math.round(pointer.y - pointerOffset.y)
+  function setOverlayPosition(x: number, y: number, animate: boolean): void {
+    const duration = animate && !prefersReducedMotion() ? `${SETTLE_DURATION_MS}ms` : '0ms'
     overlayStyle.value = {
-      width: `${overlaySize.value.width}px`,
-      height: `${overlaySize.value.height}px`,
-      transform: `translate3d(${x}px, ${y}px, 0)`,
+      width: `${Math.round(overlaySize.width)}px`,
+      height: `${Math.round(overlaySize.height)}px`,
+      transform: `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`,
+      transition: animate ? `transform ${duration} cubic-bezier(.2, .75, .2, 1)` : 'none',
+    }
+  }
+
+  function applyCollisionProjection(): void {
+    if (slotsDirty) measureSlots()
+    const overlayBox: RectBox = {
+      left: latestPoint.x - pointerOffset.x,
+      top: latestPoint.y - pointerOffset.y,
+      width: overlaySize.width,
+      height: overlaySize.height,
+    }
+    const resolution = resolveInsertionSlot(
+      layoutSlots,
+      targetSlotIndex.value,
+      latestPoint,
+      overlayBox,
+      lastPoint,
+      containerBounds
+    )
+    lastPoint = { ...latestPoint }
+    if (resolution.changed) {
+      targetSlotIndex.value = resolution.targetSlotIndex
+      const nextProjected = computeProjectedOrder(initialOrder.value, activeId.value, resolution.targetSlotIndex)
+      projectedOrder.value = nextProjected
+      visualTransforms.value = computeVisualTransforms(
+        initialOrder.value,
+        nextProjected,
+        activeId.value,
+        layoutSlots
+      )
+      liveAnnouncement.value = `已移动至第 ${resolution.targetSlotIndex + 1} 位`
     }
   }
 
@@ -85,7 +154,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     }
     if (delta !== 0) {
       scrollContainer.scrollTop += delta
-      rectsDirty = true
+      slotsDirty = true
       scheduleFrame()
       scrollRafId = requestAnimationFrame(stepAutoScroll)
     }
@@ -94,30 +163,9 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   function processFrame(): void {
     rafId = 0
     if (phase.value !== 'dragging') return
-    if (rectsDirty) measureRects()
-    updateOverlayTransform(latestPoint)
-    const overlayBox: RectBox = {
-      left: latestPoint.x - pointerOffset.x,
-      top: latestPoint.y - pointerOffset.y,
-      width: activeRect.width,
-      height: activeRect.height,
-    }
-    const result = projectGridOrder(
-      projectedOrder.value,
-      activeId.value,
-      latestPoint,
-      overlayBox,
-      rectCache,
-      lastPoint,
-      previousTargetId
-    )
-    lastPoint = { ...latestPoint }
-    if (result.targetId) previousTargetId = result.targetId
-    if (result.changed) {
-      projectedOrder.value = result.projectedOrder
-      rectsDirty = true
-      liveAnnouncement.value = `已移动至第 ${result.targetIndex + 1} 位`
-    }
+    if (slotsDirty) measureSlots()
+    setOverlayPosition(latestPoint.x - pointerOffset.x, latestPoint.y - pointerOffset.y, false)
+    applyCollisionProjection()
     if (!scrollRafId && scrollContainer) {
       const bounds = scrollContainer.getBoundingClientRect()
       if (latestPoint.y < bounds.top + EDGE_SCROLL_ZONE || latestPoint.y > bounds.bottom - EDGE_SCROLL_ZONE) {
@@ -149,77 +197,124 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     window.removeEventListener('pointermove', onWindowPointerMove)
     window.removeEventListener('pointerup', onWindowPointerUp)
     window.removeEventListener('pointercancel', onWindowCancel)
+    window.removeEventListener('lostpointercapture', onWindowCancel)
     window.removeEventListener('blur', onWindowCancel)
     window.removeEventListener('keydown', onWindowKeyDown)
-    scrollContainer?.removeEventListener('scroll', invalidateRects)
+    window.removeEventListener('resize', invalidateSlots)
+    scrollContainer?.removeEventListener('scroll', invalidateSlots)
     resizeObserver?.disconnect()
     resizeObserver = null
     armedHandle = null
     armedPointerId = null
   }
 
-  function cancelDrag(): void {
-    if (phase.value === 'idle') return
-    cleanupListeners()
-    phase.value = 'cancelled'
-    projectedOrder.value = [...initialOrder.value]
-    activeId.value = ''
-    overlayStyle.value = {}
-    previousTargetId = null
-    liveAnnouncement.value = '已取消拖动排序'
-    options.onCancel?.()
-    phase.value = 'idle'
+  function clearSettleTimer(): void {
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer)
+      settleTimer = null
+    }
   }
 
-  function finishDrag(): void {
-    if (phase.value !== 'dragging') {
-      cleanupListeners()
-      phase.value = 'idle'
-      activeId.value = ''
+  function forceReset(): void {
+    clearSettleTimer()
+    cleanupListeners()
+    phase.value = 'idle'
+    activeId.value = ''
+    initialOrder.value = []
+    projectedOrder.value = []
+    visualTransforms.value = {}
+    overlayStyle.value = {}
+    layoutSlots = []
+    containerBounds = null
+    keyboardActiveId = ''
+  }
+
+  function cancelDrag(): void {
+    if (phase.value === 'idle' || phase.value === 'cancelled') return
+    if (phase.value === 'armed') {
+      forceReset()
       return
     }
     cleanupListeners()
+    clearSettleTimer()
+    phase.value = 'cancelled'
+    targetSlotIndex.value = initialIndex
+    projectedOrder.value = [...initialOrder.value]
+    visualTransforms.value = {}
+    const originSlot = layoutSlots[initialIndex]
+    if (originSlot) {
+      setOverlayPosition(originSlot.left, originSlot.top, true)
+    }
+    liveAnnouncement.value = '已取消拖动排序'
+    const delay = prefersReducedMotion() ? 0 : SETTLE_DURATION_MS
+    settleTimer = setTimeout(() => {
+      forceReset()
+      options.onCancel?.()
+    }, delay)
+  }
+
+  function finishDrag(): void {
+    if (phase.value === 'armed') {
+      forceReset()
+      return
+    }
+    if (phase.value !== 'dragging') return
+    cleanupListeners()
+    clearSettleTimer()
+
+    // Finalize collision with latest pointer coordinates before entering settling.
+    applyCollisionProjection()
+    phase.value = 'settling'
+
     const moved = activeId.value
     const finalOrder = [...projectedOrder.value]
     const anchor = buildAnchorMove(options.groupId, finalOrder, moved)
     const changed = finalOrder.join(',') !== initialOrder.value.join(',')
-    phase.value = 'settling'
-    activeId.value = ''
-    overlayStyle.value = {}
-    previousTargetId = null
-    if (changed) {
-      options.onCommit(moved, finalOrder, anchor)
-      liveAnnouncement.value = '已更新排序'
+    const destinationSlot = layoutSlots[targetSlotIndex.value] ?? layoutSlots[initialIndex]
+    if (destinationSlot) {
+      setOverlayPosition(destinationSlot.left, destinationSlot.top, true)
     }
-    phase.value = 'idle'
+
+    const delay = prefersReducedMotion() ? 0 : SETTLE_DURATION_MS
+    settleTimer = setTimeout(() => {
+      forceReset()
+      if (changed) {
+        options.onCommit(moved, finalOrder, anchor)
+        liveAnnouncement.value = '已更新排序'
+      }
+    }, delay)
   }
 
   function startDragging(pointer: Point2D): void {
     const root = options.container.value
     const itemEl = root?.querySelector<HTMLElement>(`[data-drag-id="${CSS.escape(activeId.value)}"]`)
-    if (!root || !itemEl) {
-      cancelDrag()
+    const order = options.getOrder()
+    if (!root || !itemEl || !order.includes(activeId.value)) {
+      forceReset()
       return
     }
     const r = itemEl.getBoundingClientRect()
-    activeRect = { left: r.left, top: r.top, width: r.width, height: r.height }
-    overlaySize.value = { width: r.width, height: r.height }
+    overlaySize = { width: r.width, height: r.height }
     pointerOffset = { x: startPoint.x - r.left, y: startPoint.y - r.top }
-    initialOrder.value = [...options.getOrder()]
-    projectedOrder.value = [...initialOrder.value]
-    previousTargetId = null
-    measureRects()
+    initialOrder.value = [...order]
+    projectedOrder.value = [...order]
+    initialIndex = order.indexOf(activeId.value)
+    targetSlotIndex.value = initialIndex
+    visualTransforms.value = {}
+    measureSlots()
 
     scrollContainer = document.querySelector<HTMLElement>(options.scrollSelector ?? '.workspace')
-    scrollContainer?.addEventListener('scroll', invalidateRects, { passive: true })
+    scrollContainer?.addEventListener('scroll', invalidateSlots, { passive: true })
+    window.addEventListener('resize', invalidateSlots, { passive: true })
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(invalidateRects)
+      resizeObserver = new ResizeObserver(invalidateSlots)
       resizeObserver.observe(root)
     }
+
     phase.value = 'dragging'
     lastPoint = { ...pointer }
     latestPoint = { ...pointer }
-    updateOverlayTransform(pointer)
+    setOverlayPosition(pointer.x - pointerOffset.x, pointer.y - pointerOffset.y, false)
     liveAnnouncement.value = '开始拖动排序'
   }
 
@@ -241,6 +336,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
 
   function onWindowPointerUp(event: PointerEvent): void {
     if (armedPointerId !== null && event.pointerId !== armedPointerId) return
+    latestPoint = { x: event.clientX, y: event.clientY }
     finishDrag()
   }
 
@@ -256,7 +352,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   }
 
   function onHandlePointerDown(event: PointerEvent, id: string): void {
-    if (!options.isEnabled() || event.button !== 0) return
+    if (!options.isEnabled() || event.button !== 0 || phase.value !== 'idle') return
     event.preventDefault()
     event.stopPropagation()
     const handle = event.currentTarget as HTMLElement | null
@@ -275,6 +371,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     window.addEventListener('pointermove', onWindowPointerMove)
     window.addEventListener('pointerup', onWindowPointerUp)
     window.addEventListener('pointercancel', onWindowCancel)
+    window.addEventListener('lostpointercapture', onWindowCancel)
     window.addEventListener('blur', onWindowCancel)
     window.addEventListener('keydown', onWindowKeyDown)
   }
@@ -288,7 +385,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
         initialOrder.value = [...options.getOrder()]
         projectedOrder.value = [...initialOrder.value]
         activeId.value = id
-        liveAnnouncement.value = `已选中排序项，使用方向键移动，回车或空格确认`
+        liveAnnouncement.value = '已选中排序项，使用方向键移动，回车或空格确认'
       } else {
         const finalOrder = [...projectedOrder.value]
         const anchor = buildAnchorMove(options.groupId, finalOrder, keyboardActiveId)
@@ -324,24 +421,39 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     }
   }
 
+  function slotStyle(id: string): Record<string, string> | undefined {
+    if (phase.value !== 'dragging' && phase.value !== 'settling' && phase.value !== 'cancelled') {
+      return undefined
+    }
+    const t = visualTransforms.value[id]
+    if (!t) return { transform: 'translate3d(0px, 0px, 0)' }
+    return { transform: `translate3d(${t.dx}px, ${t.dy}px, 0)` }
+  }
+
   function displayOrder(sourceOrder: readonly string[]): string[] {
-    if (phase.value === 'dragging' || keyboardActiveId) {
+    if (keyboardActiveId && projectedOrder.value.length) {
+      return projectedOrder.value
+    }
+    if (phase.value === 'dragging' || phase.value === 'settling' || phase.value === 'cancelled') {
       return projectedOrder.value.length ? projectedOrder.value : [...sourceOrder]
     }
     return [...sourceOrder]
   }
 
-  onBeforeUnmount(cleanupListeners)
+  onBeforeUnmount(forceReset)
 
   return {
     phase,
     activeId,
     projectedOrder,
+    targetSlotIndex,
+    visualTransforms,
     overlayStyle,
     liveAnnouncement,
+    slotStyle,
     onHandlePointerDown,
     onHandleKeyDown,
     displayOrder,
-    cancelDrag,
+    cancelDrag: forceReset,
   }
 }

@@ -1,23 +1,30 @@
 import type {
   CollisionCandidate,
   CollisionProjectionResult,
+  ContainerBounds,
   DragDirection,
   Point2D,
   RectBox,
+  SlotGeometry,
+  SlotResolutionResult,
+  VisualTransformMap,
 } from './types'
 
-export const DEFAULT_HYSTERESIS_RATIO = 0.18
+export const DEFAULT_HYSTERESIS_RATIO = 0.22
+export const CONTAINER_OUTSIDE_TOLERANCE = 48
 
 export function centerOf(rect: RectBox): Point2D {
   return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
 }
 
 export function pointInRect(point: Point2D, rect: RectBox, inset = 0): boolean {
+  const safeInsetX = Math.min(inset, rect.width * 0.45)
+  const safeInsetY = Math.min(inset, rect.height * 0.45)
   return (
-    point.x >= rect.left + inset &&
-    point.x <= rect.left + rect.width - inset &&
-    point.y >= rect.top + inset &&
-    point.y <= rect.top + rect.height - inset
+    point.x >= rect.left + safeInsetX &&
+    point.x <= rect.left + rect.width - safeInsetX &&
+    point.y >= rect.top + safeInsetY &&
+    point.y <= rect.top + rect.height - safeInsetY
   )
 }
 
@@ -57,6 +64,207 @@ export function detectDragDirection(prev: Point2D, next: Point2D, threshold = 1.
   return dy > 0 ? 'down' : 'up'
 }
 
+/**
+ * Build stable 2D slot geometry from natural (untransformed) DOM rects without assuming
+ * a fixed column count.
+ */
+export function buildLayoutSlots(rects: readonly RectBox[]): SlotGeometry[] {
+  let row = 0
+  let col = 0
+  let currentRowTop: number | null = null
+  let currentRowHeight = 0
+
+  return rects.map((rect, slotIndex) => {
+    if (currentRowTop === null) {
+      currentRowTop = rect.top
+      currentRowHeight = rect.height
+    } else if (Math.abs(rect.top - currentRowTop) > Math.max(24, currentRowHeight * 0.45)) {
+      row += 1
+      col = 0
+      currentRowTop = rect.top
+      currentRowHeight = rect.height
+    } else {
+      col += 1
+    }
+    return {
+      slotIndex,
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      centerX: rect.left + rect.width / 2,
+      centerY: rect.top + rect.height / 2,
+      row,
+      col,
+    }
+  })
+}
+
+export function computeProjectedOrder(
+  initialOrder: readonly string[],
+  activeId: string,
+  targetSlotIndex: number
+): string[] {
+  if (!initialOrder.includes(activeId)) return [...initialOrder]
+  const clamped = Math.max(0, Math.min(initialOrder.length - 1, targetSlotIndex))
+  const withoutActive = initialOrder.filter(id => id !== activeId)
+  withoutActive.splice(clamped, 0, activeId)
+  return withoutActive
+}
+
+/**
+ * Compute continuous visual translate3d offsets for displaced sibling cards from their
+ * stable initial slots to their projected slots.
+ */
+export function computeVisualTransforms(
+  initialOrder: readonly string[],
+  projectedOrder: readonly string[],
+  activeId: string,
+  slots: readonly SlotGeometry[]
+): VisualTransformMap {
+  if (initialOrder.length !== slots.length || projectedOrder.length !== slots.length) {
+    return {}
+  }
+  const initialIndexMap = new Map(initialOrder.map((id, idx) => [id, idx]))
+  const transforms: Record<string, { dx: number; dy: number }> = {}
+  projectedOrder.forEach((id, projectedIdx) => {
+    if (id === activeId) return
+    const initialIdx = initialIndexMap.get(id)
+    if (initialIdx === undefined || initialIdx === projectedIdx) return
+    const fromSlot = slots[initialIdx]
+    const toSlot = slots[projectedIdx]
+    if (!fromSlot || !toSlot) return
+    const dx = Math.round(toSlot.left - fromSlot.left)
+    const dy = Math.round(toSlot.top - fromSlot.top)
+    if (dx !== 0 || dy !== 0) {
+      transforms[id] = { dx, dy }
+    }
+  })
+  return transforms
+}
+
+function isWithinContainer(pointer: Point2D, bounds: ContainerBounds, tolerance = CONTAINER_OUTSIDE_TOLERANCE): boolean {
+  return (
+    pointer.x >= bounds.left - tolerance &&
+    pointer.x <= bounds.left + bounds.width + tolerance &&
+    pointer.y >= bounds.top - tolerance &&
+    pointer.y <= bounds.top + bounds.height + tolerance
+  )
+}
+
+/**
+ * Slot-based 2D insertion resolver with enter/exit hysteresis deadzone, gap stability,
+ * direction bias, and container-bounds clamping.
+ */
+export function resolveInsertionSlot(
+  slots: readonly SlotGeometry[],
+  currentSlotIndex: number,
+  pointer: Point2D,
+  overlayRect: RectBox,
+  previousPointer: Point2D,
+  containerBounds?: ContainerBounds | null,
+  hysteresisRatio = DEFAULT_HYSTERESIS_RATIO
+): SlotResolutionResult {
+  const safeCurrent = Math.max(0, Math.min(slots.length - 1, currentSlotIndex))
+  const direction = detectDragDirection(previousPointer, pointer)
+  const fallbackSlot = slots[safeCurrent] ?? { slotIndex: safeCurrent, row: 0, col: 0, left: 0, top: 0, width: 0, height: 0, centerX: 0, centerY: 0 }
+
+  if (slots.length < 2) {
+    return {
+      targetSlotIndex: safeCurrent,
+      target: { slotIndex: safeCurrent, row: fallbackSlot.row, col: fallbackSlot.col },
+      direction,
+      changed: false,
+      outsideContainer: false,
+    }
+  }
+
+  // Clamp out-of-container drags so dragging outside never snaps to distant cards.
+  if (containerBounds && !isWithinContainer(pointer, containerBounds)) {
+    return {
+      targetSlotIndex: safeCurrent,
+      target: { slotIndex: safeCurrent, row: fallbackSlot.row, col: fallbackSlot.col },
+      direction,
+      changed: false,
+      outsideContainer: true,
+    }
+  }
+
+  // If pointer is stationary or still firmly inside the current slot's inner zone, keep target stable.
+  const currentSlot = slots[safeCurrent]
+  if (currentSlot && pointInRect(pointer, currentSlot, Math.min(currentSlot.width, currentSlot.height) * 0.14)) {
+    return {
+      targetSlotIndex: safeCurrent,
+      target: { slotIndex: safeCurrent, row: currentSlot.row, col: currentSlot.col },
+      direction,
+      changed: false,
+      outsideContainer: false,
+    }
+  }
+
+  // 1. Check direct pointer hit inside a slot's hysteresis-inset box (prevents edge-grazing swaps).
+  let bestSlot: SlotGeometry | null = null
+  for (const slot of slots) {
+    if (slot.slotIndex === safeCurrent) continue
+    const insetX = Math.min(28, slot.width * hysteresisRatio)
+    const insetY = Math.min(24, slot.height * hysteresisRatio)
+    if (
+      pointer.x >= slot.left + insetX &&
+      pointer.x <= slot.left + slot.width - insetX &&
+      pointer.y >= slot.top + insetY &&
+      pointer.y <= slot.top + slot.height - insetY
+    ) {
+      bestSlot = slot
+      break
+    }
+  }
+
+  // 2. Fallback: majority overlay overlap (> 58% of slot) when sweeping fast or diagonally.
+  if (!bestSlot) {
+    let bestRatio = 0.58
+    for (const slot of slots) {
+      if (slot.slotIndex === safeCurrent) continue
+      const area = intersectionArea(overlayRect, slot)
+      const slotArea = Math.max(1, slot.width * slot.height)
+      const ratio = area / slotArea
+      if (ratio > bestRatio) {
+        bestRatio = ratio
+        bestSlot = slot
+      }
+    }
+  }
+
+  // If pointer is hovering in a gap between slots without clearly entering a candidate, keep stable.
+  if (!bestSlot) {
+    return {
+      targetSlotIndex: safeCurrent,
+      target: { slotIndex: safeCurrent, row: currentSlot.row, col: currentSlot.col },
+      direction,
+      changed: false,
+      outsideContainer: false,
+    }
+  }
+
+  // Direction bias guard: avoid swapping against an opposite micro-jitter.
+  if (direction === 'none') {
+    return {
+      targetSlotIndex: safeCurrent,
+      target: { slotIndex: safeCurrent, row: currentSlot.row, col: currentSlot.col },
+      direction,
+      changed: false,
+      outsideContainer: false,
+    }
+  }
+
+  return {
+    targetSlotIndex: bestSlot.slotIndex,
+    target: { slotIndex: bestSlot.slotIndex, row: bestSlot.row, col: bestSlot.col },
+    direction,
+    changed: bestSlot.slotIndex !== safeCurrent,
+    outsideContainer: false,
+  }
+}
+
 export function evaluateCandidates(
   order: readonly string[],
   activeId: string,
@@ -89,8 +297,7 @@ export function evaluateCandidates(
 }
 
 /**
- * Resolve 2D grid target with direction bias and hysteresis margin to eliminate
- * boundary oscillation when the pointer hovers near card borders.
+ * Backward-compatible wrapper around slot-based 2D projection.
  */
 export function projectGridOrder(
   currentOrder: readonly string[],
@@ -103,92 +310,33 @@ export function projectGridOrder(
   hysteresisRatio = DEFAULT_HYSTERESIS_RATIO
 ): CollisionProjectionResult {
   const currentIndex = currentOrder.indexOf(activeId)
-  const direction = detectDragDirection(previousPointer, pointer)
   if (currentIndex < 0 || currentOrder.length < 2) {
-    return { targetId: null, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-  }
-
-  const candidates = evaluateCandidates(currentOrder, activeId, pointer, overlayRect, rects)
-  if (!candidates.length) {
-    return { targetId: null, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-  }
-
-  // 1. Direct pointer hit takes priority, provided pointer entered past hysteresis inset when switching away from active slot.
-  const directHits = candidates.filter(c => c.pointerInside)
-  let best: CollisionCandidate | null = null
-  if (directHits.length) {
-    directHits.sort((a, b) => a.centerDistSq - b.centerDistSq || b.intersectionRatio - a.intersectionRatio)
-    const top = directHits[0]
-    const insetX = Math.min(18, top.rect.width * hysteresisRatio)
-    const insetY = Math.min(16, top.rect.height * hysteresisRatio)
-    if (pointInRect(pointer, top.rect, insetX * 0.5) || pointInRect(pointer, top.rect, insetY * 0.5) || top.intersectionRatio > 0.35) {
-      best = top
+    return {
+      targetId: null,
+      targetIndex: currentIndex,
+      projectedOrder: [...currentOrder],
+      direction: detectDragDirection(previousPointer, pointer),
+      changed: false,
     }
   }
-
-  // 2. Fallback to rectangle intersection + closest center / corners within reasonable proximity.
-  if (!best) {
-    const overlapping = candidates.filter(c => c.intersectionRatio >= 0.22)
-    if (overlapping.length) {
-      overlapping.sort((a, b) => b.intersectionRatio - a.intersectionRatio || a.centerDistSq - b.centerDistSq)
-      best = overlapping[0]
-    }
-  }
-
-  if (!best) {
-    const sorted = [...candidates].sort((a, b) => a.centerDistSq - b.centerDistSq || a.cornerDistSq - b.cornerDistSq)
-    const nearest = sorted[0]
-    const maxReach = Math.max(nearest.rect.width, nearest.rect.height) * 1.15
-    if (nearest.centerDistSq <= maxReach * maxReach) {
-      best = nearest
-    }
-  }
-
-  if (!best) {
-    return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-  }
-
-  // 3. Hysteresis guard: if pointer barely moved and we already have a stable target, avoid rapid ping-pong.
-  if (direction === 'none' && previousTargetId && best.id !== previousTargetId) {
-    return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-  }
-
-  // 4. Direction-biased index check: moving toward an earlier/later item requires crossing center with hysteresis.
-  const targetCenter = centerOf(best.rect)
-  const targetIndex = best.index
-  const movingForward = targetIndex > currentIndex
-  const movingBackward = targetIndex < currentIndex
-  const marginX = best.rect.width * hysteresisRatio * 0.45
-  const marginY = best.rect.height * hysteresisRatio * 0.45
-
-  const sameRow = Math.abs(targetCenter.y - (overlayRect.top + overlayRect.height / 2)) < best.rect.height * 0.55
-  if (sameRow) {
-    if (movingForward && pointer.x < targetCenter.x - marginX && !best.pointerInside) {
-      return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-    }
-    if (movingBackward && pointer.x > targetCenter.x + marginX && !best.pointerInside) {
-      return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-    }
-  } else {
-    if (movingForward && pointer.y < targetCenter.y - marginY && !best.pointerInside) {
-      return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-    }
-    if (movingBackward && pointer.y > targetCenter.y + marginY && !best.pointerInside) {
-      return { targetId: previousTargetId, targetIndex: currentIndex, projectedOrder: [...currentOrder], direction, changed: false }
-    }
-  }
-
-  if (targetIndex === currentIndex) {
-    return { targetId: best.id, targetIndex, projectedOrder: [...currentOrder], direction, changed: false }
-  }
-
-  const next = currentOrder.filter(id => id !== activeId)
-  next.splice(targetIndex, 0, activeId)
+  const orderedRects = currentOrder.map(id => rects.get(id) ?? { left: 0, top: 0, width: 0, height: 0 })
+  const slots = buildLayoutSlots(orderedRects)
+  const resolution = resolveInsertionSlot(
+    slots,
+    currentIndex,
+    pointer,
+    overlayRect,
+    previousPointer,
+    null,
+    hysteresisRatio
+  )
+  const projectedOrder = computeProjectedOrder(currentOrder, activeId, resolution.targetSlotIndex)
+  const targetId = resolution.changed ? (currentOrder[resolution.targetSlotIndex] ?? null) : previousTargetId
   return {
-    targetId: best.id,
-    targetIndex,
-    projectedOrder: next,
-    direction,
-    changed: true,
+    targetId,
+    targetIndex: resolution.targetSlotIndex,
+    projectedOrder,
+    direction: resolution.direction,
+    changed: resolution.changed,
   }
 }
