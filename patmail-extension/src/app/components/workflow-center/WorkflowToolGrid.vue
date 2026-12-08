@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import { useGridReorderAnimation } from '../../composables/useGridReorderAnimation'
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import type { WorkflowRecord, WorkflowSearchResult } from '../../../workflow/registry/types'
@@ -39,11 +40,14 @@ const pageOffset = computed(() => page.value * effectivePageSize.value)
 const baseVisibleRecords = computed(() => props.records.slice(pageOffset.value, pageOffset.value + effectivePageSize.value))
 const recordMap = computed(() => new Map(props.records.map(r => [r.metadata.id, r])))
 
+const reorder = reactive(useGridReorderAnimation(gridHost))
+
 const drag = reactive(useRealtimeGridDrag({
   groupId: props.groupId,
   container: gridHost,
   getOrder: () => baseVisibleRecords.value.map(r => r.metadata.id),
   isEnabled: () => Boolean(props.sortable),
+  onBeforeDragStart: () => reorder.cancelReorderAnimation(),
   onCommit: (movedId, projectedPageOrder, anchor) => {
     const fullIds = props.records.map(r => r.metadata.id)
     const nextFull = [
@@ -56,6 +60,7 @@ const drag = reactive(useRealtimeGridDrag({
 }))
 
 const isPointerActive = computed(() => drag.phase === 'dragging' || drag.phase === 'settling' || drag.phase === 'cancelled')
+const isSortInteractionActive = computed(() => drag.phase !== 'idle' || reorder.isReorderAnimating)
 const projectedOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
 const visibleRecords = computed(() => {
   // Keep DOM slot order stable while pointer drag is active; siblings move via translate3d.
@@ -76,7 +81,10 @@ watch(() => [props.selected, props.records, effectivePageSize.value] as const, (
   if (index >= 0) page.value = Math.floor(index / effectivePageSize.value)
 })
 watch(() => props.sortable, enabled => {
-  if (!enabled) drag.cancelDrag()
+  if (!enabled) {
+    drag.cancelDrag()
+    reorder.cancelReorderAnimation()
+  }
 })
 watch(() => props.records.map(r => r.metadata.id).join(','), () => {
   if (isPointerActive.value && drag.activeId && !recordMap.value.has(drag.activeId)) {
@@ -88,17 +96,32 @@ function cardAction(workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' |
   if (!props.editing) emit('open', workflow, intent)
 }
 
-function moveBy(index: number, delta: number): void {
-  const workflow = props.records[index]
-  const target = props.records[index + delta]
-  if (workflow && target) emit('move', workflow.metadata.id, target.metadata.id)
+function moveBy(id: string, delta: -1 | 1): void {
+  if (!props.sortable || isPointerActive.value) return
+  const previousOrder = props.records.map(r => r.metadata.id)
+  const currentIndex = previousOrder.indexOf(id)
+  const targetId = previousOrder[currentIndex + delta]
+  if (currentIndex < 0 || !targetId) return
+  const nextOrder = previousOrder.filter(item => item !== id)
+  nextOrder.splice(currentIndex + delta, 0, id)
+  void reorder.animateReorder(
+    { activeId: id, previousOrder, nextOrder, reason: 'button' },
+    () => emit('move', id, targetId)
+  )
 }
 
 function moveEdge(id: string, target: 'start' | 'end'): void {
+  if (!props.sortable || isPointerActive.value) return
+  const previousOrder = props.records.map(r => r.metadata.id)
   const targetRecord = target === 'start' ? props.records[0] : props.records[props.records.length - 1]
-  if (targetRecord && targetRecord.metadata.id !== id) {
-    emit('move', id, targetRecord.metadata.id)
-  }
+  if (!targetRecord || targetRecord.metadata.id === id) return
+  const nextOrder = previousOrder.filter(item => item !== id)
+  if (target === 'start') nextOrder.unshift(id)
+  else nextOrder.push(id)
+  void reorder.animateReorder(
+    { activeId: id, previousOrder, nextOrder, reason: 'edge' },
+    () => emit('move', id, targetRecord.metadata.id)
+  )
 }
 
 function chipsFor(workflow: WorkflowRecord): string[] {
@@ -117,6 +140,8 @@ function chipsFor(workflow: WorkflowRecord): string[] {
     ref="gridHost"
     class="wfc-grid-host"
     :data-drag-phase="drag.phase"
+    :data-reorder-animating="reorder.isReorderAnimating ? 'true' : 'false'"
+    :data-sort-active="isSortInteractionActive ? 'true' : 'false'"
     :data-projected-order="projectedOrderIds.join(',')"
   >
     <span class="wfc-sr-only" aria-live="polite">{{ drag.liveAnnouncement }}</span>
@@ -188,7 +213,8 @@ function chipsFor(workflow: WorkflowRecord): string[] {
                 :first="pageOffset + index === 0"
                 :last="pageOffset + index === records.length - 1"
                 :paginated="pageCount > 1"
-                @move="moveBy(pageOffset + index, $event)"
+                :sorting="isSortInteractionActive"
+                @move="moveBy(workflow.metadata.id, $event)"
                 @edge="moveEdge(workflow.metadata.id, $event)"
                 @dragstart="drag.onHandlePointerDown($event, workflow.metadata.id)"
                 @dragkey="drag.onHandleKeyDown($event, workflow.metadata.id)"

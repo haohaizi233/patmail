@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../../dialog'
 import type { useWorkflowPreferences } from '../../composables/useWorkflowPreferences'
+import { useGridReorderAnimation } from '../../composables/useGridReorderAnimation'
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
 import { applyAnchorMove } from '../../../workflow/drag/anchor'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
@@ -69,6 +70,11 @@ let navSeq = 0
 let userNavigated = false
 const categoryGridHost = ref<HTMLElement | null>(null)
 const {
+  isReorderAnimating: categoryReorderAnimating,
+  animateReorder: animateCategoryReorder,
+  cancelReorderAnimation: cancelCategoryReorder,
+} = useGridReorderAnimation(categoryGridHost)
+const {
   phase: categoryDragPhase,
   activeId: categoryDragActiveId,
   overlayStyle: categoryDragOverlayStyle,
@@ -83,10 +89,27 @@ const {
   container: categoryGridHost,
   getOrder: () => categoryList.value.map(item => item.id),
   isEnabled: () => sortable.value,
+  onBeforeDragStart: () => cancelCategoryReorder(),
   onCommit: (movedId, projected, anchor) => {
     commitOrder('categories', movedId, projected, anchor)
   },
 })
+const isCategorySortActive = computed(() => categoryDragPhase.value !== 'idle' || categoryReorderAnimating.value)
+function moveCategoryAnimated(id: string, delta: -1 | 1): void {
+  if (!sortable.value || isCategoryPointerActive.value) return
+  const prev = categoryList.value.map(c => c.id)
+  const idx = prev.indexOf(id)
+  const target = prev[idx + delta]
+  if (idx < 0 || !target) return
+  const next = prev.filter(item => item !== id)
+  next.splice(idx + delta, 0, id)
+  void animateCategoryReorder(
+    { activeId: id, previousOrder: prev, nextOrder: next, reason: 'button' },
+    () => change(current => ({
+      categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), id, target),
+    }))
+  )
+}
 const isCategoryPointerActive = computed(() =>
   categoryDragPhase.value === 'dragging' || categoryDragPhase.value === 'settling' || categoryDragPhase.value === 'cancelled'
 )
@@ -380,6 +403,7 @@ async function clearHistory(): Promise<void> {
 watch(searchResults, () => { selection.value = searching.value ? 0 : -1 })
 watch(scope, nextScope => {
   cancelCategoryDrag()
+  cancelCategoryReorder()
   navSeq += 1
   userNavigated = false
   cancelEdit()
@@ -571,6 +595,8 @@ watch(ready, value => {
             ref="categoryGridHost"
             class="wfc-grid-host"
             :data-drag-phase="categoryDragPhase"
+            :data-reorder-animating="categoryReorderAnimating ? 'true' : 'false'"
+            :data-sort-active="isCategorySortActive ? 'true' : 'false'"
             :data-projected-order="categoryProjectedOrder.join(',')"
           >
             <span class="wfc-sr-only" aria-live="polite">{{ categoryDragLive }}</span>
@@ -608,9 +634,10 @@ watch(ready, value => {
                       :label="item.name"
                       :first="index === 0"
                       :last="index === displayCategories.length - 1"
+                      :sorting="isCategorySortActive"
                       @dragstart="onCategoryPointerDown($event, item.id)"
                       @dragkey="onCategoryKeyDown($event, item.id)"
-                      @move="delta => { const destination = displayCategories[index + delta]; if (destination) change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), item.id, destination.id) })) }"
+                      @move="delta => moveCategoryAnimated(item.id, delta)"
                     />
                   </div>
                 </article>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{ label: string; first: boolean; last: boolean; paginated?: boolean }>()
+defineProps<{ label: string; first: boolean; last: boolean; paginated?: boolean; sorting?: boolean }>()
 const emit = defineEmits<{
   move: [delta: -1 | 1]
   edge: [target: 'start' | 'end']
@@ -13,8 +13,8 @@ const emit = defineEmits<{
     <button
       type="button"
       class="workflow-grip"
+      :class="{ 'is-sorting': sorting }"
       :aria-label="`拖动${label}排序（按空格使用方向键排序）`"
-      title="拖动排序"
       @pointerdown="emit('dragstart', $event)"
       @keydown="emit('dragkey', $event)"
     >
@@ -33,7 +33,6 @@ const emit = defineEmits<{
       class="workflow-order-btn"
       :aria-label="`移至首位${label}`"
       :disabled="first"
-      title="移至首位"
       @click="emit('edge', 'start')"
     >
       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -68,7 +67,6 @@ const emit = defineEmits<{
       class="workflow-order-btn"
       :aria-label="`移至末位${label}`"
       :disabled="last"
-      title="移至末位"
       @click="emit('edge', 'end')"
     >
       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

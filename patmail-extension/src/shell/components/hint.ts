@@ -41,6 +41,7 @@ type HintEl = HTMLElement & {
 const CLIP_SELECTOR = '.clip, .col-name-clip, .picked-name, .theme-select-value, .theme-select-label, [class*="clip"]'
 const installedHosts = new WeakSet<HintHost>()
 const activeDelegated = new WeakMap<HintHost, HTMLElement>()
+const suppressionCounts = new WeakMap<HintHost, number>()
 
 function isIgnoredTitleElement(el: Element): boolean {
   return (
@@ -186,6 +187,32 @@ function hideBubble(root: HintHost): void {
   if (found instanceof HTMLElement) found.hidden = true
 }
 
+export function dismissActiveHint(target: HintHost | Element = document): void {
+  if (typeof document === 'undefined') return
+  const root: HintHost = target instanceof Element ? hostOf(target) : target
+  activeDelegated.delete(root)
+  hideBubble(root)
+}
+
+/**
+ * Suppress hover/focus hints on a host while a pointer/drag/sort interaction is active.
+ * Returns an idempotent release callback that restores future hover triggers without
+ * re-opening any stale tooltip.
+ */
+export function acquireHintSuppression(target: HintHost | Element = document): () => void {
+  if (typeof document === 'undefined') return () => {}
+  const root: HintHost = target instanceof Element ? hostOf(target) : target
+  suppressionCounts.set(root, (suppressionCounts.get(root) ?? 0) + 1)
+  dismissActiveHint(root)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const next = Math.max(0, (suppressionCounts.get(root) ?? 1) - 1)
+    suppressionCounts.set(root, next)
+  }
+}
+
 function showBubble(el: HTMLElement, text: string): void {
   const root = hostOf(el)
   const bubble = bubbleOf(root)
@@ -237,6 +264,7 @@ export function installHintHost(target: HintHost | Element = document): void {
   }
 
   const onEnter = (event: Event): void => {
+    if ((suppressionCounts.get(root) ?? 0) > 0) return
     const targetNode = event.target
     if (!(targetNode instanceof Element)) return
     const directiveEl = inspectAncestors(targetNode, parent)

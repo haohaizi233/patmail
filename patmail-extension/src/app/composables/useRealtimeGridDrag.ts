@@ -1,4 +1,5 @@
-import { onBeforeUnmount, ref, type Ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref, type Ref } from 'vue'
+import { acquireHintSuppression } from '../../shell/components/hint'
 import { buildAnchorMove } from '../../workflow/drag/anchor'
 import {
   buildLayoutSlots,
@@ -21,8 +22,9 @@ export interface UseRealtimeGridDragOptions {
   container: Ref<HTMLElement | null>
   getOrder: () => string[]
   isEnabled: () => boolean
-  onCommit: (movedId: string, projectedOrder: string[], anchor: AnchorMoveOp | null) => void
+  onCommit: (movedId: string, projectedOrder: string[], anchor: AnchorMoveOp | null) => void | Promise<void>
   onCancel?: () => void
+  onBeforeDragStart?: () => void
   scrollSelector?: string
 }
 
@@ -35,6 +37,51 @@ function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
 }
 
+function liveTranslateOf(el: HTMLElement): { x: number; y: number } {
+  if (typeof getComputedStyle !== 'function' || typeof DOMMatrixReadOnly === 'undefined') {
+    return { x: 0, y: 0 }
+  }
+  const transform = getComputedStyle(el).transform
+  if (!transform || transform === 'none') return { x: 0, y: 0 }
+  try {
+    const matrix = new DOMMatrixReadOnly(transform)
+    return { x: matrix.m41, y: matrix.m42 }
+  } catch {
+    return { x: 0, y: 0 }
+  }
+}
+
+function waitForTransitionOrTimeout(
+  el: HTMLElement | null,
+  fallbackMs: number,
+  isCurrentToken: () => boolean
+): Promise<void> {
+  if (fallbackMs <= 0 || prefersReducedMotion()) return Promise.resolve()
+  return new Promise(resolve => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      el?.removeEventListener('transitionend', onEnd)
+      el?.removeEventListener('transitioncancel', onEnd)
+      resolve()
+    }
+    const onEnd = (event: TransitionEvent) => {
+      if (!isCurrentToken()) {
+        finish()
+        return
+      }
+      if (event.target === el && event.propertyName === 'transform') {
+        finish()
+      }
+    }
+    const timer = setTimeout(finish, fallbackMs + 60)
+    el?.addEventListener('transitionend', onEnd)
+    el?.addEventListener('transitioncancel', onEnd)
+  })
+}
+
 export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   const phase = ref<DragPhase>('idle')
   const activeId = ref('')
@@ -45,6 +92,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   const overlayStyle = ref<Record<string, string>>({})
   const liveAnnouncement = ref('')
 
+  let sessionToken = 0
   let armedPointerId: number | null = null
   let armedHandle: HTMLElement | null = null
   let startPoint: Point2D = { x: 0, y: 0 }
@@ -55,18 +103,24 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   let layoutSlots: SlotGeometry[] = []
   let containerBounds: ContainerBounds | null = null
   let overlaySize: { width: number; height: number } = { width: 0, height: 0 }
+  let overlayTranslate: Point2D = { x: 0, y: 0 }
   let slotsDirty = false
   let rafId = 0
   let scrollRafId = 0
-  let settleTimer: ReturnType<typeof setTimeout> | null = null
   let resizeObserver: ResizeObserver | null = null
   let scrollContainer: HTMLElement | null = null
   let keyboardActiveId = ''
+  let releaseHintSuppression: (() => void) | null = null
+
+  function clearHintSuppression(): void {
+    releaseHintSuppression?.()
+    releaseHintSuppression = null
+  }
 
   /**
-   * Measure natural (untransformed) slot geometry from .wfc-drag-slot nodes.
-   * Subtracting any active visualTransform guarantees mid-animation rects never
-   * corrupt collision geometry.
+   * Measure natural (untransformed) slot geometry from .wfc-drag-slot nodes by subtracting
+   * each element's live computed DOMMatrix translation (m41, m42), ensuring mid-transition
+   * scroll or resize re-measurements never introduce interpolation lag error.
    */
   function measureSlots(): void {
     const root = options.container.value
@@ -80,10 +134,10 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
         continue
       }
       const r = el.getBoundingClientRect()
-      const t = visualTransforms.value[id]
+      const live = liveTranslateOf(el)
       rects.push({
-        left: r.left - (t?.dx ?? 0),
-        top: r.top - (t?.dy ?? 0),
+        left: r.left - live.x,
+        top: r.top - live.y,
         width: r.width,
         height: r.height,
       })
@@ -100,6 +154,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   }
 
   function setOverlayPosition(x: number, y: number, animate: boolean): void {
+    overlayTranslate = { x, y }
     const duration = animate && !prefersReducedMotion() ? `${SETTLE_DURATION_MS}ms` : '0ms'
     overlayStyle.value = {
       width: `${Math.round(overlaySize.width)}px`,
@@ -208,16 +263,10 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     armedPointerId = null
   }
 
-  function clearSettleTimer(): void {
-    if (settleTimer !== null) {
-      clearTimeout(settleTimer)
-      settleTimer = null
-    }
-  }
-
   function forceReset(): void {
-    clearSettleTimer()
+    sessionToken += 1
     cleanupListeners()
+    clearHintSuppression()
     phase.value = 'idle'
     activeId.value = ''
     initialOrder.value = []
@@ -229,38 +278,53 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     keyboardActiveId = ''
   }
 
-  function cancelDrag(): void {
+  function maxSiblingDuration(): number {
+    let maxMs = 0
+    for (const entry of Object.values(visualTransforms.value)) {
+      if (entry.durationMs > maxMs) maxMs = entry.durationMs
+    }
+    return maxMs
+  }
+
+  async function cancelDrag(): Promise<void> {
     if (phase.value === 'idle' || phase.value === 'cancelled') return
     if (phase.value === 'armed') {
       forceReset()
       return
     }
+    const token = ++sessionToken
     cleanupListeners()
-    clearSettleTimer()
     phase.value = 'cancelled'
     targetSlotIndex.value = initialIndex
     projectedOrder.value = [...initialOrder.value]
     visualTransforms.value = {}
     const originSlot = layoutSlots[initialIndex]
-    if (originSlot) {
+    const needsOverlayMove =
+      originSlot &&
+      (Math.abs(overlayTranslate.x - originSlot.left) > 1 || Math.abs(overlayTranslate.y - originSlot.top) > 1)
+    if (originSlot && needsOverlayMove) {
       setOverlayPosition(originSlot.left, originSlot.top, true)
     }
     liveAnnouncement.value = '已取消拖动排序'
-    const delay = prefersReducedMotion() ? 0 : SETTLE_DURATION_MS
-    settleTimer = setTimeout(() => {
-      forceReset()
-      options.onCancel?.()
-    }, delay)
+    const overlayEl = document.querySelector<HTMLElement>('.wfc-drag-overlay')
+    await waitForTransitionOrTimeout(
+      overlayEl,
+      needsOverlayMove ? SETTLE_DURATION_MS : 0,
+      () => token === sessionToken
+    )
+    if (token !== sessionToken) return
+    forceReset()
+    options.onCancel?.()
   }
 
-  function finishDrag(): void {
+  async function finishDrag(): Promise<void> {
     if (phase.value === 'armed') {
       forceReset()
       return
     }
     if (phase.value !== 'dragging') return
+    const token = ++sessionToken
     cleanupListeners()
-    clearSettleTimer()
 
     // Finalize collision with latest pointer coordinates before entering settling.
     applyCollisionProjection()
@@ -271,21 +335,30 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     const anchor = buildAnchorMove(options.groupId, finalOrder, moved)
     const changed = finalOrder.join(',') !== initialOrder.value.join(',')
     const destinationSlot = layoutSlots[targetSlotIndex.value] ?? layoutSlots[initialIndex]
-    if (destinationSlot) {
+    const needsOverlayMove =
+      destinationSlot &&
+      (Math.abs(overlayTranslate.x - destinationSlot.left) > 1 ||
+        Math.abs(overlayTranslate.y - destinationSlot.top) > 1)
+    if (destinationSlot && needsOverlayMove) {
       setOverlayPosition(destinationSlot.left, destinationSlot.top, true)
     }
 
-    const delay = prefersReducedMotion() ? 0 : SETTLE_DURATION_MS
-    settleTimer = setTimeout(() => {
-      forceReset()
-      if (changed) {
-        options.onCommit(moved, finalOrder, anchor)
-        liveAnnouncement.value = '已更新排序'
-      }
-    }, delay)
+    const waitMs = Math.max(needsOverlayMove ? SETTLE_DURATION_MS : 0, changed ? maxSiblingDuration() : 0)
+    const overlayEl = document.querySelector<HTMLElement>('.wfc-drag-overlay')
+    await waitForTransitionOrTimeout(overlayEl, waitMs, () => token === sessionToken)
+    if (token !== sessionToken) return
+
+    if (changed) {
+      await options.onCommit(moved, finalOrder, anchor)
+      await nextTick()
+      if (token !== sessionToken) return
+      liveAnnouncement.value = '已更新排序'
+    }
+    forceReset()
   }
 
   function startDragging(pointer: Point2D): void {
+    options.onBeforeDragStart?.()
     const root = options.container.value
     const itemEl = root?.querySelector<HTMLElement>(`[data-drag-id="${CSS.escape(activeId.value)}"]`)
     const order = options.getOrder()
@@ -337,17 +410,17 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
   function onWindowPointerUp(event: PointerEvent): void {
     if (armedPointerId !== null && event.pointerId !== armedPointerId) return
     latestPoint = { x: event.clientX, y: event.clientY }
-    finishDrag()
+    void finishDrag()
   }
 
   function onWindowCancel(): void {
-    cancelDrag()
+    void cancelDrag()
   }
 
   function onWindowKeyDown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       event.preventDefault()
-      cancelDrag()
+      void cancelDrag()
     }
   }
 
@@ -355,6 +428,13 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
     if (!options.isEnabled() || event.button !== 0 || phase.value !== 'idle') return
     event.preventDefault()
     event.stopPropagation()
+
+    // Synchronously suppress and dismiss any active/pending tooltip immediately on pointerdown,
+    // before the 5px drag threshold is even reached.
+    clearHintSuppression()
+    const targetNode = (event.currentTarget as Element | null) ?? options.container.value ?? undefined
+    releaseHintSuppression = acquireHintSuppression(targetNode)
+
     const handle = event.currentTarget as HTMLElement | null
     armedHandle = handle
     armedPointerId = event.pointerId
@@ -390,7 +470,7 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
         const finalOrder = [...projectedOrder.value]
         const anchor = buildAnchorMove(options.groupId, finalOrder, keyboardActiveId)
         if (finalOrder.join(',') !== initialOrder.value.join(',')) {
-          options.onCommit(keyboardActiveId, finalOrder, anchor)
+          void options.onCommit(keyboardActiveId, finalOrder, anchor)
         }
         keyboardActiveId = ''
         activeId.value = ''
@@ -426,8 +506,10 @@ export function useRealtimeGridDrag(options: UseRealtimeGridDragOptions) {
       return undefined
     }
     const t = visualTransforms.value[id]
-    if (!t) return { transform: 'translate3d(0px, 0px, 0)' }
-    return { transform: `translate3d(${t.dx}px, ${t.dy}px, 0)` }
+    const ms = prefersReducedMotion() ? 0 : (t?.durationMs ?? 260)
+    const transition = `transform ${ms}ms cubic-bezier(.2, .75, .2, 1)`
+    if (!t) return { transform: 'translate3d(0px, 0px, 0)', transition }
+    return { transform: `translate3d(${t.dx}px, ${t.dy}px, 0)`, transition }
   }
 
   function displayOrder(sourceOrder: readonly string[]): string[] {

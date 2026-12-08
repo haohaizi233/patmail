@@ -28,7 +28,16 @@ export interface InsertionTarget {
   col: number
 }
 
-export type VisualTransformMap = Readonly<Record<string, { dx: number; dy: number }>>
+export type DisplacementKind = 'same-row' | 'same-col' | 'cross-row'
+
+export interface VisualTransformEntry {
+  dx: number
+  dy: number
+  kind: DisplacementKind
+  durationMs: number
+}
+
+export type VisualTransformMap = Readonly<Record<string, VisualTransformEntry>>
 
 export type DragDirection = 'up' | 'down' | 'left' | 'right' | 'none'
 
