@@ -26,8 +26,10 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup provisioning failed' }
           }
-      - run: ./scripts/build_windows.ps1
-      - run: ./scripts/test_installer.ps1
+      - run: ./patmail-desktop-manager/scripts/build_windows.ps1
+        working-directory: .
+      - run: ./patmail-desktop-manager/scripts/test_installer.ps1
+        working-directory: .
       - name: Assemble artifacts
         run: |
           New-Item -ItemType Directory dist\release | Out-Null

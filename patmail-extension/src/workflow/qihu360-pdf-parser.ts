@@ -226,11 +226,12 @@ interface PdfJsModuleLike {
   }): { promise: Promise<PdfDocumentLike> }
 }
 
-/** Extract plain text from the first `maxPages` pages of a PDF byte array in-browser (no worker required). */
+/** Extract plain text from the first `maxPages` pages of a PDF byte array. */
 export async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 1): Promise<string> {
-  const pdfjs = (await import('pdfjs-dist/legacy/build/pdf')) as unknown as PdfJsModuleLike
-  if (pdfjs.GlobalWorkerOptions) {
-    pdfjs.GlobalWorkerOptions.workerSrc = ''
+  const pdfjs = (await import('pdfjs-dist/legacy/build/pdf.mjs')) as unknown as PdfJsModuleLike
+  if (typeof window !== 'undefined' && pdfjs.GlobalWorkerOptions) {
+    const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.mjs?url')
+    pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
   }
   const task = pdfjs.getDocument({
     data: bytes,
