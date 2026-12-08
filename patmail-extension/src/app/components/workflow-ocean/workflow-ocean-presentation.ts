@@ -16,6 +16,10 @@ type WorkflowScreen =
   | 'billing'
   | 'pctNotice'
   | 'feeReduce'
+  | 'mismatchCheck'
+  | 'geelyProposal'
+  | 'cmbTransfer'
+  | 'qihu360Transfer'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -104,7 +108,7 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     kind: 'tool',
     toolTarget: 'pctNotice',
     cardClass: 'pct-notice-workflow-card',
-    title: 'pct官文下载上传',
+    title: 'PCT官文下载上传',
     summary: '大小客户双系统并行：比对未导入官文，自动清理前缀并完成两轮回传。',
     meta: '双系统并行 · 增量比对 · 自动回传',
     badge: '官文同步',
@@ -126,6 +130,70 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '费减办理',
     icon: 'fee-shield',
     tone: 'sakura',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'mismatchCheck',
+    kind: 'tool',
+    toolTarget: 'mismatchCheck',
+    cardClass: 'mismatch-check-workflow-card',
+    title: '货不对板筛查',
+    summary: '核对大客户与中小客户新申请文档附件名与文号是否一致，自动输出异常排查清单。',
+    meta: '双系统只读 · 文号提取 · 排查导出',
+    badge: '质检筛查',
+    icon: 'file-folder',
+    tone: 'glacier',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'geelyProposal',
+    kind: 'tool',
+    toolTarget: 'geelyProposal',
+    cardClass: 'geely-proposal-workflow-card',
+    title: '吉利新建提案',
+    summary: '批量解析吉利委托邮件，推导绝限/代理人/流程，并发查重并导出建案核对清单。',
+    meta: '邮件解析 · 绝限推导 · 6 路查重',
+    badge: '提案建案',
+    icon: 'file-folder',
+    tone: 'peach',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'cmbTransfer',
+    kind: 'tool',
+    toolTarget: 'cmbTransfer',
+    cardClass: 'cmb-transfer-workflow-card',
+    title: '招商官文转文',
+    summary: '流式检索招商银行未处理 CPC 官文，按 6 类标 FN 与 8 分支（含公布+实审配对）生成转文计划。',
+    meta: '6 路并发 · 标 FN · 8 分支配对',
+    badge: '自动转文',
+    icon: 'file-folder',
+    tone: 'rose',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'qihu360Transfer',
+    kind: 'tool',
+    toolTarget: 'qihu360Transfer',
+    cardClass: 'qihu360-transfer-workflow-card',
+    title: '360转文自动化',
+    summary: '流式检索 360 未处理 CPC 官文，按驳回/审查意见/受理/普通通知书 4 分支规划 360 IPMS 转文清单。',
+    meta: '6 路并发 · 4 分支路由 · 360 IPMS',
+    badge: '跨站转文',
+    icon: 'file-folder',
+    tone: 'sky',
     canUse: true,
     canGuide: true,
     canCopy: false,

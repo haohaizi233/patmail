@@ -15,6 +15,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 - [季华平台附件分类与关联字段](external-platforms/jihualab-attachments.md)
 - [WIPO eHague：HTTP、JSF、上传与扩展 RPC 契约](external-platforms/hague.md)
 - [海牙技术算法：材料解析、并发隔离、检查点与有界容灾](../patmail-extension/docs/mechanisms/海牙接口链与容灾算法.md)
+- [360 知识产权管理系统（IPMS）：页面路由、答复与附件上传](external-platforms/360-ipms.md)
 
 按「入口 + Call」去重后，本索引共 **472** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
 
@@ -75,6 +76,10 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [48-费用减缓递交.md](48-费用减缓递交.md) | 按我方文号检索、读取费减事项及初核人、CPC 建单、XML 转档、提交初核 |
 | [49-PCT官文下载与导入.md](49-PCT官文下载与导入.md) | 双系统二次下载清单导出、来文查询、删档、分析轮询和两轮导入 |
 | [50-专利查询与导出.md](50-专利查询与导出.md) | 专利查询、语种字典、管控程序、导出模板与全量 Excel |
+| [51-货不对板筛查.md](51-货不对板筛查.md) | 大小客户文件查询字典解析、GetSearchFiles 筛查契约与原站导出对照 |
+| [52-吉利新建提案.md](52-吉利新建提案.md) | 吉利委托邮件解析、提案管理与开卷/上传接口契约、绝限与代理人推导规则 |
+| [53-招商官文转文.md](53-招商官文转文.md) | 招商银行未处理 CPC 官文检索、6 类批量标 FN 规则、8 分支 MailType 映射与收件人正文规则 |
+| [54-360转文自动化.md](54-360转文自动化.md) | 360 未处理 CPC 官文检索、4 分支转文路由规则与 360 IPMS 接口联动契约 |
 
 14–30 是第一段抓包的 210 个 Call。31–40 是第二段抓包里索引原先没有的 68 个，其中 67 个是业务 Call，1 个是编辑器 `controller.ashx?action=config`。01–13 是页面专题，和抓包文档有重叠，不另加个数。41–43 是第三段抓包里索引原先没有的 39 个。44–50 涵盖费用查询、高级导出、运行期补充、来文管理、费减、PCT 官文和专利查询。48–49 的流程步骤与原站接口均可从下表定位。专利查询权限页面、下载清单页面及扩展消息在专题内记录，入口表继续按业务 Handler 与 Call 去重。
 

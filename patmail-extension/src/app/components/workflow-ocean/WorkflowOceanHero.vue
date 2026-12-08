@@ -70,6 +70,7 @@ const QUALITY_OPTIONS: ReadonlyArray<{ value: OceanQuality; label: string }> = [
           重新启用 3D
         </button>
       </div>
+      <slot name="search" />
     </div>
   </header>
 </template>
