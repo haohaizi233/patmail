@@ -1,8 +1,26 @@
+param([switch]$Isolated)
+
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $installer = (Resolve-Path 'dist\installer\PatmailDesktopManager-Setup-x64.exe').Path
 $existing = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{A1C945F0-EA4A-4986-A2ED-36BFC8C8F920}_is1'
-if (Test-Path -LiteralPath $existing) { throw 'An installed Patmail Desktop Manager already exists for this account' }
+if ($Isolated) {
+    $existing = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PatmailDesktopManager.IsolatedSmoke_is1'
+    if (Test-Path -LiteralPath $existing) { throw 'A previous isolated installer verification is still registered' }
+    $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+    if (-not $iscc) {
+        $locations = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
+        $iscc = $locations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+    if (-not $iscc) { throw 'Inno Setup 6 is required to compile the isolated installer' }
+    $python = (Resolve-Path '.venv\Scripts\python.exe').Path
+    $version = & $python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read project version' }
+    & $iscc "/DAppVersion=$version" '/DIsolatedSmoke=1' '/Qp' 'installer\patmail.iss'
+    if ($LASTEXITCODE -ne 0) { throw 'Isolated installer compilation failed' }
+    $installer = (Resolve-Path 'dist\installer\PatmailDesktopManager-IsolatedSmoke.exe').Path
+}
+if (Test-Path -LiteralPath $existing) { throw 'The installer identity is already present for this account' }
 $target = Join-Path ([IO.Path]::GetTempPath()) ('patmail-install-smoke-' + [guid]::NewGuid().ToString('N'))
 $log = (Join-Path (Resolve-Path 'build').Path 'installer-smoke.log')
 $env:QT_QPA_PLATFORM = 'offscreen'

@@ -1,0 +1,43 @@
+name: Desktop Build Windows
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: patmail-desktop-manager
+        shell: pwsh
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - run: python -m venv .venv
+      - run: .venv\Scripts\python.exe -m pip install -e '.[build]'
+      - name: Install Inno Setup when absent
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup provisioning failed' }
+          }
+      - run: ./scripts/build_windows.ps1
+      - run: ./scripts/test_installer.ps1
+      - name: Assemble artifacts
+        run: |
+          New-Item -ItemType Directory dist\release | Out-Null
+          Copy-Item dist\installer\*.exe dist\release\
+          Compress-Archive -Path dist\package\* -DestinationPath dist\release\PatmailDesktopManager-x64.zip
+          Get-ChildItem dist\release -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii dist\release\checksums.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: patmail-desktop-windows-x64
+          path: patmail-desktop-manager/dist/release/*
+          if-no-files-found: error

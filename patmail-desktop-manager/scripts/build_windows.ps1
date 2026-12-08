@@ -4,7 +4,7 @@ $python = (Resolve-Path '.venv\Scripts\python.exe').Path
 $version = & $python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
 if ($LASTEXITCODE -ne 0) { throw 'Could not read project version' }
 
-& $python -m PyInstaller --noconfirm --clean --windowed --name PatmailDesktopManager --paths src --exclude-module mypy --add-data 'src/patmail_desktop/presentation/qml;patmail_desktop/presentation/qml' src/patmail_desktop/__main__.py
+& $python -m PyInstaller --noconfirm --clean --windowed --name PatmailDesktopManager --icon installer/patmail.ico --paths src --exclude-module mypy --copy-metadata patmail-desktop-manager --add-data 'src/patmail_desktop/presentation/qml;patmail_desktop/presentation/qml' src/patmail_desktop/__main__.py
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 & $python -m PyInstaller --noconfirm --clean --console --onefile --name PatmailNativeHost --distpath dist\native-host --workpath build\native-host --paths src native_host\main.py
 if ($LASTEXITCODE -ne 0) { throw 'Native host PyInstaller build failed' }
