@@ -422,11 +422,16 @@ try {
     else w.__oceanResourceSample = { key, count: 1 }
     return w.__oceanResourceSample.count >= 3
   }, null, { polling: 300, timeout: 20000 })
+  const switchWorkflowRoute = async () => {
+    await homeNav.click()
+    await workflowNav.click()
+  }
+  // Sample both sides from the same navigation path and pointer position.
+  await switchWorkflowRoute()
   await waitResourceStable()
   const loopBefore = await page.evaluate(() => window.__patmailOceanDiagnostics?.() ?? null)
   for (let i = 0; i < 20; i++) {
-    await page.locator('.sidebar nav button', { hasText: '首页' }).click()
-    await page.locator('.sidebar nav button', { hasText: '工作流' }).click()
+    await switchWorkflowRoute()
   }
   await page.waitForFunction(
     () => document.querySelector('[data-testid="workflow-ocean-scene"]')?.getAttribute('data-ocean-3d') === 'true',

@@ -103,7 +103,9 @@ function visitDirectory(dir) {
 }
 
 function checkCli(text, caller, root) {
-  for (const [match] of text.matchAll(/(?:(?:patmail-extension|patmail-desktop-manager)\/)?scripts\/[\w./-]+\.(?:mjs|py|ps1)\b/g)) {
+  for (const [match] of text.matchAll(
+    /(?:(?:patmail-extension|patmail-desktop-manager)\/)?scripts\/[\w./-]+\.(?:mjs|py|ps1)\b/g,
+  )) {
     const base = match.startsWith('scripts/') ? root : REPO_ROOT
     if (!isFile(join(base, match))) issues.push(`${caller}: missing CLI path ${match}`)
     if (forwards.has(basename(match)) && match === `scripts/${basename(match)}`) {
