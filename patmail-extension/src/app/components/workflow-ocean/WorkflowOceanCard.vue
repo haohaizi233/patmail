@@ -4,6 +4,7 @@ import type { WorkflowOceanCardView } from './workflow-ocean.types'
 
 defineProps<{
   card: WorkflowOceanCardView
+  managementOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -25,7 +26,7 @@ const emit = defineEmits<{
       <div class="ocean-card-glass" />
       <div class="ocean-card-sheen" />
     </div>
-    <button type="button" class="sea-open" @click="emit('open', card)">
+    <button type="button" class="sea-open" :disabled="managementOnly" @click="emit('open', card)">
       <div class="ocean-card-head">
         <span class="ocean-icon-wrap ocean-card-visual" aria-hidden="true">
           <WorkflowOceanIcon :icon="card.icon" />
@@ -39,12 +40,14 @@ const emit = defineEmits<{
       </div>
       <small v-hint.clip>{{ card.summary }}</small>
       <em>{{ card.meta }}</em>
+      <slot name="details" />
     </button>
-    <div class="sea-actions">
+    <div v-if="!managementOnly" class="sea-actions">
       <button v-if="card.canUse" type="button" class="sea-action-primary" @click="emit('use', card)">开始使用</button>
       <button v-if="card.canGuide" type="button" class="sea-remove" @click="emit('guide', card)">流程说明</button>
       <button v-if="card.canCopy" type="button" class="sea-remove" @click="emit('copy', card)">复制副本</button>
       <button v-if="card.canRemove" type="button" class="sea-remove" @click="emit('remove', card)">拿掉</button>
     </div>
+    <slot name="management" />
   </article>
 </template>

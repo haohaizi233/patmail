@@ -1,30 +1,21 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Bunny from '../../shell/components/Bunny.vue'
 import MailTypeTreeSelect from '../../shell/components/MailTypeTreeSelect.vue'
 import PageHead from '../../shell/components/PageHead.vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import { bg } from '../../shell/assets'
-import JihuaUploadPage from './JihuaUploadPage.vue'
-import HaguePage from './HaguePage.vue'
-import BillingWorkflowPage from './BillingWorkflowPage.vue'
-import PctNoticeWorkflowPage from './PctNoticeWorkflowPage.vue'
-import FeeReduceWorkflowPage from './FeeReduceWorkflowPage.vue'
-import MismatchCheckWorkflowPage from './MismatchCheckWorkflowPage.vue'
-import GeelyProposalWorkflowPage from './GeelyProposalWorkflowPage.vue'
-import CmbTransferWorkflowPage from './CmbTransferWorkflowPage.vue'
-import Qihu360TransferWorkflowPage from './Qihu360TransferWorkflowPage.vue'
 import WorkflowWorkspace from '../components/WorkflowWorkspace.vue'
 import WorkflowMailEntry from '../components/WorkflowMailEntry.vue'
-import WorkflowOceanScene from '../components/workflow-ocean/WorkflowOceanScene.vue'
-import WorkflowOceanCard from '../components/workflow-ocean/WorkflowOceanCard.vue'
-import WorkflowOceanAddCard from '../components/workflow-ocean/WorkflowOceanAddCard.vue'
-import {
-  buildWorkflowOceanCards,
-  buildWorkflowOceanStats,
-  oceanModeForScreen
-} from '../components/workflow-ocean/workflow-ocean-presentation'
-import type { WorkflowOceanCardView } from '../components/workflow-ocean/workflow-ocean.types'
+import WorkflowCenter from '../components/workflow-center/WorkflowCenter.vue'
+import WorkflowMetadataFields from '../components/workflow-center/WorkflowMetadataFields.vue'
+import { oceanModeForScreen } from '../components/workflow-ocean/workflow-ocean-presentation'
+import type { WorkflowToolTarget } from '../../workflow/registry/presentation-types'
+import type { WorkflowRecord } from '../../workflow/registry/types'
+import { buildWorkflowRegistry } from '../../workflow/registry/registry'
+import { UNCATEGORIZED, WORKFLOW_CATEGORIES } from '../../workflow/registry/metadata'
+import { removeWorkflowReferences } from '../../workflow/preferences/layout'
+import { useWorkflowPreferences } from '../composables/useWorkflowPreferences'
 import hagueGuide from '../../../docs/workflows/海牙新申请.md?raw'
 import jihuaGuide from '../../../docs/workflows/季华实验室-文件导入.md?raw'
 import billingGuide from '../../../docs/workflows/请款.md?raw'
@@ -53,6 +44,7 @@ import {
   paramWarning,
   pctRuntimeFrom,
   workflowFromSkills,
+  workflowMetadataList,
   type WorkflowCatalog,
   type WorkflowDefinition,
   type WorkflowParam,
@@ -89,7 +81,17 @@ import { systemScope } from '../../recovery/wal-ledger'
 import { useWorkflowViewMemory } from '../composables/useWorkflowViewMemory'
 import { resolveWorkflowView, sanitizeWorkflowDeskState, type WorkflowViewTab } from './workflow-desk-state'
 
-type Screen = 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer'
+const JihuaUploadPage = defineAsyncComponent(() => import('./JihuaUploadPage.vue').then(module => module.default))
+const HaguePage = defineAsyncComponent(() => import('./HaguePage.vue').then(module => module.default))
+const BillingWorkflowPage = defineAsyncComponent(() => import('./BillingWorkflowPage.vue').then(module => module.default))
+const PctNoticeWorkflowPage = defineAsyncComponent(() => import('./PctNoticeWorkflowPage.vue').then(module => module.default))
+const FeeReduceWorkflowPage = defineAsyncComponent(() => import('./FeeReduceWorkflowPage.vue').then(module => module.default))
+const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchCheckWorkflowPage.vue').then(module => module.default))
+const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
+const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
+const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
+
+type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
 
 const FLOW_GUIDES: Record<string, string> = {
   'pct-reminder': pctGuide,
@@ -98,7 +100,7 @@ const FLOW_GUIDES: Record<string, string> = {
   [FILING_EXPORT_ID]: filingExportGuide,
 }
 
-const TOOL_DEFAULT_VIEWS: Record<'hague' | 'jihua' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer', 'guide' | 'use'> = {
+const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   hague: 'use',
   jihua: 'guide',
   billing: 'use',
@@ -131,7 +133,14 @@ const mismatchCheckView = ref<WorkflowViewTab>('use')
 const geelyProposalView = ref<WorkflowViewTab>('use')
 const cmbTransferView = ref<WorkflowViewTab>('use')
 const qihu360TransferView = ref<WorkflowViewTab>('use')
+const toolViews = {
+  hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
+  feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
+  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView
+} satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
+const hagueMounted = ref(false)
+const jihuaMounted = ref(false)
 const billingMounted = ref(false)
 const pctNoticeMounted = ref(false)
 const feeReduceMounted = ref(false)
@@ -140,6 +149,8 @@ const geelyProposalMounted = ref(false)
 const cmbTransferMounted = ref(false)
 const qihu360TransferMounted = ref(false)
 watch(screen, next => {
+  if (next === 'hague') hagueMounted.value = true
+  if (next === 'jihua') jihuaMounted.value = true
   if (next === 'billing') billingMounted.value = true
   if (next === 'pctNotice') pctNoticeMounted.value = true
   if (next === 'feeReduce') feeReduceMounted.value = true
@@ -148,30 +159,11 @@ watch(screen, next => {
   if (next === 'cmbTransfer') cmbTransferMounted.value = true
   if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
 }, { immediate: true })
-const mainScreenHidden = computed(() => screen.value === 'jihua' || screen.value === 'hague' || screen.value === 'billing' || screen.value === 'pctNotice' || screen.value === 'feeReduce' || screen.value === 'mismatchCheck' || screen.value === 'geelyProposal' || screen.value === 'cmbTransfer' || screen.value === 'qihu360Transfer')
+const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
 const oceanMode = computed(() => oceanModeForScreen(screen.value))
 const oceanVisible = computed(() => oceanMode.value !== 'workbench')
 const catalog = ref<WorkflowCatalog>(defaultWorkflowCatalog())
-const oceanCards = computed(() =>
-  buildWorkflowOceanCards(catalog.value.workflows, {
-    isSystem: isSystemWorkflow,
-    canUse: canUseFlow,
-    hasGuide: flow => Boolean(flowGuideFor(flow))
-  })
-)
-const oceanStats = computed(() => buildWorkflowOceanStats(oceanCards.value))
-const oceanSearch = ref('')
-const oceanSearchInput = ref<HTMLInputElement | null>(null)
-const oceanSearchTerms = computed(() => oceanSearch.value.normalize('NFKC').toLowerCase().match(/\S+/g) ?? [])
-const visibleOceanCards = computed(() => {
-  const terms = oceanSearchTerms.value
-  if (!terms.length) return oceanCards.value
-
-  return oceanCards.value.filter(card => {
-    const text = [card.title, card.badge, card.summary, card.meta].join(' ').normalize('NFKC').toLowerCase()
-    return terms.every(term => text.includes(term))
-  })
-})
+const registry = computed(() => buildWorkflowRegistry(catalog.value.workflows))
 const draft = ref<WorkflowDefinition | null>(null)
 const selectedId = ref('')
 const dirty = ref(false)
@@ -179,6 +171,21 @@ const saving = ref(false)
 const notice = ref('')
 const oceanNotice = ref('')
 const newName = ref('')
+const newCategory = ref(UNCATEGORIZED)
+const newCustomers = ref('')
+const newAliases = ref('')
+const metadataCategory = computed({
+  get: () => draft.value?.workspace?.categoryId || UNCATEGORIZED,
+  set: categoryId => updateDraftMetadata({ categoryId })
+})
+// Keep text input intact while the user types delimiters.
+const metadataCustomers = ref('')
+const metadataAliases = ref('')
+function updateDraftMetadata(patch: Partial<NonNullable<WorkflowDefinition['workspace']>>): void {
+  if (!draft.value || isSystemWorkflow(draft.value)) return
+  draft.value.workspace = { categoryId: UNCATEGORIZED, customerNames: [], aliases: [], ...draft.value.workspace, ...patch }
+}
+
 const picked = ref<string[]>([])
 const creating = ref(false)
 const bridge = inject<MessageBridge | undefined>('bridge', undefined)
@@ -186,6 +193,10 @@ const workspace = useWorkspace()
 const workspaceCustomers = computed(() => workspace.customers?.value ?? [])
 const workspaceOperatorId = computed(() => workspace.connection.value.operatorId ?? '')
 const workspaceReady = computed(() => workspace.connection.value.sessionStatus === 'authenticated')
+const workspacePreferences = useWorkflowPreferences({
+  easyOrigin: () => workspaceReady.value ? workspace.connection.value.easyOrigin : '',
+  operatorId: () => workspaceReady.value ? workspaceOperatorId.value : ''
+})
 const { rules, mailTypes, senders, procs, notice: choiceNotice, load: loadChoices } = useWorkflowChoices()
 const { surfaces: querySurfaces } = useQuerySurfaces()
 const entrySenders = ref<MailSender[]>([])
@@ -304,6 +315,8 @@ watch(draft, () => {
 function replaceDraft(next: WorkflowDefinition | null, markDirty: boolean): void {
   silence = true
   draft.value = next
+  metadataCustomers.value = next?.workspace?.customerNames.join('，') ?? ''
+  metadataAliases.value = next?.workspace?.aliases.join('，') ?? ''
   dirty.value = markDirty
   silence = false
 }
@@ -427,21 +440,13 @@ function openFlow(flow: WorkflowDefinition, view?: WorkflowViewTab): void {
   screen.value = 'flow'
 }
 
-function openToolWorkspace(target: 'hague' | 'jihua' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer', view?: 'guide' | 'use'): void {
+function openToolWorkspace(target: WorkflowToolTarget, view?: 'guide' | 'use'): void {
   const nextView = resolveView(target, {
     requested: view,
     available: ['guide', 'use'],
     fallback: TOOL_DEFAULT_VIEWS[target]
   })
-  if (target === 'hague') hagueView.value = nextView
-  else if (target === 'jihua') jihuaView.value = nextView
-  else if (target === 'billing') billingView.value = nextView
-  else if (target === 'pctNotice') pctNoticeView.value = nextView
-  else if (target === 'feeReduce') feeReduceView.value = nextView
-  else if (target === 'mismatchCheck') mismatchCheckView.value = nextView
-  else if (target === 'geelyProposal') geelyProposalView.value = nextView
-  else if (target === 'cmbTransfer') cmbTransferView.value = nextView
-  else qihu360TransferView.value = nextView
+  toolViews[target].value = nextView
   rememberView(target, nextView)
   screen.value = target
 }
@@ -462,6 +467,9 @@ async function backToSea(): Promise<void> {
 function openOcean(): void {
   picked.value = []
   newName.value = ''
+  newCategory.value = UNCATEGORIZED
+  newCustomers.value = ''
+  newAliases.value = ''
   oceanNotice.value = ''
   screen.value = 'ocean'
 }
@@ -480,6 +488,8 @@ async function createFromOcean(): Promise<void> {
   creating.value = true
   try {
     const created = workflowFromSkills(newName.value, picked.value, catalog.value.workflows.map(item => item.id))
+    created.workspace = { categoryId: newCategory.value, customerNames: workflowMetadataList(newCustomers.value),
+      aliases: workflowMetadataList(newAliases.value) }
     const saved = await saveWorkflowCatalog({ workflows: [...catalog.value.workflows, created] })
     catalog.value = saved
     const next = saved.workflows.find(item => item.id === created.id) ?? created
@@ -521,6 +531,10 @@ async function copyFlow(flow: WorkflowDefinition): Promise<void> {
     catalog.value.workflows.map(item => item.id),
     catalog.value.workflows.map(item => item.label)
   )
+  const metadata = registry.value.get(flow.id)?.metadata
+  if (metadata) {
+    created.workspace = { categoryId: metadata.categoryId, customerNames: metadata.customerNames, aliases: metadata.aliases }
+  }
   const ok = await confirmDialog({
     title: '创建副本',
     message: `按「${flow.label}」创建「${created.label}」？创建后会出现在知识海洋里。`,
@@ -546,6 +560,7 @@ async function removeFlow(flow: WorkflowDefinition): Promise<void> {
   })
   catalog.value = saved
   forgetWorkflow(flow.id)
+  await workspacePreferences.update(current => removeWorkflowReferences(current, flow.id)).catch(() => undefined)
 }
 
 async function removeStep(id: string): Promise<void> {
@@ -724,52 +739,22 @@ function chooseProc(param: WorkflowParam, id: string): void {
   param.value = node.label
 }
 
-function clearOceanSearch(): void {
-  oceanSearch.value = ''
-  oceanSearchInput.value?.focus()
-}
-
-function catalogFlowForCard(card: WorkflowOceanCardView): WorkflowDefinition | undefined {
-  return catalog.value.workflows.find(item => item.id === card.id)
-}
-
-function handleOceanOpen(card: WorkflowOceanCardView): void {
-  if (card.kind === 'tool' && card.toolTarget) {
-    openToolWorkspace(card.toolTarget)
-    return
+function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'guide' | 'copy' | 'remove'): void {
+  const entry = record.entry
+  const view = intent === 'use' || intent === 'guide' ? intent : undefined
+  if (view === 'use' && !entry.supportsExecution || view === 'guide' && !entry.supportsGuide) return
+  if (entry.entryType === 'tool') {
+    if (intent === 'copy' || intent === 'remove') return
+    openToolWorkspace(entry.target, view)
+  } else {
+    const flow = catalog.value.workflows.find(item => item.id === entry.target)
+    if (!flow) return
+    if (intent === 'copy') { if (entry.supportsCopy) void copyFlow(flow); return }
+    if (intent === 'remove') { if (entry.supportsDelete) void removeFlow(flow); return }
+    openFlow(flow, view)
   }
-  const flow = catalogFlowForCard(card)
-  if (flow) openFlow(flow)
+  if (intent === 'open' || intent === 'use') void workspacePreferences.recordUse(entry.workflowId).catch(() => undefined)
 }
-
-function handleOceanUse(card: WorkflowOceanCardView): void {
-  if (card.kind === 'tool' && card.toolTarget) {
-    openToolWorkspace(card.toolTarget, 'use')
-    return
-  }
-  const flow = catalogFlowForCard(card)
-  if (flow) openFlow(flow, 'use')
-}
-
-function handleOceanGuide(card: WorkflowOceanCardView): void {
-  if (card.kind === 'tool' && card.toolTarget) {
-    openToolWorkspace(card.toolTarget, 'guide')
-    return
-  }
-  const flow = catalogFlowForCard(card)
-  if (flow) openFlow(flow, 'guide')
-}
-
-function handleOceanCopy(card: WorkflowOceanCardView): void {
-  const flow = catalogFlowForCard(card)
-  if (flow) void copyFlow(flow)
-}
-
-function handleOceanRemove(card: WorkflowOceanCardView): void {
-  const flow = catalogFlowForCard(card)
-  if (flow) void removeFlow(flow)
-}
-
 </script>
 
 <template>
@@ -780,47 +765,11 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     :inert="mainScreenHidden"
     :aria-hidden="mainScreenHidden ? 'true' : undefined"
   >
-    <WorkflowOceanScene
-      v-show="oceanVisible"
-      :active="oceanVisible"
-      :stats="oceanStats"
+    <WorkflowCenter
+      v-show="oceanVisible" :active="oceanVisible" :building="screen === 'ocean'"
+      :registry="registry" :state="workspacePreferences" @open="handleWorkflowOpen" @create="openOcean"
     >
-      <template #search>
-        <div class="ocean-search" role="search" aria-label="工作流">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <circle cx="10.5" cy="10.5" r="6.5" />
-            <path d="m15.2 15.2 4.3 4.3" />
-          </svg>
-          <input
-            ref="oceanSearchInput"
-            v-model="oceanSearch"
-            type="search"
-            aria-label="搜索工作流"
-            placeholder="搜索工作流…"
-            autocomplete="off"
-          />
-          <button v-if="oceanSearch" type="button" aria-label="清空搜索" @click="clearOceanSearch">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="m7 7 10 10m0-10L7 17" />
-            </svg>
-          </button>
-        </div>
-      </template>
-
-      <WorkflowOceanCard
-        v-for="card in visibleOceanCards"
-        :key="card.id"
-        :card="card"
-        @open="handleOceanOpen"
-        @use="handleOceanUse"
-        @guide="handleOceanGuide"
-        @copy="handleOceanCopy"
-        @remove="handleOceanRemove"
-      />
-      <WorkflowOceanAddCard v-if="!oceanSearchTerms.length" @open="openOcean" />
-      <p v-else-if="!visibleOceanCards.length" class="ocean-search-empty" role="status">未找到匹配的工作流</p>
-
-      <template v-if="screen === 'ocean'" #builder>
+      <template #builder>
         <PageHead
           title="工作流"
           desc="从知识海洋里挑几件会做的事，串成一条你自己的。"
@@ -846,13 +795,15 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
           <label class="ocean-name">给这条起个名字
             <input v-model="newName" type="text" maxlength="40" placeholder="我的工作流" />
           </label>
+          <WorkflowMetadataFields :categories="WORKFLOW_CATEGORIES" v-model:category="newCategory"
+            v-model:customers="newCustomers" v-model:aliases="newAliases" />
           <div class="flow-actions">
             <button type="button" class="solid" :disabled="creating" @click="createFromOcean">{{ creating ? '正在放进去…' : '放进我的工作流' }}</button>
           </div>
           <p v-if="oceanNotice" class="hint">{{ oceanNotice }}</p>
         </section>
       </template>
-    </WorkflowOceanScene>
+    </WorkflowCenter>
 
     <WorkflowWorkspace
       v-if="screen === 'flow' && draft"
@@ -880,6 +831,10 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
               <input v-model="draft.summary" type="text" maxlength="400" :disabled="locked" />
             </label>
           </div>
+          <WorkflowMetadataFields v-if="!locked" :categories="WORKFLOW_CATEGORIES" v-model:category="metadataCategory"
+            :customers="metadataCustomers" :aliases="metadataAliases"
+            @update:customers="value => { metadataCustomers = value; updateDraftMetadata({ customerNames: workflowMetadataList(value) }) }"
+            @update:aliases="value => { metadataAliases = value; updateDraftMetadata({ aliases: workflowMetadataList(value) }) }" />
           <img class="page-art" :src="bg('专注每一次发文，让知识更有力量.png')" alt="" />
         </header>
       </template>
@@ -1023,18 +978,20 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
       />
     </WorkflowWorkspace>
   </div>
-  <div v-if="screen === 'hague'" class="workflow-hague">
+  <div v-if="hagueMounted" class="workflow-hague" :class="{ 'is-hidden-pane': screen !== 'hague' }"
+    :inert="screen !== 'hague'" :aria-hidden="screen !== 'hague' ? 'true' : undefined">
     <WorkflowWorkspace
       workflow-id="hague"
       :active="screen === 'hague'"
-      v-model:view="hagueView" title="海牙新申请"
-      description="选择总文件夹核对材料与信息，默认 6 路填写草稿并导出 Summary。"
+      v-model:view="hagueView" :title="registry.get('hague')?.metadata.title ?? ''"
+      :description="registry.get('hague')?.metadata.description"
       :guide="hagueGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <HaguePage embedded :is-active="screen === 'hague' && hagueView === 'use'" />
     </WorkflowWorkspace>
   </div>
   <div
+    v-if="jihuaMounted"
     class="workflow-jihua"
     :class="{ 'is-hidden-pane': screen !== 'jihua' }"
     :inert="screen !== 'jihua'"
@@ -1043,8 +1000,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="jihua"
       :active="screen === 'jihua'"
-      v-model:view="jihuaView" title="季华实验室-文件导入"
-      description="先看流程与材料规则，或直接使用工作台整理并上传文件。"
+      v-model:view="jihuaView" :title="registry.get('jihua')?.metadata.title ?? ''"
+      :description="registry.get('jihua')?.metadata.description"
       :guide="jihuaGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <JihuaUploadPage embedded @back="screen = 'sea'" />
@@ -1060,8 +1017,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="billing"
       :active="screen === 'billing'"
-      v-model:view="billingView" title="请款"
-      description="先选请款模板智能预填查询条件：涉外自动抓账单查第三方费用，PCT 查官费与我方代理费，保留 Excel 原式导出。"
+      v-model:view="billingView" :title="registry.get('billing')?.metadata.title ?? ''"
+      :description="registry.get('billing')?.metadata.description"
       :guide="billingGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <BillingWorkflowPage embedded :is-active="screen === 'billing' && billingView === 'use'" @back="screen = 'sea'" />
@@ -1077,8 +1034,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="pctNotice"
       :active="screen === 'pctNotice'"
-      v-model:view="pctNoticeView" title="PCT官文下载上传"
-      description="大小客户双系统同时在线：导出未导入并集清单，并并行完成删除 PCT/、全量二次分析与两轮导入系统。"
+      v-model:view="pctNoticeView" :title="registry.get('pctNotice')?.metadata.title ?? ''"
+      :description="registry.get('pctNotice')?.metadata.description"
       :guide="pctNoticeGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <PctNoticeWorkflowPage embedded :is-active="screen === 'pctNotice' && pctNoticeView === 'use'" @back="screen = 'sea'" />
@@ -1094,8 +1051,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="feeReduce"
       :active="screen === 'feeReduce'"
-      v-model:view="feeReduceView" title="请求费用减缓"
-      description="按我方文号检索「请求费用减缓」处理事项：递交中/完成自动跳过，撰写中自动转档并提交流程人员初核。"
+      v-model:view="feeReduceView" :title="registry.get('feeReduce')?.metadata.title ?? ''"
+      :description="registry.get('feeReduce')?.metadata.description"
       :guide="feeReduceGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <FeeReduceWorkflowPage embedded :is-active="screen === 'feeReduce' && feeReduceView === 'use'" @back="screen = 'sea'" />
@@ -1111,8 +1068,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="mismatchCheck"
       :active="screen === 'mismatchCheck'"
-      v-model:view="mismatchCheckView" title="货不对板筛查"
-      description="核对大小客户中国专利新申请完成件的「新申请文档」文号一致性，流式筛查并导出排查清单。"
+      v-model:view="mismatchCheckView" :title="registry.get('mismatchCheck')?.metadata.title ?? ''"
+      :description="registry.get('mismatchCheck')?.metadata.description"
       :guide="mismatchCheckGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <MismatchCheckWorkflowPage embedded :is-active="screen === 'mismatchCheck' && mismatchCheckView === 'use'" @back="screen = 'sea'" />
@@ -1128,8 +1085,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="geelyProposal"
       :active="screen === 'geelyProposal'"
-      v-model:view="geelyProposalView" title="吉利新建提案"
-      description="批量解析吉利委托邮件，推导绝限与代理人，直连大客户字典预检与查重并导出建案清单。"
+      v-model:view="geelyProposalView" :title="registry.get('geelyProposal')?.metadata.title ?? ''"
+      :description="registry.get('geelyProposal')?.metadata.description"
       :guide="geelyProposalGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <GeelyProposalWorkflowPage embedded :is-active="screen === 'geelyProposal' && geelyProposalView === 'use'" @back="screen = 'sea'" />
@@ -1145,8 +1102,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="cmbTransfer"
       :active="screen === 'cmbTransfer'"
-      v-model:view="cmbTransferView" title="招商官文转文"
-      description="流式检索招商银行未处理 CPC 官文，按 6 类标 FN 与 8 分支（含公布+实审两两配对）规划发文并导出清单。"
+      v-model:view="cmbTransferView" :title="registry.get('cmbTransfer')?.metadata.title ?? ''"
+      :description="registry.get('cmbTransfer')?.metadata.description"
       :guide="cmbTransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <CmbTransferWorkflowPage embedded :is-active="screen === 'cmbTransfer' && cmbTransferView === 'use'" @back="screen = 'sea'" />
@@ -1162,8 +1119,8 @@ function handleOceanRemove(card: WorkflowOceanCardView): void {
     <WorkflowWorkspace
       workflow-id="qihu360Transfer"
       :active="screen === 'qihu360Transfer'"
-      v-model:view="qihu360TransferView" title="360转文自动化"
-      description="流式检索 360 未处理 CPC 官文，按驳回/审查意见/受理/普通通知书 4 分支规划 360 IPMS 转文清单并导出。"
+      v-model:view="qihu360TransferView" :title="registry.get('qihu360Transfer')?.metadata.title ?? ''"
+      :description="registry.get('qihu360Transfer')?.metadata.description"
       :guide="qihu360TransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <Qihu360TransferWorkflowPage embedded :is-active="screen === 'qihu360Transfer' && qihu360TransferView === 'use'" @back="screen = 'sea'" />

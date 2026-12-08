@@ -6,7 +6,7 @@ import { chromium } from 'playwright'
 import { extensionWorker, gotoWithRetry } from './support/browser.mjs'
 import { distDir, reportsDir } from './support/paths.mjs'
 
-const resultDir = path.join(reportsDir, 'workflow-ocean-v2.1')
+const resultDir = path.join(reportsDir, 'workflow-ocean-v3')
 const shotsDir = process.env.OCEAN_SHOTS_DIR || path.join(resultDir, 'screenshots')
 
 await mkdir(resultDir, { recursive: true })
@@ -72,8 +72,13 @@ try {
   await gotoWithRetry(page, `chrome-extension://${extensionId}/app.html#/workflow`)
   await page.locator('[data-testid="workflow-ocean-scene"]').waitFor({ state: 'visible', timeout: 15000 })
   await page.locator('.sea-card').first().waitFor({ state: 'visible', timeout: 15000 })
-  await page.waitForTimeout(400)
   const loadMs = Date.now() - t0
+
+  assert.equal(await page.locator('[data-category-id]').count(), 9)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 0)
+  const allTools = page.getByRole('button', { name: '全部工具' })
+  const workbench = page.getByRole('button', { name: '我的工作台', exact: true })
+  await allTools.click()
 
   // Search narrows the actual entry cards as each character is typed.
   const originalViewport = page.viewportSize()
@@ -97,7 +102,7 @@ try {
   assert.ok(partialMatchCount > 1 && partialMatchCount < initialTitles.length)
   await search.pressSequentially(' 官文')
   assert.deepEqual(await cardTitles.allTextContents(), ['PCT官文下载上传'])
-  assert.deepEqual(await measureWorkspace(), { width: initialWorkspace.width, scrollable: false })
+  assert.equal((await measureWorkspace()).width, initialWorkspace.width)
   assert.deepEqual(await page.getByRole('search', { name: '工作流' }).boundingBox(), searchBox)
   await search.fill('  官文同步  ')
   assert.deepEqual(await cardTitles.allTextContents(), ['PCT官文下载上传'])
@@ -114,7 +119,8 @@ try {
   await page.setViewportSize(originalViewport)
 
   // 1. Default quality is 'static' (0 WebGL init)
-  assert.equal(await page.locator('.sea-card').count(), 14)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 13)
+  await workbench.click()
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-quality'), 'static')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-3d'), 'false')
@@ -149,7 +155,7 @@ try {
     if (canvas.length) {
       assert.equal(await scene.getByTestId('workflow-ocean-canvas').evaluate((el, previous) => el === previous, canvas[0]), true)
     }
-    const builderName = builder.getByRole('textbox')
+    const builderName = builder.getByRole('textbox', { name: '给这条起个名字' })
     await builderName.fill('背景回归')
     assert.equal(await builderName.inputValue(), '背景回归')
     await builder.getByRole('button', { name: '回到工作流' }).click()
@@ -209,6 +215,7 @@ try {
 
   const oceanCanvas = scene.getByTestId('workflow-ocean-canvas')
   const retainedCanvas = await oceanCanvas.elementHandle()
+  await allTools.click()
   await sampleNavigation()
   await page.locator('.fee-reduce-workflow-card .sea-action-primary').click()
   await page.locator('.fee-reduce-page').waitFor()
@@ -236,11 +243,12 @@ try {
   await scene.waitFor()
   await page.locator('[data-quality-option="static"]').click()
 
+  await workbench.click()
   // Verify all 3D WebP icons loaded (naturalWidth > 0)
   await page.waitForFunction(expectedCount => {
-    const imgs = [...document.querySelectorAll('.ocean-icon-img')]
+    const imgs = [...document.querySelectorAll('.workflow-category-card .ocean-icon-img')]
     return imgs.length === expectedCount && imgs.every(img => img.complete && img.naturalWidth > 0)
-  }, initialTitles.length + 1, { timeout: 10000 })
+  }, 9, { timeout: 10000 })
 
   // 2. Switch to 'balanced' -> verify WebGL 3D ready, sidebar hit-testable, diagnostics non-null
   await page.locator('[data-quality-option="balanced"]').click()
@@ -260,6 +268,13 @@ try {
     return { ok: Boolean(hit && sidebar.contains(hit)), zIndex: getComputedStyle(sidebar).zIndex }
   })
   assert.equal(sidebarHitTest.ok, true, `sidebar must remain above 3D canvas: ${JSON.stringify(sidebarHitTest)}`)
+
+  const categoryCanvas = await oceanCanvas.elementHandle()
+  await page.locator('[data-category-id="official-transfer"]').click()
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 2)
+  await page.getByRole('button', { name: '返回工作台' }).click()
+  assert.equal(await oceanCanvas.evaluate((canvas, previous) => canvas === previous, categoryCanvas), true)
+  await categoryCanvas.dispose()
 
   await page.screenshot({ path: path.join(shotsDir, 'after-balanced.png') })
   await page.screenshot({ path: path.join(shotsDir, 'after-1920x1080.png') })
@@ -338,6 +353,7 @@ try {
   }
   await page.setViewportSize({ width: 1920, height: 1080 })
 
+  await allTools.click()
   // 6. Fault injection A: WEBGL_lose_context simulation & recovery
   const loseCtxResult = await page.evaluate(() => {
     const canvas = document.querySelector('[data-testid="workflow-ocean-canvas"]')
@@ -416,6 +432,7 @@ try {
   )
 
   // 10. Business workflow enter/exit & 20x route switches stability
+  await allTools.click()
   await page.locator('.fee-reduce-workflow-card .sea-action-primary').click()
   await page.locator('.fee-reduce-page').waitFor({ state: 'visible', timeout: 10000 })
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'workbench')

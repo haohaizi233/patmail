@@ -15,6 +15,7 @@ try {
   const worker = await extensionWorker(context)
   const page = await context.newPage()
   await gotoWithRetry(page, `chrome-extension://${new URL(worker.url()).host}/app.html#/workflow`)
+  await page.getByRole('button', { name: '全部工具' }).click()
   const workspace = page.locator('.workspace')
   const rail = page.getByRole('scrollbar', { name: '工作区垂直滚动' })
   const activePane = page.locator('.route-pane:not(.is-hidden-pane)')
@@ -157,7 +158,11 @@ try {
   await dragFromThumbLowerEdge('fee reduction guide')
   await activePane.getByRole('tab', { name: '开始使用' }).click()
   const volumes = activePane.getByRole('textbox', { name: '我方文号' })
-  await volumes.fill(Array.from({ length: 1848 }, (_, index) => `PE${26115584 + index}CND`).join('\n'))
+  await volumes.waitFor({ state: 'visible' })
+  await volumes.evaluate(el => {
+    el.value = Array.from({ length: 1848 }, (_, index) => `PE${26115584 + index}CND`).join('\n')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  })
   const scrollbarCursors = await volumes.evaluate(el =>
     ['::-webkit-scrollbar', '::-webkit-scrollbar-track', '::-webkit-scrollbar-thumb'].map(part =>
       getComputedStyle(el, part).cursor))

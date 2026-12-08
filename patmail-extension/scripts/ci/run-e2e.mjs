@@ -59,6 +59,7 @@ const SUITES = {
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
+  'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
   'stream-download': { file: 'tests/e2e/stream-download.e2e.mjs', needs: ['python', 'bridge'] },
   'durable-download': { file: 'tests/e2e/durable-download.e2e.mjs', needs: ['python', 'bridge'] },
   'stream-bridge-unittest': {
@@ -68,7 +69,7 @@ const SUITES = {
   },
 }
 const GROUPS = {
-  smoke: ['extension', 'limits'],
+  smoke: ['extension', 'limits', 'workflow-center-v3'],
   full: [
     'extension',
     'limits',
@@ -87,6 +88,7 @@ const GROUPS = {
     'docs',
     'workflow-ocean',
     'workflow-scroll',
+    'workflow-center-v3',
   ],
   legacy: ['stream-download', 'durable-download', 'stream-bridge-unittest'],
 }

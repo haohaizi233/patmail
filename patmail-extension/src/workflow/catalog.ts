@@ -22,7 +22,14 @@ export interface WorkflowStep {
   skillId?: string
 }
 
+export interface CustomWorkflowMetadata {
+  categoryId: string
+  customerNames: string[]
+  aliases: string[]
+}
+
 export interface WorkflowDefinition {
+  workspace?: CustomWorkflowMetadata
   id: string
   label: string
   summary: string
@@ -435,6 +442,12 @@ function mergePct(saved: unknown): WorkflowDefinition {
   }
 }
 
+export function workflowMetadataList(input: unknown): string[] {
+  const values = typeof input === 'string' ? input.split(/[,，、]+/) : input
+  if (!Array.isArray(values)) return []
+  return [...new Set(values.map(item => clip(item, 60)).filter(Boolean))].slice(0, 20)
+}
+
 function parseExtraWorkflow(raw: unknown): WorkflowDefinition | null {
   if (!isRecord(raw) || typeof raw.id !== 'string') return null
   if (SYSTEM_IDS.has(raw.id) || !/^[a-z][a-z0-9-]{0,40}$/.test(raw.id)) return null
@@ -447,6 +460,11 @@ function parseExtraWorkflow(raw: unknown): WorkflowDefinition | null {
   }
   return {
     id: raw.id,
+    ...(isRecord(raw.workspace) ? { workspace: {
+      categoryId: clip(raw.workspace.categoryId, 48),
+      customerNames: workflowMetadataList(raw.workspace.customerNames),
+      aliases: workflowMetadataList(raw.workspace.aliases)
+    } } : {}),
     label: clip(raw.label, 40) || raw.id,
     summary: clip(raw.summary, 400),
     system: false,
@@ -525,6 +543,7 @@ export function duplicateWorkflow(source: WorkflowDefinition, existingIds: strin
     return [{ ...fresh, params: [...params, ...extras] }]
   })
   return {
+    ...(source.workspace ? { workspace: cloneData(source.workspace) } : {}),
     id: nextFlowId(existingIds),
     label: copyLabel(source.label, existingLabels),
     summary: clip(source.summary, 400),
