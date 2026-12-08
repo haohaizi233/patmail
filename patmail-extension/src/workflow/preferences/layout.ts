@@ -21,6 +21,7 @@ export function removeWorkflowReferences(current: UserWorkspacePreferences, remo
     pinnedWorkflowIds: retain(current.pinnedWorkflowIds), favoriteWorkflowIds: retain(current.favoriteWorkflowIds),
     favoriteOrder: retain(current.favoriteOrder), hiddenWorkflowIds: retain(current.hiddenWorkflowIds),
     recentWorkflowIds: retain(current.recentWorkflowIds), usageStatistics,
+    flatWorkflowOrder: retain(current.flatWorkflowOrder ?? []),
     workflowOrderByCategory: Object.fromEntries(Object.entries(current.workflowOrderByCategory).map(([id, ids]) => [id, retain(ids)]))
   }
 }

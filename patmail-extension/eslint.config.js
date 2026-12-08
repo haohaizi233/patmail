@@ -17,6 +17,7 @@ export default tseslint.config(
     ignores: [
       'node_modules/**',
       'dist/**',
+      'dist-chrome108/**',
       'delivery/**',
       'test-results/**',
       'coverage/**',

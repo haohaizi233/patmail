@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/patmail-workspace-template.schema.json",
+  "title": "PatMail Workspace Template & Bundle Schema (v1)",
+  "type": "object",
+  "required": ["format", "schemaVersion"],
+  "oneOf": [
+    {
+      "properties": {
+        "format": { "const": "patmail.workspace-template" },
+        "schemaVersion": { "const": 1 },
+        "exportedAt": { "type": "string", "format": "date-time" },
+        "template": { "$ref": "#/$defs/workspaceTemplate" }
+      },
+      "required": ["format", "schemaVersion", "template"],
+      "additionalProperties": false
+    },
+    {
+      "properties": {
+        "format": { "const": "patmail.workspace-template-bundle" },
+        "schemaVersion": { "const": 1 },
+        "exportedAt": { "type": "string", "format": "date-time" },
+        "templates": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/workspaceTemplate" }
+        }
+      },
+      "required": ["format", "schemaVersion", "templates"],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "workspaceTemplate": {
+      "type": "object",
+      "required": ["id", "name", "mode", "schemaVersion", "layout"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,63}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "domain": { "type": "string", "maxLength": 60 },
+        "applicableRoles": { "type": "array", "items": { "type": "string" } },
+        "customerIds": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "icon": { "type": "string" },
+        "tone": { "type": "string" },
+        "source": { "enum": ["system", "custom", "imported"] },
+        "mode": { "enum": ["snapshot", "dynamic"] },
+        "version": { "type": "integer", "minimum": 1 },
+        "schemaVersion": { "const": 1 },
+        "readonly": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "layout": { "$ref": "#/$defs/templateLayout" },
+        "rules": { "$ref": "#/$defs/dynamicRules" }
+      },
+      "additionalProperties": false
+    },
+    "templateLayout": {
+      "type": "object",
+      "properties": {
+        "preferredLandingView": { "enum": ["workspace", "classic", "all", "favorites"] },
+        "categoryOrder": { "type": "array", "items": { "type": "string" } },
+        "hiddenCategoryIds": { "type": "array", "items": { "type": "string" } },
+        "workflowOrderByCategory": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "flatWorkflowOrder": { "type": "array", "items": { "type": "string" } },
+        "pinnedWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "favoriteWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "favoriteOrder": { "type": "array", "items": { "type": "string" } },
+        "hiddenWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "showRecent": { "type": "boolean" },
+        "showRecommendations": { "type": "boolean" }
+      }
+    },
+    "dynamicRules": {
+      "type": "object",
+      "properties": {
+        "categoryIds": { "type": "array", "items": { "type": "string" } },
+        "customerIds": { "type": "array", "items": { "type": "string" } },
+        "applicableRoles": { "type": "array", "items": { "type": "string" } },
+        "platforms": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "patentTypes": { "type": "array", "items": { "type": "string" } },
+        "operationTypes": { "type": "array", "items": { "enum": ["readonly", "write", "hybrid", "unknown"] } },
+        "sources": { "type": "array", "items": { "enum": ["system", "custom"] } },
+        "includeWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "excludeWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "pinnedWorkflowIds": { "type": "array", "items": { "type": "string" } },
+        "defaultSort": { "enum": ["personal", "name", "default"] }
+      }
+    }
+  }
+}

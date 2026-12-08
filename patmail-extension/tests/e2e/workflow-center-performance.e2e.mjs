@@ -101,6 +101,10 @@ async function sample(dist, isBaseline) {
       }))
       assert.equal(finalCounters.canvasCount, 0)
       assert.equal(finalCounters.webglInit, 0)
+      if (!isBaseline) {
+        await page.getByRole('button', { name: '我的工作台', exact: true }).click()
+        await page.waitForTimeout(120)
+      }
       metrics.push({ size, firstVisibleMs, categoryP95Ms: categorySamples.length ? p95(categorySamples) : null,
         searchP95Ms: p95(searchSamples), initialCounters, finalCounters })
     }

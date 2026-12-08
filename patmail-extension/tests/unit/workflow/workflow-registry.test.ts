@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { defaultWorkflowCatalog, normalizeWorkflowCatalog } from '../../../src/workflow/catalog'
+import { defaultWorkflowCatalog, duplicateWorkflow, normalizeWorkflowCatalog } from '../../../src/workflow/catalog'
 import { buildWorkflowRegistry, buildWorkflowSearch } from '../../../src/workflow/registry/registry'
 
 describe('Workflow Center registry', () => {
@@ -39,5 +39,23 @@ describe('Workflow Center registry', () => {
   })
   it('rejects duplicate registrations', () => {
     expect(() => buildWorkflowRegistry([...catalog.workflows, ...catalog.workflows])).toThrow(/duplicate/i)
+  })
+  it('calibrates eHague metadata, migrates colliding custom IDs, and inherits copy metadata', () => {
+    expect(registry.get('hague')?.metadata.platforms).toEqual(['EASY', 'eHague'])
+    expect(search('eHague')[0]?.workflow.metadata.id).toBe('hague')
+
+    const migrated = normalizeWorkflowCatalog({
+      workflows: [...catalog.workflows, { id: 'hague', label: '冲突自定义', steps: [] }],
+    })
+    const reg = buildWorkflowRegistry(migrated.workflows)
+    expect(reg.get('migrated-hague-1')?.metadata.title).toBe('冲突自定义')
+
+    const pengcheng = catalog.workflows.find(w => w.id === 'pct-pengcheng')!
+    const copy = duplicateWorkflow(pengcheng, catalog.workflows.map(w => w.id), catalog.workflows.map(w => w.label))
+    expect(copy.workspace).toEqual({
+      categoryId: 'mail-processing',
+      customerNames: ['鹏城实验室'],
+      aliases: ['鹏城'],
+    })
   })
 })

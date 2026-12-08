@@ -3,6 +3,9 @@ import { computed, nextTick, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../../dialog'
 import type { useWorkflowPreferences } from '../../composables/useWorkflowPreferences'
+import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
+import { applyAnchorMove } from '../../../workflow/drag/anchor'
+import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import { mergeOrder, moveInOrder } from '../../../workflow/preferences/layout'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/registry/registry'
@@ -12,6 +15,7 @@ import WorkflowOceanScene from '../workflow-ocean/WorkflowOceanScene.vue'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
 import WorkflowRoleTemplate from './WorkflowRoleTemplate.vue'
 import WorkflowToolGrid from './WorkflowToolGrid.vue'
+import WorkflowViewNav from './WorkflowViewNav.vue'
 import './workflow-center.css'
 
 const props = defineProps<{ registry: WorkflowRegistry; state: ReturnType<typeof useWorkflowPreferences>; active: boolean; building: boolean }>()
@@ -23,7 +27,7 @@ const emit = defineEmits<{
 type Landing = 'workspace' | 'classic' | 'all' | 'favorites'
 type PreferenceUpdate = (latest: UserWorkspacePreferences) => PreferencePatch
 type ToggleField = 'favoriteWorkflowIds' | 'pinnedWorkflowIds' | 'hiddenWorkflowIds' | 'hiddenCategoryIds'
-type SortGroup = 'pinned' | 'favorites' | `category:${string}`
+type SortGroup = 'pinned' | 'favorites' | 'classic' | `category:${string}`
 
 const views: { id: Landing; label: string }[] = [
   { id: 'workspace', label: '我的工作台' },
@@ -52,6 +56,7 @@ const searchField = ref<HTMLInputElement>()
 const filters = ref<WorkflowSearchFilters>({})
 const sort = ref('personal')
 const hiddenOnly = ref(false)
+const searchScope = ref<'global' | 'category' | 'favorites'>('global')
 const selection = ref(-1)
 const editing = ref(false)
 const saving = ref(false)
@@ -59,8 +64,38 @@ const notice = ref('')
 const panel = ref<InstanceType<typeof WorkflowRoleTemplate>>()
 const updates = ref<PreferenceUpdate[]>([])
 const viewMemory = new Map<string, { scrollTop: number; filters: WorkflowSearchFilters; sort: string; hiddenOnly: boolean }>()
-const draggingCategory = ref('')
-const dragOverCategory = ref('')
+const scopeLandingCache = new Map<string, Landing>()
+let navSeq = 0
+let userNavigated = false
+const categoryGridHost = ref<HTMLElement | null>(null)
+const {
+  phase: categoryDragPhase,
+  activeId: categoryDragActiveId,
+  overlayStyle: categoryDragOverlayStyle,
+  liveAnnouncement: categoryDragLive,
+  onHandlePointerDown: onCategoryPointerDown,
+  onHandleKeyDown: onCategoryKeyDown,
+  displayOrder: displayCategoryOrder,
+} = useRealtimeGridDrag({
+  groupId: 'categories',
+  container: categoryGridHost,
+  getOrder: () => categoryList.value.map(item => item.id),
+  isEnabled: () => sortable.value,
+  onCommit: (movedId, projected, anchor) => {
+    commitOrder('categories', movedId, projected, anchor)
+  },
+})
+const displayCategories = computed(() => {
+  const map = new Map(categoryList.value.map(item => [item.id, item]))
+  return displayCategoryOrder(categoryList.value.map(item => item.id))
+    .flatMap(id => {
+      const cat = map.get(id)
+      return cat ? [cat] : []
+    })
+})
+const activeCategoryOverlay = computed(() =>
+  categoryDragActiveId.value ? categoryList.value.find(c => c.id === categoryDragActiveId.value) ?? null : null
+)
 
 const search = computed(() => buildWorkflowSearch(props.registry))
 const searching = computed(() => Boolean(normalizeWorkflowSearch(query.value)))
@@ -136,16 +171,20 @@ const categoryCustomerPreviews = computed(() => new Map(props.registry.categorie
   item.id, [...new Set(props.registry.byCategory(item.id).flatMap(record => record.metadata.customerNames))].slice(0, 3).join(' · ')
 ])))
 const hiddenCategories = computed(() => props.registry.categories.filter(item => effective.value.hiddenCategoryIds.includes(item.id)))
-const searchResults = computed(() => search.value(query.value, {
-  ...filters.value,
-  categoryId: searching.value ? filters.value.categoryId : category.value || filters.value.categoryId
-}).filter(({ workflow }) => (!hiddenOnly.value || effective.value.hiddenWorkflowIds.includes(workflow.metadata.id))
-  && (view.value !== 'favorites' || effective.value.favoriteWorkflowIds.includes(workflow.metadata.id))))
+const searchResults = computed(() => {
+  const activeScope = searching.value ? searchScope.value : 'global'
+  const scopedCategory = activeScope === 'category' && category.value ? category.value : filters.value.categoryId
+  return search.value(query.value, {
+    ...filters.value,
+    categoryId: searching.value ? scopedCategory : category.value || filters.value.categoryId
+  }).filter(({ workflow }) => (!hiddenOnly.value || effective.value.hiddenWorkflowIds.includes(workflow.metadata.id))
+    && ((activeScope !== 'favorites' && view.value !== 'favorites') || effective.value.favoriteWorkflowIds.includes(workflow.metadata.id)))
+})
 const resultMap = computed(() => new Map(searchResults.value.map(result => [result.workflow.metadata.id, result])))
 const filteredRecords = computed(() => searchResults.value.map(result => result.workflow))
 const classicRecords = computed(() => sortRecords(
   filteredRecords.value.filter(record => editing.value || hiddenOnly.value || !effective.value.hiddenWorkflowIds.includes(record.metadata.id)),
-  []
+  effective.value.flatWorkflowOrder ?? []
 ))
 const pinned = computed(() => resolveIds(effective.value.pinnedWorkflowIds, editing.value))
 const favorites = computed(() => sortRecords(filteredRecords.value, effective.value.favoriteOrder))
@@ -213,48 +252,48 @@ function move(group: SortGroup, id: string, target: string): void {
   change(current => {
     if (group === 'pinned') return { pinnedWorkflowIds: moveInOrder(current.pinnedWorkflowIds, id, target) }
     if (group === 'favorites') return { favoriteOrder: moveInOrder(mergeOrder(current.favoriteOrder, current.favoriteWorkflowIds), id, target) }
+    if (group === 'classic') {
+      const allIds = props.registry.workflows.map(record => record.metadata.id)
+      return { flatWorkflowOrder: moveInOrder(mergeOrder(current.flatWorkflowOrder ?? [], allIds), id, target) }
+    }
     const ids = props.registry.byCategory(categoryId).map(record => record.metadata.id)
     return { workflowOrderByCategory: { ...current.workflowOrderByCategory,
       [categoryId]: moveInOrder(mergeOrder(current.workflowOrderByCategory[categoryId] ?? [], ids), id, target) } }
   })
 }
-function moveCategory(id: string, target: string): void {
+function commitOrder(group: SortGroup | 'categories', movedId: string, projected: string[], anchor: AnchorMoveOp | null): void {
   if (!sortable.value) return
-  change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(item => item.id)), id, target) }))
-}
-function dragCategory(event: DragEvent, id: string): void {
-  if (!event.dataTransfer || !sortable.value) return
-  event.dataTransfer.setData('text/plain', id)
-  event.dataTransfer.effectAllowed = 'move'
-  draggingCategory.value = id
-  dragOverCategory.value = ''
-}
-function onCategoryDragEnter(event: DragEvent, id: string): void {
-  if (!draggingCategory.value || !sortable.value || draggingCategory.value === id) return
-  event.preventDefault()
-  dragOverCategory.value = id
-}
-function onCategoryDragOver(event: DragEvent, id: string): void {
-  if (!draggingCategory.value || !sortable.value) return
-  event.preventDefault()
-  if (draggingCategory.value !== id) dragOverCategory.value = id
-}
-function onCategoryDragLeave(id: string): void {
-  if (dragOverCategory.value === id) dragOverCategory.value = ''
-}
-function onCategoryDrop(event: DragEvent, id: string): void {
-  if (!draggingCategory.value || !sortable.value) return
-  event.preventDefault()
-  if (draggingCategory.value !== id) moveCategory(draggingCategory.value, id)
-  draggingCategory.value = ''
-  dragOverCategory.value = ''
-}
-function onCategoryDragEnd(): void {
-  draggingCategory.value = ''
-  dragOverCategory.value = ''
+  change(current => {
+    if (group === 'categories') {
+      const base = mergeOrder(current.categoryOrder, props.registry.categories.map(item => item.id))
+      return { categoryOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
+    }
+    if (group === 'pinned') {
+      return { pinnedWorkflowIds: anchor ? applyAnchorMove(current.pinnedWorkflowIds, anchor) : projected }
+    }
+    if (group === 'favorites') {
+      const base = mergeOrder(current.favoriteOrder, current.favoriteWorkflowIds)
+      return { favoriteOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
+    }
+    if (group === 'classic') {
+      const base = mergeOrder(current.flatWorkflowOrder ?? [], props.registry.workflows.map(record => record.metadata.id))
+      return { flatWorkflowOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
+    }
+    const categoryId = group.slice('category:'.length)
+    const ids = props.registry.byCategory(categoryId).map(record => record.metadata.id)
+    const base = mergeOrder(current.workflowOrderByCategory[categoryId] ?? [], ids)
+    return {
+      workflowOrderByCategory: {
+        ...current.workflowOrderByCategory,
+        [categoryId]: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base),
+      },
+    }
+  })
 }
 function currentLocation(): string { return category.value ? `category:${category.value}` : view.value }
 async function navigate(next: Landing, nextCategory = '', remember = true): Promise<void> {
+  const seq = ++navSeq
+  if (remember) userNavigated = true
   const scroller = document.querySelector<HTMLElement>('.workspace')
   if (scroller) viewMemory.set(currentLocation(), { scrollTop: scroller.scrollTop, filters: { ...filters.value }, sort: sort.value, hiddenOnly: hiddenOnly.value })
   view.value = next
@@ -264,11 +303,12 @@ async function navigate(next: Landing, nextCategory = '', remember = true): Prom
   filters.value = saved?.filters ?? {}
   hiddenOnly.value = saved?.hiddenOnly ?? false
   sort.value = saved?.sort ?? 'personal'
+  if (!nextCategory) scopeLandingCache.set(scope.value, next)
   if (remember && !editing.value && ready.value && !nextCategory && preferences.value.preferredLandingView !== next) {
     void persist(() => ({ preferredLandingView: next }))
   }
   await nextTick()
-  if (scroller) scroller.scrollTop = saved?.scrollTop ?? 0
+  if (seq === navSeq && scroller) scroller.scrollTop = saved?.scrollTop ?? 0
 }
 function clearSearch(): void {
   query.value = ''
@@ -332,12 +372,14 @@ async function clearHistory(): Promise<void> {
   if (ok && target === scope.value) change(() => ({ recentWorkflowIds: [], usageStatistics: {} }))
 }
 watch(searchResults, () => { selection.value = searching.value ? 0 : -1 })
-watch(scope, () => {
+watch(scope, nextScope => {
+  navSeq += 1
+  userNavigated = false
   cancelEdit()
   notice.value = ''
   panel.value?.close()
   viewMemory.clear()
-  view.value = 'workspace'
+  view.value = scopeLandingCache.get(nextScope) ?? 'workspace'
   category.value = ''
   query.value = ''
   filters.value = {}
@@ -346,9 +388,12 @@ watch(scope, () => {
   nextTick(() => document.querySelector<HTMLElement>('.workspace')?.scrollTo(0, 0))
 }, { flush: 'sync' })
 watch(ready, value => {
-  if (!value) return
+  if (!value || userNavigated) return
   const landing = preferences.value.preferredLandingView
-  if (landing === 'classic' || landing === 'all' || landing === 'favorites') void navigate(landing, '', false)
+  scopeLandingCache.set(scope.value, landing)
+  if (landing !== view.value && (landing === 'classic' || landing === 'all' || landing === 'favorites')) {
+    void navigate(landing, '', false)
+  }
 }, { immediate: true })
 </script>
 
@@ -385,16 +430,7 @@ watch(ready, value => {
     </template>
     <div class="workflow-center">
       <header class="workflow-toolbar">
-        <nav class="workflow-actions" aria-label="工作流视图">
-          <button
-            v-for="item in views"
-            :key="item.id"
-            type="button"
-            class="workflow-button"
-            :aria-current="view === item.id && !category ? 'page' : undefined"
-            @click="navigate(item.id)"
-          >{{ item.label }}</button>
-        </nav>
+        <WorkflowViewNav :views="views" :active-view="view" :in-category="Boolean(category)" @select="navigate($event)" />
         <div class="workflow-actions">
           <button
             v-if="!searching && !editing"
@@ -438,7 +474,7 @@ watch(ready, value => {
         <p v-if="!sortable" class="workflow-hint-line">清除筛选并选择个人顺序后可调整排序。</p>
       </section>
 
-      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" @apply="patch => change(() => patch)" />
+      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" :preferences="effective" :scope="scope" @apply="patch => change(() => patch)" />
 
       <div v-if="searching || category || view !== 'workspace'" class="workflow-filters workflow-panel workflow-panel-compact">
         <label v-if="searching || !category" class="workflow-inline-select">
@@ -478,8 +514,13 @@ watch(ready, value => {
 
       <section v-if="searching" class="workflow-group" aria-label="搜索结果">
         <div class="workflow-section-heading" role="status">
-          <h2>{{ view === 'favorites' ? '收藏搜索结果' : '搜索结果' }}</h2>
+          <h2>{{ searchScope === 'favorites' || view === 'favorites' ? '收藏搜索结果' : searchScope === 'category' && activeCategory ? `${activeCategory.name} · 搜索结果` : '全局搜索结果' }}</h2>
           <span class="workflow-count-pill">{{ filteredRecords.length }} 项</span>
+          <div class="workflow-actions" role="group" aria-label="搜索范围">
+            <button type="button" class="workflow-button" :aria-pressed="searchScope === 'global'" @click="searchScope = 'global'">全局</button>
+            <button v-if="category" type="button" class="workflow-button" :aria-pressed="searchScope === 'category'" @click="searchScope = 'category'">当前分类</button>
+            <button type="button" class="workflow-button" :aria-pressed="searchScope === 'favorites'" @click="searchScope = 'favorites'">我的收藏</button>
+          </div>
         </div>
         <WorkflowToolGrid
           v-if="filteredRecords.length"
@@ -503,6 +544,7 @@ watch(ready, value => {
           </div>
           <WorkflowToolGrid
             v-if="pinned.length"
+            group-id="pinned"
             :records="pinned"
             :preferences="effective"
             :editing="editing"
@@ -511,57 +553,80 @@ watch(ready, value => {
             @open="(...args) => emit('open', ...args)"
             @change="toggle"
             @move="(id, target) => move('pinned', id, target)"
+            @commit-order="(movedId, order, anchor) => commitOrder('pinned', movedId, order, anchor)"
           />
           <p v-else class="workflow-panel">从业务分类或全部工具中置顶工作流，随时从这里进入。</p>
         </section>
 
         <section class="workflow-group" aria-label="业务分类">
           <div class="workflow-section-heading"><h2>业务分类</h2></div>
-          <TransitionGroup tag="div" name="wfc-reorder" class="sea ocean-grid">
-            <article
-              v-for="(item, index) in categoryList"
-              :key="item.id"
-              class="sea-card ocean-card workflow-category-card"
-              :class="[
-                `ocean-tone-${item.tone}`,
-                {
-                  'is-dragging': draggingCategory === item.id,
-                  'is-drag-over': dragOverCategory === item.id && draggingCategory !== item.id,
-                }
-              ]"
-              @dragenter="onCategoryDragEnter($event, item.id)"
-              @dragover="onCategoryDragOver($event, item.id)"
-              @dragleave="onCategoryDragLeave(item.id)"
-              @drop="onCategoryDrop($event, item.id)"
-            >
-              <div class="ocean-card-stage" aria-hidden="true"><div class="ocean-card-glass" /><div class="ocean-card-sheen" /></div>
-              <button type="button" class="workflow-category-open" :data-category-id="item.id" @click="navigate('workspace', item.id)">
-                <span class="workflow-category-icon" aria-hidden="true"><WorkflowOceanIcon :icon="item.icon" /></span>
-                <b>{{ item.name }}</b>
-                <span class="workflow-category-description">{{ item.description }}</span>
-                <span v-if="categoryCustomerPreviews.get(item.id)" class="workflow-category-description">{{ categoryCustomerPreviews.get(item.id) }}</span>
-                <span class="workflow-category-count">{{ registry.byCategory(item.id).length }} 项工作流 <span aria-hidden="true">→</span></span>
-                <span v-if="effective.hiddenCategoryIds.includes(item.id)" class="workflow-hidden">已隐藏</span>
-              </button>
-              <div v-if="editing" class="workflow-actions workflow-card-tools">
-                <button
-                  type="button"
-                  class="workflow-button"
-                  :aria-label="`${effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏'}${item.name}`"
-                  @click="toggle('hiddenCategoryIds', item.id)"
-                >{{ effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏' }}</button>
-                <WorkflowOrderControl
-                  v-if="sortable"
-                  :label="item.name"
-                  :first="index === 0"
-                  :last="index === categoryList.length - 1"
-                  @drag="dragCategory($event, item.id)"
-                  @end="onCategoryDragEnd"
-                  @move="delta => { const destination = categoryList[index + delta]; if (destination) moveCategory(item.id, destination.id) }"
-                />
+          <div
+            ref="categoryGridHost"
+            class="wfc-grid-host"
+            :data-drag-phase="categoryDragPhase"
+            :data-projected-order="displayCategories.map(c => c.id).join(',')"
+          >
+            <span class="wfc-sr-only" aria-live="polite">{{ categoryDragLive }}</span>
+            <TransitionGroup tag="div" name="wfc-reorder" class="sea ocean-grid">
+              <article
+                v-for="(item, index) in displayCategories"
+                :key="item.id"
+                :data-drag-id="item.id"
+                class="sea-card ocean-card workflow-category-card"
+                :class="[
+                  `ocean-tone-${item.tone}`,
+                  {
+                    'is-drag-placeholder': categoryDragPhase === 'dragging' && categoryDragActiveId === item.id,
+                  }
+                ]"
+              >
+                <div class="ocean-card-stage" aria-hidden="true"><div class="ocean-card-glass" /><div class="ocean-card-sheen" /></div>
+                <button type="button" class="workflow-category-open" :data-category-id="item.id" @click="navigate('workspace', item.id)">
+                  <span class="workflow-category-icon" aria-hidden="true"><WorkflowOceanIcon :icon="item.icon" /></span>
+                  <b>{{ item.name }}</b>
+                  <span class="workflow-category-description">{{ item.description }}</span>
+                  <span v-if="categoryCustomerPreviews.get(item.id)" class="workflow-category-description">{{ categoryCustomerPreviews.get(item.id) }}</span>
+                  <span class="workflow-category-count">{{ registry.byCategory(item.id).length }} 项工作流 <span aria-hidden="true">→</span></span>
+                  <span v-if="effective.hiddenCategoryIds.includes(item.id)" class="workflow-hidden">已隐藏</span>
+                </button>
+                <div v-if="editing" class="workflow-actions workflow-card-tools">
+                  <button
+                    type="button"
+                    class="workflow-button"
+                    :aria-label="`${effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏'}${item.name}`"
+                    @click="toggle('hiddenCategoryIds', item.id)"
+                  >{{ effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏' }}</button>
+                  <WorkflowOrderControl
+                    v-if="sortable"
+                    :label="item.name"
+                    :first="index === 0"
+                    :last="index === displayCategories.length - 1"
+                    @dragstart="onCategoryPointerDown($event, item.id)"
+                    @dragkey="onCategoryKeyDown($event, item.id)"
+                    @move="delta => { const destination = displayCategories[index + delta]; if (destination) change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), item.id, destination.id) })) }"
+                  />
+                </div>
+              </article>
+            </TransitionGroup>
+            <Teleport to="body">
+              <div
+                v-if="categoryDragPhase === 'dragging' && activeCategoryOverlay"
+                class="wfc-drag-overlay sea-card workflow-category-card"
+                :data-tone="activeCategoryOverlay.tone"
+                :style="categoryDragOverlayStyle"
+                aria-hidden="true"
+              >
+                <div class="wfc-drag-overlay-head">
+                  <WorkflowOceanIcon :icon="activeCategoryOverlay.icon" :tone="activeCategoryOverlay.tone" />
+                  <div>
+                    <strong>{{ activeCategoryOverlay.name }}</strong>
+                    <p class="wfc-drag-overlay-sub">{{ registry.byCategory(activeCategoryOverlay.id).length }} 项工作流</p>
+                  </div>
+                </div>
+                <p class="wfc-drag-overlay-desc">{{ activeCategoryOverlay.description }}</p>
               </div>
-            </article>
-          </TransitionGroup>
+            </Teleport>
+          </div>
         </section>
 
         <section v-if="effective.showRecent" class="workflow-group" aria-label="最近使用">
@@ -598,13 +663,17 @@ watch(ready, value => {
         </div>
         <WorkflowToolGrid
           v-if="classicRecords.length"
+          group-id="classic"
           :records="classicRecords"
           :preferences="effective"
           :editing="editing"
+          :sortable="sortable"
           :page-size="24"
           :category-names="categoryNames"
           @open="(...args) => emit('open', ...args)"
           @change="toggle"
+          @move="(id, target) => move('classic', id, target)"
+          @commit-order="(movedId, order, anchor) => commitOrder('classic', movedId, order, anchor)"
         />
         <p v-else class="workflow-panel" role="status">当前没有可显示的工作流。</p>
       </section>
@@ -616,6 +685,7 @@ watch(ready, value => {
         </div>
         <WorkflowToolGrid
           v-if="favorites.length"
+          group-id="favorites"
           :records="favorites"
           :preferences="effective"
           :editing="editing"
@@ -624,6 +694,7 @@ watch(ready, value => {
           @open="(...args) => emit('open', ...args)"
           @change="toggle"
           @move="(id, target) => move('favorites', id, target)"
+          @commit-order="(movedId, order, anchor) => commitOrder('favorites', movedId, order, anchor)"
         />
         <p v-else>当前没有匹配的收藏。</p>
       </section>
@@ -647,6 +718,7 @@ watch(ready, value => {
             <span class="workflow-count-pill">{{ group.records.length }} 项</span>
           </div>
           <WorkflowToolGrid
+            :group-id="`category:${group.category.id}`"
             :records="group.records"
             :preferences="effective"
             :editing="editing"
@@ -655,6 +727,7 @@ watch(ready, value => {
             @open="(...args) => emit('open', ...args)"
             @change="toggle"
             @move="(id, target) => move(`category:${group.category.id}`, id, target)"
+            @commit-order="(movedId, order, anchor) => commitOrder(`category:${group.category.id}`, movedId, order, anchor)"
           />
         </section>
         <p v-if="!groups.length" class="workflow-panel" role="status">当前没有可显示的工作流。</p>

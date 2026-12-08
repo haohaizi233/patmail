@@ -1,6 +1,8 @@
 import type { PackagedWorkflow } from '../customer/mail-flow'
 import { inventorCustomers } from '../customer/pct-recipients'
 import { isQueryGuid } from '../query/query-validator'
+import { SYSTEM_METADATA, WORKFLOW_CUSTOMERS } from './registry/metadata'
+import type { ParameterBinding, WorkflowInputSpec } from './capabilities/types'
 import { PCT_CUSTOMER_VOLUME_TYPE_NAME, PCT_OUR_VOLUME_TYPE_NAME, resolvePctRuntime, type PctRuntimeConfig, type PctRuntimeInput } from './pct-config'
 import { isSkillId, skillById } from './skills'
 
@@ -20,6 +22,10 @@ export interface WorkflowStep {
   params: WorkflowParam[]
   /** 这一步用的是哪一项本领。 */
   skillId?: string
+  /** 开放能力契约标识与结构化数据绑定。 */
+  capabilityId?: string
+  capabilityVersion?: number
+  bindings?: Record<string, ParameterBinding>
 }
 
 export interface CustomWorkflowMetadata {
@@ -34,6 +40,9 @@ export interface WorkflowDefinition {
   label: string
   summary: string
   steps: WorkflowStep[]
+  /** 工作流级输入声明与共享变量。 */
+  inputs?: WorkflowInputSpec[]
+  variables?: Record<string, unknown>
   /** 系统自带的。页面上不能改，只能复制成副本。 */
   system?: boolean
 }
@@ -48,6 +57,17 @@ export const FILE_MANAGE_ID = 'file-manage'
 /** 递交管理的导出工作流。入口在递交管理的查询结果上，不在发文。 */
 export const FILING_EXPORT_ID = 'filing-export'
 const SYSTEM_IDS = new Set([PCT_ID, PENGCHENG_ID, FILE_MANAGE_ID, FILING_EXPORT_ID])
+export const RESERVED_TOOL_IDS = new Set([
+  'hague',
+  'jihua',
+  'billing',
+  'pctNotice',
+  'feeReduce',
+  'mismatchCheck',
+  'geelyProposal',
+  'cmbTransfer',
+  'qihu360Transfer',
+])
 
 const PCT_SKILLS: Array<[string, string]> = [
   ['entry', 'start'],
@@ -404,7 +424,20 @@ function cleanCustomStep(raw: unknown): WorkflowStep | null {
       ? stepFromSkill(raw.id, skill.id)
       : { id: raw.id, title: '补充说明', detail: '', params: [] }
   const merged = mergeStep(base, raw)
-  return skill ? { ...merged, skillId: skill.id } : { ...merged, skillId: undefined }
+  const capabilityId = typeof raw.capabilityId === 'string' && /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(raw.capabilityId)
+    ? raw.capabilityId
+    : undefined
+  const capabilityVersion = typeof raw.capabilityVersion === 'number' && Number.isSafeInteger(raw.capabilityVersion) && raw.capabilityVersion > 0
+    ? raw.capabilityVersion
+    : undefined
+  const bindings = isRecord(raw.bindings) ? cloneData(raw.bindings) as Record<string, ParameterBinding> : undefined
+  return {
+    ...merged,
+    skillId: skill ? skill.id : undefined,
+    ...(capabilityId ? { capabilityId } : {}),
+    ...(capabilityVersion ? { capabilityVersion } : {}),
+    ...(bindings ? { bindings } : {}),
+  }
 }
 
 const STALE_YES = new Set(['有', '无', '是', '否'])
@@ -448,9 +481,22 @@ export function workflowMetadataList(input: unknown): string[] {
   return [...new Set(values.map(item => clip(item, 60)).filter(Boolean))].slice(0, 20)
 }
 
-function parseExtraWorkflow(raw: unknown): WorkflowDefinition | null {
+function parseExtraWorkflow(raw: unknown, usedIds: ReadonlySet<string> = new Set()): WorkflowDefinition | null {
   if (!isRecord(raw) || typeof raw.id !== 'string') return null
-  if (SYSTEM_IDS.has(raw.id) || !/^[a-z][a-z0-9-]{0,40}$/.test(raw.id)) return null
+  if (SYSTEM_IDS.has(raw.id) || !/^[a-zA-Z][a-zA-Z0-9-]{0,40}$/.test(raw.id)) return null
+  let targetId = raw.id
+  if (RESERVED_TOOL_IDS.has(targetId) || usedIds.has(targetId)) {
+    const safeSlug = targetId.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 20) || 'flow'
+    let n = 1
+    while (
+      SYSTEM_IDS.has(`migrated-${safeSlug}-${n}`) ||
+      RESERVED_TOOL_IDS.has(`migrated-${safeSlug}-${n}`) ||
+      usedIds.has(`migrated-${safeSlug}-${n}`)
+    ) {
+      n += 1
+    }
+    targetId = `migrated-${safeSlug}-${n}`
+  }
   const steps: WorkflowStep[] = []
   if (Array.isArray(raw.steps)) {
     for (const item of raw.steps) {
@@ -459,13 +505,15 @@ function parseExtraWorkflow(raw: unknown): WorkflowDefinition | null {
     }
   }
   return {
-    id: raw.id,
+    id: targetId,
     ...(isRecord(raw.workspace) ? { workspace: {
       categoryId: clip(raw.workspace.categoryId, 48),
       customerNames: workflowMetadataList(raw.workspace.customerNames),
       aliases: workflowMetadataList(raw.workspace.aliases)
     } } : {}),
-    label: clip(raw.label, 40) || raw.id,
+    ...(Array.isArray(raw.inputs) ? { inputs: cloneData(raw.inputs) as WorkflowInputSpec[] } : {}),
+    ...(isRecord(raw.variables) ? { variables: cloneData(raw.variables) } : {}),
+    label: clip(raw.label, 40) || targetId,
     summary: clip(raw.summary, 400),
     system: false,
     steps
@@ -476,13 +524,17 @@ export function normalizeWorkflowCatalog(input: unknown): WorkflowCatalog {
   const rawList = isRecord(input) && Array.isArray(input.workflows) ? input.workflows : []
   let pct: WorkflowDefinition | null = null
   const extras: WorkflowDefinition[] = []
+  const usedIds = new Set<string>([...SYSTEM_IDS, ...RESERVED_TOOL_IDS])
   for (const item of rawList) {
     if (!isRecord(item)) continue
     if (item.id === PCT_ID) pct = mergePct(item)
     else if (item.id === PENGCHENG_ID || item.id === FILE_MANAGE_ID || item.id === FILING_EXPORT_ID) continue
     else {
-      const extra = parseExtraWorkflow(item)
-      if (extra && !extras.some(flow => flow.id === extra.id)) extras.push(extra)
+      const extra = parseExtraWorkflow(item, usedIds)
+      if (extra && !usedIds.has(extra.id)) {
+        usedIds.add(extra.id)
+        extras.push(extra)
+      }
     }
   }
   return { workflows: [pct ?? defaultPctWorkflow(), defaultPengchengWorkflow(), defaultFileManageWorkflow(), defaultFilingExportWorkflow(), ...extras] }
@@ -542,8 +594,18 @@ export function duplicateWorkflow(source: WorkflowDefinition, existingIds: strin
     const extras = step.params.filter(item => isExtraParam(item.id)).map(item => ({ ...item }))
     return [{ ...fresh, params: [...params, ...extras] }]
   })
+  const sysPreset = Object.hasOwn(SYSTEM_METADATA, source.id) ? SYSTEM_METADATA[source.id] : undefined
+  const inheritedWorkspace: CustomWorkflowMetadata | undefined = source.workspace
+    ? cloneData(source.workspace)
+    : sysPreset
+      ? {
+          categoryId: sysPreset.categoryId,
+          customerNames: (sysPreset.customerIds ?? []).map(cid => WORKFLOW_CUSTOMERS[cid]),
+          aliases: [...(sysPreset.aliases ?? [])],
+        }
+      : undefined
   return {
-    ...(source.workspace ? { workspace: cloneData(source.workspace) } : {}),
+    ...(inheritedWorkspace ? { workspace: inheritedWorkspace } : {}),
     id: nextFlowId(existingIds),
     label: copyLabel(source.label, existingLabels),
     summary: clip(source.summary, 400),

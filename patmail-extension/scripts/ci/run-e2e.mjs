@@ -60,6 +60,10 @@ const SUITES = {
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
+  'workflow-center-performance': { file: 'tests/e2e/workflow-center-performance.e2e.mjs', needs: [] },
+  'workflow-drag-realtime': { file: 'tests/e2e/workflow-drag-realtime.e2e.mjs', needs: [] },
+  'workflow-nav-flicker': { file: 'tests/e2e/workflow-nav-flicker.e2e.mjs', needs: [] },
+  'workflow-custom-capabilities': { file: 'tests/e2e/workflow-custom-capabilities.e2e.mjs', needs: [] },
   'stream-download': { file: 'tests/e2e/stream-download.e2e.mjs', needs: ['python', 'bridge'] },
   'durable-download': { file: 'tests/e2e/durable-download.e2e.mjs', needs: ['python', 'bridge'] },
   'stream-bridge-unittest': {
@@ -89,6 +93,9 @@ const GROUPS = {
     'workflow-ocean',
     'workflow-scroll',
     'workflow-center-v3',
+    'workflow-drag-realtime',
+    'workflow-nav-flicker',
+    'workflow-custom-capabilities',
   ],
   legacy: ['stream-download', 'durable-download', 'stream-bridge-unittest'],
 }

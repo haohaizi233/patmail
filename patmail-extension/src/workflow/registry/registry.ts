@@ -11,7 +11,7 @@ export function buildWorkflowRegistry(
   const byCategory = new Map<string, WorkflowRecord[]>()
   const cards = buildWorkflowOceanCards(workflows, {
     isSystem: isSystemWorkflow,
-    canUse: flow => isRunnableWorkflow(flow) || flow.id === 'file-manage' || flow.id === 'filing-export',
+    canUse: flow => isRunnableWorkflow(flow) || flow.id === 'file-manage' || flow.id === 'filing-export' || flow.steps.some(step => Boolean(step.capabilityId)),
     hasGuide: isSystemWorkflow
   })
   for (const [defaultOrder, card] of cards.entries()) {
