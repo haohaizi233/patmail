@@ -80,6 +80,8 @@ function resolvePortal(): HTMLElement | string {
     }
     return holder
   }
+  const openDialog = root.value?.closest('dialog[open]')
+  if (openDialog instanceof HTMLElement) return openDialog
   return 'body'
 }
 
