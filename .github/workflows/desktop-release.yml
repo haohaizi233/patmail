@@ -1,0 +1,35 @@
+name: Desktop Release
+on:
+  push:
+    tags: ["desktop-v*"]
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: ./.github/workflows/desktop-ci.yml
+  version:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('patmail-desktop-manager/pyproject.toml','rb'))['project']['version'])"
+          if ("desktop-v$version" -cne $env:GITHUB_REF_NAME) { throw 'Tag and desktop version differ' }
+  build:
+    needs: [quality, version]
+    uses: ./.github/workflows/desktop-build-windows.yml
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: patmail-desktop-windows-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes ./*

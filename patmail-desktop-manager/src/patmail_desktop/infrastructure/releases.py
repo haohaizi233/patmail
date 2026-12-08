@@ -75,8 +75,8 @@ class GitHubReleaseProvider(ReleaseProvider):
             headers["Authorization"] = f"Bearer {self.token}"
         if etag:
             headers["If-None-Match"] = etag
-        endpoint = "latest" if channel == "stable" else ""
-        url = f"{self.base_url}/repos/{self.owner}/{self.repository}/releases/{endpoint}".rstrip("/")
+        # GitHub's /latest is repository-wide and can point to the desktop product.
+        url = f"{self.base_url}/repos/{self.owner}/{self.repository}/releases"
         parsed = httpx.URL(url)
         if parsed.scheme != "https" or not parsed.host or parsed.userinfo:
             raise ValueError("release API URL must use HTTPS")
@@ -103,6 +103,15 @@ class GitHubReleaseProvider(ReleaseProvider):
         candidates = []
         for item in items:
             if not isinstance(item, dict) or item.get("draft"):
+                continue
+            # The repository hosts two products. Desktop tags/releases are never
+            # eligible for the extension OTA, including GitHub's /latest result.
+            tag = str(item.get("tag_name", ""))
+            if tag.startswith("desktop-") or any(
+                str(asset.get("name", "")).startswith(("PatmailDesktopManager", "patmail-desktop"))
+                for asset in item.get("assets", [])
+                if isinstance(asset, dict)
+            ):
                 continue
             try:
                 candidates.append(self._parse(item))

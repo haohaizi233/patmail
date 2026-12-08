@@ -17,6 +17,7 @@ from patmail_desktop.domain.models import BrowserCoordinator
 from patmail_desktop.domain.policy import LocalPolicyProvider, PolicyProvider, UpdateOutcome
 from patmail_desktop.infrastructure.credentials import github_token
 from patmail_desktop.infrastructure.downloads import DownloadManager, https_asset
+from patmail_desktop.infrastructure.native_sessions import NativeSessions, PollingBrowserCoordinator
 from patmail_desktop.infrastructure.persistence import Repository
 from patmail_desktop.infrastructure.releases import GitHubReleaseProvider, Release
 from patmail_desktop.infrastructure.security import (
@@ -28,6 +29,7 @@ from patmail_desktop.infrastructure.security import (
     extension_manifest,
     verify_manifest,
 )
+from patmail_desktop.version import desktop_version
 
 Progress = Callable[[dict[str, object]], None]
 DEFAULTS: dict[str, Any] = {
@@ -38,10 +40,11 @@ DEFAULTS: dict[str, Any] = {
     "autostart": False,
     "minimizeToTray": True,
     "autoCheck": True,
+    "autoDownload": False,
     "checkMinutes": 60,
     "autoInstall": False,
     "retain": 3,
-    "theme": "system",
+    "theme": "dark",
 }
 
 
@@ -73,7 +76,8 @@ class DesktopBackend:
         self.policy = policy or LocalPolicyProvider()
         self.device_id = str(self.db.settings().get("deviceId") or uuid4().hex)
         self.db.set_settings({"deviceId": self.device_id})
-        self.coordinator = coordinator or DisconnectedBrowser()
+        self._sessions = NativeSessions()
+        self.coordinator = coordinator or PollingBrowserCoordinator(self._sessions, self._bound_id)
         self._release: Release | None = None
         self._etag: str | None = None
         self._source: tuple[str, ...] = ()
@@ -83,10 +87,21 @@ class DesktopBackend:
         self._package: Path | None = None
         self._native_status: dict[str, object] = {}
 
+    def _bound_id(self) -> str:
+        binding = self.settings().get("binding") or {}
+        return str(binding.get("extensionId", ""))
+
     def native_message(self, request: Mapping[str, Any]) -> dict[str, Any]:
         binding = self.settings().get("binding", {})
         if not binding or request.get("extensionId") != binding.get("extensionId"):
             return {"ok": False, "error": "extension_not_bound"}
+        if request.get("protocolVersion") == 2:
+            received = request.get("payload")
+            if not isinstance(received, dict):
+                return {"ok": False, "error": "invalid_payload"}
+            return self._sessions.receive(
+                str(binding["extensionId"]), str(request.get("command", "")), received
+            )
         if request.get("protocolVersion") != 1:
             return {"ok": False, "error": "unsupported_protocol"}
         if request.get("command") not in {"hello", "heartbeat", "status"}:
@@ -124,7 +139,7 @@ class DesktopBackend:
             "dark",
         }:
             raise ValueError("更新通道或主题无效")
-        for key in ("autostart", "minimizeToTray", "autoCheck", "autoInstall"):
+        for key in ("autostart", "minimizeToTray", "autoCheck", "autoDownload", "autoInstall"):
             if type(setting[key]) is not bool:
                 raise ValueError("开关设置类型无效")
         if type(setting["checkMinutes"]) is not int or not 15 <= setting["checkMinutes"] <= 1440:
@@ -239,6 +254,27 @@ class DesktopBackend:
             "message": "发现待校验的更新" if available else "当前版本已达到此通道版本",
         }
 
+    def _auto_cycle(self, progress: Progress) -> dict[str, object]:
+        from time import time
+
+        config = self.settings()
+        if not config["autoCheck"]:
+            return {"message": "自动检查已暂停"}
+        previous = self.db.settings().get("scheduler", {})
+        now = int(time())
+        if int(previous.get("retryAt", 0)) > now:
+            return {"state": "WAITING_FOR_RETRY", "message": "自动更新正在等待重试"}
+        try:
+            update = self._check()
+            if update.get("state") == "UPDATE_AVAILABLE" and config["autoDownload"]:
+                update = {**update, **self._download(progress)}
+        except (ValueError, OSError, httpx.HTTPError, LookupError):
+            failures = min(int(previous.get("failures", 0)) + 1, 6)
+            self.db.set_settings({"scheduler": {"failures": failures, "retryAt": now + 60 * 2**failures}})
+            return {"state": "FAILED", "message": "自动更新失败，稍后重试。可在更新中心手动检查。"}
+        self.db.set_settings({"scheduler": {"lastChecked": now, "failures": 0, "retryAt": 0}})
+        return update
+
     def _download(self, progress: Progress) -> dict[str, object]:
         release = self._release
         if release is None:
@@ -284,8 +320,9 @@ class DesktopBackend:
         if (
             str(release.version) != model.version
             or model.channel != self.settings()["channel"]
-            or Version.parse(model.minDesktopVersion) > Version(0, 1, 0)
-            or Version.parse(model.minBackendVersion) > Version(0, 0, 0)
+            or not desktop_version()
+            or Version.parse(model.minDesktopVersion) > Version.parse(desktop_version())
+            or model.minBackendVersion != "0.0.0"
             or model.migrationRequirements
         ):
             raise ValueError("发布版本、运行兼容性或迁移条件不满足")
@@ -362,6 +399,7 @@ class DesktopBackend:
                 raise ValueError("扩展名称与 PatMail 不匹配")
             self.db.set_settings({"binding": {"path": str(path), "extensionId": extension_id}})
             self._native_status = {}
+            self._sessions.invalidate()
             return self.invoke("status", {}, progress)
         if action in {"status", "list_browsers", "inspect_extension", "security", "services"}:
             from time import monotonic
@@ -370,13 +408,19 @@ class DesktopBackend:
             binding = settings.get("binding")
             manifest = extension_manifest(self._target()) if binding and self._target().is_dir() else {}
             status = self._native_status
+            native = self._sessions.snapshot(str(binding["extensionId"])) if binding else {}
             connected = monotonic() - float(str(status.get("received", "-1000"))) < 180
+            if connected and not native:
+                native = {"runningVersion": status["extensionVersion"], "protocolVersion": 1}
             return {
                 "status": "管理器运行中",
                 "version": manifest.get("version", ""),
                 "path": str(self.root),
-                "browser": f"已握手 · {status['extensionVersion']} · 业务准入未验证"
-                if connected
+                **native,
+                "desktopVersion": desktop_version(),
+                "installReady": False,
+                "browser": f"已握手 · {native['runningVersion']} · 业务准入未验证"
+                if native
                 else "尚未收到已绑定扩展的握手",
                 "binding": binding,
                 "manifest": manifest,
@@ -394,6 +438,8 @@ class DesktopBackend:
             }
         if action in {"history", "list_history"}:
             return {"history": self.db.history()}
+        if action == "auto_cycle":
+            return self._auto_cycle(progress)
         if action == "check_updates":
             return self._check()
         if action == "download":

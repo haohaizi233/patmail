@@ -103,8 +103,10 @@ function visitDirectory(dir) {
 }
 
 function checkCli(text, caller, root) {
-  for (const [match] of text.matchAll(/(?:patmail-extension\/)?scripts\/[\w./-]+\.(?:mjs|py|ps1)\b/g)) {
-    const base = match.startsWith('patmail-extension/') ? REPO_ROOT : root
+  for (const [match] of text.matchAll(
+    /(?:(?:patmail-extension|patmail-desktop-manager)\/)?scripts\/[\w./-]+\.(?:mjs|py|ps1)\b/g,
+  )) {
+    const base = match.startsWith('scripts/') ? root : REPO_ROOT
     if (!isFile(join(base, match))) issues.push(`${caller}: missing CLI path ${match}`)
     if (forwards.has(basename(match)) && match === `scripts/${basename(match)}`) {
       issues.push(`${caller}: use the canonical bridge path ${forwards.get(basename(match))}`)

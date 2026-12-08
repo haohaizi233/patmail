@@ -29,12 +29,13 @@ async function fixture(directory, version) {
 }
 
 async function waitForHealth(context, extensionId, version) {
-  const page = await context.newPage();
+  let page = await context.newPage();
   let detail = "no response";
   const deadline = Date.now() + 9000;
   try {
     while (Date.now() < deadline) {
       try {
+        if (page.isClosed()) page = await context.newPage();
         await page.goto(`chrome-extension://${extensionId}/test.html`, {timeout: 2000});
         const health = await page.evaluate(() => chrome.runtime.sendMessage("health"));
         detail = JSON.stringify(health);
@@ -58,7 +59,7 @@ async function main() {
   const backup = path.join(root, "previous");
   let context;
   const startBrowser = () => chromium.launchPersistentContext(path.join(root, "profile"), {
-    channel: "chromium", headless: true,
+    channel: "chromium", headless: true, ignoreDefaultArgs: ["--disable-extensions"],
     args: [`--disable-extensions-except=${live}`, `--load-extension=${live}`],
   });
   try {
@@ -68,6 +69,26 @@ async function main() {
     const initialWorker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
     const extensionId = new URL(initialWorker.url()).hostname;
     await waitForHealth(context, extensionId, "1.0.0");
+
+    if (process.argv.includes("--same-version-reload")) {
+      const control = await context.newPage();
+      await control.goto(`chrome-extension://${extensionId}/test.html`);
+      const reply = await control.evaluate(() => chrome.runtime.sendMessage("reload"));
+      assert.equal(reply.version, "1.0.0");
+      try {
+        await waitForHealth(context, extensionId, "1.0.0");
+        console.log("Windows Chromium fixture: same-directory same-version runtime.reload recovered healthy 1.0.0.");
+      } catch (error) {
+        const extensions = await context.newPage();
+        let state = "unavailable";
+        try {
+          await extensions.goto("chrome://extensions", {waitUntil: "domcontentloaded"});
+          state = (await extensions.locator("body").innerText()).slice(0, 3000);
+        } finally { await extensions.close(); }
+        throw new Error(`${error.message}\nchrome://extensions state: ${state}`);
+      } finally { await control.close(); }
+      return;
+    }
 
     async function switchAndReload(source, destination, before, after) {
       if (process.argv.includes("--restart")) {

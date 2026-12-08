@@ -7,10 +7,11 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import perf_counter
 
-from PySide6.QtCore import QLockFile, QStandardPaths, QTimer, QUrl
-from PySide6.QtGui import QAction, QWindow
+from PySide6.QtCore import QLockFile, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
 import patmail_desktop
@@ -38,11 +39,21 @@ def run_gui(data_dir: Path, app: QApplication, *, smoke: bool, started: float) -
         vm.close()
         return 1
     window = engine.rootObjects()[0]
-    if not isinstance(window, QWindow):
+    if not isinstance(window, QQuickWindow):
         vm.close()
         return 1
+    window.setPersistentGraphics(False)
+    window.setPersistentSceneGraph(False)
+    window.visibleChanged.connect(lambda visible: None if visible else window.releaseResources())
     if smoke:
-        QTimer.singleShot(0, app.quit)
+        if not window.property("pageReady"):
+            vm.close()
+            return 1
+        if app.platformName() == "windows":
+            window.frameSwapped.connect(app.quit, Qt.ConnectionType.QueuedConnection)
+            QTimer.singleShot(5000, lambda: app.exit(2))
+        else:
+            QTimer.singleShot(0, app.quit)
         app.aboutToQuit.connect(vm.close)
         result = app.exec()
         print(f"qml_startup_ms={(perf_counter() - started) * 1000:.1f}")
@@ -106,8 +117,8 @@ def run_gui(data_dir: Path, app: QApplication, *, smoke: bool, started: float) -
 
     def check() -> None:
         settings = backend.settings()
-        if settings["autoCheck"]:
-            vm.run("check_updates")
+        if settings["autoCheck"] and not vm.busy:
+            vm.run("auto_cycle")
 
     timer = QTimer(app)
     timer.timeout.connect(check)
@@ -119,7 +130,7 @@ def run_gui(data_dir: Path, app: QApplication, *, smoke: bool, started: float) -
 
     vm.resultReady.connect(lambda action, _: update_schedule() if action == "save_settings" else None)
     update_schedule()
-    vm.run("status")
+    vm.refreshPage(0)
     QTimer.singleShot(1000, check)
     app.aboutToQuit.connect(vm.close)
     return app.exec()

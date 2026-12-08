@@ -86,7 +86,7 @@ const NODE_RUNTIME_PATTERNS = [
 const SECRET_PATTERNS = [
   { rule: 'private-key-pem', pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/ },
   { rule: 'github-token', pattern: /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/ },
-  { rule: 'aws-access-key', pattern: /AKIA[0-9A-Z]{16}/ },
+  { rule: 'aws-access-key', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { rule: 'jwt', pattern: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
 ]
 

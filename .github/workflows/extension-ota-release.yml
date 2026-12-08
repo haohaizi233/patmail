@@ -1,0 +1,104 @@
+name: Sign Extension OTA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bundle:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: patmail-extension
+    env:
+      SME_SNAPSHOT_STUB: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-patmail
+      - run: pnpm build:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-extension-dist
+          path: patmail-extension/dist/
+          if-no-files-found: error
+  sign:
+    needs: bundle
+    runs-on: ubuntu-latest
+    environment: extension-ota-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-extension-dist
+          path: _ota-input
+      - run: python -m pip install 'pydantic>=2.10,<3' 'cryptography>=44' 'semver>=3,<4'
+      - name: Sign artifacts in the approved environment
+        shell: bash
+        env:
+          KEY_PEM: ${{ secrets.PATMAIL_OTA_ED25519_PEM }}
+          KEY_ID: ${{ vars.PATMAIL_OTA_KEY_ID }}
+          MIN_BACKEND: ${{ vars.PATMAIL_OTA_MIN_BACKEND_VERSION }}
+          PYTHONPATH: patmail-desktop-manager/src
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          test -n "$KEY_PEM"
+          printf '%s' "$KEY_PEM" > "$key"
+          unset KEY_PEM
+          mkdir _ota-output
+          python - <<'PY'
+          from datetime import UTC, datetime
+          import json
+          import os
+          from pathlib import Path
+          from semver import Version
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = Version.parse(tag.removeprefix("v"))
+          manifest = json.loads(Path("_ota-input/manifest.json").read_text(encoding="utf-8"))
+          source = json.loads(Path("patmail-extension/package.json").read_text(encoding="utf-8"))
+          if not tag.startswith("v") or str(version) != source["version"]:
+              raise SystemExit("Tag and extension package versions differ")
+          data = {
+              "schemaVersion": 1, "productId": "patmail-extension", "version": str(version),
+              "manifestVersion": manifest["version"], "channel": "beta" if version.prerelease else "stable",
+              "publishedAt": datetime.now(UTC).isoformat(), "minDesktopVersion": "0.2.0",
+              "minBackendVersion": os.environ["MIN_BACKEND"], "minBrowserVersion": "114",
+              "packageName": f"patmail-extension-v{version}.zip", "keyId": os.environ["KEY_ID"],
+              "rolloutPercentage": 100, "releaseNotes": "", "migrationRequirements": [],
+          }
+          Path("_ota-output/update-manifest.json").write_text(json.dumps(data), encoding="utf-8")
+          PY
+          python patmail-desktop-manager/scripts/sign_release.py \
+            --package "_ota-output/patmail-extension-$GITHUB_REF_NAME.zip" \
+            --extension-dist _ota-input \
+            --manifest _ota-output/update-manifest.json \
+            --signature _ota-output/update-manifest.sig \
+            --private-key "$key"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-extension-ota
+          path: _ota-output/*
+          if-no-files-found: error
+  draft:
+    needs: sign
+    runs-on: ubuntu-latest
+    environment: extension-ota-production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-extension-ota
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--draft --generate-notes)
+          version_without_build="${GITHUB_REF_NAME%%+*}"
+          if [[ "$version_without_build" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" ./*
