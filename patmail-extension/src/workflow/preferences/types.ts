@@ -4,7 +4,7 @@ export interface UserWorkspacePreferences {
   categoryOrder: string[]; hiddenCategoryIds: string[]; workflowOrderByCategory: Record<string, string[]>
   hiddenWorkflowIds: string[]; pinnedWorkflowIds: string[]; favoriteWorkflowIds: string[]; favoriteOrder: string[]
   recentWorkflowIds: string[]; usageStatistics: Record<string, UsageStatistic>
-  preferredLandingView: 'workspace' | 'all' | 'favorites'; showRecent: boolean; showRecommendations: boolean
+  preferredLandingView: 'workspace' | 'classic' | 'all' | 'favorites'; showRecent: boolean; showRecommendations: boolean
   selectedRoleTemplate: string | null
 }
 export type PreferencePatch = Partial<Omit<UserWorkspacePreferences, 'schemaVersion'|'userScope'|'revision'|'updatedAt'>>

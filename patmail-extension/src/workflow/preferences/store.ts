@@ -32,8 +32,8 @@ export function defaultWorkspacePreferences(userScope = LOCAL_SCOPE): UserWorksp
     schemaVersion: 1, userScope, revision: 0, updatedAt: new Date(0).toISOString(),
     categoryOrder: [], hiddenCategoryIds: [], workflowOrderByCategory: {}, hiddenWorkflowIds: [],
     pinnedWorkflowIds: [], favoriteWorkflowIds: [], favoriteOrder: [], recentWorkflowIds: [],
-    usageStatistics: {}, preferredLandingView: 'workspace', showRecent: true,
-    showRecommendations: true, selectedRoleTemplate: null
+    usageStatistics: {}, preferredLandingView: 'workspace', showRecent: false,
+    showRecommendations: false, selectedRoleTemplate: null
   }
 }
 
@@ -77,8 +77,8 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
     hiddenWorkflowIds: unique(value.hiddenWorkflowIds), pinnedWorkflowIds: unique(value.pinnedWorkflowIds),
     favoriteWorkflowIds: unique(value.favoriteWorkflowIds), favoriteOrder: unique(value.favoriteOrder),
     recentWorkflowIds: unique(value.recentWorkflowIds, 10), usageStatistics: stats,
-    preferredLandingView: landing === 'all' || landing === 'favorites' ? landing : 'workspace',
-    showRecent: value.showRecent !== false, showRecommendations: value.showRecommendations !== false,
+    preferredLandingView: landing === 'classic' || landing === 'all' || landing === 'favorites' ? landing : 'workspace',
+    showRecent: value.showRecent === true, showRecommendations: value.showRecommendations === true,
     selectedRoleTemplate: typeof value.selectedRoleTemplate === 'string' ? value.selectedRoleTemplate.slice(0, 140) : null
   }
 }

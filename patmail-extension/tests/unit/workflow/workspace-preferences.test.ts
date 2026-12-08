@@ -15,7 +15,7 @@ describe('workspace preferences', () => {
   })
   it('records bounded usage and generates stable frequency recommendations', async () => {
     const scope = `unit:${Date.now()}`
-    await updateWorkspacePreferences(scope, defaultWorkspacePreferences(scope))
+    await updateWorkspacePreferences(scope, { showRecent: true, showRecommendations: true })
     await recordWorkflowUse(scope, 'z', new Date('2026-12-01T00:00:00Z'))
     await recordWorkflowUse(scope, 'a', new Date('2026-12-02T00:00:00Z'))
     await recordWorkflowUse(scope, 'z', new Date('2026-12-03T00:00:00Z'))
@@ -40,6 +40,7 @@ describe('workspace preferences', () => {
   it('does not accumulate duplicate visit events or track with both features disabled', async () => {
     const scope = 'unit:dedupe'
     const date = new Date('2026-12-01T00:00:00Z')
+    await updateWorkspacePreferences(scope, { showRecent: true, showRecommendations: true })
     await recordWorkflowUse(scope, 'billing', date)
     await recordWorkflowUse(scope, 'billing', date)
     await updateWorkspacePreferences(scope, { showRecent: false, showRecommendations: false })
@@ -68,9 +69,19 @@ describe('workspace preferences', () => {
   it('discards a record from another scope and normalizes legacy settings idempotently', () => {
     const old = { schemaVersion: 0, preferredLandingView: 'categories', pinnedWorkflowIds: ['hague', 'hague'] }
     const migrated = normalizeWorkspacePreferences(old)
-    expect(migrated).toMatchObject({ schemaVersion: 1, preferredLandingView: 'workspace', pinnedWorkflowIds: ['hague'] })
+    expect(migrated).toMatchObject({ schemaVersion: 1, preferredLandingView: 'workspace', showRecent: false, showRecommendations: false, pinnedWorkflowIds: ['hague'] })
     expect(normalizeWorkspacePreferences(migrated)).toEqual(migrated)
     expect(normalizeWorkspacePreferences(migrated, 'unit:other').pinnedWorkflowIds).toEqual([])
+  })
+
+  it('defaults recent and recommendations to false and persists classic landing view', async () => {
+    const defaults = defaultWorkspacePreferences('unit:defaults')
+    expect(defaults.showRecent).toBe(false)
+    expect(defaults.showRecommendations).toBe(false)
+    expect(normalizeWorkspacePreferences({}).showRecent).toBe(false)
+    expect(normalizeWorkspacePreferences({}).showRecommendations).toBe(false)
+    await updateWorkspacePreferences('unit:defaults', { preferredLandingView: 'classic' })
+    await expect(loadWorkspacePreferences('unit:defaults')).resolves.toMatchObject({ preferredLandingView: 'classic' })
   })
 
 })
