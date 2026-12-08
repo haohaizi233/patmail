@@ -73,7 +73,7 @@ const SUITES = {
   },
 }
 const GROUPS = {
-  smoke: ['extension', 'limits', 'workflow-center-v3'],
+  smoke: ['extension', 'limits', 'workflow-center-v3', 'workflow-drag-realtime'],
   full: [
     'extension',
     'limits',

@@ -73,9 +73,11 @@ const {
   activeId: categoryDragActiveId,
   overlayStyle: categoryDragOverlayStyle,
   liveAnnouncement: categoryDragLive,
+  slotStyle: categoryDragSlotStyle,
   onHandlePointerDown: onCategoryPointerDown,
   onHandleKeyDown: onCategoryKeyDown,
   displayOrder: displayCategoryOrder,
+  cancelDrag: cancelCategoryDrag,
 } = useRealtimeGridDrag({
   groupId: 'categories',
   container: categoryGridHost,
@@ -85,13 +87,17 @@ const {
     commitOrder('categories', movedId, projected, anchor)
   },
 })
+const isCategoryPointerActive = computed(() =>
+  categoryDragPhase.value === 'dragging' || categoryDragPhase.value === 'settling' || categoryDragPhase.value === 'cancelled'
+)
+const categoryProjectedOrder = computed(() => displayCategoryOrder(categoryList.value.map(item => item.id)))
 const displayCategories = computed(() => {
+  if (isCategoryPointerActive.value) return categoryList.value
   const map = new Map(categoryList.value.map(item => [item.id, item]))
-  return displayCategoryOrder(categoryList.value.map(item => item.id))
-    .flatMap(id => {
-      const cat = map.get(id)
-      return cat ? [cat] : []
-    })
+  return categoryProjectedOrder.value.flatMap(id => {
+    const cat = map.get(id)
+    return cat ? [cat] : []
+  })
 })
 const activeCategoryOverlay = computed(() =>
   categoryDragActiveId.value ? categoryList.value.find(c => c.id === categoryDragActiveId.value) ?? null : null
@@ -373,6 +379,7 @@ async function clearHistory(): Promise<void> {
 }
 watch(searchResults, () => { selection.value = searching.value ? 0 : -1 })
 watch(scope, nextScope => {
+  cancelCategoryDrag()
   navSeq += 1
   userNavigated = false
   cancelEdit()
@@ -564,66 +571,73 @@ watch(ready, value => {
             ref="categoryGridHost"
             class="wfc-grid-host"
             :data-drag-phase="categoryDragPhase"
-            :data-projected-order="displayCategories.map(c => c.id).join(',')"
+            :data-projected-order="categoryProjectedOrder.join(',')"
           >
             <span class="wfc-sr-only" aria-live="polite">{{ categoryDragLive }}</span>
-            <TransitionGroup tag="div" name="wfc-reorder" class="sea ocean-grid">
-              <article
+            <div class="sea ocean-grid">
+              <div
                 v-for="(item, index) in displayCategories"
                 :key="item.id"
                 :data-drag-id="item.id"
-                class="sea-card ocean-card workflow-category-card"
-                :class="[
-                  `ocean-tone-${item.tone}`,
-                  {
-                    'is-drag-placeholder': categoryDragPhase === 'dragging' && categoryDragActiveId === item.id,
-                  }
-                ]"
+                class="wfc-drag-slot"
+                :class="{ 'is-drag-origin': isCategoryPointerActive && categoryDragActiveId === item.id }"
+                :style="categoryDragSlotStyle(item.id)"
               >
-                <div class="ocean-card-stage" aria-hidden="true"><div class="ocean-card-glass" /><div class="ocean-card-sheen" /></div>
-                <button type="button" class="workflow-category-open" :data-category-id="item.id" @click="navigate('workspace', item.id)">
-                  <span class="workflow-category-icon" aria-hidden="true"><WorkflowOceanIcon :icon="item.icon" /></span>
-                  <b>{{ item.name }}</b>
-                  <span class="workflow-category-description">{{ item.description }}</span>
-                  <span v-if="categoryCustomerPreviews.get(item.id)" class="workflow-category-description">{{ categoryCustomerPreviews.get(item.id) }}</span>
-                  <span class="workflow-category-count">{{ registry.byCategory(item.id).length }} 项工作流 <span aria-hidden="true">→</span></span>
-                  <span v-if="effective.hiddenCategoryIds.includes(item.id)" class="workflow-hidden">已隐藏</span>
-                </button>
-                <div v-if="editing" class="workflow-actions workflow-card-tools">
-                  <button
-                    type="button"
-                    class="workflow-button"
-                    :aria-label="`${effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏'}${item.name}`"
-                    @click="toggle('hiddenCategoryIds', item.id)"
-                  >{{ effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏' }}</button>
-                  <WorkflowOrderControl
-                    v-if="sortable"
-                    :label="item.name"
-                    :first="index === 0"
-                    :last="index === displayCategories.length - 1"
-                    @dragstart="onCategoryPointerDown($event, item.id)"
-                    @dragkey="onCategoryKeyDown($event, item.id)"
-                    @move="delta => { const destination = displayCategories[index + delta]; if (destination) change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), item.id, destination.id) })) }"
-                  />
-                </div>
-              </article>
-            </TransitionGroup>
-            <Teleport to="body">
-              <div
-                v-if="categoryDragPhase === 'dragging' && activeCategoryOverlay"
-                class="wfc-drag-overlay sea-card workflow-category-card"
-                :data-tone="activeCategoryOverlay.tone"
-                :style="categoryDragOverlayStyle"
-                aria-hidden="true"
-              >
-                <div class="wfc-drag-overlay-head">
-                  <WorkflowOceanIcon :icon="activeCategoryOverlay.icon" :tone="activeCategoryOverlay.tone" />
-                  <div>
-                    <strong>{{ activeCategoryOverlay.name }}</strong>
-                    <p class="wfc-drag-overlay-sub">{{ registry.byCategory(activeCategoryOverlay.id).length }} 项工作流</p>
+                <article
+                  class="sea-card ocean-card workflow-category-card"
+                  :class="`ocean-tone-${item.tone}`"
+                >
+                  <div class="ocean-card-stage" aria-hidden="true"><div class="ocean-card-glass" /><div class="ocean-card-sheen" /></div>
+                  <button type="button" class="workflow-category-open" :data-category-id="item.id" @click="navigate('workspace', item.id)">
+                    <span class="workflow-category-icon" aria-hidden="true"><WorkflowOceanIcon :icon="item.icon" /></span>
+                    <b>{{ item.name }}</b>
+                    <span class="workflow-category-description">{{ item.description }}</span>
+                    <span v-if="categoryCustomerPreviews.get(item.id)" class="workflow-category-description">{{ categoryCustomerPreviews.get(item.id) }}</span>
+                    <span class="workflow-category-count">{{ registry.byCategory(item.id).length }} 项工作流 <span aria-hidden="true">→</span></span>
+                    <span v-if="effective.hiddenCategoryIds.includes(item.id)" class="workflow-hidden">已隐藏</span>
+                  </button>
+                  <div v-if="editing" class="workflow-actions workflow-card-tools">
+                    <button
+                      type="button"
+                      class="workflow-button"
+                      :aria-label="`${effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏'}${item.name}`"
+                      @click="toggle('hiddenCategoryIds', item.id)"
+                    >{{ effective.hiddenCategoryIds.includes(item.id) ? '恢复显示' : '隐藏' }}</button>
+                    <WorkflowOrderControl
+                      v-if="sortable"
+                      :label="item.name"
+                      :first="index === 0"
+                      :last="index === displayCategories.length - 1"
+                      @dragstart="onCategoryPointerDown($event, item.id)"
+                      @dragkey="onCategoryKeyDown($event, item.id)"
+                      @move="delta => { const destination = displayCategories[index + delta]; if (destination) change(current => ({ categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), item.id, destination.id) })) }"
+                    />
                   </div>
+                </article>
+              </div>
+            </div>
+            <Teleport to="body">
+              <div v-if="isCategoryPointerActive && activeCategoryOverlay" class="wfc-drag-portal workflow-ocean workflow-center" aria-hidden="true">
+                <div
+                  class="wfc-drag-overlay"
+                  :data-phase="categoryDragPhase"
+                  :style="categoryDragOverlayStyle"
+                >
+                  <article
+                    class="sea-card ocean-card workflow-category-card wfc-drag-overlay-card"
+                    :class="`ocean-tone-${activeCategoryOverlay.tone}`"
+                    inert
+                  >
+                    <div class="ocean-card-stage" aria-hidden="true"><div class="ocean-card-glass" /><div class="ocean-card-sheen" /></div>
+                    <div class="workflow-category-open">
+                      <span class="workflow-category-icon" aria-hidden="true"><WorkflowOceanIcon :icon="activeCategoryOverlay.icon" /></span>
+                      <b>{{ activeCategoryOverlay.name }}</b>
+                      <span class="workflow-category-description">{{ activeCategoryOverlay.description }}</span>
+                      <span v-if="categoryCustomerPreviews.get(activeCategoryOverlay.id)" class="workflow-category-description">{{ categoryCustomerPreviews.get(activeCategoryOverlay.id) }}</span>
+                      <span class="workflow-category-count">{{ registry.byCategory(activeCategoryOverlay.id).length }} 项工作流 <span aria-hidden="true">→</span></span>
+                    </div>
+                  </article>
                 </div>
-                <p class="wfc-drag-overlay-desc">{{ activeCategoryOverlay.description }}</p>
               </div>
             </Teleport>
           </div>

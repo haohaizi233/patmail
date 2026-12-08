@@ -5,7 +5,6 @@ import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import type { WorkflowRecord, WorkflowSearchResult } from '../../../workflow/registry/types'
 import type { UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import WorkflowOceanCard from '../workflow-ocean/WorkflowOceanCard.vue'
-import WorkflowOceanIcon from '../workflow-ocean/WorkflowOceanIcon.vue'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
 
 const props = withDefaults(defineProps<{
@@ -56,13 +55,16 @@ const drag = reactive(useRealtimeGridDrag({
   },
 }))
 
-const visibleOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
-const visibleRecords = computed(() =>
-  visibleOrderIds.value.flatMap(id => {
+const isPointerActive = computed(() => drag.phase === 'dragging' || drag.phase === 'settling' || drag.phase === 'cancelled')
+const projectedOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
+const visibleRecords = computed(() => {
+  // Keep DOM slot order stable while pointer drag is active; siblings move via translate3d.
+  if (isPointerActive.value) return baseVisibleRecords.value
+  return projectedOrderIds.value.flatMap(id => {
     const rec = recordMap.value.get(id)
     return rec ? [rec] : []
   })
-)
+})
 const activeOverlayRecord = computed(() => (drag.activeId ? recordMap.value.get(drag.activeId) ?? null : null))
 
 watch(pageCount, count => {
@@ -75,6 +77,11 @@ watch(() => [props.selected, props.records, effectivePageSize.value] as const, (
 })
 watch(() => props.sortable, enabled => {
   if (!enabled) drag.cancelDrag()
+})
+watch(() => props.records.map(r => r.metadata.id).join(','), () => {
+  if (isPointerActive.value && drag.activeId && !recordMap.value.has(drag.activeId)) {
+    drag.cancelDrag()
+  }
 })
 
 function cardAction(workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' | 'copy' | 'remove'): void {
@@ -93,6 +100,16 @@ function moveEdge(id: string, target: 'start' | 'end'): void {
     emit('move', id, targetRecord.metadata.id)
   }
 }
+
+function chipsFor(workflow: WorkflowRecord): string[] {
+  return [...new Set([
+    props.categoryNames.get(workflow.metadata.categoryId),
+    ...workflow.metadata.customerNames,
+    ...workflow.metadata.platforms,
+    ...workflow.metadata.patentTypes,
+    ...workflow.metadata.tags,
+  ].filter((x): x is string => Boolean(x)))].slice(0, 7)
+}
 </script>
 
 <template>
@@ -100,107 +117,116 @@ function moveEdge(id: string, target: 'start' | 'end'): void {
     ref="gridHost"
     class="wfc-grid-host"
     :data-drag-phase="drag.phase"
-    :data-projected-order="visibleOrderIds.join(',')"
+    :data-projected-order="projectedOrderIds.join(',')"
   >
     <span class="wfc-sr-only" aria-live="polite">{{ drag.liveAnnouncement }}</span>
-    <TransitionGroup tag="div" name="wfc-reorder" :css="Boolean(sortable)" class="sea ocean-grid" :data-workflow-result-total="records.length">
-      <WorkflowOceanCard
+    <div class="sea ocean-grid" :data-workflow-result-total="records.length">
+      <div
         v-for="(workflow, index) in visibleRecords"
         :key="workflow.metadata.id"
         :data-drag-id="workflow.metadata.id"
-        :card="workflow.card"
+        class="wfc-drag-slot"
         :class="{
-          'workflow-card-selected': selected === workflow.metadata.id,
-          'is-drag-placeholder': drag.phase === 'dragging' && drag.activeId === workflow.metadata.id,
+          'is-drag-origin': isPointerActive && drag.activeId === workflow.metadata.id,
         }"
-        :management-only="editing"
-        @open="cardAction(workflow, 'open')"
-        @use="cardAction(workflow, 'use')"
-        @guide="cardAction(workflow, 'guide')"
-        @copy="cardAction(workflow, 'copy')"
-        @remove="cardAction(workflow, 'remove')"
+        :style="drag.slotStyle(workflow.metadata.id)"
       >
-        <template #details>
-          <span class="workflow-chips">
-            <span
-              v-for="chip in [...new Set([
-                categoryNames.get(workflow.metadata.categoryId),
-                ...workflow.metadata.customerNames, ...workflow.metadata.platforms,
-                ...workflow.metadata.patentTypes, ...workflow.metadata.tags
-              ].filter(Boolean))].slice(0, 7)"
-              :key="chip"
-              class="workflow-chip"
-            >{{ chip }}</span>
-            <span v-if="preferences.hiddenWorkflowIds.includes(workflow.metadata.id)" class="workflow-chip workflow-hidden">已隐藏</span>
-          </span>
-          <span v-if="results?.get(workflow.metadata.id)?.matchedFields.length" class="workflow-chips">
-            <mark
-              v-for="match in results.get(workflow.metadata.id)?.matchedFields"
-              :key="match"
-              class="workflow-chip"
-            >{{ match.length > 48 ? match.slice(0, 48) + '…' : match }}</mark>
-          </span>
-        </template>
-        <template #management>
-          <div class="workflow-actions workflow-card-tools">
-            <button
-              type="button"
-              class="workflow-button"
-              :aria-label="`${preferences.favoriteWorkflowIds.includes(workflow.metadata.id) ? '取消收藏' : '收藏'}${workflow.metadata.title}`"
-              :aria-pressed="preferences.favoriteWorkflowIds.includes(workflow.metadata.id)"
-              @click="emit('change', 'favoriteWorkflowIds', workflow.metadata.id)"
-            >
-              {{ preferences.favoriteWorkflowIds.includes(workflow.metadata.id) ? '已收藏' : '收藏' }}
-            </button>
-            <button
-              type="button"
-              class="workflow-button"
-              :aria-label="`${preferences.pinnedWorkflowIds.includes(workflow.metadata.id) ? '取消置顶' : '置顶'}${workflow.metadata.title}`"
-              :aria-pressed="preferences.pinnedWorkflowIds.includes(workflow.metadata.id)"
-              @click="emit('change', 'pinnedWorkflowIds', workflow.metadata.id)"
-            >
-              {{ preferences.pinnedWorkflowIds.includes(workflow.metadata.id) ? '已置顶' : '置顶' }}
-            </button>
-            <button
-              type="button"
-              class="workflow-button"
-              :aria-label="`${preferences.hiddenWorkflowIds.includes(workflow.metadata.id) ? '恢复显示' : '隐藏'}${workflow.metadata.title}`"
-              @click="emit('change', 'hiddenWorkflowIds', workflow.metadata.id)"
-            >
-              {{ preferences.hiddenWorkflowIds.includes(workflow.metadata.id) ? '恢复显示' : '隐藏' }}
-            </button>
-            <WorkflowOrderControl
-              v-if="sortable"
-              :label="workflow.metadata.title"
-              :first="pageOffset + index === 0"
-              :last="pageOffset + index === records.length - 1"
-              :paginated="pageCount > 1"
-              @move="moveBy(pageOffset + index, $event)"
-              @edge="moveEdge(workflow.metadata.id, $event)"
-              @dragstart="drag.onHandlePointerDown($event, workflow.metadata.id)"
-              @dragkey="drag.onHandleKeyDown($event, workflow.metadata.id)"
-            />
-          </div>
-        </template>
-      </WorkflowOceanCard>
-    </TransitionGroup>
+        <WorkflowOceanCard
+          :card="workflow.card"
+          :class="{ 'workflow-card-selected': selected === workflow.metadata.id }"
+          :management-only="editing"
+          @open="cardAction(workflow, 'open')"
+          @use="cardAction(workflow, 'use')"
+          @guide="cardAction(workflow, 'guide')"
+          @copy="cardAction(workflow, 'copy')"
+          @remove="cardAction(workflow, 'remove')"
+        >
+          <template #details>
+            <span class="workflow-chips">
+              <span v-for="chip in chipsFor(workflow)" :key="chip" class="workflow-chip">{{ chip }}</span>
+              <span v-if="preferences.hiddenWorkflowIds.includes(workflow.metadata.id)" class="workflow-chip workflow-hidden">已隐藏</span>
+            </span>
+            <span v-if="results?.get(workflow.metadata.id)?.matchedFields.length" class="workflow-chips">
+              <mark
+                v-for="match in results.get(workflow.metadata.id)?.matchedFields"
+                :key="match"
+                class="workflow-chip"
+              >{{ match.length > 48 ? match.slice(0, 48) + '…' : match }}</mark>
+            </span>
+          </template>
+          <template #management>
+            <div class="workflow-actions workflow-card-tools">
+              <button
+                type="button"
+                class="workflow-button"
+                :aria-label="`${preferences.favoriteWorkflowIds.includes(workflow.metadata.id) ? '取消收藏' : '收藏'}${workflow.metadata.title}`"
+                :aria-pressed="preferences.favoriteWorkflowIds.includes(workflow.metadata.id)"
+                @click="emit('change', 'favoriteWorkflowIds', workflow.metadata.id)"
+              >
+                {{ preferences.favoriteWorkflowIds.includes(workflow.metadata.id) ? '已收藏' : '收藏' }}
+              </button>
+              <button
+                type="button"
+                class="workflow-button"
+                :aria-label="`${preferences.pinnedWorkflowIds.includes(workflow.metadata.id) ? '取消置顶' : '置顶'}${workflow.metadata.title}`"
+                :aria-pressed="preferences.pinnedWorkflowIds.includes(workflow.metadata.id)"
+                @click="emit('change', 'pinnedWorkflowIds', workflow.metadata.id)"
+              >
+                {{ preferences.pinnedWorkflowIds.includes(workflow.metadata.id) ? '已置顶' : '置顶' }}
+              </button>
+              <button
+                type="button"
+                class="workflow-button"
+                :aria-label="`${preferences.hiddenWorkflowIds.includes(workflow.metadata.id) ? '恢复显示' : '隐藏'}${workflow.metadata.title}`"
+                @click="emit('change', 'hiddenWorkflowIds', workflow.metadata.id)"
+              >
+                {{ preferences.hiddenWorkflowIds.includes(workflow.metadata.id) ? '恢复显示' : '隐藏' }}
+              </button>
+              <WorkflowOrderControl
+                v-if="sortable"
+                :label="workflow.metadata.title"
+                :first="pageOffset + index === 0"
+                :last="pageOffset + index === records.length - 1"
+                :paginated="pageCount > 1"
+                @move="moveBy(pageOffset + index, $event)"
+                @edge="moveEdge(workflow.metadata.id, $event)"
+                @dragstart="drag.onHandlePointerDown($event, workflow.metadata.id)"
+                @dragkey="drag.onHandleKeyDown($event, workflow.metadata.id)"
+              />
+            </div>
+          </template>
+        </WorkflowOceanCard>
+      </div>
+    </div>
 
     <Teleport to="body">
-      <div
-        v-if="drag.phase === 'dragging' && activeOverlayRecord"
-        class="wfc-drag-overlay sea-card"
-        :data-tone="activeOverlayRecord.card.tone"
-        :style="drag.overlayStyle"
-        aria-hidden="true"
-      >
-        <div class="wfc-drag-overlay-head">
-          <WorkflowOceanIcon :icon="activeOverlayRecord.card.icon" :tone="activeOverlayRecord.card.tone" />
-          <div>
-            <strong>{{ activeOverlayRecord.metadata.title }}</strong>
-            <p class="wfc-drag-overlay-sub">{{ activeOverlayRecord.card.badge }}</p>
-          </div>
+      <div v-if="isPointerActive && activeOverlayRecord" class="wfc-drag-portal workflow-ocean workflow-center" aria-hidden="true">
+        <div
+          class="wfc-drag-overlay"
+          :data-phase="drag.phase"
+          :style="drag.overlayStyle"
+        >
+          <WorkflowOceanCard
+            class="wfc-drag-overlay-card"
+            :card="activeOverlayRecord.card"
+            :management-only="editing"
+            :presentation-only="true"
+          >
+            <template #details>
+              <span class="workflow-chips">
+                <span v-for="chip in chipsFor(activeOverlayRecord)" :key="chip" class="workflow-chip">{{ chip }}</span>
+                <span v-if="preferences.hiddenWorkflowIds.includes(activeOverlayRecord.metadata.id)" class="workflow-chip workflow-hidden">已隐藏</span>
+              </span>
+            </template>
+            <template #management>
+              <div class="workflow-actions workflow-card-tools">
+                <span class="workflow-button">{{ preferences.favoriteWorkflowIds.includes(activeOverlayRecord.metadata.id) ? '已收藏' : '收藏' }}</span>
+                <span class="workflow-button">{{ preferences.pinnedWorkflowIds.includes(activeOverlayRecord.metadata.id) ? '已置顶' : '置顶' }}</span>
+                <span class="workflow-button">{{ preferences.hiddenWorkflowIds.includes(activeOverlayRecord.metadata.id) ? '恢复显示' : '隐藏' }}</span>
+              </div>
+            </template>
+          </WorkflowOceanCard>
         </div>
-        <p class="wfc-drag-overlay-desc">{{ activeOverlayRecord.card.summary }}</p>
       </div>
     </Teleport>
 
