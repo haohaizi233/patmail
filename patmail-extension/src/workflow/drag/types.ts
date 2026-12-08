@@ -1,0 +1,59 @@
+export type DragPhase = 'idle' | 'armed' | 'dragging' | 'settling' | 'cancelled'
+
+export interface Point2D {
+  x: number
+  y: number
+}
+
+export interface RectBox {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+export type DragDirection = 'up' | 'down' | 'left' | 'right' | 'none'
+
+export interface DragSessionState {
+  sessionId: string
+  activeId: string
+  sourceGroupId: string
+  initialOrder: string[]
+  projectedOrder: string[]
+  initialIndex: number
+  projectedIndex: number
+  pointerPosition: Point2D
+  pointerOffset: Point2D
+  activeRect: RectBox
+  layoutRects: ReadonlyMap<string, RectBox>
+  previousCollisionTarget: string | null
+  dragDirection: DragDirection
+  scrollOffset: Point2D
+  preferenceRevision: number
+}
+
+export interface CollisionCandidate {
+  id: string
+  index: number
+  rect: RectBox
+  pointerInside: boolean
+  centerDistSq: number
+  cornerDistSq: number
+  intersectionArea: number
+  intersectionRatio: number
+}
+
+export interface CollisionProjectionResult {
+  targetId: string | null
+  targetIndex: number
+  projectedOrder: string[]
+  direction: DragDirection
+  changed: boolean
+}
+
+export interface AnchorMoveOp {
+  groupId: string
+  movedId: string
+  previousNeighborId: string | null
+  nextNeighborId: string | null
+}
