@@ -2,11 +2,13 @@ import type {
   CollisionCandidate,
   CollisionProjectionResult,
   ContainerBounds,
+  DisplacementKind,
   DragDirection,
   Point2D,
   RectBox,
   SlotGeometry,
   SlotResolutionResult,
+  VisualTransformEntry,
   VisualTransformMap,
 } from './types'
 
@@ -126,7 +128,7 @@ export function computeVisualTransforms(
     return {}
   }
   const initialIndexMap = new Map(initialOrder.map((id, idx) => [id, idx]))
-  const transforms: Record<string, { dx: number; dy: number }> = {}
+  const transforms: Record<string, VisualTransformEntry> = {}
   projectedOrder.forEach((id, projectedIdx) => {
     if (id === activeId) return
     const initialIdx = initialIndexMap.get(id)
@@ -137,7 +139,14 @@ export function computeVisualTransforms(
     const dx = Math.round(toSlot.left - fromSlot.left)
     const dy = Math.round(toSlot.top - fromSlot.top)
     if (dx !== 0 || dy !== 0) {
-      transforms[id] = { dx, dy }
+      const kind: DisplacementKind =
+        fromSlot.row === toSlot.row
+          ? 'same-row'
+          : fromSlot.col === toSlot.col
+            ? 'same-col'
+            : 'cross-row'
+      const durationMs = kind === 'cross-row' ? 320 : 260
+      transforms[id] = { dx, dy, kind, durationMs }
     }
   })
   return transforms

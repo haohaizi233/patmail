@@ -63,17 +63,40 @@ try {
   assert.ok(originRect && gripRect && thirdRect && row2Rect)
 
   const beforeStorage = await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)))
+
+  // V3.1.2 Tooltip A: hovering .workflow-grip must NEVER show .patmail-hint, while keeping aria-label
+  assert.match((await firstGrip.getAttribute('aria-label')) ?? '', /拖动.*排序/)
+  assert.equal(await firstGrip.getAttribute('title'), null)
+  assert.equal(await firstGrip.getAttribute('data-patmail-hint'), null)
   const startPtr = { x: gripRect.x + gripRect.width / 2, y: gripRect.y + gripRect.height / 2 }
   const ptrOffset = { x: startPtr.x - originRect.x, y: startPtr.y - originRect.y }
+  await page.mouse.move(startPtr.x, startPtr.y)
+  await page.waitForTimeout(420)
+  const gripTooltipCount = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
+  assert.equal(gripTooltipCount, 0, 'Hovering .workflow-grip must not spawn any .patmail-hint tooltip')
+
+  // V3.1.2 Tooltip B: if any element with data-patmail-hint is hovered before drag, pointerdown on grip dismisses it immediately
+  const hintHost = page.locator('[data-patmail-hint]').first()
+  if ((await hintHost.count()) > 0) {
+    const hintBox = await hintHost.boundingBox()
+    if (hintBox) {
+      await page.mouse.move(hintBox.x + hintBox.width / 2, hintBox.y + hintBox.height / 2)
+      await page.waitForTimeout(420)
+    }
+  }
 
   // 1. Start drag & verify Visual + Tracking + Neighbor displacement BEFORE mouse.up
   await page.mouse.move(startPtr.x, startPtr.y)
   await page.mouse.down()
+  const tooltipOnPointerDown = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
+  assert.equal(tooltipOnPointerDown, 0, 'Any active .patmail-hint must dismiss synchronously on pointerdown')
 
   // Slow move to third slot (horizontal)
   const targetPtr = { x: thirdRect.x + thirdRect.width / 2, y: thirdRect.y + thirdRect.height / 2 }
   await page.mouse.move(targetPtr.x, targetPtr.y, { steps: 16 })
   await page.waitForTimeout(90)
+  const tooltipMidDrag = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
+  assert.equal(tooltipMidDrag, 0, 'No .patmail-hint tooltip may appear during drag')
 
   assert.equal(await host.getAttribute('data-drag-phase'), 'dragging')
   const overlay = page.locator('.wfc-drag-overlay')
@@ -140,6 +163,67 @@ try {
   await page.waitForTimeout(300)
   assert.equal(await overlay.count(), 0)
   assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague')
+
+  // V3.1.2 Tooltip C: fresh hover on a [data-patmail-hint] element works again after drag ends
+  if ((await hintHost.count()) > 0) {
+    const hintBox = await hintHost.boundingBox()
+    if (hintBox) {
+      await page.mouse.move(hintBox.x + hintBox.width / 2, hintBox.y + hintBox.height / 2)
+      await page.waitForTimeout(420)
+      const hintRestored = await page.evaluate(() => document.querySelectorAll('.patmail-hint:not([hidden])').length)
+      assert.ok(hintRestored >= 1, 'Tooltip should work again on fresh hover after drag ends')
+      await page.mouse.move(10, 10)
+      await page.waitForTimeout(100)
+    }
+  }
+
+  // V3.1.2 Programmatic button swap animation (上移 / 下移) + mid-flight sampling + rapid reversal
+  const startHagueRect = await firstSlot.boundingBox()
+  const startJihuaRect = await pinnedSection.locator('[data-drag-id="jihua"]').boundingBox()
+  const startBillingRect = await thirdSlot.boundingBox()
+  assert.ok(startHagueRect && startJihuaRect && startBillingRect)
+
+  // Start rAF sampler inside the page before clicking 下移 on hague
+  const samplerPromise = page.evaluate(() => {
+    return new Promise(resolve => {
+      const samples = []
+      const hagueEl = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="hague"]')
+      const billingEl = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="billing"]')
+      let frames = 0
+      const step = () => {
+        if (hagueEl && billingEl) {
+          const r = hagueEl.getBoundingClientRect()
+          const b = billingEl.getBoundingClientRect()
+          samples.push({ x: r.left, y: r.top, billingX: b.left })
+        }
+        frames += 1
+        if (frames < 18) requestAnimationFrame(step)
+        else resolve(samples)
+      }
+      requestAnimationFrame(step)
+    })
+  })
+  await firstSlot.getByRole('button', { name: /下移/ }).click()
+  const samples = await samplerPromise
+  await page.waitForTimeout(360)
+  const endHagueRect = await firstSlot.boundingBox()
+  assert.ok(endHagueRect)
+  assert.ok(Math.abs(endHagueRect.x - startJihuaRect.x) <= 2, 'After 下移, hague should occupy jihua slot')
+  const hasIntermediateFrame = samples.some(
+    s => Math.abs(s.x - startHagueRect.x) > 3 && Math.abs(s.x - endHagueRect.x) > 3
+  )
+  assert.ok(hasIntermediateFrame, `Expected intermediate FLIP coordinates during 下移, got: ${JSON.stringify(samples.slice(0, 8))}`)
+  const billingDrifted = samples.some(s => Math.abs(s.billingX - startBillingRect.x) > 2)
+  assert.equal(billingDrifted, false, 'Unaffected card (billing) must remain stable during swap')
+
+  // Rapid consecutive clicks (上移 then 下移 then 上移) -> mid-flight reversal settles cleanly
+  await firstSlot.getByRole('button', { name: /上移/ }).click()
+  await page.waitForTimeout(50)
+  await firstSlot.getByRole('button', { name: /下移/ }).click()
+  await page.waitForTimeout(50)
+  await firstSlot.getByRole('button', { name: /上移/ }).click()
+  await page.waitForTimeout(380)
+  assert.equal((await host.getAttribute('data-projected-order'))?.split(',')[0], 'hague', 'Rapid reversal must settle back at slot 0')
 
   // 2. Real drag + release -> genuine asynchronous 'settling' phase -> commit -> persist
   const grip2 = await firstGrip.boundingBox()

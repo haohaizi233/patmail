@@ -41,8 +41,17 @@ describe('real-time 2D slot-based drag engine', () => {
     expect(projected).toEqual(['b', 'c', 'a', 'd', 'e', 'f'])
     const transforms = computeVisualTransforms(order, projected, 'a', slots)
     expect(transforms).toEqual({
-      b: { dx: -220, dy: 0 },
-      c: { dx: -220, dy: 0 },
+      b: { dx: -220, dy: 0, kind: 'same-row', durationMs: 260 },
+      c: { dx: -220, dy: 0, kind: 'same-row', durationMs: 260 },
+    })
+
+    const crossRowProjected = computeProjectedOrder(order, 'a', 3)
+    expect(crossRowProjected).toEqual(['b', 'c', 'd', 'a', 'e', 'f'])
+    const crossTransforms = computeVisualTransforms(order, crossRowProjected, 'a', slots)
+    expect(crossTransforms).toEqual({
+      b: { dx: -220, dy: 0, kind: 'same-row', durationMs: 260 },
+      c: { dx: -220, dy: 0, kind: 'same-row', durationMs: 260 },
+      d: { dx: 440, dy: -160, kind: 'cross-row', durationMs: 320 },
     })
   })
 

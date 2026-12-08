@@ -253,6 +253,7 @@
   box-shadow: 0 3px 10px rgba(154, 102, 194, 0.22);
 }
 .workflow-center .workflow-grip:active { cursor: grabbing; transform: scale(0.96); }
+.workflow-center .workflow-grip.is-sorting { cursor: grabbing; }
 
 .workflow-center .workflow-order-btn {
   display: inline-flex;
@@ -294,12 +295,12 @@
 .wfc-drag-slot {
   min-width: 0;
   display: flex;
-  will-change: transform;
 }
 .wfc-drag-slot > .sea-card {
   width: 100%;
 }
 .wfc-grid-host:is([data-drag-phase="dragging"], [data-drag-phase="settling"], [data-drag-phase="cancelled"]) .wfc-drag-slot {
+  will-change: transform;
   transition: transform 280ms cubic-bezier(.2, .75, .2, 1);
 }
 .wfc-grid-host[data-drag-phase="dragging"] .sea-card:hover {
