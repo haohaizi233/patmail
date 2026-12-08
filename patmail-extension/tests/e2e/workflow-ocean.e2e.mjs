@@ -75,6 +75,44 @@ try {
   await page.waitForTimeout(400)
   const loadMs = Date.now() - t0
 
+  // Search narrows the actual entry cards as each character is typed.
+  const originalViewport = page.viewportSize()
+  await page.setViewportSize({ width: 1920, height: 820 })
+  const search = page.getByRole('searchbox', { name: '搜索工作流' })
+  const cardTitles = page.locator('.sea-card .ocean-card-title-row b')
+  const measureWorkspace = () => page.locator('.workspace').evaluate(el => ({
+    width: el.clientWidth,
+    scrollable: el.scrollHeight > el.clientHeight
+  }))
+  const initialTitles = await cardTitles.allTextContents()
+  const initialWorkspace = await measureWorkspace()
+  assert.equal(initialWorkspace.scrollable, true)
+  await search.waitFor({ timeout: 5000 })
+  const searchBox = await page.getByRole('search', { name: '工作流' }).boundingBox()
+  const qualityBox = await page.getByRole('group', { name: '渲染画质' }).boundingBox()
+  assert.ok(searchBox.y >= qualityBox.y + qualityBox.height)
+  assert.ok(Math.abs(searchBox.x + searchBox.width - qualityBox.x - qualityBox.width) < 2)
+  await search.pressSequentially('pct')
+  const partialMatchCount = await cardTitles.count()
+  assert.ok(partialMatchCount > 1 && partialMatchCount < initialTitles.length)
+  await search.pressSequentially(' 官文')
+  assert.deepEqual(await cardTitles.allTextContents(), ['PCT官文下载上传'])
+  assert.deepEqual(await measureWorkspace(), { width: initialWorkspace.width, scrollable: false })
+  assert.deepEqual(await page.getByRole('search', { name: '工作流' }).boundingBox(), searchBox)
+  await search.fill('  官文同步  ')
+  assert.deepEqual(await cardTitles.allTextContents(), ['PCT官文下载上传'])
+  await search.fill('没有这样的工作流 139782')
+  assert.equal(await cardTitles.count(), 0)
+  assert.equal(await page.getByTestId('workflow-ocean-add-card').count(), 0)
+  await page.getByText('未找到匹配的工作流').waitFor()
+  await page.getByRole('button', { name: '清空搜索' }).click()
+  assert.equal(await search.inputValue(), '')
+  assert.deepEqual(await cardTitles.allTextContents(), initialTitles)
+  assert.deepEqual(await measureWorkspace(), initialWorkspace)
+  await page.getByTestId('workflow-ocean-add-card').waitFor()
+  await search.blur()
+  await page.setViewportSize(originalViewport)
+
   // 1. Default quality is 'static' (0 WebGL init)
   assert.equal(await page.locator('.sea-card').count(), 14)
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
@@ -82,26 +120,6 @@ try {
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-3d'), 'false')
   assert.equal(await page.locator('[data-testid="workflow-ocean-canvas"]').count(), 0)
   await page.screenshot({ path: path.join(shotsDir, 'after-static.png') })
-
-  // Live search must preserve the layout when the page stops needing a scrollbar.
-  await page.setViewportSize({ width: 1920, height: 820 })
-  const search = page.getByRole('searchbox', { name: '搜索工作流' })
-  const workspaceSize = () => page.locator('.workspace').evaluate(el => ({
-    width: el.clientWidth,
-    scrollable: el.scrollHeight > el.clientHeight
-  }))
-  const beforeSearch = await workspaceSize()
-  assert.equal(beforeSearch.scrollable, true)
-  await search.pressSequentially('pct')
-  assert.ok(await page.locator('.ocean-card').count() > 1)
-  await search.pressSequentially(' 官文')
-  assert.deepEqual(await page.locator('.ocean-card-title-row b').allTextContents(), ['PCT官文下载上传'])
-  assert.deepEqual(await workspaceSize(), { width: beforeSearch.width, scrollable: false })
-  await page.getByRole('button', { name: '清空搜索' }).click()
-  assert.equal(await page.locator('.sea-card').count(), 14)
-  assert.deepEqual(await workspaceSize(), beforeSearch)
-  await search.blur()
-  await page.setViewportSize({ width: 1920, height: 1080 })
 
   // The builder shares the selected ocean background and keeps the scene mounted.
   const scene = page.getByTestId('workflow-ocean-scene')
@@ -219,13 +237,10 @@ try {
   await page.locator('[data-quality-option="static"]').click()
 
   // Verify all 3D WebP icons loaded (naturalWidth > 0)
-  await page.waitForFunction(() => {
-    const cards = [...document.querySelectorAll('.sea-card')]
-    return cards.length > 0 && cards.every(card => {
-      const img = card.querySelector('.ocean-icon-img')
-      return img?.complete && img.naturalWidth > 0
-    })
-  }, null, { timeout: 10000 })
+  await page.waitForFunction(expectedCount => {
+    const imgs = [...document.querySelectorAll('.ocean-icon-img')]
+    return imgs.length === expectedCount && imgs.every(img => img.complete && img.naturalWidth > 0)
+  }, initialTitles.length + 1, { timeout: 10000 })
 
   // 2. Switch to 'balanced' -> verify WebGL 3D ready, sidebar hit-testable, diagnostics non-null
   await page.locator('[data-quality-option="balanced"]').click()
