@@ -1,11 +1,21 @@
-import { describe, expect, it, vi } from 'vitest'
-import { createGeelyAutomationHandler } from '../../../src/background/geely-proposal-page-world'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  createGeelyAutomationHandler,
+  runGeelyEasyProposalPageWorld,
+  runGeelyExmailAutoScanPageWorld,
+  runGeelyExmailPageWorld,
+} from '../../../src/background/geely-proposal-page-world'
 import type { RecoveryTransport } from '../../../src/recovery/client'
 import type { EasyConnectionContext } from '../../../src/shared/connection'
 import {
   GEELY_AUTOMATION_CHANNEL,
   type GeelyProposalSubmitPayload,
 } from '../../../src/shared/geely-proposal-channel'
+
+function urlText(input: RequestInfo | URL): string {
+  return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+}
+
 
 function createMemoryJournal(): RecoveryTransport {
   const store = new Map<string, { revision: number; payload: unknown }>()
@@ -145,5 +155,357 @@ describe('geely-proposal-page-world handler', () => {
     )
     expect(second).toMatchObject({ ok: false, receipt: { status: 'already_submitted' } })
     expect(executeScript).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  it('executes full proposal creation via pure HTTP APIs with zero setTimeout calls and zero hardcoded GUIDs', async () => {
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    const recordedCalls: Array<{ url: string; call?: string; params?: Record<string, string>; formKeys?: string[] }> = []
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('UploadFile.ashx')) {
+        const fd = init?.body as FormData
+        const formKeys: string[] = []
+        fd.forEach((_v, k) => formKeys.push(k))
+        recordedCalls.push({ url, call: 'MUpload', formKeys })
+        expect(fd.get('objid')).toBe('apply-guid-1')
+        expect(fd.get('file_type_jds.xlsx')).toBe('jds-type-dyn-1')
+        expect(fd.get('Files[]')).toBeTruthy()
+        return new Response('True|1', { status: 200 })
+      }
+
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      const call = params.Call ?? ''
+      recordedCalls.push({ url, call, params })
+
+      if (call === 'GetGUID') return Response.json({ NEWGUID: 'apply-guid-1' })
+      if (call === 'IPGetBasicData') {
+        return Response.json({
+          CaseType: [{ id: 'case-type-patent-dyn', code: 'P', text_zh_cn: '专利' }],
+          ApplyType: [{ id: 'apply-type-inv-dyn', text_zh_cn: '发明', case_type_id: 'case-type-patent-dyn' }],
+          CtrlProc: [],
+        })
+      }
+      if (call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely-1', name: '浙江吉利控股集团' }] })
+      if (call === 'Initalization') {
+        return Response.json({
+          CtrlProc: [
+            { id: 'proc-search-dyn', text_zh_cn: '案前检索', case_type_id: 'case-type-patent-dyn' },
+          ],
+        })
+      }
+      if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp-dyn', code: 'CP', name: '普通新申请' }] })
+      if (call === 'GetUserInfo') return Response.json({ UserList: [{ id: 'agent-1', name: '晏波', dept_id: 'dept-1' }] })
+      if (call === 'LoadFileTypeByCaseType') return Response.json({ FileType: [{ id: 'jds-type-dyn-1', name: '技术交底书' }] })
+      if (call === 'SearchContact') {
+        return Response.json({
+          TableRows: [
+            { contact_id: 'c-eng-1', contact_name: '张三', mobile: '13800138000' },
+            { contact_id: 'c-tech-1', contact_name: '李四', mobile: '' },
+          ],
+        })
+      }
+      if (call === 'SearchInevntor') return Response.json({ TableRows: [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] })
+      if (call === 'Selectapplicant') return Response.json({ TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '浙江吉利控股集团有限公司' }] })
+      if (call === 'InitNewApplyCase') return Response.json({ NEWGUID: 'apply-case-1', GUIDTWO: 'case-1', dept_id: 'dept-0' })
+      if (call === 'GetUserDeptInfo') return Response.json({ DeptInfo: { dept_id: 'dept-agent-1' } })
+
+      return Response.json({ ClientInfo: { IsLogin: true, Result: true, Status: true } })
+    })
+
+    const payloadNoApplyId = { ...samplePayload(), applyTypeId: '' }
+    const res = await runGeelyEasyProposalPageWorld(payloadNoApplyId, {
+      name: 'jds.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      base64: Buffer.from('hello').toString('base64'),
+    })
+
+    expect(res.ok).toBe(true)
+    expect(res.receipt?.status).toBe('created')
+    expect(res.receipt?.steps.every(s => s.ok)).toBe(true)
+    expect(timeoutSpy).not.toHaveBeenCalled()
+
+    const saveCaseCall = recordedCalls.find(c => c.call === 'SaveApplyCase')
+    expect(saveCaseCall?.params?.agency_fee_rule).toBe('AX')
+    expect(saveCaseCall?.params?.Element).toContain('&lt;customer_volume&gt;JL264960&lt;/customer_volume&gt;')
+    expect(saveCaseCall?.params?.Element).toContain('&lt;is_request_das&gt;true&lt;/is_request_das&gt;')
+    expect(saveCaseCall?.params?.Element).toContain('&lt;charge_dept_id&gt;dept-agent-1&lt;/charge_dept_id&gt;')
+    expect(saveCaseCall?.params?.Element).toContain('&lt;apply_type_id&gt;apply-type-inv-dyn&lt;/apply_type_id&gt;')
+    expect(saveCaseCall?.params?.Element).toContain('&lt;ctrl_proc_id&gt;proc-search-dyn&lt;/ctrl_proc_id&gt;')
+
+    const saveInfoCalls = recordedCalls.filter(c => c.call === 'SaveApplyInfo')
+    expect(saveInfoCalls).toHaveLength(2)
+    expect(saveInfoCalls[0].params?.isNew).toBe('true')
+    expect(saveInfoCalls[0].params?.case_type_id).toBe('case-type-patent-dyn')
+    expect(recordedCalls.some(c => c.call === 'MUpload')).toBe(true)
+  })
+
+  it('creates missing contact and inventor on Customer.ashx using dynamically resolved ContactInit types', async () => {
+    const calls: Array<{ call: string; params: Record<string, string> }> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      const call = params.Call ?? ''
+      calls.push({ call, params })
+
+      if (call === 'GetGUID') return Response.json({ NEWGUID: 'apply-guid-2' })
+      if (call === 'IPGetBasicData') {
+        return Response.json({
+          CaseType: [{ id: 'case-type-p-2', code: 'P', text_zh_cn: '专利' }],
+          ApplyType: [{ id: 'apply-type-inv-2', text_zh_cn: '发明', case_type_id: 'case-type-p-2' }],
+        })
+      }
+      if (call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-1', name: '浙江吉利控股集团' }] })
+      if (call === 'Initalization') {
+        return Response.json({ CtrlProc: [{ id: 'proc-search-2', text_zh_cn: '案前检索', case_type_id: 'case-type-p-2' }] })
+      }
+      if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp-2', code: 'CP', name: '普通新申请' }] })
+      if (call === 'GetUserInfo') return Response.json({ UserList: [] })
+      if (call === 'ContactInit') {
+        return Response.json({
+          contacttype: [
+            { value: 'ct-ipr-dyn', text_zh_cn: 'IPR经办人' },
+            { value: 'ct-tech-dyn', text_zh_cn: '技术联系人' },
+          ],
+        })
+      }
+      if (call === 'SearchContact') return Response.json({ TableRows: [] })
+      if (call === 'SaveContactInfo') return Response.json({ ClientInfo: { Result: true }, contact_id: `new-c-${params.contact_name}` })
+      if (call === 'SearchInevntor') return Response.json({ TableRows: [] })
+      if (call === 'SaveInventorInfo') return Response.json({ ClientInfo: { Result: true }, inventor_id: 'new-inv-1' })
+      if (call === 'Selectapplicant') return Response.json({ TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '浙江吉利控股集团有限公司' }] })
+      if (call === 'InitNewApplyCase') return Response.json({ NEWGUID: 'apply-case-2', GUIDTWO: 'case-2', dept_id: 'dept-1' })
+
+      return Response.json({ ClientInfo: { IsLogin: true, Result: true, Status: true } })
+    })
+
+    const res = await runGeelyEasyProposalPageWorld(samplePayload(), null)
+    expect(res.ok).toBe(true)
+    const saveContacts = calls.filter(c => c.call === 'SaveContactInfo')
+    expect(saveContacts).toHaveLength(2)
+    expect(saveContacts[0].params.contact_type).toBe('ct-ipr-dyn')
+    expect(saveContacts[1].params.contact_type).toBe('ct-tech-dyn')
+    expect(calls.filter(c => c.call === 'AddContact')).toHaveLength(2)
+    expect(calls.some(c => c.call === 'SaveInventorInfo')).toBe(true)
+    expect(calls.some(c => c.call === 'AddInventor')).toBe(true)
+  })
+
+  it('fails immediately when EASY session is expired or returns Result=false', async () => {
+    const calls: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      const call = params.Call ?? ''
+      calls.push(call)
+      if (call === 'GetGUID') {
+        return Response.json({ ClientInfo: { IsLogin: false } })
+      }
+      return Response.json({})
+    })
+
+    const expired = await runGeelyEasyProposalPageWorld(samplePayload(), null)
+    expect(expired.ok).toBe(false)
+    expect(expired.receipt?.status).toBe('failed')
+    expect(expired.receipt?.error).toContain('登录态已失效')
+    expect(calls).not.toContain('SaveApplyInfo')
+
+    calls.length = 0
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      const call = params.Call ?? ''
+      calls.push(call)
+      if (call === 'GetGUID') return Response.json({ NEWGUID: 'apply-guid-3' })
+      if (call === 'IPGetBasicData') {
+        return Response.json({
+          CaseType: [{ id: 'case-type-p-3', code: 'P', text_zh_cn: '专利' }],
+          ApplyType: [{ id: 'apply-type-inv-3', text_zh_cn: '发明', case_type_id: 'case-type-p-3' }],
+        })
+      }
+      if (call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-1', name: '浙江吉利控股集团' }] })
+      if (call === 'Initalization') return Response.json({ CtrlProc: [{ id: 'proc-3', text_zh_cn: '案前检索' }] })
+      if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-3', code: 'CP' }] })
+      if (call === 'GetUserInfo') return Response.json({ UserList: [] })
+      if (call === 'SaveApplyInfo') return Response.json({ ClientInfo: { IsLogin: true, Result: false, Message: '主表校验失败' } })
+      return Response.json({})
+    })
+
+    const failedSave = await runGeelyEasyProposalPageWorld(samplePayload(), null)
+    expect(failedSave.ok).toBe(false)
+    expect(failedSave.receipt?.status).toBe('failed')
+    expect(failedSave.receipt?.error).toContain('主表校验失败')
+    expect(calls).not.toContain('SearchContact')
+  })
+})
+
+describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    window.history.replaceState({}, '', 'https://example.test/forms?stage=1')
+    vi.restoreAllMocks()
+  })
+
+  it('fetches JL267361 via mail_list & readmail CGI with zero setTimeout calls and cleans HTML newlines', async () => {
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=test-sid-123')
+
+    const mailListHtml = `
+      <table>
+        <tr><td><input type="checkbox" name="mailid" value=""></td><td>全选</td></tr>
+        <tr>
+          <td><input type="checkbox" name="mailid" value="ZC0009-GficlbOx" fa="geelyip@geely.com"></td>
+          <td class="gt"><u>JL267361_代理机构确认收到委托</u></td>
+        </tr>
+      </table>
+    `
+    const readMailHtml = `
+      <div id="subject">JL267361_代理机构确认收到委托</div>
+      <div id="mailContentContainer">
+        <p>案卷编号： JL267361</p>
+        <p>专利名称： 21寸轮毂</p>
+        <p>专利类型：\n<span>外观设计</span></p>
+        <p>发&nbsp;明&nbsp;\n人： 王现强,郑晓楠,阮喆一,万艳娟,王少忠</p>
+        <p>技术联系人： 徐要刚(Yaogang.Xu@geely.com,在职)</p>
+        <p>专利工程师： 刘帅(18946771108,Shuai.Liu10@geely.com,在职)</p>
+      </div>
+    `
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('/cgi-bin/mail_list')) {
+        expect(url).toContain('sid=test-sid-123')
+        expect(url).toContain('subject=JL267361')
+        return new Response(mailListHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      if (url.includes('/cgi-bin/readmail')) {
+        expect(url).toContain('mailid=ZC0009-GficlbOx')
+        return new Response(readMailHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      return new Response('', { status: 404 })
+    })
+
+    const res = await runGeelyExmailPageWorld(['JL267361'], '代理机构确认收到委托', '')
+    expect(timeoutSpy).not.toHaveBeenCalled()
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.results).toHaveLength(1)
+    expect(res.results[0].ok).toBe(true)
+    expect(res.results[0].subject).toBe('JL267361_代理机构确认收到委托')
+    expect(res.results[0].bodyText).toContain('专利类型： 外观设计')
+    expect(res.results[0].bodyText).toContain('发 明 人： 王现强,郑晓楠,阮喆一,万艳娟,王少忠')
+  })
+
+  it('falls back to Tier 2 when keyword is missing from subject', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=test-sid-456')
+
+    const mailListHtml = `
+      <table>
+        <tr>
+          <td><input type="checkbox" name="mailid" value="MAIL-ALT-1" fa="geelyip@geely.com"></td>
+          <td class="gt"><u>JL267361 委案通知</u></td>
+        </tr>
+      </table>
+    `
+    const readMailHtml = `
+      <div id="subject">JL267361 委案通知</div>
+      <div id="mailContentContainer"><p>专利名称： 测试轮毂</p></div>
+    `
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('/cgi-bin/mail_list')) {
+        return new Response(mailListHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      return new Response(readMailHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+
+    const res = await runGeelyExmailPageWorld(['JL267361'], '代理机构确认收到委托', '')
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.results[0].ok).toBe(true)
+    expect(res.results[0].subject).toBe('JL267361 委案通知')
+  })
+
+  it('auto-scans only domestic JLxxxxxx entrustments and filters out Fw: and foreign suffixes', async () => {
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=scan-sid-1')
+
+    const mailListHtml = `
+      <table>
+        <tr><td><input type="checkbox" name="mailid" value="M1" fa="geelyip@geely.com"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M2" fa="geelyip@geely.com"></td><td class="gt"><u>Fw: JL267360_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M3" fa="geelyip@geely.com"></td><td class="gt"><u>JL264677P1US_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M4" fa="geelyip@geely.com"></td><td class="gt"><u>JL254421HSMX_代理机构确认收到委托</u></td></tr>
+      </table>
+    `
+    const readMailHtml = `
+      <div id="subject">JL267361_代理机构确认收到委托</div>
+      <div id="mailContentContainer"><p>案卷编号： JL267361</p><p>专利名称： 21寸轮毂</p><p>专利类型： 外观设计</p></div>
+    `
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('/cgi-bin/mail_list')) {
+        if (url.includes('page=0')) {
+          return new Response(mailListHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+        }
+        return new Response('<table></table>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      return new Response(readMailHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+
+    const res = await runGeelyExmailAutoScanPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 4)
+    expect(timeoutSpy).not.toHaveBeenCalled()
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.scannedEmails).toBe(4)
+    expect(res.skippedForeign).toBe(2)
+    expect(res.results).toHaveLength(1)
+    expect(res.results[0].caseNumber).toBe('JL267361')
+  })
+
+  it('filters Exmail auto-scan results by totime date range and stops when older than dateStart', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=scan-sid-date')
+
+    const inRangeTime = new Date('2026-12-09T10:30:00').getTime()
+    const tooNewTime = new Date('2026-12-10T09:00:00').getTime()
+    const tooOldTime = new Date('2026-12-08T18:00:00').getTime()
+
+    const page0Html = `
+      <table>
+        <tr><td><input type="checkbox" name="mailid" value="M_NEW" fa="geelyip@geely.com" totime="${tooNewTime}"></td><td class="gt"><u>JL267399_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M_OK" fa="geelyip@geely.com" totime="${inRangeTime}"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M_OLD" fa="geelyip@geely.com" totime="${tooOldTime}"></td><td class="gt"><u>JL267300_代理机构确认收到委托</u></td></tr>
+      </table>
+    `
+    const readMailHtml = `
+      <div id="subject">JL267361_代理机构确认收到委托</div>
+      <div id="mailContentContainer"><p>案卷编号： JL267361</p><p>专利名称： 21寸轮毂</p><p>专利类型： 外观设计</p></div>
+    `
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('/cgi-bin/mail_list')) {
+        if (url.includes('page=0')) {
+          return new Response(page0Html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+        }
+        return new Response('<table></table>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      return new Response(readMailHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+
+    const res = await runGeelyExmailAutoScanPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 4, '2026-12-09', '2026-12-09')
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.results).toHaveLength(1)
+    expect(res.results[0].caseNumber).toBe('JL267361')
   })
 })

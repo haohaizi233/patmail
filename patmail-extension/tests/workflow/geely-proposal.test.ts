@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../src/api/dictionaries/types'
+import { readXlsxRows } from '../../src/customer/xlsx-table'
 import {
+  GEELY_DISCLOSURE_HEADERS,
   buildGeelyCaseRemark,
+  buildGeelyDisclosureRows,
+  buildGeelyDisclosureUploadPayload,
   buildGeelyWorkbookSheets,
   computeGeelyDueDate,
   parseGeelyCaseNumbers,
@@ -126,7 +130,7 @@ describe('geely-proposal parsing & derivation', () => {
     expect(sheets[1].rows).toHaveLength(2)
   })
 
-  it('parses Geely case number lists and builds submit payloads with fallback applyTypeIds', () => {
+  it('parses Geely case number lists and builds submit payloads without hardcoded applyTypeIds', () => {
     const parsed = parseGeelyCaseNumbers('jl264960, JL264936；JL264876\nJL264960 JL264961A bad-id')
     expect(parsed.valid).toEqual(['JL264960', 'JL264936', 'JL264876'])
     expect(parsed.invalid).toEqual(['JL264961A', 'bad-id'])
@@ -136,7 +140,87 @@ describe('geely-proposal parsing & derivation', () => {
     )
     const payload = toGeelySubmitPayload(items[0], null)
     expect(payload.caseNumber).toBe('JL264960')
-    expect(payload.applyTypeId).toBe('31993036-DF8E-4A30-BBBD-B24E2F8BC31F')
+    expect(payload.applyTypeId).toBe('')
     expect(payload.procMode).toEqual({ allocate: true, procName: '案前检索' })
+  })
+
+  it('parses real JL267361 design mail with NBSP and multi-inventor formatting', () => {
+    const raw = [
+      '主题：JL267361_代理机构确认收到委托',
+      '案卷编号： JL267361',
+      '专利名称： 21寸轮毂',
+      '专利类型： 外观设计',
+      '发\u00a0明\u00a0人： 王现强,郑晓楠,阮喆一,万艳娟,王少忠',
+      '技术联系人： 徐要刚(Yaogang.Xu@geely.com,在职)',
+      '专利工程师： 刘帅(18946771108,Shuai.Liu10@geely.com,在职)',
+      '是否加急： ',
+      '要求递交期限： ',
+      '委案要求： 无',
+      '代理人： ',
+    ].join('\n')
+
+    const items = parseGeelyMailBatch(raw, new Date(2026, 11, 9))
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({
+      caseNumber: 'JL267361',
+      patentName: '21寸轮毂',
+      patentType: '外观设计',
+      resolvedAgent: '罗炜墙',
+      procMode: { allocate: false, procName: '不分配' },
+      engineer: { name: '刘帅', phone: '18946771108', email: 'Shuai.Liu10@geely.com' },
+      technical: { name: '徐要刚', phone: '/', email: 'Yaogang.Xu@geely.com' },
+      inventorNames: ['王现强', '郑晓楠', '阮喆一', '万艳娟', '王少忠'],
+    })
+  })
+
+  it('skips foreign/PCT suffixes and generates standard 10-column disclosure xlsx', async () => {
+    const raw = [
+      '主题：JL267361_代理机构确认收到委托',
+      '案卷编号： JL267361',
+      '专利名称： 21寸轮毂',
+      '专利类型： 外观设计',
+      '发\u00a0明\u00a0人： 王现强,郑晓楠',
+      '技术联系人： 徐要刚(Yaogang.Xu@geely.com,在职)',
+      '专利工程师： 刘帅(18946771108,Shuai.Liu10@geely.com,在职)',
+      '委案要求： 无',
+      '---',
+      '主题：JL264677P1US_代理机构确认收到委托',
+      '案卷编号： JL264677P1US',
+      '专利名称： 储能电源及其主体',
+      '专利类型： 发明',
+      '---',
+      '主题：JL211867PCTCN_代理机构确认收到委托',
+      '案卷编号： JL211867PCTCN',
+      '专利名称： 数据索引方法',
+      '专利类型： 发明',
+    ].join('\n')
+
+    const items = parseGeelyMailBatch(raw, new Date(2026, 11, 9))
+    expect(items).toHaveLength(3)
+    expect(items[0].skip).toBe(false)
+    expect(items[1].skip).toBe(true)
+    expect(items[2].skip).toBe(true)
+
+    const rows = buildGeelyDisclosureRows(items)
+    expect(rows[0]).toEqual([...GEELY_DISCLOSURE_HEADERS])
+    expect(rows).toHaveLength(2)
+    expect(rows[1]).toEqual([
+      'JL267361',
+      '21寸轮毂',
+      '外观设计',
+      '王现强,郑晓楠',
+      '徐要刚(Yaogang.Xu@geely.com,在职)',
+      '刘帅(18946771108,Shuai.Liu10@geely.com,在职)',
+      '',
+      '',
+      '无',
+      '',
+    ])
+
+    const payload = buildGeelyDisclosureUploadPayload(items, 'test-jds.xlsx')
+    expect(payload.name).toBe('test-jds.xlsx')
+    const bin = Buffer.from(payload.base64, 'base64')
+    const parsedRows = await readXlsxRows(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength))
+    expect(parsedRows).toEqual(rows)
   })
 })

@@ -1,6 +1,6 @@
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../api/dictionaries/types'
-import type { XlsxSheetSpec } from '../customer/xlsx-table'
-import type { GeelyProposalSubmitPayload } from '../shared/geely-proposal-channel'
+import { xlsxBytes, type XlsxSheetSpec } from '../customer/xlsx-table'
+import type { GeelyProposalSubmitPayload, GeelyUploadFilePayload } from '../shared/geely-proposal-channel'
 
 export interface GeelyContactInfo {
   name: string
@@ -38,6 +38,9 @@ export interface GeelyProposalItem {
   checkStatus: GeelyCheckStatus
   existingCount: number
   checkMessage: string
+  rawEngineerLine?: string
+  rawTechnicalLine?: string
+  rawAssignmentRequirement?: string
 }
 
 export interface GeelyDictionaryResolution {
@@ -50,9 +53,9 @@ export interface GeelyDictionaryResolution {
   missing: string[]
 }
 
-const CASE_NUMBER_RE = /(JL\d{6}[A-Z]{0,2}\d*)/
+const CASE_NUMBER_RE = /(JL\d{6}[A-Za-z0-9-]*)/
 const PLAIN_CASE_NUMBER_RE = /^JL\d{6}$/
-const SUFFIX_CASE_NUMBER_RE = /^JL\d{6}[A-Z]{1,2}\d*$/
+const SUFFIX_CASE_NUMBER_RE = /^JL\d{6}[A-Za-z0-9-]+$/i
 const PERSON_LINE_RE = /([^\s(（,，]+)[\s(（]([^)）]*)[)）]/
 
 function extractPhone(text: string, fallback = ''): string {
@@ -144,11 +147,18 @@ function splitMailBlocks(rawText: string): string[] {
   return blocks.filter(Boolean)
 }
 
-export function parseGeelyMailBlock(blockText: string, index: number, baseDate: Date = new Date()): GeelyProposalItem {
+export function parseGeelyMailBlock(rawBlockText: string, index: number, baseDate: Date = new Date()): GeelyProposalItem {
+  const blockText = rawBlockText.replace(/\u00a0/g, ' ')
   const caseMatch = CASE_NUMBER_RE.exec(blockText)
   const caseNumber = caseMatch ? caseMatch[1] : ''
-  const skip = Boolean(caseNumber && SUFFIX_CASE_NUMBER_RE.test(caseNumber) && !PLAIN_CASE_NUMBER_RE.test(caseNumber))
-  const skipReason = skip ? '特殊案卷编号格式（带字母后缀）' : ''
+  const hasForeignCountry = /^(?:申请国家|国别|目标国家)[：:]\s*(?!中国)\S+/m.test(blockText)
+  const hasSuffix = Boolean(caseNumber && SUFFIX_CASE_NUMBER_RE.test(caseNumber) && !PLAIN_CASE_NUMBER_RE.test(caseNumber))
+  const skip = hasSuffix || hasForeignCountry
+  const skipReason = hasSuffix
+    ? '涉外/PCT/衍生案号（带后缀，已跳过）'
+    : hasForeignCountry
+      ? '涉外申请（已跳过）'
+      : ''
 
   const rawPatentName = extractFieldLine(blockText, /专利名称[：:]\s*(.+?)(?:\n|$)/)
   const patentName = rawPatentName.replace(/\s+/g, ' ').trim()
@@ -181,7 +191,8 @@ export function parseGeelyMailBlock(blockText: string, index: number, baseDate: 
 
   const applicantName = extractFieldLine(blockText, /申请人[：:]\s*(.+?)(?:\n|$)/)
   const deadline = extractOptionalField(blockText, /要求递交期限[：:][^\S\r\n]*(.*?)(?:\n|$)/)
-  const assignmentRequirement = extractOptionalField(blockText, /委案要求[：:][^\S\r\n]*(.*?)(?:\n|$)/)
+  const rawAssignmentRequirement = extractFieldLine(blockText, /委案要求[：:][^\S\r\n]*(.*?)(?:\n|$)/)
+  const assignmentRequirement = rawAssignmentRequirement && rawAssignmentRequirement !== '无' ? rawAssignmentRequirement : ''
   const agent = extractOptionalField(blockText, /代理人[：:][^\S\r\n]*(.*?)(?:\n|$)/)
   const urgent = extractOptionalField(blockText, /是否加急[：:][^\S\r\n]*(.*?)(?:\n|$)/)
 
@@ -219,7 +230,10 @@ export function parseGeelyMailBlock(blockText: string, index: number, baseDate: 
     warnings,
     checkStatus: 'unchecked',
     existingCount: 0,
-    checkMessage: skip ? skipReason : '待查重'
+    checkMessage: skip ? skipReason : '待查重',
+    rawEngineerLine: engLine.trim(),
+    rawTechnicalLine: techLine.trim(),
+    rawAssignmentRequirement,
   }
 }
 
@@ -274,12 +288,6 @@ export function resolveGeelyDictionaryIds(
   }
 }
 
-const DEFAULT_GEELY_APPLY_TYPE_IDS: Record<string, string> = {
-  '发明': '6A637B44-8DBC-462B-9B6A-09B19B94BC42',
-  '实用新型': '31993036-DF8E-4A30-BBBD-B24E2F8BC31F',
-  '外观设计': '11774E41-C916-4DEA-8CC9-B8DE31BEA41A',
-}
-
 export function parseGeelyCaseNumbers(raw: string): { valid: string[]; invalid: string[] } {
   const valid: string[] = []
   const invalid: string[] = []
@@ -305,10 +313,7 @@ export function toGeelySubmitPayload(
   item: GeelyProposalItem,
   dict?: GeelyDictionaryResolution | null
 ): GeelyProposalSubmitPayload {
-  const applyTypeId =
-    dict?.applyTypeIds[item.patentType] ??
-    DEFAULT_GEELY_APPLY_TYPE_IDS[item.patentType] ??
-    DEFAULT_GEELY_APPLY_TYPE_IDS['发明']
+  const applyTypeId = dict?.applyTypeIds[item.patentType] ?? ''
   return {
     caseNumber: item.caseNumber,
     patentName: item.patentName,
@@ -367,4 +372,65 @@ export function buildGeelyWorkbookSheets(items: readonly GeelyProposalItem[]): X
       rows: [headers, ...skippedOrWarn.map(toCells)]
     }
   ]
+}
+
+export const GEELY_DISCLOSURE_HEADERS = [
+  '案卷编号',
+  '专利名称',
+  '专利类型',
+  '发明人',
+  '技术联系人',
+  '专利工程师',
+  '是否加急',
+  '要求递交期限',
+  '委案要求',
+  '代理人',
+] as const
+
+function formatContactFallback(contact: GeelyContactInfo): string {
+  if (!contact.name) return ''
+  const parts = [contact.phone && contact.phone !== '/' ? contact.phone : '', contact.email].filter(Boolean)
+  return parts.length ? `${contact.name}(${parts.join(',')})` : contact.name
+}
+
+export function buildGeelyDisclosureRows(items: readonly GeelyProposalItem[]): string[][] {
+  const ready = items.filter(item => !item.skip && Boolean(item.caseNumber))
+  const dataRows = ready.map(item => [
+    item.caseNumber,
+    item.patentName,
+    item.patentType,
+    item.inventorNames.join(','),
+    item.rawTechnicalLine || formatContactFallback(item.technical),
+    item.rawEngineerLine || formatContactFallback(item.engineer),
+    item.urgent,
+    item.deadline,
+    item.rawAssignmentRequirement ?? (item.assignmentRequirement || '无'),
+    item.agent,
+  ])
+  return [[...GEELY_DISCLOSURE_HEADERS], ...dataRows]
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  const chunks: string[] = []
+  const step = 0x8000
+  for (let i = 0; i < bytes.length; i += step) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + step)))
+  }
+  return btoa(chunks.join(''))
+}
+
+export function buildGeelyDisclosureUploadPayload(
+  items: readonly GeelyProposalItem[],
+  filename?: string
+): GeelyUploadFilePayload {
+  const rows = buildGeelyDisclosureRows(items)
+  const buf = xlsxBytes(rows, '交底书')
+  const today = new Date()
+  const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  return {
+    name: filename || `吉利交底书_${stamp}.xlsx`,
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    base64: arrayBufferToBase64(buf),
+  }
 }

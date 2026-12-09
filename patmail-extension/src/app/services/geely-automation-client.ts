@@ -1,9 +1,13 @@
 import {
   GEELY_AUTOMATION_CHANNEL,
+  type GeelyExmailCandidate,
   type GeelyExecuteProposalReply,
   type GeelyFetchExmailMailsReply,
+  type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
   type GeelyProposalSubmitPayload,
+  type GeelyReadExmailBodiesReply,
+  type GeelyScanExmailMailsReply,
   type GeelyUploadFilePayload,
 } from '../../shared/geely-proposal-channel'
 
@@ -32,6 +36,36 @@ export function fetchGeelyExmailMails(params: {
   senderFilter?: string
 }): Promise<GeelyFetchExmailMailsReply> {
   return sendGeelyChannel<GeelyFetchExmailMailsReply>({ action: 'fetchExmailMails', ...params })
+}
+
+export function scanGeelyExmailDomesticMails(params: {
+  tabId: number
+  keyword: string
+  senderFilter?: string
+  maxPages?: number
+  dateStart?: string
+  dateEnd?: string
+}): Promise<GeelyScanExmailMailsReply> {
+  return sendGeelyChannel<GeelyScanExmailMailsReply>({ action: 'scanExmailDomesticMails', ...params })
+}
+
+export function listGeelyExmailDomesticBatch(params: {
+  tabId: number
+  keyword: string
+  senderFilter?: string
+  startPage: number
+  pageCount: number
+  dateStart?: string
+  dateEnd?: string
+}): Promise<GeelyListExmailBatchReply> {
+  return sendGeelyChannel<GeelyListExmailBatchReply>({ action: 'listExmailDomesticBatch', ...params })
+}
+
+export function readGeelyExmailBodies(params: {
+  tabId: number
+  candidates: GeelyExmailCandidate[]
+}): Promise<GeelyReadExmailBodiesReply> {
+  return sendGeelyChannel<GeelyReadExmailBodiesReply>({ action: 'readExmailBodies', ...params })
 }
 
 export function executeGeelyProposal(params: {

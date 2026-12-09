@@ -46,6 +46,12 @@ export interface GeelyExmailFetchItem {
   error?: string
 }
 
+export interface GeelyExmailCandidate {
+  caseNumber: string
+  mailid: string
+  subject: string
+}
+
 export interface GeelyExecutionStep {
   name: string
   ok: boolean
@@ -75,6 +81,33 @@ export type GeelyAutomationRequest =
     }
   | {
       channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'scanExmailDomesticMails'
+      tabId: number
+      keyword: string
+      senderFilter?: string
+      maxPages?: number
+      dateStart?: string
+      dateEnd?: string
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'listExmailDomesticBatch'
+      tabId: number
+      keyword: string
+      senderFilter?: string
+      startPage: number
+      pageCount: number
+      dateStart?: string
+      dateEnd?: string
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'readExmailBodies'
+      tabId: number
+      candidates: GeelyExmailCandidate[]
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
       action: 'executeProposal'
       item: GeelyProposalSubmitPayload
       uploadFile?: GeelyUploadFilePayload | null
@@ -87,6 +120,33 @@ export type GeelyListExmailTabsReply =
 
 export type GeelyFetchExmailMailsReply =
   | { ok: true; results: GeelyExmailFetchItem[] }
+  | { ok: false; error: string }
+
+export type GeelyScanExmailMailsReply =
+  | {
+      ok: true
+      results: GeelyExmailFetchItem[]
+      scannedEmails: number
+      skippedForeign: number
+    }
+  | { ok: false; error: string }
+
+export type GeelyListExmailBatchReply =
+  | {
+      ok: true
+      candidates: GeelyExmailCandidate[]
+      scannedEmails: number
+      skippedForeign: number
+      hasMore: boolean
+    }
+  | { ok: false; error: string }
+
+export type GeelyReadExmailBodiesReply =
+  | {
+      ok: true
+      results: GeelyExmailFetchItem[]
+      skippedForeign: number
+    }
   | { ok: false; error: string }
 
 export type GeelyExecuteProposalReply =

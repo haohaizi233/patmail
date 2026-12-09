@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ThemeSelect from '../../shell/components/ThemeSelect.vue'
+import WDatePicker from '../../shell/components/WDatePicker.vue'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../api/dictionaries/types'
-import { downloadXlsxSheets } from '../../customer/xlsx-table'
+import { downloadXlsxRows, downloadXlsxSheets } from '../../customer/xlsx-table'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
@@ -14,6 +16,7 @@ import {
   executeGeelyProposal,
   fetchGeelyExmailMails,
   listGeelyExmailTabs,
+  scanGeelyExmailDomesticMails,
 } from '../services/geely-automation-client'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
@@ -21,6 +24,8 @@ import { useWriteSwitch } from '../../settings/use-write-switch'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
+  buildGeelyDisclosureRows,
+  buildGeelyDisclosureUploadPayload,
   buildGeelyWorkbookSheets,
   parseGeelyCaseNumbers,
   parseGeelyMailBatch,
@@ -58,33 +63,53 @@ const statusMessage = ref('')
 const errorMessage = ref('')
 
 // 腾讯企业邮自动抓取状态
+const today = new Date()
+const defaultDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+const startDate = ref(defaultDate)
+const endDate = ref(defaultDate)
 const exmailTabs = ref<GeelyExmailTabInfo[]>([])
 const selectedExmailTabId = ref<number | null>(null)
 const caseNumbersInput = ref('')
 const mailKeyword = ref('代理机构确认收到委托')
 const senderFilter = ref('geelyip@geely.com')
 const fetchingMails = ref(false)
+const fetchTargetCount = ref(0)
 
-// 交底书 Excel 上传状态
-const selectedUploadFile = ref<{ name: string; size: number; lastModified: number; mimeType: string; base64: string } | null>(null)
-
-// 自动建案执行状态
+// 自动建案执行与表格筛选状态
 const selectedIds = ref<Set<string>>(new Set())
 const receipts = ref<Record<string, GeelyProposalExecutionReceipt>>({})
 const runningCreate = ref(false)
 const createDoneCount = ref(0)
 const createTotalCount = ref(0)
+const activeTab = ref<'all' | 'ready' | 'exists' | 'warn'>('all')
+const tableKeyword = ref('')
 let createStopRequested = false
 
 let disposed = false
 let runToken = 0
 let activeController: AbortController | null = null
 
-async function refreshExmailTabs(): Promise<void> {
+const exmailTabOptions = computed(() =>
+  exmailTabs.value.length === 0
+    ? [{ value: '', label: '请先打开 exmail.qq.com', disabled: true }]
+    : exmailTabs.value.map(tab => ({ value: String(tab.id), label: tab.title }))
+)
+
+const selectedExmailTabValue = computed({
+  get: () => (selectedExmailTabId.value === null ? '' : String(selectedExmailTabId.value)),
+  set: (val: string) => {
+    const num = Number(val)
+    selectedExmailTabId.value = val && Number.isSafeInteger(num) ? num : null
+  },
+})
+
+const parsedCaseNumbersCount = computed(() => parseGeelyCaseNumbers(caseNumbersInput.value).valid.length)
+
+async function refreshExmailTabs(silent = true): Promise<void> {
   try {
     const res = await listGeelyExmailTabs()
     if (!res.ok) {
-      errorMessage.value = res.error
+      if (!silent) errorMessage.value = res.error
       return
     }
     exmailTabs.value = res.tabs
@@ -94,7 +119,7 @@ async function refreshExmailTabs(): Promise<void> {
       selectedExmailTabId.value = null
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
+    if (!silent) errorMessage.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -111,6 +136,7 @@ async function fetchMailsFromExmail(): Promise<void> {
     errorMessage.value = '请输入至少一个标准 6 位吉利文号（如 JL264960）。'
     return
   }
+  fetchTargetCount.value = valid.length
   fetchingMails.value = true
   try {
     const res = await fetchGeelyExmailMails({
@@ -139,29 +165,47 @@ async function fetchMailsFromExmail(): Promise<void> {
   }
 }
 
-async function onExcelFilesSelected(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement
-  const files = Array.from(input.files ?? []).filter(f => /\.(xlsx|xls)$/i.test(f.name))
-  if (!files.length) return
-  const latest = files.reduce((best, cur) => (cur.lastModified >= best.lastModified ? cur : best))
-  const buffer = await latest.arrayBuffer()
-  const bytes = new Uint8Array(buffer)
-  let binary = ''
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i])
-  }
-  selectedUploadFile.value = {
-    name: latest.name,
-    size: latest.size,
-    lastModified: latest.lastModified,
-    mimeType: latest.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    base64: btoa(binary),
-  }
-  input.value = ''
-}
+const scanningMails = ref(false)
 
-function clearUploadFile(): void {
-  selectedUploadFile.value = null
+async function scanDomesticMailsFromExmail(): Promise<void> {
+  if (scanningMails.value || fetchingMails.value || runningPreflight.value || runningCreate.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (selectedExmailTabId.value === null) {
+    errorMessage.value = '请先在浏览器中打开并登录腾讯企业邮箱（https://exmail.qq.com），再点击刷新邮箱标签。'
+    return
+  }
+  scanningMails.value = true
+  try {
+    const res = await scanGeelyExmailDomesticMails({
+      tabId: selectedExmailTabId.value,
+      keyword: mailKeyword.value.trim() || '代理机构确认收到委托',
+      senderFilter: senderFilter.value.trim() || 'geelyip@geely.com',
+      maxPages: 8,
+      dateStart: startDate.value,
+      dateEnd: endDate.value,
+    })
+    if (!res.ok) {
+      errorMessage.value = res.error
+      return
+    }
+    const okItems = res.results.filter(r => r.ok && r.bodyText)
+    if (okItems.length > 0) {
+      caseNumbersInput.value = okItems.map(r => r.caseNumber).join('\n')
+      rawMailText.value = okItems.map(r => r.bodyText).join('\n---\n')
+      await nextTick()
+    }
+    statusMessage.value =
+      `已扫描 ${res.scannedEmails} 封邮件：提取国内待立案 ${okItems.length} 件，` +
+      `已过滤涉外/衍生案 ${res.skippedForeign} 件。`
+    if (okItems.length > 0 && isConnected.value) {
+      await runPreflightCheck()
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    scanningMails.value = false
+  }
 }
 
 function syncDefaultSelection(): void {
@@ -185,10 +229,10 @@ const currentAccount = computed(() => scopeFromConnection(connection.value))
 const isConnected = computed(() => Boolean(currentAccount.value))
 const connectedText = computed(() => {
   const account = currentAccount.value
-  if (!account) return '未连接 EASY 账号，请先在浏览器中登录'
+  if (!account) return 'EASY 未连接'
   const who = connection.value.displayName || account.operatorId
   const host = account.easyOrigin.replace(/^https?:\/\//, '')
-  return who ? `已连接（${who} · ${host}）` : `已连接（${host}）`
+  return who ? `EASY 已连接 · ${who}` : `EASY 已连接 · ${host}`
 })
 
 watch(rawMailText, text => {
@@ -201,6 +245,41 @@ watch(rawMailText, text => {
   syncDefaultSelection()
 })
 
+let exmailRefreshTimer: ReturnType<typeof setTimeout> | null = null
+const scheduleExmailRefresh = () => {
+  if (disposed) return
+  if (exmailRefreshTimer) clearTimeout(exmailRefreshTimer)
+  exmailRefreshTimer = setTimeout(() => {
+    exmailRefreshTimer = null
+    if (!disposed) void refreshExmailTabs(true)
+  }, 250)
+}
+
+const onWindowFocus = () => scheduleExmailRefresh()
+const onVisibilityChange = () => {
+  if (document.visibilityState === 'visible') scheduleExmailRefresh()
+}
+const onTabUpdated = (_tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => {
+  if ((changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) && tab.url?.includes('exmail.qq.com')) {
+    scheduleExmailRefresh()
+  }
+}
+const onTabRemoved = (tabId: number) => {
+  if (tabId === selectedExmailTabId.value || exmailTabs.value.some(t => t.id === tabId)) {
+    scheduleExmailRefresh()
+  }
+}
+const onTabCreated = (tab: chrome.tabs.Tab) => {
+  if (tab.url?.includes('exmail.qq.com')) scheduleExmailRefresh()
+}
+
+watch(
+  () => props.isActive,
+  active => {
+    if (active) scheduleExmailRefresh()
+  }
+)
+
 onMounted(() => {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)
@@ -208,7 +287,14 @@ onMounted(() => {
   } catch {
     // ignore
   }
-  void refreshExmailTabs()
+  void refreshExmailTabs(true)
+  window.addEventListener('focus', onWindowFocus)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  if (typeof chrome !== 'undefined' && chrome.tabs) {
+    chrome.tabs.onUpdated?.addListener(onTabUpdated)
+    chrome.tabs.onRemoved?.addListener(onTabRemoved)
+    chrome.tabs.onCreated?.addListener(onTabCreated)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -216,6 +302,17 @@ onBeforeUnmount(() => {
   runToken += 1
   activeController?.abort()
   activeController = null
+  if (exmailRefreshTimer) {
+    clearTimeout(exmailRefreshTimer)
+    exmailRefreshTimer = null
+  }
+  window.removeEventListener('focus', onWindowFocus)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (typeof chrome !== 'undefined' && chrome.tabs) {
+    chrome.tabs.onUpdated?.removeListener(onTabUpdated)
+    chrome.tabs.onRemoved?.removeListener(onTabRemoved)
+    chrome.tabs.onCreated?.removeListener(onTabCreated)
+  }
 })
 
 const topProgress = computed<TopProgress>(() => {
@@ -235,23 +332,49 @@ const topProgress = computed<TopProgress>(() => {
       detail: '正在依次写入 EASY 新建提案、子案、联系人/发明人与交底书...',
     }
   }
-  if (!runningPreflight.value) {
-    return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
+  if (runningPreflight.value) {
+    const total = Math.max(1, totalCount.value)
+    const done = doneCount.value
+    const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
+    return {
+      visible: true,
+      done,
+      total,
+      percent,
+      eta: '',
+      status: 'running',
+      label: '吉利提案字典预检与查重',
+      summary: `已完成 ${done}/${totalCount.value} 件`,
+      detail: '6 路并发核对当前 EASY 系统已存在客户文号...'
+    }
   }
-  const total = Math.max(1, totalCount.value)
-  const done = doneCount.value
-  const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
-  return {
-    visible: true,
-    done,
-    total,
-    percent,
-    eta: '',
-    status: 'running',
-    label: '吉利提案字典预检与查重',
-    summary: `已完成 ${done}/${totalCount.value} 件`,
-    detail: '6 路并发核对大客户系统已存在客户文号...'
+  if (scanningMails.value) {
+    return {
+      visible: true,
+      done: 0,
+      total: 1,
+      percent: 35,
+      eta: '',
+      status: 'running',
+      label: '吉利企业邮国内件扫描',
+      summary: `${startDate.value || '不限'} ~ ${endDate.value || '不限'}`,
+      detail: '正在扫描企业邮国内委托邮件并过滤涉外/PCT 案件...',
+    }
   }
+  if (fetchingMails.value) {
+    return {
+      visible: true,
+      done: 0,
+      total: Math.max(1, fetchTargetCount.value),
+      percent: 35,
+      eta: '',
+      status: 'running',
+      label: '吉利企业邮按文号抓取',
+      summary: `共 ${fetchTargetCount.value} 个文号`,
+      detail: '正在从腾讯企业邮并发检索并提取委托邮件正文...',
+    }
+  }
+  return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
 })
 
 useTopProgress(topProgress, computed(() => props.isActive))
@@ -295,7 +418,7 @@ async function loadLargeDictionaries(): Promise<GeelyDictionaryResolution> {
   if (basicRes.type !== MessageType.DictionaryResult || !basicRes.payload.ok || basicRes.payload.data.kind !== 'basic') {
     throw new Error(basicRes.type === MessageType.DictionaryResult && !basicRes.payload.ok
       ? basicRes.payload.error.message
-      : '读取大客户基础字典失败。')
+      : '读取 EASY 基础字典失败。')
   }
   const basic = basicRes.payload.data as BasicDataSnapshot
   const provisional = resolveGeelyDictionaryIds(basic, null)
@@ -309,11 +432,11 @@ async function loadLargeDictionaries(): Promise<GeelyDictionaryResolution> {
   if (ftRes.type !== MessageType.DictionaryResult || !ftRes.payload.ok || ftRes.payload.data.kind !== 'fileType') {
     throw new Error(ftRes.type === MessageType.DictionaryResult && !ftRes.payload.ok
       ? ftRes.payload.error.message
-      : '读取大客户文件类型树失败。')
+      : '读取 EASY 文件类型树失败。')
   }
   const resolved = resolveGeelyDictionaryIds(basic, ftRes.payload.data as FileTypeTreeSnapshot)
   if (!resolved.ok) {
-    throw new Error(`大客户字典缺少：${resolved.missing.join('、')}`)
+    throw new Error(`EASY 字典缺少：${resolved.missing.join('、')}`)
   }
   return resolved
 }
@@ -330,7 +453,7 @@ async function runPreflightCheck(): Promise<void> {
   }
 
   if (!isConnected.value) {
-    errorMessage.value = '请先在浏览器中登录并连接已登录的大客户 EASY 账号。'
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
     return
   }
 
@@ -422,6 +545,10 @@ function stopPreflight(): void {
   statusMessage.value = '已停止查重。'
 }
 
+const hasCheckableItems = computed(() =>
+  items.value.some(item => !item.skip && Boolean(item.caseNumber))
+)
+
 const summary = computed(() => {
   let ready = 0
   let skipped = 0
@@ -429,11 +556,27 @@ const summary = computed(() => {
   let warn = 0
   for (const item of items.value) {
     if (item.skip) skipped += 1
-    else ready += 1
+    else if (item.checkStatus !== 'exists') ready += 1
     if (item.checkStatus === 'exists') exists += 1
     if (item.warnings.length > 0) warn += 1
   }
   return { total: items.value.length, ready, skipped, exists, warn }
+})
+
+const filteredItems = computed(() => {
+  const kw = tableKeyword.value.trim().toLowerCase()
+  return items.value.filter(item => {
+    if (activeTab.value === 'ready' && (item.skip || item.checkStatus === 'exists')) return false
+    if (activeTab.value === 'exists' && item.checkStatus !== 'exists') return false
+    if (activeTab.value === 'warn' && item.warnings.length === 0 && !item.skip) return false
+    if (!kw) return true
+    return (
+      item.caseNumber.toLowerCase().includes(kw) ||
+      item.patentName.toLowerCase().includes(kw) ||
+      item.resolvedAgent.toLowerCase().includes(kw) ||
+      item.engineer.name.toLowerCase().includes(kw)
+    )
+  })
 })
 
 function exportExcel(): void {
@@ -442,6 +585,15 @@ function exportExcel(): void {
   const today = new Date()
   const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
   downloadXlsxSheets(sheets, `吉利新建提案核对清单_${stamp}.xlsx`)
+}
+
+function downloadDisclosureExcel(): void {
+  const ready = items.value.filter(item => !item.skip && Boolean(item.caseNumber))
+  if (!ready.length) return
+  const rows = buildGeelyDisclosureRows(ready)
+  const today = new Date()
+  const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  downloadXlsxRows(rows, `吉利交底书_${stamp}.xlsx`, '交底书')
 }
 
 const selectedTargets = computed(() =>
@@ -458,7 +610,7 @@ async function runBatchCreateProposals(): Promise<void> {
     return
   }
   if (!isConnected.value) {
-    errorMessage.value = '请先在浏览器中登录并连接已登录的大客户 EASY 账号。'
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
     return
   }
   const targets = selectedTargets.value
@@ -467,12 +619,14 @@ async function runBatchCreateProposals(): Promise<void> {
     return
   }
 
+  const uploadPayload: GeelyUploadFilePayload = buildGeelyDisclosureUploadPayload(targets)
+
   const confirmed = await confirmDialog({
     title: `确认批量新建 ${targets.length} 件吉利提案？`,
     message: [
       `目标站点：${connectedText.value}`,
       `建案文号：${targets.map(t => t.caseNumber).join('、')}`,
-      `交底书附件：${selectedUploadFile.value ? selectedUploadFile.value.name : '未选择（仅建案，不上传交底书）'}`,
+      `交底书附件：自动生成标准 10 列交底书（${uploadPayload.name}，共 ${targets.length} 条）`,
     ].join('\n'),
     confirmLabel: '开始自动建案',
   })
@@ -482,14 +636,6 @@ async function runBatchCreateProposals(): Promise<void> {
   createStopRequested = false
   createDoneCount.value = 0
   createTotalCount.value = targets.length
-
-  const uploadPayload: GeelyUploadFilePayload | null = selectedUploadFile.value
-    ? {
-        name: selectedUploadFile.value.name,
-        mimeType: selectedUploadFile.value.mimeType,
-        base64: selectedUploadFile.value.base64,
-      }
-    : null
 
   let success = 0
   let failed = 0
@@ -541,166 +687,234 @@ function stopBatchCreate(): void {
 </script>
 
 <template>
-  <div class="geely-page">
-    <section class="panel-card">
-      <div class="card-head">
-        <div>
-          <h2>1. 大客户系统连接与委托邮件解析</h2>
-          <p class="muted">纯只读核对：粘贴一封或多封吉利委托邮件正文，自动推导绝限、流程、代理人与备注，并支持 6 路并发查重。</p>
-        </div>
-        <div class="head-status">
-          <span class="status-pill" :class="isConnected ? 'ok' : 'warn'">
-            {{ connectedText }}
+  <div class="geely-wrap">
+    <!-- 顶部会话与状态条 -->
+    <div class="geely-top-strip">
+      <section class="geely-session-bar" aria-label="腾讯企业邮与吉利建案连接">
+        <div class="geely-session-info">
+          <b class="geely-platform-title">吉利提案建案</b>
+          <span
+            class="theme-select-badge"
+            :class="selectedExmailTabId !== null ? 'tone-green' : 'tone-orange'"
+          >
+            {{ selectedExmailTabId !== null ? '企业邮就绪' : '未检测到企业邮' }}
           </span>
+          <span class="geely-pill tone-lavender">exmail.qq.com</span>
         </div>
-      </div>
+      </section>
 
-      <div v-if="dictInfo" class="resolved-tags">
-        <span>专利类型ID：{{ dictInfo.patentCaseTypeId }}</span>
-        <span>文件类型：{{ dictInfo.fileTypeJiaodiName }}</span>
-        <span>流程字典：{{ Object.keys(dictInfo.procIds).join(' / ') }}</span>
-        <span :class="writeSwitchOpen ? 'pill-on' : 'pill-off'">写开关：{{ writeSwitchOpen ? '已开启' : '已关闭' }}</span>
+      <div class="geely-top-actions">
+        <span class="geely-status-chip" :class="isConnected ? 'is-ok' : 'is-warn'">
+          <span class="geely-dot" />
+          {{ connectedText }}
+        </span>
+        <span class="geely-status-chip" :class="writeSwitchOpen ? 'is-ok' : 'is-bad'">
+          <span class="geely-dot" />
+          写开关：{{ writeSwitchOpen ? '已开启' : '只读拦截' }}
+        </span>
       </div>
+    </div>
 
-      <div class="exmail-bar">
-        <div class="exmail-row">
-          <label class="field-inline">
-            <span>企业邮标签</span>
-            <select v-model="selectedExmailTabId" class="compact-select" :disabled="fetchingMails || runningCreate">
-              <option :value="null">-- 请先打开 exmail.qq.com --</option>
-              <option v-for="tab in exmailTabs" :key="tab.id" :value="tab.id">{{ tab.title }}</option>
-            </select>
-          </label>
-          <button type="button" class="btn-chip" :disabled="fetchingMails || runningCreate" @click="refreshExmailTabs">
-            刷新邮箱标签
+    <!-- 主控卡片：采集、解析与查重 -->
+    <section class="card geely-card">
+      <div class="geely-card-head">
+        <div>
+          <h3>1. 委托邮件抓取、解析与查重</h3>
+          <p class="geely-sub">支持从腾讯企业邮自动提取吉利委托正文或直接粘贴，自动推导绝限、流程、代理人与备注，并支持 6 路并发查重。</p>
+        </div>
+        <div class="geely-actions">
+          <span class="geely-pill tone-pink">待抓文号：{{ parsedCaseNumbersCount }} 条</span>
+          <button
+            type="button"
+            class="ghost geely-btn-sm"
+            :disabled="runningPreflight"
+            @click="fillSampleMail"
+          >
+            填入示例
           </button>
-          <label class="field-inline">
-            <span>关键词</span>
-            <input v-model="mailKeyword" type="text" class="compact-input" :disabled="fetchingMails || runningCreate">
+          <button
+            type="button"
+            class="ghost geely-btn-sm"
+            :disabled="runningPreflight || !rawMailText"
+            @click="clearAll"
+          >
+            清空
+          </button>
+        </div>
+      </div>
+
+      <div v-if="dictInfo" class="geely-dict-tags">
+        <span class="geely-pill tone-lavender">专利类型 ID：{{ dictInfo.patentCaseTypeId }}</span>
+        <span class="geely-pill tone-mint">文件类型：{{ dictInfo.fileTypeJiaodiName }}</span>
+        <span class="geely-pill tone-pink">流程字典：{{ Object.keys(dictInfo.procIds).join(' / ') }}</span>
+      </div>
+
+      <div class="geely-exmail-drawer">
+        <div class="geely-form-row">
+          <label class="geely-field geely-field-select">
+            <span>企业邮标签页</span>
+            <ThemeSelect
+              v-model="selectedExmailTabValue"
+              :options="exmailTabOptions"
+              :disabled="fetchingMails || runningCreate"
+              aria-label="企业邮标签页"
+            />
           </label>
-          <label class="field-inline">
-            <span>发件人</span>
-            <input v-model="senderFilter" type="text" class="compact-input" :disabled="fetchingMails || runningCreate">
+          <label class="geely-field">
+            <span>主题关键词</span>
+            <input v-model="mailKeyword" type="text" class="geely-input" :disabled="fetchingMails || runningCreate">
+          </label>
+          <label class="geely-field">
+            <span>发件人过滤</span>
+            <input v-model="senderFilter" type="text" class="geely-input" :disabled="fetchingMails || scanningMails || runningCreate">
+          </label>
+          <label class="geely-field geely-date-field">
+            <span>开始日期</span>
+            <WDatePicker v-model="startDate" :max="endDate" :disabled="fetchingMails || scanningMails || runningCreate" />
+          </label>
+          <label class="geely-field geely-date-field">
+            <span>截止日期</span>
+            <WDatePicker v-model="endDate" :min="startDate" :disabled="fetchingMails || scanningMails || runningCreate" />
           </label>
         </div>
-        <div class="exmail-row">
+
+        <div class="geely-fetch-row">
           <textarea
             v-model="caseNumbersInput"
-            class="case-input"
+            class="geely-case-box"
             rows="2"
-            placeholder="输入待抓取文号（如 JL264960、JL264936，支持换行/逗号/空格分隔），点击右侧按钮自动从腾讯企业邮提取委托正文..."
-            :disabled="fetchingMails || runningCreate"
+            placeholder="输入待抓取文号（如 JL264960、JL264936，支持换行/逗号/空格分隔），或直接点击右侧「一键扫描国内待立案」自动识别近期国内委案..."
+            :disabled="fetchingMails || scanningMails || runningCreate"
           />
           <button
             type="button"
-            class="btn-secondary"
-            :disabled="fetchingMails || runningCreate"
+            class="ghost geely-btn"
+            :disabled="fetchingMails || scanningMails || runningCreate"
+            v-hint="'在选中的企业邮标签页依次检索文号并提取委托邮件正文'"
             @click="fetchMailsFromExmail"
           >
-            {{ fetchingMails ? '正在抓取企业邮...' : '从企业邮抓取委托邮件' }}
+            {{ fetchingMails ? '正在抓取企业邮…' : '按文号抓取邮件' }}
           </button>
-        </div>
-        <div class="exmail-row">
-          <label class="upload-label">
-            <span>技术交底书附件（自动取最新 .xlsx/.xls）：</span>
-            <input type="file" accept=".xlsx,.xls" multiple :disabled="runningCreate" @change="onExcelFilesSelected">
-          </label>
-          <span v-if="selectedUploadFile" class="upload-pill">
-            已选：{{ selectedUploadFile.name }} ({{ (selectedUploadFile.size / 1024).toFixed(1) }} KB)
-          </span>
-          <button v-if="selectedUploadFile" type="button" class="btn-link" :disabled="runningCreate" @click="clearUploadFile">
-            清空附件
+          <button
+            type="button"
+            class="solid geely-btn"
+            :disabled="fetchingMails || scanningMails || runningCreate"
+            v-hint="'自动扫描企业邮近期 JLxxxxxx_代理机构确认收到委托 国内邮件（过滤涉外/PCT/转发）并自动查重'"
+            @click="scanDomesticMailsFromExmail"
+          >
+            {{ scanningMails ? '正在扫描国内件…' : '一键扫描国内待立案' }}
           </button>
         </div>
       </div>
 
-      <textarea
-        v-model="rawMailText"
-        class="mail-textarea"
-        rows="7"
-        placeholder="请在此粘贴吉利委托邮件内容（多封可用 --- 分隔，或直接连同「主题：JLxxxxxx...」连续粘贴）..."
-      />
-
-      <div class="action-bar">
-        <div class="left-actions">
-          <button type="button" class="btn-chip" :disabled="runningPreflight" @click="fillSampleMail">
-            填入示例邮件
-          </button>
-          <button type="button" class="btn-chip" :disabled="runningPreflight || !rawMailText" @click="clearAll">
-            清空内容
-          </button>
-        </div>
-        <div class="right-actions">
+      <div class="geely-bottom-actions">
+        <div class="geely-actions">
           <button
             v-if="!runningPreflight"
             type="button"
-            class="btn-primary"
-            :disabled="summary.ready === 0"
+            class="solid geely-btn"
+            :disabled="!hasCheckableItems"
             @click="runPreflightCheck"
           >
             字典预检 & 6 路并发查重
           </button>
-          <button v-else type="button" class="btn-danger" @click="stopPreflight">
+          <button v-else type="button" class="geely-btn-danger" @click="stopPreflight">
             停止查重
           </button>
           <button
             type="button"
-            class="btn-secondary"
+            class="ghost geely-btn"
             :disabled="items.length === 0"
             @click="exportExcel"
           >
             导出核对清单 (.xlsx)
           </button>
           <button
+            type="button"
+            class="ghost geely-btn"
+            :disabled="summary.ready === 0"
+            v-hint="'按吉利标准 10 列格式生成交底书 Excel（建案时若未手动选择文件也会自动生成上传）'"
+            @click="downloadDisclosureExcel"
+          >
+            下载交底书 (.xlsx)
+          </button>
+        </div>
+        <div class="geely-actions">
+          <button
             v-if="!runningCreate"
             type="button"
-            class="btn-primary"
+            class="solid geely-btn"
             :disabled="selectedTargets.length === 0 || runningPreflight"
+            v-hint="'受 WorkflowWal 幂等保护与写开关门禁控制，自动新建提案、子案、联系人/发明人并上传交底书'"
             @click="runBatchCreateProposals"
           >
             开始批量自动建案 ({{ selectedTargets.length }})
           </button>
-          <button v-else type="button" class="btn-danger" @click="stopBatchCreate">
+          <button v-else type="button" class="geely-btn-danger" @click="stopBatchCreate">
             停止建案
           </button>
         </div>
       </div>
 
-      <p v-if="errorMessage" class="notice-error">{{ errorMessage }}</p>
-      <p v-else-if="statusMessage" class="notice-info">{{ statusMessage }}</p>
+      <p v-if="errorMessage" class="geely-msg geely-msg-err">{{ errorMessage }}</p>
+      <p v-else-if="statusMessage" class="geely-msg geely-msg-info">{{ statusMessage }}</p>
     </section>
 
-    <section v-if="items.length > 0" class="panel-card">
-      <div class="card-head">
-        <div class="summary-strip">
-          <div class="stat-item">
-            <span class="stat-label">解析总数</span>
-            <strong>{{ summary.total }}</strong>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">可建案</span>
-            <strong class="ok">{{ summary.ready }}</strong>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">特殊后缀跳过</span>
-            <strong>{{ summary.skipped }}</strong>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">库中已存在</span>
-            <strong class="bad">{{ summary.exists }}</strong>
-          </div>
-          <div class="stat-item">
-            <span class="stat-label">缺项提醒</span>
-            <strong class="warn">{{ summary.warn }}</strong>
-          </div>
+    <!-- 数据看板与建案清单 -->
+    <section v-if="items.length > 0" class="card geely-card">
+      <div class="geely-stats-bar">
+        <div class="geely-stat">
+          <span class="geely-stat-label">解析总数</span>
+          <strong class="geely-stat-val">{{ summary.total }}</strong>
+        </div>
+        <div class="geely-stat">
+          <span class="geely-stat-label">可建案</span>
+          <strong class="geely-stat-val mint">{{ summary.ready }}</strong>
+        </div>
+        <div class="geely-stat">
+          <span class="geely-stat-label">特殊后缀跳过</span>
+          <strong class="geely-stat-val">{{ summary.skipped }}</strong>
+        </div>
+        <div class="geely-stat">
+          <span class="geely-stat-label">库中已存在</span>
+          <strong class="geely-stat-val rose">{{ summary.exists }}</strong>
+        </div>
+        <div class="geely-stat">
+          <span class="geely-stat-label">缺项 / 异常提醒</span>
+          <strong class="geely-stat-val accent">{{ summary.warn }}</strong>
         </div>
       </div>
 
-      <div class="table-wrap">
-        <table class="data-table">
+      <div class="geely-toolbar">
+        <div class="geely-tabs">
+          <button type="button" class="geely-tab" :class="{ active: activeTab === 'all' }" @click="activeTab = 'all'">
+            全部 ({{ summary.total }})
+          </button>
+          <button type="button" class="geely-tab" :class="{ active: activeTab === 'ready' }" @click="activeTab = 'ready'">
+            可建案 ({{ summary.ready }})
+          </button>
+          <button type="button" class="geely-tab" :class="{ active: activeTab === 'exists' }" @click="activeTab = 'exists'">
+            已存在 ({{ summary.exists }})
+          </button>
+          <button type="button" class="geely-tab" :class="{ active: activeTab === 'warn' }" @click="activeTab = 'warn'">
+            提醒/跳过 ({{ summary.warn + summary.skipped }})
+          </button>
+        </div>
+        <div class="geely-toolbar-right">
+          <input
+            v-model="tableKeyword"
+            type="text"
+            class="geely-search-input"
+            placeholder="过滤文号 / 专利名称 / 代理人"
+          >
+        </div>
+      </div>
+
+      <div class="geely-table-wrap">
+        <table class="geely-table">
           <thead>
             <tr>
-              <th>建案</th>
+              <th style="width: 44px">建案</th>
               <th>客户文号</th>
               <th>专利名称</th>
               <th>专利类型</th>
@@ -716,8 +930,11 @@ function stopBatchCreate(): void {
             </tr>
           </thead>
           <tbody>
+            <tr v-if="filteredItems.length === 0">
+              <td colspan="13" class="geely-empty">当前筛选条件下没有匹配的记录。</td>
+            </tr>
             <tr
-              v-for="item in items"
+              v-for="item in filteredItems"
               :key="item.id"
               :class="{ 'row-skip': item.skip, 'row-exists': item.checkStatus === 'exists' }"
             >
@@ -740,8 +957,8 @@ function stopBatchCreate(): void {
               <td class="mono">{{ item.dueDate }}</td>
               <td>
                 <span
-                  class="flag-pill"
-                  :class="item.checkStatus === 'available' ? 'ok' : item.checkStatus === 'exists' || item.checkStatus === 'error' ? 'bad' : 'neutral'"
+                  class="geely-pill"
+                  :class="item.checkStatus === 'available' ? 'tone-mint' : item.checkStatus === 'exists' || item.checkStatus === 'error' ? 'tone-rose' : 'tone-lavender'"
                 >
                   {{ item.checkMessage }}
                 </span>
@@ -749,13 +966,13 @@ function stopBatchCreate(): void {
               <td>
                 <span
                   v-if="receipts[item.id]"
-                  class="flag-pill"
-                  :class="receipts[item.id].status === 'created' ? 'ok' : 'bad'"
+                  class="geely-pill"
+                  :class="receipts[item.id].status === 'created' ? 'tone-mint' : 'tone-rose'"
                   :title="receipts[item.id].steps.map(s => `${s.name}:${s.ok ? '成功' : '失败'}`).join(' | ') || receipts[item.id].error"
                 >
                   {{ receipts[item.id].status === 'created' ? '建案成功' : receipts[item.id].status === 'already_submitted' ? '已提交拦截' : `失败: ${receipts[item.id].error || ''}` }}
                 </span>
-                <span v-else class="flag-pill neutral">待执行</span>
+                <span v-else class="geely-pill tone-lavender">待执行</span>
               </td>
               <td class="col-wide" :title="item.remark || item.warnings.join('；')">
                 {{ item.skip ? item.skipReason : (item.warnings.length ? item.warnings.join('；') : (item.remark.replace(/\n/g, ' | ') || '完整')) }}
@@ -769,302 +986,458 @@ function stopBatchCreate(): void {
 </template>
 
 <style scoped>
-.geely-page {
+.geely-wrap {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
+  padding: 2px 0 24px;
 }
-.panel-card {
-  background: var(--surface-card, #fff);
-  border: 1px solid var(--border-subtle, #e2e8f0);
-  border-radius: 14px;
-  padding: 16px 20px;
-}
-.card-head {
+
+.geely-top-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+}
+
+.geely-session-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid #f6e5ee;
+  box-shadow: 0 4px 14px #f6d7e524;
+}
+
+.geely-session-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.geely-platform-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #4e4056;
+  white-space: nowrap;
+}
+
+.geely-session-btns,
+.geely-top-actions,
+.geely-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.geely-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid rgba(226, 204, 214, 0.8);
+  background: #fff;
+  color: #6a5160;
+}
+
+.geely-status-chip.is-ok {
+  background: #eefaf2;
+  color: #1f7a44;
+  border-color: rgba(44, 165, 93, 0.3);
+}
+
+.geely-status-chip.is-warn {
+  background: #fff7ea;
+  color: #9b5d16;
+  border-color: rgba(235, 169, 64, 0.35);
+}
+
+.geely-status-chip.is-bad {
+  background: #fdf2f4;
+  color: #a63452;
+  border-color: rgba(224, 120, 148, 0.35);
+}
+
+.geely-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.geely-card {
+  background: var(--surface-card, rgba(255, 255, 255, 0.94));
+  border: 1px solid var(--border-soft, rgba(235, 207, 221, 0.82));
+  border-radius: 16px;
+  padding: 14px 18px;
+  box-shadow: 0 4px 16px rgba(92, 62, 82, 0.04);
+}
+
+.geely-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 12px;
 }
-.card-head h2 {
+
+.geely-card-head h3 {
+  margin: 0 0 3px;
+  font-size: 14.5px;
+  color: var(--ink, #4a3140);
+}
+
+.geely-sub {
   margin: 0;
-  font-size: 16px;
-}
-.muted {
-  color: var(--text-muted, #64748b);
-  font-size: 13px;
-  margin: 4px 0 0;
-}
-.head-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.status-pill {
   font-size: 12px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  white-space: nowrap;
+  color: var(--muted, #7d6272);
 }
-.status-pill.ok {
-  background: #dcfce7;
-  color: #166534;
-}
-.status-pill.warn {
-  background: #fef3c7;
-  color: #92400e;
-}
-.resolved-tags {
+
+.geely-dict-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 10px;
-  font-size: 11px;
-  color: var(--text-muted, #475569);
 }
-.resolved-tags span {
-  background: var(--surface-subtle, #f1f5f9);
-  padding: 2px 8px;
-  border-radius: 4px;
-}
-.mail-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  border: 1px solid var(--border-subtle, #cbd5e1);
-  border-radius: 10px;
+
+.geely-exmail-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   padding: 10px 12px;
-  font-size: 13px;
-  line-height: 1.5;
+  border-radius: 12px;
+  background: #fff9fc;
+  border: 1px dashed rgba(226, 184, 206, 0.85);
+  margin-bottom: 10px;
+}
+
+.geely-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.geely-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+}
+
+.geely-field-select {
+  min-width: 210px;
+}
+
+.geely-field > span {
+  font-size: 12px;
+  color: var(--muted, #7d6272);
+}
+
+.geely-input,
+.geely-search-input {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft, rgba(226, 204, 214, 0.9));
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
+  box-sizing: border-box;
+}
+
+.geely-search-input {
+  width: 220px;
+  height: 30px;
+}
+
+.geely-fetch-row {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.geely-case-box {
+  flex: 1 1 320px;
+  min-height: 44px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft, rgba(226, 204, 214, 0.9));
+  background: #fff;
+  padding: 8px 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
   resize: vertical;
-  font-family: inherit;
 }
-.action-bar {
+
+.geely-date-field {
+  width: 155px;
+  flex: 0 0 155px;
+}
+
+.geely-bottom-actions {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 12px;
-}
-.left-actions,
-.right-actions {
-  display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
 }
-.btn-primary,
-.btn-secondary,
-.btn-danger,
-.btn-chip,
-.btn-link {
+
+.geely-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   white-space: nowrap;
-  flex-shrink: 0;
-  line-height: 1.4;
-  min-height: 34px;
-  box-sizing: border-box;
-  border-radius: 8px;
   cursor: pointer;
-  font-size: 13px;
-  border: 1px solid transparent;
 }
-.btn-primary {
-  background: var(--accent, #2563eb);
+
+.geely-btn-sm {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.geely-btn-danger {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: none;
+  background: #e15b75;
   color: #fff;
-  padding: 6px 16px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
 }
-.btn-primary:disabled,
-.btn-secondary:disabled,
-.btn-chip:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+
+.geely-file-btn {
+  position: relative;
 }
-.btn-secondary {
-  background: var(--surface-subtle, #f1f5f9);
-  border-color: var(--border-subtle, #cbd5e1);
-  color: inherit;
-  padding: 6px 14px;
-}
-.btn-danger {
-  background: #dc2626;
-  color: #fff;
-  padding: 6px 16px;
-}
-.btn-chip {
-  background: var(--surface-subtle, #f8fafc);
-  border-color: var(--border-subtle, #cbd5e1);
-  color: inherit;
-  padding: 6px 12px;
-}
-.btn-link {
-  min-height: 26px;
+
+.geely-link-btn {
+  border: none;
   background: transparent;
-  color: var(--accent, #2563eb);
-  padding: 2px 8px;
+  color: #c25582;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
 }
-.notice-error {
+
+.geely-msg {
   margin: 10px 0 0;
-  color: #b91c1c;
-  font-size: 13px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
 }
-.notice-info {
-  margin: 10px 0 0;
-  color: #0369a1;
-  font-size: 13px;
+
+.geely-msg-info {
+  background: #fff5fa;
+  color: #8f3c63;
+  border: 1px solid rgba(235, 175, 203, 0.45);
 }
-.summary-strip {
-  display: flex;
-  gap: 20px;
-  flex-wrap: wrap;
+
+.geely-msg-err {
+  background: #fdf2f4;
+  color: #a9324d;
+  border: 1px solid rgba(224, 120, 148, 0.4);
 }
-.stat-item {
+
+.geely-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(100px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.geely-stat {
+  background: #fff9fc;
+  border: 1px solid rgba(235, 207, 221, 0.72);
+  border-radius: 12px;
+  padding: 9px 13px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.stat-label {
-  font-size: 12px;
-  color: var(--text-muted, #64748b);
+
+.geely-stat-label {
+  font-size: 11.5px;
+  color: var(--muted, #7d6272);
 }
-.stat-item strong {
+
+.geely-stat-val {
   font-size: 18px;
+  font-weight: 700;
+  color: var(--ink, #4a3140);
 }
-.stat-item strong.ok {
-  color: #15803d;
+
+.geely-stat-val.accent {
+  color: #d04e85;
 }
-.stat-item strong.bad {
-  color: #dc2626;
+
+.geely-stat-val.mint {
+  color: #218852;
 }
-.stat-item strong.warn {
-  color: #b45309;
+
+.geely-stat-val.rose {
+  color: #c23b5c;
 }
-.table-wrap {
-  overflow: auto;
-  max-height: 520px;
-  border: 1px solid var(--border-subtle, #e2e8f0);
-  border-radius: 10px;
+
+.geely-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
 }
-.data-table {
+
+.geely-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.geely-tab {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 204, 214, 0.8);
+  background: #fff;
+  color: #6a5160;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.geely-tab.active {
+  background: linear-gradient(135deg, #ff7eb3, #ff9a9e);
+  color: #fff;
+  border-color: transparent;
+}
+
+.geely-table-wrap {
+  overflow-x: auto;
+  border: 1px solid rgba(235, 207, 221, 0.75);
+  border-radius: 12px;
+}
+
+.geely-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 12.5px;
 }
-.data-table th,
-.data-table td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border-subtle, #e2e8f0);
+
+.geely-table th {
+  background: #fff6fa;
+  color: #6b4c5d;
+  font-weight: 600;
   text-align: left;
+  padding: 9px 11px;
+  border-bottom: 1px solid rgba(235, 207, 221, 0.8);
   white-space: nowrap;
 }
-.data-table th {
-  position: sticky;
-  top: 0;
-  background: var(--surface-subtle, #f8fafc);
-  z-index: 1;
+
+.geely-table td {
+  padding: 8px 11px;
+  border-bottom: 1px solid rgba(242, 224, 233, 0.65);
+  color: var(--ink, #4a3140);
+  vertical-align: middle;
 }
-.row-skip {
-  opacity: 0.65;
-  background: #f8fafc;
+
+.geely-table tr:last-child td {
+  border-bottom: none;
 }
-.row-exists {
-  background: #fef2f2;
+
+.geely-table tr.row-skip td {
+  opacity: 0.6;
+  background: #fffafc;
 }
+
+.geely-table tr.row-exists td {
+  background: #fff5f7;
+}
+
+.geely-empty {
+  text-align: center;
+  padding: 26px 12px !important;
+  color: var(--muted, #8a6e7d);
+}
+
 .col-wide {
-  max-width: 260px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
+
 .col-mid {
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
+
+.geely-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tone-mint {
+  background: #eefaf2;
+  color: #1f7a44;
+}
+
+.tone-amber {
+  background: #fff7ea;
+  color: #9b5d16;
+}
+
+.tone-rose {
+  background: #fdf2f4;
+  color: #a63452;
+}
+
+.tone-pink {
+  background: #fff0f6;
+  color: #c24278;
+}
+
+.tone-lavender {
+  background: #f5f1ff;
+  color: #6b54a8;
+}
+
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.flag-pill {
-  display: inline-block;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 600;
-}
-.flag-pill.ok {
-  background: #dcfce7;
-  color: #166534;
-}
-.flag-pill.bad {
-  background: #fee2e2;
-  color: #b91c1c;
-}
-.flag-pill.neutral {
-  background: #f1f5f9;
-  color: #475569;
-}
-.exmail-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--surface-subtle, #f8fafc);
-  border: 1px solid var(--border-subtle, #e2e8f0);
-}
-.exmail-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.field-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-.compact-select,
-.compact-input {
-  border: 1px solid var(--border-subtle, #cbd5e1);
-  border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 12px;
-  min-height: 28px;
-  background: #fff;
-}
-.case-input {
-  flex: 1;
-  min-width: 240px;
-  border: 1px solid var(--border-subtle, #cbd5e1);
-  border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.upload-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-.upload-pill {
-  font-size: 12px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: #dcfce7;
-  color: #166534;
-}
-.pill-on {
-  background: #dcfce7 !important;
-  color: #166534;
-}
-.pill-off {
-  background: #fee2e2 !important;
-  color: #b91c1c;
 }
 </style>
