@@ -273,4 +273,79 @@ describe('workspace session resilience during slow queries', () => {
     expect(host.connection.context.deptFullName).toBe('世纪恒程(恒程创新), 流程管理中心, 国际流程部, 国际欧亚区域')
     expect(host.connection.context.roleNames).toEqual(['流程人员', '付款INVOICE'])
   })
+
+  it('reuses freshly authenticated bound session on load without duplicate CheckSession, while refreshSession still forces a live check', async () => {
+    let checkCalls = 0
+    const host = createHost(async (_tabId, message) => {
+      if (message.type === MessageType.CheckSession) {
+        checkCalls += 1
+        return {
+          type: MessageType.SessionResult,
+          payload: {
+            ok: true,
+            data: {
+              status: 'authenticated',
+              userId: OPERATOR_A,
+              displayName: '张三',
+              checkedAt: new Date().toISOString()
+            }
+          }
+        }
+      }
+      throw new Error(`unexpected ${message.type}`)
+    })
+
+    // Initial bound session in createHost has an old checkedAt ('2026-11-26T02:29:00.000Z'), so first load checks live.
+    await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'load' } }, host)
+    expect(checkCalls).toBe(1)
+
+    // Subsequent load within 15s reuses the freshly verified session without re-querying CheckSession.
+    await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'load' } }, host)
+    expect(checkCalls).toBe(1)
+
+    // Explicit refreshSession always forces a live CheckSession.
+    await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'refreshSession' } }, host)
+    expect(checkCalls).toBe(2)
+  })
+
+  it('probes multiple unbound EASY tabs concurrently in ensureEasySession', async () => {
+    const started: number[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+
+    const host = createHost(async (tabId, message) => {
+      if (message.type === MessageType.CheckSession) {
+        started.push(tabId)
+        if (tabId === 101) await firstGate
+        return {
+          type: MessageType.SessionResult,
+          payload: {
+            ok: true,
+            data: {
+              status: 'authenticated',
+              userId: OPERATOR_A,
+              displayName: '张三',
+              checkedAt: new Date().toISOString()
+            }
+          }
+        }
+      }
+      throw new Error(`unexpected ${message.type}`)
+    })
+    host.connection.detach(TAB_ID)
+    host.queryTabs = () => Promise.resolve([
+      { id: 101, url: `${EASY_ORIGIN}/a.aspx`, title: 'EASY A' },
+      { id: 102, url: `${EASY_ORIGIN}/b.aspx`, title: 'EASY B' }
+    ])
+
+    const pending = handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'load' } }, host)
+    await vi.waitFor(() => expect(started).toEqual([101, 102]))
+    releaseFirst()
+    await pending
+
+    expect(host.connection.context.sessionStatus).toBe('authenticated')
+    expect(host.connection.context.easyTabId).toBe(101)
+  })
 })

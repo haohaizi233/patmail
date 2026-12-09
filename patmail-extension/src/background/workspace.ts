@@ -711,7 +711,7 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
     })
   }
   if (action.action === 'listTabs' || action.action === 'load' || action.action === 'refreshSession') {
-    const tabs = await ensureEasySession(host)
+    const tabs = await ensureEasySession(host, { force: action.action === 'refreshSession' })
     const account = await readAccount(host)
     if (!account) return staleResult(host)
     const connected = host.connection.context.sessionStatus === 'authenticated'
@@ -1173,21 +1173,23 @@ function stillUnbound(host: WorkspaceHost, version: number): boolean {
 }
 
 const SESSION_READ_MS = 35_000
+const PROBE_SESSION_READ_MS = 8_000
+const SESSION_FRESH_MS = 15_000
 const sessionReads=new WeakMap<WorkspaceHost,Map<string,Promise<unknown>>>()
-function readTabSession(host:WorkspaceHost,tabId:number):Promise<unknown>{
+function readTabSession(host:WorkspaceHost,tabId:number,timeoutMs=SESSION_READ_MS):Promise<unknown>{
   let reads=sessionReads.get(host)
   if(!reads){reads=new Map();sessionReads.set(host,reads)}
   const key=`${tabId}:${host.connection.context.connectionVersion}`
   const pending=reads.get(key)
   if(pending)return pending
-  const work=readTabSessionOnce(host,tabId).finally(()=>reads.delete(key))
+  const work=readTabSessionOnce(host,tabId,timeoutMs).finally(()=>reads.delete(key))
   reads.set(key,work);return work
 }
 
 /** 内容脚本没回话时不能一直等，否则后面的登录检测全部排在这一次后面。 */
-function readTabSessionOnce(host: WorkspaceHost, tabId: number): Promise<unknown> {
+function readTabSessionOnce(host: WorkspaceHost, tabId: number, timeoutMs = SESSION_READ_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('登录检测超时。')), SESSION_READ_MS)
+    const timer = setTimeout(() => reject(new Error('登录检测超时。')), timeoutMs)
     host.sendToTab(tabId, { type: MessageType.CheckSession }).then(
       value => { clearTimeout(timer); resolve(value) },
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- 存量豁免：保留原始 rejection reason（AbortSignal/DOMException）
@@ -1236,9 +1238,9 @@ function holdForeignLogin(host: WorkspaceHost, tabId: number, userId: string, di
   return true
 }
 
-async function observeTab(host: WorkspaceHost, tabId: number): Promise<SessionObservation | null> {
+async function observeTab(host: WorkspaceHost, tabId: number, timeoutMs = SESSION_READ_MS): Promise<SessionObservation | null> {
   try {
-    const response = await readTabSession(host, tabId)
+    const response = await readTabSession(host, tabId, timeoutMs)
     if (!isMessage(response) || response.type !== MessageType.SessionResult) {
       return { ok: false, message: '无法读取该标签页的登录状态。' }
     }
@@ -1272,9 +1274,21 @@ async function modeTabs(host: WorkspaceHost): Promise<EasyTabCandidate[]> {
   return tabs.filter(tab => originMatchesMode(tab.origin))
 }
 
+function isBoundSessionFresh(host: WorkspaceHost, tabs: readonly EasyTabCandidate[]): boolean {
+  const ctx = host.connection.context
+  if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) return false
+  if (!tabs.some(tab => tab.id === ctx.easyTabId)) return false
+  if (!isConfirmedOperator(ctx.operatorId)) return false
+  const checkedMs = Date.parse(ctx.lastCheckedAt)
+  if (!Number.isFinite(checkedMs)) return false
+  const age = Date.now() - checkedMs
+  return age >= 0 && age < SESSION_FRESH_MS
+}
+
 /** 工作台打开时跟随已经登录的 EASY 标签页。多个不同账号时不代为选择。 */
-async function ensureEasySession(host: WorkspaceHost): Promise<EasyTabCandidate[]> {
+async function ensureEasySession(host: WorkspaceHost, options?: { force?: boolean }): Promise<EasyTabCandidate[]> {
   const tabs = await modeTabs(host)
+  if (!options?.force && isBoundSessionFresh(host, tabs)) return tabs
   const boundId = host.connection.context.easyTabId
   if (boundId != null) {
     if (tabs.some(tab => tab.id === boundId)) {
@@ -1289,13 +1303,13 @@ async function ensureEasySession(host: WorkspaceHost): Promise<EasyTabCandidate[
     }
   }
   const version = host.connection.context.connectionVersion
-  const seen: { tab: EasyTabCandidate; observation: SessionObservation }[] = []
-  for (const tab of tabs) {
-    if (!stillUnbound(host, version)) return modeTabs(host)
-    const observation = await observeTab(host, tab.id)
-    if (!stillUnbound(host, version)) return modeTabs(host)
-    if (observation) seen.push({ tab, observation })
-  }
+  const results = await Promise.all(
+    tabs.map(async tab => ({ tab, observation: await observeTab(host, tab.id, PROBE_SESSION_READ_MS) }))
+  )
+  if (!stillUnbound(host, version)) return modeTabs(host)
+  const seen = results.filter(
+    (item): item is { tab: EasyTabCandidate; observation: SessionObservation } => item.observation !== null
+  )
   const loggedIn = seen.filter(item => item.observation.ok && item.observation.status === 'authenticated' && item.observation.userId && isConfirmedOperator(item.observation.userId))
   const operators = new Set(loggedIn.map(item => item.observation.userId))
   if (operators.size === 1 && loggedIn[0]) {
