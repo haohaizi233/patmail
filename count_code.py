@@ -24,6 +24,9 @@ REPORT_ICON_CANDIDATES = (
     "public/icons/icon32.png",
     "public/icons/icon48.png",
     "public/icons/icon16.png",
+    "patmail-extension/public/icons/icon32.png",
+    "patmail-extension/public/icons/icon48.png",
+    "patmail-extension/public/icons/icon16.png",
 )
 REPORT_BG_CANDIDATES = (
     "public/assets/background/report-bg.jpg",
@@ -62,12 +65,15 @@ EXCLUDE_DIRS = {
     "HAR",
     "DOM",
     "UI",
+    "_diag",
 }
 
 # 构建输出与日志目录只在源码树（src / tests / scripts）之外排除，
 # 避免误跳过 tests/unit/build/ 等真实业务或测试子目录。
 OUTPUT_ONLY_EXCLUDE_DIRS = {
     "dist",
+    "dist-chrome108",
+    "delivery",
     "build",
     "target",
     "out",
@@ -364,12 +370,20 @@ MODULE_BUCKETS = (
     "src/settings",
     "src/recovery",
     "src/browser-download",
+    "src/case-contact",
+    "src/popup",
+    "src/rules",
+    "src/schema",
+    "src/services",
+    "src/storage",
     "src/utils",
     "src/other",
+    "desktop-manager",
     "scripts",
     "tests",
     "ci",
     "docs",
+    "public",
     "root",
     "other",
 )
@@ -379,6 +393,10 @@ TEST_SUITE_ROOTS = (
     "integration",
     "regression",
     "e2e",
+    "architecture",
+    "workflow",
+    "windows",
+    "desktop",
     "factories",
     "fixtures",
     "helpers",
@@ -521,7 +539,7 @@ def should_skip_dir(path: Path, root: Path | None = None) -> bool:
     # docs/js 为原站参考脚本归档，docs/governance 为生成的文档治理清单，不计入业务源码
     if name in {"js", "governance"} and path.parent.name == "docs":
         return True
-    if name in OUTPUT_ONLY_EXCLUDE_DIRS:
+    if name in OUTPUT_ONLY_EXCLUDE_DIRS or name.startswith("dist-"):
         if root is not None:
             try:
                 ancestors = path.relative_to(root).parts[:-1]
@@ -766,10 +784,19 @@ def _strip_workspace_prefix(parts: list[str]) -> list[str]:
 
 
 def classify_module(rel_path: str | Path) -> str:
-    """按 PatMail 仓库核心业务域归类，兼容根目录与 patmail-extension 子目录。"""
+    """按 PatMail 仓库核心业务域归类，兼容根目录、patmail-extension 与 patmail-desktop-manager。"""
     raw_parts = [part for part in normalize_rel_path(rel_path).split("/") if part]
     if not raw_parts:
         return "other"
+    if raw_parts[0] == "patmail-desktop-manager":
+        sub = raw_parts[1:]
+        if sub and sub[0] in TEST_DIR_NAMES:
+            return "tests"
+        if sub and sub[0] in {"ci", ".github"}:
+            return "ci"
+        if sub and sub[0] == "docs":
+            return "docs"
+        return "desktop-manager"
     parts = _strip_workspace_prefix(raw_parts)
     top = parts[0]
 
@@ -785,6 +812,8 @@ def classify_module(rel_path: str | Path) -> str:
         return "ci"
     if top in {"docs", "API"}:
         return "docs"
+    if top == "public":
+        return "public"
     if top in {"scripts", "tests"}:
         return top
     if len(parts) == 1:
@@ -797,6 +826,13 @@ def classify_test_suite(rel_path: str | Path, *, is_test: bool) -> str:
     if not is_test:
         return ""
     raw_parts = [part for part in normalize_rel_path(rel_path).split("/") if part]
+    if not raw_parts:
+        return "other"
+    if raw_parts[0] == "patmail-desktop-manager":
+        sub = raw_parts[1:]
+        if len(sub) >= 2 and sub[0] in TEST_DIR_NAMES and sub[1] in TEST_SUITE_ROOTS:
+            return sub[1]
+        return "desktop"
     parts = _strip_workspace_prefix(raw_parts)
     if not parts:
         return "other"

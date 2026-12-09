@@ -8,7 +8,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from count_code import evaluate_gates, main, normalize_repository_url, save_report_json, scan_project
+from count_code import (
+    classify_module,
+    classify_test_suite,
+    evaluate_gates,
+    main,
+    normalize_repository_url,
+    save_report_json,
+    scan_project,
+)
 
 
 class ProductionFileGateTest(unittest.TestCase):
@@ -89,3 +97,40 @@ class ReportOutputTest(unittest.TestCase):
                 source.write_text("export {}\n", encoding="utf-8")
             result = scan_project(root, analyze_complexity=False)
             self.assertEqual(list(result["by_module"]), ["src/application", "src/infrastructure"])
+
+    def test_excludes_dist_variants_delivery_and_diag_while_keeping_test_build_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for ignored in (
+                root / "patmail-extension" / "dist-chrome108" / "chunk.js",
+                root / "patmail-extension" / "dist-firefox" / "app.js",
+                root / "patmail-extension" / "delivery" / "bundle.js",
+                root / "_diag" / "ssh_run.py",
+            ):
+                ignored.parent.mkdir(parents=True, exist_ok=True)
+                ignored.write_text("console.log(1)\n", encoding="utf-8")
+
+            kept_test = root / "patmail-extension" / "tests" / "unit" / "build" / "verify.test.ts"
+            kept_test.parent.mkdir(parents=True, exist_ok=True)
+            kept_test.write_text("it('ok', () => {})\n", encoding="utf-8")
+
+            result = scan_project(root, analyze_complexity=False)
+            self.assertEqual(result["code_files"], 1)
+            self.assertEqual(result["totals"]["prod"]["files"], 0)
+            self.assertEqual(result["totals"]["test"]["files"], 1)
+
+    def test_classifies_desktop_manager_new_src_modules_and_test_suites(self):
+        self.assertEqual(classify_module("patmail-desktop-manager/src/daemon.py"), "desktop-manager")
+        self.assertEqual(classify_module("patmail-desktop-manager/native_host/host.py"), "desktop-manager")
+        self.assertEqual(classify_module("patmail-desktop-manager/.github/workflows/ci.yml"), "ci")
+        self.assertEqual(classify_module("patmail-desktop-manager/tests/test_bridge.py"), "tests")
+        self.assertEqual(classify_module("patmail-extension/public/background.js"), "public")
+
+        for bucket in ("schema", "case-contact", "popup", "services", "storage", "rules"):
+            self.assertEqual(classify_module(f"patmail-extension/src/{bucket}/index.ts"), f"src/{bucket}")
+
+        self.assertEqual(classify_test_suite("patmail-desktop-manager/tests/test_bridge.py", is_test=True), "desktop")
+        self.assertEqual(classify_test_suite("patmail-desktop-manager/tests/windows/ps.ps1", is_test=True), "windows")
+        self.assertEqual(classify_test_suite("patmail-extension/tests/architecture/deps.test.ts", is_test=True), "architecture")
+        self.assertEqual(classify_test_suite("patmail-extension/tests/workflow/drag.ts", is_test=True), "workflow")
+        self.assertEqual(classify_test_suite("patmail-extension/tests/windows/smoke.ps1", is_test=True), "windows")
