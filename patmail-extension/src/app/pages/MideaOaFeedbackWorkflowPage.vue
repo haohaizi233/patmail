@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { downloadXlsxSheets, readXlsxRows } from '../../customer/xlsx-table'
+import { createRecoveryClient } from '../../recovery/client'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
@@ -25,6 +26,11 @@ import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
+import {
+  mideaDeskScope,
+  parseMideaDeskSnapshot,
+  type MideaDeskSnapshot,
+} from '../../workflow/midea-oa-recovery'
 import {
   autoLoginMideaIpms,
   checkMideaIpmsSession,
@@ -51,6 +57,8 @@ defineEmits<{
 const PROGRESS_STORAGE_KEY = 'patmail.mideaOaFeedback.progress.v1'
 const AUTH_CONFIG_STORAGE_KEY = 'patmail.mideaOaFeedback.authConfig.v1'
 const bridge: MessageBridge = createWorkflowBridge('midea-oa-feedback')
+const recovery = createRecoveryClient()
+let deskRestoredScope: string | null = null
 const { connection } = useWorkspace()
 const { open: writeSwitchOpen } = useWriteSwitch()
 
@@ -277,8 +285,72 @@ function saveProgress(): void {
 function clearProgress(): void {
   doneSet.value = new Set()
   saveProgress()
+  void recovery.forget('workflow-desk', mideaDeskScope(currentAccount.value)).catch(() => undefined)
   statusMessage.value = '已清除本地断点记录。'
 }
+
+async function persistDeskSnapshot(): Promise<void> {
+  try {
+    const snapshot: MideaDeskSnapshot = {
+      version: 1,
+      savedAt: Date.now(),
+      startDate: startDate.value,
+      endDate: endDate.value,
+      managementIdsText: managementIdsText.value,
+      skippedWoIds: skippedWoIds.value,
+      ipmsTaskMap: ipmsTaskMap.value,
+      pendingCases: pendingCases.value,
+      selectedIds: Array.from(selectedIds.value),
+      receipts: receipts.value,
+      doneIds: Array.from(doneSet.value),
+      statusMessage: statusMessage.value,
+    }
+    const scope = mideaDeskScope(currentAccount.value)
+    await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
+    deskRestoredScope = scope
+  } catch {
+    // WAL persistence should never break UI operations
+  }
+}
+
+async function restoreDeskSnapshot(): Promise<boolean> {
+  const scope = mideaDeskScope(currentAccount.value)
+  if (deskRestoredScope === scope) return false
+  try {
+    const raw = await recovery.get('workflow-desk', scope)
+    const snapshot = parseMideaDeskSnapshot(raw)
+    if (!snapshot || (snapshot.pendingCases.length === 0 && !snapshot.managementIdsText.trim())) {
+      return false
+    }
+    if (busyAction.value !== '') return false
+    if (snapshot.startDate) startDate.value = snapshot.startDate
+    if (snapshot.endDate) endDate.value = snapshot.endDate
+    managementIdsText.value = snapshot.managementIdsText
+    skippedWoIds.value = snapshot.skippedWoIds
+    ipmsTaskMap.value = snapshot.ipmsTaskMap
+    pendingCases.value = snapshot.pendingCases
+    selectedIds.value = new Set(snapshot.selectedIds)
+    receipts.value = snapshot.receipts
+    if (snapshot.doneIds.length > 0) {
+      doneSet.value = new Set([...doneSet.value, ...snapshot.doneIds])
+    }
+    statusMessage.value = snapshot.statusMessage
+      ? snapshot.statusMessage.includes('（已从本地 WAL 恢复缓存）')
+        ? snapshot.statusMessage
+        : `${snapshot.statusMessage}（已从本地 WAL 恢复缓存）`
+      : `已从本地 WAL 恢复 ${snapshot.pendingCases.length} 条美的待反馈记录`
+    deskRestoredScope = scope
+    return true
+  } catch {
+    return false
+  }
+}
+
+watch(currentAccount, next => {
+  if (next && pendingCases.value.length === 0 && !managementIdsText.value.trim() && busyAction.value === '') {
+    void restoreDeskSnapshot()
+  }
+})
 
 async function loadAuthConfig(): Promise<void> {
   try {
@@ -475,6 +547,9 @@ async function extractFromIpms(triggerExcelExport: boolean): Promise<boolean> {
     return true
   } finally {
     busyAction.value = ''
+    if (!disposed && (managementIdsText.value.trim() || pendingCases.value.length > 0)) {
+      void persistDeskSnapshot()
+    }
   }
 }
 
@@ -577,6 +652,9 @@ async function searchEasyReceipts(): Promise<void> {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
     busyAction.value = ''
+    if (!disposed && pendingCases.value.length > 0) {
+      void persistDeskSnapshot()
+    }
   }
 }
 
@@ -748,6 +826,9 @@ async function runBatchSubmit(): Promise<void> {
         failed += 1
       }
       submitDoneCount.value += 1
+      if (submitDoneCount.value % 5 === 0) {
+        await persistDeskSnapshot()
+      }
     }
     const summaryMsg = stopRequested
       ? `已停止美的反馈：成功 ${success} 件，失败 ${failed} 件。`
@@ -757,6 +838,9 @@ async function runBatchSubmit(): Promise<void> {
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
+    if (pendingCases.value.length > 0) {
+      await persistDeskSnapshot()
+    }
     currentCaseLabel.value = ''
     busyAction.value = ''
   }
@@ -772,6 +856,7 @@ function exportReport(): void {
 
 onMounted(async () => {
   loadProgress()
+  await restoreDeskSnapshot()
   await loadAuthConfig()
   await detectSession()
 })

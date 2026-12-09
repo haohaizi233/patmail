@@ -12,10 +12,10 @@ import {
 } from '../../api/qihu360-ipms-client'
 import {
   bytesToBase64,
-  execute360TaskInTab,
   type Qihu360ExecResult,
 } from '../../api/qihu360-ipms-executor'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
+import { createRecoveryClient } from '../../recovery/client'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
@@ -23,6 +23,12 @@ import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
 import { runPagedFetch, type PageFetchResult } from '../page-pool'
 import { createWorkflowBridge } from '../services/full-page-bridge'
+import { execute360TaskViaWal } from '../services/qihu360-automation-client'
+import {
+  parseQihu360DeskSnapshot,
+  qihu360DeskScope,
+  type Qihu360DeskSnapshot,
+} from '../../workflow/qihu360-recovery'
 import {
   extract360TaskFieldsFromPdfText,
   extractPdfTextFromBytes,
@@ -86,7 +92,7 @@ const fileStatus = ref<string>(QIHU360_DEFAULT_QUERY.fileStatus)
 const updateStart = ref<string>(default360UpdateStart())
 const updateEnd = ref<string>(todayDate())
 const timeoutMs = ref<FileSearchTimeoutMs>(300_000)
-const dryRun = ref<boolean>(true)
+const dryRun = ref<boolean>(false)
 
 const statusOptions = QIHU360_STATUS_OPTIONS.map(o => ({ value: o.value, label: o.label }))
 const timeoutOptions = FILE_SEARCH_TIMEOUT_MS.map(ms => ({
@@ -200,8 +206,76 @@ watch([customerName, fileStatus, updateStart, updateEnd, timeoutMs], () => {
   }
 })
 
+const recovery = createRecoveryClient()
+let deskRestoredScope: string | null = null
+const restoredPlanOverride = ref<ReturnType<typeof classify360Files> | null>(null)
+
+async function persistDeskSnapshot(): Promise<void> {
+  try {
+    const snapshot: Qihu360DeskSnapshot = {
+      version: 1,
+      savedAt: Date.now(),
+      queryParams: {
+        startDate: updateStart.value,
+        endDate: updateEnd.value,
+        customerName: customerName.value,
+        selectedStatuses: [fileStatus.value],
+      },
+      plan: plan.value,
+      ipmsMatches: Object.fromEntries(ipmsMatches.value),
+      doneFileIds: Array.from(doneFileIds.value),
+      execStates: Object.fromEntries(execStateMap.value),
+      statusMessage: statusMessage.value,
+    }
+    const scope = qihu360DeskScope(currentAccount.value)
+    await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
+    deskRestoredScope = scope
+  } catch {
+    // WAL persistence should never break UI operations
+  }
+}
+
+async function restoreDeskSnapshot(): Promise<boolean> {
+  const scope = qihu360DeskScope(currentAccount.value)
+  if (deskRestoredScope === scope) return false
+  try {
+    const raw = await recovery.get('workflow-desk', scope)
+    const snapshot = parseQihu360DeskSnapshot(raw)
+    if (!snapshot || snapshot.plan.tasks.length === 0) return false
+    if (running.value || probingIpms.value || executing.value || parsingPdfs.value) return false
+    if (snapshot.queryParams.startDate) updateStart.value = snapshot.queryParams.startDate
+    if (snapshot.queryParams.endDate) updateEnd.value = snapshot.queryParams.endDate
+    if (snapshot.queryParams.customerName) customerName.value = snapshot.queryParams.customerName
+    if (snapshot.queryParams.selectedStatuses[0]) fileStatus.value = snapshot.queryParams.selectedStatuses[0]
+    restoredPlanOverride.value = snapshot.plan
+    ipmsMatches.value = new Map(Object.entries(snapshot.ipmsMatches))
+    doneFileIds.value = new Set(snapshot.doneFileIds)
+    execStateMap.value = new Map(Object.entries(snapshot.execStates))
+    statusMessage.value = snapshot.statusMessage
+      ? snapshot.statusMessage.includes('（已从本地 WAL 恢复缓存）')
+        ? snapshot.statusMessage
+        : `${snapshot.statusMessage}（已从本地 WAL 恢复缓存）`
+      : `已从本地 WAL 恢复 ${snapshot.plan.tasks.length} 条转交任务`
+    deskRestoredScope = scope
+    return true
+  } catch {
+    return false
+  }
+}
+
+watch(currentAccount, next => {
+  if (next && plan.value.tasks.length === 0 && !running.value && !probingIpms.value && !executing.value) {
+    void restoreDeskSnapshot()
+  }
+})
+
+watch(rawFiles, rows => {
+  if (rows.length > 0) restoredPlanOverride.value = null
+})
+
 onMounted(() => {
   loadSavedParams()
+  void restoreDeskSnapshot()
 })
 
 onBeforeUnmount(() => {
@@ -217,7 +291,11 @@ onBeforeUnmount(() => {
   execController = null
 })
 
-const plan = computed(() => classify360Files(rawFiles.value))
+const plan = computed(() =>
+  rawFiles.value.length > 0 || !restoredPlanOverride.value
+    ? classify360Files(rawFiles.value)
+    : restoredPlanOverride.value
+)
 
 const matchedCount = computed(() => {
   let count = 0
@@ -551,6 +629,9 @@ async function startFetch(): Promise<void> {
     if (!disposed && token === runToken) {
       running.value = false
       activeController = null
+      if (plan.value.tasks.length > 0) {
+        void persistDeskSnapshot()
+      }
     }
   }
 }
@@ -625,6 +706,9 @@ async function startIpmsLookup(): Promise<void> {
     if (!disposed && token === ipmsToken) {
       probingIpms.value = false
       ipmsController = null
+      if (plan.value.tasks.length > 0) {
+        void persistDeskSnapshot()
+      }
     }
   }
 }
@@ -760,7 +844,9 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
         continue
       }
 
-      if (!dryRun.value && task.fileStatus && task.fileStatus !== 'UN') {
+      const normalizedFileStatus = task.fileStatus.trim().toUpperCase()
+      const isUnprocessedFile = !normalizedFileStatus || normalizedFileStatus === 'UN' || normalizedFileStatus.includes('未处理')
+      if (!dryRun.value && !isUnprocessedFile) {
         nextExec.set(task.taskKey, {
           status: 'skipped',
           message: `官文状态为 ${task.fileStatus}，原业务只处理未处理(UN)的官文，正式提交已拒绝`,
@@ -817,7 +903,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
             ? `第${numberToChineseRound(effectiveRound)}次审查意见通知书`
             : task.targetNoticeType
 
-        const res = await execute360TaskInTab({
+        const res = await execute360TaskViaWal(task.fileId || task.taskKey, {
           branch: task.branch,
           managerNo: task.customerVolume,
           workClass: effectiveWorkClass,
@@ -829,7 +915,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
           pdfBase64: bytesToBase64(pdf.bytes),
           pdfFileName: pdf.fileName,
           dryRun: dryRun.value,
-        }, controller.signal)
+        })
 
         const afterExec = new Map(execStateMap.value)
         afterExec.set(task.taskKey, res)
@@ -856,6 +942,9 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
       }
 
       execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
+      if (execProgress.value.done % 5 === 0) {
+        await persistDeskSnapshot()
+      }
     }
 
     if (!disposed && token === execToken && !controller.signal.aborted) {
@@ -863,6 +952,9 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
     }
   } finally {
     if (!disposed && token === execToken) {
+      if (plan.value.tasks.length > 0) {
+        await persistDeskSnapshot()
+      }
       executing.value = false
       execController = null
     }
@@ -882,6 +974,7 @@ function stopExecution(): void {
 function clearDoneLedger(): void {
   doneFileIds.value = new Set()
   saveDoneFileIds()
+  void recovery.forget('workflow-desk', qihu360DeskScope(currentAccount.value)).catch(() => undefined)
   statusMessage.value = '已清空本地防重台账。'
 }
 
@@ -1243,7 +1336,11 @@ function exportWorkbook(): void {
                       'pill-amber': execStateMap.get(task.taskKey)?.status === 'skipped',
                       'pill-rose': execStateMap.get(task.taskKey)?.status === 'error',
                     }"
-                    :title="execStateMap.get(task.taskKey)?.message"
+                    :title="
+                      execStateMap.get(task.taskKey)?.steps?.length
+                        ? `${execStateMap.get(task.taskKey)?.message}\n步骤：${execStateMap.get(task.taskKey)?.steps.join(' → ')}`
+                        : execStateMap.get(task.taskKey)?.message
+                    "
                   >
                     {{
                       execStateMap.get(task.taskKey)?.status === 'success'
