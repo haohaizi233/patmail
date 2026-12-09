@@ -22,11 +22,15 @@ const emit = defineEmits<{
   cancel: []
 }>()
 
-const draft = ref<WorkspaceTemplate>(structuredClone(props.modelValue))
+function cloneTemplate(tpl: WorkspaceTemplate): WorkspaceTemplate {
+  return JSON.parse(JSON.stringify(tpl)) as WorkspaceTemplate
+}
+
+const draft = ref<WorkspaceTemplate>(cloneTemplate(props.modelValue))
 watch(
   () => props.modelValue,
   next => {
-    draft.value = structuredClone(next)
+    draft.value = cloneTemplate(next)
   },
   { deep: true }
 )
@@ -200,7 +204,7 @@ function titleOf(id: string): string {
 
       <div class="workflow-actions">
         <button type="button" class="workflow-button" @click="emit('cancel')">返回列表</button>
-        <button v-if="!readonly" type="button" class="workflow-button workflow-button-primary" :disabled="!draft.name.trim()" @click="emit('save', draft)">保存模板</button>
+        <button v-if="!readonly" type="button" class="workflow-button workflow-button-primary" :disabled="!draft.name.trim()" @click="emit('save', cloneTemplate(draft))">保存模板</button>
       </div>
     </div>
 

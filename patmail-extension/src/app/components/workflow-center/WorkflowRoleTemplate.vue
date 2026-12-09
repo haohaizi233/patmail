@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { useWorkspaceTemplates } from '../../composables/useWorkspaceTemplates'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import type { WorkflowRegistry } from '../../../workflow/registry/types'
 import { buildTemplateApplyPatch, previewTemplateApply, templateLayoutFromPreferences } from '../../../workflow/templates/apply'
+import {
+  inferRoleFromProfile,
+  type QuickMatchRole,
+  type UserOrgProfile,
+} from '../../../workflow/templates/role-inference'
 import {
   commitTemplateImportBatch,
   parseTemplateImportJson,
@@ -29,13 +34,15 @@ const props = defineProps<{
   customers: readonly { id: string; name: string }[]
   preferences?: UserWorkspacePreferences
   scope?: string
+  profile?: UserOrgProfile
 }>()
-const emit = defineEmits<{ apply: [patch: PreferencePatch] }>()
+const emit = defineEmits<{ apply: [patch: PreferencePatch]; refreshProfile: [] }>()
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const tab = ref<'quick' | 'library' | 'editor' | 'import' | 'apply'>('quick')
-const role = ref('国内流程专员')
+const role = ref<QuickMatchRole>('国内流程专员')
 const customer = ref('')
+const detectedMatch = computed(() => inferRoleFromProfile(props.profile))
 const searchQuery = ref('')
 const sourceFilter = ref<'all' | 'system' | 'custom' | 'imported'>('all')
 const editingTemplate = ref<WorkspaceTemplate | null>(null)
@@ -116,6 +123,12 @@ function applyQuick(): void {
   dialog.value?.close()
 }
 
+function applyDetectedMatch(): void {
+  role.value = detectedMatch.value.role
+  customer.value = detectedMatch.value.customerId ?? ''
+  applyQuick()
+}
+
 function createTemplate(fromCurrent: boolean): void {
   const now = new Date().toISOString()
   const layout = fromCurrent && props.preferences
@@ -143,10 +156,14 @@ function createTemplate(fromCurrent: boolean): void {
   tab.value = 'editor'
 }
 
+function cloneTemplate(tpl: WorkspaceTemplate): WorkspaceTemplate {
+  return JSON.parse(JSON.stringify(tpl)) as WorkspaceTemplate
+}
+
 function duplicateTemplate(tpl: WorkspaceTemplate): void {
   const now = new Date().toISOString()
   editingTemplate.value = {
-    ...structuredClone(tpl),
+    ...cloneTemplate(tpl),
     id: `tpl-copy-${Date.now()}`,
     name: `${tpl.name}（副本）`,
     source: 'custom',
@@ -167,10 +184,10 @@ async function saveEditedTemplate(tpl: WorkspaceTemplate): Promise<void> {
 
 async function updateTemplateFromCurrent(tpl: WorkspaceTemplate): Promise<void> {
   if (!props.preferences || tpl.readonly) return
-  await templatesState.saveTemplate({
+  await templatesState.saveTemplate(cloneTemplate({
     ...tpl,
     layout: templateLayoutFromPreferences(props.preferences),
-  })
+  }))
   statusMessage.value = `已将当前工作台布局更新至「${tpl.name}」。`
 }
 
@@ -236,9 +253,25 @@ function confirmApply(): void {
   dialog.value?.close()
 }
 
+watch(detectedMatch, next => {
+  if (!dialog.value?.open || next.confidence === 'fallback') return
+  role.value = next.role
+  customer.value = next.customerId ?? ''
+})
+
 defineExpose({
   open: () => {
     statusMessage.value = ''
+    tab.value = 'quick'
+    editingTemplate.value = null
+    applyingTemplate.value = null
+    importParse.value = null
+    if (detectedMatch.value.confidence !== 'fallback') {
+      role.value = detectedMatch.value.role
+      customer.value = detectedMatch.value.customerId ?? ''
+    } else {
+      emit('refreshProfile')
+    }
     dialog.value?.showModal()
   },
   close: () => dialog.value?.close(),
@@ -259,6 +292,32 @@ defineExpose({
     <p v-if="statusMessage" class="workflow-hint-line" role="status">{{ statusMessage }}</p>
 
     <form v-if="tab === 'quick'" @submit.prevent="applyQuick">
+      <div class="wft-preview-block">
+        <strong>智能识别：{{ detectedMatch.role }}</strong>
+        <p class="wft-meta">
+          EASY 部门：{{ props.profile?.deptFullName || props.profile?.deptName || '未获取到部门信息' }}
+        </p>
+        <p class="wft-meta">{{ detectedMatch.reason }}</p>
+        <div class="workflow-actions">
+          <button
+            v-if="detectedMatch.confidence !== 'fallback'"
+            type="button"
+            class="workflow-button workflow-button-primary"
+            :disabled="detectedMatch.role === '客户专案人员' && !detectedMatch.customerId"
+            @click="applyDetectedMatch"
+          >
+            一键应用推荐岗位（{{ detectedMatch.role }}）
+          </button>
+          <button
+            v-else
+            type="button"
+            class="workflow-button"
+            @click="emit('refreshProfile')"
+          >
+            重新读取部门信息
+          </button>
+        </div>
+      </div>
       <label class="workflow-field-stack">
         <span>岗位</span>
         <ThemeSelect v-model="role" :options="roleOptions" aria-label="岗位" />

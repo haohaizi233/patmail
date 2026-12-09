@@ -9,6 +9,7 @@ import { applyAnchorMove } from '../../../workflow/drag/anchor'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import { mergeOrder, moveInOrder } from '../../../workflow/preferences/layout'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
+import type { UserOrgProfile } from '../../../workflow/templates/role-inference'
 import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/registry/registry'
 import type { WorkflowOperationType, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSource } from '../../../workflow/registry/types'
 import WorkflowOceanIcon from '../workflow-ocean/WorkflowOceanIcon.vue'
@@ -20,10 +21,18 @@ import WorkflowViewNav from './WorkflowViewNav.vue'
 import { SORT_BARRIER_KEY, type SortParticipant } from './sort-barrier'
 import './workflow-center.css'
 
-const props = defineProps<{ registry: WorkflowRegistry; state: ReturnType<typeof useWorkflowPreferences>; active: boolean; building: boolean }>()
+const props = defineProps<{
+  registry: WorkflowRegistry
+  state: ReturnType<typeof useWorkflowPreferences>
+  active: boolean
+  building: boolean
+  profile?: UserOrgProfile
+  autoRouteNotice?: string
+}>()
 const emit = defineEmits<{
   create: []
   open: [workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' | 'copy' | 'remove']
+  refreshProfile: []
 }>()
 
 type Landing = 'workspace' | 'classic' | 'all' | 'favorites'
@@ -544,6 +553,7 @@ watch(ready, value => {
       </header>
 
       <p v-if="notice || error" class="workflow-alarm" role="alert">{{ notice || '无法读取或保存工作台偏好。' }}</p>
+      <p v-else-if="autoRouteNotice" class="workflow-hint-line" role="status">{{ autoRouteNotice }}</p>
 
       <section v-if="editing" class="workflow-panel workflow-panel-compact">
         <div class="workflow-actions">
@@ -564,7 +574,7 @@ watch(ready, value => {
         <p v-if="!sortable" class="workflow-hint-line">清除筛选并选择个人顺序后可调整排序。</p>
       </section>
 
-      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" :preferences="effective" :scope="scope" @apply="patch => change(() => patch)" />
+      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" :preferences="effective" :scope="scope" :profile="profile" @apply="patch => change(() => patch)" @refresh-profile="emit('refreshProfile')" />
 
       <div v-if="searching || category || view !== 'workspace'" class="workflow-filters workflow-panel workflow-panel-compact">
         <label v-if="searching || !category" class="workflow-inline-select">
