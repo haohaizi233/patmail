@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../src/api/dictionaries/types'
 import { workflowWriteStep } from '../../src/background/workflow-write'
+import { readXlsxSheets, xlsxBookBytes } from '../../src/customer/xlsx-table'
 import { MessageType } from '../../src/shared/message'
 import {
+  buildMismatchExportFilename,
   buildMismatchWorkbookSheets,
   evaluateMismatchRow,
   extractWenhaoFromFilename,
@@ -100,6 +102,58 @@ describe('evaluateMismatchRow & summarizeMismatchRows', () => {
     expect(sheets[0].name).toBe('货不对板排查清单')
     expect(sheets[0].rows).toHaveLength(3)
     expect(sheets[0].rows[0][0]).toBe('系统')
+  })
+
+  it('adds engineered styling/autofilter and round-trips through xlsxBookBytes', async () => {
+    const okRow = evaluateMismatchRow({
+      fileId: 'f1',
+      fileName: 'PI2026-0001_说明书.pdf',
+      caseVolume: 'PA260001CN',
+      customerVolume: 'PI2026-0001'
+    }, 'large')
+    const badRow = evaluateMismatchRow({
+      fileId: 'f2',
+      fileName: 'PA999999CN_说明书.pdf',
+      caseVolume: 'PA260002CN',
+      customerVolume: 'CUS-002'
+    }, 'sme')
+
+    const sheets = buildMismatchWorkbookSheets([okRow, badRow], true)
+    expect(sheets[0].styledHeader).toBe(true)
+    expect(sheets[0].autoFilter).toBe(true)
+    expect(sheets[0].wrapColumns).toEqual([3])
+    expect(sheets[1].highlightRows).toEqual([2])
+
+    const bytes = xlsxBookBytes(sheets)
+    const decodedXml = new TextDecoder().decode(new Uint8Array(bytes))
+    expect(decodedXml).toContain('xl/styles.xml')
+    expect(decodedXml).toContain('<autoFilter ref="A1:K3"/>')
+
+    const parsed = await readXlsxSheets(bytes)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[0].name).toBe('货不对板排查清单')
+    expect(parsed[0].rows).toHaveLength(2)
+    expect(parsed[1].name).toBe('全部筛查结果')
+    expect(parsed[1].rows).toHaveLength(3)
+  })
+
+  it('builds sanitized export filenames for online and offline modes', () => {
+    expect(buildMismatchExportFilename({
+      mode: 'online',
+      startDate: '2026-12-01',
+      endDate: '2026-12-08'
+    })).toBe('货不对板排查清单_2026-12-01_2026-12-08.xlsx')
+
+    expect(buildMismatchExportFilename({
+      mode: 'offline',
+      sourceFileName: 'Data:export/2026*12.xlsx',
+      dateStamp: '2026-12-09'
+    })).toBe('货不对板排查清单_离线_Data_export_2026_12_2026-12-09.xlsx')
+
+    expect(buildMismatchExportFilename({
+      mode: 'offline',
+      dateStamp: '2026-12-09'
+    })).toBe('货不对板排查清单_离线_2026-12-09.xlsx')
   })
 })
 

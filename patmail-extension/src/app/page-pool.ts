@@ -1,5 +1,5 @@
 /** 一页拉取的结果。session 表示登录失效：原地重试没用，等重新登录后补齐。 */
-export type PageFetchResult<Row> = { ok: true; rows: Row[] } | { ok: false; session: boolean }
+export type PageFetchResult<Row> = { ok: true; rows: Row[] } | { ok: false; session: boolean; retry?: boolean }
 
 export interface PageRunOptions<Row> {
   /** 并行几页。默认 6：浏览器对同一主机（HTTP/1.1）就 6 条连接，打满即可，和递交导出取数同一个并发数。 */
@@ -10,6 +10,8 @@ export interface PageRunOptions<Row> {
   gapMs?: number
   /** 每读回一页报一次，带这页的行，用于边拉边收。 */
   onPage?: (page: number, rows: Row[]) => void
+  /** 即将重试时报告页码和重试序号（首次请求不计入）。 */
+  onRetry?: (page: number, retry: number) => void
   /** 停止派发和重试，忽略取消后才返回的结果。 */
   signal?: AbortSignal
 }
@@ -51,8 +53,11 @@ export async function runPagedFetch<Row>(
           sessionDown = true
           break
         }
-        if (stopped()) break
-        if (round < attempts && gapMs > 0) await new Promise(resolve => setTimeout(resolve, gapMs))
+        if (got.retry === false || stopped()) break
+        if (round < attempts) {
+          options.onRetry?.(page, round)
+          if (gapMs > 0) await new Promise(resolve => setTimeout(resolve, gapMs))
+        }
       }
       if (got.ok && !options.signal?.aborted) {
         options.onPage?.(page, got.rows)

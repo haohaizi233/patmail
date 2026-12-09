@@ -5,7 +5,7 @@ import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { isEasyOrigin } from '../../api/config'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../api/dictionaries/types'
-import type { PatentFile } from '../../api/file-search-types'
+import type { FileSearchResult, PatentFile } from '../../api/file-search-types'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { tabOrigin } from '../../shared/connection'
@@ -20,6 +20,7 @@ import {
   openDualEasyLogin
 } from '../services/full-page-bridge'
 import {
+  buildMismatchExportFilename,
   buildMismatchWorkbookSheets,
   evaluateMismatchRow,
   resolveMismatchFilterIds,
@@ -28,6 +29,10 @@ import {
   type MismatchCheckRow,
   type MismatchFilterResolution
 } from '../../workflow/mismatch-check'
+import {
+  parseMismatchWorkbookBuffer,
+  type MismatchExcelImportResult
+} from '../../workflow/mismatch-excel-import'
 
 const props = withDefaults(
   defineProps<{
@@ -45,6 +50,8 @@ const STORAGE_KEY = 'patmail.mismatchCheckWorkflow.params.v1'
 const SYSTEM_MODES = ['large', 'sme'] as const
 const TOTAL_CONCURRENCY = 6
 const PAGE_SIZE = 100
+const DEFAULT_RETRY_COUNT = 3
+const retryOptions = [0, 1, 2, 3, 4, 5].map(value => ({ value, label: `${value} 次` }))
 
 const bridges: Record<CustomerMode, MessageBridge> = {
   large: createWorkflowBridge('mismatch-check', 'large'),
@@ -95,6 +102,7 @@ const selectedModes = ref<CustomerMode[]>(['large', 'sme'])
 const finishDateStart = ref(defaults.start)
 const finishDateEnd = ref(defaults.end)
 const timeoutMs = ref<FileSearchTimeoutMs>(300_000)
+const retryCount = ref(DEFAULT_RETRY_COUNT)
 
 const timeoutOptions = FILE_SEARCH_TIMEOUT_MS.map(ms => ({
   value: ms,
@@ -111,6 +119,13 @@ const activeTab = ref<'mismatch' | 'all'>('mismatch')
 const keyword = ref('')
 const results = ref<MismatchCheckRow[]>([])
 const activeRunModes = ref<CustomerMode[]>([])
+const excelInputRef = ref<HTMLInputElement | null>(null)
+const importingExcel = ref(false)
+const offlineSource = ref<{
+  fileName: string
+  buffer: ArrayBuffer
+  result: MismatchExcelImportResult
+} | null>(null)
 
 const systemStates = reactive<Record<CustomerMode, SystemProgressState>>({
   large: emptySystemState(),
@@ -197,18 +212,21 @@ function loadSavedParams(): void {
     if (typeof parsed.timeoutMs === 'number' && (FILE_SEARCH_TIMEOUT_MS as readonly number[]).includes(parsed.timeoutMs)) {
       timeoutMs.value = parsed.timeoutMs as FileSearchTimeoutMs
     }
+    const savedRetry = retryOptions.find(option => option.value === parsed.retryCount)
+    if (savedRetry) retryCount.value = savedRetry.value
   } catch {
     // ignore storage errors
   }
 }
 
-watch([selectedModes, finishDateStart, finishDateEnd, timeoutMs], () => {
+watch([selectedModes, finishDateStart, finishDateEnd, timeoutMs, retryCount], () => {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       selectedModes: selectedModes.value,
       finishDateStart: finishDateStart.value,
       finishDateEnd: finishDateEnd.value,
-      timeoutMs: timeoutMs.value
+      timeoutMs: timeoutMs.value,
+      retryCount: retryCount.value
     }))
   } catch {
     // ignore storage errors
@@ -321,9 +339,9 @@ const canStart = computed(() => {
   return selectedModes.value.length > 0
 })
 
-async function loadSystemFilterResolution(mode: CustomerMode): Promise<MismatchFilterResolution> {
+async function loadSystemFilterResolution(mode: CustomerMode, signal: AbortSignal): Promise<MismatchFilterResolution> {
   const bridge = bridges[mode]
-  const basicRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'basic', force: false } })
+  const basicRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'basic', force: false } }, signal)
   if (basicRes.type === MessageType.Error) throw new Error(basicRes.payload.message)
   if (basicRes.type !== MessageType.DictionaryResult) {
     throw new Error(`${systemModeLabel(mode)}读取基础字典失败。`)
@@ -342,7 +360,7 @@ async function loadSystemFilterResolution(mode: CustomerMode): Promise<MismatchF
   const ftRes = await bridge.request({
     type: MessageType.LoadDictionary,
     payload: { kind: 'fileType', caseTypeId: provisional.caseTypeId, force: false }
-  })
+  }, signal)
   if (ftRes.type === MessageType.Error) throw new Error(ftRes.payload.message)
   if (ftRes.type !== MessageType.DictionaryResult) {
     throw new Error(`${systemModeLabel(mode)}读取文件类型树失败。`)
@@ -392,12 +410,8 @@ async function runSingleSystem(
   state.status = 'resolving'
   state.message = '正在读取站点字典...'
 
-  const resolved = await loadSystemFilterResolution(mode)
-  if (disposed || token !== runToken || signal.aborted) {
-    state.status = 'cancelled'
-    state.message = '已取消'
-    return
-  }
+  const resolved = await loadSystemFilterResolution(mode, signal)
+  if (disposed || token !== runToken || signal.aborted) return
   state.resolved = resolved
 
   const bridge = bridges[mode]
@@ -414,55 +428,10 @@ async function runSingleSystem(
   state.status = 'querying'
   state.message = '正在查询第 1 页以探测总页数...'
 
-  const firstRes = await pool.run(() => bridge.request({
-    type: MessageType.SearchFiles,
-    payload: {
-      query: {
-        resolvedFields,
-        includeApplicationType: true,
-        pageIndex: 1,
-        pageSize: PAGE_SIZE
-      },
-      timeoutMs: timeoutMs.value,
-      batch: true
-    }
-  }, signal), signal)
-
-  if (disposed || token !== runToken || signal.aborted) {
-    state.status = 'cancelled'
-    state.message = '已取消'
-    return
-  }
-  if (firstRes.type === MessageType.Error) {
-    throw new Error(firstRes.payload.message)
-  }
-  if (firstRes.type !== MessageType.SearchFilesResult || !firstRes.payload.ok) {
-    throw new Error(firstRes.type === MessageType.SearchFilesResult && !firstRes.payload.ok
-      ? firstRes.payload.error.message
-      : `${systemModeLabel(mode)}文件查询返回异常。`)
-  }
-
-  const firstData = firstRes.payload.data
-  const totalPages = Math.max(1, firstData.totalPages)
-  state.total = firstData.total
-  state.totalPages = totalPages
-  state.completedPages = 1
-  appendStreamRows(mode, firstData.items, token)
-
-  if (firstData.total === 0 || totalPages <= 1) {
-    state.status = 'done'
-    state.message = `完成：共 ${state.fetched} 条，异常 ${state.mismatchCount} 条`
-    return
-  }
-
-  const remainingPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2)
+  const retries = retryCount.value
   const modeHint = exclusiveConcurrency ? '独享 6 路并发拉取中' : '共享 6 路并发拉取中'
-  state.message = `${modeHint}：已完成 1/${totalPages} 页（已输出 ${state.fetched} 条，异常 ${state.mismatchCount} 条）`
-
-  const fetchPage = async (page: number): Promise<PageFetchResult<PatentFile>> => {
-    if (disposed || token !== runToken || signal.aborted) {
-      return { ok: false, session: false }
-    }
+  let firstError = '第 1 页文件查询返回异常。'
+  const fetchPage = async (page: number): Promise<PageFetchResult<FileSearchResult>> => {
     const res = await pool.run(() => bridge.request({
       type: MessageType.SearchFiles,
       payload: {
@@ -477,30 +446,51 @@ async function runSingleSystem(
       }
     }, signal), signal)
 
-    if (res.type === MessageType.SearchFilesResult && res.payload.ok) {
-      return { ok: true, rows: res.payload.data.items }
+    if (res.type === MessageType.Error) {
+      if (page === 1) firstError = res.payload.message
+      return { ok: false, session: false }
     }
-    const sessionExpired = res.type === MessageType.SearchFilesResult && !res.payload.ok && res.payload.error.code === 'SESSION_EXPIRED'
-    return { ok: false, session: sessionExpired }
+    if (res.type !== MessageType.SearchFilesResult) {
+      return { ok: false, session: false, retry: false }
+    }
+    if (res.payload.ok) return { ok: true, rows: [res.payload.data] }
+    const { code, message, status } = res.payload.error
+    if (page === 1) firstError = message
+    return {
+      ok: false,
+      session: code === 'SESSION_EXPIRED',
+      retry: code === 'REQUEST_TIMEOUT' || code === 'NETWORK_ERROR' ||
+        (code === 'HTTP_ERROR' && (status === 429 || (status !== undefined && status >= 500)))
+    }
   }
 
-  const missed = await runPagedFetch<PatentFile>(remainingPages, fetchPage, {
+  const pageOptions = {
     concurrency: TOTAL_CONCURRENCY,
-    attempts: 3,
+    attempts: retries + 1,
     signal,
-    onPage: (_page, items) => {
+    onRetry: (page: number, retry: number) => {
+      state.message = `第 ${page} 页查询失败，正在重试（${retry}/${retries}），已输出 ${state.fetched} 条`
+    },
+    onPage: (page: number, [data]: FileSearchResult[]) => {
       if (disposed || token !== runToken || signal.aborted) return
+      if (page === 1) {
+        state.total = data.total
+        state.totalPages = Math.max(1, data.totalPages)
+      }
       state.completedPages += 1
-      appendStreamRows(mode, items, token)
-      state.message = `${modeHint}：已完成 ${state.completedPages}/${totalPages} 页（已输出 ${state.fetched} 条，异常 ${state.mismatchCount} 条）`
+      appendStreamRows(mode, data.items, token)
+      state.message = `${modeHint}：已完成 ${state.completedPages}/${state.totalPages} 页（已输出 ${state.fetched} 条，异常 ${state.mismatchCount} 条）`
     }
-  })
-
-  if (disposed || token !== runToken || signal.aborted) {
-    state.status = 'cancelled'
-    state.message = `已取消（已输出 ${state.fetched} 条）`
-    return
   }
+
+  const firstMissed = await runPagedFetch([1], fetchPage, pageOptions)
+  if (disposed || token !== runToken || signal.aborted) return
+  if (firstMissed.length > 0) throw new Error(firstError)
+
+  const remainingPages = state.total > 0 ? Array.from({ length: state.totalPages - 1 }, (_, i) => i + 2) : []
+  const missed = await runPagedFetch(remainingPages, fetchPage, pageOptions)
+
+  if (disposed || token !== runToken || signal.aborted) return
 
   if (missed.length > 0) {
     state.status = 'error'
@@ -535,6 +525,7 @@ async function startCheck(): Promise<void> {
   activeController = controller
 
   running.value = true
+  offlineSource.value = null
   activeRunModes.value = runnableModes
   results.value = []
   seenRowKeys.clear()
@@ -565,6 +556,14 @@ async function startCheck(): Promise<void> {
     }))
 
     if (!disposed && token === runToken) {
+      if (cancelled.value) {
+        for (const mode of runnableModes) {
+          const state = systemStates[mode]
+          if (state.status !== 'resolving' && state.status !== 'querying') continue
+          state.status = 'cancelled'
+          state.message = `已取消（已输出 ${state.fetched} 条）`
+        }
+      }
       const sum = summarizeMismatchRows(results.value)
       const skipNote = skippedModes.length > 0 ? `（已跳过未登录系统：${skippedModes.map(systemModeLabel).join('、')}）` : ''
       statusMessage.value = cancelled.value
@@ -582,15 +581,18 @@ async function startCheck(): Promise<void> {
 }
 
 function cancelCheck(): void {
-  if (!running.value) return
+  if (!running.value || cancelled.value) return
   cancelled.value = true
-  runToken += 1
-  activeController?.abort()
   statusMessage.value = '正在停止筛查并保留已拉取结果...'
+  activeController?.abort()
 }
 
 const summary = computed(() => summarizeMismatchRows(results.value))
-const showSystemColumn = computed(() => selectedModes.value.length > 1 || new Set(results.value.map(r => r.systemMode)).size > 1)
+const showSystemColumn = computed(() =>
+  selectedModes.value.length > 1 ||
+  new Set(results.value.map(r => r.systemMode)).size > 1 ||
+  offlineSource.value?.result.hasSystemColumn === true
+)
 
 const filteredRows = computed(() => {
   const base = activeTab.value === 'mismatch'
@@ -609,10 +611,101 @@ const filteredRows = computed(() => {
 
 const previewRows = computed(() => filteredRows.value.slice(0, 500))
 
+async function readFileArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') {
+    return file.arrayBuffer()
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as ArrayBuffer)
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败。'))
+    reader.readAsArrayBuffer(file)
+  })
+}
+
+function applyOfflineResult(fileName: string, buffer: ArrayBuffer, parsed: MismatchExcelImportResult): void {
+  offlineSource.value = { fileName, buffer, result: parsed }
+  results.value = parsed.rows
+  const sum = summarizeMismatchRows(parsed.rows)
+  activeTab.value = sum.mismatchCount > 0 ? 'mismatch' : 'all'
+  errorMessage.value = ''
+  statusMessage.value = `已离线解析「${fileName}」（工作表：${parsed.selectedSheet}）：共 ${sum.total} 条，货不对板异常 ${sum.mismatchCount} 条。`
+}
+
+function triggerExcelImport(): void {
+  if (running.value || importingExcel.value) return
+  excelInputRef.value?.click()
+}
+
+async function handleExcelFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (!/\.xlsx$/i.test(file.name)) {
+    errorMessage.value = '目前仅支持导入 .xlsx 格式的 Excel 文件。'
+    return
+  }
+
+  importingExcel.value = true
+  errorMessage.value = ''
+  try {
+    const buffer = await readFileArrayBuffer(file)
+    const defaultMode: CustomerMode = selectedModes.value.length === 1 ? selectedModes.value[0] : 'large'
+    const parsed = await parseMismatchWorkbookBuffer(buffer, { defaultSystemMode: defaultMode })
+    if (!disposed) {
+      applyOfflineResult(file.name, buffer, parsed)
+    }
+  } catch (err) {
+    if (!disposed) {
+      errorMessage.value = err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (!disposed) importingExcel.value = false
+  }
+}
+
+async function switchOfflineSheet(sheetName: string): Promise<void> {
+  const current = offlineSource.value
+  if (!current || importingExcel.value || running.value || sheetName === current.result.selectedSheet) return
+  importingExcel.value = true
+  errorMessage.value = ''
+  try {
+    const defaultMode: CustomerMode = selectedModes.value.length === 1 ? selectedModes.value[0] : 'large'
+    const parsed = await parseMismatchWorkbookBuffer(current.buffer, {
+      sheetName,
+      defaultSystemMode: defaultMode
+    })
+    if (!disposed) {
+      applyOfflineResult(current.fileName, current.buffer, parsed)
+    }
+  } catch (err) {
+    if (!disposed) {
+      errorMessage.value = err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (!disposed) importingExcel.value = false
+  }
+}
+
+function clearOfflineImport(): void {
+  if (running.value) return
+  offlineSource.value = null
+  results.value = []
+  errorMessage.value = ''
+  statusMessage.value = ''
+}
+
 function exportExcel(): void {
   if (!results.value.length) return
   const sheets = buildMismatchWorkbookSheets(results.value, showSystemColumn.value)
-  const fileName = `货不对板排查清单_${finishDateStart.value}_${finishDateEnd.value}.xlsx`
+  const fileName = offlineSource.value
+    ? buildMismatchExportFilename({ mode: 'offline', sourceFileName: offlineSource.value.fileName })
+    : buildMismatchExportFilename({
+        mode: 'online',
+        startDate: finishDateStart.value,
+        endDate: finishDateEnd.value
+      })
   downloadXlsxSheets(sheets, fileName)
 }
 </script>
@@ -684,6 +777,10 @@ function exportExcel(): void {
           <label>单页查询超时</label>
           <ThemeSelect v-model="timeoutMs" :options="timeoutOptions" :disabled="running" />
         </div>
+        <div class="field-group">
+          <label>自动重试次数</label>
+          <ThemeSelect v-model="retryCount" :options="retryOptions" :disabled="running" aria-label="自动重试次数" />
+        </div>
         <div class="preset-buttons">
           <button type="button" class="btn-chip" :disabled="running" @click="applyPreset(1)">昨天</button>
           <button type="button" class="btn-chip" :disabled="running" @click="applyPreset(7)">近 7 天</button>
@@ -693,14 +790,73 @@ function exportExcel(): void {
           <button v-if="!running" type="button" class="btn-primary" :disabled="!canStart" @click="startCheck">
             开始筛查
           </button>
-          <button v-else type="button" class="btn-danger" @click="cancelCheck">
+          <button v-else type="button" class="btn-danger" :disabled="cancelled" @click="cancelCheck">
             停止筛查
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            :disabled="running || importingExcel"
+            @click="triggerExcelImport"
+          >
+            {{ importingExcel ? '正在解析...' : '导入本地 Excel' }}
+          </button>
+          <input
+            ref="excelInputRef"
+            type="file"
+            accept=".xlsx"
+            class="sr-only"
+            aria-label="导入本地 Excel 文件"
+            @change="handleExcelFileChange"
+          >
+        </div>
+      </div>
+
+      <div v-if="offlineSource" class="offline-banner">
+        <div class="offline-banner-main">
+          <strong>离线导入：{{ offlineSource.fileName }}</strong>
+          <span class="muted-inline">
+            第 {{ offlineSource.result.headerRowNumber }} 行识别为表头 · 共 {{ offlineSource.result.rows.length }} 条
+            <template v-if="offlineSource.result.skippedEmptyRows > 0">
+              · 跳过 {{ offlineSource.result.skippedEmptyRows }} 空行
+            </template>
+          </span>
+          <span v-if="offlineSource.result.warnings.length > 0" class="offline-warn">
+            {{ offlineSource.result.warnings.join('；') }}
+          </span>
+        </div>
+        <div class="offline-banner-actions">
+          <label v-if="offlineSource.result.availableSheets.length > 1" class="sheet-select-label">
+            <span>工作表</span>
+            <select
+              class="sheet-select"
+              :value="offlineSource.result.selectedSheet"
+              :disabled="running || importingExcel"
+              aria-label="切换离线工作表"
+              @change="switchOfflineSheet(($event.target as HTMLSelectElement).value)"
+            >
+              <option
+                v-for="name in offlineSource.result.availableSheets"
+                :key="name"
+                :value="name"
+              >
+                {{ name }}
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn-link"
+            :disabled="running"
+            @click="clearOfflineImport"
+          >
+            清除离线数据
           </button>
         </div>
       </div>
 
       <p v-if="errorMessage" class="notice-error">{{ errorMessage }}</p>
-      <p v-else-if="statusMessage" class="notice-info">{{ statusMessage }}</p>
+      <p v-if="statusMessage && (!errorMessage || cancelled)" class="notice-info">{{ statusMessage }}</p>
     </section>
 
     <section v-if="results.length > 0 || running" class="panel-card">
@@ -961,6 +1117,7 @@ function exportExcel(): void {
   align-items: center;
 }
 .btn-primary,
+.btn-secondary,
 .btn-danger,
 .btn-chip,
 .btn-link,
@@ -986,6 +1143,74 @@ function exportExcel(): void {
 .btn-primary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.btn-secondary {
+  background: var(--surface-card, #fff);
+  color: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  padding: 6px 14px;
+}
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  font-size: 13px;
+}
+.offline-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.muted-inline {
+  color: var(--text-muted, #64748b);
+  font-size: 12px;
+}
+.offline-warn {
+  color: #b45309;
+  font-size: 12px;
+}
+.offline-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sheet-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted, #475569);
+}
+.sheet-select {
+  height: 28px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, #cbd5e1);
+  background: var(--surface-card, #fff);
+  font-size: 12px;
 }
 .btn-danger {
   background: #dc2626;

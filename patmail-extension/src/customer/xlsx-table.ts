@@ -31,20 +31,30 @@ function rowHiddenByFilter(attrs: string): boolean {
 }
 
 /** 有筛选时只留下可见行。没筛选时隐藏行仍读进来。 */
-export function sheetGridFromXml(xml: string, shared: string[]): { rows: string[][]; hiddenRows: number } {
+export function sheetGridFromXml(
+  xml: string,
+  shared: string[],
+  maxRows = 5000
+): { rows: string[][]; hiddenRows: number; truncated: boolean } {
   const filtered = /<autoFilter\b/.test(xml)
   const rows: string[][] = []
   let hiddenRows = 0
+  let truncated = false
   for (const match of xml.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
     if (filtered && rowHiddenByFilter(match[1])) {
       hiddenRows += 1
       continue
     }
     const cells = cellsFromRowXml(match[2], shared)
-    if (cells.some(item => item)) rows.push(cells)
-    if (rows.length >= 5000) break
+    if (cells.some(item => item)) {
+      if (rows.length >= maxRows) {
+        truncated = true
+        break
+      }
+      rows.push(cells)
+    }
   }
-  return { rows, hiddenRows }
+  return { rows, hiddenRows, truncated }
 }
 
 function cellsFromRowXml(body: string, shared: string[]): string[] {
@@ -130,6 +140,8 @@ export interface XlsxSheet {
   rows: string[][]
   /** 筛选藏起来、因此没有导入的行。 */
   hiddenRows?: number
+  /** 超出 maxRows 上限时标记为已截断。 */
+  truncated?: boolean
 }
 
 /**
@@ -161,6 +173,20 @@ export interface XlsxSheetSpec {
   freezeHeader?: boolean
   /** 一张横向柱状图，浮在 anchor 那块单元格上。 */
   chart?: XlsxBarChart
+  /** 是否为首行表头应用加粗、浅灰底色与边框样式。 */
+  styledHeader?: boolean
+  /** 是否为数据区域开启自动筛选箭头。 */
+  autoFilter?: boolean
+  /** 首行表头行高（磅）。 */
+  headerRowHeight?: number
+  /** 数据行行高（磅）。 */
+  dataRowHeight?: number
+  /** 按 0-based 列号显式覆盖列宽。 */
+  columnWidths?: Record<number, number>
+  /** 按 0-based 列号为数据单元格开启自动换行。 */
+  wrapColumns?: number[]
+  /** 按 0-based 行号为整行施加浅红高亮底色（通常用于异常行）。 */
+  highlightRows?: number[]
 }
 
 function sheetEntries(files: Map<string, string>): Array<{ name: string; path: string }> {
@@ -218,31 +244,110 @@ function cellWidth(value: string): number {
   return units
 }
 
-/** 每列按最长的内容算最合适列宽，两边留一点空。上限取 Excel 自己的 255。 */
-function bestFitCols(rows: Array<Array<string | number>>): string {
+/** 每列按最长的内容算最合适列宽，两边留一点空，支持显式覆盖。上限取 Excel 自己的 255。 */
+function bestFitCols(
+  rows: Array<Array<string | number>>,
+  columnWidths?: Record<number, number>
+): string {
   const widths: number[] = []
   for (const line of rows) {
     line.forEach((value, column) => {
       widths[column] = Math.max(widths[column] ?? 0, cellWidth(String(value)))
     })
   }
+  if (columnWidths) {
+    for (const [colKey, width] of Object.entries(columnWidths)) {
+      const colIdx = Number(colKey)
+      if (Number.isInteger(colIdx) && colIdx >= 0 && Number.isFinite(width)) {
+        widths[colIdx] = width
+      }
+    }
+  }
   if (!widths.length) return ''
-  return `<cols>${widths.map((width, column) => {
-    const fitted = Math.min(255, Math.max(6, width + 2))
-    return `<col min="${column + 1}" max="${column + 1}" width="${fitted}" customWidth="1"/>`
-  }).join('')}</cols>`
+  const cols: string[] = []
+  for (let column = 0; column < widths.length; column += 1) {
+    const raw = widths[column]
+    const fitted = raw !== undefined ? Math.min(255, Math.max(6, columnWidths?.[column] !== undefined ? raw : raw + 2)) : 8
+    cols.push(`<col min="${column + 1}" max="${column + 1}" width="${fitted}" customWidth="1"/>`)
+  }
+  return `<cols>${cols.join('')}</cols>`
 }
 
-function sheetXml(rows: Array<Array<string | number>>, freezeHeader: boolean, hasChart: boolean): string {
+function sheetUsesStyles(sheet: XlsxSheetSpec): boolean {
+  return Boolean(
+    sheet.styledHeader ||
+    (sheet.wrapColumns && sheet.wrapColumns.length > 0) ||
+    (sheet.highlightRows && sheet.highlightRows.length > 0)
+  )
+}
+
+/**
+ * 轻量 OOXML 样式表（仅在至少一张表启用排版选项时生成）：
+ * 0: 常规；1: 表头（加粗 + 浅灰底色 + 细边框）；2: 自动换行；3: 浅红高亮行；4: 浅红高亮 + 自动换行。
+ */
+function stylesXml(): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+    `<fonts count="2">` +
+    `<font><sz val="11"/><name val="Calibri"/></font>` +
+    `<font><b/><sz val="11"/><name val="Calibri"/></font>` +
+    `</fonts>` +
+    `<fills count="4">` +
+    `<fill><patternFill patternType="none"/></fill>` +
+    `<fill><patternFill patternType="gray125"/></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/></patternFill></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFFEF2F2"/></patternFill></fill>` +
+    `</fills>` +
+    `<borders count="2">` +
+    `<border><left/><right/><top/><bottom/><diagonal/></border>` +
+    `<border><left style="thin"><color rgb="FFCBD5E1"/></left><right style="thin"><color rgb="FFCBD5E1"/></right><top style="thin"><color rgb="FFCBD5E1"/></top><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>` +
+    `</borders>` +
+    `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+    `<cellXfs count="5">` +
+    `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+    `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
+    `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>` +
+    `<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
+    `<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>` +
+    `</cellXfs>` +
+    `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
+    `</styleSheet>`
+}
+
+function sheetXml(sheet: XlsxSheetSpec, includeStyles: boolean): string {
+  const { rows } = sheet
+  const freezeHeader = sheet.freezeHeader === true
+  const hasChart = Boolean(sheet.chart)
+  const wrapSet = new Set(sheet.wrapColumns ?? [])
+  const highlightSet = new Set(sheet.highlightRows ?? [])
   const body = rows.map((line, index) => {
+    const isHeader = index === 0
+    const isHighlighted = !isHeader && highlightSet.has(index)
+    const rowHeight = isHeader ? sheet.headerRowHeight : sheet.dataRowHeight
+    const rowHeightAttr = typeof rowHeight === 'number' && Number.isFinite(rowHeight) && rowHeight > 0
+      ? ` ht="${rowHeight}" customHeight="1"`
+      : ''
     // 数字写成数值格（图表的 numRef 引用文本格会被 Excel 读成 0），文字照旧写文本格。
     const cells = line.map((value, column) => {
       const ref = `${columnRef(column)}${index + 1}`
+      let styleAttr = ''
+      if (includeStyles) {
+        let styleIdx = 0
+        if (isHeader && sheet.styledHeader) {
+          styleIdx = 1
+        } else if (!isHeader) {
+          const wrapped = wrapSet.has(column)
+          if (isHighlighted && wrapped) styleIdx = 4
+          else if (isHighlighted) styleIdx = 3
+          else if (wrapped) styleIdx = 2
+        }
+        if (styleIdx > 0) styleAttr = ` s="${styleIdx}"`
+      }
       return typeof value === 'number' && Number.isFinite(value)
-        ? `<c r="${ref}"><v>${value}</v></c>`
-        : `<c r="${ref}" t="inlineStr"><is><t>${xmlText(String(value))}</t></is></c>`
+        ? `<c r="${ref}"${styleAttr}><v>${value}</v></c>`
+        : `<c r="${ref}"${styleAttr} t="inlineStr"><is><t>${xmlText(String(value))}</t></is></c>`
     }).join('')
-    return `<row r="${index + 1}">${cells}</row>`
+    return `<row r="${index + 1}"${rowHeightAttr}>${cells}</row>`
   }).join('')
   // 冻结首行：表头钉住，往下滚数据时表头不动。
   const views = freezeHeader
@@ -251,10 +356,14 @@ function sheetXml(rows: Array<Array<string | number>>, freezeHeader: boolean, ha
   const root = hasChart
     ? `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`
     : `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
+  const colCount = rows[0]?.length ?? 0
+  const autoFilter = sheet.autoFilter && rows.length > 0 && colCount > 0
+    ? `<autoFilter ref="A1:${columnRef(colCount - 1)}${rows.length}"/>`
+    : ''
   // 图表挂在 drawing 部件上，关系写在这张表自己的 rels 里（rId1）。
   const drawing = hasChart ? `<drawing r:id="rId1"/>` : ''
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `${root}${views}${bestFitCols(rows)}<sheetData>${body}</sheetData>${drawing}</worksheet>`
+    `${root}${views}${bestFitCols(rows, sheet.columnWidths)}<sheetData>${body}</sheetData>${autoFilter}${drawing}</worksheet>`
 }
 
 /** 关系部件。表挂图、图挂图表各一份。 */
@@ -386,13 +495,20 @@ export function xlsxBookBytes(sheets: XlsxSheetSpec[]): ArrayBuffer {
     return text
   })
   const names = rawNames.map(name => xmlText(name))
+  const includeStyles = list.some(sheetUsesStyles)
   const overrides = list.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')
+  const stylesOverride = includeStyles
+    ? `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`
+    : ''
   const chartOverrides = list.flatMap((sheet, index) => sheet.chart ? [
     `<Override PartName="/xl/drawings/drawing${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`,
     `<Override PartName="/xl/charts/chart${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`
   ] : []).join('')
   const sheetTags = list.map((_, index) => `<sheet name="${names[index]}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')
-  const rels = list.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join('')
+  const sheetRels = list.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join('')
+  const stylesRel = includeStyles
+    ? `<Relationship Id="rId${list.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
+    : ''
   const files = [
     zipFile('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
@@ -400,6 +516,7 @@ export function xlsxBookBytes(sheets: XlsxSheetSpec[]): ArrayBuffer {
       `<Default Extension="xml" ContentType="application/xml"/>` +
       `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
       overrides +
+      stylesOverride +
       chartOverrides +
       `</Types>`),
     zipFile('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
@@ -410,8 +527,9 @@ export function xlsxBookBytes(sheets: XlsxSheetSpec[]): ArrayBuffer {
       `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
       `<sheets>${sheetTags}</sheets></workbook>`),
     zipFile('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels}</Relationships>`),
-    ...list.map((sheet, index) => zipFile(`xl/worksheets/sheet${index + 1}.xml`, sheetXml(sheet.rows, sheet.freezeHeader === true, Boolean(sheet.chart))))
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels}${stylesRel}</Relationships>`),
+    ...(includeStyles ? [zipFile('xl/styles.xml', stylesXml())] : []),
+    ...list.map((sheet, index) => zipFile(`xl/worksheets/sheet${index + 1}.xml`, sheetXml(sheet, includeStyles)))
   ]
   // 有图的表再挂三件：表的 rels 指向 drawing，drawing 的 rels 指向 chart。
   list.forEach((sheet, index) => {
@@ -443,7 +561,11 @@ export function downloadXlsxRows(rows: string[][], filename: string, sheetName =
   downloadXlsxSheets([{ name: sheetName, rows }], filename)
 }
 
-export async function readXlsxSheets(buffer: ArrayBuffer, pick?: (name: string) => boolean): Promise<XlsxSheet[]> {
+export async function readXlsxSheets(
+  buffer: ArrayBuffer,
+  pick?: (name: string) => boolean,
+  options?: { maxRows?: number }
+): Promise<XlsxSheet[]> {
   const index = await readZip(buffer, name => name === 'xl/workbook.xml' || name === 'xl/_rels/workbook.xml.rels')
   const listed = sheetEntries(index)
   if (!listed.length) throw new Error('表格里没有工作表。')
@@ -453,8 +575,13 @@ export async function readXlsxSheets(buffer: ArrayBuffer, pick?: (name: string) 
   const files = await readZip(buffer, name => wanted.has(name))
   const shared = sharedStringsFromXml(files.get('xl/sharedStrings.xml') ?? '')
   return use.map(item => {
-    const grid = sheetGridFromXml(files.get(item.path) ?? '', shared)
-    return { name: item.name, rows: grid.rows, ...(grid.hiddenRows ? { hiddenRows: grid.hiddenRows } : {}) }
+    const grid = sheetGridFromXml(files.get(item.path) ?? '', shared, options?.maxRows)
+    return {
+      name: item.name,
+      rows: grid.rows,
+      ...(grid.hiddenRows ? { hiddenRows: grid.hiddenRows } : {}),
+      ...(grid.truncated ? { truncated: true } : {})
+    }
   })
 }
 

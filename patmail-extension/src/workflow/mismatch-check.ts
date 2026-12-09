@@ -241,7 +241,11 @@ export function resolveMismatchFilterIds(
   }
 }
 
-export function evaluateMismatchRow(file: PatentFile, systemMode: CustomerMode): MismatchCheckRow {
+export function evaluateMismatchRow(
+  file: PatentFile,
+  systemMode: CustomerMode,
+  systemLabelOverride?: string
+): MismatchCheckRow {
   const caseVolume = (file.caseVolume ?? '').trim()
   const customerVolume = (file.customerVolume ?? '').trim()
   const fileName = (file.fileName ?? '').trim()
@@ -258,7 +262,7 @@ export function evaluateMismatchRow(file: PatentFile, systemMode: CustomerMode):
 
   return {
     systemMode,
-    systemLabel: systemModeLabel(systemMode),
+    systemLabel: systemLabelOverride ?? systemModeLabel(systemMode),
     fileId: file.fileId,
     caseVolume,
     customerVolume,
@@ -294,6 +298,35 @@ export function summarizeMismatchRows(rows: readonly MismatchCheckRow[]): Mismat
   }
 }
 
+export type MismatchExportFilenameParams =
+  | { mode: 'online'; startDate: string; endDate: string }
+  | { mode: 'offline'; sourceFileName?: string; dateStamp?: string }
+
+function todayDateStamp(): string {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function sanitizeExportBaseName(fileName: string): string {
+  const withoutExt = fileName.replace(/\.xlsx?$/i, '')
+  const cleaned = withoutExt.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim()
+  return cleaned.slice(0, 48).replace(/^[._ ]+|[._ ]+$/g, '')
+}
+
+export function buildMismatchExportFilename(params: MismatchExportFilenameParams): string {
+  if (params.mode === 'online') {
+    return `货不对板排查清单_${params.startDate}_${params.endDate}.xlsx`
+  }
+  const stamp = params.dateStamp || todayDateStamp()
+  const safeBase = params.sourceFileName ? sanitizeExportBaseName(params.sourceFileName) : ''
+  return safeBase
+    ? `货不对板排查清单_离线_${safeBase}_${stamp}.xlsx`
+    : `货不对板排查清单_离线_${stamp}.xlsx`
+}
+
 export function buildMismatchWorkbookSheets(
   rows: readonly MismatchCheckRow[],
   includeSystemColumn: boolean
@@ -318,16 +351,47 @@ export function buildMismatchWorkbookSheets(
     return includeSystemColumn ? [row.systemLabel, ...base] : base
   }
 
+  const offset = includeSystemColumn ? 1 : 0
+  const fileNameCol = 2 + offset
+  const extractedCol = 3 + offset
+  const matchCustomerCol = 4 + offset
+  const matchOurCol = 5 + offset
+  const columnWidths: Record<number, number> = {
+    [fileNameCol]: 42,
+    [extractedCol]: 24,
+    [matchCustomerCol]: 14,
+    [matchOurCol]: 14
+  }
+  if (includeSystemColumn) {
+    columnWidths[0] = 12
+  }
+
+  const sharedLayout = {
+    freezeHeader: true,
+    styledHeader: true,
+    autoFilter: true,
+    headerRowHeight: 25,
+    dataRowHeight: 18,
+    wrapColumns: [fileNameCol],
+    columnWidths
+  }
+
   const mismatchRows = rows.filter(row => row.isMismatch)
+  const allHighlightRows: number[] = []
+  rows.forEach((row, index) => {
+    if (row.isMismatch) allHighlightRows.push(index + 1)
+  })
+
   return [
     {
       name: '货不对板排查清单',
-      freezeHeader: true,
+      ...sharedLayout,
       rows: [headers, ...mismatchRows.map(toCells)]
     },
     {
       name: '全部筛查结果',
-      freezeHeader: true,
+      ...sharedLayout,
+      ...(allHighlightRows.length > 0 ? { highlightRows: allHighlightRows } : {}),
       rows: [headers, ...rows.map(toCells)]
     }
   ]
