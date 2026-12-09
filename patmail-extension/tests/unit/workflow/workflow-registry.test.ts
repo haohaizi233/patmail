@@ -8,14 +8,14 @@ describe('Workflow Center registry', () => {
   const search = buildWorkflowSearch(registry)
   it('registers every built-in entry and groups official transfers', () => {
     const ids = registry.workflows.map(workflow => workflow.metadata.id)
-    expect(ids).toHaveLength(13)
+    expect(ids).toHaveLength(14)
     expect(new Set(ids).size).toBe(ids.length)
     expect(registry.byCategory('official-transfer').map(workflow => workflow.metadata.id))
       .toEqual(['cmbTransfer', 'qihu360Transfer'])
   })
   it.each([
     ['３６０', 'qihu360Transfer'], ['奇虎', 'qihu360Transfer'], ['PCT 官文', 'pctNotice'],
-    ['季华 上传', 'jihua'], ['WIPO', 'hague']
+    ['季华 上传', 'jihua'], ['WIPO', 'hague'], ['美的 OA反馈', 'mideaOaFeedback']
   ])('ranks %s against the indexed fields', (query, id) => {
     expect(search(query)[0]?.workflow.metadata.id).toBe(id)
   })
