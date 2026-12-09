@@ -188,7 +188,7 @@ try {
   await page.reload()
   await button(page, '全部工具').click()
   await tool(page, 'legacy-flow').waitFor()
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 14)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 15)
   await tool(page, 'legacy-flow').locator('.sea-open').click()
   await page.getByText('历史步骤', { exact: true }).first().waitFor()
   assert.match(await page.evaluate(() => localStorage.getItem('patmail.workflow.last-position.v1')), /pct-reminder/)
