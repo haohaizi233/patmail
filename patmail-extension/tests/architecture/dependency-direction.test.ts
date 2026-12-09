@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { checkArchitecture, evaluateArchitecture, scanProjectDependencies } from '../../scripts/architecture/architecture-check.mjs'
 
-describe('architecture dependency direction', () => {
+// Full-tree AST scans can exceed the default timeout in instrumented CI shards.
+describe('architecture dependency direction', { timeout: 60_000 }, () => {
   it('passes overall architecture ratchet check without hard errors or new violations', () => {
     const report = checkArchitecture()
     expect(report.hardErrors).toEqual([])
