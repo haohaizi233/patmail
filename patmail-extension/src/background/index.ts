@@ -30,6 +30,7 @@ import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation
 import { handleEasyPageWorld } from './easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
+import { createQihu360AutomationHandler } from './qihu360-automation'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -89,6 +90,12 @@ const handleMideaAutomation = createMideaAutomationHandler({
     await chrome.tabs.update(tabId, { active: true })
   },
   executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleQihu360Automation = createQihu360AutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getOperatorId: () => connection.context.operatorId,
+  isWriteSwitchOpen,
 })
 const CONNECTION_SNAPSHOT = 'patmail.connection.snapshot.v1'
 let persistedSnapshot: ConnectionSnapshot | null = null
@@ -365,6 +372,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleJihua: handleJihuaMessage,
   handleGeelyAutomation,
   handleMideaAutomation,
+  handleQihu360Automation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),

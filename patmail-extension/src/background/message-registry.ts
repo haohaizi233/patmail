@@ -15,6 +15,7 @@ import { HAGUE_HTTP_CHANNEL } from './hague-http'
 import { JIHUA_CHANNEL } from './jihua-page-world'
 import { GEELY_AUTOMATION_CHANNEL } from '../shared/geely-proposal-channel'
 import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
+import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
 
 export const CALL_CHANNEL = 'patmail-call'
 export const RESULT_CHANNEL = 'patmail-result'
@@ -115,6 +116,7 @@ export interface BackgroundRegistryDeps {
   handleJihua(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleGeelyAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleMideaAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleQihu360Automation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
 
@@ -383,6 +385,18 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
           sendResponse({
             ok: false,
             error: error instanceof Error ? error.message.slice(0, 500) : '美的自动化没有完成操作。',
+          })
+        })
+        return true
+      },
+    },
+    {
+      channel: QIHU360_AUTOMATION_CHANNEL,
+      handle(message, sender, sendResponse) {
+        void deps.handleQihu360Automation(message, sender).then(sendResponse, (error: unknown) => {
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message.slice(0, 500) : '360 IPMS 自动化没有完成操作。',
           })
         })
         return true
