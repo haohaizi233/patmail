@@ -8,6 +8,8 @@ import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
 import {
+  type GeelyExmailCandidate,
+  type GeelyExmailFetchItem,
   type GeelyExmailTabInfo,
   type GeelyProposalExecutionReceipt,
   type GeelyUploadFilePayload,
@@ -15,25 +17,34 @@ import {
 import {
   executeGeelyProposal,
   fetchGeelyExmailMails,
+  listGeelyExmailDomesticBatch,
   listGeelyExmailTabs,
-  scanGeelyExmailDomesticMails,
+  readGeelyExmailBodies,
 } from '../services/geely-automation-client'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
+import { createRecoveryClient } from '../../recovery/client'
 import {
   buildGeelyDisclosureRows,
   buildGeelyDisclosureUploadPayload,
   buildGeelyWorkbookSheets,
   parseGeelyCaseNumbers,
   parseGeelyMailBatch,
+  parseGeelyMailBlock,
   resolveGeelyDictionaryIds,
   toGeelySubmitPayload,
   type GeelyDictionaryResolution,
   type GeelyProposalItem
 } from '../../workflow/geely-proposal'
+import {
+  geelyDeskScope,
+  parseGeelyDeskSnapshot,
+  shouldFlushGeelyDesk,
+  type GeelyDeskSnapshot,
+} from '../../workflow/geely-proposal-recovery'
 
 const props = withDefaults(
   defineProps<{
@@ -50,8 +61,10 @@ defineEmits<{
 const STORAGE_KEY = 'patmail.geelyProposalWorkflow.rawMailText.v1'
 const CONCURRENCY = 6
 const bridge: MessageBridge = createWorkflowBridge('geely-proposal')
+const recovery = createRecoveryClient()
 const { connection } = useWorkspace()
 const { open: writeSwitchOpen } = useWriteSwitch()
+let deskRestoredScope: string | null = null
 
 const rawMailText = ref('')
 const items = ref<GeelyProposalItem[]>([])
@@ -86,6 +99,7 @@ const tableKeyword = ref('')
 let createStopRequested = false
 
 let disposed = false
+let suppressRawWatch = false
 let runToken = 0
 let activeController: AbortController | null = null
 
@@ -102,6 +116,13 @@ const selectedExmailTabValue = computed({
     selectedExmailTabId.value = val && Number.isSafeInteger(num) ? num : null
   },
 })
+
+const selectedExmailTab = computed(() =>
+  exmailTabs.value.find(t => t.id === selectedExmailTabId.value) ?? null
+)
+const isExmailReady = computed(() =>
+  Boolean(selectedExmailTab.value && selectedExmailTab.value.authenticated !== false)
+)
 
 const parsedCaseNumbersCount = computed(() => parseGeelyCaseNumbers(caseNumbersInput.value).valid.length)
 
@@ -137,22 +158,57 @@ async function fetchMailsFromExmail(): Promise<void> {
     return
   }
   fetchTargetCount.value = valid.length
+  fetchDoneCount.value = 0
   fetchingMails.value = true
+  tablePage.value = 1
+  items.value = []
+  selectedIds.value = new Set()
+  receipts.value = {}
+  caseNumbersInput.value = ''
   try {
-    const res = await fetchGeelyExmailMails({
-      tabId: selectedExmailTabId.value,
-      caseNumbers: valid,
-      keyword: mailKeyword.value.trim(),
-      senderFilter: senderFilter.value.trim(),
-    })
-    if (!res.ok) {
-      errorMessage.value = res.error
-      return
+    const allResults: GeelyExmailFetchItem[] = []
+    let addedSinceLastSave = 0
+    let lastDeskSavedAt = Date.now()
+    for (let i = 0; i < valid.length; i += 4) {
+      const slice = valid.slice(i, i + 4)
+      const res = await fetchGeelyExmailMails({
+        tabId: selectedExmailTabId.value,
+        caseNumbers: slice,
+        keyword: mailKeyword.value.trim(),
+        senderFilter: senderFilter.value.trim(),
+      })
+      if (!res.ok) {
+        errorMessage.value = res.error
+        return
+      }
+      allResults.push(...res.results)
+      const newParsed = res.results
+        .filter(r => r.ok && r.bodyText)
+        .map((r, offset) => parseGeelyMailBlock(r.bodyText, items.value.length + offset))
+      if (newParsed.length > 0) {
+        items.value = [...items.value, ...newParsed]
+        const newCases = res.results.filter(r => r.ok && r.bodyText).map(r => r.caseNumber)
+        caseNumbersInput.value = caseNumbersInput.value
+          ? `${caseNumbersInput.value}\n${newCases.join('\n')}`
+          : newCases.join('\n')
+        syncDefaultSelection()
+        addedSinceLastSave += newParsed.length
+        if (shouldFlushGeelyDesk(addedSinceLastSave, lastDeskSavedAt)) {
+          await persistDeskSnapshot()
+          addedSinceLastSave = 0
+          lastDeskSavedAt = Date.now()
+        }
+      }
+      fetchDoneCount.value = Math.min(valid.length, i + slice.length)
     }
-    const okBodies = res.results.filter(r => r.ok && r.bodyText).map(r => r.bodyText)
-    const failedCases = res.results.filter(r => !r.ok).map(r => `${r.caseNumber}(${r.error || '未找到'})`)
-    if (okBodies.length > 0) {
+    const okBodies = allResults.filter(r => r.ok && r.bodyText).map(r => r.bodyText)
+    const failedCases = allResults.filter(r => !r.ok).map(r => `${r.caseNumber}(${r.error || '未找到'})`)
+    suppressRawWatch = true
+    try {
       rawMailText.value = okBodies.join('\n---\n')
+      await nextTick()
+    } finally {
+      suppressRawWatch = false
     }
     const parts = [`企业邮抓取完成：成功 ${okBodies.length}/${valid.length} 封`]
     if (failedCases.length) parts.push(`未抓取：${failedCases.join('、')}`)
@@ -161,49 +217,156 @@ async function fetchMailsFromExmail(): Promise<void> {
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
+    if (items.value.length > 0) {
+      await persistDeskSnapshot()
+    }
     fetchingMails.value = false
   }
 }
 
 const scanningMails = ref(false)
+const fetchDoneCount = ref(0)
+const scanStage = ref<'list' | 'body'>('list')
+const scanDone = ref(0)
+const scanTotal = ref(0)
+const scanFoundCount = ref(0)
 
 async function scanDomesticMailsFromExmail(): Promise<void> {
   if (scanningMails.value || fetchingMails.value || runningPreflight.value || runningCreate.value) return
   errorMessage.value = ''
   statusMessage.value = ''
   if (selectedExmailTabId.value === null) {
-    errorMessage.value = '请先在浏览器中打开并登录腾讯企业邮箱（https://exmail.qq.com），再点击刷新邮箱标签。'
+    errorMessage.value = '请先在浏览器中打开并登录腾讯企业邮箱（https://exmail.qq.com）。'
     return
   }
+  const keyword = mailKeyword.value.trim() || '代理机构确认收到委托'
+  const sender = senderFilter.value.trim() || 'geelyip@geely.com'
+  const SAFETY_PAGE_CAP = 500
+
   scanningMails.value = true
+  scanStage.value = 'list'
+  scanDone.value = 0
+  scanTotal.value = 1
+  scanFoundCount.value = 0
+  tablePage.value = 1
+  items.value = []
+  selectedIds.value = new Set()
+  receipts.value = {}
+  caseNumbersInput.value = ''
+
   try {
-    const res = await scanGeelyExmailDomesticMails({
-      tabId: selectedExmailTabId.value,
-      keyword: mailKeyword.value.trim() || '代理机构确认收到委托',
-      senderFilter: senderFilter.value.trim() || 'geelyip@geely.com',
-      maxPages: 8,
-      dateStart: startDate.value,
-      dateEnd: endDate.value,
-    })
-    if (!res.ok) {
-      errorMessage.value = res.error
-      return
+    let scannedEmails = 0
+    let skippedForeign = 0
+    let discoveredTotalPages = 1
+    let startPage = 0
+    const byCaseNumber = new Map<string, GeelyExmailCandidate>()
+    const okItems: GeelyExmailFetchItem[] = []
+    const BODY_BATCH = 6
+    let addedSinceLastSave = 0
+    let lastDeskSavedAt = Date.now()
+
+    while (startPage < SAFETY_PAGE_CAP) {
+      const pageCount = startPage === 0 ? 2 : 4
+      const listRes = await listGeelyExmailDomesticBatch({
+        tabId: selectedExmailTabId.value,
+        keyword,
+        senderFilter: sender,
+        startPage,
+        pageCount,
+        dateStart: startDate.value,
+        dateEnd: endDate.value,
+      })
+      if (!listRes.ok) {
+        errorMessage.value = listRes.error
+        if (listRes.error.includes('登录态已过期')) {
+          void refreshExmailTabs(true)
+        }
+        return
+      }
+      if (startPage === 0 && listRes.totalPages > 0) {
+        discoveredTotalPages = listRes.totalPages
+      }
+      scanTotal.value = Math.max(1, discoveredTotalPages)
+      scannedEmails += listRes.scannedEmails
+      skippedForeign += listRes.skippedForeign
+
+      const newCandidates: GeelyExmailCandidate[] = []
+      for (const cand of listRes.candidates) {
+        if (!byCaseNumber.has(cand.caseNumber)) {
+          byCaseNumber.set(cand.caseNumber, cand)
+          newCandidates.push(cand)
+        }
+      }
+      startPage += pageCount
+      scanDone.value = Math.min(discoveredTotalPages, startPage)
+      scanFoundCount.value = byCaseNumber.size
+
+      if (newCandidates.length > 0) {
+        for (let i = 0; i < newCandidates.length; i += BODY_BATCH) {
+          const slice = newCandidates.slice(i, i + BODY_BATCH)
+          const bodyRes = await readGeelyExmailBodies({
+            tabId: selectedExmailTabId.value,
+            candidates: slice,
+          })
+          if (!bodyRes.ok) {
+            errorMessage.value = bodyRes.error
+            if (bodyRes.error.includes('登录态已过期')) {
+              void refreshExmailTabs(true)
+            }
+            return
+          }
+          skippedForeign += bodyRes.skippedForeign
+          const batchOk = bodyRes.results.filter(item => item.ok && item.bodyText)
+          if (batchOk.length > 0) {
+            okItems.push(...batchOk)
+            const newParsed = batchOk.map((item, offset) =>
+              parseGeelyMailBlock(item.bodyText, items.value.length + offset),
+            )
+            items.value = [...items.value, ...newParsed]
+            const newCases = batchOk.map(r => r.caseNumber)
+            caseNumbersInput.value = caseNumbersInput.value
+              ? `${caseNumbersInput.value}\n${newCases.join('\n')}`
+              : newCases.join('\n')
+            syncDefaultSelection()
+            addedSinceLastSave += newParsed.length
+            if (shouldFlushGeelyDesk(addedSinceLastSave, lastDeskSavedAt)) {
+              await persistDeskSnapshot()
+              addedSinceLastSave = 0
+              lastDeskSavedAt = Date.now()
+            }
+          }
+        }
+      }
+
+      if (!listRes.hasMore || startPage >= discoveredTotalPages) break
     }
-    const okItems = res.results.filter(r => r.ok && r.bodyText)
-    if (okItems.length > 0) {
-      caseNumbersInput.value = okItems.map(r => r.caseNumber).join('\n')
+
+    suppressRawWatch = true
+    try {
       rawMailText.value = okItems.map(r => r.bodyText).join('\n---\n')
       await nextTick()
+    } finally {
+      suppressRawWatch = false
     }
-    statusMessage.value =
-      `已扫描 ${res.scannedEmails} 封邮件：提取国内待立案 ${okItems.length} 件，` +
-      `已过滤涉外/衍生案 ${res.skippedForeign} 件。`
-    if (okItems.length > 0 && isConnected.value) {
-      await runPreflightCheck()
+
+    if (okItems.length > 0) {
+      statusMessage.value =
+        `已扫描 ${scannedEmails} 封邮件：提取国内待立案 ${okItems.length} 件，` +
+        `已过滤涉外/衍生案 ${skippedForeign} 件。`
+      if (isConnected.value) {
+        await runPreflightCheck()
+      }
+    } else {
+      statusMessage.value =
+        `已扫描 ${scannedEmails} 封邮件（${startDate.value || '不限'} ~ ${endDate.value || '不限'}）：` +
+        `未找到符合条件的国内待立案邮件（已过滤涉外/衍生案 ${skippedForeign} 件）。`
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
+    if (items.value.length > 0) {
+      await persistDeskSnapshot()
+    }
     scanningMails.value = false
   }
 }
@@ -235,12 +398,67 @@ const connectedText = computed(() => {
   return who ? `EASY 已连接 · ${who}` : `EASY 已连接 · ${host}`
 })
 
-watch(rawMailText, text => {
+async function persistDeskSnapshot(): Promise<void> {
   try {
-    localStorage.setItem(STORAGE_KEY, text)
+    const snapshot: GeelyDeskSnapshot = {
+      version: 1,
+      savedAt: Date.now(),
+      startDate: startDate.value,
+      endDate: endDate.value,
+      mailKeyword: mailKeyword.value,
+      senderFilter: senderFilter.value,
+      caseNumbersInput: caseNumbersInput.value,
+      items: items.value,
+      selectedIds: Array.from(selectedIds.value),
+      receipts: receipts.value,
+      statusMessage: statusMessage.value,
+    }
+    const scope = geelyDeskScope(currentAccount.value)
+    await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
+    deskRestoredScope = scope
   } catch {
-    // ignore storage errors
+    // WAL persistence should never break UI operations
   }
+}
+
+async function restoreDeskSnapshot(): Promise<boolean> {
+  const scope = geelyDeskScope(currentAccount.value)
+  if (deskRestoredScope === scope) return false
+  try {
+    const raw = await recovery.get('workflow-desk', scope)
+    const snapshot = parseGeelyDeskSnapshot(raw)
+    if (!snapshot || snapshot.items.length === 0) return false
+    if (scanningMails.value || fetchingMails.value || runningPreflight.value || runningCreate.value) {
+      return false
+    }
+    if (snapshot.startDate) startDate.value = snapshot.startDate
+    if (snapshot.endDate) endDate.value = snapshot.endDate
+    if (snapshot.mailKeyword) mailKeyword.value = snapshot.mailKeyword
+    if (snapshot.senderFilter) senderFilter.value = snapshot.senderFilter
+    caseNumbersInput.value = snapshot.caseNumbersInput
+    items.value = snapshot.items
+    selectedIds.value = new Set(snapshot.selectedIds)
+    receipts.value = snapshot.receipts
+    statusMessage.value = snapshot.statusMessage
+      ? snapshot.statusMessage.includes('（已从本地 WAL 恢复缓存）')
+        ? snapshot.statusMessage
+        : `${snapshot.statusMessage}（已从本地 WAL 恢复缓存）`
+      : `已从本地 WAL 恢复 ${snapshot.items.length} 条记录`
+    deskRestoredScope = scope
+    return true
+  } catch {
+    return false
+  }
+}
+
+watch(currentAccount, next => {
+  if (next && items.value.length === 0 && !scanningMails.value && !fetchingMails.value && !runningPreflight.value && !runningCreate.value) {
+    void restoreDeskSnapshot()
+  }
+})
+
+watch(rawMailText, text => {
+  if (suppressRawWatch) return
   items.value = parseGeelyMailBatch(text)
   syncDefaultSelection()
 })
@@ -281,12 +499,16 @@ watch(
 )
 
 onMounted(() => {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved) rawMailText.value = saved
-  } catch {
-    // ignore
-  }
+  void restoreDeskSnapshot().then(restored => {
+    if (!restored && items.value.length === 0 && !scanningMails.value && !fetchingMails.value) {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY)
+        if (saved) rawMailText.value = saved
+      } catch {
+        // ignore
+      }
+    }
+  })
   void refreshExmailTabs(true)
   window.addEventListener('focus', onWindowFocus)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -349,28 +571,48 @@ const topProgress = computed<TopProgress>(() => {
     }
   }
   if (scanningMails.value) {
+    const total = Math.max(1, scanTotal.value)
+    const done = scanDone.value
+    if (scanStage.value === 'list') {
+      const percent = Math.min(98, Math.max(4, Math.round((done / total) * 98)))
+      return {
+        visible: true,
+        done,
+        total,
+        percent,
+        eta: '',
+        status: 'running',
+        label: '吉利企业邮国内件扫描',
+        summary: `列表扫描 ${done}/${total} 页 · 已发现 ${scanFoundCount.value} 件 · 已入表 ${items.value.length} 件`,
+        detail: `${startDate.value || '不限'} ~ ${endDate.value || '不限'} 正在边扫列表边拉取正文并实时更新表格...`,
+      }
+    }
+    const percent = Math.min(99, 25 + Math.round((done / total) * 74))
     return {
       visible: true,
-      done: 0,
-      total: 1,
-      percent: 35,
+      done,
+      total,
+      percent,
       eta: '',
       status: 'running',
       label: '吉利企业邮国内件扫描',
-      summary: `${startDate.value || '不限'} ~ ${endDate.value || '不限'}`,
-      detail: '正在扫描企业邮国内委托邮件并过滤涉外/PCT 案件...',
+      summary: `提取正文 ${done}/${total} 封`,
+      detail: '正在并发拉取邮件正文并校验国内案号...',
     }
   }
   if (fetchingMails.value) {
+    const total = Math.max(1, fetchTargetCount.value)
+    const done = fetchDoneCount.value
+    const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
     return {
       visible: true,
-      done: 0,
-      total: Math.max(1, fetchTargetCount.value),
-      percent: 35,
+      done,
+      total,
+      percent,
       eta: '',
       status: 'running',
       label: '吉利企业邮按文号抓取',
-      summary: `共 ${fetchTargetCount.value} 个文号`,
+      summary: `已抓取 ${done}/${fetchTargetCount.value} 封`,
       detail: '正在从腾讯企业邮并发检索并提取委托邮件正文...',
     }
   }
@@ -408,8 +650,19 @@ function fillSampleMail(): void {
 
 function clearAll(): void {
   rawMailText.value = ''
+  items.value = []
+  selectedIds.value = new Set()
+  receipts.value = {}
+  caseNumbersInput.value = ''
   errorMessage.value = ''
   statusMessage.value = ''
+  tablePage.value = 1
+  try {
+    localStorage.removeItem(STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+  void recovery.forget('workflow-desk', geelyDeskScope(currentAccount.value)).catch(() => undefined)
 }
 
 async function loadLargeDictionaries(): Promise<GeelyDictionaryResolution> {
@@ -533,7 +786,12 @@ async function runPreflightCheck(): Promise<void> {
     }
   } finally {
     if (activeController === controller) activeController = null
-    if (!disposed && token === runToken) runningPreflight.value = false
+    if (!disposed && token === runToken) {
+      runningPreflight.value = false
+      if (items.value.length > 0) {
+        void persistDeskSnapshot()
+      }
+    }
   }
 }
 
@@ -563,6 +821,9 @@ const summary = computed(() => {
   return { total: items.value.length, ready, skipped, exists, warn }
 })
 
+const TABLE_PAGE_SIZE = 50
+const tablePage = ref(1)
+
 const filteredItems = computed(() => {
   const kw = tableKeyword.value.trim().toLowerCase()
   return items.value.filter(item => {
@@ -577,6 +838,22 @@ const filteredItems = computed(() => {
       item.engineer.name.toLowerCase().includes(kw)
     )
   })
+})
+
+const totalTablePages = computed(() => Math.max(1, Math.ceil(filteredItems.value.length / TABLE_PAGE_SIZE)))
+
+const pagedItems = computed(() => {
+  const safePage = Math.min(Math.max(1, tablePage.value), totalTablePages.value)
+  const start = (safePage - 1) * TABLE_PAGE_SIZE
+  return filteredItems.value.slice(start, start + TABLE_PAGE_SIZE)
+})
+
+watch([activeTab, tableKeyword], () => {
+  tablePage.value = 1
+})
+
+watch(totalTablePages, maxPage => {
+  if (tablePage.value > maxPage) tablePage.value = maxPage
 })
 
 function exportExcel(): void {
@@ -671,11 +948,17 @@ async function runBatchCreateProposals(): Promise<void> {
         }
       }
       createDoneCount.value += 1
+      if (createDoneCount.value % 5 === 0) {
+        await persistDeskSnapshot()
+      }
     }
     statusMessage.value = createStopRequested
       ? `已停止建案：成功 ${success} 件，失败 ${failed} 件。`
       : `吉利自动建案结束：成功 ${success} 件，失败 ${failed} 件。`
   } finally {
+    if (items.value.length > 0) {
+      await persistDeskSnapshot()
+    }
     runningCreate.value = false
   }
 }
@@ -695,9 +978,9 @@ function stopBatchCreate(): void {
           <b class="geely-platform-title">吉利提案建案</b>
           <span
             class="theme-select-badge"
-            :class="selectedExmailTabId !== null ? 'tone-green' : 'tone-orange'"
+            :class="isExmailReady ? 'tone-green' : 'tone-orange'"
           >
-            {{ selectedExmailTabId !== null ? '企业邮就绪' : '未检测到企业邮' }}
+            {{ selectedExmailTabId === null ? '未检测到企业邮' : isExmailReady ? '企业邮已登录' : '企业邮登录已过期' }}
           </span>
           <span class="geely-pill tone-lavender">exmail.qq.com</span>
         </div>
@@ -934,7 +1217,7 @@ function stopBatchCreate(): void {
               <td colspan="13" class="geely-empty">当前筛选条件下没有匹配的记录。</td>
             </tr>
             <tr
-              v-for="item in filteredItems"
+              v-for="item in pagedItems"
               :key="item.id"
               :class="{ 'row-skip': item.skip, 'row-exists': item.checkStatus === 'exists' }"
             >
@@ -980,6 +1263,47 @@ function stopBatchCreate(): void {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="filteredItems.length > 0" class="geely-pagination">
+        <span class="geely-page-meta">
+          共 {{ filteredItems.length }} 条 · 每页 {{ TABLE_PAGE_SIZE }} 条
+        </span>
+        <div class="geely-page-controls">
+          <button
+            type="button"
+            class="geely-page-btn"
+            :disabled="tablePage <= 1"
+            @click="tablePage = 1"
+          >
+            首页
+          </button>
+          <button
+            type="button"
+            class="geely-page-btn"
+            :disabled="tablePage <= 1"
+            @click="tablePage = Math.max(1, tablePage - 1)"
+          >
+            上一页
+          </button>
+          <span class="geely-page-indicator">{{ tablePage }} / {{ totalTablePages }}</span>
+          <button
+            type="button"
+            class="geely-page-btn"
+            :disabled="tablePage >= totalTablePages"
+            @click="tablePage = Math.min(totalTablePages, tablePage + 1)"
+          >
+            下一页
+          </button>
+          <button
+            type="button"
+            class="geely-page-btn"
+            :disabled="tablePage >= totalTablePages"
+            @click="tablePage = totalTablePages"
+          >
+            末页
+          </button>
+        </div>
       </div>
     </section>
   </div>
@@ -1439,5 +1763,51 @@ function stopBatchCreate(): void {
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.geely-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 4px 2px;
+  font-size: 12.5px;
+  color: var(--muted, #8a6e7d);
+}
+
+.geely-page-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.geely-page-btn {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid #f4c6dc;
+  background: #fff7fb;
+  color: #a63d6d;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.geely-page-btn:hover:not(:disabled) {
+  background: #ffe6f2;
+  border-color: #ec8fb9;
+}
+
+.geely-page-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.geely-page-indicator {
+  min-width: 56px;
+  text-align: center;
+  font-weight: 600;
+  color: #6b4e5e;
 }
 </style>

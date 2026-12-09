@@ -1,0 +1,90 @@
+import { systemScope } from '../recovery/wal-ledger'
+import type { GeelyProposalExecutionReceipt } from '../shared/geely-proposal-channel'
+import { isRecord } from '../shared/guards'
+import type { GeelyProposalItem } from './geely-proposal'
+
+export const GEELY_DESK_BATCH_THRESHOLD = 50
+export const GEELY_DESK_MIN_INTERVAL_MS = 8_000
+
+export interface GeelyDeskSnapshot {
+  version: 1
+  savedAt: number
+  startDate: string
+  endDate: string
+  mailKeyword: string
+  senderFilter: string
+  caseNumbersInput: string
+  items: GeelyProposalItem[]
+  selectedIds: string[]
+  receipts: Record<string, GeelyProposalExecutionReceipt>
+  statusMessage: string
+}
+
+export function geelyDeskScope(account: { easyOrigin: string; operatorId: string } | null): string {
+  if (!account) {
+    return systemScope('local', 'geely-proposal:anonymous')
+  }
+  const op = account.operatorId.trim().toLowerCase() || 'default'
+  return systemScope(account.easyOrigin, `geely-proposal:${op}`)
+}
+
+export function shouldFlushGeelyDesk(
+  addedSinceLastSave: number,
+  lastSavedAt: number,
+  now = Date.now(),
+): boolean {
+  return (
+    addedSinceLastSave >= GEELY_DESK_BATCH_THRESHOLD ||
+    (addedSinceLastSave > 0 && now - lastSavedAt >= GEELY_DESK_MIN_INTERVAL_MS)
+  )
+}
+
+export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
+  if (!isRecord(raw) || raw.forgotten === true || raw.version !== 1 || !Array.isArray(raw.items)) {
+    return null
+  }
+
+  const items: GeelyProposalItem[] = []
+  for (const entry of raw.items) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.caseNumber !== 'string') {
+      continue
+    }
+    const item = entry as unknown as GeelyProposalItem
+    if (item.checkStatus === 'checking') {
+      items.push({
+        ...item,
+        checkStatus: 'unchecked',
+        checkMessage: '待查重',
+      })
+    } else {
+      items.push(item)
+    }
+  }
+
+  const selectedIds = Array.isArray(raw.selectedIds)
+    ? raw.selectedIds.filter((id): id is string => typeof id === 'string')
+    : []
+
+  const receipts: Record<string, GeelyProposalExecutionReceipt> = {}
+  if (isRecord(raw.receipts)) {
+    for (const [key, val] of Object.entries(raw.receipts)) {
+      if (isRecord(val) && typeof val.caseNumber === 'string' && typeof val.status === 'string') {
+        receipts[key] = val as unknown as GeelyProposalExecutionReceipt
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
+    startDate: typeof raw.startDate === 'string' ? raw.startDate : '',
+    endDate: typeof raw.endDate === 'string' ? raw.endDate : '',
+    mailKeyword: typeof raw.mailKeyword === 'string' ? raw.mailKeyword : '',
+    senderFilter: typeof raw.senderFilter === 'string' ? raw.senderFilter : '',
+    caseNumbersInput: typeof raw.caseNumbersInput === 'string' ? raw.caseNumbersInput : '',
+    items,
+    selectedIds,
+    receipts,
+    statusMessage: typeof raw.statusMessage === 'string' ? raw.statusMessage : '',
+  }
+}
