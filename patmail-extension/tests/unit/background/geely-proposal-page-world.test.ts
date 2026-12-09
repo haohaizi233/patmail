@@ -3,7 +3,9 @@ import {
   createGeelyAutomationHandler,
   runGeelyEasyProposalPageWorld,
   runGeelyExmailAutoScanPageWorld,
+  runGeelyExmailListBatchPageWorld,
   runGeelyExmailPageWorld,
+  runGeelyExmailReadBodiesPageWorld,
 } from '../../../src/background/geely-proposal-page-world'
 import type { RecoveryTransport } from '../../../src/recovery/client'
 import type { EasyConnectionContext } from '../../../src/shared/connection'
@@ -88,7 +90,7 @@ describe('geely-proposal-page-world handler', () => {
         { id: 3, title: 'phish', url: 'https://exmail.qq.com.evil.example/' },
       ],
       getTab: async () => ({}),
-      executeScript: async () => [],
+      executeScript: async () => [{ result: { authenticated: true } }],
     })
 
     const denied = await handler(
@@ -100,7 +102,7 @@ describe('geely-proposal-page-world handler', () => {
     const listed = await handler({ channel: GEELY_AUTOMATION_CHANNEL, action: 'listExmailTabs' }, appSender)
     expect(listed).toEqual({
       ok: true,
-      tabs: [{ id: 1, title: '腾讯企业邮箱', url: 'https://exmail.qq.com/cgi-bin/frame_html' }],
+      tabs: [{ id: 1, title: '腾讯企业邮箱', url: 'https://exmail.qq.com/cgi-bin/frame_html', authenticated: true }],
     })
   })
 
@@ -507,5 +509,82 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     if (!res.ok) return
     expect(res.results).toHaveLength(1)
     expect(res.results[0].caseNumber).toBe('JL267361')
+  })
+
+  it('supports chunked list batching and body reading for incremental progress', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=chunk-sid-1')
+
+    const page0Html = `
+      <table>
+        <tr><td><input type="checkbox" name="mailid" value="M1" fa="geelyip@geely.com"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr>
+        <tr><td><input type="checkbox" name="mailid" value="M2" fa="geelyip@geely.com"></td><td class="gt"><u>JL264677P1US_代理机构确认收到委托</u></td></tr>
+      </table>
+    `
+    const readMailHtml = `
+      <div id="subject">JL267361_代理机构确认收到委托</div>
+      <div id="mailContentContainer"><p>案卷编号： JL267361</p><p>专利名称： 21寸轮毂</p><p>专利类型： 外观设计</p></div>
+    `
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('/cgi-bin/mail_list')) {
+        if (url.includes('page=0')) {
+          return new Response(page0Html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+        }
+        return new Response('<table></table>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+      return new Response(readMailHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+
+    const listRes = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 2)
+    expect(listRes.ok).toBe(true)
+    if (!listRes.ok) return
+    expect(listRes.candidates).toEqual([
+      { caseNumber: 'JL267361', mailid: 'M1', subject: 'JL267361_代理机构确认收到委托' },
+    ])
+    expect(listRes.skippedForeign).toBe(1)
+    expect(listRes.hasMore).toBe(false)
+
+    const bodyRes = await runGeelyExmailReadBodiesPageWorld(listRes.candidates)
+    expect(bodyRes.ok).toBe(true)
+    if (!bodyRes.ok) return
+    expect(bodyRes.results).toHaveLength(1)
+    expect(bodyRes.results[0].caseNumber).toBe('JL267361')
+    expect(bodyRes.results[0].bodyText).toContain('21寸轮毂')
+  })
+
+  it('surfaces a login-expired error when Exmail returns session_timeout redirect HTML', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=expired-sid')
+    const timeoutHtml =
+      '<script>top.location.replace("https://exmail.qq.com/cgi-bin/loginpage?t=dm_loginpage&dmtype=bizmail&s=session_timeout");</script>'
+    globalThis.fetch = vi.fn(async () => new Response(timeoutHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=gb18030' } }))
+
+    const res = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 2)
+    expect(res.ok).toBe(false)
+    if (res.ok) return
+    expect(res.error).toContain('登录态已过期')
+  })
+
+  it('uses Exmail server daterange parameter and parses real totalPages without truncation', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=dr-sid')
+    const page0Html = `
+      <div>1/7 页</div>
+      <table>
+        <tr><td><input type="checkbox" name="mailid" value="M1" fa="geelyip@geely.com" totime="${Date.now()}"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr>
+      </table>
+    `
+    const capturedUrls: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      capturedUrls.push(urlText(input))
+      return new Response(page0Html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+
+    const todayStr = new Date().toISOString().slice(0, 10)
+    const listRes = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 2, todayStr, todayStr)
+    expect(listRes.ok).toBe(true)
+    if (!listRes.ok) return
+    expect(capturedUrls.some(u => u.includes('&daterange=2') || u.includes('&daterange=1'))).toBe(true)
+    expect(listRes.totalPages).toBe(7)
+    expect(listRes.hasMore).toBe(true)
   })
 })

@@ -36,6 +36,7 @@ export interface GeelyExmailTabInfo {
   id: number
   title: string
   url: string
+  authenticated?: boolean
 }
 
 export interface GeelyExmailFetchItem {
@@ -137,6 +138,7 @@ export type GeelyListExmailBatchReply =
       candidates: GeelyExmailCandidate[]
       scannedEmails: number
       skippedForeign: number
+      totalPages: number
       hasMore: boolean
     }
   | { ok: false; error: string }

@@ -143,12 +143,18 @@ export async function runGeelyExmailPageWorld(
         } catch {
           html = new TextDecoder('utf-8').decode(buf)
         }
+        if (/s=session_timeout|\/cgi-bin\/loginpage\b/i.test(html)) {
+          throw new Error('腾讯企业邮登录态已过期，请切换至企业邮标签页重新登录或刷新后再试。')
+        }
         if (resp.ok || resp.status < 500) {
           return { ok: resp.ok, status: resp.status, html }
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
         lastError = err
+        if (err instanceof Error && err.message.includes('登录态已过期')) {
+          throw err
+        }
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -401,12 +407,18 @@ export async function runGeelyExmailAutoScanPageWorld(
         } catch {
           html = new TextDecoder('utf-8').decode(buf)
         }
+        if (/s=session_timeout|\/cgi-bin\/loginpage\b/i.test(html)) {
+          throw new Error('腾讯企业邮登录态已过期，请切换至企业邮标签页重新登录或刷新后再试。')
+        }
         if (resp.ok || resp.status < 500) {
           return { ok: resp.ok, status: resp.status, html }
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
         lastError = err
+        if (err instanceof Error && err.message.includes('登录态已过期')) {
+          throw err
+        }
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -674,12 +686,18 @@ export async function runGeelyExmailListBatchPageWorld(
         } catch {
           html = new TextDecoder('utf-8').decode(buf)
         }
+        if (/s=session_timeout|\/cgi-bin\/loginpage\b/i.test(html)) {
+          throw new Error('腾讯企业邮登录态已过期，请切换至企业邮标签页重新登录或刷新后再试。')
+        }
         if (resp.ok || resp.status < 500) {
           return { ok: resp.ok, status: resp.status, html }
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
         lastError = err
+        if (err instanceof Error && err.message.includes('登录态已过期')) {
+          throw err
+        }
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -703,13 +721,26 @@ export async function runGeelyExmailListBatchPageWorld(
   const hasEndBound = Number.isFinite(endMs)
   const count = Math.max(1, Math.min(6, Math.floor(pageCount) || 2))
 
+  let dateRangeParam = ''
+  if (hasStartBound) {
+    const daysAgo = Math.ceil((Date.now() - startMs) / 86_400_000) + 1
+    if (daysAgo <= 1) dateRangeParam = '1'
+    else if (daysAgo <= 3) dateRangeParam = '2'
+    else if (daysAgo <= 7) dateRangeParam = '3'
+    else if (daysAgo <= 14) dateRangeParam = '4'
+    else if (daysAgo <= 31) dateRangeParam = '5'
+    else if (daysAgo <= 62) dateRangeParam = '6'
+    else if (daysAgo <= 186) dateRangeParam = '7'
+  }
+
   try {
     const searchUrl = (page: number): string =>
       `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&s=search&folderid=all&page=${page}` +
       `&subject=${encodeURIComponent(searchQuery)}` +
       `&sender=${encodeURIComponent(searchQuery)}` +
       `&receiver=${encodeURIComponent(searchQuery)}` +
-      `&searchmode=&topmails=0&advancesearch=0`
+      `&searchmode=&topmails=0&advancesearch=0` +
+      (dateRangeParam ? `&daterange=${dateRangeParam}` : '')
 
     const pageIndexes: number[] = []
     for (let i = 0; i < count; i += 1) pageIndexes.push(Math.max(0, startPage) + i)
@@ -719,11 +750,23 @@ export async function runGeelyExmailListBatchPageWorld(
     let skippedForeign = 0
     let emptyPage = false
     let hitOlderThanStart = false
+    let totalPages = startPage + count
+    let parsedTotal = false
     const candidates: GeelyExmailCandidate[] = []
 
     for (const pg of pages) {
       if (!pg.ok) continue
       const doc = parser.parseFromString(pg.html, 'text/html')
+      if (!parsedTotal) {
+        const pageMatch = /(\d+)\s*\/\s*(\d+)\s*页/.exec(doc.body?.textContent ?? '')
+        if (pageMatch) {
+          const parsed = Number(pageMatch[2])
+          if (Number.isFinite(parsed) && parsed > 0) {
+            totalPages = parsed
+            parsedTotal = true
+          }
+        }
+      }
       const inputs = Array.from(doc.querySelectorAll<HTMLInputElement>("input[name='mailid']"))
       let pageRows = 0
       let minValidTotime = Number.POSITIVE_INFINITY
@@ -775,7 +818,8 @@ export async function runGeelyExmailListBatchPageWorld(
       candidates,
       scannedEmails,
       skippedForeign,
-      hasMore: !emptyPage && !hitOlderThanStart,
+      totalPages,
+      hasMore: !emptyPage && !hitOlderThanStart && startPage + count < totalPages,
     }
   } catch (error: unknown) {
     return { ok: false, error: error instanceof Error ? error.message : '扫描企业邮列表失败。' }
@@ -833,12 +877,18 @@ export async function runGeelyExmailReadBodiesPageWorld(
         } catch {
           html = new TextDecoder('utf-8').decode(buf)
         }
+        if (/s=session_timeout|\/cgi-bin\/loginpage\b/i.test(html)) {
+          throw new Error('腾讯企业邮登录态已过期，请切换至企业邮标签页重新登录或刷新后再试。')
+        }
         if (resp.ok || resp.status < 500) {
           return { ok: resp.ok, status: resp.status, html }
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
         lastError = err
+        if (err instanceof Error && err.message.includes('登录态已过期')) {
+          throw err
+        }
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -1443,8 +1493,66 @@ export async function runGeelyEasyProposalPageWorld(
   }
 }
 
+/**
+ * Injected into `https://exmail.qq.com` MAIN world to verify live session auth status.
+ * Must stay completely self-contained.
+ */
+export async function runGeelyExmailAuthProbePageWorld(): Promise<{ authenticated: boolean }> {
+  const resolveSid = (): string => {
+    try {
+      const topSid = new URL(location.href).searchParams.get('sid')
+      if (topSid) return topSid.trim()
+    } catch {
+      /* ignore */
+    }
+    try {
+      const iframe = document.getElementById('mainFrame') as HTMLIFrameElement | null
+      const frameHref = iframe?.contentWindow?.location?.href
+      if (frameHref) {
+        const frameSid = new URL(frameHref).searchParams.get('sid')
+        if (frameSid) return frameSid.trim()
+      }
+    } catch {
+      /* ignore */
+    }
+    const sidLink = document.querySelector<HTMLAnchorElement>("a[href*='sid=']")
+    if (sidLink?.href) {
+      try {
+        const linkSid = new URL(sidLink.href, location.origin).searchParams.get('sid')
+        if (linkSid) return linkSid.trim()
+      } catch {
+        /* ignore */
+      }
+    }
+    return ''
+  }
+
+  const sid = resolveSid()
+  if (!sid) return { authenticated: false }
+
+  try {
+    const resp = await fetch(`/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&folderid=1&page=0`, {
+      credentials: 'include',
+    })
+    if (!resp.ok) return { authenticated: false }
+    const html = await resp.text()
+    const timedOut = /s=session_timeout|\/cgi-bin\/loginpage\b/i.test(html)
+    return { authenticated: !timedOut }
+  } catch {
+    return { authenticated: false }
+  }
+}
+
 export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
   const wal = new GeelyProposalWal(host.journal)
+  const EXMAIL_AUTH_TTL_MS = 15_000
+  const exmailAuthCache = new Map<number, { url: string; authenticated: boolean; checkedAt: number }>()
+
+  const invalidateExmailAuthIfExpired = (tabId: number, reply: unknown) => {
+    if (isRecord(reply) && reply.ok === false && typeof reply.error === 'string' && reply.error.includes('登录态已过期')) {
+      exmailAuthCache.delete(tabId)
+    }
+  }
 
   return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
     if (!isAppSender(sender, host.extensionId) || !isRecord(message) || message.channel !== GEELY_AUTOMATION_CHANNEL) {
@@ -1454,13 +1562,40 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
     if (message.action === 'listExmailTabs') {
       try {
         const tabs = await host.queryTabs()
-        const matched = tabs
+        const rawMatched = tabs
           .filter(tab => Number.isSafeInteger(tab.id) && isExmailTab(tab))
           .map(tab => ({
             id: tab.id!,
             title: typeof tab.title === 'string' && tab.title.trim() ? tab.title.trim() : '腾讯企业邮箱',
             url: tab.url ?? EXMAIL_ORIGIN,
           }))
+
+        const now = Date.now()
+        const matched = await Promise.all(
+          rawMatched.map(async tab => {
+            const cached = exmailAuthCache.get(tab.id)
+            if (cached && cached.url === tab.url && now - cached.checkedAt < EXMAIL_AUTH_TTL_MS) {
+              return { ...tab, authenticated: cached.authenticated }
+            }
+            let authenticated = false
+            try {
+              const res = await host.executeScript({
+                target: { tabId: tab.id, frameIds: [0] },
+                world: 'MAIN',
+                func: runGeelyExmailAuthProbePageWorld,
+                args: [],
+              })
+              const probe = res[0]?.result
+              if (isRecord(probe) && typeof probe.authenticated === 'boolean') {
+                authenticated = probe.authenticated
+              }
+            } catch {
+              authenticated = false
+            }
+            exmailAuthCache.set(tab.id, { url: tab.url, authenticated, checkedAt: now })
+            return { ...tab, authenticated }
+          })
+        )
         return { ok: true, tabs: matched } satisfies GeelyListExmailTabsReply
       } catch {
         return { ok: false, error: '读取腾讯企业邮标签页失败。' } satisfies GeelyListExmailTabsReply
@@ -1498,6 +1633,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           args: [caseNumbers, keyword, senderFilter],
         })
         const reply = results[0]?.result
+        invalidateExmailAuthIfExpired(tabId, reply)
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply
         return { ok: false, error: '腾讯企业邮页面没有返回邮件抓取结果。' } satisfies GeelyFetchExmailMailsReply
       } catch (error: unknown) {
@@ -1536,6 +1672,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           args: [keyword, senderFilter, maxPages, dateStart, dateEnd],
         })
         const reply = results[0]?.result
+        invalidateExmailAuthIfExpired(tabId, reply)
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply
         return { ok: false, error: '腾讯企业邮页面没有返回扫描结果。' } satisfies GeelyScanExmailMailsReply
       } catch (error: unknown) {
@@ -1575,6 +1712,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           args: [keyword, senderFilter, startPage, pageCount, dateStart, dateEnd],
         })
         const reply = results[0]?.result
+        invalidateExmailAuthIfExpired(tabId, reply)
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply
         return { ok: false, error: '腾讯企业邮页面没有返回列表扫描结果。' } satisfies GeelyListExmailBatchReply
       } catch (error: unknown) {
@@ -1617,6 +1755,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           args: [candidates],
         })
         const reply = results[0]?.result
+        invalidateExmailAuthIfExpired(tabId, reply)
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply
         return { ok: false, error: '腾讯企业邮页面没有返回正文结果。' } satisfies GeelyReadExmailBodiesReply
       } catch (error: unknown) {
