@@ -29,6 +29,7 @@ import { createNativeDownloadTarget, type NativeFetchEvent } from './native-down
 import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation'
 import { handleEasyPageWorld } from './easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
+import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -74,6 +75,19 @@ const handleGeelyAutomation = createGeelyAutomationHandler({
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
   queryTabs: () => chrome.tabs.query({}),
   getTab: tabId => chrome.tabs.get(tabId),
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleMideaAutomation = createMideaAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  isWriteSwitchOpen,
+  getEasyOrigin: () => connection.context.easyOrigin,
+  queryTabs: () => chrome.tabs.query({}),
+  getTab: tabId => chrome.tabs.get(tabId),
+  createTab: url => chrome.tabs.create({ url, active: true }),
+  focusTab: async tabId => {
+    await chrome.tabs.update(tabId, { active: true })
+  },
   executeScript: injection => chrome.scripting.executeScript(injection),
 })
 const CONNECTION_SNAPSHOT = 'patmail.connection.snapshot.v1'
@@ -350,6 +364,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleHagueSession: handleHagueSessionMessage,
   handleJihua: handleJihuaMessage,
   handleGeelyAutomation,
+  handleMideaAutomation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),

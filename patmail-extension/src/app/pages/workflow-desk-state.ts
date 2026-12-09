@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer' | 'mideaOaFeedback'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -15,6 +15,7 @@ export interface WorkflowDeskState<T> {
   geelyProposalView?: 'guide' | 'use'
   cmbTransferView?: 'guide' | 'use'
   qihu360TransferView?: 'guide' | 'use'
+  mideaOaFeedbackView?: 'guide' | 'use'
   flowView?: WorkflowViewTab
   workflowViews?: Record<string, WorkflowViewTab>
   selectedSteps?: Record<string, string>
@@ -82,7 +83,7 @@ export function resolveWorkflowView(input: {
 export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draft: unknown) => draft is T): WorkflowDeskState<T> | null {
   if (!value || typeof value !== 'object') return null
   const state = value as Partial<WorkflowDeskState<T>>
-  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'qihu360Transfer']
+  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'qihu360Transfer', 'mideaOaFeedback']
   if (!screens.includes(String(state.screen))) return null
   const draft = isValidDraft(state.draft) ? state.draft : null
   const screen = state.screen === 'flow' && !draft ? 'sea' : state.screen as WorkflowDeskState<T>['screen']
@@ -100,6 +101,7 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     ...(state.geelyProposalView === 'guide' || state.geelyProposalView === 'use' ? { geelyProposalView: state.geelyProposalView } : {}),
     ...(state.cmbTransferView === 'guide' || state.cmbTransferView === 'use' ? { cmbTransferView: state.cmbTransferView } : {}),
     ...(state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use' ? { qihu360TransferView: state.qihu360TransferView } : {}),
+    ...(state.mideaOaFeedbackView === 'guide' || state.mideaOaFeedbackView === 'use' ? { mideaOaFeedbackView: state.mideaOaFeedbackView } : {}),
     ...(flowView ? { flowView } : {}),
     ...(Object.keys(workflowViews).length ? { workflowViews } : {}),
     ...(Object.keys(selectedSteps).length ? { selectedSteps } : {}),

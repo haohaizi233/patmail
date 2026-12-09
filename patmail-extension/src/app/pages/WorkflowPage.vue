@@ -17,6 +17,12 @@ import type { WorkflowRecord } from '../../workflow/registry/types'
 import { buildWorkflowRegistry } from '../../workflow/registry/registry'
 import { UNCATEGORIZED, WORKFLOW_CATEGORIES } from '../../workflow/registry/metadata'
 import { removeWorkflowReferences } from '../../workflow/preferences/layout'
+import {
+  buildQuickRolePatch,
+  inferRoleFromProfile,
+  isPristineWorkspacePreferences,
+  type UserOrgProfile,
+} from '../../workflow/templates/role-inference'
 import { useWorkflowPreferences } from '../composables/useWorkflowPreferences'
 import hagueGuide from '../../../docs/workflows/海牙新申请.md?raw'
 import jihuaGuide from '../../../docs/workflows/季华实验室-文件导入.md?raw'
@@ -27,6 +33,7 @@ import mismatchCheckGuide from '../../../docs/workflows/货不对板筛查.md?ra
 import geelyProposalGuide from '../../../docs/workflows/吉利新建提案.md?raw'
 import cmbTransferGuide from '../../../docs/workflows/招商官文转文.md?raw'
 import qihu360TransferGuide from '../../../docs/workflows/360转文自动化.md?raw'
+import mideaOaFeedbackGuide from '../../../docs/workflows/美的OA复审补正反馈.md?raw'
 import pctGuide from '../../../docs/workflows/PCT提醒.md?raw'
 import pengchengGuide from '../../../docs/workflows/PCT鹏城专案.md?raw'
 import fileManageGuide from '../../../docs/workflows/文件管理.md?raw'
@@ -92,6 +99,7 @@ const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchC
 const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
 const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
 const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
+const MideaOaFeedbackWorkflowPage = defineAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
 
 type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
 
@@ -112,6 +120,7 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   geelyProposal: 'use',
   cmbTransfer: 'use',
   qihu360Transfer: 'use',
+  mideaOaFeedback: 'use',
 }
 
 const {
@@ -135,10 +144,11 @@ const mismatchCheckView = ref<WorkflowViewTab>('use')
 const geelyProposalView = ref<WorkflowViewTab>('use')
 const cmbTransferView = ref<WorkflowViewTab>('use')
 const qihu360TransferView = ref<WorkflowViewTab>('use')
+const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
-  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView
+  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView, mideaOaFeedback: mideaOaFeedbackView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
 const hagueMounted = ref(false)
@@ -150,6 +160,7 @@ const mismatchCheckMounted = ref(false)
 const geelyProposalMounted = ref(false)
 const cmbTransferMounted = ref(false)
 const qihu360TransferMounted = ref(false)
+const mideaOaFeedbackMounted = ref(false)
 watch(screen, next => {
   if (next === 'hague') hagueMounted.value = true
   if (next === 'jihua') jihuaMounted.value = true
@@ -160,6 +171,7 @@ watch(screen, next => {
   if (next === 'geelyProposal') geelyProposalMounted.value = true
   if (next === 'cmbTransfer') cmbTransferMounted.value = true
   if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
+  if (next === 'mideaOaFeedback') mideaOaFeedbackMounted.value = true
 }, { immediate: true })
 const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
 const oceanMode = computed(() => oceanModeForScreen(screen.value))
@@ -199,6 +211,34 @@ const workspacePreferences = useWorkflowPreferences({
   easyOrigin: () => workspaceReady.value ? workspace.connection.value.easyOrigin : '',
   operatorId: () => workspaceReady.value ? workspaceOperatorId.value : ''
 })
+const userOrgProfile = computed<UserOrgProfile>(() => ({
+  displayName: workspace.connection.value.displayName || undefined,
+  deptName: workspace.connection.value.deptName,
+  deptFullName: workspace.connection.value.deptFullName,
+  roleNames: workspace.connection.value.roleNames,
+}))
+const autoRouteNotice = ref('')
+const autoMatchedScopes = new Set<string>()
+watch(
+  [workspaceReady, workspacePreferences.ready, workspacePreferences.scope, userOrgProfile],
+  ([connected, prefsReady, currentScope, profile]) => {
+    if (!connected || !prefsReady || currentScope === 'local:default') return
+    if (autoMatchedScopes.has(currentScope)) return
+    if (!isPristineWorkspacePreferences(workspacePreferences.preferences.value)) return
+    const match = inferRoleFromProfile(profile)
+    if (match.confidence === 'fallback') return
+    if (match.role === '客户专案人员' && !match.customerId) return
+    autoMatchedScopes.add(currentScope)
+    const patch = buildQuickRolePatch(match.role, match.customerId ?? '', registry.value)
+    void workspacePreferences.update(() => patch).then(() => {
+      const deptLabel = profile.deptName || profile.deptFullName || '账号信息'
+      autoRouteNotice.value = `已根据您的 EASY 部门（${deptLabel}）自动匹配「${match.role}」工作台`
+    }).catch(() => {
+      autoMatchedScopes.delete(currentScope)
+    })
+  },
+  { immediate: true }
+)
 const { rules, mailTypes, senders, procs, notice: choiceNotice, load: loadChoices } = useWorkflowChoices()
 const { surfaces: querySurfaces } = useQuerySurfaces()
 const entrySenders = ref<MailSender[]>([])
@@ -399,6 +439,7 @@ function deskState() {
     geelyProposalView: geelyProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     cmbTransferView: cmbTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     qihu360TransferView: qihu360TransferView.value === 'guide' ? 'guide' as const : 'use' as const,
+    mideaOaFeedbackView: mideaOaFeedbackView.value === 'guide' ? 'guide' as const : 'use' as const,
     flowView: flowView.value,
     workflowViews: { ...rememberedViews.value },
     selectedSteps: { ...rememberedSteps.value },
@@ -425,7 +466,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, qihu360TransferView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, qihu360TransferView, mideaOaFeedbackView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -467,6 +508,7 @@ onMounted(async () => {
     geelyProposalView.value = restored.geelyProposalView ?? 'use'
     cmbTransferView.value = restored.cmbTransferView ?? 'use'
     qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
+    mideaOaFeedbackView.value = restored.mideaOaFeedbackView ?? 'use'
     replaceDraft(restored.draft, restored.dirty)
     flowView.value = restored.draft
       ? resolveWorkflowView({
@@ -898,7 +940,10 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   >
     <WorkflowCenter
       v-show="oceanVisible" :active="oceanVisible" :building="screen === 'ocean'"
-      :registry="registry" :state="workspacePreferences" @open="handleWorkflowOpen" @create="openOcean"
+      :registry="registry" :state="workspacePreferences"
+      :profile="userOrgProfile" :auto-route-notice="autoRouteNotice"
+      @open="handleWorkflowOpen" @create="openOcean"
+      @refresh-profile="workspace.call({ action: 'refreshSession' })"
     >
       <template #builder>
         <PageHead
@@ -1279,6 +1324,23 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :guide="qihu360TransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <Qihu360TransferWorkflowPage embedded :is-active="screen === 'qihu360Transfer' && qihu360TransferView === 'use'" @back="screen = 'sea'" />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="mideaOaFeedbackMounted"
+    class="workflow-midea-oa-feedback"
+    :class="{ 'is-hidden-pane': screen !== 'mideaOaFeedback' }"
+    :inert="screen !== 'mideaOaFeedback'"
+    :aria-hidden="screen !== 'mideaOaFeedback' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="mideaOaFeedback"
+      :active="screen === 'mideaOaFeedback'"
+      v-model:view="mideaOaFeedbackView" :title="registry.get('mideaOaFeedback')?.metadata.title ?? ''"
+      :description="registry.get('mideaOaFeedback')?.metadata.description"
+      :guide="mideaOaFeedbackGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <MideaOaFeedbackWorkflowPage embedded :is-active="screen === 'mideaOaFeedback' && mideaOaFeedbackView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
   </div>
   </div>

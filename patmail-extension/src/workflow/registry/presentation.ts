@@ -20,6 +20,7 @@ type WorkflowScreen =
   | 'geelyProposal'
   | 'cmbTransfer'
   | 'qihu360Transfer'
+  | 'mideaOaFeedback'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -192,6 +193,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     summary: '流式检索 360 未处理 CPC 官文，按驳回/审查意见/受理/普通通知书 4 分支规划 360 IPMS 转文清单。',
     meta: '6 路并发 · 4 分支路由 · 360 IPMS',
     badge: '跨站转文',
+    icon: 'file-folder',
+    tone: 'sky',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'mideaOaFeedback',
+    kind: 'tool',
+    toolTarget: 'mideaOaFeedback',
+    cardClass: 'midea-oa-feedback-workflow-card',
+    title: '美的OA复审补正反馈',
+    summary: '直连美的 IPMS（免 VPN）提取待递交管理编号，联动 EASY 查回执、匹配交底/官方回执与意见陈述书并自动逐案反馈。',
+    meta: '直连 IPMS · EASY 查回执 · WAL 防重',
+    badge: '跨站协同',
     icon: 'file-folder',
     tone: 'sky',
     canUse: true,

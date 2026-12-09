@@ -109,6 +109,7 @@ function makeDeps(contextOverrides: Partial<EasyConnectionContext> = {}): {
     handleHagueSession: () => Promise.resolve({ ok: true }),
     handleJihua: () => Promise.resolve({ ok: true }),
     handleGeelyAutomation: () => Promise.resolve({ ok: true }),
+    handleMideaAutomation: () => Promise.resolve({ ok: true }),
     handleEasyPageWorld: () => Promise.resolve({ ok: true }),
   }
 

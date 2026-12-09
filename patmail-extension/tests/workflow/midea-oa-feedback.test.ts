@@ -1,0 +1,315 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildMideaFeedbackWorkbookSheets,
+  matchLocalFilesForCase,
+  pairEasyReceiptsWithAttachments,
+  parseEasyFileListRows,
+  parseMideaManagementIdsFromRows,
+  resolveMideaFileTypeLabel,
+} from '../../src/workflow/midea-oa-feedback'
+
+describe('midea-oa-feedback domain helpers', () => {
+  it('extracts management IDs from Data_export rows and filters out -WO foreign cases', () => {
+    const rows = [
+      ['导出单位', '美的集团'],
+      ['序号', '管理编号', '专利名称'],
+      [1, 'P202504932-1', '专利A'],
+      [2, 'P202504932-WO', '涉外跳过'],
+      [3, 'P202105629', '专利B'],
+      [4, 'P202105629', '重复去重'],
+    ]
+    const result = parseMideaManagementIdsFromRows(rows)
+    expect(result.valid).toEqual(['P202504932-1', 'P202105629'])
+    expect(result.skippedWo).toEqual(['P202504932-WO'])
+  })
+
+  it('auto-detects header in first 5 rows of 文件清单 and keeps only receipt descriptions', () => {
+    const rows = [
+      ['文件清单导出'],
+      ['文件描述', '客户文号', '官方发文日', '申请号'],
+      ['审查意见通知书', 'P202504932-1', '2026-09-10', '202510001'],
+      ['电子申请回执', 'P202504932-1', '2026/9/10', '202510001'],
+      ['复审、无效宣告程序中电子文件提交回执', 'P202105629', '2026-09-11', '202110002'],
+    ]
+    const parsed = parseEasyFileListRows(rows)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[0]).toMatchObject({
+      caseNumber: 'P202504932-1',
+      officialPostDate: '2026-09-10',
+      appNo: '202510001',
+    })
+    expect(parsed[1]).toMatchObject({
+      caseNumber: 'P202105629',
+      officialPostDate: '2026-09-11',
+    })
+  })
+
+  it('maps file names to zTree labels and matches attachments by appNo', () => {
+    expect(resolveMideaFileTypeLabel('202510001_电子申请回执.pdf')).toBe('官方回执（Official Receipt）')
+    expect(resolveMideaFileTypeLabel('202510001_意见陈述书.pdf')).toBe('意见陈述书（OA Response/Argument）')
+
+    const matched = matchLocalFilesForCase('202510001', [
+      { name: '202510001_电子申请回执.pdf', relativePath: 'dir/202510001_电子申请回执.pdf' },
+      { name: '202510001_补正陈述.pdf', relativePath: 'dir/202510001_补正陈述.pdf' },
+      { name: '999999999_无关.pdf', relativePath: 'dir/999999999_无关.pdf' },
+    ])
+    expect(matched).toHaveLength(2)
+    expect(matched.map(m => m.targetTypeLabel)).toEqual([
+      '官方回执（Official Receipt）',
+      '意见陈述书（OA Response/Argument）',
+    ])
+
+    const sheets = buildMideaFeedbackWorkbookSheets(
+      [
+        {
+          id: '1',
+          caseNumber: 'P202504932-1',
+          officialPostDate: '2026-09-10',
+          fileDescription: '电子申请回执',
+          appNo: '202510001',
+          fileName: 'a.pdf',
+          fileId: 'f1',
+          source: 'easy',
+        },
+      ],
+      {}
+    )
+    expect(sheets).toHaveLength(1)
+    expect(sheets[0].rows).toHaveLength(2)
+  })
+
+  it('pairs EASY receipt rows with companion OA response/argument files while ignoring notices', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'FN-1',
+          fileName: '202510001_回执.pdf',
+          fileDescription: '电子申请回执',
+          customerVolume: 'P202504932-1',
+          applicationNo: '202510001',
+          officialPostDate: '2026-12-08',
+        },
+        {
+          fileId: '2',
+          fileNo: 'FN-2',
+          fileName: '202510001_意见陈述书.pdf',
+          fileDescription: '意见陈述书',
+          customerVolume: 'P202504932-1',
+          applicationNo: '202510001',
+          officialPostDate: '2026-12-08',
+        },
+        {
+          fileId: '3',
+          fileNo: 'FN-3',
+          fileName: '202510001_审查意见通知书.pdf',
+          fileDescription: '第一次审查意见通知书',
+          customerVolume: 'P202504932-1',
+          applicationNo: '202510001',
+          officialPostDate: '2026-12-01',
+        },
+        {
+          fileId: '4',
+          fileNo: 'FN-4',
+          fileName: '202510001复审费收据.pdf',
+          fileDescription: '复审费用收据',
+          customerVolume: 'P202504932-1',
+          applicationNo: '202510001',
+          officialPostDate: '2026-12-01',
+        },
+      ],
+      'P202504932-1',
+      '2026-12-09'
+    )
+
+    expect(paired).toHaveLength(1)
+    expect(paired[0].easyAttachments).toEqual([
+      {
+        fileId: '1',
+        fileNo: 'FN-1',
+        fileName: '202510001_回执.pdf',
+        fileDescription: '电子申请回执',
+        targetTypeLabel: '官方回执（Official Receipt）',
+      },
+      {
+        fileId: '2',
+        fileNo: 'FN-2',
+        fileName: '202510001_意见陈述书.pdf',
+        fileDescription: '意见陈述书',
+        targetTypeLabel: '意见陈述书（OA Response/Argument）',
+      },
+    ])
+  })
+
+  it('filters out historical OA1 receipts when IPMS is in unfiled OA2 (P202209114)', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'A00111149390',
+          fileName: 'PA22117543CN-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          customerVolume: 'P202209114',
+          applicationNo: '202211216292.3',
+          officialPostDate: '2026-11-02',
+          uploadTime: '2026-11-02',
+        },
+        {
+          fileId: '2',
+          fileNo: 'A00111147819',
+          fileName: '202211216292.3-意见陈述书正文-OA1.docx',
+          fileDescription: '意见陈述书正文',
+          customerVolume: 'P202209114',
+          applicationNo: '202211216292.3',
+          uploadTime: '2026-11-02',
+        },
+      ],
+      'P202209114',
+      '2026-12-09',
+      {
+        caseNumber: 'P202209114',
+        appNo: '202211216292.3',
+        workClass: '第二次审查',
+        processStartDate: '2026-11-05',
+        submitNodeStartDate: '2026-12-09',
+      }
+    )
+
+    expect(paired).toEqual([])
+  })
+
+  it('isolates OA2 receipts and attachments from OA1 history (P202208661)', () => {
+    const baseRows = [
+      {
+        fileId: '1',
+        fileNo: 'A00111086539',
+        fileName: 'PA22116947CN-电子申请回执.pdf',
+        fileDescription: '电子申请回执',
+        customerVolume: 'P202208661',
+        applicationNo: '202211089725.3',
+        officialPostDate: '2026-10-14',
+        uploadTime: '2026-10-14',
+      },
+      {
+        fileId: '2',
+        fileNo: 'A00111084863',
+        fileName: 'P202208661-意见陈述-OA1.docx',
+        fileDescription: '意见陈述书正文',
+        customerVolume: 'P202208661',
+        applicationNo: '202211089725.3',
+        uploadTime: '2026-10-14',
+      },
+      {
+        fileId: '3',
+        fileNo: 'A00111309721',
+        fileName: 'P202208661-意见陈述-OA2.docx',
+        fileDescription: '意见陈述书正文',
+        customerVolume: 'P202208661',
+        applicationNo: '202211089725.3',
+        uploadTime: '2026-12-08',
+      },
+    ]
+    const ctx = {
+      caseNumber: 'P202208661',
+      appNo: '202211089725.3',
+      workClass: '第二次审查',
+      processStartDate: '2026-10-22',
+      submitNodeStartDate: '2026-12-08',
+    }
+
+    expect(pairEasyReceiptsWithAttachments(baseRows, 'P202208661', '2026-12-09', ctx)).toEqual([])
+
+    const withOa2Receipt = [
+      ...baseRows,
+      {
+        fileId: '4',
+        fileNo: 'A00111310001',
+        fileName: 'PA22116947CN-电子申请回执-OA2.pdf',
+        fileDescription: '电子申请回执',
+        customerVolume: 'P202208661',
+        applicationNo: '202211089725.3',
+        officialPostDate: '2026-12-09',
+        uploadTime: '2026-12-09',
+      },
+    ]
+
+    const pairedOa2 = pairEasyReceiptsWithAttachments(withOa2Receipt, 'P202208661', '2026-12-09', ctx)
+    expect(pairedOa2).toHaveLength(1)
+    expect(pairedOa2[0].workClass).toBe('第二次审查')
+    expect(pairedOa2[0].easyAttachments?.map(a => a.fileName)).toEqual([
+      'PA22116947CN-电子申请回执-OA2.pdf',
+      'P202208661-意见陈述-OA2.docx',
+    ])
+  })
+
+  it('rejects divisional or sibling cases returned by EASY LIKE search (P202207024 vs P202207024-D1)', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'A00111276701',
+          fileName: 'PA26116095CND-分案-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          customerVolume: 'P202207024-D1',
+          applicationNo: '202611939686.X',
+          officialPostDate: '2026-12-01',
+          uploadTime: '2026-12-01',
+        },
+      ],
+      'P202207024',
+      '2026-12-09',
+      {
+        caseNumber: 'P202207024',
+        appNo: '202211353658.1',
+        workClass: '主动撤回',
+        processStartDate: '2026-11-18',
+        submitNodeStartDate: '2026-12-02',
+      }
+    )
+
+    expect(paired).toEqual([])
+  })
+
+  it('isolates companion attachments by date window even without IPMS context', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'FN-OLD',
+          fileName: 'P202208661-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          customerVolume: 'P202208661',
+          applicationNo: '202211089725.3',
+          officialPostDate: '2026-10-14',
+          uploadTime: '2026-10-14',
+        },
+        {
+          fileId: '2',
+          fileNo: 'FN-OA1',
+          fileName: 'P202208661-意见陈述-OA1.docx',
+          fileDescription: '意见陈述书正文',
+          customerVolume: 'P202208661',
+          applicationNo: '202211089725.3',
+          uploadTime: '2026-10-14',
+        },
+        {
+          fileId: '3',
+          fileNo: 'FN-OA2',
+          fileName: 'P202208661-意见陈述-OA2.docx',
+          fileDescription: '意见陈述书正文',
+          customerVolume: 'P202208661',
+          applicationNo: '202211089725.3',
+          uploadTime: '2026-12-08',
+        },
+      ],
+      'P202208661',
+      '2026-12-09'
+    )
+
+    expect(paired).toHaveLength(1)
+    expect(paired[0].easyAttachments?.map(a => a.fileName)).toEqual([
+      'P202208661-电子申请回执.pdf',
+      'P202208661-意见陈述-OA1.docx',
+    ])
+  })
+})
