@@ -131,11 +131,17 @@ function isApiResult<T>(value: unknown, isData: (data: unknown) => data is T): v
   return value.ok === true && isData(value.data)
 }
 
+function optionalStringArray(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(item => typeof item === 'string'))
+}
+
 function isSessionSummary(value: unknown): value is SessionSummary {
   return isRecord(value) &&
     ['unknown', 'checking', 'authenticated', 'unauthenticated', 'expired', 'error'].includes(String(value.status)) &&
     typeof value.checkedAt === 'string' && optionalString(value.displayName) &&
-    optionalString(value.userId) && optionalString(value.loginName) && optionalString(value.message)
+    optionalString(value.userId) && optionalString(value.loginName) &&
+    optionalString(value.deptName) && optionalString(value.deptFullName) &&
+    optionalStringArray(value.roleNames) && optionalString(value.message)
 }
 
 const OPTIONAL_FILE_KEYS = [

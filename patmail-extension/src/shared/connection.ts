@@ -14,6 +14,9 @@ export interface EasyConnectionContext {
   displayName: string
   /** 最近一次确认过的姓名。掉线后顶栏会变成未登录，询问切换时还要用这个名字。 */
   lastDisplayName: string
+  deptName?: string
+  deptFullName?: string
+  roleNames?: string[]
   /** 站点上已经是另一位登录人，但还没决定要不要丢掉当前现场。 */
   accountOffer: AccountOffer | null
   message: string
@@ -126,6 +129,9 @@ export function isEasyConnection(value: unknown): value is EasyConnectionContext
     (status === 'disconnected' || status === 'pending' || status === 'authenticated' || status === 'unauthenticated' || status === 'expired' || status === 'error') &&
     typeof value.lastCheckedAt === 'string' && typeof value.displayName === 'string' && typeof value.message === 'string' &&
     (value.lastDisplayName === undefined || typeof value.lastDisplayName === 'string') &&
+    (value.deptName === undefined || typeof value.deptName === 'string') &&
+    (value.deptFullName === undefined || typeof value.deptFullName === 'string') &&
+    (value.roleNames === undefined || (Array.isArray(value.roleNames) && value.roleNames.every(item => typeof item === 'string'))) &&
     (value.accountOffer == null || isAccountOffer(value.accountOffer)) &&
     typeof value.connectionVersion === 'number' && Number.isInteger(value.connectionVersion)
 }
@@ -168,6 +174,9 @@ export interface SessionObservation {
   userId?: string
   loginName?: string
   displayName?: string
+  deptName?: string
+  deptFullName?: string
+  roleNames?: string[]
   checkedAt?: string
   message?: string
 }
@@ -242,18 +251,29 @@ export class EasyConnectionController {
         ...this.context,
         operatorId: '',
         displayName: '',
+        deptName: undefined,
+        deptFullName: undefined,
+        roleNames: undefined,
         sessionStatus: status,
         lastCheckedAt: checkedAt,
         message: observation.message || (status === 'expired' ? '登录已失效。' : '该标签页没有可靠的登录身份。')
       }
       return
     }
+    const deptName = typeof observation.deptName === 'string' ? observation.deptName.trim().slice(0, 120) : ''
+    const deptFullName = typeof observation.deptFullName === 'string' ? observation.deptFullName.trim().slice(0, 240) : ''
+    const roleNames = Array.isArray(observation.roleNames)
+      ? observation.roleNames.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim().slice(0, 60)).slice(0, 20)
+      : []
     this.context = {
       ...this.context,
       operatorId: observation.userId,
       lastOperatorId: observation.userId,
       displayName: (observation.displayName ?? '').slice(0, 80),
       lastDisplayName: (observation.displayName ?? '').trim().slice(0, 80) || this.context.lastDisplayName,
+      ...(deptName ? { deptName } : { deptName: undefined }),
+      ...(deptFullName ? { deptFullName } : { deptFullName: undefined }),
+      ...(roleNames.length ? { roleNames } : { roleNames: undefined }),
       accountOffer: null,
       sessionStatus: 'authenticated',
       lastCheckedAt: checkedAt,
@@ -283,6 +303,9 @@ export class EasyConnectionController {
         easyOrigin: origin,
         operatorId: '',
         displayName: '',
+        deptName: undefined,
+        deptFullName: undefined,
+        roleNames: undefined,
         connectionVersion,
         sessionStatus: 'pending',
         message: '标签页已换到另一个 EASY 站点，请重新检测会话。'
@@ -294,6 +317,9 @@ export class EasyConnectionController {
         ...this.context,
         operatorId: '',
         displayName: '',
+        deptName: undefined,
+        deptFullName: undefined,
+        roleNames: undefined,
         connectionVersion,
         sessionStatus: 'pending',
         message: '标签页已刷新，请重新检测会话。'

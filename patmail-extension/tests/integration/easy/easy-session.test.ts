@@ -60,6 +60,37 @@ describe('GetUserModel 会话判断', () => {
     expect(session.status).toBe('authenticated')
   })
 
+  it('extracts deptName, deptFullName and roleNames from GetUserModel without leaking SessionId', async () => {
+    const session = sessionWith(JSON.stringify({
+      UserModel: {
+        user_id: '11111111-1111-1111-1111-111111111111',
+        user_name: 'HC2998',
+        Name: '魏思丽',
+        dept_name: '国际欧亚区域',
+        dept_full_name: '世纪恒程(恒程创新), 流程管理中心, 国际流程部, 国际欧亚区域',
+        UserRole: [
+          { role_id: '1', role_name: '流程人员', role_code: 'ic' },
+          { role_id: '2', role_name: '付款INVOICE', role_code: 'ic4' },
+          { role_id: '3', role_name: '流程人员', role_code: 'ic' },
+        ],
+        SessionId: 'secret-session-id',
+      },
+      ClientInfo: { IsLogin: true, Status: true, Result: false },
+    }))
+    const result = await session.check()
+    expect(result).toMatchObject({
+      ok: true,
+      data: {
+        status: 'authenticated',
+        displayName: '魏思丽',
+        deptName: '国际欧亚区域',
+        deptFullName: '世纪恒程(恒程创新), 流程管理中心, 国际流程部, 国际欧亚区域',
+        roleNames: ['流程人员', '付款INVOICE'],
+      },
+    })
+    expect(JSON.stringify(result)).not.toContain('secret-session-id')
+  })
+
   it('uses the account name only when the confirmed display name is empty', async () => {
     const session = sessionWith(JSON.stringify({
       UserModel: { user_name: 'tester', Name: '  ', user_id: 'not-a-guid' },

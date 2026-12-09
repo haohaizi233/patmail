@@ -239,4 +239,38 @@ describe('workspace session resilience during slow queries', () => {
     await pending
     expect(hasActiveForwards(host)).toBe(false)
   })
+
+  it('preserves deptName, deptFullName and roleNames when readBoundSession refreshes a bound tab', async () => {
+    const host = createHost(async (_tabId, message) => {
+      if (message.type === MessageType.CheckSession) {
+        return {
+          type: MessageType.SessionResult,
+          payload: {
+            ok: true,
+            data: {
+              status: 'authenticated',
+              userId: OPERATOR_A,
+              loginName: 'HC2998',
+              displayName: '魏思丽',
+              deptName: '国际欧亚区域',
+              deptFullName: '世纪恒程(恒程创新), 流程管理中心, 国际流程部, 国际欧亚区域',
+              roleNames: ['流程人员', '付款INVOICE'],
+              checkedAt: '2026-12-09T04:00:00.000Z'
+            }
+          }
+        }
+      }
+      throw new Error(`unexpected ${message.type}`)
+    })
+
+    await handleWorkspaceMessage({
+      type: MessageType.Workspace,
+      payload: { action: 'refreshSession' }
+    }, host)
+
+    expect(host.connection.context.sessionStatus).toBe('authenticated')
+    expect(host.connection.context.deptName).toBe('国际欧亚区域')
+    expect(host.connection.context.deptFullName).toBe('世纪恒程(恒程创新), 流程管理中心, 国际流程部, 国际欧亚区域')
+    expect(host.connection.context.roleNames).toEqual(['流程人员', '付款INVOICE'])
+  })
 })

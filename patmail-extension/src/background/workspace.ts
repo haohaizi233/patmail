@@ -1256,6 +1256,9 @@ async function observeTab(host: WorkspaceHost, tabId: number): Promise<SessionOb
       userId: response.payload.data.userId,
       loginName: response.payload.data.loginName,
       displayName: response.payload.data.displayName,
+      deptName: response.payload.data.deptName,
+      deptFullName: response.payload.data.deptFullName,
+      roleNames: response.payload.data.roleNames,
       checkedAt: response.payload.data.checkedAt,
       message: response.payload.data.message
     }
@@ -1400,7 +1403,11 @@ async function readBoundSession(host: WorkspaceHost, attempt = 0, adoptForeign =
       ok: true,
       status: data.status,
       userId: data.userId,
+      loginName: data.loginName,
       displayName: data.displayName,
+      deptName: data.deptName,
+      deptFullName: data.deptFullName,
+      roleNames: data.roleNames,
       checkedAt: data.checkedAt,
       message: data.message
     }, version)
