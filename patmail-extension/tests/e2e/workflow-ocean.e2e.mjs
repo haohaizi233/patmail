@@ -119,7 +119,7 @@ try {
   await page.setViewportSize(originalViewport)
 
   // 1. Default quality is 'static' (0 WebGL init)
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 13)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 14)
   await workbench.click()
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-quality'), 'static')
