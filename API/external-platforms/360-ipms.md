@@ -95,3 +95,21 @@ Content-Type: multipart/form-data
 | `MAINID` | 案件主键 `$CD.dataId` |
 
 弹窗确认按钮 `$CD.btnOkClick` 校验 `uploader._netUploadedOrQueued > 0`（若运行工作流则同时校验 `#editComments` 非空）。保存接口为 `POST /Common/SaveData`（或 `SaveData2`），表单参数 `json=<JSON 字符串>`。
+
+---
+
+## 5. 业务 RPC 接口一览（`POST /Common/invoke`，2026-12-09 CDP 实测）
+
+请求格式：`POST /Common/invoke`，表单参数 `funcCode`、`parms`（JSON 数组字符串），`credentials: 'include'`。
+
+| `funcCode` | 用途 | 关键入参 |
+|---|---|---|
+| `1409:000018IKTOMGI0000A02` | 读取最新代理机构/经办人/代理人 | `[caseId, "NEWESTOFFICECODE,NEWESTTRANSACTOR,COMPOSETYPE,ATTORNEY,ATTORNEYLINK"]` |
+| `010515:000005LUUO5NH0000A00` | 生成新主键（`$.getOneId`） | `[]` |
+| `010515:000005OMRX5WV0000A00` | 加载表单实体元数据 | `[formId, dataId, defaultInterface, flag]` |
+| `1409:000005PZ6CZG50000A00` | 检查普通通知书是否触发采集字段 | `["", appType, countryCode, fileTypeId]` |
+| `1409:000005PZG55D30000A01` | 读取触发采集字段的案件实体 | `[caseId, triggerList]` |
+| `1409:00001G74242DK0000A00` | 查询上传后需启动的后续流程 ID | `[triggerList]` |
+| `1409:000005J8ZUHRY0000A27` | 启动后续流程 | `[runWorkflowId, caseId, null, "", null, null]` |
+| `010501:000005K17DGJR0000A00` | 读取 `0603` 待办流程办理元数据 | `[JSON.stringify({ wfOInsId, mode: 3 })]` |
+| `010501:000005OWWN1ID0000A00` | 提交 `0603` 流程审批 | `[dataJson, wfOInsId, cmdDataJson, null]` |

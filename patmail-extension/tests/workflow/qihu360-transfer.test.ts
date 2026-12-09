@@ -72,7 +72,7 @@ describe('qihu360-transfer pure logic', () => {
     expect(derive360RequiredFields('rejection', '驳回决定', false)).toEqual(['OFFICIALSENDDATE'])
     expect(derive360RequiredFields('examination', '第二次审查意见通知书', false)).toEqual(['OFFICIALSENDDATE'])
     expect(derive360RequiredFields('acceptance', '专利申请受理通知书', false)).toEqual(['APPNO', 'APPDATE', 'CLAIMSCOUNT'])
-    expect(derive360RequiredFields('acceptance', '专利申请受理通知书', true)).toEqual(['APPNO', 'APPDATE', 'CLAIMSCOUNT', '外观设计简要说明'])
+    expect(derive360RequiredFields('acceptance', '专利申请受理通知书', true)).toEqual(['APPNO', 'APPDATE', '外观设计简要说明'])
 
     expect(derive360RequiredFields('general', '办理登记手续通知书', false)).toEqual(['REGPAYYEAR', 'REGISTERDATE'])
     expect(derive360RequiredFields('general', '发明专利申请初步审查合格通知书', false)).toEqual(['FIRSTSTANDARDDATE'])
@@ -166,5 +166,33 @@ describe('qihu360-transfer pure logic', () => {
     expect(sheets[0].rows[1]).toContain('CASE-A')
     expect(sheets[0].rows[1]).toContain('360案件已处于「二通答复」，自动跳过')
     expect(sheets[1].rows).toHaveLength(2)
+  })
+
+  it('falls back to fileName for reviewRound and applicationNo for design detection', () => {
+    const plan = classify360Files([
+      makeRecord({
+        fileId: 'f-n',
+        fileDescription: '第N次审查意见通知书',
+        fileName: 'PA21124361CN-第三次审查意见通知书.pdf',
+        customerVolume: 'P20210378',
+      }),
+      makeRecord({
+        fileId: 'f-d',
+        fileDescription: '专利申请受理通知书',
+        fileName: 'PA26316293CND-专利申请受理通知书.pdf',
+        customerVolume: 'P20260099G',
+        applicationNo: '202630649388.1',
+        applicationType: '',
+      }),
+    ])
+
+    const exam = plan.tasks.find(t => t.fileId === 'f-n')!
+    expect(exam.reviewRound).toBe(3)
+    expect(exam.workClass).toBe('第三次审查')
+    expect(exam.targetNoticeType).toBe('第三次审查意见通知书')
+
+    const acc = plan.tasks.find(t => t.fileId === 'f-d')!
+    expect(acc.isDesignCase).toBe(true)
+    expect(acc.requiredFields).toEqual(['APPNO', 'APPDATE', '外观设计简要说明'])
   })
 })

@@ -231,7 +231,7 @@ export function derive360RequiredFields(
   }
   if (branch === 'acceptance') {
     return isDesignCase
-      ? ['APPNO', 'APPDATE', 'CLAIMSCOUNT', '外观设计简要说明']
+      ? ['APPNO', 'APPDATE', '外观设计简要说明']
       : ['APPNO', 'APPDATE', 'CLAIMSCOUNT']
   }
   const desc = fileDescription.trim()
@@ -319,9 +319,10 @@ export function classify360Files(rows: readonly Qihu360FileRecord[]): Qihu360Tra
     const branchId = determine360Branch(row.fileDescription)
     const spec = branchMap.get(branchId)!
     const reviewRound = branchId === 'examination'
-      ? extract360ReviewRound(row.fileDescription || row.fileName)
+      ? extract360ReviewRound(row.fileDescription) ?? extract360ReviewRound(row.fileName)
       : null
-    const isDesignCase = row.applicationType.includes('外观')
+    const isDesignCase =
+      row.applicationType.includes('外观') || /^\d{4}3\d*/.test(row.applicationNo.trim())
     const workClass = branchId === 'examination' && reviewRound !== null
       ? `第${numberToChineseRound(reviewRound)}次审查`
       : spec.workClass

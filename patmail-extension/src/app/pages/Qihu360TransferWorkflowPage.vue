@@ -32,6 +32,7 @@ import {
   build360PlanSheets,
   classify360Files,
   default360UpdateStart,
+  numberToChineseRound,
   patentFileTo360Record,
   QIHU360_BRANCHES,
   QIHU360_DEFAULT_QUERY,
@@ -322,6 +323,10 @@ function toggleTaskSelection(taskKey: string): void {
 
 const selectedTasksList = computed(() =>
   plan.value.tasks.filter(t => selectedTaskKeys.value.has(t.taskKey))
+)
+
+const failedTasksList = computed(() =>
+  plan.value.tasks.filter(t => execStateMap.value.get(t.taskKey)?.status === 'error')
 )
 
 const canStart = computed(() => {
@@ -651,16 +656,19 @@ async function ensureTaskPdfAndParse(
   let parsed = parsedMap.value.get(task.taskKey)
   if (!parsed) {
     const page1Text = await extractPdfTextFromBytes(pdf.bytes, 1)
+    const match = ipmsMatches.value.get(task.customerVolume)
+    const effectiveDesign = task.isDesignCase || Boolean(match?.found && match.appTypeName.includes('外观'))
+    const effectiveTask = effectiveDesign === task.isDesignCase ? task : { ...task, isDesignCase: effectiveDesign }
     let designBriefRaw = ''
-    if (task.branch === 'acceptance' && task.isDesignCase) {
+    if (effectiveTask.branch === 'acceptance' && effectiveTask.isDesignCase) {
       designBriefRaw = await fetchDesignBriefTextFromEasy(
         bridge,
         account.easyOrigin,
-        task.customerVolume,
+        effectiveTask.customerVolume,
         signal
       )
     }
-    parsed = extract360TaskFieldsFromPdfText(task, page1Text, pdf.fileName, designBriefRaw)
+    parsed = extract360TaskFieldsFromPdfText(effectiveTask, page1Text, pdf.fileName, designBriefRaw)
     const next = new Map(parsedMap.value)
     next.set(task.taskKey, parsed)
     parsedMap.value = next
@@ -775,19 +783,53 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
         const { pdf, parsed } = await ensureTaskPdfAndParse(task, controller.signal)
         if (disposed || token !== execToken || controller.signal.aborted) break
 
+        const effectiveRound = parsed.reviewRound ?? task.reviewRound
+        const match = getTaskMatch(task)
+        const effectiveSkip = shouldSkip360Task(
+          { branch: task.branch, fileDescription: task.fileDescription, reviewRound: effectiveRound },
+          match?.found ? match.statusName : ''
+        )
+        if (effectiveSkip) {
+          const skipExec = new Map(execStateMap.value)
+          skipExec.set(task.taskKey, { status: 'skipped', message: effectiveSkip, steps: [] })
+          execStateMap.value = skipExec
+          execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
+          continue
+        }
+
+        if (!dryRun.value && parsed.missingFields.length > 0) {
+          const missMsg = `缺少必填字段（${parsed.missingFields.join('、')}），正式提交已拦截`
+          const missExec = new Map(execStateMap.value)
+          missExec.set(task.taskKey, { status: 'error', message: missMsg, steps: [] })
+          execStateMap.value = missExec
+          errorMessage.value = `${task.customerVolume}（${task.fileDescription}）失败：${missMsg}`
+          execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
+          continue
+        }
+
+        const effectiveDesign = task.isDesignCase || Boolean(match?.found && match.appTypeName.includes('外观'))
+        const effectiveWorkClass =
+          task.branch === 'examination' && effectiveRound !== null
+            ? `第${numberToChineseRound(effectiveRound)}次审查`
+            : task.workClass
+        const effectiveNoticeType =
+          task.branch === 'examination' && effectiveRound !== null
+            ? `第${numberToChineseRound(effectiveRound)}次审查意见通知书`
+            : task.targetNoticeType
+
         const res = await execute360TaskInTab({
           branch: task.branch,
           managerNo: task.customerVolume,
-          workClass: task.workClass,
-          targetNoticeType: task.targetNoticeType,
-          reviewRound: parsed.reviewRound ?? task.reviewRound,
-          isDesignCase: task.isDesignCase,
+          workClass: effectiveWorkClass,
+          targetNoticeType: effectiveNoticeType,
+          reviewRound: effectiveRound,
+          isDesignCase: effectiveDesign,
           fieldValues: parsed.fieldValues,
           abstractText: parsed.abstractText,
           pdfBase64: bytesToBase64(pdf.bytes),
           pdfFileName: pdf.fileName,
           dryRun: dryRun.value,
-        })
+        }, controller.signal)
 
         const afterExec = new Map(execStateMap.value)
         afterExec.set(task.taskKey, res)
@@ -971,7 +1013,7 @@ function exportWorkbook(): void {
       <div class="qihu-exec-bar">
         <label class="qihu-check-label">
           <input v-model="dryRun" type="checkbox" :disabled="executing">
-          <span>干跑模式（在 360 页面自动找案、传 PDF、填好字段，但<strong>不点击最终提交/确定</strong>）</span>
+          <span>干跑模式（纯接口直连 360 后台校验案件、类型与触发字段，<strong>不上传 PDF 且不保存提交</strong>）</span>
         </label>
         <div class="qihu-actions">
           <button
@@ -1000,6 +1042,15 @@ function exportWorkbook(): void {
             @click="stopExecution"
           >
             停止执行 ({{ execProgress.done }}/{{ execProgress.total }})
+          </button>
+          <button
+            v-if="!executing && failedTasksList.length > 0"
+            type="button"
+            class="qihu-btn qihu-btn-ghost qihu-btn-sm"
+            :disabled="running || parsingPdfs"
+            @click="runSingleOrBatch(failedTasksList)"
+          >
+            {{ dryRun ? `重试失败项 (${failedTasksList.length})` : `正式重试失败 (${failedTasksList.length})` }}
           </button>
           <button
             v-if="doneFileIds.size > 0"

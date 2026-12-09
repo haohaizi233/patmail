@@ -36,22 +36,34 @@ async function extractPdfFromZip(zipBytes: Uint8Array, preferredName: string): P
   }
 }
 
-/**
- * Download an EASY file directly into memory (without touching browser Downloads folder)
- * and unwrap ZIP archives if EASY packs the PDF into a zip.
- */
-export async function downloadEasyPdfBytes(
-  easyOrigin: string,
-  fileNo: string,
-  fileName: string,
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms))
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isNonRetryableEasyError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return /登录|会话|参数无效|缺少 EASY 文件编号|未找到 PDF/.test(msg)
+}
+
+async function downloadEasyPdfBytesOnce(
+  cleanOrigin: string,
+  cleanFileNo: string,
+  safeName: string,
   signal?: AbortSignal
 ): Promise<{ bytes: Uint8Array; fileName: string }> {
-  const cleanOrigin = easyOrigin.replace(/\/+$/, '')
-  const cleanFileNo = fileNo.trim()
-  if (!cleanFileNo) {
-    throw new Error('缺少 EASY 文件编号 (file_no)，无法下载官文 PDF')
-  }
-  const safeName = sanitizeEasyFileName(fileName)
   const params = buildDownloadParams([cleanFileNo], [safeName])
   if (!params) {
     throw new Error('EASY 下载参数无效')
@@ -95,6 +107,43 @@ export async function downloadEasyPdfBytes(
     return extractPdfFromZip(rawBytes, safeName)
   }
   throw new Error('EASY 返回的不是有效的 PDF 或 ZIP 文件')
+}
+
+/**
+ * Download an EASY file directly into memory (without touching browser Downloads folder)
+ * and unwrap ZIP archives if EASY packs the PDF into a zip.
+ * Retries transient network/HTTP errors up to 2 times with exponential backoff.
+ */
+export async function downloadEasyPdfBytes(
+  easyOrigin: string,
+  fileNo: string,
+  fileName: string,
+  signal?: AbortSignal
+): Promise<{ bytes: Uint8Array; fileName: string }> {
+  const cleanOrigin = easyOrigin.replace(/\/+$/, '')
+  const cleanFileNo = fileNo.trim()
+  if (!cleanFileNo) {
+    throw new Error('缺少 EASY 文件编号 (file_no)，无法下载官文 PDF')
+  }
+  const safeName = sanitizeEasyFileName(fileName)
+  const retryDelays = [600, 1500]
+  let lastError: unknown
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    try {
+      return await downloadEasyPdfBytesOnce(cleanOrigin, cleanFileNo, safeName, signal)
+    } catch (err) {
+      lastError = err
+      if (attempt >= retryDelays.length || isNonRetryableEasyError(err)) {
+        throw err
+      }
+      await sleepWithAbort(retryDelays[attempt], signal)
+    }
+  }
+  throw lastError
 }
 
 /**
