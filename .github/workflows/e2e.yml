@@ -231,7 +231,7 @@ jobs:
       - uses: ./.github/actions/setup-patmail
       - name: 测试分片
         run: >-
-          pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=blob --reporter=json
+          pnpm test:coverage --shard=${{ matrix.shard }}/3 --reporter=dot --reporter=blob --reporter=json
           --coverage.reporter=json-summary
           --outputFile.blob=test-results/vitest/shard-${{ matrix.shard }}.json
           --outputFile.json=test-results/vitest-evidence/shard-${{ matrix.shard }}.evidence.json
