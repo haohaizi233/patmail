@@ -357,11 +357,11 @@
 .ocean-search {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 2px;
   width: min(280px, 100%);
   min-height: 44px;
   margin: auto 0 8px;
-  padding: 0 10px 0 14px;
+  padding: 0 5px;
   border: 1px solid var(--ocean-glass-border);
   border-radius: 999px;
   background: linear-gradient(145deg, var(--ocean-glass-fallback-top), var(--ocean-glass-bottom));
@@ -376,7 +376,7 @@
 }
 
 .ocean-search svg {
-  flex: none;
+  display: block;
   width: 18px;
   height: 18px;
 }
@@ -401,12 +401,16 @@
   display: none;
 }
 
+.ocean-search-icon,
 .ocean-search button {
   display: grid;
   place-items: center;
   flex: none;
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
+}
+
+.ocean-search button {
   padding: 0;
   border: 0;
   border-radius: 50%;

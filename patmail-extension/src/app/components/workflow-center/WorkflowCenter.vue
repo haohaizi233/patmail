@@ -496,7 +496,12 @@ watch(ready, value => {
     </template>
     <template #search>
       <div class="ocean-search" role="search" aria-label="工作流">
-        <span aria-hidden="true">⌕</span>
+        <span class="ocean-search-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+            <circle cx="8.5" cy="8.5" r="4.75" />
+            <path d="m12 12 3.75 3.75" />
+          </svg>
+        </span>
         <input
           ref="searchField"
           v-model="query"
@@ -506,7 +511,11 @@ watch(ready, value => {
           autocomplete="off"
           @keydown="searchKey"
         >
-        <button v-if="query" type="button" aria-label="清空搜索" @click="clearSearch">×</button>
+        <button v-if="query" type="button" aria-label="清空搜索" @click="clearSearch">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <path d="m5.75 5.75 8.5 8.5m0-8.5-8.5 8.5" />
+          </svg>
+        </button>
       </div>
     </template>
     <div class="workflow-center">
