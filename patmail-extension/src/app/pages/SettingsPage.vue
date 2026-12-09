@@ -250,11 +250,11 @@ async function run(action: () => Promise<void>): Promise<void> {
         </label>
         <label class="agent-field">
           <span>模型名称</span>
-          <input v-model="agentModel" maxlength="200" placeholder="例如 Qwen3.6-35B-A3B" />
+          <input v-model="agentModel" maxlength="200" placeholder="例如 Qwen4-35B-A3B-oQ4e-mtp" />
         </label>
         <label class="agent-field">
           <span>个人 API Key</span>
-          <input v-model="personalKey" type="password" maxlength="200" autocomplete="off" placeholder="留空则沿用已保存的 Key" />
+          <input v-model="personalKey" type="password" maxlength="200" autocomplete="off" :placeholder="builtInModel ? '留空则使用内置默认 Key' : '留空则沿用已保存的 Key'" />
         </label>
       </div>
       <div class="agent-settings-footer">

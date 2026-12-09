@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { chatCompletion, LlmError, llmFailureKind, modelDialect, servedModel } from '../../../src/agent/llm'
-import { AGENT_CONFIG_DEFAULT, agentConnectionIssue, isAgentConfig, normalizeAgentConfig } from '../../../src/agent/config'
+import { AGENT_CONFIG_DEFAULT, agentConnectionIssue, effectiveAgentApiKey, isAgentConfig, normalizeAgentConfig } from '../../../src/agent/config'
 
 const endpoint = 'https://model.example.test/v1'
 const builtInEndpoint = 'http://43.138.138.200:8588/v1'
@@ -21,6 +21,10 @@ describe('agent config', () => {
     expect(normalizeAgentConfig({ ...AGENT_CONFIG_DEFAULT, maxTokens: 1_048_576 }).maxTokens).toBe(8192)
     expect(normalizeAgentConfig({ ...AGENT_CONFIG_DEFAULT, maxTokens: 64 }).maxTokens).toBe(64)
     expect(normalizeAgentConfig({ ...AGENT_CONFIG_DEFAULT, maxTokens: 16384 }).maxTokens).toBe(16384)
+    expect(AGENT_CONFIG_DEFAULT.model).toBe('Qwen4-35B-A3B-oQ4e-mtp')
+    expect(normalizeAgentConfig({ ...AGENT_CONFIG_DEFAULT, model: 'Qwen3.6-35B-A3B-oQ4-fp16-mtp' }).model).toBe(
+      'Qwen4-35B-A3B-oQ4e-mtp'
+    )
   })
 
   it('keeps a legacy personal config without granting egress approval', () => {
@@ -63,7 +67,6 @@ describe('chatCompletion', () => {
       { ...config, baseUrl: 'http://model.example.test/v1', approvedEndpoint: 'http://model.example.test/v1' },
       { ...config, baseUrl: builtInEndpoint, approvedEndpoint: builtInEndpoint, model: 'different-model' },
       { ...AGENT_CONFIG_DEFAULT, baseUrl: `${builtInEndpoint}/other`, approvedEndpoint: `${builtInEndpoint}/other`, apiKey: config.apiKey },
-      AGENT_CONFIG_DEFAULT,
       { ...config, apiKey: '' },
     ]) {
       await expect(chatCompletion(candidate, { messages: [], fetcher })).rejects.toBeInstanceOf(LlmError)
@@ -71,7 +74,7 @@ describe('chatCompletion', () => {
     expect(requests).toBe(0)
   })
 
-  it('sends the built-in model request without a separately saved approval', async () => {
+  it('sends the built-in model request without a separately saved approval or personal key', async () => {
     const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
       expect(url).toBe(`${builtInEndpoint}/chat/completions`)
       expect(init?.redirect).toBe('error')
@@ -80,6 +83,12 @@ describe('chatCompletion', () => {
     await expect(chatCompletion({ ...AGENT_CONFIG_DEFAULT, apiKey: config.apiKey, approvedEndpoint: undefined }, {
       messages: [], fetcher,
     })).resolves.toMatchObject({ choices: [{ content: 'available' }] })
+
+    if (effectiveAgentApiKey(AGENT_CONFIG_DEFAULT)) {
+      await expect(chatCompletion({ ...AGENT_CONFIG_DEFAULT, approvedEndpoint: undefined }, {
+        messages: [], fetcher,
+      })).resolves.toMatchObject({ choices: [{ content: 'available' }] })
+    }
   })
 
   it('allows a directly approved loopback and redacts request payload credentials', async () => {
@@ -126,11 +135,11 @@ describe('chatCompletion', () => {
 
   it('reports the model name the server sent back', async () => {
     const fetcher = (async () => jsonResponse({
-      model: 'Qwen3.6-35B-A3B-oQ4-fp16-mtp',
+      model: 'Qwen4-35B-A3B-oQ4e-mtp',
       choices: [{ message: { role: 'assistant', content: '在' }, finish_reason: 'stop' }]
     })) as typeof fetch
     const outcome = await chatCompletion(config, { messages: [{ role: 'user', content: '你好' }], fetcher })
-    expect(servedModel(outcome, 'other')).toBe('Qwen3.6-35B-A3B-oQ4-fp16-mtp')
+    expect(servedModel(outcome, 'other')).toBe('Qwen4-35B-A3B-oQ4e-mtp')
   })
 
   it('sends enable_thinking and keeps the reasoning chain when thinking is on', async () => {

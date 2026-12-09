@@ -16,7 +16,11 @@ export interface AgentConfig {
 }
 
 const BUILT_IN_ENDPOINT = 'http://43.138.138.200:8588/v1'
-const BUILT_IN_MODEL = 'Qwen3.6-35B-A3B-oQ4-fp16-mtp'
+const BUILT_IN_MODEL = 'Qwen4-35B-A3B-oQ4e-mtp'
+const LEGACY_BUILT_IN_MODELS = new Set(['Qwen3.6-35B-A3B-oQ4-fp16-mtp'])
+const BUILT_IN_API_KEY = typeof import.meta.env?.VITE_AGENT_DEFAULT_KEY === 'string'
+  ? import.meta.env.VITE_AGENT_DEFAULT_KEY.trim()
+  : ''
 
 export const AGENT_CONFIG_DEFAULT: AgentConfig = {
   baseUrl: BUILT_IN_ENDPOINT,
@@ -29,6 +33,10 @@ export const AGENT_CONFIG_DEFAULT: AgentConfig = {
 
 export function isBuiltInAgentModel(config: Pick<AgentConfig, 'baseUrl' | 'model'>): boolean {
   return config.baseUrl === BUILT_IN_ENDPOINT && config.model === BUILT_IN_MODEL
+}
+
+export function effectiveAgentApiKey(config: Pick<AgentConfig, 'baseUrl' | 'model' | 'apiKey'>): string {
+  return config.apiKey.trim() || (isBuiltInAgentModel(config) ? BUILT_IN_API_KEY : '')
 }
 
 export function parseAgentEndpoint(value: string): URL | null {
@@ -49,7 +57,7 @@ export function agentConnectionIssue(config: AgentConfig): string {
   if (!builtIn && url.protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
     return '非本机回环的模型地址必须使用 HTTPS。请向部署方获取可用的地址。'
   }
-  if (!config.apiKey.trim()) return '请在系统设置填写个人模型 API Key。'
+  if (!effectiveAgentApiKey(config)) return '请在系统设置填写个人模型 API Key。'
   if (!builtIn && config.approvedEndpoint !== config.baseUrl) return '请在系统设置确认当前模型数据接收端点。'
   return ''
 }
@@ -81,6 +89,10 @@ export function normalizeAgentConfig(value: unknown): AgentConfig {
     model: typeof record.model === 'string' ? record.model.trim() : '',
     maxTokens: storedMaxTokens(record.maxTokens),
     thinking: typeof record.thinking === 'boolean' ? record.thinking : false
+  }
+  if ((next.baseUrl === BUILT_IN_ENDPOINT || !next.baseUrl) && LEGACY_BUILT_IN_MODELS.has(next.model)) {
+    next.model = BUILT_IN_MODEL
+    next.baseUrl = BUILT_IN_ENDPOINT
   }
   if (!next.baseUrl && next.model === BUILT_IN_MODEL && !next.apiKey) next.baseUrl = BUILT_IN_ENDPOINT
   if (isBuiltInAgentModel(next) || (next.baseUrl && record.approvedEndpoint === next.baseUrl)) {

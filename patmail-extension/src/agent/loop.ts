@@ -1,6 +1,6 @@
 import { HAGUE_ARBITRATION_SYSTEM, type HAGUE_ARBITRATION_SKILL } from './hague-skill'
 import { activityDetail } from './trace'
-import type { AgentConfig } from './config'
+import { effectiveAgentApiKey, type AgentConfig } from './config'
 import { chatCompletion, LlmError, llmFailureKind, redactModelCredentials, type AssistantToolCall, type ChatChoice, type ChatMessage, type ChatOutcome } from './llm'
 import { applySummary, contextChars, dropOldTurns, factsForPrompt, foldDigest, modelAnswer, needsCompression, OVERFLOW_RETRY_CHARS, projectOldToolText, splitForCompression, trimToolResults, visibleHistory, type AgentMemoryState, type AgentWork, type MemoryTurn } from './memory'
 import { readArbitrationDecisions } from '../customer/pct-workbook'
@@ -746,7 +746,7 @@ export async function runAgentTurn(config: AgentConfig, memory: AgentMemoryState
       if (config.thinking) appendThought(journal, choice.reasoning ?? '')
       state = { ...state, turns: [...state.turns, { role: 'assistant', content: choice.content, toolCalls: choice.toolCalls }] }
       const expected = plan[0]
-      const batch = await runToolBatch(state, choice.toolCalls, traces, unknownStreak, ctx, content, config.apiKey, watch, compacted)
+      const batch = await runToolBatch(state, choice.toolCalls, traces, unknownStreak, ctx, content, effectiveAgentApiKey(config), watch, compacted)
       state = batch.state
       traces.splice(0, traces.length, ...batch.traces)
       unknownStreak = batch.unknownStreak

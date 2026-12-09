@@ -1,4 +1,4 @@
-import { agentConnectionIssue, type AgentConfig } from './config'
+import { agentConnectionIssue, effectiveAgentApiKey, type AgentConfig } from './config'
 
 /** OpenAI 兼容的对话消息。tool 相关字段供后续 agent 循环使用，本次接入先走纯文本。 */
 export interface ChatMessage {
@@ -123,13 +123,13 @@ function endpointOf(baseUrl: string): string {
   return `${trimmed}/chat/completions`
 }
 
-function requestHeaders(config: AgentConfig): Record<string, string> {
+function requestHeaders(config: AgentConfig, apiKey: string): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     // 本地端点用 x-api-key；小米端点用 api-key。Bearer 两边都带。
-    'x-api-key': config.apiKey,
-    ...(modelDialect(config) === 'mimo' ? { 'api-key': config.apiKey } : {}),
-    Authorization: `Bearer ${config.apiKey}`,
+    'x-api-key': apiKey,
+    ...(modelDialect(config) === 'mimo' ? { 'api-key': apiKey } : {}),
+    Authorization: `Bearer ${apiKey}`,
     Accept: 'text/event-stream, application/json'
   }
 }
@@ -270,6 +270,7 @@ export async function chatCompletion(config: AgentConfig, options: ChatOptions):
   if (options.signal?.aborted) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
   const issue = agentConnectionIssue(config)
   if (issue) throw new LlmError('HTTP_ERROR', issue, 403)
+  const apiKey = effectiveAgentApiKey(config)
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis)
   const controller = new AbortController()
   let timedOut = false
@@ -282,18 +283,18 @@ export async function chatCompletion(config: AgentConfig, options: ChatOptions):
   try {
     const response = await fetcher(endpointOf(config.baseUrl), {
       method: 'POST',
-      headers: requestHeaders(config),
+      headers: requestHeaders(config, apiKey),
       credentials: 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
       body: JSON.stringify({
-        model: redactModelCredentials(config.model, config.apiKey),
+        model: redactModelCredentials(config.model, apiKey),
         messages: options.messages.map(message => ({
           role: message.role,
-          content: redactModelCredentials(message.content, config.apiKey),
+          content: redactModelCredentials(message.content, apiKey),
           ...(message.toolCallId === undefined ? {} : { tool_call_id: message.toolCallId }),
           ...(message.toolCalls === undefined || message.toolCalls.length === 0 ? {} : {
-            tool_calls: redactToolCalls(message.toolCalls, config.apiKey).map(call => ({
+            tool_calls: redactToolCalls(message.toolCalls, apiKey).map(call => ({
               id: call.id, type: call.type,
               function: call.function,
             }))
@@ -313,8 +314,8 @@ export async function chatCompletion(config: AgentConfig, options: ChatOptions):
       throw new LlmError('HTTP_ERROR', `模型服务返回 HTTP ${response.status}。`, contextLimit ? 413 : response.status)
     }
     if (options.onDelta && response.body) {
-      const choice = await readChatStream(response, delta => options.onDelta?.(redactChoice(delta, config.apiKey)))
-      return { choices: [{ ...choice, ...redactChoice(choice, config.apiKey), toolCalls: redactToolCalls(choice.toolCalls, config.apiKey) }], usage: null, raw: null }
+      const choice = await readChatStream(response, delta => options.onDelta?.(redactChoice(delta, apiKey)))
+      return { choices: [{ ...choice, ...redactChoice(choice, apiKey), toolCalls: redactToolCalls(choice.toolCalls, apiKey) }], usage: null, raw: null }
     }
     const body = await response.text()
     let parsed: unknown
@@ -339,12 +340,12 @@ export async function chatCompletion(config: AgentConfig, options: ChatOptions):
       const content = typeof message.content === 'string' ? message.content : ''
       const reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : ''
       return {
-        ...redactChoice({ content, reasoning }, config.apiKey),
+        ...redactChoice({ content, reasoning }, apiKey),
         finishReason: typeof choice.finish_reason === 'string' ? choice.finish_reason : '',
-        toolCalls: redactToolCalls(parseToolCalls(message.tool_calls), config.apiKey)
+        toolCalls: redactToolCalls(parseToolCalls(message.tool_calls), apiKey)
       }
     })
-    return { choices, usage, raw: { model: typeof record.model === 'string' ? redactModelCredentials(record.model, config.apiKey) : undefined } }
+    return { choices, usage, raw: { model: typeof record.model === 'string' ? redactModelCredentials(record.model, apiKey) : undefined } }
   } catch (error) {
     if (error instanceof LlmError) throw error
     if (options.signal?.aborted && !timedOut) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
