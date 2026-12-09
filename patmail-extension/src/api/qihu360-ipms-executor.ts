@@ -185,7 +185,7 @@ async function postSaveData(
   payload: Record<string, unknown>,
   signal?: AbortSignal
 ): Promise<unknown> {
-  return fetchJsonWithRetry(
+  const res = await fetchJsonWithRetry(
     '/Common/SaveData',
     {
       method: 'POST',
@@ -197,6 +197,10 @@ async function postSaveData(
     },
     signal
   )
+  if (res === false || res === null || res === '') {
+    throw new Error('360 IPMS 保存数据失败（/Common/SaveData 返回空或 false）')
+  }
+  return res
 }
 
 async function postUploadFile(
@@ -205,11 +209,19 @@ async function postUploadFile(
   pdfFileName: string,
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
+  const blob = base64ToBlob(pdfBase64)
+  const uuid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
   const form = new FormData()
   for (const [k, v] of Object.entries(fields)) {
     form.append(k, v)
   }
-  form.append('qqfile', base64ToBlob(pdfBase64), pdfFileName)
+  form.append('qquuid', uuid)
+  form.append('qqfilename', pdfFileName)
+  form.append('qqtotalfilesize', String(blob.size))
+  form.append('qqfile', blob, pdfFileName)
 
   const res = await fetchJsonWithRetry(
     '/uploadHandler.ashx?flag=file',
@@ -463,6 +475,20 @@ async function executeActionBranch(
   )
   steps.push(`已上传官文 PDF (${req.pdfFileName})`)
 
+  const attachedRes = asRecord(
+    await postInvoke('010515:000005PL6C70I0000A00', ['', caseId, actionId, workClassId, null, 'notRefrence', 0], signal)
+  )
+  const attachedRows = asRecordArray(attachedRes.Data)
+  const attachedCount = Number(attachedRes.Count ?? attachedRows.length)
+  if (attachedCount <= 0) {
+    throw new Error('360 答复附件上传后未绑定到当前答复记录，已拦截保存')
+  }
+  const fileNamesList = attachedRows.map(r => asText(r.ACTIONNAME)).filter(Boolean).join(',') || req.targetNoticeType
+  const actionTrig = await postInvoke('010515:000005PZ6CZG50000A00', [actionId, appType, countryCode, fileNamesList], signal)
+  if (actionTrig && typeof actionTrig === 'object') {
+    pdData.ISALREADYTRIGGER = 1
+  }
+
   await postSaveData({ TableName: 'PDACTION', Data: [pdData] }, signal)
   steps.push(`已保存 PDACTION (${actionId})`)
   return { status: 'success', message: '已通过纯接口提交答复并上传官文', steps }
@@ -581,7 +607,19 @@ async function executeAcceptanceBranch(
 
   const dataJson = JSON.stringify({ TableName: 'PMPATENTMAIN', Data: [entity] })
   const cmdData = JSON.stringify({ ApprovalState: 2, ApprovalComments: '', CmdId: cmdId, InputTime: '' })
-  await postInvoke('010501:000005OWWN1ID0000A00', [dataJson, wfOInsId, cmdData, null], signal)
+  const approveRes = await postInvoke('010501:000005OWWN1ID0000A00', [dataJson, wfOInsId, cmdData, null], signal)
+  if (typeof approveRes === 'string' && /^\{.+\}$/.test(approveRes.trim())) {
+    try {
+      const parsed = asRecord(JSON.parse(approveRes))
+      if (parsed.error === -99 || String(parsed.error) === '2') {
+        throw new Error(asText(parsed.message) || '0603 流程提交校验未通过')
+      }
+    } catch (parseErr) {
+      if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
+        throw parseErr
+      }
+    }
+  }
   steps.push(`已提交流程审批 (${cmdId})`)
   return { status: 'success', message: '已通过纯接口提交受理通知书流程', steps }
 }
@@ -676,8 +714,26 @@ async function executeGeneralBranch(
   steps.push(`已上传普通通知书 PDF (${req.pdfFileName})`)
 
   if (runWorkflowId) {
-    await postInvoke('1409:000005J8ZUHRY0000A27', [runWorkflowId, caseId, null, '', null, null], signal)
+    const wfStartRes = await postInvoke('1409:000005J8ZUHRY0000A27', [runWorkflowId, caseId, null, '', null, null], signal)
+    if (wfStartRes === false) {
+      throw new Error(`上传成功，但启动后续流程失败 (${runWorkflowId})`)
+    }
     steps.push(`已启动后续流程 (${runWorkflowId})`)
+  }
+
+  const transactor = asText(patent.TRANSACTOR)
+  if (transactor) {
+    try {
+      const mailMsg = `${fileTypeName}：${req.pdfFileName}`
+      const mailAdd = Object.entries(req.fieldValues)
+        .filter(([, v]) => Boolean(v))
+        .map(([k, v]) => `${k}：${v}`)
+        .join('，')
+      await postInvoke('1409:00001AQRY3FFI0000A00', [mailMsg, mailAdd, transactor, caseId], signal)
+      steps.push('已通知经办人')
+    } catch {
+      steps.push('经办人邮件通知跳过（不影响上传结果）')
+    }
   }
   return { status: 'success', message: '已通过纯接口上传普通通知书并保存', steps }
 }

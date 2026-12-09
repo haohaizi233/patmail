@@ -189,4 +189,125 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(res.steps.some(s => s.includes('REGPAYYEAR=2'))).toBe(true)
     expect(res.steps.some(s => s.includes('runWorkflow=WF_BD'))).toBe(true)
   })
+
+  it('commits examination production write (upload + attachment check + trigger + SaveData)', async () => {
+    const calls: string[] = []
+    let uploadedForm: FormData | null = null
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      calls.push(url)
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) {
+          return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '二通答复' }] } })
+        }
+        if (bodyStr.includes('TSACTIONLIMIT')) {
+          return jsonResponse({ TSACTIONLIMIT: { Data: [{ ID: 'LIM_STD', WORKCLASS: '第三次审查', ISCOMPUTELIMIT: 1, ACTIONMONTHS: 2, INNERDAYS: 45, FIRSTDRAFTDAYS: 15 }] } })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_OA3', ACTIONNAME: '第三次审查意见通知书' }] } })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
+        if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return jsonResponse({ Count: 1, Data: [{ ACTIONNAME: '第三次审查意见通知书' }] })
+        if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        uploadedForm = init?.body instanceof FormData ? init.body : null
+        return jsonResponse({ success: true })
+      }
+      if (url.endsWith('/Common/SaveData')) return jsonResponse(['ACT_NEW_1'])
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(baseReq({ dryRun: false }))
+    expect(res.status).toBe('success')
+    expect(uploadedForm).not.toBeNull()
+    expect(uploadedForm!.get('qqfilename')).toBe('test.pdf')
+    expect(uploadedForm!.get('qquuid')).toMatch(/\S/)
+    expect(Number(uploadedForm!.get('qqtotalfilesize'))).toBeGreaterThan(0)
+    expect(uploadedForm!.get('qqfile')).toBeTruthy()
+    expect(calls.some(u => u.endsWith('/uploadHandler.ashx?flag=file'))).toBe(true)
+    expect(calls.some(u => u.endsWith('/Common/SaveData'))).toBe(true)
+    expect(res.steps.some(s => s.includes('已保存 PDACTION'))).toBe(true)
+  })
+
+  it('rejects 0603 acceptance production submit when server returns error -99', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('WFOINS')) {
+          return jsonResponse({ WFOINS: { Data: [{ ID: 'WFO_1', FINSIDNAME: 'P20260099G_测试', TASKIDNAME: '代理机构上传受理通知书', EDATE: null }] } })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_ACC', ACTIONNAME: '专利申请受理通知书' }] } })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000005K17DGJR0000A00')) {
+          return jsonResponse({ formId: 'F1', dataId: 'D1', wfFInsId: 'WF1', currentTaskId: 'T1', currentTask: { NAME: '代理机构上传受理通知书' }, currentCmds: [{ ID: 'CMD1', CMDTYPE: '2', CMDDIS: '提交' }] })
+        }
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ ID: 'D1', State: 2 }] } })
+        if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(JSON.stringify({ error: -99, message: '请上传受理通知书附件' }))
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(
+      baseReq({
+        branch: 'acceptance',
+        managerNo: 'P20260099G',
+        isDesignCase: true,
+        fieldValues: { APPNO: '202630649388.1', APPDATE: '2026-12-08' },
+        abstractText: '1.产品名称：智能音箱。',
+        dryRun: false,
+      })
+    )
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('请上传受理通知书附件')
+  })
+
+  it('commits general production write (SaveData + upload + workflow + non-fatal mail notify)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) {
+          return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE_BD', MANAGERNO: 'P20250251', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '一通答复', TRANSACTOR: 'U1' }] } })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_BD', ACTIONNAME: '办理登记手续通知书和授予专利权通知书' }] } })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: true, triggerList: '1,TRG1' })
+        if (bodyStr.includes('000005PZG55D30000A01')) return jsonResponse({ Data: [{ ID: 'CASE_BD', REGPAYYEAR: null, REGISTERDATE: null }] })
+        if (bodyStr.includes('00001G74242DK0000A00')) return jsonResponse('WF_BD')
+        if (bodyStr.includes('000005J8ZUHRY0000A27')) return jsonResponse(true)
+        if (bodyStr.includes('00001AQRY3FFI0000A00')) return new Response('Mail Error', { status: 500 })
+      }
+      if (url.endsWith('/Common/SaveData')) return jsonResponse(['CASE_BD'])
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(
+      baseReq({
+        branch: 'general',
+        managerNo: 'P20250251',
+        targetNoticeType: '办理登记手续通知书',
+        fieldValues: { REGPAYYEAR: '2', REGISTERDATE: '2026-12-09' },
+        dryRun: false,
+      })
+    )
+    expect(res.status).toBe('success')
+    expect(res.steps).toContain('已保存触发采集字段')
+    expect(res.steps).toContain('已启动后续流程 (WF_BD)')
+    expect(res.steps.some(s => s.includes('经办人邮件通知跳过'))).toBe(true)
+  })
 })
