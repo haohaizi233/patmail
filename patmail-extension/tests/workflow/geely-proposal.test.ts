@@ -4,10 +4,12 @@ import {
   buildGeelyCaseRemark,
   buildGeelyWorkbookSheets,
   computeGeelyDueDate,
+  parseGeelyCaseNumbers,
   parseGeelyMailBatch,
   resolveGeelyAgentName,
   resolveGeelyDictionaryIds,
-  resolveGeelyProcMode
+  resolveGeelyProcMode,
+  toGeelySubmitPayload,
 } from '../../src/workflow/geely-proposal'
 
 describe('geely-proposal parsing & derivation', () => {
@@ -122,5 +124,19 @@ describe('geely-proposal parsing & derivation', () => {
     expect(sheets[0].rows).toHaveLength(2)
     expect(sheets[1].name).toBe('跳过与异常项')
     expect(sheets[1].rows).toHaveLength(2)
+  })
+
+  it('parses Geely case number lists and builds submit payloads with fallback applyTypeIds', () => {
+    const parsed = parseGeelyCaseNumbers('jl264960, JL264936；JL264876\nJL264960 JL264961A bad-id')
+    expect(parsed.valid).toEqual(['JL264960', 'JL264936', 'JL264876'])
+    expect(parsed.invalid).toEqual(['JL264961A', 'bad-id'])
+
+    const items = parseGeelyMailBatch(
+      '主题：JL264960\n专利名称：热管理专利\n专利类型：实用新型\n专利工程师：张三(13800138000 / a@b.com)\n技术联系人：李四(c@d.com)\n发明人：王五'
+    )
+    const payload = toGeelySubmitPayload(items[0], null)
+    expect(payload.caseNumber).toBe('JL264960')
+    expect(payload.applyTypeId).toBe('31993036-DF8E-4A30-BBBD-B24E2F8BC31F')
+    expect(payload.procMode).toEqual({ allocate: true, procName: '案前检索' })
   })
 })

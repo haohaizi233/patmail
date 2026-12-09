@@ -5,13 +5,27 @@ import { downloadXlsxSheets } from '../../customer/xlsx-table'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
+import {
+  type GeelyExmailTabInfo,
+  type GeelyProposalExecutionReceipt,
+  type GeelyUploadFilePayload,
+} from '../../shared/geely-proposal-channel'
+import {
+  executeGeelyProposal,
+  fetchGeelyExmailMails,
+  listGeelyExmailTabs,
+} from '../services/geely-automation-client'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
+import { useWriteSwitch } from '../../settings/use-write-switch'
+import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
   buildGeelyWorkbookSheets,
+  parseGeelyCaseNumbers,
   parseGeelyMailBatch,
   resolveGeelyDictionaryIds,
+  toGeelySubmitPayload,
   type GeelyDictionaryResolution,
   type GeelyProposalItem
 } from '../../workflow/geely-proposal'
@@ -32,6 +46,7 @@ const STORAGE_KEY = 'patmail.geelyProposalWorkflow.rawMailText.v1'
 const CONCURRENCY = 6
 const bridge: MessageBridge = createWorkflowBridge('geely-proposal')
 const { connection } = useWorkspace()
+const { open: writeSwitchOpen } = useWriteSwitch()
 
 const rawMailText = ref('')
 const items = ref<GeelyProposalItem[]>([])
@@ -42,9 +57,129 @@ const totalCount = ref(0)
 const statusMessage = ref('')
 const errorMessage = ref('')
 
+// 腾讯企业邮自动抓取状态
+const exmailTabs = ref<GeelyExmailTabInfo[]>([])
+const selectedExmailTabId = ref<number | null>(null)
+const caseNumbersInput = ref('')
+const mailKeyword = ref('代理机构确认收到委托')
+const senderFilter = ref('geelyip@geely.com')
+const fetchingMails = ref(false)
+
+// 交底书 Excel 上传状态
+const selectedUploadFile = ref<{ name: string; size: number; lastModified: number; mimeType: string; base64: string } | null>(null)
+
+// 自动建案执行状态
+const selectedIds = ref<Set<string>>(new Set())
+const receipts = ref<Record<string, GeelyProposalExecutionReceipt>>({})
+const runningCreate = ref(false)
+const createDoneCount = ref(0)
+const createTotalCount = ref(0)
+let createStopRequested = false
+
 let disposed = false
 let runToken = 0
 let activeController: AbortController | null = null
+
+async function refreshExmailTabs(): Promise<void> {
+  try {
+    const res = await listGeelyExmailTabs()
+    if (!res.ok) {
+      errorMessage.value = res.error
+      return
+    }
+    exmailTabs.value = res.tabs
+    if (res.tabs.length > 0 && !res.tabs.some(t => t.id === selectedExmailTabId.value)) {
+      selectedExmailTabId.value = res.tabs[0].id
+    } else if (res.tabs.length === 0) {
+      selectedExmailTabId.value = null
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function fetchMailsFromExmail(): Promise<void> {
+  if (fetchingMails.value || runningPreflight.value || runningCreate.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (selectedExmailTabId.value === null) {
+    errorMessage.value = '请先在浏览器中打开并登录腾讯企业邮箱（https://exmail.qq.com），再点击刷新邮箱标签。'
+    return
+  }
+  const { valid, invalid } = parseGeelyCaseNumbers(caseNumbersInput.value)
+  if (!valid.length) {
+    errorMessage.value = '请输入至少一个标准 6 位吉利文号（如 JL264960）。'
+    return
+  }
+  fetchingMails.value = true
+  try {
+    const res = await fetchGeelyExmailMails({
+      tabId: selectedExmailTabId.value,
+      caseNumbers: valid,
+      keyword: mailKeyword.value.trim(),
+      senderFilter: senderFilter.value.trim(),
+    })
+    if (!res.ok) {
+      errorMessage.value = res.error
+      return
+    }
+    const okBodies = res.results.filter(r => r.ok && r.bodyText).map(r => r.bodyText)
+    const failedCases = res.results.filter(r => !r.ok).map(r => `${r.caseNumber}(${r.error || '未找到'})`)
+    if (okBodies.length > 0) {
+      rawMailText.value = okBodies.join('\n---\n')
+    }
+    const parts = [`企业邮抓取完成：成功 ${okBodies.length}/${valid.length} 封`]
+    if (failedCases.length) parts.push(`未抓取：${failedCases.join('、')}`)
+    if (invalid.length) parts.push(`忽略格式不符文号：${invalid.join('、')}`)
+    statusMessage.value = parts.join('；')
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    fetchingMails.value = false
+  }
+}
+
+async function onExcelFilesSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? []).filter(f => /\.(xlsx|xls)$/i.test(f.name))
+  if (!files.length) return
+  const latest = files.reduce((best, cur) => (cur.lastModified >= best.lastModified ? cur : best))
+  const buffer = await latest.arrayBuffer()
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  selectedUploadFile.value = {
+    name: latest.name,
+    size: latest.size,
+    lastModified: latest.lastModified,
+    mimeType: latest.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    base64: btoa(binary),
+  }
+  input.value = ''
+}
+
+function clearUploadFile(): void {
+  selectedUploadFile.value = null
+}
+
+function syncDefaultSelection(): void {
+  const next = new Set<string>()
+  for (const item of items.value) {
+    if (!item.skip && item.checkStatus !== 'exists') {
+      next.add(item.id)
+    }
+  }
+  selectedIds.value = next
+}
+
+function toggleSelectItem(id: string): void {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
 
 const currentAccount = computed(() => scopeFromConnection(connection.value))
 const isConnected = computed(() => Boolean(currentAccount.value))
@@ -63,6 +198,7 @@ watch(rawMailText, text => {
     // ignore storage errors
   }
   items.value = parseGeelyMailBatch(text)
+  syncDefaultSelection()
 })
 
 onMounted(() => {
@@ -72,6 +208,7 @@ onMounted(() => {
   } catch {
     // ignore
   }
+  void refreshExmailTabs()
 })
 
 onBeforeUnmount(() => {
@@ -82,6 +219,22 @@ onBeforeUnmount(() => {
 })
 
 const topProgress = computed<TopProgress>(() => {
+  if (runningCreate.value) {
+    const total = Math.max(1, createTotalCount.value)
+    const done = createDoneCount.value
+    const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
+    return {
+      visible: true,
+      done,
+      total,
+      percent,
+      eta: '',
+      status: 'running',
+      label: '吉利提案批量自动建案',
+      summary: `已完成 ${done}/${createTotalCount.value} 件`,
+      detail: '正在依次写入 EASY 新建提案、子案、联系人/发明人与交底书...',
+    }
+  }
   if (!runningPreflight.value) {
     return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
   }
@@ -248,6 +401,7 @@ async function runPreflightCheck(): Promise<void> {
     if (!disposed && token === runToken) {
       const existsCount = items.value.filter(i => i.checkStatus === 'exists').length
       const availCount = items.value.filter(i => i.checkStatus === 'available').length
+      syncDefaultSelection()
       statusMessage.value = `字典预检与查重完成：可新建 ${availCount} 件，库中已存在 ${existsCount} 件。`
     }
   } catch (err) {
@@ -289,6 +443,101 @@ function exportExcel(): void {
   const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
   downloadXlsxSheets(sheets, `吉利新建提案核对清单_${stamp}.xlsx`)
 }
+
+const selectedTargets = computed(() =>
+  items.value.filter(item => selectedIds.value.has(item.id) && !item.skip && Boolean(item.caseNumber) && Boolean(item.patentName))
+)
+
+async function runBatchCreateProposals(): Promise<void> {
+  if (runningCreate.value || runningPreflight.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先在系统设置打开「写开关」后再执行建案写入。'
+    return
+  }
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接已登录的大客户 EASY 账号。'
+    return
+  }
+  const targets = selectedTargets.value
+  if (!targets.length) {
+    errorMessage.value = '请至少勾选 1 件包含文号和专利名称的待建案件。'
+    return
+  }
+
+  const confirmed = await confirmDialog({
+    title: `确认批量新建 ${targets.length} 件吉利提案？`,
+    message: [
+      `目标站点：${connectedText.value}`,
+      `建案文号：${targets.map(t => t.caseNumber).join('、')}`,
+      `交底书附件：${selectedUploadFile.value ? selectedUploadFile.value.name : '未选择（仅建案，不上传交底书）'}`,
+    ].join('\n'),
+    confirmLabel: '开始自动建案',
+  })
+  if (!confirmed) return
+
+  runningCreate.value = true
+  createStopRequested = false
+  createDoneCount.value = 0
+  createTotalCount.value = targets.length
+
+  const uploadPayload: GeelyUploadFilePayload | null = selectedUploadFile.value
+    ? {
+        name: selectedUploadFile.value.name,
+        mimeType: selectedUploadFile.value.mimeType,
+        base64: selectedUploadFile.value.base64,
+      }
+    : null
+
+  let success = 0
+  let failed = 0
+  try {
+    for (const item of targets) {
+      if (disposed || createStopRequested) break
+      const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
+      try {
+        const res = await executeGeelyProposal({
+          item: submitPayload,
+          uploadFile: uploadPayload,
+        })
+        if (res.receipt) {
+          receipts.value = { ...receipts.value, [item.id]: res.receipt }
+        }
+        if (res.ok && res.receipt?.status === 'created') {
+          success += 1
+        } else {
+          failed += 1
+        }
+      } catch (err) {
+        failed += 1
+        const msg = err instanceof Error ? err.message : String(err)
+        receipts.value = {
+          ...receipts.value,
+          [item.id]: {
+            caseNumber: item.caseNumber,
+            status: 'failed',
+            steps: [],
+            finishedAt: new Date().toISOString(),
+            error: msg,
+          },
+        }
+      }
+      createDoneCount.value += 1
+    }
+    statusMessage.value = createStopRequested
+      ? `已停止建案：成功 ${success} 件，失败 ${failed} 件。`
+      : `吉利自动建案结束：成功 ${success} 件，失败 ${failed} 件。`
+  } finally {
+    runningCreate.value = false
+  }
+}
+
+function stopBatchCreate(): void {
+  if (!runningCreate.value) return
+  createStopRequested = true
+}
 </script>
 
 <template>
@@ -310,6 +559,59 @@ function exportExcel(): void {
         <span>专利类型ID：{{ dictInfo.patentCaseTypeId }}</span>
         <span>文件类型：{{ dictInfo.fileTypeJiaodiName }}</span>
         <span>流程字典：{{ Object.keys(dictInfo.procIds).join(' / ') }}</span>
+        <span :class="writeSwitchOpen ? 'pill-on' : 'pill-off'">写开关：{{ writeSwitchOpen ? '已开启' : '已关闭' }}</span>
+      </div>
+
+      <div class="exmail-bar">
+        <div class="exmail-row">
+          <label class="field-inline">
+            <span>企业邮标签</span>
+            <select v-model="selectedExmailTabId" class="compact-select" :disabled="fetchingMails || runningCreate">
+              <option :value="null">-- 请先打开 exmail.qq.com --</option>
+              <option v-for="tab in exmailTabs" :key="tab.id" :value="tab.id">{{ tab.title }}</option>
+            </select>
+          </label>
+          <button type="button" class="btn-chip" :disabled="fetchingMails || runningCreate" @click="refreshExmailTabs">
+            刷新邮箱标签
+          </button>
+          <label class="field-inline">
+            <span>关键词</span>
+            <input v-model="mailKeyword" type="text" class="compact-input" :disabled="fetchingMails || runningCreate">
+          </label>
+          <label class="field-inline">
+            <span>发件人</span>
+            <input v-model="senderFilter" type="text" class="compact-input" :disabled="fetchingMails || runningCreate">
+          </label>
+        </div>
+        <div class="exmail-row">
+          <textarea
+            v-model="caseNumbersInput"
+            class="case-input"
+            rows="2"
+            placeholder="输入待抓取文号（如 JL264960、JL264936，支持换行/逗号/空格分隔），点击右侧按钮自动从腾讯企业邮提取委托正文..."
+            :disabled="fetchingMails || runningCreate"
+          />
+          <button
+            type="button"
+            class="btn-secondary"
+            :disabled="fetchingMails || runningCreate"
+            @click="fetchMailsFromExmail"
+          >
+            {{ fetchingMails ? '正在抓取企业邮...' : '从企业邮抓取委托邮件' }}
+          </button>
+        </div>
+        <div class="exmail-row">
+          <label class="upload-label">
+            <span>技术交底书附件（自动取最新 .xlsx/.xls）：</span>
+            <input type="file" accept=".xlsx,.xls" multiple :disabled="runningCreate" @change="onExcelFilesSelected">
+          </label>
+          <span v-if="selectedUploadFile" class="upload-pill">
+            已选：{{ selectedUploadFile.name }} ({{ (selectedUploadFile.size / 1024).toFixed(1) }} KB)
+          </span>
+          <button v-if="selectedUploadFile" type="button" class="btn-link" :disabled="runningCreate" @click="clearUploadFile">
+            清空附件
+          </button>
+        </div>
       </div>
 
       <textarea
@@ -349,6 +651,18 @@ function exportExcel(): void {
           >
             导出核对清单 (.xlsx)
           </button>
+          <button
+            v-if="!runningCreate"
+            type="button"
+            class="btn-primary"
+            :disabled="selectedTargets.length === 0 || runningPreflight"
+            @click="runBatchCreateProposals"
+          >
+            开始批量自动建案 ({{ selectedTargets.length }})
+          </button>
+          <button v-else type="button" class="btn-danger" @click="stopBatchCreate">
+            停止建案
+          </button>
         </div>
       </div>
 
@@ -386,6 +700,7 @@ function exportExcel(): void {
         <table class="data-table">
           <thead>
             <tr>
+              <th>建案</th>
               <th>客户文号</th>
               <th>专利名称</th>
               <th>专利类型</th>
@@ -396,6 +711,7 @@ function exportExcel(): void {
               <th>流程分配</th>
               <th>计算绝限</th>
               <th>查重状态</th>
+              <th>建案回执</th>
               <th>备注 / 提醒</th>
             </tr>
           </thead>
@@ -405,6 +721,14 @@ function exportExcel(): void {
               :key="item.id"
               :class="{ 'row-skip': item.skip, 'row-exists': item.checkStatus === 'exists' }"
             >
+              <td>
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.has(item.id)"
+                  :disabled="item.skip || !item.caseNumber || !item.patentName || runningCreate"
+                  @change="toggleSelectItem(item.id)"
+                >
+              </td>
               <td class="mono">{{ item.caseNumber || '—' }}</td>
               <td class="col-wide" :title="item.patentName">{{ item.patentName || '—' }}</td>
               <td>{{ item.patentType }}</td>
@@ -421,6 +745,17 @@ function exportExcel(): void {
                 >
                   {{ item.checkMessage }}
                 </span>
+              </td>
+              <td>
+                <span
+                  v-if="receipts[item.id]"
+                  class="flag-pill"
+                  :class="receipts[item.id].status === 'created' ? 'ok' : 'bad'"
+                  :title="receipts[item.id].steps.map(s => `${s.name}:${s.ok ? '成功' : '失败'}`).join(' | ') || receipts[item.id].error"
+                >
+                  {{ receipts[item.id].status === 'created' ? '建案成功' : receipts[item.id].status === 'already_submitted' ? '已提交拦截' : `失败: ${receipts[item.id].error || ''}` }}
+                </span>
+                <span v-else class="flag-pill neutral">待执行</span>
               </td>
               <td class="col-wide" :title="item.remark || item.warnings.join('；')">
                 {{ item.skip ? item.skipReason : (item.warnings.length ? item.warnings.join('；') : (item.remark.replace(/\n/g, ' | ') || '完整')) }}
@@ -670,5 +1005,66 @@ function exportExcel(): void {
 .flag-pill.neutral {
   background: #f1f5f9;
   color: #475569;
+}
+.exmail-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle, #f8fafc);
+  border: 1px solid var(--border-subtle, #e2e8f0);
+}
+.exmail-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.field-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.compact-select,
+.compact-input {
+  border: 1px solid var(--border-subtle, #cbd5e1);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  min-height: 28px;
+  background: #fff;
+}
+.case-input {
+  flex: 1;
+  min-width: 240px;
+  border: 1px solid var(--border-subtle, #cbd5e1);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.upload-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.upload-pill {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #dcfce7;
+  color: #166534;
+}
+.pill-on {
+  background: #dcfce7 !important;
+  color: #166534;
+}
+.pill-off {
+  background: #fee2e2 !important;
+  color: #b91c1c;
 }
 </style>

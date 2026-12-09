@@ -1,5 +1,6 @@
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../api/dictionaries/types'
 import type { XlsxSheetSpec } from '../customer/xlsx-table'
+import type { GeelyProposalSubmitPayload } from '../shared/geely-proposal-channel'
 
 export interface GeelyContactInfo {
   name: string
@@ -270,6 +271,57 @@ export function resolveGeelyDictionaryIds(
     fileTypeJiaodiId,
     fileTypeJiaodiName,
     missing
+  }
+}
+
+const DEFAULT_GEELY_APPLY_TYPE_IDS: Record<string, string> = {
+  '发明': '6A637B44-8DBC-462B-9B6A-09B19B94BC42',
+  '实用新型': '31993036-DF8E-4A30-BBBD-B24E2F8BC31F',
+  '外观设计': '11774E41-C916-4DEA-8CC9-B8DE31BEA41A',
+}
+
+export function parseGeelyCaseNumbers(raw: string): { valid: string[]; invalid: string[] } {
+  const valid: string[] = []
+  const invalid: string[] = []
+  const seen = new Set<string>()
+  for (const line of raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')) {
+    for (const token of line.trim().split(/[\s,;，；]+/)) {
+      const cleaned = token.trim().toUpperCase()
+      if (!cleaned) continue
+      if (PLAIN_CASE_NUMBER_RE.test(cleaned)) {
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned)
+          valid.push(cleaned)
+        }
+      } else {
+        invalid.push(token.trim())
+      }
+    }
+  }
+  return { valid, invalid }
+}
+
+export function toGeelySubmitPayload(
+  item: GeelyProposalItem,
+  dict?: GeelyDictionaryResolution | null
+): GeelyProposalSubmitPayload {
+  const applyTypeId =
+    dict?.applyTypeIds[item.patentType] ??
+    DEFAULT_GEELY_APPLY_TYPE_IDS[item.patentType] ??
+    DEFAULT_GEELY_APPLY_TYPE_IDS['发明']
+  return {
+    caseNumber: item.caseNumber,
+    patentName: item.patentName,
+    patentType: item.patentType || '发明',
+    applyTypeId,
+    engineer: { ...item.engineer },
+    technical: { ...item.technical },
+    inventorNames: [...item.inventorNames],
+    applicantName: item.applicantName,
+    resolvedAgent: item.resolvedAgent,
+    procMode: { ...item.procMode },
+    dueDate: item.dueDate,
+    remark: item.remark,
   }
 }
 

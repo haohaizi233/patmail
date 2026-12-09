@@ -13,6 +13,7 @@ import { isRecord } from '../shared/guards'
 import { MessageType, type AppMessage, type BackgroundResponse } from '../shared/message'
 import { HAGUE_HTTP_CHANNEL } from './hague-http'
 import { JIHUA_CHANNEL } from './jihua-page-world'
+import { GEELY_AUTOMATION_CHANNEL } from '../shared/geely-proposal-channel'
 
 export const CALL_CHANNEL = 'patmail-call'
 export const RESULT_CHANNEL = 'patmail-result'
@@ -111,6 +112,7 @@ export interface BackgroundRegistryDeps {
   handleHagueDraft(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleHagueSession(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleJihua(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleGeelyAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
 
@@ -355,6 +357,18 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
           sendResponse({
             ok: false,
             error: error instanceof Error ? error.message.slice(0, 500) : '季华页面没有完成操作。',
+          })
+        })
+        return true
+      },
+    },
+    {
+      channel: GEELY_AUTOMATION_CHANNEL,
+      handle(message, sender, sendResponse) {
+        void deps.handleGeelyAutomation(message, sender).then(sendResponse, (error: unknown) => {
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message.slice(0, 500) : '吉利自动化没有完成操作。',
           })
         })
         return true

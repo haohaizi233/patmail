@@ -16,11 +16,11 @@ import { browserDownloadName } from '../shared/download-file-name'
 import { prepareForwardedSearch } from '../api/message-guards'
 import { downloadFilesRequestIssue, isMessage, MessageType, type AppMessage, type BackgroundResponse } from '../shared/message'
 import { prepareApiDocs } from '../agent/rag-store'
-import { hydrateWriteSwitch, watchWriteSwitch } from '../settings/write-switch'
+import { hydrateWriteSwitch, isWriteSwitchOpen, watchWriteSwitch } from '../settings/write-switch'
 import { customerMode, hydrateCustomerMode, preferredModeOrigin, originMatchesMode, watchCustomerMode } from '../settings/customer-mode'
 import { LocalStreamDownloads } from './stream-download'
 import { trustedOrigin } from '../api/config'
-import { handleRecoveryMessage } from './recovery'
+import { dispatchRecoveryRequest, handleRecoveryMessage } from './recovery'
 import { handleFeeReduceCheckpoint } from './fee-reduce-checkpoint'
 import { BrowserStreamDownloads } from './browser-download'
 import { createBrowserDownloadStore } from '../browser-download/store'
@@ -28,6 +28,7 @@ import { type BrowserFileReply } from '../browser-download/types'
 import { createNativeDownloadTarget, type NativeFetchEvent } from './native-download-target'
 import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation'
 import { handleEasyPageWorld } from './easy-page-world'
+import { createGeelyAutomationHandler } from './geely-proposal-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -65,6 +66,16 @@ const ledger = transactions ? new ExecutionLedger(transactions, ownerId) : null
 const tasks = globalThis.indexedDB ? new IndexedTaskStore(globalThis.indexedDB) : null
 const evidence = globalThis.indexedDB ? new IndexedEvidenceStore(globalThis.indexedDB) : new MemoryEvidenceStore()
 const connection = new EasyConnectionController()
+const handleGeelyAutomation = createGeelyAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  queryTabs: () => chrome.tabs.query({}),
+  getTab: tabId => chrome.tabs.get(tabId),
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
 const CONNECTION_SNAPSHOT = 'patmail.connection.snapshot.v1'
 let persistedSnapshot: ConnectionSnapshot | null = null
 let connectionRestored = false
@@ -338,6 +349,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleHagueDraft: handleHagueDraftMessage,
   handleHagueSession: handleHagueSessionMessage,
   handleJihua: handleJihuaMessage,
+  handleGeelyAutomation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
