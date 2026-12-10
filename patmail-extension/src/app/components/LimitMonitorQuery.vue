@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import LimitPage from '../../shell/pages/LimitPage.vue'
-import LimitQuerySection from '../../floating/LimitQuerySection.vue'
 import type { LimitMonitorResult, LimitMonitorRow } from '../../api/limit-monitor-types'
 import { isLimitMonitorType, type LimitMonitorQuery } from '../../api/limit-monitor-params'
 import { MAILED_UNFINISHED_REVIEW, SKIP_SEND_REVIEW } from '../../customer/pct-flow-status'
@@ -84,7 +83,7 @@ const hasIprGap = computed(() => needsDeadlineAddressChoice(
 const sheetMerged = ref(false)
 const lastQuery = ref<Omit<LimitMonitorQuery, 'pageIndex' | 'pageSize'> | null>(null)
 const templateId = ref('')
-const mergedPageSize = 100
+const mergedPageSize = 50
 const pagedRows = computed(() => {
   if (!sheetMerged.value) return rows.value
   const start = (pageIndex.value - 1) * mergedPageSize
@@ -883,14 +882,5 @@ watch(() => props.seedToken, () => {
     @select="selected = $event"
     @confirm="onConfirm"
     @submit="onSubmitAsk"
-  >
-    <LimitQuerySection
-      :bridge="bridge"
-      :user-id="userId"
-      :can-search="connected && !loading"
-      :seed="seed"
-      :seed-token="seedToken"
-      @search="search"
-    />
-  </LimitPage>
+  />
 </template>
