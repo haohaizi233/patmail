@@ -6,6 +6,7 @@ import type { NormalizedDictionary } from '../api/dictionaries'
 import type { HistoryQueryOption } from '../api/query-history'
 import type { CustomerQueryProfile } from '../customer/types'
 import { fieldGroup, fieldLabel, parseQueryXml, resolveQueryTemplate } from '../query'
+import { FILE_BUILTIN_TEMPLATES } from '../query/file-builtin-templates'
 import { PAGE_OPTIONS, cellKeys, queryBlocks, type QueryCell, type QuerySection } from '../query/form-layout'
 import { cellsFromLiveFields } from '../query/live-fields'
 import { buildQueryXml } from '../query/query-xml'
@@ -234,6 +235,7 @@ function easyLabel(item: { id: string; name: string }): string {
   return easyLabels.value.get(item.id) ?? item.name
 }
 const accountTemplates = computed(() => [
+  ...FILE_BUILTIN_TEMPLATES.map(item => ({ id: item.id, name: item.name, source: 'builtin' as const })),
   ...historyOptions.value.map(item => ({ id: item.id, name: easyLabel(item), source: 'easy' as const })),
   ...localTemplates.value.map(item => ({ id: item.id, name: item.name, source: 'local' as const }))
 ])
@@ -251,10 +253,12 @@ const submitHint = computed(() => {
 })
 
 const baseChoices = computed(() => [
+  ...FILE_BUILTIN_TEMPLATES.map(item => ({ id: item.id, name: item.name, source: 'builtin' as const })),
   ...historyOptions.value.map(item => ({ id: item.id, name: easyLabel(item), source: 'easy' as const })),
   ...localTemplates.value.map(item => ({ id: item.id, name: item.name, source: 'local' as const }))
 ])
 const selectedCustomer = computed(() => customers.value.find(item => sameOptionValue(item.id, selectedCustomerId.value)) ?? null)
+const selectedBuiltin = computed(() => FILE_BUILTIN_TEMPLATES.find(item => item.id === selectedBaseId.value) ?? null)
 const selectedLocal = computed(() => localTemplates.value.find(item => item.id === selectedBaseId.value) ?? null)
 const selectedEasy = computed(() => historyOptions.value.find(item => item.id === selectedBaseId.value) ?? null)
 const unknownCount = computed(() => Object.keys(unknownFields.value).length)
@@ -916,6 +920,16 @@ async function applyBase(id: string, ticket: { id: number; signal: AbortSignal }
   selectedBaseId.value = id
   resetBase()
   if (!isCurrent() || !id) return
+  const builtin = FILE_BUILTIN_TEMPLATES.find(item => item.id === id)
+  if (builtin) {
+    baseFields.value = { ...builtin.fields }
+    displayValues.value = { ...builtin.displayValues }
+    unknownFields.value = { ...builtin.downloadControls }
+    baseName.value = builtin.name
+    await loadFileTypes(builtin.fields.case_type ?? '')
+    if (isCurrent()) cleanFileDescription(baseFields.value)
+    return
+  }
   const local = localTemplates.value.find(item => item.id === id)
   if (local) {
     baseFields.value = { ...local.fields }
@@ -1663,7 +1677,7 @@ watch(selectedCustomerId, () => {
       <li v-for="item in accountTemplates" :key="item.source + item.id">
         <button type="button" :class="{ on: selectedBaseId === item.id }" @click="pickTemplate(item.id)">
           <b v-hint.clip="item.name">{{ item.name }}</b>
-          <small>{{ item.source === 'easy' ? 'EASY' : '本地' }}</small>
+          <small>{{ item.source === 'builtin' ? '内置' : item.source === 'easy' ? 'EASY' : '本地' }}</small>
         </button>
       </li>
     </ul>
@@ -1677,15 +1691,15 @@ watch(selectedCustomerId, () => {
     </ul>
     <p v-else-if="!loadingHistory && mode === 'customer' && manage" class="empty">还没有客户。点下面的新增客户。</p>
 
-    <EmptyGuide v-if="mode === 'history' && !manage && !loadingHistory && historyOptions.length === 0 && localTemplates.length === 0" text="还没有查询模板。去查询模板页新建一个，再回来选用。" action="去建模板" hash="/templates" />
+    <EmptyGuide v-if="mode === 'history' && !manage && !loadingHistory && FILE_BUILTIN_TEMPLATES.length === 0 && historyOptions.length === 0 && localTemplates.length === 0" text="还没有查询模板。去查询模板页新建一个，再回来选用。" action="去建模板" hash="/templates" />
     <label v-else-if="mode === 'history'">选用模板
-      <ThemeSelect v-model="selectedBaseId" :disabled="loadingHistory && historyOptions.length === 0" :placeholder="loadingHistory && historyOptions.length === 0 ? '正在读取…' : '请选择'" empty-text="还没有模板。点下面的新建本地模板，或点上面的重新读取。" :options="[...historyOptions.map(item => ({ value: item.id, label: easyLabel(item), group: 'EASY' })), ...localTemplates.map(item => ({ value: item.id, label: item.name, group: '本地' }))]" @change="startApply(selectedBaseId)" />
+      <ThemeSelect v-model="selectedBaseId" :disabled="loadingHistory && historyOptions.length === 0" :placeholder="loadingHistory && historyOptions.length === 0 ? '正在读取…' : '请选择'" empty-text="还没有模板。点下面的新建本地模板，或点上面的重新读取。" :options="[...FILE_BUILTIN_TEMPLATES.map(item => ({ value: item.id, label: item.name, group: '内置' })), ...historyOptions.map(item => ({ value: item.id, label: easyLabel(item), group: 'EASY' })), ...localTemplates.map(item => ({ value: item.id, label: item.name, group: '本地' }))]" @change="startApply(selectedBaseId)" />
     </label>
     <EmptyGuide v-else-if="!manage && customers.length === 0" text="还没有客户。去客户管理建一个，再回来选用。" action="去创建客户" hash="/customers" />
     <label v-else>客户
       <ThemeSelect v-model="selectedCustomerId" placeholder="请选择" empty-text="还没有客户。点下面的新增客户。" :options="customers.map(item => ({ value: item.id, label: item.name + (item.enabled ? '' : '（已停用）') }))" />
     </label>
-    <p v-if="baseName" class="hint">基础模板：{{ baseName }}<span v-if="selectedLocal"> · 来源：本地</span><span v-else-if="selectedBaseId"> · 来源：EASY · 只读</span><span v-if="selectedLocal?.sourceQueryId"> · 已导入，刷新原网站模板不会覆盖</span></p>
+    <p v-if="baseName" class="hint">基础模板：{{ baseName }}<span v-if="selectedBuiltin"> · 来源：内置 · 只读</span><span v-else-if="selectedLocal"> · 来源：本地</span><span v-else-if="selectedBaseId"> · 来源：EASY · 只读</span><span v-if="selectedLocal?.sourceQueryId"> · 已导入，刷新原网站模板不会覆盖</span></p>
     <p v-if="baseMissing" class="error" role="alert">基础模板不存在或无法解析，不会改用其他模板。</p>
     <p v-if="mode === 'customer' && selectedCustomer && !selectedCustomer.enabled" class="error" role="alert">该客户配置已停用。</p>
     <p v-if="unknownCount" class="hint">这个模板还带有 {{ unknownCount }} 个 EASY 页面上的显示字段，查询时不会使用。</p>
