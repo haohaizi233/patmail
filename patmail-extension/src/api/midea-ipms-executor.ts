@@ -1,0 +1,446 @@
+import {
+  MIDEA_IPMS_ORIGIN,
+  type MideaCaseSubmitPayload,
+  type MideaExecutionStep,
+  type MideaSubmitCaseReply,
+  type MideaZtreeTypeLabel,
+} from '../shared/midea-oa-channel'
+
+export const MIDEA_DOMESTIC_OA_WORK_ID = '000005PTG98E90000A00'
+export const MIDEA_WFOINS_SERVER_ID = '000005J9WPJAP0000A63'
+
+export const MIDEA_FTYPE_IDS: Record<MideaZtreeTypeLabel, string> = {
+  '官方回执（Official Receipt）': '00001KU0KUNP70000A00',
+  '意见陈述书（OA Response/Argument）': '0000188HJ0MSX0000A0G',
+}
+
+const REQUEST_TIMEOUT_MS = 25_000
+const RETRY_DELAYS_MS = [600, 1500] as const
+
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return ''
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function asRecordArray(value: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(value)
+    ? value.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    : []
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binStr = atob(base64)
+  const bytes = new Uint8Array(binStr.length)
+  for (let i = 0; i < binStr.length; i += 1) {
+    bytes[i] = binStr.charCodeAt(i)
+  }
+  return new Blob([bytes], { type: mimeType || 'application/pdf' })
+}
+
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.message === '已停止执行')
+}
+
+function isNonRetryableError(err: unknown): boolean {
+  if (isAbortError(err)) return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return /登录|会话|参数|HTTP 4\d\d|未找到|校验|不完整|失败（/.test(msg)
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms))
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function fetchJsonWithRetry(
+  path: string,
+  init: RequestInit,
+  signal?: AbortSignal
+): Promise<unknown> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    if (signal?.aborted) throw new Error('已停止执行')
+    const reqController = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      reqController.abort()
+    }, REQUEST_TIMEOUT_MS)
+    const onCallerAbort = (): void => reqController.abort()
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+
+    try {
+      const res = await fetch(`${MIDEA_IPMS_ORIGIN}${path}`, {
+        ...init,
+        credentials: 'include',
+        signal: reqController.signal,
+      })
+      const text = await res.text()
+      if (!res.ok) {
+        throw new Error(`美的 IPMS 接口 ${path} 失败 (HTTP ${res.status})`)
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        throw new Error(`美的 IPMS 会话未登录或已过期，请先登录 ${MIDEA_IPMS_ORIGIN}`)
+      }
+      const rec = asRecord(parsed)
+      if (rec.Error === true) {
+        throw new Error(asText(rec.Msg) || `美的 IPMS 接口 ${path} 返回错误`)
+      }
+      return parsed
+    } catch (err) {
+      lastErr = timedOut ? new Error(`美的 IPMS 请求超时 (${path})`) : err
+      if (attempt >= RETRY_DELAYS_MS.length || isNonRetryableError(lastErr)) {
+        throw lastErr
+      }
+      await delayWithAbort(RETRY_DELAYS_MS[attempt], signal)
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onCallerAbort)
+    }
+  }
+  throw lastErr
+}
+
+async function postGetDataList(
+  filters: readonly Record<string, unknown>[],
+  signal?: AbortSignal
+): Promise<Record<string, unknown>> {
+  const res = await fetchJsonWithRetry(
+    '/common/getdataList',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: new URLSearchParams({ filters: JSON.stringify(filters) }).toString(),
+    },
+    signal
+  )
+  return asRecord(res)
+}
+
+async function postInvoke(
+  funcCode: string,
+  parms: readonly unknown[],
+  signal?: AbortSignal
+): Promise<unknown> {
+  return fetchJsonWithRetry(
+    '/Common/invoke',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: new URLSearchParams({
+        funcCode,
+        parms: JSON.stringify(parms),
+      }).toString(),
+    },
+    signal
+  )
+}
+
+async function postUploadFile(
+  fields: Record<string, string>,
+  base64: string,
+  fileName: string,
+  mimeType: string,
+  signal?: AbortSignal
+): Promise<Record<string, unknown>> {
+  const blob = base64ToBlob(base64, mimeType)
+  const uuid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  const form = new FormData()
+  for (const [k, v] of Object.entries(fields)) {
+    form.append(k, v)
+  }
+  form.append('qquuid', uuid)
+  form.append('qqfilename', fileName)
+  form.append('qqtotalfilesize', String(blob.size))
+  form.append('qqfile', blob, fileName)
+
+  const res = await fetchJsonWithRetry(
+    '/uploadHandler.ashx?flag=file',
+    {
+      method: 'POST',
+      body: form,
+    },
+    signal
+  )
+  const rec = asRecord(res)
+  if (rec.error || rec.success === false) {
+    throw new Error(asText(rec.msg) || asText(rec.Msg) || asText(rec.error) || '美的 IPMS 附件上传失败')
+  }
+  return rec
+}
+
+function matchesMideaCaseName(finsidName: string, caseNumber: string): boolean {
+  const name = finsidName.trim().toUpperCase()
+  const target = caseNumber.trim().toUpperCase()
+  if (!name || !target) return false
+  return name === target || name.startsWith(`${target}_`) || name.startsWith(`${target} `)
+}
+
+function pickPendingSubmitRow(
+  rows: Array<Record<string, unknown>>,
+  caseNumber: string
+): Record<string, unknown> | undefined {
+  const pending = rows.filter(r => r.EDATE == null || asText(r.EDATE).trim() === '')
+  const pool = pending.filter(r => matchesMideaCaseName(asText(r.FINSIDNAME), caseNumber))
+  if (pool.length === 0) return undefined
+
+  return (
+    pool.find(
+      r => asText(r.WORKID) === MIDEA_DOMESTIC_OA_WORK_ID && asText(r.TASKIDNAME).includes('递交')
+    ) ??
+    pool.find(r => asText(r.TASKIDNAME).includes('递交')) ??
+    pool.find(r => asText(r.WORKID) === MIDEA_DOMESTIC_OA_WORK_ID) ??
+    pool[0]
+  )
+}
+
+/**
+ * Read-only check against Midea IPMS WFOINS to verify whether a case still has
+ * an uncompleted pending submission task (EDATE == null). Used by WorkflowWal
+ * `verifyPending` so failed pre-submit attempts can be safely retried.
+ */
+export async function hasPendingMideaSubmitTask(
+  caseNumber: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  try {
+    const clean = caseNumber.trim()
+    if (!clean) return false
+    const wfRes = await postGetDataList(
+      [
+        {
+          TableName: 'WFOINS',
+          PageIndex: 1,
+          PageSize: 50,
+          QueryType: '2',
+          ServerId: MIDEA_WFOINS_SERVER_ID,
+          Parms: '["",""]',
+          Mode: 1,
+          TableFilter: {
+            And: true,
+            Not: false,
+            OperateMode: '3',
+            ChildFilters: [
+              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: clean, OperateMode: '0', ChildFilters: null },
+            ],
+          },
+        },
+      ],
+      signal
+    )
+    const wfRows = asRecordArray(asRecord(wfRes.WFOINS).Data)
+    const activeRow = pickPendingSubmitRow(wfRows, clean)
+    return Boolean(activeRow && asText(activeRow.ID))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Execute a single Midea IPMS OA feedback case strictly via backend HTTP RPCs
+ * (zero DOM manipulation, zero chrome.scripting, zero sleep).
+ */
+export async function executeMideaSubmitCaseApi(
+  payload: MideaCaseSubmitPayload,
+  signal?: AbortSignal
+): Promise<MideaSubmitCaseReply> {
+  const steps: MideaExecutionStep[] = []
+  const nowIso = () => new Date().toISOString()
+  const caseNumber = payload.caseNumber.trim()
+
+  const fail = (error: string, appNo?: string): MideaSubmitCaseReply => ({
+    ok: false,
+    error,
+    receipt: {
+      caseNumber,
+      status: 'failed',
+      ...(appNo ? { appNo } : {}),
+      steps,
+      finishedAt: nowIso(),
+      error,
+    },
+  })
+
+  try {
+    // 1. Query pending WFOINS row for caseNumber
+    const wfRes = await postGetDataList(
+      [
+        {
+          TableName: 'WFOINS',
+          PageIndex: 1,
+          PageSize: 50,
+          QueryType: '2',
+          ServerId: MIDEA_WFOINS_SERVER_ID,
+          Parms: '["",""]',
+          Mode: 1,
+          TableFilter: {
+            And: true,
+            Not: false,
+            OperateMode: '3',
+            ChildFilters: [
+              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
+            ],
+          },
+        },
+      ],
+      signal
+    )
+    const wfRows = asRecordArray(asRecord(wfRes.WFOINS).Data)
+    const activeRow = pickPendingSubmitRow(wfRows, caseNumber)
+    const wfOInsId = asText(activeRow?.ID)
+    if (!activeRow || !wfOInsId) {
+      return fail(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`, payload.appNo)
+    }
+    const rowTaskName = asText(activeRow.TASKIDNAME)
+    steps.push({ name: '定位待办流程', ok: true, detail: `${wfOInsId} (${rowTaskName})` })
+
+    // 2. Load 010501 workflow metadata
+    const wfInfo = asRecord(
+      await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal)
+    )
+    const formId = asText(wfInfo.formId)
+    const dataId = asText(wfInfo.dataId)
+    const wfFInsId = asText(wfInfo.wfFInsId) || asText(activeRow.FINSID)
+    const currentTaskId = asText(wfInfo.currentTaskId) || asText(activeRow.TASKID)
+    const defaultInterface = asText(wfInfo.defaultInterface) || null
+    const taskName = asText(asRecord(wfInfo.currentTask).NAME) || asText(wfInfo.currentTaskName) || rowTaskName
+    const cmds = asRecordArray(wfInfo.currentCmds)
+    const submitCmd = cmds.find(c => asText(c.CMDTYPE) === '2' || asText(c.CMDDIS) === '提交') ?? cmds[0]
+    const cmdId = asText(submitCmd?.ID)
+    if (!formId || !dataId || !cmdId) {
+      return fail(`美的 010501 流程元数据不完整 (formId=${formId}, dataId=${dataId}, cmdId=${cmdId})`, payload.appNo)
+    }
+
+    // 3. Load PDACTION entity
+    const formInitRaw = asRecord(
+      await postInvoke('010501:000005OMRX5WV0000A00', [formId, dataId, defaultInterface, null], signal)
+    )
+    const dataBlock = asRecord(formInitRaw.data)
+    const tableName = asText(dataBlock.TableName) || 'PDACTION'
+    const entity = asRecord(asRecordArray(dataBlock.Data)[0])
+    const actionId = asText(entity.ID)
+    const patentId = asText(entity.PATENTID)
+    if (!actionId || !patentId) {
+      return fail(`美的 010501 表单元数据未返回有效实体 (ID=${actionId}, PATENTID=${patentId})`, payload.appNo)
+    }
+
+    const workClassName = asText(entity.WORKCLASSNAME)
+    entity.State = 2
+    entity.ACTIONDATE = payload.officialPostDate
+    entity.InputModule = 'WkflowTrigger'
+    entity.ModifyMemo = `流程${taskName}`
+    steps.push({ name: '装配官方发文日与实体', ok: true, detail: `${payload.officialPostDate} / ${actionId}` })
+
+    // 4. Upload attachments via FineUploader endpoint
+    for (const fileItem of payload.files) {
+      const fTypeId = MIDEA_FTYPE_IDS[fileItem.targetTypeLabel]
+      if (!fTypeId) {
+        return fail(`不支持的文件类型标签：${fileItem.targetTypeLabel}`, payload.appNo)
+      }
+      await postUploadFile(
+        {
+          BIZTYPE: 'PATENT',
+          MAINID: patentId,
+          ACTIONID: actionId,
+          GROUPNAME: workClassName,
+          MEMO: taskName,
+          FINSID: wfFInsId,
+          TASKID: currentTaskId,
+          WFOINSID: wfOInsId,
+          LOGICKEY: caseNumber,
+          fType: fTypeId,
+        },
+        fileItem.base64,
+        fileItem.name,
+        fileItem.mimeType,
+        signal
+      )
+    }
+    steps.push({ name: '纯接口上传附件', ok: true, detail: `${payload.files.length} 个文件` })
+
+    // 5. Submit workflow approval
+    const dataJson = JSON.stringify({ TableName: tableName, Data: [entity] })
+    const cmdData = JSON.stringify({
+      ApprovalState: 2,
+      ApprovalComments: '',
+      CmdId: cmdId,
+      InputTime: '',
+      nextdeadline: '',
+    })
+    const approveRes = await postInvoke(
+      '010501:000005OWWN1ID0000A00',
+      [dataJson, wfOInsId, cmdData, null],
+      signal
+    )
+    if (typeof approveRes === 'string' && /^\{.+\}$/.test(approveRes.trim())) {
+      try {
+        const parsed = asRecord(JSON.parse(approveRes))
+        if (parsed.error === -99 || String(parsed.error) === '2') {
+          return fail(asText(parsed.message) || '美的 IPMS 流程提交校验未通过', payload.appNo)
+        }
+      } catch {
+        // Non-JSON string response is treated as normal next-step name
+      }
+    }
+    steps.push({ name: '纯接口提交流程审批', ok: true, detail: cmdId })
+
+    return {
+      ok: true,
+      receipt: {
+        caseNumber,
+        status: 'submitted',
+        ...(payload.appNo ? { appNo: payload.appNo } : {}),
+        steps,
+        finishedAt: nowIso(),
+      },
+    }
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : '美的 IPMS 提交异常。'
+    if (steps.length > 0) {
+      return fail(msg, payload.appNo)
+    }
+    return {
+      ok: false,
+      error: msg,
+      receipt: {
+        caseNumber,
+        status: 'failed',
+        ...(payload.appNo ? { appNo: payload.appNo } : {}),
+        steps,
+        finishedAt: nowIso(),
+        error: msg,
+      },
+    }
+  }
+}
