@@ -92,7 +92,6 @@ const fileStatus = ref<string>(QIHU360_DEFAULT_QUERY.fileStatus)
 const updateStart = ref<string>(default360UpdateStart())
 const updateEnd = ref<string>(todayDate())
 const timeoutMs = ref<FileSearchTimeoutMs>(300_000)
-const dryRun = ref<boolean>(false)
 
 const statusOptions = QIHU360_STATUS_OPTIONS.map(o => ({ value: o.value, label: o.label }))
 const timeoutOptions = FILE_SEARCH_TIMEOUT_MS.map(ms => ({
@@ -428,9 +427,9 @@ const topProgress = computed<TopProgress>(() => {
       percent: Math.min(99, Math.max(5, Math.round((done / total) * 100))),
       eta: '',
       status: 'running',
-      label: dryRun.value ? '360 转文干跑试填' : '360 转文自动提交',
+      label: '360 转文自动提交',
       summary: `已处理 ${done}/${total} 条`,
-      detail: execProgress.value.currentLabel || '正在执行 360 页面操作...',
+      detail: execProgress.value.currentLabel || '正在通过 360 IPMS 接口提交...',
     }
   }
   if (parsingPdfs.value) {
@@ -833,7 +832,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
       }
 
       const nextExec = new Map(execStateMap.value)
-      if (!dryRun.value && doneFileIds.value.has(task.fileId)) {
+      if (doneFileIds.value.has(task.fileId)) {
         nextExec.set(task.taskKey, {
           status: 'skipped',
           message: '本地防重台账已记录完成，自动跳过',
@@ -846,10 +845,10 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
 
       const normalizedFileStatus = task.fileStatus.trim().toUpperCase()
       const isUnprocessedFile = !normalizedFileStatus || normalizedFileStatus === 'UN' || normalizedFileStatus.includes('未处理')
-      if (!dryRun.value && !isUnprocessedFile) {
+      if (!isUnprocessedFile) {
         nextExec.set(task.taskKey, {
           status: 'skipped',
-          message: `官文状态为 ${task.fileStatus}，原业务只处理未处理(UN)的官文，正式提交已拒绝`,
+          message: `官文状态为 ${task.fileStatus}，仅处理未处理(UN)官文，已自动跳过`,
           steps: [],
         })
         execStateMap.value = nextExec
@@ -883,8 +882,8 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
           continue
         }
 
-        if (!dryRun.value && parsed.missingFields.length > 0) {
-          const missMsg = `缺少必填字段（${parsed.missingFields.join('、')}），正式提交已拦截`
+        if (parsed.missingFields.length > 0) {
+          const missMsg = `缺少必填字段（${parsed.missingFields.join('、')}），已拦截提交`
           const missExec = new Map(execStateMap.value)
           missExec.set(task.taskKey, { status: 'error', message: missMsg, steps: [] })
           execStateMap.value = missExec
@@ -914,7 +913,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
           abstractText: parsed.abstractText,
           pdfBase64: bytesToBase64(pdf.bytes),
           pdfFileName: pdf.fileName,
-          dryRun: dryRun.value,
+          dryRun: false,
         })
 
         const afterExec = new Map(execStateMap.value)
@@ -948,7 +947,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
     }
 
     if (!disposed && token === execToken && !controller.signal.aborted) {
-      statusMessage.value = `${dryRun.value ? '干跑试填' : '正式转文'}执行结束：共处理 ${execProgress.value.done}/${targets.length} 条。`
+      statusMessage.value = `转文执行结束：共处理 ${execProgress.value.done}/${targets.length} 条。`
     }
   } finally {
     if (!disposed && token === execToken) {
@@ -1104,10 +1103,7 @@ function exportWorkbook(): void {
       </div>
 
       <div class="qihu-exec-bar">
-        <label class="qihu-check-label">
-          <input v-model="dryRun" type="checkbox" :disabled="executing">
-          <span>干跑模式（纯接口直连 360 后台校验案件、类型与触发字段，<strong>不上传 PDF 且不保存提交</strong>）</span>
-        </label>
+        <span class="qihu-exec-note">直连 360 IPMS 后台接口自动提交官文、答复与受理流程，自动校验必填字段并防重跳过已处理项。</span>
         <div class="qihu-actions">
           <button
             v-if="!parsingPdfs && !executing"
@@ -1121,12 +1117,11 @@ function exportWorkbook(): void {
           <button
             v-if="!executing"
             type="button"
-            class="qihu-btn qihu-btn-sm"
-            :class="dryRun ? 'qihu-btn-ghost' : 'qihu-btn-primary'"
+            class="qihu-btn qihu-btn-primary qihu-btn-sm"
             :disabled="running || parsingPdfs || selectedTasksList.length === 0"
             @click="runSingleOrBatch(selectedTasksList)"
           >
-            {{ dryRun ? `试跑选中 (${selectedTasksList.length})` : `正式执行选中 (${selectedTasksList.length})` }}
+            执行选中 ({{ selectedTasksList.length }})
           </button>
           <button
             v-else
@@ -1143,7 +1138,7 @@ function exportWorkbook(): void {
             :disabled="running || parsingPdfs"
             @click="runSingleOrBatch(failedTasksList)"
           >
-            {{ dryRun ? `重试失败项 (${failedTasksList.length})` : `正式重试失败 (${failedTasksList.length})` }}
+            重试失败项 ({{ failedTasksList.length }})
           </button>
           <button
             v-if="doneFileIds.size > 0"
@@ -1241,12 +1236,12 @@ function exportWorkbook(): void {
           <colgroup>
             <col style="width: 3%">
             <col style="width: 7%">
+            <col style="width: 6.5%">
             <col style="width: 8%">
-            <col style="width: 11%">
-            <col style="width: 17%">
-            <col style="width: 15%">
+            <col style="width: 12.5%">
             <col style="width: 14%">
-            <col style="width: 10%">
+            <col style="width: 14%">
+            <col style="width: 20%">
             <col style="width: 7%">
             <col style="width: 8%">
           </colgroup>
@@ -1325,7 +1320,7 @@ function exportWorkbook(): void {
                     :disabled="running || executing"
                     @click="runSingleOrBatch([task])"
                   >
-                    {{ dryRun ? '试跑' : '执行' }}
+                    执行
                   </button>
                   <span
                     v-if="execStateMap.get(task.taskKey)"
@@ -1345,11 +1340,9 @@ function exportWorkbook(): void {
                     {{
                       execStateMap.get(task.taskKey)?.status === 'success'
                         ? '已提交'
-                        : execStateMap.get(task.taskKey)?.status === 'dry_run'
-                          ? '已试跑'
-                          : execStateMap.get(task.taskKey)?.status === 'skipped'
-                            ? '已跳过'
-                            : '失败'
+                        : execStateMap.get(task.taskKey)?.status === 'skipped'
+                          ? '已跳过'
+                          : '失败'
                     }}
                   </span>
                   <span v-else-if="doneFileIds.has(task.fileId)" class="qihu-pill pill-green">已记录</span>
@@ -1581,19 +1574,15 @@ function exportWorkbook(): void {
   align-items: center;
   gap: 10px;
   margin-top: 12px;
-  padding: 10px 12px;
+  padding: 10px 14px;
   border-radius: 12px;
   background: #fdf8fa;
-  border: 1px dashed rgba(226, 204, 214, 0.9);
+  border: 1px solid rgba(226, 204, 214, 0.8);
 }
 
-.qihu-check-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.qihu-exec-note {
   font-size: 12px;
-  color: var(--ink, #4a3140);
-  cursor: pointer;
+  color: var(--ink-muted, #6f5363);
 }
 
 .qihu-btn {
@@ -1819,6 +1808,17 @@ function exportWorkbook(): void {
   flex-wrap: wrap;
   gap: 4px;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.qihu-pill-group .qihu-pill {
+  max-width: 100%;
+  box-sizing: border-box;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
+  margin: 0;
 }
 
 .qihu-exec-cell {
