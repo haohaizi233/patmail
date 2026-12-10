@@ -4,7 +4,7 @@ import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import type { PatentFile } from '../../api/file-search-types'
-import { downloadEasyPdfBytes, fetchDesignBriefTextFromEasy } from '../../api/qihu360-easy-pdf'
+import { downloadEasyPdfBytes, fetchDesignBriefTextFromEasy, isPdfBytes } from '../../api/qihu360-easy-pdf'
 import {
   check360IpmsSession,
   lookup360CaseByManagerNo,
@@ -38,6 +38,7 @@ import {
   build360PlanSheets,
   classify360Files,
   default360UpdateStart,
+  format360UploadFileName,
   numberToChineseRound,
   patentFileTo360Record,
   QIHU360_BRANCHES,
@@ -732,13 +733,14 @@ async function ensureTaskPdfAndParse(
 
   let pdf = pdfCache.get(task.fileId)
   if (!pdf) {
-    pdf = await downloadEasyPdfBytes(account.easyOrigin, task.fileNo, task.fileName, signal)
+    const downloaded = await downloadEasyPdfBytes(account.easyOrigin, task.fileNo, task.fileName, signal)
+    pdf = { bytes: downloaded.bytes, fileName: format360UploadFileName(task, downloaded.fileName) }
     pdfCache.set(task.fileId, pdf)
   }
 
   let parsed = parsedMap.value.get(task.taskKey)
   if (!parsed) {
-    const page1Text = await extractPdfTextFromBytes(pdf.bytes, 1)
+    const page1Text = isPdfBytes(pdf.bytes) ? await extractPdfTextFromBytes(pdf.bytes, 1) : ''
     const match = ipmsMatches.value.get(task.customerVolume)
     const effectiveDesign = task.isDesignCase || Boolean(match?.found && match.appTypeName.includes('外观'))
     const effectiveTask = effectiveDesign === task.isDesignCase ? task : { ...task, isDesignCase: effectiveDesign }
@@ -912,7 +914,7 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
           fieldValues: parsed.fieldValues,
           abstractText: parsed.abstractText,
           pdfBase64: bytesToBase64(pdf.bytes),
-          pdfFileName: pdf.fileName,
+          pdfFileName: format360UploadFileName(task, pdf.fileName),
           dryRun: false,
         })
 

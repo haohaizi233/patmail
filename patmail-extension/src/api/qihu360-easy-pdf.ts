@@ -8,26 +8,63 @@ function sanitizeEasyFileName(name: string): string {
   return cleaned.length > 160 ? cleaned.slice(0, 160) : cleaned
 }
 
-function isPdfBytes(bytes: Uint8Array): boolean {
+export function isPdfBytes(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46
 }
 
-function isZipBytes(bytes: Uint8Array): boolean {
+export function isZipBytes(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b
 }
 
-async function extractPdfFromZip(zipBytes: Uint8Array, preferredName: string): Promise<{ bytes: Uint8Array; fileName: string }> {
+function isOoxmlEntries(entries: ReadonlyArray<{ filename: string }>): boolean {
+  const names = new Set(entries.map(e => e.filename.replace(/\\/g, '/').toLowerCase()))
+  return (
+    names.has('[content_types].xml') &&
+    (names.has('word/document.xml') || names.has('xl/workbook.xml') || names.has('ppt/presentation.xml'))
+  )
+}
+
+function matchesNonZipDocument(bytes: Uint8Array, fileName: string): boolean {
+  const ext = fileName.split('.').pop()?.toLowerCase()
+  const startsWith = (signature: readonly number[]) => signature.every((byte, index) => bytes[index] === byte)
+  switch (ext) {
+    case 'doc': return startsWith([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+    case 'rtf': return startsWith([0x7b, 0x5c, 0x72, 0x74, 0x66])
+    case 'tif':
+    case 'tiff': return startsWith([0x49, 0x49, 0x2a, 0x00]) || startsWith([0x4d, 0x4d, 0x00, 0x2a])
+    case 'jpg':
+    case 'jpeg': return startsWith([0xff, 0xd8, 0xff])
+    case 'png': return startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    default: return false
+  }
+}
+
+function ensureDocxExtension(name: string, entries: ReadonlyArray<{ filename: string }>): string {
+  if (/\.(docx|xlsx|pptx)$/i.test(name)) return name
+  const names = new Set(entries.map(e => e.filename.replace(/\\/g, '/').toLowerCase()))
+  const ext = names.has('word/document.xml') ? '.docx' : names.has('xl/workbook.xml') ? '.xlsx' : '.pptx'
+  const stem = name.replace(/\.[^.]+$/, '') || 'notice'
+  return `${stem}${ext}`
+}
+
+async function extractDocumentFromZip(zipBytes: Uint8Array, preferredName: string): Promise<{ bytes: Uint8Array; fileName: string }> {
   const reader = new ZipReader(new Uint8ArrayReader(zipBytes))
   try {
     const entries = await reader.getEntries()
-    const pdfEntries = entries.filter((e): e is FileEntry => !e.directory && /\.pdf$/i.test(e.filename))
-    if (pdfEntries.length === 0) {
-      throw new Error('EASY 下载压缩包内未找到 PDF 文件')
+    if (isOoxmlEntries(entries)) {
+      return { bytes: zipBytes, fileName: ensureDocxExtension(preferredName, entries) }
     }
-    const basePref = preferredName.replace(/\.pdf$/i, '').toLowerCase()
+    const basePref = preferredName.replace(/\.[^.]+$/, '').toLowerCase()
+    const pdfEntries = entries.filter((e): e is FileEntry => !e.directory && /\.pdf$/i.test(e.filename))
+    const docEntries = entries.filter((e): e is FileEntry => !e.directory && /\.(docx|doc)$/i.test(e.filename))
     const chosen =
       pdfEntries.find(e => e.filename.toLowerCase().includes(basePref)) ??
-      pdfEntries[0]
+      pdfEntries[0] ??
+      docEntries.find(e => e.filename.toLowerCase().includes(basePref)) ??
+      docEntries[0]
+    if (!chosen) {
+      throw new Error('EASY 下载压缩包内未找到可用官文文件 (PDF/DOC/DOCX)')
+    }
     const bytes = await chosen.getData(new Uint8ArrayWriter())
     const shortName = chosen.filename.split('/').pop() || preferredName
     return { bytes, fileName: shortName }
@@ -55,7 +92,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 function isNonRetryableEasyError(err: unknown): boolean {
   if (err instanceof DOMException && err.name === 'AbortError') return true
   const msg = err instanceof Error ? err.message : String(err)
-  return /登录|会话|参数无效|缺少 EASY 文件编号|未找到 PDF/.test(msg)
+  return /登录|会话|参数无效|缺少 EASY 文件编号|未找到可用官文文件|未找到 PDF/.test(msg)
 }
 
 async function downloadEasyPdfBytesOnce(
@@ -101,12 +138,15 @@ async function downloadEasyPdfBytesOnce(
   const rawBytes = new Uint8Array(buffer)
 
   if (isPdfBytes(rawBytes)) {
-    return { bytes: rawBytes, fileName: safeName.endsWith('.pdf') ? safeName : `${safeName}.pdf` }
+    return { bytes: rawBytes, fileName: safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf` }
   }
   if (isZipBytes(rawBytes)) {
-    return extractPdfFromZip(rawBytes, safeName)
+    return extractDocumentFromZip(rawBytes, safeName)
   }
-  throw new Error('EASY 返回的不是有效的 PDF 或 ZIP 文件')
+  if (matchesNonZipDocument(rawBytes, safeName)) {
+    return { bytes: rawBytes, fileName: safeName }
+  }
+  throw new Error('EASY 返回的不是有效的 PDF 或文档文件')
 }
 
 /**
@@ -144,6 +184,33 @@ export async function downloadEasyPdfBytes(
     }
   }
   throw lastError
+}
+
+async function extractDocxText(docxBytes: Uint8Array): Promise<string> {
+  const reader = new ZipReader(new Uint8ArrayReader(docxBytes))
+  try {
+    const entries = await reader.getEntries()
+    const docEntry = entries.find(
+      (e): e is FileEntry => !e.directory && e.filename.replace(/\\/g, '/').toLowerCase() === 'word/document.xml'
+    )
+    if (!docEntry) return ''
+    const xmlBytes = await docEntry.getData(new Uint8ArrayWriter())
+    const xml = new TextDecoder('utf-8').decode(xmlBytes)
+    const paras = xml.split(/<\/w:p>/i).map(chunk => {
+      const texts: string[] = []
+      const re = /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/gi
+      let m: RegExpExecArray | null
+      while ((m = re.exec(chunk)) !== null) {
+        texts.push(m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'))
+      }
+      return texts.join('')
+    })
+    return paras.filter(Boolean).join('\n')
+  } catch {
+    return ''
+  } finally {
+    await reader.close()
+  }
 }
 
 /**
@@ -191,7 +258,12 @@ export async function fetchDesignBriefTextFromEasy(
     return ''
   }
 
-  const pdf = await downloadEasyPdfBytes(easyOrigin, target.fileNo, target.fileName, signal)
-  const rawText = await extractPdfTextFromBytes(pdf.bytes, 5)
+  const doc = await downloadEasyPdfBytes(easyOrigin, target.fileNo, target.fileName, signal)
+  let rawText = ''
+  if (isPdfBytes(doc.bytes)) {
+    rawText = await extractPdfTextFromBytes(doc.bytes, 5)
+  } else if (isZipBytes(doc.bytes)) {
+    rawText = await extractDocxText(doc.bytes)
+  }
   return format360DesignBriefText(rawText)
 }

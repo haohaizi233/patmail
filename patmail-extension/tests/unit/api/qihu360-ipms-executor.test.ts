@@ -310,4 +310,49 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(res.steps).toContain('已启动后续流程 (WF_BD)')
     expect(res.steps.some(s => s.includes('经办人邮件通知跳过'))).toBe(true)
   })
+
+  it('uploads .docx attachment with OOXML MIME type instead of application/pdf', async () => {
+    let uploadedMime = ''
+    let uploadedName = ''
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) {
+          return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE_DOCX', MANAGERNO: 'P20250252', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '一通答复', TRANSACTOR: 'U1' }] } })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_DOCX', ACTIONNAME: '办理登记手续通知书和授予专利权通知书' }] } })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
+        if (bodyStr.includes('00001G74242DK0000A00')) return jsonResponse('WF_DOCX')
+        if (bodyStr.includes('000005J8ZUHRY0000A27')) return jsonResponse(true)
+        if (bodyStr.includes('00001AQRY3FFI0000A00')) return jsonResponse(true)
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        const form = init?.body as FormData
+        const file = form.get('qqfile') as File | null
+        uploadedMime = file?.type ?? ''
+        const name = form.get('qqfilename')
+        uploadedName = typeof name === 'string' ? name : ''
+        return jsonResponse({ success: true })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(
+      baseReq({
+        branch: 'general',
+        managerNo: 'P20250252',
+        targetNoticeType: '办理登记手续通知书',
+        pdfFileName: 'P20250252-PA25-办理登记手续通知书.docx',
+        dryRun: false,
+      })
+    )
+    expect(res.status).toBe('success')
+    expect(uploadedName).toBe('P20250252-PA25-办理登记手续通知书.docx')
+    expect(uploadedMime).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+  })
 })

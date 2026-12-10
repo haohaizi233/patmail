@@ -34,13 +34,23 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-function base64ToBlob(base64: string): Blob {
+function mimeTypeForFileName(fileName: string): string {
+  const lower = fileName.trim().toLowerCase()
+  if (lower.endsWith('.pdf')) return 'application/pdf'
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  if (lower.endsWith('.doc')) return 'application/msword'
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  if (lower.endsWith('.zip')) return 'application/zip'
+  return 'application/octet-stream'
+}
+
+function base64ToBlob(base64: string, fileName = ''): Blob {
   const binStr = atob(base64)
   const bytes = new Uint8Array(binStr.length)
   for (let i = 0; i < binStr.length; i += 1) {
     bytes[i] = binStr.charCodeAt(i)
   }
-  return new Blob([bytes], { type: 'application/pdf' })
+  return new Blob([bytes], { type: mimeTypeForFileName(fileName) })
 }
 
 function asText(value: unknown): string {
@@ -209,7 +219,7 @@ async function postUploadFile(
   pdfFileName: string,
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
-  const blob = base64ToBlob(pdfBase64)
+  const blob = base64ToBlob(pdfBase64, pdfFileName)
   const uuid =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()

@@ -440,3 +440,38 @@ export function build360PlanSheets(
     { name: '缺少客户文号', rows: missingRows },
   ]
 }
+
+const INVALID_360_FILENAME_CHARS_RE = /[<>:"/\\|?*;\p{Cc}]+/gu
+
+function sanitize360FilePart(raw: string): string {
+  return raw.trim().replace(INVALID_360_FILENAME_CHARS_RE, '_').replace(/^[. ]+|[. ]+$/g, '')
+}
+
+/**
+ * 按 EASY「360命名」下载模板生成上传文件名：`客户文号-我方文号-文件描述.pdf`。
+ * 所有字段均为空时回退到原文件名（兜底 `notice.pdf`），总长度控制在 180 字符以内。
+ */
+export function format360UploadFileName(
+  task: Pick<Qihu360TransferTask, 'customerVolume' | 'caseVolume' | 'fileDescription' | 'fileName'>,
+  fallbackFileName = ''
+): string {
+  const sourceName = (fallbackFileName || task.fileName || '').trim()
+  const extMatch = /(\.[a-z0-9]{1,8})$/i.exec(sourceName)
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf'
+
+  const parts = [task.customerVolume, task.caseVolume, task.fileDescription]
+    .map(v => sanitize360FilePart(v || ''))
+    .filter(Boolean)
+
+  let stem = parts.join('-')
+  if (!stem) {
+    const rawBase = extMatch ? sourceName.slice(0, -ext.length) : sourceName
+    stem = sanitize360FilePart(rawBase) || 'notice'
+  }
+
+  const maxStemLen = Math.max(1, 180 - ext.length)
+  if (stem.length > maxStemLen) {
+    stem = stem.slice(0, maxStemLen).replace(/[. -]+$/g, '') || 'notice'
+  }
+  return `${stem}${ext}`
+}

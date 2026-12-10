@@ -6,6 +6,7 @@ import {
   derive360RequiredFields,
   determine360Branch,
   extract360ReviewRound,
+  format360UploadFileName,
   is360ManualHandleDesc,
   map360GeneralNoticeType,
   numberToChineseRound,
@@ -194,5 +195,43 @@ describe('qihu360-transfer pure logic', () => {
     const acc = plan.tasks.find(t => t.fileId === 'f-d')!
     expect(acc.isDesignCase).toBe(true)
     expect(acc.requiredFields).toEqual(['APPNO', 'APPDATE', '外观设计简要说明'])
+  })
+
+  it('formats 360 upload filename using EASY 360命名 template (客户文号-我方文号-文件描述)', () => {
+    expect(
+      format360UploadFileName({
+        customerVolume: 'P2026001',
+        caseVolume: 'PA260001CN',
+        fileDescription: '第一次审查意见通知书',
+        fileName: 'raw-guid-name.pdf',
+      })
+    ).toBe('P2026001-PA260001CN-第一次审查意见通知书.pdf')
+
+    expect(
+      format360UploadFileName({
+        customerVolume: 'P2026/001;A',
+        caseVolume: 'PA260001CN',
+        fileDescription: '办理登记手续通知书',
+        fileName: 'notice.PDF',
+      })
+    ).toBe('P2026_001_A-PA260001CN-办理登记手续通知书.pdf')
+
+    expect(
+      format360UploadFileName({
+        customerVolume: '',
+        caseVolume: '',
+        fileDescription: '',
+        fileName: 'fallback-file.pdf',
+      })
+    ).toBe('fallback-file.pdf')
+
+    const longName = format360UploadFileName({
+      customerVolume: 'C'.repeat(80),
+      caseVolume: 'W'.repeat(80),
+      fileDescription: 'D'.repeat(80),
+      fileName: 'x.pdf',
+    })
+    expect(longName.length).toBeLessThanOrEqual(180)
+    expect(longName.endsWith('.pdf')).toBe(true)
   })
 })
