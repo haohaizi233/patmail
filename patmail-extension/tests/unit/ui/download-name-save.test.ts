@@ -99,7 +99,7 @@ describe('下载文件名模板的保存与删除', () => {
     expect(writes).toHaveLength(1)
     expect(writes[0]).toMatchObject({ type: MessageType.SaveFileTempName, payload: { tempName: '季华官文2', ...RECIPE } })
     const templateSelect = selects()[0]
-    expect(templateOptions(templateSelect)).toEqual(['华峰官文', '季华官文2'])
+    expect(templateOptions(templateSelect)).toEqual(['360命名', '美的OA命名', '华峰官文', '季华官文2'])
     expect(templateSelect.value).toBe(SAVED)
     expect(document.body.textContent).toContain('已保存下载名称模板「季华官文2」')
   })
@@ -113,7 +113,7 @@ describe('下载文件名模板的保存与删除', () => {
     expect(confirmDialog).toHaveBeenCalledTimes(1)
     expect(writes[1]).toMatchObject({ type: MessageType.DeleteFileTempName, payload: { tempId: SAVED } })
     const templateSelect = selects()[0]
-    expect(templateOptions(templateSelect)).toEqual(['华峰官文'])
+    expect(templateOptions(templateSelect)).toEqual(['360命名', '美的OA命名', '华峰官文'])
     expect(templateSelect.value).toBe('')
     expect(document.body.textContent).toContain('已删除下载名称模板')
   })
@@ -143,7 +143,7 @@ describe('下载文件名模板的保存与删除', () => {
     button('保存下载名称').click(); await settle()
     expect(writes).toHaveLength(1)
     expect(document.body.textContent).toContain('模板名称已存在！')
-    expect(templateOptions(selects()[0])).toEqual(['华峰官文'])
+    expect(templateOptions(selects()[0])).toEqual(['360命名', '美的OA命名', '华峰官文'])
   })
 })
 
