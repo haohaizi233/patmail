@@ -7,11 +7,138 @@ export interface Priority { number: string; date: string; country: string; das: 
 export interface Decision { applicant: Applicant; creators: { givenName: string; familyName: string; address: Applicant; sourceName?:string; nameOrigin?:'source'|'ai-transliterated' }[]; parties: string[]; publicationMonths: number|null; priorities: Priority[]; warnings: string[]; evidence: string[] }
 const record = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 const string = (x: unknown): string => typeof x === 'string' ? x.trim() : ''
+function extractFirstJsonObject(text: string): string | null {
+  const start = text.indexOf('{')
+  if (start < 0) return null
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && inString) {
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      inString = !inString
+      continue
+    }
+    if (inString) continue
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return text.slice(start, i + 1)
+    }
+  }
+  return text.slice(start)
+}
+
+function repairLooseJson(raw: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (inString) {
+      if (escaped) {
+        out += ch
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        out += ch
+        escaped = true
+        continue
+      }
+      if (ch === '\n') { out += '\\n'; continue }
+      if (ch === '\r') { out += '\\r'; continue }
+      if (ch === '\t') { out += '\\t'; continue }
+      if (ch === '"') {
+        let j = i + 1
+        let sawNewline = false
+        while (j < raw.length && /\s/.test(raw[j])) {
+          if (raw[j] === '\n' || raw[j] === '\r') sawNewline = true
+          j += 1
+        }
+        const next = j < raw.length ? raw[j] : ''
+        const validClose =
+          next === '' ||
+          next === ',' ||
+          next === '}' ||
+          next === ']' ||
+          next === ':' ||
+          (sawNewline && (next === '"' || next === '{' || next === '['))
+        if (!validClose) {
+          out += '\\"'
+          continue
+        }
+        inString = false
+        out += ch
+        if (sawNewline && (next === '"' || next === '{' || next === '[')) {
+          out += ','
+        }
+        continue
+      }
+      out += ch
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === ',' && /^\s*[}\]]/.test(raw.slice(i + 1))) continue
+    if (ch === '}') {
+      let j = i + 1
+      let sawNewline = false
+      while (j < raw.length && /\s/.test(raw[j])) {
+        if (raw[j] === '\n' || raw[j] === '\r') sawNewline = true
+        j += 1
+      }
+      const next = j < raw.length ? raw[j] : ''
+      out += ch
+      if (sawNewline && (next === '{' || next === '"')) out += ','
+      continue
+    }
+    out += ch
+  }
+
+  return out
+}
+
+export function parseArbitrationJson(text: string): unknown {
+  const trimmed = text.trim()
+  const unwrapped = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+  try {
+    return JSON.parse(unwrapped) as unknown
+  } catch (strictErr) {
+    const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed)?.[1]?.trim()
+    const candidate = fenced || extractFirstJsonObject(unwrapped) || unwrapped
+    if (candidate !== unwrapped) {
+      try {
+        return JSON.parse(candidate) as unknown
+      } catch {
+        // fall through to repair
+      }
+    }
+    try {
+      return JSON.parse(repairLooseJson(candidate)) as unknown
+    } catch {
+      throw strictErr
+    }
+  }
+}
+
 export function parseDecision(text: string): Decision {
   let x: unknown
   try {
-    const body = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-    x = JSON.parse(body) as unknown
+    x = parseArbitrationJson(text)
   } catch { throw new Error('Agent 回复不是有效 JSON，未采用回复内容') }
   if (record(x) && record(x.result)) x = x.result
   if (!record(x)) throw new Error('Agent 回复必须是 JSON 对象')
@@ -95,10 +222,12 @@ async function drain(): Promise<void> {
         const materials = batch.map(p => formatHagueMaterial(p.caseVolume, p.filing, p.source)).join('\n\n—— 下一案件 ——\n\n')
         let lastError: unknown
         for (let attempt = 0; attempt < 2; attempt++) {
-          const reply = await requestAssistantJob(`请核对以下本地预解析结果。已确定字段保持来源值，仅处理缺失、冲突和未识别项；缺少英文姓名时按原中文名由 AI 转写拼音（张三 → San ZHANG），每位返回 sourceName 用于匹配；已有来源英文姓名保持原值。按海牙技能约定返回逐案 JSON。${attempt ? '上一批回复格式有误，请按海牙技能约定输出 JSON，必须逐案返回。' : ''}\n材料：\n${materials}`, `海牙材料仲裁 · 第 ${++batchNumber} 批 · ${batch.length} 案`, controller.signal, () => batch.forEach(p => { if (!p.signal?.aborted) p.onStart?.() }))
+          const retryNote = attempt > 0
+            ? `上一批回复格式有误（${lastError instanceof Error ? lastError.message : 'JSON 格式无效'}），请只输出严格合法的 JSON，不要附带说明文字，字符串内双引号请转义为 \\" 或改用中文引号「」，必须逐案返回。`
+            : ''
+          const reply = await requestAssistantJob(`请核对以下本地预解析结果。已确定字段保持来源值，仅处理缺失、冲突和未识别项；缺少英文姓名时按原中文名由 AI 转写拼音（张三 → San ZHANG），每位返回 sourceName 用于匹配；已有来源英文姓名保持原值。按海牙技能约定返回逐案 JSON。${retryNote}\n材料：\n${materials}`, `海牙材料仲裁 · 第 ${++batchNumber} 批 · ${batch.length} 案`, controller.signal, () => batch.forEach(p => { if (!p.signal?.aborted) p.onStart?.() }))
           try {
-            const body = reply.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-            const parsed: unknown = JSON.parse(body)
+            const parsed: unknown = parseArbitrationJson(reply)
             if (!record(parsed) || !Array.isArray(parsed.results)) throw new Error('助手未返回 results 案件列表')
             const results: unknown[] = parsed.results
             const outcomes = batch.map(p => {
@@ -110,7 +239,12 @@ async function drain(): Promise<void> {
             lastError = undefined; break
           } catch (error) { lastError = error }
         }
-        if (lastError) throw lastError instanceof Error ? lastError : new Error('助手回复格式无效')
+        if (lastError) {
+          if (lastError instanceof SyntaxError) {
+            throw new Error(`AI 助手返回的 JSON 格式无效（已自动修复并重试仍失败）：${lastError.message}`)
+          }
+          throw lastError instanceof Error ? lastError : new Error('助手回复格式无效')
+        }
       } catch (error) {
         const failure = error instanceof Error ? error : new Error('AI 助手仲裁失败')
         batch.forEach(p => { if (!p.signal?.aborted) p.reject(failure) })
