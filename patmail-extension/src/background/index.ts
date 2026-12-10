@@ -87,7 +87,10 @@ const handleMideaAutomation = createMideaAutomationHandler({
   getTab: tabId => chrome.tabs.get(tabId),
   createTab: url => chrome.tabs.create({ url, active: true }),
   focusTab: async tabId => {
-    await chrome.tabs.update(tabId, { active: true })
+    const updated = await chrome.tabs.update(tabId, { active: true })
+    if (updated?.windowId !== undefined) {
+      await chrome.windows.update(updated.windowId, { focused: true }).catch(() => undefined)
+    }
   },
   executeScript: injection => chrome.scripting.executeScript(injection),
 })

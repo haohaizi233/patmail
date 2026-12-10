@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MIDEA_EASY_QUERY_TEMPLATE,
+  MIDEA_FALLBACK_CTRL_PROC_IDS,
   buildMideaFeedbackWorkbookSheets,
+  formatMideaAttachmentFileName,
+  isAllowedMideaCtrlProc,
   matchLocalFilesForCase,
   pairEasyReceiptsWithAttachments,
   parseEasyFileListRows,
   parseMideaManagementIdsFromRows,
+  resolveAllowedMideaCtrlProcIds,
   resolveMideaFileTypeLabel,
 } from '../../src/workflow/midea-oa-feedback'
 
@@ -310,6 +315,213 @@ describe('midea-oa-feedback domain helpers', () => {
     expect(paired[0].easyAttachments?.map(a => a.fileName)).toEqual([
       'P202208661-电子申请回执.pdf',
       'P202208661-意见陈述-OA1.docx',
+    ])
+  })
+
+  it('resolves only the 4 allowed 处理事项 IDs and falls back to verified GUIDs', () => {
+    expect(
+      resolveAllowedMideaCtrlProcIds([
+        { value: 'id-1', label: '请求复审' },
+        { value: 'id-2', label: '处理审查意见' },
+        { value: 'id-3', label: '非处理审查意见' },
+        { value: 'id-4', label: '主动撤回' },
+        { value: 'id-5', label: '复审意见陈述' },
+        { value: 'id-6', label: '电话补正' },
+        { value: 'id-6', label: '电话补正' },
+      ])
+    ).toEqual(['id-1', 'id-2', 'id-5', 'id-6'])
+
+    expect(resolveAllowedMideaCtrlProcIds([])).toEqual([...MIDEA_FALLBACK_CTRL_PROC_IDS])
+    expect(resolveAllowedMideaCtrlProcIds([{ value: 'other', label: '主动撤回' }])).toEqual([
+      ...MIDEA_FALLBACK_CTRL_PROC_IDS,
+    ])
+  })
+
+  it('filters EASY receipt rows by the 4 allowed 处理事项 values', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'FN-WITHDRAW',
+          fileName: 'PA22113134CN-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          ctrlProc: '主动撤回',
+          customerVolume: 'P202204024',
+          applicationNo: '202211353658.1',
+          officialPostDate: '2026-12-09',
+        },
+        {
+          fileId: '2',
+          fileNo: 'FN-OA',
+          fileName: 'PA2416252CND-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          ctrlProc: '处理审查意见',
+          customerVolume: 'P202204024',
+          applicationNo: '202211353658.1',
+          officialPostDate: '2026-12-09',
+        },
+        {
+          fileId: '3',
+          fileNo: 'FN-REEXAM',
+          fileName: 'PA2416252CND-复审回执.pdf',
+          fileDescription: '复审、无效宣告程序中电子文件提交回执',
+          ctrlProc: '请求复审',
+          customerVolume: 'P202204024',
+          applicationNo: '202211353658.1',
+          officialPostDate: '2026-12-09',
+        },
+        {
+          fileId: '4',
+          fileNo: 'FN-REEXAM-ARG',
+          fileName: 'PA2416252CND-复审陈述回执.pdf',
+          fileDescription: '电子申请回执',
+          ctrlProc: '复审意见陈述',
+          customerVolume: 'P202204024',
+          applicationNo: '202211353658.1',
+          officialPostDate: '2026-12-09',
+        },
+        {
+          fileId: '5',
+          fileNo: 'FN-PHONE',
+          fileName: 'PA2416252CND-电话补正回执.pdf',
+          fileDescription: '电子申请回执',
+          ctrlProc: '电话补正',
+          customerVolume: 'P202204024',
+          applicationNo: '202211353658.1',
+          officialPostDate: '2026-12-09',
+        },
+      ],
+      'P202204024',
+      '2026-12-10'
+    )
+
+    expect(paired.map(p => p.fileId)).toEqual(['2', '3', '4', '5'])
+  })
+
+  it('filters Excel 文件清单 rows by 处理事项 column when present', () => {
+    const parsed = parseEasyFileListRows([
+      ['文件描述', '客户文号', '官方发文日', '申请号', '处理事项'],
+      ['电子申请回执', 'P202204024', '2026-12-09', '202211353658.1', '主动撤回'],
+      ['电子申请回执', 'P202406849', '2026-12-09', '202411658543.9', '处理审查意见'],
+      ['电子申请回执', 'P202406850', '2026-12-09', '202411658544.0', '电话补正'],
+    ])
+
+    expect(parsed.map(p => p.caseNumber)).toEqual(['P202406849', 'P202406850'])
+  })
+
+  it('accepts parenthetical stage suffixes in 处理事项 while rejecting non-matching items and strict missing ctrlProc', () => {
+    expect(isAllowedMideaCtrlProc('处理审查意见(第一次审查)')).toBe(true)
+    expect(isAllowedMideaCtrlProc('请求复审（一次复审）')).toBe(true)
+    expect(isAllowedMideaCtrlProc('非处理审查意见')).toBe(false)
+    expect(isAllowedMideaCtrlProc('主动撤回')).toBe(false)
+    expect(isAllowedMideaCtrlProc('')).toBe(false)
+
+    const rows = [
+      {
+        fileId: '1',
+        fileNo: 'FN-STAGE',
+        fileName: 'PA2416252CND-电子申请回执.pdf',
+        fileDescription: '电子申请回执',
+        ctrlProc: '处理审查意见(第一次审查)',
+        customerVolume: 'P202406849',
+        applicationNo: '202411658543.9',
+        officialPostDate: '2026-12-09',
+      },
+      {
+        fileId: '2',
+        fileNo: 'FN-MISSING',
+        fileName: 'PA2416252CND-无事项回执.pdf',
+        fileDescription: '电子申请回执',
+        customerVolume: 'P202406849',
+        applicationNo: '202411658543.9',
+        officialPostDate: '2026-12-09',
+      },
+    ]
+
+    expect(
+      pairEasyReceiptsWithAttachments(rows, 'P202406849', '2026-12-10', undefined, {
+        requireAllowedCtrlProc: true,
+      }).map(p => p.fileId)
+    ).toEqual(['1'])
+  })
+
+  it('embeds 美的OA复审补正递交反馈 query template without download-naming or slow i_ctrl_proc fields', () => {
+    const fields = MIDEA_EASY_QUERY_TEMPLATE.resolvedFields as Record<string, string>
+    expect(fields).toMatchObject({
+      customer_name_vague: '美的',
+      case_type: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
+      flow_direction: 'II,OI',
+      fileclass: 'general',
+    })
+    expect(fields.filetype).toContain('653003A9-087A-4CDE-846E-511BDABB1422')
+    expect(fields.filetemp).toBeUndefined()
+    expect(fields.selfilename1).toBeUndefined()
+    expect(fields.txtfilename1).toBeUndefined()
+    expect(fields.i_ctrl_proc).toBeUndefined()
+    expect(MIDEA_EASY_QUERY_TEMPLATE.downloadNaming.newFilename).toBe('app_no;-;file_desc')
+  })
+
+  it('formats attachment filenames as app_no-file_desc and deduplicates collisions', () => {
+    expect(
+      formatMideaAttachmentFileName({
+        appNo: '202630315983.9',
+        fileDescription: '电子申请回执',
+        originalFileName: 'PA2637595CND-分案-电子申请回执.pdf',
+      })
+    ).toBe('202630315983.9-电子申请回执.pdf')
+
+    expect(
+      formatMideaAttachmentFileName({
+        appNo: '202630315983.9',
+        fileDescription: '递交文件合并档',
+        originalFileName: '100006.pdf',
+      })
+    ).toBe('202630315983.9-递交文件合并档.pdf')
+
+    const paired = pairEasyReceiptsWithAttachments(
+      [
+        {
+          fileId: '1',
+          fileNo: 'FN-1',
+          fileName: 'PA2637595CND-分案-电子申请回执.pdf',
+          fileDescription: '电子申请回执',
+          ctrlProc: '处理审查意见',
+          customerVolume: 'P202503855-D1',
+          applicationNo: '202630315983.9',
+          officialPostDate: '2026-12-09',
+        },
+        {
+          fileId: '2',
+          fileNo: 'FN-2',
+          fileName: '100006.pdf',
+          fileDescription: '递交文件合并档',
+          ctrlProc: '处理审查意见',
+          customerVolume: 'P202503855-D1',
+          applicationNo: '202630315983.9',
+          uploadTime: '2026-12-09',
+        },
+        {
+          fileId: '3',
+          fileNo: 'FN-3',
+          fileName: '100007.pdf',
+          fileDescription: '递交文件合并档',
+          ctrlProc: '处理审查意见',
+          customerVolume: 'P202503855-D1',
+          applicationNo: '202630315983.9',
+          uploadTime: '2026-12-09',
+        },
+      ],
+      'P202503855-D1',
+      '2026-12-10',
+      undefined,
+      { requireAllowedCtrlProc: true, useTemplateNaming: true }
+    )
+
+    expect(paired).toHaveLength(1)
+    expect(paired[0].easyAttachments?.map(a => a.fileName)).toEqual([
+      '202630315983.9-电子申请回执.pdf',
+      '202630315983.9-递交文件合并档.pdf',
+      '202630315983.9-递交文件合并档-2.pdf',
     ])
   })
 })

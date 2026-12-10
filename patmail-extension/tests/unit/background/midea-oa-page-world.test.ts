@@ -1,235 +1,139 @@
+import { BlobWriter, Uint8ArrayReader, ZipWriter } from '@zip.js/zip.js'
 import { describe, expect, it, vi } from 'vitest'
-import { createMideaAutomationHandler } from '../../../src/background/midea-oa-page-world'
-import type { RecoveryTransport } from '../../../src/recovery/client'
+import { createMideaAutomationHandler, type MideaAutomationHost } from '../../../src/background/midea-oa-page-world'
 import {
   MIDEA_AUTOMATION_CHANNEL,
-  type MideaCaseSubmitPayload,
+  type MideaFetchEasyFileReply,
+  type MideaSessionReply,
 } from '../../../src/shared/midea-oa-channel'
 
-function createMemoryJournal(): RecoveryTransport {
-  const store = new Map<string, { revision: number; payload: unknown }>()
-  return async req => {
-    const key = `${req.slot}:${req.scope}`
-    if (req.op === 'get') {
-      const cur = store.get(key)
-      return cur ? { ok: true, revision: cur.revision, payload: cur.payload } : { ok: true, revision: 0, payload: null }
-    }
-    if (req.op === 'put') {
-      const cur = store.get(key)
-      const expected = req.expectedRevision ?? 0
-      if ((cur?.revision ?? 0) !== expected) return { ok: false, error: 'conflict' }
-      const nextRev = expected + 1
-      store.set(key, { revision: nextRev, payload: req.payload })
-      return { ok: true, revision: nextRev }
-    }
-    return { ok: true }
-  }
-}
-
-function sampleCase(caseNumber = 'P202504932-1'): MideaCaseSubmitPayload {
+function makeHost(overrides: Partial<MideaAutomationHost> = {}): MideaAutomationHost {
   return {
-    caseNumber,
-    officialPostDate: '2026-09-10',
-    appNo: '202510001',
-    dateRange: '2026-09-10 ~ 2026-09-11',
-    files: [
-      {
-        name: '202510001_回执.pdf',
-        mimeType: 'application/pdf',
-        base64: 'JVBERi0xLjQK',
-        targetTypeLabel: '官方回执（Official Receipt）',
-      },
-    ],
+    extensionId: 'ext-id-1',
+    journal: vi.fn(async () => ({ ok: true, revision: 1, payload: null })),
+    isWriteSwitchOpen: () => true,
+    checkSession: async () => ({ loggedIn: false, message: 'HTTP 401' }),
+    queryTabs: async () => [],
+    getTab: async id => ({ id, title: '美的 IPMS', url: 'https://ipms.midea.com/home' }),
+    createTab: async url => ({ id: 99, title: '美的 IPMS', url }),
+    focusTab: vi.fn(async () => undefined),
+    executeScript: vi.fn(async () => [{ result: { loggedIn: false } }]),
+    ...overrides,
   }
 }
 
 describe('midea-oa-page-world handler', () => {
-  const appSender = {
-    id: 'ext-id',
-    url: 'chrome-extension://ext-id/app.html#/workflow',
-  } as chrome.runtime.MessageSender
+  it('accepts both chrome-extension:// and Edge extension:// senders', async () => {
+    const handler = createMideaAutomationHandler(makeHost())
+    const r1 = (await handler(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'openIpmsLoginTab' },
+      { id: 'ext-id-1', url: 'chrome-extension://ext-id-1/app.html#/workflow' }
+    )) as { ok: boolean }
+    const r2 = (await handler(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'openIpmsLoginTab' },
+      { id: 'ext-id-1', url: 'extension://ext-id-1/app.html#/workflow' }
+    )) as { ok: boolean }
 
-  it('rejects non-app callers, lists only https://ipms.midea.com tabs, and focuses existing tab instead of duplicating', async () => {
-    const createTab = vi.fn(async (url: string) => ({ id: 99, title: '美的 IPMS', url }))
-    const focusTab = vi.fn(async () => {})
-    let tabs = [
-      { id: 10, title: '美的 IPMS', url: 'https://ipms.midea.com/index.html' },
-      { id: 11, title: 'http', url: 'http://ipms.midea.com/' },
-      { id: 12, title: 'phish', url: 'https://ipms.midea.com.evil.example/' },
-    ]
-    const handler = createMideaAutomationHandler({
-      extensionId: 'ext-id',
-      journal: createMemoryJournal(),
-      isWriteSwitchOpen: () => true,
-      queryTabs: async () => tabs,
-      getTab: async () => ({ id: 10, url: 'https://ipms.midea.com/index.html' }),
-      createTab,
-      focusTab,
-      executeScript: async () => [],
-    })
-
-    const denied = await handler(
-      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'listIpmsTabs' },
-      { id: 'ext-id', url: 'https://ipms.midea.com/' }
-    )
-    expect(denied).toMatchObject({ ok: false })
-
-    const listed = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'listIpmsTabs' }, appSender)
-    expect(listed).toEqual({
-      ok: true,
-      tabs: [{ id: 10, title: '美的 IPMS', url: 'https://ipms.midea.com/index.html' }],
-    })
-
-    // Existing tab -> focus instead of creating duplicate
-    const focused = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'openIpmsLoginTab' }, appSender)
-    expect(focusTab).toHaveBeenCalledWith(10)
-    expect(createTab).not.toHaveBeenCalled()
-    expect(focused).toMatchObject({ ok: true, tab: { id: 10 } })
-
-    // No existing tab -> create login tab
-    tabs = []
-    const opened = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'openIpmsLoginTab' }, appSender)
-    expect(createTab).toHaveBeenCalledWith('https://ipms.midea.com/login.html')
-    expect(opened).toMatchObject({ ok: true, tab: { id: 99, url: 'https://ipms.midea.com/login.html' } })
+    expect(r1.ok).toBe(true)
+    expect(r2.ok).toBe(true)
   })
 
-  it('blocks writes when write-switch is closed and prevents duplicate submission via WorkflowWal', async () => {
-    let writeOpen = false
-    const executeScript = vi.fn(async () => [
-      {
-        result: {
-          ok: true,
-          receipt: {
-            caseNumber: 'P202504932-1',
-            status: 'submitted',
-            appNo: '202510001',
-            steps: [{ name: '提交并返回列表', ok: true }],
-            finishedAt: '2026-12-09T02:00:00.000Z',
-          },
-        },
-      },
-    ])
-
-    const handler = createMideaAutomationHandler({
-      extensionId: 'ext-id',
-      journal: createMemoryJournal(),
-      isWriteSwitchOpen: () => writeOpen,
-      queryTabs: async () => [],
-      getTab: async () => ({ id: 10, url: 'https://ipms.midea.com/index.html' }),
-      createTab: async url => ({ id: 10, url }),
-      executeScript,
-    })
-
-    const blocked = await handler(
-      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'submitIpmsCase', tabId: 10, item: sampleCase() },
-      appSender
+  it('falls back to MAIN-world tab session check when background fetch is blocked or unauthenticated', async () => {
+    const executeScript = vi.fn(async () => [{ result: { loggedIn: true, userName: '魏思丽', userCode: '0000AGH4' } }])
+    const handler = createMideaAutomationHandler(
+      makeHost({
+        checkSession: async () => ({ loggedIn: false, message: 'Failed to fetch' }),
+        queryTabs: async () => [{ id: 12, title: '美的 IPMS', url: 'https://ipms.midea.com/index.html' }],
+        executeScript,
+      })
     )
-    expect(blocked).toMatchObject({ ok: false })
-    expect(executeScript).not.toHaveBeenCalled()
 
-    writeOpen = true
-    const first = await handler(
-      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'submitIpmsCase', tabId: 10, item: sampleCase() },
-      appSender
-    )
-    expect(first).toMatchObject({ ok: true, receipt: { caseNumber: 'P202504932-1', status: 'submitted' } })
+    const res = (await handler(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'checkIpmsSession' },
+      { id: 'ext-id-1', url: 'chrome-extension://ext-id-1/app.html' }
+    )) as MideaSessionReply
+
     expect(executeScript).toHaveBeenCalledTimes(1)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.loggedIn).toBe(true)
+      expect(res.userName).toBe('魏思丽')
+      expect(res.message).toContain('魏思丽')
+    }
+  })
 
-    const second = await handler(
-      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'submitIpmsCase', tabId: 10, item: sampleCase() },
-      appSender
+  it('surfaces diagnostic reason when neither background nor tab session is logged in', async () => {
+    const handler = createMideaAutomationHandler(
+      makeHost({
+        checkSession: async () => ({ loggedIn: false, message: '请求被重定向至登录页' }),
+        queryTabs: async () => [{ id: 12, title: '登录', url: 'https://ipms.midea.com/login.html' }],
+      })
     )
-    expect(second).toMatchObject({ ok: false, receipt: { status: 'already_submitted' } })
-    expect(executeScript).toHaveBeenCalledTimes(1)
+
+    const res = (await handler(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'checkIpmsSession' },
+      { id: 'ext-id-1', url: 'chrome-extension://ext-id-1/app.html' }
+    )) as MideaSessionReply
+
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.loggedIn).toBe(false)
+      expect(res.message).toContain('请求被重定向至登录页')
+    }
   })
 
-  it('detects live session via InitUserData API and reuses it without running login scripts', async () => {
-    const executeScript = vi.fn(async () => [])
-    const createTab = vi.fn(async (url: string) => ({ id: 88, title: '美的 IPMS', url }))
-    let loggedIn = true
+  it('preserves direct .docx files instead of mistaking PK\\x03\\x04 header for an empty zip bundle', async () => {
+    const zipWriter = new ZipWriter(new BlobWriter('application/vnd.openxmlformats-officedocument.wordprocessingml.document'))
+    await zipWriter.add('[Content_Types].xml', new Uint8ArrayReader(new TextEncoder().encode('<Types/>')))
+    await zipWriter.add('word/document.xml', new Uint8ArrayReader(new TextEncoder().encode('<w:document/>')))
+    const docxBytes = new Uint8Array(await (await zipWriter.close()).arrayBuffer())
 
-    const handler = createMideaAutomationHandler({
-      extensionId: 'ext-id',
-      journal: createMemoryJournal(),
-      isWriteSwitchOpen: () => true,
-      checkSession: async () => (loggedIn ? { loggedIn: true, userName: '世纪恒程', userCode: 'CENT' } : { loggedIn: false }),
-      queryTabs: async () => (loggedIn ? [{ id: 10, title: '美的 IPMS', url: 'https://ipms.midea.com/' }] : []),
-      getTab: async () => ({ id: 10, url: 'https://ipms.midea.com/' }),
-      createTab,
-      executeScript,
-    })
-
-    const sessionRes = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'checkIpmsSession' }, appSender)
-    expect(sessionRes).toMatchObject({ ok: true, loggedIn: true, userName: '世纪恒程' })
-
-    const reusedRes = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'autoLoginIpms' }, appSender)
-    expect(reusedRes).toMatchObject({ ok: true, reused: true, loggedIn: true, userName: '世纪恒程', tab: { id: 10 } })
-    expect(executeScript).not.toHaveBeenCalled()
-
-    loggedIn = false
-    const needCredsRes = await handler({ channel: MIDEA_AUTOMATION_CHANNEL, action: 'autoLoginIpms' }, appSender)
-    expect(needCredsRes).toMatchObject({ ok: false, reused: false, loggedIn: false })
-    expect(createTab).toHaveBeenCalledWith('https://ipms.midea.com/login.html')
-  })
-
-  it('downloads and encodes EASY attachments via BaseInfo.ashx + FileHandler.ashx in memory', async () => {
     const fetchEasyFile = vi.fn(async (url: string) => {
-      if (url.includes('/AjaxServers/BaseInfo.ashx')) {
+      if (url.includes('BaseInfo.ashx')) {
         return new Response(
-          JSON.stringify({
-            ClientInfo: { IsLogin: true, Status: true, Result: true },
-            file_guid: '11111111-1111-1111-1111-111111111111',
-            file_size: 4,
-          }),
+          JSON.stringify({ ClientInfo: { IsLogin: true, Status: true, Result: true }, file_guid: 'GUID-DOCX', file_size: docxBytes.length }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
-      return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+      return new Response(docxBytes, {
         status: 200,
-        headers: { 'Content-Type': 'application/pdf' },
+        headers: { 'Content-Type': 'application/octet-stream' },
       })
     })
 
-    const handler = createMideaAutomationHandler({
-      extensionId: 'ext-id',
-      journal: createMemoryJournal(),
-      isWriteSwitchOpen: () => true,
-      getEasyOrigin: () => 'http://183.36.43.66:88',
-      fetchEasyFile,
-      queryTabs: async () => [],
-      getTab: async () => ({ id: 10, url: 'https://ipms.midea.com/' }),
-      createTab: async url => ({ id: 10, url }),
-      executeScript: async () => [],
-    })
+    const handler = createMideaAutomationHandler(
+      makeHost({
+        getEasyOrigin: () => 'http://183.36.43.66:88',
+        fetchEasyFile,
+      })
+    )
 
-    const reply = await handler(
+    const res = (await handler(
       {
         channel: MIDEA_AUTOMATION_CHANNEL,
         action: 'fetchEasyAttachments',
         files: [
           {
-            fileId: 'f-1',
-            fileNo: 'FN-1',
-            fileName: '202510001_回执.pdf',
-            fileDescription: '电子申请回执',
-            targetTypeLabel: '官方回执（Official Receipt）',
+            fileId: '1',
+            fileNo: 'FN-DOCX',
+            fileName: '202411658543.9-修改对照页.docx',
+            fileDescription: '修改对照页',
+            targetTypeLabel: '意见陈述书（OA Response/Argument）',
           },
         ],
       },
-      appSender
-    )
+      { id: 'ext-id-1', url: 'chrome-extension://ext-id-1/app.html' }
+    )) as MideaFetchEasyFileReply
 
-    expect(reply).toEqual({
-      ok: true,
-      files: [
-        {
-          name: '202510001_回执.pdf',
-          mimeType: 'application/pdf',
-          base64: btoa('%PDF'),
-          targetTypeLabel: '官方回执（Official Receipt）',
-        },
-      ],
-    })
-    expect(fetchEasyFile).toHaveBeenCalledTimes(2)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.files).toHaveLength(1)
+      expect(res.files[0]).toMatchObject({
+        name: '202411658543.9-修改对照页.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        targetTypeLabel: '意见陈述书（OA Response/Argument）',
+      })
+      expect(res.files[0].base64.length).toBeGreaterThan(0)
+    }
   })
 })

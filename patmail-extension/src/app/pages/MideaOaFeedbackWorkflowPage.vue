@@ -15,6 +15,8 @@ import type {
 } from '../../shared/midea-oa-channel'
 import { PermitPool } from '../../utils/permit-pool'
 import {
+  MIDEA_ALLOWED_CTRL_PROCS,
+  MIDEA_EASY_QUERY_TEMPLATE,
   buildMideaFeedbackWorkbookSheets,
   matchLocalFilesForCase,
   pairEasyReceiptsWithAttachments,
@@ -104,7 +106,7 @@ const doneSet = ref<Set<string>>(new Set())
 // Table filters & UI state
 const activeTab = ref<'all' | 'ready' | 'missing' | 'done'>('all')
 const keyword = ref('')
-const busyAction = ref<'' | 'login' | 'code' | 'ipms' | 'easy' | 'submit'>('')
+const busyAction = ref<'' | 'login' | 'open' | 'code' | 'ipms' | 'easy' | 'submit'>('')
 const statusMessage = ref('')
 const errorMessage = ref('')
 const easyDoneCount = ref(0)
@@ -157,6 +159,57 @@ const filteredCases = computed(() => {
       item.fileDescription.toLowerCase().includes(kw)
     )
   })
+})
+
+const MIDEA_PAGE_SIZE = 50
+const casePage = ref(1)
+
+const caseTotalPages = computed(() => Math.max(1, Math.ceil(filteredCases.value.length / MIDEA_PAGE_SIZE)))
+
+const pagedCases = computed(() =>
+  filteredCases.value.slice((casePage.value - 1) * MIDEA_PAGE_SIZE, casePage.value * MIDEA_PAGE_SIZE)
+)
+
+function isSelectableCase(item: MideaPendingCase): boolean {
+  return !doneSet.value.has(item.caseNumber) && receipts.value[item.caseNumber]?.status !== 'submitted'
+}
+
+const pageSelectableIds = computed(() => pagedCases.value.filter(isSelectableCase).map(item => item.id))
+
+const pageAllSelected = computed(
+  () => pageSelectableIds.value.length > 0 && pageSelectableIds.value.every(id => selectedIds.value.has(id))
+)
+
+const allSelectableIds = computed(() => filteredCases.value.filter(isSelectableCase).map(item => item.id))
+
+function selectAllCases(): void {
+  const next = new Set(selectedIds.value)
+  for (const id of allSelectableIds.value) next.add(id)
+  selectedIds.value = next
+}
+
+function selectCurrentPage(): void {
+  const next = new Set(selectedIds.value)
+  for (const id of pageSelectableIds.value) next.add(id)
+  selectedIds.value = next
+}
+
+function unselectCurrentPage(): void {
+  const next = new Set(selectedIds.value)
+  for (const item of pagedCases.value) next.delete(item.id)
+  selectedIds.value = next
+}
+
+function clearAllSelection(): void {
+  selectedIds.value = new Set()
+}
+
+watch([activeTab, keyword], () => {
+  casePage.value = 1
+})
+
+watch(caseTotalPages, total => {
+  if (casePage.value > total) casePage.value = total
 })
 
 const selectedTargets = computed(() =>
@@ -475,15 +528,24 @@ async function smartLoginOrReuse(silentIfLoggedIn = false): Promise<boolean> {
 }
 
 async function openIpmsDirect(): Promise<void> {
+  if (busyAction.value) return
   errorMessage.value = ''
-  const res = await openMideaIpmsLoginTab()
-  if (!res.ok) {
-    errorMessage.value = res.error
-    return
+  statusMessage.value = ''
+  busyAction.value = 'open'
+  try {
+    const res = await openMideaIpmsLoginTab()
+    if (!res || !res.ok) {
+      errorMessage.value = res?.error || '打开美的 IPMS 页面失败，请检查扩展权限或后台状态。'
+      return
+    }
+    await refreshIpmsTabs()
+    selectedIpmsTab.value = res.tab.id
+    statusMessage.value = '已直连打开 https://ipms.midea.com，可直接完成登录或使用智能登录。'
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '打开美的 IPMS 页面失败。'
+  } finally {
+    busyAction.value = ''
   }
-  await refreshIpmsTabs()
-  selectedIpmsTab.value = res.tab.id
-  statusMessage.value = '已直连打开 https://ipms.midea.com，可直接完成登录或使用智能登录。'
 }
 
 async function fetchCodeFromExmail(): Promise<void> {
@@ -604,9 +666,13 @@ async function searchEasyReceipts(): Promise<void> {
   easyTotalCount.value = ids.length
   easyMatchedCount.value = 0
   lastDoneSummary.value = ''
+  pendingCases.value = []
+  selectedIds.value = new Set()
+  casePage.value = 1
+  let failedCount = 0
+  let firstError = ''
   try {
     const pool = new PermitPool(6)
-    const found: MideaPendingCase[] = []
     await Promise.all(
       ids.map(caseNo =>
         pool.run(async () => {
@@ -616,6 +682,7 @@ async function searchEasyReceipts(): Promise<void> {
               payload: {
                 query: {
                   resolvedFields: {
+                    ...MIDEA_EASY_QUERY_TEMPLATE.resolvedFields,
                     case_volume_customer: caseNo,
                     ...(startDate.value ? { update_s: startDate.value } : {}),
                     ...(endDate.value ? { update_e: endDate.value } : {}),
@@ -631,9 +698,29 @@ async function searchEasyReceipts(): Promise<void> {
             if (res.type === MessageType.SearchFilesResult && res.payload.ok) {
               const rows = res.payload.data.items ?? []
               const ctx = ipmsTaskMap.value[caseNo.trim().toUpperCase()]
-              const paired = pairEasyReceiptsWithAttachments(rows, caseNo, defaultDate, ctx)
-              found.push(...paired)
-              easyMatchedCount.value = found.length
+              const paired = pairEasyReceiptsWithAttachments(rows, caseNo, defaultDate, ctx, {
+                requireAllowedCtrlProc: true,
+                useTemplateNaming: true,
+              })
+              if (paired.length > 0) {
+                pendingCases.value = [...pendingCases.value, ...paired]
+                const nextSel = new Set(selectedIds.value)
+                for (const item of paired) {
+                  if (!doneSet.value.has(item.caseNumber)) nextSel.add(item.id)
+                }
+                selectedIds.value = nextSel
+              }
+              easyMatchedCount.value = pendingCases.value.length
+            } else {
+              failedCount += 1
+              if (!firstError && res.type === MessageType.SearchFilesResult && !res.payload.ok) {
+                firstError = res.payload.error.message
+              }
+            }
+          } catch (err) {
+            failedCount += 1
+            if (!firstError) {
+              firstError = err instanceof Error ? err.message : String(err)
             }
           } finally {
             easyDoneCount.value += 1
@@ -642,12 +729,16 @@ async function searchEasyReceipts(): Promise<void> {
       )
     )
     if (disposed) return
-    pendingCases.value = found
-    selectedIds.value = new Set(found.filter(i => !doneSet.value.has(i.caseNumber)).map(i => i.id))
     const hasRoundContext = ids.some(id => Boolean(ipmsTaskMap.value[id.trim().toUpperCase()]))
-    const doneMsg = `EASY 检索完成：共匹配 ${found.length} 条${hasRoundContext ? '本轮' : ''}待反馈回执记录。`
+    const failSuffix = failedCount > 0 ? `（另有 ${failedCount} 条查询失败或超时）` : ''
+    const doneMsg = `EASY 检索完成：共匹配 ${pendingCases.value.length} 条${hasRoundContext ? '本轮' : ''}待反馈回执记录。${failSuffix}`
     statusMessage.value = doneMsg
     lastDoneSummary.value = doneMsg
+    if (failedCount > 0) {
+      errorMessage.value = firstError
+        ? `${failedCount} 条管理编号 EASY 检索失败或超时：${firstError}`
+        : `${failedCount} 条管理编号 EASY 检索失败或超时，请稍后重试。`
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -668,6 +759,7 @@ async function onImportEasyListExcel(event: Event): Promise<void> {
     const rows = await readXlsxRows(await file.arrayBuffer())
     const parsed = parseEasyFileListRows(rows)
     pendingCases.value = parsed
+    casePage.value = 1
     selectedIds.value = new Set(parsed.filter(i => !doneSet.value.has(i.caseNumber)).map(i => i.id))
     statusMessage.value = `已从「${file.name}」识别 ${parsed.length} 条回执任务。`
   } catch (err) {
@@ -739,9 +831,12 @@ async function runBatchSubmit(): Promise<void> {
     errorMessage.value = '当前写开关处于关闭状态，请先在右上角或系统设置开启写开关后再提交美的 IPMS。'
     return
   }
-  if (selectedIpmsTab.value < 0) {
-    errorMessage.value = '请先连接并选中 https://ipms.midea.com 标签页。'
-    return
+  if (sessionState.value !== 'verified') {
+    const ok = await detectSession()
+    if (!ok) {
+      errorMessage.value = '美的 IPMS 会话未登录或已失效，请先完成登录。'
+      return
+    }
   }
   const targets = selectedTargets.value
   if (targets.length === 0) {
@@ -1051,6 +1146,9 @@ onBeforeUnmount(() => {
               {{ busyAction === 'easy' ? '检索与配对中…' : `EASY 并发查回执并配对附件 (${managementIds.length})` }}
             </button>
           </div>
+          <span class="midea-pill tone-lavender">
+            内置模板：{{ MIDEA_EASY_QUERY_TEMPLATE.title }} · 处理事项：{{ MIDEA_ALLOWED_CTRL_PROCS.join(' / ') }} · 命名：申请号-文件描述
+          </span>
         </div>
 
         <!-- 可折叠离线兜底工具 -->
@@ -1143,11 +1241,58 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div v-if="pendingCases.length > 0" class="midea-select-bar">
+        <span class="midea-select-count">
+          已选 <strong>{{ selectedTargets.length }}</strong> / {{ allSelectableIds.length }} 条待提交
+        </span>
+        <span class="midea-select-sep" />
+        <button
+          type="button"
+          class="midea-link-btn"
+          :disabled="busyAction === 'submit' || allSelectableIds.length === 0"
+          @click="selectAllCases"
+        >
+          全选全部
+        </button>
+        <button
+          type="button"
+          class="midea-link-btn"
+          :disabled="busyAction === 'submit' || pageSelectableIds.length === 0"
+          @click="selectCurrentPage"
+        >
+          全选本页
+        </button>
+        <button
+          type="button"
+          class="midea-link-btn"
+          :disabled="busyAction === 'submit'"
+          @click="unselectCurrentPage"
+        >
+          取消本页
+        </button>
+        <button
+          type="button"
+          class="midea-link-btn is-danger"
+          :disabled="busyAction === 'submit' || selectedIds.size === 0"
+          @click="clearAllSelection"
+        >
+          清空选择
+        </button>
+      </div>
+
       <div class="midea-table-wrap">
         <table class="midea-table">
           <thead>
             <tr>
-              <th style="width: 44px">提交</th>
+              <th style="width: 44px">
+                <input
+                  type="checkbox"
+                  title="全选/取消本页"
+                  :checked="pageAllSelected"
+                  :disabled="busyAction === 'submit' || pageSelectableIds.length === 0"
+                  @change="pageAllSelected ? unselectCurrentPage() : selectCurrentPage()"
+                >
+              </th>
               <th>客户文号</th>
               <th>官方发文日</th>
               <th>申请号</th>
@@ -1160,13 +1305,15 @@ onBeforeUnmount(() => {
             <tr v-if="filteredCases.length === 0">
               <td colspan="7" class="midea-empty">
                 {{
-                  pendingCases.length === 0
-                    ? '尚未检索待反馈回执，请先提取管理编号并点击「EASY 并发查回执并配对附件」。'
-                    : '当前筛选条件下没有匹配的记录。'
+                  busyAction === 'easy' && pendingCases.length === 0
+                    ? '正在检索 EASY，匹配到的回执会实时出现在这里…'
+                    : pendingCases.length === 0
+                      ? '尚未检索待反馈回执，请先提取管理编号并点击「EASY 并发查回执并配对附件」。'
+                      : '当前筛选条件下没有匹配的记录。'
                 }}
               </td>
             </tr>
-            <tr v-for="item in filteredCases" :key="item.id">
+            <tr v-for="item in pagedCases" :key="item.id">
               <td>
                 <input
                   type="checkbox"
@@ -1209,6 +1356,18 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="filteredCases.length > 0" class="midea-pagination">
+        <span class="midea-page-info">
+          共 {{ filteredCases.length }} 条 · 已选 {{ selectedTargets.length }} 条 · 每页 50 条 · 第 {{ casePage }} / {{ caseTotalPages }} 页
+        </span>
+        <div class="midea-page-actions">
+          <button type="button" class="ghost midea-btn-sm" :disabled="casePage <= 1" @click="casePage = 1">首页</button>
+          <button type="button" class="ghost midea-btn-sm" :disabled="casePage <= 1" @click="casePage -= 1">上一页</button>
+          <button type="button" class="ghost midea-btn-sm" :disabled="casePage >= caseTotalPages" @click="casePage += 1">下一页</button>
+          <button type="button" class="ghost midea-btn-sm" :disabled="casePage >= caseTotalPages" @click="casePage = caseTotalPages">末页</button>
+        </div>
       </div>
     </section>
   </div>
@@ -1578,6 +1737,65 @@ onBeforeUnmount(() => {
   overflow-x: auto;
   border: 1px solid rgba(235, 207, 221, 0.75);
   border-radius: 12px;
+}
+
+.midea-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.midea-page-info {
+  font-size: 12px;
+  color: #8a6f7d;
+}
+
+.midea-page-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.midea-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(255, 240, 246, 0.7);
+  border: 1px dashed rgba(235, 207, 221, 0.9);
+  font-size: 12px;
+  color: #6a5160;
+}
+
+.midea-select-count strong {
+  color: #e0558f;
+  font-size: 13px;
+}
+
+.midea-select-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(200, 170, 185, 0.6);
+}
+
+.midea-select-bar .midea-link-btn {
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.midea-select-bar .midea-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.midea-select-bar .midea-link-btn.is-danger {
+  color: #c2416b;
 }
 
 .midea-table {

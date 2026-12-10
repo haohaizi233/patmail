@@ -1,10 +1,70 @@
 import type { XlsxSheetSpec } from '../customer/xlsx-table'
+import { MIDEA_OA_BUILTIN_TEMPLATE } from '../query/file-builtin-templates'
 import type { MideaCaseSubmitReceipt, MideaEasyFileRef, MideaZtreeTypeLabel } from '../shared/midea-oa-channel'
 
 export const MIDEA_RECEIPT_DESCRIPTIONS = new Set([
   '电子申请回执',
   '复审、无效宣告程序中电子文件提交回执',
 ])
+
+export const MIDEA_ALLOWED_CTRL_PROCS = [
+  '请求复审',
+  '处理审查意见',
+  '复审意见陈述',
+  '电话补正',
+] as const
+
+export const MIDEA_ALLOWED_CTRL_PROC_SET = new Set<string>(MIDEA_ALLOWED_CTRL_PROCS)
+
+export const MIDEA_FALLBACK_CTRL_PROC_IDS = [
+  '533e5719-d804-4985-8c03-65497e5ce3dd',
+  '8b96378e-05a0-4a8d-b3d1-39af92fddaf5',
+  '96B9ED56-AB51-4B45-A20E-7CF11A8C1484',
+  'be3d524a-fbd9-46a1-9310-4ff4fdbf9c11',
+] as const
+
+const { i_ctrl_proc: _mideaCtrlProcIds, ...MIDEA_TEMPLATE_SEARCH_FIELDS } = MIDEA_OA_BUILTIN_TEMPLATE.fields
+
+/**
+ * Built-in EASY FileSearch template derived from `MIDEA_OA_BUILTIN_TEMPLATE`.
+ * - `resolvedFields` omits `i_ctrl_proc` (applied client-side on `ctrlProc` to avoid
+ *   the 71s SQL JOIN bottleneck) and strictly excludes download-naming controls
+ *   (`filetemp` / `selfilename*` / `txtfilename*`), which live under `downloadNaming`.
+ */
+export const MIDEA_EASY_QUERY_TEMPLATE = {
+  id: MIDEA_OA_BUILTIN_TEMPLATE.id,
+  title: MIDEA_OA_BUILTIN_TEMPLATE.name,
+  resolvedFields: MIDEA_TEMPLATE_SEARCH_FIELDS,
+  ctrlProcs: MIDEA_ALLOWED_CTRL_PROCS,
+  downloadNaming: MIDEA_OA_BUILTIN_TEMPLATE.downloadNaming,
+} as const
+
+export function normalizeMideaCtrlProcName(value: unknown): string {
+  return cellText(value)
+    .replace(/[（(][^）)]*[）)]\s*$/, '')
+    .trim()
+}
+
+export function isAllowedMideaCtrlProc(value: unknown): boolean {
+  const normalized = normalizeMideaCtrlProcName(value)
+  return normalized.length > 0 && MIDEA_ALLOWED_CTRL_PROC_SET.has(normalized)
+}
+
+export function resolveAllowedMideaCtrlProcIds(
+  options?: ReadonlyArray<{ value: string; label: string }>
+): string[] {
+  if (!options || options.length === 0) return [...MIDEA_FALLBACK_CTRL_PROC_IDS]
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const opt of options) {
+    if (!isAllowedMideaCtrlProc(opt.label)) continue
+    const id = typeof opt.value === 'string' ? opt.value.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids.length > 0 ? ids : [...MIDEA_FALLBACK_CTRL_PROC_IDS]
+}
 
 export interface MideaPendingCase {
   id: string
@@ -33,6 +93,7 @@ export interface EasyFileSearchRowLike {
   fileName?: string
   fileDescription?: string
   fileType?: string
+  ctrlProc?: string
   customerVolume?: string
   applicationNo?: string
   officialPostDate?: string
@@ -135,12 +196,14 @@ export function parseEasyFileListRows(rows: readonly (readonly unknown[])[]): Mi
   const dateIdx = colIndex['官方发文日']
   const appNoIdx = colIndex['申请号'] ?? -1
   const fileNameIdx = colIndex['文件名称'] ?? colIndex['文件名'] ?? -1
+  const ctrlProcIdx = colIndex['处理事项'] ?? -1
 
   const cases: MideaPendingCase[] = []
   for (let r = headerIdx + 1; r < rows.length; r += 1) {
     const row = rows[r]
     const desc = cellText(row?.[descIdx])
     if (!MIDEA_RECEIPT_DESCRIPTIONS.has(desc)) continue
+    if (ctrlProcIdx >= 0 && !isAllowedMideaCtrlProc(cellText(row?.[ctrlProcIdx]))) continue
     const caseNumber = cellText(row?.[caseIdx])
     const officialPostDate = normalizeMideaDate(row?.[dateIdx])
     if (!caseNumber || !officialPostDate) continue
@@ -172,7 +235,35 @@ export function isCompanionOaResponseFile(fileDescription: string, fileName: str
   if (!combined) return false
   if (MIDEA_RECEIPT_DESCRIPTIONS.has(fileDescription.trim())) return false
   if (/(通知书|回执|收据|发票|缴费|账单|凭证)/.test(combined)) return false
-  return /(意见陈述|补正|答复|修改|复审|陈述书)/.test(combined)
+  return /(意见陈述|补正|答复|修改|复审|陈述书|递交文件合并档|复审请求理由)/.test(combined)
+}
+
+function sanitizeFilePart(value: string): string {
+  return value.replace(/[\\/:*?"<>|]/g, '_').trim()
+}
+
+function splitFileExtension(fileName: string): { stem: string; ext: string } {
+  const trimmed = fileName.trim()
+  const idx = trimmed.lastIndexOf('.')
+  if (idx <= 0 || idx === trimmed.length - 1) return { stem: trimmed, ext: '' }
+  return { stem: trimmed.slice(0, idx), ext: trimmed.slice(idx) }
+}
+
+/**
+ * Format an attachment filename according to `MIDEA_EASY_QUERY_TEMPLATE.downloadNaming`
+ * (`app_no` + `-` + `file_desc`), preserving the original file extension.
+ */
+export function formatMideaAttachmentFileName(input: {
+  appNo?: string
+  fileDescription?: string
+  originalFileName: string
+}): string {
+  const { ext } = splitFileExtension(input.originalFileName)
+  const appNo = sanitizeFilePart(cellText(input.appNo))
+  const desc = sanitizeFilePart(cellText(input.fileDescription))
+  if (appNo && desc) return `${appNo}-${desc}${ext}`
+  if (appNo || desc) return `${appNo || desc}${ext}`
+  return sanitizeFilePart(input.originalFileName) || `attachment${ext}`
 }
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -248,7 +339,8 @@ export function pairEasyReceiptsWithAttachments(
   rows: readonly EasyFileSearchRowLike[],
   fallbackCaseNumber: string,
   defaultDate: string,
-  context?: MideaCaseMatchContext
+  context?: MideaCaseMatchContext,
+  options?: { requireAllowedCtrlProc?: boolean; useTemplateNaming?: boolean }
 ): MideaPendingCase[] {
   const expectedCase = (context?.caseNumber || fallbackCaseNumber).trim().toUpperCase()
   const expectedAppNo = normalizeAppNo(context?.appNo)
@@ -260,6 +352,11 @@ export function pairEasyReceiptsWithAttachments(
   for (const row of rows) {
     const desc = String(row.fileDescription ?? row.fileType ?? '').trim()
     if (!MIDEA_RECEIPT_DESCRIPTIONS.has(desc)) continue
+    if (options?.requireAllowedCtrlProc) {
+      if (!isAllowedMideaCtrlProc(row.ctrlProc)) continue
+    } else if (row.ctrlProc !== undefined && !isAllowedMideaCtrlProc(row.ctrlProc)) {
+      continue
+    }
     if (!rowMatchesCaseIdentity(row, expectedCase, expectedAppNo)) continue
 
     const caseNumber = String(row.customerVolume || context?.caseNumber || fallbackCaseNumber).trim()
@@ -273,11 +370,26 @@ export function pairEasyReceiptsWithAttachments(
 
     const attachments: MideaEasyFileRef[] = []
     const seenFileKeys = new Set<string>()
+    const usedFileNames = new Map<string, number>()
+    const allocateName = (rawName: string, itemDesc: string): string => {
+      const baseName = options?.useTemplateNaming
+        ? formatMideaAttachmentFileName({ appNo, fileDescription: itemDesc, originalFileName: rawName })
+        : rawName
+      const key = baseName.toLowerCase()
+      const count = (usedFileNames.get(key) ?? 0) + 1
+      usedFileNames.set(key, count)
+      if (count === 1) return baseName
+      const { stem, ext } = splitFileExtension(baseName)
+      return `${stem}-${count}${ext}`
+    }
     const addAttachment = (ref: MideaEasyFileRef) => {
       const key = ref.fileNo || ref.fileId || ref.fileName
       if (!key || !ref.fileNo || seenFileKeys.has(key)) return
       seenFileKeys.add(key)
-      attachments.push(ref)
+      attachments.push({
+        ...ref,
+        fileName: allocateName(ref.fileName, ref.fileDescription),
+      })
     }
 
     if (fileNo) {

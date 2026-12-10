@@ -25,13 +25,14 @@ import {
   type MideaUploadAttachment,
   type MideaVerifyCodeReply,
 } from '../shared/midea-oa-channel'
+import { executeMideaSubmitCaseApi, hasPendingMideaSubmitTask } from '../api/midea-ipms-executor'
 import { resolveMideaFileTypeLabel } from '../workflow/midea-oa-feedback'
 import { WorkflowWal } from '../workflow/wal'
 
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
 
-class MideaOaFeedbackWal extends WorkflowWal<{ receipt: MideaCaseSubmitReceipt }> {
+class MideaOaFeedbackWal extends WorkflowWal<{ receipt: MideaCaseSubmitReceipt }, { verified: boolean }> {
   protected completed({ receipt }: { receipt: MideaCaseSubmitReceipt }): boolean {
     return receipt.status === 'submitted'
   }
@@ -42,6 +43,8 @@ export interface MideaAutomationHost {
   journal: RecoveryTransport
   isWriteSwitchOpen(): boolean
   checkSession?: () => Promise<MideaSessionInfo>
+  submitCaseApi?: (payload: MideaCaseSubmitPayload) => Promise<MideaSubmitCaseReply>
+  hasPendingSubmitTask?: (caseNumber: string) => Promise<boolean>
   getEasyOrigin?: () => string | null
   fetchEasyFile?: (url: string, init?: RequestInit) => Promise<Response>
   queryTabs(): Promise<Array<{ id?: number; title?: string; url?: string }>>
@@ -61,8 +64,12 @@ async function defaultCheckSession(): Promise<MideaSessionInfo> {
     const res = await fetch(`${MIDEA_IPMS_ORIGIN}/common/InitUserData`, {
       method: 'POST',
       credentials: 'include',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+      },
     })
-    if (!res.ok || res.redirected) return { loggedIn: false }
+    if (!res.ok) return { loggedIn: false, message: `HTTP ${res.status}` }
+    if (res.redirected) return { loggedIn: false, message: '请求被重定向至登录页' }
     const data = (await res.json()) as Record<string, unknown> | null
     if (!isRecord(data) || !isRecord(data.CurrentUser)) return { loggedIn: false }
     const user = data.CurrentUser
@@ -70,6 +77,37 @@ async function defaultCheckSession(): Promise<MideaSessionInfo> {
     const userName = pick('NAME') ?? pick('USERNAME') ?? pick('FULLNAME') ?? pick('USERCODE')
     const userCode = pick('USERCODE')
     return { loggedIn: true, userName, userCode }
+  } catch (err: unknown) {
+    return {
+      loggedIn: false,
+      message: err instanceof Error ? err.message : '后台请求异常',
+    }
+  }
+}
+
+/**
+ * Injected into an open `https://ipms.midea.com` tab MAIN world as a same-origin
+ * session check fallback when Edge/browser blocks background SW cross-origin cookies.
+ */
+export async function runMideaTabSessionCheckPageWorld(): Promise<MideaSessionInfo> {
+  try {
+    const res = await fetch('/common/InitUserData', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    })
+    if (!res.ok || res.redirected) return { loggedIn: false }
+    const data = (await res.json()) as Record<string, unknown> | null
+    if (!data || typeof data !== 'object' || !data.CurrentUser || typeof data.CurrentUser !== 'object') {
+      return { loggedIn: false }
+    }
+    const user = data.CurrentUser as Record<string, unknown>
+    const pick = (key: string) => (typeof user[key] === 'string' && user[key].trim() ? user[key].trim() : undefined)
+    return {
+      loggedIn: true,
+      userName: pick('NAME') ?? pick('USERNAME') ?? pick('FULLNAME') ?? pick('USERCODE'),
+      userCode: pick('USERCODE'),
+    }
   } catch {
     return { loggedIn: false }
   }
@@ -91,7 +129,11 @@ function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string):
   if (sender.id !== extensionId || typeof sender.url !== 'string') return false
   try {
     const url = new URL(sender.url)
-    return url.protocol === 'chrome-extension:' && url.hostname === extensionId && url.pathname === APP_PATH
+    return (
+      (url.protocol === 'chrome-extension:' || url.protocol === 'extension:') &&
+      url.hostname === extensionId &&
+      url.pathname === APP_PATH
+    )
   } catch {
     return false
   }
@@ -777,6 +819,30 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
   })
   const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
+  const verifySessionWithTabFallback = async (
+    tabsHint?: Array<{ id?: number; title?: string; url?: string }>
+  ): Promise<MideaSessionInfo> => {
+    const direct = await checkSession()
+    if (direct.loggedIn) return direct
+    const allTabs = tabsHint ?? (await host.queryTabs())
+    const bestTab = pickBestIpmsTabs(allTabs).find(t => !(t.url ?? '').includes('/login'))
+    if (bestTab && Number.isSafeInteger(bestTab.id)) {
+      try {
+        const res = await host.executeScript({
+          target: { tabId: bestTab.id!, frameIds: [0] },
+          world: 'MAIN',
+          func: runMideaTabSessionCheckPageWorld,
+          args: [],
+        })
+        const tabSession = res[0]?.result as MideaSessionInfo | undefined
+        if (tabSession?.loggedIn) return tabSession
+      } catch {
+        // Ignore script injection errors on restricted tabs and fall through with direct result
+      }
+    }
+    return direct
+  }
+
   return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
     if (!isAppSender(sender, host.extensionId) || !isRecord(message) || message.channel !== MIDEA_AUTOMATION_CHANNEL) {
       return { ok: false, error: '美的自动化调用方无效。' }
@@ -796,7 +862,8 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
 
     if (message.action === 'checkIpmsSession') {
       try {
-        const [session, allTabs] = await Promise.all([checkSession(), host.queryTabs()])
+        const allTabs = await host.queryTabs()
+        const session = await verifySessionWithTabFallback(allTabs)
         const tabs = pickBestIpmsTabs(allTabs).map(toTabInfo)
         return {
           ok: true,
@@ -806,7 +873,7 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
           tabs,
           message: session.loggedIn
             ? `美的 IPMS 会话有效${session.userName ? `（${session.userName}）` : ''}，可直接复用。`
-            : '当前未登录美的 IPMS，可使用智能验证码登录或手动登录。',
+            : `当前未登录美的 IPMS${session.message ? `（${session.message}）` : ''}，可使用智能验证码登录或手动登录。`,
         } satisfies MideaSessionReply
       } catch (error: unknown) {
         return {
@@ -818,8 +885,9 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
 
     if (message.action === 'autoLoginIpms') {
       try {
-        const initialSession = await checkSession()
-        const existingTabs = pickBestIpmsTabs(await host.queryTabs())
+        const initialTabs = await host.queryTabs()
+        const initialSession = await verifySessionWithTabFallback(initialTabs)
+        const existingTabs = pickBestIpmsTabs(initialTabs)
         if (initialSession.loggedIn) {
           let activeTab = existingTabs[0]
           if (!activeTab) {
@@ -1058,22 +1126,42 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
             return { ok: false, error: 'EASY 登录态已失效，请重新连接 EASY 账号后再拉取附件。' } satisfies MideaFetchEasyFileReply
           }
 
-          if (isZipBytes(buf)) {
+          const contentDisposition = fileRes.headers.get('content-disposition') ?? ''
+          const isDocxTarget = /\.docx$/i.test(ref.fileName) && !/\.zip\b/i.test(contentDisposition)
+          if (isZipBytes(buf) && !isDocxTarget) {
             const reader = new ZipReader(new BlobReader(new Blob([buf])))
             try {
               const entries = await reader.getEntries()
-              const validEntries = entries.filter(e => !e.directory && /\.(pdf|doc|docx)$/i.test(e.filename))
-              for (const entry of validEntries) {
-                if (entry.directory) continue
-                const entryBytes = await entry.getData(new Uint8ArrayWriter())
-                const baseName = entry.filename.split(/[/\\]/).pop() || ref.fileName
+              const isOpenXmlDoc = entries.some(
+                e => /^\[Content_Types\]\.xml$/i.test(e.filename) || /^word\//i.test(e.filename)
+              )
+              if (isOpenXmlDoc) {
                 attachments.push({
-                  name: baseName,
-                  mimeType: guessMime(baseName),
-                  base64: bytesToBase64(entryBytes),
-                  targetTypeLabel:
-                    validEntries.length === 1 ? ref.targetTypeLabel : resolveMideaFileTypeLabel(baseName),
+                  name: ref.fileName,
+                  mimeType: guessMime(ref.fileName),
+                  base64: bytesToBase64(buf),
+                  targetTypeLabel: ref.targetTypeLabel,
                 })
+              } else {
+                const validEntries = entries.filter(e => !e.directory && /\.(pdf|doc|docx)$/i.test(e.filename))
+                if (validEntries.length === 0) {
+                  return {
+                    ok: false,
+                    error: `EASY 压缩包中未找到可上传的 PDF/DOC/DOCX 文件（${ref.fileName}）。`,
+                  } satisfies MideaFetchEasyFileReply
+                }
+                for (const entry of validEntries) {
+                  if (entry.directory) continue
+                  const entryBytes = await entry.getData(new Uint8ArrayWriter())
+                  const baseName = entry.filename.split(/[/\\]/).pop() || ref.fileName
+                  attachments.push({
+                    name: baseName,
+                    mimeType: guessMime(baseName),
+                    base64: bytesToBase64(entryBytes),
+                    targetTypeLabel:
+                      validEntries.length === 1 ? ref.targetTypeLabel : resolveMideaFileTypeLabel(baseName),
+                  })
+                }
               }
             } finally {
               await reader.close()
@@ -1150,6 +1238,70 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
       }
     }
 
+    if (message.action === 'submitIpmsCase') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截美的 IPMS 提交写入。' } satisfies MideaSubmitCaseReply
+      }
+      if (!isValidSubmitPayload(message.item)) {
+        return { ok: false, error: '美的提交参数不完整（缺少客户文号、官方发文日或附件格式错误）。' } satisfies MideaSubmitCaseReply
+      }
+      const item = message.item
+      const scope = JSON.stringify([
+        'midea-oa-feedback',
+        MIDEA_IPMS_ORIGIN,
+        item.dateRange || 'default',
+        item.caseNumber.trim(),
+      ])
+
+      try {
+        const submitCase = host.submitCaseApi ?? executeMideaSubmitCaseApi
+        const checkPending = host.hasPendingSubmitTask ?? hasPendingMideaSubmitTask
+        const { receipt } = await wal.run(
+          scope,
+          true,
+          'submit-ipms-case',
+          () => host.isWriteSwitchOpen(),
+          async () => {
+            const raw = await submitCase(item)
+            if (raw?.receipt) return { receipt: raw.receipt }
+            return {
+              receipt: {
+                caseNumber: item.caseNumber,
+                status: 'failed',
+                steps: [],
+                finishedAt: new Date().toISOString(),
+                error: raw && !raw.ok ? raw.error : '美的 IPMS 未返回提交回执。',
+              },
+            }
+          },
+          {
+            initial: { verified: false },
+            canResume: (_value: unknown): _value is { verified: boolean } => false,
+            verifyPending: async () => ((await checkPending(item.caseNumber)) ? { verified: true } : undefined),
+          }
+        )
+
+        if (receipt.status === 'submitted') {
+          return { ok: true, receipt } satisfies MideaSubmitCaseReply
+        }
+        return { ok: false, error: receipt.error || '提交未完成', receipt } satisfies MideaSubmitCaseReply
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : '美的 IPMS 提交未能完成。'
+        const status = /已完成/.test(msg) ? 'already_submitted' : 'failed'
+        return {
+          ok: false,
+          error: msg,
+          receipt: {
+            caseNumber: item.caseNumber,
+            status,
+            steps: [],
+            finishedAt: new Date().toISOString(),
+            error: msg,
+          },
+        } satisfies MideaSubmitCaseReply
+      }
+    }
+
     if (!Number.isSafeInteger(message.tabId)) {
       return { ok: false, error: '请先选择有效的美的 IPMS 标签页。' }
     }
@@ -1181,77 +1333,6 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
           ok: false,
           error: error instanceof Error ? error.message : '读取美的 IPMS 列表失败。',
         } satisfies MideaIpmsExportReply
-      }
-    }
-
-    if (message.action === 'submitIpmsCase') {
-      if (!host.isWriteSwitchOpen()) {
-        return { ok: false, error: '写开关已关闭，已拦截美的 IPMS 提交写入。' } satisfies MideaSubmitCaseReply
-      }
-      if (!isValidSubmitPayload(message.item)) {
-        return { ok: false, error: '美的提交参数不完整（缺少客户文号、官方发文日或附件格式错误）。' } satisfies MideaSubmitCaseReply
-      }
-      const item = message.item
-      const scope = JSON.stringify([
-        'midea-oa-feedback',
-        MIDEA_IPMS_ORIGIN,
-        item.dateRange || 'default',
-        item.caseNumber.trim(),
-      ])
-
-      try {
-        const { receipt } = await wal.run(
-          scope,
-          true,
-          'submit-ipms-case',
-          async () => {
-            if (!host.isWriteSwitchOpen()) return false
-            try {
-              const live = await host.getTab(tabId)
-              return live.id === tabId && isIpmsTab(live)
-            } catch {
-              return false
-            }
-          },
-          async () => {
-            const results = await host.executeScript({
-              target: { tabId, frameIds: [0] },
-              world: 'MAIN',
-              func: runMideaIpmsSubmitCasePageWorld,
-              args: [item],
-            })
-            const raw = results[0]?.result as MideaSubmitCaseReply | undefined
-            if (raw?.receipt) return { receipt: raw.receipt }
-            return {
-              receipt: {
-                caseNumber: item.caseNumber,
-                status: 'failed',
-                steps: [],
-                finishedAt: new Date().toISOString(),
-                error: raw && !raw.ok ? raw.error : '美的 IPMS 页面未返回提交回执。',
-              },
-            }
-          }
-        )
-
-        if (receipt.status === 'submitted') {
-          return { ok: true, receipt } satisfies MideaSubmitCaseReply
-        }
-        return { ok: false, error: receipt.error || '提交未完成', receipt } satisfies MideaSubmitCaseReply
-      } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : '美的 IPMS 提交未能完成。'
-        const status = /已完成/.test(msg) ? 'already_submitted' : 'failed'
-        return {
-          ok: false,
-          error: msg,
-          receipt: {
-            caseNumber: item.caseNumber,
-            status,
-            steps: [],
-            finishedAt: new Date().toISOString(),
-            error: msg,
-          },
-        } satisfies MideaSubmitCaseReply
       }
     }
 
