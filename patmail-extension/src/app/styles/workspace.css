@@ -321,15 +321,32 @@
 }
 .rules-page > form.stack-form { max-width: none; }
 .save-status { margin: 0; font-size: 14px; font-weight: 700; color: #e44586; }
-.arbitrate-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
-.arbitrate-bar > .ghost,
-.arbitrate-bar > span > .ghost { margin: 0; }
+.workflow-top-bar { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; margin: 0 0 10px; }
+.workflow-inline-field { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; font-weight: 650; color: #243056; }
+.workflow-inline-label { white-space: nowrap; flex-shrink: 0; }
+.workflow-inline-select { width: 180px; flex-shrink: 0; }
+.workflow-sheet-field .sheet-pick { position: relative; display: block; width: 240px; max-width: 100%; margin-top: 0; }
+.workflow-sheet-field .sheet-pick input { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.arbitrate-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 10px 0 8px; }
+.arbitrate-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.arbitrate-actions > .ghost,
+.arbitrate-actions > span > .ghost,
+.arbitrate-config > .ghost { margin: 0; }
+.arbitrate-config { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.arbitrate-timeout { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.arbitrate-timeout-label { font-size: 13px; font-weight: 650; color: #243056; white-space: nowrap; flex-shrink: 0; }
+.arbitrate-timeout-select { width: 112px; flex-shrink: 0; }
+.arbitrate-timeout-select .theme-select { display: block; width: 100%; }
+.arbitrate-timeout-select .theme-select-trigger { min-width: 0; }
+.arbitrate-options { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; padding: 8px 12px; margin: 0 0 10px; border: 1px solid #f4dfea; border-radius: 10px; background: #fff9fc; }
 .arbitrate-bar button:disabled { opacity: .45; cursor: not-allowed; }
 .arbitrate-auto input:disabled { opacity: .45; cursor: not-allowed; }
-.arbitrate-auto { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650; color: #243056; }
+.arbitrate-auto { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650; color: #243056; white-space: nowrap; }
 .arbitrate-auto-group { margin-left: auto; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.arbitrate-auto input { width: 16px; height: 16px; margin: 0; }
+.arbitrate-auto input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
 .send-progress { display: grid; gap: 8px; margin-top: 12px; }
+.send-progress-head { display: flex; align-items: center; gap: 10px; }
+.send-progress-head .send-bar { flex: 1; }
 .send-bar { height: 8px; border-radius: 99px; background: #ffe4ef; overflow: hidden; }
 .send-bar span { display: block; height: 100%; background: linear-gradient(90deg, #ff78ae, #ff4f93); }
 .send-progress ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }

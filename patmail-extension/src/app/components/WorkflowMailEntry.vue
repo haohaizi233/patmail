@@ -6,13 +6,12 @@ import EmptyGuide from './EmptyGuide.vue'
 import FilingExportPanel from './FilingExportPanel.vue'
 import LimitMonitorQuery from './LimitMonitorQuery.vue'
 import type { MailSender } from '../../customer/mailset'
-import { PCT_RESUME_KEY, PENDING_CUSTOMER_KEY } from '../../customer/mail-flow'
 import { fillSheetEmails } from '../../customer/customer-page'
 import { IC_LOOKUP_WIDTH } from '../../customer/ic-flow-lookup'
 import { MAILED_UNFINISHED_REVIEW, reviewNeedsArbitration, type IcFlowHit } from '../../customer/pct-flow-status'
 import { paintTaskCheckProgress, resetTaskCheckProgress, sessionInterrupted } from '../check-progress'
 import { needsRecipientArbitration, applyArbitrationReply, arbitrationAllowed, checkedSourceSheets, iprArbitrationWaves, isPctWorkbookSheet, missedSourceSheets, pctRowsFromWorkbook, shouldAutoArbitrate, type ArbitrationDecision } from '../../customer/pct-workbook'
-import { applyPctMailTypes, buildPctTask, clonePctTask, matchSheetCtrlProcs, PCT_WORKFLOW_TASK_KEY, procGapNotes, readWorkflowTask, recarryCustomerContacts, summarizePctTask, volumesOf, writeWorkflowTask } from '../../customer/pct-sheet'
+import { applyPctMailTypes, buildPctTask, clonePctTask, matchSheetCtrlProcs, PCT_WORKFLOW_TASK_KEY, procGapNotes, readWorkflowTask, recarryCustomerContacts, summarizePctTask, writeWorkflowTask } from '../../customer/pct-sheet'
 import { arbitratedMark, carriedMark, MailApplicationService, sheetDisplayName, usesInventorSheet } from '../../application/mail/mail-service'
 import type { CustomerQueryProfile, PctTaskRow } from '../../customer/types'
 import { inventorCustomerNames, isRunnableWorkflow, recipientModeOf } from '../../workflow/catalog'
@@ -21,6 +20,8 @@ import type { AssembledMail } from '../../mail/assemble'
 import type { MailRuleBundle } from '../../mail/types'
 import { joinCaseVolumes } from '../../customer/volume-list'
 import type { LimitMonitorRow } from '../../api/limit-monitor-types'
+import { fileSearchTimeoutMs, type FileSearchTimeoutMs } from '../../api/file-search-params'
+import { readLimitTimeout, writeLimitTimeout } from '../../api/query-timeout'
 import { isQueryGuid } from '../../query/query-validator'
 import { flushRecovery, holdRecovery, peekRecovery, recallRecovery, scheduleRecovery, systemScope } from '../../recovery/wal-ledger'
 import { useFitColumns } from '../../shell/use-fit-columns'
@@ -116,7 +117,20 @@ let holdLimit = false
 let resumingCheck = false
 let holdSpin = 0
 let holdTimer = 0
-const SHEET_PAGE_SIZE = 100
+const SHEET_PAGE_SIZE = 50
+const queryTimeoutMs = ref<FileSearchTimeoutMs>(60_000)
+const timeoutOptions = [
+  { value: 60_000, label: '1 分钟' },
+  { value: 120_000, label: '2 分钟' },
+  { value: 300_000, label: '5 分钟' },
+  { value: 600_000, label: '10 分钟' },
+]
+function openRulesConfig(): void {
+  location.hash = '/rules'
+}
+watch(queryTimeoutMs, (value) => {
+  void writeLimitTimeout(value)
+}, { flush: 'sync' })
 
 const definition = computed(() => props.catalog.workflows.find(item => item.id === workflowId.value) ?? null)
 const specials = computed(() => inventorCustomerNames(definition.value))
@@ -1130,34 +1144,37 @@ async function ctrlForSheet(): Promise<{ id: string; names: string[]; message: s
 
 async function fillEmails(): Promise<string> {
   if (!bridge) return '客户联系人没有读到，称呼还没有补成邮箱。'
-  const notes: string[] = []
+  let missingIdCount = 0
+  let failedCount = 0
+  let noteCount = 0
   let next = rows.value.slice()
   const names = [...new Set(next.map(row => row.customerName.trim()).filter(Boolean))]
   for (const name of names) {
     const profile = props.customers.find(item => item.name.trim() === name && isQueryGuid(item.easyCustomerId ?? ''))
     if (!profile?.easyCustomerId) {
-      notes.push(`「${name}」没有原网站客户编号，收件人仍用表格里的称呼。`)
+      missingIdCount += 1
       continue
     }
     const response = await bridge.request({ type: MessageType.ReadCustomerDirectory, payload: { customerId: profile.easyCustomerId } })
-    if (response.type === MessageType.Error) {
-      notes.push(response.payload.message)
-      continue
-    }
-    if (response.type !== MessageType.CustomerDirectoryResult || !response.payload.ok) {
-      notes.push(response.type === MessageType.CustomerDirectoryResult && !response.payload.ok ? response.payload.error.message : `「${name}」的联系人没有读到。`)
+    if (response.type === MessageType.Error || response.type !== MessageType.CustomerDirectoryResult || !response.payload.ok) {
+      failedCount += 1
       continue
     }
     const slice = next.filter(row => row.customerName.trim() === name)
     const filled = fillSheetEmails(slice, response.payload.data.rows, specials.value, recipientMode.value)
     const byVolume = new Map(filled.rows.map(row => [row.ourVolume, row]))
     next = next.map(row => byVolume.get(row.ourVolume) ?? row)
-    if (!response.payload.data.complete && response.payload.data.message) notes.push(response.payload.data.message)
-    notes.push(...filled.notes)
+    if (!response.payload.data.complete && response.payload.data.message) noteCount += 1
+    noteCount += filled.notes.length
   }
   rows.value = next
   const matched = next.filter(row => (row.mailTo ?? '').includes('@') || (row.mailCc ?? '').includes('@')).length
-  return [matched ? `已为 ${matched} 行补上客户联系人里唯一的邮箱。` : '', ...notes].filter(Boolean).join('')
+  const parts: string[] = []
+  if (matched) parts.push(`已为 ${matched} 行补上客户联系人里唯一的邮箱。`)
+  if (missingIdCount) parts.push(`${missingIdCount} 个客户无原网站客户编号，保留表格称呼。`)
+  if (failedCount) parts.push(`${failedCount} 个客户联系人读取失败。`)
+  if (noteCount) parts.push(`另有 ${noteCount} 条提示已跳过展示。`)
+  return parts.join('')
 }
 
 async function createAndSend(): Promise<void> {
@@ -1172,8 +1189,7 @@ async function createAndSend(): Promise<void> {
   progress.value = [
     checked,
     { label: '补上客户联系人邮箱', detail: '正在读取客户资料页的联系人。', state: 'run' },
-    { label: '对上处理事项', detail: '', state: 'wait' },
-    { label: '在这一页查询', detail: '', state: 'wait' }
+    { label: '整表重新核对', detail: '', state: 'wait' }
   ]
   saving.value = true
   try {
@@ -1182,50 +1198,13 @@ async function createAndSend(): Promise<void> {
     progress.value = [
       checked,
       { label: '补上客户联系人邮箱', detail: emailNote || '表格里的称呼没有需要补的邮箱。', state: 'done' },
-      { label: '对上处理事项', detail: '正在从原网站读取处理事项。', state: 'run' },
-      { label: '在这一页查询', detail: '', state: 'wait' }
+      { label: '整表重新核对', detail: '正在重新发起期限监控与案件状态核对…', state: 'run' }
     ]
-    const resolved = await ctrlForSheet()
-    if (!isQueryGuid(resolved.id)) {
-      progress.value[2] = { label: '对上处理事项', detail: resolved.message || '处理事项还没对上原网站。', state: 'stop' }
-      return
-    }
-    if (connection.value.sessionStatus !== 'authenticated') {
-      progress.value[2] = { label: '对上处理事项', detail: '还没确认当前登录的人，任务没有记下。', state: 'stop' }
-      return
-    }
-    const sender = resolvedSender.value
-    const kept = confirmedProcIds.value.length ? confirmedProcIds.value : (readWorkflowTask()?.confirmedProcIds ?? [])
-    const built = buildPctTask({
-      rows: rows.value,
-      ctrlProcId: resolved.id,
-      confirmedProcIds: kept,
-      ...(sender ? { sender: { mailsetId: sender.mailsetId, label: sender.label } } : {}),
-      createdAt: new Date().toISOString(),
-      workflowId: workflowId.value,
-      recipientMode: recipientMode.value
-    })
-    if (!built.ok) {
-      progress.value[2] = { label: '对上处理事项', detail: built.message, state: 'stop' }
-      return
-    }
-    const volumes = volumesOf(rows.value)
-    const caseVolume = joinCaseVolumes(volumes)
-    writeWorkflowTask(built.task)
-    sessionStorage.removeItem(PENDING_CUSTOMER_KEY)
-    sessionStorage.removeItem(PCT_RESUME_KEY)
-    sheetQueryToken += 1
-    const fields: Record<string, string> = { ctrl_proc: resolved.id }
-    if (caseVolume.length <= 4000) fields.case_volume = caseVolume
-    queryCaseVolume.value = caseVolume
-    querySeed.value = fields
-    queryToken.value += 1
-    queryOpen.value = true
-    progress.value[2] = { label: '对上处理事项', detail: '处理事项已经对上。', state: 'done' }
-    progress.value[3] = {
-      label: '在这一页查询',
-      detail: `${summarizePctTask(built.task)}查询表已经展开在下面。创建邮件和提交还没核对完响应，这一步没有发出去。`,
-      state: 'done'
+    await startSheetQuery()
+    progress.value[2] = {
+      label: '整表重新核对',
+      detail: limitPhase.value === 'fail' ? (limitNote.value || '重新核对未能启动。') : '已重新启动整表核对，请等待上方进度条完成。',
+      state: limitPhase.value === 'fail' ? 'stop' : 'done'
     }
   } finally {
     saving.value = false
@@ -1468,6 +1447,7 @@ function hideDesk(): void {
 }
 
 onMounted(() => {
+  void readLimitTimeout().then(value => { queryTimeoutMs.value = value })
   window.addEventListener('patmail-arbitration-result', onArbitrationResult)
   window.addEventListener('pagehide', hideDesk)
   const scope = deskScope()
@@ -1558,10 +1538,9 @@ function definitionHint(item: WorkflowDefinition | null): string {
 
 <template>
   <section class="card">
-    <div class="card-head"><h2>{{ props.lockedWorkflowId ? (definition?.label || '按工作流发文') : '按工作流发文' }}</h2></div>
+    <div v-if="!props.lockedWorkflowId" class="card-head"><h2>按工作流发文</h2></div>
     <p v-if="workflowId === FILE_MANAGE_ID" class="hint">选择已经绑好文件管理的客户。按这位客户保存的查询条件和发文方式查出文件。文件描述按发文映射对上发文类型。收件人是案件联系人，抄送是默认发件人和商务，审核人是默认审核人，标题用标题模板，正文用发文页邮件签名下拉里的格式。所属部门包含研发本部时，在文件描述右侧写入全部发明人，顿号分隔。</p>
     <p v-else-if="workflowId === FILING_EXPORT_ID" class="hint">这条工作流不发文：在下面的查询表单里现场查出递交记录并勾选（逐行、全选本页、全选所有都行），点「导出 Excel」，下表逐件出导出预览，取完数自动下载九列 Excel（我方文号、申请日、案件流向、处理事项、流程专员（退回者）、代理师（接受者）、代理师所属部门、退回的原因、案件状态，首行冻结；表格下方顺延一张前10大退回横向柱状图）。每件只打两个接口：流程历史加人员部门。</p>
-    <p v-else class="hint">按工作表名称识别「提醒申请PCT」「PCT进国家阶段官方绝限」「提醒申请涉外外观」，并写入处理事项。进国家有客户文号就用贵方案号，没有客户文号就用我方案号。外观同样按客户文号选择「提醒涉外外观申请（贵方案号）」或「提醒外观申请（我方案号）」，发文类型按完整名称精确匹配。同一客户里空着的联系人默认只在连成整块时顺延补上，中间隔了别的客户就断开；「同客户隔行也顺延补上」打开后不受截断影响。完全空着的，核对时会带上客户要求和著录项目里的发明人、客户联系人。交给助手时只使用这份暂存，不再查客户名单或案件。助手按文号把收件人写回这一行。核对完成后可以导出，在原表上加一列审核状态。邮箱那一列不读。</p>
     <div v-if="!props.lockedWorkflowId" class="form-grid">
       <div v-if="workflowOptions.length === 0" class="span-all">
         <EmptyGuide text="还没有工作流。去工作流里看 PCT提醒。" action="去工作流" hash="/workflow" />
@@ -1575,11 +1554,15 @@ function definitionHint(item: WorkflowDefinition | null): string {
     <FileManageMail v-if="workflowId === FILE_MANAGE_ID" :customers="customers" :rules="rules" :senders="senders" :mail-types="mailTypes" />
     <FilingExportPanel v-else-if="workflowId === FILING_EXPORT_ID" :bridge="bridge" :user-id="operatorId" />
     <template v-else-if="runnable">
-      <div class="form-grid">
-        <label v-if="senderMissing">发件人 <span class="need-mark">必填</span>
-          <ThemeSelect :model-value="senderId" placeholder="选择发件邮箱" empty-text="发件邮箱还没读到。先确认已经连上，再重新打开这一页。" :options="senderOptions" @update:model-value="chooseSender(String($event))" />
+      <div class="workflow-top-bar">
+        <label v-if="senderMissing" class="workflow-inline-field">
+          <span class="workflow-inline-label">发件人 <span class="need-mark">必填</span></span>
+          <div class="workflow-inline-select">
+            <ThemeSelect :model-value="senderId" placeholder="选择发件邮箱" empty-text="发件邮箱还没读到。先确认已经连上，再重新打开这一页。" :options="senderOptions" @update:model-value="chooseSender(String($event))" />
+          </div>
         </label>
-        <label>表格 <span class="need-mark">必填</span>
+        <label class="workflow-inline-field workflow-sheet-field">
+          <span class="workflow-inline-label">表格 <span class="need-mark">必填</span></span>
           <span class="sheet-pick">
             <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" aria-label="选择表格" @change="onSheet" />
             <span class="sheet-pick-face" :class="{ picked: sheetName }">
@@ -1592,39 +1575,45 @@ function definitionHint(item: WorkflowDefinition | null): string {
             </span>
           </span>
         </label>
+        <div class="arbitrate-actions">
+          <span v-if="gapWaves.length" v-hint="arbitrationHint">
+            <button type="button" class="ghost" :disabled="askingGap || !arbitrationReady" @click="askGaps()">交给助手仲裁待确认的收件人和抄送{{ gapWaves.length > 1 ? `（分 ${gapWaves.length} 批）` : '' }}</button>
+          </span>
+          <button v-if="icPhase === 'done' && rows.length" type="button" class="ghost" @click="exportChecked">导出核对表</button>
+          <button v-if="arbitrationBoard.length" type="button" class="ghost" @click="arbitrationOpen = true">仲裁结果 {{ arbitrationBoard.length }}</button>
+        </div>
+        <div class="arbitrate-config">
+          <div class="arbitrate-timeout">
+            <span class="arbitrate-timeout-label">超时时间</span>
+            <div class="arbitrate-timeout-select">
+              <ThemeSelect :model-value="queryTimeoutMs" :options="timeoutOptions" @update:model-value="queryTimeoutMs = fileSearchTimeoutMs($event)" />
+            </div>
+          </div>
+          <button type="button" class="ghost" v-hint="'前往「发文映射」配置处理事项与发文类型映射'" @click="openRulesConfig">跳转配置</button>
+        </div>
       </div>
-      <p class="hint">勾上的事项一件一封。没勾选的不会因为同客户、同收件人被并进来。</p>
+      <div class="arbitrate-options">
+        <label class="arbitrate-auto">
+          <input type="checkbox" :checked="autoArbitrate" @change="setAutoArbitrate" />
+          核对完状态之后自动开始仲裁（如果有缺失）
+        </label>
+        <label class="arbitrate-auto" v-hint="'状态是「已发文，事项未管制完成日」的行也允许勾选，并且允许提交。提交时这些行会先弹出警示框，列出文号要仔细核对。去掉勾选后这类行不能勾选，也不能提交，也不进仲裁。核对中和仲裁中这一项固定，都结束后到发文阶段才能改。'">
+          <input type="checkbox" :checked="allowMailedUnfinished" :disabled="mailToggleLocked" @change="setAllowMailedUnfinished" />
+          已发文未管制的行允许发文
+        </label>
+        <label class="arbitrate-auto" v-hint="'IPR 空着、客户要求也没写发给谁时：勾上后仲裁可以把著录项目里的技术联系人写成收件人；不勾（默认）这类行不写收件人，交给「全选联系人」兜底。只在核对前有效，核对开始就固定，要改就重新读表格。'">
+          <input type="checkbox" :checked="arbitrateIprOnly" :disabled="optionLocked" @change="setArbitrateIprOnly" />
+          没要求时仲裁只写技术联系人
+        </label>
+        <label class="arbitrate-auto" v-hint="'空着的联系人默认只在同一客户连成整块时往下补（第一行有、后面空行补「补」），中间隔了别的客户就断开。勾上后同一客户不管中间隔了多少别的客户，都沿用该客户最近一行。只在核对前有效：开始核对或已有仲裁结果后固定，避免和写回的结论冲突。'">
+          <input type="checkbox" :checked="carryAcrossBreaks" :disabled="optionLocked" @change="setCarryAcrossBreaks" />
+          同客户隔行也顺延补上
+        </label>
+      </div>
       <p v-for="note in styleNotes" :key="note" class="hint">{{ note }}</p>
-      <p v-if="sheetNotice" class="hint">{{ sheetNotice }}</p>
-      <div class="arbitrate-bar">
-        <span v-if="gapWaves.length" v-hint="arbitrationHint">
-          <button type="button" class="ghost" :disabled="askingGap || !arbitrationReady" @click="askGaps()">交给助手仲裁待确认的收件人和抄送{{ gapWaves.length > 1 ? `（分 ${gapWaves.length} 批）` : '' }}</button>
-        </span>
-        <button v-if="icPhase === 'done' && rows.length" type="button" class="ghost" @click="exportChecked">导出核对表</button>
-        <button v-if="arbitrationBoard.length" type="button" class="ghost" @click="arbitrationOpen = true">仲裁结果 {{ arbitrationBoard.length }}</button>
-        <span class="arbitrate-auto-group">
-          <label class="arbitrate-auto">
-            <input type="checkbox" :checked="autoArbitrate" @change="setAutoArbitrate" />
-            核对完状态之后自动开始仲裁（如果有缺失）
-          </label>
-          <label class="arbitrate-auto" v-hint="'状态是「已发文，事项未管制完成日」的行也允许勾选，并且允许提交。提交时这些行会先弹出警示框，列出文号要仔细核对。去掉勾选后这类行不能勾选，也不能提交，也不进仲裁。核对中和仲裁中这一项固定，都结束后到发文阶段才能改。'">
-            <input type="checkbox" :checked="allowMailedUnfinished" :disabled="mailToggleLocked" @change="setAllowMailedUnfinished" />
-            已发文未管制的行允许发文
-          </label>
-          <label class="arbitrate-auto" v-hint="'IPR 空着、客户要求也没写发给谁时：勾上后仲裁可以把著录项目里的技术联系人写成收件人；不勾（默认）这类行不写收件人，交给「全选联系人」兜底。只在核对前有效，核对开始就固定，要改就重新读表格。'">
-            <input type="checkbox" :checked="arbitrateIprOnly" :disabled="optionLocked" @change="setArbitrateIprOnly" />
-            没要求时仲裁只写技术联系人
-          </label>
-          <label class="arbitrate-auto" v-hint="'空着的联系人默认只在同一客户连成整块时往下补（第一行有、后面空行补「补」），中间隔了别的客户就断开。勾上后同一客户不管中间隔了多少别的客户，都沿用该客户最近一行。只在核对前有效：开始核对或已有仲裁结果后固定，避免和写回的结论冲突。'">
-            <input type="checkbox" :checked="carryAcrossBreaks" :disabled="optionLocked" @change="setCarryAcrossBreaks" />
-            同客户隔行也顺延补上
-          </label>
-        </span>
-      </div>
       <p v-if="mailTypes.length === 0" class="hint">发文类型还没读到。确认已经连上后，重新打开这一页。</p>
       <p v-if="unmatched.length" class="hint">这 {{ unmatched.length }} 行没有对上发文类型，请点选。</p>
       <p v-for="note in procGaps" :key="note" class="hint">{{ note }}</p>
-      <p class="hint">上面按我方文号和处理事项去期限监控里查还没办完的，不看出官方期限有没有过。流程状态跟着下面的核对一起填。</p>
       <LimitMonitorQuery
         :bridge="bridge"
         :user-id="connection.operatorId"
@@ -1702,7 +1691,10 @@ function definitionHint(item: WorkflowDefinition | null): string {
         </div>
         <p class="hint">库里没有是查过、文号对不上，放进当前核对队列的队尾再查。没查成是这次请求没读到。整表再查会整张表重来，并补上客户联系人里唯一的邮箱。</p>
         <div v-if="progress.length" class="send-progress" role="status">
-          <div class="send-bar" aria-hidden="true"><span :style="{ width: progressPercent + '%' }"></span></div>
+          <div class="send-progress-head">
+            <div class="send-bar" aria-hidden="true"><span :style="{ width: progressPercent + '%' }"></span></div>
+            <button type="button" class="ghost tiny" @click="progress = []">收起</button>
+          </div>
           <ol>
             <li v-for="step in progress" :key="step.label" :class="'is-' + step.state">
               <strong>{{ step.label }}</strong>
