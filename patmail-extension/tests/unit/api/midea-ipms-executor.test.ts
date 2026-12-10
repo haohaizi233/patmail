@@ -52,10 +52,12 @@ describe('midea-ipms-executor', () => {
     vi.restoreAllMocks()
   })
 
-  it('submits P202503855-D1 via pure HTTP RPCs (WFOINS -> 010501 -> uploadHandler -> approve)', async () => {
+  it.each(['success', 'upload response lost', 'approval response lost', 'ambiguous approval', 'confirmed next step'] as const)('handles the IPMS submission sequence when %s', async outcome => {
     const uploadFields: Array<Record<string, string>> = []
     let submittedDataJson = ''
     let submittedCmdData = ''
+    let approvalRequests = 0
+    let uploadRequests = 0
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = urlText(input)
@@ -81,7 +83,7 @@ describe('midea-ipms-executor', () => {
                 FINSIDNAME: 'P202503855-D1_空调的导风板',
                 DATAID: '00002B761JMAUAGH4AG4',
                 WORKID: MIDEA_DOMESTIC_OA_WORK_ID,
-                EDATE: null,
+                EDATE: outcome === 'confirmed next step' && approvalRequests > 0 ? '2026-12-10 10:45:00' : null,
               },
             ],
           },
@@ -120,12 +122,18 @@ describe('midea-ipms-executor', () => {
           })
         }
         if (funcCode === '010501:000005OWWN1ID0000A00') {
+          approvalRequests += 1
+          if (outcome === 'approval response lost') throw new TypeError('connection reset')
           submittedDataJson = asText(parms[0])
           submittedCmdData = asText(parms[2])
+          if (outcome === 'ambiguous approval') return jsonResp('系统暂时不可用')
+          if (outcome === 'confirmed next step') return jsonResp('后续节点')
           return jsonResp('流程已提交')
         }
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        uploadRequests += 1
+        if (outcome === 'upload response lost') throw new TypeError('connection reset')
         const form = init?.body as FormData
         const rec: Record<string, string> = {}
         for (const [k, v] of form.entries()) {
@@ -139,6 +147,12 @@ describe('midea-ipms-executor', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const result = await executeMideaSubmitCaseApi(makePayload())
+    if (outcome !== 'success' && outcome !== 'confirmed next step') {
+      expect(result.ok).toBe(false)
+      expect(uploadRequests).toBe(outcome === 'upload response lost' ? 1 : 2)
+      expect(approvalRequests).toBe(outcome === 'upload response lost' ? 0 : 1)
+      return
+    }
     expect(result.ok).toBe(true)
     expect(result.receipt?.status).toBe('submitted')
     expect(result.receipt?.steps.map(s => s.name)).toEqual([

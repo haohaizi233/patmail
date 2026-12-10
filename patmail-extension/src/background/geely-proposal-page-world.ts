@@ -959,7 +959,7 @@ export async function runGeelyExmailReadBodiesPageWorld(
       candidates.map(async cand => {
         const readUrl = `/cgi-bin/readmail?sid=${encodeURIComponent(sid)}&mailid=${encodeURIComponent(cand.mailid)}&t=readmail`
         const mailRes = await fetchDecodedHtml(readUrl)
-        if (!mailRes.ok) return null
+        if (!mailRes.ok) throw new Error(`读取企业邮正文失败（HTTP ${mailRes.status}）。`)
         const mailDoc = parser.parseFromString(mailRes.html, 'text/html')
         const subj = (
           mailDoc.getElementById('subject')?.textContent ??
@@ -974,7 +974,7 @@ export async function runGeelyExmailReadBodiesPageWorld(
           mailDoc.querySelector<HTMLElement>('#contentDiv0, .qm_mail_content, .readmail_content') ??
           mailDoc.body
         const bodyText = htmlToCleanLines(bodyRoot)
-        if (!bodyText) return null
+        if (!bodyText) throw new Error(`企业邮未返回「${cand.caseNumber}」的正文。`)
 
         const bodyCaseMatch = /案卷编号[：:]\s*(JL\d{6}[A-Za-z0-9-]*)/i.exec(bodyText)
         if (bodyCaseMatch && !/^JL\d{6}$/i.test(bodyCaseMatch[1])) {

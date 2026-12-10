@@ -553,6 +553,14 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     expect(bodyRes.results[0].bodyText).toContain('21寸轮毂')
   })
 
+  it('reports an HTTP error when a scan candidate body cannot be read', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=body-sid')
+    globalThis.fetch = vi.fn(async () => new Response('unavailable', { status: 404 }))
+    const reply = await runGeelyExmailReadBodiesPageWorld([{ caseNumber: 'JL267361', mailid: 'M1', subject: 'JL267361_委托' }])
+    expect(reply.ok).toBe(false)
+    if (!reply.ok) expect(reply.error).toContain('404')
+  })
+
   it('surfaces a login-expired error when Exmail returns session_timeout redirect HTML', async () => {
     window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=expired-sid')
     const timeoutHtml =

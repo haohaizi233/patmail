@@ -1,11 +1,41 @@
 import { BlobWriter, Uint8ArrayReader, ZipWriter } from '@zip.js/zip.js'
 import { describe, expect, it, vi } from 'vitest'
 import { createMideaAutomationHandler, type MideaAutomationHost } from '../../../src/background/midea-oa-page-world'
+import type { RecoveryTransport } from '../../../src/recovery/client'
 import {
   MIDEA_AUTOMATION_CHANNEL,
+  MIDEA_IPMS_ORIGIN,
   type MideaFetchEasyFileReply,
   type MideaSessionReply,
+  type MideaSubmitCaseReply,
 } from '../../../src/shared/midea-oa-channel'
+
+const appSender = { id: 'ext-id-1', url: 'chrome-extension://ext-id-1/app.html' }
+function submitMessage(dateRange = 'original') {
+  return {
+    channel: MIDEA_AUTOMATION_CHANNEL, action: 'submitIpmsCase',
+    item: {
+      caseNumber: 'CASE-1', appNo: '', officialPostDate: '2026-12-09', dateRange,
+      files: [{ name: 'receipt.pdf', mimeType: 'application/pdf', base64: 'YQ==', targetTypeLabel: '官方回执（Official Receipt）' }],
+    },
+  }
+}
+
+function memoryJournal() {
+  const store = new Map<string, { revision: number; payload: unknown }>()
+  const journal: RecoveryTransport = async ({ op, scope = '', payload, expectedRevision }) => {
+    if (op === 'heads') {
+      return { payload: [...store].map(([scope, head]) => ({ scope, ...head })) }
+    }
+    const current = store.get(scope) ?? { revision: 0, payload: null }
+    if (op === 'get') return current
+    if (op !== 'put' || current.revision !== expectedRevision) throw new Error('journal conflict')
+    const head = { revision: current.revision + 1, payload }
+    store.set(scope, head)
+    return head
+  }
+  return journal
+}
 
 function makeHost(overrides: Partial<MideaAutomationHost> = {}): MideaAutomationHost {
   return {
@@ -23,6 +53,54 @@ function makeHost(overrides: Partial<MideaAutomationHost> = {}): MideaAutomation
 }
 
 describe('midea-oa-page-world handler', () => {
+  it('blocks replay after the first write across reload and date ranges, and scopes other operators and tasks independently', async () => {
+    let userCode = 'OP-A'
+    let taskId = 'TASK-1'
+    const submitCaseApi = vi.fn<NonNullable<MideaAutomationHost['submitCaseApi']>>(async (_item, _signal, execution) => {
+      await execution?.beforeWrite()
+      return { ok: false, error: 'response lost' }
+    })
+    const host = makeHost({
+      journal: memoryJournal(),
+      checkSession: async () => ({ loggedIn: true, userCode }),
+      resolveSubmitTask: async () => ({ id: taskId, name: '代理机构递交', workflowInstanceId: 'WF', taskId: 'NODE' }),
+      submitCaseApi,
+    })
+    await createMideaAutomationHandler(host)(submitMessage(), appSender)
+    const restart = createMideaAutomationHandler(host)
+    const replay = await restart(submitMessage('another date range'), appSender) as MideaSubmitCaseReply
+    expect(replay.ok).toBe(false)
+    if (!replay.ok) expect(replay.error).toContain('未确认')
+    expect(submitCaseApi).toHaveBeenCalledTimes(1)
+    userCode = 'OP-B'
+    await restart(submitMessage(), appSender)
+    expect(submitCaseApi).toHaveBeenCalledTimes(2)
+    taskId = 'TASK-2'
+    await restart(submitMessage(), appSender)
+    expect(submitCaseApi).toHaveBeenCalledTimes(3)
+  })
+
+  it('allows retry before any write, but keeps legacy pending receipts guarded across date ranges', async () => {
+    const journal = memoryJournal()
+    const submitCaseApi = vi.fn<NonNullable<MideaAutomationHost['submitCaseApi']>>(async () => ({ ok: false, error: 'read failed' }))
+    const host = makeHost({
+      journal,
+      checkSession: async () => ({ loggedIn: true, userCode: 'OP-A' }),
+      resolveSubmitTask: async () => ({ id: 'TASK-1', name: '代理机构递交', workflowInstanceId: 'WF', taskId: 'NODE' }),
+      submitCaseApi,
+    })
+    const handler = createMideaAutomationHandler(host)
+    await handler(submitMessage(), appSender)
+    await handler(submitMessage('date range two'), appSender)
+    expect(submitCaseApi).toHaveBeenCalledTimes(2)
+
+    const legacyScope = JSON.stringify(['midea-oa-feedback', MIDEA_IPMS_ORIGIN, 'legacy range', 'CASE-1'])
+    await journal({ op: 'put', slot: 'workflow-write', scope: legacyScope, expectedRevision: 0, payload: { state: 'pending' } })
+    const replay = await handler(submitMessage(), appSender) as MideaSubmitCaseReply
+    expect(replay.ok).toBe(false)
+    if (!replay.ok) expect(replay.error).toContain('未确认')
+    expect(submitCaseApi).toHaveBeenCalledTimes(2)
+  })
   it('accepts both chrome-extension:// and Edge extension:// senders', async () => {
     const handler = createMideaAutomationHandler(makeHost())
     const r1 = (await handler(

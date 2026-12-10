@@ -74,10 +74,12 @@ function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 async function fetchJsonWithRetry(
   path: string,
   init: RequestInit,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  retry = true
 ): Promise<unknown> {
   let lastErr: unknown
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  const retryCount = retry ? RETRY_DELAYS_MS.length : 0
+  for (let attempt = 0; attempt <= retryCount; attempt += 1) {
     if (signal?.aborted) throw new Error('已停止执行')
     const reqController = new AbortController()
     let timedOut = false
@@ -111,7 +113,7 @@ async function fetchJsonWithRetry(
       return parsed
     } catch (err) {
       lastErr = timedOut ? new Error(`美的 IPMS 请求超时 (${path})`) : err
-      if (attempt >= RETRY_DELAYS_MS.length || isNonRetryableError(lastErr)) {
+      if (attempt >= retryCount || isNonRetryableError(lastErr)) {
         throw lastErr
       }
       await delayWithAbort(RETRY_DELAYS_MS[attempt], signal)
@@ -145,7 +147,8 @@ async function postGetDataList(
 async function postInvoke(
   funcCode: string,
   parms: readonly unknown[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  retry = true
 ): Promise<unknown> {
   return fetchJsonWithRetry(
     '/Common/invoke',
@@ -160,7 +163,8 @@ async function postInvoke(
         parms: JSON.stringify(parms),
       }).toString(),
     },
-    signal
+    signal,
+    retry
   )
 }
 
@@ -191,7 +195,8 @@ async function postUploadFile(
       method: 'POST',
       body: form,
     },
-    signal
+    signal,
+    false
   )
   const rec = asRecord(res)
   if (rec.error || rec.success === false) {
@@ -225,45 +230,58 @@ function pickPendingSubmitRow(
   )
 }
 
-/**
- * Read-only check against Midea IPMS WFOINS to verify whether a case still has
- * an uncompleted pending submission task (EDATE == null). Used by WorkflowWal
- * `verifyPending` so failed pre-submit attempts can be safely retried.
- */
-export async function hasPendingMideaSubmitTask(
+export interface MideaPendingSubmitTask {
+  id: string
+  name: string
+  workflowInstanceId: string
+  taskId: string
+}
+
+async function readMideaWorkflowRows(
   caseNumber: string,
   signal?: AbortSignal
-): Promise<boolean> {
-  try {
-    const clean = caseNumber.trim()
-    if (!clean) return false
-    const wfRes = await postGetDataList(
-      [
-        {
-          TableName: 'WFOINS',
-          PageIndex: 1,
-          PageSize: 50,
-          QueryType: '2',
-          ServerId: MIDEA_WFOINS_SERVER_ID,
-          Parms: '["",""]',
-          Mode: 1,
-          TableFilter: {
-            And: true,
-            Not: false,
-            OperateMode: '3',
-            ChildFilters: [
-              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: clean, OperateMode: '0', ChildFilters: null },
-            ],
-          },
+): Promise<Array<Record<string, unknown>>> {
+  const wfRes = await postGetDataList(
+    [
+      {
+        TableName: 'WFOINS',
+        PageIndex: 1,
+        PageSize: 50,
+        QueryType: '2',
+        ServerId: MIDEA_WFOINS_SERVER_ID,
+        Parms: '["",""]',
+        Mode: 1,
+        TableFilter: {
+          And: true,
+          Not: false,
+          OperateMode: '3',
+          ChildFilters: [
+            { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
+          ],
         },
-      ],
-      signal
-    )
-    const wfRows = asRecordArray(asRecord(wfRes.WFOINS).Data)
-    const activeRow = pickPendingSubmitRow(wfRows, clean)
-    return Boolean(activeRow && asText(activeRow.ID))
-  } catch {
-    return false
+      },
+    ],
+    signal
+  )
+  return asRecordArray(asRecord(wfRes.WFOINS).Data)
+}
+
+/** Resolve the IPMS task before reserving its WAL entry. */
+export async function resolveMideaSubmitTask(
+  caseNumber: string,
+  signal?: AbortSignal
+): Promise<MideaPendingSubmitTask | undefined> {
+  const clean = caseNumber.trim()
+  if (!clean) return undefined
+  const wfRows = await readMideaWorkflowRows(clean, signal)
+  const activeRow = pickPendingSubmitRow(wfRows, clean)
+  const id = asText(activeRow?.ID).trim()
+  if (!activeRow || !id) return undefined
+  return {
+    id,
+    name: asText(activeRow.TASKIDNAME),
+    workflowInstanceId: asText(activeRow.FINSID),
+    taskId: asText(activeRow.TASKID),
   }
 }
 
@@ -273,7 +291,8 @@ export async function hasPendingMideaSubmitTask(
  */
 export async function executeMideaSubmitCaseApi(
   payload: MideaCaseSubmitPayload,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  execution?: { task: MideaPendingSubmitTask; beforeWrite: () => Promise<void> }
 ): Promise<MideaSubmitCaseReply> {
   const steps: MideaExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
@@ -293,36 +312,11 @@ export async function executeMideaSubmitCaseApi(
   })
 
   try {
-    // 1. Query pending WFOINS row for caseNumber
-    const wfRes = await postGetDataList(
-      [
-        {
-          TableName: 'WFOINS',
-          PageIndex: 1,
-          PageSize: 50,
-          QueryType: '2',
-          ServerId: MIDEA_WFOINS_SERVER_ID,
-          Parms: '["",""]',
-          Mode: 1,
-          TableFilter: {
-            And: true,
-            Not: false,
-            OperateMode: '3',
-            ChildFilters: [
-              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
-            ],
-          },
-        },
-      ],
-      signal
-    )
-    const wfRows = asRecordArray(asRecord(wfRes.WFOINS).Data)
-    const activeRow = pickPendingSubmitRow(wfRows, caseNumber)
-    const wfOInsId = asText(activeRow?.ID)
-    if (!activeRow || !wfOInsId) {
+    const task = execution?.task ?? await resolveMideaSubmitTask(caseNumber, signal)
+    if (!task) {
       return fail(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`, payload.appNo)
     }
-    const rowTaskName = asText(activeRow.TASKIDNAME)
+    const { id: wfOInsId, name: rowTaskName } = task
     steps.push({ name: '定位待办流程', ok: true, detail: `${wfOInsId} (${rowTaskName})` })
 
     // 2. Load 010501 workflow metadata
@@ -331,8 +325,11 @@ export async function executeMideaSubmitCaseApi(
     )
     const formId = asText(wfInfo.formId)
     const dataId = asText(wfInfo.dataId)
-    const wfFInsId = asText(wfInfo.wfFInsId) || asText(activeRow.FINSID)
-    const currentTaskId = asText(wfInfo.currentTaskId) || asText(activeRow.TASKID)
+    const wfFInsId = asText(wfInfo.wfFInsId) || task.workflowInstanceId
+    const currentTaskId = asText(wfInfo.currentTaskId) || task.taskId
+    if (task.taskId && currentTaskId !== task.taskId) {
+      return fail('美的 IPMS 待办节点已变化，请刷新后重新选择。', payload.appNo)
+    }
     const defaultInterface = asText(wfInfo.defaultInterface) || null
     const taskName = asText(asRecord(wfInfo.currentTask).NAME) || asText(wfInfo.currentTaskName) || rowTaskName
     const cmds = asRecordArray(wfInfo.currentCmds)
@@ -368,6 +365,7 @@ export async function executeMideaSubmitCaseApi(
       if (!fTypeId) {
         return fail(`不支持的文件类型标签：${fileItem.targetTypeLabel}`, payload.appNo)
       }
+      await execution?.beforeWrite()
       await postUploadFile(
         {
           BIZTYPE: 'PATENT',
@@ -398,20 +396,24 @@ export async function executeMideaSubmitCaseApi(
       InputTime: '',
       nextdeadline: '',
     })
+    await execution?.beforeWrite()
     const approveRes = await postInvoke(
       '010501:000005OWWN1ID0000A00',
       [dataJson, wfOInsId, cmdData, null],
-      signal
+      signal,
+      false
     )
-    if (typeof approveRes === 'string' && /^\{.+\}$/.test(approveRes.trim())) {
-      try {
-        const parsed = asRecord(JSON.parse(approveRes))
-        if (parsed.error === -99 || String(parsed.error) === '2') {
-          return fail(asText(parsed.message) || '美的 IPMS 流程提交校验未通过', payload.appNo)
-        }
-      } catch {
-        // Non-JSON string response is treated as normal next-step name
-      }
+    const approval = typeof approveRes === 'string' && approveRes.trimStart().startsWith('{')
+      ? JSON.parse(approveRes) as unknown : approveRes
+    const approvalData = asRecord(approval)
+    if (approvalData.error || approvalData.success === false) {
+      return fail(asText(approvalData.message) || '美的 IPMS 流程提交校验未通过', payload.appNo)
+    }
+    if (approval !== true && approvalData.success !== true && asText(approval).trim() !== '流程已提交') {
+      // Some approvals return the next node's name. Only close the WAL if this exact task is now finished.
+      const rows = await readMideaWorkflowRows(caseNumber, signal)
+      const finished = rows.some(row => asText(row.ID).trim() === wfOInsId && asText(row.EDATE).trim() !== '')
+      if (!finished) return fail('美的 IPMS 未返回可确认的审批回执。', payload.appNo)
     }
     steps.push({ name: '纯接口提交流程审批', ok: true, detail: cmdId })
 

@@ -23,8 +23,8 @@ describe('原生流下载后台', () => {
     const calls: string[] = []
     const download = vi.fn(), resume = vi.fn(async () => {})
     const fetcher: typeof fetch = async (url, init) => {
-      // eslint-disable-next-line @typescript-eslint/no-base-to-string, @typescript-eslint/restrict-template-expressions -- 存量豁免：多项历史存量，理由见 docs/ci/quality-gates.md
-      calls.push(`${init?.method ?? 'GET'} ${url}`)
+      const target = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url
+      calls.push(`${init?.method ?? 'GET'} ${target}`)
       return new Response(JSON.stringify({ protocol: 'patmail-stream-v1', version: 2, token, taskId: id, sealed: true, manifest: {} }))
     }
     const service = new LocalStreamDownloads({ download, cancel: vi.fn(), resume,

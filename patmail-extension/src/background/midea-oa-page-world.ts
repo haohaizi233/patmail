@@ -25,17 +25,29 @@ import {
   type MideaUploadAttachment,
   type MideaVerifyCodeReply,
 } from '../shared/midea-oa-channel'
-import { executeMideaSubmitCaseApi, hasPendingMideaSubmitTask } from '../api/midea-ipms-executor'
+import { executeMideaSubmitCaseApi, resolveMideaSubmitTask } from '../api/midea-ipms-executor'
 import { resolveMideaFileTypeLabel } from '../workflow/midea-oa-feedback'
 import { WorkflowWal } from '../workflow/wal'
 
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
 
-class MideaOaFeedbackWal extends WorkflowWal<{ receipt: MideaCaseSubmitReceipt }, { verified: boolean }> {
+class MideaOaFeedbackWal extends WorkflowWal<{ receipt: MideaCaseSubmitReceipt }, { writeStarted: boolean }> {
   protected completed({ receipt }: { receipt: MideaCaseSubmitReceipt }): boolean {
     return receipt.status === 'submitted'
   }
+}
+
+async function hasLegacyPendingMideaWrite(journal: RecoveryTransport, caseNumber: string): Promise<boolean> {
+  const { payload } = await journal({ op: 'heads', slot: 'workflow-write' })
+  if (!Array.isArray(payload)) throw new Error('无法核对旧版美的 IPMS 写入记录。')
+  const legacyPrefix = `${JSON.stringify(['midea-oa-feedback', MIDEA_IPMS_ORIGIN]).slice(0, -1)},`
+  return payload.some((head: unknown) => {
+    if (!isRecord(head) || typeof head.scope !== 'string' || !head.scope.startsWith(legacyPrefix) ||
+        !isRecord(head.payload) || head.payload.state !== 'pending') return false
+    const key: unknown = JSON.parse(head.scope)
+    return Array.isArray(key) && key.length === 4 && typeof key[3] === 'string' && key[3].trim().toUpperCase() === caseNumber
+  })
 }
 
 export interface MideaAutomationHost {
@@ -43,8 +55,8 @@ export interface MideaAutomationHost {
   journal: RecoveryTransport
   isWriteSwitchOpen(): boolean
   checkSession?: () => Promise<MideaSessionInfo>
-  submitCaseApi?: (payload: MideaCaseSubmitPayload) => Promise<MideaSubmitCaseReply>
-  hasPendingSubmitTask?: (caseNumber: string) => Promise<boolean>
+  submitCaseApi?: typeof executeMideaSubmitCaseApi
+  resolveSubmitTask?: typeof resolveMideaSubmitTask
   getEasyOrigin?: () => string | null
   fetchEasyFile?: (url: string, init?: RequestInit) => Promise<Response>
   queryTabs(): Promise<Array<{ id?: number; title?: string; url?: string }>>
@@ -1246,38 +1258,55 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         return { ok: false, error: '美的提交参数不完整（缺少客户文号、官方发文日或附件格式错误）。' } satisfies MideaSubmitCaseReply
       }
       const item = message.item
-      const scope = JSON.stringify([
-        'midea-oa-feedback',
-        MIDEA_IPMS_ORIGIN,
-        item.dateRange || 'default',
-        item.caseNumber.trim(),
-      ])
 
       try {
+        const caseNumber = item.caseNumber.trim()
+        const session = await checkSession()
+        const operator = session.loggedIn ? session.userCode?.trim().toUpperCase() : undefined
+        if (!operator) throw new Error('未能确认美的 IPMS 登录账号，请重新登录后再提交。')
+        if (await hasLegacyPendingMideaWrite(host.journal, caseNumber.toUpperCase())) {
+          throw new Error('该案件有旧版写入结果未确认，请先到美的 IPMS 核对。')
+        }
+        const task = await (host.resolveSubmitTask ?? resolveMideaSubmitTask)(caseNumber)
+        if (!task) throw new Error(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`)
+        const scope = JSON.stringify(['midea-oa-feedback-v2', MIDEA_IPMS_ORIGIN, operator, task.id])
         const submitCase = host.submitCaseApi ?? executeMideaSubmitCaseApi
-        const checkPending = host.hasPendingSubmitTask ?? hasPendingMideaSubmitTask
         const { receipt } = await wal.run(
           scope,
           true,
           'submit-ipms-case',
           () => host.isWriteSwitchOpen(),
-          async () => {
-            const raw = await submitCase(item)
-            if (raw?.receipt) return { receipt: raw.receipt }
+          async checkpoint => {
+            let writeStarted = false
+            const raw = await submitCase(item, undefined, {
+              task,
+              beforeWrite: async () => {
+                const current = await checkSession()
+                if (!host.isWriteSwitchOpen() || !current.loggedIn || current.userCode?.trim().toUpperCase() !== operator) {
+                  throw new Error('美的 IPMS 登录账号或写开关已变化，已停止本次写入。')
+                }
+                if (!writeStarted) {
+                  await checkpoint({ writeStarted: true })
+                  writeStarted = true
+                }
+              },
+            })
+            if (raw.ok) return { receipt: raw.receipt }
+            const error = writeStarted ? `${raw.error}。请先到美的 IPMS 核对附件和审批状态。` : raw.error
+            if (raw.receipt) return { receipt: { ...raw.receipt, status: 'failed', error } }
             return {
               receipt: {
                 caseNumber: item.caseNumber,
                 status: 'failed',
                 steps: [],
                 finishedAt: new Date().toISOString(),
-                error: raw && !raw.ok ? raw.error : '美的 IPMS 未返回提交回执。',
+                error,
               },
             }
           },
           {
-            initial: { verified: false },
-            canResume: (_value: unknown): _value is { verified: boolean } => false,
-            verifyPending: async () => ((await checkPending(item.caseNumber)) ? { verified: true } : undefined),
+            initial: { writeStarted: false },
+            canResume: (value: unknown): value is { writeStarted: boolean } => isRecord(value) && value.writeStarted === false,
           }
         )
 
@@ -1286,7 +1315,7 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         }
         return { ok: false, error: receipt.error || '提交未完成', receipt } satisfies MideaSubmitCaseReply
       } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : '美的 IPMS 提交未能完成。'
+        const msg = error instanceof Error ? error.message.replace('请先到 EASY 核对。', '请先到美的 IPMS 核对。') : '美的 IPMS 提交未能完成。'
         const status = /已完成/.test(msg) ? 'already_submitted' : 'failed'
         return {
           ok: false,

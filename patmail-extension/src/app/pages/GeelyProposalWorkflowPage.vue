@@ -323,20 +323,8 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
         discoveredTotalPages = listRes.totalPages
       }
       scanTotal.value = Math.max(1, discoveredTotalPages)
-      scannedEmails += listRes.scannedEmails
-      skippedForeign += listRes.skippedForeign
-
-      const newCandidates: GeelyExmailCandidate[] = []
-      for (const cand of listRes.candidates) {
-        if (!byCaseNumber.has(cand.caseNumber)) {
-          byCaseNumber.set(cand.caseNumber, cand)
-          newCandidates.push(cand)
-        }
-      }
-      startPage += pageCount
-      scanDone.value = Math.min(discoveredTotalPages, startPage)
-      scanFoundCount.value = byCaseNumber.size
-      activeScanCursor.value = {
+      const pageCursor: GeelyScanCursor = {
+        version: 1,
         nextPage: startPage,
         totalPages: discoveredTotalPages,
         scannedEmails,
@@ -346,7 +334,20 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
         keyword,
         sender,
       }
+      const firstCheckpoint = activeScanCursor.value === null
+      activeScanCursor.value = pageCursor
+      if (firstCheckpoint) await persistDeskSnapshot()
 
+      const newCandidates: GeelyExmailCandidate[] = []
+      for (const cand of listRes.candidates) {
+        if (!byCaseNumber.has(cand.caseNumber)) {
+          byCaseNumber.set(cand.caseNumber, cand)
+          newCandidates.push(cand)
+        }
+      }
+      scanFoundCount.value = byCaseNumber.size
+
+      let bodySkippedForeign = 0
       if (newCandidates.length > 0) {
         for (let i = 0; i < newCandidates.length; i += BODY_BATCH) {
           const slice = newCandidates.slice(i, i + BODY_BATCH)
@@ -361,7 +362,7 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
             }
             return
           }
-          skippedForeign += bodyRes.skippedForeign
+          bodySkippedForeign += bodyRes.skippedForeign
           const batchOk = bodyRes.results.filter(item => item.ok && item.bodyText)
           if (batchOk.length > 0) {
             okItems.push(...batchOk)
@@ -379,10 +380,15 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
         }
       }
 
+      scannedEmails += listRes.scannedEmails
+      skippedForeign += listRes.skippedForeign + bodySkippedForeign
+      startPage += pageCount
+      scanDone.value = Math.min(discoveredTotalPages, startPage)
       if (!listRes.hasMore || startPage >= discoveredTotalPages) {
         activeScanCursor.value = null
         break
       }
+      activeScanCursor.value = { ...pageCursor, nextPage: startPage, scannedEmails, skippedForeign }
 
       if (shouldFlushGeelyScanProgress(addedSinceLastSave, startPage > lastSavedPage, lastDeskSavedAt)) {
         await persistDeskSnapshot()
@@ -415,7 +421,7 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
-    if (items.value.length > 0 || activeScanCursor.value !== null) {
+    if (items.value.length > 0 || activeScanCursor.value !== null || scanDone.value > 0) {
       await persistDeskSnapshot()
     }
     scanningMails.value = false

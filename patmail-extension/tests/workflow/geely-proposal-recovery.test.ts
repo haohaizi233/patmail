@@ -31,6 +31,7 @@ describe('geely-proposal-recovery', () => {
       savedAt: 1733750000000,
       items: [],
       scanCursor: {
+        version: 1,
         nextPage: 26,
         totalPages: 213,
         scannedEmails: 520,
@@ -42,6 +43,7 @@ describe('geely-proposal-recovery', () => {
       },
     })
     expect(withCursor?.scanCursor).toEqual({
+      version: 1,
       nextPage: 26,
       totalPages: 213,
       scannedEmails: 520,
@@ -55,9 +57,19 @@ describe('geely-proposal-recovery', () => {
     const completedCursor = parseGeelyDeskSnapshot({
       version: 1,
       items: [],
-      scanCursor: { nextPage: 213, totalPages: 213 },
+      scanCursor: { version: 1, nextPage: 213, totalPages: 213 },
     })
     expect(completedCursor?.scanCursor).toBeNull()
+  })
+
+  it('restarts legacy cursors with unconfirmed body reads, even if the saved page was at the end', () => {
+    const snapshot = parseGeelyDeskSnapshot({
+      version: 1,
+      items: [{ id: 'JL267361-1', caseNumber: 'JL267361' }],
+      scanCursor: { nextPage: 2, totalPages: 2, scannedEmails: 11, skippedForeign: 1 },
+    })
+    expect(snapshot?.items.map(item => item.caseNumber)).toEqual(['JL267361'])
+    expect(snapshot?.scanCursor).toMatchObject({ version: 1, nextPage: 0, scannedEmails: 0, skippedForeign: 0 })
   })
 
   it('parses valid desk snapshots, rejects forgotten records, and resets checking status', () => {

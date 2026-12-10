@@ -7,6 +7,7 @@ export const GEELY_DESK_BATCH_THRESHOLD = 50
 export const GEELY_DESK_MIN_INTERVAL_MS = 8_000
 
 export interface GeelyScanCursor {
+  version: 1
   nextPage: number
   totalPages: number
   scannedEmails: number
@@ -67,14 +68,18 @@ function parseGeelyScanCursor(raw: unknown): GeelyScanCursor | null {
   if (!isRecord(raw)) return null
   const nextPage = typeof raw.nextPage === 'number' && Number.isSafeInteger(raw.nextPage) ? raw.nextPage : -1
   const totalPages = typeof raw.totalPages === 'number' && Number.isSafeInteger(raw.totalPages) ? raw.totalPages : 0
-  if (nextPage < 0 || totalPages <= 0 || nextPage >= totalPages) {
+  const confirmed = raw.version === 1
+  if (nextPage < 0 || totalPages <= 0 || (confirmed && nextPage >= totalPages) ||
+      (!confirmed && raw.version !== undefined)) {
     return null
   }
   return {
-    nextPage,
+    version: 1,
+    // Legacy cursors advanced before body reads. Replay the list and keep already imported cases.
+    nextPage: confirmed ? nextPage : 0,
     totalPages,
-    scannedEmails: typeof raw.scannedEmails === 'number' && raw.scannedEmails >= 0 ? raw.scannedEmails : 0,
-    skippedForeign: typeof raw.skippedForeign === 'number' && raw.skippedForeign >= 0 ? raw.skippedForeign : 0,
+    scannedEmails: confirmed && typeof raw.scannedEmails === 'number' && raw.scannedEmails >= 0 ? raw.scannedEmails : 0,
+    skippedForeign: confirmed && typeof raw.skippedForeign === 'number' && raw.skippedForeign >= 0 ? raw.skippedForeign : 0,
     startDate: typeof raw.startDate === 'string' ? raw.startDate : '',
     endDate: typeof raw.endDate === 'string' ? raw.endDate : '',
     keyword: typeof raw.keyword === 'string' ? raw.keyword : '',
