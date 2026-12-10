@@ -43,7 +43,9 @@ import {
   geelyDeskScope,
   parseGeelyDeskSnapshot,
   shouldFlushGeelyDesk,
+  shouldFlushGeelyScanProgress,
   type GeelyDeskSnapshot,
+  type GeelyScanCursor,
 } from '../../workflow/geely-proposal-recovery'
 
 const props = withDefaults(
@@ -59,12 +61,23 @@ defineEmits<{
 }>()
 
 const STORAGE_KEY = 'patmail.geelyProposalWorkflow.rawMailText.v1'
+const PARAMS_STORAGE_KEY = 'patmail.geelyProposalWorkflow.params.v1'
 const CONCURRENCY = 6
 const bridge: MessageBridge = createWorkflowBridge('geely-proposal')
 const recovery = createRecoveryClient()
 const { connection } = useWorkspace()
 const { open: writeSwitchOpen } = useWriteSwitch()
 let deskRestoredScope: string | null = null
+let loadedFromLegacyStorage = false
+const activeScanCursor = ref<GeelyScanCursor | null>(null)
+const resumableCursor = computed(() =>
+  !scanningMails.value &&
+  !fetchingMails.value &&
+  activeScanCursor.value &&
+  activeScanCursor.value.nextPage < activeScanCursor.value.totalPages
+    ? activeScanCursor.value
+    : null
+)
 
 const rawMailText = ref('')
 const items = ref<GeelyProposalItem[]>([])
@@ -231,7 +244,7 @@ const scanDone = ref(0)
 const scanTotal = ref(0)
 const scanFoundCount = ref(0)
 
-async function scanDomesticMailsFromExmail(): Promise<void> {
+async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
   if (scanningMails.value || fetchingMails.value || runningPreflight.value || runningCreate.value) return
   errorMessage.value = ''
   statusMessage.value = ''
@@ -239,30 +252,53 @@ async function scanDomesticMailsFromExmail(): Promise<void> {
     errorMessage.value = '请先在浏览器中打开并登录腾讯企业邮箱（https://exmail.qq.com）。'
     return
   }
+  const resumeCursor = resume ? activeScanCursor.value : null
+  if (resumeCursor) {
+    startDate.value = resumeCursor.startDate
+    endDate.value = resumeCursor.endDate
+    if (resumeCursor.keyword) mailKeyword.value = resumeCursor.keyword
+    if (resumeCursor.sender) senderFilter.value = resumeCursor.sender
+  }
   const keyword = mailKeyword.value.trim() || '代理机构确认收到委托'
   const sender = senderFilter.value.trim() || 'geelyip@geely.com'
   const SAFETY_PAGE_CAP = 500
 
+  let scannedEmails = resumeCursor ? resumeCursor.scannedEmails : 0
+  let skippedForeign = resumeCursor ? resumeCursor.skippedForeign : 0
+  let discoveredTotalPages = resumeCursor ? Math.max(1, resumeCursor.totalPages) : 1
+  let startPage = resumeCursor ? resumeCursor.nextPage : 0
+  const byCaseNumber = new Map<string, GeelyExmailCandidate>()
+  if (resumeCursor) {
+    for (const existing of items.value) {
+      if (existing.caseNumber && !byCaseNumber.has(existing.caseNumber)) {
+        byCaseNumber.set(existing.caseNumber, {
+          caseNumber: existing.caseNumber,
+          mailid: '',
+          subject: existing.patentName,
+        })
+      }
+    }
+  } else {
+    tablePage.value = 1
+    items.value = []
+    selectedIds.value = new Set()
+    receipts.value = {}
+    caseNumbersInput.value = ''
+    activeScanCursor.value = null
+  }
+  loadedFromLegacyStorage = false
+
   scanningMails.value = true
   scanStage.value = 'list'
-  scanDone.value = 0
-  scanTotal.value = 1
-  scanFoundCount.value = 0
-  tablePage.value = 1
-  items.value = []
-  selectedIds.value = new Set()
-  receipts.value = {}
-  caseNumbersInput.value = ''
+  scanDone.value = startPage
+  scanTotal.value = discoveredTotalPages
+  scanFoundCount.value = byCaseNumber.size
 
   try {
-    let scannedEmails = 0
-    let skippedForeign = 0
-    let discoveredTotalPages = 1
-    let startPage = 0
-    const byCaseNumber = new Map<string, GeelyExmailCandidate>()
     const okItems: GeelyExmailFetchItem[] = []
     const BODY_BATCH = 6
     let addedSinceLastSave = 0
+    let lastSavedPage = startPage
     let lastDeskSavedAt = Date.now()
 
     while (startPage < SAFETY_PAGE_CAP) {
@@ -300,6 +336,16 @@ async function scanDomesticMailsFromExmail(): Promise<void> {
       startPage += pageCount
       scanDone.value = Math.min(discoveredTotalPages, startPage)
       scanFoundCount.value = byCaseNumber.size
+      activeScanCursor.value = {
+        nextPage: startPage,
+        totalPages: discoveredTotalPages,
+        scannedEmails,
+        skippedForeign,
+        startDate: startDate.value,
+        endDate: endDate.value,
+        keyword,
+        sender,
+      }
 
       if (newCandidates.length > 0) {
         for (let i = 0; i < newCandidates.length; i += BODY_BATCH) {
@@ -329,16 +375,21 @@ async function scanDomesticMailsFromExmail(): Promise<void> {
               : newCases.join('\n')
             syncDefaultSelection()
             addedSinceLastSave += newParsed.length
-            if (shouldFlushGeelyDesk(addedSinceLastSave, lastDeskSavedAt)) {
-              await persistDeskSnapshot()
-              addedSinceLastSave = 0
-              lastDeskSavedAt = Date.now()
-            }
           }
         }
       }
 
-      if (!listRes.hasMore || startPage >= discoveredTotalPages) break
+      if (!listRes.hasMore || startPage >= discoveredTotalPages) {
+        activeScanCursor.value = null
+        break
+      }
+
+      if (shouldFlushGeelyScanProgress(addedSinceLastSave, startPage > lastSavedPage, lastDeskSavedAt)) {
+        await persistDeskSnapshot()
+        addedSinceLastSave = 0
+        lastSavedPage = startPage
+        lastDeskSavedAt = Date.now()
+      }
     }
 
     suppressRawWatch = true
@@ -349,9 +400,9 @@ async function scanDomesticMailsFromExmail(): Promise<void> {
       suppressRawWatch = false
     }
 
-    if (okItems.length > 0) {
+    if (items.value.length > 0) {
       statusMessage.value =
-        `已扫描 ${scannedEmails} 封邮件：提取国内待立案 ${okItems.length} 件，` +
+        `已扫描 ${scannedEmails} 封邮件：提取国内待立案 ${items.value.length} 件，` +
         `已过滤涉外/衍生案 ${skippedForeign} 件。`
       if (isConnected.value) {
         await runPreflightCheck()
@@ -364,7 +415,7 @@ async function scanDomesticMailsFromExmail(): Promise<void> {
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
-    if (items.value.length > 0) {
+    if (items.value.length > 0 || activeScanCursor.value !== null) {
       await persistDeskSnapshot()
     }
     scanningMails.value = false
@@ -412,6 +463,7 @@ async function persistDeskSnapshot(): Promise<void> {
       selectedIds: Array.from(selectedIds.value),
       receipts: receipts.value,
       statusMessage: statusMessage.value,
+      scanCursor: activeScanCursor.value,
     }
     const scope = geelyDeskScope(currentAccount.value)
     await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
@@ -427,9 +479,15 @@ async function restoreDeskSnapshot(): Promise<boolean> {
   try {
     const raw = await recovery.get('workflow-desk', scope)
     const snapshot = parseGeelyDeskSnapshot(raw)
-    if (!snapshot || snapshot.items.length === 0) return false
+    if (!snapshot || (snapshot.items.length === 0 && !snapshot.scanCursor)) return false
     if (scanningMails.value || fetchingMails.value || runningPreflight.value || runningCreate.value) {
       return false
+    }
+    loadedFromLegacyStorage = false
+    try {
+      localStorage.removeItem(STORAGE_KEY)
+    } catch {
+      // ignore
     }
     if (snapshot.startDate) startDate.value = snapshot.startDate
     if (snapshot.endDate) endDate.value = snapshot.endDate
@@ -439,11 +497,18 @@ async function restoreDeskSnapshot(): Promise<boolean> {
     items.value = snapshot.items
     selectedIds.value = new Set(snapshot.selectedIds)
     receipts.value = snapshot.receipts
-    statusMessage.value = snapshot.statusMessage
-      ? snapshot.statusMessage.includes('（已从本地 WAL 恢复缓存）')
-        ? snapshot.statusMessage
-        : `${snapshot.statusMessage}（已从本地 WAL 恢复缓存）`
-      : `已从本地 WAL 恢复 ${snapshot.items.length} 条记录`
+    activeScanCursor.value = snapshot.scanCursor ?? null
+    if (snapshot.scanCursor) {
+      statusMessage.value =
+        `已从本地 WAL 恢复 ${snapshot.items.length} 条记录` +
+        `（上次扫描至第 ${snapshot.scanCursor.nextPage}/${snapshot.scanCursor.totalPages} 页，可点击「继续扫描」续传）`
+    } else {
+      statusMessage.value = snapshot.statusMessage
+        ? snapshot.statusMessage.includes('（已从本地 WAL 恢复缓存）')
+          ? snapshot.statusMessage
+          : `${snapshot.statusMessage}（已从本地 WAL 恢复缓存）`
+        : `已从本地 WAL 恢复 ${snapshot.items.length} 条记录`
+    }
     deskRestoredScope = scope
     return true
   } catch {
@@ -452,8 +517,31 @@ async function restoreDeskSnapshot(): Promise<boolean> {
 }
 
 watch(currentAccount, next => {
-  if (next && items.value.length === 0 && !scanningMails.value && !fetchingMails.value && !runningPreflight.value && !runningCreate.value) {
+  if (
+    next &&
+    (items.value.length === 0 || loadedFromLegacyStorage) &&
+    !scanningMails.value &&
+    !fetchingMails.value &&
+    !runningPreflight.value &&
+    !runningCreate.value
+  ) {
     void restoreDeskSnapshot()
+  }
+})
+
+watch([startDate, endDate, mailKeyword, senderFilter], () => {
+  try {
+    localStorage.setItem(
+      PARAMS_STORAGE_KEY,
+      JSON.stringify({
+        startDate: startDate.value,
+        endDate: endDate.value,
+        mailKeyword: mailKeyword.value,
+        senderFilter: senderFilter.value,
+      }),
+    )
+  } catch {
+    // ignore storage errors
   }
 })
 
@@ -499,11 +587,26 @@ watch(
 )
 
 onMounted(() => {
+  try {
+    const rawParams = localStorage.getItem(PARAMS_STORAGE_KEY)
+    if (rawParams) {
+      const parsed = JSON.parse(rawParams) as Record<string, unknown>
+      if (typeof parsed.startDate === 'string' && parsed.startDate) startDate.value = parsed.startDate
+      if (typeof parsed.endDate === 'string' && parsed.endDate) endDate.value = parsed.endDate
+      if (typeof parsed.mailKeyword === 'string' && parsed.mailKeyword) mailKeyword.value = parsed.mailKeyword
+      if (typeof parsed.senderFilter === 'string' && parsed.senderFilter) senderFilter.value = parsed.senderFilter
+    }
+  } catch {
+    // ignore
+  }
   void restoreDeskSnapshot().then(restored => {
     if (!restored && items.value.length === 0 && !scanningMails.value && !fetchingMails.value) {
       try {
         const saved = localStorage.getItem(STORAGE_KEY)
-        if (saved) rawMailText.value = saved
+        if (saved) {
+          loadedFromLegacyStorage = true
+          rawMailText.value = saved
+        }
       } catch {
         // ignore
       }
@@ -657,6 +760,8 @@ function clearAll(): void {
   errorMessage.value = ''
   statusMessage.value = ''
   tablePage.value = 1
+  activeScanCursor.value = null
+  loadedFromLegacyStorage = false
   try {
     localStorage.removeItem(STORAGE_KEY)
   } catch {
@@ -1079,11 +1184,21 @@ function stopBatchCreate(): void {
             {{ fetchingMails ? '正在抓取企业邮…' : '按文号抓取邮件' }}
           </button>
           <button
+            v-if="resumableCursor"
+            type="button"
+            class="geely-btn ghost"
+            :disabled="fetchingMails || scanningMails || runningPreflight || runningCreate"
+            v-hint="`从上次中断的第 ${resumableCursor.nextPage}/${resumableCursor.totalPages} 页继续扫描并追加入表`"
+            @click="scanDomesticMailsFromExmail(true)"
+          >
+            继续扫描 ({{ resumableCursor.nextPage }}/{{ resumableCursor.totalPages }} 页)
+          </button>
+          <button
             type="button"
             class="solid geely-btn"
             :disabled="fetchingMails || scanningMails || runningCreate"
             v-hint="'自动扫描企业邮近期 JLxxxxxx_代理机构确认收到委托 国内邮件（过滤涉外/PCT/转发）并自动查重'"
-            @click="scanDomesticMailsFromExmail"
+            @click="scanDomesticMailsFromExmail(false)"
           >
             {{ scanningMails ? '正在扫描国内件…' : '一键扫描国内待立案' }}
           </button>

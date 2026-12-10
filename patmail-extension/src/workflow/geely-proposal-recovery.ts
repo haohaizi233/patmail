@@ -6,6 +6,17 @@ import type { GeelyProposalItem } from './geely-proposal'
 export const GEELY_DESK_BATCH_THRESHOLD = 50
 export const GEELY_DESK_MIN_INTERVAL_MS = 8_000
 
+export interface GeelyScanCursor {
+  nextPage: number
+  totalPages: number
+  scannedEmails: number
+  skippedForeign: number
+  startDate: string
+  endDate: string
+  keyword: string
+  sender: string
+}
+
 export interface GeelyDeskSnapshot {
   version: 1
   savedAt: number
@@ -18,6 +29,7 @@ export interface GeelyDeskSnapshot {
   selectedIds: string[]
   receipts: Record<string, GeelyProposalExecutionReceipt>
   statusMessage: string
+  scanCursor?: GeelyScanCursor | null
 }
 
 export function geelyDeskScope(account: { easyOrigin: string; operatorId: string } | null): string {
@@ -37,6 +49,37 @@ export function shouldFlushGeelyDesk(
     addedSinceLastSave >= GEELY_DESK_BATCH_THRESHOLD ||
     (addedSinceLastSave > 0 && now - lastSavedAt >= GEELY_DESK_MIN_INTERVAL_MS)
   )
+}
+
+export function shouldFlushGeelyScanProgress(
+  addedSinceLastSave: number,
+  progressedPages: boolean,
+  lastSavedAt: number,
+  now = Date.now(),
+): boolean {
+  return (
+    shouldFlushGeelyDesk(addedSinceLastSave, lastSavedAt, now) ||
+    (progressedPages && now - lastSavedAt >= GEELY_DESK_MIN_INTERVAL_MS)
+  )
+}
+
+function parseGeelyScanCursor(raw: unknown): GeelyScanCursor | null {
+  if (!isRecord(raw)) return null
+  const nextPage = typeof raw.nextPage === 'number' && Number.isSafeInteger(raw.nextPage) ? raw.nextPage : -1
+  const totalPages = typeof raw.totalPages === 'number' && Number.isSafeInteger(raw.totalPages) ? raw.totalPages : 0
+  if (nextPage < 0 || totalPages <= 0 || nextPage >= totalPages) {
+    return null
+  }
+  return {
+    nextPage,
+    totalPages,
+    scannedEmails: typeof raw.scannedEmails === 'number' && raw.scannedEmails >= 0 ? raw.scannedEmails : 0,
+    skippedForeign: typeof raw.skippedForeign === 'number' && raw.skippedForeign >= 0 ? raw.skippedForeign : 0,
+    startDate: typeof raw.startDate === 'string' ? raw.startDate : '',
+    endDate: typeof raw.endDate === 'string' ? raw.endDate : '',
+    keyword: typeof raw.keyword === 'string' ? raw.keyword : '',
+    sender: typeof raw.sender === 'string' ? raw.sender : '',
+  }
 }
 
 export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
@@ -74,6 +117,8 @@ export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
     }
   }
 
+  const scanCursor = parseGeelyScanCursor(raw.scanCursor)
+
   return {
     version: 1,
     savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
@@ -86,5 +131,6 @@ export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
     selectedIds,
     receipts,
     statusMessage: typeof raw.statusMessage === 'string' ? raw.statusMessage : '',
+    scanCursor,
   }
 }

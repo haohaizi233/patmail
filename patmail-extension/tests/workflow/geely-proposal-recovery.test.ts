@@ -5,6 +5,7 @@ import {
   geelyDeskScope,
   parseGeelyDeskSnapshot,
   shouldFlushGeelyDesk,
+  shouldFlushGeelyScanProgress,
 } from '../../src/workflow/geely-proposal-recovery'
 
 describe('geely-proposal-recovery', () => {
@@ -20,6 +21,43 @@ describe('geely-proposal-recovery', () => {
     expect(shouldFlushGeelyDesk(12, 10_000, 12_000)).toBe(false)
     expect(shouldFlushGeelyDesk(GEELY_DESK_BATCH_THRESHOLD, 10_000, 10_100)).toBe(true)
     expect(shouldFlushGeelyDesk(1, 10_000, 10_000 + GEELY_DESK_MIN_INTERVAL_MS)).toBe(true)
+    expect(shouldFlushGeelyScanProgress(0, true, 10_000, 10_000 + GEELY_DESK_MIN_INTERVAL_MS - 1)).toBe(false)
+    expect(shouldFlushGeelyScanProgress(0, true, 10_000, 10_000 + GEELY_DESK_MIN_INTERVAL_MS)).toBe(true)
+  })
+
+  it('parses resumable scanCursor and drops completed/invalid cursors', () => {
+    const withCursor = parseGeelyDeskSnapshot({
+      version: 1,
+      savedAt: 1733750000000,
+      items: [],
+      scanCursor: {
+        nextPage: 26,
+        totalPages: 213,
+        scannedEmails: 520,
+        skippedForeign: 18,
+        startDate: '2025-12-01',
+        endDate: '2026-12-09',
+        keyword: '代理机构确认收到委托',
+        sender: 'geelyip@geely.com',
+      },
+    })
+    expect(withCursor?.scanCursor).toEqual({
+      nextPage: 26,
+      totalPages: 213,
+      scannedEmails: 520,
+      skippedForeign: 18,
+      startDate: '2025-12-01',
+      endDate: '2026-12-09',
+      keyword: '代理机构确认收到委托',
+      sender: 'geelyip@geely.com',
+    })
+
+    const completedCursor = parseGeelyDeskSnapshot({
+      version: 1,
+      items: [],
+      scanCursor: { nextPage: 213, totalPages: 213 },
+    })
+    expect(completedCursor?.scanCursor).toBeNull()
   })
 
   it('parses valid desk snapshots, rejects forgotten records, and resets checking status', () => {
