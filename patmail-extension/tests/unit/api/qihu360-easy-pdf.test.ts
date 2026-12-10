@@ -1,15 +1,14 @@
-import { BlobReader, BlobWriter, ZipWriter } from '@zip.js/zip.js'
+import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { downloadEasyPdfBytes, isPdfBytes, isZipBytes } from '../../../src/api/qihu360-easy-pdf'
 
 async function buildZipBytes(entries: Record<string, Uint8Array | string>): Promise<Uint8Array> {
-  const writer = new ZipWriter(new BlobWriter('application/zip'))
+  const writer = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false })
   for (const [name, content] of Object.entries(entries)) {
     const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content
-    await writer.add(name, new BlobReader(new Blob([new Uint8Array(bytes).buffer])))
+    await writer.add(name, new Uint8ArrayReader(bytes))
   }
-  const blob = await writer.close()
-  return new Uint8Array(await blob.arrayBuffer())
+  return writer.close()
 }
 
 function mockEasyDownloadFetch(fileBytes: Uint8Array): void {
@@ -26,7 +25,7 @@ function mockEasyDownloadFetch(fileBytes: Uint8Array): void {
       )
     }
     if (url.includes('/AjaxServers/FileHandler.ashx')) {
-      return new Response(new Uint8Array(fileBytes).buffer, { status: 200 })
+      return new Response(Buffer.from(fileBytes), { status: 200 })
     }
     throw new Error(`Unexpected fetch: ${url}`)
   })
