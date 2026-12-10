@@ -71,6 +71,20 @@ function asRecordArray(value: unknown): Array<Record<string, unknown>> {
     : []
 }
 
+function hasPositiveReceipt(value: unknown): boolean {
+  if (value === true) return true
+  const rec = asRecord(value)
+  const hasError = (rec.Error != null && rec.Error !== false && rec.Error !== 0 && rec.Error !== '') ||
+    (rec.error != null && rec.error !== false && rec.error !== 0 && rec.error !== '')
+  if (hasError || rec.success === false || rec.isSuccess === false || rec.Success === false) return false
+  return rec.success === true || rec.isSuccess === true || rec.Success === true
+}
+
+function matchesFullManagerNo(name: unknown, managerNo: string): boolean {
+  const value = asText(name).trim()
+  return value === managerNo || value.startsWith(`${managerNo}_`) || value.startsWith(`${managerNo} `)
+}
+
 function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException && err.name === 'AbortError') ||
     (err instanceof Error && err.message === '已停止执行')
@@ -101,7 +115,8 @@ function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 async function fetchJsonWithRetry(
   path: string,
   init: RequestInit,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  retrySafe = true
 ): Promise<unknown> {
   let lastErr: unknown
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
@@ -138,7 +153,7 @@ async function fetchJsonWithRetry(
       return parsed
     } catch (err) {
       lastErr = timedOut ? new Error(`360 IPMS 请求超时 (${path})`) : err
-      if (attempt >= RETRY_DELAYS_MS.length || isNonRetryableError(lastErr)) {
+      if (!retrySafe || attempt >= RETRY_DELAYS_MS.length || isNonRetryableError(lastErr)) {
         throw lastErr
       }
       await delayWithAbort(RETRY_DELAYS_MS[attempt], signal)
@@ -172,7 +187,8 @@ async function postGetDataList(
 async function postInvoke(
   funcCode: string,
   parms: readonly unknown[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  retrySafe = false
 ): Promise<unknown> {
   return fetchJsonWithRetry(
     '/Common/invoke',
@@ -187,7 +203,8 @@ async function postInvoke(
         parms: JSON.stringify(parms),
       }).toString(),
     },
-    signal
+    signal,
+    retrySafe
   )
 }
 
@@ -205,10 +222,15 @@ async function postSaveData(
       },
       body: new URLSearchParams({ json: JSON.stringify(payload) }).toString(),
     },
-    signal
+    signal,
+    false
   )
-  if (res === false || res === null || res === '') {
-    throw new Error('360 IPMS 保存数据失败（/Common/SaveData 返回空或 false）')
+  const expectedIds = asRecordArray(payload.Data).map(row => asText(row.ID)).filter(Boolean)
+  const returnedIds = Array.isArray(res) ? res.map(asText) : []
+  const matchedIds = expectedIds.length > 0 && expectedIds.length === returnedIds.length &&
+    expectedIds.every(id => returnedIds.includes(id))
+  if (!hasPositiveReceipt(res) && !matchedIds) {
+    throw new Error('360 IPMS 保存数据回执不明确，需核验后再继续')
   }
   return res
 }
@@ -239,10 +261,11 @@ async function postUploadFile(
       method: 'POST',
       body: form,
     },
-    signal
+    signal,
+    false
   )
   const rec = asRecord(res)
-  if (rec.error) {
+  if (!hasPositiveReceipt(rec) || rec.error) {
     throw new Error(asText(rec.msg) || asText(rec.Msg) || '360 PDF 上传失败')
   }
   return rec
@@ -309,10 +332,10 @@ async function fetchPatentMain(managerNo: string, signal?: AbortSignal): Promise
     signal
   )
   const block = asRecord(res.PMPATENTMAIN)
-  const rows = asRecordArray(block.Data)
-  const hit = rows.find(r => asText(r.MANAGERNO).trim() === managerNo) ?? rows[0]
-  if (!hit || !asText(hit.ID)) {
-    throw new Error(`360 IPMS 未找到管理编号为「${managerNo}」的案件`)
+  const matches = asRecordArray(block.Data).filter(row => asText(row.MANAGERNO).trim() === managerNo)
+  const hit = matches[0]
+  if (matches.length !== 1 || !hit || !asText(hit.ID)) {
+    throw new Error(`360 IPMS 未找到管理编号为「${managerNo}」的唯一案件`)
   }
   return hit
 }
@@ -407,10 +430,10 @@ async function executeActionBranch(
   steps.push(`匹配答复类型: ${workClassName} (${workClassId})`)
 
   const [agentRaw, actionIdRaw, actions, formInitRaw] = await Promise.all([
-    postInvoke('1409:000018IKTOMGI0000A02', [caseId, 'NEWESTOFFICECODE,NEWESTTRANSACTOR,COMPOSETYPE,ATTORNEY,ATTORNEYLINK'], signal),
+    postInvoke('1409:000018IKTOMGI0000A02', [caseId, 'NEWESTOFFICECODE,NEWESTTRANSACTOR,COMPOSETYPE,ATTORNEY,ATTORNEYLINK'], signal, true),
     postInvoke('010515:000005LUUO5NH0000A00', [], signal),
     fetchTsActions(appType, inout, false, signal),
-    postInvoke('010515:000005OMRX5WV0000A00', ['000018VCJ3PHS000AA0W', '', '00001BVJYM1WF0000A00', workClassId], signal),
+    postInvoke('010515:000005OMRX5WV0000A00', ['000018VCJ3PHS000AA0W', '', '00001BVJYM1WF0000A00', workClassId], signal, true),
   ])
 
   const agentRow = asRecordArray(asRecord(agentRaw).Data)[0] ?? {}
@@ -486,7 +509,7 @@ async function executeActionBranch(
   steps.push(`已上传官文 PDF (${req.pdfFileName})`)
 
   const attachedRes = asRecord(
-    await postInvoke('010515:000005PL6C70I0000A00', ['', caseId, actionId, workClassId, null, 'notRefrence', 0], signal)
+    await postInvoke('010515:000005PL6C70I0000A00', ['', caseId, actionId, workClassId, null, 'notRefrence', 0], signal, true)
   )
   const attachedRows = asRecordArray(attachedRes.Data)
   const attachedCount = Number(attachedRes.Count ?? attachedRows.length)
@@ -540,9 +563,13 @@ async function executeAcceptanceBranch(
     signal
   )
   const wfRows = asRecordArray(asRecord(wfRes.WFOINS).Data)
-  const activeRow =
-    wfRows.find(r => asText(r.FINSIDNAME).includes(req.managerNo) && r.EDATE == null) ??
-    wfRows.find(r => asText(r.FINSIDNAME).includes(req.managerNo))
+  const acceptanceTaskName = '代理机构上传受理通知书'
+  const matchingRows = wfRows.filter(r =>
+    matchesFullManagerNo(r.FINSIDNAME, req.managerNo) &&
+    r.EDATE == null &&
+    asText(r.TASKIDNAME) === acceptanceTaskName
+  )
+  const activeRow = matchingRows.length === 1 ? matchingRows[0] : undefined
   if (!activeRow || !asText(activeRow.ID)) {
     throw new Error(`360 待我处理 (0603) 未找到「${req.managerNo}」的待办流程`)
   }
@@ -550,22 +577,24 @@ async function executeAcceptanceBranch(
   steps.push(`定位 0603 待办: ${wfOInsId} (${asText(activeRow.TASKIDNAME)})`)
 
   const wfInfo = asRecord(
-    await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal)
+    await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal, true)
   )
   const formId = asText(wfInfo.formId)
   const dataId = asText(wfInfo.dataId)
   const wfFInsId = asText(wfInfo.wfFInsId)
   const currentTaskId = asText(wfInfo.currentTaskId)
-  const taskName = asText(asRecord(wfInfo.currentTask).NAME) || asText(activeRow.TASKIDNAME)
+  const taskName = asText(asRecord(wfInfo.currentTask).NAME)
   const cmds = asRecordArray(wfInfo.currentCmds)
-  const submitCmd = cmds.find(c => asText(c.CMDTYPE) === '2' || asText(c.CMDDIS) === '提交') ?? cmds[0]
+  const submitCmds = cmds.filter(c => asText(c.CMDTYPE) === '2' && asText(c.CMDDIS) === '提交')
+  const submitCmd = submitCmds.length === 1 ? submitCmds[0] : undefined
   const cmdId = asText(submitCmd?.ID)
-  if (!formId || !dataId || !cmdId) {
+  const rowTaskId = asText(activeRow.TASKID) || asText(activeRow.TASKIDID)
+  if (!formId || !dataId || !wfFInsId || !currentTaskId || (rowTaskId && rowTaskId !== currentTaskId) || taskName !== acceptanceTaskName || !cmdId) {
     throw new Error(`0603 流程元数据不完整 (formId=${formId}, dataId=${dataId}, cmdId=${cmdId})`)
   }
 
   const [formInitRaw, accActions] = await Promise.all([
-    postInvoke('010501:000005OMRX5WV0000A00', [formId, dataId, asText(wfInfo.defaultInterface) || null, null], signal),
+    postInvoke('010501:000005OMRX5WV0000A00', [formId, dataId, asText(wfInfo.defaultInterface) || null, null], signal, true),
     fetchTsActions('1,2,3', '01', false, signal),
   ])
   const entity = asRecord(asRecordArray(asRecord(asRecord(formInitRaw).data).Data)[0])
@@ -618,17 +647,17 @@ async function executeAcceptanceBranch(
   const dataJson = JSON.stringify({ TableName: 'PMPATENTMAIN', Data: [entity] })
   const cmdData = JSON.stringify({ ApprovalState: 2, ApprovalComments: '', CmdId: cmdId, InputTime: '' })
   const approveRes = await postInvoke('010501:000005OWWN1ID0000A00', [dataJson, wfOInsId, cmdData, null], signal)
-  if (typeof approveRes === 'string' && /^\{.+\}$/.test(approveRes.trim())) {
+  let approval = approveRes
+  if (typeof approveRes === 'string' && approveRes.trim().startsWith('{')) {
     try {
-      const parsed = asRecord(JSON.parse(approveRes))
-      if (parsed.error === -99 || String(parsed.error) === '2') {
-        throw new Error(asText(parsed.message) || '0603 流程提交校验未通过')
-      }
-    } catch (parseErr) {
-      if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
-        throw parseErr
-      }
+      approval = JSON.parse(approveRes) as unknown
+    } catch {
+      throw new Error('0603 流程审批回执格式无效，保持待核验状态')
     }
+  }
+  if (asText(approval).trim() !== '流程已提交' && !hasPositiveReceipt(approval)) {
+    const receipt = asRecord(approval)
+    throw new Error(asText(receipt.message) || asText(receipt.Msg) || '0603 流程审批回执不明确，保持待核验状态')
   }
   steps.push(`已提交流程审批 (${cmdId})`)
   return { status: 'success', message: '已通过纯接口提交受理通知书流程', steps }
@@ -674,7 +703,7 @@ async function executeGeneralBranch(
   if (trigRes.isTrigger && asText(trigRes.triggerList)) {
     const triggerList = asText(trigRes.triggerList)
     const [entityRes, wfIdRaw] = await Promise.all([
-      postInvoke('1409:000005PZG55D30000A01', [caseId, triggerList], signal),
+      postInvoke('1409:000005PZG55D30000A01', [caseId, triggerList], signal, true),
       postInvoke('1409:00001G74242DK0000A00', [triggerList], signal),
     ])
     runWorkflowId = asText(wfIdRaw)
@@ -725,8 +754,8 @@ async function executeGeneralBranch(
 
   if (runWorkflowId) {
     const wfStartRes = await postInvoke('1409:000005J8ZUHRY0000A27', [runWorkflowId, caseId, null, '', null, null], signal)
-    if (wfStartRes === false) {
-      throw new Error(`上传成功，但启动后续流程失败 (${runWorkflowId})`)
+    if (!hasPositiveReceipt(wfStartRes)) {
+      throw new Error(`启动后续流程回执不明确，保持待核验状态 (${runWorkflowId})`)
     }
     steps.push(`已启动后续流程 (${runWorkflowId})`)
   }

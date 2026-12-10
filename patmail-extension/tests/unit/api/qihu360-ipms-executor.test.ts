@@ -252,7 +252,7 @@ describe('qihu360-ipms-executor pure API', () => {
           return jsonResponse({ formId: 'F1', dataId: 'D1', wfFInsId: 'WF1', currentTaskId: 'T1', currentTask: { NAME: '代理机构上传受理通知书' }, currentCmds: [{ ID: 'CMD1', CMDTYPE: '2', CMDDIS: '提交' }] })
         }
         if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ ID: 'D1', State: 2 }] } })
-        if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(JSON.stringify({ error: -99, message: '请上传受理通知书附件' }))
+        if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(JSON.stringify({ success: true, error: -99, message: '请上传受理通知书附件' }))
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
       throw new Error(`Unexpected fetch: ${url}`)
@@ -355,4 +355,90 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(uploadedName).toBe('P20250252-PA25-办理登记手续通知书.docx')
     expect(uploadedMime).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document')
   })
+  it('does not retry a SaveData request after a transient server failure', async () => {
+    let saves = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '二通答复' }] } })
+        if (bodyStr.includes('TSACTIONLIMIT')) return jsonResponse({ TSACTIONLIMIT: { Data: [{ ID: 'LIM_STD', WORKCLASS: '第三次审查', ISCOMPUTELIMIT: 1 }] } })
+        if (bodyStr.includes('TSACTION')) return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_OA3', ACTIONNAME: '第三次审查意见通知书' }] } })
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
+        if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return jsonResponse({ Count: 1, Data: [{ ACTIONNAME: '第三次审查意见通知书' }] })
+        if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
+      if (url.endsWith('/Common/SaveData')) { saves += 1; return new Response('Gateway timeout', { status: 502 }) }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const res = await execute360TaskInTab(baseReq({ dryRun: false }))
+    expect(res.status).toBe('error')
+    expect(saves).toBe(1)
+  })
+
+  it('does not select an acceptance workflow whose full manager number differs', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList') && bodyStr.includes('WFOINS')) return jsonResponse({ WFOINS: { Data: [{ ID: 'WFO_WRONG', FINSIDNAME: 'P202600990G_测试', TASKIDNAME: '代理机构上传受理通知书', EDATE: null }] } })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const res = await execute360TaskInTab(baseReq({ branch: 'acceptance', managerNo: 'P20260099G' }))
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('未找到')
+  })
+
+  it('rejects neighboring case numbers before executing a non-acceptance branch', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      jsonResponse({
+        PMPATENTMAIN: {
+          Data: [{ ID: 'OTHER', MANAGERNO: 'P202103780', APPTYPE: '1', STATUSCODENAME: '三通答复' }],
+        },
+      })
+    )
+
+    const res = await execute360TaskInTab(baseReq({ dryRun: false }))
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('未找到')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not fall back to a closed acceptance workflow row', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList') && bodyStr.includes('WFOINS')) return jsonResponse({ WFOINS: { Data: [{ ID: 'WFO_CLOSED', FINSIDNAME: 'P20260099G_测试', TASKIDNAME: '代理机构上传受理通知书', EDATE: '2026-12-09' }] } })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const res = await execute360TaskInTab(baseReq({ branch: 'acceptance', managerNo: 'P20260099G' }))
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('未找到')
+  })
+
+  it('keeps acceptance approval pending when RPC receipt is ambiguous', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('WFOINS')) return jsonResponse({ WFOINS: { Data: [{ ID: 'WFO_1', FINSIDNAME: 'P20260099G_测试', TASKIDNAME: '代理机构上传受理通知书', EDATE: null }] } })
+        if (bodyStr.includes('TSACTION')) return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_ACC', ACTIONNAME: '专利申请受理通知书' }] } })
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000005K17DGJR0000A00')) return jsonResponse({ formId: 'F1', dataId: 'D1', wfFInsId: 'WF1', currentTaskId: 'T1', currentTask: { NAME: '代理机构上传受理通知书' }, currentCmds: [{ ID: 'CMD1', CMDTYPE: '2', CMDDIS: '提交' }] })
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ ID: 'D1', State: 2 }] } })
+        if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(null)
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const res = await execute360TaskInTab(baseReq({ branch: 'acceptance', managerNo: 'P20260099G', isDesignCase: true, abstractText: '说明', dryRun: false }))
+    expect(res.status).toBe('error')
+    expect(res.message).toMatch(/回执|确认|pending/i)
+  })
+
 })

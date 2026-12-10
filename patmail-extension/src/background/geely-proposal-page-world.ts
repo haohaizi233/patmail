@@ -515,7 +515,7 @@ export async function runGeelyExmailAutoScanPageWorld(
       let emptyPage = false
       let hitOlderThanStart = false
       for (const pg of pages) {
-        if (!pg.ok) continue
+        if (!pg.ok) throw new Error(`企业邮搜索接口 HTTP ${pg.status}`)
         const doc = parser.parseFromString(pg.html, 'text/html')
         const inputs = Array.from(doc.querySelectorAll<HTMLInputElement>("input[name='mailid']"))
         let pageRows = 0
@@ -749,13 +749,14 @@ export async function runGeelyExmailListBatchPageWorld(
     let scannedEmails = 0
     let skippedForeign = 0
     let emptyPage = false
+    let emptyPageIndex = -1
     let hitOlderThanStart = false
     let totalPages = startPage + count
     let parsedTotal = false
     const candidates: GeelyExmailCandidate[] = []
 
     for (const pg of pages) {
-      if (!pg.ok) continue
+      if (!pg.ok) throw new Error(`企业邮搜索接口 HTTP ${pg.status}`)
       const doc = parser.parseFromString(pg.html, 'text/html')
       if (!parsedTotal) {
         const pageMatch = /(\d+)\s*\/\s*(\d+)\s*页/.exec(doc.body?.textContent ?? '')
@@ -807,11 +808,19 @@ export async function runGeelyExmailListBatchPageWorld(
         }
       }
 
-      if (pageRows === 0) emptyPage = true
+      if (pageRows === 0) {
+        emptyPage = true
+        if (emptyPageIndex < 0) emptyPageIndex = startPage + pages.indexOf(pg)
+      }
       if (hasStartBound && pageRows > 0 && Number.isFinite(minValidTotime) && minValidTotime < startMs) {
         hitOlderThanStart = true
       }
     }
+
+    if (!parsedTotal && !emptyPage) {
+      throw new Error('企业邮响应未提供总页数，且未观察到空页，无法确认扫描是否完整。')
+    }
+    if (!parsedTotal && emptyPage) totalPages = emptyPageIndex + 1
 
     return {
       ok: true,

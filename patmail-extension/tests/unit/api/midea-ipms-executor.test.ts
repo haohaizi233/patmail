@@ -3,6 +3,7 @@ import {
   MIDEA_DOMESTIC_OA_WORK_ID,
   MIDEA_FTYPE_IDS,
   executeMideaSubmitCaseApi,
+  resolveMideaSubmitTask,
 } from '../../../src/api/midea-ipms-executor'
 import type { MideaCaseSubmitPayload } from '../../../src/shared/midea-oa-channel'
 
@@ -50,6 +51,144 @@ function makePayload(overrides: Partial<MideaCaseSubmitPayload> = {}): MideaCase
 describe('midea-ipms-executor', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('resolves only a unique pending domestic OA agency-submit node for the exact case', async () => {
+    const rows = [
+      { ID: 'wrong-node', TASKIDNAME: '申请人确认', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null },
+      { ID: 'wrong-work', TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D1_标题', WORKID: 'foreign-work', EDATE: null },
+      { ID: 'wrong-case', TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D10_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null },
+      { ID: 'completed', TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: 'done' },
+      { ID: 'target', TASKIDNAME: '代理机构递交(Filed by agency)', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null, TASKID: 'task', FINSID: 'workflow' },
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResp({ WFOINS: { Count: rows.length, Total: rows.length, Data: rows } })))
+
+    await expect(resolveMideaSubmitTask('P202503855-D1')).resolves.toMatchObject({ id: 'target', taskId: 'task' })
+  })
+
+  it('returns no task when multiple trustworthy pending agency-submit rows match', async () => {
+    const rows = ['one', 'two'].map(ID => ({
+      ID, TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+    }))
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResp({ WFOINS: { Count: 2, Total: 2, Data: rows } })))
+
+    await expect(resolveMideaSubmitTask('P202503855-D1')).resolves.toBeUndefined()
+  })
+
+  it('does not use the first page when the result set is truncated', async () => {
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      ID: String(i), TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+    }))
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResp({ WFOINS: { Count: 51, Total: 51, Data: rows } })))
+
+    await expect(resolveMideaSubmitTask('P202503855-D1')).resolves.toBeUndefined()
+  })
+
+  it('continues a full page without a count and resolves a unique row on the next page', async () => {
+    let page = 0
+    const firstPage = Array.from({ length: 50 }, (_, i) => ({
+      ID: `unrelated-${i}`, TASKIDNAME: '申请人确认', FINSIDNAME: 'OTHER_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+    }))
+    const secondPage = [{
+      ID: 'target', TASKID: 'task', TASKIDNAME: '代理机构递交', FINSID: 'workflow', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+    }]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResp({ WFOINS: { Data: page++ === 0 ? firstPage : secondPage } })))
+
+    await expect(resolveMideaSubmitTask('P202503855-D1')).resolves.toMatchObject({ id: 'target' })
+    expect(page).toBe(2)
+  })
+
+  it('never falls back to an unrelated command when submit is absent', async () => {
+    let uploads = 0
+    let approvals = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.endsWith('/common/getdataList')) return jsonResp({ WFOINS: { Count: 1, Data: [{
+        ID: 'target', TASKID: 'task', TASKIDNAME: '代理机构递交', FINSID: 'workflow', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+      }] } })
+      if (url.endsWith('/Common/invoke')) {
+        const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+        const code = params.get('funcCode')
+        if (code === '010501:000005K17DGJR0000A00') return jsonResp({
+          formId: 'F', dataId: 'D', wfFInsId: 'workflow', currentTaskId: 'task', currentCmds: [{ ID: 'cancel', CMDTYPE: '2', CMDDIS: '退回' }],
+        })
+        if (code === '010501:000005OWWN1ID0000A00') approvals += 1
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) uploads += 1
+      throw new Error(`Unexpected URL: ${url}`)
+    }))
+
+    const result = await executeMideaSubmitCaseApi(makePayload())
+    expect(result.ok).toBe(false)
+    expect(uploads).toBe(0)
+    if (!result.ok) expect(result.error).toContain('cmdId=')
+    expect(approvals).toBe(0)
+  })
+
+  it('rejects a previously resolved task when a different exact task is now pending', async () => {
+    const fetchMock = vi.fn(async () => jsonResp({ WFOINS: { Count: 1, Data: [{
+      ID: 'new-task', TASKID: 'new-node', TASKIDNAME: '代理机构递交', FINSID: 'new-workflow', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+    }] } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const beforeWrite = vi.fn(async () => {})
+
+    const result = await executeMideaSubmitCaseApi(makePayload(), undefined, {
+      task: { id: 'old-task', taskId: 'old-node', workflowInstanceId: 'old-workflow', name: '代理机构递交' },
+      beforeWrite,
+    })
+    expect(result.ok).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(beforeWrite).not.toHaveBeenCalled()
+  })
+
+  it('rejects ambiguous explicit submit commands before uploading', async () => {
+    let uploads = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.endsWith('/common/getdataList')) return jsonResp({ WFOINS: { Count: 1, Data: [{
+        ID: 'target', TASKID: 'task', TASKIDNAME: '代理机构递交', FINSID: 'workflow', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+      }] } })
+      if (url.endsWith('/Common/invoke')) {
+        const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+        if (params.get('funcCode') === '010501:000005K17DGJR0000A00') return jsonResp({
+          formId: 'F', dataId: 'D', wfFInsId: 'workflow', currentTaskId: 'task', currentCmds: [
+            { ID: 'submit-a', CMDTYPE: '2', CMDDIS: '提交' },
+            { ID: 'submit-b', CMDTYPE: '2', CMDDIS: '提交' },
+          ],
+        })
+        if (params.get('funcCode') === '010501:000005OMRX5WV0000A00') return jsonResp({
+          data: { TableName: 'PDACTION', Data: [{ ID: 'D', PATENTID: 'P', WORKCLASSNAME: '一通' }] },
+        })
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) uploads += 1
+      throw new Error(`Unexpected URL: ${url}`)
+    }))
+
+    const result = await executeMideaSubmitCaseApi(makePayload())
+    expect(result.ok).toBe(false)
+    expect(uploads).toBe(0)
+  })
+
+  it('rejects metadata for a different workflow instance before uploading', async () => {
+    let uploads = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.endsWith('/common/getdataList')) return jsonResp({ WFOINS: { Count: 1, Data: [{
+        ID: 'target', TASKID: 'task', TASKIDNAME: '代理机构递交', FINSID: 'workflow', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+      }] } })
+      if (url.endsWith('/Common/invoke')) {
+        const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+        if (params.get('funcCode') === '010501:000005K17DGJR0000A00') return jsonResp({
+          formId: 'F', dataId: 'D', wfFInsId: 'other-workflow', currentTaskId: 'task', currentCmds: [{ ID: 'submit', CMDTYPE: '2', CMDDIS: '提交' }],
+        })
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) uploads += 1
+      throw new Error(`Unexpected URL: ${url}`)
+    }))
+
+    const result = await executeMideaSubmitCaseApi(makePayload())
+    expect(result.ok).toBe(false)
+    expect(uploads).toBe(0)
   })
 
   it.each(['success', 'upload response lost', 'approval response lost', 'ambiguous approval', 'confirmed next step'] as const)('handles the IPMS submission sequence when %s', async outcome => {
@@ -232,7 +371,8 @@ describe('midea-ipms-executor', () => {
                 {
                   ID: 'WF-1',
                   TASKIDNAME: '代理机构递交(Filed by agency)',
-                  FINSID: 'F1',
+                  FINSID: 'WF',
+                  TASKID: 'T',
                   FINSIDNAME: 'P202503855-D1_空调的导风板',
                   WORKID: MIDEA_DOMESTIC_OA_WORK_ID,
                   EDATE: null,

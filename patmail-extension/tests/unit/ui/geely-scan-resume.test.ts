@@ -60,3 +60,32 @@ it('reopens the same page batch after a partial body failure and appends only un
     app.unmount()
   }
 })
+
+it('persists the first page cursor before a failed list batch so it can be retried', async () => {
+  vi.mocked(listGeelyExmailDomesticBatch).mockClear()
+  recovery.put.mockClear()
+  const list = vi.mocked(listGeelyExmailDomesticBatch)
+    .mockResolvedValueOnce({ ok: false, error: 'HTTP 404' })
+    .mockResolvedValueOnce({
+      ok: true, candidates: [], totalPages: 1, hasMore: false, scannedEmails: 0, skippedForeign: 0,
+    })
+  const root = document.createElement('div')
+  const app = createApp(GeelyProposalWorkflowPage)
+  app.directive('hint', {})
+  app.mount(root)
+  const findButton = (name: string) => Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+  try {
+    await settle()
+    findButton('一键扫描国内待立案')?.click()
+    await settle()
+    expect(root.textContent).toContain('HTTP 404')
+    expect(recovery.put.mock.lastCall?.[2].scanCursor).toMatchObject({ nextPage: 0, totalPages: 1 })
+
+    findButton('继续扫描')?.click()
+    await settle()
+    expect(list.mock.calls.map(([query]) => query.startPage)).toEqual([0, 0])
+    expect(findButton('继续扫描')).toBeUndefined()
+  } finally {
+    app.unmount()
+  }
+})

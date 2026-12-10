@@ -302,6 +302,20 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
     let lastDeskSavedAt = Date.now()
 
     while (startPage < SAFETY_PAGE_CAP) {
+      if (activeScanCursor.value === null) {
+        activeScanCursor.value = {
+          version: 1,
+          nextPage: startPage,
+          totalPages: discoveredTotalPages,
+          scannedEmails,
+          skippedForeign,
+          startDate: startDate.value,
+          endDate: endDate.value,
+          keyword,
+          sender,
+        }
+        await persistDeskSnapshot()
+      }
       const pageCount = startPage === 0 ? 2 : 4
       const listRes = await listGeelyExmailDomesticBatch({
         tabId: selectedExmailTabId.value,

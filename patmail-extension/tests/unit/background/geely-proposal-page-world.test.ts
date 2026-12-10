@@ -595,4 +595,42 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     expect(listRes.totalPages).toBe(7)
     expect(listRes.hasMore).toBe(true)
   })
+
+  it('fails a list batch closed when any page in the batch fails', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=mixed-sid')
+    const pageHtml = '<div>1/3 页</div><table><tr><td><input name="mailid" value="M1" fa="geelyip@geely.com"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr></table>'
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+      urlText(input).includes('page=1')
+        ? new Response('unavailable', { status: 404 })
+        : new Response(pageHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+    )
+
+    const reply = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 3)
+    expect(reply.ok).toBe(false)
+    if (!reply.ok) expect(reply.error).toContain('HTTP 404')
+  })
+
+  it('fails an auto-scan batch closed when a later page fails', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=mixed-scan-sid')
+    const pageHtml = '<table><tr><td><input name="mailid" value="M1" fa="geelyip@geely.com"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr></table>'
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+      urlText(input).includes('page=1')
+        ? new Response('unavailable', { status: 503 })
+        : new Response(pageHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+    )
+
+    const reply = await runGeelyExmailAutoScanPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 2)
+    expect(reply.ok).toBe(false)
+    if (!reply.ok) expect(reply.error).toContain('503')
+  })
+
+  it('does not infer the end of pagination when total pages are absent and no empty page was observed', async () => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=unknown-pages-sid')
+    const nonEmptyPage = '<table><tr><td><input name="mailid" value="M1" fa="geelyip@geely.com"></td><td class="gt"><u>JL267361_代理机构确认收到委托</u></td></tr></table>'
+    globalThis.fetch = vi.fn(async () => new Response(nonEmptyPage, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
+
+    const reply = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 1)
+    expect(reply.ok).toBe(false)
+    if (!reply.ok) expect(reply.error).toContain('未提供总页数')
+  })
 })

@@ -16,6 +16,8 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 - [WIPO eHague：HTTP、JSF、上传与扩展 RPC 契约](external-platforms/hague.md)
 - [海牙技术算法：材料解析、并发隔离、检查点与有界容灾](../patmail-extension/docs/mechanisms/海牙接口链与容灾算法.md)
 - [360 知识产权管理系统（IPMS）：页面路由、答复与附件上传](external-platforms/360-ipms.md)
+- [美的 IPMS：OA 待办、附件上传、审批与回执](external-platforms/midea-ipms.md)
+- [腾讯企业邮：吉利委案列表与正文读取](external-platforms/exmail-geely.md)
 
 扩展与客户端协议见[桌面 Native Messaging 桥接](../patmail-desktop-manager/docs/bridge.md)。
 

@@ -209,7 +209,12 @@ function matchesMideaCaseName(finsidName: string, caseNumber: string): boolean {
   const name = finsidName.trim().toUpperCase()
   const target = caseNumber.trim().toUpperCase()
   if (!name || !target) return false
-  return name === target || name.startsWith(`${target}_`) || name.startsWith(`${target} `)
+  return name === target || (name.startsWith(target) && /^[ _（(]/.test(name.slice(target.length)))
+}
+
+function isAgencySubmitNode(value: unknown): boolean {
+  const name = asText(value).trim()
+  return /^代理机构递交(?:\s*\(Filed by agency\))?$/i.test(name)
 }
 
 function pickPendingSubmitRow(
@@ -217,17 +222,13 @@ function pickPendingSubmitRow(
   caseNumber: string
 ): Record<string, unknown> | undefined {
   const pending = rows.filter(r => r.EDATE == null || asText(r.EDATE).trim() === '')
-  const pool = pending.filter(r => matchesMideaCaseName(asText(r.FINSIDNAME), caseNumber))
-  if (pool.length === 0) return undefined
-
-  return (
-    pool.find(
-      r => asText(r.WORKID) === MIDEA_DOMESTIC_OA_WORK_ID && asText(r.TASKIDNAME).includes('递交')
-    ) ??
-    pool.find(r => asText(r.TASKIDNAME).includes('递交')) ??
-    pool.find(r => asText(r.WORKID) === MIDEA_DOMESTIC_OA_WORK_ID) ??
-    pool[0]
+  const pool = pending.filter(r =>
+    matchesMideaCaseName(asText(r.FINSIDNAME), caseNumber) &&
+    asText(r.WORKID).trim() === MIDEA_DOMESTIC_OA_WORK_ID &&
+    isAgencySubmitNode(r.TASKIDNAME) &&
+    Boolean(asText(r.ID).trim())
   )
+  return pool.length === 1 ? pool[0] : undefined
 }
 
 export interface MideaPendingSubmitTask {
@@ -241,29 +242,56 @@ async function readMideaWorkflowRows(
   caseNumber: string,
   signal?: AbortSignal
 ): Promise<Array<Record<string, unknown>>> {
-  const wfRes = await postGetDataList(
-    [
-      {
-        TableName: 'WFOINS',
-        PageIndex: 1,
-        PageSize: 50,
-        QueryType: '2',
-        ServerId: MIDEA_WFOINS_SERVER_ID,
-        Parms: '["",""]',
-        Mode: 1,
-        TableFilter: {
-          And: true,
-          Not: false,
-          OperateMode: '3',
-          ChildFilters: [
-            { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
-          ],
+  const pageSize = 50
+  const allRows: Array<Record<string, unknown>> = []
+  const seenIds = new Set<string>()
+  let expectedCount: number | undefined
+  for (let pageIndex = 1; pageIndex <= 20; pageIndex += 1) {
+    const wfRes = await postGetDataList(
+      [
+        {
+          TableName: 'WFOINS',
+          PageIndex: pageIndex,
+          PageSize: pageSize,
+          QueryType: '2',
+          ServerId: MIDEA_WFOINS_SERVER_ID,
+          Parms: '["",""]',
+          Mode: 1,
+          TableFilter: {
+            And: true,
+            Not: false,
+            OperateMode: '3',
+            ChildFilters: [
+              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
+            ],
+          },
         },
-      },
-    ],
-    signal
-  )
-  return asRecordArray(asRecord(wfRes.WFOINS).Data)
+      ],
+      signal
+    )
+    const block = asRecord(wfRes.WFOINS)
+    const pageRows = asRecordArray(block.Data)
+    const countValue = Number(block.Total ?? block.Count ?? Number.NaN)
+    if (Number.isInteger(countValue) && countValue >= 0) {
+      if (expectedCount !== undefined && expectedCount !== countValue) return []
+      expectedCount = countValue
+    }
+    if (pageRows.length > pageSize) return []
+    for (const row of pageRows) {
+      const id = asText(row.ID).trim()
+      if (!id) continue
+      if (seenIds.has(id)) return []
+      seenIds.add(id)
+    }
+    allRows.push(...pageRows)
+    if (expectedCount !== undefined) {
+      if (allRows.length === expectedCount) return allRows
+      if (allRows.length > expectedCount || pageRows.length < pageSize) return []
+    } else {
+      if (pageRows.length < pageSize) return allRows
+    }
+  }
+  return []
 }
 
 /** Resolve the IPMS task before reserving its WAL entry. */
@@ -312,9 +340,20 @@ export async function executeMideaSubmitCaseApi(
   })
 
   try {
-    const task = execution?.task ?? await resolveMideaSubmitTask(caseNumber, signal)
+    const task = await resolveMideaSubmitTask(caseNumber, signal)
     if (!task) {
       return fail(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`, payload.appNo)
+    }
+    if (
+      execution &&
+      (execution.task.id !== task.id ||
+        (execution.task.taskId && execution.task.taskId !== task.taskId) ||
+        (execution.task.workflowInstanceId && execution.task.workflowInstanceId !== task.workflowInstanceId))
+    ) {
+      return fail('美的 IPMS 待办节点已变化或不匹配，请刷新后重新选择。', payload.appNo)
+    }
+    if (!task.taskId || !task.workflowInstanceId) {
+      return fail('美的 IPMS 待办节点缺少稳定的任务标识，请刷新后重新选择。', payload.appNo)
     }
     const { id: wfOInsId, name: rowTaskName } = task
     steps.push({ name: '定位待办流程', ok: true, detail: `${wfOInsId} (${rowTaskName})` })
@@ -325,16 +364,24 @@ export async function executeMideaSubmitCaseApi(
     )
     const formId = asText(wfInfo.formId)
     const dataId = asText(wfInfo.dataId)
-    const wfFInsId = asText(wfInfo.wfFInsId) || task.workflowInstanceId
-    const currentTaskId = asText(wfInfo.currentTaskId) || task.taskId
-    if (task.taskId && currentTaskId !== task.taskId) {
+    const wfFInsId = asText(wfInfo.wfFInsId)
+    const currentTaskId = asText(wfInfo.currentTaskId)
+    if (currentTaskId !== task.taskId || wfFInsId !== task.workflowInstanceId) {
       return fail('美的 IPMS 待办节点已变化，请刷新后重新选择。', payload.appNo)
     }
     const defaultInterface = asText(wfInfo.defaultInterface) || null
     const taskName = asText(asRecord(wfInfo.currentTask).NAME) || asText(wfInfo.currentTaskName) || rowTaskName
+    if (!isAgencySubmitNode(taskName)) {
+      return fail('美的 IPMS 待办已离开代理机构递交节点，请刷新后重新选择。', payload.appNo)
+    }
     const cmds = asRecordArray(wfInfo.currentCmds)
-    const submitCmd = cmds.find(c => asText(c.CMDTYPE) === '2' || asText(c.CMDDIS) === '提交') ?? cmds[0]
-    const cmdId = asText(submitCmd?.ID)
+    const submitCmds = cmds.filter(c => {
+      const type = asText(c.CMDTYPE).trim()
+      const name = asText(c.CMDDIS).trim()
+      return (type === '2' && (!name || name === '提交')) || (!type && name === '提交')
+    })
+    const submitIds = [...new Set(submitCmds.map(c => asText(c.ID).trim()).filter(Boolean))]
+    const cmdId = submitIds.length === 1 ? submitIds[0] : undefined
     if (!formId || !dataId || !cmdId) {
       return fail(`美的 010501 流程元数据不完整 (formId=${formId}, dataId=${dataId}, cmdId=${cmdId})`, payload.appNo)
     }

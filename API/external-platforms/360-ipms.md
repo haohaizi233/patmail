@@ -1,24 +1,15 @@
 # 360 知识产权管理系统（IPMS）：页面路由、答复与附件上传
 
 服务地址：`https://11.139.66.114:8080/`  
-运行环境：360 企业安全浏览器（ZTNA 零信任直连，需绕过本地代理）  
+运行环境：已获授权并登录 360 IPMS 的浏览器会话
 技术栈：LinkNet ASP.NET MVC + jQuery + jqGrid + FineUploader (`qqfile`) + zTree  
 核对方式：2026-12-08 原生 CDP WebSocket (`127.0.0.1:9223`) 只读探测页面源码与接口契约。
 
 ---
 
-## 1. 直连与 CDP 调试启动约定
+## 1. 会话与证据来源
 
-因本地 `127.0.0.1:7890` 代理会干扰 ZTNA 内网访问，调试 360 IPMS 时需在 360 企业安全浏览器中显式绕过代理：
-
-```powershell
-taskkill /f /im 360ent.exe
-Start-Process "D:\APP\360ent\Application\360ent.exe" -ArgumentList `
-  "--remote-debugging-port=9223", `
-  "--no-proxy-server", `
-  "--ignore-certificate-errors", `
-  "https://11.139.66.114:8080/"
-```
+工作台通过既有 IPMS 会话调用接口。「检测 360 会话」向 `/common/getdataList` 读取一条国内专利记录的列表摘要。下文保留历史页面路由，另以当前执行器与离线模拟测试补齐运行期调用。[会话检查](../../patmail-extension/src/api/qihu360-ipms-client.ts) · [执行器](../../patmail-extension/src/api/qihu360-ipms-executor.ts) · [离线测试](../../patmail-extension/tests/unit/api/qihu360-ipms-executor.test.ts)
 
 ---
 
@@ -113,3 +104,22 @@ Content-Type: multipart/form-data
 | `1409:000005J8ZUHRY0000A27` | 启动后续流程 | `[runWorkflowId, caseId, null, "", null, null]` |
 | `010501:000005K17DGJR0000A00` | 读取 `0603` 待办流程办理元数据 | `[JSON.stringify({ wfOInsId, mode: 3 })]` |
 | `010501:000005OWWN1ID0000A00` | 提交 `0603` 流程审批 | `[dataJson, wfOInsId, cmdDataJson, null]` |
+
+## 6. 扩展执行器补充契约
+
+以下条目来自当前代码。接口成功响应的完整字段和服务端重复处理语义尚无现场证据。
+
+| 入口或 `funcCode` | 当前入参与回执用途 |
+| --- | --- |
+| `POST /common/getdataList` 的 `TSACTIONLIMIT` | `filters` 为 JSON 数组。答复阶段按流向、申请类型、有效状态和 `WORKCLASS` 查期限及处理事项配置 |
+| `POST /common/getdataList` 的 `TSACTION` | 读取 `TSACTION.Data`，用于通知书及附件类型匹配。普通官文查询包含 `NORMALFILE` 条件 |
+| `POST /common/getdataList` 的 `WFOINS` | 受理阶段以 `FINSID.NAME` 查询第一页，读取 `Data` 中的待办 ID、文号、节点名和 `EDATE` |
+| `010515:000005PL6C70I0000A00` | 答复附件上传后回读绑定，`parms=["", caseId, actionId, workClassId, null, "notRefrence", 0]`。执行器读取 `Count` 或 `Data.length`，以及 `Data[].ACTIONNAME` |
+| `010515:000005PZ6CZG50000A00` | 答复条目的触发判断，`[actionId, appType, countryCode, fileNamesList]`。收到对象时当前执行器设置 `ISALREADYTRIGGER=1` |
+| `010501:000005OMRX5WV0000A00` | 受理表单读取，`[formId, dataId, defaultInterface 或 null, null]`。从 `data.Data[0]` 取得目标实体 |
+| `POST /Common/SaveData` | 表单字段 `json` 是 `{TableName, Data}` 的 JSON 字符串。答复保存 `PDACTION`，普通官文按触发配置保存 `PMPATENTMAIN`。执行器要求明确成功回执或返回本次保存实体 ID |
+| `1409:00001AQRY3FFI0000A00` | 普通官文分支在已有经办人时尝试通知，`[mailMsg, mailAdd, transactor, caseId]`。通知错误仅出现在步骤记录中，官文上传结果单独记录 |
+
+受理流程只接受一条未结束的「代理机构上传受理通知书」待办。待办名称须以完整客户文号匹配相同案号边界，流程元数据须返回当前节点、实例以及唯一提交命令。缺少匹配、命中多条或节点变化时停止。
+
+批量转文由后台 `WorkflowWal` 先记录意图，作用域包括 IPMS 站点、EASY 操作人和稳定文件标识。仅确认无副作用的查询可重试。上传、保存、审批、启动流程和通知各发送一次。受理审批以布尔 `true`、明确且无错误冲突的成功标志或文本「流程已提交」为成功回执。网络断开、回执为空、显式失败或返回未知结构时保留待核验状态。[360 转文](../54-360转文自动化.md)
