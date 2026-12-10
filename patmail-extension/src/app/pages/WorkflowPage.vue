@@ -174,8 +174,9 @@ watch(screen, next => {
   if (next === 'mideaOaFeedback') mideaOaFeedbackMounted.value = true
 }, { immediate: true })
 const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
-const oceanMode = computed(() => oceanModeForScreen(screen.value))
-const oceanVisible = computed(() => oceanMode.value !== 'workbench')
+const deskRestored = ref(false)
+const oceanMode = computed(() => deskRestored.value ? oceanModeForScreen(screen.value) : 'workbench')
+const oceanVisible = computed(() => deskRestored.value && oceanMode.value !== 'workbench')
 const catalog = ref<WorkflowCatalog>(defaultWorkflowCatalog())
 const registry = computed(() => buildWorkflowRegistry(catalog.value.workflows))
 const draft = ref<WorkflowDefinition | null>(null)
@@ -494,36 +495,44 @@ function replaceDraft(next: WorkflowDefinition | null, markDirty: boolean): void
 }
 
 onMounted(async () => {
-  catalog.value = await loadWorkflowCatalog()
-  const restored = sanitizeWorkflowDeskState<WorkflowDefinition>(await recovery.get('workflow-desk', recoveryScope).catch(() => null), validDraft)
-  if (restored) {
-    mergeFromDesk(restored)
-    screen.value = restored.screen
-    hagueView.value = restored.hagueView
-    jihuaView.value = restored.jihuaView
-    billingView.value = restored.billingView
-    pctNoticeView.value = restored.pctNoticeView ?? 'use'
-    feeReduceView.value = restored.feeReduceView ?? 'use'
-    mismatchCheckView.value = restored.mismatchCheckView ?? 'use'
-    geelyProposalView.value = restored.geelyProposalView ?? 'use'
-    cmbTransferView.value = restored.cmbTransferView ?? 'use'
-    qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
-    mideaOaFeedbackView.value = restored.mideaOaFeedbackView ?? 'use'
-    replaceDraft(restored.draft, restored.dirty)
-    flowView.value = restored.draft
-      ? resolveWorkflowView({
-          workflowId: restored.draft.id,
-          requested: restored.flowView,
-          remembered: rememberedViews.value,
-          available: availableFlowViews(restored.draft),
-          fallback: 'steps'
-        })
-      : 'steps'
-    selectedId.value = restored.selectedId
-    picked.value = restored.picked
-    newName.value = restored.newName
+  try {
+    const [loadedCatalog, rawDesk] = await Promise.all([
+      loadWorkflowCatalog(),
+      recovery.get('workflow-desk', recoveryScope).catch(() => null),
+    ])
+    catalog.value = loadedCatalog
+    const restored = sanitizeWorkflowDeskState<WorkflowDefinition>(rawDesk, validDraft)
+    if (restored) {
+      mergeFromDesk(restored)
+      screen.value = restored.screen
+      hagueView.value = restored.hagueView
+      jihuaView.value = restored.jihuaView
+      billingView.value = restored.billingView
+      pctNoticeView.value = restored.pctNoticeView ?? 'use'
+      feeReduceView.value = restored.feeReduceView ?? 'use'
+      mismatchCheckView.value = restored.mismatchCheckView ?? 'use'
+      geelyProposalView.value = restored.geelyProposalView ?? 'use'
+      cmbTransferView.value = restored.cmbTransferView ?? 'use'
+      qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
+      mideaOaFeedbackView.value = restored.mideaOaFeedbackView ?? 'use'
+      replaceDraft(restored.draft, restored.dirty)
+      flowView.value = restored.draft
+        ? resolveWorkflowView({
+            workflowId: restored.draft.id,
+            requested: restored.flowView,
+            remembered: rememberedViews.value,
+            available: availableFlowViews(restored.draft),
+            fallback: 'steps'
+          })
+        : 'steps'
+      selectedId.value = restored.selectedId
+      picked.value = restored.picked
+      newName.value = restored.newName
+    }
+  } finally {
+    hydrated = true
+    deskRestored.value = true
   }
-  hydrated = true
 })
 
 watch([screen, flowView, workspaceReady], ([nextScreen, nextView, ready]) => {
@@ -931,7 +940,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
 </script>
 
 <template>
-  <div class="workflow-page-root" :data-ocean-mode="oceanMode">
+  <div v-show="deskRestored" class="workflow-page-root" :data-ocean-mode="oceanMode">
   <div
     class="workflow-main"
     :class="{ 'is-hidden-pane': mainScreenHidden }"
@@ -987,7 +996,9 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :active="screen === 'flow'"
       v-model:view="flowView"
       :title="draft.label"
+      :description="draft.summary"
       :guide="flowGuideFor(draft)"
+      :art="bg('让重复工作变简单.png')"
       :show-steps="true"
       :show-guide="Boolean(flowGuideFor(draft))"
       :show-use="canUseFlow(draft)"
@@ -996,18 +1007,21 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       @back="backToSea"
     >
       <template #header>
-        <header class="page-head flow-head">
+        <PageHead v-if="locked" :title="draft.label" :desc="draft.summary" :art="bg('让重复工作变简单.png')">
+          <button type="button" class="workflow-back-btn" @click="backToSea">回到工作流</button>
+        </PageHead>
+        <header v-else class="page-head flow-head">
           <Bunny />
           <div class="flow-head-fields">
             <button type="button" class="workflow-back-btn" @click="backToSea">回到工作流</button>
             <label>名字
-              <input v-model="draft.label" type="text" maxlength="40" :disabled="locked" />
+              <input v-model="draft.label" type="text" maxlength="40" />
             </label>
             <label>这句话怎么介绍
-              <input v-model="draft.summary" type="text" maxlength="400" :disabled="locked" />
+              <input v-model="draft.summary" type="text" maxlength="400" />
             </label>
           </div>
-          <WorkflowMetadataFields v-if="!locked" :categories="WORKFLOW_CATEGORIES" v-model:category="metadataCategory"
+          <WorkflowMetadataFields :categories="WORKFLOW_CATEGORIES" v-model:category="metadataCategory"
             :customers="metadataCustomers" :aliases="metadataAliases"
             @update:customers="value => { metadataCustomers = value; updateDraftMetadata({ customerNames: workflowMetadataList(value) }) }"
             @update:aliases="value => { metadataAliases = value; updateDraftMetadata({ aliases: workflowMetadataList(value) }) }" />
