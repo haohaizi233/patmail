@@ -1,9 +1,15 @@
-> 本文不是现行产品说明。插件现在怎么工作，见 [../../../README.md](../../../README.md)。使用范围见 [../../../LICENSE](../../../LICENSE)。
+# EASY 接口运行层
 
-# EASY API Runtime（Phase 2.1）
+`transport.ts` 的 `ROUTES` 记录扩展已接入的 EASY Handler 与 Call。`client.ts` 处理会话校验、参数构造与业务回执。`config.ts` 定义受信任的 EASY 站点，内置字典配置按站点使用。各功能通过已绑定的 EASY 标签页复用当前登录会话。[EASY 接口索引](../../../API/README.md)
 
-这里只实现两个只读操作：`Login.ashx/GetUserModel` 和 `CaseInfo.ashx/GetSearchFiles`。`client.ts` 管理会话门控和取消；`transport.ts` 固定 Origin、Handler、Call、POST 与 form-urlencoded；`file-search-params.ts` 把简化查询转换为已记录的 117 项参数（实际提交 116 项，省略旧前端 `_doneCallback`）；`file-search-normalizer.ts` 把已校验的响应转换为浮窗业务模型。
+`lookup_api` 从接口文档查找契约。`call_easy` 仅接受 `documented-call.ts` 中明确允许的 Handler 与 Call 组合。新增通用调用前，确认该端点无业务副作用，并维护对应组合的授权和测试。[通用调用授权](documented-call.ts)
 
-请求由 Content Script 在 EASY 同源页面发起，`credentials: 'same-origin'` 复用浏览器会话。模块不读取 Cookie，也不提供任意 URL/Call 的请求接口。当前租户配置见 `config.ts`，现场变化须在此处核实；不得把内置 ID 当作所有租户的通用值。
+| 领域 | 契约 |
+| --- | --- |
+| 会话探测和辅助读接口 | [会话与辅助接口](../../../API/46-会话与辅助接口.md) |
+| 文件与期限查询 | [文件查询](../../../API/04-文件查询.md)、[期限监控](../../../API/09-期限监控.md) |
+| 文件取件和命名 | [文件操作](../../../API/06-文件操作.md) |
+| 草稿、发文和审批 | [发文与邮件](../../../API/07-发文与邮件.md)、[流程审批](../../../API/08-流程审批.md) |
+| 费用、专利清单与导出 | [费用查询](../../../API/44-费用查询.md)、[清单导出与模板](../../../API/45-清单导出与模板.md)、[专利查询与导出](../../../API/50-专利查询与导出.md) |
 
-`GetUserModel` 的现场响应里 `Result` 可以为 false，登录判断以 `IsLogin` 和 `Status` 为准。摘要只保留已确认的显示名和用户 ID。协议见 `docs/phase2-1-api-contract.md`。
+后台在写入前核对选定站点、登录人和写开关，并按业务入口保存待核验记录。HTTP 成功后的业务判定依各专题描述及实现为准。Phase 2.1 原始会话及文件查询说明保留在[阶段契约](../../docs/phase2-1-api-contract.md)。

@@ -22,6 +22,15 @@ describe('documented call', () => {
     expect(summarizeEasyPayload({ TableRows: null })).not.toContain('cookie')
   })
 
+  it('requires the audited Handler and Call pair independently of the document index', () => {
+    expect(documentedCallAllowed('AgencyAction.ashx', 'GetCaseInfo').ok).toBe(true)
+    expect(documentedCallAllowed('CaseInfo.ashx', 'GetCaseInfo').ok).toBe(true)
+    expect(documentedCallAllowed('Mail.ashx', 'GetCaseInfo').ok).toBe(false)
+    expect(documentedCallAllowed('Common.ashx', 'AddUserReadLog').ok).toBe(false)
+    expect(documentedCallAllowed('FilingApiAction.ashx', 'GetTzsList').ok).toBe(false)
+    expect(documentedCallAllowed('BaseInfo.ashx', 'GetDownloadList').ok).toBe(false)
+  })
+
   it('forwards a read call and does not forward a write', async () => {
     const sent: unknown[] = []
     const ctx = {

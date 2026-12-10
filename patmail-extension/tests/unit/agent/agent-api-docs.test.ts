@@ -15,6 +15,7 @@ describe('api docs', () => {
   it('loads every API markdown and can find a known call', () => {
     const files = apiDocFiles()
     expect(files).toContain('00-通用约定.md')
+    expect(files).toContain('55-历史页面接口.md')
     expect(files).toContain('README.md')
     expect(files.length).toBeGreaterThanOrEqual(42)
     const hit = searchApiDocs('GetSearchFiles')
@@ -24,8 +25,9 @@ describe('api docs', () => {
 
   it('counts interfaces from the index instead of counting markdown files', () => {
     const brief = apiCatalogBrief()
-    expect(brief).toContain('一共 472 个接口')
-    expect(brief).toContain('CaseInfo.ashx 93')
+    expect(brief).toContain('一共 582 个接口')
+    expect(brief).toContain('CaseInfo.ashx 99')
+    expect(brief).toContain('三个数一致')
     expect(brief).toContain('不是文档篇数')
     expect(searchApiDocs('一共有多少接口')).toBe(brief)
     expect(searchApiDocs('一共有多少接口')).not.toContain('00-通用约定.md')

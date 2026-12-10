@@ -17,9 +17,13 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 - [海牙技术算法：材料解析、并发隔离、检查点与有界容灾](../patmail-extension/docs/mechanisms/海牙接口链与容灾算法.md)
 - [360 知识产权管理系统（IPMS）：页面路由、答复与附件上传](external-platforms/360-ipms.md)
 
-按「入口 + Call」去重后，本索引共 **472** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
+扩展与客户端协议见[桌面 Native Messaging 桥接](../patmail-desktop-manager/docs/bridge.md)。
+
+按「入口 + Call」去重后，本索引共 **582** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
 
 表里的「骨架」指向原始抓包结构，数字指向对应专题。44–50 按 Handler 和 Call 提供请求、参数及回执，工作流时序仍可在各专题中查阅。
+
+索引按扩展代码中的静态路由、仓库已保存的 HAR 请求和历史 EASY 页面脚本交叉核对。只有页面调用证据的接口记录观察到的字段和来源。扩展的通用工具 `call_easy` 另按经确认的只读 Handler 与 Call 组合授权。[历史页面接口](55-历史页面接口.md) · [通用只读调用约定](../patmail-extension/src/api/README.md)
 
 ## 文档
 
@@ -80,6 +84,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [52-吉利新建提案.md](52-吉利新建提案.md) | 吉利委托邮件解析、提案管理与开卷/上传接口契约、绝限与代理人推导规则 |
 | [53-招商官文转文.md](53-招商官文转文.md) | 招商银行未处理 CPC 官文检索、6 类批量标 FN 规则、8 分支 MailType 映射与收件人正文规则 |
 | [54-360转文自动化.md](54-360转文自动化.md) | 360 未处理 CPC 官文检索、4 分支转文路由规则与 360 IPMS 接口联动契约 |
+| [55-历史页面接口.md](55-历史页面接口.md) | 历史 EASY 页面脚本中的请求参数与响应读取证据 |
 
 14–30 是第一段抓包的 210 个 Call。31–40 是第二段抓包里索引原先没有的 68 个，其中 67 个是业务 Call，1 个是编辑器 `controller.ashx?action=config`。01–13 是页面专题，和抓包文档有重叠，不另加个数。41–43 是第三段抓包里索引原先没有的 39 个。44–50 涵盖费用查询、高级导出、运行期补充、来文管理、费减、PCT 官文和专利查询。48–49 的流程步骤与原站接口均可从下表定位。专利查询权限页面、下载清单页面及扩展消息在专题内记录，入口表继续按业务 Handler 与 Call 去重。
 
@@ -105,41 +110,41 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | 入口 | 接口数 |
 |---|---:|
-| [CaseInfo.ashx](#caseinfoashx) | 93 |
-| [Common.ashx](#commonashx) | 64 |
-| [Customer.ashx](#customerashx) | 42 |
-| [Mail.ashx](#mailashx) | 27 |
+| [CaseInfo.ashx](#caseinfoashx) | 99 |
+| [Common.ashx](#commonashx) | 113 |
+| [Customer.ashx](#customerashx) | 52 |
+| [Mail.ashx](#mailashx) | 28 |
 | [Bill.ashx](#billashx) | 23 |
-| [PatentAction.ashx](#patentactionashx) | 22 |
-| [Report.ashx](#reportashx) | 27 |
-| [BaseInfo.ashx](#baseinfoashx) | 21 |
+| [PatentAction.ashx](#patentactionashx) | 49 |
+| [Report.ashx](#reportashx) | 29 |
+| [BaseInfo.ashx](#baseinfoashx) | 28 |
 | [Notice.ashx](#noticeashx) | 34 |
-| [Login.ashx](#loginashx) | 10 |
+| [Login.ashx](#loginashx) | 11 |
 | [Eflow.ashx](#eflowashx) | 6 |
 | [FilingAction.ashx](#filingactionashx) | 30 |
 | [Batch.ashx](#batchashx) | 5 |
 | [CRMAction.ashx](#crmactionashx) | 6 |
-| [WadeButtAction.ashx](#wadebuttactionashx) | 5 |
+| [WadeButtAction.ashx](#wadebuttactionashx) | 6 |
 | [UDAction.ashx](#udactionashx) | 4 |
 | [FilingApiAction.ashx](#filingapiactionashx) | 27 |
 | [FilingTradeAction.ashx](#filingtradeactionashx) | 3 |
-| [MailAction.ashx](#mailactionashx) | 3 |
+| [MailAction.ashx](#mailactionashx) | 4 |
 | [AgencyEpEflow.aspx](#agencyepeflowaspx) | 2 |
 | [AjaxServers/undefined](#ajaxserversundefined) | 1 |
 | [BatchEflowList](#batcheflowlist) | 1 |
-| [CFInvoice.ashx](#cfinvoiceashx) | 1 |
+| [CFInvoice.ashx](#cfinvoiceashx) | 4 |
 | [controller.ashx](#controllerashx) | 1 |
 | [customer.ashx](#customerashx-lower) | 1 |
 | [FileHandlerNew.ashx](#filehandlernewashx) | 1 |
 | [FilingUSAction.ashx](#filingusactionashx) | 1 |
 | [Rule.ashx](#ruleashx) | 1 |
-| [TNotice.ashx](#tnoticeashx) | 1 |
+| [TNotice.ashx](#tnoticeashx) | 2 |
 | [UploadFile.aspx](#uploadfileaspx) | 1 |
 | [AgencyAction.ashx](#agencyactionashx) | 2 |
 | [FileHandler.ashx](#filehandlerashx) | 1 |
-| [UploadFile.ashx](#uploadfileashx) | 4 |
+| [UploadFile.ashx](#uploadfileashx) | 5 |
 | [Forms/MultiUPload/UploadMethod.ashx](#formsmultiuploaduploadmethodashx) | 1 |
-| 合计 | 472 |
+| 合计 | 582 |
 
 ## 全部接口
 
@@ -147,10 +152,16 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### CaseInfo.ashx
 
-93 个。
+99 个。
 
 | Call | 文档 |
 |---|---|
+| `AddAnnualAFee` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
+| `BatchAddProcNoces` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
+| `BatchUpdatePublishDate` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
+| `CheckFee` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
+| `GetContractInfo` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
+| `LoadWritingType` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
 | `AddReceiveFile` | [06](06-文件操作.md#上传)。上传完成后挂到收文 |
 | `ApplyCaseSearchBaseData` | [骨架](14-案件信息-基础与详情.md#applycasesearchbasedata) |
 | `BatchDelFile` | [06](06-文件操作.md#删除)。确认后删除，未调用 |
@@ -249,10 +260,59 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Common.ashx
 
-64 个。
+113 个。
 
 | Call | 文档 |
 |---|---|
+| `AddFlowRemark` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `AutoDescListInfo` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `AutoSelectHis` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `BatchCheckFilePTE` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `CheckFilePTE` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `DelMailInfoALL` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetChargeByBranch` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetCiphertextValue` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetCtrlProcByCaseId` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetFileTypeAndDesc` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetFlowHandover` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetInnerTreeUser` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetLastTimeInfo` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetLimitCaseInfo` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetPageAuthByParm` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetTabUser` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetTreeCaseType` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetTreeNode` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `GetUserByCharge` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `Limit_Print_Word_Template` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadBusinessClass` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadCaseDetail` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadCountryPPH` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadCtrlProc_Official` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadCurrency` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadFileType` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadFlowDirection` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadIndustry` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadMinMoney` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadNoticeType` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadOfficalNoticeType` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadProduct` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadRelevantPeople` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadReviewStage` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadRoleTree` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadTemplate` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadTradeSearchCase` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `LoadTreeFileUser` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `SaveListColumn` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `SaveUserFavCols` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `SendLimitMonitorEmail` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `template_list` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `ViewEMailOnLine` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `ViewOnLine` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `ViewOnLineNew` | [55](55-历史页面接口.md#archived-commonashx)。历史页面脚本 |
+| `AutoMailListInfo` | [09](09-期限监控.md#邮件页其余读取)。另有此入口的历史请求 |
+| `GetUserInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取当前用户信息 |
+| `LoadBusinessType` | [52](52-吉利新建提案.md#geely-easy-current-calls)。加载业务类型 |
+| `AddCurUserReadLog` | [08](08-流程审批.md#commonashx-addcuruserreadlog)。历史样本中的发文阅读留痕，仅供查阅 |
 | `AddUserReadLog` | [骨架](42-案件页读取.md#commonashx-adduserreadlog) |
 | `CheckCaseCustomerAuthority` | [骨架](17-公共-流程配置与树.md#checkcasecustomerauthority) |
 | `FlowSubmit` | [08](08-流程审批.md#mailsubmit)。通用提交。这次发文没有调用 |
@@ -322,10 +382,20 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Customer.ashx
 
-42 个。
+52 个。
 
 | Call | 文档 |
 |---|---|
+| `GetTeamworkRole` | [55](55-历史页面接口.md#archived-customerashx)。历史页面脚本 |
+| `LoadLeadsList` | [55](55-历史页面接口.md#archived-customerashx)。历史页面脚本 |
+| `LoadMarketingList` | [55](55-历史页面接口.md#archived-customerashx)。历史页面脚本 |
+| `LoadNiche` | [55](55-历史页面接口.md#archived-customerashx)。历史页面脚本 |
+| `ApplyBlackList` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
+| `GetCustCredit` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
+| `GetCustCreditById` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
+| `GetCustomerById` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
+| `SaveContactInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存联系人 |
+| `SaveInventorInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存发明人 |
 | `AllowShowCustomer` | [11](11-客户要求.md#allowshowcustomer)。响应正文未保存 |
 | `CheckAbutmentCustomer` | [骨架](43-首页与待办.md#customerashx-checkabutmentcustomer) |
 | `ContactInit` | [骨架](19-客户-资料与合同.md#contactinit) |
@@ -373,10 +443,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Mail.ashx
 
-27 个。
+28 个。
 
 | Call | 文档 |
 |---|---|
+| `CusMailInitData` | [55](55-历史页面接口.md#archived-mailashx)。历史页面脚本 |
 | `AutoMailListInfo` | [09](09-期限监控.md#邮件页其余读取)。邮件地址联想。元素字段名脚本没有点出 |
 | `EndEmailFlowd` | [08](08-流程审批.md#endemailflowd)。参数已由 mail.js 核对，这次没有调用 |
 | `GetCaseAgentContact` | [09](09-期限监控.md#联系人与规则) |
@@ -441,10 +512,37 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### PatentAction.ashx
 
-22 个。
+49 个。
 
 | Call | 文档 |
 |---|---|
+| `LoadAllCustomer` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
+| `LoadCustomerAgency` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
+| `LoadFromStage` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
+| `LoadHisCustomer` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
+| `ApplyPermissions` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `GetCustContact` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `DelContact` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `GetCustApplicant` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `DelApplicant` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `NewCase` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `UpdatePatentInfo` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `SaveRelation` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `GetCaseVolumeByApplyCaseID` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `GetGUID` | [52](52-吉利新建提案.md#geely-easy-current-calls)。生成提案主键 |
+| `LoadCustomer` | [52](52-吉利新建提案.md#geely-easy-current-calls)。选择客户 |
+| `Initalization` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取提案初始化信息 |
+| `SaveApplyInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存提案信息 |
+| `SearchContact` | [52](52-吉利新建提案.md#geely-easy-current-calls)。查询联系人 |
+| `AddContact` | [52](52-吉利新建提案.md#geely-easy-current-calls)。绑定提案联系人 |
+| `SearchInevntor` | [52](52-吉利新建提案.md#geely-easy-current-calls)。查询发明人 |
+| `AddInventor` | [52](52-吉利新建提案.md#geely-easy-current-calls)。绑定提案发明人 |
+| `Selectapplicant` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取可选申请人 |
+| `AddApplicant` | [52](52-吉利新建提案.md#geely-easy-current-calls)。关联申请人 |
+| `InitNewApplyCase` | [52](52-吉利新建提案.md#geely-easy-current-calls)。初始化建案表单 |
+| `SaveUndertaker` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存承办人 |
+| `GetUserDeptInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取承办人部门 |
+| `SaveApplyCase` | [52](52-吉利新建提案.md#geely-easy-current-calls)。提交建案 |
 | `ApplyDraftList` | [骨架](21-专利动作.md#patentactionashx-applydraftlist) |
 | `ApplyEntrustList` | [骨架](21-专利动作.md#patentactionashx-applyentrustlist) |
 | `GetApplyFlowNode` | [骨架](21-专利动作.md#patentactionashx-getapplyflownode) |
@@ -472,10 +570,12 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Report.ashx
 
-27 个。
+29 个。
 
 | Call | 文档 |
 |---|---|
+| `GetCaseInfo` | [55](55-历史页面接口.md#archived-reportashx)。历史页面脚本 |
+| `GetFlowNodeCF` | [55](55-历史页面接口.md#archived-reportashx)。历史页面脚本 |
 | `CustomizedInit` | [骨架](40-报表.md#reportashx-customizedinit) |
 | `FeeSearch` | [44](44-费用查询.md#reportashx-feesearch) |
 | `FeeSearchTotalAmount` | [44](44-费用查询.md#reportashx-feesearchtotalamount) |
@@ -508,10 +608,16 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### BaseInfo.ashx
 
-21 个。
+28 个。
 
 | Call | 文档 |
 |---|---|
+| `AuthorizeFiles` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
+| `DeleteZipTemp` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
+| `GetCustomFieldNew` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
+| `LoadPosition` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
+| `SaveFileTepmNameZip` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
+| `SendSms` | [55](55-历史页面接口.md#archived-baseinfoashx)。历史页面脚本 |
 | `DeleteTemp` | [06](06-文件操作.md#deletetemp)。2026-11-01 抓包已核对 |
 | `DownLoad` | [06](06-文件操作.md#下载)。2026-10-26 抓包已核对：`file_guid` 非空即成功，包内条目名等于 `file_name` |
 | `DownLoadFiles` | [06](06-文件操作.md#下载)。没有重新执行 |
@@ -521,6 +627,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetCaseInfo` | [13](13-案件查询.md#3-点行时的-getcaseinfo)。只返回三个字段，不是案件详情 |
 | `GetCustomField` | [骨架](22-基础信息.md#baseinfoashx-getcustomfield) |
 | `GetDeptBranch` | [骨架](22-基础信息.md#baseinfoashx-getdeptbranch) · [02](02-公共数据.md#getdeptbranch) |
+| `GetDownloadList` | [50](50-专利查询与导出.md#baseinfoashx-getdownloadlist)。由专利导出专用队列入口读取 |
 | `GetFileTempNameList` | [骨架](22-基础信息.md#baseinfoashx-getfiletempnamelist) · [06](06-文件操作.md#getfiletempnamelist) |
 | `GetFileTempZipNameList` | [骨架](22-基础信息.md#baseinfoashx-getfiletempzipnamelist) · [06](06-文件操作.md#getfiletempnamelist) |
 | `GetHideApplyType` | [骨架](22-基础信息.md#baseinfoashx-gethideapplytype) |
@@ -581,10 +688,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Login.ashx
 
-10 个。
+11 个。
 
 | Call | 文档 |
 |---|---|
+| `ChangeLanguage` | [55](55-历史页面接口.md#archived-loginashx)。历史页面脚本 |
 | `DeletSignatureset` | [10](10-邮件签名.md#保存和删除)。Call 的拼写是 Delet。未调用 |
 | `GetAgentSignature` | [骨架](37-登录邮箱与官文通知.md#loginashx-getagentsignature) |
 | `GetBankList` | [骨架](37-登录邮箱与官文通知.md#loginashx-getbanklist) |
@@ -683,10 +791,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### WadeButtAction.ashx
 
-5 个。
+6 个。
 
 | Call | 文档 |
 |---|---|
+| `LoadCustomerConfig` | [55](55-历史页面接口.md#archived-wadebuttactionashx)。历史页面脚本 |
 | `GetCustomerConfigList` | [骨架](30-外联配置.md#wadebuttactionashx-getcustomerconfiglist) |
 | `GetTreeUser` | [骨架](30-外联配置.md#wadebuttactionashx-gettreeuser) |
 | `LoadAPIURL` | [骨架](30-外联配置.md#wadebuttactionashx-loadapiurl) |
@@ -758,10 +867,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### MailAction.ashx
 
-3 个。
+4 个。
 
 | Call | 文档 |
 |---|---|
+| `IsAttachmentExists` | [55](55-历史页面接口.md#archived-mailactionashx)。历史页面脚本 |
 | `gettype` | [骨架](39-外部邮件.md#mailactionashx-gettype) |
 | `GetUserMailList` | [骨架](39-外部邮件.md#mailactionashx-getusermaillist) |
 | `ReceiveIMAP` | [骨架](39-外部邮件.md#mailactionashx-receiveimap) |
@@ -801,10 +911,13 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### CFInvoice.ashx
 
-1 个。
+4 个。
 
 | Call | 文档 |
 |---|---|
+| `AddUpdateFeeinfo` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
+| `ChangeFeeinfo` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
+| `UpadteAppFeeStatus` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
 | `GetBiologyList` | [骨架](28-账单与发票.md#cfinvoiceashx-getbiologylist) |
 
 <a id="controllerashx"></a>
@@ -861,10 +974,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### TNotice.ashx
 
-1 个。
+2 个。
 
 | Call | 文档 |
 |---|---|
+| `GetFilePointInfo` | [55](55-历史页面接口.md#archived-tnoticeashx)。历史页面脚本 |
 | `SearchUnImportNotices` | [骨架](25-官文.md#tnoticeashx-searchunimportnotices) |
 
 <a id="uploadfileaspx"></a>
@@ -902,10 +1016,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### UploadFile.ashx
 
-4 个。
+5 个。
 
 | Call | 文档 |
 |---|---|
+| `MUpload` | [52](52-吉利新建提案.md#geely-easy-current-calls)。上传提案附件 |
 | `GetUploadProcessDetailList` | [47](47-来文管理.md#6-cpc--国防官文压缩包上传与进度追踪)。按 `record_id` 与处理状态查询单批次官文上传明细 |
 | `GetUploadProcessList` | [47](47-来文管理.md#6-cpc--国防官文压缩包上传与进度追踪)。查询官文压缩包上传解析进度列表 |
 | `UploadCPCFileNew` | [47](47-来文管理.md#6-cpc--国防官文压缩包上传与进度追踪)。提交普通 CPC 官文压缩包解压分析 |

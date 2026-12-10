@@ -37,7 +37,7 @@ export const DOCUMENTATION_TOOL_SCHEMAS: readonly ToolSchema[] = [
     type: 'function',
     function: {
       name: 'call_easy',
-      description: '用当前登录会话按顺序调用不会改数据的原站接口。固定组合用 recipe 加 case_id：biology、case-info、case-flow、case-demand。单步给 handler 和 call。要组合时给 steps，后面字段用 @{1.路径} 取第 1 步响应里的值，例如 @{1.TableRows.0.case_id}。先用 lookup_api 核对入口和参数。会改数据的 Call 不会发出。仲裁收件人不要用这个，页面会把表格和客户要求直接写成文字。',
+      description: '用当前登录会话依次调用获准的原站只读接口。授权按 handler 和 call 的组合检查。固定组合用 recipe 加 case_id：biology、case-info、case-flow、case-demand。单步给 handler 和 call。要组合时给 steps，后面字段用 @{1.路径} 取第 1 步响应里的值，例如 @{1.TableRows.0.case_id}。用 lookup_api 核对文档参数，其他操作使用对应业务工具。',
       parameters: {
         type: 'object',
         properties: {
@@ -68,7 +68,7 @@ export const DOCUMENTATION_TOOL_SCHEMAS: readonly ToolSchema[] = [
     type: 'function',
     function: {
       name: 'lookup_api',
-      description: '查阅全部原站接口文档。词法和语义两路同时检索，再合并最相关的片段。用 Call 名（如 GetSearchFiles）、ashx 入口或中文主题。问一共有多少接口时，query 用「多少接口」。真实响应用 call_easy 发，不要说发不出请求。',
+      description: '查阅原站接口文档并合并相关片段。用 Call 名（如 GetSearchFiles）、ashx 入口或中文主题。查索引数量时，query 用「多少接口」。仅已获授权的只读接口可通过 call_easy 核对真实响应。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string', description: 'Call 名、入口或中文主题' } },
