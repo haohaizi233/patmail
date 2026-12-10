@@ -6,7 +6,11 @@ import type { NormalizedDictionary } from '../api/dictionaries'
 import type { HistoryQueryOption } from '../api/query-history'
 import type { CustomerQueryProfile } from '../customer/types'
 import { fieldGroup, fieldLabel, parseQueryXml, resolveQueryTemplate } from '../query'
-import { FILE_BUILTIN_TEMPLATES } from '../query/file-builtin-templates'
+import {
+  BUILTIN_DOWNLOAD_NAME_TEMPLATES,
+  FILE_BUILTIN_TEMPLATES,
+  findBuiltinDownloadNameTemplate,
+} from '../query/file-builtin-templates'
 import { PAGE_OPTIONS, cellKeys, queryBlocks, type QueryCell, type QuerySection } from '../query/form-layout'
 import { cellsFromLiveFields } from '../query/live-fields'
 import { buildQueryXml } from '../query/query-xml'
@@ -288,13 +292,32 @@ function formValue(key: string): string {
   }
   return resolved.value.fields[key] ?? ''
 }
-function downloadChoices(key: string): { value: string; label: string }[] {
-  return optionsFor(key).filter(item => item.label.replace(/[\s\-—_]/g, '') !== '请选择')
+function downloadChoices(key: string): { value: string; label: string; group?: string }[] {
+  const raw = optionsFor(key).filter(item => item.label.replace(/[\s\-—_]/g, '') !== '请选择')
+  if (key !== 'filetemp') return raw
+  const emptyOption = raw.find(item => !item.value)
+  const easyOptions = raw.filter(item => item.value).map(item => ({ ...item, group: 'EASY' }))
+  const builtinOptions = BUILTIN_DOWNLOAD_NAME_TEMPLATES.map(item => ({ value: item.id, label: item.name, group: '内置' }))
+  return [
+    ...(emptyOption ? [emptyOption] : []),
+    ...builtinOptions,
+    ...easyOptions,
+  ]
 }
 function storedDownloadSelection(): FileDownloadSelection | null {
   const templateId = formValue('filetemp').trim()
   const column = formValue('selfilename1').trim()
   const fixedText = formValue('txtfilename1').trim()
+  const builtin = findBuiltinDownloadNameTemplate(templateId)
+  if (builtin) {
+    return selectionFromControls({
+      templateId: builtin.id,
+      column,
+      fixedText,
+      label: builtin.name,
+      template: { newFilename: builtin.newFilename, fileNameType: builtin.fileNameType },
+    })
+  }
   const templates = dictionaryFor('filetemp')?.dictionary.options ?? []
   const picked = templates.find(item => item.value === templateId)
   const columnLabel = downloadChoices('selfilename1').find(item => item.value === column)?.label ?? ''

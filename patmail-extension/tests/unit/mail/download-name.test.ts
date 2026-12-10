@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import type { EasyTransport } from '../../../src/api/transport'
 import type { ApiResult } from '../../../src/api/types'
 import {
-  buildGetFileNameParams, downloadRecipe, downloadNameControlFields, isDownloadNameControl, NAME_BATCH, readGeneratedFileNames, resolveDownloadFileNames, selectionFromControls, stripApplicationNoDot
+  buildGetFileNameParams, downloadNameParts, downloadRecipe, downloadNameControlFields, isDownloadNameControl, isFileDownloadSelection, NAME_BATCH, readGeneratedFileNames, resolveDownloadFileNames, selectionFromControls, stripApplicationNoDot
 } from '../../../src/mail/download-name'
+import { MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID, QIHU360_DOWNLOAD_NAME_TEMPLATE_ID } from '../../../src/query/file-builtin-templates'
 
 const TEMPLATE = 'd9896997-1e83-4c7d-9a49-da69ba56e7aa'
 const FILE = '603ca943-a07a-4894-9461-29dff2d60c4b'
@@ -198,5 +199,73 @@ describe('下载名称', () => {
     expect(stripApplicationNoDot('2026.6.2默认不在我所复审.pdf')).toBe('2026.6.2默认不在我所复审.pdf')
     expect(stripApplicationNoDot('2026100263341.9-十三位不算申请号.pdf')).toBe('2026100263341.9-十三位不算申请号.pdf')
     expect(stripApplicationNoDot('202610026334.91-小数不是申请号.pdf')).toBe('202610026334.91-小数不是申请号.pdf')
+  })
+
+  it('supports built-in 360命名 download template without querying fileTempList', async () => {
+    const selection = selectionFromControls({ templateId: QIHU360_DOWNLOAD_NAME_TEMPLATE_ID })
+    expect(selection).toEqual({
+      templateId: QIHU360_DOWNLOAD_NAME_TEMPLATE_ID,
+      newFilename: 'case_volume_customer;-;case_volume;-;file_desc',
+      fileNameType: 'colname;txt;colname;txt;colname',
+      label: '360命名',
+    })
+    expect(isFileDownloadSelection(selection)).toBe(true)
+    expect(downloadNameParts(selection)).toEqual([
+      { column: 'case_volume_customer', fixedText: '' },
+      { column: 'fixtxt', fixedText: '-' },
+      { column: 'case_volume', fixedText: '' },
+      { column: 'fixtxt', fixedText: '-' },
+      { column: 'file_desc', fixedText: '' },
+    ])
+
+    const post = vi.fn(async (operation: string, params: URLSearchParams) => {
+      expect(operation).toBe('getFileName')
+      expect(params.get('new_filename')).toBe('case_volume_customer;-;case_volume;-;file_desc')
+      expect(params.get('file_name_type')).toBe('colname;txt;colname;txt;colname')
+      return {
+        ok: true as const,
+        data: {
+          ClientInfo: { IsLogin: true, Status: true },
+          file_names: 'P2026001-PA260001CN-第一次审查意见通知书.pdf',
+        },
+      }
+    })
+    const transport = { post } as unknown as EasyTransport
+    const result = await resolveDownloadFileNames(transport, [FILE], selection!)
+    expect(result).toEqual({ ok: true, data: ['P2026001-PA260001CN-第一次审查意见通知书.pdf'] })
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it('supports built-in 美的OA命名 download template without querying fileTempList', async () => {
+    const selection = selectionFromControls({ templateId: MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID })
+    expect(selection).toEqual({
+      templateId: MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID,
+      newFilename: 'app_no;-;file_desc',
+      fileNameType: 'colname;txt;colname',
+      label: '美的OA命名',
+    })
+    expect(isFileDownloadSelection(selection)).toBe(true)
+    expect(downloadNameParts(selection)).toEqual([
+      { column: 'app_no', fixedText: '' },
+      { column: 'fixtxt', fixedText: '-' },
+      { column: 'file_desc', fixedText: '' },
+    ])
+
+    const post = vi.fn(async (operation: string, params: URLSearchParams) => {
+      expect(operation).toBe('getFileName')
+      expect(params.get('new_filename')).toBe('app_no;-;file_desc')
+      expect(params.get('file_name_type')).toBe('colname;txt;colname')
+      return {
+        ok: true as const,
+        data: {
+          ClientInfo: { IsLogin: true, Status: true },
+          file_names: '2026100123456-意见陈述书正文.pdf',
+        },
+      }
+    })
+    const transport = { post } as unknown as EasyTransport
+    const result = await resolveDownloadFileNames(transport, [FILE], selection!)
+    expect(result).toEqual({ ok: true, data: ['2026100123456-意见陈述书正文.pdf'] })
+    expect(post).toHaveBeenCalledTimes(1)
   })
 })

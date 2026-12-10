@@ -2,6 +2,7 @@ import { apiError, type ApiResult } from '../api/types'
 import { isRecord, readClientInfo } from '../api/response-guards'
 import type { EasyTransport } from '../api/transport'
 import { DOWNLOAD_MAX_ITEMS } from '../api/file-download'
+import { findBuiltinDownloadNameTemplate, isBuiltinDownloadNameTemplateId } from '../query/file-builtin-templates'
 import { isQueryGuid } from '../query/query-validator'
 
 /** 文件查询里选中的下载名称。不进 GetSearchFiles，发文前交给 GetFileName。 */
@@ -124,6 +125,16 @@ export function selectionFromControls(input: {
   const column = input.column?.trim() ?? ''
   const fixedText = input.fixedText?.trim() ?? ''
   const label = input.label?.trim().slice(0, 80) ?? ''
+  const builtin = findBuiltinDownloadNameTemplate(templateId)
+  if (builtin) {
+    const recipeSource = input.template ?? { newFilename: builtin.newFilename, fileNameType: builtin.fileNameType }
+    const recipe = downloadRecipe(recipeSource.newFilename, recipeSource.fileNameType)
+    return {
+      templateId: builtin.id,
+      ...(recipe ?? {}),
+      label: label || builtin.name,
+    }
+  }
   if (isQueryGuid(templateId)) {
     const recipe = input.template ? downloadRecipe(input.template.newFilename, input.template.fileNameType) : null
     return {
@@ -149,7 +160,7 @@ export function isFileDownloadSelection(value: unknown): value is FileDownloadSe
   const column = value.column
   const fixedText = value.fixedText
   const label = value.label
-  if (templateId !== undefined && (typeof templateId !== 'string' || !isQueryGuid(templateId))) return false
+  if (templateId !== undefined && (typeof templateId !== 'string' || (!isQueryGuid(templateId) && !isBuiltinDownloadNameTemplateId(templateId)))) return false
   if (column !== undefined && (typeof column !== 'string' || (column !== 'fixtxt' && !COLUMN.test(column)))) return false
   if (fixedText !== undefined && (typeof fixedText !== 'string' || !fixedText || fixedText.length > 80 || fixedText.includes(';'))) return false
   if (label !== undefined && (typeof label !== 'string' || !label.trim() || label.length > 80)) return false
@@ -224,6 +235,11 @@ async function recipeFor(transport: EasyTransport, selection: FileDownloadSelect
   const saved = snapshotRecipe(selection)
   if (!selection.templateId) {
     return saved ? { ok: true, data: saved } : apiError('INVALID_QUERY', '下载名称没有配好，没有按这个名称发文。')
+  }
+  const builtin = findBuiltinDownloadNameTemplate(selection.templateId)
+  if (builtin) {
+    const recipe = downloadRecipe(builtin.newFilename, builtin.fileNameType)
+    return recipe ? { ok: true, data: recipe } : apiError('INVALID_QUERY', '内置下载名称模板配方无效。')
   }
   const params = new URLSearchParams()
   params.set('Call', 'GetFileTempNameList')

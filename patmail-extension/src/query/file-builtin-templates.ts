@@ -36,14 +36,14 @@ export const MIDEA_OA_BUILTIN_TEMPLATE: FileBuiltinTemplate = {
     i_ctrl_proc: '请求复审,处理审查意见,复审意见陈述,电话补正',
   },
   downloadControls: {
-    filetemp: 'f199fbfa-e519-44b4-aa71-0c54d089f7e3',
+    filetemp: 'builtin-download-name-midea-oa',
     selfilename1: 'app_no',
     selfilename2: 'fixtxt',
     txtfilename2: '-',
     selfilename3: 'file_desc',
   },
   downloadNaming: {
-    templateId: 'f199fbfa-e519-44b4-aa71-0c54d089f7e3',
+    templateId: 'builtin-download-name-midea-oa',
     parts: [
       { column: 'app_no', fixedText: '' },
       { column: 'fixtxt', fixedText: '-' },
@@ -55,3 +55,55 @@ export const MIDEA_OA_BUILTIN_TEMPLATE: FileBuiltinTemplate = {
 }
 
 export const FILE_BUILTIN_TEMPLATES: readonly FileBuiltinTemplate[] = [MIDEA_OA_BUILTIN_TEMPLATE]
+
+export interface BuiltinDownloadNameTemplate {
+  id: string
+  name: string
+  newFilename: string
+  fileNameType: string
+  parts: ReadonlyArray<{ column: string; fixedText: string }>
+}
+
+export const QIHU360_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-qihu360'
+export const MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-midea-oa'
+
+export const QIHU360_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
+  id: QIHU360_DOWNLOAD_NAME_TEMPLATE_ID,
+  name: '360命名',
+  newFilename: 'case_volume_customer;-;case_volume;-;file_desc',
+  fileNameType: 'colname;txt;colname;txt;colname',
+  parts: [
+    { column: 'case_volume_customer', fixedText: '' },
+    { column: 'fixtxt', fixedText: '-' },
+    { column: 'case_volume', fixedText: '' },
+    { column: 'fixtxt', fixedText: '-' },
+    { column: 'file_desc', fixedText: '' },
+  ],
+}
+
+export const MIDEA_OA_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
+  id: MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID,
+  name: '美的OA命名',
+  newFilename: 'app_no;-;file_desc',
+  fileNameType: 'colname;txt;colname',
+  parts: [
+    { column: 'app_no', fixedText: '' },
+    { column: 'fixtxt', fixedText: '-' },
+    { column: 'file_desc', fixedText: '' },
+  ],
+}
+
+export const BUILTIN_DOWNLOAD_NAME_TEMPLATES: readonly BuiltinDownloadNameTemplate[] = [
+  QIHU360_DOWNLOAD_NAME_TEMPLATE,
+  MIDEA_OA_DOWNLOAD_NAME_TEMPLATE,
+]
+
+export function findBuiltinDownloadNameTemplate(id: string): BuiltinDownloadNameTemplate | null {
+  const key = id.trim()
+  if (!key) return null
+  return BUILTIN_DOWNLOAD_NAME_TEMPLATES.find(item => item.id === key) ?? null
+}
+
+export function isBuiltinDownloadNameTemplateId(id: string): boolean {
+  return findBuiltinDownloadNameTemplate(id) !== null
+}
