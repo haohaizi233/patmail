@@ -56,6 +56,7 @@ import {
 } from '../../workflow/geely-proposal-recovery'
 import {
   abortableSleep,
+  classifyStatusError,
   createStatusCircuitBreaker,
   reconcileItemStatus,
   runWithStatusBackoff,
@@ -1652,10 +1653,32 @@ async function runBatchCreateProposals(): Promise<void> {
       const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
       let itemError = ''
       try {
-        const res = await executeGeelyProposal({
+        let res = await executeGeelyProposal({
           item: submitPayload,
           uploadFile: uploadPayload,
         })
+        // 容灾：写入已开始但因瞬时错误中断时，自动“核验→断点续传”最多 2 次（续传只补缺失步骤，不重复建案）
+        for (let resumeTry = 0; resumeTry < 2; resumeTry += 1) {
+          const pendingReceipt = res.receipt
+          const errText = (!res.ok ? res.error : '') || pendingReceipt?.error || ''
+          if (
+            res.ok ||
+            pendingReceipt?.status !== 'pending_verification' ||
+            !pendingReceipt.applyId ||
+            classifyStatusError(errText) !== 'transient' ||
+            createStopRequested ||
+            disposed
+          ) {
+            break
+          }
+          statusMessage.value = `${item.caseNumber} 写入中断（${errText.slice(0, 40)}），正在自动续传第 ${resumeTry + 1} 次…`
+          await abortableSleep(1500 * (resumeTry + 1))
+          res = await resumeGeelyProposal({
+            item: submitPayload,
+            applyId: pendingReceipt.applyId,
+            uploadFile: uploadPayload,
+          })
+        }
         if (res.receipt) {
           receipts.value = { ...receipts.value, [item.id]: res.receipt }
           if (isFinalizedReceiptStatus(res.receipt.status)) {

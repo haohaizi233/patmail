@@ -742,7 +742,7 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
       if (call === 'SearchContact') return Response.json({ TableRows: [] })
       if (call === 'SaveContactInfo') return Response.json({ ClientInfo: { Result: true }, contact_id: `new-c-${params.contact_name}` })
       if (call === 'SearchInevntor') return Response.json({ TableRows: [] })
-      if (call === 'SaveInventorInfo') return Response.json({ ClientInfo: { Result: true }, inventor_id: 'new-inv-1' })
+      if (call === 'InsertInventor') return Response.json({ ClientInfo: { Result: true } })
       if (call === 'Selectapplicant') return Response.json({ TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '浙江吉利控股集团有限公司' }] })
       if (call === 'InitNewApplyCase') return Response.json({ NEWGUID: 'apply-case-2', GUIDTWO: 'case-2', dept_id: 'dept-1' })
 
@@ -756,8 +756,10 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
     expect(saveContacts[0].params.contact_type).toBe('ct-ipr-dyn')
     expect(saveContacts[1].params.contact_type).toBe('ct-tech-dyn')
     expect(calls.filter(c => c.call === 'AddContact')).toHaveLength(2)
-    expect(calls.some(c => c.call === 'SaveInventorInfo')).toBe(true)
-    expect(calls.some(c => c.call === 'AddInventor')).toBe(true)
+    expect(calls.some(c => c.call === 'InsertInventor')).toBe(true)
+    const insert = calls.find(c => c.call === 'InsertInventor')!
+    expect(insert.params).toMatchObject({ inventor_name: '王五', apply_id: 'apply-guid-2', customer_id: 'cust-1', first_country_id: 'CN' })
+    expect(calls.some(c => c.call === 'AddInventor')).toBe(false)
   })
 
   it('reconciles interrupted writes and completes the rest of the proposal without replaying creates or uploads', async () => {
@@ -785,16 +787,12 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
           TableRows: states.inventor ? [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] : [],
         })
       }
-      if (call === 'SaveInventorInfo') {
-        states.inventor = true
+      if (call === 'InsertInventor') {
+        states.binding = true
         return Response.json({ ClientInfo: { Result: false } })
       }
-      if (call === 'AddInventor') {
-        states.binding = true
-        throw new TypeError('connection reset')
-      }
       if (call === 'GetCaseInventor') {
-        return Response.json({ TableRows: states.binding ? [{ inventor_id: 'inv-1' }] : [] })
+        return Response.json({ TableRows: states.binding ? [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] : [] })
       }
       if (call === 'InitNewApplyCase') return Response.json({ NEWGUID: 'apply-case-recovery', GUIDTWO: 'case-recovery' })
       if (call === 'SaveApplyCase') {
@@ -842,43 +840,80 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
     })
     expect(calls.filter(call => call === 'SaveApplyInfo')).toHaveLength(3)
     expect(finalSaveAttempts).toBe(2)
-    for (const call of ['SaveInventorInfo', 'AddInventor', 'InitNewApplyCase', 'SaveApplyCase', 'MUpload']) {
+    for (const call of ['InsertInventor', 'InitNewApplyCase', 'SaveApplyCase', 'MUpload']) {
       expect(calls.filter(entry => entry === call)).toHaveLength(1)
     }
   })
 
-  it('keeps a failed inventor save pending when readback finds multiple exact identities', async () => {
-    const calls: string[] = []
-    let saved = false
-    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
-      calls.push(call)
-      if (call === 'SearchInevntor') {
-        const TableRows = saved ? ['inv-1', 'inv-2'].map(inventor_id => ({ inventor_id, inventor_name_cn: '王五' })) : []
-        return Response.json({ TableRows })
-      }
-      if (call === 'SaveInventorInfo') {
-        saved = true
-        return Response.json({ ClientInfo: { Result: false } })
-      }
-      return Response.json({ ClientInfo: { Result: true } })
-    })
+  const inventorPreflight = {
+    applyId: 'apply-recovery',
+    patentCaseTypeId: 'type',
+    customerId: 'customer',
+    businessTypeId: 'business',
+    resolvedApplyTypeId: 'apply-type',
+    ctrlProcId: 'proc',
+    jdsFileTypeId: '',
+    agentId: '',
+    agentDeptId: '',
+  }
 
-    const sample = samplePayload()
-    const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' } }
-    const reply = await runGeelyEasyProposalPageWorld(item, null, {
-      applyId: 'apply-recovery',
-      patentCaseTypeId: 'type',
-      customerId: 'customer',
-      businessTypeId: 'business',
-      resolvedApplyTypeId: 'apply-type',
-      ctrlProcId: 'proc',
-      jdsFileTypeId: '',
-      agentId: '',
-      agentDeptId: '',
-    })
-    expect(reply).toMatchObject({ ok: false, receipt: { status: 'pending_verification', failedStep: '绑定发明人' } })
-    expect(calls).toEqual(['SaveApplyInfo', 'SearchInevntor', 'SaveInventorInfo', 'SearchInevntor'])
+  it('resends InsertInventor only after readback proves a transient-failed write did not land', async () => {
+    vi.useFakeTimers()
+    try {
+      let inserts = 0
+      let landed = false
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
+        if (call === 'SearchInevntor') return Response.json({ TableRows: [] })
+        if (call === 'InsertInventor') {
+          inserts += 1
+          if (inserts === 1) {
+            return Response.json({ ClientInfo: { Result: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
+          }
+          landed = true
+          return Response.json({ ClientInfo: { Result: true } })
+        }
+        if (call === 'GetCaseInventor') {
+          return Response.json({ TableRows: landed ? [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] : [] })
+        }
+        return Response.json({ ClientInfo: { Result: true } })
+      })
+      const sample = samplePayload()
+      const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' }, applicantName: '' }
+      const pending = runGeelyEasyProposalPageWorld(item, null, inventorPreflight)
+      await vi.runAllTimersAsync()
+      const reply = await pending
+      expect(inserts).toBe(2)
+      expect(reply.receipt?.steps.some(s => s.name.includes('重试'))).toBe(true)
+      expect(reply.receipt?.failedStep).not.toBe('绑定发明人')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the proposal pending after bounded resends when the inventor never lands', async () => {
+    vi.useFakeTimers()
+    try {
+      const calls: string[] = []
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
+        calls.push(call)
+        if (call === 'SearchInevntor' || call === 'GetCaseInventor') return Response.json({ TableRows: [] })
+        if (call === 'InsertInventor') {
+          return Response.json({ ClientInfo: { Result: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
+        }
+        return Response.json({ ClientInfo: { Result: true } })
+      })
+      const sample = samplePayload()
+      const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' } }
+      const pending = runGeelyEasyProposalPageWorld(item, null, inventorPreflight)
+      await vi.runAllTimersAsync()
+      const reply = await pending
+      expect(calls.filter(c => c === 'InsertInventor')).toHaveLength(3)
+      expect(reply).toMatchObject({ ok: false, receipt: { status: 'pending_verification', failedStep: '绑定发明人' } })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('fails immediately when EASY session is expired or returns Result=false', async () => {
@@ -1226,6 +1261,7 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
 
   it('resolves live EASY IPGetBasicData field names (case_type/case_type_id/apply_type/ctrl_proc) and retries transient 502 on read-only calls', async () => {
     let basicAttempts = 0
+    let duplicateAttempts = 0
     let duplicateParams: Record<string, string> | undefined
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
@@ -1246,6 +1282,10 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP', name: '普通新申请' }] })
       if (call === 'LoadFileTypeByCaseType') return Response.json({ FileType: [{ id: 'jds-id', name: '技术交底书' }] })
       if (call === 'GetSearchFiles') {
+        duplicateAttempts += 1
+        if (duplicateAttempts === 1) return Response.json({
+          ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '系统繁忙，请求失败，请稍后重试！' },
+        })
         duplicateParams = params
         return Response.json({
           TableRows: null,
@@ -1269,6 +1309,7 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       buildGeelyEasyDuplicateSearchParams(payload.caseNumber)
     )
     expect(basicAttempts).toBe(2)
+    expect(duplicateAttempts).toBe(2)
     expect(duplicateParams).toMatchObject({
       Call: 'GetSearchFiles',
       case_type: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
@@ -1298,6 +1339,42 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
         agentDeptId: 'dept-luo',
       },
     })
+  })
+
+  it.each(['existing', 'empty', 'invalid'])('checks the %s case-list reply when the file lookup omits its count', async outcome => {
+    const calls: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      calls.push(params.Call)
+      if (params.Call === 'GetGUID') return Response.json({ NEWGUID: 'apply-preflight' })
+      if (params.Call === 'IPGetBasicData') return Response.json({
+        CaseType: [{ case_type_code: 'P', case_type_id: 'patent-live' }],
+        CtrlProc: [{ ctrl_proc: '案前检索', ctrl_proc_id: 'proc-live' }],
+      })
+      if (params.Call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely', name: '浙江吉利控股集团' }] })
+      if (params.Call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP' }] })
+      if (params.Call === 'GetSearchFiles') return Response.json({ ClientInfo: { IsLogin: true } })
+      if (params.Call === 'ICSearchList') {
+        expect(params.Element).toContain('&lt;case_type&gt;patent-live&lt;/case_type&gt;')
+        if (outcome === 'existing') return Response.json({
+          TableRowsCount: '1', TableRows: [{ case_volume_customer: 'JL267405' }], ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+        return Response.json({
+          TableRowsCount: '0', TableRows: null,
+          ClientInfo: { IsLogin: true, Status: outcome === 'empty', Result: false, Message: outcome === 'empty' ? null : '回执异常' },
+        })
+      }
+      return Response.json({})
+    })
+    const result = await runGeelyEasyPreflightPageWorld(
+      samplePayload('JL267405'), false, buildGeelyEasyDuplicateSearchParams('JL267405'), undefined,
+      { Call: 'ICSearchList', Element: '&lt;case_type&gt;static&lt;/case_type&gt;' },
+    )
+    expect(calls).toContain('ICSearchList')
+    expect(calls).not.toContain('SaveApplyInfo')
+    if (outcome === 'existing') expect(result).toMatchObject({ ok: true, alreadyExists: true, existingCount: 1 })
+    if (outcome === 'empty') expect(result).toMatchObject({ ok: true, alreadyExists: false })
+    if (outcome === 'invalid') expect(result).toMatchObject({ ok: false, failedStep: '建案前客户文号查重' })
   })
 
   it('detects HTML login redirect as session expired and does not retry mutating SaveApplyInfo on 502', async () => {

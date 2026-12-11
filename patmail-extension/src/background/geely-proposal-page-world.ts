@@ -1,4 +1,5 @@
 import { buildGetSearchFilesFromFields } from '../api/file-search-params'
+import { buildIcSearchParams } from '../api/ic-search'
 import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import {
@@ -49,7 +50,7 @@ export interface GeelyEasyPreflightContext {
 export type GeelyEasyPreflightResult =
   | { ok: true; alreadyExists: true; existingCount: number }
   | { ok: true; alreadyExists: false; context: GeelyEasyPreflightContext }
-  | { ok: false; error: string }
+  | { ok: false; error: string; failedStep?: string }
 
 export interface GeelyAutomationHost {
   extensionId: string
@@ -121,6 +122,12 @@ export function buildGeelyEasyDuplicateSearchParams(caseNumber: string): Record<
     { case_volume_customer: caseNumber },
     { pageIndex: 1, pageSize: 10 }
   )
+  if (!built.ok) throw new Error(built.error.message)
+  return Object.fromEntries(built.data.entries())
+}
+
+function buildGeelyEasyCaseSearchParams(caseNumber: string): Record<string, string> {
+  const built = buildIcSearchParams(caseNumber, Date.now, 'case_volume_customer', 10)
   if (!built.ok) throw new Error(built.error.message)
   return Object.fromEntries(built.data.entries())
 }
@@ -1458,7 +1465,8 @@ export async function runGeelyEasyPreflightPageWorld(
   payload: GeelyProposalSubmitPayload,
   needUploadFile: boolean,
   duplicateSearchParams: Record<string, string>,
-  overrideApplyId?: string
+  overrideApplyId?: string,
+  caseSearchParams?: Record<string, string>,
 ): Promise<GeelyEasyPreflightResult> {
   const REQUEST_TIMEOUT_MS = 25_000
   const RETRY_DELAYS_MS = [600, 1500]
@@ -1503,8 +1511,13 @@ export async function runGeelyEasyPreflightPageWorld(
         } catch {
           throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
         }
-        if (asRec(json.ClientInfo).IsLogin === false) {
+        const client = asRec(json.ClientInfo)
+        if (client.IsLogin === false) {
           throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const message = asText(client.Message).trim()
+        if (client.Status === false && /系统繁忙|稍后重试/.test(message)) {
+          throw new Error(`EASY 接口 ${params.Call ?? ''}：${message}`)
         }
         return json
       } catch (err) {
@@ -1519,6 +1532,59 @@ export async function runGeelyEasyPreflightPageWorld(
       await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
     }
     throw lastErr instanceof Error ? lastErr : new Error('EASY 预检请求失败')
+  }
+
+  const duplicateCount = (reply: Record<string, unknown>, fromCaseSearch: boolean): number | undefined => {
+    const rawTotal = asText(reply.TableRowsCount ?? reply.total ?? reply.Total ?? reply.TotalCount ?? reply.totalCount).trim()
+    const total = Number(rawTotal)
+    const client = asRec(reply.ClientInfo)
+    const rawRows = Object.hasOwn(reply, 'rows') ? reply.rows : reply.TableRows
+    const rows = asArr(rawRows)
+    if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(total) || client.Status === false) return undefined
+    if (fromCaseSearch && (client.IsLogin !== true || client.Status !== true ||
+      !(reply.TableRows === null || Array.isArray(reply.TableRows)))) return undefined
+    const observedCount = Math.max(total, rows.length)
+    if (observedCount === 0) {
+      const emptyRows = rawRows === null || (Array.isArray(rawRows) && rawRows.length === 0)
+      const successEnvelope = client.IsLogin === true && client.Status === true && typeof client.Result === 'boolean'
+      return emptyRows && successEnvelope && !asText(client.Message).trim() ? 0 : undefined
+    }
+    return client.Result === false || (fromCaseSearch && client.Result !== true) ? undefined : observedCount
+  }
+
+  const queryDuplicate = async (caseTypeId: string): Promise<{ ok: true; count: number } | { ok: false; error: string }> => {
+    let primaryError = '文件查询未返回有效查重结果'
+    try {
+      const result = await postReadForm('CaseInfo.ashx', {
+        ...duplicateSearchParams,
+        case_type: caseTypeId,
+        case_volume_customer: payload.caseNumber,
+      })
+      const count = duplicateCount(result, false)
+      if (count !== undefined) return { ok: true, count }
+      const client = asRec(result.ClientInfo)
+      const message = asText(client.Message).trim()
+      if (message && (client.Status === false || client.Result === false)) return { ok: false, error: `EASY 文件查重失败：${message}` }
+    } catch (error) {
+      primaryError = error instanceof Error ? error.message : primaryError
+      if (error && typeof error === 'object' && 'nonRetryable' in error) return { ok: false, error: primaryError }
+    }
+
+    if (!caseSearchParams?.Element) return { ok: false, error: `EASY 建案查重失败：${primaryError}。` }
+    try {
+      const result = await postReadForm('CaseInfo.ashx', {
+        ...caseSearchParams,
+        Element: caseSearchParams.Element.replace(/(&lt;case_type&gt;)[^&]*(&lt;\/case_type&gt;)/,
+          (_match, start: string, end: string) => `${start}${caseTypeId}${end}`),
+      })
+      const count = duplicateCount(result, true)
+      if (count !== undefined) return { ok: true, count }
+      const reason = asText(asRec(result.ClientInfo).Message).trim() || '回执不完整'
+      return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '查询异常'
+      return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
+    }
   }
 
   try {
@@ -1541,7 +1607,7 @@ export async function runGeelyEasyPreflightPageWorld(
       return { ok: false, error: '当前 EASY 系统基础字典中未找到案件类型「专利」。' }
     }
 
-    const [custRes, initRes, bussRes, fileTypeRes, dupRes] = await Promise.all([
+    const [custRes, initRes, bussRes, fileTypeRes, duplicate] = await Promise.all([
       postReadForm('PatentAction.ashx', {
         Call: 'LoadCustomer',
         Key: '浙江吉利控股集团',
@@ -1557,28 +1623,11 @@ export async function runGeelyEasyPreflightPageWorld(
             file_type: '',
           })
         : Promise.resolve<Record<string, unknown>>({}),
-      cleanOverride
-        ? Promise.resolve<Record<string, unknown>>({ total: 0, rows: [] })
-        : postReadForm('CaseInfo.ashx', {
-            ...duplicateSearchParams,
-            case_type: patentCaseTypeId,
-            case_volume_customer: payload.caseNumber,
-          }),
+      cleanOverride ? null : queryDuplicate(patentCaseTypeId),
     ])
 
-    if (!cleanOverride) {
-      const rawTotal = asText(dupRes.TableRowsCount ?? dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount).trim()
-      const ci = asRec(dupRes.ClientInfo)
-      const emptyLookup = Number(rawTotal) === 0 && ci.IsLogin === true && ci.Status === true && !asText(ci.Message).trim()
-      if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(Number(rawTotal)) ||
-        ci.Status === false || (ci.Result === false && !emptyLookup)) {
-        return { ok: false, error: 'EASY 建案预检未返回有效查重结果。' }
-      }
-      const existingCount = Math.max(Number(rawTotal), asArr(dupRes.rows ?? dupRes.TableRows).length)
-      if (existingCount > 0) {
-        return { ok: true, alreadyExists: true, existingCount }
-      }
-    }
+    if (duplicate && !duplicate.ok) return { ...duplicate, failedStep: '建案前客户文号查重' }
+    if (duplicate && duplicate.count > 0) return { ok: true, alreadyExists: true, existingCount: duplicate.count }
 
     const customers = asArr(custRes.customer)
     const geelyCustomer =
@@ -1813,7 +1862,8 @@ export async function runGeelyEasyProposalPageWorld(
   const recoverWrite = async <T>(
     label: string,
     write: () => Promise<T | undefined>,
-    verify: () => Promise<T | undefined>
+    verify: () => Promise<T | undefined>,
+    allowResend = false
   ): Promise<T> => {
     let failure: unknown = new Error(`${label}未返回明确成功回执`)
     try {
@@ -1823,13 +1873,37 @@ export async function runGeelyEasyProposalPageWorld(
       if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
       failure = error
     }
-    for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
-      if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs))
-      // Confirm the effect of the original write before proceeding. Never send it again here.
-      const verified = await verify()
-      if (verified !== undefined) {
-        steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入，自动继续' })
-        return verified
+    const isTransientFailure = (error: unknown): boolean => {
+      const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+      if (/登录态已失效/.test(msg)) return false
+      return /系统繁忙|请求失败|超时|HTTP 5\d\d|Failed to fetch|NetworkError|未返回明确成功回执/i.test(msg)
+    }
+    // Disaster recovery: read-back first (never blind-resend); only when the server state proves the
+    // write did NOT land and the failure looks transient, resend the write (bounded) and read back again.
+    const MAX_RESEND = allowResend ? 2 : 0
+    for (let resend = 0; resend <= MAX_RESEND; resend += 1) {
+      for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
+        if (waitMs) await new Promise(r => setTimeout(r, waitMs))
+        const verified = await verify()
+        if (verified !== undefined) {
+          steps.push({
+            name: `${label}回查`,
+            ok: true,
+            detail: resend === 0 ? '已确认原写入，自动继续' : `已确认第 ${resend} 次重发生效，自动继续`,
+          })
+          return verified
+        }
+      }
+      if (resend >= MAX_RESEND || !isTransientFailure(failure)) break
+      await new Promise(r => setTimeout(r, 1200 * (resend + 1)))
+      steps.push({ name: `${label}重试`, ok: true, detail: `回查确认未生效，自动重发第 ${resend + 1} 次` })
+      try {
+        const result = await write()
+        if (result !== undefined) return result
+        failure = new Error(`${label}未返回明确成功回执`)
+      } catch (error) {
+        if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
+        failure = error
       }
     }
     throw failure
@@ -2183,19 +2257,30 @@ export async function runGeelyEasyProposalPageWorld(
         }
 
         for (const invName of missingInventors) {
-          let inventorId = await searchInventorExact(invName)
+          const inventorId = await searchInventorExact(invName)
           if (!inventorId) {
-            inventorId = await recoverWrite(`新建发明人(${invName})`, async () => {
-              const saveInvRes = await postWriteForm('Customer.ashx', {
-                Call: 'SaveInventorInfo',
+            // EASY's own "新增发明人" dialog calls PatentAction.InsertInventor: it creates the inventor
+            // under the customer AND binds it to this proposal in one server call (all keys required).
+            await recoverWrite(`新建并绑定发明人(${invName})`, async () => {
+              const insRes = await postWriteForm('PatentAction.ashx', {
+                Call: 'InsertInventor',
                 customer_id: customerId,
-                inventor_id: '',
-                inventor_name_cn: invName,
+                apply_id: applyId,
+                inventor_name: invName,
+                inventor_name_en: '',
                 country_id: 'CN',
+                first_country_id: 'CN',
+                id_number: '',
+                id_type: '身份证',
+                split_str: '',
               })
-              assertResult(saveInvRes, `新建发明人(${invName})`)
-              return asText(saveInvRes.inventor_id ?? saveInvRes.NEWGUID).trim() || undefined
-            }, () => searchInventorExact(invName))
+              assertResult(insRes, `新建发明人(${invName})`)
+              return true as const
+            }, async () => {
+              const rows = await readProposalRows('GetCaseInventor')
+              return rows.some(row => asText(row.inventor_name_cn).trim() === invName) ? true as const : undefined
+            }, true)
+            continue
           }
           const idToBind = inventorId
           await saveWithReadback('PatentAction.ashx', {
@@ -2776,7 +2861,10 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               target: { tabId: easyTabId, frameIds: [0] },
               world: 'MAIN',
               func: runGeelyEasyPreflightPageWorld,
-              args: [item, Boolean(uploadFile), buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
+              args: [
+                item, Boolean(uploadFile), buildGeelyEasyDuplicateSearchParams(item.caseNumber), null,
+                buildGeelyEasyCaseSearchParams(item.caseNumber),
+              ],
             })
             const preflight = preResults[0]?.result as GeelyEasyPreflightResult | undefined
             if (!preflight) {
@@ -2794,16 +2882,17 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               }
             }
             if (!preflight.ok) {
+              const failedStep = preflight.failedStep ?? '初始化提案与基础字典'
               return {
                 receipt: {
                   caseNumber: item.caseNumber,
                   status: 'failed',
-                  steps: [{ name: '初始化提案与基础字典', ok: false, detail: preflight.error }],
+                  steps: [{ name: failedStep, ok: false, detail: preflight.error }],
                   finishedAt: new Date().toISOString(),
                   error: preflight.error,
                   writeStarted: false,
                   retryable: true,
-                  failedStep: '初始化提案与基础字典',
+                  failedStep,
                 },
               }
             }
