@@ -1288,7 +1288,8 @@ export async function runGeelyEasyInspectProposalPageWorld(
     const mainRow = applyRows.find(row => asText(row.apply_id).trim() === cleanApplyId)
     const rawCases = 'TableRows' in caseRes ? caseRes.TableRows : caseRes.rows
     const caseInfo = asRec(caseRes.ClientInfo)
-    const emptyCases = rawCases === null && asText(caseRes.TableRowsCount).trim() === '0' && isEmptyResult(caseInfo)
+    const childCount = asText(caseRes.CaseListCount ?? caseRes.TableRowsCount).trim()
+    const emptyCases = rawCases === null && childCount === '0' && isEmptyResult(caseInfo)
     if ((!Array.isArray(rawCases) && !emptyCases) || caseInfo.Status === false ||
       (caseInfo.Result === false && !isEmptyResult(caseInfo))) {
       return { ok: false, error: 'EASY 未返回可核验的子案查询结果。' }

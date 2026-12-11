@@ -1451,7 +1451,7 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       calls.push(call)
       const ClientInfo = { IsLogin: true, Status: true, Result: false, Message: null }
       if (call === 'GetPatentData') return Response.json({ a_apply_info: null, ClientInfo })
-      if (call === 'GetCaseList') return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo })
+      if (call === 'GetCaseList') return Response.json({ TableRows: null, CaseListCount: '0', ClientInfo })
       return new Response('Deleted', { status: 404 })
     })
     await expect(runGeelyEasyInspectProposalPageWorld('old-apply', 'JL267405')).resolves.toMatchObject({
