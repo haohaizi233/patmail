@@ -1,6 +1,6 @@
 # PatMail 工程工具链
 
-这里维护扩展的构建、验证、CI、打包和本机诊断脚本。[资产盘点和逐文件迁移表](asset-inventory.md) 记录调用方、输入、输出和副作用。[迁移验收报告](../../docs/toolchain-refactor.md) 记录基线和验证结果。
+这里维护扩展的构建、验证、CI、打包和本机诊断脚本。[资产盘点和逐文件迁移表](asset-inventory.md) 记录调用方、输入、输出和副作用。[迁移验收报告](../../docs/archive/toolchain-refactor.md) 记录基线和验证结果。
 
 ## 目录
 

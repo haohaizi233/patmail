@@ -13,4 +13,4 @@
 | 费用、专利清单与导出 | [费用查询](../../../API/44-费用查询.md)、[清单导出与模板](../../../API/45-清单导出与模板.md)、[专利查询与导出](../../../API/50-专利查询与导出.md) |
 | 360 与美的 IPMS | [360 IPMS](../../../API/external-platforms/360-ipms.md)、[美的 IPMS](../../../API/external-platforms/midea-ipms.md) |
 
-后台在写入前核对选定站点、登录人和写开关，并按业务入口保存待核验记录。HTTP 成功后的业务判定依各专题描述及实现为准。Phase 2.1 原始会话及文件查询说明保留在[阶段契约](../../docs/phase2-1-api-contract.md)。
+后台在写入前核对选定站点、登录人和写开关，并按业务入口保存待核验记录。HTTP 成功后的业务判定依各专题描述及实现为准。Phase 2.1 原始会话及文件查询说明保留在[阶段契约](../../docs/archive/phases/phase-2/2.1/phase2-1-api-contract.md)。

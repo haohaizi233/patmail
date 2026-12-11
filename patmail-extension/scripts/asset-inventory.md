@@ -2,7 +2,7 @@
 
 以 `c3f2d1b8cfc860bc7f5244088775ca5e4ff07e04` 为迁移基线。基线含 47 个扩展脚本资产，其中包括与实现相邻的类型声明。另盘点了仓库根目录的维护脚本和启动器。下面的路径均相对仓库根目录，扩展目录使用 `E = patmail-extension`。
 
-盘点范围包括两级 package.json、GitHub Actions、扩展 ci 基线、测试、文档、ESLint/TypeScript/Vite/Vitest 配置、IDE 配置、Git Hooks 及混合语言入口。动态迁移包括 Worker 文件 URL、子进程参数、Python importlib 和 PowerShell 同目录启动。稳定入口指包命令或已经暴露给本机任务的旧绝对路径。CLI 默认独立于调用者 cwd，显式相对文件参数仍相对于调用者。实际输出目录及验证记录见 [工具链 README](README.md) 和 [验收报告](../../docs/toolchain-refactor.md)。
+盘点范围包括两级 package.json、GitHub Actions、扩展 ci 基线、测试、文档、ESLint/TypeScript/Vite/Vitest 配置、IDE 配置、Git Hooks 及混合语言入口。动态迁移包括 Worker 文件 URL、子进程参数、Python importlib 和 PowerShell 同目录启动。稳定入口指包命令或已经暴露给本机任务的旧绝对路径。CLI 默认独立于调用者 cwd，显式相对文件参数仍相对于调用者。实际输出目录及验证记录见 [工具链 README](README.md) 和 [验收报告](../../docs/archive/toolchain-refactor.md)。
 
 | path | targetPath | 职责 / 角色 | 语言 | 运行环境 / cwd | 调用方 | 迁移后依赖 | 输入 | 输出 | 兼容性 / 副作用 |
 |---|---|---|---|---|---|---|---|---|---|
