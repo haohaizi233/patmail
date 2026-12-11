@@ -63,7 +63,7 @@ describe('geely-proposal parsing & derivation', () => {
       skip: true,
       resolvedAgent: '罗炜墙',
       dueDate: '2026-12-15', // Dec 8 + 7 = Dec 15 (Tue)
-      procMode: { allocate: false, procName: '不分配' }
+      procMode: { allocate: true, procName: '新申请' }
     })
     expect(items[1].technical).toEqual({ name: '钱九', phone: '/', email: 'qianjiu@geely.com' })
     expect(items[1].remark).toBe('')
@@ -75,7 +75,9 @@ describe('geely-proposal parsing & derivation', () => {
     expect(resolveGeelyAgentName('', '发明')).toBe('晏波')
     expect(resolveGeelyAgentName('', '外观设计')).toBe('罗炜墙')
     expect(resolveGeelyAgentName('李明（主办）', '实用新型')).toBe('李明')
+    expect(resolveGeelyProcMode('发明')).toEqual({ allocate: true, procName: '案前检索' })
     expect(resolveGeelyProcMode('实用新型')).toEqual({ allocate: true, procName: '案前检索' })
+    expect(resolveGeelyProcMode('外观设计')).toEqual({ allocate: true, procName: '新申请' })
     expect(resolveGeelyProcMode('其他')).toEqual({ allocate: true, procName: '新申请' })
     expect(buildGeelyCaseRemark({ urgent: '是', deadline: '', assignmentRequirement: '优先', agent: '晏波' })).toBe(
       '是否加急：是\n委案要求：优先\n代理人：晏波'
@@ -166,7 +168,7 @@ describe('geely-proposal parsing & derivation', () => {
       patentName: '21寸轮毂',
       patentType: '外观设计',
       resolvedAgent: '罗炜墙',
-      procMode: { allocate: false, procName: '不分配' },
+      procMode: { allocate: true, procName: '新申请' },
       engineer: { name: '刘帅', phone: '18946771108', email: 'Shuai.Liu10@geely.com' },
       technical: { name: '徐要刚', phone: '/', email: 'Yaogang.Xu@geely.com' },
       inventorNames: ['王现强', '郑晓楠', '阮喆一', '万艳娟', '王少忠'],

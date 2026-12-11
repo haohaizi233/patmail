@@ -1,7 +1,7 @@
 import { systemScope } from '../recovery/wal-ledger'
 import type { GeelyProposalExecutionReceipt } from '../shared/geely-proposal-channel'
 import { isRecord } from '../shared/guards'
-import type { GeelyProposalItem } from './geely-proposal'
+import { resolveGeelyProcMode, type GeelyProposalItem } from './geely-proposal'
 
 export const GEELY_DESK_BATCH_THRESHOLD = 50
 export const GEELY_DESK_MIN_INTERVAL_MS = 8_000
@@ -97,7 +97,13 @@ export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
     if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.caseNumber !== 'string') {
       continue
     }
-    const item = entry as unknown as GeelyProposalItem
+    const rawItem = entry as unknown as GeelyProposalItem
+    const migratedProcMode =
+      rawItem.patentType === '外观设计' && (!rawItem.procMode?.allocate || rawItem.procMode?.procName === '不分配')
+        ? resolveGeelyProcMode(rawItem.patentType)
+        : rawItem.procMode
+    const item: GeelyProposalItem =
+      migratedProcMode === rawItem.procMode ? rawItem : { ...rawItem, procMode: migratedProcMode }
     if (item.checkStatus === 'checking') {
       items.push({
         ...item,

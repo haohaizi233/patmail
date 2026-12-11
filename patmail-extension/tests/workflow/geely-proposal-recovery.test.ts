@@ -115,4 +115,28 @@ describe('geely-proposal-recovery', () => {
     expect(parsed!.selectedIds).toEqual(['geely-0-JL267361'])
     expect(parsed!.receipts['geely-0-JL267361']?.status).toBe('created')
   })
+
+  it('migrates legacy design-patent procMode from 不分配 to 新申请 when restoring desk snapshots', () => {
+    const parsed = parseGeelyDeskSnapshot({
+      version: 1,
+      items: [
+        {
+          id: 'geely-0-JL267407',
+          caseNumber: 'JL267407',
+          patentName: '一种VAN类车型中顶外饰整车外观设计',
+          patentType: '外观设计',
+          procMode: { allocate: false, procName: '不分配' },
+        },
+        {
+          id: 'geely-1-JL267416',
+          caseNumber: 'JL267416',
+          patentName: '发明专利',
+          patentType: '发明',
+          procMode: { allocate: true, procName: '案前检索' },
+        },
+      ],
+    })
+    expect(parsed?.items[0].procMode).toEqual({ allocate: true, procName: '新申请' })
+    expect(parsed?.items[1].procMode).toEqual({ allocate: true, procName: '案前检索' })
+  })
 })

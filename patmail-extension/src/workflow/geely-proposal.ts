@@ -101,9 +101,6 @@ export function resolveGeelyAgentName(agent: string, patentType: string): string
 }
 
 export function resolveGeelyProcMode(patentType: string): GeelyProcMode {
-  if (patentType === '外观设计') {
-    return { allocate: false, procName: '不分配' }
-  }
   if (patentType === '发明' || patentType === '实用新型') {
     return { allocate: true, procName: '案前检索' }
   }
