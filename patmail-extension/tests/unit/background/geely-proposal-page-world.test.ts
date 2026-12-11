@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  buildGeelyEasyDuplicateSearchParams,
   createGeelyAutomationHandler,
   runGeelyEasyDuplicateProbePageWorld,
   runGeelyEasyInspectProposalPageWorld,
@@ -482,7 +483,12 @@ describe('geely-proposal-page-world handler', () => {
         ]
       }
       if (injection.func === runGeelyEasyPreflightPageWorld) {
-        expect(injection.args[2]).toBe('apply-resume-1')
+        expect(injection.args[2]).toMatchObject({
+          Call: 'GetSearchFiles',
+          case_volume_customer: 'JL267405',
+          fileclass: 'general',
+        })
+        expect(injection.args[3]).toBe('apply-resume-1')
         return [
           {
             result: {
@@ -1220,6 +1226,7 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
 
   it('resolves live EASY IPGetBasicData field names (case_type/case_type_id/apply_type/ctrl_proc) and retries transient 502 on read-only calls', async () => {
     let basicAttempts = 0
+    let duplicateParams: Record<string, string> | undefined
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
       const call = params.Call ?? ''
@@ -1238,7 +1245,14 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       if (call === 'Initalization') return Response.json({ CtrlProc: [], ApplyType: [] })
       if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP', name: '普通新申请' }] })
       if (call === 'LoadFileTypeByCaseType') return Response.json({ FileType: [{ id: 'jds-id', name: '技术交底书' }] })
-      if (call === 'GetSearchFiles') return Response.json({ total: 0, rows: [] })
+      if (call === 'GetSearchFiles') {
+        duplicateParams = params
+        return Response.json({
+          TableRows: null,
+          TableRowsCount: '0',
+          ClientInfo: { IsLogin: true, Status: true, Result: true, Message: null },
+        })
+      }
       return Response.json({ ClientInfo: { IsLogin: true, Result: true } })
     })
 
@@ -1249,8 +1263,26 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       resolvedAgent: '罗炜墙',
       procMode: { allocate: false, procName: '不分配' },
     }
-    const pre = await runGeelyEasyPreflightPageWorld(payload, true)
+    const pre = await runGeelyEasyPreflightPageWorld(
+      payload,
+      true,
+      buildGeelyEasyDuplicateSearchParams(payload.caseNumber)
+    )
     expect(basicAttempts).toBe(2)
+    expect(duplicateParams).toMatchObject({
+      Call: 'GetSearchFiles',
+      case_type: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
+      case_volume_customer: 'JL267405',
+      pageIndex: '1',
+      pageSize: '10',
+      fileclass: 'general',
+      IsFirst: 'false',
+      is_pat: '0',
+      log_pagename: 'FileSearch.aspx',
+    })
+    expect(Object.keys(duplicateParams ?? {})).toHaveLength(118)
+    expect(duplicateParams?.colsel).toContain('case_volume_customer;')
+    expect(duplicateParams?._t).toMatch(/^\d+$/)
     expect(pre).toEqual({
       ok: true,
       alreadyExists: false,
@@ -1270,7 +1302,11 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
 
   it('detects HTML login redirect as session expired and does not retry mutating SaveApplyInfo on 502', async () => {
     globalThis.fetch = vi.fn(async () => new Response('<html><body>Login</body></html>', { status: 200 }))
-    const expired = await runGeelyEasyPreflightPageWorld(samplePayload('JL267405'), false)
+    const expired = await runGeelyEasyPreflightPageWorld(
+      samplePayload('JL267405'),
+      false,
+      buildGeelyEasyDuplicateSearchParams('JL267405')
+    )
     expect(expired).toEqual({ ok: false, error: 'EASY 登录态已失效，请重新登录后重试。' })
 
     let saveAttempts = 0
@@ -1431,17 +1467,37 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     })
   })
 
-  it('checks the original GetSearchFiles count and rejects missing absence evidence', async () => {
+  it('sends the full duplicate query and rejects the live EASY busy response as absence evidence', async () => {
     let response: Record<string, unknown> = { TableRowsCount: '3', TableRows: [] }
+    const searchRequests: Array<Record<string, string>> = []
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call')
-      return Response.json(call === 'IPGetBasicData' ? { CaseType: [{ code: 'P', id: 'patent' }] } : response)
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetSearchFiles') searchRequests.push(params)
+      return Response.json(params.Call === 'IPGetBasicData' ? { CaseType: [{ code: 'P', id: 'patent' }] } : response)
     })
-    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toEqual({ ok: true, total: 3 })
+    const duplicateParams = buildGeelyEasyDuplicateSearchParams('JL267405')
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405', duplicateParams)).resolves.toEqual({ ok: true, total: 3 })
+    expect(searchRequests[0]).toMatchObject({
+      Call: 'GetSearchFiles',
+      case_type: 'patent',
+      case_volume_customer: 'JL267405',
+      fileclass: 'general',
+      IsFirst: 'false',
+      is_pat: '0',
+      log_pagename: 'FileSearch.aspx',
+    })
+    expect(Object.keys(searchRequests[0])).toHaveLength(118)
+    expect(searchRequests[0].colsel).toContain('case_volume_customer;')
+    expect(searchRequests[0]._t).toMatch(/^\d+$/)
+
     response = { TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: false, Message: null } }
-    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toEqual({ ok: true, total: 0 })
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405', duplicateParams)).resolves.toEqual({ ok: true, total: 0 })
+    response = {
+      ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '系统繁忙，请求失败，请稍后重试！', ErrorCode: false },
+    }
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405', duplicateParams)).resolves.toMatchObject({ ok: false })
     response = { ClientInfo: { IsLogin: true } }
-    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toMatchObject({ ok: false })
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405', duplicateParams)).resolves.toMatchObject({ ok: false })
   })
 
   it('confirms missing proposal state without querying associated data for a deleted record', async () => {

@@ -1,3 +1,4 @@
+import { buildGetSearchFilesFromFields } from '../api/file-search-params'
 import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import {
@@ -112,6 +113,16 @@ function isValidUploadFile(value: unknown): value is GeelyUploadFilePayload {
     typeof value.base64 === 'string' &&
     value.base64.length > 0
   )
+}
+
+/** Build outside the injected page world so every duplicate check shares the same registered fields. */
+export function buildGeelyEasyDuplicateSearchParams(caseNumber: string): Record<string, string> {
+  const built = buildGetSearchFilesFromFields(
+    { case_volume_customer: caseNumber },
+    { pageIndex: 1, pageSize: 10 }
+  )
+  if (!built.ok) throw new Error(built.error.message)
+  return Object.fromEntries(built.data.entries())
 }
 
 /**
@@ -1093,7 +1104,8 @@ export async function runGeelyExmailReadBodiesPageWorld(
  * Read-only; must stay completely self-contained.
  */
 export async function runGeelyEasyDuplicateProbePageWorld(
-  caseNumber: string
+  caseNumber: string,
+  duplicateSearchParams: Record<string, string>
 ): Promise<{ ok: true; total: number } | { ok: false; error: string }> {
   const REQUEST_TIMEOUT_MS = 25_000
   const RETRY_DELAYS_MS = [600, 1500]
@@ -1172,11 +1184,9 @@ export async function runGeelyEasyDuplicateProbePageWorld(
     const patentCaseTypeId = asText(patentCaseType?.case_type_id ?? patentCaseType?.id ?? patentCaseType?.value).trim()
     if (!patentCaseTypeId) return { ok: false, error: '无法确认 EASY 的专利案件类型。' }
     const dupRes = await postRead('CaseInfo.ashx', {
-      Call: 'GetSearchFiles',
+      ...duplicateSearchParams,
       case_type: patentCaseTypeId,
       case_volume_customer: caseNumber,
-      pageIndex: '1',
-      pageSize: '10',
     })
     const rawTotal = asText(dupRes.TableRowsCount ?? dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount).trim()
     const ci = asRec(dupRes.ClientInfo)
@@ -1447,6 +1457,7 @@ export async function runGeelyEasyOpenProposalTabPageWorld(
 export async function runGeelyEasyPreflightPageWorld(
   payload: GeelyProposalSubmitPayload,
   needUploadFile: boolean,
+  duplicateSearchParams: Record<string, string>,
   overrideApplyId?: string
 ): Promise<GeelyEasyPreflightResult> {
   const REQUEST_TIMEOUT_MS = 25_000
@@ -1549,11 +1560,9 @@ export async function runGeelyEasyPreflightPageWorld(
       cleanOverride
         ? Promise.resolve<Record<string, unknown>>({ total: 0, rows: [] })
         : postReadForm('CaseInfo.ashx', {
-            Call: 'GetSearchFiles',
+            ...duplicateSearchParams,
             case_type: patentCaseTypeId,
             case_volume_customer: payload.caseNumber,
-            pageIndex: '1',
-            pageSize: '10',
           }),
     ])
 
@@ -2767,7 +2776,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               target: { tabId: easyTabId, frameIds: [0] },
               world: 'MAIN',
               func: runGeelyEasyPreflightPageWorld,
-              args: [item, Boolean(uploadFile)],
+              args: [item, Boolean(uploadFile), buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
             })
             const preflight = preResults[0]?.result as GeelyEasyPreflightResult | undefined
             if (!preflight) {
@@ -2912,7 +2921,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
                     target: { tabId: easyTabId, frameIds: [0] },
                     world: 'MAIN',
                     func: runGeelyEasyDuplicateProbePageWorld,
-                    args: [item.caseNumber],
+                    args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
                   })
                   const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
                   if (probe?.ok) {
@@ -3080,7 +3089,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           target: { tabId: easyTabId, frameIds: [0] },
           world: 'MAIN',
           func: runGeelyEasyDuplicateProbePageWorld,
-          args: [item.caseNumber],
+          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
         })
         const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
         if (!probe?.ok) {
@@ -3163,7 +3172,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           target: { tabId: easyTabId, frameIds: [0] },
           world: 'MAIN',
           func: runGeelyEasyDuplicateProbePageWorld,
-          args: [item.caseNumber],
+          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
         })
         const probe = probeRes[0]?.result as { ok: boolean; total?: number } | undefined
         if (!probe?.ok || probe.total === undefined) {
@@ -3286,7 +3295,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         target: { tabId: easyTabId, frameIds: [0] },
         world: 'MAIN',
         func: runGeelyEasyPreflightPageWorld,
-        args: [item, Boolean(uploadFile), st.applyId],
+        args: [item, Boolean(uploadFile), buildGeelyEasyDuplicateSearchParams(item.caseNumber), st.applyId],
       })
       const preflight = preResults[0]?.result as GeelyEasyPreflightResult | undefined
       if (!preflight || !preflight.ok || preflight.alreadyExists) {
