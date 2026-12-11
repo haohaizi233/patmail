@@ -1180,7 +1180,9 @@ export async function runGeelyEasyDuplicateProbePageWorld(
     })
     const rawTotal = asText(dupRes.TableRowsCount ?? dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount).trim()
     const ci = asRec(dupRes.ClientInfo)
-    if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(Number(rawTotal)) || ci.Result === false || ci.Status === false) {
+    const emptyLookup = Number(rawTotal) === 0 && ci.IsLogin === true && ci.Status === true && !asText(ci.Message).trim()
+    if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(Number(rawTotal)) ||
+      ci.Status === false || (ci.Result === false && !emptyLookup)) {
       return { ok: false, error: 'EASY 查重未返回有效总数，无法确认原站是否还有该文号。' }
     }
     return { ok: true, total: Math.max(Number(rawTotal), asArr(dupRes.rows ?? dupRes.TableRows).length) }
@@ -1273,19 +1275,43 @@ export async function runGeelyEasyInspectProposalPageWorld(
       postReadForm('PatentAction.ashx', { Call: 'GetCaseList', id: cleanApplyId, apply_id: cleanApplyId }),
     ])
 
+    const isEmptyResult = (info: Record<string, unknown>) =>
+      info.IsLogin === true && info.Status === true && !asText(info.Message).trim()
+    const rawProposal = patentRes.a_apply_info
     const proposalInfo = asRec(patentRes.ClientInfo)
-    if (!Array.isArray(patentRes.a_apply_info) || proposalInfo.Status === false || proposalInfo.Result === false) {
+    const emptyProposal = rawProposal === null && isEmptyResult(proposalInfo)
+    if ((!Array.isArray(rawProposal) && !emptyProposal) || proposalInfo.Status === false ||
+      (proposalInfo.Result === false && !isEmptyResult(proposalInfo))) {
       return { ok: false, error: 'EASY 未返回可核验的提案查询结果。' }
     }
-    const applyRows = asArr(patentRes.a_apply_info)
+    const applyRows = asArr(rawProposal)
     const mainRow = applyRows.find(row => asText(row.apply_id).trim() === cleanApplyId)
-    const rawCases = caseRes.TableRows ?? caseRes.rows
+    const rawCases = 'TableRows' in caseRes ? caseRes.TableRows : caseRes.rows
     const caseInfo = asRec(caseRes.ClientInfo)
-    if (!mainRow && (patentRes.a_apply_info.length > 0 || !Array.isArray(rawCases) || rawCases.length > 0 ||
-      caseInfo.Status === false || caseInfo.Result === false)) {
-      return { ok: false, error: 'EASY 尚无法确认原提案和子案均不存在。' }
+    const emptyCases = rawCases === null && asText(caseRes.TableRowsCount).trim() === '0' && isEmptyResult(caseInfo)
+    if ((!Array.isArray(rawCases) && !emptyCases) || caseInfo.Status === false ||
+      (caseInfo.Result === false && !isEmptyResult(caseInfo))) {
+      return { ok: false, error: 'EASY 未返回可核验的子案查询结果。' }
     }
+    const caseRows = asArr(rawCases)
+    const normalizedCase = caseNumber.trim().toUpperCase()
+    const matchingCases = caseRows.filter(r => asText(r.customer_volume).trim().toUpperCase() === normalizedCase)
+    if (matchingCases.length > 1 || matchingCases.some(row => !asText(row.apply_case_id).trim())) {
+      return { ok: false, error: 'EASY 子案未返回唯一可核验的 ID，请先核对。' }
+    }
+    const matchedCase = matchingCases[0]
+    const subcase = matchedCase
+      ? {
+          applyCaseId: asText(matchedCase.apply_case_id).trim(),
+          caseVolume: asText(matchedCase.case_volume).trim(),
+          customerVolume: asText(matchedCase.customer_volume).trim(),
+        }
+      : null
+
     if (!mainRow) {
+      if (applyRows.length > 0 || (caseRows.length > 0 && !subcase)) {
+        return { ok: false, error: 'EASY 返回的提案或子案不匹配，无法确认原记录已删除。' }
+      }
       return {
         ok: true,
         state: {
@@ -1295,7 +1321,7 @@ export async function runGeelyEasyInspectProposalPageWorld(
           contactNames: [],
           inventorNames: [],
           applicantNames: [],
-          subcase: null,
+          subcase,
           fileNames: [],
         },
       }
@@ -1317,21 +1343,6 @@ export async function runGeelyEasyInspectProposalPageWorld(
     const applicantNames = asArr(applicantRes.TableRows ?? applicantRes.rows)
       .map(r => asText(r.applicant_name_cn ?? r.applicant_name ?? r.name).trim())
       .filter(Boolean)
-
-    const caseRows = asArr(rawCases)
-    const normalizedCase = caseNumber.trim().toUpperCase()
-    const matchingCases = caseRows.filter(r => asText(r.customer_volume).trim().toUpperCase() === normalizedCase)
-    if (matchingCases.length > 1 || matchingCases.some(row => !asText(row.apply_case_id).trim())) {
-      return { ok: false, error: 'EASY 子案未返回唯一可核验的 ID，请先核对。' }
-    }
-    const matchedCase = matchingCases[0]
-    const subcase = matchedCase
-      ? {
-          applyCaseId: asText(matchedCase.apply_case_id).trim(),
-          caseVolume: asText(matchedCase.case_volume).trim(),
-          customerVolume: asText(matchedCase.customer_volume).trim(),
-        }
-      : null
 
     const fileNames = asArr(fileRes.TableRows ?? fileRes.rows)
       .map(r => asText(r.file_name ?? r.name ?? r.doc_name).trim())
@@ -1548,7 +1559,9 @@ export async function runGeelyEasyPreflightPageWorld(
     if (!cleanOverride) {
       const rawTotal = asText(dupRes.TableRowsCount ?? dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount).trim()
       const ci = asRec(dupRes.ClientInfo)
-      if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(Number(rawTotal)) || ci.Result === false || ci.Status === false) {
+      const emptyLookup = Number(rawTotal) === 0 && ci.IsLogin === true && ci.Status === true && !asText(ci.Message).trim()
+      if (!/^\d+$/.test(rawTotal) || !Number.isSafeInteger(Number(rawTotal)) ||
+        ci.Status === false || (ci.Result === false && !emptyLookup)) {
         return { ok: false, error: 'EASY 建案预检未返回有效查重结果。' }
       }
       const existingCount = Math.max(Number(rawTotal), asArr(dupRes.rows ?? dupRes.TableRows).length)
@@ -2414,6 +2427,7 @@ export async function runGeelyEasyProposalPageWorld(
       receipt: {
         caseNumber: payload.caseNumber,
         status: 'created',
+        originState: 'present',
         steps,
         finishedAt: nowIso(),
         applyId,
@@ -3154,7 +3168,28 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         if (!probe?.ok || probe.total === undefined) {
           return { ok: false, error: 'EASY 未能确认同文号记录是否仍存在。' } satisfies GeelyExecuteProposalReply
         }
-        if (probe.total === 0 && !st.subcase && head.revision !== undefined && prevRecord) {
+        if (probe.total > 0 || st.subcase) {
+          const error = '原提案已无主表，但 EASY 仍有子案或同文号记录，建案继续锁定。'
+          return {
+            ok: false,
+            error,
+            receipt: {
+              caseNumber: item.caseNumber,
+              status: 'pending_verification',
+              originState: 'conflict',
+              applyId: st.applyId,
+              steps: buildServerSteps(st),
+              finishedAt: new Date().toISOString(),
+              error,
+              easyOrigin: expectedOrigin,
+              writeStarted: true,
+              retryable: false,
+              canResume: false,
+              serverState: st,
+            },
+          } satisfies GeelyExecuteProposalReply
+        }
+        if (probe.total === 0 && head.revision !== undefined && prevRecord) {
           const current = host.getConnectionContext()
           if (current.sessionStatus !== 'authenticated' || current.easyOrigin !== expectedOrigin ||
             current.easyTabId !== easyTabId || current.operatorId.toLowerCase() !== expectedOperator) {
@@ -3169,7 +3204,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               step: 'create-proposal',
               at: Date.now(),
               state: 'not-sent',
-              progress: { phase: 'init', writeStarted: false } satisfies GeelyProposalWalProgress,
+              progress: { phase: 'init', writeStarted: false, originState: 'removed' } satisfies GeelyProposalWalProgress,
             },
           })
           if (updated.revision === undefined) {
@@ -3188,6 +3223,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               writeStarted: false,
               retryable: true,
               confirmedAbsent: true,
+              originState: 'removed',
               serverState: st,
             },
           } satisfies GeelyExecuteProposalReply
@@ -3201,6 +3237,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           receipt: {
             caseNumber: item.caseNumber,
             status: 'created',
+            originState: 'present',
             steps: buildServerSteps(st),
             finishedAt: new Date().toISOString(),
             applyId: st.applyId,
@@ -3222,6 +3259,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           receipt: {
             caseNumber: item.caseNumber,
             status: 'pending_verification',
+            originState: st.proposalExists ? 'partial' : 'unavailable',
             steps: buildServerSteps(st),
             finishedAt: new Date().toISOString(),
             error: err,
@@ -3231,7 +3269,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
             easyOrigin: expectedOrigin,
             writeStarted: true,
             retryable: false,
-            canResume: true,
+            canResume: st.proposalExists,
             missingSteps,
             serverState: st,
           },
@@ -3350,6 +3388,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               receipts[caseNumber] = {
                 caseNumber,
                 status: 'created',
+                originState: 'unverified',
                 steps: [{ name: 'WAL 状态同步', ok: true, detail: caseVolume || applyId || '已完成' }],
                 finishedAt,
                 applyId,
@@ -3359,10 +3398,24 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
                 writeStarted: true,
                 retryable: false,
               }
+
+            } else if (state === 'not-sent' && progress?.originState === 'removed') {
+              receipts[caseNumber] = {
+                caseNumber,
+                status: 'failed',
+                originState: 'removed',
+                confirmedAbsent: true,
+                steps: [],
+                finishedAt,
+                easyOrigin: expectedOrigin,
+                writeStarted: false,
+                retryable: true,
+              }
             } else if (state === 'pending' && progress?.writeStarted !== false) {
               receipts[caseNumber] = {
                 caseNumber,
                 status: 'pending_verification',
+                originState: 'unverified',
                 steps: [],
                 finishedAt,
                 error: '上次建案写入结果未确认，请点击「核验回执」或「断点续传」。',
@@ -3464,6 +3517,21 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         return { ok: false, error: '缺少 apply_id，无法打开 EASY 提案页。' } satisfies GeelyOpenEasyProposalReply
       }
       const title = typeof message.title === 'string' ? message.title.trim() : ''
+      if (/^JL\d{6}$/i.test(title)) {
+        const results = await host.executeScript({
+          target: { tabId: ctx.easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runGeelyEasyInspectProposalPageWorld,
+          args: [applyId, title],
+        })
+        const report = results[0]?.result as Awaited<ReturnType<typeof runGeelyEasyInspectProposalPageWorld>> | undefined
+        if (!report?.ok) {
+          return { ok: false, error: report?.error || '打开前未能核验 EASY 提案。' } satisfies GeelyOpenEasyProposalReply
+        }
+        if (!report.state.proposalExists) {
+          return { ok: false, error: '原提案已不存在，请重新核验建案状态。', needsVerification: true } satisfies GeelyOpenEasyProposalReply
+        }
+      }
       const caseTypeId = typeof message.caseTypeId === 'string' ? message.caseTypeId.trim() : ''
       const execResults = await host.executeScript({
         target: { tabId: ctx.easyTabId, frameIds: [0] },

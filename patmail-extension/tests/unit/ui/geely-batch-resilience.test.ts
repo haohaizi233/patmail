@@ -250,6 +250,7 @@ describe('Geely batch creation UI resilience', () => {
       expect(findButton('打开 EASY')).toBeTruthy()
       const actions = findButton('查看回执')?.closest('.geely-receipt-actions')
       expect(actions?.contains(findButton('打开 EASY') ?? null)).toBe(true)
+      expect(actions?.querySelector('.geely-pill')?.textContent).toContain('建案成功')
 
       findButton('查看回执')?.click()
       await settle()
@@ -299,6 +300,7 @@ describe('Geely batch creation UI resilience', () => {
       findButton('字典预检')?.click()
       await vi.waitFor(() => expect(verifyGeelyProposal).toHaveBeenCalledTimes(1))
       expect(checkbox()?.disabled).toBe(true)
+      await vi.waitFor(() => expect(root.textContent).toContain('原站核验失败'))
       await vi.waitFor(() => expect(findButton('字典预检')?.disabled).toBe(false))
       findButton('字典预检')?.click()
       await vi.waitFor(() => expect(root.textContent).toContain('原站已无记录，可重新建案'))

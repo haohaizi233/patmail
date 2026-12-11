@@ -433,6 +433,7 @@ describe('geely-proposal-page-world handler', () => {
       const blocked = await handler(request, appSender)
       expect(blocked).toMatchObject({ ok: false })
       expect(blocked).not.toMatchObject({ receipt: { confirmedAbsent: true } })
+      if (unconfirmed === 1) expect(blocked).toMatchObject({ receipt: { originState: 'conflict', canResume: false } })
       expect((await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })).payload).toMatchObject({ state: 'completed' })
     }
     duplicateTotal = 0
@@ -442,9 +443,11 @@ describe('geely-proposal-page-world handler', () => {
     expect((await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })).payload).toMatchObject({ state: 'completed' })
     refuseReset = false
     const unlocked = await handler(request, appSender)
-    expect(unlocked).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true, confirmedAbsent: true } })
+    expect(unlocked).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true, confirmedAbsent: true, originState: 'removed' } })
     const head2 = await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })
-    expect((head2.payload as { state: string }).state).toBe('not-sent')
+    expect(head2.payload).toMatchObject({ state: 'not-sent', progress: { originState: 'removed' } })
+    const restored = await handler({ channel: GEELY_AUTOMATION_CHANNEL, action: 'syncWalStates', caseNumbers: ['JL264961'] }, appSender)
+    expect(restored).toMatchObject({ ok: true, receipts: { JL264961: { originState: 'removed', confirmedAbsent: true } } })
   })
 
   it('verifyProposal detects partial completion and resumeProposal executes only missing steps without duplicate creation', async () => {
@@ -1435,6 +1438,8 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       return Response.json(call === 'IPGetBasicData' ? { CaseType: [{ code: 'P', id: 'patent' }] } : response)
     })
     await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toEqual({ ok: true, total: 3 })
+    response = { TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: false, Message: null } }
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toEqual({ ok: true, total: 0 })
     response = { ClientInfo: { IsLogin: true } }
     await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toMatchObject({ ok: false })
   })
@@ -1444,8 +1449,9 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
       calls.push(call)
-      if (call === 'GetPatentData') return Response.json({ a_apply_info: [] })
-      if (call === 'GetCaseList') return Response.json({ TableRows: [] })
+      const ClientInfo = { IsLogin: true, Status: true, Result: false, Message: null }
+      if (call === 'GetPatentData') return Response.json({ a_apply_info: null, ClientInfo })
+      if (call === 'GetCaseList') return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo })
       return new Response('Deleted', { status: 404 })
     })
     await expect(runGeelyEasyInspectProposalPageWorld('old-apply', 'JL267405')).resolves.toMatchObject({
@@ -1482,7 +1488,12 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
 
   it('openEasyProposal runs AddBusinessTab in EASY shell tab and focuses the tab', async () => {
     const focusTab = vi.fn(async () => undefined)
-    const executeScript = vi.fn(async () => [{ result: { ok: true } }])
+    let proposalExists = true
+    const executeScript = vi.fn(async (injection: { func: unknown }) =>
+      injection.func === runGeelyEasyInspectProposalPageWorld
+        ? [{ result: { ok: true, state: { proposalExists } } }]
+        : [{ result: { ok: true } }])
+
     const handler = createGeelyAutomationHandler({
       extensionId: 'ext-id',
       journal: createMemoryJournal(),
@@ -1522,5 +1533,16 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       })
     )
     expect(focusTab).toHaveBeenCalledWith(88)
+
+    proposalExists = false
+    executeScript.mockClear()
+    focusTab.mockClear()
+    const missing = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'openEasyProposal', applyId: 'apply-405', title: 'JL267405' },
+      { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' }
+    )
+    expect(missing).toMatchObject({ ok: false, needsVerification: true })
+    expect(executeScript).toHaveBeenCalledTimes(1)
+    expect(focusTab).not.toHaveBeenCalled()
   })
 })

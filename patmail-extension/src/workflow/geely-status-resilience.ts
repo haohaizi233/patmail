@@ -184,11 +184,20 @@ export function reconcileItemStatus(params: {
     return { checkStatus: 'available', checkMessage: '原站已无记录，可重新建案', existingCount: 0, degraded: false }
   }
 
+  if (walReceipt?.originState === 'conflict' || walReceipt?.originState === 'unavailable') {
+    return {
+      checkStatus: 'exists',
+      checkMessage: walReceipt.originState === 'conflict' ? '原提案缺失，同文号仍存在' : '原站核验失败，保留锁定',
+      existingCount: Math.max(1, item.existingCount || 0),
+      degraded: walReceipt.originState === 'unavailable',
+    }
+  }
+
   // Retain a completed WAL unless current server evidence has released it.
   if (walReceipt?.status === 'created') {
     return {
       checkStatus: 'exists',
-      checkMessage: walReceipt.caseVolume
+      checkMessage: walReceipt.originState === 'unverified' ? 'WAL 已完成，待原站核验' : walReceipt.caseVolume
         ? `已建案 · ${walReceipt.caseVolume}`
         : '已建案（WAL 已确认）',
       existingCount: Math.max(1, item.existingCount || 0),

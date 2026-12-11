@@ -489,30 +489,30 @@ async function syncWalReceipts(): Promise<void> {
       const walReceipt = byCase[key]
       if (!walReceipt) continue
       const existing = nextReceipts[item.id]
-      if (
-        !existing ||
-        (existing.status !== walReceipt.status && existing.status !== 'created') ||
-        (walReceipt.caseVolume && !existing.caseVolume) ||
-        (walReceipt.easyOrigin && !existing.easyOrigin)
-      ) {
-        nextReceipts[item.id] = {
+      const passive = walReceipt.originState === 'unverified' || (!walReceipt.originState && walReceipt.status === 'created')
+      const keepVerified = passive && existing?.applyId === walReceipt.applyId &&
+        existing?.originState && existing.originState !== 'unverified' && existing.originState !== 'removed'
+      if (!keepVerified && (!existing || existing.status !== walReceipt.status ||
+        existing.originState !== walReceipt.originState || existing.applyId !== walReceipt.applyId ||
+        (walReceipt.caseVolume && !existing.caseVolume) || (walReceipt.easyOrigin && !existing.easyOrigin))) {
+        nextReceipts[item.id] = walReceipt.originState === 'removed' ? walReceipt : {
           ...walReceipt,
           steps: existing?.steps?.length ? existing.steps : walReceipt.steps,
           caseVolume: walReceipt.caseVolume || existing?.caseVolume,
           applyCaseId: walReceipt.applyCaseId || existing?.applyCaseId,
-          applyId: walReceipt.applyId || existing?.applyId,
           easyOrigin: walReceipt.easyOrigin || existing?.easyOrigin,
         }
         changed = true
       }
-      const reconciled = reconcileItemStatus({ item, walReceipt })
+      const effectiveReceipt = nextReceipts[item.id]
+      const reconciled = reconcileItemStatus({ item, walReceipt: effectiveReceipt })
       if (item.checkStatus !== reconciled.checkStatus || item.checkMessage !== reconciled.checkMessage) {
         item.checkStatus = reconciled.checkStatus
         item.checkMessage = reconciled.checkMessage
         item.existingCount = reconciled.existingCount
         changed = true
       }
-      if (isFinalizedReceiptStatus(walReceipt.status)) {
+      if (isFinalizedReceiptStatus(effectiveReceipt.status)) {
         if (nextSelected.delete(item.id)) changed = true
       }
     }
@@ -615,6 +615,9 @@ async function restoreDeskSnapshot(): Promise<boolean> {
     }
     deskRestoredScope = scope
     await syncWalReceipts()
+    if (isConnected.value && items.value.some(item =>
+      isFinalizedReceiptStatus(receipts.value[item.id]?.status) && receipts.value[item.id]?.applyId
+    )) void runPreflightCheck()
     return true
   } catch {
     return false
@@ -947,6 +950,9 @@ async function runPreflightCheck(): Promise<void> {
 
     await Promise.all(targets.map(async target => {
       const existingReceipt = receipts.value[target.id]
+      const needsOriginCheck = existingReceipt?.status === 'created' ||
+        (existingReceipt?.status === 'pending_verification' &&
+          (Boolean(existingReceipt.applyId) || existingReceipt.originState === 'conflict'))
       if (breaker.isTripped() || controller.signal.aborted) {
         const reconciled = reconcileItemStatus({
           item: target,
@@ -968,6 +974,31 @@ async function runPreflightCheck(): Promise<void> {
         if (pacingDelay > 0) {
           await abortableSleep(pacingDelay, controller.signal)
         }
+        if (needsOriginCheck) {
+          const verified = await pool.run(
+            () => runWithStatusBackoff(async () => {
+              const reply = await verifyGeelyProposal({
+                item: toGeelySubmitPayload(target, resolved),
+                applyId: existingReceipt?.applyId,
+                expectUpload: true,
+              })
+              if (!reply.ok && !reply.receipt) throw new Error(reply.error)
+              return reply
+            }, { maxRetries: 2, scheduleMs: [600, 1500], signal: controller.signal }),
+            controller.signal
+          )
+          if (disposed || token !== runToken || controller.signal.aborted) return
+          if (verified.receipt && receipts.value[target.id] === existingReceipt) {
+            receipts.value = { ...receipts.value, [target.id]: verified.receipt }
+          }
+          const reconciled = reconcileItemStatus({ item: target, walReceipt: receipts.value[target.id] })
+          target.checkStatus = reconciled.checkStatus
+          target.checkMessage = reconciled.checkMessage
+          target.existingCount = reconciled.existingCount
+          breaker.recordSuccess()
+          return
+        }
+
         const total = await pool.run(
           () =>
             runWithStatusBackoff(
@@ -1008,25 +1039,6 @@ async function runPreflightCheck(): Promise<void> {
         )
 
         if (disposed || token !== runToken || controller.signal.aborted) return
-        if (total === 0 && existingReceipt?.status === 'created') {
-          const verified = await pool.run(
-            () => runWithStatusBackoff(async () => {
-              const reply = await verifyGeelyProposal({
-                item: toGeelySubmitPayload(target, resolved),
-                applyId: existingReceipt.applyId,
-                expectUpload: true,
-              })
-              if (!reply.ok && !reply.receipt) throw new Error(reply.error)
-              return reply
-            }, { maxRetries: 2, scheduleMs: [600, 1500], signal: controller.signal }),
-            controller.signal
-          )
-          if (disposed || token !== runToken || controller.signal.aborted) return
-          // Apply the verified correction only to the receipt this preflight inspected.
-          if (verified.receipt?.confirmedAbsent && receipts.value[target.id] === existingReceipt) {
-            receipts.value = { ...receipts.value, [target.id]: verified.receipt }
-          }
-        }
         breaker.recordSuccess()
         const reconciled = reconcileItemStatus({
           item: target,
@@ -1048,6 +1060,9 @@ async function runPreflightCheck(): Promise<void> {
           if (breaker.isTripped()) {
             controller.abort()
           }
+        }
+        if (needsOriginCheck && existingReceipt && receipts.value[target.id] === existingReceipt) {
+          receipts.value = { ...receipts.value, [target.id]: { ...existingReceipt, originState: 'unavailable', error: msg } }
         }
         const reconciled = reconcileItemStatus({
           item: target,
@@ -1217,10 +1232,29 @@ async function openEasyProposal(applyId?: string, title?: string): Promise<void>
     })
     if (!res.ok) {
       errorMessage.value = res.error || '打开 EASY 提案页失败。'
+      if (res.needsVerification) {
+        if (receiptDetail.value?.caseNumber === title) await refreshReceiptDetail()
+        else if (items.value.some(item => item.caseNumber === title)) await runPreflightCheck()
+      }
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   }
+}
+
+function receiptLabel(receipt?: GeelyProposalExecutionReceipt): string {
+  if (!receipt) return '待执行'
+  switch (receipt.originState) {
+    case 'unverified': return '待原站核验'
+    case 'partial': return '原站部分完成'
+    case 'removed': return '原站已删除'
+    case 'conflict': return '同文号仍存在'
+    case 'unavailable': return '原站核验失败'
+  }
+  if (receipt.status === 'created') return receipt.caseVolume ? '建案成功 · ' + receipt.caseVolume : '建案成功'
+  if (receipt.status === 'already_submitted') return '已存在/已提交'
+  if (receipt.status === 'pending_verification') return '待核验'
+  return receipt.confirmedAbsent ? '原站已删除' : '建案失败'
 }
 
 function syntheticSubmitPayload(caseNumber: string): GeelyProposalSubmitPayload {
@@ -1316,7 +1350,11 @@ async function refreshReceiptDetail(): Promise<void> {
       }
     }
     if (!res.ok && !res.receipt) {
-      errorMessage.value = res.error || '刷新服务端回执失败。'
+      const error = res.error || '刷新服务端回执失败。'
+      const receipt: GeelyProposalExecutionReceipt = { ...detail.receipt, originState: 'unavailable', error }
+      receiptDetail.value = { ...detail, receipt }
+      if (detail.item) receipts.value = { ...receipts.value, [detail.item.id]: receipt }
+      errorMessage.value = error
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
@@ -1994,48 +2032,31 @@ function stopBatchCreate(): void {
               </td>
               <td>
                 <div class="geely-receipt-cell">
-                  <span
-                    v-if="receipts[item.id]"
-                    class="geely-pill"
-                    :class="receipts[item.id].status === 'created' ? 'tone-mint' : receipts[item.id].status === 'already_submitted' ? 'tone-lavender' : 'tone-rose'"
-                    :title="formatReceiptTooltip(receipts[item.id])"
-                  >
-                    {{
-                      receipts[item.id].status === 'created'
-                        ? `建案成功${receipts[item.id].caseVolume ? ` · ${receipts[item.id].caseVolume}` : ''}`
-                        : receipts[item.id].status === 'already_submitted'
-                          ? '已存在/已提交'
-                          : receipts[item.id].status === 'pending_verification'
-                            ? '待核验'
-                            : receipts[item.id].confirmedAbsent
-                              ? '待重新建案'
-                              : `失败(可重试): ${receipts[item.id].error || ''}`
-                    }}
-                  </span>
-                  <span v-else class="geely-pill tone-lavender">待执行</span>
-                  <span
-                    class="geely-receipt-actions"
-                    v-if="
-                      receipts[item.id]?.status === 'created' ||
-                      receipts[item.id]?.status === 'already_submitted' ||
-                      receipts[item.id]?.status === 'pending_verification'
-                    "
-                  >
-                    <button
-                      type="button"
-                      class="ghost geely-mini-btn"
-                      @click="openReceiptDetail(item, receipts[item.id])"
+                  <span class="geely-receipt-actions">
+                    <span
+                      class="geely-pill"
+                      :class="receipts[item.id]?.status === 'created' && (!receipts[item.id].originState || receipts[item.id].originState === 'present') ? 'tone-mint' : 'tone-lavender'"
+                      :title="receipts[item.id] ? formatReceiptTooltip(receipts[item.id]) : undefined"
                     >
-                      查看回执
-                    </button>
-                    <button
-                      v-if="receipts[item.id]?.applyId"
-                      type="button"
-                      class="ghost geely-mini-btn"
-                      @click="openEasyProposal(receipts[item.id].applyId, item.caseNumber)"
-                    >
-                      打开 EASY
-                    </button>
+                      {{ receiptLabel(receipts[item.id]) }}
+                    </span>
+                    <template v-if="isFinalizedReceiptStatus(receipts[item.id]?.status)">
+                      <button
+                        type="button"
+                        class="ghost geely-mini-btn"
+                        @click="openReceiptDetail(item, receipts[item.id])"
+                      >
+                        查看回执
+                      </button>
+                      <button
+                        v-if="receipts[item.id]?.applyId && receipts[item.id].originState !== 'conflict'"
+                        type="button"
+                        class="ghost geely-mini-btn"
+                        @click="openEasyProposal(receipts[item.id].applyId, item.caseNumber)"
+                      >
+                        打开 EASY
+                      </button>
+                    </template>
                   </span>
                   <template v-if="receipts[item.id]?.status === 'pending_verification'">
                     <button
@@ -2050,6 +2071,7 @@ function stopBatchCreate(): void {
                       type="button"
                       class="ghost geely-mini-btn"
                       :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
+                      v-if="receipts[item.id].canResume !== false"
                       @click="resumePendingItem(item)"
                     >
                       断点续传
@@ -2251,7 +2273,7 @@ function stopBatchCreate(): void {
           >
             {{
               receiptDetail.receipt.status === 'created'
-                ? '建案成功'
+                ? receiptLabel(receiptDetail.receipt)
                 : receiptDetail.receipt.status === 'already_submitted'
                   ? '已存在/已提交'
                   : receiptDetail.receipt.status === 'pending_verification'
@@ -2330,7 +2352,7 @@ function stopBatchCreate(): void {
               {{ refreshingDetail ? '刷新中…' : '刷新服务端回执' }}
             </button>
             <button
-              v-if="receiptDetail.receipt.applyId"
+              v-if="receiptDetail.receipt.applyId && receiptDetail.receipt.originState !== 'conflict'"
               type="button"
               class="ghost geely-btn-sm"
               @click="openEasyProposal(receiptDetail.receipt.applyId, receiptDetail.caseNumber)"
@@ -2338,7 +2360,7 @@ function stopBatchCreate(): void {
               在 EASY 中打开提案
             </button>
             <button
-              v-if="receiptDetail.receipt.status === 'pending_verification' && receiptDetail.item"
+              v-if="receiptDetail.receipt.status === 'pending_verification' && receiptDetail.receipt.canResume !== false && receiptDetail.item"
               type="button"
               class="ghost geely-btn-sm"
               :disabled="refreshingDetail || Boolean(verifyingItemId)"
@@ -2825,6 +2847,7 @@ function stopBatchCreate(): void {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+  width: max-content;
 }
 
 .geely-receipt-actions .geely-mini-btn {

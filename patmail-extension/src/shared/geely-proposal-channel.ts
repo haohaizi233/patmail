@@ -70,6 +70,8 @@ export interface GeelyProposalServerState {
   fileNames: string[]
 }
 
+export type GeelyOriginState = 'unverified' | 'present' | 'partial' | 'removed' | 'conflict' | 'unavailable'
+
 export interface GeelyProposalExecutionReceipt {
   caseNumber: string
   status: 'created' | 'already_submitted' | 'pending_verification' | 'failed'
@@ -83,6 +85,7 @@ export interface GeelyProposalExecutionReceipt {
   writeStarted?: boolean
   retryable?: boolean
   confirmedAbsent?: boolean
+  originState?: GeelyOriginState
   failedStep?: string
   missingSteps?: string[]
   canResume?: boolean
@@ -91,6 +94,7 @@ export interface GeelyProposalExecutionReceipt {
 
 export interface GeelyProposalWalProgress {
   phase: 'init' | 'writing' | 'completed'
+  originState?: 'removed'
   writeStarted: boolean
   applyId?: string
   applyCaseId?: string
@@ -238,4 +242,4 @@ export type GeelyListWalHistoryReply =
 
 export type GeelyOpenEasyProposalReply =
   | { ok: true }
-  | { ok: false; error: string }
+  | { ok: false; error: string; needsVerification?: boolean }
