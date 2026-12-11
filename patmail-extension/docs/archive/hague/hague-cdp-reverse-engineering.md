@@ -1,6 +1,6 @@
 # 海牙 CDP 协议观察审计
 
-> 状态：superseded。下文保留历史研究和实现演进，不作为当前生产结论。当前权威规范见[对应专题](engineering/hague/cdp-research.md)，核验基线与证据边界见[总览](engineering/README.md)。
+> 状态：superseded。下文保留历史研究和实现演进，不作为当前生产结论。当前权威规范见[对应专题](../../engineering/hague/cdp-research.md)，核验基线与证据边界见[总览](../../engineering/README.md)。
 
 
 2026-11-13：以下为源码审计和离线Fixture证据，不代表生产页面已实际观测。当前日志状态为 waiting、0 targets；未建立新CDP连接、未读取真实页面源码、未触发任何WIPO写入。
@@ -61,7 +61,7 @@ sequenceDiagram
 
 HTTP 200只证明网络响应；JSF校验和业务回执来自应用Trace。静态AST识别只证明源码结构，不能当作运行时调用或业务成功。原始表单、Cookie、Token、ViewState、申请材料、图纸、函数参数值与第三方源码不写日志。
 
-排查顺序：读本机status和最近JSONL，按requestId及应用traceId关联，识别缺失证据，然后才决定是否需要用户授权现场观察。开关和重启方法见 [cdp-observer.md](cdp-observer.md)。没有CDP连接时应用执行不依赖该服务；不会因诊断失败重试业务请求。
+排查顺序：读本机status和最近JSONL，按requestId及应用traceId关联，识别缺失证据，然后才决定是否需要用户授权现场观察。开关和重启方法见 [cdp-observer.md](../../cdp-observer.md)。没有CDP连接时应用执行不依赖该服务；不会因诊断失败重试业务请求。
 
 离线Observer日志可以通过 `scripts/hague/diagnostics/hague-diagnostics-export.mjs` 转换为面板Trace JSONL；共享浏览器适配器为 `src/hague/diagnostics/observer-adapter.mjs`。转换不推断案件归属。逐调用AST记录为版本1 `source=cdp,phase=protocol.analyzed`，携带安全组件、调用类型及位置，仍只代表静态证据。海牙UI快照自由文本现在只保留类别，draftTexts只保留类别及数量。
 

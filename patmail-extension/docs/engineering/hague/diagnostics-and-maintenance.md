@@ -1,6 +1,6 @@
 # 海牙诊断与维护
 
-更新：2026-11-16。本文供维护人员定位批量草稿、认证、恢复与 Summary 下载问题。用户操作见[海牙工作流操作说明](../../hague-workflow.md)，并发和恢复状态机见[并发与恢复算法](./concurrency-and-recovery.md)。
+更新：2026-11-16。本文供维护人员定位批量草稿、认证、恢复与 Summary 下载问题。用户操作见[海牙工作流操作说明](../../archive/hague/hague-workflow.md)，并发和恢复状态机见[并发与恢复算法](./concurrency-and-recovery.md)。
 
 ## 先分清本地状态与远端结果
 

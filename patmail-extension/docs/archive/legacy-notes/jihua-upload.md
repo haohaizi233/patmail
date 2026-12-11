@@ -41,4 +41,4 @@
 
 平台保存接口的后端版本锁/事务语义尚未得到证实。每次写前回读并完整保留附件，可防止本任务自己的并发覆盖；外部人员恰好同时编辑仍存在平台本身没有版本锁的竞争窗口。服务端格式/大小限制、真实 VPN 下的超时和实际上传响应，需要真实平台验收补充；模拟测试不代替该验收。
 
-接口依据见根目录 [季华平台接口记录](../../API/external-platforms/jihualab.md) 和 [附件映射](../../API/external-platforms/jihualab-attachments.md)。
+接口依据见根目录 [季华平台接口记录](../../../../API/external-platforms/jihualab.md) 和 [附件映射](../../../../API/external-platforms/jihualab-attachments.md)。

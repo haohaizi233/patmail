@@ -87,4 +87,4 @@ EASY 的文件描述、下载名称模板和本表不是同一套枚举。后续
 - 保存字段共 31 个：上述 30 个分类字段，加保留字段 `subExamPhaseNoticeAppendixList`；这个保留字段没有当前上传控件，适配只能保留回读数据，不能据此创建上传规则。
 - 业务开关分组只有一般申请 5 个字段与优先审查 6 个字段，与上表对应规则相同；没有快速预审清理分组。
 
-生产映射见 `patmail-extension/src/jihua/materials.ts`，工作台使用说明见 [季华实验室传文](../../patmail-extension/docs/jihua-upload.md)。
+生产映射见 `patmail-extension/src/jihua/materials.ts`，工作台使用说明见 [季华实验室传文](../../patmail-extension/docs/archive/legacy-notes/jihua-upload.md)。

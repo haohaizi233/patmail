@@ -97,6 +97,6 @@ node scripts/hague/diagnostics/hague-diagnostics-export.mjs ../log/cdp/<日志�
 
 ## 2026-11-14 Research Mode
 
-新增显式 `research-enable --target TARGET_ID`、`research-status`、`research-disable` 和 `basic` 命令（入口仍为 `node scripts/cdp/cdp-observer.mjs`）。按用户2026-11-14的新要求，普通start/build随CDP默认启用自动研究，附着到海牙页面后开始采集。正文仅在受控研究准入下短暂读取解析，原始正文不入日志；全局普通方法允许表仍不提供任意getResponseBody转发。详情、预算、生命周期和验收见 [全链路研究诊断](hague-full-chain-diagnostics.md)。旧deep命令继续兼容。
+新增显式 `research-enable --target TARGET_ID`、`research-status`、`research-disable` 和 `basic` 命令（入口仍为 `node scripts/cdp/cdp-observer.mjs`）。按用户2026-11-14的新要求，普通start/build随CDP默认启用自动研究，附着到海牙页面后开始采集。正文仅在受控研究准入下短暂读取解析，原始正文不入日志；全局普通方法允许表仍不提供任意getResponseBody转发。详情、预算、生命周期和验收见 [全链路研究诊断](archive/hague/hague-full-chain-diagnostics.md)。旧deep命令继续兼容。
 
 自动研究每个Session/URL只尝试启用一次，不因轮询不断重置预算；导航/重连后以新生命周期重新尝试。失败只影响诊断，不触发业务操作。保留单目标架构，未同时读取所有海牙标签页；页面离开白名单时停止采集。

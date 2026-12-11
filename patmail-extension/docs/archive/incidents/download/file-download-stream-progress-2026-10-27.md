@@ -35,7 +35,7 @@
 
 - `SAVE_DOWNLOAD` 带上 `progressId`，后台 `chrome.downloads.download` 后把 `downloadId` 返回。
 - 后台新增 `DOWNLOAD_STATE`：只做一次 `chrome.downloads.search` 状态回读，不占后台定时器，下载再久也不怕 Service Worker 重建丢进度。
-- 内容脚本用 [download-outcome](../src/utils/download-outcome.ts) 每秒回读：字节数变化才上报 `phase=downloading`（`receivedBytes`/`totalBytes`），不变的在途状态不重复报；完成或中断是唯一终态。
+- 内容脚本用 [download-outcome](../../../../src/utils/download-outcome.ts) 每秒回读：字节数变化才上报 `phase=downloading`（`receivedBytes`/`totalBytes`），不变的在途状态不重复报；完成或中断是唯一终态。
 - 最终结果等浏览器下载终态再定：`complete` 报「浏览器下载完成（字节数）」；`interrupted` 返回失败并提示重新下载；终态读不到（旧后台、任务被清掉）时保持「已交给浏览器下载」的口径。
 - 完成瞬间 `bytesReceived` 偶尔还是 0，用 `totalBytes` 补足，最终提示不会写成「0 字节」。
 

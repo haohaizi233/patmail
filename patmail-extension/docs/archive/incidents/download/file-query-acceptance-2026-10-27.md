@@ -23,7 +23,7 @@
 
 ### 完整插件的旧、新构建对比
 
-测试脚本：[file-pages.e2e.mjs](../tests/e2e/file-pages.e2e.mjs)。使用独立 Chromium，实际点击工作台的“查询文件”和“全选所有”，保留后台、内容脚本及来源记录链路。业务接口由本地夹具响应，不访问真实服务器。夹具共 140 个不同文件，每页 20 个，每次响应延迟 300 ms。
+测试脚本：[file-pages.e2e.mjs](../../../../tests/e2e/file-pages.e2e.mjs)。使用独立 Chromium，实际点击工作台的“查询文件”和“全选所有”，保留后台、内容脚本及来源记录链路。业务接口由本地夹具响应，不访问真实服务器。夹具共 140 个不同文件，每页 20 个，每次响应延迟 300 ms。
 
 | 构建 | CDP 记录的查询请求数 | 同时在途峰值 | 选中文件 | 一次样本耗时 |
 | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@
 
 ### 登录中断时，未开始的页没有进入待重试列表
 
-位置：[page-pool.ts](../src/app/page-pool.ts)，`sessionDown` 与 `missed` 的处理。
+位置：[page-pool.ts](../../../../src/app/page-pool.ts)，`sessionDown` 与 `missed` 的处理。
 
 隔离调用真实 `runPagedFetch`，页码为 1–8，并发数为 1，第 2 页返回 `{ ok:false, session:true }`：
 
@@ -70,7 +70,7 @@
 
 ### 完成提示统计的是 Vue ref 对象
 
-位置：[FileSearchQuery.vue](../src/app/components/FileSearchQuery.vue) 的全选成功提示，使用了 `Object.keys(selected).length`，脚本内应取模型值。
+位置：[FileSearchQuery.vue](../../../../src/app/components/FileSearchQuery.vue) 的全选成功提示，使用了 `Object.keys(selected).length`，脚本内应取模型值。
 
 完整浏览器复跑确认：界面选中统计为 140 个文件，但完成提示为“已全选 5 个文件。”。这不是实际丢了 135 个，而是完成提示统计了 ref 对象自身的属性。
 

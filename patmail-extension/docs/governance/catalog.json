@@ -5,8 +5,8 @@
       "title": "技术知识总览",
       "status": "current",
       "scope": "hague",
-      "last_verified_commit": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
-      "last_reviewed": "2026-11-16",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
       "evidence_level": "code_verified",
       "display": true,
       "related_sources": [
@@ -201,7 +201,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-ast-analysis.md",
+      "path": "patmail-extension/docs/archive/hague/hague-ast-analysis.md",
       "title": "hague-ast-analysis",
       "status": "superseded",
       "scope": "hague",
@@ -216,7 +216,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/javascript-ast.md"
     },
     {
-      "path": "patmail-extension/docs/hague-cdp-reverse-engineering.md",
+      "path": "patmail-extension/docs/archive/hague/hague-cdp-reverse-engineering.md",
       "title": "hague-cdp-reverse-engineering",
       "status": "superseded",
       "scope": "hague",
@@ -231,7 +231,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/cdp-research.md"
     },
     {
-      "path": "patmail-extension/docs/hague-code-audit.md",
+      "path": "patmail-extension/docs/archive/hague/hague-code-audit.md",
       "title": "hague-code-audit",
       "status": "historical",
       "scope": "hague",
@@ -245,7 +245,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-correlation-evidence.md",
+      "path": "patmail-extension/docs/archive/hague/hague-correlation-evidence.md",
       "title": "hague-correlation-evidence",
       "status": "superseded",
       "scope": "hague",
@@ -260,7 +260,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/correlation-evidence.md"
     },
     {
-      "path": "patmail-extension/docs/hague-diagnostics-acceptance.md",
+      "path": "patmail-extension/docs/archive/hague/hague-diagnostics-acceptance.md",
       "title": "hague-diagnostics-acceptance",
       "status": "historical",
       "scope": "hague",
@@ -274,7 +274,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-diagnostics-ui-acceptance.md",
+      "path": "patmail-extension/docs/archive/hague/hague-diagnostics-ui-acceptance.md",
       "title": "hague-diagnostics-ui-acceptance",
       "status": "historical",
       "scope": "hague",
@@ -288,7 +288,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-foundation-acceptance.md",
+      "path": "patmail-extension/docs/archive/hague/hague-foundation-acceptance.md",
       "title": "hague-foundation-acceptance",
       "status": "historical",
       "scope": "hague",
@@ -302,21 +302,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-foundation-fix-acceptance.md",
-      "title": "hague-foundation-fix-acceptance",
-      "status": "historical",
-      "scope": "hague",
-      "last_verified_commit": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
-      "last_reviewed": "2026-11-16",
-      "evidence_level": "design_only",
-      "display": false,
-      "related_sources": [
-        "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
-        "patmail-extension/src/hague/draft-runner.ts"
-      ]
-    },
-    {
-      "path": "patmail-extension/docs/hague-foundation-gap-analysis.md",
+      "path": "patmail-extension/docs/archive/hague/hague-foundation-gap-analysis.md",
       "title": "hague-foundation-gap-analysis",
       "status": "historical",
       "scope": "hague",
@@ -330,21 +316,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-foundation-integration-gap.md",
-      "title": "hague-foundation-integration-gap",
-      "status": "historical",
-      "scope": "hague",
-      "last_verified_commit": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
-      "last_reviewed": "2026-11-16",
-      "evidence_level": "design_only",
-      "display": false,
-      "related_sources": [
-        "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
-        "patmail-extension/src/hague/draft-runner.ts"
-      ]
-    },
-    {
-      "path": "patmail-extension/docs/hague-full-chain-diagnostics.md",
+      "path": "patmail-extension/docs/archive/hague/hague-full-chain-diagnostics.md",
       "title": "hague-full-chain-diagnostics",
       "status": "superseded",
       "scope": "hague",
@@ -359,7 +331,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/diagnostics-and-maintenance.md"
     },
     {
-      "path": "patmail-extension/docs/hague-incident-2026-11-14-create-save.md",
+      "path": "patmail-extension/docs/archive/incidents/hague/hague-incident-2026-11-14-create-save.md",
       "title": "hague-incident-2026-11-14-create-save",
       "status": "historical",
       "scope": "hague",
@@ -373,7 +345,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-incident-applicant-dom-update.md",
+      "path": "patmail-extension/docs/archive/incidents/hague/hague-incident-applicant-dom-update.md",
       "title": "hague-incident-applicant-dom-update",
       "status": "historical",
       "scope": "hague",
@@ -387,7 +359,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-incident-party-remote.md",
+      "path": "patmail-extension/docs/archive/incidents/hague/hague-incident-party-remote.md",
       "title": "hague-incident-party-remote",
       "status": "historical",
       "scope": "hague",
@@ -401,7 +373,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-protocol-drift.md",
+      "path": "patmail-extension/docs/archive/hague/hague-protocol-drift.md",
       "title": "hague-protocol-drift",
       "status": "superseded",
       "scope": "hague",
@@ -416,7 +388,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/protocol-fingerprint.md"
     },
     {
-      "path": "patmail-extension/docs/hague-protocol-semantics.md",
+      "path": "patmail-extension/docs/archive/hague/hague-protocol-semantics.md",
       "title": "hague-protocol-semantics",
       "status": "superseded",
       "scope": "hague",
@@ -431,7 +403,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/jsf-protocol.md"
     },
     {
-      "path": "patmail-extension/docs/hague-research-p1-hotfix.md",
+      "path": "patmail-extension/docs/archive/hague/hague-research-p1-hotfix.md",
       "title": "hague-research-p1-hotfix",
       "status": "historical",
       "scope": "hague",
@@ -445,7 +417,7 @@
       ]
     },
     {
-      "path": "patmail-extension/docs/hague-tracing-and-status.md",
+      "path": "patmail-extension/docs/archive/hague/hague-tracing-and-status.md",
       "title": "hague-tracing-and-status",
       "status": "superseded",
       "scope": "hague",
@@ -460,7 +432,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/correlation-evidence.md"
     },
     {
-      "path": "patmail-extension/docs/hague-viewstate-lifecycle.md",
+      "path": "patmail-extension/docs/archive/hague/hague-viewstate-lifecycle.md",
       "title": "hague-viewstate-lifecycle",
       "status": "superseded",
       "scope": "hague",
@@ -475,7 +447,7 @@
       "canonical_path": "patmail-extension/docs/engineering/hague/viewstate-state-machine.md"
     },
     {
-      "path": "patmail-extension/docs/hague-workflow.md",
+      "path": "patmail-extension/docs/archive/hague/hague-workflow.md",
       "title": "hague-workflow",
       "status": "current",
       "scope": "hague",
@@ -590,29 +562,7 @@
       ]
     },
     {
-      "path": "docs/hague-foundation-integration-gap.md",
-      "title": "hague-foundation-integration-gap",
-      "status": "historical",
-      "scope": "hague",
-      "last_verified_commit": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
-      "last_reviewed": "2026-11-16",
-      "evidence_level": "design_only",
-      "display": false,
-      "related_sources": []
-    },
-    {
-      "path": "docs/hague-foundation-fix-acceptance.md",
-      "title": "hague-foundation-fix-acceptance",
-      "status": "historical",
-      "scope": "hague",
-      "last_verified_commit": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
-      "last_reviewed": "2026-11-16",
-      "evidence_level": "design_only",
-      "display": false,
-      "related_sources": []
-    },
-    {
-      "path": "docs/superpowers/plans/2026-11-15-hague-resilience.md",
+      "path": "docs/archive/superpowers/plans/2026-11-15-hague-resilience.md",
       "title": "2026-11-15-hague-resilience",
       "status": "historical",
       "scope": "hague",
@@ -621,6 +571,137 @@
       "evidence_level": "design_only",
       "display": false,
       "related_sources": []
+    },
+    {
+      "path": "patmail-extension/docs/engineering/download/README.md",
+      "title": "文件与下载技术专题",
+      "status": "current",
+      "scope": "engineering/download",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/api/stream-download.ts",
+        "patmail-extension/src/api/file-download.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/download/architecture.md",
+      "title": "下载架构与流式打包",
+      "status": "current",
+      "scope": "engineering/download",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/api/file-download.ts",
+        "patmail-extension/src/api/stream-download.ts",
+        "patmail-extension/src/browser-download/store.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/download/naming-and-deduplication.md",
+      "title": "下载命名与去重规则",
+      "status": "current",
+      "scope": "engineering/download",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/mail/download-name.ts",
+        "patmail-extension/src/mail/deduplicate.ts",
+        "patmail-extension/src/query/file-builtin-templates.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/download/lifecycle-and-recovery.md",
+      "title": "下载生命周期与恢复",
+      "status": "current",
+      "scope": "engineering/download",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/api/stream-download.ts",
+        "patmail-extension/src/api/stream-cache.ts",
+        "patmail-extension/src/browser-download/store.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/automation/README.md",
+      "title": "自动化事务与恢复规范",
+      "status": "current",
+      "scope": "engineering/automation",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/workflow/wal.ts",
+        "patmail-extension/src/automation/coordinator.ts",
+        "patmail-extension/src/recovery/wal-ledger.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/workflow/README.md",
+      "title": "工作流中心技术规范",
+      "status": "current",
+      "scope": "engineering/workflow",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/workflow/registry/registry.ts",
+        "patmail-extension/src/workflow/capabilities/runtime.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/workflow/architecture.md",
+      "title": "工作流中心架构（原 v3.1）",
+      "status": "current",
+      "scope": "engineering/workflow",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": false,
+      "related_sources": [
+        "patmail-extension/src/workflow/registry/registry.ts",
+        "patmail-extension/src/workflow/preferences/store.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/session/README.md",
+      "title": "会话与连接生命周期规范",
+      "status": "current",
+      "scope": "engineering/session",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/shared/connection.ts",
+        "patmail-extension/src/recovery/wal-ledger.ts"
+      ]
+    },
+    {
+      "path": "patmail-extension/docs/engineering/agent/README.md",
+      "title": "PatMail Agent 工程实现规范",
+      "status": "current",
+      "scope": "engineering/agent",
+      "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
+      "last_reviewed": "2026-12-11",
+      "evidence_level": "code_verified",
+      "display": true,
+      "related_sources": [
+        "patmail-extension/src/agent/tools/registry.ts",
+        "patmail-extension/src/agent/api-docs.ts",
+        "patmail-extension/src/agent/loop.ts"
+      ]
     }
   ],
   "migrations": [
@@ -634,7 +715,8 @@
         "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
         "archived_sha256": "fb732958de453867f2051302ebcadc9c153fa320bb952ffab7a3ba07993d7543",
         "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-foundation-integration-gap.md",
@@ -646,7 +728,8 @@
         "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
         "archived_sha256": "fb732958de453867f2051302ebcadc9c153fa320bb952ffab7a3ba07993d7543",
         "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "docs/hague-foundation-fix-acceptance.md",
@@ -658,7 +741,8 @@
         "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
         "archived_sha256": "25f212ac1c00a7436178e02aa6fc1a813d4fcbe3dc0e950893b939e7630b8178",
         "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-foundation-fix-acceptance.md",
@@ -670,7 +754,8 @@
         "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
         "archived_sha256": "25f212ac1c00a7436178e02aa6fc1a813d4fcbe3dc0e950893b939e7630b8178",
         "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/mechanisms/海牙接口链与容灾算法.md",
@@ -695,7 +780,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-cdp-reverse-engineering.md",
@@ -708,7 +794,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-correlation-evidence.md",
@@ -721,7 +808,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-full-chain-diagnostics.md",
@@ -734,7 +822,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-protocol-drift.md",
@@ -747,7 +836,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-protocol-semantics.md",
@@ -760,7 +850,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-tracing-and-status.md",
@@ -773,7 +864,8 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
     },
     {
       "old_path": "patmail-extension/docs/hague-viewstate-lifecycle.md",
@@ -786,7 +878,28 @@
           "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
           "patmail-extension/src/hague/draft-runner.ts"
         ]
-      }
+      },
+      "old_path_removed": true
+    },
+    {
+      "old_path": "docs/README.md",
+      "canonical_path": "docs/research/agent/README.md",
+      "operation": "MOVE",
+      "reason": "原根目录 README 实际为三家 Agent 学习笔记总览，迁移至 docs/research/agent/README.md，根目录重写为 PatMail 总导航"
+    },
+    {
+      "old_path": "patmail-extension/docs/workflow-center-v3.1/architecture.md",
+      "canonical_path": "patmail-extension/docs/engineering/workflow/architecture.md",
+      "operation": "MOVE",
+      "reason": "归并工作流中心架构设计至 engineering/workflow/",
+      "old_path_removed": true
+    },
+    {
+      "old_path": "patmail-extension/docs/agent-easy-readonly.md",
+      "canonical_path": "patmail-extension/docs/archive/agent/agent-easy-readonly.md",
+      "operation": "ARCHIVE",
+      "reason": "早期只读联调历史记录（pnpm live:readonly 已移除），归档保留原文",
+      "old_path_removed": true
     }
   ]
 }

@@ -26,7 +26,7 @@ flowchart LR
 ## 2. 岗位模板管理系统（`workflow/templates/*`）
 
 - **数据隔离与格式**：模板存储独立于个人工作台偏好（`patmail.workspaceTemplates.v1.<scope>`），使用 Web Locks 与 `revision` 并发控制。
-- **交换格式与 Schema**：单模板使用 `format: "patmail.workspace-template"`，模板包使用 `format: "patmail.workspace-template-bundle"`，均固定 `schemaVersion: 1`，正式 Schema 见 [patmail-workspace-template.schema.json](../schemas/patmail-workspace-template.schema.json)。
+- **交换格式与 Schema**：单模板使用 `format: "patmail.workspace-template"`，模板包使用 `format: "patmail.workspace-template-bundle"`，均固定 `schemaVersion: 1`，正式 Schema 见 [patmail-workspace-template.schema.json](../../schemas/patmail-workspace-template.schema.json)。
 - **安全校验**：导入严格限制文件大小（2MB）、禁止 `__proto__`/`constructor`/`prototype` 及 `cookie`/`token`/`apiKey`/`usageStatistics`/`userScope` 等敏感字段，未知 `schemaVersion` 显式报错拒绝静默降级。
 - **应用策略**：支持 `merge` 与 `replace`，应用前展示差异预览及隐藏工具冲突，默认 `keep-hidden` 不静默覆盖用户隐藏设置。
 

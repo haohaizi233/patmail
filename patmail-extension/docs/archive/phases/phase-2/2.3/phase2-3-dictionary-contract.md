@@ -1,8 +1,8 @@
-> 本文不是现行产品说明。插件现在怎么工作，见 [../../README.md](../../README.md)。使用范围见 [../../LICENSE](../../LICENSE)。
+> 本文不是现行产品说明。插件现在怎么工作，见 [../../README.md](../../../../../../README.md)。使用范围见 [../../LICENSE](../../../../../../LICENSE)。
 
 # Phase 2.3 字典契约
 
-依据是 [API/02-公共数据.md](../../API/02-公共数据.md)、[API/04-文件查询.md](../../API/04-文件查询.md)、[API/09-期限监控.md](../../API/09-期限监控.md)，以及页面脚本对 `fieldColumn`、`show_column` 的读取方式。本阶段没有重新抓包。
+依据是 [API/02-公共数据.md](../../../../../../API/02-公共数据.md)、[API/04-文件查询.md](../../../../../../API/04-文件查询.md)、[API/09-期限监控.md](../../../../../../API/09-期限监控.md)，以及页面脚本对 `fieldColumn`、`show_column` 的读取方式。本阶段没有重新抓包。
 
 `ClientInfo.Result=false` 且 `Status=true` 时，只要业务数组存在，就按成功处理。`IsLogin=false` 是会话失效。`Status=false` 是业务失败。`null` 数组是空字典，不是接口失败。字段缺失或类型不对的那一组标为 `partial` 或 `invalid`，其他组仍可使用。
 

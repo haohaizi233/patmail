@@ -1,6 +1,6 @@
 # PatMail 费用查询模块接口与架构文档
 
-> 规范约定见根目录 [API/44-费用查询.md](../../API/44-费用查询.md)。整体架构见 [../../README.md](../../README.md)。
+> 规范约定见根目录 [API/44-费用查询.md](../../../../API/44-费用查询.md)。整体架构见 [../../README.md](../../../../README.md)。
 
 ## 1. 模块定位
 
@@ -144,7 +144,7 @@ export interface FeeSearchAmountSummary {
 
 1. **原站一致的 7 排查询网格**：
    - 布局严格对齐原站 `Forms/Bill/FeeSearch.aspx`。
-   - 复用通用组件：[ThemeSelect.vue](../src/shell/components/ThemeSelect.vue)、[TreeOptionSelect.vue](../src/shell/components/TreeOptionSelect.vue)、[WDatePicker.vue](../src/shell/components/WDatePicker.vue)。
+   - 复用通用组件：[ThemeSelect.vue](../../../src/shell/components/ThemeSelect.vue)、[TreeOptionSelect.vue](../../../src/shell/components/TreeOptionSelect.vue)、[WDatePicker.vue](../../../src/shell/components/WDatePicker.vue)。
 2. **字典加载与缓存策略**：
    - 统一调用 `MessageType.LoadDictionary`（`kind: 'picker'`），自动拉取 `limitCountry`、`limitCaseStatus`、`limitCtrlProc`、`branch`、`user`、`agent` 等通用字典树。
    - 使用 `choicesFromDictionary` 转换为组件标准选项，并通过 `hasOptionTree` 自动判定树形展示。

@@ -9,7 +9,8 @@
       "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
       "archived_sha256": "fb732958de453867f2051302ebcadc9c153fa320bb952ffab7a3ba07993d7543",
       "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-foundation-integration-gap.md",
@@ -21,7 +22,8 @@
       "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
       "archived_sha256": "fb732958de453867f2051302ebcadc9c153fa320bb952ffab7a3ba07993d7543",
       "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "docs/hague-foundation-fix-acceptance.md",
@@ -33,7 +35,8 @@
       "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
       "archived_sha256": "25f212ac1c00a7436178e02aa6fc1a813d4fcbe3dc0e950893b939e7630b8178",
       "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-foundation-fix-acceptance.md",
@@ -45,7 +48,8 @@
       "baseline": "de2ee0d3deec8c2b88db31de95fabe451d7b2816",
       "archived_sha256": "25f212ac1c00a7436178e02aa6fc1a813d4fcbe3dc0e950893b939e7630b8178",
       "archive_note": "原文保留；深层归档只调整相对 Markdown 链接。sha256 为迁移前字节，archived_sha256 为归档字节。"
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/mechanisms/海牙接口链与容灾算法.md",
@@ -70,7 +74,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-cdp-reverse-engineering.md",
@@ -83,7 +88,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-correlation-evidence.md",
@@ -96,7 +102,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-full-chain-diagnostics.md",
@@ -109,7 +116,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-protocol-drift.md",
@@ -122,7 +130,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-protocol-semantics.md",
@@ -135,7 +144,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-tracing-and-status.md",
@@ -148,7 +158,8 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
   },
   {
     "old_path": "patmail-extension/docs/hague-viewstate-lifecycle.md",
@@ -161,6 +172,27 @@
         "patmail-extension/scripts/hague/research/hague-research-worker.mjs",
         "patmail-extension/src/hague/draft-runner.ts"
       ]
-    }
+    },
+    "old_path_removed": true
+  },
+  {
+    "old_path": "docs/README.md",
+    "canonical_path": "docs/research/agent/README.md",
+    "operation": "MOVE",
+    "reason": "原根目录 README 实际为三家 Agent 学习笔记总览，迁移至 docs/research/agent/README.md，根目录重写为 PatMail 总导航"
+  },
+  {
+    "old_path": "patmail-extension/docs/workflow-center-v3.1/architecture.md",
+    "canonical_path": "patmail-extension/docs/engineering/workflow/architecture.md",
+    "operation": "MOVE",
+    "reason": "归并工作流中心架构设计至 engineering/workflow/",
+    "old_path_removed": true
+  },
+  {
+    "old_path": "patmail-extension/docs/agent-easy-readonly.md",
+    "canonical_path": "patmail-extension/docs/archive/agent/agent-easy-readonly.md",
+    "operation": "ARCHIVE",
+    "reason": "早期只读联调历史记录（pnpm live:readonly 已移除），归档保留原文",
+    "old_path_removed": true
   }
 ]

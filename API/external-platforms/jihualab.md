@@ -2,7 +2,7 @@
 
 核查日期：2026-11-02（北京时间）。入口：`https://oa.jihualab.net`；本次页面：`/patentParameter/invention`，标题“代理机构管理平台”。
 
-这是客户平台的协议记录，独立于 EASY 的 `/AjaxServers/*.ashx` 与 `Call` 分发机制，不计入 [EASY 接口索引](../README.md) 的接口数量。最初逆向核查没有自动上传、更新、删除或重放业务请求。后续已加入[季华实验室传文工作流](../../patmail-extension/docs/jihua-upload.md)，以隔离模拟平台测试验证实现；真实平台上传验收仍需单独核对。
+这是客户平台的协议记录，独立于 EASY 的 `/AjaxServers/*.ashx` 与 `Call` 分发机制，不计入 [EASY 接口索引](../README.md) 的接口数量。最初逆向核查没有自动上传、更新、删除或重放业务请求。后续已加入[季华实验室传文工作流](../../patmail-extension/docs/archive/legacy-notes/jihua-upload.md)，以隔离模拟平台测试验证实现；真实平台上传验收仍需单独核对。
 
 ## 证据与适用范围
 

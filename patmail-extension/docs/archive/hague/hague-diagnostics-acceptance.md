@@ -11,8 +11,8 @@
 |[AST分析](hague-ast-analysis.md)|真实Babel AST、静态求值与解码、执行提取限制、Widget配置及证据层级|
 |[Trace与状态](hague-tracing-and-status.md)|调用链、四类状态、Schema、面板、导出、离线Fixture与局限|
 |[面板验收](hague-diagnostics-ui-acceptance.md)|隔离Chrome桌面/窄屏、请求详情、真实导出下载与离线回放|
-|[Observer维护](cdp-observer.md)|现有服务启动/状态/停止、授权与深度采集命令|
-|[工作流](workflows/海牙新申请.md)|用户操作、业务校验与诊断入口|
+|[Observer维护](../../cdp-observer.md)|现有服务启动/状态/停止、授权与深度采集命令|
+|[工作流](../../workflows/海牙新申请.md)|用户操作、业务校验与诊断入口|
 
 ## 已落地行为
 
