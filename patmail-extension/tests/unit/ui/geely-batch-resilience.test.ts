@@ -313,6 +313,30 @@ describe('Geely batch creation UI resilience', () => {
     }
   })
 
+  it('disables selection and batch submission when the live search still finds matching files', async () => {
+    mockPreflightReply({ type: MessageType.SearchFilesResult, payload: { ok: true, data: { total: 4 } } })
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const button = (text: string) => [...root.querySelectorAll('button')].find(item => item.textContent?.includes(text))
+    try {
+      await settle()
+      button('填入示例')?.click()
+      await settle()
+      button('字典预检')?.click()
+      await vi.waitFor(() => expect(root.textContent).toContain('已存在 4 条文件'))
+      const rowCheckbox = root.querySelector<HTMLInputElement>('tbody input[type=checkbox]')
+      expect(rowCheckbox?.disabled).toBe(true)
+      expect(rowCheckbox?.checked).toBe(false)
+      expect(button('开始批量自动建案')?.disabled).toBe(true)
+      button('开始批量自动建案')?.click()
+      expect(executeGeelyProposal).not.toHaveBeenCalled()
+    } finally {
+      app.unmount()
+    }
+  })
+
   it('trips status-check circuit breaker on auth failure during preflight without downgrading WAL-confirmed items', async () => {
     mockPreflightReply({ type: MessageType.Error, payload: { message: 'EASY 登录态已失效，请重新登录后重试。' } })
 
