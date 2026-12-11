@@ -330,7 +330,9 @@ describe('geely-proposal-page-world handler', () => {
   })
 
   it('verifyProposal reconciles complete proposal+subcase into created and unlocks missing proposals', async () => {
-    const journal = createMemoryJournal()
+    const memory = createMemoryJournal()
+    let refuseReset = false
+    const journal: RecoveryTransport = request => refuseReset && request.op === 'put' ? Promise.resolve({}) : memory(request)
     const scope = JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL264960'])
     await journal({
       slot: 'workflow-write',
@@ -346,6 +348,7 @@ describe('geely-proposal-page-world handler', () => {
     })
 
     let serverHasProposal = true
+    let duplicateTotal: number | undefined = 0
     let inventorNames: string[] = []
     let fileNames = ['other.xlsx']
     const executeScript = vi.fn(async (injection: { func: unknown }) => {
@@ -380,7 +383,7 @@ describe('geely-proposal-page-world handler', () => {
         ]
       }
       if (injection.func === runGeelyEasyDuplicateProbePageWorld) {
-        return [{ result: { ok: true, total: 0 } }]
+        return [{ result: { ok: true, total: duplicateTotal } }]
       }
       throw new Error('Unexpected executeScript')
     })
@@ -422,13 +425,24 @@ describe('geely-proposal-page-world handler', () => {
       scope: scope2,
       op: 'put',
       expectedRevision: 0,
-      payload: { step: 'create-proposal', at: Date.now(), state: 'pending', progress: { phase: 'writing', writeStarted: true, applyId: 'apply-v2' } },
+      payload: { step: 'create-proposal', at: Date.now(), state: 'completed', progress: { phase: 'completed', writeStarted: true, applyId: 'apply-v2' } },
     })
-    const unlocked = await handler(
-      { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload('JL264961'), expectUpload: true },
-      appSender
-    )
-    expect(unlocked).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true } })
+    const request = { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload('JL264961'), expectUpload: true }
+    for (const unconfirmed of [undefined, 1]) {
+      duplicateTotal = unconfirmed
+      const blocked = await handler(request, appSender)
+      expect(blocked).toMatchObject({ ok: false })
+      expect(blocked).not.toMatchObject({ receipt: { confirmedAbsent: true } })
+      expect((await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })).payload).toMatchObject({ state: 'completed' })
+    }
+    duplicateTotal = 0
+    refuseReset = true
+    const conflicted = await handler(request, appSender)
+    expect(conflicted).not.toMatchObject({ receipt: { confirmedAbsent: true } })
+    expect((await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })).payload).toMatchObject({ state: 'completed' })
+    refuseReset = false
+    const unlocked = await handler(request, appSender)
+    expect(unlocked).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true, confirmedAbsent: true } })
     const head2 = await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })
     expect((head2.payload as { state: string }).state).toBe('not-sent')
   })
@@ -1412,6 +1426,32 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
         },
       ],
     })
+  })
+
+  it('checks the original GetSearchFiles count and rejects missing absence evidence', async () => {
+    let response: Record<string, unknown> = { TableRowsCount: '3', TableRows: [] }
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call')
+      return Response.json(call === 'IPGetBasicData' ? { CaseType: [{ code: 'P', id: 'patent' }] } : response)
+    })
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toEqual({ ok: true, total: 3 })
+    response = { ClientInfo: { IsLogin: true } }
+    await expect(runGeelyEasyDuplicateProbePageWorld('JL267405')).resolves.toMatchObject({ ok: false })
+  })
+
+  it('confirms missing proposal state without querying associated data for a deleted record', async () => {
+    const calls: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
+      calls.push(call)
+      if (call === 'GetPatentData') return Response.json({ a_apply_info: [] })
+      if (call === 'GetCaseList') return Response.json({ TableRows: [] })
+      return new Response('Deleted', { status: 404 })
+    })
+    await expect(runGeelyEasyInspectProposalPageWorld('old-apply', 'JL267405')).resolves.toMatchObject({
+      ok: true, state: { proposalExists: false, subcase: null },
+    })
+    expect(calls).toEqual(['GetPatentData', 'GetCaseList'])
   })
 
   it('runGeelyEasyInspectProposalPageWorld sends apply_id on GetCaseInventor and returns inventorNames', async () => {

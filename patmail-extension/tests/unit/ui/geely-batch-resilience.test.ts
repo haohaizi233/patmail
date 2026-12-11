@@ -4,6 +4,7 @@ import GeelyProposalWorkflowPage from '../../../src/app/pages/GeelyProposalWorkf
 import {
   executeGeelyProposal,
   listGeelyWalHistory,
+  syncGeelyWalStates,
   verifyGeelyProposal,
 } from '../../../src/app/services/geely-automation-client'
 import { MessageType } from '../../../src/shared/message'
@@ -73,6 +74,47 @@ const SAMPLE_TWO_MAILS = [
   '发明人：田维魏，姜晓娜',
   '申请人：浙江吉利控股集团有限公司',
 ].join('\n')
+
+function mockPreflightReply(reply: object) {
+  bridgeRequestMock.mockImplementation(async (req: { type: string; payload?: { kind?: string } }) => {
+    if (req.type === MessageType.LoadDictionary && req.payload?.kind === 'basic') {
+      return {
+        type: MessageType.DictionaryResult,
+        payload: {
+          ok: true,
+          data: {
+            kind: 'basic',
+            dictionaries: {
+              caseType: { options: [{ value: 'p-1', label: '专利', metadata: { code: 'P' } }] },
+              applyType: {
+                options: [
+                  { value: 'at-1', label: '发明', metadata: { caseTypeId: 'p-1' } },
+                  { value: 'at-3', label: '外观设计', metadata: { caseTypeId: 'p-1' } },
+                ],
+              },
+              ctrlProc: {
+                options: [
+                  { value: 'cp-1', label: '新申请', metadata: { caseTypeId: 'p-1' } },
+                  { value: 'cp-2', label: '案前检索', metadata: { caseTypeId: 'p-1' } },
+                ],
+              },
+            },
+          },
+        },
+      }
+    }
+    if (req.type === MessageType.LoadDictionary && req.payload?.kind === 'fileType') {
+      return {
+        type: MessageType.DictionaryResult,
+        payload: {
+          ok: true,
+          data: { kind: 'fileType', nodes: [{ id: 'ft-1', name: '技术交底书' }] },
+        },
+      }
+    }
+    return reply
+  })
+}
 
 describe('Geely batch creation UI resilience', () => {
   beforeEach(() => {
@@ -206,6 +248,8 @@ describe('Geely batch creation UI resilience', () => {
 
       expect(findButton('查看回执')).toBeTruthy()
       expect(findButton('打开 EASY')).toBeTruthy()
+      const actions = findButton('查看回执')?.closest('.geely-receipt-actions')
+      expect(actions?.contains(findButton('打开 EASY') ?? null)).toBe(true)
 
       findButton('查看回执')?.click()
       await settle()
@@ -230,48 +274,45 @@ describe('Geely batch creation UI resilience', () => {
     }
   })
 
-  it('trips status-check circuit breaker on auth failure during preflight without downgrading WAL-confirmed items', async () => {
-    bridgeRequestMock.mockImplementation(async (req: { type: string; payload?: { kind?: string } }) => {
-      if (req.type === MessageType.LoadDictionary && req.payload?.kind === 'basic') {
-        return {
-          type: MessageType.DictionaryResult,
-          payload: {
-            ok: true,
-            data: {
-              kind: 'basic',
-              dictionaries: {
-                caseType: { options: [{ value: 'p-1', label: '专利', metadata: { code: 'P' } }] },
-                applyType: {
-                  options: [
-                    { value: 'at-1', label: '发明', metadata: { caseTypeId: 'p-1' } },
-                    { value: 'at-3', label: '外观设计', metadata: { caseTypeId: 'p-1' } },
-                  ],
-                },
-                ctrlProc: {
-                  options: [
-                    { value: 'cp-1', label: '新申请', metadata: { caseTypeId: 'p-1' } },
-                    { value: 'cp-2', label: '案前检索', metadata: { caseTypeId: 'p-1' } },
-                  ],
-                },
-              },
-            },
-          },
-        }
-      }
-      if (req.type === MessageType.LoadDictionary && req.payload?.kind === 'fileType') {
-        return {
-          type: MessageType.DictionaryResult,
-          payload: {
-            ok: true,
-            data: { kind: 'fileType', nodes: [{ id: 'ft-1', name: '技术交底书' }] },
-          },
-        }
-      }
+  it('preflights completed WAL rows and enables rebuilding only after the old proposal is confirmed absent', async () => {
+    mockPreflightReply({ type: MessageType.SearchFilesResult, payload: { ok: true, data: { total: 0 } } })
+    const receipts = { JL264960: { caseNumber: 'JL264960', status: 'created' as const, applyId: 'old-apply', steps: [], finishedAt: '2026-12-11T06:00:00.000Z' } }
+    vi.mocked(syncGeelyWalStates).mockImplementation(async () => ({ ok: true, receipts }))
+    vi.mocked(verifyGeelyProposal).mockResolvedValueOnce({ ok: false, error: '核验查询失败' }).mockImplementationOnce(async () => {
+      vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       return {
-        type: MessageType.Error,
-        payload: { message: 'EASY 登录态已失效，请重新登录后重试。' },
+        ok: false, error: '原站已无记录',
+        receipt: { caseNumber: 'JL264960', status: 'failed', steps: [], finishedAt: '2026-12-11T06:01:00.000Z', retryable: true, confirmedAbsent: true },
       }
     })
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) => [...root.querySelectorAll('button')].find(b => b.textContent?.includes(name))
+    const checkbox = () => root.querySelector<HTMLInputElement>('tbody input[type=checkbox]')
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await settle()
+      findButton('字典预检')?.click()
+      await vi.waitFor(() => expect(verifyGeelyProposal).toHaveBeenCalledTimes(1))
+      expect(checkbox()?.disabled).toBe(true)
+      await vi.waitFor(() => expect(findButton('字典预检')?.disabled).toBe(false))
+      findButton('字典预检')?.click()
+      await vi.waitFor(() => expect(root.textContent).toContain('原站已无记录，可重新建案'))
+      expect(checkbox()?.disabled).toBe(false)
+      expect(checkbox()?.checked).toBe(true)
+      expect(findButton('打开 EASY')).toBeUndefined()
+    } finally {
+      vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
+      app.unmount()
+    }
+  })
+
+  it('trips status-check circuit breaker on auth failure during preflight without downgrading WAL-confirmed items', async () => {
+    mockPreflightReply({ type: MessageType.Error, payload: { message: 'EASY 登录态已失效，请重新登录后重试。' } })
 
     const root = document.createElement('div')
     const app = createApp(GeelyProposalWorkflowPage)

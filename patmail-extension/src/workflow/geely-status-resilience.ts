@@ -180,7 +180,11 @@ export function reconcileItemStatus(params: {
 }): GeelyReconciledStatus {
   const { item, walReceipt, liveProbe } = params
 
-  // Tier 1: WAL-confirmed created proposal is authoritative and never downgraded.
+  if (walReceipt?.confirmedAbsent && (!liveProbe || (liveProbe.ok && liveProbe.total === 0))) {
+    return { checkStatus: 'available', checkMessage: '原站已无记录，可重新建案', existingCount: 0, degraded: false }
+  }
+
+  // Retain a completed WAL unless current server evidence has released it.
   if (walReceipt?.status === 'created') {
     return {
       checkStatus: 'exists',

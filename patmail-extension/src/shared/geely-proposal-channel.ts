@@ -82,6 +82,7 @@ export interface GeelyProposalExecutionReceipt {
   easyOrigin?: string
   writeStarted?: boolean
   retryable?: boolean
+  confirmedAbsent?: boolean
   failedStep?: string
   missingSteps?: string[]
   canResume?: boolean
