@@ -239,7 +239,8 @@ export async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 1): 
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
   }
   const task = pdfjs.getDocument({
-    data: bytes,
+    // PDF.js transfers its input to the worker. Keep the caller's bytes available for upload.
+    data: bytes.slice(),
     isEvalSupported: false,
     useSystemFonts: true,
     disableFontFace: true,

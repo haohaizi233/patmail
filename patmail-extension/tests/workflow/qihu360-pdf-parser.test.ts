@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { MessageChannel } from 'node:worker_threads'
+import { describe, expect, it, vi } from 'vitest'
 import {
   extract360TaskFieldsFromPdfText,
+  extractPdfTextFromBytes,
   format360DesignBriefText,
   normalize360OpenNo,
   parse360AcceptanceInfoFromText,
@@ -10,6 +12,26 @@ import {
   parse360YearFromText,
 } from '../../src/workflow/qihu360-pdf-parser'
 import type { Qihu360TransferTask } from '../../src/workflow/qihu360-transfer'
+
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
+  GlobalWorkerOptions: undefined,
+  getDocument({ data }: { data: Uint8Array }) {
+    const { port1, port2 } = new MessageChannel()
+    try {
+      port1.postMessage(data, [data.buffer as ArrayBuffer])
+    } finally {
+      port1.close()
+      port2.close()
+    }
+    return {
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: async () => ({ getTextContent: async () => ({ items: [{ str: 'PDF text' }] }) }),
+        destroy: async () => {},
+      }),
+    }
+  },
+}))
 
 function makeTask(overrides: Partial<Qihu360TransferTask>): Qihu360TransferTask {
   return {
@@ -39,6 +61,12 @@ function makeTask(overrides: Partial<Qihu360TransferTask>): Qihu360TransferTask 
 }
 
 describe('qihu360-pdf-parser', () => {
+  it('preserves PDF bytes for upload after PDF.js transfers its input to a worker', async () => {
+    const bytes = new Uint8Array([37, 80, 68, 70])
+    expect(await extractPdfTextFromBytes(bytes)).toBe('PDF text')
+    expect(Array.from(bytes)).toEqual([37, 80, 68, 70])
+  })
+
   it('parses review round, fee year, open no, and dates from spaced PDF text', () => {
     expect(parse360ReviewRoundFromText('第 二 次 审 查 意 见 通 知 书')).toBe(2)
     expect(parse360ReviewRoundFromText('第 12 次审查意见通知书')).toBe(12)
