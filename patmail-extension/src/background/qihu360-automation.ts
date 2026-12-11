@@ -32,20 +32,26 @@ function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string):
   }
 }
 
+/** 返回未通过校验的字段及其实测形态，便于定位前端与后台之间的参数丢失。 */
+function describeExecRequest(value: unknown): string {
+  if (!isRecord(value)) return '请求体不是对象'
+  const problems: string[] = []
+  const check = (name: string, ok: boolean): void => {
+    if (ok) return
+    const raw = value[name]
+    problems.push(`${name}=${typeof raw === 'string' ? `string(${raw.length})` : typeof raw}`)
+  }
+  check('branch', typeof value.branch === 'string' && VALID_BRANCHES.has(value.branch))
+  check('managerNo', typeof value.managerNo === 'string' && value.managerNo.trim().length > 0)
+  check('workClass', typeof value.workClass === 'string')
+  check('targetNoticeType', typeof value.targetNoticeType === 'string')
+  check('pdfBase64', typeof value.pdfBase64 === 'string' && value.pdfBase64.trim().length > 0)
+  check('pdfFileName', typeof value.pdfFileName === 'string' && value.pdfFileName.trim().length > 0)
+  return problems.join('、')
+}
+
 function isValidExecRequest(value: unknown): value is Qihu360ExecRequest {
-  if (!isRecord(value)) return false
-  return (
-    typeof value.branch === 'string' &&
-    VALID_BRANCHES.has(value.branch) &&
-    typeof value.managerNo === 'string' &&
-    value.managerNo.trim().length > 0 &&
-    typeof value.workClass === 'string' &&
-    typeof value.targetNoticeType === 'string' &&
-    typeof value.pdfBase64 === 'string' &&
-    value.pdfBase64.trim().length > 0 &&
-    typeof value.pdfFileName === 'string' &&
-    value.pdfFileName.trim().length > 0
-  )
+  return describeExecRequest(value) === ''
 }
 
 export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
@@ -67,7 +73,7 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
       return { ok: false, error: '缺少稳定的 360 业务唯一标识，已拦截写入。' }
     }
     if (!isValidExecRequest(message.request)) {
-      return { ok: false, error: '360 IPMS 执行参数不完整。' }
+      return { ok: false, error: `360 IPMS 执行参数不完整：${describeExecRequest(message.request)}。` }
     }
 
     const req = message.request

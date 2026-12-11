@@ -68,6 +68,32 @@ describe('qihu360-automation background handler', () => {
     if (!res.ok) expect(res.error).toContain('未授权')
   })
 
+  it('names the invalid fields when the exec request is incomplete', async () => {
+    const executeSpy = vi.fn()
+    const handler = createQihu360AutomationHandler({
+      extensionId: 'ext-1',
+      journal: createMemoryJournal(),
+      getOperatorId: () => 'alice',
+      isWriteSwitchOpen: () => true,
+      executeTask: executeSpy,
+    })
+    const message = (request: Record<string, unknown>) => ({
+      channel: QIHU360_AUTOMATION_CHANNEL,
+      action: 'executeTask',
+      taskBusinessKey: 'file-1',
+      request,
+    })
+
+    const emptyPdf = await handler(message({ ...sampleRequest(), pdfBase64: '' }), APP_SENDER)
+    expect(emptyPdf.ok).toBe(false)
+    if (!emptyPdf.ok) expect(emptyPdf.error).toContain('pdfBase64=string(0)')
+
+    const missingPdf = await handler(message({ ...sampleRequest(), pdfBase64: undefined }), APP_SENDER)
+    expect(missingPdf.ok).toBe(false)
+    if (!missingPdf.ok) expect(missingPdf.error).toContain('pdfBase64=undefined')
+    expect(executeSpy).not.toHaveBeenCalled()
+  })
+
   it('allows dryRun without write switch or WAL', async () => {
     const journalSpy = vi.fn(createMemoryJournal())
     const executeSpy = vi.fn(async () => ({ status: 'success' as const, message: '干跑完成', steps: ['ok'] }))
