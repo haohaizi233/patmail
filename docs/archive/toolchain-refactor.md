@@ -24,11 +24,11 @@
     └── 两个旧下载桥接转发文件
 ```
 
-[迁移前全量清单及旧路径到新路径映射](../patmail-extension/scripts/asset-inventory.md)涵盖声明、包命令、调用方、运行时与副作用。[工具链操作说明](../patmail-extension/scripts/README.md)列出稳定入口和 Windows 任务兼容方式。
+[迁移前全量清单及旧路径到新路径映射](../../patmail-extension/scripts/asset-inventory.md)涵盖声明、包命令、调用方、运行时与副作用。[工具链操作说明](../../patmail-extension/scripts/README.md)列出稳定入口和 Windows 任务兼容方式。
 
 ## 路径、依赖和门禁
 
-[共享路径模块](../patmail-extension/scripts/shared/paths.mjs)以自身模块位置解析仓库与扩展根，区分两级 public。用户显式输入路径继续相对调用者 cwd。工具链目录门禁校验职责域、声明邻接、静态导入和资源路径、受治理的 CLI、重名、跨域循环与共享依赖方向。Python 动态导入、PowerShell、桌面启动器和 E2E 路径另通过夹具和执行验证。
+[共享路径模块](../../patmail-extension/scripts/shared/paths.mjs)以自身模块位置解析仓库与扩展根，区分两级 public。用户显式输入路径继续相对调用者 cwd。工具链目录门禁校验职责域、声明邻接、静态导入和资源路径、受治理的 CLI、重名、跨域循环与共享依赖方向。Python 动态导入、PowerShell、桌面启动器和 E2E 路径另通过夹具和执行验证。
 
 ```mermaid
 flowchart TD
