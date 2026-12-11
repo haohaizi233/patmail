@@ -896,7 +896,7 @@ export function checkArchitecture({ writeBaseline = false, writeDocs = false, ex
       files: inventory.files,
       violations,
     }
-    for (const dir of [join(repoRoot, 'docs', 'architecture'), join(extensionRoot, 'docs', 'architecture')]) {
+    for (const dir of [join(extensionRoot, 'docs', 'architecture')]) {
       mkdirSync(dir, { recursive: true })
       writeFileSync(join(dir, 'dependency-inventory.json'), `${JSON.stringify(slimInventory, null, 2)}\n`)
     }
