@@ -9,11 +9,17 @@ import {
   type GeelyFetchExmailMailsReply,
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
+  type GeelyListWalHistoryReply,
+  type GeelyOpenEasyProposalReply,
   type GeelyProposalExecutionReceipt,
+  type GeelyProposalServerState,
   type GeelyProposalSubmitPayload,
+  type GeelyProposalWalProgress,
   type GeelyReadExmailBodiesReply,
   type GeelyScanExmailMailsReply,
+  type GeelySyncWalStatesReply,
   type GeelyUploadFilePayload,
+  type GeelyWalHistoryItem,
 } from '../shared/geely-proposal-channel'
 import { isRecord } from '../shared/guards'
 import { WorkflowWal } from '../workflow/wal'
@@ -21,11 +27,28 @@ import { WorkflowWal } from '../workflow/wal'
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
 
-class GeelyProposalWal extends WorkflowWal<{ receipt: GeelyProposalExecutionReceipt }> {
+class GeelyProposalWal extends WorkflowWal<{ receipt: GeelyProposalExecutionReceipt }, GeelyProposalWalProgress> {
   protected completed({ receipt }: { receipt: GeelyProposalExecutionReceipt }): boolean {
     return receipt.status === 'created'
   }
 }
+
+export interface GeelyEasyPreflightContext {
+  applyId: string
+  patentCaseTypeId: string
+  customerId: string
+  businessTypeId: string
+  resolvedApplyTypeId: string
+  ctrlProcId: string
+  jdsFileTypeId: string
+  agentId: string
+  agentDeptId: string
+}
+
+export type GeelyEasyPreflightResult =
+  | { ok: true; alreadyExists: true; existingCount: number }
+  | { ok: true; alreadyExists: false; context: GeelyEasyPreflightContext }
+  | { ok: false; error: string }
 
 export interface GeelyAutomationHost {
   extensionId: string
@@ -35,6 +58,7 @@ export interface GeelyAutomationHost {
   allowsEasyOrigin(origin: string): boolean
   queryTabs(): Promise<Array<{ id?: number; title?: string; url?: string }>>
   getTab(tabId: number): Promise<{ id?: number; title?: string; url?: string }>
+  focusTab?(tabId: number): Promise<void>
   executeScript(injection: {
     target: chrome.scripting.InjectionTarget
     world: 'MAIN'
@@ -129,10 +153,18 @@ export async function runGeelyExmailPageWorld(
   }
 
   const fetchDecodedHtml = async (url: string): Promise<{ ok: boolean; status: number; html: string }> => {
+    const EXMAIL_TIMEOUT_MS = 25_000
+    const RETRY_DELAYS = [500, 1200]
     let lastError: unknown = null
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, EXMAIL_TIMEOUT_MS)
       try {
-        const resp = await fetch(url, { credentials: 'include' })
+        const resp = await fetch(url, { credentials: 'include', signal: controller.signal })
         const buf = await resp.arrayBuffer()
         const ct = resp.headers.get('content-type') ?? ''
         const charsetMatch = /charset=([^;\s]+)/i.exec(ct)
@@ -151,10 +183,15 @@ export async function runGeelyExmailPageWorld(
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
-        lastError = err
+        lastError = timedOut ? new Error('请求腾讯企业邮接口超时') : err
         if (err instanceof Error && err.message.includes('登录态已过期')) {
           throw err
         }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (attempt < RETRY_DELAYS.length) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS[attempt]))
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -393,10 +430,18 @@ export async function runGeelyExmailAutoScanPageWorld(
   }
 
   const fetchDecodedHtml = async (url: string): Promise<{ ok: boolean; status: number; html: string }> => {
+    const EXMAIL_TIMEOUT_MS = 25_000
+    const RETRY_DELAYS = [500, 1200]
     let lastError: unknown = null
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, EXMAIL_TIMEOUT_MS)
       try {
-        const resp = await fetch(url, { credentials: 'include' })
+        const resp = await fetch(url, { credentials: 'include', signal: controller.signal })
         const buf = await resp.arrayBuffer()
         const ct = resp.headers.get('content-type') ?? ''
         const charsetMatch = /charset=([^;\s]+)/i.exec(ct)
@@ -415,10 +460,15 @@ export async function runGeelyExmailAutoScanPageWorld(
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
-        lastError = err
+        lastError = timedOut ? new Error('请求腾讯企业邮接口超时') : err
         if (err instanceof Error && err.message.includes('登录态已过期')) {
           throw err
         }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (attempt < RETRY_DELAYS.length) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS[attempt]))
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -672,10 +722,18 @@ export async function runGeelyExmailListBatchPageWorld(
   }
 
   const fetchDecodedHtml = async (url: string): Promise<{ ok: boolean; status: number; html: string }> => {
+    const EXMAIL_TIMEOUT_MS = 25_000
+    const RETRY_DELAYS = [500, 1200]
     let lastError: unknown = null
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, EXMAIL_TIMEOUT_MS)
       try {
-        const resp = await fetch(url, { credentials: 'include' })
+        const resp = await fetch(url, { credentials: 'include', signal: controller.signal })
         const buf = await resp.arrayBuffer()
         const ct = resp.headers.get('content-type') ?? ''
         const charsetMatch = /charset=([^;\s]+)/i.exec(ct)
@@ -694,10 +752,15 @@ export async function runGeelyExmailListBatchPageWorld(
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
-        lastError = err
+        lastError = timedOut ? new Error('请求腾讯企业邮接口超时') : err
         if (err instanceof Error && err.message.includes('登录态已过期')) {
           throw err
         }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (attempt < RETRY_DELAYS.length) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS[attempt]))
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -872,10 +935,18 @@ export async function runGeelyExmailReadBodiesPageWorld(
   }
 
   const fetchDecodedHtml = async (url: string): Promise<{ ok: boolean; status: number; html: string }> => {
+    const EXMAIL_TIMEOUT_MS = 25_000
+    const RETRY_DELAYS = [500, 1200]
     let lastError: unknown = null
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, EXMAIL_TIMEOUT_MS)
       try {
-        const resp = await fetch(url, { credentials: 'include' })
+        const resp = await fetch(url, { credentials: 'include', signal: controller.signal })
         const buf = await resp.arrayBuffer()
         const ct = resp.headers.get('content-type') ?? ''
         const charsetMatch = /charset=([^;\s]+)/i.exec(ct)
@@ -894,10 +965,15 @@ export async function runGeelyExmailReadBodiesPageWorld(
         }
         lastError = new Error(`HTTP ${resp.status}`)
       } catch (err) {
-        lastError = err
+        lastError = timedOut ? new Error('请求腾讯企业邮接口超时') : err
         if (err instanceof Error && err.message.includes('登录态已过期')) {
           throw err
         }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (attempt < RETRY_DELAYS.length) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS[attempt]))
       }
     }
     throw lastError instanceof Error ? lastError : new Error('请求腾讯企业邮接口失败')
@@ -1013,25 +1089,578 @@ export async function runGeelyExmailReadBodiesPageWorld(
 }
 
 /**
+ * Injected into an authenticated EASY tab MAIN world to probe whether a customer case number already exists.
+ * Read-only; must stay completely self-contained.
+ */
+export async function runGeelyEasyDuplicateProbePageWorld(
+  caseNumber: string
+): Promise<{ ok: true; total: number } | { ok: false; error: string }> {
+  const REQUEST_TIMEOUT_MS = 25_000
+  const RETRY_DELAYS_MS = [600, 1500]
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const sendOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, REQUEST_TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+        if (resp.status >= 400 && resp.status < 500) {
+          throw Object.assign(httpErr, { nonRetryable: true })
+        }
+        throw httpErr
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      if (asRec(json.ClientInfo).IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) throw new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`)
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const postRead = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await sendOnce(ashx, params)
+      } catch (err) {
+        lastErr = err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) throw err
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 核验查询失败')
+  }
+
+  try {
+    const basicRes = await postRead('CaseInfo.ashx', { Call: 'IPGetBasicData' })
+    const caseTypes = asArr(basicRes.CaseType ?? basicRes.caseType)
+    const patentCaseType =
+      caseTypes.find(c => asText(c.case_type_code ?? c.code).trim() === 'P') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name).trim() === '专利')
+    const patentCaseTypeId = asText(patentCaseType?.case_type_id ?? patentCaseType?.id ?? patentCaseType?.value).trim()
+    const dupRes = await postRead('CaseInfo.ashx', {
+      Call: 'GetSearchFiles',
+      case_type: patentCaseTypeId,
+      case_volume_customer: caseNumber,
+      pageIndex: '1',
+      pageSize: '10',
+    })
+    const total = Math.max(
+      Number(dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount ?? 0) || 0,
+      asArr(dupRes.rows ?? dupRes.TableRows).length
+    )
+    return { ok: true, total }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'EASY 核验查询失败' }
+  }
+}
+
+/**
+ * Injected into an authenticated EASY tab MAIN world to inspect the authoritative server state
+ * for an existing `apply_id` (proposal, contacts, inventors, applicants, sub-case, and files).
+ * Read-only; must stay completely self-contained.
+ */
+export async function runGeelyEasyInspectProposalPageWorld(
+  applyId: string,
+  caseNumber: string
+): Promise<{ ok: true; state: GeelyProposalServerState } | { ok: false; error: string }> {
+  const REQUEST_TIMEOUT_MS = 25_000
+  const RETRY_DELAYS_MS = [600, 1500]
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, REQUEST_TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        const text = await resp.text()
+        if (!resp.ok) {
+          const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+          if (resp.status >= 400 && resp.status < 500) {
+            throw Object.assign(httpErr, { nonRetryable: true })
+          }
+          throw httpErr
+        }
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        if (asRec(json.ClientInfo).IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        return json
+      } catch (err) {
+        lastErr = timedOut ? new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) throw lastErr
+      } finally {
+        clearTimeout(timer)
+      }
+      await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 状态核验失败')
+  }
+
+  try {
+    const cleanApplyId = applyId.trim()
+    if (!cleanApplyId) {
+      return { ok: false, error: '缺少 apply_id，无法核验服务端提案状态。' }
+    }
+    const element = `&lt;a_apply_info&gt;&lt;apply_id&gt;${cleanApplyId}&lt;/apply_id&gt;&lt;apply_name&gt;&lt;/apply_name&gt;&lt;customer_id&gt;&lt;/customer_id&gt;&lt;/a_apply_info&gt;`
+    const [patentRes, contactRes, inventorRes, applicantRes, caseRes, fileRes] = await Promise.all([
+      postReadForm('PatentAction.ashx', {
+        Call: 'GetPatentData',
+        TableList: 'a_apply_info;',
+        KeyColumn: 'apply_id',
+        Element: element,
+      }),
+      postReadForm('PatentAction.ashx', { Call: 'GetCaseContact', id: cleanApplyId, apply_id: cleanApplyId }),
+      postReadForm('PatentAction.ashx', { Call: 'GetCaseInventor', apply_id: cleanApplyId, id: cleanApplyId }),
+      postReadForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: cleanApplyId, apply_id: cleanApplyId }),
+      postReadForm('PatentAction.ashx', { Call: 'GetCaseList', id: cleanApplyId, apply_id: cleanApplyId }),
+      postReadForm('PatentAction.ashx', { Call: 'GetFileList', id: cleanApplyId, apply_id: cleanApplyId, objid: cleanApplyId }),
+    ])
+
+    const applyRows = asArr(patentRes.a_apply_info)
+    const mainRow = applyRows.find(row => asText(row.apply_id).trim() === cleanApplyId)
+    const patentName = asText(mainRow?.apply_name).trim()
+    const proposalExists = Boolean(mainRow)
+
+    const contactNames = asArr(contactRes.TableRows ?? contactRes.rows)
+      .map(r => asText(r.contact_name ?? r.name).trim())
+      .filter(Boolean)
+    const inventorNames = asArr(inventorRes.TableRows ?? inventorRes.rows)
+      .map(r => asText(r.inventor_name_cn ?? r.inventor_name ?? r.name).trim())
+      .filter(Boolean)
+    const applicantNames = asArr(applicantRes.TableRows ?? applicantRes.rows)
+      .map(r => asText(r.applicant_name_cn ?? r.applicant_name ?? r.name).trim())
+      .filter(Boolean)
+
+    const caseRows = asArr(caseRes.TableRows ?? caseRes.rows)
+    const normalizedCase = caseNumber.trim().toUpperCase()
+    const matchingCases = caseRows.filter(r => asText(r.customer_volume).trim().toUpperCase() === normalizedCase)
+    if (matchingCases.length > 1 || matchingCases.some(row => !asText(row.apply_case_id).trim())) {
+      return { ok: false, error: 'EASY 子案未返回唯一可核验的 ID，请先核对。' }
+    }
+    const matchedCase = matchingCases[0]
+    const subcase = matchedCase
+      ? {
+          applyCaseId: asText(matchedCase.apply_case_id).trim(),
+          caseVolume: asText(matchedCase.case_volume).trim(),
+          customerVolume: asText(matchedCase.customer_volume).trim(),
+        }
+      : null
+
+    const fileNames = asArr(fileRes.TableRows ?? fileRes.rows)
+      .map(r => asText(r.file_name ?? r.name ?? r.doc_name).trim())
+      .filter(Boolean)
+
+    return {
+      ok: true,
+      state: {
+        applyId: cleanApplyId,
+        proposalExists,
+        patentName,
+        contactNames,
+        inventorNames,
+        applicantNames,
+        subcase,
+        fileNames,
+      },
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'EASY 状态核验失败' }
+  }
+}
+
+/**
+ * Injected into the connected EASY shell tab MAIN world to open a proposal
+ * inside EASY's internal TabPanel (`AddBusinessTab`), preserving `top.window._UserModel`
+ * and passing `type_id` so `ApplyPatent.aspx` loads populated data instead of a blank form.
+ * Must stay completely self-contained (zero module-scope closures).
+ */
+export async function runGeelyEasyOpenProposalTabPageWorld(
+  applyId: string,
+  title: string,
+  caseTypeId: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const cleanApplyId = applyId.trim()
+    if (!cleanApplyId) {
+      return { ok: false, error: '缺少 apply_id，无法打开 EASY 提案页。' }
+    }
+    const topRec = (window.top ?? window) as unknown as Record<string, unknown>
+    const curRec = window as unknown as Record<string, unknown>
+    const win = typeof topRec.AddBusinessTab === 'function' ? topRec : curRec
+    if (typeof win.AddBusinessTab !== 'function') {
+      return { ok: false, error: '当前 EASY 页面不是主工作台框架，无法打开内部提案标签页。' }
+    }
+
+    let resolvedTypeId = caseTypeId.trim()
+    if (!resolvedTypeId) {
+      try {
+        const resp = await fetch('/AjaxServers/CaseInfo.ashx', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams({ Call: 'IPGetBasicData' }).toString(),
+        })
+        if (resp.ok) {
+          const json = (await resp.json()) as Record<string, unknown>
+          const rawTypes = Array.isArray(json.CaseType)
+            ? json.CaseType
+            : Array.isArray(json.caseType)
+              ? json.caseType
+              : []
+          const hit = rawTypes.find((item): item is Record<string, unknown> => {
+            if (!item || typeof item !== 'object') return false
+            const rec = item as Record<string, unknown>
+            return rec.case_type_code === 'P' || rec.code === 'P' || rec.case_type === '专利' || rec.name === '专利'
+          })
+          const idVal = hit?.case_type_id ?? hit?.id ?? hit?.value
+          if (typeof idVal === 'string' && idVal.trim()) {
+            resolvedTypeId = idVal.trim()
+          }
+        }
+      } catch {
+        // Fallback to standard Patent case_type_id below
+      }
+    }
+    if (!resolvedTypeId) {
+      resolvedTypeId = '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+    }
+
+    const url = `Forms/Patent/ApplyPatent.aspx?objid=${encodeURIComponent(cleanApplyId)}&type_id=${encodeURIComponent(resolvedTypeId)}`
+    const tabTitle = title.trim() ? `提案详情 · ${title.trim()}` : '专利提案详情'
+    ;(win.AddBusinessTab as (id: string, tabTitle: string, targetUrl: string) => void)(
+      `apply_${cleanApplyId}`,
+      tabTitle,
+      url
+    )
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '打开 EASY 提案页失败。' }
+  }
+}
+
+/**
+ * Stage A (read-only): preflight dictionaries, GUID, customer, agent, and live TOCTOU duplicate check.
+ * Must stay completely self-contained (zero module-scope closures).
+ */
+export async function runGeelyEasyPreflightPageWorld(
+  payload: GeelyProposalSubmitPayload,
+  needUploadFile: boolean,
+  overrideApplyId?: string
+): Promise<GeelyEasyPreflightResult> {
+  const REQUEST_TIMEOUT_MS = 25_000
+  const RETRY_DELAYS_MS = [600, 1500]
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, REQUEST_TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        const text = await resp.text()
+        if (!resp.ok) {
+          const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+          if (resp.status >= 400 && resp.status < 500) {
+            throw Object.assign(httpErr, { nonRetryable: true })
+          }
+          throw httpErr
+        }
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        if (asRec(json.ClientInfo).IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        return json
+      } catch (err) {
+        lastErr = timedOut ? new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) {
+          throw lastErr
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+      await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 预检请求失败')
+  }
+
+  try {
+    const cleanOverride = typeof overrideApplyId === 'string' ? overrideApplyId.trim() : ''
+    const [guidRes, basicRes, userRes] = await Promise.all([
+      cleanOverride ? Promise.resolve<Record<string, unknown>>({ NEWGUID: cleanOverride }) : postReadForm('PatentAction.ashx', { Call: 'GetGUID' }),
+      postReadForm('CaseInfo.ashx', { Call: 'IPGetBasicData' }),
+      postReadForm('Common.ashx', { Call: 'GetUserInfo' }),
+    ])
+
+    const applyId = cleanOverride || asText(guidRes.NEWGUID).trim()
+    if (!applyId) return { ok: false, error: '获取提案 GUID 失败（GetGUID 未返回 NEWGUID）。' }
+
+    const caseTypes = asArr(basicRes.CaseType ?? basicRes.caseType)
+    const patentCaseType =
+      caseTypes.find(c => asText(c.case_type_code ?? c.code).trim() === 'P') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name).trim() === '专利')
+    const patentCaseTypeId = asText(patentCaseType?.case_type_id ?? patentCaseType?.id ?? patentCaseType?.value).trim()
+    if (!patentCaseTypeId) {
+      return { ok: false, error: '当前 EASY 系统基础字典中未找到案件类型「专利」。' }
+    }
+
+    const [custRes, initRes, bussRes, fileTypeRes, dupRes] = await Promise.all([
+      postReadForm('PatentAction.ashx', {
+        Call: 'LoadCustomer',
+        Key: '浙江吉利控股集团',
+        case_type_id: patentCaseTypeId,
+      }),
+      postReadForm('PatentAction.ashx', { Call: 'Initalization', case_type_id: patentCaseTypeId }),
+      postReadForm('Common.ashx', { Call: 'LoadBusinessType', Key: '', Case_type: patentCaseTypeId }),
+      needUploadFile
+        ? postReadForm('Common.ashx', {
+            Call: 'LoadFileTypeByCaseType',
+            official: '1',
+            case_type: patentCaseTypeId,
+            file_type: '',
+          })
+        : Promise.resolve<Record<string, unknown>>({}),
+      cleanOverride
+        ? Promise.resolve<Record<string, unknown>>({ total: 0, rows: [] })
+        : postReadForm('CaseInfo.ashx', {
+            Call: 'GetSearchFiles',
+            case_type: patentCaseTypeId,
+            case_volume_customer: payload.caseNumber,
+            pageIndex: '1',
+            pageSize: '10',
+          }),
+    ])
+
+    if (!cleanOverride) {
+      const existingCount = Math.max(
+        Number(dupRes.total ?? dupRes.Total ?? dupRes.TotalCount ?? dupRes.totalCount ?? 0) || 0,
+        asArr(dupRes.rows ?? dupRes.TableRows).length
+      )
+      if (existingCount > 0) {
+        return { ok: true, alreadyExists: true, existingCount }
+      }
+    }
+
+    const customers = asArr(custRes.customer)
+    const geelyCustomer =
+      customers.find(c => asText(c.name ?? c.cn_name).includes('浙江吉利控股集团')) ?? customers[0]
+    const customerId = asText(geelyCustomer?.id).trim()
+    if (!customerId) return { ok: false, error: '未在当前 EASY 系统查询到客户「浙江吉利控股集团」。' }
+
+    const bussList = asArr(bussRes.businesstype)
+    const cpBuss = bussList.find(b => b.code === 'CP' || b.name === '普通新申请') ?? bussList[0]
+    const businessTypeId = asText(cpBuss?.id ?? cpBuss?.value).trim()
+    if (!businessTypeId) return { ok: false, error: '当前 EASY 系统未返回业务类型列表。' }
+
+    const applyTypes = [...asArr(basicRes.ApplyType), ...asArr(initRes.ApplyType)].filter(
+      a => !a.case_type_id || asText(a.case_type_id) === patentCaseTypeId
+    )
+    let resolvedApplyTypeId = payload.applyTypeId.trim()
+    if (!resolvedApplyTypeId) {
+      const targetPatentType = payload.patentType.trim() || '发明'
+      const matchedApply =
+        applyTypes.find(a => asText(a.apply_type ?? a.text_zh_cn ?? a.name).trim() === targetPatentType) ??
+        applyTypes.find(a => asText(a.apply_type ?? a.text_zh_cn ?? a.name).trim() === '发明') ??
+        applyTypes[0]
+      resolvedApplyTypeId = asText(matchedApply?.apply_type_id ?? matchedApply?.id ?? matchedApply?.value).trim()
+    }
+    if (!resolvedApplyTypeId) {
+      return { ok: false, error: `当前 EASY 系统未找到申请类型「${payload.patentType || '发明'}」。` }
+    }
+
+    const rawCtrlProcs = [...asArr(initRes.CtrlProc), ...asArr(basicRes.CtrlProc)]
+    const ctrlProcs = rawCtrlProcs.filter(
+      p => !p.case_type_id || asText(p.case_type_id) === patentCaseTypeId
+    )
+    const matchedProc = payload.procMode.allocate
+      ? ctrlProcs.find(
+          p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.name).trim() === payload.procMode.procName
+        )
+      : ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.name).trim() === '新申请') ?? ctrlProcs[0]
+
+    const ctrlProcId = asText(matchedProc?.ctrl_proc_id ?? matchedProc?.id ?? matchedProc?.value).trim()
+    if (payload.procMode.allocate && !ctrlProcId) {
+      return { ok: false, error: `当前 EASY 系统未找到处理事项「${payload.procMode.procName}」。` }
+    }
+
+    let jdsFileTypeId = ''
+    if (needUploadFile) {
+      const types = asArr(fileTypeRes.FileType ?? fileTypeRes.Types ?? fileTypeRes.TableRows)
+      const jds =
+        types.find(
+          t =>
+            t.name === '技术交底书' ||
+            t.default_name === '技术交底书' ||
+            t.text_zh_cn === '技术交底书'
+        ) ??
+        types.find(t =>
+          asText(t.name ?? t.default_name ?? t.text_zh_cn).includes('技术交底书')
+        )
+      jdsFileTypeId = asText(jds?.id ?? jds?.value).trim()
+      if (!jdsFileTypeId) {
+        return { ok: false, error: '当前 EASY 系统未找到文件类型「技术交底书」。' }
+      }
+    }
+
+    const userList = asArr(userRes.UserList)
+    const agentQuery = payload.resolvedAgent.trim()
+    let agentId = ''
+    let agentDeptId = ''
+    if (agentQuery) {
+      const agentUser =
+        userList.find(u => asText(u.name).trim() === agentQuery) ??
+        userList.find(u => asText(u.name).includes(agentQuery))
+      if (agentUser?.id) {
+        agentId = asText(agentUser.id).trim()
+        agentDeptId = asText(agentUser.dept_id).trim()
+      }
+    }
+
+    return {
+      ok: true,
+      alreadyExists: false,
+      context: {
+        applyId,
+        patentCaseTypeId,
+        customerId,
+        businessTypeId,
+        resolvedApplyTypeId,
+        ctrlProcId,
+        jdsFileTypeId,
+        agentId,
+        agentDeptId,
+      },
+    }
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : '吉利建案预检发生异常。',
+    }
+  }
+}
+
+/**
  * Injected into an authenticated EASY tab MAIN world to execute Geely proposal creation.
  * Must stay completely self-contained (zero module-scope closures).
  */
 export async function runGeelyEasyProposalPageWorld(
   payload: GeelyProposalSubmitPayload,
-  uploadFile: GeelyUploadFilePayload | null
+  uploadFile: GeelyUploadFilePayload | null,
+  preflight?: GeelyEasyPreflightContext,
+  existingState?: GeelyProposalServerState
 ): Promise<GeelyExecuteProposalReply> {
+  const REQUEST_TIMEOUT_MS = 25_000
+  const UPLOAD_TIMEOUT_MS = 60_000
+  const RETRY_DELAYS_MS = [600, 1500]
   const steps: GeelyExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
+  let writeStarted = Boolean(existingState?.proposalExists)
+  let applyId = existingState?.applyId || preflight?.applyId || ''
+  let applyCaseId = existingState?.subcase?.applyCaseId || ''
+  let caseVolume = existingState?.subcase?.caseVolume || ''
+  let currentStep = '初始化提案与基础字典'
 
   const failReceipt = (error: string): GeelyExecuteProposalReply => ({
     ok: false,
     error,
     receipt: {
       caseNumber: payload.caseNumber,
-      status: 'failed',
+      status: writeStarted ? 'pending_verification' : 'failed',
       steps,
       finishedAt: nowIso(),
       error,
+      applyId: applyId || undefined,
+      applyCaseId: applyCaseId || undefined,
+      caseVolume: caseVolume || undefined,
+      writeStarted,
+      retryable: !writeStarted,
+      failedStep: currentStep,
     },
   })
 
@@ -1044,26 +1673,69 @@ export async function runGeelyEasyProposalPageWorld(
   const asText = (v: unknown): string =>
     typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
 
-  const postForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
-    const resp = await fetch(`/AjaxServers/${ashx}`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: new URLSearchParams(params).toString(),
-    })
-    if (!resp.ok) {
-      throw new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+  const sendFormOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, REQUEST_TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+        throw resp.status >= 500 || resp.status === 408 || resp.status === 429
+          ? Object.assign(httpErr, { transient: true })
+          : Object.assign(httpErr, { nonRetryable: true })
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) {
+        throw Object.assign(new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`), { transient: true })
+      }
+      throw err
+    } finally {
+      clearTimeout(timer)
     }
-    const json = asRec(await resp.json())
-    const ci = asRec(json.ClientInfo)
-    if (ci.IsLogin === false) {
-      throw new Error('EASY 登录态已失效，请重新登录后重试。')
-    }
-    return json
   }
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await sendFormOnce(ashx, params)
+      } catch (err) {
+        lastErr = err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) throw err
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 只读接口请求失败')
+  }
+
+  const postWriteForm = (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> =>
+    sendFormOnce(ashx, params)
 
   const assertResult = (data: Record<string, unknown>, label: string): void => {
     const ci = asRec(data.ClientInfo)
@@ -1072,6 +1744,69 @@ export async function runGeelyEasyProposalPageWorld(
       throw new Error(`${label}失败：${msg}`)
     }
   }
+
+  const assertWrite = (data: Record<string, unknown>, label: string): void => {
+    assertResult(data, label)
+    const ci = asRec(data.ClientInfo)
+    if (ci.Result !== true && ci.Status !== true) {
+      throw new Error(`${label}未返回明确成功回执`)
+    }
+  }
+
+  const assertReadable = (data: Record<string, unknown>, label: string): void => {
+    if (asRec(data.ClientInfo).Status === false) assertResult(data, label)
+  }
+
+  const recoverWrite = async <T>(
+    label: string,
+    write: () => Promise<T | undefined>,
+    verify: () => Promise<T | undefined>
+  ): Promise<T> => {
+    let failure: unknown = new Error(`${label}未返回明确成功回执`)
+    try {
+      const result = await write()
+      if (result !== undefined) return result
+    } catch (error) {
+      if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
+      failure = error
+    }
+    for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
+      if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs))
+      // Confirm the effect of the original write before proceeding. Never send it again here.
+      const verified = await verify()
+      if (verified !== undefined) {
+        steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入，自动继续' })
+        return verified
+      }
+    }
+    throw failure
+  }
+
+  const saveWithReadback = (
+    ashx: string,
+    params: Record<string, string>,
+    label: string,
+    verify: () => Promise<boolean>
+  ): Promise<true> => recoverWrite(
+    label,
+    async (): Promise<true> => {
+      assertWrite(await postWriteForm(ashx, params), label)
+      return true
+    },
+    async () => (await verify()) ? true : undefined
+  )
+
+  const readProposalRows = async (
+    call: string,
+    params: Record<string, string> = {}
+  ): Promise<Record<string, unknown>[]> => {
+    const result = await postReadForm('PatentAction.ashx', { Call: call, id: applyId, apply_id: applyId, ...params })
+    assertReadable(result, '提案状态回查')
+    return asArr(result.TableRows ?? result.rows)
+  }
+
+  const verifyBinding = async (call: string, idField: string, id: string): Promise<boolean> =>
+    (await readProposalRows(call)).some(row => asText(row[idField]).trim() === id)
 
   const escXml = (val: string): string =>
     val
@@ -1094,122 +1829,183 @@ export async function runGeelyEasyProposalPageWorld(
     return `&lt;${table}&gt;${inner}&lt;/${table}&gt;`
   }
 
+  const verifyMainProposal = async (): Promise<boolean> => {
+    const current = await postReadForm('PatentAction.ashx', {
+      Call: 'GetPatentData',
+      TableList: 'a_apply_info;',
+      KeyColumn: 'apply_id',
+      Element: buildElementXml('a_apply_info', 'apply_id', applyId, { apply_name: '', customer_id: '' }),
+    })
+    assertReadable(current, '主提案回查')
+    return asArr(current.a_apply_info).some(row =>
+      asText(row.apply_id).trim() === applyId && asText(row.apply_name).trim() === payload.patentName.trim()
+    )
+  }
+
   try {
-    // 1a. Fetch basic dictionary + GUID + user list dynamically from logged-in EASY
-    const [guidRes, basicRes, userRes] = await Promise.all([
-      postForm('PatentAction.ashx', { Call: 'GetGUID' }),
-      postForm('CaseInfo.ashx', { Call: 'IPGetBasicData' }),
-      postForm('Common.ashx', { Call: 'GetUserInfo' }),
-    ])
+    let patentCaseTypeId = preflight?.patentCaseTypeId ?? ''
+    let customerId = preflight?.customerId ?? ''
+    let businessTypeId = preflight?.businessTypeId ?? ''
+    let resolvedApplyTypeId = preflight?.resolvedApplyTypeId ?? ''
+    let ctrlProcId = preflight?.ctrlProcId ?? ''
+    let jdsFileTypeId = preflight?.jdsFileTypeId ?? ''
+    let resolvedAgentId = preflight?.agentId ?? ''
+    let resolvedAgentDeptId = preflight?.agentDeptId ?? ''
 
-    const applyId = asText(guidRes.NEWGUID).trim()
-    if (!applyId) return failReceipt('获取提案 GUID 失败（GetGUID 未返回 NEWGUID）。')
+    if (!preflight) {
+      // 1a. Fetch basic dictionary + GUID + user list dynamically from logged-in EASY
+      const [guidRes, basicRes, userRes] = await Promise.all([
+        postReadForm('PatentAction.ashx', { Call: 'GetGUID' }),
+        postReadForm('CaseInfo.ashx', { Call: 'IPGetBasicData' }),
+        postReadForm('Common.ashx', { Call: 'GetUserInfo' }),
+      ])
 
-    const caseTypes = asArr(basicRes.CaseType ?? basicRes.caseType)
-    const patentCaseType =
-      caseTypes.find(c => asText(c.code).trim() === 'P') ??
-      caseTypes.find(c => asText(c.text_zh_cn ?? c.name).trim() === '专利')
-    const patentCaseTypeId = asText(patentCaseType?.id ?? patentCaseType?.value).trim()
-    if (!patentCaseTypeId) {
-      return failReceipt('当前 EASY 系统基础字典中未找到案件类型「专利」。')
-    }
+      applyId = asText(guidRes.NEWGUID).trim()
+      if (!applyId) {
+        steps.push({ name: currentStep, ok: false, detail: 'GetGUID 未返回 NEWGUID' })
+        return failReceipt('获取提案 GUID 失败（GetGUID 未返回 NEWGUID）。')
+      }
 
-    // 1b. Fetch case-type-scoped customer, init data, business type, and file types
-    const [custRes, initRes, bussRes, fileTypeRes] = await Promise.all([
-      postForm('PatentAction.ashx', {
-        Call: 'LoadCustomer',
-        Key: '浙江吉利控股集团',
-        case_type_id: patentCaseTypeId,
-      }),
-      postForm('PatentAction.ashx', { Call: 'Initalization', case_type_id: patentCaseTypeId }),
-      postForm('Common.ashx', { Call: 'LoadBusinessType', Key: '', Case_type: patentCaseTypeId }),
-      uploadFile
-        ? postForm('Common.ashx', {
-            Call: 'LoadFileTypeByCaseType',
-            official: '1',
-            case_type: patentCaseTypeId,
-            file_type: '',
-          })
-        : Promise.resolve<Record<string, unknown>>({}),
-    ])
+      const caseTypes = asArr(basicRes.CaseType ?? basicRes.caseType)
+      const patentCaseType =
+        caseTypes.find(c => asText(c.case_type_code ?? c.code).trim() === 'P') ??
+        caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name).trim() === '专利')
+      patentCaseTypeId = asText(patentCaseType?.case_type_id ?? patentCaseType?.id ?? patentCaseType?.value).trim()
+      if (!patentCaseTypeId) {
+        steps.push({ name: currentStep, ok: false, detail: '未找到案件类型「专利」' })
+        return failReceipt('当前 EASY 系统基础字典中未找到案件类型「专利」。')
+      }
 
-    const customers = asArr(custRes.customer)
-    const geelyCustomer =
-      customers.find(c => asText(c.name ?? c.cn_name).includes('浙江吉利控股集团')) ?? customers[0]
-    const customerId = asText(geelyCustomer?.id).trim()
-    if (!customerId) return failReceipt('未在当前 EASY 系统查询到客户「浙江吉利控股集团」。')
+      // 1b. Fetch case-type-scoped customer, init data, business type, and file types
+      const [custRes, initRes, bussRes, fileTypeRes] = await Promise.all([
+        postReadForm('PatentAction.ashx', {
+          Call: 'LoadCustomer',
+          Key: '浙江吉利控股集团',
+          case_type_id: patentCaseTypeId,
+        }),
+        postReadForm('PatentAction.ashx', { Call: 'Initalization', case_type_id: patentCaseTypeId }),
+        postReadForm('Common.ashx', { Call: 'LoadBusinessType', Key: '', Case_type: patentCaseTypeId }),
+        uploadFile
+          ? postReadForm('Common.ashx', {
+              Call: 'LoadFileTypeByCaseType',
+              official: '1',
+              case_type: patentCaseTypeId,
+              file_type: '',
+            })
+          : Promise.resolve<Record<string, unknown>>({}),
+      ])
 
-    const bussList = asArr(bussRes.businesstype)
-    const cpBuss = bussList.find(b => b.code === 'CP' || b.name === '普通新申请') ?? bussList[0]
-    const businessTypeId = asText(cpBuss?.id ?? cpBuss?.value).trim()
-    if (!businessTypeId) {
-      return failReceipt('当前 EASY 系统未返回业务类型列表。')
-    }
+      const customers = asArr(custRes.customer)
+      const geelyCustomer =
+        customers.find(c => asText(c.name ?? c.cn_name).includes('浙江吉利控股集团')) ?? customers[0]
+      customerId = asText(geelyCustomer?.id).trim()
+      if (!customerId) {
+        steps.push({ name: currentStep, ok: false, detail: '未查询到客户「浙江吉利控股集团」' })
+        return failReceipt('未在当前 EASY 系统查询到客户「浙江吉利控股集团」。')
+      }
 
-    const applyTypes = [...asArr(basicRes.ApplyType), ...asArr(initRes.ApplyType)].filter(
-      a => !a.case_type_id || asText(a.case_type_id) === patentCaseTypeId
-    )
-    let resolvedApplyTypeId = payload.applyTypeId.trim()
-    if (!resolvedApplyTypeId) {
-      const targetPatentType = payload.patentType.trim() || '发明'
-      const matchedApply =
-        applyTypes.find(a => asText(a.text_zh_cn ?? a.name).trim() === targetPatentType) ??
-        applyTypes.find(a => asText(a.text_zh_cn ?? a.name).trim() === '发明') ??
-        applyTypes[0]
-      resolvedApplyTypeId = asText(matchedApply?.id ?? matchedApply?.value).trim()
-    }
-    if (!resolvedApplyTypeId) {
-      return failReceipt(`当前 EASY 系统未找到申请类型「${payload.patentType || '发明'}」。`)
-    }
+      const bussList = asArr(bussRes.businesstype)
+      const cpBuss = bussList.find(b => b.code === 'CP' || b.name === '普通新申请') ?? bussList[0]
+      businessTypeId = asText(cpBuss?.id ?? cpBuss?.value).trim()
+      if (!businessTypeId) {
+        steps.push({ name: currentStep, ok: false, detail: '未返回业务类型列表' })
+        return failReceipt('当前 EASY 系统未返回业务类型列表。')
+      }
 
-    const rawCtrlProcs = [...asArr(initRes.CtrlProc), ...asArr(basicRes.CtrlProc)]
-    const ctrlProcs = rawCtrlProcs.filter(
-      p => !p.case_type_id || asText(p.case_type_id) === patentCaseTypeId
-    )
-    const userList = asArr(userRes.UserList)
+      const applyTypes = [...asArr(basicRes.ApplyType), ...asArr(initRes.ApplyType)].filter(
+        a => !a.case_type_id || asText(a.case_type_id) === patentCaseTypeId
+      )
+      resolvedApplyTypeId = payload.applyTypeId.trim()
+      if (!resolvedApplyTypeId) {
+        const targetPatentType = payload.patentType.trim() || '发明'
+        const matchedApply =
+          applyTypes.find(a => asText(a.apply_type ?? a.text_zh_cn ?? a.name).trim() === targetPatentType) ??
+          applyTypes.find(a => asText(a.apply_type ?? a.text_zh_cn ?? a.name).trim() === '发明') ??
+          applyTypes[0]
+        resolvedApplyTypeId = asText(matchedApply?.apply_type_id ?? matchedApply?.id ?? matchedApply?.value).trim()
+      }
+      if (!resolvedApplyTypeId) {
+        steps.push({ name: currentStep, ok: false, detail: `未找到申请类型「${payload.patentType || '发明'}」` })
+        return failReceipt(`当前 EASY 系统未找到申请类型「${payload.patentType || '发明'}」。`)
+      }
 
-    let jdsFileTypeId = ''
-    if (uploadFile) {
-      const types = asArr(fileTypeRes.FileType ?? fileTypeRes.Types ?? fileTypeRes.TableRows)
-      const jds =
-        types.find(
-          t =>
-            t.name === '技术交底书' ||
-            t.default_name === '技术交底书' ||
-            t.text_zh_cn === '技术交底书'
-        ) ??
-        types.find(t =>
-          asText(t.name ?? t.default_name ?? t.text_zh_cn).includes('技术交底书')
-        )
-      jdsFileTypeId = asText(jds?.id ?? jds?.value).trim()
-      if (!jdsFileTypeId) {
-        return failReceipt('当前 EASY 系统未找到文件类型「技术交底书」。')
+      const rawCtrlProcs = [...asArr(initRes.CtrlProc), ...asArr(basicRes.CtrlProc)]
+      const ctrlProcs = rawCtrlProcs.filter(
+        p => !p.case_type_id || asText(p.case_type_id) === patentCaseTypeId
+      )
+      const matchedProc = payload.procMode.allocate
+        ? ctrlProcs.find(
+            p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.name).trim() === payload.procMode.procName
+          )
+        : ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.name).trim() === '新申请') ?? ctrlProcs[0]
+
+      ctrlProcId = asText(matchedProc?.ctrl_proc_id ?? matchedProc?.id ?? matchedProc?.value).trim()
+      if (payload.procMode.allocate && !ctrlProcId) {
+        steps.push({ name: currentStep, ok: false, detail: `未找到处理事项「${payload.procMode.procName}」` })
+        return failReceipt(`当前 EASY 系统未找到处理事项「${payload.procMode.procName}」。`)
+      }
+
+      if (uploadFile) {
+        const types = asArr(fileTypeRes.FileType ?? fileTypeRes.Types ?? fileTypeRes.TableRows)
+        const jds =
+          types.find(
+            t =>
+              t.name === '技术交底书' ||
+              t.default_name === '技术交底书' ||
+              t.text_zh_cn === '技术交底书'
+          ) ??
+          types.find(t =>
+            asText(t.name ?? t.default_name ?? t.text_zh_cn).includes('技术交底书')
+          )
+        jdsFileTypeId = asText(jds?.id ?? jds?.value).trim()
+        if (!jdsFileTypeId) {
+          steps.push({ name: currentStep, ok: false, detail: '未找到文件类型「技术交底书」' })
+          return failReceipt('当前 EASY 系统未找到文件类型「技术交底书」。')
+        }
+      }
+
+      const userList = asArr(userRes.UserList)
+      const agentQuery = payload.resolvedAgent.trim()
+      if (agentQuery) {
+        const agentUser =
+          userList.find(u => asText(u.name).trim() === agentQuery) ??
+          userList.find(u => asText(u.name).includes(agentQuery))
+        if (agentUser?.id) {
+          resolvedAgentId = asText(agentUser.id).trim()
+          resolvedAgentDeptId = asText(agentUser.dept_id).trim()
+        }
       }
     }
 
     steps.push({ name: '初始化提案与基础字典', ok: true, detail: applyId })
 
     // 2. Create main proposal (SaveApplyInfo, isNew = 'true')
-    const createMainRes = await postForm('PatentAction.ashx', {
-      Call: 'SaveApplyInfo',
-      KeyColumn: 'apply_id',
-      case_type_id: patentCaseTypeId,
-      isNew: 'true',
-      Element: buildElementXml('a_apply_info', 'apply_id', applyId, {
+    currentStep = '创建提案主表'
+    writeStarted = true
+    if (existingState?.proposalExists) {
+      steps.push({ name: '创建提案主表', ok: true, detail: `${payload.patentName} (已存在，跳过重复创建)` })
+    } else {
+      const element = buildElementXml('a_apply_info', 'apply_id', applyId, {
         case_type_id: patentCaseTypeId,
         apply_name: payload.patentName,
         customer_id: customerId,
         exist_technical_submission: 'true',
-      }),
-    })
-    assertResult(createMainRes, '创建提案主表')
-    steps.push({ name: '创建提案主表', ok: true, detail: payload.patentName })
+      })
+      await saveWithReadback('PatentAction.ashx', {
+        Call: 'SaveApplyInfo',
+        KeyColumn: 'apply_id',
+        case_type_id: patentCaseTypeId,
+        isNew: 'true',
+        Element: element,
+      }, '创建提案主表', verifyMainProposal)
+      steps.push({ name: '创建提案主表', ok: true, detail: payload.patentName })
+    }
 
     // 3. Bind or create contacts (IPR经办人 & 技术联系人)
     let cachedContactTypes: Record<string, unknown>[] | null = null
     const resolveContactTypeId = async (label: 'IPR经办人' | '技术联系人'): Promise<string> => {
       if (!cachedContactTypes) {
-        const initContactRes = await postForm('Customer.ashx', { Call: 'ContactInit' })
+        const initContactRes = await postReadForm('Customer.ashx', { Call: 'ContactInit' })
         cachedContactTypes = asArr(initContactRes.contacttype ?? initContactRes.ContactType)
       }
       const hit =
@@ -1220,12 +2016,14 @@ export async function runGeelyEasyProposalPageWorld(
 
     const findContactId = (rows: Record<string, unknown>[], name: string, phone: string): string => {
       const hasPhone = Boolean(phone && phone !== '/')
-      const exactWithPhone = hasPhone
-        ? rows.find(r => asText(r.contact_name).trim() === name && asText(r.mobile).includes(phone))
-        : undefined
-      const exactName = rows.find(r => asText(r.contact_name).trim() === name)
-      const partialName = rows.find(r => asText(r.contact_name).includes(name))
-      return asText((exactWithPhone ?? exactName ?? partialName)?.contact_id).trim()
+      const matches = rows.filter(row => asText(row.contact_name).trim() === name)
+      const matchingPhone = hasPhone ? matches.filter(row => asText(row.mobile).trim() === phone) : []
+      const exact = matchingPhone.length > 0 ? matchingPhone : matches
+      const ids = new Set(exact.map(row => asText(row.contact_id).trim()).filter(Boolean))
+      if (ids.size > 1 || (exact.length > 0 && ids.size === 0)) {
+        throw new Error(`联系人「${name}」没有唯一可确认的 ID，请先核对 EASY。`)
+      }
+      return [...ids][0] ?? ''
     }
 
     const bindOrCreateContact = async (
@@ -1235,247 +2033,328 @@ export async function runGeelyEasyProposalPageWorld(
       const name = contact.name.trim()
       if (!name) return '未提供'
 
-      const searchRes = await postForm('PatentAction.ashx', {
-        Call: 'SearchContact',
-        cust_id: customerId,
-        SearchKey: name,
-        PageIndex: '1',
-        PageSize: '50',
-      })
-      let contactId = findContactId(asArr(searchRes.TableRows), name, contact.phone.trim())
+      const searchContact = async (): Promise<string | undefined> => {
+        const searchRes = await postReadForm('PatentAction.ashx', {
+          Call: 'SearchContact',
+          cust_id: customerId,
+          SearchKey: name,
+          PageIndex: '1',
+          PageSize: '50',
+        })
+        assertReadable(searchRes, '查询联系人')
+        if (!Array.isArray(searchRes.TableRows)) throw new Error('查询联系人未返回可核验的列表。')
+        const rows = asArr(searchRes.TableRows)
+        if (rows.length >= 50) throw new Error(`联系人「${name}」候选列表过长，无法确认唯一匹配。`)
+        return findContactId(rows, name, contact.phone.trim()) || undefined
+      }
+      let contactId = await searchContact()
 
       if (!contactId) {
         const contactTypeId = await resolveContactTypeId(label)
-        const saveRes = await postForm('Customer.ashx', {
-          Call: 'SaveContactInfo',
-          customer_id: customerId,
-          contact_id: '',
-          contact_name: name,
-          mobile: contact.phone && contact.phone !== '/' ? contact.phone : '/',
-          email: contact.email || '/',
-          contact_type: contactTypeId,
-          contact_address_cn: '/',
-          is_enabled: '1',
-          is_filecontact: '0',
-          is_feecontact: '0',
-        })
-        assertResult(saveRes, `新建${label}(${name})`)
-        contactId = asText(saveRes.contact_id ?? saveRes.NEWGUID).trim()
-        if (!contactId) {
-          const retryRes = await postForm('PatentAction.ashx', {
-            Call: 'SearchContact',
-            cust_id: customerId,
-            SearchKey: name,
-            PageIndex: '1',
-            PageSize: '50',
+        contactId = await recoverWrite(`新建${label}`, async () => {
+          const saveRes = await postWriteForm('Customer.ashx', {
+            Call: 'SaveContactInfo',
+            customer_id: customerId,
+            contact_id: '',
+            contact_name: name,
+            mobile: contact.phone && contact.phone !== '/' ? contact.phone : '/',
+            email: contact.email || '/',
+            contact_type: contactTypeId,
+            contact_address_cn: '/',
+            is_enabled: '1',
+            is_filecontact: '0',
+            is_feecontact: '0',
           })
-          contactId = findContactId(asArr(retryRes.TableRows), name, contact.phone.trim())
-        }
-        if (!contactId) {
-          throw new Error(`新建${label}「${name}」后未能获取 contact_id。`)
-        }
+          assertResult(saveRes, `新建${label}(${name})`)
+          return asText(saveRes.contact_id ?? saveRes.NEWGUID).trim() || undefined
+        }, searchContact)
       }
 
-      const addRes = await postForm('PatentAction.ashx', {
+      const idToBind = contactId
+      await saveWithReadback('PatentAction.ashx', {
         Call: 'AddContact',
-        contactid: contactId,
+        contactid: idToBind,
         applyid: applyId,
-      })
-      assertResult(addRes, `绑定${label}(${name})`)
+      }, `绑定${label}(${name})`, () => verifyBinding('GetCaseContact', 'contact_id', idToBind))
       return name
     }
 
-    const engDetail = await bindOrCreateContact(payload.engineer, 'IPR经办人')
+    currentStep = '绑定 IPR 经办人'
+    const existingContacts = new Set((existingState?.contactNames ?? []).map(n => n.trim()).filter(Boolean))
+    const engName = payload.engineer.name.trim()
+    const engDetail =
+      engName && existingContacts.has(engName)
+        ? `${engName} (已绑定)`
+        : await bindOrCreateContact(payload.engineer, 'IPR经办人')
     steps.push({ name: '绑定 IPR 经办人', ok: true, detail: engDetail })
 
-    const techDetail = await bindOrCreateContact(payload.technical, '技术联系人')
+    currentStep = '绑定技术联系人'
+    const techName = payload.technical.name.trim()
+    const techDetail =
+      techName && existingContacts.has(techName)
+        ? `${techName} (已绑定)`
+        : await bindOrCreateContact(payload.technical, '技术联系人')
     steps.push({ name: '绑定技术联系人', ok: true, detail: techDetail })
 
     // 4. Bind or create inventors
-    const cleanInventors = payload.inventorNames.map(n => n.trim()).filter(Boolean)
+    const cleanInventors = [...new Set(payload.inventorNames.map(n => n.trim()).filter(Boolean))]
     if (cleanInventors.length > 0) {
-      const searchInventorExact = async (invName: string): Promise<string> => {
-        for (let page = 1; page <= 5; page += 1) {
-          const res = await postForm('PatentAction.ashx', {
-            Call: 'SearchInevntor',
-            cust_id: customerId,
-            SearchKey: invName,
-            PageIndex: String(page),
-            PageSize: '50',
-          })
-          const rows = asArr(res.TableRows)
-          const hit = rows.find(r => asText(r.inventor_name_cn).trim() === invName)
-          if (hit?.inventor_id) return asText(hit.inventor_id).trim()
-          if (rows.length < 50) break
+      currentStep = '绑定发明人'
+      const existingInventors = new Set((existingState?.inventorNames ?? []).map(n => n.trim()).filter(Boolean))
+      const missingInventors = cleanInventors.filter(invName => !existingInventors.has(invName))
+      if (missingInventors.length === 0) {
+        steps.push({ name: '绑定发明人', ok: true, detail: `${cleanInventors.join('、')} (已绑定)` })
+      } else {
+        const searchInventorExact = async (invName: string): Promise<string | undefined> => {
+          const ids = new Set<string>()
+          for (let page = 1; page <= 5; page += 1) {
+            const res = await postReadForm('PatentAction.ashx', {
+              Call: 'SearchInevntor',
+              cust_id: customerId,
+              SearchKey: invName,
+              PageIndex: String(page),
+              PageSize: '50',
+            })
+            assertReadable(res, '查询发明人')
+            if (!Array.isArray(res.TableRows)) throw new Error('查询发明人未返回可核验的列表。')
+            const rows = asArr(res.TableRows)
+            for (const row of rows.filter(row => asText(row.inventor_name_cn).trim() === invName)) {
+              const id = asText(row.inventor_id).trim()
+              if (!id) throw new Error(`发明人「${invName}」缺少 ID，请先核对 EASY。`)
+              ids.add(id)
+            }
+            if (ids.size > 1) throw new Error(`发明人「${invName}」有多个同名 ID，请先核对 EASY。`)
+            if (rows.length < 50) return [...ids][0]
+          }
+          throw new Error(`发明人「${invName}」查询超过分页上限，无法确认唯一匹配。`)
         }
-        return ''
-      }
 
-      for (const invName of cleanInventors) {
-        let inventorId = await searchInventorExact(invName)
-        if (!inventorId) {
-          const saveInvRes = await postForm('Customer.ashx', {
-            Call: 'SaveInventorInfo',
-            customer_id: customerId,
-            inventor_id: '',
-            inventor_name_cn: invName,
-            country_id: 'CN',
-          })
-          assertResult(saveInvRes, `新建发明人(${invName})`)
-          inventorId = asText(saveInvRes.inventor_id ?? saveInvRes.NEWGUID).trim()
+        for (const invName of missingInventors) {
+          let inventorId = await searchInventorExact(invName)
           if (!inventorId) {
-            inventorId = await searchInventorExact(invName)
+            inventorId = await recoverWrite(`新建发明人(${invName})`, async () => {
+              const saveInvRes = await postWriteForm('Customer.ashx', {
+                Call: 'SaveInventorInfo',
+                customer_id: customerId,
+                inventor_id: '',
+                inventor_name_cn: invName,
+                country_id: 'CN',
+              })
+              assertResult(saveInvRes, `新建发明人(${invName})`)
+              return asText(saveInvRes.inventor_id ?? saveInvRes.NEWGUID).trim() || undefined
+            }, () => searchInventorExact(invName))
           }
-          if (!inventorId) {
-            throw new Error(`新建发明人「${invName}」后未能获取 inventor_id。`)
-          }
+          const idToBind = inventorId
+          await saveWithReadback('PatentAction.ashx', {
+            Call: 'AddInventor',
+            inventor_id: idToBind,
+            apply_id: applyId,
+          }, `绑定发明人(${invName})`, () => verifyBinding('GetCaseInventor', 'inventor_id', idToBind))
         }
-        const addInvRes = await postForm('PatentAction.ashx', {
-          Call: 'AddInventor',
-          inventor_id: inventorId,
-          apply_id: applyId,
-        })
-        assertResult(addInvRes, `绑定发明人(${invName})`)
+        steps.push({ name: '绑定发明人', ok: true, detail: cleanInventors.join('、') })
       }
-      steps.push({ name: '绑定发明人', ok: true, detail: cleanInventors.join('、') })
     }
 
     // 5. Bind applicant
     const appName = payload.applicantName.trim()
     if (appName) {
-      const appRes = await postForm('PatentAction.ashx', {
-        Call: 'Selectapplicant',
-        cust_id: customerId,
-        case_type_id: patentCaseTypeId,
-        SearchKey: appName,
-        PageIndex: '1',
-        PageSize: '50',
-      })
-      const appRows = asArr(appRes.TableRows)
-      const matchedApp =
-        appRows.find(r => asText(r.applicant_name_cn).trim() === appName) ?? appRows[0]
-      const applicantId = asText(matchedApp?.applicant_id).trim()
-      if (!applicantId) {
-        return failReceipt(`未在 EASY 查询到申请人「${appName}」。`)
+      currentStep = '绑定申请人'
+      const existingApplicants = new Set((existingState?.applicantNames ?? []).map(n => n.trim()).filter(Boolean))
+      if (existingApplicants.has(appName)) {
+        steps.push({ name: '绑定申请人', ok: true, detail: `${appName} (已绑定)` })
+      } else {
+        const appRes = await postReadForm('PatentAction.ashx', {
+          Call: 'Selectapplicant',
+          cust_id: customerId,
+          case_type_id: patentCaseTypeId,
+          SearchKey: appName,
+          PageIndex: '1',
+          PageSize: '50',
+        })
+        const appRows = asArr(appRes.TableRows)
+        const applicants = new Set(appRows
+          .filter(row => asText(row.applicant_name_cn).trim() === appName)
+          .map(row => asText(row.applicant_id).trim()).filter(Boolean))
+        const applicantId = applicants.size === 1 ? [...applicants][0] : ''
+        if (!applicantId) {
+          steps.push({ name: currentStep, ok: false, detail: `未查询到申请人「${appName}」` })
+          return failReceipt(`未在 EASY 查询到申请人「${appName}」。`)
+        }
+        await saveWithReadback('PatentAction.ashx', {
+          Call: 'AddApplicant',
+          applicantid: applicantId,
+          applyid: applyId,
+        }, `绑定申请人(${appName})`, () => verifyBinding('GetCaseApplicant', 'applicant_id', applicantId))
+        steps.push({ name: '绑定申请人', ok: true, detail: appName })
       }
-      const addAppRes = await postForm('PatentAction.ashx', {
-        Call: 'AddApplicant',
-        applicantid: applicantId,
-        applyid: applyId,
-      })
-      assertResult(addAppRes, `绑定申请人(${appName})`)
-      steps.push({ name: '绑定申请人', ok: true, detail: appName })
     }
 
     // 6. Create sub-case (InitNewApplyCase + SaveUndertaker + GetUserDeptInfo + SaveApplyCase)
-    const initCaseRes = await postForm('PatentAction.ashx', {
-      Call: 'InitNewApplyCase',
-      apply_id: applyId,
-    })
-    const applyCaseId = asText(initCaseRes.NEWGUID).trim()
-    const caseId = asText(initCaseRes.GUIDTWO).trim()
-    let chargeDeptId = asText(initCaseRes.dept_id).trim()
-    if (!applyCaseId) {
-      return failReceipt('初始化子案失败（InitNewApplyCase 未返回 NEWGUID）。')
-    }
+    currentStep = '新增并保存子案'
+    if (existingState?.subcase?.applyCaseId) {
+      applyCaseId = existingState.subcase.applyCaseId
+      caseVolume = existingState.subcase.caseVolume
+      steps.push({
+        name: '新增并保存子案',
+        ok: true,
+        detail: `${payload.caseNumber} (${caseVolume || '已存在，跳过重复创建'})`,
+      })
+    } else {
+      const initCaseRes = await postWriteForm('PatentAction.ashx', {
+        Call: 'InitNewApplyCase',
+        apply_id: applyId,
+      })
+      assertResult(initCaseRes, '初始化子案')
+      applyCaseId = asText(initCaseRes.NEWGUID).trim()
+      const caseId = asText(initCaseRes.GUIDTWO).trim()
+      let chargeDeptId = asText(initCaseRes.dept_id).trim()
+      if (!applyCaseId) {
+        steps.push({ name: currentStep, ok: false, detail: 'InitNewApplyCase 未返回 NEWGUID' })
+        return failReceipt('初始化子案失败（InitNewApplyCase 未返回 NEWGUID）。')
+      }
 
-    const agentQuery = payload.resolvedAgent.trim()
-    if (agentQuery) {
-      const agentUser =
-        userList.find(u => asText(u.name).trim() === agentQuery) ??
-        userList.find(u => asText(u.name).includes(agentQuery))
-      if (agentUser?.id) {
-        const agentId = asText(agentUser.id).trim()
-        const underRes = await postForm('PatentAction.ashx', {
+      if (resolvedAgentId) {
+        const underRes = await postWriteForm('PatentAction.ashx', {
           Call: 'SaveUndertaker',
           objid: applyCaseId,
-          Undertaker: agentId,
+          Undertaker: resolvedAgentId,
         })
-        assertResult(underRes, `设置承办人(${agentQuery})`)
+        assertWrite(underRes, `设置承办人(${payload.resolvedAgent.trim()})`)
 
-        const deptRes = await postForm('PatentAction.ashx', {
+        const deptRes = await postReadForm('PatentAction.ashx', {
           Call: 'GetUserDeptInfo',
-          user_id: agentId,
+          user_id: resolvedAgentId,
         })
         const deptInfo = asRec(deptRes.DeptInfo)
-        const resolvedDeptId = asText(deptInfo.dept_id ?? agentUser.dept_id).trim()
+        const resolvedDeptId = asText(deptInfo.dept_id ?? resolvedAgentDeptId).trim()
         if (resolvedDeptId) chargeDeptId = resolvedDeptId
       }
-    }
 
-    const matchedProc = payload.procMode.allocate
-      ? ctrlProcs.find(
-          p => asText(p.text_zh_cn).trim() === payload.procMode.procName || asText(p.name).trim() === payload.procMode.procName
-        )
-      : ctrlProcs.find(p => asText(p.text_zh_cn ?? p.name).trim() === '新申请') ?? ctrlProcs[0]
+      const todayLocal = (() => {
+        const d = new Date()
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      })()
 
-    const ctrlProcId = asText(matchedProc?.id ?? matchedProc?.ctrl_proc_id ?? matchedProc?.value).trim()
-    if (payload.procMode.allocate && !ctrlProcId) {
-      return failReceipt(`当前 EASY 系统未找到处理事项「${payload.procMode.procName}」。`)
-    }
-
-    const saveCaseRes = await postForm('PatentAction.ashx', {
-      Call: 'SaveApplyCase',
-      KeyColumn: 'apply_case_id',
-      agency_fee_rule: 'AX',
-      third_fee_rule: '',
-      Element: buildElementXml('a_apply_case_list', 'apply_case_id', applyCaseId, {
-        apply_id: applyId,
+      await saveWithReadback('PatentAction.ashx', {
+        Call: 'SaveApplyCase',
+        KeyColumn: 'apply_case_id',
         case_id: caseId,
-        case_name: payload.patentName,
-        customer_volume: payload.caseNumber,
-        country_id: 'CN',
-        business_type_id: businessTypeId,
-        apply_type_id: resolvedApplyTypeId,
-        charge_dept_id: chargeDeptId,
-        ctrl_proc_id: ctrlProcId,
-        is_allocate: payload.procMode.allocate ? 'true' : 'false',
-        cus_due_date: payload.dueDate,
-        int_due_date: payload.dueDate,
-        remark: payload.remark,
-        is_request_das: 'true',
+        is_new: '1',
+        is_copy_demand: '0',
+        is_multiples_type: 'false',
         agency_fee_rule: 'AX',
-      }),
-    })
-    assertResult(saveCaseRes, '保存子案信息')
-    steps.push({ name: '新增并保存子案', ok: true, detail: `${payload.caseNumber} (${payload.procMode.procName})` })
+        third_fee_rule: '',
+        agency_fee_sum: '',
+        agency_currency_id: '',
+        technical_field_name: '',
+        Hague_country: '',
+        flow_user: '',
+        mentor: '',
+        fa_user_id: '',
+        quality_user_id: '',
+        annual_user_id: '',
+        agency_dept_head_id: '',
+        ids_admin_id: '',
+        ep_admin_id: '',
+        Element: buildElementXml('a_apply_case_list', 'apply_case_id', applyCaseId, {
+          apply_id: applyId,
+          case_id: caseId,
+          case_volume: '',
+          case_name: payload.patentName,
+          customer_volume: payload.caseNumber,
+          country_id: 'CN',
+          from_country_id: 'CN',
+          business_type_id: businessTypeId,
+          apply_type_id: resolvedApplyTypeId,
+          charge_dept_id: chargeDeptId,
+          charge_date: todayLocal,
+          ctrl_proc_id: ctrlProcId,
+          is_allocate: payload.procMode.allocate ? 'true' : 'false',
+          cus_due_date: payload.dueDate,
+          int_due_date: payload.dueDate,
+          remark: payload.remark,
+          is_request_das: 'true',
+        }),
+      }, '保存子案信息', async () => {
+        const rows = await readProposalRows('GetCaseList')
+        const saved = rows.find(row =>
+          asText(row.apply_case_id).trim() === applyCaseId &&
+          asText(row.customer_volume).trim().toUpperCase() === payload.caseNumber.trim().toUpperCase()
+        )
+        if (!saved) return false
+        caseVolume = asText(saved.case_volume).trim()
+        return true
+      })
+      steps.push({ name: '新增并保存子案', ok: true, detail: `${payload.caseNumber} (${payload.procMode.procName})` })
+    }
 
     // 7. Optional disclosure file upload
     if (uploadFile) {
-      const bin = atob(uploadFile.base64)
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
-      const fileObj = new File([bytes], uploadFile.name, {
-        type: uploadFile.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      })
-      const form = new FormData()
-      form.append('Files[]', fileObj)
-      form.append('Call', 'MUpload')
-      form.append('objid', applyId)
-      form.append(`file_type_${uploadFile.name.replaceAll('&amp;', '')}`, jdsFileTypeId)
-      form.append('log_model', 'APPLY')
-      form.append('apply_name', payload.patentName)
-      form.append('val_type', '')
-      form.append('flow_node_id', '')
+      currentStep = '上传技术交底书'
+      if ((existingState?.fileNames ?? []).some(name => name.trim() === uploadFile.name.trim())) {
+        steps.push({ name: '上传技术交底书', ok: true, detail: `${uploadFile.name} (已上传)` })
+      } else {
+        const cleanFileName = uploadFile.name.replaceAll('&amp;', '')
+        const bin = atob(uploadFile.base64)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+        const fileObj = new File([bytes], uploadFile.name, {
+          type: uploadFile.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        })
+        const form = new FormData()
+        form.append('Files[]', fileObj)
+        form.append('Call', 'MUpload')
+        form.append('objid', applyId)
+        form.append(`file_type_${cleanFileName}`, jdsFileTypeId)
+        form.append(`post_date_${cleanFileName}`, '')
+        form.append(`receipt_date_${cleanFileName}`, '')
+        form.append(`priority_${cleanFileName}`, '')
+        form.append(`remark_${cleanFileName}`, '')
+        form.append(`secret_level_${cleanFileName}`, '')
+        form.append('case_type_id', patentCaseTypeId)
+        form.append('log_model', 'APPLY')
+        form.append('log_pagename', 'ApplyPatent.aspx')
+        form.append('apply_name', payload.patentName)
+        form.append('case_name', payload.patentName)
+        form.append('case_volume', caseVolume)
+        form.append('case_volume_customer', payload.caseNumber)
+        form.append('val_type', '')
+        form.append('flow_node_id', '')
 
-      const upResp = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
-        method: 'POST',
-        credentials: 'include',
-        body: form,
-      })
-      if (!upResp.ok) {
-        return failReceipt(`上传技术交底书失败：HTTP ${upResp.status}`)
+        await recoverWrite('上传技术交底书', async () => {
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS)
+          try {
+            const response = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
+              method: 'POST',
+              credentials: 'include',
+              body: form,
+              signal: controller.signal,
+            })
+            if (!response.ok) throw new Error(`上传技术交底书失败：HTTP ${response.status}`)
+            const result = await response.text()
+            if (!/^\s*True(?:[|あ]|\s*$)/i.test(result)) {
+              throw new Error('上传技术交底书未返回明确成功回执。')
+            }
+            return true
+          } catch (error) {
+            if (controller.signal.aborted) throw new Error('上传技术交底书超时')
+            throw error
+          } finally {
+            clearTimeout(timer)
+          }
+        }, async () => {
+          const files = await readProposalRows('GetFileList', { objid: applyId })
+          return files.some(file => asText(file.file_name ?? file.name ?? file.doc_name).trim() === uploadFile.name.trim())
+            ? true : undefined
+        })
+        steps.push({ name: '上传技术交底书', ok: true, detail: uploadFile.name })
       }
-      const upText = await upResp.text()
-      if (!upText.includes('True')) {
-        const reason = upText.includes('あ') ? upText.split('あ')[1] : upText
-        return failReceipt(`上传技术交底书失败：${reason}`)
-      }
-      steps.push({ name: '上传技术交底书', ok: true, detail: uploadFile.name })
     }
 
     // 8. Final main proposal save
-    const finalSaveRes = await postForm('PatentAction.ashx', {
+    currentStep = '主提案最终保存'
+    const finalSave = {
       Call: 'SaveApplyInfo',
       KeyColumn: 'apply_id',
       case_type_id: patentCaseTypeId,
@@ -1484,8 +2363,20 @@ export async function runGeelyEasyProposalPageWorld(
         customer_id: customerId,
         exist_technical_submission: 'true',
       }),
-    })
-    assertResult(finalSaveRes, '主提案最终保存')
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        assertWrite(await postWriteForm('PatentAction.ashx', finalSave), '主提案最终保存')
+        break
+      } catch (error) {
+        const transient = error instanceof TypeError ||
+          (error && typeof error === 'object' && 'transient' in error)
+        if (!transient || attempt >= RETRY_DELAYS_MS.length) throw error
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+        // The final save only updates fields on the same verified apply_id, with no isNew flag.
+        if (!await verifyMainProposal()) throw error
+      }
+    }
     steps.push({ name: '主提案最终保存', ok: true, detail: applyId })
 
     return {
@@ -1495,10 +2386,17 @@ export async function runGeelyEasyProposalPageWorld(
         status: 'created',
         steps,
         finishedAt: nowIso(),
+        applyId,
+        applyCaseId,
+        caseVolume: caseVolume || undefined,
+        writeStarted: true,
+        retryable: false,
       },
     }
   } catch (error: unknown) {
-    return failReceipt(error instanceof Error ? error.message : '吉利建案执行发生异常。')
+    const errMsg = error instanceof Error ? error.message : '吉利建案执行发生异常。'
+    steps.push({ name: currentStep, ok: false, detail: errMsg })
+    return failReceipt(errMsg)
   }
 }
 
@@ -1800,51 +2698,215 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       const expectedOperator = ctx.operatorId.toLowerCase()
       const scope = JSON.stringify(['geely-proposal', expectedOrigin, expectedOperator, item.caseNumber.toUpperCase()])
 
+      const canDispatch = (): boolean => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+
+      let dispatchedApplyId = ''
       try {
         const { receipt } = await wal.run(
           scope,
           true,
           'create-proposal',
-          () => {
-            const latest = host.getConnectionContext()
-            return (
-              host.isWriteSwitchOpen() &&
-              latest.sessionStatus === 'authenticated' &&
-              latest.easyOrigin === expectedOrigin &&
-              latest.operatorId.toLowerCase() === expectedOperator &&
-              latest.easyTabId === easyTabId
-            )
-          },
-          async () => {
+          canDispatch,
+          async checkpoint => {
+            // Stage A: read-only preflight + live TOCTOU duplicate check
+            const preResults = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runGeelyEasyPreflightPageWorld,
+              args: [item, Boolean(uploadFile)],
+            })
+            const preflight = preResults[0]?.result as GeelyEasyPreflightResult | undefined
+            if (!preflight) {
+              return {
+                receipt: {
+                  caseNumber: item.caseNumber,
+                  status: 'failed',
+                  steps: [{ name: '初始化提案与基础字典', ok: false, detail: 'EASY 页面未返回预检结果' }],
+                  finishedAt: new Date().toISOString(),
+                  error: 'EASY 页面未返回预检结果。',
+                  writeStarted: false,
+                  retryable: true,
+                  failedStep: '初始化提案与基础字典',
+                },
+              }
+            }
+            if (!preflight.ok) {
+              return {
+                receipt: {
+                  caseNumber: item.caseNumber,
+                  status: 'failed',
+                  steps: [{ name: '初始化提案与基础字典', ok: false, detail: preflight.error }],
+                  finishedAt: new Date().toISOString(),
+                  error: preflight.error,
+                  writeStarted: false,
+                  retryable: true,
+                  failedStep: '初始化提案与基础字典',
+                },
+              }
+            }
+            if (preflight.alreadyExists) {
+              return {
+                receipt: {
+                  caseNumber: item.caseNumber,
+                  status: 'already_submitted',
+                  steps: [
+                    {
+                      name: '实时查重拦截',
+                      ok: false,
+                      detail: `EASY 中已存在 ${preflight.existingCount} 条记录`,
+                    },
+                  ],
+                  finishedAt: new Date().toISOString(),
+                  error: `客户文号 ${item.caseNumber} 在 EASY 中已存在（${preflight.existingCount} 条），已拦截重复建案。`,
+                  writeStarted: false,
+                  retryable: false,
+                },
+              }
+            }
+
+            if (!canDispatch()) {
+              return {
+                receipt: {
+                  caseNumber: item.caseNumber,
+                  status: 'failed',
+                  steps: [{ name: '发送前门禁校验', ok: false, detail: '会话或写开关已变化' }],
+                  finishedAt: new Date().toISOString(),
+                  error: '发送前会话或写开关已变化，工作流没有发送。',
+                  writeStarted: false,
+                  retryable: true,
+                  failedStep: '发送前门禁校验',
+                },
+              }
+            }
+
+            // Stage B: durable checkpoint before first EASY write
+            await checkpoint({
+              phase: 'writing',
+              writeStarted: true,
+              applyId: preflight.context.applyId,
+              disclosureFileName: uploadFile?.name,
+              lastStep: '初始化提案与基础字典',
+            })
+
+            dispatchedApplyId = preflight.context.applyId
             const execResults = await host.executeScript({
               target: { tabId: easyTabId, frameIds: [0] },
               world: 'MAIN',
               func: runGeelyEasyProposalPageWorld,
-              args: [item, uploadFile],
+              args: [item, uploadFile, preflight.context],
             })
             const rawReply = execResults[0]?.result as GeelyExecuteProposalReply | undefined
             if (rawReply?.receipt) {
+              await checkpoint({
+                phase: rawReply.receipt.status === 'created' ? 'completed' : 'writing',
+                writeStarted: true,
+                applyId: dispatchedApplyId,
+                applyCaseId: rawReply.receipt.applyCaseId,
+                caseVolume: rawReply.receipt.caseVolume,
+                disclosureFileName: uploadFile?.name,
+                lastStep: rawReply.receipt.failedStep ?? rawReply.receipt.steps.at(-1)?.name,
+              })
               return { receipt: rawReply.receipt }
             }
             return {
               receipt: {
                 caseNumber: item.caseNumber,
-                status: 'failed',
+                status: 'pending_verification',
                 steps: [],
                 finishedAt: new Date().toISOString(),
-                error: rawReply && !rawReply.ok ? rawReply.error : 'EASY 页面未返回建案回执。',
+                error: rawReply && !rawReply.ok ? rawReply.error : 'EASY 页面未返回建案回执，请先到 EASY 核对。',
+                applyId: preflight.context.applyId,
+                writeStarted: true,
+                retryable: false,
               },
             }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false },
+            canResume: (value): value is GeelyProposalWalProgress =>
+              isRecord(value) && value.writeStarted === false,
+            verifyPending: async value => {
+              const prev = isRecord(value) ? value : {}
+              const prevApplyId = typeof prev.applyId === 'string' && prev.applyId ? prev.applyId : ''
+              let probeText = ''
+              try {
+                if (prevApplyId) {
+                  const inspectRes = await host.executeScript({
+                    target: { tabId: easyTabId, frameIds: [0] },
+                    world: 'MAIN',
+                    func: runGeelyEasyInspectProposalPageWorld,
+                    args: [prevApplyId, item.caseNumber],
+                  })
+                  const inspected = inspectRes[0]?.result as
+                    | { ok: true; state: GeelyProposalServerState }
+                    | { ok: false; error: string }
+                    | undefined
+                  if (inspected?.ok) {
+                    const st = inspected.state
+                    if (st.proposalExists && st.subcase) {
+                      probeText = `EASY 已建主提案与子案（${st.subcase.caseVolume || st.subcase.applyCaseId}），附件 ${st.fileNames.length} 个`
+                    } else if (st.proposalExists) {
+                      probeText = 'EASY 已建主提案，但尚未查到子案'
+                    } else {
+                      probeText = 'EASY 暂未查到该提案记录'
+                    }
+                  } else if (inspected?.error) {
+                    probeText = `EASY 状态核验失败：${inspected.error}`
+                  }
+                } else {
+                  const probeRes = await host.executeScript({
+                    target: { tabId: easyTabId, frameIds: [0] },
+                    world: 'MAIN',
+                    func: runGeelyEasyDuplicateProbePageWorld,
+                    args: [item.caseNumber],
+                  })
+                  const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
+                  if (probe?.ok) {
+                    probeText =
+                      probe.total && probe.total > 0
+                        ? `EASY 已存在 ${probe.total} 条「${item.caseNumber}」记录`
+                        : `EASY 暂未查到「${item.caseNumber}」文件记录`
+                  } else if (probe?.error) {
+                    probeText = `EASY 核验查询失败：${probe.error}`
+                  }
+                }
+              } catch {
+                probeText = '无法访问 EASY 标签页进行核验'
+              }
+              const idHint = prevApplyId ? `（apply_id=${prevApplyId}）` : ''
+              throw new Error(
+                `上次建案写入结果未确认${idHint}，已拦截重复执行。${probeText ? `${probeText}，` : ''}请点击「核验回执」或「断点续传」。`
+              )
+            },
           }
         )
 
         if (receipt.status === 'created') {
-          return { ok: true, receipt } satisfies GeelyExecuteProposalReply
+          return { ok: true, receipt: { ...receipt, easyOrigin: expectedOrigin } } satisfies GeelyExecuteProposalReply
         }
-        return { ok: false, error: receipt.error || '建案未完成', receipt } satisfies GeelyExecuteProposalReply
+        return {
+          ok: false,
+          error: receipt.error || '建案未完成',
+          receipt: { ...receipt, easyOrigin: expectedOrigin },
+        } satisfies GeelyExecuteProposalReply
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : '吉利建案未能完成。'
-        const status = /已完成/.test(msg) ? 'already_submitted' : 'failed'
+        const status = dispatchedApplyId
+          ? 'pending_verification'
+          : /已完成/.test(msg)
+          ? 'already_submitted'
+          : /未确认|待核验|已在 EASY/.test(msg)
+            ? 'pending_verification'
+            : 'failed'
         return {
           ok: false,
           error: msg,
@@ -1854,9 +2916,501 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
             steps: [],
             finishedAt: new Date().toISOString(),
             error: msg,
+            easyOrigin: expectedOrigin,
+            applyId: dispatchedApplyId || undefined,
+            writeStarted: Boolean(dispatchedApplyId),
+            retryable: status === 'failed',
           },
         } satisfies GeelyExecuteProposalReply
       }
+    }
+
+    if (message.action === 'verifyProposal' || message.action === 'resumeProposal') {
+      const isResume = message.action === 'resumeProposal'
+      if (isResume && !host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截吉利提案续传写入。' } satisfies GeelyExecuteProposalReply
+      }
+      const ctx = host.getConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法核验或续传。' } satisfies GeelyExecuteProposalReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在当前客户模式允许范围内。' } satisfies GeelyExecuteProposalReply
+      }
+      if (!isValidPayload(message.item)) {
+        return { ok: false, error: '提案参数不完整或文号格式无效。' } satisfies GeelyExecuteProposalReply
+      }
+      const uploadFile =
+        !isResume || message.uploadFile === null || message.uploadFile === undefined
+          ? null
+          : isValidUploadFile(message.uploadFile)
+            ? message.uploadFile
+            : 'invalid'
+      if (uploadFile === 'invalid') {
+        return { ok: false, error: '上传的交底书附件参数无效。' } satisfies GeelyExecuteProposalReply
+      }
+
+      const item = message.item
+      const easyTabId = ctx.easyTabId
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const scope = JSON.stringify(['geely-proposal', expectedOrigin, expectedOperator, item.caseNumber.toUpperCase()])
+      const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+      const prevRecord = isRecord(head.payload) ? head.payload : null
+      const prevProgress = prevRecord && isRecord(prevRecord.progress) ? prevRecord.progress : null
+      const walApplyId = typeof prevProgress?.applyId === 'string' ? prevProgress.applyId.trim() : ''
+      const requestedApplyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      if (requestedApplyId && walApplyId && requestedApplyId !== walApplyId) {
+        return { ok: false, error: '提案 ID 与建案账本不一致，请刷新后核对。' } satisfies GeelyExecuteProposalReply
+      }
+      const applyId = walApplyId || requestedApplyId
+      const originalFileName =
+        typeof prevProgress?.disclosureFileName === 'string' ? prevProgress.disclosureFileName.trim() : ''
+      const disclosureFileName = originalFileName || uploadFile?.name.trim() || ''
+      const expectUpload = Boolean(disclosureFileName) || (!isResume && message.expectUpload !== false)
+
+      const containsNames = (actual: string[], expected: string[]) =>
+        expected.map(name => name.trim()).filter(Boolean).every(name => actual.some(value => value.trim() === name))
+      const hasContacts = (st: GeelyProposalServerState) =>
+        containsNames(st.contactNames, [item.engineer.name, item.technical.name])
+      const hasInventors = (st: GeelyProposalServerState) => containsNames(st.inventorNames, item.inventorNames)
+      const hasApplicant = (st: GeelyProposalServerState) => containsNames(st.applicantNames, [item.applicantName])
+      const hasDisclosure = (st: GeelyProposalServerState) => !expectUpload || (disclosureFileName
+        ? st.fileNames.some(name => name.trim() === disclosureFileName)
+        : st.fileNames.some(name => /^吉利交底书_.+\.xlsx$/i.test(name.trim())))
+
+      const buildServerSteps = (st: GeelyProposalServerState): GeelyExecutionStep[] => [
+        { name: '创建提案主表', ok: st.proposalExists, detail: st.patentName || st.applyId },
+        {
+          name: '绑定联系人',
+          ok: hasContacts(st),
+          detail: st.contactNames.join('、') || '未绑定',
+        },
+        {
+          name: '绑定发明人',
+          ok: hasInventors(st),
+          detail: st.inventorNames.join('、') || '未绑定',
+        },
+        {
+          name: '新增并保存子案',
+          ok: Boolean(st.subcase),
+          detail: st.subcase ? `${st.subcase.customerVolume || item.caseNumber} (${st.subcase.caseVolume || st.subcase.applyCaseId})` : '未创建',
+        },
+        {
+          name: '上传技术交底书',
+          ok: hasDisclosure(st),
+          detail: st.fileNames.join('、') || (expectUpload ? '未上传' : '未要求上传'),
+        },
+      ]
+
+      const markWalCompleted = async (st: GeelyProposalServerState) => {
+        if (head.revision === undefined) return
+        await host.journal({
+          slot: 'workflow-write',
+          scope,
+          op: 'put',
+          expectedRevision: head.revision,
+          payload: {
+            step: 'create-proposal',
+            at: Date.now(),
+            state: 'completed',
+            progress: {
+              phase: 'completed',
+              writeStarted: true,
+              applyId: st.applyId,
+              applyCaseId: st.subcase?.applyCaseId,
+              caseVolume: st.subcase?.caseVolume,
+              disclosureFileName: disclosureFileName || undefined,
+              lastStep: '核验/续传完成',
+            } satisfies GeelyProposalWalProgress,
+          },
+        })
+      }
+
+      if (!applyId) {
+        const probeRes = await host.executeScript({
+          target: { tabId: easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runGeelyEasyDuplicateProbePageWorld,
+          args: [item.caseNumber],
+        })
+        const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
+        if (!probe?.ok) {
+          return { ok: false, error: probe?.error || 'EASY 核验查询失败' } satisfies GeelyExecuteProposalReply
+        }
+        if (probe.total && probe.total > 0) {
+          return {
+            ok: false,
+            error: `EASY 已存在 ${probe.total} 条「${item.caseNumber}」记录，但缺少 apply_id，请直接到 EASY 确认。`,
+            receipt: {
+              caseNumber: item.caseNumber,
+              status: 'already_submitted',
+              steps: [],
+              finishedAt: new Date().toISOString(),
+              retryable: false,
+            },
+          } satisfies GeelyExecuteProposalReply
+        }
+        if (head.revision !== undefined && prevRecord) {
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: head.revision,
+            payload: {
+              step: 'create-proposal',
+              at: Date.now(),
+              state: 'not-sent',
+              progress: { phase: 'init', writeStarted: false } satisfies GeelyProposalWalProgress,
+            },
+          })
+        }
+        return {
+          ok: false,
+          error: '未记录 apply_id 且 EASY 无该文号记录，已解除待核验锁定，可重新建案。',
+          receipt: {
+            caseNumber: item.caseNumber,
+            status: 'failed',
+            steps: [],
+            finishedAt: new Date().toISOString(),
+            error: '未记录 apply_id 且 EASY 无该文号记录，已解除待核验锁定，可重新建案。',
+            retryable: true,
+          },
+        } satisfies GeelyExecuteProposalReply
+      }
+
+      const inspectResults = await host.executeScript({
+        target: { tabId: easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyInspectProposalPageWorld,
+        args: [applyId, item.caseNumber],
+      })
+      const inspected = inspectResults[0]?.result as
+        | { ok: true; state: GeelyProposalServerState }
+        | { ok: false; error: string }
+        | undefined
+      if (!inspected?.ok) {
+        return { ok: false, error: inspected?.error || 'EASY 提案状态核验失败。' } satisfies GeelyExecuteProposalReply
+      }
+      const st = inspected.state
+      const missingSteps: string[] = []
+      if (!st.proposalExists) missingSteps.push('创建提案主表')
+      if (!hasContacts(st)) missingSteps.push('绑定联系人')
+      if (!hasInventors(st)) missingSteps.push('绑定发明人')
+      if (!hasApplicant(st)) missingSteps.push('绑定申请人')
+      if (!st.subcase) missingSteps.push('新增并保存子案')
+      if (!hasDisclosure(st)) missingSteps.push('上传技术交底书')
+
+      if (!st.proposalExists) {
+        const probeRes = await host.executeScript({
+          target: { tabId: easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runGeelyEasyDuplicateProbePageWorld,
+          args: [item.caseNumber],
+        })
+        const probe = probeRes[0]?.result as { ok: boolean; total?: number } | undefined
+        if (probe?.ok && (!probe.total || probe.total === 0) && head.revision !== undefined && prevRecord) {
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: head.revision,
+            payload: {
+              step: 'create-proposal',
+              at: Date.now(),
+              state: 'not-sent',
+              progress: { phase: 'init', writeStarted: false } satisfies GeelyProposalWalProgress,
+            },
+          })
+          return {
+            ok: false,
+            error: 'EASY 中未查到该提案或子案，已解除待核验锁定，可重新建案。',
+            receipt: {
+              caseNumber: item.caseNumber,
+              status: 'failed',
+              steps: buildServerSteps(st),
+              finishedAt: new Date().toISOString(),
+              error: 'EASY 中未查到该提案或子案，已解除待核验锁定，可重新建案。',
+              retryable: true,
+              serverState: st,
+            },
+          } satisfies GeelyExecuteProposalReply
+        }
+      }
+
+      if (missingSteps.length === 0) {
+        await markWalCompleted(st)
+        return {
+          ok: true,
+          receipt: {
+            caseNumber: item.caseNumber,
+            status: 'created',
+            steps: buildServerSteps(st),
+            finishedAt: new Date().toISOString(),
+            applyId: st.applyId,
+            applyCaseId: st.subcase?.applyCaseId,
+            caseVolume: st.subcase?.caseVolume,
+            easyOrigin: expectedOrigin,
+            writeStarted: true,
+            retryable: false,
+            serverState: st,
+          },
+        } satisfies GeelyExecuteProposalReply
+      }
+
+      if (!isResume || (expectUpload && !uploadFile && !hasDisclosure(st))) {
+        const err = `已核验 EASY 状态（apply_id=${st.applyId}）：缺少 ${missingSteps.join('、')}，可点击「断点续传」补全。`
+        return {
+          ok: false,
+          error: err,
+          receipt: {
+            caseNumber: item.caseNumber,
+            status: 'pending_verification',
+            steps: buildServerSteps(st),
+            finishedAt: new Date().toISOString(),
+            error: err,
+            applyId: st.applyId,
+            applyCaseId: st.subcase?.applyCaseId,
+            caseVolume: st.subcase?.caseVolume,
+            easyOrigin: expectedOrigin,
+            writeStarted: true,
+            retryable: false,
+            canResume: true,
+            missingSteps,
+            serverState: st,
+          },
+        } satisfies GeelyExecuteProposalReply
+      }
+
+      // Resume mode: fetch dictionaries for existing applyId, then execute ONLY missing steps
+      const preResults = await host.executeScript({
+        target: { tabId: easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyPreflightPageWorld,
+        args: [item, Boolean(uploadFile), st.applyId],
+      })
+      const preflight = preResults[0]?.result as GeelyEasyPreflightResult | undefined
+      if (!preflight || !preflight.ok || preflight.alreadyExists) {
+        const err = preflight && !preflight.ok ? preflight.error : '续传预检字典加载失败。'
+        return {
+          ok: false,
+          error: err,
+          receipt: {
+            caseNumber: item.caseNumber,
+            status: 'pending_verification',
+            steps: buildServerSteps(st),
+            finishedAt: new Date().toISOString(),
+            error: err,
+            applyId: st.applyId,
+            applyCaseId: st.subcase?.applyCaseId,
+            caseVolume: st.subcase?.caseVolume,
+            writeStarted: true,
+            canResume: true,
+            missingSteps,
+            serverState: st,
+          },
+        } satisfies GeelyExecuteProposalReply
+      }
+
+      const execResults = await host.executeScript({
+        target: { tabId: easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyProposalPageWorld,
+        args: [item, uploadFile && { ...uploadFile, name: disclosureFileName }, preflight.context, st],
+      })
+      const rawReply = execResults[0]?.result as GeelyExecuteProposalReply | undefined
+      const receipt: GeelyProposalExecutionReceipt = rawReply?.receipt ?? {
+        caseNumber: item.caseNumber,
+        status: 'pending_verification',
+        steps: buildServerSteps(st),
+        finishedAt: new Date().toISOString(),
+        error: 'EASY 页面未返回续传回执。',
+        applyId: st.applyId,
+        applyCaseId: st.subcase?.applyCaseId,
+        writeStarted: true,
+        canResume: true,
+      }
+
+      if (receipt.status === 'created') {
+        await markWalCompleted({
+          ...st,
+          subcase: st.subcase ?? (receipt.applyCaseId ? { applyCaseId: receipt.applyCaseId, caseVolume: receipt.caseVolume ?? '', customerVolume: item.caseNumber } : null),
+        })
+        return { ok: true, receipt: { ...receipt, easyOrigin: expectedOrigin } } satisfies GeelyExecuteProposalReply
+      }
+
+      return {
+        ok: false,
+        error: receipt.error || '断点续传未完成',
+        receipt: { ...receipt, easyOrigin: expectedOrigin, canResume: true },
+      } satisfies GeelyExecuteProposalReply
+    }
+
+    if (message.action === 'syncWalStates') {
+      const ctx = host.getConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
+        return { ok: true, receipts: {} } satisfies GeelySyncWalStatesReply
+      }
+      const rawCases = Array.isArray(message.caseNumbers) ? message.caseNumbers : []
+      const caseNumbers = Array.from(
+        new Set(
+          rawCases
+            .filter((v): v is string => typeof v === 'string' && /^JL\d{6}$/i.test(v.trim()))
+            .map(v => v.trim().toUpperCase())
+        )
+      )
+      if (!caseNumbers.length) {
+        return { ok: true, receipts: {} } satisfies GeelySyncWalStatesReply
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const receipts: Record<string, GeelyProposalExecutionReceipt> = {}
+      await Promise.all(
+        caseNumbers.map(async caseNumber => {
+          const scope = JSON.stringify(['geely-proposal', expectedOrigin, expectedOperator, caseNumber])
+          try {
+            const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+            const rec = isRecord(head.payload) ? head.payload : null
+            if (!rec) return
+            const state = typeof rec.state === 'string' ? rec.state : ''
+            const progress = isRecord(rec.progress) ? rec.progress : null
+            const applyId = typeof progress?.applyId === 'string' ? progress.applyId : undefined
+            const applyCaseId = typeof progress?.applyCaseId === 'string' ? progress.applyCaseId : undefined
+            const caseVolume = typeof progress?.caseVolume === 'string' ? progress.caseVolume : undefined
+            const atMs = typeof rec.at === 'number' ? rec.at : Date.now()
+            const finishedAt = new Date(atMs).toISOString()
+
+            if (state === 'completed') {
+              receipts[caseNumber] = {
+                caseNumber,
+                status: 'created',
+                steps: [{ name: 'WAL 状态同步', ok: true, detail: caseVolume || applyId || '已完成' }],
+                finishedAt,
+                applyId,
+                applyCaseId,
+                caseVolume,
+                easyOrigin: expectedOrigin,
+                writeStarted: true,
+                retryable: false,
+              }
+            } else if (state === 'pending' && progress?.writeStarted !== false) {
+              receipts[caseNumber] = {
+                caseNumber,
+                status: 'pending_verification',
+                steps: [],
+                finishedAt,
+                error: '上次建案写入结果未确认，请点击「核验回执」或「断点续传」。',
+                applyId,
+                applyCaseId,
+                caseVolume,
+                easyOrigin: expectedOrigin,
+                writeStarted: true,
+                retryable: false,
+                canResume: true,
+              }
+            }
+          } catch {
+            // ignore individual WAL read error during passive sync
+          }
+        })
+      )
+      return { ok: true, easyOrigin: expectedOrigin, receipts } satisfies GeelySyncWalStatesReply
+    }
+
+    if (message.action === 'listWalHistory') {
+      const ctx = host.getConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
+        return { ok: true, easyOrigin: '', items: [] } satisfies GeelyListWalHistoryReply
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const res = await host.journal({ slot: 'workflow-write', op: 'heads' })
+      const heads = Array.isArray(res.payload) ? res.payload : []
+      const items: GeelyWalHistoryItem[] = []
+      for (const rawHead of heads) {
+        if (!isRecord(rawHead) || typeof rawHead.scope !== 'string') continue
+        let parsedScope: unknown
+        try {
+          parsedScope = JSON.parse(rawHead.scope)
+        } catch {
+          continue
+        }
+        if (
+          !Array.isArray(parsedScope) ||
+          parsedScope.length !== 4 ||
+          parsedScope[0] !== 'geely-proposal' ||
+          parsedScope[1] !== expectedOrigin ||
+          typeof parsedScope[2] !== 'string' ||
+          parsedScope[2].toLowerCase() !== expectedOperator ||
+          typeof parsedScope[3] !== 'string' ||
+          !/^JL\d{6}$/i.test(parsedScope[3])
+        ) {
+          continue
+        }
+        const rec = isRecord(rawHead.payload) ? rawHead.payload : null
+        if (!rec) continue
+        const state = typeof rec.state === 'string' ? rec.state : ''
+        const progress = isRecord(rec.progress) ? rec.progress : null
+        let status: GeelyWalHistoryItem['status'] | null = null
+        if (state === 'completed') {
+          status = 'created'
+        } else if (state === 'pending' && progress?.writeStarted !== false) {
+          status = 'pending_verification'
+        }
+        if (!status) continue
+        const applyId = typeof progress?.applyId === 'string' && progress.applyId ? progress.applyId : undefined
+        const applyCaseId =
+          typeof progress?.applyCaseId === 'string' && progress.applyCaseId ? progress.applyCaseId : undefined
+        const caseVolume =
+          typeof progress?.caseVolume === 'string' && progress.caseVolume ? progress.caseVolume : undefined
+        const lastStep = typeof progress?.lastStep === 'string' && progress.lastStep ? progress.lastStep : undefined
+        const updatedAt =
+          typeof rec.at === 'number'
+            ? new Date(rec.at).toISOString()
+            : typeof rawHead.at === 'string'
+              ? rawHead.at
+              : ''
+        items.push({
+          caseNumber: parsedScope[3].toUpperCase(),
+          status,
+          applyId,
+          applyCaseId,
+          caseVolume,
+          easyOrigin: expectedOrigin,
+          updatedAt,
+          lastStep,
+        })
+      }
+      items.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      return { ok: true, easyOrigin: expectedOrigin, items } satisfies GeelyListWalHistoryReply
+    }
+
+    if (message.action === 'openEasyProposal') {
+      const ctx = host.getConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法打开 EASY 提案页。' } satisfies GeelyOpenEasyProposalReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在当前客户模式允许范围内。' } satisfies GeelyOpenEasyProposalReply
+      }
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      if (!applyId) {
+        return { ok: false, error: '缺少 apply_id，无法打开 EASY 提案页。' } satisfies GeelyOpenEasyProposalReply
+      }
+      const title = typeof message.title === 'string' ? message.title.trim() : ''
+      const caseTypeId = typeof message.caseTypeId === 'string' ? message.caseTypeId.trim() : ''
+      const execResults = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyOpenProposalTabPageWorld,
+        args: [applyId, title, caseTypeId],
+      })
+      const reply = execResults[0]?.result as { ok: true } | { ok: false; error: string } | undefined
+      if (!reply?.ok) {
+        return { ok: false, error: reply?.error || '打开 EASY 提案页失败。' } satisfies GeelyOpenEasyProposalReply
+      }
+      await host.focusTab?.(ctx.easyTabId)
+      return { ok: true } satisfies GeelyOpenEasyProposalReply
     }
 
     return { ok: false, error: '不支持的吉利自动化操作。' }

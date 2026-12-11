@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createGeelyAutomationHandler,
+  runGeelyEasyDuplicateProbePageWorld,
+  runGeelyEasyInspectProposalPageWorld,
+  runGeelyEasyOpenProposalTabPageWorld,
+  runGeelyEasyPreflightPageWorld,
   runGeelyEasyProposalPageWorld,
   runGeelyExmailAutoScanPageWorld,
   runGeelyExmailListBatchPageWorld,
@@ -108,19 +112,44 @@ describe('geely-proposal-page-world handler', () => {
 
   it('blocks writes when write-switch is closed or connection is invalid, and enforces WAL once-idempotency', async () => {
     let writeOpen = false
-    const executeScript = vi.fn(async () => [
-      {
-        result: {
-          ok: true,
-          receipt: {
-            caseNumber: 'JL264960',
-            status: 'created',
-            steps: [{ name: '主提案最终保存', ok: true }],
-            finishedAt: '2026-12-09T01:00:00.000Z',
+    const executeScript = vi.fn(async (injection: { func: unknown }) => {
+      if (injection.func === runGeelyEasyPreflightPageWorld) {
+        return [
+          {
+            result: {
+              ok: true,
+              alreadyExists: false,
+              context: {
+                applyId: 'apply-guid-1',
+                patentCaseTypeId: 'case-type-patent',
+                customerId: 'cust-1',
+                businessTypeId: 'buss-1',
+                resolvedApplyTypeId: 'apply-type-1',
+                ctrlProcId: 'proc-1',
+                jdsFileTypeId: '',
+                agentId: 'agent-1',
+                agentDeptId: 'dept-1',
+              },
+            },
+          },
+        ]
+      }
+      return [
+        {
+          result: {
+            ok: true,
+            receipt: {
+              caseNumber: 'JL264960',
+              status: 'created',
+              steps: [{ name: '主提案最终保存', ok: true }],
+              finishedAt: '2026-12-09T01:00:00.000Z',
+              applyId: 'apply-guid-1',
+              writeStarted: true,
+            },
           },
         },
-      },
-    ])
+      ]
+    })
 
     const handler = createGeelyAutomationHandler({
       extensionId: 'ext-id',
@@ -141,14 +170,14 @@ describe('geely-proposal-page-world handler', () => {
     expect(blocked).toMatchObject({ ok: false })
     expect(executeScript).not.toHaveBeenCalled()
 
-    // 2. Write switch open -> executes once and records WAL completed
+    // 2. Write switch open -> preflight + write executes once and records WAL completed
     writeOpen = true
     const first = await handler(
       { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: samplePayload() },
       appSender
     )
     expect(first).toMatchObject({ ok: true, receipt: { caseNumber: 'JL264960', status: 'created' } })
-    expect(executeScript).toHaveBeenCalledTimes(1)
+    expect(executeScript).toHaveBeenCalledTimes(2)
 
     // 3. Second call for same (origin, operator, caseNumber) -> blocked by WAL without re-executing
     const second = await handler(
@@ -156,7 +185,413 @@ describe('geely-proposal-page-world handler', () => {
       appSender
     )
     expect(second).toMatchObject({ ok: false, receipt: { status: 'already_submitted' } })
+    expect(executeScript).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows clean retry after Stage A preflight failure and blocks duplicate after mid-write failure via verifyPending', async () => {
+    let stageAFails = true
+    let midWriteFails = true
+    const executeScript = vi.fn(async (injection: { func: unknown }) => {
+      if (injection.func === runGeelyEasyPreflightPageWorld) {
+        if (stageAFails) {
+          return [{ result: { ok: false, error: '当前 EASY 系统基础字典中未找到案件类型「专利」。' } }]
+        }
+        return [
+          {
+            result: {
+              ok: true,
+              alreadyExists: false,
+              context: {
+                applyId: 'apply-guid-retry',
+                patentCaseTypeId: 'case-type-patent',
+                customerId: 'cust-1',
+                businessTypeId: 'buss-1',
+                resolvedApplyTypeId: 'apply-type-1',
+                ctrlProcId: 'proc-1',
+                jdsFileTypeId: '',
+                agentId: 'agent-1',
+                agentDeptId: 'dept-1',
+              },
+            },
+          },
+        ]
+      }
+      if (injection.func === runGeelyEasyInspectProposalPageWorld) {
+        return [
+          {
+            result: {
+              ok: true,
+              state: {
+                applyId: 'apply-guid-retry',
+                proposalExists: true,
+                patentName: '一种电池热管理装置',
+                contactNames: ['张三'],
+                inventorNames: ['王五'],
+                applicantNames: [],
+                subcase: { applyCaseId: 'ac-1', caseVolume: 'PA260001CN', customerVolume: 'JL264960' },
+                fileNames: [],
+              },
+            },
+          },
+        ]
+      }
+      if (injection.func === runGeelyEasyDuplicateProbePageWorld) {
+        return [{ result: { ok: true, total: 1 } }]
+      }
+      if (midWriteFails) {
+        return [
+          {
+            result: {
+              ok: false,
+              error: '保存子案信息失败：服务端返回失败',
+              receipt: {
+                caseNumber: 'JL264960',
+                status: 'pending_verification',
+                steps: [{ name: '创建提案主表', ok: true }],
+                finishedAt: '2026-12-11T01:00:00.000Z',
+                error: '保存子案信息失败：服务端返回失败',
+                applyId: 'apply-guid-retry',
+                writeStarted: true,
+                retryable: false,
+                failedStep: '新增并保存子案',
+              },
+            },
+          },
+        ]
+      }
+      return [{ result: { ok: true, receipt: { caseNumber: 'JL264960', status: 'created', steps: [], finishedAt: '' } } }]
+    })
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript,
+    })
+
+    // 1. Stage A fails -> writeStarted is false, so retry is allowed cleanly
+    const attempt1 = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: samplePayload() },
+      appSender
+    )
+    expect(attempt1).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true } })
+
+    // 2. Retry succeeds Stage A, then fails mid-write -> WAL stays pending with writeStarted=true
+    stageAFails = false
+    const attempt2 = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: samplePayload() },
+      appSender
+    )
+    expect(attempt2).toMatchObject({
+      ok: false,
+      receipt: { status: 'pending_verification', applyId: 'apply-guid-retry', failedStep: '新增并保存子案' },
+    })
+
+    // 3. Third attempt -> intercepted by verifyPending (runs duplicate probe, blocks duplicate write)
+    midWriteFails = false
+    const attempt3 = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: samplePayload() },
+      appSender
+    )
+    expect(attempt3).toMatchObject({ ok: false, receipt: { status: 'pending_verification' } })
+    expect((attempt3 as { error: string }).error).toContain('apply_id=apply-guid-retry')
+    expect((attempt3 as { error: string }).error).toContain('EASY 已建主提案与子案（PA260001CN）')
+  })
+
+  it('intercepts TOCTOU duplicate during Stage A preflight without writing to EASY', async () => {
+    const executeScript = vi.fn(async (injection: { func: unknown }) => {
+      if (injection.func === runGeelyEasyPreflightPageWorld) {
+        return [{ result: { ok: true, alreadyExists: true, existingCount: 2 } }]
+      }
+      throw new Error('Stage B should not run when alreadyExists is true')
+    })
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript,
+    })
+
+    const res = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: samplePayload() },
+      appSender
+    )
+    expect(res).toMatchObject({ ok: false, receipt: { status: 'already_submitted', writeStarted: false, retryable: false } })
     expect(executeScript).toHaveBeenCalledTimes(1)
+  })
+
+  it('verifyProposal reconciles complete proposal+subcase into created and unlocks missing proposals', async () => {
+    const journal = createMemoryJournal()
+    const scope = JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL264960'])
+    await journal({
+      slot: 'workflow-write',
+      scope,
+      op: 'put',
+      expectedRevision: 0,
+      payload: {
+        step: 'create-proposal',
+        at: Date.now(),
+        state: 'pending',
+        progress: { phase: 'writing', writeStarted: true, applyId: 'apply-v1', disclosureFileName: 'jds.xlsx' },
+      },
+    })
+
+    let serverHasProposal = true
+    let inventorNames: string[] = []
+    let fileNames = ['other.xlsx']
+    const executeScript = vi.fn(async (injection: { func: unknown }) => {
+      if (injection.func === runGeelyEasyInspectProposalPageWorld) {
+        return [
+          {
+            result: {
+              ok: true,
+              state: serverHasProposal
+                ? {
+                    applyId: 'apply-v1',
+                    proposalExists: true,
+                    patentName: '一种电池热管理装置',
+                    contactNames: ['张三', '李四'],
+                    inventorNames,
+                    applicantNames: ['浙江吉利控股集团有限公司'],
+                    subcase: { applyCaseId: 'ac-1', caseVolume: 'PA260001CN', customerVolume: 'JL264960' },
+                    fileNames,
+                  }
+                : {
+                    applyId: 'apply-v1',
+                    proposalExists: false,
+                    patentName: '',
+                    contactNames: [],
+                    inventorNames: [],
+                    applicantNames: [],
+                    subcase: null,
+                    fileNames: [],
+                  },
+            },
+          },
+        ]
+      }
+      if (injection.func === runGeelyEasyDuplicateProbePageWorld) {
+        return [{ result: { ok: true, total: 0 } }]
+      }
+      throw new Error('Unexpected executeScript')
+    })
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => false, // verifyProposal works even with write switch closed!
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript,
+    })
+
+    const verifyRequest = { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload(), expectUpload: true }
+    const partial = await handler(verifyRequest, appSender)
+    expect(partial).toMatchObject({
+      ok: false,
+      receipt: { status: 'pending_verification', missingSteps: ['绑定发明人', '上传技术交底书'] },
+    })
+    expect((await journal({ slot: 'workflow-write', scope, op: 'get' })).payload).toMatchObject({ state: 'pending' })
+    inventorNames = ['王五']
+    fileNames = ['jds.xlsx']
+    const verified = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload(), expectUpload: true },
+      appSender
+    )
+    expect(verified).toMatchObject({ ok: true, receipt: { status: 'created', caseVolume: 'PA260001CN', applyId: 'apply-v1' } })
+
+    const headAfter = await journal({ slot: 'workflow-write', scope, op: 'get' })
+    expect((headAfter.payload as { state: string }).state).toBe('completed')
+
+    // When server has no proposal and probe total === 0, verifyProposal unlocks WAL
+    serverHasProposal = false
+    const scope2 = JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL264961'])
+    await journal({
+      slot: 'workflow-write',
+      scope: scope2,
+      op: 'put',
+      expectedRevision: 0,
+      payload: { step: 'create-proposal', at: Date.now(), state: 'pending', progress: { phase: 'writing', writeStarted: true, applyId: 'apply-v2' } },
+    })
+    const unlocked = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload('JL264961'), expectUpload: true },
+      appSender
+    )
+    expect(unlocked).toMatchObject({ ok: false, receipt: { status: 'failed', retryable: true } })
+    const head2 = await journal({ slot: 'workflow-write', scope: scope2, op: 'get' })
+    expect((head2.payload as { state: string }).state).toBe('not-sent')
+  })
+
+  it('verifyProposal detects partial completion and resumeProposal executes only missing steps without duplicate creation', async () => {
+    const journal = createMemoryJournal()
+    const scope = JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL267405'])
+    await journal({
+      slot: 'workflow-write',
+      scope,
+      op: 'put',
+      expectedRevision: 0,
+      payload: { step: 'create-proposal', at: Date.now(), state: 'pending', progress: { phase: 'writing', writeStarted: true, applyId: 'apply-resume-1' } },
+    })
+
+    const executeScript = vi.fn(async (injection: { func: unknown; args: unknown[] }) => {
+      if (injection.func === runGeelyEasyInspectProposalPageWorld) {
+        return [
+          {
+            result: {
+              ok: true,
+              state: {
+                applyId: 'apply-resume-1',
+                proposalExists: true,
+                patentName: '一种顶棚外观设计',
+                contactNames: ['张三', '李四'],
+                inventorNames: ['王五'],
+                applicantNames: ['浙江吉利控股集团有限公司'],
+                subcase: { applyCaseId: 'ac-resume-1', caseVolume: 'PA26315574CN', customerVolume: 'JL267405' },
+                fileNames: [],
+              },
+            },
+          },
+        ]
+      }
+      if (injection.func === runGeelyEasyPreflightPageWorld) {
+        expect(injection.args[2]).toBe('apply-resume-1')
+        return [
+          {
+            result: {
+              ok: true,
+              alreadyExists: false,
+              context: {
+                applyId: 'apply-resume-1',
+                patentCaseTypeId: 'p-1',
+                customerId: 'c-1',
+                businessTypeId: 'b-1',
+                resolvedApplyTypeId: 'at-1',
+                ctrlProcId: 'cp-1',
+                jdsFileTypeId: 'jds-1',
+                agentId: 'ag-1',
+                agentDeptId: 'd-1',
+              },
+            },
+          },
+        ]
+      }
+      if (injection.func === runGeelyEasyProposalPageWorld) {
+        // existingState passed as 4th arg
+        expect((injection.args[3] as { applyId: string }).applyId).toBe('apply-resume-1')
+        return [
+          {
+            result: {
+              ok: true,
+              receipt: {
+                caseNumber: 'JL267405',
+                status: 'created',
+                applyId: 'apply-resume-1',
+                applyCaseId: 'ac-resume-1',
+                caseVolume: 'PA26315574CN',
+                steps: [{ name: '上传技术交底书', ok: true }],
+                finishedAt: '2026-12-11T06:45:00.000Z',
+              },
+            },
+          },
+        ]
+      }
+      throw new Error('Unexpected executeScript')
+    })
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript,
+    })
+
+    const partial = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'verifyProposal', item: samplePayload('JL267405'), expectUpload: true },
+      appSender
+    )
+    expect(partial).toMatchObject({
+      ok: false,
+      receipt: { status: 'pending_verification', canResume: true, missingSteps: ['上传技术交底书'], caseVolume: 'PA26315574CN' },
+    })
+
+    const resumed = await handler(
+      {
+        channel: GEELY_AUTOMATION_CHANNEL,
+        action: 'resumeProposal',
+        item: samplePayload('JL267405'),
+        uploadFile: { name: 'jds.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', base64: 'UEsDBA==' },
+      },
+      appSender
+    )
+    expect(resumed).toMatchObject({ ok: true, receipt: { status: 'created', applyId: 'apply-resume-1', caseVolume: 'PA26315574CN' } })
+    const headDone = await journal({ slot: 'workflow-write', scope, op: 'get' })
+    expect((headDone.payload as { state: string }).state).toBe('completed')
+  })
+
+  it('syncWalStates hydrates completed and pending WAL states in read-only mode', async () => {
+    const journal = createMemoryJournal()
+    await journal({
+      slot: 'workflow-write',
+      scope: JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL267405']),
+      op: 'put',
+      expectedRevision: 0,
+      payload: {
+        step: 'create-proposal',
+        at: 1700000000000,
+        state: 'completed',
+        progress: { phase: 'completed', writeStarted: true, applyId: 'a-1', applyCaseId: 'ac-1', caseVolume: 'PA26315574CN' },
+      },
+    })
+    await journal({
+      slot: 'workflow-write',
+      scope: JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL267407']),
+      op: 'put',
+      expectedRevision: 0,
+      payload: {
+        step: 'create-proposal',
+        at: 1700000000000,
+        state: 'pending',
+        progress: { phase: 'writing', writeStarted: true, applyId: 'a-2' },
+      },
+    })
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => false,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript: async () => [],
+    })
+
+    const res = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'syncWalStates', caseNumbers: ['JL267405', 'JL267407', 'JL267400'] },
+      appSender
+    )
+    expect(res).toMatchObject({
+      ok: true,
+      receipts: {
+        JL267405: { status: 'created', caseVolume: 'PA26315574CN', applyId: 'a-1' },
+        JL267407: { status: 'pending_verification', applyId: 'a-2', canResume: true },
+      },
+    })
   })
 })
 
@@ -234,10 +669,12 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
     expect(res.ok).toBe(true)
     expect(res.receipt?.status).toBe('created')
     expect(res.receipt?.steps.every(s => s.ok)).toBe(true)
-    expect(timeoutSpy).not.toHaveBeenCalled()
+    expect(timeoutSpy.mock.calls.filter(([, ms]) => typeof ms === 'number' && ms < 10_000)).toHaveLength(0)
 
     const saveCaseCall = recordedCalls.find(c => c.call === 'SaveApplyCase')
     expect(saveCaseCall?.params?.agency_fee_rule).toBe('AX')
+    expect(saveCaseCall?.params?.is_new).toBe('1')
+    expect(saveCaseCall?.params?.case_id).toBe('case-1')
     expect(saveCaseCall?.params?.Element).toContain('&lt;customer_volume&gt;JL264960&lt;/customer_volume&gt;')
     expect(saveCaseCall?.params?.Element).toContain('&lt;is_request_das&gt;true&lt;/is_request_das&gt;')
     expect(saveCaseCall?.params?.Element).toContain('&lt;charge_dept_id&gt;dept-agent-1&lt;/charge_dept_id&gt;')
@@ -300,6 +737,127 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
     expect(calls.some(c => c.call === 'AddInventor')).toBe(true)
   })
 
+  it('reconciles interrupted writes and completes the rest of the proposal without replaying creates or uploads', async () => {
+    const calls: string[] = []
+    const states: Record<string, boolean> = {}
+    let finalSaveAttempts = 0
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const call = params.get('Call') || (urlText(input).includes('MUpload') ? 'MUpload' : '')
+      calls.push(call)
+      if (call === 'SaveApplyInfo' && params.get('isNew') === 'true') {
+        states.proposal = true
+        return new Response('gateway reset', { status: 502 })
+      }
+      if (call === 'SaveApplyInfo' && ++finalSaveAttempts === 1) {
+        return new Response('gateway reset', { status: 502 })
+      }
+      if (call === 'GetPatentData') {
+        return Response.json({
+          a_apply_info: states.proposal ? [{ apply_id: 'apply-recovery', apply_name: samplePayload().patentName }] : [],
+        })
+      }
+      if (call === 'SearchInevntor') {
+        return Response.json({
+          TableRows: states.inventor ? [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] : [],
+        })
+      }
+      if (call === 'SaveInventorInfo') {
+        states.inventor = true
+        return Response.json({ ClientInfo: { Result: false } })
+      }
+      if (call === 'AddInventor') {
+        states.binding = true
+        throw new TypeError('connection reset')
+      }
+      if (call === 'GetCaseInventor') {
+        return Response.json({ TableRows: states.binding ? [{ inventor_id: 'inv-1' }] : [] })
+      }
+      if (call === 'InitNewApplyCase') return Response.json({ NEWGUID: 'apply-case-recovery', GUIDTWO: 'case-recovery' })
+      if (call === 'SaveApplyCase') {
+        states.subcase = true
+        return new Response('gateway reset', { status: 502 })
+      }
+      if (call === 'GetCaseList') {
+        return Response.json({
+          TableRows: states.subcase
+            ? [{ apply_case_id: 'apply-case-recovery', case_volume: 'PA26000001CN', customer_volume: 'JL264960' }]
+            : [],
+        })
+      }
+      if (call === 'MUpload') {
+        states.attachment = true
+        throw new TypeError('connection reset')
+      }
+      if (call === 'GetFileList') {
+        return Response.json({ TableRows: states.attachment ? [{ file_name: 'jds.xlsx' }] : [] })
+      }
+      return Response.json({ ClientInfo: { Result: true } })
+    })
+
+    const sample = samplePayload()
+    const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' }, applicantName: '' }
+    const reply = await runGeelyEasyProposalPageWorld(
+      item,
+      { name: 'jds.xlsx', mimeType: 'application/octet-stream', base64: 'aGVsbG8=' },
+      {
+        applyId: 'apply-recovery',
+        patentCaseTypeId: 'type',
+        customerId: 'customer',
+        businessTypeId: 'business',
+        resolvedApplyTypeId: 'apply-type',
+        ctrlProcId: 'proc',
+        jdsFileTypeId: 'file-type',
+        agentId: '',
+        agentDeptId: '',
+      }
+    )
+
+    expect(reply).toMatchObject({
+      ok: true,
+      receipt: { status: 'created', applyId: 'apply-recovery', caseVolume: 'PA26000001CN' },
+    })
+    expect(calls.filter(call => call === 'SaveApplyInfo')).toHaveLength(3)
+    expect(finalSaveAttempts).toBe(2)
+    for (const call of ['SaveInventorInfo', 'AddInventor', 'InitNewApplyCase', 'SaveApplyCase', 'MUpload']) {
+      expect(calls.filter(entry => entry === call)).toHaveLength(1)
+    }
+  })
+
+  it('keeps a failed inventor save pending when readback finds multiple exact identities', async () => {
+    const calls: string[] = []
+    let saved = false
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
+      calls.push(call)
+      if (call === 'SearchInevntor') {
+        const TableRows = saved ? ['inv-1', 'inv-2'].map(inventor_id => ({ inventor_id, inventor_name_cn: '王五' })) : []
+        return Response.json({ TableRows })
+      }
+      if (call === 'SaveInventorInfo') {
+        saved = true
+        return Response.json({ ClientInfo: { Result: false } })
+      }
+      return Response.json({ ClientInfo: { Result: true } })
+    })
+
+    const sample = samplePayload()
+    const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' } }
+    const reply = await runGeelyEasyProposalPageWorld(item, null, {
+      applyId: 'apply-recovery',
+      patentCaseTypeId: 'type',
+      customerId: 'customer',
+      businessTypeId: 'business',
+      resolvedApplyTypeId: 'apply-type',
+      ctrlProcId: 'proc',
+      jdsFileTypeId: '',
+      agentId: '',
+      agentDeptId: '',
+    })
+    expect(reply).toMatchObject({ ok: false, receipt: { status: 'pending_verification', failedStep: '绑定发明人' } })
+    expect(calls).toEqual(['SaveApplyInfo', 'SearchInevntor', 'SaveInventorInfo', 'SearchInevntor'])
+  })
+
   it('fails immediately when EASY session is expired or returns Result=false', async () => {
     const calls: string[] = []
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -340,7 +898,7 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
 
     const failedSave = await runGeelyEasyProposalPageWorld(samplePayload(), null)
     expect(failedSave.ok).toBe(false)
-    expect(failedSave.receipt?.status).toBe('failed')
+    expect(failedSave.receipt?.status).toBe('pending_verification')
     expect(failedSave.receipt?.error).toContain('主表校验失败')
     expect(calls).not.toContain('SearchContact')
   })
@@ -395,7 +953,7 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     })
 
     const res = await runGeelyExmailPageWorld(['JL267361'], '代理机构确认收到委托', '')
-    expect(timeoutSpy).not.toHaveBeenCalled()
+    expect(timeoutSpy.mock.calls.filter(([, ms]) => typeof ms === 'number' && ms < 10_000)).toHaveLength(0)
     expect(res.ok).toBe(true)
     if (!res.ok) return
     expect(res.results).toHaveLength(1)
@@ -465,7 +1023,7 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     })
 
     const res = await runGeelyExmailAutoScanPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 4)
-    expect(timeoutSpy).not.toHaveBeenCalled()
+    expect(timeoutSpy.mock.calls.filter(([, ms]) => typeof ms === 'number' && ms < 10_000)).toHaveLength(0)
     expect(res.ok).toBe(true)
     if (!res.ok) return
     expect(res.scannedEmails).toBe(4)
@@ -632,5 +1190,297 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     const reply = await runGeelyExmailListBatchPageWorld('代理机构确认收到委托', 'geelyip@geely.com', 0, 1)
     expect(reply.ok).toBe(false)
     if (!reply.ok) expect(reply.error).toContain('未提供总页数')
+  })
+})
+
+describe('Geely Stage A preflight & Stage B resilience', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  it('resolves live EASY IPGetBasicData field names (case_type/case_type_id/apply_type/ctrl_proc) and retries transient 502 on read-only calls', async () => {
+    let basicAttempts = 0
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      const call = params.Call ?? ''
+      if (call === 'GetGUID') return Response.json({ NEWGUID: 'apply-live-1' })
+      if (call === 'IPGetBasicData') {
+        basicAttempts += 1
+        if (basicAttempts === 1) return new Response('Bad Gateway', { status: 502 })
+        return Response.json({
+          CaseType: [{ case_type: '专利', case_type_id: '31D1A147-2931-43B5-94AE-B72B1525BA8A', case_type_code: 'P' }],
+          ApplyType: [{ apply_type: '外观设计', apply_type_id: '11774E41-C916-4DEA-8CC9-B8DE31BEA41A', case_type_id: '31D1A147-2931-43B5-94AE-B72B1525BA8A' }],
+          CtrlProc: [{ ctrl_proc: '新申请', ctrl_proc_id: '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A', case_type_id: '31D1A147-2931-43B5-94AE-B72B1525BA8A' }],
+        })
+      }
+      if (call === 'GetUserInfo') return Response.json({ UserList: [{ id: 'agent-luo', name: '罗炜墙', dept_id: 'dept-luo' }] })
+      if (call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely', name: '浙江吉利控股集团' }] })
+      if (call === 'Initalization') return Response.json({ CtrlProc: [], ApplyType: [] })
+      if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP', name: '普通新申请' }] })
+      if (call === 'LoadFileTypeByCaseType') return Response.json({ FileType: [{ id: 'jds-id', name: '技术交底书' }] })
+      if (call === 'GetSearchFiles') return Response.json({ total: 0, rows: [] })
+      return Response.json({ ClientInfo: { IsLogin: true, Result: true } })
+    })
+
+    const payload: GeelyProposalSubmitPayload = {
+      ...samplePayload('JL267405'),
+      patentType: '外观设计',
+      applyTypeId: '',
+      resolvedAgent: '罗炜墙',
+      procMode: { allocate: false, procName: '不分配' },
+    }
+    const pre = await runGeelyEasyPreflightPageWorld(payload, true)
+    expect(basicAttempts).toBe(2)
+    expect(pre).toEqual({
+      ok: true,
+      alreadyExists: false,
+      context: {
+        applyId: 'apply-live-1',
+        patentCaseTypeId: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
+        customerId: 'cust-geely',
+        businessTypeId: 'buss-cp',
+        resolvedApplyTypeId: '11774E41-C916-4DEA-8CC9-B8DE31BEA41A',
+        ctrlProcId: '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A',
+        jdsFileTypeId: 'jds-id',
+        agentId: 'agent-luo',
+        agentDeptId: 'dept-luo',
+      },
+    })
+  })
+
+  it('detects HTML login redirect as session expired and does not retry mutating SaveApplyInfo on 502', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('<html><body>Login</body></html>', { status: 200 }))
+    const expired = await runGeelyEasyPreflightPageWorld(samplePayload('JL267405'), false)
+    expect(expired).toEqual({ ok: false, error: 'EASY 登录态已失效，请重新登录后重试。' })
+
+    let saveAttempts = 0
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SaveApplyInfo') {
+        saveAttempts += 1
+        return new Response('Bad Gateway', { status: 502 })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Result: true } })
+    })
+
+    const writeRes = await runGeelyEasyProposalPageWorld(samplePayload('JL267405'), null, {
+      applyId: 'apply-live-1',
+      patentCaseTypeId: 'p-1',
+      customerId: 'c-1',
+      businessTypeId: 'b-1',
+      resolvedApplyTypeId: 'at-1',
+      ctrlProcId: 'cp-1',
+      jdsFileTypeId: '',
+      agentId: 'ag-1',
+      agentDeptId: 'd-1',
+    })
+    expect(saveAttempts).toBe(1)
+    expect(writeRes.ok).toBe(false)
+    expect(writeRes.receipt?.status).toBe('pending_verification')
+    expect(writeRes.receipt?.failedStep).toBe('创建提案主表')
+  })
+
+  it('listWalHistory filters by easyOrigin and operatorId, excludes not-sent, and sorts descending', async () => {
+    const ledger = new Map<string, { payload: unknown; revision: number }>()
+    ledger.set(
+      JSON.stringify(['geely-proposal', 'http://183.36.43.44:88', 'op1', 'JL267405']),
+      {
+        revision: 1,
+        payload: {
+          step: 'create-proposal',
+          at: Date.parse('2026-12-11T08:00:00.000Z'),
+          state: 'completed',
+          progress: {
+            phase: 'completed',
+            writeStarted: true,
+            applyId: 'apply-405',
+            applyCaseId: 'sub-405',
+            caseVolume: 'PA26315574CN',
+            lastStep: '主提案最终保存',
+          },
+        },
+      }
+    )
+    ledger.set(
+      JSON.stringify(['geely-proposal', 'http://183.36.43.44:88', 'OP1', 'JL267407']),
+      {
+        revision: 1,
+        payload: {
+          step: 'create-proposal',
+          at: Date.parse('2026-12-11T09:00:00.000Z'),
+          state: 'pending',
+          progress: {
+            phase: 'writing',
+            writeStarted: true,
+            applyId: 'apply-407',
+          },
+        },
+      }
+    )
+    ledger.set(
+      JSON.stringify(['geely-proposal', 'http://183.36.43.44:88', 'op1', 'JL267408']),
+      {
+        revision: 1,
+        payload: {
+          step: 'create-proposal',
+          at: Date.parse('2026-12-11T10:00:00.000Z'),
+          state: 'not-sent',
+          progress: { phase: 'init', writeStarted: false },
+        },
+      }
+    )
+    ledger.set(
+      JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', 'JL267409']),
+      {
+        revision: 1,
+        payload: {
+          step: 'create-proposal',
+          at: Date.parse('2026-12-11T10:30:00.000Z'),
+          state: 'completed',
+          progress: { phase: 'completed', writeStarted: true, applyId: 'apply-other-site' },
+        },
+      }
+    )
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal: async req => {
+        if (req.op === 'heads') {
+          return {
+            payload: Array.from(ledger.entries()).map(([scope, entry]) => ({
+              scope,
+              payload: entry.payload,
+              at: '2026-12-11T00:00:00.000Z',
+              revision: entry.revision,
+            })),
+          }
+        }
+        return {}
+      },
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 88,
+        easyOrigin: 'http://183.36.43.44:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript: async () => [],
+    })
+
+    const reply = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'listWalHistory' },
+      { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' }
+    )
+
+    expect(reply).toEqual({
+      ok: true,
+      easyOrigin: 'http://183.36.43.44:88',
+      items: [
+        {
+          caseNumber: 'JL267407',
+          status: 'pending_verification',
+          applyId: 'apply-407',
+          applyCaseId: undefined,
+          caseVolume: undefined,
+          easyOrigin: 'http://183.36.43.44:88',
+          updatedAt: '2026-12-11T09:00:00.000Z',
+          lastStep: undefined,
+        },
+        {
+          caseNumber: 'JL267405',
+          status: 'created',
+          applyId: 'apply-405',
+          applyCaseId: 'sub-405',
+          caseVolume: 'PA26315574CN',
+          easyOrigin: 'http://183.36.43.44:88',
+          updatedAt: '2026-12-11T08:00:00.000Z',
+          lastStep: '主提案最终保存',
+        },
+      ],
+    })
+  })
+
+  it('runGeelyEasyInspectProposalPageWorld sends apply_id on GetCaseInventor and returns inventorNames', async () => {
+    const inventorCalls: Array<Record<string, string>> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetPatentData') {
+        return Response.json({ a_apply_info: [{ apply_id: 'apply-405', apply_name: '一种顶棚外观设计' }] })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        inventorCalls.push(params)
+        return Response.json({
+          TableRows: params.apply_id === 'apply-405'
+            ? [{ inventor_name_cn: '沈晶晶' }, { inventor_name_cn: '陈英' }]
+            : null,
+        })
+      }
+      return Response.json({ TableRows: [] })
+    })
+
+    const res = await runGeelyEasyInspectProposalPageWorld('apply-405', 'JL267405')
+    expect(inventorCalls).toHaveLength(1)
+    expect(inventorCalls[0].apply_id).toBe('apply-405')
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.state.inventorNames).toEqual(['沈晶晶', '陈英'])
+  })
+
+  it('openEasyProposal runs AddBusinessTab in EASY shell tab and focuses the tab', async () => {
+    const focusTab = vi.fn(async () => undefined)
+    const executeScript = vi.fn(async () => [{ result: { ok: true } }])
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 88,
+        easyOrigin: 'http://183.36.43.44:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => false,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      focusTab,
+      executeScript,
+    })
+
+    const reply = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'openEasyProposal', applyId: 'apply-405', title: 'JL267405' },
+      { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' }
+    )
+    expect(reply).toEqual({ ok: true })
+    expect(executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 88, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyOpenProposalTabPageWorld,
+        args: ['apply-405', 'JL267405', ''],
+      })
+    )
+    expect(focusTab).toHaveBeenCalledWith(88)
   })
 })

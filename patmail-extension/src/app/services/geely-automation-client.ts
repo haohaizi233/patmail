@@ -5,9 +5,12 @@ import {
   type GeelyFetchExmailMailsReply,
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
+  type GeelyListWalHistoryReply,
+  type GeelyOpenEasyProposalReply,
   type GeelyProposalSubmitPayload,
   type GeelyReadExmailBodiesReply,
   type GeelyScanExmailMailsReply,
+  type GeelySyncWalStatesReply,
   type GeelyUploadFilePayload,
 } from '../../shared/geely-proposal-channel'
 
@@ -73,4 +76,36 @@ export function executeGeelyProposal(params: {
   uploadFile?: GeelyUploadFilePayload | null
 }): Promise<GeelyExecuteProposalReply> {
   return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'executeProposal', ...params })
+}
+
+export function verifyGeelyProposal(params: {
+  item: GeelyProposalSubmitPayload
+  applyId?: string
+  expectUpload?: boolean
+}): Promise<GeelyExecuteProposalReply> {
+  return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'verifyProposal', ...params })
+}
+
+export function resumeGeelyProposal(params: {
+  item: GeelyProposalSubmitPayload
+  applyId?: string
+  uploadFile?: GeelyUploadFilePayload | null
+}): Promise<GeelyExecuteProposalReply> {
+  return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'resumeProposal', ...params })
+}
+
+export function syncGeelyWalStates(caseNumbers: string[]): Promise<GeelySyncWalStatesReply> {
+  return sendGeelyChannel<GeelySyncWalStatesReply>({ action: 'syncWalStates', caseNumbers })
+}
+
+export function listGeelyWalHistory(): Promise<GeelyListWalHistoryReply> {
+  return sendGeelyChannel<GeelyListWalHistoryReply>({ action: 'listWalHistory' })
+}
+
+export function openGeelyEasyProposal(params: {
+  applyId: string
+  title?: string
+  caseTypeId?: string
+}): Promise<GeelyOpenEasyProposalReply> {
+  return sendGeelyChannel<GeelyOpenEasyProposalReply>({ action: 'openEasyProposal', ...params })
 }

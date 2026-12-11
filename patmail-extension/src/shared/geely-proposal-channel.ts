@@ -59,12 +59,54 @@ export interface GeelyExecutionStep {
   detail?: string
 }
 
+export interface GeelyProposalServerState {
+  applyId: string
+  proposalExists: boolean
+  patentName: string
+  contactNames: string[]
+  inventorNames: string[]
+  applicantNames: string[]
+  subcase: { applyCaseId: string; caseVolume: string; customerVolume: string } | null
+  fileNames: string[]
+}
+
 export interface GeelyProposalExecutionReceipt {
   caseNumber: string
-  status: 'created' | 'already_submitted' | 'failed'
+  status: 'created' | 'already_submitted' | 'pending_verification' | 'failed'
   steps: GeelyExecutionStep[]
   finishedAt: string
   error?: string
+  applyId?: string
+  applyCaseId?: string
+  caseVolume?: string
+  easyOrigin?: string
+  writeStarted?: boolean
+  retryable?: boolean
+  failedStep?: string
+  missingSteps?: string[]
+  canResume?: boolean
+  serverState?: GeelyProposalServerState
+}
+
+export interface GeelyProposalWalProgress {
+  phase: 'init' | 'writing' | 'completed'
+  writeStarted: boolean
+  applyId?: string
+  applyCaseId?: string
+  caseVolume?: string
+  disclosureFileName?: string
+  lastStep?: string
+}
+
+export interface GeelyWalHistoryItem {
+  caseNumber: string
+  status: 'created' | 'pending_verification' | 'failed'
+  applyId?: string
+  applyCaseId?: string
+  caseVolume?: string
+  easyOrigin: string
+  updatedAt: string
+  lastStep?: string
 }
 
 export type GeelyAutomationRequest =
@@ -114,6 +156,36 @@ export type GeelyAutomationRequest =
       uploadFile?: GeelyUploadFilePayload | null
       forceCreate?: boolean
     }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'verifyProposal'
+      item: GeelyProposalSubmitPayload
+      applyId?: string
+      expectUpload?: boolean
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'resumeProposal'
+      item: GeelyProposalSubmitPayload
+      applyId?: string
+      uploadFile?: GeelyUploadFilePayload | null
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'syncWalStates'
+      caseNumbers: string[]
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'listWalHistory'
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'openEasyProposal'
+      applyId: string
+      title?: string
+      caseTypeId?: string
+    }
 
 export type GeelyListExmailTabsReply =
   | { ok: true; tabs: GeelyExmailTabInfo[] }
@@ -154,3 +226,15 @@ export type GeelyReadExmailBodiesReply =
 export type GeelyExecuteProposalReply =
   | { ok: true; receipt: GeelyProposalExecutionReceipt }
   | { ok: false; error: string; receipt?: GeelyProposalExecutionReceipt }
+
+export type GeelySyncWalStatesReply =
+  | { ok: true; easyOrigin?: string; receipts: Record<string, GeelyProposalExecutionReceipt> }
+  | { ok: false; error: string }
+
+export type GeelyListWalHistoryReply =
+  | { ok: true; easyOrigin: string; items: GeelyWalHistoryItem[] }
+  | { ok: false; error: string }
+
+export type GeelyOpenEasyProposalReply =
+  | { ok: true }
+  | { ok: false; error: string }

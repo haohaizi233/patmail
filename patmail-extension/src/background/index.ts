@@ -76,6 +76,12 @@ const handleGeelyAutomation = createGeelyAutomationHandler({
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
   queryTabs: () => chrome.tabs.query({}),
   getTab: tabId => chrome.tabs.get(tabId),
+  focusTab: async tabId => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (tab?.windowId != null) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
   executeScript: injection => chrome.scripting.executeScript(injection),
 })
 const handleMideaAutomation = createMideaAutomationHandler({
