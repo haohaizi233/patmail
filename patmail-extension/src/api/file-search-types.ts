@@ -16,6 +16,8 @@ export interface PatentFile {
   /** 查询列 case_volume_customer，页面称作客户文号。 */
   customerVolume?: string
   applicationNo?: string
+  /** 查询列 pub_no；公开/公布通知书可作为公布号来源。 */
+  publicationNo?: string
   applicationType?: string
   customerName?: string
   caseStatus?: string

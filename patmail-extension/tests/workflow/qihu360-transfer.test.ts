@@ -120,7 +120,7 @@ describe('qihu360-transfer pure logic', () => {
       makeRecord({ fileId: 'f1', fileDescription: '驳回决定', customerVolume: '360-B' }),
       makeRecord({ fileId: 'f2', fileDescription: '第二次审查意见通知书', customerVolume: '360-A' }),
       makeRecord({ fileId: 'f3', fileDescription: '专利申请受理通知书', customerVolume: '360-C', applicationType: '外观设计' }),
-      makeRecord({ fileId: 'f4', fileDescription: '国际申请进入中国国家阶段通知书', customerVolume: '360-D' }),
+      makeRecord({ fileId: 'f4', fileDescription: '国际申请进入中国国家阶段通知书', customerVolume: '360-D', publicationNo: 'CN 123270501 A' }),
       makeRecord({ fileId: 'f5', fileDescription: '第一次审查意见通知书', customerVolume: '' }),
     ]
 
@@ -142,6 +142,7 @@ describe('qihu360-transfer pure logic', () => {
     const intl = plan.tasks.find(t => t.fileId === 'f4')!
     expect(intl.targetNoticeType).toBe('发明专利申请公布及进入实质审查阶段通知书')
     expect(intl.requiredFields).toEqual(['OPENNO', 'OPENDATE', 'ENTEREXAMDATE'])
+    expect(intl.publicationNo).toBe('CN 123270501 A')
 
     const matches = new Map<string, Qihu360IpmsMatch>([
       [

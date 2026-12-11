@@ -97,10 +97,15 @@ export function parse360DateFromText(
   return ''
 }
 
+export function normalize360OpenNo(value: string): string {
+  const compact = value.replace(/\s+/g, '').toUpperCase()
+  return /^CN\d+[A-Z]\d?$/.test(compact) ? compact : ''
+}
+
 export function parse360OpenNoFromText(text: string): string {
   const compact = text.replace(/\s+/g, '')
   const m = compact.match(/(?:申请公布号|公开号|公布号)[：:](CN[\dA-Za-z]+)/i)
-  return m ? m[1].toUpperCase() : ''
+  return m ? normalize360OpenNo(m[1]) : ''
 }
 
 export function format360DesignBriefText(rawText: string): string {
@@ -146,7 +151,7 @@ export function extract360TaskFieldsFromPdfText(
   const regPayYear = year !== null ? String(year) : ''
   const registerDate = task.officialPostDate || mailingDate || ''
   const firstStandardDate = mailingDate || task.officialPostDate || ''
-  const openNo = parse360OpenNoFromText(page1Text)
+  const openNo = parse360OpenNoFromText(page1Text) || normalize360OpenNo(task.publicationNo ?? '')
   const openDate = mailingDate || task.officialPostDate || ''
   const enterExamDate = mailingDate || task.officialPostDate || ''
   const regPublishDate = parse360DateFromText(page1Text, ['授权公告日'])

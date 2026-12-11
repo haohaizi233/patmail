@@ -22,6 +22,8 @@ export interface Qihu360FileRecord {
   caseVolume: string
   customerVolume: string
   applicationNo: string
+  /** EASY pub_no；旧工作台快照可能没有，解析时可按文件 ID 只读补查。 */
+  publicationNo?: string
   applicationType: string
   customerName: string
   uploadTime: string
@@ -51,6 +53,7 @@ export interface Qihu360TransferTask {
   customerVolume: string
   caseVolume: string
   applicationNo: string
+  publicationNo?: string
   applicationType: string
   caseName: string
   fileDescription: string
@@ -167,6 +170,7 @@ export function patentFileTo360Record(file: PatentFile): Qihu360FileRecord {
     caseVolume: (file.caseVolume ?? '').trim(),
     customerVolume: (file.customerVolume ?? '').trim(),
     applicationNo: (file.applicationNo ?? '').trim(),
+    publicationNo: (file.publicationNo ?? '').trim(),
     applicationType: (file.applicationType ?? '').trim(),
     customerName: (file.customerName ?? '').trim(),
     uploadTime: (file.uploadTime ?? '').trim(),
@@ -336,6 +340,7 @@ export function classify360Files(rows: readonly Qihu360FileRecord[]): Qihu360Tra
       customerVolume: row.customerVolume,
       caseVolume: row.caseVolume,
       applicationNo: row.applicationNo,
+      publicationNo: row.publicationNo,
       applicationType: row.applicationType,
       caseName: row.caseName,
       fileDescription: row.fileDescription,

@@ -1,6 +1,7 @@
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { downloadEasyPdfBytes, isPdfBytes, isZipBytes } from '../../../src/api/qihu360-easy-pdf'
+import { downloadEasyPdfBytes, isPdfBytes, isZipBytes, lookup360FilePublicationNo } from '../../../src/api/qihu360-easy-pdf'
+import { MessageType, type MessageBridge } from '../../../src/shared/message'
 
 async function buildZipBytes(entries: Record<string, Uint8Array | string>): Promise<Uint8Array> {
   const writer = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false })
@@ -94,5 +95,38 @@ describe('qihu360-easy-pdf OOXML and ZIP handling', () => {
     const out = await downloadEasyPdfBytes('http://183.36.43.66:88', 'F003', 'P2026-PA26-通知书.pdf')
     expect(out.fileName).toBe('P2026-PA26-通知书.pdf')
     expect(out.bytes).toEqual(pdfBytes)
+  })
+
+  it('backfills publicationNo only from the exact EASY file for a restored snapshot', async () => {
+    const request = vi.fn(async () => ({
+      type: MessageType.SearchFilesResult,
+      payload: {
+        ok: true,
+        data: {
+          items: [
+            { fileId: 'other', fileNo: 'A002', fileName: '其它通知书.pdf', publicationNo: 'CN111111111A' },
+            { fileId: 'f1', fileNo: 'A001', fileName: '发明专利申请公布通知书.pdf', publicationNo: 'CN 123270501 A' },
+          ],
+          total: 2, pageIndex: 1, pageSize: 20, totalPages: 1,
+        },
+      },
+    }))
+    const bridge = { request } as MessageBridge
+    const task = { fileId: 'f1', fileNo: 'A001', fileName: '发明专利申请公布通知书.pdf', customerVolume: 'P20260172' }
+
+    await expect(lookup360FilePublicationNo(bridge, task)).resolves.toBe('CN 123270501 A')
+    expect(request).toHaveBeenCalledWith({
+      type: MessageType.SearchFiles,
+      payload: {
+        query: {
+          resolvedFields: { case_volume_customer: 'P20260172', file_name: task.fileName, fileclass: 'cpc' },
+          pageIndex: 1,
+          pageSize: 20,
+        },
+        timeoutMs: 60_000,
+        batch: true,
+      },
+    }, undefined)
+    await expect(lookup360FilePublicationNo(bridge, { ...task, fileId: 'missing', fileNo: '' })).resolves.toBe('')
   })
 })

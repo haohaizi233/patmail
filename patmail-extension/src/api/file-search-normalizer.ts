@@ -14,6 +14,7 @@ const OPTIONAL_FIELDS = {
   case_volume: 'caseVolume',
   case_volume_customer: 'customerVolume',
   app_no: 'applicationNo',
+  pub_no: 'publicationNo',
   apply_type: 'applicationType',
   customer_name: 'customerName',
   case_status: 'caseStatus',

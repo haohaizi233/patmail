@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   extract360TaskFieldsFromPdfText,
   format360DesignBriefText,
+  normalize360OpenNo,
   parse360AcceptanceInfoFromText,
   parse360DateFromText,
   parse360OpenNoFromText,
@@ -45,6 +46,36 @@ describe('qihu360-pdf-parser', () => {
     expect(parse360OpenNoFromText('申 请 公 布 号 ： CN118000123A')).toBe('CN118000123A')
     expect(parse360DateFromText('发 文 日 ： 2026 年 7 月 5 日')).toBe('2026-07-05')
     expect(parse360DateFromText('授 权 公 告 日 ： 2026 年 11 月 12 日', ['授权公告日'])).toBe('2026-11-12')
+  })
+
+  it('normalizes a spaced publication number and rejects unrelated values', () => {
+    expect(normalize360OpenNo(' cn 123270501 a ')).toBe('CN123270501A')
+    expect(normalize360OpenNo('202611382077.9')).toBe('')
+    expect(normalize360OpenNo('42卷5002期')).toBe('')
+  })
+
+  it('falls back to EASY pub_no when the publication notice PDF omits the publication number', () => {
+    const task = makeTask({
+      customerVolume: 'P20260172',
+      fileDescription: '发明专利申请公布通知书',
+      requiredFields: ['OPENNO', 'OPENDATE'],
+      officialPostDate: '2026-12-11',
+      publicationNo: 'CN 123270501 A',
+    })
+    const parsed = extract360TaskFieldsFromPdfText(
+      task,
+      '申请号或专利号：202611382077.9 在42卷5002期2026年12月11日专利公报上予以公布。',
+      '发明专利申请公布通知书.pdf'
+    )
+    expect(parsed.fieldValues).toEqual({ OPENNO: 'CN123270501A', OPENDATE: '2026-12-11' })
+    expect(parsed.missingFields).toEqual([])
+
+    const pdfFirst = extract360TaskFieldsFromPdfText(
+      { ...task, publicationNo: 'CN999999999A' },
+      '申请公布号：CN123270501A 发文日：2026年12月11日',
+      '公布通知书.pdf'
+    )
+    expect(pdfFirst.fieldValues.OPENNO).toBe('CN123270501A')
   })
 
   it('parses acceptance info (appNo, appDate, claimsCount)', () => {

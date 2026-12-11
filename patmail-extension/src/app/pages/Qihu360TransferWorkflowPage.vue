@@ -4,7 +4,12 @@ import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import type { PatentFile } from '../../api/file-search-types'
-import { downloadEasyPdfBytes, fetchDesignBriefTextFromEasy, isPdfBytes } from '../../api/qihu360-easy-pdf'
+import {
+  downloadEasyPdfBytes,
+  fetchDesignBriefTextFromEasy,
+  isPdfBytes,
+  lookup360FilePublicationNo,
+} from '../../api/qihu360-easy-pdf'
 import {
   check360IpmsSession,
   lookup360CaseByManagerNo,
@@ -738,12 +743,11 @@ async function ensureTaskPdfAndParse(
     pdfCache.set(task.fileId, pdf)
   }
 
-  let parsed = parsedMap.value.get(task.taskKey)
-  if (!parsed) {
+  const parseWithTask = async (source: Qihu360TransferTask): Promise<Qihu360ParsedFields> => {
     const page1Text = isPdfBytes(pdf.bytes) ? await extractPdfTextFromBytes(pdf.bytes, 1) : ''
-    const match = ipmsMatches.value.get(task.customerVolume)
-    const effectiveDesign = task.isDesignCase || Boolean(match?.found && match.appTypeName.includes('外观'))
-    const effectiveTask = effectiveDesign === task.isDesignCase ? task : { ...task, isDesignCase: effectiveDesign }
+    const match = ipmsMatches.value.get(source.customerVolume)
+    const effectiveDesign = source.isDesignCase || Boolean(match?.found && match.appTypeName.includes('外观'))
+    const effectiveTask = effectiveDesign === source.isDesignCase ? source : { ...source, isDesignCase: effectiveDesign }
     let designBriefRaw = ''
     if (effectiveTask.branch === 'acceptance' && effectiveTask.isDesignCase) {
       designBriefRaw = await fetchDesignBriefTextFromEasy(
@@ -753,10 +757,17 @@ async function ensureTaskPdfAndParse(
         signal
       )
     }
-    parsed = extract360TaskFieldsFromPdfText(effectiveTask, page1Text, pdf.fileName, designBriefRaw)
+    const parsed = extract360TaskFieldsFromPdfText(effectiveTask, page1Text, pdf.fileName, designBriefRaw)
     const next = new Map(parsedMap.value)
     next.set(task.taskKey, parsed)
     parsedMap.value = next
+    return parsed
+  }
+
+  let parsed = parsedMap.value.get(task.taskKey) ?? await parseWithTask(task)
+  if (parsed.missingFields.includes('OPENNO') && !task.publicationNo?.trim()) {
+    const publicationNo = await lookup360FilePublicationNo(bridge, task, signal)
+    if (publicationNo) parsed = await parseWithTask({ ...task, publicationNo })
   }
 
   return { pdf, parsed }

@@ -2,6 +2,7 @@ import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@
 import { MessageType, type MessageBridge } from '../shared/message'
 import { buildDownloadParams, readDownloadHandle } from './file-download'
 import { extractPdfTextFromBytes, format360DesignBriefText } from '../workflow/qihu360-pdf-parser'
+import type { Qihu360TransferTask } from '../workflow/qihu360-transfer'
 
 function sanitizeEasyFileName(name: string): string {
   const cleaned = name.trim().replace(/[;<>:"/\\|?*]/g, '_') || 'notice.pdf'
@@ -211,6 +212,36 @@ async function extractDocxText(docxBytes: Uint8Array): Promise<string> {
   } finally {
     await reader.close()
   }
+}
+
+/** 旧工作台快照没有 publicationNo 时，只按同一文件 ID 回查 EASY，禁止从同案其它文件猜公布号。 */
+export async function lookup360FilePublicationNo(
+  bridge: MessageBridge,
+  task: Pick<Qihu360TransferTask, 'fileId' | 'fileNo' | 'fileName' | 'customerVolume'>,
+  signal?: AbortSignal
+): Promise<string> {
+  if (!task.customerVolume.trim() || !task.fileName.trim()) return ''
+  const res = await bridge.request({
+    type: MessageType.SearchFiles,
+    payload: {
+      query: {
+        resolvedFields: {
+          case_volume_customer: task.customerVolume,
+          file_name: task.fileName,
+          fileclass: 'cpc',
+        },
+        pageIndex: 1,
+        pageSize: 20,
+      },
+      timeoutMs: 60_000,
+      batch: true,
+    },
+  }, signal)
+  if (res.type !== MessageType.SearchFilesResult || !res.payload.ok) return ''
+  const target = res.payload.data.items.find(item =>
+    item.fileId === task.fileId || (task.fileNo && item.fileNo === task.fileNo)
+  )
+  return target?.publicationNo?.trim() ?? ''
 }
 
 /**
