@@ -118,11 +118,14 @@ const externalApiEntries: DocEntry[] = Object.keys(externalApiFiles)
     load: externalApiFiles[path],
   }))
 
-/** agent 学习文档在仓库根的 docs 目录，一层子目录按二级树展开，点开才加载。 */
-const agentFiles = import.meta.glob(['../../../../docs/README.md', '../../../../docs/[0-9][0-9]-*/*.md'], {
-  query: '?raw',
-  import: 'default',
-}) as Record<string, () => Promise<string>>
+/** agent 学习文档已归位至仓库根 docs/research/agent 目录，一层子目录按二级树展开，点开才加载。 */
+const agentFiles = import.meta.glob(
+  ['../../../../docs/research/agent/README.md', '../../../../docs/research/agent/[0-9][0-9]-*/*.md'],
+  {
+    query: '?raw',
+    import: 'default',
+  },
+) as Record<string, () => Promise<string>>
 
 interface AgentFile {
   dir: string
@@ -131,10 +134,10 @@ interface AgentFile {
 }
 
 const agentList: AgentFile[] = Object.keys(agentFiles).map(path => {
-  const rel = path.replace(/^(\.\.\/)+/, '')
+  const rel = path.replace(/^(\.\.\/)+docs\/research\/agent\//, '')
   const parts = rel.split('/')
   const file = parts[parts.length - 1] ?? ''
-  const dir = parts.length > 2 ? parts[parts.length - 2] : ''
+  const dir = parts.length > 1 ? parts[parts.length - 2] : ''
   return { dir, name: file, path }
 })
 
@@ -143,7 +146,7 @@ const agentRoots: DocEntry[] = agentList
   .sort((a, b) => (/^readme\.md$/i.test(b.name) ? 1 : a.name.localeCompare(b.name, 'zh-Hans-CN')))
   .map(item => ({
     title: /^readme\.md$/i.test(item.name) ? '学习笔记总览' : item.name.replace(/\.md$/i, ''),
-    path: 'docs/README.md',
+    path: 'docs/research/agent/README.md',
     load: agentFiles[item.path],
   }))
 
@@ -158,7 +161,7 @@ const agentSections: DocEntry[] = agentSectionNames.map(dir => ({
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
     .map(item => ({
       title: item.name.replace(/\.md$/i, ''),
-      path: `docs/${item.dir}/${item.name}`,
+      path: `docs/research/agent/${item.dir}/${item.name}`,
       load: agentFiles[item.path],
     })),
 }))
@@ -180,6 +183,8 @@ const technicalEntries = catalog.documents
   }))
 const technical = (name: string) =>
   technicalEntries.find(entry => entry.path === `patmail-extension/docs/engineering/hague/${name}.md`)!
+const engineeringDoc = (subPath: string) =>
+  technicalEntries.find(entry => entry.path === `patmail-extension/docs/engineering/${subPath}`)!
 
 /** 文档浮窗左侧的文件树。前两组是平铺文章，agent学习按子目录展开二级树。 */
 export const DOC_GROUPS: DocGroup[] = [
@@ -204,6 +209,24 @@ export const DOC_GROUPS: DocGroup[] = [
         ].map(technical),
       },
       { title: '自动化核心算法', children: ['concurrency-and-recovery', 'diagnostics-and-maintenance'].map(technical) },
+      {
+        title: '文件与下载专题',
+        children: [
+          'download/README.md',
+          'download/architecture.md',
+          'download/naming-and-deduplication.md',
+          'download/lifecycle-and-recovery.md',
+        ].map(engineeringDoc),
+      },
+      {
+        title: '工程规范总览',
+        children: [
+          'automation/README.md',
+          'workflow/README.md',
+          'session/README.md',
+          'agent/README.md',
+        ].map(engineeringDoc),
+      },
     ],
   },
   {
@@ -243,9 +266,12 @@ export function resolveDocLink(groups: DocGroup[], current: DocEntry | null, hre
     } else if (part && part !== '.') parts.push(part)
   }
   const originalPath = parts.join('/')
-  // A superseded explanation can point to its current authority. Archives stay
-  // hidden because the final lookup still only searches the displayed tree.
-  const path = catalog.documents.find(item => item.path === originalPath)?.canonical_path ?? originalPath
+  // A superseded explanation or migrated old path can point to its current authority.
+  // Archives stay hidden because the final lookup still only searches the displayed tree.
+  const path =
+    catalog.documents.find(item => item.path === originalPath)?.canonical_path ??
+    catalog.migrations.find(item => item.old_path === originalPath)?.canonical_path ??
+    originalPath
   const find = (entries: DocEntry[]): DocEntry | undefined => {
     for (const entry of entries) {
       if (entry.path === path) return entry
