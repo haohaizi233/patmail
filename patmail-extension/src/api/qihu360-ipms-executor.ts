@@ -235,19 +235,49 @@ async function postSaveData(
   return res
 }
 
+const FINE_UPLOADER_PARAM_KEYS = [
+  'BIZTYPE',
+  'MAINID',
+  'ACTIONID',
+  'GROUPNAME',
+  'FINSID',
+  'TASKID',
+  'WFOINSID',
+  'MEMO',
+  'PID',
+  'LOGICKEY',
+  'SELECTFIRST',
+  'fType',
+  'fPID',
+  'fRemark',
+] as const
+
 async function postUploadFile(
   fields: Record<string, string>,
   pdfBase64: string,
   pdfFileName: string,
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
+  if (!pdfBase64.trim()) {
+    throw new Error('官文文件内容为空（0 字节），已拦截上传')
+  }
   const blob = base64ToBlob(pdfBase64, pdfFileName)
+  if (blob.size <= 0) {
+    throw new Error('官文文件内容为空（0 字节），已拦截上传')
+  }
   const uuid =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-  const form = new FormData()
+  const mergedParams: Record<string, string> = {}
+  for (const key of FINE_UPLOADER_PARAM_KEYS) {
+    mergedParams[key] = ''
+  }
   for (const [k, v] of Object.entries(fields)) {
+    mergedParams[k] = v
+  }
+  const form = new FormData()
+  for (const [k, v] of Object.entries(mergedParams)) {
     form.append(k, v)
   }
   form.append('qquuid', uuid)
@@ -268,7 +298,7 @@ async function postUploadFile(
   if (!hasPositiveReceipt(rec) || rec.error) {
     throw new Error(asText(rec.msg) || asText(rec.Msg) || '360 PDF 上传失败')
   }
-  return rec
+  return { ...rec, uploadedBytes: blob.size }
 }
 
 function getInoutCode(countryCode: string): string {
@@ -492,7 +522,7 @@ async function executeActionBranch(
     return { status: 'dry_run', message: '纯接口干跑校验通过（已拉取并装配答复实体，未上传及保存）', steps }
   }
 
-  await postUploadFile(
+  const uploadRes = await postUploadFile(
     {
       BIZTYPE: 'PATENT',
       MAINID: caseId,
@@ -506,6 +536,7 @@ async function executeActionBranch(
     req.pdfFileName,
     signal
   )
+  const uploadedBytes = Number(uploadRes.uploadedBytes ?? 0)
   steps.push(`已上传官文 PDF (${req.pdfFileName})`)
 
   const attachedRes = asRecord(
@@ -515,6 +546,12 @@ async function executeActionBranch(
   const attachedCount = Number(attachedRes.Count ?? attachedRows.length)
   if (attachedCount <= 0) {
     throw new Error('360 答复附件上传后未绑定到当前答复记录，已拦截保存')
+  }
+  if (uploadedBytes >= 1024) {
+    const matched = attachedRows.find(r => asText(r.FILENAME).trim() === req.pdfFileName.trim())
+    if (matched && typeof matched.FILESIZE === 'number' && matched.FILESIZE <= 0) {
+      throw new Error('360 IPMS 附件上传后服务端记录大小为 0 KB，已拦截保存，请核验')
+    }
   }
   const fileNamesList = attachedRows.map(r => asText(r.ACTIONNAME)).filter(Boolean).join(',') || req.targetNoticeType
   const actionTrig = await postInvoke('010515:000005PZ6CZG50000A00', [actionId, appType, countryCode, fileNamesList], signal)

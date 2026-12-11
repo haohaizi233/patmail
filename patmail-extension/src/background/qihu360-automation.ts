@@ -42,7 +42,9 @@ function isValidExecRequest(value: unknown): value is Qihu360ExecRequest {
     typeof value.workClass === 'string' &&
     typeof value.targetNoticeType === 'string' &&
     typeof value.pdfBase64 === 'string' &&
-    typeof value.pdfFileName === 'string'
+    value.pdfBase64.trim().length > 0 &&
+    typeof value.pdfFileName === 'string' &&
+    value.pdfFileName.trim().length > 0
   )
 }
 

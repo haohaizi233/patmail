@@ -175,7 +175,13 @@ async function postUploadFile(
   mimeType: string,
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
+  if (!base64.trim()) {
+    throw new Error('美的 IPMS 附件内容为空（0 字节），已拦截上传')
+  }
   const blob = base64ToBlob(base64, mimeType)
+  if (blob.size <= 0) {
+    throw new Error('美的 IPMS 附件内容为空（0 字节），已拦截上传')
+  }
   const uuid =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()

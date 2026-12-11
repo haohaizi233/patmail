@@ -441,4 +441,105 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(res.message).toMatch(/回执|确认|pending/i)
   })
 
+  it('rejects 0-byte or empty pdfBase64 before calling uploadHandler', async () => {
+    let uploadCalled = false
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        uploadCalled = true
+        return jsonResponse({ success: true })
+      }
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) {
+          return jsonResponse({
+            PMPATENTMAIN: {
+              Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '二通答复' }],
+            },
+          })
+        }
+        if (bodyStr.includes('TSACTIONLIMIT')) {
+          return jsonResponse({
+            TSACTIONLIMIT: { Data: [{ ID: 'LIM_STD', WORKCLASS: '第三次审查', ISCOMPUTELIMIT: 1, ACTIONMONTHS: 2 }] },
+          })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({
+            TSACTION: { Data: [{ ID: 'ACT_OA3', ACTIONNAME: '第三次审查意见通知书' }] },
+          })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
+        if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(baseReq({ pdfBase64: '', dryRun: false }))
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('0 字节')
+    expect(uploadCalled).toBe(false)
+  })
+
+  it('sends complete FineUploader metadata and intercepts save when >=1KB upload records FILESIZE=0', async () => {
+    let capturedForm: FormData | null = null
+    const largeBytes = new Uint8Array(1536).fill(0x41)
+    let binary = ''
+    for (let i = 0; i < largeBytes.length; i += 1) binary += String.fromCharCode(largeBytes[i])
+    const largeBase64 = btoa(binary)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList')) {
+        if (bodyStr.includes('PMPATENTMAIN')) {
+          return jsonResponse({
+            PMPATENTMAIN: {
+              Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '二通答复' }],
+            },
+          })
+        }
+        if (bodyStr.includes('TSACTIONLIMIT')) {
+          return jsonResponse({
+            TSACTIONLIMIT: { Data: [{ ID: 'LIM_STD', WORKCLASS: '第三次审查', ISCOMPUTELIMIT: 1, ACTIONMONTHS: 2 }] },
+          })
+        }
+        if (bodyStr.includes('TSACTION')) {
+          return jsonResponse({
+            TSACTION: { Data: [{ ID: 'ACT_OA3', ACTIONNAME: '第三次审查意见通知书' }] },
+          })
+        }
+      }
+      if (url.endsWith('/Common/invoke')) {
+        if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
+        if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
+        if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
+        if (bodyStr.includes('000005PL6C70I0000A00')) {
+          return jsonResponse({
+            Count: 1,
+            Data: [{ ID: 'ATT1', FILENAME: 'test.pdf', ACTIONNAME: '第三次审查意见通知书', FILESIZE: 0 }],
+          })
+        }
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        capturedForm = init?.body as FormData
+        return jsonResponse({ success: true })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const res = await execute360TaskInTab(baseReq({ pdfBase64: largeBase64, dryRun: false }))
+    expect(capturedForm).not.toBeNull()
+    expect(capturedForm!.get('qqtotalfilesize')).toBe('1536')
+    expect(capturedForm!.get('qqfilename')).toBe('test.pdf')
+    expect(typeof capturedForm!.get('qquuid')).toBe('string')
+    for (const key of ['BIZTYPE', 'MAINID', 'ACTIONID', 'FINSID', 'TASKID', 'WFOINSID', 'PID', 'SELECTFIRST', 'fType', 'fPID', 'fRemark']) {
+      expect(capturedForm!.has(key)).toBe(true)
+    }
+    expect(res.status).toBe('error')
+    expect(res.message).toContain('0 KB')
+  })
+
 })
