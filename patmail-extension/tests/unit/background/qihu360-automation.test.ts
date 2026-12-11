@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { Qihu360ExecRequest } from '../../../src/api/qihu360-ipms-executor'
+import type { Qihu360Execution, Qihu360ExecRequest } from '../../../src/api/qihu360-ipms-executor'
 import { createQihu360AutomationHandler } from '../../../src/background/qihu360-automation'
 import type { RecoveryTransport } from '../../../src/recovery/client'
 import { QIHU360_AUTOMATION_CHANNEL } from '../../../src/shared/qihu360-channel'
@@ -180,7 +180,10 @@ describe('qihu360-automation background handler', () => {
   })
 
   it('leaves WAL pending when execution returns error so duplicate blind retry is blocked', async () => {
-    const executeSpy = vi.fn(async () => ({ status: 'error' as const, message: '网络超时', steps: [] }))
+    const executeSpy = vi.fn(async (_request: Qihu360ExecRequest, execution?: Qihu360Execution) => {
+      await execution?.beforeWrite('write')
+      return { status: 'error' as const, message: '网络超时', steps: [] }
+    })
     const handler = createQihu360AutomationHandler({
       extensionId: 'ext-1',
       journal: createMemoryJournal(),
@@ -213,5 +216,63 @@ describe('qihu360-automation background handler', () => {
     expect(second.ok).toBe(false)
     if (!second.ok) expect(second.error).toContain('未确认')
     expect(executeSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows retry after a failure before any remote write boundary', async () => {
+    const executeTask = vi.fn()
+      .mockResolvedValueOnce({ status: 'error', message: '案件联查失败', steps: [] })
+      .mockResolvedValueOnce({ status: 'success', message: '成功', steps: [] })
+    const handler = createQihu360AutomationHandler({
+      extensionId: 'ext-1', journal: createMemoryJournal(), getOperatorId: () => 'Alice',
+      isWriteSwitchOpen: () => true, executeTask,
+    })
+    const message = {
+      channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'before-write', request: sampleRequest(),
+    }
+    expect((await handler(message, APP_SENDER)).ok).toBe(false)
+    expect((await handler(message, APP_SENDER)).ok).toBe(true)
+    expect(executeTask).toHaveBeenCalledTimes(2)
+  })
+
+  it('runs an IPMS readback immediately after an ambiguous upload without repeating the upload', async () => {
+    let uploads = 0
+    const executeTask = vi.fn(async (_request: Qihu360ExecRequest, execution?: Qihu360Execution) => {
+      if (execution?.resume === 'upload') return { status: 'success' as const, message: '原站附件已核验', steps: [] }
+      await execution?.beforeWrite('upload')
+      uploads += 1
+      return { status: 'error' as const, message: '响应丢失', steps: [] }
+    })
+    const handler = createQihu360AutomationHandler({
+      extensionId: 'ext-1', journal: createMemoryJournal(), getOperatorId: () => 'Alice',
+      isWriteSwitchOpen: () => true, executeTask,
+    })
+    const reply = await handler({
+      channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'response-lost',
+      request: { ...sampleRequest(), branch: 'general' },
+    }, APP_SENDER)
+    expect(reply.ok).toBe(true)
+    expect(executeTask).toHaveBeenCalledTimes(2)
+    expect(uploads).toBe(1)
+  })
+
+  it('passes an old general notice WAL to the reconciler before permitting any replay', async () => {
+    const journal = createMemoryJournal()
+    await journal({
+      op: 'put', slot: 'workflow-write', scope: JSON.stringify(['qihu360-transfer', 'https://11.139.66.114:8080', 'alice', 'legacy']),
+      payload: { state: 'pending', at: Date.now() - 180_000 },
+    })
+    const executeTask = vi.fn(async (_request: Qihu360ExecRequest, execution?: Qihu360Execution) => {
+      expect(execution?.resume).toBe('legacy')
+      return { status: 'success' as const, message: '已核验', steps: [] }
+    })
+    const handler = createQihu360AutomationHandler({
+      extensionId: 'ext-1', journal, getOperatorId: () => 'Alice', isWriteSwitchOpen: () => true, executeTask,
+    })
+    const reply = await handler({
+      channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'legacy',
+      request: { ...sampleRequest(), branch: 'general' },
+    }, APP_SENDER)
+    expect(reply.ok).toBe(true)
+    expect(executeTask).toHaveBeenCalledOnce()
   })
 })

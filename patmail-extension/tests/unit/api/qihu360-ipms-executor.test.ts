@@ -33,6 +33,86 @@ function baseReq(overrides: Partial<Qihu360ExecRequest> = {}): Qihu360ExecReques
 describe('qihu360-ipms-executor pure API', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it.each([false, true])('falls back to the logged-in IPMS tab and only attempts one upload (upload fails: %s)', async uploadFails => {
+    const direct = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'))
+    const requests: string[] = []
+    const executeScript = vi.fn(async ({ args }: { args: [{ path: string; body: unknown }] }) => {
+      const [request] = args
+      requests.push(request.path)
+      let value: unknown
+      if (request.path === '/common/getdataList') {
+        value = String(request.body).includes('PMPATENTMAIN')
+          ? { PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378' }] } }
+          : { TSACTION: { Data: [{ ID: 'TYPE1', ACTIONNAME: '普通通知书' }] } }
+      } else if (request.path === '/Common/invoke') {
+        value = { isTrigger: false }
+      } else {
+        expect(request.path).toBe('/uploadHandler.ashx?flag=file')
+        expect(request.body).toMatchObject({ file: { name: 'test.pdf', base64: baseReq().pdfBase64 } })
+        if (uploadFails) return [{ result: { failure: 'network' } }]
+        value = { success: true }
+      }
+      return [{ result: { status: 200, text: JSON.stringify(value) } }]
+    })
+    vi.stubGlobal('chrome', {
+      tabs: { query: async () => [{ id: 1, url: 'https://other.example/' }, { id: 7, url: 'https://11.139.66.114:8080/' }] },
+      scripting: { executeScript },
+    })
+
+    const result = await execute360TaskInTab(baseReq({ branch: 'general', targetNoticeType: '普通通知书', dryRun: false }))
+    expect(result.status, result.message).toBe(uploadFails ? 'error' : 'success')
+    expect(result.steps.some(step => step.includes('切换到原站标签页'))).toBe(true)
+    expect(executeScript.mock.calls[0]?.[0]).toMatchObject({ target: { tabId: 7, frameIds: [0] }, world: 'ISOLATED' })
+    expect(requests).toEqual(['/common/getdataList', '/common/getdataList', '/Common/invoke', '/uploadHandler.ashx?flag=file'])
+    expect(direct).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['legacy', false, false, ['save', 'upload']],
+    ['upload', true, true, []],
+    ['fields', true, false, ['upload']],
+    ['upload', false, false, null],
+    ['legacy', true, true, []],
+  ] as const)('reconciles %s using IPMS fields and attachment evidence', async (phase, fieldsMatch, fileExists, expected) => {
+    const writes: string[] = []
+    const noticeType = '发明专利申请公布通知书'
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = urlText(input)
+      const body = typeof init?.body === 'string' ? init.body : ''
+      if (url.endsWith('/common/getdataList') && body.includes('PMPATENTMAIN')) {
+        return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378' }] } })
+      }
+      if (url.endsWith('/common/getdataList') && body.includes('TSACTION')) {
+        return jsonResponse({ TSACTION: { Data: [{ ID: 'TYPE1', ACTIONNAME: noticeType }] } })
+      }
+      if (body.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: true, triggerList: 'OPENNO' })
+      if (body.includes('000005PZG55D30000A01')) {
+        return jsonResponse({ Data: [{ ID: 'CASE1', OPENNO: fieldsMatch ? 'CN123456789A' : '' }] })
+      }
+      if (body.includes('00001G74242DK0000A00')) return jsonResponse('')
+      if (body.includes('1409%3A000005PL6C70I0000A00')) {
+        const files = fileExists ? [{ ID: 'FILE1', ACTIONNAME: 'TYPE1', FILENAME: 'test.pdf', FILESIZE: 12 }] : []
+        return jsonResponse({ Count: files.length, Total: files.length, Data: files })
+      }
+      if (url.endsWith('/Common/SaveData')) {
+        writes.push('save')
+        return jsonResponse(['CASE1'])
+      }
+      if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+        writes.push('upload')
+        return jsonResponse({ success: true })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const result = await execute360TaskInTab(baseReq({
+      branch: 'general', targetNoticeType: noticeType, dryRun: false, fieldValues: { OPENNO: 'CN123456789A' },
+    }), undefined, { resume: phase, beforeWrite: async () => {} })
+    expect(result.status, result.message).toBe(expected === null ? 'error' : 'success')
+    expect(writes).toEqual(expected ?? [])
   })
 
   it('executes examination dry-run strictly via HTTP RPCs without uploading or saving', async () => {
@@ -355,8 +435,10 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(uploadedName).toBe('P20250252-PA25-办理登记手续通知书.docx')
     expect(uploadedMime).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document')
   })
-  it('does not retry a SaveData request after a transient server failure', async () => {
+  it.each([false, true])('does not retry or fail over a SaveData request (network error: %s)', async networkError => {
     let saves = 0
+    const query = vi.fn()
+    vi.stubGlobal('chrome', { tabs: { query }, scripting: { executeScript: vi.fn() } })
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = urlText(input)
       const bodyStr = typeof init?.body === 'string' ? init.body : ''
@@ -373,12 +455,17 @@ describe('qihu360-ipms-executor pure API', () => {
         if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
-      if (url.endsWith('/Common/SaveData')) { saves += 1; return new Response('Gateway timeout', { status: 502 }) }
+      if (url.endsWith('/Common/SaveData')) {
+        saves += 1
+        if (networkError) throw new TypeError('Failed to fetch')
+        return new Response('Gateway timeout', { status: 502 })
+      }
       throw new Error(`Unexpected fetch: ${url}`)
     })
     const res = await execute360TaskInTab(baseReq({ dryRun: false }))
     expect(res.status).toBe('error')
     expect(saves).toBe(1)
+    expect(query).not.toHaveBeenCalled()
   })
 
   it('does not select an acceptance workflow whose full manager number differs', async () => {

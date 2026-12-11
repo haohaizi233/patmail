@@ -409,7 +409,10 @@ const selectedTasksList = computed(() =>
 )
 
 const failedTasksList = computed(() =>
-  plan.value.tasks.filter(t => execStateMap.value.get(t.taskKey)?.status === 'error')
+  plan.value.tasks.filter(t => {
+    const status = execStateMap.value.get(t.taskKey)?.status
+    return status === 'error' || status === 'pending'
+  })
 )
 
 const canStart = computed(() => {
@@ -940,6 +943,8 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
           saveDoneFileIds()
         } else if (res.status === 'error') {
           errorMessage.value = `${task.customerVolume}（${task.fileDescription}）失败：${res.message}`
+        } else if (res.status === 'pending') {
+          errorMessage.value = `${task.customerVolume}（${task.fileDescription}）待核验：${res.message}`
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -1151,7 +1156,7 @@ function exportWorkbook(): void {
             :disabled="running || parsingPdfs"
             @click="runSingleOrBatch(failedTasksList)"
           >
-            重试失败项 ({{ failedTasksList.length }})
+            核验并重试 ({{ failedTasksList.length }})
           </button>
           <button
             v-if="doneFileIds.size > 0"
@@ -1341,7 +1346,7 @@ function exportWorkbook(): void {
                     :class="{
                       'pill-green': execStateMap.get(task.taskKey)?.status === 'success',
                       'pill-blue': execStateMap.get(task.taskKey)?.status === 'dry_run',
-                      'pill-amber': execStateMap.get(task.taskKey)?.status === 'skipped',
+                      'pill-amber': ['skipped', 'pending'].includes(execStateMap.get(task.taskKey)?.status ?? ''),
                       'pill-rose': execStateMap.get(task.taskKey)?.status === 'error',
                     }"
                     :title="
@@ -1355,7 +1360,7 @@ function exportWorkbook(): void {
                         ? '已提交'
                         : execStateMap.get(task.taskKey)?.status === 'skipped'
                           ? '已跳过'
-                          : '失败'
+                          : execStateMap.get(task.taskKey)?.status === 'pending' ? '待核验' : '失败'
                     }}
                   </span>
                   <span v-else-if="doneFileIds.has(task.fileId)" class="qihu-pill pill-green">已记录</span>

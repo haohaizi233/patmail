@@ -4,7 +4,7 @@ import { isRecord } from '../shared/guards'
 type WorkflowRecovery<Progress> = {
   initial: Progress
   canResume(value: unknown): value is Progress
-  verifyPending?(value: unknown): Promise<Progress | undefined>
+  verifyPending?(value: unknown, recordedAt: number | undefined): Progress | undefined | Promise<Progress | undefined>
 }
 
 /** New workflow writes use this entry point so dispatch always follows a durable intent. */
@@ -51,7 +51,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
       const resumed = recovery?.canResume(previous.progress) === true
       if (resumed) progress = previous.progress as Progress
       if (previous.state === 'pending' && !resumed) {
-        const verified = await recovery?.verifyPending?.(previous.progress)
+        const verified = await recovery?.verifyPending?.(previous.progress, typeof previous.at === 'number' ? previous.at : undefined)
         if (verified === undefined) throw new Error('上次工作流写入结果未确认，已拦截重复执行。请先到 EASY 核对。')
         progress = verified
       }
@@ -70,7 +70,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
     }
     await save('pending')
     if (!(await canDispatch())) {
-      await save('not-sent')
+      if (!isRecord(previous) || previous.state !== 'pending') await save('not-sent')
       throw new Error('发送前会话或写开关已变化，工作流没有发送。')
     }
     const result = await dispatch(next => save('pending', next), progress)

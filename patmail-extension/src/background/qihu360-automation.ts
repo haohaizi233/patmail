@@ -1,5 +1,5 @@
 import { QIHU360_IPMS_ORIGIN } from '../api/qihu360-ipms-client'
-import { execute360TaskInTab, type Qihu360ExecRequest, type Qihu360ExecResult } from '../api/qihu360-ipms-executor'
+import { execute360TaskInTab, type Qihu360Execution, type Qihu360ExecRequest, type Qihu360ExecResult } from '../api/qihu360-ipms-executor'
 import type { RecoveryTransport } from '../recovery/client'
 import { isRecord } from '../shared/guards'
 import { QIHU360_AUTOMATION_CHANNEL, type Qihu360ExecuteTaskReply } from '../shared/qihu360-channel'
@@ -8,7 +8,11 @@ import { WorkflowWal } from '../workflow/wal'
 const APP_PATH = '/app.html'
 const VALID_BRANCHES = new Set(['rejection', 'examination', 'acceptance', 'general'])
 
-class Qihu360TransferWal extends WorkflowWal<{ result: Qihu360ExecResult }> {
+type RecoveryPhase = 'preflight' | 'write' | NonNullable<Qihu360Execution['resume']>
+type TransferProgress = { phase: RecoveryPhase; subject: string }
+const LEGACY_SETTLE_MS = 120_000
+
+class Qihu360TransferWal extends WorkflowWal<{ result: Qihu360ExecResult }, TransferProgress> {
   protected completed({ result }: { result: Qihu360ExecResult }): boolean {
     return result.status === 'success'
   }
@@ -19,7 +23,7 @@ export interface Qihu360AutomationHost {
   journal: RecoveryTransport
   getOperatorId(): string
   isWriteSwitchOpen(): boolean
-  executeTask?: (req: Qihu360ExecRequest) => Promise<Qihu360ExecResult>
+  executeTask?: (req: Qihu360ExecRequest, execution?: Qihu360Execution) => Promise<Qihu360ExecResult>
 }
 
 function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
@@ -56,7 +60,7 @@ function isValidExecRequest(value: unknown): value is Qihu360ExecRequest {
 
 export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
   const wal = new Qihu360TransferWal(host.journal)
-  const runTask = host.executeTask ?? ((req: Qihu360ExecRequest) => execute360TaskInTab(req))
+  const runTask = host.executeTask ?? ((req, execution) => execute360TaskInTab(req, undefined, execution))
 
   return async function handleQihu360Automation(
     message: Record<string, unknown>,
@@ -89,19 +93,65 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
       return { ok: false, error: '写开关已关闭，已拦截 360 IPMS 写入。' }
     }
 
-    const operator = host.getOperatorId().trim().toLowerCase() || 'default'
+    const currentOperator = () => host.getOperatorId().trim().toLowerCase() || 'default'
+    const operator = currentOperator()
     const scope = JSON.stringify(['qihu360-transfer', QIHU360_IPMS_ORIGIN, operator, taskBusinessKey])
+    const subject = JSON.stringify([req.branch, req.managerNo, req.targetNoticeType, req.pdfFileName])
+    const mayWrite = () => host.isWriteSwitchOpen() && currentOperator() === operator
+    const attempt: { phase: RecoveryPhase; checkpointedWrite: boolean } = { phase: 'preflight', checkpointedWrite: false }
+
+    const run = () => wal.run(
+      scope, true, 'qihu360-transfer', mayWrite,
+      async (checkpoint, progress) => {
+        const phase = progress?.phase ?? 'preflight'
+        attempt.phase = phase
+        const resume = phase === 'preflight' || phase === 'write' ? undefined : phase
+        return { result: await runTask(req, {
+          resume,
+          async beforeWrite(next) {
+            if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
+            await checkpoint({ phase: next, subject })
+            attempt.phase = next
+            attempt.checkpointedWrite = true
+            if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
+          },
+        }) }
+      },
+      {
+        initial: { phase: 'preflight', subject },
+        canResume: (value): value is TransferProgress => isRecord(value) && value.phase === 'preflight' && value.subject === subject,
+        verifyPending: (value, recordedAt) => {
+          if (req.branch === 'general') {
+            if (value === undefined && recordedAt !== undefined && Date.now() - recordedAt >= LEGACY_SETTLE_MS) {
+              attempt.phase = 'legacy'
+              return { phase: 'legacy', subject }
+            }
+            if (isRecord(value) && value.subject === subject &&
+                (value.phase === 'legacy' || value.phase === 'fields' || value.phase === 'upload' || value.phase === 'uploaded')) {
+              attempt.phase = value.phase
+              return { phase: value.phase, subject }
+            }
+          }
+          attempt.phase = 'write'
+          throw new Error('上次 360 IPMS 写入结果未确认，当前回执不足以自动续跑。')
+        },
+      },
+    )
 
     try {
-      const { result } = await wal.run(
-        scope,
-        true,
-        'qihu360-transfer',
-        () => host.isWriteSwitchOpen(),
-        async () => ({ result: await runTask(req) }),
-      )
+      let { result } = await run()
+      if (result.status === 'error' && attempt.checkpointedWrite && req.branch === 'general' && attempt.phase !== 'write' && mayWrite()) {
+        const original = result
+        const recovered = await run()
+        result = recovered.result.status === 'error'
+          ? { ...recovered.result, steps: [...original.steps, ...recovered.result.steps], message: `${original.message}；IPMS 核验：${recovered.result.message}` }
+          : recovered.result
+      }
       if (result.status === 'success') {
         return { ok: true, result }
+      }
+      if ((result.status === 'error' || result.status === 'skipped') && attempt.phase !== 'preflight') {
+        result = { ...result, status: 'pending' }
       }
       return { ok: false, error: result.message || '360 IPMS 执行未完成', result }
     } catch (error: unknown) {
@@ -110,7 +160,7 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
         ok: false,
         error: msg,
         result: {
-          status: /已完成/.test(msg) ? 'skipped' : 'error',
+          status: /已完成/.test(msg) ? 'skipped' : attempt.phase === 'preflight' ? 'error' : 'pending',
           message: msg,
           steps: [],
         },

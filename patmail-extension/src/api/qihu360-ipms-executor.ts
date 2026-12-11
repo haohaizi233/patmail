@@ -1,5 +1,5 @@
 import { numberToChineseRound, type Qihu360BranchId } from '../workflow/qihu360-transfer'
-import { QIHU360_IPMS_ORIGIN } from './qihu360-ipms-client'
+import { createQihu360Requester } from './qihu360-ipms-transport'
 
 export interface Qihu360ExecRequest {
   branch: Qihu360BranchId
@@ -16,13 +16,19 @@ export interface Qihu360ExecRequest {
 }
 
 export interface Qihu360ExecResult {
-  status: 'success' | 'dry_run' | 'skipped' | 'error'
+  status: 'success' | 'dry_run' | 'skipped' | 'error' | 'pending'
   message: string
   steps: string[]
 }
 
-const REQUEST_TIMEOUT_MS = 25_000
-const RETRY_DELAYS_MS = [600, 1500] as const
+export type Qihu360WritePhase = 'write' | 'fields' | 'upload' | 'uploaded'
+
+export interface Qihu360Execution {
+  resume?: 'legacy' | 'fields' | 'upload' | 'uploaded'
+  beforeWrite(phase: Qihu360WritePhase): Promise<void>
+}
+
+type IpmsRequest = ReturnType<typeof createQihu360Requester>
 
 export function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000
@@ -42,15 +48,6 @@ function mimeTypeForFileName(fileName: string): string {
   if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
   if (lower.endsWith('.zip')) return 'application/zip'
   return 'application/octet-stream'
-}
-
-function base64ToBlob(base64: string, fileName = ''): Blob {
-  const binStr = atob(base64)
-  const bytes = new Uint8Array(binStr.length)
-  for (let i = 0; i < binStr.length; i += 1) {
-    bytes[i] = binStr.charCodeAt(i)
-  }
-  return new Blob([bytes], { type: mimeTypeForFileName(fileName) })
 }
 
 function asText(value: unknown): string {
@@ -85,146 +82,30 @@ function matchesFullManagerNo(name: unknown, managerNo: string): boolean {
   return value === managerNo || value.startsWith(`${managerNo}_`) || value.startsWith(`${managerNo} `)
 }
 
-function isAbortError(err: unknown): boolean {
-  return (err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && err.message === '已停止执行')
-}
-
-function isNonRetryableError(err: unknown): boolean {
-  if (isAbortError(err)) return true
-  const msg = err instanceof Error ? err.message : String(err)
-  return /登录|会话|参数|HTTP 4\d\d|主键|PRIMARY KEY|未找到|校验/.test(msg)
-}
-
-function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise(resolve => setTimeout(resolve, ms))
-  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer)
-      reject(new DOMException('Aborted', 'AbortError'))
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-async function fetchJsonWithRetry(
-  path: string,
-  init: RequestInit,
-  signal?: AbortSignal,
-  retrySafe = true
-): Promise<unknown> {
-  let lastErr: unknown
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
-    if (signal?.aborted) throw new Error('已停止执行')
-    const reqController = new AbortController()
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      reqController.abort()
-    }, REQUEST_TIMEOUT_MS)
-    const onCallerAbort = (): void => reqController.abort()
-    signal?.addEventListener('abort', onCallerAbort, { once: true })
-
-    try {
-      const res = await fetch(`${QIHU360_IPMS_ORIGIN}${path}`, {
-        ...init,
-        credentials: 'include',
-        signal: reqController.signal,
-      })
-      const text = await res.text()
-      if (!res.ok) {
-        throw new Error(`360 IPMS 接口 ${path} 失败 (HTTP ${res.status})`)
-      }
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(text)
-      } catch {
-        throw new Error(`360 IPMS 会话未登录或已过期，请先在 360 浏览器中登录 ${QIHU360_IPMS_ORIGIN}/`)
-      }
-      const rec = asRecord(parsed)
-      if (rec.Error === true) {
-        throw new Error(asText(rec.Msg) || `360 IPMS 接口 ${path} 返回错误`)
-      }
-      return parsed
-    } catch (err) {
-      lastErr = timedOut ? new Error(`360 IPMS 请求超时 (${path})`) : err
-      if (!retrySafe || attempt >= RETRY_DELAYS_MS.length || isNonRetryableError(lastErr)) {
-        throw lastErr
-      }
-      await delayWithAbort(RETRY_DELAYS_MS[attempt], signal)
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onCallerAbort)
-    }
-  }
-  throw lastErr
-}
-
 async function postGetDataList(
+  request: IpmsRequest,
   filters: readonly Record<string, unknown>[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const res = await fetchJsonWithRetry(
-    '/common/getdataList',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: new URLSearchParams({ filters: JSON.stringify(filters) }).toString(),
-    },
-    signal
-  )
-  return asRecord(res)
+  return asRecord(await request('/common/getdataList', new URLSearchParams({ filters: JSON.stringify(filters) }).toString(), signal))
 }
 
-async function postInvoke(
+function postInvoke(
+  request: IpmsRequest,
   funcCode: string,
   parms: readonly unknown[],
   signal?: AbortSignal,
-  retrySafe = false
+  retrySafe = false,
 ): Promise<unknown> {
-  return fetchJsonWithRetry(
-    '/Common/invoke',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: new URLSearchParams({
-        funcCode,
-        parms: JSON.stringify(parms),
-      }).toString(),
-    },
-    signal,
-    retrySafe
-  )
+  return request('/Common/invoke', new URLSearchParams({ funcCode, parms: JSON.stringify(parms) }).toString(), signal, retrySafe)
 }
 
 async function postSaveData(
+  request: IpmsRequest,
   payload: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  const res = await fetchJsonWithRetry(
-    '/Common/SaveData',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: new URLSearchParams({ json: JSON.stringify(payload) }).toString(),
-    },
-    signal,
-    false
-  )
+  const res = await request('/Common/SaveData', new URLSearchParams({ json: JSON.stringify(payload) }).toString(), signal, false)
   const expectedIds = asRecordArray(payload.Data).map(row => asText(row.ID)).filter(Boolean)
   const returnedIds = Array.isArray(res) ? res.map(asText) : []
   const matchedIds = expectedIds.length > 0 && expectedIds.length === returnedIds.length &&
@@ -253,16 +134,16 @@ const FINE_UPLOADER_PARAM_KEYS = [
 ] as const
 
 async function postUploadFile(
+  request: IpmsRequest,
   fields: Record<string, string>,
   pdfBase64: string,
   pdfFileName: string,
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
-  if (!pdfBase64.trim()) {
-    throw new Error('官文文件内容为空（0 字节），已拦截上传')
-  }
-  const blob = base64ToBlob(pdfBase64, pdfFileName)
-  if (blob.size <= 0) {
+  const base64 = pdfBase64.replace(/\s/g, '')
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  const bytes = Math.floor(base64.length * 3 / 4) - padding
+  if (bytes <= 0) {
     throw new Error('官文文件内容为空（0 字节），已拦截上传')
   }
   const uuid =
@@ -276,29 +157,15 @@ async function postUploadFile(
   for (const [k, v] of Object.entries(fields)) {
     mergedParams[k] = v
   }
-  const form = new FormData()
-  for (const [k, v] of Object.entries(mergedParams)) {
-    form.append(k, v)
-  }
-  form.append('qquuid', uuid)
-  form.append('qqfilename', pdfFileName)
-  form.append('qqtotalfilesize', String(blob.size))
-  form.append('qqfile', blob, pdfFileName)
-
-  const res = await fetchJsonWithRetry(
-    '/uploadHandler.ashx?flag=file',
-    {
-      method: 'POST',
-      body: form,
-    },
-    signal,
-    false
-  )
+  const res = await request('/uploadHandler.ashx?flag=file', {
+    fields: [...Object.entries(mergedParams), ['qquuid', uuid], ['qqfilename', pdfFileName], ['qqtotalfilesize', String(bytes)]],
+    file: { name: pdfFileName, base64, mime: mimeTypeForFileName(pdfFileName) },
+  }, signal, false)
   const rec = asRecord(res)
   if (!hasPositiveReceipt(rec) || rec.error) {
     throw new Error(asText(rec.msg) || asText(rec.Msg) || '360 PDF 上传失败')
   }
-  return { ...rec, uploadedBytes: blob.size }
+  return { ...rec, uploadedBytes: bytes }
 }
 
 function getInoutCode(countryCode: string): string {
@@ -339,8 +206,9 @@ function pickActionMatch(
   )
 }
 
-async function fetchPatentMain(managerNo: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+async function fetchPatentMain(request: IpmsRequest, managerNo: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const res = await postGetDataList(
+    request,
     [
       {
         TableName: 'PMPATENTMAIN',
@@ -371,6 +239,7 @@ async function fetchPatentMain(managerNo: string, signal?: AbortSignal): Promise
 }
 
 async function fetchTsActions(
+  request: IpmsRequest,
   appType: string,
   inout: string,
   normalOnly: boolean,
@@ -384,6 +253,7 @@ async function fetchTsActions(
     childFilters.push({ And: true, Not: false, FilterName: 'NORMALFILE', FilterValue: '1', OperateMode: '3', ChildFilters: null })
   }
   const res = await postGetDataList(
+    request,
     [
       {
         TableName: 'TSACTION',
@@ -402,11 +272,13 @@ async function fetchTsActions(
 }
 
 async function executeActionBranch(
+  request: IpmsRequest,
   req: Qihu360ExecRequest,
   patent: Record<string, unknown>,
   expectedSkipToken: string,
   steps: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  execution?: Qihu360Execution,
 ): Promise<Qihu360ExecResult> {
   const statusName = asText(patent.STATUSCODENAME) || asText(patent.STATUSCODE)
   if (req.branch === 'examination' && expectedSkipToken && statusName.includes(expectedSkipToken)) {
@@ -424,6 +296,7 @@ async function executeActionBranch(
   steps.push(`查询 360 案件 ${req.managerNo} (${caseId})`)
 
   const limitRes = await postGetDataList(
+    request,
     [
       {
         TableName: 'TSACTIONLIMIT',
@@ -460,10 +333,10 @@ async function executeActionBranch(
   steps.push(`匹配答复类型: ${workClassName} (${workClassId})`)
 
   const [agentRaw, actionIdRaw, actions, formInitRaw] = await Promise.all([
-    postInvoke('1409:000018IKTOMGI0000A02', [caseId, 'NEWESTOFFICECODE,NEWESTTRANSACTOR,COMPOSETYPE,ATTORNEY,ATTORNEYLINK'], signal, true),
-    postInvoke('010515:000005LUUO5NH0000A00', [], signal),
-    fetchTsActions(appType, inout, false, signal),
-    postInvoke('010515:000005OMRX5WV0000A00', ['000018VCJ3PHS000AA0W', '', '00001BVJYM1WF0000A00', workClassId], signal, true),
+    postInvoke(request, '1409:000018IKTOMGI0000A02', [caseId, 'NEWESTOFFICECODE,NEWESTTRANSACTOR,COMPOSETYPE,ATTORNEY,ATTORNEYLINK'], signal, true),
+    postInvoke(request, '010515:000005LUUO5NH0000A00', [], signal),
+    fetchTsActions(request, appType, inout, false, signal),
+    postInvoke(request, '010515:000005OMRX5WV0000A00', ['000018VCJ3PHS000AA0W', '', '00001BVJYM1WF0000A00', workClassId], signal, true),
   ])
 
   const agentRow = asRecordArray(asRecord(agentRaw).Data)[0] ?? {}
@@ -522,7 +395,9 @@ async function executeActionBranch(
     return { status: 'dry_run', message: '纯接口干跑校验通过（已拉取并装配答复实体，未上传及保存）', steps }
   }
 
+  await execution?.beforeWrite('write')
   const uploadRes = await postUploadFile(
+    request,
     {
       BIZTYPE: 'PATENT',
       MAINID: caseId,
@@ -540,7 +415,7 @@ async function executeActionBranch(
   steps.push(`已上传官文 PDF (${req.pdfFileName})`)
 
   const attachedRes = asRecord(
-    await postInvoke('010515:000005PL6C70I0000A00', ['', caseId, actionId, workClassId, null, 'notRefrence', 0], signal, true)
+    await postInvoke(request, '010515:000005PL6C70I0000A00', ['', caseId, actionId, workClassId, null, 'notRefrence', 0], signal, true)
   )
   const attachedRows = asRecordArray(attachedRes.Data)
   const attachedCount = Number(attachedRes.Count ?? attachedRows.length)
@@ -554,20 +429,23 @@ async function executeActionBranch(
     }
   }
   const fileNamesList = attachedRows.map(r => asText(r.ACTIONNAME)).filter(Boolean).join(',') || req.targetNoticeType
-  const actionTrig = await postInvoke('010515:000005PZ6CZG50000A00', [actionId, appType, countryCode, fileNamesList], signal)
+  const actionTrig = await postInvoke(request, '010515:000005PZ6CZG50000A00', [actionId, appType, countryCode, fileNamesList], signal)
   if (actionTrig && typeof actionTrig === 'object') {
     pdData.ISALREADYTRIGGER = 1
   }
 
-  await postSaveData({ TableName: 'PDACTION', Data: [pdData] }, signal)
+  await execution?.beforeWrite('write')
+  await postSaveData(request, { TableName: 'PDACTION', Data: [pdData] }, signal)
   steps.push(`已保存 PDACTION (${actionId})`)
   return { status: 'success', message: '已通过纯接口提交答复并上传官文', steps }
 }
 
 async function executeAcceptanceBranch(
+  request: IpmsRequest,
   req: Qihu360ExecRequest,
   steps: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  execution?: Qihu360Execution,
 ): Promise<Qihu360ExecResult> {
   if (req.isDesignCase && !req.abstractText.trim()) {
     return {
@@ -578,6 +456,7 @@ async function executeAcceptanceBranch(
   }
 
   const wfRes = await postGetDataList(
+    request,
     [
       {
         TableName: 'WFOINS',
@@ -614,7 +493,7 @@ async function executeAcceptanceBranch(
   steps.push(`定位 0603 待办: ${wfOInsId} (${asText(activeRow.TASKIDNAME)})`)
 
   const wfInfo = asRecord(
-    await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal, true)
+    await postInvoke(request, '010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal, true)
   )
   const formId = asText(wfInfo.formId)
   const dataId = asText(wfInfo.dataId)
@@ -631,8 +510,8 @@ async function executeAcceptanceBranch(
   }
 
   const [formInitRaw, accActions] = await Promise.all([
-    postInvoke('010501:000005OMRX5WV0000A00', [formId, dataId, asText(wfInfo.defaultInterface) || null, null], signal, true),
-    fetchTsActions('1,2,3', '01', false, signal),
+    postInvoke(request, '010501:000005OMRX5WV0000A00', [formId, dataId, asText(wfInfo.defaultInterface) || null, null], signal, true),
+    fetchTsActions(request, '1,2,3', '01', false, signal),
   ])
   const entity = asRecord(asRecordArray(asRecord(asRecord(formInitRaw).data).Data)[0])
   if (!asText(entity.ID)) {
@@ -662,7 +541,9 @@ async function executeAcceptanceBranch(
     return { status: 'dry_run', message: '纯接口干跑校验通过（已拉取 0603 待办并装配受理字段，未上传及提交）', steps }
   }
 
+  await execution?.beforeWrite('write')
   await postUploadFile(
+    request,
     {
       BIZTYPE: 'PATENT',
       MAINID: dataId,
@@ -683,7 +564,8 @@ async function executeAcceptanceBranch(
 
   const dataJson = JSON.stringify({ TableName: 'PMPATENTMAIN', Data: [entity] })
   const cmdData = JSON.stringify({ ApprovalState: 2, ApprovalComments: '', CmdId: cmdId, InputTime: '' })
-  const approveRes = await postInvoke('010501:000005OWWN1ID0000A00', [dataJson, wfOInsId, cmdData, null], signal)
+  await execution?.beforeWrite('write')
+  const approveRes = await postInvoke(request, '010501:000005OWWN1ID0000A00', [dataJson, wfOInsId, cmdData, null], signal)
   let approval = approveRes
   if (typeof approveRes === 'string' && approveRes.trim().startsWith('{')) {
     try {
@@ -700,11 +582,50 @@ async function executeAcceptanceBranch(
   return { status: 'success', message: '已通过纯接口提交受理通知书流程', steps }
 }
 
+async function findGeneralAttachment(
+  request: IpmsRequest,
+  caseId: string, fileTypeId: string, fileName: string, checkTypeCollision: boolean, signal?: AbortSignal,
+): Promise<boolean> {
+  const result = asRecord(await postInvoke(request, '1409:000005PL6C70I0000A00', ['Patent', caseId, '', '', false, '', 0], signal, true))
+  const rows = asRecordArray(result.Data)
+  if (!Array.isArray(result.Data) || result.Count !== rows.length || result.Total !== rows.length) {
+    throw new Error('IPMS 附件列表回执不完整，暂不能核验转文。')
+  }
+  const candidates = rows.filter(row => asText(row.FILENAME).trim() === fileName.trim())
+  if (candidates.length === 0) {
+    if (checkTypeCollision && rows.some(row => asText(row.ACTIONNAME) === fileTypeId)) {
+      throw new Error('IPMS 已有同类型但不同名的附件，旧记录暂不能自动补传。')
+    }
+    return false
+  }
+  if (candidates.length !== 1 || asText(candidates[0].ACTIONNAME) !== fileTypeId ||
+      !asText(candidates[0].ID) || !(Number(candidates[0].FILESIZE) > 0)) {
+    throw new Error('IPMS 存在同名附件，但类型、大小或唯一性无法确认。')
+  }
+  return true
+}
+
+function checkGeneralFields(entity: Record<string, unknown>, fields: Record<string, string>): boolean {
+  let needsSave = false
+  for (const [name, value] of Object.entries(fields)) {
+    if (!value) continue
+    if (!Object.hasOwn(entity, name)) throw new Error(`IPMS 未返回字段 ${name}，暂不能核验。`)
+    const existing = asText(entity[name]).trim()
+    const wanted = value.trim()
+    if (existing === wanted || (/^\d{4}-\d{2}-\d{2}$/.test(wanted) && /^\d{4}-\d{2}-\d{2}[T ]/.test(existing) && existing.slice(0, 10) === wanted)) continue
+    if (existing) throw new Error(`IPMS 字段 ${name} 已有不同值，已暂停恢复。`)
+    needsSave = true
+  }
+  return needsSave
+}
+
 async function executeGeneralBranch(
+  request: IpmsRequest,
   req: Qihu360ExecRequest,
   patent: Record<string, unknown>,
   steps: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  execution?: Qihu360Execution,
 ): Promise<Qihu360ExecResult> {
   const statusName = asText(patent.STATUSCODENAME) || asText(patent.STATUSCODE)
   if (req.targetNoticeType.includes('办理登记手续通知书') && statusName === '授权办登') {
@@ -721,7 +642,7 @@ async function executeGeneralBranch(
   const inout = getInoutCode(countryCode)
   steps.push(`查询 360 案件 ${req.managerNo} (${caseId})`)
 
-  const normalActions = await fetchTsActions(appType, inout, true, signal)
+  const normalActions = await fetchTsActions(request, appType, inout, true, signal)
   const matchedAction = pickActionMatch(normalActions, req.targetNoticeType)
   if (!matchedAction || !asText(matchedAction.ID)) {
     const sample = normalActions.slice(0, 6).map(a => asText(a.ACTIONNAME)).filter(Boolean).join(' / ')
@@ -732,30 +653,41 @@ async function executeGeneralBranch(
   steps.push(`匹配通知书类型: ${fileTypeName} (${fileTypeId})`)
 
   const trigRes = asRecord(
-    await postInvoke('1409:000005PZ6CZG50000A00', ['', appType, countryCode, fileTypeId], signal)
+    await postInvoke(request, '1409:000005PZ6CZG50000A00', ['', appType, countryCode, fileTypeId], signal, true)
   )
   let entityToSave: Record<string, unknown> | null = null
   let runWorkflowId = ''
+  const resume = execution?.resume
+  if (resume && (typeof trigRes.isTrigger !== 'boolean' || (trigRes.isTrigger && !asText(trigRes.triggerList)))) {
+    throw new Error('IPMS 未明确回传通知书采集配置，暂不能核验。')
+  }
 
   if (trigRes.isTrigger && asText(trigRes.triggerList)) {
     const triggerList = asText(trigRes.triggerList)
     const [entityRes, wfIdRaw] = await Promise.all([
-      postInvoke('1409:000005PZG55D30000A01', [caseId, triggerList], signal, true),
-      postInvoke('1409:00001G74242DK0000A00', [triggerList], signal),
+      postInvoke(request, '1409:000005PZG55D30000A01', [caseId, triggerList], signal, true),
+      postInvoke(request, '1409:00001G74242DK0000A00', [triggerList], signal, true),
     ])
-    runWorkflowId = asText(wfIdRaw)
+    runWorkflowId = asText(wfIdRaw).trim()
+    if (resume && wfIdRaw != null && typeof wfIdRaw !== 'string') {
+      throw new Error('IPMS 未明确回传后续流程配置，暂不能核验。')
+    }
     const entity = asRecord(asRecordArray(asRecord(entityRes).Data)[0])
     if (asText(entity.ID)) {
       entity.State = 2
       entity.InputModule = 'PATENT'
       entity.ModifyMemo = `代理机构上传文件：${fileTypeName}`
+      const shouldSave = !resume || (asText(entity.ID) === caseId && checkGeneralFields(entity, req.fieldValues))
+      if (resume && asText(entity.ID) !== caseId) throw new Error('IPMS 返回的采集表单不属于当前案件。')
       for (const [k, v] of Object.entries(req.fieldValues)) {
         if (v) {
           entity[k] = v
           steps.push(`装配 ${k}=${v}`)
         }
       }
-      entityToSave = entity
+      if (shouldSave) entityToSave = entity
+    } else if (resume) {
+      throw new Error('IPMS 未返回当前案件的采集字段，暂不能核验。')
     }
   } else {
     for (const [k, v] of Object.entries(req.fieldValues)) {
@@ -768,29 +700,51 @@ async function executeGeneralBranch(
     return { status: 'dry_run', message: '纯接口干跑校验通过（已匹配类型与采集字段，未上传及保存）', steps }
   }
 
+  let alreadyUploaded = false
+  if (resume) {
+    if (runWorkflowId && resume === 'legacy') {
+      throw new Error('该通知书配置了后续流程，尚无法确认此前的流程启动结果。')
+    }
+    alreadyUploaded = await findGeneralAttachment(request, caseId, fileTypeId, req.pdfFileName, resume === 'legacy', signal)
+    if (!alreadyUploaded && (resume === 'upload' || resume === 'uploaded')) {
+      throw new Error('IPMS 暂未返回该附件，上传结果仍未确认。')
+    }
+    if (entityToSave && resume !== 'legacy') {
+      throw new Error('IPMS 采集字段暂未读到本次保存结果，已暂停恢复。')
+    }
+    if (alreadyUploaded) steps.push('IPMS 已核验同名、同类型附件')
+  }
+
   if (entityToSave) {
-    await postSaveData({ TableName: 'PMPATENTMAIN', Data: [entityToSave] }, signal)
+    await execution?.beforeWrite('fields')
+    await postSaveData(request, { TableName: 'PMPATENTMAIN', Data: [entityToSave] }, signal)
     steps.push('已保存触发采集字段')
   }
 
-  await postUploadFile(
-    {
-      BIZTYPE: 'Patent',
-      MAINID: caseId,
-      ACTIONID: '',
-      LOGICKEY: req.managerNo,
-      FINSID: '',
-      MEMO: `代理机构上传文件：${fileTypeName}`,
-      fType: fileTypeId,
-    },
-    req.pdfBase64,
-    req.pdfFileName,
-    signal
-  )
-  steps.push(`已上传普通通知书 PDF (${req.pdfFileName})`)
+  if (!alreadyUploaded) {
+    await execution?.beforeWrite('upload')
+    await postUploadFile(
+      request,
+      {
+        BIZTYPE: 'Patent',
+        MAINID: caseId,
+        ACTIONID: '',
+        LOGICKEY: req.managerNo,
+        FINSID: '',
+        MEMO: `代理机构上传文件：${fileTypeName}`,
+        fType: fileTypeId,
+      },
+      req.pdfBase64,
+      req.pdfFileName,
+      signal
+    )
+    steps.push(`已上传普通通知书 PDF (${req.pdfFileName})`)
+    await execution?.beforeWrite('uploaded')
+  }
 
   if (runWorkflowId) {
-    const wfStartRes = await postInvoke('1409:000005J8ZUHRY0000A27', [runWorkflowId, caseId, null, '', null, null], signal)
+    await execution?.beforeWrite('write')
+    const wfStartRes = await postInvoke(request, '1409:000005J8ZUHRY0000A27', [runWorkflowId, caseId, null, '', null, null], signal)
     if (!hasPositiveReceipt(wfStartRes)) {
       throw new Error(`启动后续流程回执不明确，保持待核验状态 (${runWorkflowId})`)
     }
@@ -798,20 +752,20 @@ async function executeGeneralBranch(
   }
 
   const transactor = asText(patent.TRANSACTOR)
-  if (transactor) {
+  if (transactor && !alreadyUploaded) {
     try {
       const mailMsg = `${fileTypeName}：${req.pdfFileName}`
       const mailAdd = Object.entries(req.fieldValues)
         .filter(([, v]) => Boolean(v))
         .map(([k, v]) => `${k}：${v}`)
         .join('，')
-      await postInvoke('1409:00001AQRY3FFI0000A00', [mailMsg, mailAdd, transactor, caseId], signal)
+      await postInvoke(request, '1409:00001AQRY3FFI0000A00', [mailMsg, mailAdd, transactor, caseId], signal)
       steps.push('已通知经办人')
     } catch {
       steps.push('经办人邮件通知跳过（不影响上传结果）')
     }
   }
-  return { status: 'success', message: '已通过纯接口上传普通通知书并保存', steps }
+  return { status: 'success', message: alreadyUploaded ? '已核验 IPMS 普通通知书及采集结果' : '已通过纯接口上传普通通知书并保存', steps }
 }
 
 /**
@@ -820,9 +774,11 @@ async function executeGeneralBranch(
  */
 export async function execute360TaskInTab(
   req: Qihu360ExecRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  execution?: Qihu360Execution,
 ): Promise<Qihu360ExecResult> {
   const steps: string[] = []
+  const request = createQihu360Requester(() => steps.push('IPMS 后台连接中断，已切换到原站标签页会话'))
   const expectedSkipToken =
     req.branch === 'examination' && req.reviewRound !== null && req.reviewRound >= 2
       ? `${numberToChineseRound(req.reviewRound)}通答复`
@@ -830,13 +786,13 @@ export async function execute360TaskInTab(
 
   try {
     if (req.branch === 'acceptance') {
-      return await executeAcceptanceBranch(req, steps, signal)
+      return await executeAcceptanceBranch(request, req, steps, signal, execution)
     }
-    const patent = await fetchPatentMain(req.managerNo, signal)
+    const patent = await fetchPatentMain(request, req.managerNo, signal)
     if (req.branch === 'rejection' || req.branch === 'examination') {
-      return await executeActionBranch(req, patent, expectedSkipToken, steps, signal)
+      return await executeActionBranch(request, req, patent, expectedSkipToken, steps, signal, execution)
     }
-    return await executeGeneralBranch(req, patent, steps, signal)
+    return await executeGeneralBranch(request, req, patent, steps, signal, execution)
   } catch (err) {
     return {
       status: 'error',

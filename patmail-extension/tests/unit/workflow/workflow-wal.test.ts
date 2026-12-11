@@ -86,6 +86,27 @@ describe('workflow WAL', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps an existing pending receipt when the session changes during recovery', async () => {
+    const journal = ledger()
+    const send = vi.fn(() => Promise.resolve(false))
+    await new TestWorkflow(journal).run('fee', true, 'submit', () => true, send)
+
+    class RecoverableWorkflow extends WorkflowWal<boolean, string> {
+      protected completed(result: boolean): boolean { return result }
+    }
+    const recovery = {
+      initial: 'preflight',
+      canResume: (value: unknown): value is string => typeof value === 'string',
+      verifyPending: () => Promise.resolve('previous upload'),
+    }
+    await expect(new RecoverableWorkflow(journal).run('fee', true, 'submit', () => false, send, recovery)).rejects.toThrow('会话')
+    expect(await journal({ op: 'get', slot: 'workflow-write', scope: 'fee' })).toMatchObject({
+      payload: { state: 'pending', progress: 'previous upload' },
+    })
+    await expect(new TestWorkflow(journal).run('fee', true, 'submit', () => true, send)).rejects.toThrow('未确认')
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it('blocks a concurrent or restarted run with an unconfirmed receipt', async () => {
     const journal = ledger()
     const send = vi.fn(() => Promise.resolve(false))
