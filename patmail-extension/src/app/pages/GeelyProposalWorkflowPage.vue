@@ -12,14 +12,21 @@ import {
   type GeelyExmailFetchItem,
   type GeelyExmailTabInfo,
   type GeelyProposalExecutionReceipt,
+  type GeelyProposalSubmitPayload,
   type GeelyUploadFilePayload,
+  type GeelyWalHistoryItem,
 } from '../../shared/geely-proposal-channel'
 import {
   executeGeelyProposal,
   fetchGeelyExmailMails,
   listGeelyExmailDomesticBatch,
   listGeelyExmailTabs,
+  listGeelyWalHistory,
+  openGeelyEasyProposal,
   readGeelyExmailBodies,
+  resumeGeelyProposal,
+  syncGeelyWalStates,
+  verifyGeelyProposal,
 } from '../services/geely-automation-client'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
@@ -47,6 +54,12 @@ import {
   type GeelyDeskSnapshot,
   type GeelyScanCursor,
 } from '../../workflow/geely-proposal-recovery'
+import {
+  abortableSleep,
+  createStatusCircuitBreaker,
+  reconcileItemStatus,
+  runWithStatusBackoff,
+} from '../../workflow/geely-status-resilience'
 
 const props = withDefaults(
   defineProps<{
@@ -227,6 +240,7 @@ async function fetchMailsFromExmail(): Promise<void> {
     if (failedCases.length) parts.push(`未抓取：${failedCases.join('、')}`)
     if (invalid.length) parts.push(`忽略格式不符文号：${invalid.join('、')}`)
     statusMessage.value = parts.join('；')
+    await syncWalReceipts()
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -421,6 +435,7 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
     }
 
     if (items.value.length > 0) {
+      await syncWalReceipts()
       statusMessage.value =
         `已扫描 ${scannedEmails} 封邮件：提取国内待立案 ${items.value.length} 件，` +
         `已过滤涉外/衍生案 ${skippedForeign} 件。`
@@ -442,10 +457,79 @@ async function scanDomesticMailsFromExmail(resume = false): Promise<void> {
   }
 }
 
+function isFinalizedReceiptStatus(status: GeelyProposalExecutionReceipt['status'] | undefined): boolean {
+  return status === 'created' || status === 'already_submitted' || status === 'pending_verification'
+}
+
+async function syncWalReceipts(): Promise<void> {
+  if (!isConnected.value || items.value.length === 0) return
+  const caseNumbers = Array.from(
+    new Set(
+      items.value
+        .filter(item => !item.skip && /^JL\d{6}$/i.test(item.caseNumber.trim()))
+        .map(item => item.caseNumber.trim().toUpperCase())
+    )
+  )
+  if (!caseNumbers.length) return
+  try {
+    const res = await runWithStatusBackoff(() => syncGeelyWalStates(caseNumbers), {
+      maxRetries: 1,
+      scheduleMs: [400],
+    })
+    if (!res?.ok) return
+    const byCase = res.receipts
+    if (!byCase || Object.keys(byCase).length === 0) return
+
+    const nextReceipts = { ...receipts.value }
+    const nextSelected = new Set(selectedIds.value)
+    let changed = false
+
+    for (const item of items.value) {
+      const key = item.caseNumber.trim().toUpperCase()
+      const walReceipt = byCase[key]
+      if (!walReceipt) continue
+      const existing = nextReceipts[item.id]
+      if (
+        !existing ||
+        (existing.status !== walReceipt.status && existing.status !== 'created') ||
+        (walReceipt.caseVolume && !existing.caseVolume) ||
+        (walReceipt.easyOrigin && !existing.easyOrigin)
+      ) {
+        nextReceipts[item.id] = {
+          ...walReceipt,
+          steps: existing?.steps?.length ? existing.steps : walReceipt.steps,
+          caseVolume: walReceipt.caseVolume || existing?.caseVolume,
+          applyCaseId: walReceipt.applyCaseId || existing?.applyCaseId,
+          applyId: walReceipt.applyId || existing?.applyId,
+          easyOrigin: walReceipt.easyOrigin || existing?.easyOrigin,
+        }
+        changed = true
+      }
+      const reconciled = reconcileItemStatus({ item, walReceipt })
+      if (item.checkStatus !== reconciled.checkStatus || item.checkMessage !== reconciled.checkMessage) {
+        item.checkStatus = reconciled.checkStatus
+        item.checkMessage = reconciled.checkMessage
+        item.existingCount = reconciled.existingCount
+        changed = true
+      }
+      if (isFinalizedReceiptStatus(walReceipt.status)) {
+        if (nextSelected.delete(item.id)) changed = true
+      }
+    }
+
+    if (changed) {
+      receipts.value = nextReceipts
+      selectedIds.value = nextSelected
+    }
+  } catch {
+    // Passive WAL sync should never break UI operations
+  }
+}
+
 function syncDefaultSelection(): void {
   const next = new Set<string>()
   for (const item of items.value) {
-    if (!item.skip && item.checkStatus !== 'exists') {
+    if (!item.skip && item.checkStatus !== 'exists' && !isFinalizedReceiptStatus(receipts.value[item.id]?.status)) {
       next.add(item.id)
     }
   }
@@ -530,6 +614,7 @@ async function restoreDeskSnapshot(): Promise<boolean> {
         : `已从本地 WAL 恢复 ${snapshot.items.length} 条记录`
     }
     deskRestoredScope = scope
+    await syncWalReceipts()
     return true
   } catch {
     return false
@@ -546,6 +631,11 @@ watch(currentAccount, next => {
     !runningCreate.value
   ) {
     void restoreDeskSnapshot()
+  } else if (next && items.value.length > 0) {
+    void syncWalReceipts()
+  }
+  if (next && showHistoryPanel.value) {
+    void loadWalHistory()
   }
 })
 
@@ -569,6 +659,7 @@ watch(rawMailText, text => {
   if (suppressRawWatch) return
   items.value = parseGeelyMailBatch(text)
   syncDefaultSelection()
+  void syncWalReceipts()
 })
 
 let exmailRefreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -845,65 +936,135 @@ async function runPreflightCheck(): Promise<void> {
   totalCount.value = targets.length
 
   try {
+    await syncWalReceipts()
     const resolved = await loadLargeDictionaries()
     if (disposed || token !== runToken || controller.signal.aborted) return
     dictInfo.value = resolved
 
+    const breaker = createStatusCircuitBreaker({ maxConsecutiveFailures: 3 })
     const pool = new PermitPool(CONCURRENCY)
+    let degradedCount = 0
+
     await Promise.all(targets.map(async target => {
+      const existingReceipt = receipts.value[target.id]
+      if (existingReceipt?.status === 'created') {
+        const reconciled = reconcileItemStatus({ item: target, walReceipt: existingReceipt })
+        target.checkStatus = reconciled.checkStatus
+        target.checkMessage = reconciled.checkMessage
+        target.existingCount = reconciled.existingCount
+        if (!disposed && token === runToken) doneCount.value += 1
+        return
+      }
+
+      if (breaker.isTripped() || controller.signal.aborted) {
+        const reconciled = reconcileItemStatus({
+          item: target,
+          walReceipt: existingReceipt,
+          liveProbe: { ok: false, error: breaker.getReason() || '状态检测已停止' },
+        })
+        target.checkStatus = reconciled.checkStatus
+        target.checkMessage = reconciled.checkMessage
+        target.existingCount = reconciled.existingCount
+        if (reconciled.degraded) degradedCount += 1
+        if (!disposed && token === runToken) doneCount.value += 1
+        return
+      }
+
       target.checkStatus = 'checking'
       target.checkMessage = '查重中...'
       try {
-        const res = await pool.run(() => bridge.request({
-          type: MessageType.SearchFiles,
-          payload: {
-            query: {
-              resolvedFields: {
-                case_type: resolved.patentCaseTypeId,
-                case_volume_customer: target.caseNumber
+        const pacingDelay = breaker.nextDelayMs()
+        if (pacingDelay > 0) {
+          await abortableSleep(pacingDelay, controller.signal)
+        }
+        const total = await pool.run(
+          () =>
+            runWithStatusBackoff(
+              async () => {
+                const res = await bridge.request({
+                  type: MessageType.SearchFiles,
+                  payload: {
+                    query: {
+                      resolvedFields: {
+                        case_type: resolved.patentCaseTypeId,
+                        case_volume_customer: target.caseNumber
+                      },
+                      pageIndex: 1,
+                      pageSize: 10
+                    },
+                    timeoutMs: 60_000,
+                    batch: true
+                  }
+                }, controller.signal)
+                if (res.type === MessageType.Error) {
+                  throw new Error(res.payload.message)
+                }
+                if (res.type !== MessageType.SearchFilesResult || !res.payload.ok) {
+                  const errMsg = res.type === MessageType.SearchFilesResult && !res.payload.ok
+                    ? res.payload.error.message
+                    : '查重响应异常'
+                  throw new Error(errMsg)
+                }
+                return res.payload.data.total
               },
-              pageIndex: 1,
-              pageSize: 10
-            },
-            timeoutMs: 60_000,
-            batch: true
-          }
-        }, controller.signal), controller.signal)
+              {
+                maxRetries: 2,
+                scheduleMs: [600, 1500],
+                signal: controller.signal,
+              }
+            ),
+          controller.signal
+        )
 
         if (disposed || token !== runToken || controller.signal.aborted) return
-        if (res.type === MessageType.Error) {
-          target.checkStatus = 'error'
-          target.checkMessage = res.payload.message
-        } else if (res.type === MessageType.SearchFilesResult && res.payload.ok) {
-          const total = res.payload.data.total
-          target.existingCount = total
-          if (total > 0) {
-            target.checkStatus = 'exists'
-            target.checkMessage = `已存在 ${total} 条文件`
-          } else {
-            target.checkStatus = 'available'
-            target.checkMessage = '未建案，可新建'
-          }
-        } else {
-          target.checkStatus = 'error'
-          target.checkMessage = res.type === MessageType.SearchFilesResult && !res.payload.ok
-            ? res.payload.error.message
-            : '查重响应异常'
-        }
+        breaker.recordSuccess()
+        const reconciled = reconcileItemStatus({
+          item: target,
+          walReceipt: receipts.value[target.id],
+          liveProbe: { ok: true, total },
+        })
+        target.checkStatus = reconciled.checkStatus
+        target.checkMessage = reconciled.checkMessage
+        target.existingCount = reconciled.existingCount
       } catch (err) {
-        if (disposed || token !== runToken || controller.signal.aborted) return
-        target.checkStatus = 'error'
-        target.checkMessage = err instanceof Error ? err.message : String(err)
+        if (disposed || token !== runToken) return
+        const msg = breaker.isTripped()
+          ? breaker.getReason()
+          : err instanceof Error
+            ? err.message
+            : String(err)
+        if (!controller.signal.aborted) {
+          breaker.recordFailure(err)
+          if (breaker.isTripped()) {
+            controller.abort()
+          }
+        }
+        const reconciled = reconcileItemStatus({
+          item: target,
+          walReceipt: receipts.value[target.id],
+          liveProbe: { ok: false, error: msg },
+        })
+        target.checkStatus = reconciled.checkStatus
+        target.checkMessage = reconciled.checkMessage
+        target.existingCount = reconciled.existingCount
+        if (reconciled.degraded) degradedCount += 1
       } finally {
         if (!disposed && token === runToken) doneCount.value += 1
       }
     }))
 
     if (!disposed && token === runToken) {
+      await syncWalReceipts()
       const existsCount = items.value.filter(i => i.checkStatus === 'exists').length
       const availCount = items.value.filter(i => i.checkStatus === 'available').length
       syncDefaultSelection()
-      statusMessage.value = `字典预检与查重完成：可新建 ${availCount} 件，库中已存在 ${existsCount} 件。`
+      if (breaker.isTripped()) {
+        errorMessage.value = `${breaker.getReason()}（已完成可用 ${availCount} 件，已存在 ${existsCount} 件，降级 ${degradedCount} 件）`
+      } else {
+        statusMessage.value = degradedCount > 0
+          ? `字典预检与查重完成：可新建 ${availCount} 件，库中已存在 ${existsCount} 件，检测降级 ${degradedCount} 件。`
+          : `字典预检与查重完成：可新建 ${availCount} 件，库中已存在 ${existsCount} 件。`
+      }
     }
   } catch (err) {
     if (!disposed && token === runToken) {
@@ -999,8 +1160,402 @@ function downloadDisclosureExcel(): void {
 }
 
 const selectedTargets = computed(() =>
-  items.value.filter(item => selectedIds.value.has(item.id) && !item.skip && Boolean(item.caseNumber) && Boolean(item.patentName))
+  items.value.filter(
+    item =>
+      selectedIds.value.has(item.id) &&
+      !item.skip &&
+      Boolean(item.caseNumber) &&
+      Boolean(item.patentName) &&
+      !isFinalizedReceiptStatus(receipts.value[item.id]?.status)
+  )
 )
+
+const verifyingItemId = ref<string | null>(null)
+const batchVerifying = ref(false)
+const pendingVerificationItems = computed(() =>
+  items.value.filter(item => receipts.value[item.id]?.status === 'pending_verification')
+)
+
+const receiptDetail = ref<{
+  caseNumber: string
+  item?: GeelyProposalItem
+  receipt: GeelyProposalExecutionReceipt
+} | null>(null)
+const refreshingDetail = ref(false)
+const copiedApplyId = ref(false)
+
+const showHistoryPanel = ref(false)
+const loadingHistory = ref(false)
+const historyItems = ref<GeelyWalHistoryItem[]>([])
+const historyFilter = ref<'all' | 'created' | 'pending_verification'>('all')
+const historyKeyword = ref('')
+const historyError = ref('')
+
+async function openEasyProposal(applyId?: string, title?: string): Promise<void> {
+  const cleanApplyId = (applyId || '').trim()
+  if (!cleanApplyId) return
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  errorMessage.value = ''
+  try {
+    const res = await openGeelyEasyProposal({
+      applyId: cleanApplyId,
+      title,
+      caseTypeId: dictInfo.value?.patentCaseTypeId,
+    })
+    if (!res.ok) {
+      errorMessage.value = res.error || '打开 EASY 提案页失败。'
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function syntheticSubmitPayload(caseNumber: string): GeelyProposalSubmitPayload {
+  return {
+    caseNumber,
+    patentName: caseNumber,
+    patentType: '发明',
+    applyTypeId: '',
+    engineer: { name: '', phone: '', email: '' },
+    technical: { name: '', phone: '', email: '' },
+    inventorNames: [],
+    applicantName: '浙江吉利控股集团有限公司',
+    resolvedAgent: '',
+    procMode: { allocate: false, procName: '不分配' },
+    dueDate: '',
+    remark: '',
+  }
+}
+
+function formatReceiptTime(iso?: string): string {
+  if (!iso) return '—'
+  const ms = Date.parse(iso)
+  if (Number.isNaN(ms)) return iso
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}
+
+function openReceiptDetail(item: GeelyProposalItem | undefined, receipt: GeelyProposalExecutionReceipt): void {
+  copiedApplyId.value = false
+  receiptDetail.value = {
+    caseNumber: receipt.caseNumber || item?.caseNumber || '',
+    item,
+    receipt,
+  }
+}
+
+async function copyApplyId(applyId?: string): Promise<void> {
+  if (!applyId) return
+  try {
+    await navigator.clipboard.writeText(applyId)
+    copiedApplyId.value = true
+    setTimeout(() => {
+      copiedApplyId.value = false
+    }, 1500)
+  } catch {
+    // ignore clipboard errors
+  }
+}
+
+async function refreshReceiptDetail(): Promise<void> {
+  const detail = receiptDetail.value
+  if (!detail || refreshingDetail.value) return
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  refreshingDetail.value = true
+  errorMessage.value = ''
+  try {
+    const payload = detail.item
+      ? toGeelySubmitPayload(detail.item, dictInfo.value)
+      : syntheticSubmitPayload(detail.caseNumber)
+    const res = await runWithStatusBackoff(
+      () =>
+        verifyGeelyProposal({
+          item: payload,
+          applyId: detail.receipt.applyId,
+          expectUpload: true,
+        }),
+      { maxRetries: 2, scheduleMs: [600, 1500] }
+    )
+    if (res.receipt) {
+      receiptDetail.value = { ...detail, receipt: res.receipt }
+      const matchedItem =
+        detail.item ??
+        items.value.find(i => i.caseNumber.trim().toUpperCase() === detail.caseNumber.trim().toUpperCase())
+      if (matchedItem) {
+        receipts.value = { ...receipts.value, [matchedItem.id]: res.receipt }
+        const reconciled = reconcileItemStatus({ item: matchedItem, walReceipt: res.receipt })
+        matchedItem.checkStatus = reconciled.checkStatus
+        matchedItem.checkMessage = reconciled.checkMessage
+        matchedItem.existingCount = reconciled.existingCount
+        if (isFinalizedReceiptStatus(res.receipt.status)) {
+          const nextSel = new Set(selectedIds.value)
+          nextSel.delete(matchedItem.id)
+          selectedIds.value = nextSel
+        } else {
+          syncDefaultSelection()
+        }
+        await persistDeskSnapshot()
+      }
+      if (showHistoryPanel.value) {
+        void loadWalHistory()
+      }
+    }
+    if (!res.ok && !res.receipt) {
+      errorMessage.value = res.error || '刷新服务端回执失败。'
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    refreshingDetail.value = false
+  }
+}
+
+const filteredHistoryItems = computed(() => {
+  const kw = historyKeyword.value.trim().toLowerCase()
+  return historyItems.value.filter(entry => {
+    if (historyFilter.value !== 'all' && entry.status !== historyFilter.value) return false
+    if (!kw) return true
+    return (
+      entry.caseNumber.toLowerCase().includes(kw) ||
+      (entry.caseVolume ?? '').toLowerCase().includes(kw) ||
+      (entry.applyId ?? '').toLowerCase().includes(kw)
+    )
+  })
+})
+
+async function loadWalHistory(): Promise<void> {
+  if (loadingHistory.value) return
+  if (!isConnected.value) {
+    historyItems.value = []
+    historyError.value = '请先连接已登录的 EASY 账号后再查看建案历史。'
+    return
+  }
+  loadingHistory.value = true
+  historyError.value = ''
+  try {
+    const res = await runWithStatusBackoff(() => listGeelyWalHistory(), {
+      maxRetries: 1,
+      scheduleMs: [400],
+    })
+    if (!res?.ok) {
+      historyError.value = res?.error || '读取建案历史失败。'
+      return
+    }
+    historyItems.value = res.items
+  } catch (err) {
+    historyError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    loadingHistory.value = false
+  }
+}
+
+function toggleHistoryPanel(): void {
+  showHistoryPanel.value = !showHistoryPanel.value
+  if (showHistoryPanel.value) {
+    void loadWalHistory()
+  }
+}
+
+function openHistoryReceiptDetail(entry: GeelyWalHistoryItem): void {
+  const matchedItem = items.value.find(
+    i => i.caseNumber.trim().toUpperCase() === entry.caseNumber.trim().toUpperCase()
+  )
+  const existing = matchedItem ? receipts.value[matchedItem.id] : undefined
+  const receipt: GeelyProposalExecutionReceipt = existing ?? {
+    caseNumber: entry.caseNumber,
+    status: entry.status,
+    steps: entry.lastStep
+      ? [{ name: entry.lastStep, ok: entry.status === 'created', detail: entry.caseVolume || entry.applyId }]
+      : [],
+    finishedAt: entry.updatedAt,
+    applyId: entry.applyId,
+    applyCaseId: entry.applyCaseId,
+    caseVolume: entry.caseVolume,
+    easyOrigin: entry.easyOrigin,
+    writeStarted: true,
+    retryable: false,
+    canResume: entry.status === 'pending_verification',
+  }
+  openReceiptDetail(matchedItem, receipt)
+}
+
+function formatReceiptTooltip(receipt: GeelyProposalExecutionReceipt): string {
+  const parts: string[] = []
+  if (receipt.applyId) parts.push(`apply_id=${receipt.applyId}`)
+  if (receipt.caseVolume) parts.push(`案卷号=${receipt.caseVolume}`)
+  if (receipt.missingSteps?.length) parts.push(`待补步骤=${receipt.missingSteps.join('、')}`)
+  if (receipt.failedStep) parts.push(`失败步骤=${receipt.failedStep}`)
+  const stepSummary = receipt.steps.map(s => `${s.name}:${s.ok ? '成功' : '失败'}`).join(' | ')
+  if (stepSummary) parts.push(stepSummary)
+  if (receipt.error) parts.push(receipt.error)
+  return parts.join('\n')
+}
+
+async function verifyPendingItem(item: GeelyProposalItem): Promise<void> {
+  if (verifyingItemId.value || runningCreate.value || batchVerifying.value) return
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  errorMessage.value = ''
+  statusMessage.value = ''
+  verifyingItemId.value = item.id
+  try {
+    const prevReceipt = receipts.value[item.id]
+    const res = await verifyGeelyProposal({
+      item: toGeelySubmitPayload(item, dictInfo.value),
+      applyId: prevReceipt?.applyId,
+      expectUpload: true,
+    })
+    if (res.receipt) {
+      receipts.value = { ...receipts.value, [item.id]: res.receipt }
+      if (isFinalizedReceiptStatus(res.receipt.status)) {
+        const nextSel = new Set(selectedIds.value)
+        nextSel.delete(item.id)
+        selectedIds.value = nextSel
+      } else {
+        syncDefaultSelection()
+      }
+    }
+    if (res.ok && res.receipt?.status === 'created') {
+      statusMessage.value = `${item.caseNumber} 回执核验通过：已确认在 EASY 建案成功${res.receipt.caseVolume ? `（${res.receipt.caseVolume}）` : ''}。`
+    } else {
+      errorMessage.value = (!res.ok ? res.error : '') || res.receipt?.error || '核验未通过'
+    }
+    await persistDeskSnapshot()
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    verifyingItemId.value = null
+  }
+}
+
+async function verifyAllPendingItems(): Promise<void> {
+  const targets = pendingVerificationItems.value
+  if (!targets.length || batchVerifying.value || runningCreate.value) return
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  errorMessage.value = ''
+  statusMessage.value = ''
+  batchVerifying.value = true
+  let confirmedCount = 0
+  let partialCount = 0
+  let unlockedCount = 0
+  const breaker = createStatusCircuitBreaker({ maxConsecutiveFailures: 3 })
+  try {
+    for (const item of targets) {
+      if (disposed || breaker.isTripped()) break
+      const pacingDelay = breaker.nextDelayMs()
+      if (pacingDelay > 0) {
+        await abortableSleep(pacingDelay)
+      }
+      const prevReceipt = receipts.value[item.id]
+      try {
+        const res = await runWithStatusBackoff(
+          async () => {
+            const reply = await verifyGeelyProposal({
+              item: toGeelySubmitPayload(item, dictInfo.value),
+              applyId: prevReceipt?.applyId,
+              expectUpload: true,
+            })
+            if (!reply.ok && !reply.receipt) {
+              throw new Error(reply.error || 'EASY 核验请求失败')
+            }
+            return reply
+          },
+          { maxRetries: 2, scheduleMs: [600, 1500] }
+        )
+        breaker.recordSuccess()
+        if (res.receipt) {
+          receipts.value = { ...receipts.value, [item.id]: res.receipt }
+          const reconciled = reconcileItemStatus({ item, walReceipt: res.receipt })
+          item.checkStatus = reconciled.checkStatus
+          item.checkMessage = reconciled.checkMessage
+          item.existingCount = reconciled.existingCount
+          if (res.receipt.status === 'created') confirmedCount += 1
+          else if (res.receipt.status === 'pending_verification') partialCount += 1
+          else if (res.receipt.status === 'failed') unlockedCount += 1
+        }
+        await persistDeskSnapshot()
+      } catch (err) {
+        breaker.recordFailure(err)
+        if (breaker.isTripped()) break
+      }
+    }
+    syncDefaultSelection()
+    if (breaker.isTripped()) {
+      errorMessage.value = `${breaker.getReason()}（已核验：确认成功 ${confirmedCount} 件，待续传 ${partialCount} 件，解除锁定 ${unlockedCount} 件）`
+    } else {
+      statusMessage.value = `待核验批量核对完成：确认成功 ${confirmedCount} 件，待断点续传 ${partialCount} 件，已解除锁定 ${unlockedCount} 件。`
+    }
+    await persistDeskSnapshot()
+    if (showHistoryPanel.value) {
+      void loadWalHistory()
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    batchVerifying.value = false
+  }
+}
+
+async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
+  if (verifyingItemId.value || runningCreate.value || batchVerifying.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先在系统设置打开「写开关」后再执行断点续传。'
+    return
+  }
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  const prevReceipt = receipts.value[item.id]
+  const uploadPayload = buildGeelyDisclosureUploadPayload([item])
+  const confirmed = await confirmDialog({
+    title: `确认对 ${item.caseNumber} 执行断点续传？`,
+    message: [
+      `目标站点：${connectedText.value}`,
+      `已有 apply_id：${prevReceipt?.applyId || '自动从 WAL 读取'}`,
+      prevReceipt?.missingSteps?.length ? `待补全步骤：${prevReceipt.missingSteps.join('、')}` : '将先核验 EASY 已有进度，仅补全缺失步骤，不重复建案。',
+    ].join('\n'),
+    confirmLabel: '开始断点续传',
+  })
+  if (!confirmed) return
+
+  verifyingItemId.value = item.id
+  try {
+    const res = await resumeGeelyProposal({
+      item: toGeelySubmitPayload(item, dictInfo.value),
+      applyId: prevReceipt?.applyId,
+      uploadFile: uploadPayload,
+    })
+    if (res.receipt) {
+      receipts.value = { ...receipts.value, [item.id]: res.receipt }
+    }
+    if (res.ok && res.receipt?.status === 'created') {
+      const nextSel = new Set(selectedIds.value)
+      nextSel.delete(item.id)
+      selectedIds.value = nextSel
+      statusMessage.value = `${item.caseNumber} 断点续传完成：已在 EASY 确认建案成功${res.receipt.caseVolume ? `（${res.receipt.caseVolume}）` : ''}。`
+    } else {
+      errorMessage.value = (!res.ok ? res.error : '') || res.receipt?.error || '断点续传未完成'
+    }
+    await persistDeskSnapshot()
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    verifyingItemId.value = null
+  }
+}
 
 async function runBatchCreateProposals(): Promise<void> {
   if (runningCreate.value || runningPreflight.value) return
@@ -1041,10 +1596,13 @@ async function runBatchCreateProposals(): Promise<void> {
 
   let success = 0
   let failed = 0
+  let consecutiveFailures = 0
+  let circuitBreakReason = ''
   try {
     for (const item of targets) {
       if (disposed || createStopRequested) break
       const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
+      let itemError = ''
       try {
         const res = await executeGeelyProposal({
           item: submitPayload,
@@ -1052,15 +1610,25 @@ async function runBatchCreateProposals(): Promise<void> {
         })
         if (res.receipt) {
           receipts.value = { ...receipts.value, [item.id]: res.receipt }
+          if (isFinalizedReceiptStatus(res.receipt.status)) {
+            const nextSel = new Set(selectedIds.value)
+            nextSel.delete(item.id)
+            selectedIds.value = nextSel
+          }
         }
         if (res.ok && res.receipt?.status === 'created') {
           success += 1
+          consecutiveFailures = 0
         } else {
           failed += 1
+          consecutiveFailures += 1
+          itemError = (!res.ok ? res.error : '') || res.receipt?.error || ''
         }
       } catch (err) {
         failed += 1
+        consecutiveFailures += 1
         const msg = err instanceof Error ? err.message : String(err)
+        itemError = msg
         receipts.value = {
           ...receipts.value,
           [item.id]: {
@@ -1069,17 +1637,33 @@ async function runBatchCreateProposals(): Promise<void> {
             steps: [],
             finishedAt: new Date().toISOString(),
             error: msg,
+            retryable: true,
           },
         }
       }
       createDoneCount.value += 1
-      if (createDoneCount.value % 5 === 0) {
-        await persistDeskSnapshot()
+      await persistDeskSnapshot()
+
+      if (/登录态已失效|未连接/.test(itemError)) {
+        circuitBreakReason = '检测到 EASY 登录态失效或断开连接，已熔断停止后续建案。'
+        break
+      }
+      if (/写开关已关闭/.test(itemError)) {
+        circuitBreakReason = '检测到写开关已关闭，已熔断停止后续建案。'
+        break
+      }
+      if (consecutiveFailures >= 3) {
+        circuitBreakReason = '连续 3 件建案失败，已触发保护性熔断停止后续建案，请核对回执与 EASY 状态。'
+        break
       }
     }
-    statusMessage.value = createStopRequested
-      ? `已停止建案：成功 ${success} 件，失败 ${failed} 件。`
-      : `吉利自动建案结束：成功 ${success} 件，失败 ${failed} 件。`
+    if (circuitBreakReason) {
+      errorMessage.value = `${circuitBreakReason}（已完成：成功 ${success} 件，失败 ${failed} 件）`
+    } else {
+      statusMessage.value = createStopRequested
+        ? `已停止建案：成功 ${success} 件，失败 ${failed} 件。`
+        : `吉利自动建案结束：成功 ${success} 件，失败 ${failed} 件。`
+    }
   } finally {
     if (items.value.length > 0) {
       await persistDeskSnapshot()
@@ -1112,6 +1696,13 @@ function stopBatchCreate(): void {
       </section>
 
       <div class="geely-top-actions">
+        <button
+          type="button"
+          class="ghost geely-btn-sm"
+          @click="toggleHistoryPanel"
+        >
+          {{ showHistoryPanel ? '收起建案历史' : `建案历史${historyItems.length ? ` (${historyItems.length})` : ''}` }}
+        </button>
         <span class="geely-status-chip" :class="isConnected ? 'is-ok' : 'is-warn'">
           <span class="geely-dot" />
           {{ connectedText }}
@@ -1259,6 +1850,16 @@ function stopBatchCreate(): void {
         </div>
         <div class="geely-actions">
           <button
+            v-if="pendingVerificationItems.length > 0 && !runningCreate"
+            type="button"
+            class="ghost geely-btn"
+            :disabled="batchVerifying || Boolean(verifyingItemId)"
+            v-hint="'只读查询 EASY 服务端状态，核对已有提案/子案/附件并自动对齐回执'"
+            @click="verifyAllPendingItems"
+          >
+            {{ batchVerifying ? '正在核验回执…' : `核验待核项 (${pendingVerificationItems.length})` }}
+          </button>
+          <button
             v-if="!runningCreate"
             type="button"
             class="solid geely-btn"
@@ -1360,7 +1961,7 @@ function stopBatchCreate(): void {
                 <input
                   type="checkbox"
                   :checked="selectedIds.has(item.id)"
-                  :disabled="item.skip || !item.caseNumber || !item.patentName || runningCreate"
+                  :disabled="item.skip || !item.caseNumber || !item.patentName || runningCreate || isFinalizedReceiptStatus(receipts[item.id]?.status)"
                   @change="toggleSelectItem(item.id)"
                 >
               </td>
@@ -1382,15 +1983,66 @@ function stopBatchCreate(): void {
                 </span>
               </td>
               <td>
-                <span
-                  v-if="receipts[item.id]"
-                  class="geely-pill"
-                  :class="receipts[item.id].status === 'created' ? 'tone-mint' : 'tone-rose'"
-                  :title="receipts[item.id].steps.map(s => `${s.name}:${s.ok ? '成功' : '失败'}`).join(' | ') || receipts[item.id].error"
-                >
-                  {{ receipts[item.id].status === 'created' ? '建案成功' : receipts[item.id].status === 'already_submitted' ? '已提交拦截' : `失败: ${receipts[item.id].error || ''}` }}
-                </span>
-                <span v-else class="geely-pill tone-lavender">待执行</span>
+                <div class="geely-receipt-cell">
+                  <span
+                    v-if="receipts[item.id]"
+                    class="geely-pill"
+                    :class="receipts[item.id].status === 'created' ? 'tone-mint' : receipts[item.id].status === 'already_submitted' ? 'tone-lavender' : 'tone-rose'"
+                    :title="formatReceiptTooltip(receipts[item.id])"
+                  >
+                    {{
+                      receipts[item.id].status === 'created'
+                        ? `建案成功${receipts[item.id].caseVolume ? ` · ${receipts[item.id].caseVolume}` : ''}`
+                        : receipts[item.id].status === 'already_submitted'
+                          ? '已存在/已提交'
+                          : receipts[item.id].status === 'pending_verification'
+                            ? '待核验'
+                            : `失败(可重试): ${receipts[item.id].error || ''}`
+                    }}
+                  </span>
+                  <span v-else class="geely-pill tone-lavender">待执行</span>
+                  <template
+                    v-if="
+                      receipts[item.id]?.status === 'created' ||
+                      receipts[item.id]?.status === 'already_submitted' ||
+                      receipts[item.id]?.status === 'pending_verification'
+                    "
+                  >
+                    <button
+                      type="button"
+                      class="ghost geely-mini-btn"
+                      @click="openReceiptDetail(item, receipts[item.id])"
+                    >
+                      查看回执
+                    </button>
+                    <button
+                      v-if="receipts[item.id]?.applyId"
+                      type="button"
+                      class="ghost geely-mini-btn"
+                      @click="openEasyProposal(receipts[item.id].applyId, item.caseNumber)"
+                    >
+                      打开 EASY
+                    </button>
+                  </template>
+                  <template v-if="receipts[item.id]?.status === 'pending_verification'">
+                    <button
+                      type="button"
+                      class="ghost geely-mini-btn"
+                      :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
+                      @click="verifyPendingItem(item)"
+                    >
+                      {{ verifyingItemId === item.id ? '核验中…' : '核验回执' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost geely-mini-btn"
+                      :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
+                      @click="resumePendingItem(item)"
+                    >
+                      断点续传
+                    </button>
+                  </template>
+                </div>
               </td>
               <td class="col-wide" :title="item.remark || item.warnings.join('；')">
                 {{ item.skip ? item.skipReason : (item.warnings.length ? item.warnings.join('；') : (item.remark.replace(/\n/g, ' | ') || '完整')) }}
@@ -1441,6 +2093,253 @@ function stopBatchCreate(): void {
         </div>
       </div>
     </section>
+    <!-- 建案历史记录面板 -->
+    <section v-if="showHistoryPanel" class="card geely-card geely-history-card" aria-label="吉利建案历史记录">
+      <div class="geely-card-head">
+        <div>
+          <h3>建案历史记录（当前 EASY 账号）</h3>
+          <p class="geely-sub">读取本机 WorkflowWal 账本记录，支持一键核验服务端状态或直达 EASY 提案详情页。</p>
+        </div>
+        <div class="geely-actions">
+          <button
+            type="button"
+            class="ghost geely-btn-sm"
+            :disabled="loadingHistory"
+            @click="loadWalHistory"
+          >
+            {{ loadingHistory ? '刷新中…' : '刷新历史' }}
+          </button>
+          <button
+            type="button"
+            class="ghost geely-btn-sm"
+            @click="showHistoryPanel = false"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+
+      <div class="geely-toolbar">
+        <div class="geely-tabs">
+          <button type="button" class="geely-tab" :class="{ active: historyFilter === 'all' }" @click="historyFilter = 'all'">
+            全部 ({{ historyItems.length }})
+          </button>
+          <button
+            type="button"
+            class="geely-tab"
+            :class="{ active: historyFilter === 'created' }"
+            @click="historyFilter = 'created'"
+          >
+            建案成功 ({{ historyItems.filter(h => h.status === 'created').length }})
+          </button>
+          <button
+            type="button"
+            class="geely-tab"
+            :class="{ active: historyFilter === 'pending_verification' }"
+            @click="historyFilter = 'pending_verification'"
+          >
+            待核验 ({{ historyItems.filter(h => h.status === 'pending_verification').length }})
+          </button>
+        </div>
+        <div class="geely-toolbar-right">
+          <input
+            v-model="historyKeyword"
+            type="text"
+            class="geely-search-input"
+            placeholder="过滤文号 / 案卷号 / apply_id"
+          >
+        </div>
+      </div>
+
+      <p v-if="historyError" class="geely-msg geely-msg-err">{{ historyError }}</p>
+
+      <div class="geely-table-wrap">
+        <table class="geely-table">
+          <thead>
+            <tr>
+              <th>客户文号</th>
+              <th>状态</th>
+              <th>EASY 案卷号</th>
+              <th>提案 ID (apply_id)</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="filteredHistoryItems.length === 0">
+              <td colspan="6" class="geely-empty">
+                {{ loadingHistory ? '正在读取本地 WAL 建案历史…' : '当前账号暂无吉利建案历史记录。' }}
+              </td>
+            </tr>
+            <tr v-for="entry in filteredHistoryItems" :key="`${entry.easyOrigin}-${entry.caseNumber}`">
+              <td class="mono">{{ entry.caseNumber }}</td>
+              <td>
+                <span
+                  class="geely-pill"
+                  :class="entry.status === 'created' ? 'tone-mint' : 'tone-rose'"
+                >
+                  {{ entry.status === 'created' ? '建案成功' : '待核验' }}
+                </span>
+              </td>
+              <td class="mono">{{ entry.caseVolume || '未记录（可刷新核验）' }}</td>
+              <td class="mono col-mid" :title="entry.applyId || ''">{{ entry.applyId || '—' }}</td>
+              <td class="mono">{{ formatReceiptTime(entry.updatedAt) }}</td>
+              <td>
+                <div class="geely-receipt-cell">
+                  <button
+                    type="button"
+                    class="ghost geely-mini-btn"
+                    @click="openHistoryReceiptDetail(entry)"
+                  >
+                    查看回执
+                  </button>
+                  <button
+                    v-if="entry.applyId"
+                    type="button"
+                    class="ghost geely-mini-btn"
+                    @click="openEasyProposal(entry.applyId, entry.caseNumber)"
+                  >
+                    打开 EASY
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 回执详情弹窗 -->
+    <div
+      v-if="receiptDetail"
+      class="geely-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="吉利建案回执详情"
+      @click.self="receiptDetail = null"
+    >
+      <div class="geely-modal-card">
+        <div class="geely-card-head">
+          <div>
+            <h3>建案回执详情 · {{ receiptDetail.caseNumber }}</h3>
+            <p class="geely-sub">
+              {{ receiptDetail.item?.patentName || '来自 WAL 账本记录' }}
+            </p>
+          </div>
+          <span
+            class="geely-pill"
+            :class="
+              receiptDetail.receipt.status === 'created'
+                ? 'tone-mint'
+                : receiptDetail.receipt.status === 'already_submitted'
+                  ? 'tone-lavender'
+                  : 'tone-rose'
+            "
+          >
+            {{
+              receiptDetail.receipt.status === 'created'
+                ? '建案成功'
+                : receiptDetail.receipt.status === 'already_submitted'
+                  ? '已存在/已提交'
+                  : receiptDetail.receipt.status === 'pending_verification'
+                    ? '待核验'
+                    : '失败'
+            }}
+          </span>
+        </div>
+
+        <div class="geely-detail-grid">
+          <div class="geely-detail-item">
+            <span class="geely-detail-label">EASY 案卷号</span>
+            <strong class="mono">{{ receiptDetail.receipt.caseVolume || '未记录（可点击刷新获取）' }}</strong>
+          </div>
+          <div class="geely-detail-item">
+            <span class="geely-detail-label">更新时间</span>
+            <span class="mono">{{ formatReceiptTime(receiptDetail.receipt.finishedAt) }}</span>
+          </div>
+          <div class="geely-detail-item geely-detail-wide">
+            <span class="geely-detail-label">提案 ID (apply_id)</span>
+            <div class="geely-detail-inline">
+              <span class="mono">{{ receiptDetail.receipt.applyId || '—' }}</span>
+              <button
+                v-if="receiptDetail.receipt.applyId"
+                type="button"
+                class="ghost geely-mini-btn"
+                @click="copyApplyId(receiptDetail.receipt.applyId)"
+              >
+                {{ copiedApplyId ? '已复制' : '复制' }}
+              </button>
+            </div>
+          </div>
+          <div class="geely-detail-item geely-detail-wide">
+            <span class="geely-detail-label">子案 ID (apply_case_id)</span>
+            <span class="mono">{{ receiptDetail.receipt.applyCaseId || '—' }}</span>
+          </div>
+        </div>
+
+        <div v-if="receiptDetail.receipt.missingSteps?.length" class="geely-msg geely-msg-err">
+          待补全步骤：{{ receiptDetail.receipt.missingSteps.join('、') }}
+        </div>
+        <div v-else-if="receiptDetail.receipt.error" class="geely-msg geely-msg-err">
+          {{ receiptDetail.receipt.error }}
+        </div>
+
+        <div v-if="receiptDetail.receipt.steps.length" class="geely-detail-steps">
+          <div class="geely-detail-label">执行步骤</div>
+          <ul class="geely-step-list">
+            <li v-for="(st, idx) in receiptDetail.receipt.steps" :key="`${st.name}-${idx}`" class="geely-step-row">
+              <span class="geely-pill" :class="st.ok ? 'tone-mint' : 'tone-rose'">
+                {{ st.ok ? '成功' : '失败' }}
+              </span>
+              <strong>{{ st.name }}</strong>
+              <span v-if="st.detail" class="geely-step-detail">{{ st.detail }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div v-if="receiptDetail.receipt.serverState" class="geely-detail-server">
+          <div class="geely-detail-label">服务端实时核验摘要</div>
+          <p class="geely-sub">
+            联系人：{{ receiptDetail.receipt.serverState.contactNames.join('、') || '无' }} ·
+            发明人：{{ receiptDetail.receipt.serverState.inventorNames.join('、') || '无' }} ·
+            附件：{{ receiptDetail.receipt.serverState.fileNames.join('、') || '无' }}
+          </p>
+        </div>
+
+        <div class="geely-bottom-actions">
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="solid geely-btn-sm"
+              :disabled="refreshingDetail"
+              @click="refreshReceiptDetail"
+            >
+              {{ refreshingDetail ? '刷新中…' : '刷新服务端回执' }}
+            </button>
+            <button
+              v-if="receiptDetail.receipt.applyId"
+              type="button"
+              class="ghost geely-btn-sm"
+              @click="openEasyProposal(receiptDetail.receipt.applyId, receiptDetail.caseNumber)"
+            >
+              在 EASY 中打开提案
+            </button>
+            <button
+              v-if="receiptDetail.receipt.status === 'pending_verification' && receiptDetail.item"
+              type="button"
+              class="ghost geely-btn-sm"
+              :disabled="refreshingDetail || Boolean(verifyingItemId)"
+              @click="resumePendingItem(receiptDetail.item)"
+            >
+              断点续传
+            </button>
+          </div>
+          <button type="button" class="ghost geely-btn-sm" @click="receiptDetail = null">
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1900,6 +2799,21 @@ function stopBatchCreate(): void {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.geely-receipt-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.geely-mini-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
 .geely-pagination {
   display: flex;
   flex-wrap: wrap;
@@ -1944,5 +2858,103 @@ function stopBatchCreate(): void {
   text-align: center;
   font-weight: 600;
   color: #6b4e5e;
+}
+
+.geely-history-card {
+  border-color: rgba(214, 175, 198, 0.9);
+}
+
+.geely-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(54, 34, 46, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.geely-modal-card {
+  width: min(640px, 100%);
+  max-height: 85vh;
+  overflow-y: auto;
+  background: #ffffff;
+  border-radius: 18px;
+  border: 1px solid rgba(235, 207, 221, 0.9);
+  box-shadow: 0 18px 48px rgba(72, 42, 60, 0.22);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.geely-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  background: #fff9fc;
+  border: 1px solid rgba(235, 207, 221, 0.72);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.geely-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
+  word-break: break-all;
+}
+
+.geely-detail-wide {
+  grid-column: 1 / -1;
+}
+
+.geely-detail-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted, #7d6272);
+}
+
+.geely-detail-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.geely-detail-steps,
+.geely-detail-server {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.geely-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.geely-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: #fffafd;
+  border: 1px solid rgba(235, 207, 221, 0.6);
+}
+
+.geely-step-detail {
+  color: var(--muted, #7d6272);
+  font-size: 12px;
 }
 </style>
