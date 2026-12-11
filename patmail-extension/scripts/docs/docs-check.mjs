@@ -52,11 +52,13 @@ export function inspectMarkdown(base, file, strictAnchors = false) {
         errors.push(`ANCHOR ${file} -> ${href}`)
         continue
       }
-      const headings = [...fs.readFileSync(path.join(base, target), 'utf8').matchAll(/^#{1,6}\s+(.+)$/gm)].map(m =>
-        slug(m[1]),
-      )
-      if (anchor && !headings.includes(anchor) && !headings.includes(anchor.replace(/^doc-/, '')))
-        errors.push(`ANCHOR ${file} -> ${href}`)
+      const targetBody = fs.readFileSync(path.join(base, target), 'utf8')
+      const headings = [...targetBody.matchAll(/^#{1,6}\s+(.+)$/gm)].map(m => slug(m[1]))
+      const explicitAnchors = [
+        ...targetBody.matchAll(/<a\s+[^>]*(?:id|name)\s*=\s*["']([^"']+)["'][^>]*>/gi),
+      ].map(m => m[1])
+      const allAnchors = new Set([...headings, ...headings.map(h => `doc-${h}`), ...explicitAnchors])
+      if (anchor && !allAnchors.has(anchor)) errors.push(`ANCHOR ${file} -> ${href}`)
     }
   }
   for (const code of body.matchAll(/^```mermaid\s*\n([\s\S]*?)^```\s*$/gm))
@@ -103,9 +105,27 @@ export function checkCatalog(base, catalog) {
     for (const source of d.related_sources ?? [])
       if (!fs.existsSync(path.join(base, source))) errors.push(`SOURCE ${d.path} -> ${source}`)
   }
-  for (const m of catalog.migrations ?? [])
-    if (!fs.existsSync(path.join(base, m.old_path)) || !fs.existsSync(path.join(base, m.canonical_path)))
+  const migrationNext = new Map()
+  for (const m of catalog.migrations ?? []) {
+    if (!fs.existsSync(path.join(base, m.canonical_path))) {
       errors.push(`MIGRATION ${m.old_path}`)
+    } else if (!m.old_path_removed && !fs.existsSync(path.join(base, m.old_path))) {
+      errors.push(`MIGRATION ${m.old_path}`)
+    }
+    if (m.old_path && m.canonical_path) migrationNext.set(m.old_path, m.canonical_path)
+  }
+  for (const start of migrationNext.keys()) {
+    const seen = new Set([start])
+    let cur = migrationNext.get(start)
+    while (cur && migrationNext.has(cur)) {
+      if (seen.has(cur)) {
+        errors.push(`MIGRATION_CYCLE ${start}`)
+        break
+      }
+      seen.add(cur)
+      cur = migrationNext.get(cur)
+    }
+  }
   return [...new Set(errors)].sort()
 }
 export function check({ writeBaseline = false } = {}) {

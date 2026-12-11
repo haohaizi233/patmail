@@ -13,7 +13,7 @@ it('registers every displayed authority and excludes historical registry entries
 })
 it('loads the offline current engineering collection and resolves anchors and encoded paths', async () => {
   const entries = leaves(DOC_GROUPS.find(group => group.name === '逆向与算法')!.entries)
-  expect(entries).toHaveLength(11)
+  expect(entries).toHaveLength(19)
   for (const entry of entries) {
     expect(entry.metadata?.status).toBe('current')
     expect(await entry.load!()).toMatch(/^# /)
@@ -43,9 +43,9 @@ it('resolves links relative to the current file without exposing hidden document
   expect(resolveDocLink(DOC_GROUPS, algorithm, '../usage/11-查询模板.md')?.title).toBe('11 查询模板')
   const workflow = entries.find(entry => entry.file === 'PCT提醒.md')!
   expect(resolveDocLink(DOC_GROUPS, workflow, 'README.md')?.path).toBe('patmail-extension/docs/workflows/README.md')
-  const agentIndex = entries.find(entry => entry.path === 'docs/README.md')!
+  const agentIndex = entries.find(entry => entry.path === 'docs/research/agent/README.md')!
   expect(resolveDocLink(DOC_GROUPS, agentIndex, '02-提示与记忆/提示词.md')?.title).toBe('提示词')
-  expect(resolveDocLink(DOC_GROUPS, agentIndex, 'superpowers/plans/2026-11-04-procedure-mapping.md')).toBeUndefined()
+  expect(resolveDocLink(DOC_GROUPS, agentIndex, '../../archive/superpowers/plans/2026-11-04-procedure-mapping.md')).toBeUndefined()
   expect(resolveDocLink(DOC_GROUPS, agentIndex, 'https://example.com/README.md')).toBeUndefined()
   expect(new Set(entries.map(entry => entry.path)).size).toBe(entries.length)
 })

@@ -15,7 +15,7 @@ export function checkCatalog(
   base: string,
   catalog: {
     documents: DocumentMetadata[]
-    migrations?: { old_path: string; canonical_path: string }[]
+    migrations?: { old_path: string; canonical_path: string; old_path_removed?: boolean }[]
   },
 ): string[]
 export function check(options?: { writeBaseline?: boolean }): {

@@ -46,6 +46,18 @@ it('detects injected broken links, malformed fences, hidden statuses, metadata a
   expect(
     checkCatalog(directory, { documents: [{ ...doc, status: 'current', last_verified_commit: 'unknown' }] }),
   ).toContain('METADATA_ENUM a.md')
+  writeFileSync(join(directory, 'a.md'), '# 内容\n\n<a id="custom-anchor"></a>\n\n[显式锚点](#custom-anchor)\n')
+  expect(inspectMarkdown(directory, 'a.md', true)).toEqual([])
+  expect(
+    checkCatalog(directory, {
+      documents: [{ ...doc, status: 'current', last_verified_commit: 'a'.repeat(40) }],
+      migrations: [
+        { old_path: 'removed-old.md', canonical_path: 'a.md', old_path_removed: true },
+        { old_path: 'cycle-1.md', canonical_path: 'cycle-2.md', old_path_removed: true },
+        { old_path: 'cycle-2.md', canonical_path: 'cycle-1.md', old_path_removed: true },
+      ],
+    }),
+  ).toEqual(expect.arrayContaining(['MIGRATION cycle-1.md', 'MIGRATION_CYCLE cycle-1.md']))
 })
 it('reports text similarity only as a review signal', () => {
   expect(similarity('文档状态机与恢复规则', '文档状态机与恢复规则')).toBe(1)

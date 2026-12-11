@@ -40,12 +40,16 @@ export function targetOf(from, href) {
   )
 }
 function category(p, s) {
-  if (p.includes('/archive/')) return 'ARCHIVE'
+  if (/(?:^|\/)archive\//.test(p)) return 'ARCHIVE'
   if (p.includes('/plans/')) return 'IMPLEMENTATION_PLAN'
   if (p.startsWith('API/')) return 'API_CONTRACT'
   if (p.includes('/usage/')) return 'USER_GUIDE'
   if (p.includes('/workflows/')) return 'WORKFLOW'
-  if (/^docs\/\d\d-/.test(p)) return 'LEARNING_NOTES'
+  if (p.includes('/troubleshooting/')) return 'TROUBLESHOOTING'
+  if (p.includes('/security/')) return 'SECURITY'
+  if (p.includes('/architecture/')) return 'ARCHITECTURE'
+  if (p.includes('/governance/')) return 'GOVERNANCE'
+  if (/^docs\/research\/agent\//.test(p) || /^docs\/\d\d-/.test(p)) return 'LEARNING_NOTES'
   if (/验收|acceptance/i.test(p + ' ' + s.slice(0, 200))) return 'ACCEPTANCE'
   if (/故障|复盘|incident|integration-gap/i.test(p + ' ' + s.slice(0, 120))) return 'INCIDENT'
   if (/算法|状态机|algorithm|state-machine/.test(p + ' ' + s.slice(0, 100))) return 'ALGORITHM'
