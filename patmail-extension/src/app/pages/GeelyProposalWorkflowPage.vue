@@ -527,12 +527,15 @@ async function syncWalReceipts(): Promise<void> {
   }
 }
 
+function canSelectProposal(item: GeelyProposalItem): boolean {
+  return !item.skip && Boolean(item.caseNumber) && Boolean(item.patentName) &&
+    item.checkStatus !== 'exists' && !isFinalizedReceiptStatus(receipts.value[item.id]?.status)
+}
+
 function syncDefaultSelection(): void {
   const next = new Set<string>()
   for (const item of items.value) {
-    if (!item.skip && item.checkStatus !== 'exists' && !isFinalizedReceiptStatus(receipts.value[item.id]?.status)) {
-      next.add(item.id)
-    }
+    if (canSelectProposal(item)) next.add(item.id)
   }
   selectedIds.value = next
 }
@@ -1186,14 +1189,7 @@ function downloadDisclosureExcel(): void {
 }
 
 const selectedTargets = computed(() =>
-  items.value.filter(
-    item =>
-      selectedIds.value.has(item.id) &&
-      !item.skip &&
-      Boolean(item.caseNumber) &&
-      Boolean(item.patentName) &&
-      !isFinalizedReceiptStatus(receipts.value[item.id]?.status)
-  )
+  items.value.filter(item => selectedIds.value.has(item.id) && canSelectProposal(item))
 )
 
 const verifyingItemId = ref<string | null>(null)
@@ -1255,7 +1251,7 @@ function receiptLabel(receipt?: GeelyProposalExecutionReceipt): string {
   if (receipt.status === 'created') return receipt.caseVolume ? '建案成功 · ' + receipt.caseVolume : '建案成功'
   if (receipt.status === 'already_submitted') return '已存在/已提交'
   if (receipt.status === 'pending_verification') return '待核验'
-  return receipt.confirmedAbsent ? '原站已删除' : '建案失败'
+  return receipt.confirmedAbsent ? '原站已删除' : '上次建案失败'
 }
 
 function syntheticSubmitPayload(caseNumber: string): GeelyProposalSubmitPayload {
@@ -2032,7 +2028,7 @@ function stopBatchCreate(): void {
                 <input
                   type="checkbox"
                   :checked="selectedIds.has(item.id)"
-                  :disabled="item.skip || !item.caseNumber || !item.patentName || runningCreate || isFinalizedReceiptStatus(receipts[item.id]?.status)"
+                  :disabled="runningCreate || !canSelectProposal(item)"
                   @change="toggleSelectItem(item.id)"
                 >
               </td>
