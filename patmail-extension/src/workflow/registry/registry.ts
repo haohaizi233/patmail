@@ -32,18 +32,18 @@ export function buildWorkflowRegistry(
       return `custom:${normalizeWorkflowSearch(name)}`
     })
     const roleIds: WorkflowRoleId[] = preset?.roleIds
-      ?? (preset?.applicableRoles ?? []).map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null)
+      ?? (flow?.workspace?.roleIds ?? []).map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null)
     const applicableRoles = roleIds.length > 0
       ? roleIds.map(roleLabel)
       : (preset?.applicableRoles ?? [])
     const recommendation: WorkspaceRecommendation = {
-      priority: preset?.recommendation?.priority ?? (source === 'system' ? 50 : 20),
+      priority: preset?.recommendation?.priority ?? flow?.workspace?.priority ?? (source === 'system' ? 50 : 20),
       recommendedRoleIds: preset?.recommendation?.recommendedRoleIds ?? [...roleIds],
       recommendedCustomerIds: preset?.recommendation?.recommendedCustomerIds ?? [...customerIds],
       defaultPinForRoleIds: preset?.recommendation?.defaultPinForRoleIds ?? [],
       defaultPinForCustomerIds: preset?.recommendation?.defaultPinForCustomerIds ?? [],
       defaultVisible: preset?.recommendation?.defaultVisible ?? true,
-      lifecycle: preset?.recommendation?.lifecycle ?? 'active',
+      lifecycle: preset?.recommendation?.lifecycle ?? flow?.workspace?.lifecycle ?? 'active',
     }
     const metadata: WorkflowRecord['metadata'] = {
       id: card.id, title: card.title, shortTitle: card.title, description: card.summary,

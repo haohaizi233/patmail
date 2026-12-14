@@ -2,6 +2,7 @@ import type { WorkflowRegistry } from '../registry/types'
 import type { TemplateMatchResult, WorkspaceTemplate } from '../templates/types'
 import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from '../templates/version'
 import type {
+  ResolvedWorkspace,
   ResolvedWorkspaceLayout,
   WorkspaceTemplateBaseline,
   WorkspaceTemplateBinding,
@@ -30,13 +31,32 @@ export function baselineFromMatch(
   registry: WorkflowRegistry,
   capturedAt = new Date().toISOString()
 ): WorkspaceTemplateBaseline {
+  const rulesFingerprint = template.rulesFingerprint ?? computeTemplateRulesFingerprint(template)
+  const registryFingerprint = computeRegistryFingerprint(registry)
+  const matchedReasonEntries = Object.fromEntries(
+    match.matchedWorkflowIds
+      .filter(id => Boolean(match.matchReasons[id]))
+      .map(id => [
+        id,
+        {
+          ...match.matchReasons[id],
+          reasons: [...match.matchReasons[id].reasons],
+          matchedDimensions: [...match.matchReasons[id].matchedDimensions],
+        },
+      ])
+  )
   return {
     templateId: template.id,
     templateVersion: template.version,
-    rulesFingerprint: template.rulesFingerprint ?? computeTemplateRulesFingerprint(template),
-    registryFingerprint: computeRegistryFingerprint(registry),
+    rulesFingerprint,
+    registryFingerprint,
     matchedWorkflowIds: [...match.matchedWorkflowIds],
+    recommendedWorkflowIds: [...match.recommendedWorkflowIds],
+    matchReasons: matchedReasonEntries,
     acceptedDefaultPinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
+    effectiveDefaultPinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
+    effectiveRulesFingerprint: rulesFingerprint,
+    effectiveRegistryFingerprint: registryFingerprint,
     categoryOrder: [...match.resolvedLayout.categoryOrder],
     pinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
     hiddenCategoryIds: [...match.resolvedLayout.hiddenCategoryIds],
@@ -51,6 +71,43 @@ export function baselineFromMatch(
     showRecent: match.resolvedLayout.showRecent,
     showRecommendations: match.resolvedLayout.showRecommendations,
     capturedAt,
+  }
+}
+
+function sameIdList(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  if (!a || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/**
+ * Pure helper to advance Follow mode's effective layout baseline when default pins or fingerprints change.
+ * Never mutates acceptedDefaultPinnedWorkflowIds, matchedWorkflowIds (used for NEW detection), or userOverrides.
+ * Returns null if no effective baseline change occurred (idempotent).
+ */
+export function advanceFollowBaseline(
+  baseline: WorkspaceTemplateBaseline | null | undefined,
+  resolved: ResolvedWorkspace,
+  template: WorkspaceTemplate,
+  registry: WorkflowRegistry
+): WorkspaceTemplateBaseline | null {
+  if (!baseline || resolved.status !== 'follow' || baseline.templateId !== template.id) return null
+  const nextPins = resolved.effectiveDefaultPinnedWorkflowIds
+  const nextRulesFp = template.rulesFingerprint ?? computeTemplateRulesFingerprint(template)
+  const nextRegFp = computeRegistryFingerprint(registry)
+
+  const pinsUnchanged = sameIdList(baseline.effectiveDefaultPinnedWorkflowIds, nextPins)
+  const rulesUnchanged = baseline.effectiveRulesFingerprint === nextRulesFp
+  const regUnchanged = baseline.effectiveRegistryFingerprint === nextRegFp
+  if (pinsUnchanged && rulesUnchanged && regUnchanged) return null
+
+  return {
+    ...baseline,
+    effectiveDefaultPinnedWorkflowIds: [...nextPins],
+    effectiveRulesFingerprint: nextRulesFp,
+    effectiveRegistryFingerprint: nextRegFp,
   }
 }
 

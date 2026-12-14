@@ -75,6 +75,8 @@ function canonicalRules(rules: TemplateDynamicRules | undefined): Record<string,
  */
 export function computeTemplateRulesFingerprint(template: WorkspaceTemplate): string {
   const payload = {
+    applicableRoles: stableSortSet(template.applicableRoles),
+    customerIds: stableSortSet(template.customerIds),
     defaultUpdateMode: template.defaultUpdateMode ?? 'follow',
     id: template.id,
     layout: canonicalLayout(template.layout),
@@ -106,11 +108,13 @@ export function computeRegistryFingerprint(registry: WorkflowRegistry): string {
   const workflows = [...registry.workflows]
     .sort((a, b) => a.metadata.id.localeCompare(b.metadata.id))
     .map(w => ({
+      applicableRoles: stableSortSet(w.metadata.applicableRoles),
       categoryId: w.metadata.categoryId,
       customerIds: stableSortSet(w.metadata.customerIds),
       defaultOrder: w.metadata.defaultOrder,
       defaultPinForCustomerIds: stableSortSet(w.metadata.recommendation.defaultPinForCustomerIds),
       defaultPinForRoleIds: stableSortSet(w.metadata.recommendation.defaultPinForRoleIds),
+      defaultVisible: w.metadata.recommendation.defaultVisible,
       id: w.metadata.id,
       lifecycle: w.metadata.recommendation.lifecycle,
       operationType: w.metadata.operationType,

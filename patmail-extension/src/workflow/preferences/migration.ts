@@ -100,6 +100,8 @@ export function migrateWorkspacePreferencesV1ToV2(
       baseline = {
         ...base,
         acceptedDefaultPinnedWorkflowIds: validUserPins,
+        effectiveDefaultPinnedWorkflowIds: validUserPins,
+        pinnedWorkflowIds: validUserPins,
       }
       overrides.pinnedAdditions = [...input.pinnedWorkflowIds]
       overrides.pinnedOrder = [...input.pinnedWorkflowIds]

@@ -8,6 +8,8 @@ import type { WorkflowRegistry } from '../registry/types'
 import { resolveTemplateMatch } from './matcher'
 import { buildBuiltinTemplates } from './registry'
 import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from './version'
+import { baselineFromMatch } from '../workspace/reconcile'
+import { defaultWorkspaceOverrides } from '../workspace/types'
 
 export type QuickMatchRole = '国内流程专员' | '涉外流程专员' | '客户专案人员' | '财务人员' | '自定义工作台'
 
@@ -185,6 +187,7 @@ export function buildQuickRolePatch(
     selectedRoleTemplate: role === '客户专案人员' && customerId ? `${role}:${customerId}` : role,
     categoryOrder,
     pinnedWorkflowIds,
+    userOverrides: defaultWorkspaceOverrides(),
     templateBinding: {
       templateId: matchedTemplate?.id ?? null,
       updateMode: matchedTemplate?.defaultUpdateMode ?? 'follow',
@@ -195,28 +198,7 @@ export function buildQuickRolePatch(
     },
     ...(match
       ? {
-          templateBaseline: {
-            templateId: matchedTemplate!.id,
-            templateVersion: matchedTemplate!.version,
-            rulesFingerprint: tplFingerprint ?? '',
-            registryFingerprint: regFingerprint,
-            matchedWorkflowIds: [...match.matchedWorkflowIds],
-            acceptedDefaultPinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
-            categoryOrder: [...match.resolvedLayout.categoryOrder],
-            pinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
-            hiddenCategoryIds: [...match.resolvedLayout.hiddenCategoryIds],
-            hiddenWorkflowIds: [...match.resolvedLayout.hiddenWorkflowIds],
-            workflowOrderByCategory: Object.fromEntries(
-              Object.entries(match.resolvedLayout.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
-            ),
-            flatWorkflowOrder: [...match.resolvedLayout.flatWorkflowOrder],
-            favoriteWorkflowIds: [...match.resolvedLayout.favoriteWorkflowIds],
-            favoriteOrder: [...match.resolvedLayout.favoriteOrder],
-            preferredLandingView: match.resolvedLayout.preferredLandingView,
-            showRecent: match.resolvedLayout.showRecent,
-            showRecommendations: match.resolvedLayout.showRecommendations,
-            capturedAt: now,
-          },
+          templateBaseline: baselineFromMatch(matchedTemplate!, match, registry, now),
         }
       : {}),
   }

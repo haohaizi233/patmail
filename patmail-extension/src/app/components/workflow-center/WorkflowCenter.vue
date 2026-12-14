@@ -545,6 +545,21 @@ watch(ready, value => {
       <p v-else-if="autoRouteNotice" class="workflow-hint-line" role="status">{{ autoRouteNotice }}</p>
 
       <div
+        v-if="resolvedWorkspace.resolved.value.status === 'missing-template' && !editing"
+        class="workflow-panel workflow-panel-compact"
+        data-testid="workspace-missing-template-banner"
+        role="status"
+      >
+        <div class="workflow-actions">
+          <span>
+            原绑定模板「{{ resolvedWorkspace.resolved.value.templateId }}」已不存在，已为您保留当前个人布局与快捷工作流。
+          </span>
+          <button type="button" class="workflow-button workflow-button-primary" @click="panel?.open()">重新选择模板</button>
+          <button type="button" class="workflow-button" @click="resolvedWorkspace.unbindTemplate()">取消模板绑定</button>
+        </div>
+      </div>
+
+      <div
         v-if="resolvedWorkspace.hasPendingUpdate.value && !editing"
         class="workflow-panel workflow-panel-compact"
         data-testid="workspace-template-update-banner"

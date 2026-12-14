@@ -1,5 +1,6 @@
 import { isRecord } from '../../shared/guards'
 import type { WorkflowRegistry } from '../registry/types'
+import type { WorkflowMatchReason } from '../templates/types'
 import { defaultTemplateBinding, type WorkspaceTemplateBaseline, type WorkspaceTemplateBinding, type WorkspaceUpdateRollbackSnapshot, type WorkspaceUserOverrides } from '../workspace/types'
 import { isV1PreferencesRecord, migrateWorkspacePreferencesV1ToV2, preferenceBackupKey } from './migration'
 import type { PreferencePatch, UserWorkspacePreferences } from './types'
@@ -100,6 +101,29 @@ function normalizeOverrides(raw: unknown): WorkspaceUserOverrides | undefined {
   }
 }
 
+function normalizeMatchReasons(raw: unknown): Record<string, WorkflowMatchReason> | undefined {
+  if (!isRecord(raw)) return undefined
+  const out: Record<string, WorkflowMatchReason> = {}
+  for (const [id, entry] of Object.entries(raw).slice(0, REFERENCE_LIMIT)) {
+    if (!safeId(id) || !isRecord(entry)) continue
+    out[id] = {
+      workflowId: typeof entry.workflowId === 'string' && safeId(entry.workflowId) ? entry.workflowId : id,
+      matched: entry.matched === true,
+      reasons: Array.isArray(entry.reasons)
+        ? entry.reasons.filter((r): r is string => typeof r === 'string').slice(0, 16)
+        : [],
+      matchedDimensions: Array.isArray(entry.matchedDimensions)
+        ? entry.matchedDimensions.filter((d): d is string => typeof d === 'string').slice(0, 16)
+        : [],
+      ...(typeof entry.excludedBy === 'string' && entry.excludedBy ? { excludedBy: entry.excludedBy.slice(0, 80) } : {}),
+      recommendationScore: typeof entry.recommendationScore === 'number' && Number.isFinite(entry.recommendationScore)
+        ? entry.recommendationScore
+        : 0,
+    }
+  }
+  return out
+}
+
 function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | undefined {
   if (raw === null) return null
   if (!isRecord(raw) || typeof raw.templateId !== 'string') return undefined
@@ -110,13 +134,29 @@ function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | und
     }
   }
   const landing = raw.preferredLandingView
+  const recommendedWorkflowIds = Array.isArray(raw.recommendedWorkflowIds) ? unique(raw.recommendedWorkflowIds) : undefined
+  const matchReasons = normalizeMatchReasons(raw.matchReasons)
+  const effectiveDefaultPinnedWorkflowIds = Array.isArray(raw.effectiveDefaultPinnedWorkflowIds)
+    ? unique(raw.effectiveDefaultPinnedWorkflowIds)
+    : undefined
+  const effectiveRulesFingerprint = typeof raw.effectiveRulesFingerprint === 'string'
+    ? raw.effectiveRulesFingerprint.slice(0, 80)
+    : undefined
+  const effectiveRegistryFingerprint = typeof raw.effectiveRegistryFingerprint === 'string'
+    ? raw.effectiveRegistryFingerprint.slice(0, 80)
+    : undefined
   return {
     templateId: raw.templateId.slice(0, 140),
     templateVersion: count(raw.templateVersion) || 1,
     rulesFingerprint: typeof raw.rulesFingerprint === 'string' ? raw.rulesFingerprint.slice(0, 80) : '',
     registryFingerprint: typeof raw.registryFingerprint === 'string' ? raw.registryFingerprint.slice(0, 80) : '',
     matchedWorkflowIds: unique(raw.matchedWorkflowIds),
+    ...(recommendedWorkflowIds !== undefined ? { recommendedWorkflowIds } : {}),
+    ...(matchReasons !== undefined ? { matchReasons } : {}),
     acceptedDefaultPinnedWorkflowIds: unique(raw.acceptedDefaultPinnedWorkflowIds ?? raw.pinnedWorkflowIds),
+    ...(effectiveDefaultPinnedWorkflowIds !== undefined ? { effectiveDefaultPinnedWorkflowIds } : {}),
+    ...(effectiveRulesFingerprint !== undefined ? { effectiveRulesFingerprint } : {}),
+    ...(effectiveRegistryFingerprint !== undefined ? { effectiveRegistryFingerprint } : {}),
     categoryOrder: unique(raw.categoryOrder),
     pinnedWorkflowIds: unique(raw.pinnedWorkflowIds),
     hiddenCategoryIds: unique(raw.hiddenCategoryIds),

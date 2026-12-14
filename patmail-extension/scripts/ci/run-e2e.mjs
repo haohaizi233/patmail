@@ -65,6 +65,7 @@ const SUITES = {
   'workflow-nav-flicker': { file: 'tests/e2e/workflow-nav-flicker.e2e.mjs', needs: [] },
   'workflow-custom-capabilities': { file: 'tests/e2e/workflow-custom-capabilities.e2e.mjs', needs: [] },
   'law-remarks': { file: 'tests/e2e/law-remarks.e2e.mjs', needs: [] },
+  'workspace-template-v21': { file: 'tests/e2e/workspace-template-v21.e2e.mjs', needs: [] },
   'stream-download': { file: 'tests/e2e/stream-download.e2e.mjs', needs: ['python', 'bridge'] },
   'durable-download': { file: 'tests/e2e/durable-download.e2e.mjs', needs: ['python', 'bridge'] },
   'stream-bridge-unittest': {
@@ -98,6 +99,7 @@ const GROUPS = {
     'workflow-nav-flicker',
     'workflow-custom-capabilities',
     'law-remarks',
+    'workspace-template-v21',
   ],
   legacy: ['stream-download', 'durable-download', 'stream-bridge-unittest'],
 }

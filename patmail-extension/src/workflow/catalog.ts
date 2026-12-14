@@ -2,6 +2,8 @@ import type { PackagedWorkflow } from '../customer/mail-flow'
 import { inventorCustomers } from '../customer/pct-recipients'
 import { isQueryGuid } from '../query/query-validator'
 import { SYSTEM_METADATA, WORKFLOW_CUSTOMERS } from './registry/metadata'
+import type { WorkflowRoleId } from './registry/taxonomy'
+import type { WorkflowLifecycle } from './registry/types'
 import type { ParameterBinding, WorkflowInputSpec } from './capabilities/types'
 import { PCT_CUSTOMER_VOLUME_TYPE_NAME, PCT_OUR_VOLUME_TYPE_NAME, resolvePctRuntime, type PctRuntimeConfig, type PctRuntimeInput } from './pct-config'
 import { isSkillId, skillById } from './skills'
@@ -32,6 +34,9 @@ export interface CustomWorkflowMetadata {
   categoryId: string
   customerNames: string[]
   aliases: string[]
+  roleIds?: WorkflowRoleId[]
+  priority?: number
+  lifecycle?: WorkflowLifecycle
 }
 
 export interface WorkflowDefinition {
@@ -512,7 +517,16 @@ function parseExtraWorkflow(raw: unknown, usedIds: ReadonlySet<string> = new Set
     ...(isRecord(raw.workspace) ? { workspace: {
       categoryId: clip(raw.workspace.categoryId, 48),
       customerNames: workflowMetadataList(raw.workspace.customerNames),
-      aliases: workflowMetadataList(raw.workspace.aliases)
+      aliases: workflowMetadataList(raw.workspace.aliases),
+      ...(Array.isArray(raw.workspace.roleIds)
+        ? { roleIds: raw.workspace.roleIds.filter((r): r is WorkflowRoleId => typeof r === 'string') }
+        : {}),
+      ...(typeof raw.workspace.priority === 'number' && Number.isFinite(raw.workspace.priority)
+        ? { priority: raw.workspace.priority }
+        : {}),
+      ...(raw.workspace.lifecycle === 'active' || raw.workspace.lifecycle === 'disabled' || raw.workspace.lifecycle === 'deprecated'
+        ? { lifecycle: raw.workspace.lifecycle }
+        : {}),
     } } : {}),
     ...(Array.isArray(raw.inputs) ? { inputs: cloneData(raw.inputs) as WorkflowInputSpec[] } : {}),
     ...(isRecord(raw.variables) ? { variables: cloneData(raw.variables) } : {}),

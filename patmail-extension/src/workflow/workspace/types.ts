@@ -54,7 +54,12 @@ export interface WorkspaceTemplateBaseline {
   rulesFingerprint: string
   registryFingerprint: string
   matchedWorkflowIds: string[]
+  recommendedWorkflowIds?: string[]
+  matchReasons?: Record<string, WorkflowMatchReason>
   acceptedDefaultPinnedWorkflowIds: string[]
+  effectiveDefaultPinnedWorkflowIds?: string[]
+  effectiveRulesFingerprint?: string
+  effectiveRegistryFingerprint?: string
   categoryOrder: string[]
   pinnedWorkflowIds: string[]
   hiddenCategoryIds: string[]

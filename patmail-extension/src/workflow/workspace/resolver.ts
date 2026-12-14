@@ -1,6 +1,7 @@
-import { resolveTemplateMatch } from '../templates/matcher'
+import type { WorkflowRegistry } from '../registry/types'
+import { getDefaultPinCandidatePool, resolveTemplateMatch } from '../templates/matcher'
 import { defaultTemplateLayout } from '../templates/schema'
-import type { TemplateMatchResult, WorkspaceTemplate } from '../templates/types'
+import type { TemplateLayout, TemplateMatchResult, WorkflowMatchReason, WorkspaceTemplate } from '../templates/types'
 import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from '../templates/version'
 import { computeWorkspaceUpdateDiff, emptyUpdateDiff } from './diff'
 import { reconcileWorkspaceLayout } from './reconcile'
@@ -15,40 +16,50 @@ import {
   type WorkspaceUserOverrides,
 } from './types'
 
-function resolveIncrementalDefaultPins(options: {
+export function resolveIncrementalDefaultPins(options: {
+  registry: WorkflowRegistry
   template: WorkspaceTemplate
   remote: TemplateMatchResult
   baseline: WorkspaceTemplateBaseline | null
   overrides: WorkspaceUserOverrides
   activeSet: ReadonlySet<string>
 }): string[] {
-  const { template, remote, baseline, overrides, activeSet } = options
+  const { registry, template, remote, baseline, overrides, activeSet } = options
+  const pool = getDefaultPinCandidatePool(template, registry, remote)
+  if (pool.policy === 'none' || pool.maxPins === 0) return []
+
   const pinUpdatePolicy = template.rules?.pinUpdatePolicy ?? 'preserve-and-fill'
   if (!baseline || pinUpdatePolicy === 'recalculate') {
-    return [...remote.resolvedLayout.pinnedWorkflowIds]
-  }
-  if (pinUpdatePolicy === 'manual') {
-    return (baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds).filter(id => activeSet.has(id))
+    return pool.rankedEligibleIds.slice(0, pool.maxPins)
   }
 
-  // preserve-and-fill: keep existing accepted default pins that remain valid and matched,
-  // then fill any remaining default pin capacity (user pinnedAdditions do NOT consume system slots).
-  const matchedSet = new Set(remote.matchedWorkflowIds)
+  const priorPins =
+    baseline.effectiveDefaultPinnedWorkflowIds ??
+    baseline.acceptedDefaultPinnedWorkflowIds ??
+    baseline.pinnedWorkflowIds
+
+  if (pinUpdatePolicy === 'manual') {
+    return priorPins
+      .filter(id => activeSet.has(id) && pool.eligibleSet.has(id))
+      .slice(0, pool.maxPins)
+  }
+
+  // preserve-and-fill: keep existing effective/accepted default pins that remain active & eligible,
+  // then fill any remaining default pin capacity from the unified candidate pool
+  // (user pinnedAdditions do NOT consume system slots; user unpin/hide does not drop from kept
+  // so it won't trigger cascading auto-fill, and reconcileWorkspaceLayout removes them from display).
   const templateHiddenSet = new Set(remote.resolvedLayout.hiddenWorkflowIds)
   const userHiddenSet = new Set(overrides.hiddenWorkflowIds)
   const userRemovedSet = new Set(overrides.pinnedRemovals)
-  const maxPins = template.rules?.maxDefaultPins ?? 4
 
-  const accepted = baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds
-  const kept = accepted.filter(
-    id => activeSet.has(id) && matchedSet.has(id) && !templateHiddenSet.has(id)
-  )
+  const kept = priorPins
+    .filter(id => activeSet.has(id) && pool.eligibleSet.has(id))
+    .slice(0, pool.maxPins)
   const keptSet = new Set(kept)
 
-  const candidates = [...remote.resolvedLayout.pinnedWorkflowIds, ...remote.recommendedWorkflowIds]
   const filled = [...kept]
-  for (const id of candidates) {
-    if (filled.length >= maxPins) break
+  for (const id of pool.rankedEligibleIds) {
+    if (filled.length >= pool.maxPins) break
     if (
       !keptSet.has(id) &&
       activeSet.has(id) &&
@@ -63,6 +74,60 @@ function resolveIncrementalDefaultPins(options: {
   return filled
 }
 
+function layoutFromBaseline(
+  baseline: WorkspaceTemplateBaseline,
+  effectiveDefaultPins: string[]
+): TemplateLayout {
+  return {
+    preferredLandingView: baseline.preferredLandingView,
+    categoryOrder: [...baseline.categoryOrder],
+    hiddenCategoryIds: [...baseline.hiddenCategoryIds],
+    workflowOrderByCategory: Object.fromEntries(
+      Object.entries(baseline.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
+    ),
+    flatWorkflowOrder: [...baseline.flatWorkflowOrder],
+    pinnedWorkflowIds: effectiveDefaultPins,
+    favoriteWorkflowIds: [...baseline.favoriteWorkflowIds],
+    favoriteOrder: [...baseline.favoriteOrder],
+    hiddenWorkflowIds: [...baseline.hiddenWorkflowIds],
+    showRecent: baseline.showRecent,
+    showRecommendations: baseline.showRecommendations,
+  }
+}
+
+function baselineMatchReasons(
+  baseline: WorkspaceTemplateBaseline,
+  activeSet: ReadonlySet<string>,
+  registry: WorkflowRegistry
+): Record<string, WorkflowMatchReason> {
+  const out: Record<string, WorkflowMatchReason> = {}
+  if (baseline.matchReasons) {
+    for (const [id, reason] of Object.entries(baseline.matchReasons)) {
+      if (activeSet.has(id)) {
+        out[id] = {
+          ...reason,
+          reasons: [...reason.reasons],
+          matchedDimensions: [...reason.matchedDimensions],
+        }
+      }
+    }
+    return out
+  }
+  // Conservative fallback for legacy V2.0/V2.1 baselines that did not store matchReasons
+  for (const id of baseline.matchedWorkflowIds) {
+    if (!activeSet.has(id)) continue
+    const rec = registry.get(id)
+    out[id] = {
+      workflowId: id,
+      matched: true,
+      reasons: ['继承自已生效模板基线'],
+      matchedDimensions: ['baseline'],
+      recommendationScore: rec?.metadata.recommendation.priority ?? 0,
+    }
+  }
+  return out
+}
+
 /**
  * Pure deterministic workspace layout resolver.
  * Never mutates inputs, never accesses Chrome Storage or DOM, and does not depend on wall-clock time.
@@ -71,7 +136,11 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
   const { registry, template } = input
   const binding = input.binding ?? defaultTemplateBinding()
   const overrides = input.overrides ?? defaultWorkspaceOverrides()
-  const baseline = input.previousBaseline ?? null
+  const rawBaseline = input.previousBaseline ?? null
+  const baseline =
+    rawBaseline && (!binding.templateId || rawBaseline.templateId === binding.templateId)
+      ? rawBaseline
+      : null
 
   const globalAvailableWorkflowIds = registry.workflows
     .filter(w => w.metadata.recommendation.lifecycle === 'active')
@@ -91,9 +160,13 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
 
   let activeBaseLayout = defaultTemplateLayout()
   let effectiveDefaultPinnedWorkflowIds: string[] = []
+  let templateMatchedWorkflowIds: string[] = []
+  let recommendedWorkflowIds: string[] = []
+  let matchReasons: Record<string, WorkflowMatchReason> = {}
 
   if (status === 'follow' && remote && template) {
     effectiveDefaultPinnedWorkflowIds = resolveIncrementalDefaultPins({
+      registry,
       template,
       remote,
       baseline,
@@ -104,28 +177,29 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
       ...remote.resolvedLayout,
       pinnedWorkflowIds: effectiveDefaultPinnedWorkflowIds,
     }
-  } else if ((status === 'manual' || status === 'frozen') && baseline) {
-    effectiveDefaultPinnedWorkflowIds = (baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds).filter(id =>
+    templateMatchedWorkflowIds = remote.matchedWorkflowIds
+    recommendedWorkflowIds = remote.recommendedWorkflowIds
+    matchReasons = remote.matchReasons
+  } else if ((status === 'manual' || status === 'frozen' || status === 'missing-template') && baseline) {
+    const priorPins =
+      baseline.effectiveDefaultPinnedWorkflowIds ??
+      baseline.acceptedDefaultPinnedWorkflowIds ??
+      baseline.pinnedWorkflowIds
+    effectiveDefaultPinnedWorkflowIds = priorPins.filter(id => activeSet.has(id))
+    activeBaseLayout = layoutFromBaseline(baseline, effectiveDefaultPinnedWorkflowIds)
+    templateMatchedWorkflowIds = baseline.matchedWorkflowIds.filter(id => activeSet.has(id))
+    recommendedWorkflowIds = (baseline.recommendedWorkflowIds ?? baseline.matchedWorkflowIds).filter(id =>
       activeSet.has(id)
     )
-    activeBaseLayout = {
-      preferredLandingView: baseline.preferredLandingView,
-      categoryOrder: [...baseline.categoryOrder],
-      hiddenCategoryIds: [...baseline.hiddenCategoryIds],
-      workflowOrderByCategory: Object.fromEntries(
-        Object.entries(baseline.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
-      ),
-      flatWorkflowOrder: [...baseline.flatWorkflowOrder],
-      pinnedWorkflowIds: effectiveDefaultPinnedWorkflowIds,
-      favoriteWorkflowIds: [...baseline.favoriteWorkflowIds],
-      favoriteOrder: [...baseline.favoriteOrder],
-      hiddenWorkflowIds: [...baseline.hiddenWorkflowIds],
-      showRecent: baseline.showRecent,
-      showRecommendations: baseline.showRecommendations,
-    }
+    matchReasons = baselineMatchReasons(baseline, activeSet, registry)
+  } else if (status === 'missing-template') {
+    activeBaseLayout = defaultTemplateLayout()
   } else if (remote) {
     effectiveDefaultPinnedWorkflowIds = [...remote.resolvedLayout.pinnedWorkflowIds]
     activeBaseLayout = remote.resolvedLayout
+    templateMatchedWorkflowIds = remote.matchedWorkflowIds
+    recommendedWorkflowIds = remote.recommendedWorkflowIds
+    matchReasons = remote.matchReasons
   }
 
   const effectiveLayout = reconcileWorkspaceLayout({
@@ -205,11 +279,13 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
   const effectiveCategories = effectiveLayout.categoryOrder.filter(id => !hiddenCatSet.has(id))
   const effectiveWorkflowIds = globalAvailableWorkflowIds.filter(id => !hiddenWfSet.has(id))
 
-  const recommendedWorkflowIds = remote?.recommendedWorkflowIds ?? []
   const roleRecommendedWorkflowIds = recommendedWorkflowIds.filter(
     id => activeSet.has(id) && !hiddenWfSet.has(id) && !pinnedSet.has(id)
   )
-  const newWorkflowIds = diff.addedWorkflowIds.filter(id => activeSet.has(id) && !seenNewSet.has(id))
+  const newWorkflowIds =
+    status === 'follow'
+      ? diff.addedWorkflowIds.filter(id => activeSet.has(id) && !seenNewSet.has(id))
+      : []
 
   return {
     status,
@@ -218,7 +294,7 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
     updateMode,
     hasPendingUpdate,
     globalAvailableWorkflowIds,
-    templateMatchedWorkflowIds: remote?.matchedWorkflowIds ?? [],
+    templateMatchedWorkflowIds,
     recommendedWorkflowIds,
     roleRecommendedWorkflowIds,
     effectiveDefaultPinnedWorkflowIds,
@@ -228,7 +304,7 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
     effectivePinnedWorkflowIds: effectiveLayout.pinnedWorkflowIds,
     effectiveFavoriteWorkflowIds: effectiveLayout.favoriteWorkflowIds,
     effectiveLayout,
-    matchReasons: remote?.matchReasons ?? {},
+    matchReasons,
     diff,
     conflicts,
     unavailableReferences,

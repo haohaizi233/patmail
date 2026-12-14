@@ -10,13 +10,14 @@ import { resolveTemplateMatch } from '../../workflow/templates/matcher'
 import type { TemplateLandingView, TemplateUpdatePolicy, WorkspaceTemplate } from '../../workflow/templates/types'
 import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from '../../workflow/templates/version'
 import {
+  advanceFollowBaseline,
   baselineFromMatch,
   clearPersonalLayoutKeepBinding,
   createRollbackSnapshot,
   createUnboundState,
   resetOverrideField,
 } from '../../workflow/workspace/reconcile'
-import { resolveWorkspace } from '../../workflow/workspace/resolver'
+import { resolveIncrementalDefaultPins, resolveWorkspace } from '../../workflow/workspace/resolver'
 import {
   defaultTemplateBinding,
   defaultWorkspaceOverrides,
@@ -207,6 +208,77 @@ export function useResolvedWorkspace(options: {
     { immediate: true }
   )
 
+  // Persist Follow mode's effective baseline idempotently (never in computed, never during drag, never across scopes).
+  let lastPersistedFollowKey = ''
+  watch(
+    [
+      options.preferencesState.ready,
+      options.preferencesState.scope,
+      () => options.isInteractionActive?.() ?? false,
+      liveResolved,
+      liveActiveTemplate,
+    ],
+    ([ready, scope, interacting, resolvedState, tpl]) => {
+      if (!ready || interacting || resolvedState.status !== 'follow' || !tpl) return
+      const prefs = options.preferencesState.preferences.value
+      if (prefs.userScope !== scope) return
+      const currentBaseline = prefs.templateBaseline
+      if (!currentBaseline || currentBaseline.templateId !== tpl.id) return
+
+      const registry = options.registry()
+      const nextBaseline = advanceFollowBaseline(currentBaseline, resolvedState, tpl, registry)
+      if (!nextBaseline) return
+
+      const followKey = [
+        scope,
+        tpl.id,
+        nextBaseline.effectiveRulesFingerprint ?? '',
+        nextBaseline.effectiveRegistryFingerprint ?? '',
+        (nextBaseline.effectiveDefaultPinnedWorkflowIds ?? []).join(','),
+      ].join('|')
+      if (followKey === lastPersistedFollowKey) return
+      lastPersistedFollowKey = followKey
+
+      const expectedScope = scope
+      const expectedTplId = tpl.id
+      void options.preferencesState
+        .update(current => {
+          if (
+            current.userScope !== expectedScope ||
+            options.preferencesState.scope.value !== expectedScope ||
+            options.isInteractionActive?.() ||
+            current.templateBinding?.updateMode !== 'follow' ||
+            current.templateBinding?.templateId !== expectedTplId ||
+            current.templateBaseline?.templateId !== expectedTplId
+          ) {
+            return {}
+          }
+          const latestRegistry = options.registry()
+          const latestTpl = options.templatesState.allTemplates.value.find(t => t.id === expectedTplId) ?? null
+          if (!latestTpl) return {}
+          const latestBinding = deriveBindingFromLegacy(current)
+          const latestOverrides = deriveOverridesFromLegacy(current)
+          const reResolved = resolveWorkspace({
+            registry: latestRegistry,
+            template: latestTpl,
+            binding: latestBinding,
+            overrides: latestOverrides,
+            previousBaseline: current.templateBaseline,
+          })
+          const updatedBaseline = advanceFollowBaseline(current.templateBaseline, reResolved, latestTpl, latestRegistry)
+          if (!updatedBaseline) return {}
+          return {
+            templateBaseline: updatedBaseline,
+            pinnedWorkflowIds: [...reResolved.effectiveLayout.pinnedWorkflowIds],
+          }
+        })
+        .catch(() => {
+          if (lastPersistedFollowKey === followKey) lastPersistedFollowKey = ''
+        })
+    },
+    { immediate: true }
+  )
+
   function resolveTemplateForBinding(b: WorkspaceTemplateBinding): WorkspaceTemplate | null {
     if (!b.templateId) return null
     return options.templatesState.allTemplates.value.find(t => t.id === b.templateId) ?? null
@@ -285,6 +357,11 @@ export function useResolvedWorkspace(options: {
     const match = resolveTemplateMatch(tpl, registry)
     const now = new Date().toISOString()
     deferredTemplates.value.delete(tpl.id)
+    const activeSet = new Set(
+      registry.workflows
+        .filter(w => w.metadata.recommendation.lifecycle === 'active')
+        .map(w => w.metadata.id)
+    )
     await options.preferencesState.update(current => {
       const prevBinding = deriveBindingFromLegacy(current)
       const prevOverrides = deriveOverridesFromLegacy(current)
@@ -295,7 +372,21 @@ export function useResolvedWorkspace(options: {
         appliedTemplateFingerprint: tpl.rulesFingerprint ?? computeTemplateRulesFingerprint(tpl),
         lastSeenRegistryFingerprint: computeRegistryFingerprint(registry),
       }
-      const nextBaseline = baselineFromMatch(tpl, match, registry, now)
+      const nextPins = resolveIncrementalDefaultPins({
+        registry,
+        template: tpl,
+        remote: match,
+        baseline: current.templateBaseline ?? null,
+        overrides: prevOverrides,
+        activeSet,
+      })
+      const base = baselineFromMatch(tpl, match, registry, now)
+      const nextBaseline: WorkspaceTemplateBaseline = {
+        ...base,
+        acceptedDefaultPinnedWorkflowIds: [...nextPins],
+        effectiveDefaultPinnedWorkflowIds: [...nextPins],
+        pinnedWorkflowIds: [...nextPins],
+      }
       return {
         ...syncLegacyPatch(current, nextBinding, prevOverrides, nextBaseline, tpl),
         lastRollbackSnapshot: rollback,
@@ -380,9 +471,10 @@ export function useResolvedWorkspace(options: {
       }
       let nextBaseline: WorkspaceTemplateBaseline | null = current.templateBaseline ?? null
 
-      // When transitioning into frozen or manual, capture a fresh baseline from the CURRENTLY effective layout
+      // When transitioning from Follow into Frozen or Manual, capture a fresh baseline from the CURRENTLY effective layout
       // so freezing never reverts to an older baseline and follow -> manual does not re-flag already-effective changes.
-      if ((mode === 'frozen' || mode === 'manual') && tpl) {
+      // IMPORTANT: When transitioning Manual -> Frozen, NEVER overwrite the accepted baseline with unaccepted live changes!
+      if ((mode === 'frozen' || mode === 'manual') && tpl && prevBinding.updateMode === 'follow') {
         const currentEffective = resolveWorkspace({
           registry,
           template: tpl,
@@ -395,12 +487,8 @@ export function useResolvedWorkspace(options: {
         nextBaseline = {
           ...base,
           acceptedDefaultPinnedWorkflowIds: [...currentEffective.effectiveDefaultPinnedWorkflowIds],
+          effectiveDefaultPinnedWorkflowIds: [...currentEffective.effectiveDefaultPinnedWorkflowIds],
           pinnedWorkflowIds: [...currentEffective.effectiveDefaultPinnedWorkflowIds],
-          categoryOrder: [...currentEffective.effectiveLayout.categoryOrder],
-          workflowOrderByCategory: Object.fromEntries(
-            Object.entries(currentEffective.effectiveLayout.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
-          ),
-          flatWorkflowOrder: [...currentEffective.effectiveLayout.flatWorkflowOrder],
         }
         nextBinding.appliedTemplateVersion = tpl.version
         nextBinding.appliedTemplateFingerprint = tpl.rulesFingerprint ?? computeTemplateRulesFingerprint(tpl)

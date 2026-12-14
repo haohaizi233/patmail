@@ -165,37 +165,83 @@ function computeRecommendationScore(
   return score
 }
 
-function selectDefaultPinnedIds(
+export interface DefaultPinCandidatePool {
+  policy: 'ranked' | 'explicit-only' | 'none'
+  maxPins: number
+  explicitIds: string[]
+  rankedEligibleIds: string[]
+  eligibleSet: ReadonlySet<string>
+}
+
+function buildDefaultPinCandidatePool(
   template: WorkspaceTemplate,
-  rules: TemplateDynamicRules,
+  registry: WorkflowRegistry,
   baseLayout: TemplateLayout,
   matchedRecords: WorkflowRecord[],
   excluded: ReadonlySet<string>,
-  registry: WorkflowRegistry,
   scores: ReadonlyMap<string, number>
-): string[] {
-  const policy = rules.defaultPinPolicy ?? 'ranked'
-  if (policy === 'none') return []
+): DefaultPinCandidatePool {
+  if (template.mode === 'snapshot') {
+    const templateHiddenSet = new Set(baseLayout.hiddenWorkflowIds)
+    const explicitIds = [...new Set(baseLayout.pinnedWorkflowIds)].filter(id => {
+      const rec = registry.get(id)
+      return Boolean(rec && rec.metadata.recommendation.lifecycle === 'active' && !templateHiddenSet.has(id))
+    })
+    return {
+      policy: 'explicit-only',
+      maxPins: explicitIds.length,
+      explicitIds,
+      rankedEligibleIds: [...explicitIds],
+      eligibleSet: new Set(explicitIds),
+    }
+  }
 
+  const rules = template.rules ?? defaultDynamicRules()
+  const policy = rules.defaultPinPolicy ?? 'ranked'
   const maxPins = rules.maxDefaultPins ?? 4
-  const explicit = [
+  if (policy === 'none' || maxPins === 0) {
+    return {
+      policy,
+      maxPins: 0,
+      explicitIds: [],
+      rankedEligibleIds: [],
+      eligibleSet: new Set<string>(),
+    }
+  }
+
+  const explicitIds = [
     ...new Set([
       ...rules.pinnedWorkflowIds.filter(id => {
         const rec = registry.get(id)
-        return rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id)
+        return Boolean(rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id))
       }),
       ...baseLayout.pinnedWorkflowIds.filter(id => {
         const rec = registry.get(id)
-        return rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id)
+        return Boolean(rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id))
       }),
     ]),
   ]
 
-  if (policy === 'explicit-only') return explicit
-  if (maxPins === 0) return explicit
+  if (policy === 'explicit-only') {
+    const capped = rules.maxDefaultPins !== undefined ? explicitIds.slice(0, rules.maxDefaultPins) : explicitIds
+    return {
+      policy,
+      maxPins: rules.maxDefaultPins !== undefined ? rules.maxDefaultPins : capped.length,
+      explicitIds: capped,
+      rankedEligibleIds: [...capped],
+      eligibleSet: new Set(capped),
+    }
+  }
 
+  const explicitSet = new Set(explicitIds)
+  const templateHiddenSet = new Set(baseLayout.hiddenWorkflowIds)
   const candidates = matchedRecords
-    .filter(r => r.metadata.recommendation.defaultVisible !== false && !excluded.has(r.metadata.id))
+    .filter(
+      r =>
+        r.metadata.recommendation.defaultVisible !== false &&
+        !excluded.has(r.metadata.id) &&
+        (!templateHiddenSet.has(r.metadata.id) || explicitSet.has(r.metadata.id))
+    )
     .sort(
       (a, b) =>
         (scores.get(b.metadata.id) ?? b.metadata.recommendation.priority) -
@@ -205,16 +251,62 @@ function selectDefaultPinnedIds(
     )
     .map(r => r.metadata.id)
 
-  const combined: string[] = [...explicit]
-  const seen = new Set(combined)
+  const rankedEligibleIds: string[] = [...explicitIds]
+  const seen = new Set(rankedEligibleIds)
   for (const id of candidates) {
-    if (combined.length >= maxPins) break
     if (!seen.has(id)) {
       seen.add(id)
-      combined.push(id)
+      rankedEligibleIds.push(id)
     }
   }
-  return combined
+
+  return {
+    policy,
+    maxPins,
+    explicitIds,
+    rankedEligibleIds,
+    eligibleSet: new Set(rankedEligibleIds),
+  }
+}
+
+/**
+ * Compute the unified default-pin candidate pool for a template against a registry.
+ * Shared by both template matching (preview/apply) and workspace resolution (preserve-and-fill).
+ */
+export function getDefaultPinCandidatePool(
+  template: WorkspaceTemplate,
+  registry: WorkflowRegistry,
+  match?: TemplateMatchResult
+): DefaultPinCandidatePool {
+  const resolvedMatch = match ?? resolveTemplateMatch(template, registry)
+  const baseLayout = normalizeTemplateLayout(template.layout)
+  if (template.mode === 'snapshot') {
+    return buildDefaultPinCandidatePool(template, registry, baseLayout, [], new Set(), new Map())
+  }
+  const rules = template.rules ?? defaultDynamicRules()
+  const excluded = new Set(rules.excludeWorkflowIds)
+  const matchedRecords: WorkflowRecord[] = []
+  const scores = new Map<string, number>()
+  for (const id of resolvedMatch.matchedWorkflowIds) {
+    const rec = registry.get(id)
+    if (rec) {
+      matchedRecords.push(rec)
+      scores.set(id, resolvedMatch.matchReasons[id]?.recommendationScore ?? rec.metadata.recommendation.priority)
+    }
+  }
+  return buildDefaultPinCandidatePool(template, registry, baseLayout, matchedRecords, excluded, scores)
+}
+
+function selectDefaultPinnedIds(
+  template: WorkspaceTemplate,
+  baseLayout: TemplateLayout,
+  matchedRecords: WorkflowRecord[],
+  excluded: ReadonlySet<string>,
+  registry: WorkflowRegistry,
+  scores: ReadonlyMap<string, number>
+): string[] {
+  const pool = buildDefaultPinCandidatePool(template, registry, baseLayout, matchedRecords, excluded, scores)
+  return pool.rankedEligibleIds.slice(0, pool.maxPins)
 }
 
 /**
@@ -383,7 +475,7 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     ]),
   ]
 
-  const pinnedWorkflowIds = selectDefaultPinnedIds(template, rules, baseLayout, sorted, excluded, registry, scoreMap)
+  const pinnedWorkflowIds = selectDefaultPinnedIds(template, baseLayout, sorted, excluded, registry, scoreMap)
 
   const hiddenWorkflowIds = [
     ...new Set([

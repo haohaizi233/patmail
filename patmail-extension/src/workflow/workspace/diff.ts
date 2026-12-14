@@ -36,7 +36,12 @@ export function computeWorkspaceUpdateDiff(options: {
   const baseMatched = new Set(baseline?.matchedWorkflowIds ?? [])
   const remoteMatched = new Set(remote.matchedWorkflowIds)
   const baseCats = new Set(baseline?.categoryOrder ?? [])
-  const basePins = new Set(baseline?.pinnedWorkflowIds ?? [])
+  const basePins = new Set(
+    baseline?.effectiveDefaultPinnedWorkflowIds ??
+      baseline?.acceptedDefaultPinnedWorkflowIds ??
+      baseline?.pinnedWorkflowIds ??
+      []
+  )
   const remotePins = new Set(remote.resolvedLayout.pinnedWorkflowIds)
 
   const addedWorkflowIds = baseline
