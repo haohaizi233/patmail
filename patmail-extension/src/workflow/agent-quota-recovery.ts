@@ -1,5 +1,5 @@
 import { systemScope } from '../recovery/wal-ledger'
-import type { AgentQuotaCaseRow, AgentQuotaParams, AgentQuotaReport } from './agent-quota'
+import type { AgentQuotaCaseRow, AgentQuotaDateRange, AgentQuotaParams, AgentQuotaReport } from './agent-quota'
 
 export interface AgentQuotaPendingExport {
   mode: 'large' | 'small'
@@ -7,6 +7,10 @@ export interface AgentQuotaPendingExport {
   targetGuid?: string
   knownGuids: string[]
   startedAt: number
+  submittedAt?: number
+  remainingRanges?: AgentQuotaDateRange[]
+  completedRangeLabels?: string[]
+  totalRanges?: number
   params: AgentQuotaParams
 }
 
@@ -49,9 +53,10 @@ function asFiniteNumber(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
-export function agentQuotaDeskScope(origin: string, operatorId = ''): string {
+export function agentQuotaDeskScope(origin: string, operatorId = '', mode?: 'large' | 'sme'): string {
   const op = operatorId.trim().slice(0, 64) || 'anonymous'
-  return systemScope(origin, `agent-quota:${op}`)
+  const leaf = mode ? `agent-quota:${mode}:${op}` : `agent-quota:${op}`
+  return systemScope(origin, leaf)
 }
 
 function encodeApplyType(applyType: AgentQuotaCaseRow['applyType']): 0 | 1 | 2 {
@@ -138,6 +143,20 @@ function parseParams(raw: unknown): AgentQuotaParams | null {
   }
 }
 
+function parseDateRanges(raw: unknown): AgentQuotaDateRange[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: AgentQuotaDateRange[] = []
+  for (const item of raw as unknown[]) {
+    if (!isRecord(item)) continue
+    const startDate = asString(item.startDate)
+    const endDate = asString(item.endDate)
+    const label = asString(item.label)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) continue
+    out.push({ startDate, endDate, label: label || `${startDate}~${endDate}` })
+  }
+  return out
+}
+
 function parsePendingExport(raw: unknown): AgentQuotaPendingExport | null {
   if (!isRecord(raw)) return null
   const mode = raw.mode === 'small' ? 'small' : raw.mode === 'large' ? 'large' : null
@@ -150,12 +169,26 @@ function parsePendingExport(raw: unknown): AgentQuotaPendingExport | null {
   const knownGuids = Array.isArray(raw.knownGuids)
     ? raw.knownGuids.filter((g): g is string => typeof g === 'string' && g.length > 0).slice(0, MAX_PENDING_KNOWN_GUIDS)
     : []
+  const submittedAt = typeof raw.submittedAt === 'number' && Number.isFinite(raw.submittedAt) && raw.submittedAt > 0
+    ? raw.submittedAt
+    : undefined
+  const remainingRanges = parseDateRanges(raw.remainingRanges)
+  const completedRangeLabels = Array.isArray(raw.completedRangeLabels)
+    ? raw.completedRangeLabels.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : undefined
+  const totalRanges = typeof raw.totalRanges === 'number' && Number.isInteger(raw.totalRanges) && raw.totalRanges > 0
+    ? raw.totalRanges
+    : undefined
   return {
     mode,
     sourceLabel: asString(raw.sourceLabel, mode === 'large' ? '大客户（纯接口拉取）' : '中小客户（纯接口拉取）'),
     targetGuid,
     knownGuids,
     startedAt,
+    ...(submittedAt !== undefined ? { submittedAt } : {}),
+    ...(remainingRanges !== undefined ? { remainingRanges } : {}),
+    ...(completedRangeLabels !== undefined ? { completedRangeLabels } : {}),
+    ...(totalRanges !== undefined ? { totalRanges } : {}),
     params,
   }
 }
@@ -182,7 +215,15 @@ function parsePreviewCases(raw: unknown): AgentQuotaCaseRow[] {
 
 function parseReport(raw: unknown): AgentQuotaReport | null {
   if (!isRecord(raw)) return null
-  if (!Array.isArray(raw.months) || !Array.isArray(raw.rows) || !isRecord(raw.summary)) return null
+  if (
+    !Array.isArray(raw.months) ||
+    !Array.isArray(raw.rows) ||
+    typeof raw.totalInputCases !== 'number' ||
+    typeof raw.validCases !== 'number' ||
+    typeof raw.negativeAgents !== 'number'
+  ) {
+    return null
+  }
   return raw as unknown as AgentQuotaReport
 }
 

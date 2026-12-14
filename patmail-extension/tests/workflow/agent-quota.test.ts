@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+  bisectDateRange,
   buildAgentQuotaCsv,
   buildAgentQuotaExportRows,
   buildAgentQuotaPatentQuery,
   calculateAgentQuota,
+  isMatchedExportQueueItem,
   parseAgentQuotaSheetRows,
   parseExcelDate,
   resolveAgentQuotaQueryFilters,
+  splitDateRangeByMonth,
 } from '../../src/workflow/agent-quota'
 import {
   PENDING_EXPORT_MAX_AGE_MS,
@@ -132,6 +135,12 @@ describe('agent-quota workflow domain', () => {
     expect(agentQuotaDeskScope('http://183.36.43.44:88')).toBe(
       'http://183.36.43.44:88|agent-quota:anonymous'
     )
+    expect(agentQuotaDeskScope('http://183.36.43.66:88', 'zhangsan', 'large')).toBe(
+      'http://183.36.43.66:88|agent-quota:large:zhangsan'
+    )
+    expect(agentQuotaDeskScope('http://183.36.43.44:88', 'zhangsan', 'sme')).toBe(
+      'http://183.36.43.44:88|agent-quota:sme:zhangsan'
+    )
 
     const cases = [
       { caseVolume: 'V1', agent: '张三', filingDate: '2026-01-10', applyType: '发明' as const },
@@ -163,46 +172,83 @@ describe('agent-quota workflow domain', () => {
     expect(parseAgentQuotaDeskSnapshot({ version: 2 })).toBeNull()
 
     const now = 1_700_000_000_000
+    const sampleParams = {
+      monthlyInventUtilityTotal: 20,
+      monthlyDesign: 13,
+      yearlyLimitTwo: 240,
+      yearlyLimitThree: 400,
+      startDate: '2026-01-01',
+      cutoffDate: '2026-12-14',
+    }
+    const sampleReport = calculateAgentQuota(
+      [{ caseVolume: 'V1', agent: '张三', filingDate: '2026-01-10', applyType: '发明' }],
+      sampleParams
+    )
     const snap = parseAgentQuotaDeskSnapshot({
       version: 1,
       savedAt: now,
       mode: 'large',
-      params: {
-        monthlyInventUtilityTotal: 20,
-        monthlyDesign: 13,
-        yearlyLimitTwo: 240,
-        yearlyLimitThree: 400,
-        startDate: '2026-01-01',
-        cutoffDate: '2026-12-14',
-      },
+      params: sampleParams,
       dataSourceLabel: '大客户（纯接口拉取）',
       agentKeyword: '张',
       onlyNegative: true,
       agents: ['张三'],
       compactCases: [[0, '2026-01-10', 0]],
       previewCases: [{ caseVolume: 'V1', agent: '张三', filingDate: '2026-01-10', applyType: '发明' }],
-      report: null,
+      report: sampleReport,
       pendingExport: {
         mode: 'large',
         sourceLabel: '大客户（纯接口拉取）',
         targetGuid: 'guid-1',
         knownGuids: ['guid-0'],
         startedAt: now - 5_000,
-        params: {
-          monthlyInventUtilityTotal: 20,
-          monthlyDesign: 13,
-          yearlyLimitTwo: 240,
-          yearlyLimitThree: 400,
-          startDate: '2026-01-01',
-          cutoffDate: '2026-12-14',
-        },
+        submittedAt: now - 4_000,
+        remainingRanges: [{ startDate: '2026-02-01', endDate: '2026-02-28', label: '2026-02' }],
+        completedRangeLabels: ['2026-01'],
+        totalRanges: 2,
+        params: sampleParams,
       },
     })
 
     expect(snap).not.toBeNull()
     expect(snap?.onlyNegative).toBe(true)
+    expect(snap?.report).toEqual(sampleReport)
     expect(snap?.pendingExport?.targetGuid).toBe('guid-1')
+    expect(snap?.pendingExport?.remainingRanges).toEqual([
+      { startDate: '2026-02-01', endDate: '2026-02-28', label: '2026-02' },
+    ])
+    expect(snap?.pendingExport?.completedRangeLabels).toEqual(['2026-01'])
+    expect(snap?.pendingExport?.totalRanges).toBe(2)
     expect(isPendingExportFresh(snap!.pendingExport!, now)).toBe(true)
     expect(isPendingExportFresh(snap!.pendingExport!, now + PENDING_EXPORT_MAX_AGE_MS)).toBe(false)
+  })
+
+  it('splits date ranges by month, bisects multi-day ranges, and filters stale queue items', () => {
+    expect(splitDateRangeByMonth('2024-01-15', '2024-03-10')).toEqual([
+      { startDate: '2024-01-15', endDate: '2024-01-31', label: '2024-01' },
+      { startDate: '2024-02-01', endDate: '2024-02-29', label: '2024-02' },
+      { startDate: '2024-03-01', endDate: '2024-03-10', label: '2024-03' },
+    ])
+    expect(splitDateRangeByMonth('2026-05-05', '2026-05-05')).toEqual([
+      { startDate: '2026-05-05', endDate: '2026-05-05', label: '2026-05' },
+    ])
+    expect(splitDateRangeByMonth('2026-06-01', '2026-05-01')).toEqual([])
+
+    expect(bisectDateRange({ startDate: '2026-03-01', endDate: '2026-03-10', label: '2026-03' })).toEqual([
+      { startDate: '2026-03-01', endDate: '2026-03-05', label: '03-01~03-05' },
+      { startDate: '2026-03-06', endDate: '2026-03-10', label: '03-06~03-10' },
+    ])
+    expect(bisectDateRange({ startDate: '2026-03-01', endDate: '2026-03-02', label: '03-01~03-02' })).toEqual([
+      { startDate: '2026-03-01', endDate: '2026-03-01', label: '03-01~03-01' },
+      { startDate: '2026-03-02', endDate: '2026-03-02', label: '03-02~03-02' },
+    ])
+    expect(bisectDateRange({ startDate: '2026-03-01', endDate: '2026-03-01', label: '03-01~03-01' })).toBeNull()
+
+    const submittedAt = Date.parse('2026-12-14 10:50:00')
+    const known = new Set(['guid-old'])
+    expect(isMatchedExportQueueItem({ fileGuid: 'guid-old', submittedAt: '2026-12-14 10:51:00' }, known, undefined, submittedAt)).toBe(false)
+    expect(isMatchedExportQueueItem({ fileGuid: 'guid-stale', submittedAt: '2026-12-14 10:00:00' }, known, undefined, submittedAt)).toBe(false)
+    expect(isMatchedExportQueueItem({ fileGuid: 'guid-new', submittedAt: '2026-12-14 10:50:05' }, known, undefined, submittedAt)).toBe(true)
+    expect(isMatchedExportQueueItem({ fileGuid: 'GUID-TARGET', submittedAt: '2026-12-14 10:00:00' }, known, 'guid-target', submittedAt)).toBe(true)
   })
 })

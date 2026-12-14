@@ -384,3 +384,103 @@ export function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
   }
   return bytes.buffer
 }
+
+export interface AgentQuotaDateRange {
+  startDate: string
+  endDate: string
+  label: string
+}
+
+const MS_PER_DAY = 86_400_000
+
+function parseUtcYmd(ymd: string): { year: number; month: number; day: number; ms: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim())
+  if (!m) return null
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  const ms = Date.UTC(year, month - 1, day)
+  const check = new Date(ms)
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return null
+  }
+  return { year, month, day, ms }
+}
+
+function formatUtcYmd(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+}
+
+/** 将起止日期按自然月切片，用于流式分片拉取并降低单次 EASY 导出负载。 */
+export function splitDateRangeByMonth(startDate: string, cutoffDate: string): AgentQuotaDateRange[] {
+  const start = parseUtcYmd(startDate)
+  const end = parseUtcYmd(cutoffDate)
+  if (!start || !end || start.ms > end.ms) return []
+
+  const ranges: AgentQuotaDateRange[] = []
+  let year = start.year
+  let month = start.month
+  while (year < end.year || (year === end.year && month <= end.month)) {
+    const monthStartMs = Date.UTC(year, month - 1, 1)
+    const monthEndMs = Date.UTC(year, month, 0)
+    const chunkStartMs = Math.max(start.ms, monthStartMs)
+    const chunkEndMs = Math.min(end.ms, monthEndMs)
+    if (chunkStartMs <= chunkEndMs) {
+      ranges.push({
+        startDate: formatUtcYmd(chunkStartMs),
+        endDate: formatUtcYmd(chunkEndMs),
+        label: `${year}-${String(month).padStart(2, '0')}`,
+      })
+    }
+    month += 1
+    if (month > 12) {
+      month = 1
+      year += 1
+    }
+  }
+  return ranges
+}
+
+/** 当分片导出失败或超时时，将多天区间二分拆分为两个子区间重试。 */
+export function bisectDateRange(range: AgentQuotaDateRange): [AgentQuotaDateRange, AgentQuotaDateRange] | null {
+  const start = parseUtcYmd(range.startDate)
+  const end = parseUtcYmd(range.endDate)
+  if (!start || !end || end.ms <= start.ms) return null
+
+  const totalDays = Math.round((end.ms - start.ms) / MS_PER_DAY)
+  const midOffset = Math.floor(totalDays / 2)
+  const leftEndMs = start.ms + midOffset * MS_PER_DAY
+  const rightStartMs = leftEndMs + MS_PER_DAY
+
+  const leftStart = formatUtcYmd(start.ms)
+  const leftEnd = formatUtcYmd(leftEndMs)
+  const rightStart = formatUtcYmd(rightStartMs)
+  const rightEnd = formatUtcYmd(end.ms)
+
+  return [
+    { startDate: leftStart, endDate: leftEnd, label: `${leftStart.slice(5)}~${leftEnd.slice(5)}` },
+    { startDate: rightStart, endDate: rightEnd, label: `${rightStart.slice(5)}~${rightEnd.slice(5)}` },
+  ]
+}
+
+/** 校验下载队列项是否属于当前提交的导出任务，防止误命中历史失败项。 */
+export function isMatchedExportQueueItem(
+  item: { fileGuid: string; submittedAt?: string },
+  knownGuids: ReadonlySet<string>,
+  targetGuid?: string,
+  submittedAtMs?: number,
+): boolean {
+  const guid = item.fileGuid.toLowerCase()
+  if (targetGuid) {
+    return guid === targetGuid.toLowerCase()
+  }
+  if (knownGuids.has(guid)) return false
+  if (typeof submittedAtMs === 'number' && Number.isFinite(submittedAtMs) && item.submittedAt) {
+    const parsedMs = Date.parse(item.submittedAt.trim().replace(/\//g, '-'))
+    if (Number.isFinite(parsedMs) && parsedMs < submittedAtMs - 15_000) {
+      return false
+    }
+  }
+  return true
+}
