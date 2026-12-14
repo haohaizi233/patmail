@@ -75,7 +75,7 @@
     "docs:audit": "node scripts/docs/docs-audit.mjs"
   },
   "dependencies": {
-    "@babel/parser": "^8.1.3",
+    "@babel/parser": "^8.1.6",
     "@zip.js/zip.js": "2.25.1",
     "dompurify": "^3.5.0",
     "marked": "^18.2.0",
