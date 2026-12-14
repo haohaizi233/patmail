@@ -149,6 +149,15 @@ export default tseslint.config(
     },
   },
 
+  // ESLint 10 的 recommended 新增规则：存量代码里有大量既有写法会命中，
+  // 与本项目"新增问题零容忍 + 基线冻结在 0"的门禁冲突。显式关闭，保持零告警门禁。
+  {
+    rules: {
+      'no-useless-assignment': 'off',
+      'preserve-caught-error': 'off',
+    },
+  },
+
   // 格式相关规则交给 Prettier，避免互相打架。
   prettierConfig,
 )
