@@ -1,7 +1,8 @@
 import { defaultWorkflowCatalog, isRunnableWorkflow, isSystemWorkflow, type WorkflowDefinition } from '../catalog'
 import { SYSTEM_METADATA, UNCATEGORIZED, WORKFLOW_CATEGORIES, WORKFLOW_CUSTOMERS } from './metadata'
 import { buildWorkflowOceanCards } from './presentation'
-import type { WorkflowEntry, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSearchResult } from './types'
+import { normalizeRoleId, resolveCustomerId, roleLabel, type WorkflowRoleId } from './taxonomy'
+import type { WorkflowEntry, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSearchResult, WorkspaceRecommendation } from './types'
 
 export function buildWorkflowRegistry(
   workflows: readonly WorkflowDefinition[] = defaultWorkflowCatalog().workflows
@@ -26,18 +27,36 @@ export function buildWorkflowRegistry(
       ? flow.workspace.categoryId : UNCATEGORIZED)
     const customerNames = preset?.customerIds?.map(id => WORKFLOW_CUSTOMERS[id]) ?? flow?.workspace?.customerNames ?? []
     const customerIds = preset?.customerIds ?? customerNames.map(name => {
-      const existing = Object.entries(WORKFLOW_CUSTOMERS).find(([, label]) => normalizeWorkflowSearch(label) === normalizeWorkflowSearch(name))
-      return existing?.[0] ?? `custom:${normalizeWorkflowSearch(name)}`
+      const resolved = resolveCustomerId(name)
+      if (resolved) return resolved
+      return `custom:${normalizeWorkflowSearch(name)}`
     })
+    const roleIds: WorkflowRoleId[] = preset?.roleIds
+      ?? (preset?.applicableRoles ?? []).map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null)
+    const applicableRoles = roleIds.length > 0
+      ? roleIds.map(roleLabel)
+      : (preset?.applicableRoles ?? [])
+    const recommendation: WorkspaceRecommendation = {
+      priority: preset?.recommendation?.priority ?? (source === 'system' ? 50 : 20),
+      recommendedRoleIds: preset?.recommendation?.recommendedRoleIds ?? [...roleIds],
+      recommendedCustomerIds: preset?.recommendation?.recommendedCustomerIds ?? [...customerIds],
+      defaultPinForRoleIds: preset?.recommendation?.defaultPinForRoleIds ?? [],
+      defaultPinForCustomerIds: preset?.recommendation?.defaultPinForCustomerIds ?? [],
+      defaultVisible: preset?.recommendation?.defaultVisible ?? true,
+      lifecycle: preset?.recommendation?.lifecycle ?? 'active',
+    }
     const metadata: WorkflowRecord['metadata'] = {
       id: card.id, title: card.title, shortTitle: card.title, description: card.summary,
       categoryId, customerIds, customerNames,
       tags: [...new Set([card.badge, ...(preset?.tags ?? [])])],
       aliases: preset?.aliases ?? flow?.workspace?.aliases ?? [],
-      platforms: preset?.platforms ?? [], applicableRoles: preset?.applicableRoles ?? [],
+      platforms: preset?.platforms ?? [],
+      roleIds,
+      applicableRoles,
       patentTypes: preset?.patentTypes ?? [], inputs: preset?.inputs ?? [], outputs: preset?.outputs ?? [],
       operationType: preset?.operationType ?? 'unknown', source, icon: card.icon, tone: card.tone,
-      defaultOrder, defaultVisible: true
+      defaultOrder, defaultVisible: recommendation.defaultVisible,
+      recommendation,
     }
     if (card.kind === 'tool' && !card.toolTarget || card.kind === 'catalog' && flow?.id !== card.id) {
       throw new Error(`Invalid workflow entry: ${card.id}`)

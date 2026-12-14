@@ -1,7 +1,10 @@
 import { isRecord } from '../../shared/guards'
+import type { UserWorkspacePreferences } from '../preferences/types'
 import type { WorkflowRegistry } from '../registry/types'
+import { templateLayoutFromPreferences } from './apply'
 import { migrateWorkspaceTemplate } from './migration'
 import {
+  defaultTemplateLayout,
   inspectTemplateReferences,
   scanForbiddenKeys,
   TEMPLATE_MAX_IMPORT_BYTES,
@@ -12,29 +15,73 @@ import {
   WORKSPACE_TEMPLATE_BUNDLE_FORMAT,
   WORKSPACE_TEMPLATE_FORMAT,
   WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+  WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2,
   type ImportConflictPolicy,
   type MissingReferencePolicy,
+  type TemplateLayout,
   type TemplateReferenceReport,
   type TemplateValidationIssue,
   type WorkspaceTemplate,
   type WorkspaceTemplateBundle,
   type WorkspaceTemplateDocument,
 } from './types'
+import { computeTemplateRulesFingerprint } from './version'
 
-export function serializeTemplateDocument(template: WorkspaceTemplate): string {
+export function serializeTemplateDocument(
+  template: WorkspaceTemplate,
+  options: { includeSnapshot?: boolean; snapshotLayout?: TemplateLayout; schemaVersion?: 1 | 2 } = {}
+): string {
+  const cloned = structuredClone(template)
+  if (cloned.mode === 'dynamic' && !cloned.rulesFingerprint) {
+    cloned.rulesFingerprint = computeTemplateRulesFingerprint(cloned)
+  }
+  const schemaVersion = options.schemaVersion ?? (cloned.schemaVersion === 2 ? WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2 : WORKSPACE_TEMPLATE_SCHEMA_VERSION)
   const doc: WorkspaceTemplateDocument = {
     format: WORKSPACE_TEMPLATE_FORMAT,
-    schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+    schemaVersion,
     exportedAt: new Date().toISOString(),
-    template: structuredClone(template),
+    template: {
+      ...cloned,
+      schemaVersion,
+      ...(cloned.mode === 'dynamic' && options.includeSnapshot === false ? { layout: defaultTemplateLayout() } : {}),
+    },
+    ...(options.includeSnapshot && options.snapshotLayout ? { snapshotLayout: structuredClone(options.snapshotLayout) } : {}),
   }
   return `${JSON.stringify(doc, null, 2)}\n`
 }
 
+export function serializeWorkspaceConfigExport(
+  preferences: UserWorkspacePreferences,
+  boundTemplateId: string | null = null
+): string {
+  const now = new Date().toISOString()
+  const tpl: WorkspaceTemplate = {
+    id: `tpl-personal-${Date.now()}`,
+    name: '个人工作台配置导出',
+    description: boundTemplateId ? `基于模板 ${boundTemplateId} 的个人工作台快照` : '个人工作台布局快照',
+    domain: '通用工作台',
+    applicableRoles: [],
+    customerIds: [],
+    tags: ['个人配置', '快照'],
+    icon: 'custom-crystal',
+    tone: 'prism',
+    source: 'custom',
+    mode: 'snapshot',
+    version: 1,
+    schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2,
+    readonly: false,
+    createdAt: now,
+    updatedAt: now,
+    layout: templateLayoutFromPreferences(preferences),
+  }
+  return serializeTemplateDocument(tpl, { schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2 })
+}
+
 export function serializeTemplateBundle(templates: readonly WorkspaceTemplate[]): string {
+  const hasV2 = templates.some(t => t.schemaVersion === WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2)
   const bundle: WorkspaceTemplateBundle = {
     format: WORKSPACE_TEMPLATE_BUNDLE_FORMAT,
-    schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+    schemaVersion: hasV2 ? WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2 : WORKSPACE_TEMPLATE_SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
     templates: templates.map(t => structuredClone(t)),
   }
@@ -95,7 +142,7 @@ export function parseTemplateImportJson(
     return { ok: false, kind: 'unknown', items: [], issues: rootIssues }
   }
 
-  if (parsed.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION) {
+  if (parsed.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION && parsed.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2) {
     return {
       ok: false,
       kind: 'unknown',

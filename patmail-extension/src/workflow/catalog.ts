@@ -67,6 +67,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'geelyProposal',
   'cmbTransfer',
   'qihu360Transfer',
+  'mideaOaFeedback',
   'lawArticleRemarks',
   'agentQuota',
 ])

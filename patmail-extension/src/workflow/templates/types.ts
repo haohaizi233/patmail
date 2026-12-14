@@ -1,15 +1,18 @@
+import type { WorkflowRoleId } from '../registry/taxonomy'
 import type { WorkflowOperationType, WorkflowSource } from '../registry/types'
 import type { WorkflowOceanIconId, WorkflowOceanTone } from '../registry/presentation-types'
 
 export const WORKSPACE_TEMPLATE_FORMAT = 'patmail.workspace-template' as const
 export const WORKSPACE_TEMPLATE_BUNDLE_FORMAT = 'patmail.workspace-template-bundle' as const
 export const WORKSPACE_TEMPLATE_SCHEMA_VERSION = 1 as const
+export const WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2 = 2 as const
 
 export type TemplateSource = 'system' | 'custom' | 'imported'
 export type TemplateMode = 'snapshot' | 'dynamic'
 export type TemplateLandingView = 'workspace' | 'classic' | 'all' | 'favorites'
 export type TemplateSortMode = 'personal' | 'name' | 'default'
 export type TemplateApplyMode = 'merge' | 'replace'
+export type TemplateUpdatePolicy = 'follow' | 'manual' | 'frozen'
 export type HiddenConflictPolicy = 'keep-hidden' | 'unhide-recommended' | 'use-template'
 export type ImportConflictPolicy = 'keep-local' | 'copy' | 'overwrite'
 export type MissingReferencePolicy = 'keep' | 'remap' | 'ignore'
@@ -31,6 +34,7 @@ export interface TemplateLayout {
 export interface TemplateDynamicRules {
   categoryIds: string[]
   customerIds: string[]
+  roleIds?: WorkflowRoleId[]
   applicableRoles: string[]
   platforms: string[]
   tags: string[]
@@ -41,6 +45,9 @@ export interface TemplateDynamicRules {
   excludeWorkflowIds: string[]
   pinnedWorkflowIds: string[]
   defaultSort: TemplateSortMode
+  matchAll?: boolean
+  includeCustomWorkflows?: boolean
+  maxDefaultPins?: number
 }
 
 export interface WorkspaceTemplate {
@@ -48,6 +55,7 @@ export interface WorkspaceTemplate {
   name: string
   description: string
   domain: string
+  roleIds?: WorkflowRoleId[]
   applicableRoles: string[]
   customerIds: string[]
   tags: string[]
@@ -56,24 +64,28 @@ export interface WorkspaceTemplate {
   source: TemplateSource
   mode: TemplateMode
   version: number
-  schemaVersion: typeof WORKSPACE_TEMPLATE_SCHEMA_VERSION
+  schemaVersion: 1 | 2
   readonly: boolean
   createdAt: string
   updatedAt: string
   layout: TemplateLayout
   rules?: TemplateDynamicRules
+  defaultUpdateMode?: TemplateUpdatePolicy
+  rulesFingerprint?: string
+  generatedBy?: 'system-role' | 'customer-factory'
 }
 
 export interface WorkspaceTemplateDocument {
   format: typeof WORKSPACE_TEMPLATE_FORMAT
-  schemaVersion: typeof WORKSPACE_TEMPLATE_SCHEMA_VERSION
+  schemaVersion: 1 | 2
   exportedAt?: string
   template: WorkspaceTemplate
+  snapshotLayout?: TemplateLayout
 }
 
 export interface WorkspaceTemplateBundle {
   format: typeof WORKSPACE_TEMPLATE_BUNDLE_FORMAT
-  schemaVersion: typeof WORKSPACE_TEMPLATE_SCHEMA_VERSION
+  schemaVersion: 1 | 2
   exportedAt?: string
   templates: WorkspaceTemplate[]
 }
@@ -107,13 +119,25 @@ export interface TemplateReferenceReport {
   conflictIds: string[]
 }
 
+export interface WorkflowMatchReason {
+  workflowId: string
+  matched: boolean
+  reasons: string[]
+  matchedDimensions: string[]
+  excludedBy?: string
+  recommendationScore: number
+}
+
 export interface TemplateMatchResult {
   template: WorkspaceTemplate
   resolvedLayout: TemplateLayout
   matchedWorkflowIds: string[]
   excludedWorkflowIds: string[]
+  unavailableWorkflowIds: string[]
+  recommendedWorkflowIds: string[]
   missingWorkflowIds: string[]
   unknownCategoryIds: string[]
+  matchReasons: Record<string, WorkflowMatchReason>
 }
 
 export interface TemplateApplyDiff {

@@ -1,13 +1,17 @@
 import type { PreferencePatch, UserWorkspacePreferences } from '../preferences/types'
 import type { WorkflowRegistry } from '../registry/types'
+import { baselineFromMatch, createRollbackSnapshot } from '../workspace/reconcile'
+import { defaultTemplateBinding, defaultWorkspaceOverrides, type WorkspaceUserOverrides } from '../workspace/types'
 import { resolveTemplateMatch } from './matcher'
 import type {
   HiddenConflictPolicy,
   TemplateApplyDiff,
   TemplateApplyMode,
   TemplateLayout,
+  TemplateUpdatePolicy,
   WorkspaceTemplate,
 } from './types'
+import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from './version'
 
 export function templateLayoutFromPreferences(prefs: UserWorkspacePreferences): TemplateLayout {
   return {
@@ -95,11 +99,13 @@ export function buildTemplateApplyPatch(
   options: {
     mode?: TemplateApplyMode
     hiddenConflictPolicy?: HiddenConflictPolicy
+    updateMode?: TemplateUpdatePolicy
   } = {}
 ): PreferencePatch {
   const mode = options.mode ?? 'merge'
   const conflictPolicy = options.hiddenConflictPolicy ?? 'keep-hidden'
-  const { resolvedLayout } = resolveTemplateMatch(template, registry)
+  const match = resolveTemplateMatch(template, registry)
+  const { resolvedLayout } = match
   const conflicts = new Set(resolvedLayout.pinnedWorkflowIds.filter(id => current.hiddenWorkflowIds.includes(id)))
 
   let hiddenWorkflowIds: string[]
@@ -121,7 +127,32 @@ export function buildTemplateApplyPatch(
     hiddenWorkflowIds = [...new Set([...current.hiddenWorkflowIds, ...resolvedLayout.hiddenWorkflowIds])]
   }
 
+  const now = new Date().toISOString()
+  const tplFingerprint = template.rulesFingerprint ?? computeTemplateRulesFingerprint(template)
+  const regFingerprint = computeRegistryFingerprint(registry)
+  const nextUpdateMode = options.updateMode ?? template.defaultUpdateMode ?? (template.mode === 'dynamic' ? 'follow' : 'manual')
+  const baseline = baselineFromMatch(template, match, registry, now)
+  const rollback = createRollbackSnapshot(
+    current.templateBinding ?? defaultTemplateBinding(),
+    current.templateBaseline ?? null,
+    current.userOverrides ?? defaultWorkspaceOverrides(),
+    now
+  )
+  const binding = {
+    templateId: template.id,
+    updateMode: nextUpdateMode,
+    appliedTemplateVersion: template.version,
+    appliedTemplateFingerprint: tplFingerprint,
+    lastSeenRegistryFingerprint: regFingerprint,
+    boundAt: now,
+  }
+
   if (mode === 'replace') {
+    const nextOverrides: WorkspaceUserOverrides = {
+      ...defaultWorkspaceOverrides(),
+      hiddenWorkflowIds: hiddenWorkflowIds.filter(id => !resolvedLayout.hiddenWorkflowIds.includes(id)),
+      explicitlyVisibleWorkflowIds: resolvedLayout.hiddenWorkflowIds.filter(id => !hiddenWorkflowIds.includes(id)),
+    }
     return {
       selectedRoleTemplate: template.id,
       preferredLandingView: resolvedLayout.preferredLandingView,
@@ -136,12 +167,37 @@ export function buildTemplateApplyPatch(
       hiddenWorkflowIds,
       showRecent: resolvedLayout.showRecent,
       showRecommendations: resolvedLayout.showRecommendations,
+      templateBinding: binding,
+      userOverrides: nextOverrides,
+      templateBaseline: baseline,
+      lastRollbackSnapshot: rollback,
     }
   }
 
   const mergedOrderByCat: Record<string, string[]> = { ...current.workflowOrderByCategory }
   for (const [catId, ids] of Object.entries(resolvedLayout.workflowOrderByCategory)) {
     mergedOrderByCat[catId] = [...new Set([...ids, ...(mergedOrderByCat[catId] ?? [])])]
+  }
+
+  const tplPinSet = new Set(resolvedLayout.pinnedWorkflowIds)
+  const existingPins = current.pinnedWorkflowIds.filter(id => !tplPinSet.has(id))
+  const nextOverrides: WorkspaceUserOverrides = {
+    ...(current.userOverrides ?? defaultWorkspaceOverrides()),
+    pinnedAdditions: [...new Set([...(current.userOverrides?.pinnedAdditions ?? []), ...existingPins])],
+    hiddenWorkflowIds: [...new Set(hiddenWorkflowIds.filter(id => !resolvedLayout.hiddenWorkflowIds.includes(id)))],
+    explicitlyVisibleWorkflowIds: [
+      ...new Set([
+        ...(current.userOverrides?.explicitlyVisibleWorkflowIds ?? []),
+        ...resolvedLayout.hiddenWorkflowIds.filter(id => !hiddenWorkflowIds.includes(id)),
+      ]),
+    ],
+    categoryOrder: [...current.categoryOrder],
+    hiddenCategoryIds: [...current.hiddenCategoryIds],
+    workflowOrderByCategory: Object.fromEntries(
+      Object.entries(current.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
+    ),
+    favoriteWorkflowIds: [...current.favoriteWorkflowIds],
+    favoriteOrder: [...current.favoriteOrder],
   }
 
   return {
@@ -153,5 +209,9 @@ export function buildTemplateApplyPatch(
     favoriteWorkflowIds: [...new Set([...current.favoriteWorkflowIds, ...resolvedLayout.favoriteWorkflowIds])],
     favoriteOrder: [...new Set([...current.favoriteOrder, ...resolvedLayout.favoriteOrder])],
     hiddenWorkflowIds,
+    templateBinding: binding,
+    userOverrides: nextOverrides,
+    templateBaseline: baseline,
+    lastRollbackSnapshot: rollback,
   }
 }

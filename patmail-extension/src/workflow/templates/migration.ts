@@ -1,6 +1,7 @@
 import { isRecord } from '../../shared/guards'
 import {
   WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+  WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2,
   type TemplateValidationIssue,
   type WorkspaceTemplate,
 } from './types'
@@ -28,7 +29,12 @@ export function migrateWorkspaceTemplate(
     }
   }
   const version = raw.schemaVersion
-  if (version !== undefined && version !== 0 && version !== WORKSPACE_TEMPLATE_SCHEMA_VERSION) {
+  if (
+    version !== undefined &&
+    version !== 0 &&
+    version !== WORKSPACE_TEMPLATE_SCHEMA_VERSION &&
+    version !== WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2
+  ) {
     return {
       ok: false,
       template: null,
@@ -36,18 +42,22 @@ export function migrateWorkspaceTemplate(
         {
           path: '$.template.schemaVersion',
           code: 'UNSUPPORTED_SCHEMA_VERSION',
-          message: `不支持的模板版本 schemaVersion=${JSON.stringify(version)}，当前仅支持 v1。`,
+          message: `不支持的模板版本 schemaVersion=${JSON.stringify(version)}，当前支持 v1/v2。`,
         },
       ],
     }
   }
+
+  const targetSchemaVersion = version === WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2
+    ? WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2
+    : WORKSPACE_TEMPLATE_SCHEMA_VERSION
 
   // v0 legacy compatibility: lift top-level layout fields if nested layout was omitted.
   const upgraded: Record<string, unknown> =
     version === 0 && !isRecord(raw.layout)
       ? {
           ...raw,
-          schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+          schemaVersion: targetSchemaVersion,
           layout: {
             preferredLandingView: raw.preferredLandingView ?? 'workspace',
             categoryOrder: raw.categoryOrder ?? [],
@@ -62,7 +72,7 @@ export function migrateWorkspaceTemplate(
             showRecommendations: raw.showRecommendations === true,
           },
         }
-      : { ...raw, schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION }
+      : { ...raw, schemaVersion: targetSchemaVersion }
 
   const normalized = normalizeWorkspaceTemplate(upgraded, fallbackSource)
   if (!normalized) {

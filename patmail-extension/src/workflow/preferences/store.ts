@@ -1,4 +1,7 @@
 import { isRecord } from '../../shared/guards'
+import type { WorkflowRegistry } from '../registry/types'
+import { defaultTemplateBinding, type WorkspaceTemplateBaseline, type WorkspaceTemplateBinding, type WorkspaceUpdateRollbackSnapshot, type WorkspaceUserOverrides } from '../workspace/types'
+import { isV1PreferencesRecord, migrateWorkspacePreferencesV1ToV2, preferenceBackupKey } from './migration'
 import type { PreferencePatch, UserWorkspacePreferences } from './types'
 
 export const WORKSPACE_PREFERENCES_PREFIX = 'patmail.workspacePreferences.v1.'
@@ -51,6 +54,81 @@ function count(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
 }
 
+function normalizeBinding(raw: unknown): WorkspaceTemplateBinding | undefined {
+  if (!isRecord(raw)) return undefined
+  const base = defaultTemplateBinding()
+  const mode = raw.updateMode === 'manual' || raw.updateMode === 'frozen' || raw.updateMode === 'follow' ? raw.updateMode : 'follow'
+  return {
+    templateId: typeof raw.templateId === 'string' && raw.templateId ? raw.templateId.slice(0, 140) : null,
+    updateMode: mode,
+    appliedTemplateVersion: typeof raw.appliedTemplateVersion === 'number' && Number.isSafeInteger(raw.appliedTemplateVersion) ? raw.appliedTemplateVersion : null,
+    appliedTemplateFingerprint: typeof raw.appliedTemplateFingerprint === 'string' ? raw.appliedTemplateFingerprint.slice(0, 80) : null,
+    lastSeenRegistryFingerprint: typeof raw.lastSeenRegistryFingerprint === 'string' ? raw.lastSeenRegistryFingerprint.slice(0, 80) : null,
+    boundAt: typeof raw.boundAt === 'string' ? raw.boundAt : base.boundAt,
+  }
+}
+
+function normalizeOverrides(raw: unknown): WorkspaceUserOverrides | undefined {
+  if (!isRecord(raw)) return undefined
+  const orderByCat: Record<string, string[]> = {}
+  if (isRecord(raw.workflowOrderByCategory)) {
+    for (const [id, items] of Object.entries(raw.workflowOrderByCategory).slice(0, REFERENCE_LIMIT)) {
+      if (safeId(id)) orderByCat[id] = unique(items)
+    }
+  }
+  const disp = isRecord(raw.displayOverrides) ? raw.displayOverrides : {}
+  const landing = disp.preferredLandingView
+  return {
+    pinnedAdditions: unique(raw.pinnedAdditions),
+    pinnedRemovals: unique(raw.pinnedRemovals),
+    hiddenWorkflowIds: unique(raw.hiddenWorkflowIds),
+    explicitlyVisibleWorkflowIds: unique(raw.explicitlyVisibleWorkflowIds),
+    hiddenCategoryIds: unique(raw.hiddenCategoryIds),
+    explicitlyVisibleCategoryIds: unique(raw.explicitlyVisibleCategoryIds),
+    categoryOrder: unique(raw.categoryOrder),
+    workflowOrderByCategory: orderByCat,
+    flatWorkflowOrder: unique(raw.flatWorkflowOrder),
+    favoriteWorkflowIds: unique(raw.favoriteWorkflowIds),
+    favoriteOrder: unique(raw.favoriteOrder),
+    displayOverrides: {
+      ...(landing === 'workspace' || landing === 'classic' || landing === 'all' || landing === 'favorites' ? { preferredLandingView: landing } : {}),
+      ...(typeof disp.showRecent === 'boolean' ? { showRecent: disp.showRecent } : {}),
+      ...(typeof disp.showRecommendations === 'boolean' ? { showRecommendations: disp.showRecommendations } : {}),
+    },
+  }
+}
+
+function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | undefined {
+  if (raw === null) return null
+  if (!isRecord(raw) || typeof raw.templateId !== 'string') return undefined
+  const orderByCat: Record<string, string[]> = {}
+  if (isRecord(raw.workflowOrderByCategory)) {
+    for (const [id, items] of Object.entries(raw.workflowOrderByCategory).slice(0, REFERENCE_LIMIT)) {
+      if (safeId(id)) orderByCat[id] = unique(items)
+    }
+  }
+  const landing = raw.preferredLandingView
+  return {
+    templateId: raw.templateId.slice(0, 140),
+    templateVersion: count(raw.templateVersion) || 1,
+    rulesFingerprint: typeof raw.rulesFingerprint === 'string' ? raw.rulesFingerprint.slice(0, 80) : '',
+    registryFingerprint: typeof raw.registryFingerprint === 'string' ? raw.registryFingerprint.slice(0, 80) : '',
+    matchedWorkflowIds: unique(raw.matchedWorkflowIds),
+    categoryOrder: unique(raw.categoryOrder),
+    pinnedWorkflowIds: unique(raw.pinnedWorkflowIds),
+    hiddenCategoryIds: unique(raw.hiddenCategoryIds),
+    hiddenWorkflowIds: unique(raw.hiddenWorkflowIds),
+    workflowOrderByCategory: orderByCat,
+    flatWorkflowOrder: unique(raw.flatWorkflowOrder),
+    favoriteWorkflowIds: unique(raw.favoriteWorkflowIds),
+    favoriteOrder: unique(raw.favoriteOrder),
+    preferredLandingView: landing === 'classic' || landing === 'all' || landing === 'favorites' ? landing : 'workspace',
+    showRecent: raw.showRecent === true,
+    showRecommendations: raw.showRecommendations === true,
+    capturedAt: typeof raw.capturedAt === 'string' ? raw.capturedAt : '',
+  }
+}
+
 export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOPE): UserWorkspacePreferences {
   const base = defaultWorkspacePreferences(scope)
   if (!isRecord(value) || value.userScope && value.userScope !== scope) return base
@@ -71,8 +149,25 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
     }
   }
   const landing = value.preferredLandingView
+  const schemaVersion: 1 | 2 = value.schemaVersion === 2 ? 2 : 1
+  const templateBinding = normalizeBinding(value.templateBinding)
+  const userOverrides = normalizeOverrides(value.userOverrides)
+  const templateBaseline = normalizeBaseline(value.templateBaseline)
+  const lastRollbackSnapshot = isRecord(value.lastRollbackSnapshot)
+    ? (structuredClone(value.lastRollbackSnapshot) as unknown as WorkspaceUpdateRollbackSnapshot)
+    : value.lastRollbackSnapshot === null ? null : undefined
+  const migrationMeta = isRecord(value.migrationMeta) && typeof value.migrationMeta.migratedAt === 'string'
+    ? {
+        migratedFromVersion: count(value.migrationMeta.migratedFromVersion) || 1,
+        migratedAt: value.migrationMeta.migratedAt,
+        ...(typeof value.migrationMeta.backupKey === 'string' ? { backupKey: value.migrationMeta.backupKey } : {}),
+      }
+    : undefined
+
   return {
-    ...base, revision: count(value.revision), updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : base.updatedAt,
+    ...base,
+    schemaVersion,
+    revision: count(value.revision), updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : base.updatedAt,
     categoryOrder: unique(value.categoryOrder), hiddenCategoryIds: unique(value.hiddenCategoryIds), workflowOrderByCategory: order,
     flatWorkflowOrder: unique(value.flatWorkflowOrder),
     hiddenWorkflowIds: unique(value.hiddenWorkflowIds), pinnedWorkflowIds: unique(value.pinnedWorkflowIds),
@@ -80,7 +175,12 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
     recentWorkflowIds: unique(value.recentWorkflowIds, 10), usageStatistics: stats,
     preferredLandingView: landing === 'classic' || landing === 'all' || landing === 'favorites' ? landing : 'workspace',
     showRecent: value.showRecent === true, showRecommendations: value.showRecommendations === true,
-    selectedRoleTemplate: typeof value.selectedRoleTemplate === 'string' ? value.selectedRoleTemplate.slice(0, 140) : null
+    selectedRoleTemplate: typeof value.selectedRoleTemplate === 'string' ? value.selectedRoleTemplate.slice(0, 140) : null,
+    ...(templateBinding ? { templateBinding } : {}),
+    ...(userOverrides ? { userOverrides } : {}),
+    ...(templateBaseline !== undefined ? { templateBaseline } : {}),
+    ...(lastRollbackSnapshot !== undefined ? { lastRollbackSnapshot } : {}),
+    ...(migrationMeta ? { migrationMeta } : {}),
   }
 }
 
@@ -141,7 +241,9 @@ export async function updateWorkspacePreferences(scope: string, update: Preferen
     const patch = typeof update === 'function' ? update(clone(before)) : update
     if (!Object.keys(patch).length) return before
     const next = normalizeWorkspacePreferences({
-      ...before, ...patch, revision: before.revision + 1, updatedAt: new Date().toISOString()
+      ...before, ...patch,
+      ...(patch.templateBinding || before.schemaVersion === 2 ? { schemaVersion: 2 as const } : {}),
+      revision: before.revision + 1, updatedAt: new Date().toISOString()
     }, scope)
     if (storage) await storage.set({ [key]: next })
     else localMemory.set(scope, next)
@@ -156,6 +258,60 @@ export async function updateWorkspacePreferences(scope: string, update: Preferen
   }
   const previous = queues.get(scope) ?? Promise.resolve()
   const next = previous.catch(() => undefined).then(commit)
+  queues.set(scope, next)
+  try {
+    return await next
+  } finally {
+    if (queues.get(scope) === next) queues.delete(scope)
+  }
+}
+
+export async function ensurePreferencesMigrated(
+  scope: string,
+  registry?: WorkflowRegistry
+): Promise<UserWorkspacePreferences> {
+  const key = storageKey(scope)
+  const bKey = preferenceBackupKey(scope)
+  const storage = typeof chrome === 'undefined' ? undefined : chrome.storage?.local
+
+  const run = async (): Promise<UserWorkspacePreferences> => {
+    const rawMap = storage ? await storage.get([key, bKey]) : { [key]: localMemory.get(scope), [bKey]: localMemory.get(bKey) }
+    const rawCurrent = rawMap[key]
+    const current = normalizeWorkspacePreferences(rawCurrent, scope)
+    if (!isV1PreferencesRecord(rawCurrent ?? current) || (current.schemaVersion === 2 && current.templateBinding)) {
+      return clone(current)
+    }
+    const backupExists = rawMap[bKey] !== undefined
+    const result = migrateWorkspacePreferencesV1ToV2(current, registry, new Date().toISOString(), bKey)
+    if (!result.migrated) return clone(current)
+
+    const next: UserWorkspacePreferences = {
+      ...result.preferences,
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    }
+    if (storage) {
+      const payload: Record<string, unknown> = { [key]: next }
+      if (!backupExists && rawCurrent !== undefined) {
+        payload[bKey] = structuredClone(rawCurrent)
+      }
+      await storage.set(payload)
+    } else {
+      if (!backupExists && rawCurrent !== undefined) {
+        localMemory.set(bKey, structuredClone(rawCurrent as UserWorkspacePreferences))
+      }
+      localMemory.set(scope, next)
+    }
+    publish(next)
+    return clone(next)
+  }
+
+  if (storage) {
+    if (!globalThis.navigator?.locks) throw new Error('当前环境无法安全迁移工作台偏好')
+    return navigator.locks.request(`patmail-preferences:${scope}`, run)
+  }
+  const previous = queues.get(scope) ?? Promise.resolve()
+  const next = previous.catch(() => undefined).then(run)
   queues.set(scope, next)
   try {
     return await next

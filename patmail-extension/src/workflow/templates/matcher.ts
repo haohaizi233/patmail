@@ -1,16 +1,37 @@
+import { customerDefinition, normalizeRoleId, roleLabel, type WorkflowRoleId } from '../registry/taxonomy'
 import type { WorkflowRecord, WorkflowRegistry } from '../registry/types'
 import { defaultDynamicRules, normalizeTemplateLayout } from './schema'
 import type {
   TemplateDynamicRules,
   TemplateLayout,
   TemplateMatchResult,
+  WorkflowMatchReason,
   WorkspaceTemplate,
 } from './types'
 
+function effectiveRuleRoleIds(rules: TemplateDynamicRules): WorkflowRoleId[] {
+  const fromIds = rules.roleIds ?? []
+  const fromLabels = rules.applicableRoles
+    .map(normalizeRoleId)
+    .filter((r): r is WorkflowRoleId => r !== null)
+  return [...new Set([...fromIds, ...fromLabels])]
+}
+
+function effectiveTemplateRoleIds(template: WorkspaceTemplate, rules?: TemplateDynamicRules): WorkflowRoleId[] {
+  const fromTpl = [
+    ...(template.roleIds ?? []),
+    ...template.applicableRoles.map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null),
+  ]
+  const fromRules = rules ? effectiveRuleRoleIds(rules) : []
+  return [...new Set([...fromTpl, ...fromRules])]
+}
+
 function hasCondition(rules: TemplateDynamicRules): boolean {
   return (
+    rules.matchAll === true ||
     rules.categoryIds.length > 0 ||
     rules.customerIds.length > 0 ||
+    effectiveRuleRoleIds(rules).length > 0 ||
     rules.applicableRoles.length > 0 ||
     rules.platforms.length > 0 ||
     rules.tags.length > 0 ||
@@ -20,38 +41,213 @@ function hasCondition(rules: TemplateDynamicRules): boolean {
   )
 }
 
-function matchesRules(record: WorkflowRecord, rules: TemplateDynamicRules): boolean {
+interface DimensionMatchEvaluation {
+  matched: boolean
+  reasons: string[]
+  matchedDimensions: string[]
+}
+
+function evaluateRuleDimensions(
+  record: WorkflowRecord,
+  rules: TemplateDynamicRules,
+  registry: WorkflowRegistry
+): DimensionMatchEvaluation {
   const m = record.metadata
-  if (rules.categoryIds.length && !rules.categoryIds.includes(m.categoryId)) return false
-  if (rules.customerIds.length && !rules.customerIds.some(id => m.customerIds.includes(id))) return false
-  if (rules.applicableRoles.length && !rules.applicableRoles.some(role => m.applicableRoles.includes(role))) return false
-  if (rules.platforms.length && !rules.platforms.some(platform => m.platforms.includes(platform))) return false
-  if (rules.tags.length && !rules.tags.some(tag => m.tags.includes(tag))) return false
-  if (rules.patentTypes.length && !rules.patentTypes.some(pt => m.patentTypes.includes(pt))) return false
-  if (rules.operationTypes.length && !rules.operationTypes.includes(m.operationType)) return false
-  if (rules.sources.length && !rules.sources.includes(m.source)) return false
-  return true
+  const reasons: string[] = []
+  const matchedDimensions: string[] = []
+
+  if (rules.includeCustomWorkflows === false && m.source === 'custom') {
+    return { matched: false, reasons: [], matchedDimensions: [] }
+  }
+
+  if (rules.categoryIds.length) {
+    if (!rules.categoryIds.includes(m.categoryId)) return { matched: false, reasons: [], matchedDimensions: [] }
+    const catName = registry.categories.find(c => c.id === m.categoryId)?.name ?? m.categoryId
+    matchedDimensions.push('categoryIds')
+    reasons.push(`属于「${catName}」业务分类`)
+  }
+
+  if (rules.customerIds.length) {
+    const matchedCustomers = rules.customerIds.filter(id => m.customerIds.includes(id))
+    if (!matchedCustomers.length) return { matched: false, reasons: [], matchedDimensions: [] }
+    const names = matchedCustomers.map(id => customerDefinition(id)?.name ?? id).join('、')
+    matchedDimensions.push('customerIds')
+    reasons.push(`属于「${names}」客户专案`)
+  }
+
+  const ruleRoles = effectiveRuleRoleIds(rules)
+  if (ruleRoles.length || rules.applicableRoles.length) {
+    const matchedRoleIds = ruleRoles.filter(r => m.roleIds.includes(r))
+    const matchedLegacy = rules.applicableRoles.filter(r => m.applicableRoles.includes(r))
+    if (!matchedRoleIds.length && !matchedLegacy.length) {
+      return { matched: false, reasons: [], matchedDimensions: [] }
+    }
+    const labels = [...new Set([...matchedRoleIds.map(roleLabel), ...matchedLegacy])].join('、')
+    matchedDimensions.push('roleIds')
+    reasons.push(`适用「${labels}」岗位`)
+  }
+
+  if (rules.platforms.length) {
+    const hit = rules.platforms.filter(p => m.platforms.includes(p))
+    if (!hit.length) return { matched: false, reasons: [], matchedDimensions: [] }
+    matchedDimensions.push('platforms')
+    reasons.push(`支持平台：${hit.join('、')}`)
+  }
+
+  if (rules.tags.length) {
+    const hit = rules.tags.filter(t => m.tags.includes(t))
+    if (!hit.length) return { matched: false, reasons: [], matchedDimensions: [] }
+    matchedDimensions.push('tags')
+    reasons.push(`包含标签：${hit.join('、')}`)
+  }
+
+  if (rules.patentTypes.length) {
+    const hit = rules.patentTypes.filter(pt => m.patentTypes.includes(pt))
+    if (!hit.length) return { matched: false, reasons: [], matchedDimensions: [] }
+    matchedDimensions.push('patentTypes')
+    reasons.push(`适用专利类型：${hit.join('、')}`)
+  }
+
+  if (rules.operationTypes.length) {
+    if (!rules.operationTypes.includes(m.operationType)) return { matched: false, reasons: [], matchedDimensions: [] }
+    matchedDimensions.push('operationTypes')
+    reasons.push(`操作类型符合：${m.operationType}`)
+  }
+
+  if (rules.sources.length) {
+    if (!rules.sources.includes(m.source)) return { matched: false, reasons: [], matchedDimensions: [] }
+    matchedDimensions.push('sources')
+    reasons.push(`工作流来源：${m.source === 'system' ? '系统' : '自定义'}`)
+  }
+
+  if (rules.matchAll === true && reasons.length === 0) {
+    matchedDimensions.push('matchAll')
+    reasons.push('全量匹配当前可用工作流')
+  }
+
+  return { matched: true, reasons, matchedDimensions }
 }
 
 function sortMatched(records: WorkflowRecord[], mode: TemplateDynamicRules['defaultSort']): WorkflowRecord[] {
   if (mode === 'name') {
-    return [...records].sort((a, b) => a.metadata.title.localeCompare(b.metadata.title, 'zh-Hans'))
+    return [...records].sort((a, b) => a.metadata.title.localeCompare(b.metadata.title, 'zh-Hans') || a.metadata.id.localeCompare(b.metadata.id))
   }
-  return [...records].sort((a, b) => a.metadata.defaultOrder - b.metadata.defaultOrder)
+  if (mode === 'default') {
+    return [...records].sort(
+      (a, b) =>
+        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
+        a.metadata.defaultOrder - b.metadata.defaultOrder ||
+        a.metadata.id.localeCompare(b.metadata.id)
+    )
+  }
+  return [...records].sort((a, b) => a.metadata.defaultOrder - b.metadata.defaultOrder || a.metadata.id.localeCompare(b.metadata.id))
+}
+
+function selectDefaultPinnedIds(
+  template: WorkspaceTemplate,
+  rules: TemplateDynamicRules,
+  baseLayout: TemplateLayout,
+  matchedRecords: WorkflowRecord[],
+  excluded: ReadonlySet<string>,
+  registry: WorkflowRegistry
+): string[] {
+  const maxPins = rules.maxDefaultPins ?? 4
+  const explicit = [
+    ...new Set([
+      ...rules.pinnedWorkflowIds.filter(id => {
+        const rec = registry.get(id)
+        return rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id)
+      }),
+      ...baseLayout.pinnedWorkflowIds.filter(id => {
+        const rec = registry.get(id)
+        return rec && rec.metadata.recommendation.lifecycle === 'active' && !excluded.has(id)
+      }),
+    ]),
+  ]
+  if (explicit.length > 0) return explicit
+
+  const tplRoles = new Set(effectiveTemplateRoleIds(template, rules))
+  const tplCustomers = new Set([...template.customerIds, ...rules.customerIds])
+
+  const metadataPinned = matchedRecords
+    .filter(r => {
+      const rec = r.metadata.recommendation
+      return (
+        rec.defaultPinForRoleIds.some(role => tplRoles.has(role)) ||
+        rec.defaultPinForCustomerIds.some(cust => tplCustomers.has(cust))
+      )
+    })
+    .sort(
+      (a, b) =>
+        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
+        a.metadata.defaultOrder - b.metadata.defaultOrder ||
+        a.metadata.id.localeCompare(b.metadata.id)
+    )
+    .map(r => r.metadata.id)
+
+  if (metadataPinned.length > 0) {
+    return metadataPinned.slice(0, maxPins)
+  }
+
+  return [...matchedRecords]
+    .sort(
+      (a, b) =>
+        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
+        a.metadata.defaultOrder - b.metadata.defaultOrder ||
+        a.metadata.id.localeCompare(b.metadata.id)
+    )
+    .slice(0, maxPins)
+    .map(r => r.metadata.id)
 }
 
 /**
  * Evaluate a snapshot or dynamic template against the live WorkflowRegistry.
- * Dynamic precedence: excludeWorkflowIds > includeWorkflowIds & rule match > default.
+ * Precedence: lifecycle restriction > excludeWorkflowIds > includeWorkflowIds > declarative rules > default layout policy.
  */
 export function resolveTemplateMatch(template: WorkspaceTemplate, registry: WorkflowRegistry): TemplateMatchResult {
   const baseLayout = normalizeTemplateLayout(template.layout)
   const categorySet = new Set(registry.categories.map(c => c.id))
+  const matchReasons: Record<string, WorkflowMatchReason> = {}
+  const unavailableWorkflowIds: string[] = []
 
   if (template.mode === 'snapshot') {
-    const matchedIds = registry.workflows
-      .filter(w => !baseLayout.hiddenWorkflowIds.includes(w.metadata.id))
-      .map(w => w.metadata.id)
+    const matchedIds: string[] = []
+    for (const w of registry.workflows) {
+      const id = w.metadata.id
+      const lifecycle = w.metadata.recommendation.lifecycle
+      if (lifecycle !== 'active') {
+        unavailableWorkflowIds.push(id)
+        matchReasons[id] = {
+          workflowId: id,
+          matched: false,
+          reasons: [lifecycle === 'disabled' ? '工作流已停用' : '工作流已废弃'],
+          matchedDimensions: [],
+          excludedBy: `lifecycle:${lifecycle}`,
+          recommendationScore: 0,
+        }
+        continue
+      }
+      if (baseLayout.hiddenWorkflowIds.includes(id)) {
+        matchReasons[id] = {
+          workflowId: id,
+          matched: false,
+          reasons: ['已在模板布局中隐藏'],
+          matchedDimensions: [],
+          excludedBy: 'layout:hiddenWorkflowIds',
+          recommendationScore: 0,
+        }
+        continue
+      }
+      matchedIds.push(id)
+      matchReasons[id] = {
+        workflowId: id,
+        matched: true,
+        reasons: ['静态快照模板包含该工作流'],
+        matchedDimensions: ['snapshot'],
+        recommendationScore: w.metadata.recommendation.priority,
+      }
+    }
+
     const missingWorkflowIds = [
       ...new Set([
         ...baseLayout.pinnedWorkflowIds,
@@ -69,8 +265,11 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
       resolvedLayout: baseLayout,
       matchedWorkflowIds: matchedIds,
       excludedWorkflowIds: [...baseLayout.hiddenWorkflowIds],
+      unavailableWorkflowIds,
+      recommendedWorkflowIds: matchedIds,
       missingWorkflowIds,
       unknownCategoryIds,
+      matchReasons,
     }
   }
 
@@ -81,14 +280,69 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
 
   const matchedRecords: WorkflowRecord[] = []
   const excludedWorkflowIds: string[] = []
+
   for (const record of registry.workflows) {
     const id = record.metadata.id
-    if (excluded.has(id)) {
-      excludedWorkflowIds.push(id)
+    const lifecycle = record.metadata.recommendation.lifecycle
+    if (lifecycle !== 'active') {
+      unavailableWorkflowIds.push(id)
+      matchReasons[id] = {
+        workflowId: id,
+        matched: false,
+        reasons: [lifecycle === 'disabled' ? '工作流已停用，不可匹配或执行' : '工作流已废弃'],
+        matchedDimensions: [],
+        excludedBy: `lifecycle:${lifecycle}`,
+        recommendationScore: 0,
+      }
       continue
     }
-    if (included.has(id) || (conditionActive && matchesRules(record, rules))) {
+
+    if (excluded.has(id)) {
+      excludedWorkflowIds.push(id)
+      matchReasons[id] = {
+        workflowId: id,
+        matched: false,
+        reasons: ['被模板规则明确排除'],
+        matchedDimensions: [],
+        excludedBy: 'rule:excludeWorkflowIds',
+        recommendationScore: 0,
+      }
+      continue
+    }
+
+    if (included.has(id)) {
       matchedRecords.push(record)
+      matchReasons[id] = {
+        workflowId: id,
+        matched: true,
+        reasons: ['被模板规则明确包含'],
+        matchedDimensions: ['includeWorkflowIds'],
+        recommendationScore: record.metadata.recommendation.priority + 100,
+      }
+      continue
+    }
+
+    if (conditionActive) {
+      const evaluation = evaluateRuleDimensions(record, rules, registry)
+      if (evaluation.matched) {
+        matchedRecords.push(record)
+        matchReasons[id] = {
+          workflowId: id,
+          matched: true,
+          reasons: evaluation.reasons,
+          matchedDimensions: evaluation.matchedDimensions,
+          recommendationScore: record.metadata.recommendation.priority,
+        }
+        continue
+      }
+    }
+
+    matchReasons[id] = {
+      workflowId: id,
+      matched: false,
+      reasons: [conditionActive ? '未满足当前动态模板条件' : '模板未配置匹配条件'],
+      matchedDimensions: [],
+      recommendationScore: 0,
     }
   }
 
@@ -104,15 +358,7 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     ]),
   ]
 
-  const pinnedWorkflowIds = [
-    ...new Set([
-      ...rules.pinnedWorkflowIds.filter(id => !excluded.has(id) && registry.get(id)),
-      ...baseLayout.pinnedWorkflowIds.filter(id => !excluded.has(id) && registry.get(id)),
-    ]),
-  ]
-  if (!pinnedWorkflowIds.length) {
-    pinnedWorkflowIds.push(...matchedWorkflowIds.slice(0, 4))
-  }
+  const pinnedWorkflowIds = selectDefaultPinnedIds(template, rules, baseLayout, sorted, excluded, registry)
 
   const hiddenWorkflowIds = [
     ...new Set([
@@ -127,6 +373,14 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     const inCat = sorted.filter(r => r.metadata.categoryId === catId).map(r => r.metadata.id)
     workflowOrderByCategory[catId] = [...new Set([...existing.filter(id => matchedSet.has(id)), ...inCat])]
   }
+
+  const recommendedWorkflowIds = [...sorted]
+    .sort(
+      (a, b) =>
+        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
+        a.metadata.defaultOrder - b.metadata.defaultOrder
+    )
+    .map(r => r.metadata.id)
 
   const resolvedLayout: TemplateLayout = {
     ...baseLayout,
@@ -149,7 +403,10 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     resolvedLayout,
     matchedWorkflowIds,
     excludedWorkflowIds,
+    unavailableWorkflowIds,
+    recommendedWorkflowIds,
     missingWorkflowIds,
     unknownCategoryIds,
+    matchReasons,
   }
 }

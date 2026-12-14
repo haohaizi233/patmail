@@ -1,7 +1,19 @@
 import type { WorkflowOceanCardView, WorkflowOceanIconId, WorkflowOceanTone, WorkflowToolTarget } from './presentation-types'
+import type { WorkflowRoleId } from './taxonomy'
 
 export type WorkflowOperationType = 'readonly' | 'write' | 'hybrid' | 'unknown'
 export type WorkflowSource = 'system' | 'custom'
+export type WorkflowLifecycle = 'active' | 'deprecated' | 'disabled'
+
+export interface WorkspaceRecommendation {
+  priority: number
+  recommendedRoleIds: WorkflowRoleId[]
+  recommendedCustomerIds: string[]
+  defaultPinForRoleIds: WorkflowRoleId[]
+  defaultPinForCustomerIds: string[]
+  defaultVisible: boolean
+  lifecycle: WorkflowLifecycle
+}
 
 export interface WorkflowCategory {
   id: string
@@ -25,6 +37,7 @@ export interface WorkflowMetadata {
   tags: string[]
   aliases: string[]
   platforms: string[]
+  roleIds: WorkflowRoleId[]
   applicableRoles: string[]
   patentTypes: string[]
   inputs: string[]
@@ -35,6 +48,7 @@ export interface WorkflowMetadata {
   tone: WorkflowOceanTone
   defaultOrder: number
   defaultVisible: boolean
+  recommendation: WorkspaceRecommendation
 }
 
 export type WorkflowEntry = ({

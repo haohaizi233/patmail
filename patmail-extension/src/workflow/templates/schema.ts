@@ -1,8 +1,10 @@
 import { isRecord } from '../../shared/guards'
+import { isWorkflowRoleId, normalizeRoleId, roleLabel, type WorkflowRoleId } from '../registry/taxonomy'
 import type { WorkflowOperationType, WorkflowRegistry, WorkflowSource } from '../registry/types'
 import type { WorkflowOceanIconId, WorkflowOceanTone } from '../registry/presentation-types'
 import {
   WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+  WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2,
   type TemplateDynamicRules,
   type TemplateLandingView,
   type TemplateLayout,
@@ -10,6 +12,7 @@ import {
   type TemplateReferenceReport,
   type TemplateSortMode,
   type TemplateSource,
+  type TemplateUpdatePolicy,
   type TemplateValidationIssue,
   type WorkspaceTemplate,
 } from './types'
@@ -63,6 +66,7 @@ const VALID_LANDING_VIEWS = new Set<TemplateLandingView>(['workspace', 'classic'
 const VALID_MODES = new Set<TemplateMode>(['snapshot', 'dynamic'])
 const VALID_SOURCES = new Set<TemplateSource>(['system', 'custom', 'imported'])
 const VALID_SORT_MODES = new Set<TemplateSortMode>(['personal', 'name', 'default'])
+const VALID_UPDATE_POLICIES = new Set<TemplateUpdatePolicy>(['follow', 'manual', 'frozen'])
 const VALID_OP_TYPES = new Set<WorkflowOperationType>(['readonly', 'write', 'hybrid', 'unknown'])
 const VALID_WF_SOURCES = new Set<WorkflowSource>(['system', 'custom'])
 
@@ -189,10 +193,19 @@ export function normalizeDynamicRules(value: unknown): TemplateDynamicRules {
   const defaultSort = typeof value.defaultSort === 'string' && VALID_SORT_MODES.has(value.defaultSort as TemplateSortMode)
     ? (value.defaultSort as TemplateSortMode)
     : 'personal'
+  const rawRoleIds = cleanStringList(value.roleIds, 60, 32).filter(isWorkflowRoleId)
+  const applicableRoles = cleanStringList(value.applicableRoles, 60, 64)
+  const inferredRoleIds = rawRoleIds.length > 0
+    ? rawRoleIds
+    : [...new Set(applicableRoles.map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null))]
+  const maxDefaultPins = typeof value.maxDefaultPins === 'number' && Number.isSafeInteger(value.maxDefaultPins) && value.maxDefaultPins >= 0
+    ? Math.min(value.maxDefaultPins, 24)
+    : undefined
   return {
     categoryIds: cleanSafeIdList(value.categoryIds),
     customerIds: cleanSafeIdList(value.customerIds),
-    applicableRoles: cleanStringList(value.applicableRoles, 60, 64),
+    ...(inferredRoleIds.length > 0 ? { roleIds: inferredRoleIds } : {}),
+    applicableRoles: applicableRoles.length > 0 ? applicableRoles : inferredRoleIds.map(roleLabel),
     platforms: cleanStringList(value.platforms, 60, 64),
     tags: cleanStringList(value.tags, 60, 64),
     patentTypes: cleanStringList(value.patentTypes, 60, 64),
@@ -202,6 +215,9 @@ export function normalizeDynamicRules(value: unknown): TemplateDynamicRules {
     excludeWorkflowIds: cleanSafeIdList(value.excludeWorkflowIds),
     pinnedWorkflowIds: cleanSafeIdList(value.pinnedWorkflowIds),
     defaultSort,
+    ...(value.matchAll === true ? { matchAll: true } : {}),
+    ...(typeof value.includeCustomWorkflows === 'boolean' ? { includeCustomWorkflows: value.includeCustomWorkflows } : {}),
+    ...(maxDefaultPins !== undefined ? { maxDefaultPins } : {}),
   }
 }
 
@@ -224,7 +240,7 @@ export function validateRawTemplate(value: unknown, path = '$.template'): Templa
   if (value.mode !== undefined && !VALID_MODES.has(value.mode as TemplateMode)) {
     issues.push({ path: `${path}.mode`, code: 'INVALID_FIELD', message: '模板 mode 仅支持 snapshot 或 dynamic。' })
   }
-  if (value.schemaVersion !== undefined && value.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION) {
+  if (value.schemaVersion !== undefined && value.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION && value.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2) {
     issues.push({
       path: `${path}.schemaVersion`,
       code: 'UNSUPPORTED_SCHEMA_VERSION',
@@ -261,12 +277,24 @@ export function normalizeWorkspaceTemplate(
   const version = typeof value.version === 'number' && Number.isSafeInteger(value.version) && value.version > 0
     ? value.version
     : 1
+  const schemaVersion: 1 | 2 = value.schemaVersion === WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2
+    ? WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2
+    : WORKSPACE_TEMPLATE_SCHEMA_VERSION
+  const rawRoleIds = cleanStringList(value.roleIds, 60, 32).filter(isWorkflowRoleId)
+  const applicableRoles = cleanStringList(value.applicableRoles, 60, 32)
+  const roleIds = rawRoleIds.length > 0
+    ? rawRoleIds
+    : [...new Set(applicableRoles.map(normalizeRoleId).filter((r): r is WorkflowRoleId => r !== null))]
+  const defaultUpdateMode = typeof value.defaultUpdateMode === 'string' && VALID_UPDATE_POLICIES.has(value.defaultUpdateMode as TemplateUpdatePolicy)
+    ? (value.defaultUpdateMode as TemplateUpdatePolicy)
+    : undefined
   return {
     id: value.id,
     name,
     description: typeof value.description === 'string' ? value.description.trim().slice(0, 300) : '',
     domain: typeof value.domain === 'string' ? value.domain.trim().slice(0, 60) : '通用工作台',
-    applicableRoles: cleanStringList(value.applicableRoles, 60, 32),
+    ...(roleIds.length > 0 ? { roleIds } : {}),
+    applicableRoles: applicableRoles.length > 0 ? applicableRoles : roleIds.map(roleLabel),
     customerIds: cleanSafeIdList(value.customerIds, 64),
     tags: cleanStringList(value.tags, 40, 32),
     icon,
@@ -274,12 +302,15 @@ export function normalizeWorkspaceTemplate(
     source,
     mode,
     version,
-    schemaVersion: WORKSPACE_TEMPLATE_SCHEMA_VERSION,
+    schemaVersion,
     readonly: source === 'system' || value.readonly === true,
     createdAt: typeof value.createdAt === 'string' && value.createdAt ? value.createdAt : now,
     updatedAt: typeof value.updatedAt === 'string' && value.updatedAt ? value.updatedAt : now,
     layout: normalizeTemplateLayout(value.layout),
     ...(mode === 'dynamic' ? { rules: normalizeDynamicRules(value.rules) } : {}),
+    ...(defaultUpdateMode ? { defaultUpdateMode } : {}),
+    ...(typeof value.rulesFingerprint === 'string' && value.rulesFingerprint ? { rulesFingerprint: value.rulesFingerprint.slice(0, 80) } : {}),
+    ...(value.generatedBy === 'system-role' || value.generatedBy === 'customer-factory' ? { generatedBy: value.generatedBy } : {}),
   }
 }
 
