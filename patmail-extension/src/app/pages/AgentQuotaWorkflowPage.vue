@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import DualEasyModeBar from '../components/DualEasyModeBar.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import type { PatentExportQueueItem } from '../../api/fee-export'
 import type { PatentInitData } from '../../api/patent-search-types'
 import { isEasyOrigin } from '../../api/config'
 import { downloadXlsxSheets, readXlsxSheets } from '../../customer/xlsx-table'
+import { readTabularFileSheets, TABULAR_FILE_ACCEPT } from '../../customer/tabular-import'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import { tabOrigin } from '../../shared/connection'
@@ -137,11 +139,6 @@ const browserTabs = typeof chrome === 'undefined' ? undefined : chrome.tabs
 
 function modeLabel(mode: CustomerMode): string {
   return mode === 'large' ? '大客户' : '中小客户'
-}
-
-function modeHost(mode: CustomerMode): string {
-  const origin = dualStatus.value?.[mode]?.origin
-  return origin ? origin.replace(/^https?:\/\//, '') : mode === 'large' ? '183.36.43.66:88' : '183.36.43.44:88'
 }
 
 function isModeReady(mode: CustomerMode): boolean {
@@ -673,23 +670,6 @@ async function readQueueBaseline(bridge: MessageBridge, signal: AbortSignal): Pr
   throw lastError instanceof Error ? lastError : new Error('读取 EASY 下载队列基线失败。')
 }
 
-async function parseAndAnalyzeBuffer(buffer: ArrayBuffer, fileName: string, source: string): Promise<void> {
-  phaseText.value = '正在解析案件清单 Excel…'
-  progressPercent.value = 85
-  const sheets = await readXlsxSheets(buffer, undefined, { maxRows: 200_000 })
-  if (!sheets.length) throw new Error('Excel 文件中没有可读取的工作表。')
-  if (sheets.some(sheet => sheet.truncated)) {
-    throw new Error('案件清单超过 200,000 行上限，请缩小日期范围后重试。')
-  }
-  const { records } = parseAgentQuotaSheetRows(sheets[0].rows)
-  if (!records.length) throw new Error('案件清单中没有有效记录。')
-  loadedCases.value = records
-  previewCases.value = records.slice(0, 20)
-  rawExcel.value = { fileName, buffer }
-  runCalculation(records, source)
-  await flushWalNow()
-}
-
 async function parseChunkBuffer(buffer: ArrayBuffer): Promise<AgentQuotaCaseRow[]> {
   const sheets = await readXlsxSheets(buffer, undefined, { maxRows: 200_000 })
   if (!sheets.length) return []
@@ -1094,10 +1074,20 @@ async function handleLocalExcelUpload(event: Event): Promise<void> {
   errorMessage.value = ''
   statusNotice.value = ''
   try {
-    const buffer = await file.arrayBuffer()
-    await parseAndAnalyzeBuffer(buffer, file.name, `本地文件（${file.name}）`)
+    const sheets = await readTabularFileSheets(file, { maxRows: 200_000 })
+    if (!sheets.length) throw new Error('文件中没有可读取的工作表。')
+    if (sheets.some(sheet => sheet.truncated)) {
+      throw new Error('案件清单超过 200,000 行上限，请缩小范围后重试。')
+    }
+    const { records } = parseAgentQuotaSheetRows(sheets[0].rows)
+    if (!records.length) throw new Error('案件清单中没有有效记录。')
+    loadedCases.value = records
+    previewCases.value = records.slice(0, 20)
+    rawExcel.value = { fileName: file.name, buffer: await file.arrayBuffer() }
+    runCalculation(records, `本地文件（${file.name}）`)
+    await flushWalNow()
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '读取本地 Excel 失败。'
+    errorMessage.value = err instanceof Error ? err.message : '读取本地表格失败。'
   } finally {
     running.value = false
     phaseText.value = ''
@@ -1144,55 +1134,23 @@ function saveRawExcel(): void {
 <template>
   <div class="agent-quota-page">
     <!-- 系统连接 -->
-    <section class="quota-card">
-      <div class="quota-card-head">
-        <div>
-          <h3>EASY 系统连接</h3>
-          <p class="quota-muted">复用 Chrome 已登录会话，纯接口拉取「中国 · 普通新申请 / PCT进国家 · 新申请 / 客户自撰」案件并统计。</p>
-        </div>
-        <button type="button" class="btn btn-ghost" :disabled="checkingSystems || running" @click="void silentCheckDualSystems()">
-          {{ checkingSystems ? '检测中…' : '刷新连接' }}
-        </button>
-      </div>
-
-      <div class="quota-system-grid">
-        <div
-          v-for="mode in (['large', 'sme'] as const)"
-          :key="mode"
-          class="quota-system-item"
-          :class="{ active: selectedMode === mode, ready: isModeReady(mode) }"
-          role="radio"
-          :aria-checked="selectedMode === mode"
-          tabindex="0"
-          @click="void switchMode(mode)"
-          @keydown.enter.prevent="void switchMode(mode)"
-          @keydown.space.prevent="void switchMode(mode)"
-        >
-          <div class="quota-system-top">
-            <span class="quota-system-name">{{ modeLabel(mode) }}</span>
-            <span class="quota-dot" :class="{ ok: isModeReady(mode) }">
-              {{ isModeReady(mode) ? '已连接' : '未连接' }}
-            </span>
-          </div>
-          <div class="quota-system-host">{{ modeHost(mode) }}</div>
-          <div class="quota-system-status">
-            <span>{{ modeStatusText(mode) }}</span>
-            <button
-              v-if="!isModeReady(mode)"
-              type="button"
-              class="text-link"
-              @click.stop="void openDualEasyLogin(mode)"
-            >
-              去登录
-            </button>
-          </div>
-        </div>
-      </div>
-
+    <DualEasyModeBar
+      :selected-mode="selectedMode"
+      :dual-status="dualStatus"
+      :checking-systems="checkingSystems"
+      :disabled="running"
+      title="EASY 系统连接"
+      subtitle="复用 Chrome 已登录会话，纯接口拉取「中国 · 普通新申请 / PCT进国家 · 新申请 / 客户自撰」案件并统计。"
+      :mode-status-text="modeStatusText"
+      :is-mode-ready="isModeReady"
+      @switch-mode="mode => void switchMode(mode)"
+      @refresh="void silentCheckDualSystems()"
+      @open-login="mode => void openDualEasyLogin(mode)"
+    >
       <p v-if="!writeOpen" class="quota-warn">
         当前系统写开关未开启：在线拉取需在 EASY 服务端生成案件清单队列任务，请先开启右上角写开关，或直接导入本地 `.xlsx` 统计。
       </p>
-    </section>
+    </DualEasyModeBar>
 
     <!-- 额度参数与操作 -->
     <section class="quota-card">
@@ -1238,8 +1196,8 @@ function saveRawExcel(): void {
           取消
         </button>
         <label class="btn btn-ghost quota-upload" :class="{ disabled: running }">
-          导入本地案件清单 (.xlsx)
-          <input ref="excelInputRef" type="file" accept=".xlsx" :disabled="running" @change="void handleLocalExcelUpload($event)" />
+          导入本地案件清单 (.xlsx / .csv)
+          <input ref="excelInputRef" type="file" :accept="TABULAR_FILE_ACCEPT" :disabled="running" @change="void handleLocalExcelUpload($event)" />
         </label>
         <button
           v-if="loadedCases.length"
@@ -1396,58 +1354,6 @@ function saveRawExcel(): void {
 }
 h3 { margin: 0 0 4px; font-size: 16px; }
 .quota-muted { margin: 0; color: var(--text-muted, #645460); font-size: 13px; }
-.quota-system-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-  min-width: 0;
-  max-width: 100%;
-}
-.quota-system-item {
-  padding: 12px 14px;
-  border: 1px solid var(--border, #ead9e2);
-  border-radius: 12px;
-  background: var(--surface, #fff);
-  cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-.quota-system-item.active {
-  border-color: var(--accent, #c52c67);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #c52c67) 18%, transparent);
-}
-.quota-system-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-.quota-system-name { font-weight: 700; font-size: 14px; }
-.quota-dot {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 12px;
-  background: #f3edf1;
-  color: var(--text-muted, #645460);
-}
-.quota-dot.ok { background: #e8f7ef; color: #16794f; }
-.quota-system-host { font-size: 12px; color: var(--text-muted, #645460); margin-bottom: 6px; }
-.quota-system-status {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 13px;
-}
-.text-link {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--accent, #c52c67);
-  font: inherit;
-  cursor: pointer;
-  text-decoration: underline;
-}
 .quota-params-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
