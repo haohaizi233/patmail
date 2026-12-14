@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildProcSaveElement,
   chunkLawRemarkVolumes,
   classifyLawRemarkGuardReason,
   LAW_REMARKS_CONCURRENCY,
   lawRemarksDeskScope,
   lawRemarkVolumesFromSheet,
   parseLawRemarkDeskSnapshot,
+  parseProcInfoSchema,
   runLawRemarkPipeline,
 } from '../../../src/workflow/law-remarks'
 
@@ -117,5 +119,60 @@ describe('law-remarks multi-batch & guard helpers', () => {
       () => stop,
     )
     expect(stoppedProcessed.length).toBeLessThan(15)
+  })
+
+  it('parses CaseProcPara.BaseInfo schema without eval and serializes full SaveProcInfo Element', () => {
+    const sampleScript = `
+      CaseProcPara = {};
+      CaseProcPara.BaseInfo = {
+        KeyColumn: 'proc_id',
+        p_proc_info: {
+          case_id: {},
+          ctrl_proc_id: { Object: true, IsMust: true },
+          int_due_date: { dataType: 'datetime' },
+          finish_date: { dataType: 'datetime' },
+          is_valid: { dataType: 'int' },
+          create_time: { dataType: 'datetime', Edit: 'false' },
+          /* comment */
+          proc_note: {},
+          order_amount: { dataType: 'int' }
+        }
+      };
+    `
+    const schema = parseProcInfoSchema(sampleScript)
+    expect(schema).toEqual([
+      { name: 'case_id', editable: true, nullableType: false },
+      { name: 'ctrl_proc_id', editable: true, nullableType: false },
+      { name: 'int_due_date', editable: true, nullableType: true },
+      { name: 'finish_date', editable: true, nullableType: true },
+      { name: 'is_valid', editable: false, nullableType: true },
+      { name: 'create_time', editable: false, nullableType: true },
+      { name: 'proc_note', editable: true, nullableType: false },
+      { name: 'order_amount', editable: true, nullableType: true },
+    ])
+
+    const xml = buildProcSaveElement(
+      'proc-1',
+      schema,
+      {
+        case_id: 'case-1',
+        ctrl_proc_id: 'ctrl-1',
+        int_due_date: '2027-02-12',
+        finish_date: '',
+        is_valid: false,
+        create_time: '2026-01-01',
+        proc_note: 'old',
+        order_amount: null,
+      },
+      '专利法第22条第3款',
+    )
+    expect(xml).toContain('&lt;proc_id&gt;proc-1&lt;/proc_id&gt;')
+    expect(xml).toContain('&lt;case_id&gt;case-1&lt;/case_id&gt;')
+    expect(xml).toContain('&lt;int_due_date&gt;2027-02-12&lt;/int_due_date&gt;')
+    expect(xml).toContain('&lt;finish_date&gt;_date_null&lt;/finish_date&gt;')
+    expect(xml).toContain('&lt;order_amount&gt;_date_null&lt;/order_amount&gt;')
+    expect(xml).toContain('&lt;proc_note&gt;专利法第22条第3款&lt;/proc_note&gt;')
+    expect(xml).not.toContain('&lt;is_valid&gt;')
+    expect(xml).not.toContain('&lt;create_time&gt;')
   })
 })

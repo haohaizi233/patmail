@@ -103,6 +103,94 @@ describe('EASY law remarks workflow', () => {
     expect(state.writes).toBe(1)
   })
 
+  it('surfaces explicit EASY SaveProcInfo rejection as failed instead of locking in pending', async () => {
+    const { client, state, prepare } = fixture()
+    const target = await prepare()
+    state.applied = false
+    const origPost = client['transport'].postImmediately.bind(client['transport'])
+    vi.spyOn(client['transport'], 'postImmediately').mockImplementation(async (op, fields) => {
+      if (op === 'lawSaveProcInfo') {
+        return {
+          ok: true,
+          data: {
+            ClientInfo: {
+              IsLogin: true,
+              Status: false,
+              Result: false,
+              Message: '系统繁忙，请求失败，请稍后重试！',
+            },
+          },
+        }
+      }
+      return origPost(op, fields)
+    })
+
+    const res = await client.write(target, async () => true)
+    expect(res).toMatchObject({
+      ok: true,
+      data: {
+        status: 'failed',
+        message: '系统繁忙，请求失败，请稍后重试！',
+      },
+    })
+  })
+
+  it('serializes full CaseProcPara fields when schema is loaded', async () => {
+    const schema = [
+      { name: 'case_id', editable: true, nullableType: false },
+      { name: 'int_due_date', editable: true, nullableType: true },
+      { name: 'finish_date', editable: true, nullableType: true },
+      { name: 'proc_note', editable: true, nullableType: false },
+    ]
+    const state = { note: '人工备注 & 原因\r\n第22条', savedElement: '' }
+    const post = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const call = form.get('Call')
+      const reply = (data: object, result = false) =>
+        Response.json({ ClientInfo: { Status: true, IsLogin: true, Result: result }, ...data })
+      switch (call) {
+        case 'ICSearchList':
+          return reply({ TableRowsCount: 1, TableRows: [{ case_id: caseId, case_volume: volume }] }, true)
+        case 'GetProcList':
+          return reply({ TableRows: [{ case_id: caseId, proc_id: lastProc, ctrl_proc: '处理审查意见' }] })
+        case 'LoadNoticeInfo':
+          return reply({ HeBoList: [{ reject_law: '第26条' }] })
+        case 'GetPatentData':
+          return reply({
+            p_proc_info: [{
+              case_id: caseId,
+              proc_id: lastProc,
+              int_due_date: '2027-02-12',
+              finish_date: '',
+              proc_note: state.note,
+            }],
+          })
+        case 'GetOldUpdateTime':
+          return reply({ oldUpdateTime: '2026-12-14 10:20:30' })
+        case 'IsNewInfo':
+          return reply({}, true)
+        case 'SaveProcInfo':
+          state.savedElement = form.get('Element') ?? ''
+          state.note = '人工备注 & 原因\r\n第22条\r\n第26条'
+          return reply({}, true)
+        default:
+          throw new Error(`Unexpected Call ${call}`)
+      }
+    })
+    const client = new LawRemarksClient(new EasyTransport(origin, { fetcher: post }), async () => schema)
+    const preview = await client.preview(volume)
+    if (!preview.target) throw new Error('Missing preview target')
+    const writeRes = await client.write(
+      { ...preview.target, volume, expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'op', connectionVersion: 1 } },
+      async () => true,
+    )
+    expect(writeRes).toMatchObject({ ok: true, data: { status: 'saved' } })
+    expect(state.savedElement).toContain(`&lt;case_id&gt;${caseId}&lt;/case_id&gt;`)
+    expect(state.savedElement).toContain('&lt;int_due_date&gt;2027-02-12&lt;/int_due_date&gt;')
+    expect(state.savedElement).toContain('&lt;finish_date&gt;_date_null&lt;/finish_date&gt;')
+    expect(state.savedElement).toContain('&lt;proc_note&gt;人工备注 &amp;amp; 原因\n第22条\n第26条&lt;/proc_note&gt;')
+  })
+
   it('retries fetch and gateway failures during preflight without scheduling a fixed wait', async () => {
     const { state, prepare } = fixture()
     state.failReadOnce = true

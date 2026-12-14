@@ -3,7 +3,13 @@ import type { EasyOperation, EasyTransport } from './transport'
 import { apiError, type ApiResult } from './types'
 import { isLawId, type LawRemarkRow, type LawRemarkWrite } from '../shared/law-remarks'
 import { isWriteSwitchOpen } from '../settings/write-switch'
-import { appendMissingLaws, normalizeLawRemark } from '../workflow/law-remarks'
+import {
+  appendMissingLaws,
+  buildProcSaveElement,
+  normalizeLawRemark,
+  parseProcInfoSchema,
+  type ProcInfoColumnDef,
+} from '../workflow/law-remarks'
 import { sha256Hex as lawRemarkDigest } from '../automation/sha256'
 import { PATENT_CASE_TYPE_ID } from './notice-params'
 
@@ -13,8 +19,36 @@ const xmlField = (key: string, value = '') => `&lt;${key}&gt;${value}&lt;/${key}
 const str = (value: unknown): string => typeof value === 'string' ? value : ''
 const equalId = (left: unknown, right: string) => str(left).toLowerCase() === right.toLowerCase()
 
+const procSchemaCache = new Map<string, Promise<readonly ProcInfoColumnDef[]>>()
+
+async function defaultLoadProcInfoSchema(): Promise<readonly ProcInfoColumnDef[]> {
+  if (typeof globalThis.location === 'undefined' || !/^https?:$/i.test(globalThis.location.protocol)) {
+    return []
+  }
+  const origin = globalThis.location.origin
+  const cached = procSchemaCache.get(origin)
+  if (cached) return cached
+  const pending = (async () => {
+    try {
+      const res = await fetch('/Scripts/Page/Patent/CaseProcInfo.js', { credentials: 'same-origin' })
+      if (!res.ok) return []
+      const cols = parseProcInfoSchema(await res.text())
+      if (!cols.length) procSchemaCache.delete(origin)
+      return cols
+    } catch {
+      procSchemaCache.delete(origin)
+      return []
+    }
+  })()
+  procSchemaCache.set(origin, pending)
+  return pending
+}
+
 export class LawRemarksClient {
-  constructor(private readonly transport: Pick<EasyTransport, 'postImmediately'>) {}
+  constructor(
+    private readonly transport: Pick<EasyTransport, 'postImmediately'>,
+    private readonly loadSchema: () => Promise<readonly ProcInfoColumnDef[]> = defaultLoadProcInfoSchema,
+  ) {}
 
   private async read(operation: EasyOperation, fields: Record<string, string>): Promise<Record<string, unknown>> {
     const result = await this.transport.postImmediately(operation, new URLSearchParams(fields))
@@ -131,21 +165,53 @@ export class LawRemarksClient {
     if (!isRecord(current.ClientInfo) || current.ClientInfo.Result !== true) return result('stale', '事项在预检期间发生变化，请重新预检。')
     if (!isWriteSwitchOpen()) return apiError('BUSINESS_ERROR', '写开关已关闭。')
 
-    // EASY 先解码 Element 外层，再解析 XML。仅提交目标字段，复用原页面转义。
+    // EASY 先解码 Element 外层，再解析 XML。优先按原站 CaseProcPara.BaseInfo 完整栏位序列化，不可用时回退精简提交。
     const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&/g, '&amp;')
+    const schema = await this.loadSchema().catch(() => [] as readonly ProcInfoColumnDef[])
+    let element: string
+    if (schema.length > 0) {
+      const loadElement = xmlField(
+        'p_proc_info',
+        xmlField('proc_id', input.procId) +
+          schema.filter(col => col.name !== 'proc_id').map(col => xmlField(col.name)).join(''),
+      )
+      const full = await this.read('patentCaseData', {
+        Call: 'GetPatentData',
+        KeyColumn: 'proc_id',
+        TableList: 'p_proc_info;',
+        Element: loadElement,
+        log_pagename: processPage,
+      })
+      const fullRow: unknown = Array.isArray(full.p_proc_info) && full.p_proc_info.length === 1 ? full.p_proc_info[0] : null
+      if (!isRecord(fullRow) || !equalId(fullRow.proc_id, input.procId) || !equalId(fullRow.case_id, input.caseId)) {
+        throw new Error('无法确认完整事项信息，已停止写入。')
+      }
+      element = buildProcSaveElement(input.procId, schema, fullRow, fresh.proposed)
+    } else {
+      element = xmlField('p_proc_info', xmlField('proc_id', input.procId) + xmlField('proc_note', escape(fresh.proposed)))
+    }
     const body = new URLSearchParams({
       Call: 'SaveProcInfo', KeyColumn: 'proc_id', is_new: '0', is_notice: '', ctrl_notice: '', order_info: '',
+      proc_agencyid: '', proc_casevolumeagency: '',
       log_pagename: processPage,
-      Element: xmlField('p_proc_info', xmlField('proc_id', input.procId) + xmlField('proc_note', escape(fresh.proposed)))
+      Element: element,
     })
     let acknowledged = false
+    let rejectedMessage = ''
     try {
       const saved = await this.transport.postImmediately('lawSaveProcInfo', body)
-      acknowledged = saved.ok && isRecord(saved.data) && isRecord(saved.data.ClientInfo) &&
-        saved.data.ClientInfo.IsLogin === true && saved.data.ClientInfo.Status === true && saved.data.ClientInfo.Result === true
+      if (saved.ok && isRecord(saved.data) && isRecord(saved.data.ClientInfo)) {
+        const info = saved.data.ClientInfo
+        acknowledged = info.IsLogin === true && info.Status === true && info.Result === true
+        if (!acknowledged) {
+          rejectedMessage = str(info.Message).trim() || 'EASY 拒绝了本次保存，备注未写入。'
+        }
+      }
     } catch { /* 写回执丢失后只回读 */ }
     try {
-      if (await verify(input.receipt)) return result(acknowledged ? 'saved' : 'verified', '已回读确认 EASY 的事项备注。')
+      const matched = await verify(input.receipt)
+      if (matched) return result(acknowledged ? 'saved' : 'verified', '已回读确认 EASY 的事项备注。')
+      if (rejectedMessage) return result('failed', rejectedMessage)
     } catch { /* 保留待核验记录 */ }
     return result('pending', '写入结果尚未确认，请稍后核验。')
   }

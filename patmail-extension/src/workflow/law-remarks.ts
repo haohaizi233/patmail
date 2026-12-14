@@ -11,6 +11,110 @@ import {
 export type LawRemarkGuardCategory = 'closed' | 'reviewed-or-order' | 'format-limit' | 'other'
 export const LAW_REMARKS_CONCURRENCY = 6
 
+export interface ProcInfoColumnDef {
+  name: string
+  editable: boolean
+  nullableType: boolean
+}
+
+function extractBraceBlock(source: string, openBraceIndex: number): string {
+  if (openBraceIndex < 0 || source[openBraceIndex] !== '{') return ''
+  let depth = 0
+  let quote: string | null = null
+  for (let i = openBraceIndex; i < source.length; i += 1) {
+    const ch = source[i]
+    if (quote) {
+      if (ch === '\\') {
+        i += 1
+      } else if (ch === quote) {
+        quote = null
+      }
+      continue
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+    } else if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return source.slice(openBraceIndex + 1, i)
+    }
+  }
+  return ''
+}
+
+export function parseProcInfoSchema(scriptText: string): ProcInfoColumnDef[] {
+  const baseIdx = scriptText.indexOf('CaseProcPara.BaseInfo')
+  if (baseIdx < 0) return []
+  const baseOpen = scriptText.indexOf('{', baseIdx)
+  const baseBody = extractBraceBlock(scriptText, baseOpen)
+  if (!baseBody) return []
+  const procMatch = /\bp_proc_info\s*:\s*\{/.exec(baseBody)
+  if (!procMatch) return []
+  const procOpen = procMatch.index + procMatch[0].length - 1
+  const procBody = extractBraceBlock(baseBody, procOpen)
+  if (!procBody) return []
+
+  const clean = procBody
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '')
+
+  const columns: ProcInfoColumnDef[] = []
+  const seen = new Set<string>()
+  let i = 0
+  while (i < clean.length) {
+    while (i < clean.length && /[\s,]/.test(clean[i])) i += 1
+    if (i >= clean.length) break
+    const keyMatch = /^([A-Za-z0-9_]+)\s*:\s*\{/.exec(clean.slice(i))
+    if (!keyMatch) {
+      i += 1
+      continue
+    }
+    const name = keyMatch[1]
+    const openIdx = i + keyMatch[0].length - 1
+    const body = extractBraceBlock(clean, openIdx)
+    i = openIdx + body.length + 2
+    if (seen.has(name)) continue
+    seen.add(name)
+    const editFalse = /\bEdit\s*:\s*['"]false['"]/i.test(body)
+    const nullableType = /\bdataType\s*:\s*['"](?:datetime|int)['"]/i.test(body)
+    columns.push({
+      name,
+      editable: !editFalse && name !== 'is_valid',
+      nullableType,
+    })
+  }
+  return columns
+}
+
+const escapeProcXml = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&/g, '&amp;')
+
+export function buildProcSaveElement(
+  procId: string,
+  schema: readonly ProcInfoColumnDef[],
+  row: Record<string, unknown>,
+  proposedNote: string,
+): string {
+  let inner = `&lt;proc_id&gt;${procId}&lt;/proc_id&gt;`
+  for (const col of schema) {
+    if (!col.editable || col.name === 'proc_id') continue
+    const rawVal = row[col.name]
+    let value = col.name === 'proc_note'
+      ? proposedNote
+      : (typeof rawVal === 'string'
+          ? rawVal
+          : typeof rawVal === 'number' || typeof rawVal === 'boolean'
+            ? String(rawVal)
+            : '')
+    if (col.nullableType && !value) {
+      value = '_date_null'
+    }
+    inner += `&lt;${col.name}&gt;${escapeProcXml(value)}&lt;/${col.name}&gt;`
+  }
+  return `&lt;p_proc_info&gt;${inner}&lt;/p_proc_info&gt;`
+}
+
 export async function runLawRemarkPipeline<T>(
   items: readonly T[],
   concurrency: number,
