@@ -1382,7 +1382,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :description="registry.get('lawArticleRemarks')?.metadata.description"
       :guide="lawArticleRemarksGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
-      <LawRemarksWorkflowPage />
+      <LawRemarksWorkflowPage :is-active="screen === 'lawArticleRemarks' && lawArticleRemarksView === 'use'" />
     </WorkflowWorkspace>
   </div>
   <div

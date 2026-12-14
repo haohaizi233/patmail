@@ -495,6 +495,78 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
     let response: unknown
     try {
       const send = () => host.sendToTab(target.tabId, stripSearchContinuation(message))
+      if (message.type === MessageType.ReadLawRemark || message.type === MessageType.WriteLawRemark) {
+        const expectedScope = message.payload.expectedScope
+        if (workflowId !== LAW_REMARKS_WORKFLOW_ID || !expectedScope || !originMatchesMode(expectedScope.easyOrigin, targetMode)) {
+          return workspaceResult({
+            ok: false,
+            message: '法条备注批次的 EASY 连接已变化，请重新预检。',
+            connection: host.connection.context,
+            contextError: 'STALE_CONTEXT',
+          })
+        }
+        let account = dualTabCache.get(host)?.[targetMode]
+        if (!account || account.tabId !== target.tabId || !isConfirmedOperator(account.operatorId)) {
+          await probeSystemMode(host, targetMode)
+          account = dualTabCache.get(host)?.[targetMode]
+        }
+        if (!account || account.tabId !== target.tabId || target.tabId !== expectedScope.easyTabId ||
+            account.origin !== expectedScope.easyOrigin || !isConfirmedOperator(account.operatorId) ||
+            !sameOperatorId(account.operatorId, expectedScope.operatorId)) {
+          return workspaceResult({
+            ok: false,
+            message: '法条备注批次的 EASY 连接已变化，请重新预检。',
+            connection: host.connection.context,
+            contextError: 'STALE_CONTEXT',
+          })
+        }
+        if (message.type === MessageType.WriteLawRemark) {
+          const observation = await observeTab(host, target.tabId)
+          let liveOrigin: string | null = null
+          try {
+            liveOrigin = tabOrigin((await host.getTab(target.tabId)).url)
+          } catch {
+            liveOrigin = null
+          }
+          if (observation?.status !== 'authenticated' || !observation.ok ||
+              !sameOperatorId(observation.userId ?? '', expectedScope.operatorId) ||
+              liveOrigin !== expectedScope.easyOrigin) {
+            return workspaceResult({
+              ok: false,
+              message: '法条备注批次的 EASY 连接已变化，请重新预检。',
+              connection: host.connection.context,
+              contextError: 'STALE_CONTEXT',
+            })
+          }
+          let scopeValid = true
+          const sameDualAccount = () => scopeValid
+          response = await runLawRemarksWrite(
+            message.payload,
+            sameDualAccount,
+            async verifyReceipt => {
+              const live = await observeTab(host, target.tabId)
+              let origin: string | null = null
+              try {
+                origin = tabOrigin((await host.getTab(target.tabId)).url)
+              } catch {
+                origin = null
+              }
+              if (live?.status !== 'authenticated' || !live.ok ||
+                  !sameOperatorId(live.userId ?? '', expectedScope.operatorId) ||
+                  origin !== expectedScope.easyOrigin) {
+                scopeValid = false
+                throw new Error('法条备注批次的 EASY 连接已变化，请重新预检。')
+              }
+              return host.sendToTab(target.tabId, {
+                type: MessageType.ExecuteLawRemark,
+                payload: { ...message.payload, verifyReceipt },
+              })
+            },
+          )
+        } else {
+          response = await send()
+        }
+      } else {
       const write = workflowWriteStep(message, true, workflowId)
       if (write) {
         if (workflowId === 'pct-notice' && write.workflow === 'pct-notice' &&
@@ -571,6 +643,7 @@ async function forwardToTargetMode(host: WorkspaceHost, targetMode: CustomerMode
         }
       } else {
         response = await send()
+      }
       }
     } finally {
       bumpModeForward(host, targetMode, -1)
@@ -938,9 +1011,13 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
     }
     const lawRequest = message.type === MessageType.ReadLawRemark || message.type === MessageType.WriteLawRemark
     const lawScope = lawRequest ? message.payload.expectedScope : undefined
-    if (lawScope && (action.targetMode || action.workflowId !== LAW_REMARKS_WORKFLOW_ID ||
-        !accountScopeMatches(host.connection.context, lawScope))) {
-      return unavailable('法条备注批次的 EASY 连接已变化，请重新预检。', 'not_sent', true)
+    if (lawRequest) {
+      if (!lawScope || action.workflowId !== LAW_REMARKS_WORKFLOW_ID ||
+          (action.targetMode
+            ? !originMatchesMode(lawScope.easyOrigin, action.targetMode)
+            : !accountScopeMatches(host.connection.context, lawScope))) {
+        return unavailable('法条备注批次的 EASY 连接已变化，请重新预检。', 'not_sent', true)
+      }
     }
     if (action.targetMode) {
       return forwardToTargetMode(host, action.targetMode, action.message, action.workflowId)
