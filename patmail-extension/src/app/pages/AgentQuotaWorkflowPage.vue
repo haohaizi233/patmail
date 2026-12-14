@@ -21,14 +21,18 @@ import {
 import {
   AGENT_QUOTA_EXPORT_COLUMNS,
   AGENT_QUOTA_WORKFLOW_ID,
+  bisectDateRange,
   buildAgentQuotaCsv,
   buildAgentQuotaExportRows,
   buildAgentQuotaPatentQuery,
   calculateAgentQuota,
   decodeBase64ToArrayBuffer,
+  isMatchedExportQueueItem,
   parseAgentQuotaSheetRows,
   resolveAgentQuotaQueryFilters,
   type AgentQuotaCaseRow,
+  type AgentQuotaDateRange,
+  type AgentQuotaQueryFilters,
   type AgentQuotaReport,
 } from '../../workflow/agent-quota'
 import {
@@ -102,13 +106,30 @@ const rawExcel = shallowRef<{ fileName: string; buffer: ArrayBuffer } | null>(nu
 const pendingExport = ref<AgentQuotaPendingExport | null>(null)
 const agentKeyword = ref('')
 const onlyNegative = ref(false)
+const visibleRowCount = ref(0)
 const excelInputRef = ref<HTMLInputElement | null>(null)
+const filterCache = new Map<string, AgentQuotaQueryFilters>()
+
+interface ModeRuntimeState {
+  loadedCases: AgentQuotaCaseRow[]
+  previewCases: AgentQuotaCaseRow[]
+  report: AgentQuotaReport | null
+  rawExcel: { fileName: string; buffer: ArrayBuffer } | null
+  pendingExport: AgentQuotaPendingExport | null
+  dataSourceLabel: string
+  statusNotice: string
+  errorMessage: string
+  agentKeyword: string
+  onlyNegative: boolean
+}
+const modeStateCache = new Map<CustomerMode, ModeRuntimeState>()
 
 let disposed = false
 let activeController: AbortController | null = null
 let checkTimer: ReturnType<typeof setTimeout> | undefined
 let checkPending = false
 let walSaveTimer: ReturnType<typeof setTimeout> | undefined
+let streamRafId: number | null = null
 let hydrated = false
 let hydrating = false
 let lastHydratedScope = ''
@@ -246,40 +267,102 @@ watch(cutoffDate, next => {
   }
 })
 
-function currentDeskScope(): string {
-  const origin =
-    connection.value.easyOrigin ||
-    dualStatus.value?.[selectedMode.value]?.origin ||
-    (selectedMode.value === 'large' ? 'http://183.36.43.66:88' : 'http://183.36.43.44:88')
-  return agentQuotaDeskScope(origin, connection.value.operatorId)
+function currentDeskOrigin(mode: CustomerMode = selectedMode.value): string {
+  return (
+    dualStatus.value?.[mode]?.origin ||
+    (mode === 'large' ? 'http://183.36.43.66:88' : 'http://183.36.43.44:88')
+  )
 }
 
-function buildDeskSnapshot(): AgentQuotaDeskSnapshot {
-  const { agents, compactCases } = encodeCompactCases(loadedCases.value)
-  const preview = previewCases.value.length ? previewCases.value.slice(0, 20) : loadedCases.value.slice(0, 20)
+function currentDeskOperator(mode: CustomerMode = selectedMode.value): string {
+  return (
+    dualStatus.value?.[mode]?.loginName ||
+    connection.value.operatorId ||
+    ''
+  )
+}
+
+function currentDeskScope(mode: CustomerMode = selectedMode.value): string {
+  return agentQuotaDeskScope(currentDeskOrigin(mode), currentDeskOperator(mode), mode)
+}
+
+function captureModeState(): ModeRuntimeState {
   return {
-    version: 1,
-    savedAt: Date.now(),
-    mode: selectedMode.value === 'sme' ? 'small' : 'large',
-    params: currentParams(),
+    loadedCases: loadedCases.value,
+    previewCases: previewCases.value,
+    report: report.value,
+    rawExcel: rawExcel.value,
+    pendingExport: pendingExport.value,
     dataSourceLabel: dataSourceLabel.value,
+    statusNotice: statusNotice.value,
+    errorMessage: errorMessage.value,
     agentKeyword: agentKeyword.value,
     onlyNegative: onlyNegative.value,
-    agents,
-    compactCases,
-    previewCases: preview,
-    report: report.value,
-    pendingExport: pendingExport.value,
   }
 }
 
-async function flushWalNow(): Promise<void> {
+function resetDisplayedState(): void {
+  stopRowStream()
+  loadedCases.value = []
+  previewCases.value = []
+  report.value = null
+  rawExcel.value = null
+  pendingExport.value = null
+  dataSourceLabel.value = ''
+  statusNotice.value = ''
+  errorMessage.value = ''
+  agentKeyword.value = ''
+  onlyNegative.value = false
+  visibleRowCount.value = 0
+}
+
+function restoreModeState(state: ModeRuntimeState): void {
+  stopRowStream()
+  loadedCases.value = state.loadedCases
+  previewCases.value = state.previewCases
+  report.value = state.report
+  rawExcel.value = state.rawExcel
+  pendingExport.value = state.pendingExport
+  dataSourceLabel.value = state.dataSourceLabel
+  statusNotice.value = state.statusNotice
+  errorMessage.value = state.errorMessage
+  agentKeyword.value = state.agentKeyword
+  onlyNegative.value = state.onlyNegative
+  visibleRowCount.value = state.report?.rows.length ?? 0
+}
+
+function buildDeskSnapshot(mode: CustomerMode = selectedMode.value, state?: ModeRuntimeState): AgentQuotaDeskSnapshot {
+  const targetCases = state ? state.loadedCases : loadedCases.value
+  const targetPreview = state ? state.previewCases : previewCases.value
+  const { agents, compactCases } = encodeCompactCases(targetCases)
+  const preview = targetPreview.length ? targetPreview.slice(0, 20) : targetCases.slice(0, 20)
+  return {
+    version: 1,
+    savedAt: Date.now(),
+    mode: mode === 'sme' ? 'small' : 'large',
+    params: currentParams(),
+    dataSourceLabel: state ? state.dataSourceLabel : dataSourceLabel.value,
+    agentKeyword: state ? state.agentKeyword : agentKeyword.value,
+    onlyNegative: state ? state.onlyNegative : onlyNegative.value,
+    agents,
+    compactCases,
+    previewCases: preview,
+    report: state ? state.report : report.value,
+    pendingExport: state ? state.pendingExport : pendingExport.value,
+  }
+}
+
+async function flushWalNow(mode: CustomerMode = selectedMode.value): Promise<void> {
   if (!hydrated || hydrating) return
   if (walSaveTimer !== undefined) {
     clearTimeout(walSaveTimer)
     walSaveTimer = undefined
   }
-  await recovery.put('workflow-desk', currentDeskScope(), buildDeskSnapshot()).catch(() => {})
+  const state = mode === selectedMode.value ? captureModeState() : modeStateCache.get(mode)
+  if (!state) return
+  if (mode === selectedMode.value) modeStateCache.set(mode, state)
+  if (!state.loadedCases.length && !state.report && !state.pendingExport) return
+  await recovery.put('workflow-desk', currentDeskScope(mode), buildDeskSnapshot(mode, state)).catch(() => {})
 }
 
 function scheduleWalSave(): void {
@@ -292,7 +375,6 @@ function scheduleWalSave(): void {
 }
 
 function applySnapshot(snap: AgentQuotaDeskSnapshot): void {
-  selectedMode.value = snap.mode === 'small' ? 'sme' : 'large'
   monthlyInventUtilityTotal.value = snap.params.monthlyInventUtilityTotal
   monthlyDesign.value = snap.params.monthlyDesign
   yearlyLimitTwo.value = snap.params.yearlyLimitTwo
@@ -302,25 +384,38 @@ function applySnapshot(snap: AgentQuotaDeskSnapshot): void {
   agentKeyword.value = snap.agentKeyword
   onlyNegative.value = snap.onlyNegative
   dataSourceLabel.value = snap.dataSourceLabel
-  loadedCases.value = decodeCompactCases(snap.agents, snap.compactCases)
+  const decodedCases = decodeCompactCases(snap.agents, snap.compactCases)
+  loadedCases.value = decodedCases
   previewCases.value = snap.previewCases
-  report.value = snap.report
+  const restoredReport = snap.report ?? (decodedCases.length > 0 ? calculateAgentQuota(decodedCases, snap.params) : null)
+  report.value = restoredReport
+  visibleRowCount.value = restoredReport?.rows.length ?? 0
   pendingExport.value = snap.pendingExport
-  if (snap.report) {
-    statusNotice.value = `已从 WAL 恢复上次统计结果：共 ${snap.report.rows.length} 位代理人，有效案件 ${snap.report.validCases} 条（超额 ${snap.report.negativeAgents} 人）。`
+  errorMessage.value = ''
+  if (restoredReport) {
+    statusNotice.value = `已从 WAL 恢复${modeLabel(selectedMode.value)}统计结果：共 ${restoredReport.rows.length} 位代理人，有效案件 ${restoredReport.validCases} 条（超额 ${restoredReport.negativeAgents} 人）。`
   }
+  modeStateCache.set(selectedMode.value, captureModeState())
 }
 
-async function hydrateFromWal(force = false): Promise<void> {
-  const scope = currentDeskScope()
+async function hydrateFromWal(force = false, mode: CustomerMode = selectedMode.value): Promise<void> {
+  const scope = currentDeskScope(mode)
   if (!force && hydrated && scope === lastHydratedScope) return
   hydrating = true
   try {
-    const raw = await recovery.get('workflow-desk', scope).catch(() => null)
-    const snap = parseAgentQuotaDeskSnapshot(raw)
+    let raw = await recovery.get('workflow-desk', scope).catch(() => null)
+    let snap = parseAgentQuotaDeskSnapshot(raw)
+    if (!snap && currentDeskOperator(mode)) {
+      const fallbackScope = agentQuotaDeskScope(currentDeskOrigin(mode), '', mode)
+      if (fallbackScope !== scope) {
+        raw = await recovery.get('workflow-desk', fallbackScope).catch(() => null)
+        snap = parseAgentQuotaDeskSnapshot(raw)
+      }
+    }
+    if (disposed || mode !== selectedMode.value) return
     lastHydratedScope = scope
     hydrated = true
-    if (disposed || !snap) return
+    if (!snap) return
     applySnapshot(snap)
     if (snap.pendingExport && isPendingExportFresh(snap.pendingExport) && props.isActive && !running.value) {
       void resumePendingExport(snap.pendingExport)
@@ -330,14 +425,41 @@ async function hydrateFromWal(force = false): Promise<void> {
   }
 }
 
+async function switchMode(nextMode: CustomerMode): Promise<void> {
+  if (running.value || nextMode === selectedMode.value) return
+  const prevMode = selectedMode.value
+  modeStateCache.set(prevMode, captureModeState())
+  void flushWalNow(prevMode)
+
+  selectedMode.value = nextMode
+  const cached = modeStateCache.get(nextMode)
+  if (cached) {
+    restoreModeState(cached)
+    lastHydratedScope = currentDeskScope(nextMode)
+    return
+  }
+  resetDisplayedState()
+  await hydrateFromWal(true, nextMode)
+}
+
 function onPageHide(): void {
   void flushWalNow()
 }
 
 watch(
-  [() => connection.value.easyOrigin, () => connection.value.operatorId],
+  [
+    () => dualStatus.value?.[selectedMode.value]?.origin,
+    () => dualStatus.value?.[selectedMode.value]?.loginName,
+    () => connection.value.operatorId,
+  ],
   () => {
-    if (hydrated && !running.value && currentDeskScope() !== lastHydratedScope) {
+    if (
+      hydrated &&
+      !running.value &&
+      !report.value &&
+      !loadedCases.value.length &&
+      currentDeskScope() !== lastHydratedScope
+    ) {
       void hydrateFromWal(true)
     }
   }
@@ -356,6 +478,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   void flushWalNow()
+  stopRowStream()
   disposed = true
   activeController?.abort()
   activeController = null
@@ -413,6 +536,47 @@ const filteredRows = computed(() => {
   })
 })
 
+const streamingRows = computed(() => filteredRows.value.slice(0, visibleRowCount.value))
+const isStreamingTable = computed(() => visibleRowCount.value < filteredRows.value.length)
+
+function stopRowStream(): void {
+  if (streamRafId !== null) {
+    cancelAnimationFrame(streamRafId)
+    streamRafId = null
+  }
+}
+
+function startRowStream(totalRows: number): void {
+  stopRowStream()
+  if (totalRows <= 0) {
+    visibleRowCount.value = 0
+    return
+  }
+  const step = Math.max(4, Math.ceil(totalRows / 14))
+  visibleRowCount.value = Math.min(totalRows, 6)
+  const tick = (): void => {
+    if (disposed) {
+      streamRafId = null
+      return
+    }
+    const next = Math.min(totalRows, visibleRowCount.value + step)
+    visibleRowCount.value = next
+    if (next < totalRows) {
+      streamRafId = requestAnimationFrame(tick)
+    } else {
+      streamRafId = null
+    }
+  }
+  if (visibleRowCount.value < totalRows) {
+    streamRafId = requestAnimationFrame(tick)
+  }
+}
+
+watch([agentKeyword, onlyNegative], () => {
+  stopRowStream()
+  visibleRowCount.value = filteredRows.value.length
+})
+
 function currentParams() {
   return {
     monthlyInventUtilityTotal: Math.max(0, Math.floor(Number(monthlyInventUtilityTotal.value) || 0)),
@@ -429,6 +593,7 @@ function runCalculation(cases: readonly AgentQuotaCaseRow[], source: string): vo
   report.value = computedReport
   dataSourceLabel.value = source
   statusNotice.value = `统计完成：共 ${computedReport.rows.length} 位代理人，有效案件 ${computedReport.validCases} 条（超额 ${computedReport.negativeAgents} 人）。`
+  startRowStream(computedReport.rows.length)
 }
 
 function recalculateExisting(): void {
@@ -444,15 +609,14 @@ function recalculateExisting(): void {
 
 async function clearSavedReport(): Promise<void> {
   if (running.value) return
-  loadedCases.value = []
-  previewCases.value = []
-  report.value = null
-  rawExcel.value = null
-  pendingExport.value = null
-  dataSourceLabel.value = ''
-  statusNotice.value = ''
-  errorMessage.value = ''
-  await recovery.forget('workflow-desk', currentDeskScope()).catch(() => {})
+  const mode = selectedMode.value
+  modeStateCache.delete(mode)
+  resetDisplayedState()
+  await recovery.forget('workflow-desk', currentDeskScope(mode)).catch(() => {})
+  const anonScope = agentQuotaDeskScope(currentDeskOrigin(mode), '', mode)
+  if (anonScope !== currentDeskScope(mode)) {
+    await recovery.forget('workflow-desk', anonScope).catch(() => {})
+  }
 }
 
 async function abandonPendingExport(): Promise<void> {
@@ -476,6 +640,16 @@ function waitNextPoll(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+const MAX_CHUNK_RETRIES = 2
+const MAX_POLL_CONSECUTIVE_ERRORS = 3
+
+class EasyExportRetryableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'EasyExportRetryableError'
+  }
+}
+
 async function readQueueSafe(bridge: MessageBridge, signal: AbortSignal): Promise<PatentExportQueueItem[]> {
   const res = await bridge.request({ type: MessageType.ReadPatentExportQueue, payload: {} }, signal)
   if (res.type === MessageType.Error) throw new Error(res.payload.message)
@@ -484,15 +658,19 @@ async function readQueueSafe(bridge: MessageBridge, signal: AbortSignal): Promis
   return res.payload.data
 }
 
-function pickMatchedQueueItem(
-  items: readonly PatentExportQueueItem[],
-  knownGuids: ReadonlySet<string>,
-  targetGuid?: string
-): PatentExportQueueItem | undefined {
-  if (targetGuid) {
-    return items.find(item => item.fileGuid === targetGuid.toLowerCase())
+async function readQueueBaseline(bridge: MessageBridge, signal: AbortSignal): Promise<string[]> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const queue = await readQueueSafe(bridge, signal)
+      return queue.map(item => item.fileGuid)
+    } catch (err) {
+      if (signal.aborted) throw err
+      lastError = err
+      if (attempt < 3) await waitNextPoll(500, signal)
+    }
   }
-  return items.find(item => !knownGuids.has(item.fileGuid))
+  throw lastError instanceof Error ? lastError : new Error('读取 EASY 下载队列基线失败。')
 }
 
 async function parseAndAnalyzeBuffer(buffer: ArrayBuffer, fileName: string, source: string): Promise<void> {
@@ -512,33 +690,66 @@ async function parseAndAnalyzeBuffer(buffer: ArrayBuffer, fileName: string, sour
   await flushWalNow()
 }
 
+async function parseChunkBuffer(buffer: ArrayBuffer): Promise<AgentQuotaCaseRow[]> {
+  const sheets = await readXlsxSheets(buffer, undefined, { maxRows: 200_000 })
+  if (!sheets.length) return []
+  if (sheets.some(sheet => sheet.truncated)) {
+    throw new EasyExportRetryableError('分片案件清单超过 200,000 行上限，将自动拆分为更小区间。')
+  }
+  const rows = sheets[0].rows
+  if (rows.length <= 1) return []
+  try {
+    const { records } = parseAgentQuotaSheetRows(rows)
+    return records
+  } catch (err) {
+    // 空表或仅表头行时返回空数组，避免整年流程因某月无新申请而中断
+    if (rows.length <= 2) return []
+    throw err
+  }
+}
+
 async function pollAndDownloadQueuedExport(
   pending: AgentQuotaPendingExport,
   signal: AbortSignal,
+  rangeLabel?: string,
 ): Promise<{ fileBase64: string; fileName: string }> {
   const mode: CustomerMode = pending.mode === 'small' ? 'sme' : 'large'
   const bridge = bridges[mode]
-  const knownGuids = new Set(pending.knownGuids)
+  const knownGuids = new Set(pending.knownGuids.map(g => g.toLowerCase()))
   let targetGuid = pending.targetGuid?.toLowerCase()
-  const waitStartedAt = pending.startedAt || Date.now()
+  const waitStartedAt = pending.submittedAt || pending.startedAt || Date.now()
   const deadline = waitStartedAt + POLL_TIMEOUT_MS
   let pollCount = 0
+  let consecutivePollErrors = 0
   const fallbackName = `案件清单_${pending.params.cutoffDate || cutoffDate.value}.xlsx`
+  const prefix = rangeLabel ? `[${rangeLabel}] ` : ''
 
   while (true) {
     if (Date.now() > deadline) {
-      throw new Error('等待 EASY 后台生成案件清单超时（180 秒），请稍后在 EASY 下载清单查看。')
+      throw new EasyExportRetryableError(`${prefix}等待 EASY 后台生成案件清单超时（180 秒）。`)
     }
     pollCount += 1
     if (pollCount > 1) {
       await waitNextPoll(POLL_INTERVAL_MS, signal)
     }
     const elapsedSec = Math.max(0, Math.round((Date.now() - waitStartedAt) / 1000))
-    progressPercent.value = Math.min(80, 42 + pollCount * 2)
-    phaseText.value = `EASY 后台正在生成案件清单（已等待 ${elapsedSec} 秒，第 ${pollCount} 次查询状态）…`
+    phaseText.value = `${prefix}EASY 后台正在生成案件清单（已等待 ${elapsedSec} 秒，第 ${pollCount} 次查询状态）…`
 
-    const queue = await readQueueSafe(bridge, signal)
-    const item = pickMatchedQueueItem(queue, knownGuids, targetGuid)
+    let queue: PatentExportQueueItem[]
+    try {
+      queue = await readQueueSafe(bridge, signal)
+      consecutivePollErrors = 0
+    } catch (err) {
+      if (signal.aborted) throw err
+      consecutivePollErrors += 1
+      if (consecutivePollErrors > MAX_POLL_CONSECUTIVE_ERRORS) {
+        throw err instanceof Error ? err : new Error(`${prefix}连续读取 EASY 下载队列失败。`)
+      }
+      phaseText.value = `${prefix}读取队列波动，正在重试（${consecutivePollErrors}/${MAX_POLL_CONSECUTIVE_ERRORS}）…`
+      continue
+    }
+
+    const item = queue.find(q => isMatchedExportQueueItem(q, knownGuids, targetGuid, pending.submittedAt))
     if (!item) continue
     if (targetGuid !== item.fileGuid) {
       targetGuid = item.fileGuid
@@ -547,26 +758,23 @@ async function pollAndDownloadQueuedExport(
       scheduleWalSave()
     }
     if (item.phase === 'export_failed') {
-      pendingExport.value = null
-      await flushWalNow()
-      throw new Error('EASY 后台生成案件清单失败，请稍后重试。')
+      throw new EasyExportRetryableError(`${prefix}EASY 后台生成案件清单失败。`)
     }
     if (item.phase === 'ready') {
-      phaseText.value = '清单已生成，正在拉取文件数据…'
-      progressPercent.value = 82
+      phaseText.value = `${prefix}清单已生成，正在拉取文件数据…`
       const dlRes = await bridge.request({
         type: MessageType.DownloadPatentExport,
         payload: { fileGuid: item.fileGuid, delivery: 'inline' },
       }, signal)
       if (dlRes.type === MessageType.Error) throw new Error(dlRes.payload.message)
       if (dlRes.type !== MessageType.ExportFeeResult) {
-        throw new Error('拉取 EASY 导出文件失败。')
+        throw new Error(`${prefix}拉取 EASY 导出文件失败。`)
       }
       if (!dlRes.payload.ok) {
         throw new Error(dlRes.payload.error.message)
       }
       if (!dlRes.payload.data.fileBase64) {
-        throw new Error('EASY 未返回有效的 Excel 文件内容。')
+        throw new Error(`${prefix}EASY 未返回有效的 Excel 文件内容。`)
       }
       return {
         fileBase64: dlRes.payload.data.fileBase64,
@@ -576,137 +784,278 @@ async function pollAndDownloadQueuedExport(
   }
 }
 
-async function resumePendingExport(pending: AgentQuotaPendingExport): Promise<void> {
-  if (running.value) return
-  const mode: CustomerMode = pending.mode === 'small' ? 'sme' : 'large'
+async function runChunkedFetch(
+  mode: CustomerMode,
+  initialPending: AgentQuotaPendingExport | null,
+  isResume: boolean,
+): Promise<void> {
+  const bridge = bridges[mode]
+  activeController?.abort()
   const controller = new AbortController()
   activeController = controller
   const { signal } = controller
 
   running.value = true
   errorMessage.value = ''
-  statusNotice.value = '检测到未完成的 EASY 导出任务，正在自动恢复队列轮询…'
-  progressPercent.value = 45
-  phaseText.value = '正在恢复 EASY 导出队列轮询…'
-
-  try {
-    const snap = await silentCheckDualSystems()
-    if (snap && !snap[mode]?.ready) {
-      throw new Error(`${modeLabel(mode)}未就绪，请先在 Chrome 中登录 EASY 后重试恢复。`)
-    }
-    const { fileBase64, fileName } = await pollAndDownloadQueuedExport(pending, signal)
-    const buffer = decodeBase64ToArrayBuffer(fileBase64)
-    pendingExport.value = null
-    await parseAndAnalyzeBuffer(buffer, fileName, pending.sourceLabel)
-    progressPercent.value = 100
-  } catch (err) {
-    if (!disposed) {
-      errorMessage.value = err instanceof Error ? err.message : '恢复 EASY 导出任务失败。'
-    }
-  } finally {
-    if (activeController === controller) activeController = null
-    if (!disposed) {
-      running.value = false
-      phaseText.value = ''
-    }
+  if (!isResume) {
+    statusNotice.value = ''
+    loadedCases.value = []
+    previewCases.value = []
+    report.value = null
+    rawExcel.value = null
+  } else {
+    statusNotice.value = '检测到未完成的流式统计任务，正在从断点继续拉取…'
   }
-}
-
-async function runOnlineFetch(): Promise<void> {
-  if (!canRunOnline.value) return
-  const mode = selectedMode.value
-  const bridge = bridges[mode]
-  activeController?.abort()
-  const controller = new AbortController()
-  activeController = controller
-  const signal = controller.signal
-
-  running.value = true
-  errorMessage.value = ''
-  statusNotice.value = ''
   phaseText.value = `正在连接${modeLabel(mode)}并读取字典…`
-  progressPercent.value = 12
+  progressPercent.value = 8
 
   try {
-    const snap = await checkDualEasySystems()
-    if (!disposed) dualStatus.value = snap
-    if (signal.aborted) throw new Error('已取消统计。')
-    if (!snap?.[mode]?.ready) {
-      throw new Error(snap?.[mode]?.message || `${modeLabel(mode)}未就绪，请先在 Chrome 中登录 EASY。`)
-    }
+    const cacheOrigin = dualStatus.value?.[mode]?.origin || connection.value.easyOrigin || mode
+    const cacheKey = `${mode}:${cacheOrigin}`
+    let resolvedFilters = filterCache.get(cacheKey)
+    let prefetchedKnownGuids: string[] | null = null
 
-    const initRes = await bridge.request({ type: MessageType.LoadPatentInit }, signal)
-    if (initRes.type === MessageType.Error) throw new Error(initRes.payload.message)
-    if (initRes.type !== MessageType.LoadPatentInitResult) {
-      throw new Error('读取专利初始化字典失败。')
-    }
-    if (!initRes.payload.ok) {
-      throw new Error(initRes.payload.error.message)
-    }
-    const initData: PatentInitData = initRes.payload.data
-
-    progressPercent.value = 24
-    phaseText.value = '正在读取处理事项字典…'
-    const cnValue = initData.countries.find(opt => opt.value.trim().toUpperCase() === 'CN')?.value.trim() || 'CN'
-    const ctrlRes = await bridge.request({
-      type: MessageType.LoadPatentCtrlProc,
-      payload: { countryIds: cnValue, procType: '' },
-    }, signal)
-    const extraCtrlProcs =
-      ctrlRes.type === MessageType.LoadPatentCtrlProcResult && ctrlRes.payload.ok ? ctrlRes.payload.data : []
-
-    const resolved = resolveAgentQuotaQueryFilters(initData, extraCtrlProcs)
-    if (!resolved.ok) {
-      throw new Error(`未能匹配以下筛选条件：${resolved.missing.join('、')}`)
-    }
-
-    const query = buildAgentQuotaPatentQuery(resolved.filters, startDate.value, cutoffDate.value)
-    const beforeQueue = await readQueueSafe(bridge, signal).catch(() => [] as PatentExportQueueItem[])
-    const knownGuids = beforeQueue.map(item => item.fileGuid)
-
-    progressPercent.value = 38
-    phaseText.value = '正在向 EASY 提交案件清单导出请求…'
-    const exportRes = await bridge.request({
-      type: MessageType.ExportFee,
-      payload: {
-        mode: 'patent',
-        query,
-        columns: AGENT_QUOTA_EXPORT_COLUMNS,
-        delivery: 'inline',
-        timeoutMs: 300_000,
-      },
-    }, signal)
-    if (exportRes.type === MessageType.Error) throw new Error(exportRes.payload.message)
-    if (exportRes.type !== MessageType.ExportFeeResult) {
-      throw new Error('请求 EASY 导出失败。')
-    }
-    if (!exportRes.payload.ok) {
-      throw new Error(exportRes.payload.error.message)
-    }
-
-    let fileBase64 = exportRes.payload.data.fileBase64
-    let fileName = exportRes.payload.data.fileName || `案件清单_${cutoffDate.value}.xlsx`
-
-    if (!fileBase64) {
-      const nextPending: AgentQuotaPendingExport = {
-        mode: mode === 'sme' ? 'small' : 'large',
-        sourceLabel: `${modeLabel(mode)}（纯接口拉取）`,
-        targetGuid: exportRes.payload.data.fileGuid?.toLowerCase(),
-        knownGuids,
-        startedAt: Date.now(),
-        params: currentParams(),
+    const snapPromise = checkDualEasySystems()
+    if (resolvedFilters) {
+      const [snap, baseline] = await Promise.all([
+        snapPromise,
+        isResume && initialPending?.targetGuid ? Promise.resolve(null) : readQueueBaseline(bridge, signal),
+      ])
+      if (!disposed) dualStatus.value = snap
+      if (signal.aborted) throw new Error('已取消统计。')
+      if (!snap?.[mode]?.ready) {
+        throw new Error(snap?.[mode]?.message || `${modeLabel(mode)}未就绪，请先在 Chrome 中登录 EASY。`)
       }
-      pendingExport.value = nextPending
-      await flushWalNow()
+      prefetchedKnownGuids = baseline
+    } else {
+      const [snap, initRes, ctrlRes, baseline] = await Promise.all([
+        snapPromise,
+        bridge.request({ type: MessageType.LoadPatentInit }, signal),
+        bridge.request({ type: MessageType.LoadPatentCtrlProc, payload: { countryIds: 'CN', procType: '' } }, signal),
+        isResume && initialPending?.targetGuid ? Promise.resolve(null) : readQueueBaseline(bridge, signal),
+      ])
+      if (!disposed) dualStatus.value = snap
+      if (signal.aborted) throw new Error('已取消统计。')
+      if (!snap?.[mode]?.ready) {
+        throw new Error(snap?.[mode]?.message || `${modeLabel(mode)}未就绪，请先在 Chrome 中登录 EASY。`)
+      }
+      if (initRes.type === MessageType.Error) throw new Error(initRes.payload.message)
+      if (initRes.type !== MessageType.LoadPatentInitResult) {
+        throw new Error('读取专利初始化字典失败。')
+      }
+      if (!initRes.payload.ok) {
+        throw new Error(initRes.payload.error.message)
+      }
+      const initData: PatentInitData = initRes.payload.data
 
-      const downloaded = await pollAndDownloadQueuedExport(nextPending, signal)
-      fileBase64 = downloaded.fileBase64
-      fileName = downloaded.fileName
+      const cnValue = initData.countries.find(opt => opt.value.trim().toUpperCase() === 'CN')?.value.trim() || 'CN'
+      let extraCtrlProcs =
+        ctrlRes.type === MessageType.LoadPatentCtrlProcResult && ctrlRes.payload.ok ? ctrlRes.payload.data : []
+      if (cnValue !== 'CN') {
+        const extraRes = await bridge.request({
+          type: MessageType.LoadPatentCtrlProc,
+          payload: { countryIds: cnValue, procType: '' },
+        }, signal)
+        if (extraRes.type === MessageType.LoadPatentCtrlProcResult && extraRes.payload.ok) {
+          extraCtrlProcs = extraRes.payload.data
+        }
+      }
+
+      const resolved = resolveAgentQuotaQueryFilters(initData, extraCtrlProcs)
+      if (!resolved.ok) {
+        throw new Error(`未能匹配以下筛选条件：${resolved.missing.join('、')}`)
+      }
+      resolvedFilters = resolved.filters
+      filterCache.set(cacheKey, resolvedFilters)
+      prefetchedKnownGuids = baseline
     }
 
-    const buffer = decodeBase64ToArrayBuffer(fileBase64)
+    progressPercent.value = 18
+
+    const paramsSnap = initialPending?.params ?? currentParams()
+    const fullStart = paramsSnap.startDate || startDate.value
+    const fullEnd = paramsSnap.cutoffDate || cutoffDate.value
+    const remainingRanges: AgentQuotaDateRange[] = isResume && initialPending?.remainingRanges?.length
+      ? initialPending.remainingRanges.map(r => ({ ...r }))
+      : (fullStart && fullEnd && fullStart <= fullEnd
+        ? [{ startDate: fullStart, endDate: fullEnd, label: `${fullStart}~${fullEnd}` }]
+        : [])
+
+    if (!remainingRanges.length) {
+      throw new Error('起止日期范围无效，请检查查询起始日期与统计截止日期。')
+    }
+
+    const completedRangeLabels: string[] = isResume && initialPending?.completedRangeLabels
+      ? [...initialPending.completedRangeLabels]
+      : []
+    let totalRanges = isResume && initialPending?.totalRanges
+      ? Math.max(initialPending.totalRanges, completedRangeLabels.length + remainingRanges.length)
+      : remainingRanges.length
+    const startedAt = initialPending?.startedAt || Date.now()
+    let pendingTargetGuid = isResume ? initialPending?.targetGuid?.toLowerCase() : undefined
+    let pendingKnownGuids = isResume && initialPending?.knownGuids ? [...initialPending.knownGuids] : []
+    let pendingSubmittedAt = isResume ? initialPending?.submittedAt : undefined
+
+    const syncPending = async (targetGuid?: string, knownGuids: string[] = [], submittedAt?: number): Promise<void> => {
+      pendingExport.value = {
+        mode: mode === 'sme' ? 'small' : 'large',
+        sourceLabel: `${modeLabel(mode)}（纯接口流式拉取）`,
+        targetGuid,
+        knownGuids,
+        startedAt,
+        ...(submittedAt !== undefined ? { submittedAt } : {}),
+        remainingRanges: remainingRanges.map(r => ({ ...r })),
+        completedRangeLabels: [...completedRangeLabels],
+        totalRanges,
+        params: paramsSnap,
+      }
+      await flushWalNow()
+    }
+
+    await syncPending(pendingTargetGuid, pendingKnownGuids, pendingSubmittedAt)
+
+    while (remainingRanges.length > 0) {
+      if (signal.aborted) throw new Error('已取消统计。')
+      const range = remainingRanges[0]
+      const currentIdx = completedRangeLabels.length + 1
+      let chunkDone = false
+
+      for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
+        if (signal.aborted) throw new Error('已取消统计。')
+        try {
+          let fileBase64: string | undefined
+          if (pendingTargetGuid && attempt === 0) {
+            const activePending: AgentQuotaPendingExport = {
+              mode: mode === 'sme' ? 'small' : 'large',
+              sourceLabel: `${modeLabel(mode)}（纯接口流式拉取）`,
+              targetGuid: pendingTargetGuid,
+              knownGuids: pendingKnownGuids,
+              startedAt,
+              submittedAt: pendingSubmittedAt ?? startedAt,
+              remainingRanges: remainingRanges.map(r => ({ ...r })),
+              completedRangeLabels: [...completedRangeLabels],
+              totalRanges,
+              params: paramsSnap,
+            }
+            const downloaded = await pollAndDownloadQueuedExport(activePending, signal, range.label)
+            fileBase64 = downloaded.fileBase64
+          } else {
+            const knownGuids = prefetchedKnownGuids ?? await readQueueBaseline(bridge, signal)
+            prefetchedKnownGuids = null
+            const query = buildAgentQuotaPatentQuery(resolvedFilters, range.startDate, range.endDate)
+            const retryTag = attempt > 0 ? `（第 ${attempt + 1} 次尝试）` : ''
+            phaseText.value = totalRanges > 1
+              ? `正在拉取容灾分片 ${range.label}（${currentIdx}/${totalRanges}）${retryTag}…`
+              : `正在向 EASY 请求全量案件清单（${range.label}）${retryTag}…`
+            const submittedAt = Date.now()
+            const exportRes = await bridge.request({
+              type: MessageType.ExportFee,
+              payload: {
+                mode: 'patent',
+                query,
+                columns: AGENT_QUOTA_EXPORT_COLUMNS,
+                delivery: 'inline',
+                timeoutMs: 300_000,
+              },
+            }, signal)
+            if (exportRes.type === MessageType.Error) {
+              throw new EasyExportRetryableError(exportRes.payload.message)
+            }
+            if (exportRes.type !== MessageType.ExportFeeResult) {
+              throw new EasyExportRetryableError('请求 EASY 导出失败。')
+            }
+            if (!exportRes.payload.ok) {
+              throw new EasyExportRetryableError(exportRes.payload.error.message)
+            }
+
+            fileBase64 = exportRes.payload.data.fileBase64
+            if (!fileBase64) {
+              pendingTargetGuid = exportRes.payload.data.fileGuid?.toLowerCase()
+              pendingKnownGuids = knownGuids
+              pendingSubmittedAt = submittedAt
+              await syncPending(pendingTargetGuid, pendingKnownGuids, pendingSubmittedAt)
+
+              const downloaded = await pollAndDownloadQueuedExport(
+                pendingExport.value!,
+                signal,
+                range.label,
+              )
+              fileBase64 = downloaded.fileBase64
+            }
+          }
+
+          const buffer = decodeBase64ToArrayBuffer(fileBase64)
+          const chunkRecords = await parseChunkBuffer(buffer)
+          if (chunkRecords.length > 0) {
+            loadedCases.value = [...loadedCases.value, ...chunkRecords]
+            if (previewCases.value.length < 20) {
+              previewCases.value = loadedCases.value.slice(0, 20)
+            }
+          }
+
+          remainingRanges.shift()
+          completedRangeLabels.push(range.label)
+          pendingTargetGuid = undefined
+          pendingKnownGuids = []
+          pendingSubmittedAt = undefined
+
+          const ratio = completedRangeLabels.length / Math.max(1, totalRanges)
+          progressPercent.value = Math.min(95, Math.round(15 + ratio * 80))
+
+          if (loadedCases.value.length > 0) {
+            const sourceText = totalRanges > 1
+              ? `${modeLabel(mode)}（分片容灾拉取 ${completedRangeLabels.length}/${totalRanges} · 累计 ${loadedCases.value.length} 条）`
+              : `${modeLabel(mode)}（纯接口拉取）`
+            runCalculation(loadedCases.value, sourceText)
+          } else {
+            statusNotice.value = `已完成 ${completedRangeLabels.length}/${totalRanges} 个分片（${range.label} 暂无符合条件的案件），继续拉取中…`
+          }
+          await syncPending(undefined, [], undefined)
+          chunkDone = true
+          break
+        } catch (err) {
+          if (signal.aborted || !(err instanceof EasyExportRetryableError)) {
+            throw err
+          }
+          pendingTargetGuid = undefined
+          pendingKnownGuids = []
+          pendingSubmittedAt = undefined
+          if (attempt < MAX_CHUNK_RETRIES) {
+            phaseText.value = `${range.label} 导出异常，正在自动重试（${attempt + 1}/${MAX_CHUNK_RETRIES}）…`
+            await syncPending(undefined, [], undefined)
+            await waitNextPoll(1500 * (attempt + 1), signal)
+          }
+        }
+      }
+
+      if (!chunkDone) {
+        const split = bisectDateRange(range)
+        if (split) {
+          remainingRanges.splice(0, 1, split[0], split[1])
+          totalRanges += 1
+          phaseText.value = `${range.label} 多次导出失败，自动拆分为 ${split[0].label} 与 ${split[1].label} 继续拉取…`
+          await syncPending(undefined, [], undefined)
+          continue
+        }
+        await syncPending(undefined, [], undefined)
+        throw new Error(
+          `分片 ${range.label} 多次重试仍失败；已保留前 ${completedRangeLabels.length} 个分片（${loadedCases.value.length} 条案件），可稍后点击「继续拉取剩余分片」。`,
+        )
+      }
+    }
+
     pendingExport.value = null
-    await parseAndAnalyzeBuffer(buffer, fileName, `${modeLabel(mode)}（纯接口拉取）`)
+    if (loadedCases.value.length > 0) {
+      const finalSource = totalRanges > 1
+        ? `${modeLabel(mode)}（分片容灾拉取 ${completedRangeLabels.length}/${totalRanges}）`
+        : `${modeLabel(mode)}（纯接口拉取）`
+      if (totalRanges > 1) {
+        runCalculation(loadedCases.value, finalSource)
+      }
+    } else {
+      statusNotice.value = '查询完成，所选日期范围内暂无符合条件的案件。'
+    }
+    await flushWalNow()
     progressPercent.value = 100
   } catch (err) {
     if (!disposed) {
@@ -719,6 +1068,17 @@ async function runOnlineFetch(): Promise<void> {
       phaseText.value = ''
     }
   }
+}
+
+async function resumePendingExport(pending: AgentQuotaPendingExport): Promise<void> {
+  if (running.value) return
+  const mode: CustomerMode = pending.mode === 'small' ? 'sme' : 'large'
+  await runChunkedFetch(mode, pending, true)
+}
+
+async function runOnlineFetch(): Promise<void> {
+  if (!canRunOnline.value) return
+  await runChunkedFetch(selectedMode.value, null, false)
 }
 
 function cancelOnlineRun(): void {
@@ -757,7 +1117,7 @@ function exportResultExcel(): void {
       autoFilter: true,
       highlightRows,
     }],
-    `代理额度统计_${cutoffDate.value}.xlsx`
+    `代理额度统计_${modeLabel(selectedMode.value)}_${cutoffDate.value}.xlsx`
   )
 }
 
@@ -765,7 +1125,10 @@ function exportResultCsv(): void {
   const current = report.value
   if (!current) return
   const csv = buildAgentQuotaCsv(current)
-  downloadNamedBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `代理额度统计_${cutoffDate.value}.csv`)
+  downloadNamedBlob(
+    new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+    `代理额度统计_${modeLabel(selectedMode.value)}_${cutoffDate.value}.csv`
+  )
 }
 
 function saveRawExcel(): void {
@@ -801,9 +1164,9 @@ function saveRawExcel(): void {
           role="radio"
           :aria-checked="selectedMode === mode"
           tabindex="0"
-          @click="!running && (selectedMode = mode)"
-          @keydown.enter.prevent="!running && (selectedMode = mode)"
-          @keydown.space.prevent="!running && (selectedMode = mode)"
+          @click="void switchMode(mode)"
+          @keydown.enter.prevent="void switchMode(mode)"
+          @keydown.space.prevent="void switchMode(mode)"
         >
           <div class="quota-system-top">
             <span class="quota-system-name">{{ modeLabel(mode) }}</span>
@@ -893,7 +1256,7 @@ function saveRawExcel(): void {
           class="btn btn-ghost"
           @click="void resumePendingExport(pendingExport)"
         >
-          继续拉取队列结果
+          {{ pendingExport.remainingRanges?.length ? `继续拉取剩余分片（剩 ${pendingExport.remainingRanges.length} 片）` : '继续拉取队列结果' }}
         </button>
         <button
           v-if="pendingExport && !running"
@@ -922,9 +1285,10 @@ function saveRawExcel(): void {
     <section v-if="report" class="quota-card">
       <div class="quota-card-head">
         <div>
-          <h3>代理人额度统计结果</h3>
+          <h3>代理人额度统计结果（{{ modeLabel(selectedMode) }}）</h3>
           <p class="quota-muted">
             来源：{{ dataSourceLabel }} · 代理人数 {{ report.rows.length }} · 有效案件 {{ report.validCases }} / {{ report.totalInputCases }} · 超额 {{ report.negativeAgents }} 人
+            <span v-if="isStreamingTable"> · 正在流式渲染 {{ streamingRows.length }} / {{ filteredRows.length }} 行…</span>
           </p>
         </div>
         <div class="quota-actions">
@@ -989,7 +1353,7 @@ function saveRawExcel(): void {
             <tr v-if="!filteredRows.length">
               <td :colspan="report.months.length * 2 + 3" class="quota-empty-cell">没有符合筛选条件的代理人记录。</td>
             </tr>
-            <tr v-for="row in filteredRows" :key="row.agent">
+            <tr v-for="row in streamingRows" :key="row.agent">
               <td class="sticky-col agent-cell">{{ row.agent }}</td>
               <template v-for="m in row.months" :key="m.month">
                 <td :class="{ neg: m.inventUtilityRemaining < 0 }">{{ m.inventUtilityRemaining }}</td>
