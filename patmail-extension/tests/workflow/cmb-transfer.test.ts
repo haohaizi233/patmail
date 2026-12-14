@@ -6,6 +6,8 @@ import {
   CMB_MAIL_DEFAULTS,
   CMB_PAIR_LEFT,
   CMB_PAIR_RIGHT,
+  formatCmbEasyRecipients,
+  parseCmbDeskSnapshot,
   transformCmbMailBody,
   type CmbFileRecord,
 } from '../../src/workflow/cmb-transfer'
@@ -103,5 +105,73 @@ describe('cmb-transfer pure logic', () => {
     expect(sheets[0].rows).toHaveLength(2)
     expect(sheets[1].rows).toHaveLength(2)
     expect(sheets[2].rows).toHaveLength(2)
+  })
+
+  it('formats recipients into EASY name(email); syntax and deduplicates by email', () => {
+    expect(
+      formatCmbEasyRecipients([
+        'zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>',
+        '苗洋<miaoyang_sz@cmbchina.com>',
+        'MIAOYANG_SZ@cmbchina.com',
+        '张老师(zhang@example.com)',
+      ])
+    ).toBe('zhangmihao2@cmbchina.com(zhangmihao2@cmbchina.com);苗洋(miaoyang_sz@cmbchina.com);张老师(zhang@example.com);')
+  })
+
+  it('parses valid desk snapshots and rejects forgotten or invalid versions', () => {
+    expect(parseCmbDeskSnapshot(null)).toBeNull()
+    expect(parseCmbDeskSnapshot({ version: 1, forgotten: true, files: [] })).toBeNull()
+    expect(parseCmbDeskSnapshot({ version: 2, files: [] })).toBeNull()
+    const parsed = parseCmbDeskSnapshot({
+      version: 1,
+      savedAt: 100,
+      customerName: '招商银行',
+      updateStart: '2025-07-01',
+      updateEnd: '2026-12-14',
+      submitFlow: true,
+      files: [{ fileId: 'f-1', fileName: 'a.pdf', fileDescription: '专利证书', caseVolume: 'PA01' }],
+      selectedFnIds: [],
+      selectedTaskKeys: ['branch-4-certificate:f-1'],
+      fnReceiptsByFileId: {},
+      sendReceiptsByTaskKey: {},
+      statusMessage: 'ok',
+    })
+    expect(parsed?.files).toHaveLength(1)
+    expect(parsed?.submitFlow).toBe(true)
+    expect(parsed?.selectedTaskKeys).toEqual(['branch-4-certificate:f-1'])
+  })
+
+  it('round-trips toolbar filter, activeTab, keyword, and mailConfig in parseCmbDeskSnapshot', () => {
+    const parsed = parseCmbDeskSnapshot({
+      version: 1,
+      savedAt: 123,
+      customerName: '招商银行',
+      updateStart: '2025-07-01',
+      updateEnd: '2026-12-14',
+      submitFlow: false,
+      activeTab: 'fn',
+      branchFilter: 'branch-2-preliminary',
+      keyword: 'PA26111534',
+      mailConfig: {
+        fixedSender: 'sjhcip23@centips.com',
+        fixedTo: 'zhangmihao2@cmbchina.com',
+        fixedCcFirst: 'miaoyang_sz@cmbchina.com',
+        fixedBcc: ['csm24@centips.com'],
+        signatureName: '张志梅',
+      },
+      files: [],
+      selectedFnIds: ['f-1'],
+      selectedTaskKeys: ['branch-2-preliminary:f-2'],
+      fnReceiptsByFileId: {},
+      sendReceiptsByTaskKey: {},
+      statusMessage: '',
+    })
+    expect(parsed?.activeTab).toBe('fn')
+    expect(parsed?.branchFilter).toBe('branch-2-preliminary')
+    expect(parsed?.keyword).toBe('PA26111534')
+    expect(parsed?.selectedFnIds).toEqual(['f-1'])
+    expect(parsed?.selectedTaskKeys).toEqual(['branch-2-preliminary:f-2'])
+    expect(parsed?.mailConfig?.fixedBcc).toEqual(['csm24@centips.com'])
+    expect(parsed?.mailConfig?.signatureName).toBe('张志梅')
   })
 })

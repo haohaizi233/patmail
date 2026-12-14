@@ -16,6 +16,8 @@ import type { EasyConnectionContext } from '../../../src/shared/connection'
 import { DOCUMENT_EXPORT_CHANNEL } from '../../../src/shared/document-export'
 import { DOWNLOAD_PROGRESS_CHANNEL } from '../../../src/shared/download-progress'
 import { EASY_PAGE_WORLD_CHANNEL } from '../../../src/shared/easy-page-world'
+import { GEELY_AUTOMATION_CHANNEL } from '../../../src/shared/geely-proposal-channel'
+import { CMB_AUTOMATION_CHANNEL } from '../../../src/shared/cmb-transfer-channel'
 import { MessageType } from '../../../src/shared/message'
 
 const EXT_ID = 'ext-test-id'
@@ -109,6 +111,7 @@ function makeDeps(contextOverrides: Partial<EasyConnectionContext> = {}): {
     handleHagueSession: () => Promise.resolve({ ok: true }),
     handleJihua: () => Promise.resolve({ ok: true }),
     handleGeelyAutomation: () => Promise.resolve({ ok: true }),
+    handleCmbAutomation: () => Promise.resolve({ ok: true }),
     handleMideaAutomation: () => Promise.resolve({ ok: true }),
     handleQihu360Automation: () => Promise.resolve({ ok: true }),
     handleEasyPageWorld: () => Promise.resolve({ ok: true }),
@@ -392,5 +395,67 @@ describe('BackgroundMessageRegistry', () => {
 
     failSetup.deps.handleRecovery = () => true
     expect(failRegistry.dispatchChannel(null, { id: EXT_ID }, collect)).toBe('handled')
+  })
+
+  it('awaits connectionReady before dispatching GEELY_AUTOMATION_CHANNEL', async () => {
+    const setup = makeDeps()
+    let releaseReady!: () => void
+    setup.deps.connectionReady = new Promise<void>(resolve => {
+      releaseReady = resolve
+    })
+    const events: string[] = []
+    const handleGeely = vi.fn(async () => {
+      events.push('handled')
+      return { ok: true }
+    })
+    setup.deps.handleGeelyAutomation = handleGeely
+    const registry = createBackgroundMessageRegistry(setup.deps)
+    let replied: unknown = null
+    expect(
+      registry.dispatchChannel(
+        { channel: GEELY_AUTOMATION_CHANNEL, action: 'syncWalStates', caseNumbers: [] },
+        { id: EXT_ID, url: `${EXT_ORIGIN}app.html` },
+        value => {
+          replied = value
+          events.push('replied')
+        },
+      ),
+    ).toBe('handled')
+
+    await Promise.resolve()
+    expect(handleGeely).not.toHaveBeenCalled()
+    releaseReady()
+    await vi.waitFor(() => {
+      expect(replied).toEqual({ ok: true })
+    })
+    expect(events).toEqual(['handled', 'replied'])
+  })
+
+  it('awaits connectionReady before dispatching CMB_AUTOMATION_CHANNEL', async () => {
+    const setup = makeDeps()
+    let releaseReady!: () => void
+    setup.deps.connectionReady = new Promise<void>(resolve => {
+      releaseReady = resolve
+    })
+    const handleCmb = vi.fn(async () => ({ ok: true }))
+    setup.deps.handleCmbAutomation = handleCmb
+    const registry = createBackgroundMessageRegistry(setup.deps)
+    let replied: unknown = null
+    expect(
+      registry.dispatchChannel(
+        { channel: CMB_AUTOMATION_CHANNEL, action: 'syncWalStates', taskKeys: [], fnFileIds: [] },
+        { id: EXT_ID, url: `${EXT_ORIGIN}app.html` },
+        value => {
+          replied = value
+        },
+      ),
+    ).toBe('handled')
+
+    await Promise.resolve()
+    expect(handleCmb).not.toHaveBeenCalled()
+    releaseReady()
+    await vi.waitFor(() => {
+      expect(replied).toEqual({ ok: true })
+    })
   })
 })

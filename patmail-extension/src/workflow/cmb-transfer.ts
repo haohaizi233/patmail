@@ -1,4 +1,7 @@
 import type { PatentFile } from '../api/file-search-types'
+import { systemScope } from '../recovery/wal-ledger'
+import { isRecord } from '../shared/guards'
+import type { CmbFnReceipt, CmbSendReceipt } from '../shared/cmb-transfer-channel'
 
 export interface CmbFileRecord {
   fileId: string
@@ -546,4 +549,145 @@ export function buildCmbPlanSheets(plan: CmbTransferPlan): CmbSheetSpec[] {
     { name: '8分支发文计划', rows: sendRows },
     { name: '未配对及其他', rows: restRows },
   ]
+}
+
+/** Convert `name<email>` / `email<email>` / `email` entries into EASY's `名称(邮箱);` format. */
+export function formatCmbEasyRecipients(entries: readonly string[]): string {
+  const seen = new Set<string>()
+  const parts: string[] = []
+  for (const raw of entries) {
+    const text = raw.trim()
+    if (!text) continue
+    let name = ''
+    let email = ''
+    const angle = text.match(/^(.*)<([^<>]+)>$/)
+    if (angle?.[2]?.includes('@')) {
+      name = angle[1].trim()
+      email = angle[2].trim()
+    } else {
+      const paren = text.match(/^(.*)\(([^()]*)\)$/)
+      if (paren?.[2]?.includes('@')) {
+        name = paren[1].trim()
+        email = paren[2].trim()
+      } else if (text.includes('@')) {
+        email = text.replace(/[;；]/g, '').trim()
+      }
+    }
+    if (!email) continue
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const displayName = (name || email).replace(/[();；]/g, '').trim()
+    const cleanEmail = email.replace(/[();；]/g, '').trim()
+    parts.push(`${displayName}(${cleanEmail});`)
+  }
+  return parts.join('')
+}
+
+export interface CmbDeskSnapshot {
+  version: 1
+  savedAt: number
+  customerName: string
+  updateStart: string
+  updateEnd: string
+  submitFlow: boolean
+  activeTab?: 'send' | 'fn' | 'rest' | 'rules'
+  branchFilter?: string
+  keyword?: string
+  mailConfig?: CmbMailConfig
+  files: CmbFileRecord[]
+  selectedFnIds: string[]
+  selectedTaskKeys: string[]
+  fnReceiptsByFileId: Record<string, CmbFnReceipt>
+  sendReceiptsByTaskKey: Record<string, CmbSendReceipt>
+  statusMessage: string
+}
+
+const VALID_CMB_TABS = new Set(['send', 'fn', 'rest', 'rules'])
+
+function parseCmbMailConfig(raw: unknown): CmbMailConfig | undefined {
+  if (!isRecord(raw)) return undefined
+  const str = (key: keyof CmbMailConfig): string => {
+    const value = raw[key]
+    if (typeof value === 'string') return value
+    const fallback = CMB_MAIL_DEFAULTS[key]
+    return typeof fallback === 'string' ? fallback : ''
+  }
+  const bcc = Array.isArray(raw.fixedBcc)
+    ? raw.fixedBcc.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : [...CMB_MAIL_DEFAULTS.fixedBcc]
+  return {
+    fixedSender: str('fixedSender'),
+    fixedTo: str('fixedTo'),
+    fixedCcFirst: str('fixedCcFirst'),
+    fixedBcc: bcc,
+    signatureName: str('signatureName'),
+    postFileTempText: str('postFileTempText'),
+    targetFileDesc: str('targetFileDesc'),
+    salutationFrom: str('salutationFrom'),
+    salutationTo: str('salutationTo'),
+    replyReplacement: str('replyReplacement'),
+  }
+}
+
+export function cmbDeskScope(account: { easyOrigin: string; operatorId: string } | null): string {
+  if (!account) return systemScope('local', 'cmb-transfer:anonymous')
+  const op = account.operatorId.trim().toLowerCase() || 'default'
+  return systemScope(account.easyOrigin, `cmb-transfer:${op}`)
+}
+
+export function parseCmbDeskSnapshot(raw: unknown): CmbDeskSnapshot | null {
+  if (!isRecord(raw) || raw.forgotten === true || raw.version !== 1 || !Array.isArray(raw.files)) {
+    return null
+  }
+  const files: CmbFileRecord[] = []
+  for (const entry of raw.files) {
+    if (!isRecord(entry) || typeof entry.fileId !== 'string' || typeof entry.fileName !== 'string') {
+      continue
+    }
+    files.push(entry as unknown as CmbFileRecord)
+  }
+  const selectedFnIds = Array.isArray(raw.selectedFnIds)
+    ? raw.selectedFnIds.filter((v): v is string => typeof v === 'string')
+    : []
+  const selectedTaskKeys = Array.isArray(raw.selectedTaskKeys)
+    ? raw.selectedTaskKeys.filter((v): v is string => typeof v === 'string')
+    : []
+  const fnReceiptsByFileId: Record<string, CmbFnReceipt> = {}
+  if (isRecord(raw.fnReceiptsByFileId)) {
+    for (const [k, v] of Object.entries(raw.fnReceiptsByFileId)) {
+      if (isRecord(v) && typeof v.status === 'string') {
+        fnReceiptsByFileId[k] = v as unknown as CmbFnReceipt
+      }
+    }
+  }
+  const sendReceiptsByTaskKey: Record<string, CmbSendReceipt> = {}
+  if (isRecord(raw.sendReceiptsByTaskKey)) {
+    for (const [k, v] of Object.entries(raw.sendReceiptsByTaskKey)) {
+      if (isRecord(v) && typeof v.taskKey === 'string' && typeof v.status === 'string') {
+        sendReceiptsByTaskKey[k] = v as unknown as CmbSendReceipt
+      }
+    }
+  }
+  const activeTab = typeof raw.activeTab === 'string' && VALID_CMB_TABS.has(raw.activeTab)
+    ? (raw.activeTab as CmbDeskSnapshot['activeTab'])
+    : undefined
+  return {
+    version: 1,
+    savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
+    customerName: typeof raw.customerName === 'string' ? raw.customerName : CMB_DEFAULT_QUERY.customerName,
+    updateStart: typeof raw.updateStart === 'string' ? raw.updateStart : CMB_DEFAULT_QUERY.updateStart,
+    updateEnd: typeof raw.updateEnd === 'string' ? raw.updateEnd : '',
+    submitFlow: Boolean(raw.submitFlow),
+    activeTab,
+    branchFilter: typeof raw.branchFilter === 'string' ? raw.branchFilter : undefined,
+    keyword: typeof raw.keyword === 'string' ? raw.keyword : undefined,
+    mailConfig: parseCmbMailConfig(raw.mailConfig),
+    files,
+    selectedFnIds,
+    selectedTaskKeys,
+    fnReceiptsByFileId,
+    sendReceiptsByTaskKey,
+    statusMessage: typeof raw.statusMessage === 'string' ? raw.statusMessage : '',
+  }
 }

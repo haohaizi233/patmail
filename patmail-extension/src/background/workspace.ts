@@ -209,9 +209,11 @@ async function boundTab(host: WorkspaceHost): Promise<{ ok: true; tabId: number 
   try {
     const tab = await host.getTab(tabId)
     if (typeof tab.id !== 'number' || !tabOrigin(tab.url)) {
+      const remembered = host.connection.lastOperatorFor(host.connection.homeOrigin)
       host.connection.context = {
         ...emptyConnection(host.connection.homeOrigin),
-        lastOperatorId: host.connection.context.lastOperatorId,
+        lastOperatorId: remembered.operatorId,
+        lastDisplayName: remembered.displayName,
         connectionVersion: host.connection.context.connectionVersion + 1,
         sessionStatus: 'error',
         message: '绑定页面已经离开 EASY 站点。'
@@ -1294,13 +1296,17 @@ function readTabSessionOnce(host: WorkspaceHost, tabId: number, timeoutMs = SESS
  * 登录人和现场主人不是同一位时先挂起，不写入新身份。
  * 返回 true 表示这一次没有接上，调用方不要再 beginBind。
  */
-function holdForeignLogin(host: WorkspaceHost, tabId: number, userId: string, displayName: string): boolean {
-  const previous = host.connection.context.operatorId || host.connection.context.lastOperatorId
-  if (resumeLoginChoice(previous, userId) !== 'ask') return false
-  if (sameOperatorId(host.connection.declinedOperatorId, userId)) {
+function holdForeignLogin(host: WorkspaceHost, tabId: number, userId: string, displayName: string, origin?: string): boolean {
+  const targetOrigin = origin || host.connection.context.easyOrigin
+  const previous = host.connection.lastOperatorFor(targetOrigin)
+  if (resumeLoginChoice(previous.operatorId, userId) !== 'ask') return false
+  if (sameOperatorId(host.connection.declinedOperatorFor(targetOrigin), userId)) {
     if (host.connection.context.sessionStatus === 'authenticated' || host.connection.context.accountOffer) {
       host.connection.context = {
         ...host.connection.context,
+        easyOrigin: targetOrigin,
+        lastOperatorId: previous.operatorId,
+        lastDisplayName: previous.displayName,
         operatorId: '',
         displayName: '',
         accountOffer: null,
@@ -1315,6 +1321,9 @@ function holdForeignLogin(host: WorkspaceHost, tabId: number, userId: string, di
   if (offer && sameOperatorId(offer.operatorId, userId) && offer.tabId === tabId) return true
   host.connection.context = {
     ...host.connection.context,
+    easyOrigin: targetOrigin,
+    lastOperatorId: previous.operatorId,
+    lastDisplayName: previous.displayName,
     operatorId: '',
     displayName: '',
     accountOffer: {
@@ -1407,7 +1416,7 @@ async function ensureEasySession(host: WorkspaceHost, options?: { force?: boolea
   if (operators.size === 1 && loggedIn[0]) {
     const found = loggedIn[0]
     const userId = found.observation.userId ?? ''
-    if (holdForeignLogin(host, found.tab.id, userId, found.observation.displayName ?? '')) return tabs
+    if (holdForeignLogin(host, found.tab.id, userId, found.observation.displayName ?? '', found.tab.origin)) return tabs
     const begun = host.connection.beginBind(found.tab)
     if (begun.ok) {
       host.connection.applySession(found.observation, host.connection.context.connectionVersion)
@@ -1504,7 +1513,7 @@ async function readBoundSession(host: WorkspaceHost, attempt = 0, adoptForeign =
       await retry()
       return
     }
-    if (!adoptForeign && data.status === 'authenticated' && data.userId && holdForeignLogin(host, tabId, data.userId, data.displayName ?? '')) return
+    if (!adoptForeign && data.status === 'authenticated' && data.userId && holdForeignLogin(host, tabId, data.userId, data.displayName ?? '', host.connection.context.easyOrigin)) return
     host.connection.applySession({
       ok: true,
       status: data.status,

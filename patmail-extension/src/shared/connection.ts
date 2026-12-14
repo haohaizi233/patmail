@@ -1,4 +1,4 @@
-import { EASY_ORIGIN, isEasyOrigin } from '../api/config'
+import { EASY_ORIGIN, isEasyOrigin, LARGE_CUSTOMER_DOMAIN_ORIGIN, LARGE_CUSTOMER_ORIGIN, PCL_ORIGIN, SME_CUSTOMER_DOMAIN_ORIGIN, SME_CUSTOMER_ORIGIN } from '../api/config'
 import { isConfirmedOperator } from '../automation/operator'
 import { isRecord } from './guards'
 
@@ -46,6 +46,20 @@ export interface ExpectedAccountScope {
   connectionVersion: number
 }
 
+export interface SystemOperatorMemory {
+  operatorId: string
+  displayName: string
+}
+
+/** 不同 EASY 系统各自有独立的用户库；IP 和域名别名算同一套系统。 */
+export function easySystemKey(origin: string): string {
+  const normalized = origin.trim().replace(/\/+$/, '')
+  if (normalized === LARGE_CUSTOMER_ORIGIN || normalized === LARGE_CUSTOMER_DOMAIN_ORIGIN) return 'large'
+  if (normalized === SME_CUSTOMER_ORIGIN || normalized === SME_CUSTOMER_DOMAIN_ORIGIN) return 'sme'
+  if (normalized === PCL_ORIGIN) return 'pcl'
+  return normalized.toLowerCase()
+}
+
 /** 只保存可恢复的候选绑定。不含 Cookie、Token 或完整用户模型。 */
 export interface ConnectionSnapshot {
   easyOrigin: string
@@ -56,6 +70,7 @@ export interface ConnectionSnapshot {
   sessionStatus?: EasySessionStatus
   lastDisplayName?: string
   offerOperatorId?: string
+  systemOperators?: Record<string, SystemOperatorMemory>
 }
 
 export interface BrowserTabRef {
@@ -184,30 +199,73 @@ export interface SessionObservation {
 /** 身份只来自绑定标签页上的会话检测。 */
 export class EasyConnectionController {
   context: EasyConnectionContext = emptyConnection()
-  /** 用户选择留在当前现场后，同一位登录人不再反复询问。 */
-  declinedOperatorId = ''
+  private lastOperators = new Map<string, SystemOperatorMemory>()
+  private declinedOperators = new Map<string, string>()
   /** 当前客户模式的主站。断开绑定后空连接仍指向这里。 */
   homeOrigin = EASY_ORIGIN
+
+  /** 用户选择留在当前现场后，同一位登录人不再反复询问。 */
+  get declinedOperatorId(): string {
+    return this.declinedOperatorFor(this.context.easyOrigin)
+  }
+
+  set declinedOperatorId(value: string) {
+    this.setDeclinedOperatorFor(this.context.easyOrigin, value)
+  }
+
+  private rememberCurrentSystem(): void {
+    const operatorId = this.context.operatorId || this.context.lastOperatorId
+    if (!operatorId) return
+    const key = easySystemKey(this.context.easyOrigin)
+    const previous = this.lastOperators.get(key)
+    const displayName = (this.context.displayName || this.context.lastDisplayName).trim().slice(0, 80) || previous?.displayName || ''
+    this.lastOperators.set(key, { operatorId, displayName })
+  }
+
+  lastOperatorFor(origin: string): SystemOperatorMemory {
+    const key = easySystemKey(origin)
+    const stored = this.lastOperators.get(key)
+    if (key === easySystemKey(this.context.easyOrigin)) {
+      const operatorId = this.context.operatorId || this.context.lastOperatorId || stored?.operatorId || ''
+      const displayName = (this.context.displayName || this.context.lastDisplayName).trim().slice(0, 80) || stored?.displayName || ''
+      return { operatorId, displayName }
+    }
+    return stored ? { ...stored } : { operatorId: '', displayName: '' }
+  }
+
+  declinedOperatorFor(origin: string): string {
+    return this.declinedOperators.get(easySystemKey(origin)) ?? ''
+  }
+
+  setDeclinedOperatorFor(origin: string, operatorId: string): void {
+    const key = easySystemKey(origin)
+    if (operatorId) this.declinedOperators.set(key, operatorId)
+    else this.declinedOperators.delete(key)
+  }
 
   /** 只改主站。已经绑着标签页时，不把登录身份换成另一个站点。 */
   retarget(origin: string): void {
     if (!isEasyOrigin(origin)) return
+    this.rememberCurrentSystem()
     this.homeOrigin = origin
     if (this.context.easyTabId != null) return
+    const remembered = this.lastOperatorFor(origin)
     this.context = {
       ...emptyConnection(origin),
-      lastOperatorId: this.context.lastOperatorId,
-      lastDisplayName: this.context.lastDisplayName,
+      lastOperatorId: remembered.operatorId,
+      lastDisplayName: remembered.displayName,
       connectionVersion: this.context.connectionVersion,
       message: this.context.message
     }
   }
 
   private cleared(patch: Partial<EasyConnectionContext>): EasyConnectionContext {
+    this.rememberCurrentSystem()
+    const remembered = this.lastOperatorFor(this.homeOrigin)
     return {
       ...emptyConnection(this.homeOrigin),
-      lastOperatorId: this.context.lastOperatorId,
-      lastDisplayName: this.context.lastDisplayName,
+      lastOperatorId: remembered.operatorId,
+      lastDisplayName: remembered.displayName,
       connectionVersion: this.context.connectionVersion + 1,
       ...patch
     }
@@ -218,6 +276,7 @@ export class EasyConnectionController {
   }
 
   beginBind(tab: BrowserTabRef): { ok: true } | { ok: false; message: string } {
+    this.rememberCurrentSystem()
     const origin = tabOrigin(tab.url)
     if (typeof tab.id !== 'number' || !origin) {
       this.context = this.cleared({
@@ -227,13 +286,14 @@ export class EasyConnectionController {
       return { ok: false, message: this.context.message }
     }
     this.homeOrigin=origin
+    const remembered = this.lastOperatorFor(origin)
     const connectionVersion = this.context.connectionVersion + 1
     this.context = {
       ...emptyConnection(origin),
       easyOrigin: origin,
       easyTabId: tab.id,
-      lastOperatorId: this.context.lastOperatorId,
-      lastDisplayName: this.context.lastDisplayName,
+      lastOperatorId: remembered.operatorId,
+      lastDisplayName: remembered.displayName,
       connectionVersion,
       sessionStatus: 'pending',
       message: '正在读取该标签页的登录身份。'
@@ -265,12 +325,17 @@ export class EasyConnectionController {
     const roleNames = Array.isArray(observation.roleNames)
       ? observation.roleNames.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim().slice(0, 60)).slice(0, 20)
       : []
+    const lastDisplayName = (observation.displayName ?? '').trim().slice(0, 80) || this.lastOperatorFor(this.context.easyOrigin).displayName
+    this.lastOperators.set(easySystemKey(this.context.easyOrigin), {
+      operatorId: observation.userId,
+      displayName: lastDisplayName
+    })
     this.context = {
       ...this.context,
       operatorId: observation.userId,
       lastOperatorId: observation.userId,
       displayName: (observation.displayName ?? '').slice(0, 80),
-      lastDisplayName: (observation.displayName ?? '').trim().slice(0, 80) || this.context.lastDisplayName,
+      lastDisplayName,
       ...(deptName ? { deptName } : { deptName: undefined }),
       ...(deptFullName ? { deptFullName } : { deptFullName: undefined }),
       ...(roleNames.length ? { roleNames } : { roleNames: undefined }),
@@ -298,11 +363,15 @@ export class EasyConnectionController {
       return
     }
     if (origin !== this.context.easyOrigin) {
+      this.rememberCurrentSystem()
+      const remembered = this.lastOperatorFor(origin)
       this.context = {
         ...this.context,
         easyOrigin: origin,
         operatorId: '',
         displayName: '',
+        lastOperatorId: remembered.operatorId,
+        lastDisplayName: remembered.displayName,
         deptName: undefined,
         deptFullName: undefined,
         roleNames: undefined,
@@ -336,6 +405,23 @@ export class EasyConnectionController {
     const lastOperatorId = typeof raw.lastOperatorId === 'string' ? raw.lastOperatorId : ''
     const lastDisplayName = typeof raw.lastDisplayName === 'string' ? raw.lastDisplayName.slice(0, 80) : ''
     const connectionVersion = typeof raw.connectionVersion === 'number' && Number.isInteger(raw.connectionVersion) ? raw.connectionVersion : 0
+    if (isRecord(raw.systemOperators)) {
+      for (const [key, entry] of Object.entries(raw.systemOperators)) {
+        if (!isRecord(entry)) continue
+        if (typeof entry.operatorId === 'string' && entry.operatorId.length > 0 && entry.operatorId.length <= 80 && typeof entry.displayName === 'string') {
+          this.lastOperators.set(key, {
+            operatorId: entry.operatorId,
+            displayName: entry.displayName.slice(0, 80)
+          })
+        }
+      }
+    }
+    if (lastOperatorId) {
+      this.lastOperators.set(easySystemKey(raw.easyOrigin), {
+        operatorId: lastOperatorId,
+        displayName: lastDisplayName
+      })
+    }
     this.context = {
       ...emptyConnection(),
       easyOrigin: raw.easyOrigin,
@@ -349,6 +435,11 @@ export class EasyConnectionController {
   }
 
   snapshot(): ConnectionSnapshot {
+    this.rememberCurrentSystem()
+    const systemOperators: Record<string, SystemOperatorMemory> = {}
+    for (const [key, entry] of this.lastOperators.entries()) {
+      systemOperators[key] = { ...entry }
+    }
     return {
       easyOrigin: this.context.easyOrigin,
       easyTabId: this.context.easyTabId,
@@ -356,7 +447,8 @@ export class EasyConnectionController {
       connectionVersion: this.context.connectionVersion,
       sessionStatus: this.context.sessionStatus,
       lastDisplayName: this.context.lastDisplayName,
-      offerOperatorId: this.context.accountOffer?.operatorId ?? ''
+      offerOperatorId: this.context.accountOffer?.operatorId ?? '',
+      ...(Object.keys(systemOperators).length > 0 ? { systemOperators } : {})
     }
   }
 }

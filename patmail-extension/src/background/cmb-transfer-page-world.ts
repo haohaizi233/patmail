@@ -1,0 +1,1813 @@
+import { buildGetSearchFilesFromFields } from '../api/file-search-params'
+import type { RecoveryTransport } from '../recovery/client'
+import type { EasyConnectionContext } from '../shared/connection'
+import {
+  CMB_AUTOMATION_CHANNEL,
+  type CmbExecuteSendReply,
+  type CmbExecutionStep,
+  type CmbFnReceipt,
+  type CmbFnWalProgress,
+  type CmbMarkFnReply,
+  type CmbOpenEasyMailReply,
+  type CmbSendReceipt,
+  type CmbSendTaskPayload,
+  type CmbSendWalProgress,
+  type CmbSyncWalStatesReply,
+} from '../shared/cmb-transfer-channel'
+import { isRecord } from '../shared/guards'
+import { WorkflowWal } from '../workflow/wal'
+
+const APP_PATH = '/app.html'
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+class CmbFnWal extends WorkflowWal<{ receipt: CmbFnReceipt }, CmbFnWalProgress> {
+  protected completed({ receipt }: { receipt: CmbFnReceipt }): boolean {
+    return receipt.status === 'marked'
+  }
+  protected notSent({ receipt }: { receipt: CmbFnReceipt }): boolean {
+    return receipt.status === 'failed' && receipt.retryable === true
+  }
+}
+
+class CmbSendWal extends WorkflowWal<{ receipt: CmbSendReceipt }, CmbSendWalProgress> {
+  protected completed({ receipt }: { receipt: CmbSendReceipt }): boolean {
+    return receipt.status === 'submitted' || receipt.status === 'draft_saved'
+  }
+  protected notSent({ receipt }: { receipt: CmbSendReceipt }): boolean {
+    return receipt.status === 'failed' && receipt.writeStarted === false
+  }
+}
+
+export interface CmbAutomationHost {
+  extensionId: string
+  journal: RecoveryTransport
+  getConnectionContext(): EasyConnectionContext
+  isWriteSwitchOpen(): boolean
+  allowsEasyOrigin(origin: string): boolean
+  warmEasySession?(): Promise<void>
+  focusTab?(tabId: number): Promise<void>
+  executeScript(injection: {
+    target: chrome.scripting.InjectionTarget
+    world: 'MAIN'
+    func: (...args: never[]) => unknown
+    args: unknown[]
+  }): Promise<Array<{ result?: unknown }>>
+}
+
+function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
+  if (sender.id !== extensionId || typeof sender.url !== 'string') return false
+  try {
+    const url = new URL(sender.url)
+    return url.protocol === 'chrome-extension:' && url.hostname === extensionId && url.pathname === APP_PATH
+  } catch {
+    return false
+  }
+}
+
+function isValidSendTask(value: unknown): value is CmbSendTaskPayload {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.taskKey === 'string' &&
+    value.taskKey.trim().length > 0 &&
+    typeof value.mailTypeId === 'string' &&
+    GUID_RE.test(value.mailTypeId.trim()) &&
+    Array.isArray(value.files) &&
+    value.files.length > 0 &&
+    value.files.every(f => isRecord(f) && typeof f.fileId === 'string' && GUID_RE.test(f.fileId.trim())) &&
+    isRecord(value.mailConfig)
+  )
+}
+
+export function buildCmbCaseSearchParams(caseVolume: string): Record<string, string> {
+  const built = buildGetSearchFilesFromFields({ case_volume: caseVolume }, { pageIndex: 1, pageSize: 100 })
+  if (!built.ok) return {}
+  const params = Object.fromEntries(built.data.entries())
+  // Clear default CPC-only filter so Branch 1 can locate 递交文件合并档 across all file classes.
+  params.fileclass = ''
+  return params
+}
+
+/**
+ * Injected into EASY tab MAIN world: batch mark files as `FN` (已登回执) via `SaveFileReceiveInfo`.
+ * Pure API, zero sleep, readback verification on ambiguous failure. Must stay self-contained.
+ */
+export async function runCmbEasyMarkFnPageWorld(
+  batchKey: string,
+  fileIds: string[]
+): Promise<CmbMarkFnReply> {
+  const TIMEOUT_MS = 25_000
+  const steps: CmbExecutionStep[] = []
+  const nowIso = () => new Date().toISOString()
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const isBusyText = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  const postFormOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        throw Object.assign(
+          new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`),
+          { retryable: isRetryableHttp(resp.status) }
+        )
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) {
+        throw Object.assign(new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`), { retryable: true })
+      }
+      if (err && typeof err === 'object' && ('nonRetryable' in err || 'retryable' in err)) throw err
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), { retryable: true })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const json = await postFormOnce(ashx, params)
+        const ci = asRec(json.ClientInfo)
+        if (ci.Status === false) {
+          const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
+          if (isBusyText(msg) && attempt < 3) {
+            lastErr = new Error(msg)
+            await waitMs(250 * attempt)
+            continue
+          }
+          throw Object.assign(new Error(msg), { retryable: isBusyText(msg) })
+        }
+        return json
+      } catch (err) {
+        lastErr = err
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        await waitMs(250 * attempt)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`EASY 读取失败 (${params.Call ?? ''})`)
+  }
+
+  const verifySamples = async (): Promise<boolean> => {
+    const sample = fileIds.slice(0, 5)
+    for (const fid of sample) {
+      try {
+        const res = await postReadForm('CaseInfo.ashx', {
+          Call: 'GetFileReceiveInfo',
+          file_id: fid,
+          log_pagename: 'FileSearch.aspx',
+        })
+        const info = asArr(res.FileReceiveInfo)[0]
+        if (!info || asText(info.file_status_id).trim().toUpperCase() !== 'FN') return false
+      } catch {
+        return false
+      }
+    }
+    return sample.length > 0
+  }
+
+  let lastMsg = '服务端未返回明确成功回执'
+  let lastRejected = false
+  let lastNonRetryable = false
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const saveRes = await postFormOnce('CaseInfo.ashx', {
+        Call: 'SaveFileReceiveInfo',
+        file_id: fileIds.join(';'),
+        file_status_id: 'FN',
+        file_status: '已登回执',
+        sales_date: '',
+        forward_date: '',
+        cus_receive_date: '',
+        cus_receipt_date: '',
+        receive_name: '',
+        remark: '',
+        fileids: '',
+        isbatch: 'true',
+        log_pagename: 'FileSearch.aspx',
+      })
+      const ci = asRec(saveRes.ClientInfo)
+      if (ci.Result === true && ci.Status !== false) {
+        steps.push({ name: '批量标记已登回执(FN)', ok: true, detail: attempt > 1 ? `重试第 ${attempt} 次成功，共 ${fileIds.length} 条` : `共 ${fileIds.length} 条` })
+        return {
+          ok: true,
+          receipt: {
+            batchKey,
+            fileIds,
+            status: 'marked',
+            steps,
+            finishedAt: nowIso(),
+            retryable: false,
+          },
+        }
+      }
+      lastMsg = asText(ci.Message).trim() || '服务端未返回明确成功回执'
+      if (await verifySamples()) {
+        steps.push({ name: '批量标记已登回执(FN)回查', ok: true, detail: `已确认 ${fileIds.length} 条为 FN` })
+        return {
+          ok: true,
+          receipt: {
+            batchKey,
+            fileIds,
+            status: 'marked',
+            steps,
+            finishedAt: nowIso(),
+            retryable: false,
+          },
+        }
+      }
+      const isBusy = isBusyText(lastMsg)
+      lastRejected = ci.Result === false && ci.Status === false && !isBusy
+      if (isBusy && attempt < 3) {
+        await waitMs(300 * attempt)
+        continue
+      }
+      break
+    } catch (err) {
+      lastMsg = err instanceof Error ? err.message : '批量标记 FN 失败'
+      const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+      lastNonRetryable = Boolean(e.nonRetryable)
+      if (!lastNonRetryable && (await verifySamples())) {
+        steps.push({ name: '批量标记已登回执(FN)回查', ok: true, detail: `已确认 ${fileIds.length} 条为 FN` })
+        return {
+          ok: true,
+          receipt: {
+            batchKey,
+            fileIds,
+            status: 'marked',
+            steps,
+            finishedAt: nowIso(),
+            retryable: false,
+          },
+        }
+      }
+      if (!lastNonRetryable && e.retryable && attempt < 3) {
+        await waitMs(300 * attempt)
+        continue
+      }
+      break
+    }
+  }
+
+  steps.push({ name: '批量标记已登回执(FN)', ok: false, detail: lastMsg })
+  return {
+    ok: false,
+    error: lastMsg,
+    receipt: {
+      batchKey,
+      fileIds,
+      status: lastNonRetryable || lastRejected ? 'failed' : 'pending_verification',
+      steps,
+      finishedAt: nowIso(),
+      error: lastMsg,
+      retryable: lastRejected,
+    },
+  }
+}
+
+/**
+ * Injected into EASY tab MAIN world: read-only verify `file_status_id === 'FN'` via `GetFileReceiveInfo`.
+ * Pure API, zero sleep. Must stay self-contained.
+ */
+export async function runCmbEasyVerifyFnPageWorld(
+  batchKey: string,
+  fileIds: string[]
+): Promise<CmbMarkFnReply> {
+  const TIMEOUT_MS = 25_000
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const isBusyText = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        const text = await resp.text()
+        if (!resp.ok) {
+          throw Object.assign(new Error(`HTTP ${resp.status}`), { retryable: isRetryableHttp(resp.status) })
+        }
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        // Read endpoints legitimately return ClientInfo.Result=false with Status=true on .66.
+        if (ci.Status === false) {
+          const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
+          if (isBusyText(msg) && attempt < 3) {
+            lastErr = new Error(msg)
+            await waitMs(250 * attempt)
+            continue
+          }
+          throw Object.assign(new Error(msg), { retryable: isBusyText(msg) })
+        }
+        return json
+      } catch (err) {
+        lastErr = timedOut ? new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable || (!timedOut && 'retryable' in e && !e.retryable) || attempt >= 3) {
+          throw lastErr
+        }
+        await waitMs(250 * attempt)
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('核验 FN 状态失败。')
+  }
+
+  const sample = fileIds.slice(0, 5)
+  let markedCount = 0
+  try {
+    for (const fid of sample) {
+      const json = await postReadForm('CaseInfo.ashx', {
+        Call: 'GetFileReceiveInfo',
+        file_id: fid,
+        log_pagename: 'FileSearch.aspx',
+      })
+      const info = asArr(json.FileReceiveInfo)[0]
+      if (info && asText(info.file_status_id).trim().toUpperCase() === 'FN') {
+        markedCount += 1
+      }
+    }
+    const allMarked = sample.length > 0 && markedCount === sample.length
+    const receipt: CmbFnReceipt = {
+      batchKey,
+      fileIds,
+      status: allMarked ? 'marked' : 'pending_verification',
+      steps: [{ name: '核验 FN 状态', ok: allMarked, detail: `${markedCount}/${sample.length} 条为 FN` }],
+      finishedAt: new Date().toISOString(),
+      retryable: !allMarked && markedCount === 0,
+    }
+    if (allMarked) return { ok: true, receipt }
+    return { ok: false, error: `抽检 ${sample.length} 条中仅 ${markedCount} 条为 FN，请核对原站状态。`, receipt }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '核验 FN 状态失败。' }
+  }
+}
+
+/**
+ * Injected into EASY tab MAIN world: executes one CMB transfer send task end-to-end via pure EASY APIs.
+ * Zero DOM automation, zero sleep. Must stay completely self-contained.
+ */
+export async function runCmbEasySendTaskPageWorld(
+  task: CmbSendTaskPayload,
+  existingMailId: string,
+  caseSearchParams: Record<string, string>
+): Promise<CmbExecuteSendReply> {
+  const TIMEOUT_MS = 25_000
+  const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const steps: CmbExecutionStep[] = []
+  const nowIso = () => new Date().toISOString()
+  let mailId = (existingMailId || '').trim()
+  let writeStarted = Boolean(mailId)
+  let currentStep = mailId ? '复用已有草稿' : '创建发文草稿'
+  let attachmentNames: string[] = []
+
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const fail = (error: string, status: CmbSendReceipt['status'] = writeStarted ? 'pending_verification' : 'failed'): CmbExecuteSendReply => ({
+    ok: false,
+    error,
+    receipt: {
+      taskKey: task.taskKey,
+      caseVolume: task.caseVolume,
+      status,
+      mailId: mailId || undefined,
+      steps,
+      finishedAt: nowIso(),
+      error,
+      writeStarted,
+      retryable: !writeStarted,
+      canResume: Boolean(mailId),
+      failedStep: currentStep,
+      attachmentNames: attachmentNames.length ? attachmentNames : undefined,
+    },
+  })
+
+  const isBusyText = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  const postFormOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        throw Object.assign(
+          new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`),
+          { retryable: isRetryableHttp(resp.status) }
+        )
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) {
+        throw Object.assign(new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`), { retryable: true })
+      }
+      if (err && typeof err === 'object' && ('nonRetryable' in err || 'retryable' in err)) throw err
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), { retryable: true })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const json = await postFormOnce(ashx, params)
+        const ci = asRec(json.ClientInfo)
+        // Read endpoints legitimately return ClientInfo.Result=false with Status=true on .66.
+        if (ci.Status === false) {
+          const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
+          if (isBusyText(msg) && attempt < 3) {
+            lastErr = new Error(msg)
+            await waitMs(250 * attempt)
+            continue
+          }
+          throw Object.assign(new Error(msg), { retryable: isBusyText(msg) })
+        }
+        return json
+      } catch (err) {
+        lastErr = err
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        await waitMs(250 * attempt)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`EASY 读取失败 (${params.Call ?? ''})`)
+  }
+
+  const extractEmail = (entry: string): string => {
+    const m = /<([^<>]+)>/.exec(entry)
+    if (m?.[1]?.includes('@')) return m[1].trim().toLowerCase()
+    const p = /\(([^()]*)\)/.exec(entry)
+    if (p?.[1]?.includes('@')) return p[1].trim().toLowerCase()
+    return entry.includes('@') ? entry.replace(/[;；]/g, '').trim().toLowerCase() : ''
+  }
+
+  const formatEasyList = (entries: string[]): string => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of entries) {
+      const text = raw.trim()
+      if (!text) continue
+      let name = ''
+      let email = ''
+      const angle = /^(.*)<([^<>]+)>$/.exec(text)
+      if (angle?.[2]?.includes('@')) {
+        name = angle[1].trim()
+        email = angle[2].trim()
+      } else {
+        const paren = /^(.*)\(([^()]*)\)$/.exec(text)
+        if (paren?.[2]?.includes('@')) {
+          name = paren[1].trim()
+          email = paren[2].trim()
+        } else if (text.includes('@')) {
+          email = text.replace(/[;；]/g, '').trim()
+        }
+      }
+      if (!email) continue
+      const key = email.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      const displayName = (name || email).replace(/[();；]/g, '').trim()
+      const cleanEmail = email.replace(/[();；]/g, '').trim()
+      out.push(`${displayName}(${cleanEmail});`)
+    }
+    return out.join('')
+  }
+
+  const decodeHtmlEntities = (raw: string): string => {
+    const txt = document.createElement('textarea')
+    txt.innerHTML = raw
+    return txt.value
+  }
+
+  const transformBody = (html: string): string => {
+    let next = html
+    const cfg = task.mailConfig
+    if (cfg.salutationFrom && cfg.salutationTo) {
+      next = next.split(cfg.salutationFrom).join(cfg.salutationTo)
+    }
+    // Prune completely empty HTML table columns
+    next = next.replace(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi, (fullTable, attrs: string, inner: string) => {
+      const rowMatches = [...inner.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)]
+      if (rowMatches.length === 0) return fullTable
+      const parsedRows = rowMatches.map(m => ({
+        raw: m[0],
+        cells: [...m[0].matchAll(/<(td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>/gi)].map(c => c[0]),
+      }))
+      const colCount = parsedRows[0]?.cells.length ?? 0
+      if (colCount <= 1 || parsedRows.some(r => r.cells.length !== colCount)) return fullTable
+      const keepCol = new Array<boolean>(colCount).fill(false)
+      for (let c = 0; c < colCount; c += 1) {
+        keepCol[c] = parsedRows.some(r => r.cells[c].replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim() !== '')
+      }
+      if (keepCol.every(Boolean)) return fullTable
+      let rebuilt = inner
+      for (const row of parsedRows) {
+        const keptCells = row.cells.filter((_, idx) => keepCol[idx]).join('')
+        const openTag = /^<tr\b[^>]*>/i.exec(row.raw)?.[0] ?? '<tr>'
+        rebuilt = rebuilt.replace(row.raw, `${openTag}${keptCells}</tr>`)
+      }
+      return `<table${attrs}>${rebuilt}</table>`
+    })
+    if (task.replaceReplyText && cfg.replyReplacement) {
+      next = next.replace(/请[在按于][^。<\n]*回复[^。<\n]*[。]?/g, cfg.replyReplacement)
+    }
+    return next
+  }
+
+  try {
+    // 1. Create or reuse draft
+    if (mailId) {
+      steps.push({ name: '复用已有草稿', ok: true, detail: mailId })
+    } else {
+      currentStep = '创建发文草稿'
+      writeStarted = true
+      let createErr = ''
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        // Strict single-attempt invariant on HTTP 502 / timeout / network errors (postFormOnce throws).
+        const createRes = await postFormOnce('Notice.ashx', {
+          Call: 'MailCustomer',
+          _file_ids: task.files.map(f => f.fileId).join(';'),
+          _file_names: task.files.map(f => f.fileName.replace(/;/g, ' ')).join(';'),
+          mailstyle: task.files.length > 1 ? '1' : '2',
+          mailtype: task.mailTypeId,
+          log_pagename: 'FileSearchMail.aspx',
+        })
+        const objid = asText(createRes.objid).trim()
+        if (GUID_RE_LOCAL.test(objid)) {
+          mailId = objid
+          steps.push({ name: '创建发文草稿', ok: true, detail: attempt > 1 ? `${mailId}（繁忙重试第 ${attempt} 次）` : mailId })
+          break
+        }
+        const ci = asRec(createRes.ClientInfo)
+        createErr = asText(ci.Message).trim() || '创建发文草稿未返回有效 objid'
+        // Only retry MailCustomer when server explicitly rejected as busy before creating a draft.
+        if (ci.Status === false && isBusyText(createErr) && attempt < 3) {
+          await waitMs(300 * attempt)
+          continue
+        }
+        steps.push({ name: currentStep, ok: false, detail: createErr })
+        return fail(createErr, 'pending_verification')
+      }
+      if (!mailId) {
+        steps.push({ name: currentStep, ok: false, detail: createErr || '创建发文草稿未返回有效 objid' })
+        return fail(createErr || '创建发文草稿未返回有效 objid', 'pending_verification')
+      }
+    }
+
+    // 2. Read draft metadata, mailsets, and current files in parallel
+    currentStep = '读取草稿与发件配置'
+    const [initRes, infoRes, existingFilesRes] = await Promise.all([
+      postReadForm('Mail.ashx', {
+        Call: 'MailinfoInit',
+        mail_id: mailId,
+        case_id: '',
+        proc_id: '',
+        file_ids: '',
+        customer_id: '',
+        log_pagename: 'mail.aspx',
+      }),
+      postReadForm('Mail.ashx', { Call: 'GetMailInfo', mail_id: mailId, log_pagename: 'mail.aspx' }),
+      postReadForm('Mail.ashx', {
+        Call: 'GetMailFile',
+        mail_id: mailId,
+        pageIndex: '1',
+        pageSize: '100',
+        searchKey: '',
+        _PK: 'file_id',
+        colsel: ';is_ralte_mail;file_name;file_type;upload_user;undefined;upload_time;customer_id;',
+        log_pagename: 'mail.aspx',
+      }),
+    ])
+    const infoRow = asArr(infoRes.MailInfo)[0]
+    if (!infoRow) {
+      steps.push({ name: currentStep, ok: false, detail: 'GetMailInfo 未返回邮件行' })
+      return fail('GetMailInfo 未返回邮件行，请核对草稿是否存在。')
+    }
+    const customerId = asText(infoRow.customer_id).trim()
+    const mailsetList = asArr(initRes.mailsettinglist)
+    const wantedSender = extractEmail(task.mailConfig.fixedSender)
+    const matchedMailset =
+      (wantedSender
+        ? mailsetList.find(m =>
+            asText(m.SMTPFromEmail).toLowerCase() === wantedSender ||
+            asText(m.exchange_email).toLowerCase() === wantedSender ||
+            asText(m.cn_name).toLowerCase().includes(wantedSender) ||
+            asText(m.mail_name).toLowerCase().includes(wantedSender)
+          )
+        : undefined) ??
+      mailsetList.find(m => m.is_default === true || m.is_default === 1 || m.is_default === '1') ??
+      mailsetList[0]
+    const mailsetId = asText(matchedMailset?.mailset_id).trim() || asText(infoRow.mailset_id).trim()
+
+    let mailSubject = asText(infoRow.mail_subject).trim()
+    const emptyResponse = (): Record<string, unknown> => ({})
+    const subjectFallbackPromise = !mailSubject
+      ? postReadForm('Mail.ashx', { Call: 'GetMailRule', mail_id: mailId, log_pagename: 'mail.aspx' }).catch(emptyResponse)
+      : Promise.resolve(emptyResponse())
+
+    const [caseContactRes, sigRes, sigListRes, ruleRes] = await Promise.all([
+      postReadForm('Mail.ashx', {
+        Call: 'GetCaseContact',
+        mail_id: mailId,
+        log_pagename: 'mail.aspx',
+      }),
+      mailsetId
+        ? postReadForm('Mail.ashx', { Call: 'GetSignature', mailset_id: mailsetId, log_pagename: 'mail.aspx' }).catch(emptyResponse)
+        : Promise.resolve(emptyResponse()),
+      task.mailConfig.signatureName.trim()
+        ? postReadForm('Login.ashx', {
+            Call: 'GetMailSignatureSettingList',
+            pageSize: '50',
+            pageIndex: '1',
+            _PK: 'signature_id',
+            searchKey: '',
+            colsel: ';sn;signature_name;update_time;is_enabled;',
+            log_pagename: 'SignatureInfo.aspx',
+          }).catch(emptyResponse)
+        : Promise.resolve(emptyResponse()),
+      subjectFallbackPromise,
+    ])
+    if (!mailSubject) {
+      const ruleSubj = asRec(ruleRes.subject)
+      mailSubject = asText(ruleSubj.subject ?? ruleRes.mail_subject).trim()
+    }
+
+    let signatureHtml = ''
+    const wantedSig = task.mailConfig.signatureName.trim()
+    if (wantedSig) {
+      const sigRows = asArr(sigRes.Signature)
+      const hitMailSig =
+        sigRows.find(s => asText(s.signature_name).trim() === wantedSig) ??
+        sigRows.find(s => asText(s.signature_name).includes(wantedSig))
+      if (hitMailSig && asText(hitMailSig.signature_content).trim()) {
+        signatureHtml = decodeHtmlEntities(asText(hitMailSig.signature_content))
+      } else {
+        const settingRows = asArr(sigListRes.TableRows)
+        const hitSetting =
+          settingRows.find(s => asText(s.signature_name).trim() === wantedSig) ??
+          settingRows.find(s => asText(s.signature_name).includes(wantedSig))
+        const sigId = asText(hitSetting?.signature_id).trim()
+        if (sigId) {
+          const detailRes = await postReadForm('Login.ashx', {
+            Call: 'GetSignatureset',
+            signature_id: sigId,
+            log_pagename: 'SignatureInfo.aspx',
+          }).catch(emptyResponse)
+          const content = asText(asArr(detailRes.SignatureInfo)[0]?.signature_content)
+          if (content.trim()) {
+            const once = decodeHtmlEntities(content)
+            signatureHtml = once.includes('&nbsp;') || once.includes('&lt;') ? decodeHtmlEntities(once) : once
+          }
+        }
+      }
+      if (!signatureHtml) {
+        const fallbackMailsetSig = asText(matchedMailset?.Signature).trim()
+        if (fallbackMailsetSig) {
+          signatureHtml = decodeHtmlEntities(fallbackMailsetSig)
+        }
+      }
+    }
+    steps.push({ name: '读取草稿与发件配置', ok: true, detail: wantedSig ? `签名：${signatureHtml ? wantedSig : '未匹配(保留原正文)'}` : '已加载' })
+
+    // 3. Branch 1 extra attachment: 递交文件合并档
+    const existingMailFiles = asArr(existingFilesRes.TableRows)
+    const attachedIds = new Set<string>(existingMailFiles.map(f => asText(f.file_id).trim()).filter(Boolean))
+    attachmentNames = existingMailFiles.map(f => asText(f.file_name).trim()).filter(Boolean)
+
+    if (task.needAttachments && task.attachmentKeyword && task.caseVolume) {
+      currentStep = `补挂附件(${task.attachmentKeyword})`
+      const searchRes = await postReadForm('CaseInfo.ashx', {
+        ...caseSearchParams,
+        case_volume: task.caseVolume,
+      })
+      const candidates = asArr(searchRes.rows ?? searchRes.TableRows).filter(r => {
+        const desc = asText(r.file_desc ?? r.fileDescription)
+        const fname = asText(r.file_name ?? r.fileName)
+        return desc.includes(task.attachmentKeyword!) || fname.includes(task.attachmentKeyword!)
+      })
+      const extraIds = candidates.map(r => asText(r.file_id ?? r.fileId).trim()).filter(id => GUID_RE_LOCAL.test(id))
+      if (extraIds.length > 0) {
+        const mergedIds = Array.from(new Set([...attachedIds, ...extraIds]))
+        const verifyAttached = async (): Promise<boolean> => {
+          try {
+            const filesCheck = await postReadForm('Mail.ashx', {
+              Call: 'GetMailFile',
+              mail_id: mailId,
+              pageIndex: '1',
+              pageSize: '100',
+              searchKey: '',
+              _PK: 'file_id',
+              colsel: ';is_ralte_mail;file_name;file_type;upload_user;undefined;upload_time;customer_id;',
+              log_pagename: 'mail.aspx',
+            })
+            const idsNow = new Set(asArr(filesCheck.TableRows).map(f => asText(f.file_id).trim().toLowerCase()))
+            return extraIds.every(id => idsNow.has(id.toLowerCase()))
+          } catch {
+            return false
+          }
+        }
+        let bindConfirmed = false
+        let bindErr = '关联附件未确认'
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const bindRes = await postFormOnce('Mail.ashx', {
+              Call: 'SaveMailRalteCaseFile',
+              file_ids: mergedIds.join(';'),
+              mail_id: mailId,
+              log_pagename: 'mail.aspx',
+            })
+            const bindCi = asRec(bindRes.ClientInfo)
+            if (bindCi.Status === true) {
+              bindConfirmed = true
+              break
+            }
+            bindErr = asText(bindCi.Message).trim() || '关联附件被拒绝'
+            if (await verifyAttached()) {
+              bindConfirmed = true
+              break
+            }
+            if (isBusyText(bindErr) && attempt < 3) {
+              await waitMs(300 * attempt)
+              continue
+            }
+            if (bindCi.Status === false) break
+            // Ambiguous status (undefined): require readback proof before proceeding.
+            break
+          } catch (err) {
+            bindErr = err instanceof Error ? err.message : '关联附件失败'
+            const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+            if (e.nonRetryable) break
+            if (await verifyAttached()) {
+              bindConfirmed = true
+              break
+            }
+            if (e.retryable && attempt < 3) {
+              await waitMs(300 * attempt)
+              continue
+            }
+            break
+          }
+        }
+        if (!bindConfirmed) {
+          steps.push({ name: currentStep, ok: false, detail: bindErr })
+          return fail(bindErr)
+        }
+        const extraNames = candidates.map(r => asText(r.file_name ?? r.fileName).trim()).filter(Boolean)
+        attachmentNames = Array.from(new Set([...attachmentNames, ...extraNames]))
+        steps.push({ name: currentStep, ok: true, detail: extraNames.join('、') || `已追加 ${extraIds.length} 个` })
+      } else {
+        steps.push({ name: currentStep, ok: true, detail: `案件下暂未查到「${task.attachmentKeyword}」，保留原附件` })
+      }
+    }
+
+    // 4. Build recipients & transform body, then SaveMailInfo
+    currentStep = '保存邮件草稿'
+    const caseContacts = asArr(caseContactRes.CaseContact ?? caseContactRes.TableRows ?? caseContactRes.rows)
+      .map(r => {
+        const name = asText(r.contact_name ?? r.name).trim()
+        const email = asText(r.email).trim()
+        return email ? `${name}<${email}>` : ''
+      })
+      .filter(Boolean)
+
+    const mailTo = formatEasyList([task.mailConfig.fixedTo])
+    const mailCc = formatEasyList([task.mailConfig.fixedCcFirst, ...caseContacts])
+    const mailBcc = formatEasyList([...task.mailConfig.fixedBcc])
+
+    const rawBody = asText(infoRow.mail_body)
+    let nextBody = transformBody(rawBody)
+    if (signatureHtml && wantedSig && !nextBody.includes(wantedSig)) {
+      nextBody = `${nextBody}<div class="patmail-cmb-sig">${signatureHtml}</div>`
+    }
+
+    const isZipVal = infoRow.is_zip === true || infoRow.is_zip === 1 || infoRow.is_zip === '1' ? '1' : '0'
+    const verifySavedMail = async (): Promise<boolean> => {
+      try {
+        const check = await postReadForm('Mail.ashx', { Call: 'GetMailInfo', mail_id: mailId, log_pagename: 'mail.aspx' })
+        const latest = asArr(check.MailInfo)[0]
+        if (!latest) return false
+        return asText(latest.mail_to).trim() === mailTo.trim() && asText(latest.mail_cc).trim() === mailCc.trim()
+      } catch {
+        return false
+      }
+    }
+    let saveConfirmed = false
+    let saveErr = 'SaveMailInfo 未返回 Status=true'
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const saveRes = await postFormOnce('Mail.ashx', {
+          Call: 'SaveMailInfo',
+          mail_id: mailId,
+          mail_type: asText(infoRow.mail_type_id).trim() || task.mailTypeId,
+          customer_id: customerId,
+          mailset_id: mailsetId,
+          mail_to: mailTo,
+          mail_cc: mailCc,
+          mail_bcc: mailBcc,
+          mail_subject: mailSubject,
+          mail_body: nextBody,
+          is_zip: isZipVal,
+          zip_pwd: asText(infoRow.zip_pwd),
+          renamezip: asText(infoRow.rename_zip),
+          reply_date: asText(infoRow.reply_date),
+          proc_ids: asText(infoRow.proc_ids),
+          express_id: asText(infoRow.express_id),
+          message_id: asText(infoRow.message_id),
+          subject_desc: asText(infoRow.subject_desc),
+          mail_tags: asText(infoRow.mail_tags),
+          finish_ctrl_proc: asText(infoRow.finish_ctrl_proc),
+          log_pagename: 'mail.aspx',
+        })
+        const saveCi = asRec(saveRes.ClientInfo)
+        if (saveCi.Status === true) {
+          saveConfirmed = true
+          break
+        }
+        saveErr = asText(saveCi.Message).trim() || 'SaveMailInfo 未返回 Status=true'
+        if (await verifySavedMail()) {
+          saveConfirmed = true
+          break
+        }
+        if (isBusyText(saveErr) && attempt < 3) {
+          await waitMs(300 * attempt)
+          continue
+        }
+        break
+      } catch (err) {
+        saveErr = err instanceof Error ? err.message : 'SaveMailInfo 失败'
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable) break
+        if (await verifySavedMail()) {
+          saveConfirmed = true
+          break
+        }
+        if (e.retryable && attempt < 3) {
+          await waitMs(300 * attempt)
+          continue
+        }
+        break
+      }
+    }
+    if (!saveConfirmed) {
+      steps.push({ name: currentStep, ok: false, detail: saveErr })
+      return fail(saveErr)
+    }
+    steps.push({ name: '保存邮件草稿', ok: true, detail: `To/CC/BCC 已按招商规则写入` })
+
+    // 5. Optional no-approval flow submit (only when FIRST.next === END)
+    if (task.submitFlow) {
+      currentStep = '提交免审发文流程'
+      const flowRes = await postReadForm('Common.ashx', {
+        Call: 'GetFlowInfo',
+        obj_id: mailId,
+        flow_type: 'CO',
+        flow_sub_type: '',
+        log_pagename: 'IhgFlow.aspx',
+      })
+      const f = asRec(flowRes.Result)
+      if (!asText(f.flow_id).trim()) {
+        steps.push({ name: currentStep, ok: true, detail: '未返回流程信息，已保留草稿待人工确认' })
+        return {
+          ok: true,
+          receipt: {
+            taskKey: task.taskKey,
+            caseVolume: task.caseVolume,
+            status: 'draft_saved',
+            mailId,
+            steps,
+            finishedAt: nowIso(),
+            writeStarted: true,
+            retryable: false,
+            attachmentNames: attachmentNames.length ? attachmentNames : undefined,
+          },
+        }
+      }
+      const [submitNodesRes, urgencyRes, lastRes] = await Promise.all([
+        postReadForm('Common.ashx', {
+          Call: 'GetFlowSubmit',
+          obj_id: mailId,
+          flow_id: asText(f.flow_id),
+          flow_type: asText(f.flow_type) || 'CO',
+          flow_sub_type: asText(f.flow_sub_type),
+          dept_id: asText(f.dept_id),
+          dept_full_name: asText(f.dept_full_name),
+          status: asText(f.status),
+          cur_node_id: asText(f.cur_node_id),
+          cur_user_id: asText(f.cur_user_id),
+          node_code: asText(f.node_code),
+          cn_name: asText(f.cn_name),
+          is_skip: asText(f.is_skip),
+          is_enabled: asText(f.is_enabled),
+          urgency_id: asText(f.urgency_id),
+          update_time: asText(f.update_time),
+          update_time_dd: asText(f.update_time_dd),
+          update_time_mm: asText(f.update_time_mm),
+          update_time_ss: asText(f.update_time_ss),
+          log_pagename: 'IhgFlow.aspx',
+        }),
+        postReadForm('Common.ashx', { Call: 'GetUrgencyList', log_pagename: 'IhgFlow.aspx' }),
+        postReadForm('Common.ashx', {
+          Call: 'GetFlowLastStatus',
+          obj_id: mailId,
+          flow_type: asText(f.flow_type) || 'CO',
+          log_pagename: 'IhgFlow.aspx',
+        }),
+      ])
+      const nodes = asArr(submitNodesRes.Result)
+      const current = nodes.find(n => asText(n.node_code).trim().toUpperCase() === 'FIRST')
+      const next = current ? nodes.find(n => asText(n.seq).trim() === asText(current.next).trim()) : undefined
+      if (!current || !next || asText(next.node_code).trim().toUpperCase() !== 'END') {
+        steps.push({ name: currentStep, ok: true, detail: '下一节点非免审(END)，已安全保存为草稿待审核' })
+        return {
+          ok: true,
+          receipt: {
+            taskKey: task.taskKey,
+            caseVolume: task.caseVolume,
+            status: 'draft_saved',
+            mailId,
+            steps,
+            finishedAt: nowIso(),
+            writeStarted: true,
+            retryable: false,
+            attachmentNames: attachmentNames.length ? attachmentNames : undefined,
+          },
+        }
+      }
+      const urgencies = asArr(urgencyRes.UrgencyList)
+      const defaultUrgency = urgencies.sort((a, b) => (Number(a.seq) || 99) - (Number(b.seq) || 99))[0]
+      const lastStatus = asRec(lastRes.last_status)
+      if (asText(lastStatus.status).trim() && asText(f.status).trim() && asText(lastStatus.status).trim() !== asText(f.status).trim()) {
+        steps.push({ name: currentStep, ok: false, detail: '流程状态已变化，已保留草稿' })
+        return fail('流程状态已变化，请打开 EASY 核对后再提交。', 'pending_verification')
+      }
+      const verifyFlowEnded = async (): Promise<boolean> => {
+        try {
+          const check = await postReadForm('Common.ashx', {
+            Call: 'GetFlowInfo',
+            obj_id: mailId,
+            flow_type: asText(f.flow_type) || 'CO',
+            flow_sub_type: '',
+            log_pagename: 'IhgFlow.aspx',
+          })
+          return asText(asRec(check.Result).node_code).trim().toUpperCase() === 'END'
+        } catch {
+          return false
+        }
+      }
+      // Strict single-attempt on MailSubmit: never blindly replay submit on timeout/502.
+      let submitOk = false
+      let submitErr = ''
+      try {
+        const submitRes = await postFormOnce('Mail.ashx', {
+          handler: 'Mail.ashx',
+          Call: 'MailSubmit',
+          f_audit_type_id: 'submit',
+          f_next_user_id: '',
+          f_next_user_name: '',
+          f_remark: '',
+          f_ep_proc: '',
+          f_obj_id: mailId,
+          f_cur_status: asText(f.status) || '-1',
+          f_status: '5000',
+          f_allow_edit: '0',
+          f_flow_id: asText(f.flow_id),
+          f_flow_type: asText(f.flow_type) || 'CO',
+          f_flow_sub_type: asText(f.flow_sub_type),
+          f_cur_node_id: asText(current.node_id),
+          f_cur_node_code: 'FIRST',
+          f_next_node_id: asText(next.node_id),
+          f_next_node_code: 'END',
+          f_list_id: asText(next.list_id),
+          f_cur_node: asText(current.node_name_zh_cn),
+          pic_user: '',
+          int_due_date: '',
+          cus_due_date: '',
+          leg_due_date: '',
+          f_score: '',
+          f_is_parallel: '0',
+          f_urgency_id: asText(defaultUrgency?.urgency_id),
+          finishdate: 'false',
+          f_cur_proc_status_fd: '',
+          f_cur_remark_fd: '',
+          f_cur_proc_note_fd: '',
+          log_pagename: 'IhgFlow.aspx',
+        })
+        const subCi = asRec(submitRes.ClientInfo)
+        if (subCi.Status === true && subCi.Result === true) {
+          submitOk = true
+        } else {
+          submitErr = asText(subCi.Message).trim() || 'MailSubmit 未返回明确成功回执'
+        }
+      } catch (err) {
+        submitErr = err instanceof Error ? err.message : 'MailSubmit 异常'
+      }
+      if (!submitOk && (await verifyFlowEnded())) {
+        steps.push({ name: currentStep, ok: true, detail: '回查确认免审发文已提交至 END' })
+        submitOk = true
+      } else if (submitOk) {
+        steps.push({ name: currentStep, ok: true, detail: '免审发文已提交至 END' })
+      }
+      if (!submitOk) {
+        steps.push({ name: currentStep, ok: false, detail: submitErr })
+        return fail(submitErr, 'pending_verification')
+      }
+      return {
+        ok: true,
+        receipt: {
+          taskKey: task.taskKey,
+          caseVolume: task.caseVolume,
+          status: 'submitted',
+          mailId,
+          steps,
+          finishedAt: nowIso(),
+          writeStarted: true,
+          retryable: false,
+          attachmentNames: attachmentNames.length ? attachmentNames : undefined,
+        },
+      }
+    }
+
+    return {
+      ok: true,
+      receipt: {
+        taskKey: task.taskKey,
+        caseVolume: task.caseVolume,
+        status: 'draft_saved',
+        mailId,
+        steps,
+        finishedAt: nowIso(),
+        writeStarted: true,
+        retryable: false,
+        attachmentNames: attachmentNames.length ? attachmentNames : undefined,
+      },
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '执行招商发文失败。'
+    steps.push({ name: currentStep, ok: false, detail: msg })
+    return fail(msg)
+  }
+}
+
+/**
+ * Injected into EASY tab MAIN world: read-only verify mail draft & flow status.
+ * Pure API, zero sleep. Must stay self-contained.
+ */
+export async function runCmbEasyVerifySendPageWorld(
+  taskKey: string,
+  mailId: string
+): Promise<CmbExecuteSendReply> {
+  const TIMEOUT_MS = 25_000
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const isBusyText = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  const postRead = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        const text = await resp.text()
+        if (!resp.ok) {
+          throw Object.assign(new Error(`HTTP ${resp.status}`), { retryable: isRetryableHttp(resp.status) })
+        }
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        if (ci.Status === false) {
+          const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
+          if (isBusyText(msg) && attempt < 3) {
+            lastErr = new Error(msg)
+            await waitMs(250 * attempt)
+            continue
+          }
+          throw Object.assign(new Error(msg), { retryable: isBusyText(msg) })
+        }
+        return json
+      } catch (err) {
+        lastErr = timedOut ? new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable || (!timedOut && 'retryable' in e && !e.retryable) || attempt >= 3) {
+          throw lastErr
+        }
+        await waitMs(250 * attempt)
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('核验发文状态失败。')
+  }
+
+  try {
+    const [infoRes, flowRes, filesRes] = await Promise.all([
+      postRead('Mail.ashx', { Call: 'GetMailInfo', mail_id: mailId, log_pagename: 'mail.aspx' }),
+      postRead('Common.ashx', { Call: 'GetFlowInfo', obj_id: mailId, flow_type: 'CO', flow_sub_type: '', log_pagename: 'IhgFlow.aspx' }),
+      postRead('Mail.ashx', {
+        Call: 'GetMailFile',
+        mail_id: mailId,
+        pageIndex: '1',
+        pageSize: '100',
+        searchKey: '',
+        _PK: 'file_id',
+        colsel: ';is_ralte_mail;file_name;file_type;upload_user;undefined;upload_time;customer_id;',
+        log_pagename: 'mail.aspx',
+      }),
+    ])
+    const row = asArr(infoRes.MailInfo)[0]
+    if (!row) {
+      return {
+        ok: false,
+        error: '原站未查到该发文草稿，可能已删除。',
+        receipt: {
+          taskKey,
+          caseVolume: '',
+          status: 'failed',
+          mailId,
+          steps: [{ name: '核验草稿', ok: false, detail: '原站无记录' }],
+          finishedAt: new Date().toISOString(),
+          retryable: true,
+          writeStarted: false,
+        },
+      }
+    }
+    const flow = asRec(flowRes.Result)
+    const nodeCode = asText(flow.node_code).trim().toUpperCase()
+    const files = asArr(filesRes.TableRows).map(f => asText(f.file_name).trim()).filter(Boolean)
+    const isEnded = nodeCode === 'END'
+    return {
+      ok: true,
+      receipt: {
+        taskKey,
+        caseVolume: '',
+        status: isEnded ? 'submitted' : 'draft_saved',
+        mailId,
+        steps: [
+          { name: '核验草稿', ok: true, detail: `附件 ${files.length} 个` },
+          { name: '核验流程节点', ok: true, detail: isEnded ? '已办结(END)' : `当前节点：${nodeCode || '草稿'}` },
+        ],
+        finishedAt: new Date().toISOString(),
+        writeStarted: true,
+        retryable: false,
+        canResume: !isEnded,
+        attachmentNames: files.length ? files : undefined,
+      },
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '核验发文状态失败。' }
+  }
+}
+
+/**
+ * Injected into EASY shell tab MAIN world to open a mail draft inside `AddBusinessTab`.
+ * Must stay self-contained.
+ */
+export function runCmbEasyOpenMailTabPageWorld(
+  mailId: string,
+  title: string
+): { ok: true } | { ok: false; error: string } {
+  try {
+    const cleanId = mailId.trim()
+    if (!cleanId) return { ok: false, error: '缺少 mail_id，无法打开发文页。' }
+    const topRec = (window.top ?? window) as unknown as Record<string, unknown>
+    const curRec = window as unknown as Record<string, unknown>
+    const win = typeof topRec.AddBusinessTab === 'function' ? topRec : curRec
+    if (typeof win.AddBusinessTab !== 'function') {
+      return { ok: false, error: '当前 EASY 页面不是主工作台框架，无法打开内部发文标签页。' }
+    }
+    const url = `Forms/mail/mail.aspx?objid=${encodeURIComponent(cleanId)}`
+    const tabTitle = title.trim() ? `招商发文 · ${title.trim()}` : '招商发文草稿'
+    ;(win.AddBusinessTab as (id: string, tabTitle: string, targetUrl: string) => void)(`mail_${cleanId}`, tabTitle, url)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '打开 EASY 发文页失败。' }
+  }
+}
+
+export function createCmbAutomationHandler(host: CmbAutomationHost) {
+  const fnWal = new CmbFnWal(host.journal)
+  const sendWal = new CmbSendWal(host.journal)
+
+  const getFreshContext = async (): Promise<EasyConnectionContext> => {
+    const cur = host.getConnectionContext()
+    if (cur.sessionStatus !== 'authenticated' && host.warmEasySession) {
+      try {
+        await host.warmEasySession()
+      } catch {
+        /* ignore warm-up failure */
+      }
+      return host.getConnectionContext()
+    }
+    return cur
+  }
+
+  return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
+    if (!isAppSender(sender, host.extensionId) || !isRecord(message) || message.channel !== CMB_AUTOMATION_CHANNEL) {
+      return { ok: false, error: '招商自动化调用方无效。' }
+    }
+
+    if (message.action === 'markFnBatch') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截批量标 FN。' } satisfies CmbMarkFnReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法执行标 FN。' } satisfies CmbMarkFnReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies CmbMarkFnReply
+      }
+      const fileIds = Array.isArray(message.fileIds)
+        ? message.fileIds.filter((id): id is string => typeof id === 'string' && GUID_RE.test(id.trim())).map(id => id.trim())
+        : []
+      const batchKey = typeof message.batchKey === 'string' && message.batchKey.trim() ? message.batchKey.trim() : fileIds.join(',')
+      if (!fileIds.length) {
+        return { ok: false, error: '没有可标记的文件 ID。' } satisfies CmbMarkFnReply
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const alreadyMarked = new Set<string>()
+      const alreadyPending = new Set<string>()
+      try {
+        const headsRes = await host.journal({ slot: 'workflow-write', op: 'heads' })
+        const heads = Array.isArray(headsRes.payload) ? headsRes.payload : []
+        for (const h of heads) {
+          if (!isRecord(h) || typeof h.scope !== 'string') continue
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(h.scope)
+          } catch {
+            continue
+          }
+          if (
+            !Array.isArray(parsed) ||
+            parsed.length !== 4 ||
+            parsed[0] !== 'cmb-transfer-fn' ||
+            parsed[1] !== expectedOrigin ||
+            String(parsed[2]).toLowerCase() !== expectedOperator
+          ) {
+            continue
+          }
+          const rec = isRecord(h.payload) ? h.payload : null
+          const progress = rec && isRecord(rec.progress) ? rec.progress : null
+          const fids = Array.isArray(progress?.fileIds)
+            ? progress.fileIds.filter((v): v is string => typeof v === 'string').map(v => v.trim().toLowerCase())
+            : []
+          if (rec?.state === 'completed') fids.forEach(id => alreadyMarked.add(id))
+          else if (rec?.state === 'pending' && progress?.writeStarted !== false) fids.forEach(id => alreadyPending.add(id))
+        }
+      } catch {
+        // fail through to batch-level fnWal.run if heads scan fails
+      }
+      if (fileIds.some(id => alreadyPending.has(id.toLowerCase()))) {
+        return { ok: false, error: '部分文件存在未确认的标 FN 记录，请先核验原站状态。' } satisfies CmbMarkFnReply
+      }
+      const remainingIds = fileIds.filter(id => !alreadyMarked.has(id.toLowerCase()))
+      if (!remainingIds.length) {
+        return {
+          ok: true,
+          receipt: {
+            batchKey,
+            fileIds,
+            status: 'marked',
+            steps: [{ name: 'WAL 幂等拦截', ok: true, detail: '所选文件均已标记为 FN，跳过重复写入' }],
+            finishedAt: new Date().toISOString(),
+            easyOrigin: expectedOrigin,
+            retryable: false,
+          },
+        } satisfies CmbMarkFnReply
+      }
+      const effectiveBatchKey =
+        remainingIds.length === fileIds.length ? batchKey : remainingIds.slice().sort().join(',').slice(0, 120)
+      const scope = JSON.stringify(['cmb-transfer-fn', expectedOrigin, expectedOperator, effectiveBatchKey])
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+      try {
+        const { receipt } = await fnWal.run(
+          scope,
+          true,
+          'mark-fn',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({ phase: 'writing', writeStarted: true, fileIds: remainingIds, lastStep: '批量标记已登回执(FN)' })
+            const res = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runCmbEasyMarkFnPageWorld,
+              args: [effectiveBatchKey, remainingIds],
+            })
+            const raw = res[0]?.result as CmbMarkFnReply | undefined
+            if (raw?.receipt) {
+              await checkpoint({
+                phase: raw.receipt.status === 'marked' ? 'completed' : 'writing',
+                writeStarted: true,
+                fileIds: remainingIds,
+                lastStep: raw.receipt.steps.at(-1)?.name,
+              })
+              return { receipt: raw.receipt }
+            }
+            return {
+              receipt: {
+                batchKey: effectiveBatchKey,
+                fileIds: remainingIds,
+                status: 'pending_verification',
+                steps: [],
+                finishedAt: new Date().toISOString(),
+                error: raw && !raw.ok ? raw.error : 'EASY 页面未返回标 FN 回执。',
+                retryable: false,
+              },
+            }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, fileIds: remainingIds },
+            canResume: (v): v is CmbFnWalProgress => isRecord(v) && v.writeStarted === false,
+          }
+        )
+        if (receipt.status === 'marked') {
+          return { ok: true, receipt: { ...receipt, fileIds, easyOrigin: expectedOrigin } } satisfies CmbMarkFnReply
+        }
+        return {
+          ok: false,
+          error: receipt.error || '批量标 FN 未完成。',
+          receipt: { ...receipt, easyOrigin: expectedOrigin },
+        } satisfies CmbMarkFnReply
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '批量标 FN 异常。'
+        return { ok: false, error: msg } satisfies CmbMarkFnReply
+      }
+    }
+
+    if (message.action === 'verifyFnBatch') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号。' } satisfies CmbMarkFnReply
+      }
+      const fileIds = Array.isArray(message.fileIds)
+        ? message.fileIds.filter((id): id is string => typeof id === 'string' && GUID_RE.test(id.trim())).map(id => id.trim())
+        : []
+      const batchKey = typeof message.batchKey === 'string' ? message.batchKey.trim() : fileIds.join(',')
+      if (!fileIds.length) return { ok: false, error: '缺少待核验文件 ID。' } satisfies CmbMarkFnReply
+      const res = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runCmbEasyVerifyFnPageWorld,
+        args: [batchKey, fileIds],
+      })
+      const raw = res[0]?.result as CmbMarkFnReply | undefined
+      if (raw?.receipt?.status === 'marked' && ctx.operatorId) {
+        const scope = JSON.stringify(['cmb-transfer-fn', ctx.easyOrigin, ctx.operatorId.toLowerCase(), batchKey])
+        const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+        if (head.revision !== undefined) {
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: head.revision,
+            payload: {
+              step: 'mark-fn',
+              at: Date.now(),
+              state: 'completed',
+              progress: { phase: 'completed', writeStarted: true, fileIds, lastStep: '核验 FN 完成' } satisfies CmbFnWalProgress,
+            },
+          }).catch(() => undefined)
+        }
+      }
+      return raw ?? { ok: false, error: 'EASY 页面未返回核验结果。' }
+    }
+
+    if (message.action === 'executeSendTask' || message.action === 'resumeSendTask') {
+      const isResume = message.action === 'resumeSendTask'
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截招商发文写入。' } satisfies CmbExecuteSendReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法执行发文。' } satisfies CmbExecuteSendReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies CmbExecuteSendReply
+      }
+      if (!isValidSendTask(message.task)) {
+        return { ok: false, error: '发文任务参数不完整或 GUID 无效。' } satisfies CmbExecuteSendReply
+      }
+      const task = message.task
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const scope = JSON.stringify(['cmb-transfer-send', expectedOrigin, expectedOperator, task.taskKey])
+      const caseSearchParams = task.needAttachments && task.caseVolume ? buildCmbCaseSearchParams(task.caseVolume) : {}
+
+      if (isResume) {
+        const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+        const rec = isRecord(head.payload) ? head.payload : null
+        const prevProgress = rec && isRecord(rec.progress) ? rec.progress : null
+        const walMailId = typeof prevProgress?.mailId === 'string' ? prevProgress.mailId.trim() : ''
+        const reqMailId = typeof message.mailId === 'string' ? message.mailId.trim() : ''
+        const mailId = walMailId || reqMailId
+        const res = await host.executeScript({
+          target: { tabId: easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runCmbEasySendTaskPageWorld,
+          args: [task, mailId, caseSearchParams],
+        })
+        const raw = res[0]?.result as CmbExecuteSendReply | undefined
+        const receipt = raw?.receipt
+        if (receipt && head.revision !== undefined) {
+          const completed = receipt.status === 'submitted' || receipt.status === 'draft_saved'
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: head.revision,
+            payload: {
+              step: 'send-mail',
+              at: Date.now(),
+              state: completed ? 'completed' : 'pending',
+              progress: {
+                phase: completed ? 'completed' : 'writing',
+                writeStarted: true,
+                mailId: receipt.mailId ?? (mailId || undefined),
+                submitFlow: task.submitFlow,
+                resultStatus: receipt.status === 'submitted' ? 'submitted' : receipt.status === 'draft_saved' ? 'draft_saved' : undefined,
+                lastStep: receipt.failedStep ?? receipt.steps.at(-1)?.name,
+                attachmentNames: receipt.attachmentNames,
+              } satisfies CmbSendWalProgress,
+            },
+          }).catch(() => undefined)
+        }
+        if (raw?.ok && receipt) {
+          return { ok: true, receipt: { ...receipt, easyOrigin: expectedOrigin } } satisfies CmbExecuteSendReply
+        }
+        return {
+          ok: false,
+          error: (raw && !raw.ok ? raw.error : '') || receipt?.error || '续传发文未完成。',
+          receipt: receipt ? { ...receipt, easyOrigin: expectedOrigin } : undefined,
+        } satisfies CmbExecuteSendReply
+      }
+
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+      try {
+        const { receipt } = await sendWal.run(
+          scope,
+          true,
+          'send-mail',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({ phase: 'writing', writeStarted: true, submitFlow: task.submitFlow, lastStep: '创建发文草稿' })
+            const res = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runCmbEasySendTaskPageWorld,
+              args: [task, '', caseSearchParams],
+            })
+            const raw = res[0]?.result as CmbExecuteSendReply | undefined
+            if (raw?.receipt) {
+              const completed = raw.receipt.status === 'submitted' || raw.receipt.status === 'draft_saved'
+              await checkpoint({
+                phase: completed ? 'completed' : 'writing',
+                writeStarted: true,
+                mailId: raw.receipt.mailId,
+                submitFlow: task.submitFlow,
+                resultStatus: raw.receipt.status === 'submitted' ? 'submitted' : raw.receipt.status === 'draft_saved' ? 'draft_saved' : undefined,
+                lastStep: raw.receipt.failedStep ?? raw.receipt.steps.at(-1)?.name,
+                attachmentNames: raw.receipt.attachmentNames,
+              })
+              return { receipt: raw.receipt }
+            }
+            return {
+              receipt: {
+                taskKey: task.taskKey,
+                caseVolume: task.caseVolume,
+                status: 'pending_verification',
+                steps: [],
+                finishedAt: new Date().toISOString(),
+                error: raw && !raw.ok ? raw.error : 'EASY 页面未返回发文回执，请先核验。',
+                writeStarted: true,
+                retryable: false,
+                canResume: true,
+              },
+            }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, submitFlow: task.submitFlow },
+            canResume: (v): v is CmbSendWalProgress => isRecord(v) && v.writeStarted === false,
+          }
+        )
+        const ok = receipt.status === 'submitted' || receipt.status === 'draft_saved'
+        const enriched = { ...receipt, easyOrigin: expectedOrigin }
+        return ok
+          ? ({ ok: true, receipt: enriched } satisfies CmbExecuteSendReply)
+          : ({ ok: false, error: receipt.error || '发文未完成。', receipt: enriched } satisfies CmbExecuteSendReply)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '执行招商发文异常。'
+        return { ok: false, error: msg } satisfies CmbExecuteSendReply
+      }
+    }
+
+    if (message.action === 'verifySendTask') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号。' } satisfies CmbExecuteSendReply
+      }
+      const taskKey = typeof message.taskKey === 'string' ? message.taskKey.trim() : ''
+      const scope = JSON.stringify(['cmb-transfer-send', ctx.easyOrigin, ctx.operatorId.toLowerCase(), taskKey])
+      const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+      const rec = isRecord(head.payload) ? head.payload : null
+      const progress = rec && isRecord(rec.progress) ? rec.progress : null
+      const mailId = (typeof progress?.mailId === 'string' && progress.mailId.trim()) ||
+        (typeof message.mailId === 'string' ? message.mailId.trim() : '')
+      if (!mailId) {
+        return { ok: false, error: '未记录 mail_id，无法回查原站发文状态。' } satisfies CmbExecuteSendReply
+      }
+      const res = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runCmbEasyVerifySendPageWorld,
+        args: [taskKey, mailId],
+      })
+      const raw = res[0]?.result as CmbExecuteSendReply | undefined
+      if (raw?.ok && raw.receipt && head.revision !== undefined) {
+        await host.journal({
+          slot: 'workflow-write',
+          scope,
+          op: 'put',
+          expectedRevision: head.revision,
+          payload: {
+            step: 'send-mail',
+            at: Date.now(),
+            state: 'completed',
+            progress: {
+              phase: 'completed',
+              writeStarted: true,
+              mailId,
+              resultStatus: raw.receipt.status === 'submitted' ? 'submitted' : 'draft_saved',
+              lastStep: raw.receipt.steps.at(-1)?.name,
+              attachmentNames: raw.receipt.attachmentNames,
+            } satisfies CmbSendWalProgress,
+          },
+        }).catch(() => undefined)
+      }
+      return raw ?? { ok: false, error: 'EASY 页面未返回核验结果。' }
+    }
+
+    if (message.action === 'syncWalStates') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
+        return { ok: true, sendReceipts: {}, fnMarkedFileIds: [], fnPendingFileIds: [] } satisfies CmbSyncWalStatesReply
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const taskKeys = Array.isArray(message.taskKeys)
+        ? message.taskKeys.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        : []
+      const sendReceipts: Record<string, CmbSendReceipt> = {}
+      const fnMarkedFileIds = new Set<string>()
+      const fnPendingFileIds = new Set<string>()
+      await Promise.all(
+        taskKeys.map(async taskKey => {
+          const scope = JSON.stringify(['cmb-transfer-send', expectedOrigin, expectedOperator, taskKey])
+          try {
+            const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+            const rec = isRecord(head.payload) ? head.payload : null
+            if (!rec) return
+            const state = typeof rec.state === 'string' ? rec.state : ''
+            const progress = isRecord(rec.progress) ? rec.progress : null
+            const mailId = typeof progress?.mailId === 'string' ? progress.mailId : undefined
+            const finishedAt = new Date(typeof rec.at === 'number' ? rec.at : Date.now()).toISOString()
+            const status: CmbSendReceipt['status'] | null =
+              state === 'completed'
+                ? progress?.resultStatus === 'submitted' || progress?.lastStep === '免审发文已提交至 END'
+                  ? 'submitted'
+                  : 'draft_saved'
+                : state === 'pending' && progress?.writeStarted !== false
+                  ? 'pending_verification'
+                  : null
+            if (!status) return
+            sendReceipts[taskKey] = {
+              taskKey,
+              caseVolume: '',
+              status,
+              mailId,
+              steps: typeof progress?.lastStep === 'string' && progress.lastStep
+                ? [{ name: progress.lastStep, ok: status !== 'pending_verification' }]
+                : [],
+              finishedAt,
+              easyOrigin: expectedOrigin,
+              writeStarted: true,
+              retryable: false,
+              canResume: Boolean(mailId),
+              attachmentNames: Array.isArray(progress?.attachmentNames) ? progress.attachmentNames.map(String) : undefined,
+            }
+          } catch {
+            // ignore individual WAL read errors
+          }
+        })
+      )
+      try {
+        const headsRes = await host.journal({ slot: 'workflow-write', op: 'heads' })
+        const heads = Array.isArray(headsRes.payload) ? headsRes.payload : []
+        for (const h of heads) {
+          if (!isRecord(h) || typeof h.scope !== 'string') continue
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(h.scope)
+          } catch {
+            continue
+          }
+          if (
+            !Array.isArray(parsed) ||
+            parsed.length !== 4 ||
+            parsed[0] !== 'cmb-transfer-fn' ||
+            parsed[1] !== expectedOrigin ||
+            String(parsed[2]).toLowerCase() !== expectedOperator
+          ) {
+            continue
+          }
+          const rec = isRecord(h.payload) ? h.payload : null
+          const progress = rec && isRecord(rec.progress) ? rec.progress : null
+          const fids = Array.isArray(progress?.fileIds) ? progress.fileIds.filter((v): v is string => typeof v === 'string') : []
+          if (rec?.state === 'completed') fids.forEach(id => fnMarkedFileIds.add(id))
+          else if (rec?.state === 'pending') fids.forEach(id => fnPendingFileIds.add(id))
+        }
+      } catch {
+        // ignore heads error
+      }
+      return {
+        ok: true,
+        easyOrigin: expectedOrigin,
+        sendReceipts,
+        fnMarkedFileIds: [...fnMarkedFileIds],
+        fnPendingFileIds: [...fnPendingFileIds],
+      } satisfies CmbSyncWalStatesReply
+    }
+
+    if (message.action === 'openEasyMail') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法打开 EASY 发文页。' } satisfies CmbOpenEasyMailReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies CmbOpenEasyMailReply
+      }
+      const mailId = typeof message.mailId === 'string' ? message.mailId.trim() : ''
+      if (!GUID_RE.test(mailId)) {
+        return { ok: false, error: 'mail_id 无效，无法打开 EASY 发文页。' } satisfies CmbOpenEasyMailReply
+      }
+      const title = typeof message.title === 'string' ? message.title.trim() : ''
+      const res = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runCmbEasyOpenMailTabPageWorld,
+        args: [mailId, title],
+      })
+      const reply = res[0]?.result as CmbOpenEasyMailReply | undefined
+      if (!reply?.ok) return reply ?? { ok: false, error: '打开 EASY 发文页失败。' }
+      await host.focusTab?.(ctx.easyTabId)
+      return { ok: true } satisfies CmbOpenEasyMailReply
+    }
+
+    return { ok: false, error: '不支持的招商自动化操作。' }
+  }
+}

@@ -29,6 +29,7 @@ import { createNativeDownloadTarget, type NativeFetchEvent } from './native-down
 import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation'
 import { handleEasyPageWorld } from './easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
+import { createCmbAutomationHandler } from './cmb-transfer-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { handleJihuaMessage } from './jihua-page-world'
@@ -76,6 +77,22 @@ const handleGeelyAutomation = createGeelyAutomationHandler({
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
   queryTabs: () => chrome.tabs.query({}),
   getTab: tabId => chrome.tabs.get(tabId),
+  warmEasySession,
+  focusTab: async tabId => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (tab?.windowId != null) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleCmbAutomation = createCmbAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  warmEasySession,
   focusTab: async tabId => {
     const tab = await chrome.tabs.update(tabId, { active: true })
     if (tab?.windowId != null) {
@@ -232,7 +249,7 @@ function warmEasySession(): Promise<void> {
 /** 先把上次的标签页捡回来，再向页面重读登录。这条完成前不回答工作台，避免把空连接当成没登录。 */
 const connectionReady = (async () => {
   try {
-    await hydrateCustomerMode()
+    await Promise.all([hydrateCustomerMode(), hydrateWriteSwitch()])
     const stored = await chrome.storage.local.get(CONNECTION_SNAPSHOT)
     connection.restoreCandidate(stored[CONNECTION_SNAPSHOT])
     alignToMode()
@@ -380,6 +397,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleHagueSession: handleHagueSessionMessage,
   handleJihua: handleJihuaMessage,
   handleGeelyAutomation,
+  handleCmbAutomation,
   handleMideaAutomation,
   handleQihu360Automation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
