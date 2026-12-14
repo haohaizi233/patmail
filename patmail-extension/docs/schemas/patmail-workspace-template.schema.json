@@ -1,16 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://patmail.local/schemas/patmail-workspace-template.schema.json",
-  "title": "PatMail Workspace Template & Bundle Schema (v1)",
+  "title": "PatMail Workspace Template & Bundle Schema (v1/v2)",
   "type": "object",
   "required": ["format", "schemaVersion"],
   "oneOf": [
     {
       "properties": {
         "format": { "const": "patmail.workspace-template" },
-        "schemaVersion": { "const": 1 },
+        "schemaVersion": { "enum": [1, 2] },
         "exportedAt": { "type": "string", "format": "date-time" },
-        "template": { "$ref": "#/$defs/workspaceTemplate" }
+        "template": { "$ref": "#/$defs/workspaceTemplate" },
+        "snapshotLayout": { "$ref": "#/$defs/templateLayout" }
       },
       "required": ["format", "schemaVersion", "template"],
       "additionalProperties": false
@@ -18,7 +19,7 @@
     {
       "properties": {
         "format": { "const": "patmail.workspace-template-bundle" },
-        "schemaVersion": { "const": 1 },
+        "schemaVersion": { "enum": [1, 2] },
         "exportedAt": { "type": "string", "format": "date-time" },
         "templates": {
           "type": "array",
@@ -38,6 +39,7 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "description": { "type": "string", "maxLength": 300 },
         "domain": { "type": "string", "maxLength": 60 },
+        "roleIds": { "type": "array", "items": { "type": "string" } },
         "applicableRoles": { "type": "array", "items": { "type": "string" } },
         "customerIds": { "type": "array", "items": { "type": "string" } },
         "tags": { "type": "array", "items": { "type": "string" } },
@@ -46,10 +48,13 @@
         "source": { "enum": ["system", "custom", "imported"] },
         "mode": { "enum": ["snapshot", "dynamic"] },
         "version": { "type": "integer", "minimum": 1 },
-        "schemaVersion": { "const": 1 },
+        "schemaVersion": { "enum": [1, 2] },
         "readonly": { "type": "boolean" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" },
+        "defaultUpdateMode": { "enum": ["follow", "manual", "frozen"] },
+        "rulesFingerprint": { "type": "string" },
+        "generatedBy": { "enum": ["system-role", "customer-factory"] },
         "layout": { "$ref": "#/$defs/templateLayout" },
         "rules": { "$ref": "#/$defs/dynamicRules" }
       },
@@ -79,6 +84,7 @@
       "properties": {
         "categoryIds": { "type": "array", "items": { "type": "string" } },
         "customerIds": { "type": "array", "items": { "type": "string" } },
+        "roleIds": { "type": "array", "items": { "type": "string" } },
         "applicableRoles": { "type": "array", "items": { "type": "string" } },
         "platforms": { "type": "array", "items": { "type": "string" } },
         "tags": { "type": "array", "items": { "type": "string" } },
@@ -88,7 +94,10 @@
         "includeWorkflowIds": { "type": "array", "items": { "type": "string" } },
         "excludeWorkflowIds": { "type": "array", "items": { "type": "string" } },
         "pinnedWorkflowIds": { "type": "array", "items": { "type": "string" } },
-        "defaultSort": { "enum": ["personal", "name", "default"] }
+        "defaultSort": { "enum": ["personal", "name", "default"] },
+        "matchAll": { "type": "boolean" },
+        "includeCustomWorkflows": { "type": "boolean" },
+        "maxDefaultPins": { "type": "integer", "minimum": 0, "maximum": 24 }
       }
     }
   }

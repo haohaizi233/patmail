@@ -678,6 +678,23 @@
       ]
     },
     {
+      "path": "patmail-extension/docs/engineering/workflow/workspace-template-engine-v2.md",
+      "title": "Workspace Template Engine V2 架构规范",
+      "status": "current",
+      "scope": "engineering/workflow",
+      "last_verified_commit": "d703a55c5f7e301bd58d39c91cad9a7b57968903",
+      "last_reviewed": "2026-12-14",
+      "evidence_level": "code_verified",
+      "display": false,
+      "related_sources": [
+        "patmail-extension/src/workflow/registry/taxonomy.ts",
+        "patmail-extension/src/workflow/templates/matcher.ts",
+        "patmail-extension/src/workflow/templates/customer-factory.ts",
+        "patmail-extension/src/workflow/workspace/resolver.ts",
+        "patmail-extension/src/workflow/preferences/migration.ts"
+      ]
+    },
+    {
       "path": "patmail-extension/docs/engineering/session/README.md",
       "title": "会话与连接生命周期规范",
       "status": "current",

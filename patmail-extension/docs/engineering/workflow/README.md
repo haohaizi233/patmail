@@ -5,6 +5,7 @@
 ## 文档目录
 
 - [工作流中心架构（原 v3.1）](architecture.md)：注册中心、能力编译与拖拽排序架构设计
+- [Workspace Template Engine V2 架构规范](workspace-template-engine-v2.md)：统一元数据、声明式规则引擎、三态覆盖与无损迁移设计
 
 ## 当前源码模块分布
 
