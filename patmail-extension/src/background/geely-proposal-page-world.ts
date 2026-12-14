@@ -1862,8 +1862,7 @@ export async function runGeelyEasyProposalPageWorld(
   const recoverWrite = async <T>(
     label: string,
     write: () => Promise<T | undefined>,
-    verify: () => Promise<T | undefined>,
-    allowResend = false
+    verify: () => Promise<T | undefined>
   ): Promise<T> => {
     let failure: unknown = new Error(`${label}未返回明确成功回执`)
     try {
@@ -1873,37 +1872,12 @@ export async function runGeelyEasyProposalPageWorld(
       if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
       failure = error
     }
-    const isTransientFailure = (error: unknown): boolean => {
-      const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-      if (/登录态已失效/.test(msg)) return false
-      return /系统繁忙|请求失败|超时|HTTP 5\d\d|Failed to fetch|NetworkError|未返回明确成功回执/i.test(msg)
-    }
-    // Disaster recovery: read-back first (never blind-resend); only when the server state proves the
-    // write did NOT land and the failure looks transient, resend the write (bounded) and read back again.
-    const MAX_RESEND = allowResend ? 2 : 0
-    for (let resend = 0; resend <= MAX_RESEND; resend += 1) {
-      for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
-        if (waitMs) await new Promise(r => setTimeout(r, waitMs))
-        const verified = await verify()
-        if (verified !== undefined) {
-          steps.push({
-            name: `${label}回查`,
-            ok: true,
-            detail: resend === 0 ? '已确认原写入，自动继续' : `已确认第 ${resend} 次重发生效，自动继续`,
-          })
-          return verified
-        }
-      }
-      if (resend >= MAX_RESEND || !isTransientFailure(failure)) break
-      await new Promise(r => setTimeout(r, 1200 * (resend + 1)))
-      steps.push({ name: `${label}重试`, ok: true, detail: `回查确认未生效，自动重发第 ${resend + 1} 次` })
-      try {
-        const result = await write()
-        if (result !== undefined) return result
-        failure = new Error(`${label}未返回明确成功回执`)
-      } catch (error) {
-        if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
-        failure = error
+    for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
+      if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs))
+      const verified = await verify()
+      if (verified !== undefined) {
+        steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入，自动继续' })
+        return verified
       }
     }
     throw failure
@@ -2275,11 +2249,12 @@ export async function runGeelyEasyProposalPageWorld(
                 split_str: '',
               })
               assertResult(insRes, `新建发明人(${invName})`)
-              return true as const
+              return asRec(insRes.ClientInfo).Result === true ? true as const : undefined
             }, async () => {
               const rows = await readProposalRows('GetCaseInventor')
-              return rows.some(row => asText(row.inventor_name_cn).trim() === invName) ? true as const : undefined
-            }, true)
+              return rows.some(row => asText(row.inventor_name_cn).trim() === invName && asText(row.inventor_id).trim())
+                ? true as const : undefined
+            })
             continue
           }
           const idToBind = inventorId

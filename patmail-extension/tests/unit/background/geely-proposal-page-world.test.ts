@@ -857,24 +857,19 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
     agentDeptId: '',
   }
 
-  it('resends InsertInventor only after readback proves a transient-failed write did not land', async () => {
+  it('does not resend InsertInventor after a transient failure and absent readback', async () => {
     vi.useFakeTimers()
     try {
       let inserts = 0
-      let landed = false
       globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
         const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
         if (call === 'SearchInevntor') return Response.json({ TableRows: [] })
         if (call === 'InsertInventor') {
           inserts += 1
-          if (inserts === 1) {
-            return Response.json({ ClientInfo: { Result: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
-          }
-          landed = true
-          return Response.json({ ClientInfo: { Result: true } })
+          return Response.json({ ClientInfo: { Result: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
         }
         if (call === 'GetCaseInventor') {
-          return Response.json({ TableRows: landed ? [{ inventor_id: 'inv-1', inventor_name_cn: '王五' }] : [] })
+          return Response.json({ TableRows: [] })
         }
         return Response.json({ ClientInfo: { Result: true } })
       })
@@ -883,15 +878,14 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
       const pending = runGeelyEasyProposalPageWorld(item, null, inventorPreflight)
       await vi.runAllTimersAsync()
       const reply = await pending
-      expect(inserts).toBe(2)
-      expect(reply.receipt?.steps.some(s => s.name.includes('重试'))).toBe(true)
-      expect(reply.receipt?.failedStep).not.toBe('绑定发明人')
+      expect(inserts).toBe(1)
+      expect(reply).toMatchObject({ ok: false, receipt: { status: 'pending_verification', failedStep: '绑定发明人' } })
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('keeps the proposal pending after bounded resends when the inventor never lands', async () => {
+  it.each([{}, { ClientInfo: { Status: true } }])('keeps the proposal pending without an explicit InsertInventor business success (%j)', async response => {
     vi.useFakeTimers()
     try {
       const calls: string[] = []
@@ -899,17 +893,15 @@ describe('runGeelyEasyProposalPageWorld pure-HTTP execution', () => {
         const call = new URLSearchParams(typeof init?.body === 'string' ? init.body : '').get('Call') || ''
         calls.push(call)
         if (call === 'SearchInevntor' || call === 'GetCaseInventor') return Response.json({ TableRows: [] })
-        if (call === 'InsertInventor') {
-          return Response.json({ ClientInfo: { Result: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
-        }
+        if (call === 'InsertInventor') return Response.json(response)
         return Response.json({ ClientInfo: { Result: true } })
       })
       const sample = samplePayload()
-      const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' } }
+      const item = { ...sample, engineer: { ...sample.engineer, name: '' }, technical: { ...sample.technical, name: '' }, applicantName: '' }
       const pending = runGeelyEasyProposalPageWorld(item, null, inventorPreflight)
       await vi.runAllTimersAsync()
       const reply = await pending
-      expect(calls.filter(c => c === 'InsertInventor')).toHaveLength(3)
+      expect(calls.filter(c => c === 'InsertInventor')).toHaveLength(1)
       expect(reply).toMatchObject({ ok: false, receipt: { status: 'pending_verification', failedStep: '绑定发明人' } })
     } finally {
       vi.useRealTimers()
