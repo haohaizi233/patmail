@@ -1,5 +1,6 @@
 import {
   MIDEA_IPMS_ORIGIN,
+  isMideaUploadAttachment,
   type MideaCaseSubmitPayload,
   type MideaExecutionStep,
   type MideaSubmitCaseReply,
@@ -346,6 +347,9 @@ export async function executeMideaSubmitCaseApi(
   })
 
   try {
+    if (!Array.isArray(payload.files) || payload.files.length === 0 || !payload.files.every(isMideaUploadAttachment)) {
+      return fail('美的 IPMS 提交至少需要一个有效附件。', payload.appNo)
+    }
     const task = await resolveMideaSubmitTask(caseNumber, signal)
     if (!task) {
       return fail(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`, payload.appNo)
@@ -360,6 +364,13 @@ export async function executeMideaSubmitCaseApi(
     }
     if (!task.taskId || !task.workflowInstanceId) {
       return fail('美的 IPMS 待办节点缺少稳定的任务标识，请刷新后重新选择。', payload.appNo)
+    }
+    if (payload.expectedTask && (
+      payload.expectedTask.pendingTaskId !== task.id ||
+      payload.expectedTask.workflowInstanceId !== task.workflowInstanceId ||
+      payload.expectedTask.taskId !== task.taskId
+    )) {
+      return fail('美的 IPMS 当前待办已进入新轮次，请刷新任务列表后重新选择。', payload.appNo)
     }
     const { id: wfOInsId, name: rowTaskName } = task
     steps.push({ name: '定位待办流程', ok: true, detail: `${wfOInsId} (${rowTaskName})` })

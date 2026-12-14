@@ -18,6 +18,17 @@ export interface MideaDeskSnapshot {
   statusMessage: string
 }
 
+/** A persisted done marker is valid only for one exact pending IPMS task. */
+export function mideaTaskProgressKey(context: MideaIpmsTaskContext | undefined): string | null {
+  if (!context) return null
+  const caseNumber = context.caseNumber.trim().toUpperCase()
+  const pendingTaskId = typeof context.pendingTaskId === 'string' ? context.pendingTaskId.trim() : ''
+  const workflowInstanceId = typeof context.workflowInstanceId === 'string' ? context.workflowInstanceId.trim() : ''
+  const taskId = typeof context.taskId === 'string' ? context.taskId.trim() : ''
+  if (!caseNumber || !pendingTaskId || !workflowInstanceId || !taskId) return null
+  return `midea-task:${JSON.stringify([caseNumber, pendingTaskId, workflowInstanceId, taskId])}`
+}
+
 export function mideaDeskScope(account: { easyOrigin: string; operatorId: string } | null): string {
   if (!account) {
     return systemScope('local', 'midea-oa-feedback:anonymous')
@@ -70,7 +81,7 @@ export function parseMideaDeskSnapshot(raw: unknown): MideaDeskSnapshot | null {
       : [],
     receipts,
     doneIds: Array.isArray(raw.doneIds)
-      ? raw.doneIds.filter((s): s is string => typeof s === 'string')
+      ? raw.doneIds.filter((s): s is string => typeof s === 'string' && s.startsWith('midea-task:'))
       : [],
     statusMessage: typeof raw.statusMessage === 'string' ? raw.statusMessage : '',
   }

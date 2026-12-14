@@ -75,6 +75,7 @@ export interface MideaPendingCase {
   fileName: string
   fileId: string
   source: 'easy' | 'excel'
+  taskIdentity?: { pendingTaskId: string; workflowInstanceId: string; taskId: string }
   workClass?: string
   easyAttachments?: MideaEasyFileRef[]
 }
@@ -85,6 +86,9 @@ export interface MideaCaseMatchContext {
   workClass?: string
   processStartDate?: string
   submitNodeStartDate?: string
+  pendingTaskId?: string
+  workflowInstanceId?: string
+  taskId?: string
 }
 
 export interface EasyFileSearchRowLike {
@@ -443,6 +447,9 @@ export function pairEasyReceiptsWithAttachments(
       fileName,
       fileId,
       source: 'easy',
+      ...(context?.pendingTaskId && context.workflowInstanceId && context.taskId
+        ? { taskIdentity: { pendingTaskId: context.pendingTaskId, workflowInstanceId: context.workflowInstanceId, taskId: context.taskId } }
+        : {}),
       ...(workClass ? { workClass } : {}),
       easyAttachments: attachments,
     })

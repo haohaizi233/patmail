@@ -7,6 +7,7 @@ import {
   MIDEA_AUTOMATION_CHANNEL,
   MIDEA_IPMS_LOGIN_URL,
   MIDEA_IPMS_ORIGIN,
+  isMideaUploadAttachment,
   type MideaAutoLoginCredentials,
   type MideaAutoLoginReply,
   type MideaCaseSubmitPayload,
@@ -28,6 +29,7 @@ import {
 import { executeMideaSubmitCaseApi, resolveMideaSubmitTask } from '../api/midea-ipms-executor'
 import { resolveMideaFileTypeLabel } from '../workflow/midea-oa-feedback'
 import { WorkflowWal } from '../workflow/wal'
+import { PermitPool } from '../utils/permit-pool'
 
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
@@ -181,26 +183,13 @@ function isExmailTab(tab: { url?: string }): boolean {
   }
 }
 
-function isValidUploadAttachment(value: unknown): value is MideaUploadAttachment {
-  if (!isRecord(value)) return false
-  return (
-    typeof value.name === 'string' &&
-    value.name.trim().length > 0 &&
-    typeof value.mimeType === 'string' &&
-    typeof value.base64 === 'string' &&
-    value.base64.length > 0 &&
-    (value.targetTypeLabel === '官方回执（Official Receipt）' ||
-      value.targetTypeLabel === '意见陈述书（OA Response/Argument）')
-  )
-}
-
 function isValidSubmitPayload(value: unknown): value is MideaCaseSubmitPayload {
   if (!isRecord(value)) return false
   if (typeof value.caseNumber !== 'string' || !value.caseNumber.trim()) return false
   if (typeof value.officialPostDate !== 'string' || !value.officialPostDate.trim()) return false
   if (typeof value.appNo !== 'string' || typeof value.dateRange !== 'string') return false
-  if (!Array.isArray(value.files)) return false
-  return value.files.every(isValidUploadAttachment)
+  if (!Array.isArray(value.files) || value.files.length === 0) return false
+  return value.files.every(isMideaUploadAttachment)
 }
 
 /**
@@ -1255,7 +1244,7 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         return { ok: false, error: '写开关已关闭，已拦截美的 IPMS 提交写入。' } satisfies MideaSubmitCaseReply
       }
       if (!isValidSubmitPayload(message.item)) {
-        return { ok: false, error: '美的提交参数不完整（缺少客户文号、官方发文日或附件格式错误）。' } satisfies MideaSubmitCaseReply
+        return { ok: false, error: '美的提交参数不完整（缺少客户文号、官方发文日、有效附件或附件格式错误）。' } satisfies MideaSubmitCaseReply
       }
       const item = message.item
 
@@ -1269,6 +1258,15 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         }
         const task = await (host.resolveSubmitTask ?? resolveMideaSubmitTask)(caseNumber)
         if (!task) throw new Error(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`)
+        if (!task.id || !task.workflowInstanceId || !task.taskId) {
+          throw new Error('美的 IPMS 待办节点缺少稳定的任务标识，请刷新后重新选择。')
+        }
+        const taskIdentity = { pendingTaskId: task.id, workflowInstanceId: task.workflowInstanceId, taskId: task.taskId }
+        if (item.expectedTask && (
+          item.expectedTask.pendingTaskId !== taskIdentity.pendingTaskId ||
+          item.expectedTask.workflowInstanceId !== taskIdentity.workflowInstanceId ||
+          item.expectedTask.taskId !== taskIdentity.taskId
+        )) throw new Error('美的 IPMS 当前待办已进入新轮次，请刷新任务列表后重新选择。')
         const scope = JSON.stringify(['midea-oa-feedback-v2', MIDEA_IPMS_ORIGIN, operator, task.id])
         const submitCase = host.submitCaseApi ?? executeMideaSubmitCaseApi
         const { receipt } = await wal.run(
@@ -1291,13 +1289,14 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
                 }
               },
             })
-            if (raw.ok) return { receipt: raw.receipt }
+            if (raw.ok) return { receipt: { ...raw.receipt, taskIdentity } }
             const error = writeStarted ? `${raw.error}。请先到美的 IPMS 核对附件和审批状态。` : raw.error
-            if (raw.receipt) return { receipt: { ...raw.receipt, status: 'failed', error } }
+            if (raw.receipt) return { receipt: { ...raw.receipt, taskIdentity, status: 'failed', error } }
             return {
               receipt: {
                 caseNumber: item.caseNumber,
                 status: 'failed',
+                taskIdentity,
                 steps: [],
                 finishedAt: new Date().toISOString(),
                 error,
@@ -1355,6 +1354,21 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
           args: [triggerExcelExport],
         })
         const reply = results[0]?.result
+        if (isRecord(reply) && reply.ok === true && Array.isArray(reply.tasks)) {
+          const exportReply = reply as unknown as Extract<MideaIpmsExportReply, { ok: true }>
+          const pool = new PermitPool(6)
+          const tasks = await Promise.all((exportReply.tasks ?? []).map(rawTask => pool.run(async () => {
+              if (!isRecord(rawTask) || typeof rawTask.caseNumber !== 'string') return rawTask
+              try {
+                const task = await (host.resolveSubmitTask ?? resolveMideaSubmitTask)(rawTask.caseNumber)
+                if (!task) return rawTask
+                return { ...rawTask, pendingTaskId: task.id, workflowInstanceId: task.workflowInstanceId, taskId: task.taskId }
+              } catch {
+                return rawTask
+              }
+            })))
+          return { ...exportReply, tasks } satisfies MideaIpmsExportReply
+        }
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply
         return { ok: false, error: '美的 IPMS 页面未返回列表数据。' } satisfies MideaIpmsExportReply
       } catch (error: unknown) {

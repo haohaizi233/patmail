@@ -6,10 +6,12 @@ import { createRecoveryClient } from '../../recovery/client'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
+import { isMideaUploadAttachment } from '../../shared/midea-oa-channel'
 import type {
   MideaAutoLoginCredentials,
   MideaCaseSubmitReceipt,
   MideaIpmsTabInfo,
+  MideaIpmsTaskIdentity,
   MideaIpmsTaskContext,
   MideaUploadAttachment,
 } from '../../shared/midea-oa-channel'
@@ -30,6 +32,7 @@ import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
   mideaDeskScope,
+  mideaTaskProgressKey,
   parseMideaDeskSnapshot,
   type MideaDeskSnapshot,
 } from '../../workflow/midea-oa-recovery'
@@ -140,15 +143,29 @@ const matchedCount = computed(() =>
   pendingCases.value.filter(item => hasAnyAttachments(item)).length
 )
 
+function taskProgressKey(item: MideaPendingCase): string | null {
+  return mideaTaskProgressKey({ caseNumber: item.caseNumber, ...item.taskIdentity })
+}
+
+function receiptFor(item: MideaPendingCase): MideaCaseSubmitReceipt | undefined {
+  const key = taskProgressKey(item)
+  return key ? receipts.value[key] : undefined
+}
+
+function isTaskDone(item: MideaPendingCase): boolean {
+  const key = taskProgressKey(item)
+  return Boolean(key && (doneSet.value.has(key) || receipts.value[key]?.status === 'submitted'))
+}
+
 const completedCount = computed(() =>
-  pendingCases.value.filter(item => doneSet.value.has(item.caseNumber) || receipts.value[item.caseNumber]?.status === 'submitted').length
+  pendingCases.value.filter(isTaskDone).length
 )
 
 const filteredCases = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return pendingCases.value.filter(item => {
     const matched = hasAnyAttachments(item)
-    const isDone = doneSet.value.has(item.caseNumber) || receipts.value[item.caseNumber]?.status === 'submitted'
+    const isDone = isTaskDone(item)
     if (activeTab.value === 'ready' && !matched) return false
     if (activeTab.value === 'missing' && matched) return false
     if (activeTab.value === 'done' && !isDone) return false
@@ -171,7 +188,7 @@ const pagedCases = computed(() =>
 )
 
 function isSelectableCase(item: MideaPendingCase): boolean {
-  return !doneSet.value.has(item.caseNumber) && receipts.value[item.caseNumber]?.status !== 'submitted'
+  return !isTaskDone(item) && hasAnyAttachments(item)
 }
 
 const pageSelectableIds = computed(() => pagedCases.value.filter(isSelectableCase).map(item => item.id))
@@ -213,7 +230,7 @@ watch(caseTotalPages, total => {
 })
 
 const selectedTargets = computed(() =>
-  pendingCases.value.filter(item => selectedIds.value.has(item.id) && !doneSet.value.has(item.caseNumber))
+  pendingCases.value.filter(item => selectedIds.value.has(item.id) && !isTaskDone(item) && hasAnyAttachments(item))
 )
 
 const dateRangeLabel = computed(() => `${startDate.value || '不限'} ~ ${endDate.value || '不限'}`)
@@ -320,7 +337,7 @@ function loadProgress(): void {
     if (!raw) return
     const parsed = JSON.parse(raw) as unknown
     if (Array.isArray(parsed)) {
-      doneSet.value = new Set(parsed.filter((s): s is string => typeof s === 'string'))
+      doneSet.value = new Set(parsed.filter((s): s is string => typeof s === 'string' && s.startsWith('midea-task:')))
     }
   } catch {
     /* ignore */
@@ -381,7 +398,12 @@ async function restoreDeskSnapshot(): Promise<boolean> {
     managementIdsText.value = snapshot.managementIdsText
     skippedWoIds.value = snapshot.skippedWoIds
     ipmsTaskMap.value = snapshot.ipmsTaskMap
-    pendingCases.value = snapshot.pendingCases
+    pendingCases.value = snapshot.pendingCases.map(item => {
+      const context = snapshot.ipmsTaskMap[item.caseNumber.trim().toUpperCase()]
+      return item.taskIdentity || !context?.pendingTaskId || !context.workflowInstanceId || !context.taskId
+        ? item
+        : { ...item, taskIdentity: { pendingTaskId: context.pendingTaskId, workflowInstanceId: context.workflowInstanceId, taskId: context.taskId } }
+    })
     selectedIds.value = new Set(snapshot.selectedIds)
     receipts.value = snapshot.receipts
     if (snapshot.doneIds.length > 0) {
@@ -639,12 +661,17 @@ async function onImportManagementExcel(event: Event): Promise<void> {
   try {
     const rows = await readXlsxRows(await file.arrayBuffer())
     const parsed = parseMideaManagementIdsFromRows(rows)
+    ipmsTaskMap.value = {}
     managementIdsText.value = parsed.valid.join('\n')
     skippedWoIds.value = parsed.skippedWo
     statusMessage.value = `已导入「${file.name}」：有效管理编号 ${parsed.valid.length} 条，过滤 -WO ${parsed.skippedWo.length} 条。`
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '读取导出 Excel 失败。'
   }
+}
+
+function onManagementIdsInput(): void {
+  ipmsTaskMap.value = {}
 }
 
 async function searchEasyReceipts(): Promise<void> {
@@ -706,7 +733,7 @@ async function searchEasyReceipts(): Promise<void> {
                 pendingCases.value = [...pendingCases.value, ...paired]
                 const nextSel = new Set(selectedIds.value)
                 for (const item of paired) {
-                  if (!doneSet.value.has(item.caseNumber)) nextSel.add(item.id)
+                  if (!isTaskDone(item)) nextSel.add(item.id)
                 }
                 selectedIds.value = nextSel
               }
@@ -757,10 +784,15 @@ async function onImportEasyListExcel(event: Event): Promise<void> {
   errorMessage.value = ''
   try {
     const rows = await readXlsxRows(await file.arrayBuffer())
-    const parsed = parseEasyFileListRows(rows)
+    const parsed = parseEasyFileListRows(rows).map(item => {
+      const task = ipmsTaskMap.value[item.caseNumber.trim().toUpperCase()]
+      return task?.pendingTaskId && task.workflowInstanceId && task.taskId
+        ? { ...item, taskIdentity: { pendingTaskId: task.pendingTaskId, workflowInstanceId: task.workflowInstanceId, taskId: task.taskId } }
+        : item
+    })
     pendingCases.value = parsed
     casePage.value = 1
-    selectedIds.value = new Set(parsed.filter(i => !doneSet.value.has(i.caseNumber)).map(i => i.id))
+    selectedIds.value = new Set(parsed.filter(i => !isTaskDone(i)).map(i => i.id))
     statusMessage.value = `已从「${file.name}」识别 ${parsed.length} 条回执任务。`
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '解析文件清单失败。'
@@ -784,7 +816,8 @@ function matchedFor(item: MideaPendingCase) {
 }
 
 function hasAnyAttachments(item: MideaPendingCase): boolean {
-  return matchedFor(item).length > 0 || (item.easyAttachments?.length ?? 0) > 0
+  return matchedFor(item).some(m => m.file.file.size > 0) ||
+    (item.easyAttachments?.some(file => file.fileNo.trim().length > 0 && file.fileName.trim().length > 0) ?? false)
 }
 
 function attachmentBadgesFor(item: MideaPendingCase): Array<{ key: string; label: string; kind: 'local' | 'easy'; isReceipt: boolean }> {
@@ -843,6 +876,11 @@ async function runBatchSubmit(): Promise<void> {
     errorMessage.value = '请至少勾选 1 条待提交案件。'
     return
   }
+  const missingAttachments = targets.filter(item => !hasAnyAttachments(item))
+  if (missingAttachments.length > 0) {
+    errorMessage.value = `所选案件中有 ${missingAttachments.length} 件没有有效附件，已阻止提交。`
+    return
+  }
 
   const ok = await confirmDialog({
     title: '确认批量反馈美的 IPMS',
@@ -881,9 +919,10 @@ async function runBatchSubmit(): Promise<void> {
         const fetched = await fetchMideaEasyAttachments(item.easyAttachments)
         if (!fetched.ok) {
           failed += 1
-          receipts.value = {
+          const progressKey = taskProgressKey(item)
+          if (progressKey) receipts.value = {
             ...receipts.value,
-            [item.caseNumber]: {
+            [progressKey]: {
               caseNumber: item.caseNumber,
               status: 'failed',
               appNo: item.appNo,
@@ -898,6 +937,26 @@ async function runBatchSubmit(): Promise<void> {
         files.push(...fetched.files)
       }
 
+      if (files.length === 0 || !files.every(isMideaUploadAttachment)) {
+        failed += 1
+        const progressKey = taskProgressKey(item)
+        if (progressKey) receipts.value = {
+          ...receipts.value,
+          [progressKey]: {
+            caseNumber: item.caseNumber,
+            status: 'failed',
+            appNo: item.appNo,
+            steps: [{ name: '校验附件', ok: false, detail: '至少需要一个非空、格式有效的附件。' }],
+            finishedAt: new Date().toISOString(),
+            error: '至少需要一个有效附件。',
+          },
+        }
+        submitDoneCount.value += 1
+        continue
+      }
+
+      const expectedTask: MideaIpmsTaskIdentity | undefined = item.taskIdentity
+
       const res = await submitMideaIpmsCase({
         tabId: selectedIpmsTab.value,
         item: {
@@ -906,17 +965,34 @@ async function runBatchSubmit(): Promise<void> {
           appNo: item.appNo,
           dateRange: dateRangeLabel.value,
           files,
+          ...(expectedTask ? { expectedTask } : {}),
         },
       })
       if (disposed) return
 
       if (res.receipt) {
-        receipts.value = { ...receipts.value, [item.caseNumber]: res.receipt }
+        const caseKey = item.caseNumber.trim().toUpperCase()
+        const receiptTaskIdentity = res.receipt.taskIdentity
+        if (receiptTaskIdentity) {
+          item.taskIdentity = receiptTaskIdentity
+          pendingCases.value = pendingCases.value.map(pending => pending.caseNumber.trim().toUpperCase() === caseKey
+            ? { ...pending, taskIdentity: receiptTaskIdentity }
+            : pending)
+          ipmsTaskMap.value = {
+            ...ipmsTaskMap.value,
+            [caseKey]: { ...(ipmsTaskMap.value[caseKey] ?? { caseNumber: item.caseNumber }), ...receiptTaskIdentity },
+          }
+        }
+        const progressKey = taskProgressKey(item)
+        if (progressKey) receipts.value = { ...receipts.value, [progressKey]: res.receipt }
       }
       if (res.ok) {
         success += 1
-        doneSet.value = new Set([...doneSet.value, item.caseNumber])
-        saveProgress()
+        const progressKey = taskProgressKey(item)
+        if (progressKey) {
+          doneSet.value = new Set([...doneSet.value, progressKey])
+          saveProgress()
+        }
       } else {
         failed += 1
       }
@@ -943,8 +1019,14 @@ async function runBatchSubmit(): Promise<void> {
 
 function exportReport(): void {
   if (!pendingCases.value.length) return
+  const reportReceipts = Object.fromEntries(
+    pendingCases.value.flatMap(item => {
+      const receipt = receiptFor(item)
+      return receipt ? [[item.id, receipt]] : []
+    })
+  )
   downloadXlsxSheets(
-    buildMideaFeedbackWorkbookSheets(pendingCases.value, receipts.value),
+    buildMideaFeedbackWorkbookSheets(pendingCases.value, reportReceipts),
     `美的OA反馈核对_${defaultDate}.xlsx`
   )
 }
@@ -1121,6 +1203,7 @@ onBeforeUnmount(() => {
 
         <textarea
           v-model="managementIdsText"
+          @input="onManagementIdsInput"
           class="midea-ids-box"
           rows="5"
           placeholder="管理编号列表（自动提取或直接粘贴，自动过滤 -WO，支持每行一个或空格/逗号分隔）..."
@@ -1318,7 +1401,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="selectedIds.has(item.id)"
-                  :disabled="busyAction === 'submit'"
+                  :disabled="busyAction === 'submit' || !isSelectableCase(item)"
                   @change="toggleSelectCase(item.id)"
                 >
               </td>
@@ -1343,13 +1426,13 @@ onBeforeUnmount(() => {
               </td>
               <td>
                 <span
-                  v-if="doneSet.has(item.caseNumber) || receipts[item.caseNumber]?.status === 'submitted'"
+                  v-if="isTaskDone(item)"
                   class="midea-pill tone-mint"
                 >
                   已提交
                 </span>
-                <span v-else-if="receipts[item.caseNumber]?.status === 'failed'" class="midea-pill tone-rose">
-                  失败：{{ receipts[item.caseNumber]?.error }}
+                <span v-else-if="receiptFor(item)?.status === 'failed'" class="midea-pill tone-rose">
+                  失败：{{ receiptFor(item)?.error }}
                 </span>
                 <span v-else class="midea-pill tone-lavender">待提交</span>
               </td>

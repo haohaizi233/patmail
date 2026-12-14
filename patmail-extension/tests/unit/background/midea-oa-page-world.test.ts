@@ -80,6 +80,92 @@ describe('midea-oa-page-world handler', () => {
     expect(submitCaseApi).toHaveBeenCalledTimes(3)
   })
 
+  it('rejects missing attachments before resolving tasks or reserving the WAL', async () => {
+    const resolveSubmitTask = vi.fn(async () => ({ id: 'TASK-1', name: '代理机构递交', workflowInstanceId: 'WF', taskId: 'NODE' }))
+    const submitCaseApi = vi.fn(async () => ({ ok: true as const, receipt: { caseNumber: 'CASE-1', status: 'submitted' as const, steps: [], finishedAt: new Date().toISOString() } }))
+    const journal = memoryJournal()
+    const message = submitMessage()
+    message.item.files = []
+    const handler = createMideaAutomationHandler(makeHost({
+      journal,
+      checkSession: async () => ({ loggedIn: true, userCode: 'OP-A' }),
+      resolveSubmitTask,
+      submitCaseApi,
+    }))
+
+    const result = await handler(message, appSender) as MideaSubmitCaseReply
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain('有效附件')
+    expect(resolveSubmitTask).not.toHaveBeenCalled()
+    expect(submitCaseApi).not.toHaveBeenCalled()
+    const heads = await journal({ op: 'heads', slot: 'workflow-write' })
+    expect(heads.payload).toEqual([])
+  })
+
+  it('rejects an attachment with empty base64 before resolving tasks or reserving the WAL', async () => {
+    const journal = memoryJournal()
+    const resolveSubmitTask = vi.fn(async () => ({ id: 'TASK-1', name: '代理机构递交', workflowInstanceId: 'WF', taskId: 'NODE' }))
+    const message = submitMessage()
+    message.item.files[0].base64 = '   '
+    const handler = createMideaAutomationHandler(makeHost({
+      journal,
+      checkSession: async () => ({ loggedIn: true, userCode: 'OP-A' }),
+      resolveSubmitTask,
+    }))
+
+    const result = await handler(message, appSender) as MideaSubmitCaseReply
+
+    expect(result.ok).toBe(false)
+    expect(resolveSubmitTask).not.toHaveBeenCalled()
+    expect((await journal({ op: 'heads', slot: 'workflow-write' })).payload).toEqual([])
+  })
+
+  it('does not reserve or execute a submission when the selected IPMS round changed', async () => {
+    const journal = memoryJournal()
+    const submitCaseApi = vi.fn(async () => ({ ok: true as const, receipt: { caseNumber: 'CASE-1', status: 'submitted' as const, steps: [], finishedAt: new Date().toISOString() } }))
+    const baseMessage = submitMessage()
+    const message = {
+      ...baseMessage,
+      item: { ...baseMessage.item, expectedTask: { pendingTaskId: 'OLD-ROW', workflowInstanceId: 'OLD-WF', taskId: 'OLD-NODE' } },
+    }
+    const handler = createMideaAutomationHandler(makeHost({
+      journal,
+      checkSession: async () => ({ loggedIn: true, userCode: 'OP-A' }),
+      resolveSubmitTask: async () => ({ id: 'NEW-ROW', name: '代理机构递交', workflowInstanceId: 'NEW-WF', taskId: 'NEW-NODE' }),
+      submitCaseApi,
+    }))
+
+    const result = await handler(message, appSender) as MideaSubmitCaseReply
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain('新轮次')
+    expect(submitCaseApi).not.toHaveBeenCalled()
+    expect((await journal({ op: 'heads', slot: 'workflow-write' })).payload).toEqual([])
+  })
+
+  it('attaches stable IPMS task identity to extracted round context', async () => {
+    const resolveSubmitTask = vi.fn(async () => ({
+      id: 'ROW-2', name: '代理机构递交', workflowInstanceId: 'WF-2', taskId: 'NODE-2',
+    }))
+    const host = makeHost({
+      resolveSubmitTask,
+      executeScript: vi.fn(async () => [{ result: {
+        ok: true, managementIds: ['CASE-1'], exportTriggered: false, message: 'ok',
+        tasks: [{ caseNumber: 'CASE-1', appNo: 'APP-1' }],
+      } }]),
+    })
+
+    const result = await createMideaAutomationHandler(host)(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'navigateAndExportIpms', tabId: 12 },
+      appSender
+    ) as { ok: boolean; tasks?: Array<Record<string, unknown>> }
+
+    expect(result.tasks?.[0]).toMatchObject({
+      caseNumber: 'CASE-1', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2', taskId: 'NODE-2',
+    })
+  })
+
   it('allows retry before any write, but keeps legacy pending receipts guarded across date ranges', async () => {
     const journal = memoryJournal()
     const submitCaseApi = vi.fn<NonNullable<MideaAutomationHost['submitCaseApi']>>(async () => ({ ok: false, error: 'read failed' }))

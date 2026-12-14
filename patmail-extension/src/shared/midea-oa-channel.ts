@@ -54,6 +54,35 @@ export interface MideaUploadAttachment {
   targetTypeLabel: MideaZtreeTypeLabel
 }
 
+export interface MideaIpmsTaskIdentity {
+  pendingTaskId: string
+  workflowInstanceId: string
+  taskId: string
+}
+
+export function isMideaUploadAttachment(value: unknown): value is MideaUploadAttachment {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const file = value as Partial<MideaUploadAttachment>
+  const base64 = typeof file.base64 === 'string' ? file.base64.trim() : ''
+  const paddingIndex = base64.indexOf('=')
+  const dataLength = paddingIndex === -1 ? base64.length : paddingIndex
+  const paddingLength = base64.length - dataLength
+  let validBase64 = base64.length > 0 && base64.length % 4 === 0 && paddingLength <= 2
+  if (paddingLength > 0 && dataLength % 4 !== 4 - paddingLength) validBase64 = false
+  if (paddingLength === 0 && dataLength % 4 !== 0) validBase64 = false
+  for (let index = 0; validBase64 && index < dataLength; index += 1) {
+    const code = base64.charCodeAt(index)
+    const isAlphaNumeric = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+    if (!isAlphaNumeric && code !== 43 && code !== 47) validBase64 = false
+  }
+  if (paddingLength > 0 && base64.slice(dataLength) !== '='.repeat(paddingLength)) validBase64 = false
+  return typeof file.name === 'string' && file.name.trim().length > 0 &&
+    typeof file.mimeType === 'string' && file.mimeType.trim().length > 0 &&
+    validBase64 &&
+    (file.targetTypeLabel === '官方回执（Official Receipt）' ||
+      file.targetTypeLabel === '意见陈述书（OA Response/Argument）')
+}
+
 export interface MideaEasyFileRef {
   fileId: string
   fileNo: string
@@ -72,6 +101,7 @@ export interface MideaCaseSubmitPayload {
   appNo: string
   dateRange: string
   files: MideaUploadAttachment[]
+  expectedTask?: MideaIpmsTaskIdentity
 }
 
 export interface MideaExecutionStep {
@@ -87,6 +117,7 @@ export interface MideaCaseSubmitReceipt {
   steps: MideaExecutionStep[]
   finishedAt: string
   error?: string
+  taskIdentity?: MideaIpmsTaskIdentity
 }
 
 export type MideaListTabsReply =
@@ -103,6 +134,9 @@ export type MideaVerifyCodeReply =
 
 export interface MideaIpmsTaskContext {
   caseNumber: string
+  pendingTaskId?: string
+  workflowInstanceId?: string
+  taskId?: string
   appNo?: string
   workClass?: string
   processStartDate?: string

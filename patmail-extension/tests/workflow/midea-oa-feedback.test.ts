@@ -146,6 +146,22 @@ describe('midea-oa-feedback domain helpers', () => {
     ])
   })
 
+  it('pins an EASY row to the IPMS pending task identity used for its round filtering', () => {
+    const paired = pairEasyReceiptsWithAttachments(
+      [{
+        fileId: 'F-1', fileNo: 'N-1', fileName: 'APP-1-receipt.pdf', fileDescription: '电子申请回执',
+        customerVolume: 'CASE-1', applicationNo: 'APP-1', officialPostDate: '2026-12-09',
+      }],
+      'CASE-1',
+      '2026-12-09',
+      {
+        caseNumber: 'CASE-1', appNo: 'APP-1', pendingTaskId: 'ROW-1', workflowInstanceId: 'WF-1', taskId: 'NODE-1',
+      }
+    )
+
+    expect(paired[0]?.taskIdentity).toEqual({ pendingTaskId: 'ROW-1', workflowInstanceId: 'WF-1', taskId: 'NODE-1' })
+  })
+
   it('filters out historical OA1 receipts when IPMS is in unfiled OA2 (P202209114)', () => {
     const paired = pairEasyReceiptsWithAttachments(
       [

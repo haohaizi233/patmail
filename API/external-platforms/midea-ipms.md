@@ -40,7 +40,7 @@
 
 从第一页开始，每页 50 条，最多 20 页。响应声明总数时，累计条数等于总数才结束。无总数时，读到不足 50 条的一页才结束。重复任务 ID、总数变化、条数与总数冲突或超过页数上限时停止该案。
 
-返回给执行器的任务上下文是 `{ id: ID, name: TASKIDNAME, workflowInstanceId: FINSID, taskId: TASKID }`。执行器在写入前重新定位待办，并核对其 ID、任务 ID 和流程实例 ID 与 WAL 使用的任务一致。
+返回给执行器的任务上下文是 `{ id: ID, name: TASKIDNAME, workflowInstanceId: FINSID, taskId: TASKID }`。从 IPMS 提取的轮次上下文也保存这三个稳定标识，前端完成标记和回执按案件文号与这组标识组合键保存；旧版仅按案件文号保存的标记不会自动完成新轮次。提交载荷携带所选轮次的预期标识，后台在建立 WAL 前核对，执行器还会在重新定位待办后再次核对，避免轮次变化时选中另一条任务。
 
 ## 010501 流程与表单读取
 
@@ -77,7 +77,7 @@
 | `qqtotalfilesize` | Blob 字节数 |
 | `qqfile` | 从 base64 构造的 Blob，使用原文件名提交 |
 
-支持的文件类型映射为「官方回执（Official Receipt）」→ `00001KU0KUNP70000A00`，「意见陈述书（OA Response/Argument）」→ `0000188HJ0MSX0000A0G`。实现仅确认上传响应顶层 `error` truthy 或 `success === false` 时失败，其他响应视为上传成功；服务器完整响应结构和附件最终落库/关联规则未知。
+支持的文件类型映射为「官方回执（Official Receipt）」→ `00001KU0KUNP70000A00`，「意见陈述书（OA Response/Argument）」→ `0000188HJ0MSX0000A0G`。UI、后台消息校验和执行器都要求至少一个非空、结构有效的附件；拒绝发生在 WAL 保留与任何 IPMS 写请求之前。实现仅确认上传响应顶层 `error` truthy 或 `success === false` 时失败，其他响应视为上传成功；服务器完整响应结构和附件最终落库/关联规则未知。
 
 ## 审批请求与回执
 

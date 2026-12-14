@@ -75,6 +75,36 @@ describe('midea-ipms-executor', () => {
     await expect(resolveMideaSubmitTask('P202503855-D1')).resolves.toBeUndefined()
   })
 
+  it('rejects an empty attachment set before resolving a task or making network requests', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+
+    const result = await executeMideaSubmitCaseApi(makePayload({ files: [] }))
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain('至少需要一个有效附件')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('rejects a different pending task round before loading its form or uploading files', async () => {
+    let requests = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      requests += 1
+      return jsonResp({ WFOINS: { Count: 1, Data: [{
+        ID: 'current-row', TASKID: 'current-node', TASKIDNAME: '代理机构递交', FINSID: 'current-workflow',
+        FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
+      }] } })
+    }))
+
+    const result = await executeMideaSubmitCaseApi(makePayload({
+      expectedTask: { pendingTaskId: 'old-row', workflowInstanceId: 'old-workflow', taskId: 'old-node' },
+    }))
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain('新轮次')
+    expect(requests).toBe(1)
+  })
+
   it('does not use the first page when the result set is truncated', async () => {
     const rows = Array.from({ length: 50 }, (_, i) => ({
       ID: String(i), TASKIDNAME: '代理机构递交', FINSIDNAME: 'P202503855-D1_标题', WORKID: MIDEA_DOMESTIC_OA_WORK_ID, EDATE: null,
