@@ -25,6 +25,8 @@ import { createRecoveryClient } from '../recovery/client'
 import { isWriteSwitchOpen } from '../settings/write-switch'
 import { createLimitMailWriteGuard } from './limit-mail-write-guard'
 import { dispatchRecoveryRequest } from './recovery'
+import { runLawRemarksWrite } from './law-remarks-write'
+import { LAW_REMARKS_WORKFLOW_ID } from '../shared/law-remarks'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
 import { pctNoticeWal, readPctPendingDownloadIds, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
@@ -622,11 +624,11 @@ function canRecoverTransientSessionDip(
   )
 }
 
-export async function recheckBoundSession(host: WorkspaceHost): Promise<'same' | 'changed' | 'invalid'> {
+export async function recheckBoundSession(host: WorkspaceHost, immediateRetry = false): Promise<'same' | 'changed' | 'invalid'> {
   if (host.connection.context.easyTabId == null) return 'invalid'
   const version = host.connection.context.connectionVersion
   const operator = host.connection.context.operatorId
-  await readBoundSession(host)
+  await readBoundSession(host, 0, false, immediateRetry)
   if (host.connection.context.accountOffer) return 'changed'
   if (host.connection.context.connectionVersion !== version) return 'changed'
   if (operator && !sameOperatorId(operator, host.connection.context.operatorId)) return 'changed'
@@ -934,6 +936,12 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
     if (action.message.type === MessageType.SubmitFeeReduceFiling && action.message.payload.resumeFilingId !== undefined) {
       return workspaceResult({ ok: false, message: '费减续办参数必须由 WAL 生成。', connection: host.connection.context })
     }
+    const lawRequest = message.type === MessageType.ReadLawRemark || message.type === MessageType.WriteLawRemark
+    const lawScope = lawRequest ? message.payload.expectedScope : undefined
+    if (lawScope && (action.targetMode || action.workflowId !== LAW_REMARKS_WORKFLOW_ID ||
+        !accountScopeMatches(host.connection.context, lawScope))) {
+      return unavailable('法条备注批次的 EASY 连接已变化，请重新预检。', 'not_sent', true)
+    }
     if (action.targetMode) {
       return forwardToTargetMode(host, action.targetMode, action.message, action.workflowId)
     }
@@ -959,14 +967,15 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
       && host.connection.context.sessionStatus === 'authenticated'
       && host.connection.context.easyTabId != null
     if (!readBurst && action.message.type !== MessageType.CancelHagueRead && action.message.type !== MessageType.CheckSession && action.message.type !== MessageType.CancelSessionCheck) {
-      const gate = await recheckBoundSession(host)
+      const gate = await recheckBoundSession(host, lawRequest)
       if (gate !== 'same') {
         return unavailable(gate === 'changed' ? '会话已变化，请重新检测后再继续。' : (host.connection.context.message || '尚未确认 EASY 用户。'))
       }
     }
     const target = await boundTab(host)
     if (!target.ok) return unavailable(target.message)
-    if (feeScope && (feeScope.easyTabId !== target.tabId || !accountScopeMatches(host.connection.context, feeScope))) {
+    const expectedScope = feeScope ?? lawScope
+    if (expectedScope && (expectedScope.easyTabId !== target.tabId || !accountScopeMatches(host.connection.context, expectedScope))) {
       return unavailable('原 EASY 连接已变化，请重新连接本批次的账号。', 'not_sent', true)
     }
     const forwardBlock = workspaceForwardBlock(action.message)
@@ -1028,7 +1037,13 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
             },
           )
           : host.sendToTab(target.tabId, stripSearchContinuation(request))
-        if (workflowWrite) {
+        if (request.type === MessageType.WriteLawRemark) {
+          response = await runLawRemarksWrite(request.payload,
+            () => accountScopeMatches(host.connection.context, request.payload.expectedScope),
+            verifyReceipt => host.sendToTab(target.tabId, {
+              type: MessageType.ExecuteLawRemark, payload: { ...request.payload, verifyReceipt }
+            }))
+        } else if (workflowWrite) {
           if (!initialWorkflowAccount || initialWorkflowAccount.easyTabId !== target.tabId ||
               !sameAccountContext(host.connection.context, initialWorkflowAccount)) return feeSubmit
             ? unavailable('原 EASY 连接已变化，请重新连接本批次的账号。', 'not_sent', true) : staleResult(host)
@@ -1363,7 +1378,7 @@ export async function resumeEasySession(host: WorkspaceHost): Promise<void> {
   host.persist?.(host.connection.context)
 }
 
-async function readBoundSession(host: WorkspaceHost, attempt = 0, adoptForeign = false): Promise<void> {
+async function readBoundSession(host: WorkspaceHost, attempt = 0, adoptForeign = false, immediateRetry = false): Promise<void> {
   const target = await boundTab(host)
   if (!target.ok) return
   const version = host.connection.context.connectionVersion
@@ -1371,9 +1386,9 @@ async function readBoundSession(host: WorkspaceHost, attempt = 0, adoptForeign =
   const previous = host.connection.context.operatorId || host.connection.context.lastOperatorId
   const retry = async (): Promise<void> => {
     if (attempt >= 2 || host.connection.context.easyTabId !== tabId) return
-    await new Promise(resolve => setTimeout(resolve, 250))
+    if (!immediateRetry) await new Promise(resolve => setTimeout(resolve, 250))
     if (host.connection.context.easyTabId !== tabId) return
-    await readBoundSession(host, attempt + 1, adoptForeign)
+    await readBoundSession(host, attempt + 1, adoptForeign, immediateRetry)
   }
   try {
     const response = await readTabSession(host, tabId)

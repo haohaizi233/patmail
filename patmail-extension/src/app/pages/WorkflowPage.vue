@@ -33,6 +33,8 @@ import mismatchCheckGuide from '../../../docs/workflows/货不对板筛查.md?ra
 import geelyProposalGuide from '../../../docs/workflows/吉利新建提案.md?raw'
 import cmbTransferGuide from '../../../docs/workflows/招商官文转文.md?raw'
 import qihu360TransferGuide from '../../../docs/workflows/360转文自动化.md?raw'
+import lawArticleRemarksGuide from '../../../docs/workflows/引用法条自动备注.md?raw'
+import agentQuotaGuide from '../../../docs/workflows/代理人数据统计.md?raw'
 import mideaOaFeedbackGuide from '../../../docs/workflows/美的OA复审补正反馈.md?raw'
 import pctGuide from '../../../docs/workflows/PCT提醒.md?raw'
 import pengchengGuide from '../../../docs/workflows/PCT鹏城专案.md?raw'
@@ -99,6 +101,8 @@ const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchC
 const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
 const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
 const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
+const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
+const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
 const MideaOaFeedbackWorkflowPage = defineAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
 
 type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
@@ -121,6 +125,8 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   cmbTransfer: 'use',
   qihu360Transfer: 'use',
   mideaOaFeedback: 'use',
+  lawArticleRemarks: 'use',
+  agentQuota: 'use',
 }
 
 const {
@@ -144,11 +150,14 @@ const mismatchCheckView = ref<WorkflowViewTab>('use')
 const geelyProposalView = ref<WorkflowViewTab>('use')
 const cmbTransferView = ref<WorkflowViewTab>('use')
 const qihu360TransferView = ref<WorkflowViewTab>('use')
+const lawArticleRemarksView = ref<WorkflowViewTab>('use')
+const agentQuotaView = ref<WorkflowViewTab>('use')
 const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
-  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView, mideaOaFeedback: mideaOaFeedbackView
+  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView, mideaOaFeedback: mideaOaFeedbackView,
+  lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
 const hagueMounted = ref(false)
@@ -160,6 +169,8 @@ const mismatchCheckMounted = ref(false)
 const geelyProposalMounted = ref(false)
 const cmbTransferMounted = ref(false)
 const qihu360TransferMounted = ref(false)
+const lawArticleRemarksMounted = ref(false)
+const agentQuotaMounted = ref(false)
 const mideaOaFeedbackMounted = ref(false)
 watch(screen, next => {
   if (next === 'hague') hagueMounted.value = true
@@ -171,6 +182,8 @@ watch(screen, next => {
   if (next === 'geelyProposal') geelyProposalMounted.value = true
   if (next === 'cmbTransfer') cmbTransferMounted.value = true
   if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
+  if (next === 'lawArticleRemarks') lawArticleRemarksMounted.value = true
+  if (next === 'agentQuota') agentQuotaMounted.value = true
   if (next === 'mideaOaFeedback') mideaOaFeedbackMounted.value = true
 }, { immediate: true })
 const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
@@ -440,6 +453,8 @@ function deskState() {
     geelyProposalView: geelyProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     cmbTransferView: cmbTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     qihu360TransferView: qihu360TransferView.value === 'guide' ? 'guide' as const : 'use' as const,
+    lawArticleRemarksView: lawArticleRemarksView.value === 'guide' ? 'guide' as const : 'use' as const,
+    agentQuotaView: agentQuotaView.value === 'guide' ? 'guide' as const : 'use' as const,
     mideaOaFeedbackView: mideaOaFeedbackView.value === 'guide' ? 'guide' as const : 'use' as const,
     flowView: flowView.value,
     workflowViews: { ...rememberedViews.value },
@@ -467,7 +482,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, qihu360TransferView, mideaOaFeedbackView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, qihu360TransferView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -514,6 +529,8 @@ onMounted(async () => {
       geelyProposalView.value = restored.geelyProposalView ?? 'use'
       cmbTransferView.value = restored.cmbTransferView ?? 'use'
       qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
+      lawArticleRemarksView.value = restored.lawArticleRemarksView ?? 'use'
+      agentQuotaView.value = restored.agentQuotaView ?? 'use'
       mideaOaFeedbackView.value = restored.mideaOaFeedbackView ?? 'use'
       replaceDraft(restored.draft, restored.dirty)
       flowView.value = restored.draft
@@ -1338,6 +1355,41 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :guide="qihu360TransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <Qihu360TransferWorkflowPage embedded :is-active="screen === 'qihu360Transfer' && qihu360TransferView === 'use'" @back="screen = 'sea'" />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="lawArticleRemarksMounted"
+    :class="{ 'is-hidden-pane': screen !== 'lawArticleRemarks' }"
+    :inert="screen !== 'lawArticleRemarks'"
+    :aria-hidden="screen !== 'lawArticleRemarks' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="lawArticleRemarks"
+      :active="screen === 'lawArticleRemarks'"
+      v-model:view="lawArticleRemarksView"
+      :title="registry.get('lawArticleRemarks')?.metadata.title ?? ''"
+      :description="registry.get('lawArticleRemarks')?.metadata.description"
+      :guide="lawArticleRemarksGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <LawRemarksWorkflowPage />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="agentQuotaMounted"
+    class="workflow-agent-quota"
+    :class="{ 'is-hidden-pane': screen !== 'agentQuota' }"
+    :inert="screen !== 'agentQuota'"
+    :aria-hidden="screen !== 'agentQuota' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="agentQuota"
+      :active="screen === 'agentQuota'"
+      v-model:view="agentQuotaView"
+      :title="registry.get('agentQuota')?.metadata.title ?? ''"
+      :description="registry.get('agentQuota')?.metadata.description"
+      :guide="agentQuotaGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <AgentQuotaWorkflowPage embedded :is-active="screen === 'agentQuota' && agentQuotaView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
   </div>
   <div

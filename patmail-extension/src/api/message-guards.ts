@@ -125,7 +125,7 @@ function isApiError(value: unknown): value is ApiError {
       (Array.isArray(value.responseKeys) && value.responseKeys.every(key => typeof key === 'string')))
 }
 
-function isApiResult<T>(value: unknown, isData: (data: unknown) => data is T): value is ApiResult<T> {
+export function isApiResult<T>(value: unknown, isData: (data: unknown) => data is T): value is ApiResult<T> {
   if (!isRecord(value)) return false
   if (value.ok === false) return isApiError(value.error)
   return value.ok === true && isData(value.data)

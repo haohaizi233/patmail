@@ -23,8 +23,9 @@ const wal = new EasyWorkflowWal(dispatchRecoveryRequest)
 const READ_ONLY_WORKFLOW_REQUESTS = new Set<ContentRequest['type']>([
   MessageType.SearchFiles, MessageType.LoadDictionary,
   MessageType.LoadNoticeInit, MessageType.SearchNotice, MessageType.ExportNotice, MessageType.SearchPatent,
-  MessageType.ReadPatentExportQueue,
-  MessageType.InspectFeeReduceCases, MessageType.ReadFeeReduceReviewers
+  MessageType.LoadPatentInit, MessageType.LoadPatentCtrlProc,
+  MessageType.ReadPatentExportQueue, MessageType.DownloadPatentExport,
+  MessageType.InspectFeeReduceCases, MessageType.ReadFeeReduceReviewers, MessageType.ReadLawRemark
 ])
 
 export function workflowWriteStep(message: ContentRequest, targeted: boolean, workflowId?: string) {
@@ -47,7 +48,7 @@ export function workflowWriteStep(message: ContentRequest, targeted: boolean, wo
     return { workflow: PATENT_EXPORT_WORKFLOW_ID, step: action, target: typeId?.toLowerCase() || 'templates', once: false, requestType }
   }
   if (message.type === MessageType.ExportFee && message.payload.mode === 'patent') {
-    return { workflow: PATENT_EXPORT_WORKFLOW_ID, step: 'export', target: '', once: false, requestType }
+    return { workflow: workflowId || PATENT_EXPORT_WORKFLOW_ID, step: 'export', target: '', once: false, requestType }
   }
   if (!workflowId || READ_ONLY_WORKFLOW_REQUESTS.has(requestType)) return null
   return { workflow: workflowId, step: requestType, target: '', once: false, requestType }

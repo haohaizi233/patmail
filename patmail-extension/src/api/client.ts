@@ -1,3 +1,5 @@
+import { LawRemarksClient } from './law-remarks-client'
+import type { LawRemarkRow, LawRemarkWrite } from '../shared/law-remarks'
 import { HagueReadError } from '../hague/read-error'
 import { hagueNetworkPool } from '../hague/concurrency'
 import { loadHagueCase } from '../hague/easy'
@@ -1739,6 +1741,32 @@ export class EasyRuntime {
 
   async uploadNoticeExcel(request: NoticeExcelUploadRequest): Promise<ApiResult<NoticeExcelUploadResult>> {
     return this.notice.uploadNoticeExcel(request)
+  }
+
+  async readLawRemark(volume: string): Promise<ApiResult<LawRemarkRow>> {
+    if (!(await this.confirmAccountRead())) return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录。')
+    try {
+      return { ok: true, data: await new LawRemarksClient(this.transport).preview(volume) }
+    } catch (error) {
+      return apiError('BUSINESS_ERROR', error instanceof Error ? error.message : '法条预检失败。')
+    }
+  }
+
+  async writeLawRemark(request: LawRemarkWrite, verifyReceipt?: string): Promise<ApiResult<LawRemarkRow>> {
+    const sameOperator = async () => {
+      const session = await this.checkSession()
+      return session.ok && session.data.status === 'authenticated' &&
+        session.data.userId?.toLowerCase() === request.expectedScope.operatorId.toLowerCase()
+    }
+    if (!(await sameOperator())) {
+      return apiError('SESSION_EXPIRED', 'EASY 登录人已变化，请重新连接。')
+    }
+    try {
+      return await new LawRemarksClient(this.transport).write(request,
+        async () => (await sameOperator()) && isWriteSwitchOpen(), verifyReceipt)
+    } catch (error) {
+      return { ok: true, data: { volume: request.volume, status: 'failed', message: error instanceof Error ? error.message : '事项写入准备失败。' } }
+    }
   }
 
   async inspectFeeReduceCases(caseVolumes: string[]): Promise<ApiResult<FeeReduceInspectResult>> {

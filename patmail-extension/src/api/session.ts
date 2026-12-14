@@ -80,7 +80,7 @@ export class SessionService {
     const current = ++this.generation
     // 已经登录时，后台复查不能把状态改成“检测中”，否则并行的模板请求会当成未登录。
     if (this.status !== 'authenticated') this.status = 'checking'
-    const response = await this.transport.post('session', new URLSearchParams({
+    const response = await this.transport.postImmediately('session', new URLSearchParams({
       Call: 'GetUserModel', log_pagename: ''
     }), signal)
     if (current !== this.generation || signal?.aborted) {

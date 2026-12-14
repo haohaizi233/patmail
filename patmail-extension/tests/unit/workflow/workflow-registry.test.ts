@@ -8,7 +8,9 @@ describe('Workflow Center registry', () => {
   const search = buildWorkflowSearch(registry)
   it('registers every built-in entry and groups official transfers', () => {
     const ids = registry.workflows.map(workflow => workflow.metadata.id)
-    expect(ids).toHaveLength(14)
+    expect(ids).toHaveLength(16)
+    expect(registry.byCategory('official-sync').map(workflow => workflow.metadata.id)).toContain('lawArticleRemarks')
+    expect(registry.byCategory('data-analytics').map(workflow => workflow.metadata.id)).toContain('agentQuota')
     expect(new Set(ids).size).toBe(ids.length)
     expect(registry.byCategory('official-transfer').map(workflow => workflow.metadata.id))
       .toEqual(['cmbTransfer', 'qihu360Transfer'])

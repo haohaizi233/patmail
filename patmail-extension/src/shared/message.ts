@@ -11,8 +11,9 @@ import type { CustomerQueryProfile } from '../customer/types'
 import type { MailRuleBundle } from '../mail/types'
 import { isQueryGuid, isQueryTemplate } from '../query/query-validator'
 import type { QueryTemplate } from '../query/query-types'
+import { isLawDigest, isLawRemarkRow, isLawRemarkTarget, isLawVolume, type LawRemarkRow, type LawRemarkWrite } from './law-remarks'
 import { isEasyConnection, type EasyConnectionContext, type EasyTabCandidate, type ExpectedAccountScope } from './connection'
-import { isCaseContactResult, isDictionaryResult, isFeeReduceInspectApiResult, isFeeReduceInspectPayload, isFeeReduceReviewersApiResult, isFeeReduceSubmitApiResult, isFeeReduceSubmitPayload, isFeeSearchApiResult, isFeeSearchQuery, isFileSearchApiResult, isFileSearchQuery, isFilingFlowApiResult, isFilingSearchApiResult, isFilingSearchQuery, isFilingUserApiResult, isFileTempNamesResult, isHistoryDeleteResult, isHistoryDetailResult, isHistoryListResult, isHistorySaveResult, isLimitMonitorApiResult, isLimitMonitorQuery, isMailProcessApiResult, isMailProcessQuery, isNoticeActionRequest, isNoticeExcelUploadRequest, isNoticeExportRequest, isNoticeSearchApiResult, isNoticeSearchRequest, isPatentSearchApiResult, isPatentSearchQuery, isSessionResult, isVolumeList, isWriteNoticeAction } from '../api/message-guards'
+import { isApiResult, isCaseContactResult, isDictionaryResult, isFeeReduceInspectApiResult, isFeeReduceInspectPayload, isFeeReduceReviewersApiResult, isFeeReduceSubmitApiResult, isFeeReduceSubmitPayload, isFeeSearchApiResult, isFeeSearchQuery, isFileSearchApiResult, isFileSearchQuery, isFilingFlowApiResult, isFilingSearchApiResult, isFilingSearchQuery, isFilingUserApiResult, isFileTempNamesResult, isHistoryDeleteResult, isHistoryDetailResult, isHistoryListResult, isHistorySaveResult, isLimitMonitorApiResult, isLimitMonitorQuery, isMailProcessApiResult, isMailProcessQuery, isNoticeActionRequest, isNoticeExcelUploadRequest, isNoticeExportRequest, isNoticeSearchApiResult, isNoticeSearchRequest, isPatentSearchApiResult, isPatentSearchQuery, isSessionResult, isVolumeList, isWriteNoticeAction } from '../api/message-guards'
 import type {
   FeeReduceInspectResult,
   FeeReduceReviewersResult,
@@ -124,6 +125,11 @@ export const MessageType = {
   ExportNoticeResult: 'EXPORT_NOTICE_RESULT',
   UploadNoticeExcel: 'UPLOAD_NOTICE_EXCEL',
   UploadNoticeExcelResult: 'UPLOAD_NOTICE_EXCEL_RESULT',
+  ReadLawRemark: 'READ_LAW_REMARK',
+  ReadLawRemarkResult: 'READ_LAW_REMARK_RESULT',
+  WriteLawRemark: 'WRITE_LAW_REMARK',
+  ExecuteLawRemark: 'EXECUTE_LAW_REMARK',
+  WriteLawRemarkResult: 'WRITE_LAW_REMARK_RESULT',
   InspectFeeReduceCases: 'INSPECT_FEE_REDUCE_CASES',
   InspectFeeReduceCasesResult: 'INSPECT_FEE_REDUCE_CASES_RESULT',
   ReadFeeReduceReviewers: 'READ_FEE_REDUCE_REVIEWERS',
@@ -269,7 +275,7 @@ export type ContentRequest =
   | Response<'FEE_EXPORT_CONFIG', FeeExportConfigRequest>
   | Response<'EXPORT_FEE', FeeExportRequest>
   | Response<'READ_PATENT_EXPORT_QUEUE', Record<string, never>>
-  | Response<'DOWNLOAD_PATENT_EXPORT', { fileGuid: string }>
+  | Response<'DOWNLOAD_PATENT_EXPORT', { fileGuid: string; delivery?: 'browser' | 'inline' }>
   | Response<'SEARCH_PATENT', { query: PatentSearchQuery; timeoutMs?: number; batch?: true }>
   | Request<'LOAD_PATENT_INIT'>
   | Response<'LOAD_PATENT_CTRL_PROC', { countryIds: string; procType?: string }>
@@ -278,6 +284,9 @@ export type ContentRequest =
   | (Response<'NOTICE_ACTION', NoticeActionRequest> & { pctRun?: PctNoticeWriteTag })
   | Response<'EXPORT_NOTICE', NoticeExportRequest>
   | Response<'UPLOAD_NOTICE_EXCEL', NoticeExcelUploadRequest>
+  | Response<'READ_LAW_REMARK', { volume: string; expectedScope: ExpectedAccountScope }>
+  | Response<'WRITE_LAW_REMARK', LawRemarkWrite>
+  | Response<'EXECUTE_LAW_REMARK', LawRemarkWrite & { verifyReceipt?: string }>
   | Response<'INSPECT_FEE_REDUCE_CASES', { caseVolumes: string[]; expectedScope?: ExpectedAccountScope }>
   | Request<'READ_FEE_REDUCE_REVIEWERS'>
   | Response<'SUBMIT_FEE_REDUCE_FILING', FeeReduceSubmitRequest>
@@ -551,6 +560,8 @@ export type ContentResponse =
   | Response<'NOTICE_ACTION_RESULT', ApiResult<NoticeActionResult>>
   | Response<'EXPORT_NOTICE_RESULT', ApiResult<NoticeExportResult>>
   | Response<'UPLOAD_NOTICE_EXCEL_RESULT', ApiResult<NoticeExcelUploadResult>>
+  | Response<'READ_LAW_REMARK_RESULT', ApiResult<LawRemarkRow>>
+  | Response<'WRITE_LAW_REMARK_RESULT', ApiResult<LawRemarkRow>>
   | Response<'INSPECT_FEE_REDUCE_CASES_RESULT', ApiResult<FeeReduceInspectResult>>
   | Response<'READ_FEE_REDUCE_REVIEWERS_RESULT', ApiResult<FeeReduceReviewersResult>>
   | Response<'SUBMIT_FEE_REDUCE_FILING_RESULT', ApiResult<FeeReduceSubmitResult>>
@@ -1129,6 +1140,14 @@ export function isMessage(value: unknown): value is AppMessage {
       return isNoticeExportRequest(value.payload)
     case MessageType.UploadNoticeExcel:
       return isNoticeExcelUploadRequest(value.payload)
+    case MessageType.ReadLawRemark:
+      return isRecord(value.payload) && isLawVolume(value.payload.volume) && isExpectedScope(value.payload.expectedScope)
+    case MessageType.WriteLawRemark:
+    case MessageType.ExecuteLawRemark:
+      return isRecord(value.payload) && isLawVolume(value.payload.volume) && isExpectedScope(value.payload.expectedScope) &&
+        (value.payload.verifyOnly === undefined || typeof value.payload.verifyOnly === 'boolean') &&
+        (value.payload.verifyReceipt === undefined || (value.type === MessageType.ExecuteLawRemark && isLawDigest(value.payload.verifyReceipt))) &&
+        isLawRemarkTarget(value.payload)
     case MessageType.InspectFeeReduceCases:
       return isFeeReduceInspectPayload(value.payload) &&
         (!('expectedScope' in value.payload) || isExpectedScope(value.payload.expectedScope))
@@ -1155,8 +1174,12 @@ export function isMessage(value: unknown): value is AppMessage {
     }
     case MessageType.ReadPatentExportQueue:
       return isRecord(value.payload) && Object.keys(value.payload).length === 0
-    case MessageType.DownloadPatentExport:
-      return isRecord(value.payload) && Object.keys(value.payload).length === 1 && isPatentExportFileGuid(value.payload.fileGuid)
+    case MessageType.DownloadPatentExport: {
+      const p = value.payload
+      if (!isRecord(p) || !isPatentExportFileGuid(p.fileGuid)) return false
+      if (p.delivery !== undefined && p.delivery !== 'browser' && p.delivery !== 'inline') return false
+      return Object.keys(p).every(k => k === 'fileGuid' || k === 'delivery')
+    }
     case MessageType.ExportFee: {
       const p = value.payload
       if (!isRecord(p)) return false
@@ -1165,7 +1188,8 @@ export function isMessage(value: unknown): value is AppMessage {
       if (p.mode === 'patent' ? !isPatentSearchQuery(p.query) || p.feeIds !== undefined : p.query !== undefined && !isFeeSearchQuery(p.query)) return false
       if (p.feeIds !== undefined && (!Array.isArray(p.feeIds) || p.feeIds.length > 5000 || !p.feeIds.every(id => typeof id === 'string'))) return false
       if (p.timeoutMs !== undefined && fileSearchTimeoutMs(p.timeoutMs) !== p.timeoutMs) return false
-      return Object.keys(p).every(k => k === 'mode' || k === 'query' || k === 'feeIds' || k === 'columns' || k === 'timeoutMs')
+      if (p.delivery !== undefined && p.delivery !== 'browser' && p.delivery !== 'inline') return false
+      return Object.keys(p).every(k => k === 'mode' || k === 'query' || k === 'feeIds' || k === 'columns' || k === 'timeoutMs' || k === 'delivery')
     }
     case MessageType.SearchFiling: {
       if (!isRecord(value.payload) || !isFilingSearchQuery(value.payload.query)) return false
@@ -1315,6 +1339,9 @@ export function isMessage(value: unknown): value is AppMessage {
     case MessageType.ExportNoticeResult:
     case MessageType.UploadNoticeExcelResult:
       return isRecord(value.payload)
+    case MessageType.ReadLawRemarkResult:
+    case MessageType.WriteLawRemarkResult:
+      return isApiResult(value.payload, isLawRemarkRow)
     case MessageType.InspectFeeReduceCasesResult:
       return isFeeReduceInspectApiResult(value.payload)
     case MessageType.ReadFeeReduceReviewersResult:
@@ -1462,6 +1489,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
     value.type === MessageType.CancelLimitMonitor ||
     value.type === MessageType.SearchLimitMonitor || value.type === MessageType.SearchFiling || value.type === MessageType.SearchFee || value.type === MessageType.SearchFeeAmount || value.type === MessageType.LoadFeeInit || value.type === MessageType.SearchFeeCustomers || value.type === MessageType.LoadFeeApplicants || value.type === MessageType.FeeExportConfig || value.type === MessageType.ExportFee ||
     value.type === MessageType.SearchPatent || value.type === MessageType.LoadPatentInit || value.type === MessageType.LoadPatentCtrlProc ||
+    value.type === MessageType.ReadLawRemark || value.type === MessageType.WriteLawRemark || value.type === MessageType.ExecuteLawRemark ||
     value.type === MessageType.LoadNoticeInit || value.type === MessageType.SearchNotice || value.type === MessageType.NoticeAction || value.type === MessageType.ExportNotice || value.type === MessageType.UploadNoticeExcel || value.type === MessageType.InspectFeeReduceCases || value.type === MessageType.ReadFeeReduceReviewers || value.type === MessageType.SubmitFeeReduceFiling || value.type === MessageType.ListMailProcesses ||
     value.type === MessageType.ExecuteFeeReduceFiling || value.type === MessageType.SubmitLimitMail ||
     value.type === MessageType.SubmitFileManage ||
@@ -1498,13 +1526,14 @@ export function isContentRequest(value: unknown): value is ContentRequest {
   )
 }
 
-const PAGE_FORWARD = new Set(['CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS'])
-const WRITE_FORWARD = new Set(['CREATE_EASY_MAIL', 'SAVE_EASY_MAIL', 'SAVE_HISTORY_QUERY', 'DELETE_HISTORY_QUERY', 'SAVE_FILE_TEMP_NAME', 'DELETE_FILE_TEMP_NAME', 'SUBMIT_LIMIT_MAIL', 'SUBMIT_FILE_MANAGE', 'UPLOAD_NOTICE_EXCEL', 'SUBMIT_FEE_REDUCE_FILING'])
+const PAGE_FORWARD = new Set(['READ_LAW_REMARK', 'CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS'])
+const WRITE_FORWARD = new Set(['WRITE_LAW_REMARK', 'CREATE_EASY_MAIL', 'SAVE_EASY_MAIL', 'SAVE_HISTORY_QUERY', 'DELETE_HISTORY_QUERY', 'SAVE_FILE_TEMP_NAME', 'DELETE_FILE_TEMP_NAME', 'SUBMIT_LIMIT_MAIL', 'SUBMIT_FILE_MANAGE', 'UPLOAD_NOTICE_EXCEL', 'SUBMIT_FEE_REDUCE_FILING'])
 
 /** 不允许转发时给出原因。写开关关掉时，创建、保存和查询模板写回都停在这里。 */
 export function workspaceForwardBlock(value: unknown): string {
   if (!isContentRequest(value)) return '完整页面不能转发这个请求。'
   if (value.type === MessageType.ReadPatentExportQueue || value.type === MessageType.DownloadPatentExport) return ''
+  if (value.type === MessageType.WriteLawRemark && value.payload.verifyOnly) return ''
   if (PAGE_FORWARD.has(value.type)) return ''
   if (value.type === MessageType.NoticeAction) {
     return isWriteNoticeAction(value.payload) && !isWriteSwitchOpen() ? '写开关已关闭。' : ''

@@ -25,7 +25,7 @@ export type WorkflowOceanTone =
 
 export type WorkflowOceanMode = 'sea' | 'ocean' | 'workbench'
 
-export type WorkflowToolTarget = 'hague' | 'jihua' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer' | 'mideaOaFeedback'
+export type WorkflowToolTarget = 'hague' | 'jihua' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota'
 
 export interface WorkflowOceanCardView {
   id: string

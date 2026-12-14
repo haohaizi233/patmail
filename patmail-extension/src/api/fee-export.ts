@@ -48,6 +48,7 @@ export interface FeeExportConfigResponse {
 export type FeeExportRequest = {
   columns: Array<{ value: string; text: string }>
   timeoutMs?: number
+  delivery?: 'browser' | 'inline'
 } & ({ mode: FeeExportMode; query?: FeeSearchQuery; feeIds?: string[] }
   | { mode: 'patent'; query: PatentSearchQuery })
 
@@ -68,6 +69,9 @@ export interface FeeExportResponse {
   fileGuid?: string
   fileSize?: number | null
   downloadId?: number
+  fileBase64?: string
+  fileName?: string
+  mimeType?: string
   message: string
 }
 

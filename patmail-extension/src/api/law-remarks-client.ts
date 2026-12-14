@@ -1,0 +1,152 @@
+import { isRecord } from './response-guards'
+import type { EasyOperation, EasyTransport } from './transport'
+import { apiError, type ApiResult } from './types'
+import { isLawId, type LawRemarkRow, type LawRemarkWrite } from '../shared/law-remarks'
+import { isWriteSwitchOpen } from '../settings/write-switch'
+import { appendMissingLaws, normalizeLawRemark } from '../workflow/law-remarks'
+import { sha256Hex as lawRemarkDigest } from '../automation/sha256'
+import { PATENT_CASE_TYPE_ID } from './notice-params'
+
+const casePage = 'CaseManage.aspx'
+const processPage = 'CaseProcInfo.aspx'
+const xmlField = (key: string, value = '') => `&lt;${key}&gt;${value}&lt;/${key}&gt;`
+const str = (value: unknown): string => typeof value === 'string' ? value : ''
+const equalId = (left: unknown, right: string) => str(left).toLowerCase() === right.toLowerCase()
+
+export class LawRemarksClient {
+  constructor(private readonly transport: Pick<EasyTransport, 'postImmediately'>) {}
+
+  private async read(operation: EasyOperation, fields: Record<string, string>): Promise<Record<string, unknown>> {
+    const result = await this.transport.postImmediately(operation, new URLSearchParams(fields))
+    if (!result.ok) throw new Error(result.error.message)
+    const raw = result.data
+    if (!isRecord(raw) || !isRecord(raw.ClientInfo) || raw.ClientInfo.IsLogin !== true || raw.ClientInfo.Status !== true) {
+      throw new Error(isRecord(raw) && isRecord(raw.ClientInfo)
+        ? str(raw.ClientInfo.Message) || 'EASY 会话或查询状态无效。'
+        : 'EASY 查询回执格式无效。')
+    }
+    return raw
+  }
+
+  private async readProcess(procId: string, caseId: string): Promise<{ note: string; marketOrder: string; reviewed: boolean }> {
+    const raw = await this.read('patentCaseData', {
+      Call: 'GetPatentData', KeyColumn: 'proc_id',
+      Element: xmlField('p_proc_info', xmlField('proc_id', procId) +
+        xmlField('case_id') + xmlField('proc_note') + xmlField('market_order_no') + xmlField('is_review')),
+      log_pagename: processPage
+    })
+    const row: unknown = Array.isArray(raw.p_proc_info) && raw.p_proc_info.length === 1 ? raw.p_proc_info[0] : null
+    if (!isRecord(row) || !equalId(row.proc_id, procId) || !equalId(row.case_id, caseId) ||
+        (row.proc_note !== null && typeof row.proc_note !== 'string')) {
+      throw new Error('无法确认事项归属或原有备注，已停止此文号。')
+    }
+    return {
+      note: normalizeLawRemark(str(row.proc_note)), marketOrder: str(row.market_order_no).trim(),
+      reviewed: row.is_review === '1' || row.is_review === 1 || row.is_review === true
+    }
+  }
+
+  async preview(volume: string): Promise<LawRemarkRow> {
+    const cases = await this.read('icSearch', {
+      Call: 'ICSearchList', case_type_id: PATENT_CASE_TYPE_ID, colsel: '', is_top_volume_search: '1',
+      PageIndex: '1', PageSize: '100', log_pagename: casePage,
+      Element: xmlField('case_type', PATENT_CASE_TYPE_ID) + xmlField('case_volume', volume) +
+        xmlField('case_volume_customer', volume)
+    })
+    if (cases.TableRows !== null && !Array.isArray(cases.TableRows)) throw new Error('案件查询缺少结果列表。')
+    const rows = Array.isArray(cases.TableRows) ? cases.TableRows : []
+    const count = Number(cases.TableRowsCount)
+    const matches = rows.filter(isRecord).filter(row => equalId(str(row.case_volume).trim(), volume))
+    if (matches.length > 1 || count > rows.length || rows.length >= 100) {
+      return { volume, status: 'ambiguous', message: '匹配多条或列表未读全，无法唯一确认案件。' }
+    }
+    if (!matches.length) return { volume, status: 'not-found', message: '未找到精确匹配的我方文号。' }
+    if (['结案', '已结案'].includes(str(matches[0].case_status).trim())) {
+      return { volume, status: 'unsupported', message: '案件已结案，请在 EASY 查看事项。' }
+    }
+    const caseId = matches[0].case_id
+    if (!isLawId(caseId)) throw new Error('案件 ID 无效。')
+
+    const proc = await this.read('getProcList', {
+      Call: 'GetProcList', case_id: caseId, Recent: 'true', tag: 'true', nofinish: '', proc_stage_pat: '',
+      ctrlproc_class: '', search_no_key_fd: '', create_date_start: '', create_date_end: '',
+      _PK: 'proc_id', pageIndex: '1', pageSize: '200', log_pagename: casePage
+    })
+    if (proc.TableRows !== null && !Array.isArray(proc.TableRows)) throw new Error('处理事项查询缺少结果列表。')
+    const processes = Array.isArray(proc.TableRows) ? proc.TableRows : []
+    if (processes.length >= 200 || Number(proc.TableRowsCount) > processes.length) throw new Error('事项列表未读全。')
+    if (!processes.length) return { volume, status: 'no-process', message: '该案件没有处理事项。' }
+
+    // 原站 Sheet.AutoRowNum 以返回顺序从 1 编号，原工作流取最大序号。
+    const last: unknown = processes.at(-1)
+    if (!isRecord(last) || !isLawId(last.proc_id) || !equalId(last.case_id, caseId)) throw new Error('末项的案件绑定无效。')
+    const procId = last.proc_id
+    const process = str(last.ctrl_proc)
+    const notice = await this.read('lawLoadNotice', { Call: 'LoadNoticeInfo', proc_id: procId, log_pagename: processPage })
+    if (notice.HeBoList !== null && !Array.isArray(notice.HeBoList)) throw new Error('来文响应缺少引用法条列表。')
+    const laws = (Array.isArray(notice.HeBoList) ? notice.HeBoList : []).filter(isRecord).map(row => str(row.reject_law))
+    if (!appendMissingLaws('', laws)) {
+      return { volume, process, status: 'no-laws', message: '末项关联的来文没有引用法条。' }
+    }
+    const { note: original, marketOrder, reviewed } = await this.readProcess(procId, caseId)
+    const proposed = appendMissingLaws(original, laws)
+    const row = { volume, process, original, proposed }
+    if (proposed === original) return { ...row, status: 'already-present', message: '引用法条已全部存在。' }
+    if (reviewed || marketOrder || proposed.includes('\\') || proposed.length > 16_000) {
+      return { ...row, status: 'unsupported', message: '事项已审核、关联市场订单或备注格式受限，请在 EASY 核对。' }
+    }
+    const snapshot = lawRemarkDigest(original)
+    const receipt = lawRemarkDigest(proposed)
+    return { ...row, target: { caseId, procId, snapshot, receipt }, status: 'ready', message: '待写入引用法条。' }
+  }
+
+  async write(input: LawRemarkWrite, canWrite: () => Promise<boolean>, verifyReceipt?: string): Promise<ApiResult<LawRemarkRow>> {
+    const result = (status: LawRemarkRow['status'], message: string): ApiResult<LawRemarkRow> =>
+      ({ ok: true, data: { volume: input.volume, status, message } })
+    const verify = async (receipt: string): Promise<boolean> => {
+      const { note } = await this.readProcess(input.procId, input.caseId)
+      return lawRemarkDigest(note) === receipt
+    }
+    if (verifyReceipt) {
+      try {
+        if (await verify(verifyReceipt)) return result('verified', '已从 EASY 核实上次写入。')
+      } catch { /* 原站暂时不可用时保留 WAL */ }
+      return result('pending', '上次写入仍待核验，稍后可以再次回读。')
+    }
+
+    const version = await this.read('lawOldUpdateTime', { Call: 'GetOldUpdateTime', proc_id: input.procId, log_pagename: processPage })
+    const oldUpdateTime = str(version.oldUpdateTime)
+    if (!oldUpdateTime.trim()) return result('unsupported', '原站未提供事项更新时间。')
+    const fresh = await this.preview(input.volume)
+    if (fresh.status !== 'ready' || !fresh.target || !equalId(fresh.target.procId, input.procId) ||
+        !equalId(fresh.target.caseId, input.caseId) || fresh.target.snapshot !== input.snapshot ||
+        fresh.target.receipt !== input.receipt || fresh.proposed === undefined) {
+      if (await verify(input.receipt)) return result('verified', 'EASY 备注已包含本次写入结果。')
+      return result('stale', '案件事项、引用法条或原备注已变化，请重新预检。')
+    }
+    if (!(await canWrite())) return apiError('BUSINESS_ERROR', '写入前 EASY 会话或写开关已变化。')
+    const current = await this.read('lawIsNewInfo', {
+      Call: 'IsNewInfo', proc_id: input.procId, old_update_time: oldUpdateTime, log_pagename: processPage
+    })
+    if (!isRecord(current.ClientInfo) || current.ClientInfo.Result !== true) return result('stale', '事项在预检期间发生变化，请重新预检。')
+    if (!isWriteSwitchOpen()) return apiError('BUSINESS_ERROR', '写开关已关闭。')
+
+    // EASY 先解码 Element 外层，再解析 XML。仅提交目标字段，复用原页面转义。
+    const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&/g, '&amp;')
+    const body = new URLSearchParams({
+      Call: 'SaveProcInfo', KeyColumn: 'proc_id', is_new: '0', is_notice: '', ctrl_notice: '', order_info: '',
+      log_pagename: processPage,
+      Element: xmlField('p_proc_info', xmlField('proc_id', input.procId) + xmlField('proc_note', escape(fresh.proposed)))
+    })
+    let acknowledged = false
+    try {
+      const saved = await this.transport.postImmediately('lawSaveProcInfo', body)
+      acknowledged = saved.ok && isRecord(saved.data) && isRecord(saved.data.ClientInfo) &&
+        saved.data.ClientInfo.IsLogin === true && saved.data.ClientInfo.Status === true && saved.data.ClientInfo.Result === true
+    } catch { /* 写回执丢失后只回读 */ }
+    try {
+      if (await verify(input.receipt)) return result(acknowledged ? 'saved' : 'verified', '已回读确认 EASY 的事项备注。')
+    } catch { /* 保留待核验记录 */ }
+    return result('pending', '写入结果尚未确认，请稍后核验。')
+  }
+}

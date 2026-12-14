@@ -67,6 +67,8 @@ export const RESERVED_TOOL_IDS = new Set([
   'geelyProposal',
   'cmbTransfer',
   'qihu360Transfer',
+  'lawArticleRemarks',
+  'agentQuota',
 ])
 
 const PCT_SKILLS: Array<[string, string]> = [

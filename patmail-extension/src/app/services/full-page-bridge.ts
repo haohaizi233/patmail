@@ -10,6 +10,7 @@ function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number 
       (message.payload.action === 'deleteDownloadOa' || message.payload.action === 'downloadTzsList')) {
     return PCT_NOTICE_WRITE_TIMEOUT_MS
   }
+  if (message.type === MessageType.ReadLawRemark || message.type === MessageType.WriteLawRemark) return 300_000
   const lookupFlow = message.type === MessageType.LookupIcFlow
   const contactExport = message.type === MessageType.ExportCaseContacts
   // 提交一封信要串完建单、联系人、保存和提交流程，并成几件的信更长。原站高峰期 30 秒不够，放宽到 3 分钟。
@@ -25,7 +26,7 @@ function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number 
     || message.type === MessageType.ReadCustomerDirectory
     || message.type === MessageType.ReadMailContacts
     || message.type === MessageType.DiagnoseExistingMail
-    || message.type === MessageType.LoadDictionary || message.type === MessageType.LoadFeeInit || message.type === MessageType.LoadPatentInit || message.type === MessageType.LoadPatentCtrlProc || message.type === MessageType.LoadNoticeInit || message.type === MessageType.ScanFileSearchForm || message.type === MessageType.ScanFilingForm || message.type === MessageType.InspectFeeReduceCases || message.type === MessageType.ReadFeeReduceReviewers
+    || message.type === MessageType.LoadDictionary || message.type === MessageType.LoadFeeInit || message.type === MessageType.LoadPatentInit || message.type === MessageType.LoadPatentCtrlProc || message.type === MessageType.DownloadPatentExport || message.type === MessageType.LoadNoticeInit || message.type === MessageType.ScanFileSearchForm || message.type === MessageType.ScanFilingForm || message.type === MessageType.InspectFeeReduceCases || message.type === MessageType.ReadFeeReduceReviewers
   const noticeLongTask = message.type === MessageType.NoticeAction || message.type === MessageType.UploadNoticeExcel || message.type === MessageType.SubmitFeeReduceFiling ? 120_000 : 0
   const searchWait = message.type === MessageType.SearchFiles || message.type === MessageType.SearchLimitMonitor || message.type === MessageType.SearchFiling || message.type === MessageType.SearchFee || message.type === MessageType.SearchFeeAmount || message.type === MessageType.SearchPatent || message.type === MessageType.ExportFee || message.type === MessageType.SearchNotice || message.type === MessageType.ExportNotice
     ? fileSearchTimeoutMs(message.payload.timeoutMs) + 15_000 : 0

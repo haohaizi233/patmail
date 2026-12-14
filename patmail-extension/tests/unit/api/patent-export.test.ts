@@ -42,6 +42,7 @@ describe('patent list export', () => {
     expect(await runtime.resolvePatentExportDownload(unrelated)).toMatchObject({ ok: false })
     expect(isWorkspaceForwardRequest({ type: MessageType.ReadPatentExportQueue, payload: {} })).toBe(true)
     expect(isWorkspaceForwardRequest({ type: MessageType.DownloadPatentExport, payload: { fileGuid: ready } })).toBe(true)
+    expect(isWorkspaceForwardRequest({ type: MessageType.DownloadPatentExport, payload: { fileGuid: ready, delivery: 'inline' } })).toBe(true)
   })
 
   it('keeps the live group order and adds process columns only in process mode', () => {

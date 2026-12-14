@@ -199,10 +199,11 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary)
 }
 
-/** 仅用于工作流内联解析：同源拉取 FileHandler.ashx 导出的 Excel 字节并转 base64，不触发浏览器下载。 */
+/** 仅用于工作流内联解析：同源拉取 FileHandler.ashx / FileHandlerNew.ashx 导出的 Excel 字节并转 base64，不触发浏览器下载。 */
 async function fetchExportedExcelInline(
-  exported: Awaited<ReturnType<EasyRuntime['exportNoticeExcel']>>
-): Promise<Extract<ContentResponse, { type: 'EXPORT_NOTICE_RESULT' }>['payload']> {
+  exported: Awaited<ReturnType<EasyRuntime['exportFees']>>,
+  fallbackName = 'notice-replay-export.xls'
+): Promise<Extract<ContentResponse, { type: 'EXPORT_FEE_RESULT' }>['payload']> {
   if (!exported.ok) return exported
   if (exported.data.async || !exported.data.downloadUrl) {
     return {
@@ -210,6 +211,7 @@ async function fetchExportedExcelInline(
       data: {
         status: 'server_queued',
         async: exported.data.async,
+        ...(exported.data.fileGuid ? { fileGuid: exported.data.fileGuid } : {}),
         message: exported.data.message
       }
     }
@@ -226,7 +228,7 @@ async function fetchExportedExcelInline(
     if (buffer.byteLength === 0) {
       return apiError('BUSINESS_ERROR', 'EASY 清单取件返回了空文件（0 字节）。')
     }
-    const fileName = parseContentDispositionFileName(resp.headers.get('content-disposition')) || 'notice-replay-export.xls'
+    const fileName = parseContentDispositionFileName(resp.headers.get('content-disposition')) || fallbackName
     const mimeType = resp.headers.get('content-type') ?? ''
     return {
       ok: true,
@@ -428,16 +430,22 @@ const bridge: MessageBridge = {
         const exported = await easyRuntime.exportFees(message.payload)
         return {
           type: MessageType.ExportFeeResult,
-          payload: await deliverExportedExcel(exported, patent ? '专利' : '费用')
+          payload: message.payload.delivery === 'inline'
+            ? await fetchExportedExcelInline(exported, patent ? '案件清单.xlsx' : '费用清单.xlsx')
+            : await deliverExportedExcel(exported, patent ? '专利' : '费用')
         }
       }
       case MessageType.ReadPatentExportQueue:
         return { type: MessageType.ReadPatentExportQueueResult, payload: await easyRuntime.readPatentExportQueue() }
-      case MessageType.DownloadPatentExport:
+      case MessageType.DownloadPatentExport: {
+        const resolved = await easyRuntime.resolvePatentExportDownload(message.payload.fileGuid)
         return {
           type: MessageType.ExportFeeResult,
-          payload: await deliverExportedExcel(await easyRuntime.resolvePatentExportDownload(message.payload.fileGuid), '专利', true)
+          payload: message.payload.delivery === 'inline'
+            ? await fetchExportedExcelInline(resolved, '案件清单.xlsx')
+            : await deliverExportedExcel(resolved, '专利', true)
         }
+      }
       case MessageType.LoadNoticeInit:
         return {
           type: MessageType.LoadNoticeInitResult,
@@ -487,6 +495,19 @@ const bridge: MessageBridge = {
         return {
           type: MessageType.UploadNoticeExcelResult,
           payload: await easyRuntime.uploadNoticeExcel(message.payload)
+        }
+      case MessageType.ReadLawRemark:
+        return { type: MessageType.ReadLawRemarkResult, payload: await easyRuntime.readLawRemark(message.payload.volume) }
+      case MessageType.WriteLawRemark:
+        return {
+          type: MessageType.WriteLawRemarkResult,
+          payload: apiError('INVALID_QUERY', '请通过工作台的 WAL 写入事项备注。')
+        }
+      case MessageType.ExecuteLawRemark:
+        return {
+          type: MessageType.WriteLawRemarkResult,
+          payload: await easyRuntime.writeLawRemark(message.payload, message.payload.verifyReceipt ??
+            (message.payload.verifyOnly ? message.payload.receipt : undefined))
         }
       case MessageType.InspectFeeReduceCases:
         return {

@@ -21,6 +21,8 @@ type WorkflowScreen =
   | 'cmbTransfer'
   | 'qihu360Transfer'
   | 'mideaOaFeedback'
+  | 'lawArticleRemarks'
+  | 'agentQuota'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -211,6 +213,38 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '跨站协同',
     icon: 'file-folder',
     tone: 'sky',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'lawArticleRemarks',
+    kind: 'tool',
+    toolTarget: 'lawArticleRemarks',
+    cardClass: 'law-article-remarks-workflow-card',
+    title: '引用法条自动备注',
+    summary: '按我方文号预检处理事项来文，把缺少的引用法条写入 EASY 备注。',
+    meta: 'Excel 导入 · 批量预检 · EASY 回读',
+    badge: '事项备注',
+    icon: 'file-folder',
+    tone: 'rose',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'agentQuota',
+    kind: 'tool',
+    toolTarget: 'agentQuota',
+    cardClass: 'agent-quota-workflow-card',
+    title: '代理人数据统计',
+    summary: '复用已登录 EASY 会话纯接口拉取中国专利新申请与客户自撰案件，计算各代理人月度累计剩余与年度余额。',
+    meta: '双站直连 · 月度结转 · Excel/CSV 导出',
+    badge: '数据统计',
+    icon: 'filing-export',
+    tone: 'glacier',
     canUse: true,
     canGuide: true,
     canCopy: false,

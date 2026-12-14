@@ -35,6 +35,7 @@ export type EasyOperation =
   | 'noticeGetTzsList' | 'noticeProcessTzsList' | 'noticeGetCpcCertList' | 'noticeDownloadAnalyseCert'
   | 'noticeUploadExcel' | 'noticeUploadCpcChunk' | 'noticeUploadCpcNew' | 'noticeUploadCpcNewGf'
   | 'noticePublishConfig' | 'noticeUploadProcessDetail'
+  | 'lawLoadNotice' | 'lawOldUpdateTime' | 'lawIsNewInfo' | 'lawSaveProcInfo'
   | 'getProcList' | 'getProcInfo' | 'checkCtrlProc' | 'verificateFiling'
   | 'getCpcBusinessType' | 'insertNewFiling' | 'saveCpcType' | 'saveFilingType' | 'saveFeeReduceRspInfo'
   | 'checkFilingResult' | 'checkSplitPdf' | 'checkFirstInventor' | 'convertSubmit' | 'getConvertStatus' | 'getConvertedFile'
@@ -197,6 +198,10 @@ const ROUTES: Record<EasyOperation, { path: string; call: string }> = {
   noticeUploadCpcNewGf: { path: '/AjaxServers/UploadFile.ashx', call: 'UploadCPCFileNewGF' },
   noticePublishConfig: { path: '/AjaxServers/BaseInfo.ashx', call: 'GetPublishConfig' },
   noticeUploadProcessDetail: { path: '/AjaxServers/UploadFile.ashx', call: 'GetUploadProcessDetailList' },
+  lawLoadNotice: { path: '/AjaxServers/CaseInfo.ashx', call: 'LoadNoticeInfo' },
+  lawOldUpdateTime: { path: '/AjaxServers/PatentAction.ashx', call: 'GetOldUpdateTime' },
+  lawIsNewInfo: { path: '/AjaxServers/PatentAction.ashx', call: 'IsNewInfo' },
+  lawSaveProcInfo: { path: '/AjaxServers/PatentAction.ashx', call: 'SaveProcInfo' },
   getProcList: { path: '/AjaxServers/CaseInfo.ashx', call: 'GetProcList' },
   getProcInfo: { path: '/AjaxServers/CaseInfo.ashx', call: 'GetProcInfo' },
   checkCtrlProc: { path: '/AjaxServers/CaseInfo.ashx', call: 'CheckCtrlProc' },
@@ -268,7 +273,7 @@ const NON_RETRYABLE_OPERATIONS = new Set<EasyOperation>([
   'noticeRecoveryStatusAnalyse', 'noticeUpdateHandExcel', 'noticeDeleteOaByFids',
   'noticeGetTzsList', 'noticeProcessTzsList', 'noticeGetCpcCertList', 'noticeDownloadAnalyseCert',
   'noticeUploadExcel', 'noticeUploadCpcChunk', 'noticeUploadCpcNew', 'noticeUploadCpcNewGf',
-  'insertNewFiling', 'saveCpcType', 'saveFilingType', 'saveFeeReduceRspInfo', 'convertSubmit', 'filingSubmit'
+  'lawSaveProcInfo', 'insertNewFiling', 'saveCpcType', 'saveFilingType', 'saveFeeReduceRspInfo', 'convertSubmit', 'filingSubmit'
 ])
 
 const SEARCH_TIMEOUT_OPERATIONS = new Set<EasyOperation>([
@@ -299,12 +304,21 @@ export class EasyTransport {
 
   /** 只读请求遇到网关 502/503 时再试。写请求不重试，避免一次 502 后面又创建出第二封；打包下载也不重试，免得在原站留两份临时包。 */
   async post(operation: EasyOperation, params: URLSearchParams, signal?: AbortSignal, timeoutMs?: number, onBytes?: (received: number) => void, networkPool?: PermitPool): Promise<ApiResult<unknown>> {
+    return this.postWithRetry('backoff', operation, params, signal, timeoutMs, onBytes, networkPool)
+  }
+
+  postImmediately(operation: EasyOperation, params: URLSearchParams, signal?: AbortSignal): Promise<ApiResult<unknown>> {
+    return this.postWithRetry('immediate', operation, params, signal)
+  }
+
+  private async postWithRetry(retry: 'backoff' | 'immediate', operation: EasyOperation, params: URLSearchParams, signal?: AbortSignal, timeoutMs?: number, onBytes?: (received: number) => void, networkPool?: PermitPool): Promise<ApiResult<unknown>> {
     const retryable = !NON_RETRYABLE_OPERATIONS.has(operation)
     let result = await this.postOnce(operation, params, signal, timeoutMs, onBytes, networkPool)
-    for (let attempt = 1; retryable && !result.ok && (result.error.status === 502 || result.error.status === 503) && attempt < 3; attempt += 1) {
+    for (let attempt = 1; retryable && !result.ok && attempt < 3; attempt += 1) {
+      const { status, code } = result.error
+      if (status !== 502 && status !== 503 && !(retry === 'immediate' && code === 'NETWORK_ERROR' && status === undefined)) break
       if (signal?.aborted) return apiError('REQUEST_ABORTED', '请求已取消。')
-      await new Promise(resolve => setTimeout(resolve, 200 * attempt))
-      if (signal?.aborted) return apiError('REQUEST_ABORTED', '请求已取消。')
+      if (retry === 'backoff') await new Promise(resolve => setTimeout(resolve, 200 * attempt))
       result = await this.postOnce(operation, params, signal, timeoutMs, onBytes, networkPool)
     }
     return result
