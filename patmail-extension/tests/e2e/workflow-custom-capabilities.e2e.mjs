@@ -44,6 +44,15 @@ try {
   assert.match(await page.locator('[data-run-ok="true"]').innerText(), /workflow-query-export\.xlsx/)
   await page.screenshot({ path: path.join(output, '01-scenario-a-run.png') })
 
+  await page.getByText('本次参数覆盖', { exact: true }).click()
+  const filenameOverride = page.getByRole('textbox', { name: '导出 Excel 导出文件名', exact: true })
+  await filenameOverride.fill('scoped-override.xlsx')
+  await page.getByRole('button', { name: '立即运行工作流', exact: true }).click()
+  await page.locator('[data-run-ok="true"]').getByText('scoped-override.xlsx', { exact: false }).first().waitFor()
+  await filenameOverride.locator('xpath=..').getByRole('button', { name: '恢复绑定', exact: true }).click()
+  await page.getByRole('button', { name: '立即运行工作流', exact: true }).click()
+  await page.locator('[data-run-ok="true"]').getByText('workflow-query-export.xlsx', { exact: false }).first().waitFor()
+
   // Switch back to steps, apply Scenario B, save & execute
   await page.getByRole('tab', { name: '步骤流程', exact: true }).click()
   await page.getByRole('button', { name: '套用场景B：文件解析与文号核对', exact: true }).click()

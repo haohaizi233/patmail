@@ -176,6 +176,7 @@ const DEFAULT_EXECUTORS: Record<string, CapabilityExecutorFn> = {
 
 export interface RunPlanOptions {
   runtimeInputs?: Record<string, unknown>
+  runtimeParameterOverrides?: Record<string, Record<string, unknown>>
   workflowVariables?: Record<string, unknown>
   trustedContext?: Record<string, unknown>
   signal?: AbortSignal
@@ -241,6 +242,7 @@ export async function runCompiledWorkflowPlan(
       step.bindings,
       {
         runtimeInputs: options.runtimeInputs ?? {},
+        runtimeParameterOverrides: options.runtimeParameterOverrides?.[step.stepId],
         workflowVariables: options.workflowVariables ?? {},
         stepOutputs,
         trustedContext: options.trustedContext ?? {},

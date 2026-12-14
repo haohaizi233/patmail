@@ -199,11 +199,44 @@ describe('automation capability infrastructure', () => {
 
   it('supports cancellation, retries, and parameter precedence security overrides', async () => {
     const cap = getCapability('easy.query-records')!
+    const resolve = (binding: import('../../../src/workflow/capabilities/types').ParameterBinding, runtimeParameterOverrides: Record<string, unknown> = {}) =>
+      resolveStepParameters(
+        cap,
+        { limit: binding },
+        { runtimeInputs: {}, runtimeParameterOverrides, workflowVariables: { configuredLimit: 75 }, stepOutputs: new Map([['upstream', { limit: 65 }]]), trustedContext: {} }
+      ).params.limit
+    expect(resolve({ source: 'const', value: 100 }, {})).toBe(100)
+    expect(resolve({ source: 'const', value: 100 }, { limit: 50 })).toBe(50)
+    expect(resolve({ source: 'variable', name: 'configuredLimit' }, { limit: 50 })).toBe(50)
+    expect(resolve({ source: 'step', stepId: 'upstream', path: 'limit' }, { limit: 50 })).toBe(50)
+    expect(resolve({ source: 'variable', name: 'configuredLimit' })).toBe(75)
+    expect(resolveStepParameters(cap, { limit: { source: 'context', key: 'limit' } }, {
+      runtimeInputs: {}, runtimeParameterOverrides: { limit: 50 }, workflowVariables: {}, stepOutputs: new Map(), trustedContext: { limit: 25 },
+    }).params.limit).toBe(25)
+
+    const overridePlan = compileWorkflowDefinition({
+      id: 'flow-scoped-override', label: 'Scoped override', summary: '',
+      steps: [{
+        id: 'extra-step-filter', title: '筛选', detail: '', params: [], capabilityId: 'data.filter-records',
+        bindings: {
+          records: { source: 'const', value: [{ status: 'old' }, { status: 'new' }] },
+          field: { source: 'const', value: 'status' },
+          equals: { source: 'const', value: 'old' },
+        },
+      }],
+    })
+    const overrideRun = await runCompiledWorkflowPlan(overridePlan, {
+      runtimeParameterOverrides: { 'extra-step-filter': { equals: 'new' } },
+    })
+    expect(overrideRun.stepSnapshots[0].resolvedParams.equals).toBe('new')
+    expect((overrideRun.stepSnapshots[0].output as { records: Array<{ status: string }> }).records).toEqual([{ status: 'new' }])
+
     const resolved = resolveStepParameters(
       cap,
       { limit: { source: 'const', value: 100 } },
       {
         runtimeInputs: { limit: 50 },
+        runtimeParameterOverrides: { limit: 5 },
         workflowVariables: {},
         stepOutputs: new Map(),
         trustedContext: {},

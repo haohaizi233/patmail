@@ -88,6 +88,7 @@ export function validateParameterValue(
 
 export interface ParameterResolutionContext {
   runtimeInputs: Record<string, unknown>
+  runtimeParameterOverrides?: Record<string, unknown>
   workflowVariables: Record<string, unknown>
   stepOutputs: ReadonlyMap<string, unknown>
   trustedContext: Record<string, unknown>
@@ -124,8 +125,8 @@ export function resolveBindingValue(
 }
 
 /**
- * Precedence: security policy > capability fixed constraints (readonly) > runtime input >
- * step binding > workflow defaults > capability defaults.
+ * Precedence: security policy > capability fixed constraints (readonly) > scoped runtime
+ * parameter override > workflow input binding/runtime input > step binding > defaults.
  */
 export function resolveStepParameters(
   capability: CapabilityDefinition,
@@ -146,7 +147,18 @@ export function resolveStepParameters(
       const bound = resolveBindingValue(binding, ctx)
       if (bound !== undefined) value = bound
     }
+    // Explicit per-step values can override ordinary bindings, but cannot alter
+    // fixed parameters. Workflow inputs stay separately scoped to their bindings.
     if (
+      ctx.runtimeParameterOverrides &&
+      Object.prototype.hasOwnProperty.call(ctx.runtimeParameterOverrides, schema.key) &&
+      ctx.runtimeParameterOverrides[schema.key] !== undefined &&
+      binding?.source !== 'context' &&
+      schema.allowOverride !== false &&
+      !schema.readonly
+    ) {
+      value = ctx.runtimeParameterOverrides[schema.key]
+    } else if (
       (!binding || binding.source === 'input') &&
       schema.allowOverride !== false &&
       !schema.readonly &&

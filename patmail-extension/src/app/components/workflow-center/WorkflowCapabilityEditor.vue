@@ -33,6 +33,7 @@ const jsonMode = ref(false)
 const jsonText = ref('')
 const jsonError = ref('')
 const runtimeInputs = ref<Record<string, unknown>>({})
+const runtimeParameterDrafts = ref<Record<string, Record<string, string>>>({})
 const running = ref(false)
 const progress = ref<WorkflowRunProgress | null>(null)
 const runResult = ref<WorkflowRunResult | null>(null)
@@ -40,6 +41,13 @@ let controller: AbortController | null = null
 
 const plan = computed(() => compileWorkflowDefinition(props.workflow))
 const selectedCap = computed(() => getCapability(props.selectedStep?.capabilityId))
+const overrideSteps = computed(() => plan.value.steps.map(step => ({
+  step,
+  parameters: step.capability.parameterSchema.filter(schema =>
+    !schema.readonly && schema.allowOverride !== false && step.bindings[schema.key]?.source !== 'context'),
+})).filter(({ parameters }) => parameters.length > 0))
+
+watch(() => props.workflow.id, () => { runtimeParameterDrafts.value = {} })
 
 const upstreamSteps = computed(() => {
   if (!props.selectedStep) return []
@@ -144,6 +152,13 @@ function parseRuntimeValue(raw: string, type: string): unknown {
   return raw
 }
 
+function setRuntimeParameterOverride(stepId: string, key: string, value?: string): void {
+  const values = { ...runtimeParameterDrafts.value[stepId] }
+  if (value === undefined) delete values[key]
+  else values[key] = value
+  runtimeParameterDrafts.value = { ...runtimeParameterDrafts.value, [stepId]: values }
+}
+
 async function runWorkflow(): Promise<void> {
   if (running.value) return
   running.value = true
@@ -151,8 +166,14 @@ async function runWorkflow(): Promise<void> {
   progress.value = null
   controller = new AbortController()
   try {
+    const runtimeParameterOverrides = Object.fromEntries(overrideSteps.value.map(({ step, parameters }) => {
+      const values = runtimeParameterDrafts.value[step.stepId] ?? {}
+      return [step.stepId, Object.fromEntries(parameters.filter(schema => Object.hasOwn(values, schema.key))
+        .map(schema => [schema.key, parseRuntimeValue(values[schema.key], schema.type)]))]
+    }))
     runResult.value = await runCompiledWorkflowPlan(plan.value, {
       runtimeInputs: runtimeInputs.value,
+      runtimeParameterOverrides,
       workflowVariables: props.workflow.variables ?? {},
       signal: controller.signal,
       onProgress: p => {
@@ -358,6 +379,37 @@ function downloadArtifact(index: number): void {
           @input="e => { runtimeInputs[inp.name] = parseRuntimeValue((e.target as HTMLInputElement).value, inp.type) }"
         >
       </div>
+
+      <details v-if="overrideSteps.length">
+        <summary>本次参数覆盖</summary>
+        <template v-for="{ step, parameters } in overrideSteps" :key="`runtime-${step.stepId}`">
+          <div
+            v-for="schema in parameters"
+            :key="`${step.stepId}-${schema.key}`"
+            class="wfc-cap-field"
+          >
+            <label>{{ step.title }} · {{ schema.label }}</label>
+            <textarea
+              v-if="schema.type === 'string' || schema.type === 'array' || schema.type === 'object'"
+              rows="2"
+              :aria-label="`${step.title} ${schema.label}`"
+              placeholder="使用已绑定值"
+              :value="runtimeParameterDrafts[step.stepId]?.[schema.key] ?? ''"
+              @input="e => setRuntimeParameterOverride(step.stepId, schema.key, (e.target as HTMLTextAreaElement).value)"
+            />
+            <input
+              v-else
+              type="text"
+              :aria-label="`${step.title} ${schema.label}`"
+              placeholder="使用已绑定值"
+              :value="runtimeParameterDrafts[step.stepId]?.[schema.key] ?? ''"
+              @input="e => setRuntimeParameterOverride(step.stepId, schema.key, (e.target as HTMLInputElement).value)"
+            >
+            <button v-if="runtimeParameterDrafts[step.stepId]?.[schema.key] !== undefined" type="button"
+              class="workflow-button" @click="setRuntimeParameterOverride(step.stepId, schema.key)">恢复绑定</button>
+          </div>
+        </template>
+      </details>
 
       <div class="workflow-actions">
         <button type="button" class="workflow-button workflow-button-primary" :disabled="!plan.runnable || running" @click="runWorkflow">

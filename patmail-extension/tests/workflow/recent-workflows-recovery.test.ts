@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mideaDeskScope, parseMideaDeskSnapshot } from '../../src/workflow/midea-oa-recovery'
+import { mideaDeskScope, mideaTaskProgressKey, parseMideaDeskSnapshot } from '../../src/workflow/midea-oa-recovery'
 import { parseQihu360DeskSnapshot, qihu360DeskScope } from '../../src/workflow/qihu360-recovery'
 
 describe('recent-workflows-recovery', () => {
@@ -46,6 +46,7 @@ describe('recent-workflows-recovery', () => {
     expect(mideaDeskScope(null)).toBe('local|midea-oa-feedback:anonymous')
     expect(parseMideaDeskSnapshot({ forgotten: true, version: 1, pendingCases: [] })).toBeNull()
 
+    const taskKey = mideaTaskProgressKey({ caseNumber: 'WO123', pendingTaskId: 'ROW2', workflowInstanceId: 'FLOW2', taskId: 'TASK2' })
     const parsed = parseMideaDeskSnapshot({
       version: 1,
       savedAt: 1733750000000,
@@ -61,13 +62,13 @@ describe('recent-workflows-recovery', () => {
       receipts: {
         WO123: { caseNumber: 'WO123', status: 'submitted', steps: [], finishedAt: '2026-12-09T14:00:00Z' },
       },
-      doneIds: ['WO123'],
+      doneIds: ['WO123', taskKey],
       statusMessage: '已匹配',
     })
     expect(parsed).not.toBeNull()
     expect(parsed!.pendingCases).toHaveLength(1)
     expect(parsed!.ipmsTaskMap.WO123?.workClass).toBe('二通')
     expect(parsed!.receipts.WO123?.status).toBe('submitted')
-    expect(parsed!.doneIds).toEqual(['WO123'])
+    expect(parsed!.doneIds).toEqual([taskKey])
   })
 })

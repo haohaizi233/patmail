@@ -652,7 +652,7 @@
       "status": "current",
       "scope": "engineering/workflow",
       "last_verified_commit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
-      "last_reviewed": "2026-12-11",
+      "last_reviewed": "2026-12-12",
       "evidence_level": "code_verified",
       "display": true,
       "related_sources": [
@@ -671,7 +671,10 @@
       "display": false,
       "related_sources": [
         "patmail-extension/src/workflow/registry/registry.ts",
-        "patmail-extension/src/workflow/preferences/store.ts"
+        "patmail-extension/src/workflow/preferences/store.ts",
+        "patmail-extension/src/workflow/capabilities/resolver.ts",
+        "patmail-extension/src/workflow/capabilities/runtime.ts",
+        "patmail-extension/src/app/components/workflow-center/WorkflowCapabilityEditor.vue"
       ]
     },
     {

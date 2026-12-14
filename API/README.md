@@ -21,7 +21,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 扩展与客户端协议见[桌面 Native Messaging 桥接](../patmail-desktop-manager/docs/bridge.md)。
 
-按「入口 + Call」去重后，本索引共 **582** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
+按「入口 + Call」去重后，本索引共 **586** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
 
 表里的「骨架」指向原始抓包结构，数字指向对应专题。44–50 按 Handler 和 Call 提供请求、参数及回执，工作流时序仍可在各专题中查阅。
 
@@ -87,6 +87,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [53-招商官文转文.md](53-招商官文转文.md) | 招商银行未处理 CPC 官文检索、6 类批量标 FN 规则、8 分支 MailType 映射与收件人正文规则 |
 | [54-360转文自动化.md](54-360转文自动化.md) | 360 未处理 CPC 官文检索、4 分支转文路由规则与 360 IPMS 接口联动契约 |
 | [55-历史页面接口.md](55-历史页面接口.md) | 历史 EASY 页面脚本中的请求参数与响应读取证据 |
+| [56-引用法条备注.md](56-引用法条备注.md) | 处理事项引用法条、版本核验、备注保存和回读 |
 
 14–30 是第一段抓包的 210 个 Call。31–40 是第二段抓包里索引原先没有的 68 个，其中 67 个是业务 Call，1 个是编辑器 `controller.ashx?action=config`。01–13 是页面专题，和抓包文档有重叠，不另加个数。41–43 是第三段抓包里索引原先没有的 39 个。44–50 涵盖费用查询、高级导出、运行期补充、来文管理、费减、PCT 官文和专利查询。48–49 的流程步骤与原站接口均可从下表定位。专利查询权限页面、下载清单页面及扩展消息在专题内记录，入口表继续按业务 Handler 与 Call 去重。
 
@@ -112,12 +113,12 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | 入口 | 接口数 |
 |---|---:|
-| [CaseInfo.ashx](#caseinfoashx) | 99 |
+| [CaseInfo.ashx](#caseinfoashx) | 100 |
 | [Common.ashx](#commonashx) | 113 |
 | [Customer.ashx](#customerashx) | 52 |
 | [Mail.ashx](#mailashx) | 28 |
 | [Bill.ashx](#billashx) | 23 |
-| [PatentAction.ashx](#patentactionashx) | 49 |
+| [PatentAction.ashx](#patentactionashx) | 52 |
 | [Report.ashx](#reportashx) | 29 |
 | [BaseInfo.ashx](#baseinfoashx) | 28 |
 | [Notice.ashx](#noticeashx) | 34 |
@@ -146,7 +147,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [FileHandler.ashx](#filehandlerashx) | 1 |
 | [UploadFile.ashx](#uploadfileashx) | 5 |
 | [Forms/MultiUPload/UploadMethod.ashx](#formsmultiuploaduploadmethodashx) | 1 |
-| 合计 | 582 |
+| 合计 | 586 |
 
 ## 全部接口
 
@@ -219,6 +220,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetPatentFamily` | [骨架](42-案件页读取.md#caseinfoashx-getpatentfamily) |
 | `GetProcInfo` | [48](48-费用减缓递交.md#caseinfoashx-getprocinfo)。已注册路由，业务请求及响应待核对 |
 | `GetProcList` | [12](12-案件流程图.md#getproclist)。处理事项表，没有子流程节点 |
+| `LoadNoticeInfo` | [56](56-引用法条备注.md)。按事项读取关联来文和引用法条 |
 | `GetProcStage` | [骨架](42-案件页读取.md#caseinfoashx-getprocstage) |
 | `GetRecentCase` | [骨架](15-案件信息-费用流程与文件.md#getrecentcase) |
 | `GetRelateUser` | [骨架](15-案件信息-费用流程与文件.md#getrelateuser) |
@@ -564,6 +566,9 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetInnerTradeCase` | [骨架](21-专利动作.md#patentactionashx-getinnertradecase) |
 | `GetOtherRelatedList` | [骨架](21-专利动作.md#patentactionashx-getotherrelatedlist) |
 | `GetPatentData` | [骨架](21-专利动作.md#patentactionashx-getpatentdata) |
+| `GetOldUpdateTime` | [56](56-引用法条备注.md)。读取事项版本值 |
+| `IsNewInfo` | [56](56-引用法条备注.md)。保存前核对事项版本 |
+| `SaveProcInfo` | [56](56-引用法条备注.md)。保存处理事项备注 |
 | `GetQuoteTradeList` | [骨架](21-专利动作.md#patentactionashx-getquotetradelist) |
 | `GetTAdvanceList` | [骨架](21-专利动作.md#patentactionashx-gettadvancelist) |
 | `LoadAutoFeeType` | [骨架](35-案件客户与专利费用.md#patentactionashx-loadautofeetype) |

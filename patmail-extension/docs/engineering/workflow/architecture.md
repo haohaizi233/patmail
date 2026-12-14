@@ -52,6 +52,7 @@ flowchart LR
 ## 5. 开放能力基础设施（`workflow/capabilities/*`）
 
 - **契约与参数 Schema**：支持 `string` / `number` / `integer` / `boolean` / `enum` / `multi-select` / `array` / `object` / `date` / `dateRange` / `fileRef` / `artifactRef` 等类型，支持 `const` / `input` / `variable` / `step` / `context` / `template` 结构化数据绑定（禁止 `eval` / `Function`）。
+- **运行时参数覆盖**：工作流声明输入仍按 `input` 绑定传递；运行面板的逐步骤参数覆盖使用独立的 `{ stepId: { parameterKey: value } }`，可覆盖可编辑参数的常量、变量和步骤绑定。只读/禁止覆盖参数、受信任 `context` 绑定和安全策略覆盖保持优先。
 - **编译器与运行层**：`compileWorkflowDefinition()` 检查能力注册、版本、参数必填与类型、循环依赖、写权限边界；`runCompiledWorkflowPlan()` 通过 `ArtifactStore` 传递二进制产物（如 XLSX），支持 `AbortSignal` 取消、重试策略与安全覆盖优先级。
 - **真实复用能力**：接入 `xlsx-table.ts`（Excel 导出）、`mismatch-check.ts`（文号提取与货不对板筛查）、`geely-proposal.ts`（委托邮件解析）等现有纯函数与基础设施。
 
