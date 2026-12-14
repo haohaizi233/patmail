@@ -64,6 +64,8 @@ export function buildCustomerTemplate(customerId: string, registry: WorkflowRegi
       ...defaultDynamicRules(),
       customerIds: [customerId],
       maxDefaultPins: 4,
+      defaultPinPolicy: 'ranked',
+      pinUpdatePolicy: 'preserve-and-fill',
       defaultSort: 'default',
     },
   }

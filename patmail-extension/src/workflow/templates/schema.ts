@@ -5,6 +5,8 @@ import type { WorkflowOceanIconId, WorkflowOceanTone } from '../registry/present
 import {
   WORKSPACE_TEMPLATE_SCHEMA_VERSION,
   WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2,
+  type DefaultPinPolicy,
+  type PinUpdatePolicy,
   type TemplateDynamicRules,
   type TemplateLandingView,
   type TemplateLayout,
@@ -67,6 +69,8 @@ const VALID_MODES = new Set<TemplateMode>(['snapshot', 'dynamic'])
 const VALID_SOURCES = new Set<TemplateSource>(['system', 'custom', 'imported'])
 const VALID_SORT_MODES = new Set<TemplateSortMode>(['personal', 'name', 'default'])
 const VALID_UPDATE_POLICIES = new Set<TemplateUpdatePolicy>(['follow', 'manual', 'frozen'])
+const VALID_DEFAULT_PIN_POLICIES = new Set<DefaultPinPolicy>(['ranked', 'explicit-only', 'none'])
+const VALID_PIN_UPDATE_POLICIES = new Set<PinUpdatePolicy>(['preserve-and-fill', 'recalculate', 'manual'])
 const VALID_OP_TYPES = new Set<WorkflowOperationType>(['readonly', 'write', 'hybrid', 'unknown'])
 const VALID_WF_SOURCES = new Set<WorkflowSource>(['system', 'custom'])
 
@@ -218,6 +222,12 @@ export function normalizeDynamicRules(value: unknown): TemplateDynamicRules {
     ...(value.matchAll === true ? { matchAll: true } : {}),
     ...(typeof value.includeCustomWorkflows === 'boolean' ? { includeCustomWorkflows: value.includeCustomWorkflows } : {}),
     ...(maxDefaultPins !== undefined ? { maxDefaultPins } : {}),
+    ...(typeof value.defaultPinPolicy === 'string' && VALID_DEFAULT_PIN_POLICIES.has(value.defaultPinPolicy as DefaultPinPolicy)
+      ? { defaultPinPolicy: value.defaultPinPolicy as DefaultPinPolicy }
+      : {}),
+    ...(typeof value.pinUpdatePolicy === 'string' && VALID_PIN_UPDATE_POLICIES.has(value.pinUpdatePolicy as PinUpdatePolicy)
+      ? { pinUpdatePolicy: value.pinUpdatePolicy as PinUpdatePolicy }
+      : {}),
   }
 }
 

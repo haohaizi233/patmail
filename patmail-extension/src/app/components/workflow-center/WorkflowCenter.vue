@@ -9,6 +9,7 @@ import { useGridReorderAnimation } from '../../composables/useGridReorderAnimati
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
+import type { WorkspaceAction } from '../../../workflow/workspace/types'
 import type { UserOrgProfile } from '../../../workflow/templates/role-inference'
 import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/registry/registry'
 import type { WorkflowOperationType, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSource } from '../../../workflow/registry/types'
@@ -80,12 +81,19 @@ let navSeq = 0
 let editSessionId = 0
 let userNavigated = false
 const sortParticipants = new Set<SortParticipant>()
+const activeGridSortGroups = ref<Set<string>>(new Set())
 provide(SORT_BARRIER_KEY, {
   register(participant) {
     sortParticipants.add(participant)
     return () => {
       sortParticipants.delete(participant)
     }
+  },
+  setActive(groupId, active) {
+    const next = new Set(activeGridSortGroups.value)
+    if (active) next.add(groupId)
+    else next.delete(groupId)
+    activeGridSortGroups.value = next
   },
 })
 
@@ -182,9 +190,13 @@ const resolvedWorkspace = useResolvedWorkspace({
   preferencesState: props.state,
   templatesState,
   effectivePreferences: () => effective.value,
-  isInteractionActive: () => isCategorySortActive.value,
+  isInteractionActive: () => isCategorySortActive.value || activeGridSortGroups.value.size > 0,
 })
 const resolvedLayout = computed(() => resolvedWorkspace.resolved.value.effectiveLayout)
+const effectiveViewPreferences = computed<UserWorkspacePreferences>(() => ({
+  ...effective.value,
+  ...resolvedLayout.value,
+}))
 const showTemplateUpdateDiff = ref(false)
 const customers = computed(() => {
   const map = new Map<string, string>()
@@ -267,6 +279,7 @@ const classicRecords = computed(() => sortRecords(
   resolvedLayout.value.flatWorkflowOrder ?? []
 ))
 const pinned = computed(() => resolveIds(resolvedLayout.value.pinnedWorkflowIds, editing.value))
+const roleRecommendedRecords = computed(() => resolveIds(resolvedWorkspace.roleRecommendedWorkflowIds.value).slice(0, 8))
 const favorites = computed(() => sortRecords(filteredRecords.value, resolvedLayout.value.favoriteOrder))
 const recent = computed(() => resolveIds(effective.value.recentWorkflowIds).slice(0, 10))
 const recommendations = computed(() => resolveIds(props.state.recommendations.value).slice(0, 4))
@@ -317,7 +330,16 @@ function change(update: PreferenceUpdate): void {
 }
 function toggle(field: ToggleField, id: string): void {
   if (!ready.value) return
-  change(current => resolvedWorkspace.buildToggleOverridePatch(current, field, id))
+  const nextValue = !resolvedLayout.value[field].includes(id)
+  const action: WorkspaceAction =
+    field === 'pinnedWorkflowIds'
+      ? { type: 'set-pinned', workflowId: id, value: nextValue }
+      : field === 'favoriteWorkflowIds'
+        ? { type: 'set-favorite', workflowId: id, value: nextValue }
+        : field === 'hiddenWorkflowIds'
+          ? { type: 'set-hidden', workflowId: id, value: nextValue }
+          : { type: 'set-category-hidden', categoryId: id, value: nextValue }
+  change(current => resolvedWorkspace.buildActionOverridePatch(current, action))
 }
 function move(group: SortGroup, id: string, target: string): void {
   if (!sortable.value) return
@@ -407,7 +429,7 @@ async function resetLayout(): Promise<void> {
   const target = scope.value
   const ok = await confirmDialog({ title: '恢复默认布局？', message: '将清除自定义顺序、置顶和隐藏设置。', confirmLabel: '恢复默认' })
   if (!ok || target !== scope.value) return
-  change(() => ({ categoryOrder: [], workflowOrderByCategory: {}, pinnedWorkflowIds: [], favoriteOrder: [],
+  change(() => ({ categoryOrder: [], workflowOrderByCategory: {}, flatWorkflowOrder: [], pinnedWorkflowIds: [], favoriteOrder: [],
     hiddenCategoryIds: [], hiddenWorkflowIds: [], selectedRoleTemplate: null, preferredLandingView: 'workspace',
     templateBinding: undefined, userOverrides: undefined, templateBaseline: null }))
 }
@@ -591,7 +613,7 @@ watch(ready, value => {
         ref="panel"
         :registry="registry"
         :customers="customers"
-        :preferences="effective"
+        :preferences="effectiveViewPreferences"
         :scope="scope"
         :profile="profile"
         :resolved="resolvedWorkspace.resolved.value"
@@ -656,7 +678,7 @@ watch(ready, value => {
         <WorkflowToolGrid
           v-if="filteredRecords.length"
           :records="filteredRecords"
-          :preferences="effective"
+          :preferences="effectiveViewPreferences"
           :editing="editing"
           :selected="selected?.metadata.id"
           :results="resultMap"
@@ -677,7 +699,7 @@ watch(ready, value => {
             v-if="pinned.length"
             group-id="pinned"
             :records="pinned"
-            :preferences="effective"
+            :preferences="effectiveViewPreferences"
             :editing="editing"
             :sortable="sortable"
             :category-names="categoryNames"
@@ -687,6 +709,43 @@ watch(ready, value => {
             @commit-order="(movedId, order, anchor) => commitOrder('pinned', movedId, order, anchor)"
           />
           <p v-else class="workflow-panel">从业务分类或全部工具中置顶工作流，随时从这里进入。</p>
+        </section>
+
+        <section
+          v-if="resolvedWorkspace.resolved.value.templateId && roleRecommendedRecords.length"
+          class="workflow-group"
+          data-testid="workflow-role-recommendations"
+          aria-label="岗位推荐工作流"
+        >
+          <div class="workflow-section-heading">
+            <h2>岗位推荐工作流</h2>
+            <span class="workflow-count-pill">{{ roleRecommendedRecords.length }} 项</span>
+            <span v-if="resolvedWorkspace.newWorkflowIds.value.length" class="workflow-count-pill">
+              新增 {{ resolvedWorkspace.newWorkflowIds.value.length }} 项
+            </span>
+            <div class="workflow-actions">
+              <button
+                v-if="resolvedWorkspace.newWorkflowIds.value.length"
+                type="button"
+                class="workflow-button"
+                @click="resolvedWorkspace.markNewWorkflowsSeen()"
+              >我知道了</button>
+              <button
+                type="button"
+                class="workflow-button"
+                @click="resolvedWorkspace.recalculateRecommendedPins()"
+              >重新计算推荐</button>
+            </div>
+          </div>
+          <WorkflowToolGrid
+            :records="roleRecommendedRecords"
+            :preferences="effectiveViewPreferences"
+            :editing="editing"
+            :category-names="categoryNames"
+            :new-workflow-ids="resolvedWorkspace.newWorkflowIds.value"
+            @open="(...args) => emit('open', ...args)"
+            @change="toggle"
+          />
         </section>
 
         <section class="workflow-group" aria-label="业务分类">
@@ -777,7 +836,7 @@ watch(ready, value => {
           <WorkflowToolGrid
             v-if="recent.length"
             :records="recent"
-            :preferences="effective"
+            :preferences="effectiveViewPreferences"
             :editing="editing"
             :category-names="categoryNames"
             @open="(...args) => emit('open', ...args)"
@@ -790,7 +849,7 @@ watch(ready, value => {
           <div class="workflow-section-heading"><h2>常用工具推荐</h2></div>
           <WorkflowToolGrid
             :records="recommendations"
-            :preferences="effective"
+            :preferences="effectiveViewPreferences"
             :editing="editing"
             :category-names="categoryNames"
             @open="(...args) => emit('open', ...args)"
@@ -808,7 +867,7 @@ watch(ready, value => {
           v-if="classicRecords.length"
           group-id="classic"
           :records="classicRecords"
-          :preferences="effective"
+          :preferences="effectiveViewPreferences"
           :editing="editing"
           :sortable="sortable"
           :page-size="24"
@@ -830,7 +889,7 @@ watch(ready, value => {
           v-if="favorites.length"
           group-id="favorites"
           :records="favorites"
-          :preferences="effective"
+          :preferences="effectiveViewPreferences"
           :editing="editing"
           :sortable="sortable"
           :category-names="categoryNames"
@@ -863,7 +922,7 @@ watch(ready, value => {
           <WorkflowToolGrid
             :group-id="`category:${group.category.id}`"
             :records="group.records"
-            :preferences="effective"
+            :preferences="effectiveViewPreferences"
             :editing="editing"
             :sortable="sortable"
             :category-names="categoryNames"

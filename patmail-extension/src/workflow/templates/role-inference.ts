@@ -201,6 +201,7 @@ export function buildQuickRolePatch(
             rulesFingerprint: tplFingerprint ?? '',
             registryFingerprint: regFingerprint,
             matchedWorkflowIds: [...match.matchedWorkflowIds],
+            acceptedDefaultPinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
             categoryOrder: [...match.resolvedLayout.categoryOrder],
             pinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
             hiddenCategoryIds: [...match.resolvedLayout.hiddenCategoryIds],

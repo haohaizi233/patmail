@@ -15,9 +15,16 @@ export interface WorkspaceTemplateBinding {
   boundAt: string
 }
 
+export type WorkspaceAction =
+  | { type: 'set-pinned'; workflowId: string; value: boolean }
+  | { type: 'set-favorite'; workflowId: string; value: boolean }
+  | { type: 'set-hidden'; workflowId: string; value: boolean }
+  | { type: 'set-category-hidden'; categoryId: string; value: boolean }
+
 export interface WorkspaceUserOverrides {
   pinnedAdditions: string[]
   pinnedRemovals: string[]
+  pinnedOrder: string[]
 
   hiddenWorkflowIds: string[]
   explicitlyVisibleWorkflowIds: string[]
@@ -32,6 +39,8 @@ export interface WorkspaceUserOverrides {
   favoriteWorkflowIds: string[]
   favoriteOrder: string[]
 
+  seenNewWorkflowIds: string[]
+
   displayOverrides: {
     preferredLandingView?: TemplateLandingView
     showRecent?: boolean
@@ -45,6 +54,7 @@ export interface WorkspaceTemplateBaseline {
   rulesFingerprint: string
   registryFingerprint: string
   matchedWorkflowIds: string[]
+  acceptedDefaultPinnedWorkflowIds: string[]
   categoryOrder: string[]
   pinnedWorkflowIds: string[]
   hiddenCategoryIds: string[]
@@ -111,6 +121,8 @@ export interface ResolvedWorkspace {
   globalAvailableWorkflowIds: string[]
   templateMatchedWorkflowIds: string[]
   recommendedWorkflowIds: string[]
+  roleRecommendedWorkflowIds: string[]
+  effectiveDefaultPinnedWorkflowIds: string[]
   newWorkflowIds: string[]
   effectiveCategories: string[]
   effectiveWorkflowIds: string[]
@@ -146,6 +158,7 @@ export function defaultWorkspaceOverrides(): WorkspaceUserOverrides {
   return {
     pinnedAdditions: [],
     pinnedRemovals: [],
+    pinnedOrder: [],
     hiddenWorkflowIds: [],
     explicitlyVisibleWorkflowIds: [],
     hiddenCategoryIds: [],
@@ -155,6 +168,7 @@ export function defaultWorkspaceOverrides(): WorkspaceUserOverrides {
     flatWorkflowOrder: [],
     favoriteWorkflowIds: [],
     favoriteOrder: [],
+    seenNewWorkflowIds: [],
     displayOverrides: {},
   }
 }

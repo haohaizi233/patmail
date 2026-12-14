@@ -36,6 +36,7 @@ export function baselineFromMatch(
     rulesFingerprint: template.rulesFingerprint ?? computeTemplateRulesFingerprint(template),
     registryFingerprint: computeRegistryFingerprint(registry),
     matchedWorkflowIds: [...match.matchedWorkflowIds],
+    acceptedDefaultPinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
     categoryOrder: [...match.resolvedLayout.categoryOrder],
     pinnedWorkflowIds: [...match.resolvedLayout.pinnedWorkflowIds],
     hiddenCategoryIds: [...match.resolvedLayout.hiddenCategoryIds],
@@ -93,12 +94,19 @@ export function reconcileWorkspaceLayout(options: {
     overrides.hiddenCategoryIds.filter(id => !explicitlyVisibleCat.has(id)),
   ])
 
-  // 3. Pinned workflows: (basePinned - userPinnedRemovals) + userPinnedAdditions, filter active & not hidden
+  // 3. Pinned workflows: separate membership from ordering
+  // effectivePinnedMembers = union(baseDefaultPins, pinnedAdditions) - pinnedRemovals - hidden - unavailable
+  // effectivePinnedOrder = reconcileOrder(effectivePinnedMembers, overrides.pinnedOrder)
   const pinnedRemovals = new Set(overrides.pinnedRemovals)
-  const pinnedWorkflowIds = uniqueOrdered([
+  const effectivePinnedMembers = uniqueOrdered([
+    baseLayout.pinnedWorkflowIds,
     overrides.pinnedAdditions,
-    baseLayout.pinnedWorkflowIds.filter(id => !pinnedRemovals.has(id)),
-  ]).filter(id => activeIds.has(id) && !hiddenWfSet.has(id))
+  ]).filter(id => activeIds.has(id) && !hiddenWfSet.has(id) && !pinnedRemovals.has(id))
+  const memberSet = new Set(effectivePinnedMembers)
+  const pinnedWorkflowIds = uniqueOrdered([
+    (overrides.pinnedOrder ?? []).filter(id => memberSet.has(id)),
+    effectivePinnedMembers,
+  ])
 
   // 4. Category order: user custom order -> template order -> registry default order
   const allRegistryCatIds = registry.categories.map(c => c.id)
@@ -193,6 +201,7 @@ export function resetOverrideField(
   if (field === 'pins') {
     next.pinnedAdditions = []
     next.pinnedRemovals = []
+    next.pinnedOrder = []
   } else if (field === 'hiddenWorkflows') {
     next.hiddenWorkflowIds = []
     next.explicitlyVisibleWorkflowIds = []

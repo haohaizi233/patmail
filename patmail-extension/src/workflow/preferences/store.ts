@@ -81,6 +81,7 @@ function normalizeOverrides(raw: unknown): WorkspaceUserOverrides | undefined {
   return {
     pinnedAdditions: unique(raw.pinnedAdditions),
     pinnedRemovals: unique(raw.pinnedRemovals),
+    pinnedOrder: unique(raw.pinnedOrder),
     hiddenWorkflowIds: unique(raw.hiddenWorkflowIds),
     explicitlyVisibleWorkflowIds: unique(raw.explicitlyVisibleWorkflowIds),
     hiddenCategoryIds: unique(raw.hiddenCategoryIds),
@@ -90,6 +91,7 @@ function normalizeOverrides(raw: unknown): WorkspaceUserOverrides | undefined {
     flatWorkflowOrder: unique(raw.flatWorkflowOrder),
     favoriteWorkflowIds: unique(raw.favoriteWorkflowIds),
     favoriteOrder: unique(raw.favoriteOrder),
+    seenNewWorkflowIds: unique(raw.seenNewWorkflowIds),
     displayOverrides: {
       ...(landing === 'workspace' || landing === 'classic' || landing === 'all' || landing === 'favorites' ? { preferredLandingView: landing } : {}),
       ...(typeof disp.showRecent === 'boolean' ? { showRecent: disp.showRecent } : {}),
@@ -114,6 +116,7 @@ function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | und
     rulesFingerprint: typeof raw.rulesFingerprint === 'string' ? raw.rulesFingerprint.slice(0, 80) : '',
     registryFingerprint: typeof raw.registryFingerprint === 'string' ? raw.registryFingerprint.slice(0, 80) : '',
     matchedWorkflowIds: unique(raw.matchedWorkflowIds),
+    acceptedDefaultPinnedWorkflowIds: unique(raw.acceptedDefaultPinnedWorkflowIds ?? raw.pinnedWorkflowIds),
     categoryOrder: unique(raw.categoryOrder),
     pinnedWorkflowIds: unique(raw.pinnedWorkflowIds),
     hiddenCategoryIds: unique(raw.hiddenCategoryIds),

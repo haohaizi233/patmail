@@ -19,11 +19,13 @@ const props = withDefaults(defineProps<{
   results?: ReadonlyMap<string, WorkflowSearchResult>
   categoryNames: ReadonlyMap<string, string>
   pageSize?: number
+  newWorkflowIds?: readonly string[]
 }>(), {
   groupId: 'grid',
   selected: undefined,
   results: undefined,
   pageSize: 12,
+  newWorkflowIds: undefined,
 })
 
 const emit = defineEmits<{
@@ -69,10 +71,20 @@ const unregisterBarrier = barrier?.register({
     reorder.cancelReorderAnimation()
   },
 })
-onBeforeUnmount(() => unregisterBarrier?.())
+onBeforeUnmount(() => {
+  barrier?.setActive?.(props.groupId, false)
+  unregisterBarrier?.()
+})
 
 const isPointerActive = computed(() => drag.isPointerActive)
 const isSortInteractionActive = computed(() => drag.phase !== 'idle' || Boolean(drag.keyboardActiveId) || reorder.isReorderAnimating)
+watch(
+  isSortInteractionActive,
+  active => {
+    barrier?.setActive?.(props.groupId, active)
+  },
+  { immediate: true, flush: 'sync' }
+)
 const displayOrderIds = computed(() => drag.displayOrder(baseVisibleRecords.value.map(r => r.metadata.id)))
 const projectedOrderIds = computed(() =>
   isPointerActive.value || drag.keyboardActiveId
@@ -184,6 +196,7 @@ function chipsFor(workflow: WorkflowRecord): string[] {
         >
           <template #details>
             <span class="workflow-chips">
+              <span v-if="newWorkflowIds?.includes(workflow.metadata.id)" class="workflow-chip">NEW</span>
               <span v-for="chip in chipsFor(workflow)" :key="chip" class="workflow-chip">{{ chip }}</span>
               <span v-if="preferences.hiddenWorkflowIds.includes(workflow.metadata.id)" class="workflow-chip workflow-hidden">已隐藏</span>
             </span>

@@ -49,10 +49,11 @@ describe('Workspace V1 -> V2 Migration & Concurrency', () => {
     expect(first.preferences.schemaVersion).toBe(2)
     expect(first.preferences.templateBinding?.templateId).toBe('sys-role-domestic')
     expect(first.preferences.templateBinding?.updateMode).toBe('follow')
-    // User's manual pin 'hague' is preserved in pinnedAdditions
+    // User's manual pin 'hague' is preserved in pinnedAdditions & pinnedOrder
     expect(first.preferences.userOverrides?.pinnedAdditions).toContain('hague')
-    // Default domestic pins not in user's V1 pins are recorded in pinnedRemovals so they aren't forced back
-    expect(first.preferences.userOverrides?.pinnedRemovals).toContain('file-manage')
+    expect(first.preferences.userOverrides?.pinnedOrder).toEqual(['hague', 'feeReduce'])
+    // Conservative migration does NOT fabricate pinnedRemovals when V1 lacked a reliable baseline
+    expect(first.preferences.userOverrides?.pinnedRemovals).toEqual([])
     expect(first.preferences.userOverrides?.hiddenWorkflowIds).toEqual(['mismatchCheck'])
     expect(first.preferences.userOverrides?.hiddenCategoryIds).toEqual(['data-analytics'])
     expect(first.preferences.userOverrides?.favoriteOrder).toEqual(['feeReduce'])

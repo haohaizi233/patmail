@@ -143,14 +143,40 @@ function sortMatched(records: WorkflowRecord[], mode: TemplateDynamicRules['defa
   return [...records].sort((a, b) => a.metadata.defaultOrder - b.metadata.defaultOrder || a.metadata.id.localeCompare(b.metadata.id))
 }
 
+export const DEFAULT_PIN_RANKING_WEIGHTS = {
+  roleMatchBonus: 15,
+  customerMatchBonus: 20,
+  explicitRolePinBonus: 25,
+  explicitCustomerPinBonus: 30,
+} as const
+
+function computeRecommendationScore(
+  record: WorkflowRecord,
+  tplRoles: ReadonlySet<WorkflowRoleId>,
+  tplCustomers: ReadonlySet<string>
+): number {
+  const m = record.metadata
+  const rec = m.recommendation
+  let score = rec.priority
+  if (m.roleIds.some(r => tplRoles.has(r))) score += DEFAULT_PIN_RANKING_WEIGHTS.roleMatchBonus
+  if (m.customerIds.some(c => tplCustomers.has(c))) score += DEFAULT_PIN_RANKING_WEIGHTS.customerMatchBonus
+  if (rec.defaultPinForRoleIds.some(r => tplRoles.has(r))) score += DEFAULT_PIN_RANKING_WEIGHTS.explicitRolePinBonus
+  if (rec.defaultPinForCustomerIds.some(c => tplCustomers.has(c))) score += DEFAULT_PIN_RANKING_WEIGHTS.explicitCustomerPinBonus
+  return score
+}
+
 function selectDefaultPinnedIds(
   template: WorkspaceTemplate,
   rules: TemplateDynamicRules,
   baseLayout: TemplateLayout,
   matchedRecords: WorkflowRecord[],
   excluded: ReadonlySet<string>,
-  registry: WorkflowRegistry
+  registry: WorkflowRegistry,
+  scores: ReadonlyMap<string, number>
 ): string[] {
+  const policy = rules.defaultPinPolicy ?? 'ranked'
+  if (policy === 'none') return []
+
   const maxPins = rules.maxDefaultPins ?? 4
   const explicit = [
     ...new Set([
@@ -164,40 +190,31 @@ function selectDefaultPinnedIds(
       }),
     ]),
   ]
-  if (explicit.length > 0) return explicit
 
-  const tplRoles = new Set(effectiveTemplateRoleIds(template, rules))
-  const tplCustomers = new Set([...template.customerIds, ...rules.customerIds])
+  if (policy === 'explicit-only') return explicit
+  if (maxPins === 0) return explicit
 
-  const metadataPinned = matchedRecords
-    .filter(r => {
-      const rec = r.metadata.recommendation
-      return (
-        rec.defaultPinForRoleIds.some(role => tplRoles.has(role)) ||
-        rec.defaultPinForCustomerIds.some(cust => tplCustomers.has(cust))
-      )
-    })
+  const candidates = matchedRecords
+    .filter(r => r.metadata.recommendation.defaultVisible !== false && !excluded.has(r.metadata.id))
     .sort(
       (a, b) =>
-        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
+        (scores.get(b.metadata.id) ?? b.metadata.recommendation.priority) -
+          (scores.get(a.metadata.id) ?? a.metadata.recommendation.priority) ||
         a.metadata.defaultOrder - b.metadata.defaultOrder ||
         a.metadata.id.localeCompare(b.metadata.id)
     )
     .map(r => r.metadata.id)
 
-  if (metadataPinned.length > 0) {
-    return metadataPinned.slice(0, maxPins)
+  const combined: string[] = [...explicit]
+  const seen = new Set(combined)
+  for (const id of candidates) {
+    if (combined.length >= maxPins) break
+    if (!seen.has(id)) {
+      seen.add(id)
+      combined.push(id)
+    }
   }
-
-  return [...matchedRecords]
-    .sort(
-      (a, b) =>
-        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
-        a.metadata.defaultOrder - b.metadata.defaultOrder ||
-        a.metadata.id.localeCompare(b.metadata.id)
-    )
-    .slice(0, maxPins)
-    .map(r => r.metadata.id)
+  return combined
 }
 
 /**
@@ -281,6 +298,10 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
   const matchedRecords: WorkflowRecord[] = []
   const excludedWorkflowIds: string[] = []
 
+  const tplRoles = new Set(effectiveTemplateRoleIds(template, rules))
+  const tplCustomers = new Set([...template.customerIds, ...rules.customerIds])
+  const scoreMap = new Map<string, number>()
+
   for (const record of registry.workflows) {
     const id = record.metadata.id
     const lifecycle = record.metadata.recommendation.lifecycle
@@ -311,13 +332,15 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     }
 
     if (included.has(id)) {
+      const score = computeRecommendationScore(record, tplRoles, tplCustomers) + 100
+      scoreMap.set(id, score)
       matchedRecords.push(record)
       matchReasons[id] = {
         workflowId: id,
         matched: true,
         reasons: ['被模板规则明确包含'],
         matchedDimensions: ['includeWorkflowIds'],
-        recommendationScore: record.metadata.recommendation.priority + 100,
+        recommendationScore: score,
       }
       continue
     }
@@ -325,13 +348,15 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     if (conditionActive) {
       const evaluation = evaluateRuleDimensions(record, rules, registry)
       if (evaluation.matched) {
+        const score = computeRecommendationScore(record, tplRoles, tplCustomers)
+        scoreMap.set(id, score)
         matchedRecords.push(record)
         matchReasons[id] = {
           workflowId: id,
           matched: true,
           reasons: evaluation.reasons,
           matchedDimensions: evaluation.matchedDimensions,
-          recommendationScore: record.metadata.recommendation.priority,
+          recommendationScore: score,
         }
         continue
       }
@@ -358,7 +383,7 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
     ]),
   ]
 
-  const pinnedWorkflowIds = selectDefaultPinnedIds(template, rules, baseLayout, sorted, excluded, registry)
+  const pinnedWorkflowIds = selectDefaultPinnedIds(template, rules, baseLayout, sorted, excluded, registry, scoreMap)
 
   const hiddenWorkflowIds = [
     ...new Set([
@@ -377,8 +402,10 @@ export function resolveTemplateMatch(template: WorkspaceTemplate, registry: Work
   const recommendedWorkflowIds = [...sorted]
     .sort(
       (a, b) =>
-        b.metadata.recommendation.priority - a.metadata.recommendation.priority ||
-        a.metadata.defaultOrder - b.metadata.defaultOrder
+        (scoreMap.get(b.metadata.id) ?? b.metadata.recommendation.priority) -
+          (scoreMap.get(a.metadata.id) ?? a.metadata.recommendation.priority) ||
+        a.metadata.defaultOrder - b.metadata.defaultOrder ||
+        a.metadata.id.localeCompare(b.metadata.id)
     )
     .map(r => r.metadata.id)
 

@@ -152,6 +152,11 @@ export function buildTemplateApplyPatch(
       ...defaultWorkspaceOverrides(),
       hiddenWorkflowIds: hiddenWorkflowIds.filter(id => !resolvedLayout.hiddenWorkflowIds.includes(id)),
       explicitlyVisibleWorkflowIds: resolvedLayout.hiddenWorkflowIds.filter(id => !hiddenWorkflowIds.includes(id)),
+      displayOverrides: {
+        preferredLandingView: resolvedLayout.preferredLandingView,
+        showRecent: resolvedLayout.showRecent,
+        showRecommendations: resolvedLayout.showRecommendations,
+      },
     }
     return {
       selectedRoleTemplate: template.id,
@@ -161,6 +166,7 @@ export function buildTemplateApplyPatch(
       workflowOrderByCategory: Object.fromEntries(
         Object.entries(resolvedLayout.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
       ),
+      flatWorkflowOrder: [...resolvedLayout.flatWorkflowOrder],
       pinnedWorkflowIds: [...resolvedLayout.pinnedWorkflowIds],
       favoriteWorkflowIds: [...resolvedLayout.favoriteWorkflowIds],
       favoriteOrder: [...resolvedLayout.favoriteOrder],
@@ -181,9 +187,12 @@ export function buildTemplateApplyPatch(
 
   const tplPinSet = new Set(resolvedLayout.pinnedWorkflowIds)
   const existingPins = current.pinnedWorkflowIds.filter(id => !tplPinSet.has(id))
+  const mergedPinned = [...new Set([...current.pinnedWorkflowIds, ...resolvedLayout.pinnedWorkflowIds])]
+  const mergedFlat = [...new Set([...(current.flatWorkflowOrder ?? []), ...resolvedLayout.flatWorkflowOrder])]
   const nextOverrides: WorkspaceUserOverrides = {
     ...(current.userOverrides ?? defaultWorkspaceOverrides()),
     pinnedAdditions: [...new Set([...(current.userOverrides?.pinnedAdditions ?? []), ...existingPins])],
+    pinnedOrder: [...new Set([...(current.userOverrides?.pinnedOrder ?? []), ...current.pinnedWorkflowIds])],
     hiddenWorkflowIds: [...new Set(hiddenWorkflowIds.filter(id => !resolvedLayout.hiddenWorkflowIds.includes(id)))],
     explicitlyVisibleWorkflowIds: [
       ...new Set([
@@ -196,6 +205,7 @@ export function buildTemplateApplyPatch(
     workflowOrderByCategory: Object.fromEntries(
       Object.entries(current.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
     ),
+    flatWorkflowOrder: [...(current.flatWorkflowOrder ?? [])],
     favoriteWorkflowIds: [...current.favoriteWorkflowIds],
     favoriteOrder: [...current.favoriteOrder],
   }
@@ -205,7 +215,8 @@ export function buildTemplateApplyPatch(
     categoryOrder: [...new Set([...resolvedLayout.categoryOrder, ...current.categoryOrder])],
     hiddenCategoryIds: [...new Set([...current.hiddenCategoryIds, ...resolvedLayout.hiddenCategoryIds])],
     workflowOrderByCategory: mergedOrderByCat,
-    pinnedWorkflowIds: [...new Set([...current.pinnedWorkflowIds, ...resolvedLayout.pinnedWorkflowIds])],
+    flatWorkflowOrder: mergedFlat,
+    pinnedWorkflowIds: mergedPinned,
     favoriteWorkflowIds: [...new Set([...current.favoriteWorkflowIds, ...resolvedLayout.favoriteWorkflowIds])],
     favoriteOrder: [...new Set([...current.favoriteOrder, ...resolvedLayout.favoriteOrder])],
     hiddenWorkflowIds,

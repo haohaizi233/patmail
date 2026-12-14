@@ -1,5 +1,6 @@
 import { resolveTemplateMatch } from '../templates/matcher'
 import { defaultTemplateLayout } from '../templates/schema'
+import type { TemplateMatchResult, WorkspaceTemplate } from '../templates/types'
 import { computeRegistryFingerprint, computeTemplateRulesFingerprint } from '../templates/version'
 import { computeWorkspaceUpdateDiff, emptyUpdateDiff } from './diff'
 import { reconcileWorkspaceLayout } from './reconcile'
@@ -10,7 +11,57 @@ import {
   type ResolveWorkspaceInput,
   type WorkspaceConflict,
   type WorkspaceResolutionStatus,
+  type WorkspaceTemplateBaseline,
+  type WorkspaceUserOverrides,
 } from './types'
+
+function resolveIncrementalDefaultPins(options: {
+  template: WorkspaceTemplate
+  remote: TemplateMatchResult
+  baseline: WorkspaceTemplateBaseline | null
+  overrides: WorkspaceUserOverrides
+  activeSet: ReadonlySet<string>
+}): string[] {
+  const { template, remote, baseline, overrides, activeSet } = options
+  const pinUpdatePolicy = template.rules?.pinUpdatePolicy ?? 'preserve-and-fill'
+  if (!baseline || pinUpdatePolicy === 'recalculate') {
+    return [...remote.resolvedLayout.pinnedWorkflowIds]
+  }
+  if (pinUpdatePolicy === 'manual') {
+    return (baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds).filter(id => activeSet.has(id))
+  }
+
+  // preserve-and-fill: keep existing accepted default pins that remain valid and matched,
+  // then fill any remaining default pin capacity (user pinnedAdditions do NOT consume system slots).
+  const matchedSet = new Set(remote.matchedWorkflowIds)
+  const templateHiddenSet = new Set(remote.resolvedLayout.hiddenWorkflowIds)
+  const userHiddenSet = new Set(overrides.hiddenWorkflowIds)
+  const userRemovedSet = new Set(overrides.pinnedRemovals)
+  const maxPins = template.rules?.maxDefaultPins ?? 4
+
+  const accepted = baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds
+  const kept = accepted.filter(
+    id => activeSet.has(id) && matchedSet.has(id) && !templateHiddenSet.has(id)
+  )
+  const keptSet = new Set(kept)
+
+  const candidates = [...remote.resolvedLayout.pinnedWorkflowIds, ...remote.recommendedWorkflowIds]
+  const filled = [...kept]
+  for (const id of candidates) {
+    if (filled.length >= maxPins) break
+    if (
+      !keptSet.has(id) &&
+      activeSet.has(id) &&
+      !templateHiddenSet.has(id) &&
+      !userHiddenSet.has(id) &&
+      !userRemovedSet.has(id)
+    ) {
+      keptSet.add(id)
+      filled.push(id)
+    }
+  }
+  return filled
+}
 
 /**
  * Pure deterministic workspace layout resolver.
@@ -38,11 +89,25 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
     status = binding.updateMode
   }
 
-  // Determine the base layout according to binding & updateMode
   let activeBaseLayout = defaultTemplateLayout()
-  if (status === 'follow' && remote) {
-    activeBaseLayout = remote.resolvedLayout
+  let effectiveDefaultPinnedWorkflowIds: string[] = []
+
+  if (status === 'follow' && remote && template) {
+    effectiveDefaultPinnedWorkflowIds = resolveIncrementalDefaultPins({
+      template,
+      remote,
+      baseline,
+      overrides,
+      activeSet,
+    })
+    activeBaseLayout = {
+      ...remote.resolvedLayout,
+      pinnedWorkflowIds: effectiveDefaultPinnedWorkflowIds,
+    }
   } else if ((status === 'manual' || status === 'frozen') && baseline) {
+    effectiveDefaultPinnedWorkflowIds = (baseline.acceptedDefaultPinnedWorkflowIds ?? baseline.pinnedWorkflowIds).filter(id =>
+      activeSet.has(id)
+    )
     activeBaseLayout = {
       preferredLandingView: baseline.preferredLandingView,
       categoryOrder: [...baseline.categoryOrder],
@@ -51,7 +116,7 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
         Object.entries(baseline.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
       ),
       flatWorkflowOrder: [...baseline.flatWorkflowOrder],
-      pinnedWorkflowIds: [...baseline.pinnedWorkflowIds],
+      pinnedWorkflowIds: effectiveDefaultPinnedWorkflowIds,
       favoriteWorkflowIds: [...baseline.favoriteWorkflowIds],
       favoriteOrder: [...baseline.favoriteOrder],
       hiddenWorkflowIds: [...baseline.hiddenWorkflowIds],
@@ -59,6 +124,7 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
       showRecommendations: baseline.showRecommendations,
     }
   } else if (remote) {
+    effectiveDefaultPinnedWorkflowIds = [...remote.resolvedLayout.pinnedWorkflowIds]
     activeBaseLayout = remote.resolvedLayout
   }
 
@@ -68,7 +134,6 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
     overrides,
   })
 
-  // Compute diff against baseline (for follow & manual)
   const diff =
     status === 'frozen' || status === 'unbound' || status === 'missing-template'
       ? emptyUpdateDiff()
@@ -91,11 +156,15 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
   )
 
   const hasPendingUpdate =
-    status === 'manual' && (diff.hasChanges || (fingerprintChanged && diff.addedWorkflowIds.length + diff.removedWorkflowIds.length + diff.addedDefaultPins.length > 0))
+    status === 'manual' &&
+    (diff.hasChanges ||
+      (fingerprintChanged &&
+        diff.addedWorkflowIds.length + diff.removedWorkflowIds.length + diff.addedDefaultPins.length > 0))
 
   const unavailableReferences = [
     ...new Set([
       ...overrides.pinnedAdditions,
+      ...(overrides.pinnedOrder ?? []),
       ...overrides.favoriteWorkflowIds,
       ...overrides.hiddenWorkflowIds,
       ...overrides.flatWorkflowOrder,
@@ -130,8 +199,17 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
 
   const hiddenCatSet = new Set(effectiveLayout.hiddenCategoryIds)
   const hiddenWfSet = new Set(effectiveLayout.hiddenWorkflowIds)
+  const pinnedSet = new Set(effectiveLayout.pinnedWorkflowIds)
+  const seenNewSet = new Set(overrides.seenNewWorkflowIds ?? [])
+
   const effectiveCategories = effectiveLayout.categoryOrder.filter(id => !hiddenCatSet.has(id))
   const effectiveWorkflowIds = globalAvailableWorkflowIds.filter(id => !hiddenWfSet.has(id))
+
+  const recommendedWorkflowIds = remote?.recommendedWorkflowIds ?? []
+  const roleRecommendedWorkflowIds = recommendedWorkflowIds.filter(
+    id => activeSet.has(id) && !hiddenWfSet.has(id) && !pinnedSet.has(id)
+  )
+  const newWorkflowIds = diff.addedWorkflowIds.filter(id => activeSet.has(id) && !seenNewSet.has(id))
 
   return {
     status,
@@ -141,8 +219,10 @@ export function resolveWorkspace(input: ResolveWorkspaceInput): ResolvedWorkspac
     hasPendingUpdate,
     globalAvailableWorkflowIds,
     templateMatchedWorkflowIds: remote?.matchedWorkflowIds ?? [],
-    recommendedWorkflowIds: remote?.recommendedWorkflowIds ?? [],
-    newWorkflowIds: diff.addedWorkflowIds,
+    recommendedWorkflowIds,
+    roleRecommendedWorkflowIds,
+    effectiveDefaultPinnedWorkflowIds,
+    newWorkflowIds,
     effectiveCategories,
     effectiveWorkflowIds,
     effectivePinnedWorkflowIds: effectiveLayout.pinnedWorkflowIds,

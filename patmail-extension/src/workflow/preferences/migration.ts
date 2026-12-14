@@ -92,15 +92,18 @@ export function migrateWorkspacePreferencesV1ToV2(
   if (resolution.templateId) {
     if (builtin && registry) {
       const match = resolveTemplateMatch(builtin, registry)
-      baseline = baselineFromMatch(builtin, match, registry, now)
-      const tplPins = new Set(match.resolvedLayout.pinnedWorkflowIds)
-      const userPins = new Set(input.pinnedWorkflowIds)
-      // Preserve user's exact pin state: anything pinned by user not in template -> pinnedAdditions;
-      // anything in template default pins not pinned by user (when user already had pins/customizations) -> pinnedRemovals.
-      overrides.pinnedAdditions = input.pinnedWorkflowIds.filter(id => !tplPins.has(id))
-      overrides.pinnedRemovals = hadCustomizations
-        ? match.resolvedLayout.pinnedWorkflowIds.filter(id => !userPins.has(id))
-        : []
+      const base = baselineFromMatch(builtin, match, registry, now)
+      // Conservative migration: do NOT fabricate pinnedRemovals from current latest template pins,
+      // because V1 preferences lacked a baseline. Preserve the user's exact V1 pins & order,
+      // and set acceptedDefaultPinnedWorkflowIds to the user's existing valid pins.
+      const validUserPins = input.pinnedWorkflowIds.filter(id => Boolean(registry.get(id)))
+      baseline = {
+        ...base,
+        acceptedDefaultPinnedWorkflowIds: validUserPins,
+      }
+      overrides.pinnedAdditions = [...input.pinnedWorkflowIds]
+      overrides.pinnedOrder = [...input.pinnedWorkflowIds]
+      overrides.pinnedRemovals = []
       binding = {
         templateId: builtin.id,
         updateMode: builtin.defaultUpdateMode ?? 'follow',
@@ -113,6 +116,7 @@ export function migrateWorkspacePreferencesV1ToV2(
     } else if (resolution.recognized) {
       // Known template ID (e.g. custom/imported or registry unavailable during pure migration)
       overrides.pinnedAdditions = [...input.pinnedWorkflowIds]
+      overrides.pinnedOrder = [...input.pinnedWorkflowIds]
       binding = {
         templateId: resolution.templateId,
         updateMode: resolution.templateId.startsWith('sys-') ? 'follow' : 'manual',
@@ -124,6 +128,7 @@ export function migrateWorkspacePreferencesV1ToV2(
     } else {
       // Unrecognized legacy template -> freeze safely, preserve all pins/layout
       overrides.pinnedAdditions = [...input.pinnedWorkflowIds]
+      overrides.pinnedOrder = [...input.pinnedWorkflowIds]
       binding = {
         templateId: input.selectedRoleTemplate,
         updateMode: 'frozen',
@@ -136,6 +141,7 @@ export function migrateWorkspacePreferencesV1ToV2(
     }
   } else {
     overrides.pinnedAdditions = [...input.pinnedWorkflowIds]
+    overrides.pinnedOrder = [...input.pinnedWorkflowIds]
   }
 
   const migrated: UserWorkspacePreferences = {

@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import type { AnchorMoveOp } from '../../workflow/drag/types'
 import { applyAnchorMove } from '../../workflow/drag/anchor'
 import { mergeOrder, moveInOrder } from '../../workflow/preferences/layout'
@@ -21,6 +21,8 @@ import {
   defaultTemplateBinding,
   defaultWorkspaceOverrides,
   type ResolvedWorkspace,
+  type WorkspaceAction,
+  type WorkspaceTemplateBaseline,
   type WorkspaceTemplateBinding,
   type WorkspaceUserOverrides,
 } from '../../workflow/workspace/types'
@@ -42,6 +44,7 @@ function cloneOverrides(o: WorkspaceUserOverrides): WorkspaceUserOverrides {
   return {
     pinnedAdditions: [...o.pinnedAdditions],
     pinnedRemovals: [...o.pinnedRemovals],
+    pinnedOrder: [...(o.pinnedOrder ?? [])],
     hiddenWorkflowIds: [...o.hiddenWorkflowIds],
     explicitlyVisibleWorkflowIds: [...o.explicitlyVisibleWorkflowIds],
     hiddenCategoryIds: [...o.hiddenCategoryIds],
@@ -53,6 +56,7 @@ function cloneOverrides(o: WorkspaceUserOverrides): WorkspaceUserOverrides {
     flatWorkflowOrder: [...o.flatWorkflowOrder],
     favoriteWorkflowIds: [...o.favoriteWorkflowIds],
     favoriteOrder: [...o.favoriteOrder],
+    seenNewWorkflowIds: [...(o.seenNewWorkflowIds ?? [])],
     displayOverrides: { ...o.displayOverrides },
   }
 }
@@ -62,6 +66,7 @@ function deriveOverridesFromLegacy(prefs: UserWorkspacePreferences): WorkspaceUs
   return {
     ...defaultWorkspaceOverrides(),
     pinnedAdditions: [...prefs.pinnedWorkflowIds],
+    pinnedOrder: [...prefs.pinnedWorkflowIds],
     hiddenWorkflowIds: [...prefs.hiddenWorkflowIds],
     hiddenCategoryIds: [...prefs.hiddenCategoryIds],
     categoryOrder: [...prefs.categoryOrder],
@@ -100,7 +105,8 @@ export function useResolvedWorkspace(options: {
   effectivePreferences?: () => UserWorkspacePreferences
   isInteractionActive?: () => boolean
 }) {
-  const deferredSnapshot = ref<ResolvedWorkspace | null>(null)
+  const frozenExternalRegistry = shallowRef<WorkflowRegistry | null>(null)
+  const frozenExternalTemplate = shallowRef<WorkspaceTemplate | null | undefined>(undefined)
   const pendingDeferredUpdate = ref(false)
   const deferredTemplates = ref<Set<string>>(new Set())
 
@@ -111,31 +117,24 @@ export function useResolvedWorkspace(options: {
   const binding = computed(() => deriveBindingFromLegacy(currentPrefs.value))
   const overrides = computed(() => deriveOverridesFromLegacy(currentPrefs.value))
 
-  const activeTemplate = computed<WorkspaceTemplate | null>(() => {
+  const liveActiveTemplate = computed<WorkspaceTemplate | null>(() => {
     const id = binding.value.templateId
     if (!id) return null
     return options.templatesState.allTemplates.value.find(t => t.id === id) ?? null
   })
 
-  const liveResolved = computed<ResolvedWorkspace>(() =>
-    resolveWorkspace({
-      registry: options.registry(),
-      template: activeTemplate.value,
-      binding: binding.value,
-      overrides: overrides.value,
-      previousBaseline: currentPrefs.value.templateBaseline ?? null,
-    })
-  )
-
-  // Drag & edit protection: freeze external background layout changes while user is dragging/editing.
+  // Hold external registry & template changes while user is dragging/sorting,
+  // while still reflecting user's own local preference edits immediately.
   watch(
     () => options.isInteractionActive?.() ?? false,
     (active, prev) => {
       if (active && !prev) {
-        deferredSnapshot.value = liveResolved.value
+        frozenExternalRegistry.value = options.registry()
+        frozenExternalTemplate.value = liveActiveTemplate.value
         pendingDeferredUpdate.value = false
       } else if (!active && prev) {
-        deferredSnapshot.value = null
+        frozenExternalRegistry.value = null
+        frozenExternalTemplate.value = undefined
         pendingDeferredUpdate.value = false
       }
     },
@@ -143,7 +142,7 @@ export function useResolvedWorkspace(options: {
   )
 
   watch(
-    liveResolved,
+    [() => options.registry(), liveActiveTemplate],
     () => {
       if (options.isInteractionActive?.()) {
         pendingDeferredUpdate.value = true
@@ -151,6 +150,43 @@ export function useResolvedWorkspace(options: {
     },
     { flush: 'sync' }
   )
+
+  const activeTemplate = computed<WorkspaceTemplate | null>(() => {
+    if (options.isInteractionActive?.() && frozenExternalTemplate.value !== undefined) {
+      return frozenExternalTemplate.value
+    }
+    return liveActiveTemplate.value
+  })
+
+  const effectiveRegistry = computed<WorkflowRegistry>(() => {
+    if (options.isInteractionActive?.() && frozenExternalRegistry.value) {
+      return frozenExternalRegistry.value
+    }
+    return options.registry()
+  })
+
+  const liveResolved = computed<ResolvedWorkspace>(() =>
+    resolveWorkspace({
+      registry: options.registry(),
+      template: liveActiveTemplate.value,
+      binding: binding.value,
+      overrides: overrides.value,
+      previousBaseline: currentPrefs.value.templateBaseline ?? null,
+    })
+  )
+
+  const resolved = computed<ResolvedWorkspace>(() => {
+    if (options.isInteractionActive?.() && frozenExternalRegistry.value) {
+      return resolveWorkspace({
+        registry: effectiveRegistry.value,
+        template: activeTemplate.value,
+        binding: binding.value,
+        overrides: overrides.value,
+        previousBaseline: currentPrefs.value.templateBaseline ?? null,
+      })
+    }
+    return liveResolved.value
+  })
 
   // Trigger non-destructive V1 -> V2 migration once when preferences become ready for a scope.
   const migratedScopes = new Set<string>()
@@ -171,12 +207,10 @@ export function useResolvedWorkspace(options: {
     { immediate: true }
   )
 
-  const resolved = computed<ResolvedWorkspace>(() => {
-    if (options.isInteractionActive?.() && deferredSnapshot.value) {
-      return deferredSnapshot.value
-    }
-    return liveResolved.value
-  })
+  function resolveTemplateForBinding(b: WorkspaceTemplateBinding): WorkspaceTemplate | null {
+    if (!b.templateId) return null
+    return options.templatesState.allTemplates.value.find(t => t.id === b.templateId) ?? null
+  }
 
   function syncLegacyPatch(
     current: UserWorkspacePreferences,
@@ -245,7 +279,7 @@ export function useResolvedWorkspace(options: {
   }
 
   async function acceptUpdate(): Promise<void> {
-    const tpl = activeTemplate.value
+    const tpl = liveActiveTemplate.value
     if (!tpl) return
     const registry = options.registry()
     const match = resolveTemplateMatch(tpl, registry)
@@ -269,9 +303,46 @@ export function useResolvedWorkspace(options: {
     })
   }
 
+  async function recalculateRecommendedPins(): Promise<void> {
+    const tpl = liveActiveTemplate.value
+    if (!tpl) return
+    const registry = options.registry()
+    const match = resolveTemplateMatch(tpl, registry)
+    const now = new Date().toISOString()
+    await options.preferencesState.update(current => {
+      const prevBinding = deriveBindingFromLegacy(current)
+      const prevOverrides = deriveOverridesFromLegacy(current)
+      const rollback = createRollbackSnapshot(prevBinding, current.templateBaseline ?? null, prevOverrides, now)
+      const nextBaseline = baselineFromMatch(tpl, match, registry, now)
+      const nextBinding: WorkspaceTemplateBinding = {
+        ...prevBinding,
+        appliedTemplateVersion: tpl.version,
+        appliedTemplateFingerprint: tpl.rulesFingerprint ?? computeTemplateRulesFingerprint(tpl),
+        lastSeenRegistryFingerprint: computeRegistryFingerprint(registry),
+      }
+      return {
+        ...syncLegacyPatch(current, nextBinding, prevOverrides, nextBaseline, tpl),
+        lastRollbackSnapshot: rollback,
+      }
+    })
+  }
+
+  async function markNewWorkflowsSeen(ids?: string[]): Promise<void> {
+    const targetIds = ids ?? liveResolved.value.newWorkflowIds
+    if (!targetIds.length) return
+    await options.preferencesState.update(current => {
+      const prevBinding = deriveBindingFromLegacy(current)
+      const prevOverrides = deriveOverridesFromLegacy(current)
+      const merged = [...new Set([...(prevOverrides.seenNewWorkflowIds ?? []), ...targetIds])]
+      prevOverrides.seenNewWorkflowIds = merged
+      const tpl = resolveTemplateForBinding(prevBinding)
+      return syncLegacyPatch(current, prevBinding, prevOverrides, current.templateBaseline ?? null, tpl)
+    })
+  }
+
   function deferUpdate(): void {
-    if (activeTemplate.value) {
-      deferredTemplates.value.add(activeTemplate.value.id)
+    if (liveActiveTemplate.value) {
+      deferredTemplates.value.add(liveActiveTemplate.value.id)
     }
   }
 
@@ -283,8 +354,13 @@ export function useResolvedWorkspace(options: {
       const s = current.lastRollbackSnapshot
       if (!s) return {}
       const targetTpl = s.binding.templateId ? (allTemplates.find(t => t.id === s.binding.templateId) ?? null) : null
+      // Ensure rollback stays on the restored layout instead of immediately re-evaluating the newer template in follow mode.
+      const restoredBinding: WorkspaceTemplateBinding =
+        s.binding.templateId && s.binding.updateMode === 'follow'
+          ? { ...s.binding, updateMode: 'manual' }
+          : s.binding
       return {
-        ...syncLegacyPatch(current, s.binding, s.overrides, s.baseline, targetTpl),
+        ...syncLegacyPatch(current, restoredBinding, s.overrides, s.baseline, targetTpl),
         lastRollbackSnapshot: null,
       }
     })
@@ -292,28 +368,51 @@ export function useResolvedWorkspace(options: {
   }
 
   async function setUpdateMode(mode: TemplateUpdatePolicy): Promise<void> {
-    const tpl = activeTemplate.value
     const registry = options.registry()
     const now = new Date().toISOString()
     await options.preferencesState.update(current => {
       const prevBinding = deriveBindingFromLegacy(current)
       const prevOverrides = deriveOverridesFromLegacy(current)
+      const tpl = resolveTemplateForBinding(prevBinding)
       const nextBinding: WorkspaceTemplateBinding = {
         ...prevBinding,
         updateMode: mode,
       }
-      // When freezing without a baseline yet, capture current matched baseline as snapshot
-      let nextBaseline = current.templateBaseline ?? null
-      if ((mode === 'frozen' || mode === 'manual') && !nextBaseline && tpl) {
+      let nextBaseline: WorkspaceTemplateBaseline | null = current.templateBaseline ?? null
+
+      // When transitioning into frozen or manual, capture a fresh baseline from the CURRENTLY effective layout
+      // so freezing never reverts to an older baseline and follow -> manual does not re-flag already-effective changes.
+      if ((mode === 'frozen' || mode === 'manual') && tpl) {
+        const currentEffective = resolveWorkspace({
+          registry,
+          template: tpl,
+          binding: prevBinding,
+          overrides: prevOverrides,
+          previousBaseline: current.templateBaseline ?? null,
+        })
         const match = resolveTemplateMatch(tpl, registry)
-        nextBaseline = baselineFromMatch(tpl, match, registry, now)
+        const base = baselineFromMatch(tpl, match, registry, now)
+        nextBaseline = {
+          ...base,
+          acceptedDefaultPinnedWorkflowIds: [...currentEffective.effectiveDefaultPinnedWorkflowIds],
+          pinnedWorkflowIds: [...currentEffective.effectiveDefaultPinnedWorkflowIds],
+          categoryOrder: [...currentEffective.effectiveLayout.categoryOrder],
+          workflowOrderByCategory: Object.fromEntries(
+            Object.entries(currentEffective.effectiveLayout.workflowOrderByCategory).map(([k, v]) => [k, [...v]])
+          ),
+          flatWorkflowOrder: [...currentEffective.effectiveLayout.flatWorkflowOrder],
+        }
+        nextBinding.appliedTemplateVersion = tpl.version
+        nextBinding.appliedTemplateFingerprint = tpl.rulesFingerprint ?? computeTemplateRulesFingerprint(tpl)
+        nextBinding.lastSeenRegistryFingerprint = computeRegistryFingerprint(registry)
       }
+
       return syncLegacyPatch(current, nextBinding, prevOverrides, nextBaseline, tpl)
     })
   }
 
   async function resetField(field: OverrideResetField): Promise<void> {
-    const tpl = activeTemplate.value
+    const tpl = liveActiveTemplate.value
     await options.preferencesState.update(current => {
       const prevBinding = deriveBindingFromLegacy(current)
       const prevOverrides = deriveOverridesFromLegacy(current)
@@ -323,7 +422,7 @@ export function useResolvedWorkspace(options: {
   }
 
   async function clearPersonalLayout(): Promise<void> {
-    const tpl = activeTemplate.value
+    const tpl = liveActiveTemplate.value
     await options.preferencesState.update(current => {
       const prevBinding = deriveBindingFromLegacy(current)
       const nextOverrides = clearPersonalLayoutKeepBinding()
@@ -342,46 +441,63 @@ export function useResolvedWorkspace(options: {
     })
   }
 
-  function buildToggleOverridePatch(
-    current: UserWorkspacePreferences,
-    field: 'favoriteWorkflowIds' | 'pinnedWorkflowIds' | 'hiddenWorkflowIds' | 'hiddenCategoryIds',
-    id: string
-  ): PreferencePatch {
-    const tpl = activeTemplate.value
+  function buildActionOverridePatch(current: UserWorkspacePreferences, action: WorkspaceAction): PreferencePatch {
     const prevBinding = deriveBindingFromLegacy(current)
     const prevOverrides = deriveOverridesFromLegacy(current)
-    const removing = current[field].includes(id)
+    const tpl = resolveTemplateForBinding(prevBinding)
 
-    if (field === 'pinnedWorkflowIds') {
-      if (removing) {
-        prevOverrides.pinnedAdditions = prevOverrides.pinnedAdditions.filter(x => x !== id)
-        if (!prevOverrides.pinnedRemovals.includes(id)) prevOverrides.pinnedRemovals.push(id)
-      } else {
+    if (action.type === 'set-pinned') {
+      const id = action.workflowId
+      if (action.value) {
         prevOverrides.pinnedRemovals = prevOverrides.pinnedRemovals.filter(x => x !== id)
-        if (!prevOverrides.pinnedAdditions.includes(id)) prevOverrides.pinnedAdditions.push(id)
-      }
-    } else if (field === 'hiddenWorkflowIds') {
-      if (removing) {
-        prevOverrides.hiddenWorkflowIds = prevOverrides.hiddenWorkflowIds.filter(x => x !== id)
-        if (!prevOverrides.explicitlyVisibleWorkflowIds.includes(id)) prevOverrides.explicitlyVisibleWorkflowIds.push(id)
+        if (!prevOverrides.pinnedAdditions.includes(id)) {
+          prevOverrides.pinnedAdditions.push(id)
+        }
+        if (prevOverrides.pinnedOrder.length > 0 && !prevOverrides.pinnedOrder.includes(id)) {
+          prevOverrides.pinnedOrder.push(id)
+        }
       } else {
+        prevOverrides.pinnedAdditions = prevOverrides.pinnedAdditions.filter(x => x !== id)
+        if (!prevOverrides.pinnedRemovals.includes(id)) {
+          prevOverrides.pinnedRemovals.push(id)
+        }
+        prevOverrides.pinnedOrder = prevOverrides.pinnedOrder.filter(x => x !== id)
+      }
+    } else if (action.type === 'set-hidden') {
+      const id = action.workflowId
+      if (action.value) {
         prevOverrides.explicitlyVisibleWorkflowIds = prevOverrides.explicitlyVisibleWorkflowIds.filter(x => x !== id)
-        if (!prevOverrides.hiddenWorkflowIds.includes(id)) prevOverrides.hiddenWorkflowIds.push(id)
-      }
-    } else if (field === 'hiddenCategoryIds') {
-      if (removing) {
-        prevOverrides.hiddenCategoryIds = prevOverrides.hiddenCategoryIds.filter(x => x !== id)
-        if (!prevOverrides.explicitlyVisibleCategoryIds.includes(id)) prevOverrides.explicitlyVisibleCategoryIds.push(id)
+        if (!prevOverrides.hiddenWorkflowIds.includes(id)) {
+          prevOverrides.hiddenWorkflowIds.push(id)
+        }
       } else {
-        prevOverrides.explicitlyVisibleCategoryIds = prevOverrides.explicitlyVisibleCategoryIds.filter(x => x !== id)
-        if (!prevOverrides.hiddenCategoryIds.includes(id)) prevOverrides.hiddenCategoryIds.push(id)
+        prevOverrides.hiddenWorkflowIds = prevOverrides.hiddenWorkflowIds.filter(x => x !== id)
+        if (!prevOverrides.explicitlyVisibleWorkflowIds.includes(id)) {
+          prevOverrides.explicitlyVisibleWorkflowIds.push(id)
+        }
       }
-    } else if (field === 'favoriteWorkflowIds') {
-      if (removing) {
+    } else if (action.type === 'set-category-hidden') {
+      const id = action.categoryId
+      if (action.value) {
+        prevOverrides.explicitlyVisibleCategoryIds = prevOverrides.explicitlyVisibleCategoryIds.filter(x => x !== id)
+        if (!prevOverrides.hiddenCategoryIds.includes(id)) {
+          prevOverrides.hiddenCategoryIds.push(id)
+        }
+      } else {
+        prevOverrides.hiddenCategoryIds = prevOverrides.hiddenCategoryIds.filter(x => x !== id)
+        if (!prevOverrides.explicitlyVisibleCategoryIds.includes(id)) {
+          prevOverrides.explicitlyVisibleCategoryIds.push(id)
+        }
+      }
+    } else if (action.type === 'set-favorite') {
+      const id = action.workflowId
+      if (action.value) {
+        if (!prevOverrides.favoriteWorkflowIds.includes(id)) {
+          prevOverrides.favoriteWorkflowIds.push(id)
+        }
+      } else {
         prevOverrides.favoriteWorkflowIds = prevOverrides.favoriteWorkflowIds.filter(x => x !== id)
         prevOverrides.favoriteOrder = prevOverrides.favoriteOrder.filter(x => x !== id)
-      } else {
-        if (!prevOverrides.favoriteWorkflowIds.includes(id)) prevOverrides.favoriteWorkflowIds.push(id)
       }
     }
 
@@ -394,10 +510,18 @@ export function useResolvedWorkspace(options: {
     idOrProjected: string | string[],
     targetOrAnchor: string | AnchorMoveOp | null
   ): PreferencePatch {
-    const tpl = activeTemplate.value
     const registry = options.registry()
     const prevBinding = deriveBindingFromLegacy(current)
     const prevOverrides = deriveOverridesFromLegacy(current)
+    const tpl = resolveTemplateForBinding(prevBinding)
+
+    const currentEffective = resolveWorkspace({
+      registry,
+      template: tpl,
+      binding: prevBinding,
+      overrides: prevOverrides,
+      previousBaseline: current.templateBaseline ?? null,
+    }).effectiveLayout
 
     if (typeof idOrProjected === 'string' && typeof targetOrAnchor === 'string') {
       const id = idOrProjected
@@ -406,10 +530,11 @@ export function useResolvedWorkspace(options: {
         const base = mergeOrder(prevOverrides.categoryOrder, registry.categories.map(c => c.id))
         prevOverrides.categoryOrder = moveInOrder(base, id, target)
       } else if (group === 'pinned') {
-        const base = mergeOrder(prevOverrides.pinnedAdditions, current.pinnedWorkflowIds)
-        prevOverrides.pinnedAdditions = moveInOrder(base, id, target)
+        // Ordering pinned cards updates ONLY pinnedOrder, never pinnedAdditions/pinnedRemovals!
+        const base = mergeOrder(prevOverrides.pinnedOrder, currentEffective.pinnedWorkflowIds)
+        prevOverrides.pinnedOrder = moveInOrder(base, id, target)
       } else if (group === 'favorites') {
-        const base = mergeOrder(prevOverrides.favoriteOrder, current.favoriteWorkflowIds)
+        const base = mergeOrder(prevOverrides.favoriteOrder, currentEffective.favoriteWorkflowIds)
         prevOverrides.favoriteOrder = moveInOrder(base, id, target)
       } else if (group === 'classic') {
         const base = mergeOrder(prevOverrides.flatWorkflowOrder, registry.workflows.map(w => w.metadata.id))
@@ -427,10 +552,11 @@ export function useResolvedWorkspace(options: {
         const base = mergeOrder(prevOverrides.categoryOrder, registry.categories.map(c => c.id))
         prevOverrides.categoryOrder = anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base)
       } else if (group === 'pinned') {
-        const base = mergeOrder(prevOverrides.pinnedAdditions, current.pinnedWorkflowIds)
-        prevOverrides.pinnedAdditions = anchor ? applyAnchorMove(base, anchor) : projected
+        // Ordering pinned cards updates ONLY pinnedOrder, never pinnedAdditions/pinnedRemovals!
+        const base = mergeOrder(prevOverrides.pinnedOrder, currentEffective.pinnedWorkflowIds)
+        prevOverrides.pinnedOrder = anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base)
       } else if (group === 'favorites') {
-        const base = mergeOrder(prevOverrides.favoriteOrder, current.favoriteWorkflowIds)
+        const base = mergeOrder(prevOverrides.favoriteOrder, currentEffective.favoriteWorkflowIds)
         prevOverrides.favoriteOrder = anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base)
       } else if (group === 'classic') {
         const base = mergeOrder(prevOverrides.flatWorkflowOrder, registry.workflows.map(w => w.metadata.id))
@@ -450,9 +576,9 @@ export function useResolvedWorkspace(options: {
     current: UserWorkspacePreferences,
     patch: { preferredLandingView?: TemplateLandingView; showRecent?: boolean; showRecommendations?: boolean }
   ): PreferencePatch {
-    const tpl = activeTemplate.value
     const prevBinding = deriveBindingFromLegacy(current)
     const prevOverrides = deriveOverridesFromLegacy(current)
+    const tpl = resolveTemplateForBinding(prevBinding)
     prevOverrides.displayOverrides = { ...prevOverrides.displayOverrides, ...patch }
     return syncLegacyPatch(current, prevBinding, prevOverrides, current.templateBaseline ?? null, tpl)
   }
@@ -468,17 +594,20 @@ export function useResolvedWorkspace(options: {
     ),
     pendingDeferredUpdate,
     newWorkflowIds: computed(() => resolved.value.newWorkflowIds),
+    roleRecommendedWorkflowIds: computed(() => resolved.value.roleRecommendedWorkflowIds),
     matchReasons: computed(() => resolved.value.matchReasons),
     canRollback: computed(() => Boolean(currentPrefs.value.lastRollbackSnapshot)),
     bindTemplate,
     acceptUpdate,
     deferUpdate,
     rollbackUpdate,
+    recalculateRecommendedPins,
+    markNewWorkflowsSeen,
     setUpdateMode,
     resetField,
     clearPersonalLayout,
     unbindTemplate,
-    buildToggleOverridePatch,
+    buildActionOverridePatch,
     buildOrderOverridePatch,
     buildDisplayOverridePatch,
   }

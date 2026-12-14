@@ -97,7 +97,9 @@
         "defaultSort": { "enum": ["personal", "name", "default"] },
         "matchAll": { "type": "boolean" },
         "includeCustomWorkflows": { "type": "boolean" },
-        "maxDefaultPins": { "type": "integer", "minimum": 0, "maximum": 24 }
+        "maxDefaultPins": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "defaultPinPolicy": { "enum": ["ranked", "explicit-only", "none"] },
+        "pinUpdatePolicy": { "enum": ["preserve-and-fill", "recalculate", "manual"] }
       }
     }
   }

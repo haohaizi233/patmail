@@ -13,6 +13,8 @@ export type TemplateLandingView = 'workspace' | 'classic' | 'all' | 'favorites'
 export type TemplateSortMode = 'personal' | 'name' | 'default'
 export type TemplateApplyMode = 'merge' | 'replace'
 export type TemplateUpdatePolicy = 'follow' | 'manual' | 'frozen'
+export type DefaultPinPolicy = 'ranked' | 'explicit-only' | 'none'
+export type PinUpdatePolicy = 'preserve-and-fill' | 'recalculate' | 'manual'
 export type HiddenConflictPolicy = 'keep-hidden' | 'unhide-recommended' | 'use-template'
 export type ImportConflictPolicy = 'keep-local' | 'copy' | 'overwrite'
 export type MissingReferencePolicy = 'keep' | 'remap' | 'ignore'
@@ -48,6 +50,8 @@ export interface TemplateDynamicRules {
   matchAll?: boolean
   includeCustomWorkflows?: boolean
   maxDefaultPins?: number
+  defaultPinPolicy?: DefaultPinPolicy
+  pinUpdatePolicy?: PinUpdatePolicy
 }
 
 export interface WorkspaceTemplate {
