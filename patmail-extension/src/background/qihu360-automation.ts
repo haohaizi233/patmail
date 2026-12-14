@@ -1,5 +1,5 @@
 import { QIHU360_IPMS_ORIGIN } from '../api/qihu360-ipms-client'
-import { execute360TaskInTab, type Qihu360Execution, type Qihu360ExecRequest, type Qihu360ExecResult } from '../api/qihu360-ipms-executor'
+import { execute360TaskInTab, type Qihu360Execution, type Qihu360ExecRequest, type Qihu360ExecResult, type Qihu360WriteTarget } from '../api/qihu360-ipms-executor'
 import type { RecoveryTransport } from '../recovery/client'
 import { isRecord } from '../shared/guards'
 import { QIHU360_AUTOMATION_CHANNEL, type Qihu360ExecuteTaskReply } from '../shared/qihu360-channel'
@@ -9,8 +9,27 @@ const APP_PATH = '/app.html'
 const VALID_BRANCHES = new Set(['rejection', 'examination', 'acceptance', 'general'])
 
 type RecoveryPhase = 'preflight' | 'write' | NonNullable<Qihu360Execution['resume']>
-type TransferProgress = { phase: RecoveryPhase; subject: string }
+type TransferProgress = { phase: RecoveryPhase; subject: string; target?: Qihu360WriteTarget }
 const LEGACY_SETTLE_MS = 120_000
+
+function readRecoveryTarget(value: unknown): Qihu360WriteTarget | undefined {
+  if (!isRecord(value)) return undefined
+  const { caseId, fileTypeId } = value
+  if (typeof caseId !== 'string' || !caseId.trim() || typeof fileTypeId !== 'string' || !fileTypeId.trim()) return undefined
+  if (value.kind === 'action') {
+    const { actionId, workClassId } = value
+    if (typeof actionId === 'string' && actionId.trim() && typeof workClassId === 'string' && workClassId.trim()) {
+      return { kind: 'action', caseId, fileTypeId, actionId, workClassId }
+    }
+  }
+  if (value.kind === 'acceptance') {
+    const { workflowRowId, taskId, workflowId, commandId } = value
+    if (typeof workflowRowId === 'string' && workflowRowId.trim() && typeof taskId === 'string' && taskId.trim() &&
+      typeof workflowId === 'string' && workflowId.trim() && typeof commandId === 'string' && commandId.trim()) {
+      return { kind: 'acceptance', caseId, fileTypeId, workflowRowId, taskId, workflowId, commandId }
+    }
+  }
+}
 
 class Qihu360TransferWal extends WorkflowWal<{ result: Qihu360ExecResult }, TransferProgress> {
   protected completed({ result }: { result: Qihu360ExecResult }): boolean {
@@ -108,9 +127,10 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
         const resume = phase === 'preflight' || phase === 'write' ? undefined : phase
         return { result: await runTask(req, {
           resume,
-          async beforeWrite(next) {
+          resumeTarget: progress?.target,
+          async beforeWrite(next, target) {
             if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
-            await checkpoint({ phase: next, subject })
+            await checkpoint({ phase: next, subject, ...(target ? { target } : {}) })
             attempt.phase = next
             attempt.checkpointedWrite = true
             if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
@@ -132,15 +152,29 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
               return { phase: value.phase, subject }
             }
           }
+          if (isRecord(value) && value.subject === subject) {
+            const target = readRecoveryTarget(value.target)
+            const phase = value.phase
+            if (target?.kind === 'action' && (req.branch === 'rejection' || req.branch === 'examination') &&
+                (phase === 'action-upload' || phase === 'action-trigger' || phase === 'action-save')) {
+              attempt.phase = phase
+              return { phase, subject, target }
+            }
+            if (target?.kind === 'acceptance' && req.branch === 'acceptance' &&
+                (phase === 'acceptance-upload' || phase === 'acceptance-approve')) {
+              attempt.phase = phase
+              return { phase, subject, target }
+            }
+          }
           attempt.phase = 'write'
-          throw new Error('上次 360 IPMS 写入结果未确认，当前回执不足以自动续跑。')
+          throw new Error('上次 360 IPMS 写入结果未确认，账本缺少可核验的步骤或原站标识，请核对原站。')
         },
       },
     )
 
     try {
       let { result } = await run()
-      if (result.status === 'error' && attempt.checkpointedWrite && req.branch === 'general' && attempt.phase !== 'write' && mayWrite()) {
+      if (result.status === 'error' && attempt.checkpointedWrite && attempt.phase !== 'write' && mayWrite()) {
         const original = result
         const recovered = await run()
         result = recovered.result.status === 'error'

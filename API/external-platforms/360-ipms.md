@@ -114,8 +114,10 @@ Content-Type: multipart/form-data
 | `POST /common/getdataList` 的 `TSACTIONLIMIT` | `filters` 为 JSON 数组。答复阶段按流向、申请类型、有效状态和 `WORKCLASS` 查期限及处理事项配置 |
 | `POST /common/getdataList` 的 `TSACTION` | 读取 `TSACTION.Data`，用于通知书及附件类型匹配。普通官文查询包含 `NORMALFILE` 条件 |
 | `POST /common/getdataList` 的 `WFOINS` | 受理阶段以 `FINSID.NAME` 查询第一页，读取 `Data` 中的待办 ID、文号、节点名和 `EDATE` |
-| `010515:000005PL6C70I0000A00` | 答复附件上传后回读绑定，`parms=["", caseId, actionId, workClassId, null, "notRefrence", 0]`。执行器读取 `Count` 或 `Data.length`，以及 `Data[].ACTIONNAME` |
+| `010515:000005PL6C70I0000A00` | 答复附件绑定回读，`parms=["", caseId, actionId, workClassId, null, "notRefrence", 0]`。附件必须唯一匹配 `FILENAME`、`ACTIONNAME` 类型 ID，且具有附件 `ID` 和正数 `FILESIZE`。 |
 | `1409:000005PL6C70I0000A00` | IPMS 案件详情「附件列表」的只读接口。`parms=["Patent",caseId,"","",false,"",0]`。2026-12-11 原生 CDP 核验了 `Count`、`Total` 和 `Data`。恢复时要求列表完整，且同名附件唯一，`ACTIONNAME` 匹配通知书类型 ID，并有附件 `ID` 和正数 `FILESIZE` |
+| `POST /common/getdataList` 的 `PDACTION` 和 `WFOINS`（`QueryType=1`） | 按 WAL 保存的 `ID` 精确查询。答复核验 `PATENTID`、`WORKCLASS` 和发文日。受理核验结束时间 `EDATE`、流程实例 `FINSID`、节点 `TASKID`，并要求原站出站命令 `OCMD` 与提交命令一致，再回读案件字段和附件。原生 CDP 验证了查询和 `WFOINS` 字段，提交与恢复路径由离线测试覆盖。 |
+| `1409:000005OMRX5WV0000A00` | 案件详情表单读回 `parms=["000018EN4HW2S0000A0C",caseId,null,null]`。从 `data.Data` 读取同一案件的受理字段。 |
 | `010515:000005PZ6CZG50000A00` | 答复条目的触发判断，`[actionId, appType, countryCode, fileNamesList]`。收到对象时当前执行器设置 `ISALREADYTRIGGER=1` |
 | `010501:000005OMRX5WV0000A00` | 受理表单读取，`[formId, dataId, defaultInterface 或 null, null]`。从 `data.Data[0]` 取得目标实体 |
 | `POST /Common/SaveData` | 表单字段 `json` 是 `{TableName, Data}` 的 JSON 字符串。答复保存 `PDACTION`，普通官文按触发配置保存 `PMPATENTMAIN`。执行器要求明确成功回执或返回本次保存实体 ID |
@@ -126,5 +128,7 @@ Content-Type: multipart/form-data
 批量转文由后台 `WorkflowWal` 先记录意图，作用域包括 IPMS 站点、EASY 操作人和稳定文件标识。仅确认无副作用的查询可重试。上传、保存、审批、启动流程和通知各发送一次。受理审批以布尔 `true`、明确且无错误冲突的成功标志或文本「流程已提交」为成功回执。网络断开、回执为空、显式失败或返回未知结构时保留待核验状态。[360 转文](../54-360转文自动化.md)
 
 普通官文恢复用 `1409:000005PZG55D30000A01` 回读当前案件的触发字段，再对照完整附件列表。字段已保存时可从上传续跑。上传结果不明时，只在读到相符附件后继续。旧版无步骤记录需超过两分钟且无需后续流程，才能根据字段和附件回读补做缺失步骤。采集字段冲突、附件重名及无法确认的后续流程保持待核验。
+
+普通官文和受理的附件上传后均回读案件附件列表。驳回、审查意见和受理将原站标识与写入阶段放入 WAL。回执丢失时，附件核验通过才续办尚未发送的步骤。保存或审批已经发送的记录以原站正向证据结案。缺少原站标识的旧记录保留待核验。
 
 执行器在后台只读请求连接失败或超时后，可用同一浏览器中 IPMS 标签页的隔离环境发送同源请求。标签页须仍在 IPMS 原站。回读成功后，本次执行采用该通道。每次写入只选择一个通道，网络异常由 WAL 处理。错误回执标出请求路径和 RPC 编号，便于区分查案、上传和流程阶段。

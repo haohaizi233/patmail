@@ -275,4 +275,26 @@ describe('qihu360-automation background handler', () => {
     expect(reply.ok).toBe(true)
     expect(executeTask).toHaveBeenCalledOnce()
   })
+
+  it('restores the exact reply checkpoint after a restart without allocating a new reply', async () => {
+    const target = { kind: 'action', caseId: 'CASE1', actionId: 'ACTION1', workClassId: 'WORK1', fileTypeId: 'TYPE1' } as const
+    const journal = createMemoryJournal()
+    const host = { extensionId: 'ext-1', journal, getOperatorId: () => 'Alice', isWriteSwitchOpen: () => true }
+    const beforeRestart = createQihu360AutomationHandler({
+      ...host,
+      executeTask: async (_request, execution) => {
+        if (!execution?.resume) await execution?.beforeWrite('action-save', target)
+        return { status: 'error', message: '网络中断', steps: [] }
+      },
+    })
+    const message = { channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'reply-1', request: sampleRequest() }
+    expect((await beforeRestart(message, APP_SENDER)).result?.status).toBe('pending')
+    const executeTask = vi.fn(async (_request: Qihu360ExecRequest, execution?: Qihu360Execution) => {
+      expect(execution).toMatchObject({ resume: 'action-save', resumeTarget: target })
+      return { status: 'success' as const, message: '已核验原答复', steps: [] }
+    })
+    const afterRestart = createQihu360AutomationHandler({ ...host, executeTask })
+    expect((await afterRestart(message, APP_SENDER)).ok).toBe(true)
+    expect(executeTask).toHaveBeenCalledOnce()
+  })
 })

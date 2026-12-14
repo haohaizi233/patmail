@@ -14,6 +14,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
   constructor(private readonly journal: RecoveryTransport) {}
 
   protected abstract completed(result: Result): boolean
+  protected notSent(_result: Result): boolean { return false }
 
   async run(
     scope: string,
@@ -76,6 +77,8 @@ export abstract class WorkflowWal<Result, Progress = never> {
     const result = await dispatch(next => save('pending', next), progress)
     if (this.completed(result)) {
       await save('completed')
+    } else if (this.notSent(result)) {
+      await save('not-sent', recovery?.initial)
     }
     return result
   }

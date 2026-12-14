@@ -8,6 +8,10 @@ function jsonResponse(data: unknown, status = 200): Response {
   })
 }
 
+function attachedNotice(typeId: string, fileName = 'test.pdf'): Response {
+  return jsonResponse({ Count: 1, Total: 1, Data: [{ ID: 'FILE1', ACTIONNAME: typeId, FILENAME: fileName, FILESIZE: 12 }] })
+}
+
 
 function urlText(input: RequestInfo | URL): string {
   return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -36,6 +40,78 @@ describe('qihu360-ipms-executor pure API', () => {
     vi.unstubAllGlobals()
   })
 
+  it('keeps a general notice pending when successful upload is followed by a zero-size attachment', async () => {
+    const writes: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      if (params.get('filters')?.includes('PMPATENTMAIN')) return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378' }] } })
+      if (params.get('filters')?.includes('TSACTION')) return jsonResponse({ TSACTION: { Data: [{ ID: 'TYPE1', ACTIONNAME: '普通通知书' }] } })
+      if (params.get('funcCode') === '1409:000005PZ6CZG50000A00') return jsonResponse({ isTrigger: false })
+      if (params.get('funcCode') === '1409:000005PL6C70I0000A00') return jsonResponse({
+        Count: 1, Total: 1, Data: [{ ID: 'FILE1', FILENAME: 'test.pdf', ACTIONNAME: 'TYPE1', FILESIZE: 0 }],
+      })
+      if (urlText(input).includes('uploadHandler')) {
+        writes.push('upload')
+        return jsonResponse({ success: true })
+      }
+      throw new Error('unexpected request')
+    })
+
+    const result = await execute360TaskInTab(baseReq({ branch: 'general', targetNoticeType: '普通通知书', dryRun: false }))
+    expect(result.status).toBe('error')
+    expect(result.message).toContain('大小')
+    expect(writes).toEqual(['upload'])
+  })
+
+  it('reconciles an interrupted reply save against the exact action and its bound attachment', async () => {
+    const calls: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const filters = params.get('filters') ?? ''
+      calls.push(params.get('funcCode') ?? urlText(input))
+      if (filters.includes('PMPATENTMAIN')) return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378' }] } })
+      if (filters.includes('PDACTION')) return jsonResponse({ PDACTION: { Data: [{ ID: 'ACTION1', PATENTID: 'CASE1', WORKCLASS: 'WORK1', OFFICIALSENDDATE: '2026-12-08' }] } })
+      if (params.get('funcCode') === '010515:000005PL6C70I0000A00') return jsonResponse({
+        Count: 1, Data: [{ ID: 'FILE1', FILENAME: 'test.pdf', ACTIONNAME: 'TYPE1', FILESIZE: 9 }],
+      })
+      throw new Error('unexpected request')
+    })
+
+    const result = await execute360TaskInTab(baseReq({ dryRun: false }), undefined, {
+      resume: 'action-save',
+      resumeTarget: { kind: 'action', caseId: 'CASE1', actionId: 'ACTION1', workClassId: 'WORK1', fileTypeId: 'TYPE1' },
+      beforeWrite: async () => { throw new Error('reconciliation must not write') },
+    })
+    expect(result.status, result.message).toBe('success')
+    expect(calls).toContain('010515:000005PL6C70I0000A00')
+    expect(calls).not.toContain('010515:000005LUUO5NH0000A00')
+  })
+
+  it.each([true, false])('reconciles acceptance only when the exact finished workflow used the original submit command (%s)', async accepted => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const filters = params.get('filters') ?? ''
+      if (filters.includes('WFOINS')) return jsonResponse({ WFOINS: { Data: [{
+        ID: 'WFO1', TASKID: 'TASK1', FINSID: 'FLOW1', EDATE: '2026-12-11', OCMD: accepted ? 'SUBMIT1' : 'RETURN1',
+      }] } })
+      if (params.get('funcCode') === '1409:000005OMRX5WV0000A00') return jsonResponse({
+        data: { Data: [{ ID: 'CASE1', APPNO: '123', APPDATE: '/Date(1796918400000)/' }] },
+      })
+      if (params.get('funcCode') === '1409:000005PL6C70I0000A00') return jsonResponse({
+        Count: 1, Total: 1, Data: [{ ID: 'FILE1', FILENAME: 'test.pdf', ACTIONNAME: 'TYPE1', FILESIZE: 9 }],
+      })
+      throw new Error('unexpected request')
+    })
+    const result = await execute360TaskInTab(baseReq({
+      branch: 'acceptance', dryRun: false, fieldValues: { APPNO: '123', APPDATE: '2026-12-11' },
+    }), undefined, {
+      resume: 'acceptance-approve',
+      resumeTarget: { kind: 'acceptance', caseId: 'CASE1', workflowRowId: 'WFO1', taskId: 'TASK1', workflowId: 'FLOW1', fileTypeId: 'TYPE1', commandId: 'SUBMIT1' },
+      beforeWrite: async () => { throw new Error('reconciliation must not write') },
+    })
+    expect(result.status, result.message).toBe(accepted ? 'success' : 'error')
+  })
+
   it.each([false, true])('falls back to the logged-in IPMS tab and only attempts one upload (upload fails: %s)', async uploadFails => {
     const direct = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'))
     const requests: string[] = []
@@ -48,7 +124,9 @@ describe('qihu360-ipms-executor pure API', () => {
           ? { PMPATENTMAIN: { Data: [{ ID: 'CASE1', MANAGERNO: 'P20210378' }] } }
           : { TSACTION: { Data: [{ ID: 'TYPE1', ACTIONNAME: '普通通知书' }] } }
       } else if (request.path === '/Common/invoke') {
-        value = { isTrigger: false }
+        value = String(request.body).includes('000005PL6C70I0000A00')
+          ? { Count: 1, Total: 1, Data: [{ ID: 'FILE1', ACTIONNAME: 'TYPE1', FILENAME: 'test.pdf', FILESIZE: 12 }] }
+          : { isTrigger: false }
       } else {
         expect(request.path).toBe('/uploadHandler.ashx?flag=file')
         expect(request.body).toMatchObject({ file: { name: 'test.pdf', base64: baseReq().pdfBase64 } })
@@ -66,7 +144,10 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(result.status, result.message).toBe(uploadFails ? 'error' : 'success')
     expect(result.steps.some(step => step.includes('切换到原站标签页'))).toBe(true)
     expect(executeScript.mock.calls[0]?.[0]).toMatchObject({ target: { tabId: 7, frameIds: [0] }, world: 'ISOLATED' })
-    expect(requests).toEqual(['/common/getdataList', '/common/getdataList', '/Common/invoke', '/uploadHandler.ashx?flag=file'])
+    expect(requests).toEqual([
+      '/common/getdataList', '/common/getdataList', '/Common/invoke', '/uploadHandler.ashx?flag=file',
+      ...(uploadFails ? [] : ['/Common/invoke']),
+    ])
     expect(direct).toHaveBeenCalledOnce()
   })
 
@@ -94,8 +175,7 @@ describe('qihu360-ipms-executor pure API', () => {
       }
       if (body.includes('00001G74242DK0000A00')) return jsonResponse('')
       if (body.includes('1409%3A000005PL6C70I0000A00')) {
-        const files = fileExists ? [{ ID: 'FILE1', ACTIONNAME: 'TYPE1', FILENAME: 'test.pdf', FILESIZE: 12 }] : []
-        return jsonResponse({ Count: files.length, Total: files.length, Data: files })
+        return fileExists || writes.includes('upload') ? attachedNotice('TYPE1') : jsonResponse({ Count: 0, Total: 0, Data: [] })
       }
       if (url.endsWith('/Common/SaveData')) {
         writes.push('save')
@@ -270,8 +350,9 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(res.steps.some(s => s.includes('runWorkflow=WF_BD'))).toBe(true)
   })
 
-  it('commits examination production write (upload + attachment check + trigger + SaveData)', async () => {
+  it.each([false, true])('commits examination after checking the bound file (resumed: %s)', async resumed => {
     const calls: string[] = []
+    const functionCalls: string[] = []
     let uploadedForm: FormData | null = null
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = urlText(input)
@@ -289,10 +370,11 @@ describe('qihu360-ipms-executor pure API', () => {
         }
       }
       if (url.endsWith('/Common/invoke')) {
+        functionCalls.push(new URLSearchParams(bodyStr).get('funcCode') ?? '')
         if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
         if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
         if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
-        if (bodyStr.includes('000005PL6C70I0000A00')) return jsonResponse({ Count: 1, Data: [{ ACTIONNAME: '第三次审查意见通知书' }] })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_OA3')
         if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) {
@@ -303,14 +385,23 @@ describe('qihu360-ipms-executor pure API', () => {
       throw new Error(`Unexpected fetch: ${url}`)
     })
 
-    const res = await execute360TaskInTab(baseReq({ dryRun: false }))
+    const res = await execute360TaskInTab(baseReq({ dryRun: false }), undefined, resumed ? {
+      resume: 'action-upload',
+      resumeTarget: { kind: 'action', caseId: 'CASE1', actionId: 'ACT_NEW_1', workClassId: 'LIM_STD', fileTypeId: 'ACT_OA3' },
+      beforeWrite: async () => {},
+    } : undefined)
     expect(res.status).toBe('success')
-    expect(uploadedForm).not.toBeNull()
-    expect(uploadedForm!.get('qqfilename')).toBe('test.pdf')
-    expect(uploadedForm!.get('qquuid')).toMatch(/\S/)
-    expect(Number(uploadedForm!.get('qqtotalfilesize'))).toBeGreaterThan(0)
-    expect(uploadedForm!.get('qqfile')).toBeTruthy()
-    expect(calls.some(u => u.endsWith('/uploadHandler.ashx?flag=file'))).toBe(true)
+    if (resumed) {
+      expect(uploadedForm).toBeNull()
+      expect(functionCalls).not.toContain('010515:000005LUUO5NH0000A00')
+    } else {
+      expect(uploadedForm).not.toBeNull()
+      expect(uploadedForm!.get('qqfilename')).toBe('test.pdf')
+      expect(uploadedForm!.get('qquuid')).toMatch(/\S/)
+      expect(Number(uploadedForm!.get('qqtotalfilesize'))).toBeGreaterThan(0)
+      expect(uploadedForm!.get('qqfile')).toBeTruthy()
+    }
+    expect(calls.some(u => u.endsWith('/uploadHandler.ashx?flag=file'))).toBe(!resumed)
     expect(calls.some(u => u.endsWith('/Common/SaveData'))).toBe(true)
     expect(res.steps.some(s => s.includes('已保存 PDACTION'))).toBe(true)
   })
@@ -332,6 +423,7 @@ describe('qihu360-ipms-executor pure API', () => {
           return jsonResponse({ formId: 'F1', dataId: 'D1', wfFInsId: 'WF1', currentTaskId: 'T1', currentTask: { NAME: '代理机构上传受理通知书' }, currentCmds: [{ ID: 'CMD1', CMDTYPE: '2', CMDDIS: '提交' }] })
         }
         if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ ID: 'D1', State: 2 }] } })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_ACC')
         if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(JSON.stringify({ success: true, error: -99, message: '请上传受理通知书附件' }))
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
@@ -368,6 +460,7 @@ describe('qihu360-ipms-executor pure API', () => {
         if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: true, triggerList: '1,TRG1' })
         if (bodyStr.includes('000005PZG55D30000A01')) return jsonResponse({ Data: [{ ID: 'CASE_BD', REGPAYYEAR: null, REGISTERDATE: null }] })
         if (bodyStr.includes('00001G74242DK0000A00')) return jsonResponse('WF_BD')
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_BD')
         if (bodyStr.includes('000005J8ZUHRY0000A27')) return jsonResponse(true)
         if (bodyStr.includes('00001AQRY3FFI0000A00')) return new Response('Mail Error', { status: 500 })
       }
@@ -408,6 +501,7 @@ describe('qihu360-ipms-executor pure API', () => {
       if (url.endsWith('/Common/invoke')) {
         if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
         if (bodyStr.includes('00001G74242DK0000A00')) return jsonResponse('WF_DOCX')
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_DOCX', uploadedName)
         if (bodyStr.includes('000005J8ZUHRY0000A27')) return jsonResponse(true)
         if (bodyStr.includes('00001AQRY3FFI0000A00')) return jsonResponse(true)
       }
@@ -451,7 +545,7 @@ describe('qihu360-ipms-executor pure API', () => {
         if (bodyStr.includes('000018IKTOMGI0000A02')) return jsonResponse({ Data: [{}] })
         if (bodyStr.includes('000005LUUO5NH0000A00')) return jsonResponse('ACT_NEW_1')
         if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ State: 1, ID: 'ACT_NEW_1' }] } })
-        if (bodyStr.includes('000005PL6C70I0000A00')) return jsonResponse({ Count: 1, Data: [{ ACTIONNAME: '第三次审查意见通知书' }] })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_OA3')
         if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: false })
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
@@ -518,6 +612,7 @@ describe('qihu360-ipms-executor pure API', () => {
       if (url.endsWith('/Common/invoke')) {
         if (bodyStr.includes('000005K17DGJR0000A00')) return jsonResponse({ formId: 'F1', dataId: 'D1', wfFInsId: 'WF1', currentTaskId: 'T1', currentTask: { NAME: '代理机构上传受理通知书' }, currentCmds: [{ ID: 'CMD1', CMDTYPE: '2', CMDDIS: '提交' }] })
         if (bodyStr.includes('000005OMRX5WV0000A00')) return jsonResponse({ data: { Data: [{ ID: 'D1', State: 2 }] } })
+        if (bodyStr.includes('000005PL6C70I0000A00')) return attachedNotice('ACT_ACC')
         if (bodyStr.includes('000005OWWN1ID0000A00')) return jsonResponse(null)
       }
       if (url.endsWith('/uploadHandler.ashx?flag=file')) return jsonResponse({ success: true })
