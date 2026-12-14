@@ -56,7 +56,7 @@ export function classifyStatusError(error: unknown): GeelyStatusErrorKind {
   if (/登录态已失效|未登录|未连接|会话已失效|session|401|403/i.test(msg)) {
     return 'auth'
   }
-  if (/超时|timeout|aborted|network|failed to fetch|HTTP 5\d\d|50[0-4]|系统繁忙|temporarily|ECONNRESET|连接中断/i.test(msg)) {
+  if (/超时|timeout|aborted|network|failed to fetch|HTTP 5\d\d|HTTP 408|HTTP 429|50[0-4]|系统繁忙|稍后重试|请稍候|未返回明确成功回执|未返回建案回执|未返回续传回执|message port closed|receiving end does not exist|页面未返回|temporarily|ECONNRESET|连接中断/i.test(msg)) {
     return 'transient'
   }
   return 'fatal'

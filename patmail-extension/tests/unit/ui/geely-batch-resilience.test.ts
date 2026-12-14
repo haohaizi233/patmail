@@ -4,9 +4,11 @@ import GeelyProposalWorkflowPage from '../../../src/app/pages/GeelyProposalWorkf
 import {
   executeGeelyProposal,
   listGeelyWalHistory,
+  resumeGeelyProposal,
   syncGeelyWalStates,
   verifyGeelyProposal,
 } from '../../../src/app/services/geely-automation-client'
+import type { GeelySyncWalStatesReply } from '../../../src/shared/geely-proposal-channel'
 import { MessageType } from '../../../src/shared/message'
 
 const recovery = vi.hoisted(() => ({
@@ -357,6 +359,167 @@ describe('Geely batch creation UI resilience', () => {
       expect(root.textContent).toContain('登录态失效')
       expect(root.textContent).toContain('检测降级')
     } finally {
+      app.unmount()
+    }
+  })
+
+  it('auto-retries pre-write transient failure and syncs WAL to auto-resume on port-closed error', async () => {
+    let portClosed = false
+    vi.mocked(executeGeelyProposal)
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'EASY 接口 LoadCustomer：系统繁忙，请求失败，请稍后重试！',
+        receipt: {
+          caseNumber: 'JL264960',
+          status: 'failed',
+          steps: [],
+          finishedAt: '2026-12-14T08:00:00.000Z',
+          error: 'EASY 接口 LoadCustomer：系统繁忙，请求失败，请稍后重试！',
+          retryable: true,
+        },
+      })
+      .mockImplementationOnce(async () => {
+        portClosed = true
+        throw new Error('The message port closed before a response was received.')
+      })
+
+    vi.mocked(syncGeelyWalStates).mockImplementation(async (): Promise<GeelySyncWalStatesReply> => {
+      if (!portClosed) return { ok: true, receipts: {} }
+      return {
+        ok: true as const,
+        receipts: {
+          JL264960: {
+            caseNumber: 'JL264960',
+            status: 'pending_verification' as const,
+            applyId: 'apply-port-closed',
+            steps: [],
+            finishedAt: '2026-12-14T08:00:02.000Z',
+            writeStarted: true,
+          },
+        },
+      }
+    })
+
+    vi.mocked(resumeGeelyProposal).mockResolvedValueOnce({
+      ok: true,
+      receipt: {
+        caseNumber: 'JL264960',
+        status: 'created',
+        originState: 'present',
+        applyId: 'apply-port-closed',
+        caseVolume: 'PA26000496CN',
+        steps: [],
+        finishedAt: '2026-12-14T08:00:05.000Z',
+        writeStarted: true,
+      },
+    })
+
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) =>
+      Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await settle()
+      const checkboxes = Array.from(root.querySelectorAll<HTMLInputElement>('tbody input[type=checkbox]'))
+      if (checkboxes[1]?.checked) {
+        checkboxes[1].checked = false
+        checkboxes[1].dispatchEvent(new Event('change'))
+      }
+      await settle()
+      findButton('开始批量自动建案')?.click()
+      await vi.waitFor(
+        () => {
+          expect(root.textContent).toContain('成功 1 件，失败 0 件')
+        },
+        { timeout: 10_000 },
+      )
+      expect(executeGeelyProposal).toHaveBeenCalledTimes(2)
+      expect(resumeGeelyProposal).toHaveBeenCalledTimes(1)
+      expect(root.textContent).toContain('已建案 · PA26000496CN')
+    } finally {
+      vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
+      app.unmount()
+    }
+  })
+
+  it('manual resume auto-retries transient failure and syncs open receipt detail modal to created', async () => {
+    vi.mocked(syncGeelyWalStates).mockResolvedValue({
+      ok: true,
+      receipts: {
+        JL264960: {
+          caseNumber: 'JL264960',
+          status: 'pending_verification',
+          applyId: 'apply-manual-resume',
+          steps: [{ name: '绑定技术联系人', ok: false, detail: '查询联系人未返回可核验的列表。' }],
+          finishedAt: '2026-12-14T08:00:00.000Z',
+          writeStarted: true,
+          canResume: true,
+        },
+      },
+    })
+
+    vi.mocked(resumeGeelyProposal)
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'EASY 接口 SearchContact：系统繁忙，请求失败，请稍后重试！',
+        receipt: {
+          caseNumber: 'JL264960',
+          status: 'pending_verification',
+          applyId: 'apply-manual-resume',
+          steps: [],
+          finishedAt: '2026-12-14T08:00:01.000Z',
+          error: 'EASY 接口 SearchContact：系统繁忙，请求失败，请稍后重试！',
+          writeStarted: true,
+          canResume: true,
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        receipt: {
+          caseNumber: 'JL264960',
+          status: 'created',
+          originState: 'present',
+          applyId: 'apply-manual-resume',
+          caseVolume: 'PA26000415CN',
+          steps: [{ name: '绑定技术联系人', ok: true, detail: '吕成治' }],
+          finishedAt: '2026-12-14T08:00:04.000Z',
+          writeStarted: true,
+        },
+      })
+
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) =>
+      Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await vi.waitFor(() => expect(root.textContent).toContain('查看回执'))
+      findButton('查看回执')?.click()
+      await settle()
+      const modalResumeBtn = root.querySelector<HTMLButtonElement>('.geely-modal button:not(.ghost), .geely-modal button')
+      const allResumeBtns = Array.from(root.querySelectorAll('button')).filter(b => b.textContent?.trim() === '断点续传')
+      const targetBtn = allResumeBtns[allResumeBtns.length - 1] ?? modalResumeBtn
+      targetBtn?.click()
+      await vi.waitFor(
+        () => {
+          expect(root.textContent).toContain('断点续传完成')
+        },
+        { timeout: 10_000 },
+      )
+      expect(resumeGeelyProposal).toHaveBeenCalledTimes(2)
+      expect(root.textContent).toContain('PA26000415CN')
+      expect(root.textContent).toContain('建案成功')
+    } finally {
+      vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       app.unmount()
     }
   })

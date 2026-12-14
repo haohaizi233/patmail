@@ -14,7 +14,10 @@ import {
   type GeelyUploadFilePayload,
 } from '../../shared/geely-proposal-channel'
 
-function sendGeelyChannel<T>(message: Record<string, unknown>): Promise<T> {
+const SW_WAKE_ERROR_RE = /Receiving end does not exist|message port closed/i
+const READ_RETRY_DELAYS_MS = [300, 800] as const
+
+function sendGeelyChannelOnce<T>(message: Record<string, unknown>): Promise<T> {
   return new Promise((resolve, reject) => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
       reject(new Error('当前环境不支持扩展后台通道。'))
@@ -28,8 +31,25 @@ function sendGeelyChannel<T>(message: Record<string, unknown>): Promise<T> {
   })
 }
 
+async function sendGeelyReadChannel<T>(message: Record<string, unknown>): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 0; attempt <= READ_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      return await sendGeelyChannelOnce<T>(message)
+    } catch (error) {
+      lastError = error
+      const msg = error instanceof Error ? error.message : String(error)
+      if (!SW_WAKE_ERROR_RE.test(msg) || attempt >= READ_RETRY_DELAYS_MS.length) {
+        throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, READ_RETRY_DELAYS_MS[attempt]))
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('扩展后台通道请求失败。')
+}
+
 export function listGeelyExmailTabs(): Promise<GeelyListExmailTabsReply> {
-  return sendGeelyChannel<GeelyListExmailTabsReply>({ action: 'listExmailTabs' })
+  return sendGeelyReadChannel<GeelyListExmailTabsReply>({ action: 'listExmailTabs' })
 }
 
 export function fetchGeelyExmailMails(params: {
@@ -38,7 +58,7 @@ export function fetchGeelyExmailMails(params: {
   keyword: string
   senderFilter?: string
 }): Promise<GeelyFetchExmailMailsReply> {
-  return sendGeelyChannel<GeelyFetchExmailMailsReply>({ action: 'fetchExmailMails', ...params })
+  return sendGeelyReadChannel<GeelyFetchExmailMailsReply>({ action: 'fetchExmailMails', ...params })
 }
 
 export function scanGeelyExmailDomesticMails(params: {
@@ -49,7 +69,7 @@ export function scanGeelyExmailDomesticMails(params: {
   dateStart?: string
   dateEnd?: string
 }): Promise<GeelyScanExmailMailsReply> {
-  return sendGeelyChannel<GeelyScanExmailMailsReply>({ action: 'scanExmailDomesticMails', ...params })
+  return sendGeelyReadChannel<GeelyScanExmailMailsReply>({ action: 'scanExmailDomesticMails', ...params })
 }
 
 export function listGeelyExmailDomesticBatch(params: {
@@ -61,21 +81,21 @@ export function listGeelyExmailDomesticBatch(params: {
   dateStart?: string
   dateEnd?: string
 }): Promise<GeelyListExmailBatchReply> {
-  return sendGeelyChannel<GeelyListExmailBatchReply>({ action: 'listExmailDomesticBatch', ...params })
+  return sendGeelyReadChannel<GeelyListExmailBatchReply>({ action: 'listExmailDomesticBatch', ...params })
 }
 
 export function readGeelyExmailBodies(params: {
   tabId: number
   candidates: GeelyExmailCandidate[]
 }): Promise<GeelyReadExmailBodiesReply> {
-  return sendGeelyChannel<GeelyReadExmailBodiesReply>({ action: 'readExmailBodies', ...params })
+  return sendGeelyReadChannel<GeelyReadExmailBodiesReply>({ action: 'readExmailBodies', ...params })
 }
 
 export function executeGeelyProposal(params: {
   item: GeelyProposalSubmitPayload
   uploadFile?: GeelyUploadFilePayload | null
 }): Promise<GeelyExecuteProposalReply> {
-  return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'executeProposal', ...params })
+  return sendGeelyChannelOnce<GeelyExecuteProposalReply>({ action: 'executeProposal', ...params })
 }
 
 export function verifyGeelyProposal(params: {
@@ -83,7 +103,7 @@ export function verifyGeelyProposal(params: {
   applyId?: string
   expectUpload?: boolean
 }): Promise<GeelyExecuteProposalReply> {
-  return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'verifyProposal', ...params })
+  return sendGeelyReadChannel<GeelyExecuteProposalReply>({ action: 'verifyProposal', ...params })
 }
 
 export function resumeGeelyProposal(params: {
@@ -91,15 +111,15 @@ export function resumeGeelyProposal(params: {
   applyId?: string
   uploadFile?: GeelyUploadFilePayload | null
 }): Promise<GeelyExecuteProposalReply> {
-  return sendGeelyChannel<GeelyExecuteProposalReply>({ action: 'resumeProposal', ...params })
+  return sendGeelyChannelOnce<GeelyExecuteProposalReply>({ action: 'resumeProposal', ...params })
 }
 
 export function syncGeelyWalStates(caseNumbers: string[]): Promise<GeelySyncWalStatesReply> {
-  return sendGeelyChannel<GeelySyncWalStatesReply>({ action: 'syncWalStates', caseNumbers })
+  return sendGeelyReadChannel<GeelySyncWalStatesReply>({ action: 'syncWalStates', caseNumbers })
 }
 
 export function listGeelyWalHistory(): Promise<GeelyListWalHistoryReply> {
-  return sendGeelyChannel<GeelyListWalHistoryReply>({ action: 'listWalHistory' })
+  return sendGeelyReadChannel<GeelyListWalHistoryReply>({ action: 'listWalHistory' })
 }
 
 export function openGeelyEasyProposal(params: {
@@ -107,5 +127,5 @@ export function openGeelyEasyProposal(params: {
   title?: string
   caseTypeId?: string
 }): Promise<GeelyOpenEasyProposalReply> {
-  return sendGeelyChannel<GeelyOpenEasyProposalReply>({ action: 'openEasyProposal', ...params })
+  return sendGeelyReadChannel<GeelyOpenEasyProposalReply>({ action: 'openEasyProposal', ...params })
 }

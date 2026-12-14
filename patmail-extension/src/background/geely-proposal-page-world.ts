@@ -60,6 +60,7 @@ export interface GeelyAutomationHost {
   allowsEasyOrigin(origin: string): boolean
   queryTabs(): Promise<Array<{ id?: number; title?: string; url?: string }>>
   getTab(tabId: number): Promise<{ id?: number; title?: string; url?: string }>
+  warmEasySession?(): Promise<void>
   focusTab?(tabId: number): Promise<void>
   executeScript(injection: {
     target: chrome.scripting.InjectionTarget
@@ -1115,7 +1116,7 @@ export async function runGeelyEasyDuplicateProbePageWorld(
   duplicateSearchParams: Record<string, string>
 ): Promise<{ ok: true; total: number } | { ok: false; error: string }> {
   const REQUEST_TIMEOUT_MS = 25_000
-  const RETRY_DELAYS_MS = [600, 1500]
+  const RETRY_DELAYS_MS = [600, 1500, 3000]
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asArr = (v: unknown): Record<string, unknown>[] =>
@@ -1155,8 +1156,13 @@ export async function runGeelyEasyDuplicateProbePageWorld(
       } catch {
         throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
       }
-      if (asRec(json.ClientInfo).IsLogin === false) {
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
         throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ciMessage = asText(ci.Message).trim()
+      if (ci.Status === false && /系统繁忙|稍后重试|请稍候|busy/i.test(ciMessage)) {
+        throw Object.assign(new Error(`EASY 接口 ${params.Call ?? ''}：${ciMessage}`), { transient: true, busy: true })
       }
       return json
     } catch (err) {
@@ -1218,7 +1224,7 @@ export async function runGeelyEasyInspectProposalPageWorld(
   caseNumber: string
 ): Promise<{ ok: true; state: GeelyProposalServerState } | { ok: false; error: string }> {
   const REQUEST_TIMEOUT_MS = 25_000
-  const RETRY_DELAYS_MS = [600, 1500]
+  const RETRY_DELAYS_MS = [600, 1500, 3000]
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asArr = (v: unknown): Record<string, unknown>[] =>
@@ -1260,8 +1266,13 @@ export async function runGeelyEasyInspectProposalPageWorld(
         } catch {
           throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
         }
-        if (asRec(json.ClientInfo).IsLogin === false) {
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false) {
           throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const ciMessage = asText(ci.Message).trim()
+        if (ci.Status === false && /系统繁忙|稍后重试|请稍候|busy/i.test(ciMessage)) {
+          throw Object.assign(new Error(`EASY 接口 ${params.Call ?? ''}：${ciMessage}`), { transient: true, busy: true })
         }
         return json
       } catch (err) {
@@ -1351,6 +1362,19 @@ export async function runGeelyEasyInspectProposalPageWorld(
       postReadForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: cleanApplyId, apply_id: cleanApplyId }),
       postReadForm('PatentAction.ashx', { Call: 'GetFileList', id: cleanApplyId, apply_id: cleanApplyId, objid: cleanApplyId }),
     ])
+    const subChecks: Array<[string, Record<string, unknown>]> = [
+      ['GetCaseContact', contactRes],
+      ['GetCaseInventor', inventorRes],
+      ['GetCaseApplicant', applicantRes],
+      ['GetFileList', fileRes],
+    ]
+    for (const [label, res] of subChecks) {
+      const ci = asRec(res.ClientInfo)
+      if (ci.Status === false) {
+        const msg = asText(ci.Message).trim() || '服务端返回失败'
+        return { ok: false, error: `EASY 核验接口 ${label} 失败：${msg}` }
+      }
+    }
     const patentName = asText(mainRow.apply_name).trim()
     const contactNames = asArr(contactRes.TableRows ?? contactRes.rows)
       .map(r => asText(r.contact_name ?? r.name).trim())
@@ -1516,7 +1540,7 @@ export async function runGeelyEasyPreflightPageWorld(
           throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
         }
         const message = asText(client.Message).trim()
-        if (client.Status === false && /系统繁忙|稍后重试/.test(message)) {
+        if (client.Status === false && /系统繁忙|稍后重试|请稍候|busy/i.test(message)) {
           throw new Error(`EASY 接口 ${params.Call ?? ''}：${message}`)
         }
         return json
@@ -1739,7 +1763,10 @@ export async function runGeelyEasyProposalPageWorld(
 ): Promise<GeelyExecuteProposalReply> {
   const REQUEST_TIMEOUT_MS = 25_000
   const UPLOAD_TIMEOUT_MS = 60_000
-  const RETRY_DELAYS_MS = [600, 1500]
+  const RETRY_DELAYS_MS = [600, 1500, 3000]
+  const BUSY_RETRY_DELAYS_MS = [800, 1800]
+  const BUSY_MSG_RE = /系统繁忙|稍后重试|请稍候|busy/i
+  const isBusyError = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'busy' in err)
   const steps: GeelyExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
   let writeStarted = Boolean(existingState?.proposalExists)
@@ -1810,6 +1837,10 @@ export async function runGeelyEasyProposalPageWorld(
       if (ci.IsLogin === false) {
         throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
       }
+      const ciMessage = asText(ci.Message).trim()
+      if (ci.Status === false && BUSY_MSG_RE.test(ciMessage)) {
+        throw Object.assign(new Error(`EASY 接口 ${params.Call ?? ''}：${ciMessage}`), { transient: true, busy: true })
+      }
       return json
     } catch (err) {
       if (timedOut) {
@@ -1843,7 +1874,11 @@ export async function runGeelyEasyProposalPageWorld(
     const ci = asRec(data.ClientInfo)
     if (ci.Result === false || ci.Status === false) {
       const msg = typeof ci.Message === 'string' && ci.Message.trim() ? ci.Message.trim() : '服务端返回失败'
-      throw new Error(`${label}失败：${msg}`)
+      const err = new Error(`${label}失败：${msg}`)
+      if (ci.Status === false && BUSY_MSG_RE.test(msg)) {
+        throw Object.assign(err, { transient: true, busy: true })
+      }
+      throw err
     }
   }
 
@@ -1865,12 +1900,23 @@ export async function runGeelyEasyProposalPageWorld(
     verify: () => Promise<T | undefined>
   ): Promise<T> => {
     let failure: unknown = new Error(`${label}未返回明确成功回执`)
-    try {
-      const result = await write()
-      if (result !== undefined) return result
-    } catch (error) {
-      if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
-      failure = error
+    for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        const result = await write()
+        if (result !== undefined) return result
+        break
+      } catch (error) {
+        if (error && typeof error === 'object' && 'nonRetryable' in error) throw error
+        failure = error
+        if (!isBusyError(error)) break
+        const verifiedBeforeRetry = await verify()
+        if (verifiedBeforeRetry !== undefined) {
+          steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入，自动继续' })
+          return verifiedBeforeRetry
+        }
+        if (attempt >= BUSY_RETRY_DELAYS_MS.length) break
+        await new Promise(resolve => setTimeout(resolve, BUSY_RETRY_DELAYS_MS[attempt]))
+      }
     }
     for (const waitMs of [0, ...RETRY_DELAYS_MS]) {
       if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs))
@@ -1881,6 +1927,20 @@ export async function runGeelyEasyProposalPageWorld(
       }
     }
     throw failure
+  }
+
+  const runWithBusyRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await fn()
+      } catch (error) {
+        lastErr = error
+        if (!isBusyError(error) || attempt >= BUSY_RETRY_DELAYS_MS.length) throw error
+        await new Promise(resolve => setTimeout(resolve, BUSY_RETRY_DELAYS_MS[attempt]))
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 请求失败')
   }
 
   const saveWithReadback = (
@@ -2115,6 +2175,19 @@ export async function runGeelyEasyProposalPageWorld(
       return asText(hit?.value ?? hit?.id).trim()
     }
 
+    const isVerifiedEmptyTable = (data: Record<string, unknown>): boolean => {
+      const ci = asRec(data.ClientInfo)
+      const countText = asText(data.TableRowsCount ?? data.total ?? data.Total).trim()
+      const zeroOrAbsent = !countText || countText === '0'
+      return (
+        data.TableRows === null &&
+        zeroOrAbsent &&
+        ci.IsLogin === true &&
+        ci.Status === true &&
+        !asText(ci.Message).trim()
+      )
+    }
+
     const findContactId = (rows: Record<string, unknown>[], name: string, phone: string): string => {
       const hasPhone = Boolean(phone && phone !== '/')
       const matches = rows.filter(row => asText(row.contact_name).trim() === name)
@@ -2143,7 +2216,9 @@ export async function runGeelyEasyProposalPageWorld(
           PageSize: '50',
         })
         assertReadable(searchRes, '查询联系人')
-        if (!Array.isArray(searchRes.TableRows)) throw new Error('查询联系人未返回可核验的列表。')
+        if (!Array.isArray(searchRes.TableRows) && !isVerifiedEmptyTable(searchRes)) {
+          throw new Error('查询联系人未返回可核验的列表。')
+        }
         const rows = asArr(searchRes.TableRows)
         if (rows.length >= 50) throw new Error(`联系人「${name}」候选列表过长，无法确认唯一匹配。`)
         return findContactId(rows, name, contact.phone.trim()) || undefined
@@ -2187,6 +2262,7 @@ export async function runGeelyEasyProposalPageWorld(
       engName && existingContacts.has(engName)
         ? `${engName} (已绑定)`
         : await bindOrCreateContact(payload.engineer, 'IPR经办人')
+    if (engName) existingContacts.add(engName)
     steps.push({ name: '绑定 IPR 经办人', ok: true, detail: engDetail })
 
     currentStep = '绑定技术联系人'
@@ -2217,7 +2293,9 @@ export async function runGeelyEasyProposalPageWorld(
               PageSize: '50',
             })
             assertReadable(res, '查询发明人')
-            if (!Array.isArray(res.TableRows)) throw new Error('查询发明人未返回可核验的列表。')
+            if (!Array.isArray(res.TableRows) && !isVerifiedEmptyTable(res)) {
+              throw new Error('查询发明人未返回可核验的列表。')
+            }
             const rows = asArr(res.TableRows)
             for (const row of rows.filter(row => asText(row.inventor_name_cn).trim() === invName)) {
               const id = asText(row.inventor_id).trim()
@@ -2284,6 +2362,7 @@ export async function runGeelyEasyProposalPageWorld(
           PageIndex: '1',
           PageSize: '50',
         })
+        assertReadable(appRes, '查询申请人')
         const appRows = asArr(appRes.TableRows)
         const applicants = new Set(appRows
           .filter(row => asText(row.applicant_name_cn).trim() === appName)
@@ -2313,11 +2392,11 @@ export async function runGeelyEasyProposalPageWorld(
         detail: `${payload.caseNumber} (${caseVolume || '已存在，跳过重复创建'})`,
       })
     } else {
-      const initCaseRes = await postWriteForm('PatentAction.ashx', {
+      const initCaseRes = await postReadForm('PatentAction.ashx', {
         Call: 'InitNewApplyCase',
         apply_id: applyId,
       })
-      assertResult(initCaseRes, '初始化子案')
+      assertReadable(initCaseRes, '初始化子案')
       applyCaseId = asText(initCaseRes.NEWGUID).trim()
       const caseId = asText(initCaseRes.GUIDTWO).trim()
       let chargeDeptId = asText(initCaseRes.dept_id).trim()
@@ -2327,17 +2406,21 @@ export async function runGeelyEasyProposalPageWorld(
       }
 
       if (resolvedAgentId) {
-        const underRes = await postWriteForm('PatentAction.ashx', {
-          Call: 'SaveUndertaker',
-          objid: applyCaseId,
-          Undertaker: resolvedAgentId,
+        await runWithBusyRetry(async () => {
+          const underRes = await postWriteForm('PatentAction.ashx', {
+            Call: 'SaveUndertaker',
+            objid: applyCaseId,
+            Undertaker: resolvedAgentId,
+          })
+          assertWrite(underRes, `设置承办人(${payload.resolvedAgent.trim()})`)
+          return true
         })
-        assertWrite(underRes, `设置承办人(${payload.resolvedAgent.trim()})`)
 
         const deptRes = await postReadForm('PatentAction.ashx', {
           Call: 'GetUserDeptInfo',
           user_id: resolvedAgentId,
         })
+        assertReadable(deptRes, '查询代理人部门')
         const deptInfo = asRec(deptRes.DeptInfo)
         const resolvedDeptId = asText(deptInfo.dept_id ?? resolvedAgentDeptId).trim()
         if (resolvedDeptId) chargeDeptId = resolvedDeptId
@@ -2398,7 +2481,19 @@ export async function runGeelyEasyProposalPageWorld(
         caseVolume = asText(saved.case_volume).trim()
         return true
       })
-      steps.push({ name: '新增并保存子案', ok: true, detail: `${payload.caseNumber} (${payload.procMode.procName})` })
+      if (!caseVolume) {
+        try {
+          const rows = await readProposalRows('GetCaseList')
+          const saved = rows.find(row =>
+            asText(row.apply_case_id).trim() === applyCaseId &&
+            asText(row.customer_volume).trim().toUpperCase() === payload.caseNumber.trim().toUpperCase()
+          )
+          if (saved) caseVolume = asText(saved.case_volume).trim()
+        } catch {
+          // best-effort caseVolume readback; never fail an already-saved subcase
+        }
+      }
+      steps.push({ name: '新增并保存子案', ok: true, detail: `${payload.caseNumber} (${caseVolume || payload.procMode.procName})` })
     }
 
     // 7. Optional disclosure file upload
@@ -2414,25 +2509,28 @@ export async function runGeelyEasyProposalPageWorld(
         const fileObj = new File([bytes], uploadFile.name, {
           type: uploadFile.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         })
-        const form = new FormData()
-        form.append('Files[]', fileObj)
-        form.append('Call', 'MUpload')
-        form.append('objid', applyId)
-        form.append(`file_type_${cleanFileName}`, jdsFileTypeId)
-        form.append(`post_date_${cleanFileName}`, '')
-        form.append(`receipt_date_${cleanFileName}`, '')
-        form.append(`priority_${cleanFileName}`, '')
-        form.append(`remark_${cleanFileName}`, '')
-        form.append(`secret_level_${cleanFileName}`, '')
-        form.append('case_type_id', patentCaseTypeId)
-        form.append('log_model', 'APPLY')
-        form.append('log_pagename', 'ApplyPatent.aspx')
-        form.append('apply_name', payload.patentName)
-        form.append('case_name', payload.patentName)
-        form.append('case_volume', caseVolume)
-        form.append('case_volume_customer', payload.caseNumber)
-        form.append('val_type', '')
-        form.append('flow_node_id', '')
+        const buildUploadForm = (): FormData => {
+          const form = new FormData()
+          form.append('Files[]', fileObj)
+          form.append('Call', 'MUpload')
+          form.append('objid', applyId)
+          form.append(`file_type_${cleanFileName}`, jdsFileTypeId)
+          form.append(`post_date_${cleanFileName}`, '')
+          form.append(`receipt_date_${cleanFileName}`, '')
+          form.append(`priority_${cleanFileName}`, '')
+          form.append(`remark_${cleanFileName}`, '')
+          form.append(`secret_level_${cleanFileName}`, '')
+          form.append('case_type_id', patentCaseTypeId)
+          form.append('log_model', 'APPLY')
+          form.append('log_pagename', 'ApplyPatent.aspx')
+          form.append('apply_name', payload.patentName)
+          form.append('case_name', payload.patentName)
+          form.append('case_volume', caseVolume)
+          form.append('case_volume_customer', payload.caseNumber)
+          form.append('val_type', '')
+          form.append('flow_node_id', '')
+          return form
+        }
 
         await recoverWrite('上传技术交底书', async () => {
           const controller = new AbortController()
@@ -2441,12 +2539,21 @@ export async function runGeelyEasyProposalPageWorld(
             const response = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
               method: 'POST',
               credentials: 'include',
-              body: form,
+              body: buildUploadForm(),
               signal: controller.signal,
             })
             if (!response.ok) throw new Error(`上传技术交底书失败：HTTP ${response.status}`)
             const result = await response.text()
             if (!/^\s*True(?:[|あ]|\s*$)/i.test(result)) {
+              const msgMatch = /<Message>([^<]+)<\/Message>/i.exec(result)
+              const serverMsg = msgMatch?.[1]?.trim() ?? ''
+              if (serverMsg) {
+                const err = new Error(`上传技术交底书失败：${serverMsg}`)
+                if (BUSY_MSG_RE.test(serverMsg)) {
+                  throw Object.assign(err, { transient: true, busy: true })
+                }
+                throw err
+              }
               throw new Error('上传技术交底书未返回明确成功回执。')
             }
             return true
@@ -2551,9 +2658,12 @@ export async function runGeelyExmailAuthProbePageWorld(): Promise<{ authenticate
   const sid = resolveSid()
   if (!sid) return { authenticated: false }
 
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15_000)
   try {
     const resp = await fetch(`/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&folderid=1&page=0`, {
       credentials: 'include',
+      signal: controller.signal,
     })
     if (!resp.ok) return { authenticated: false }
     const html = await resp.text()
@@ -2561,6 +2671,8 @@ export async function runGeelyExmailAuthProbePageWorld(): Promise<{ authenticate
     return { authenticated: !timedOut }
   } catch {
     return { authenticated: false }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -2573,6 +2685,19 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
     if (isRecord(reply) && reply.ok === false && typeof reply.error === 'string' && reply.error.includes('登录态已过期')) {
       exmailAuthCache.delete(tabId)
     }
+  }
+
+  const getFreshConnectionContext = async (): Promise<EasyConnectionContext> => {
+    const current = host.getConnectionContext()
+    if (current.sessionStatus !== 'authenticated' && host.warmEasySession) {
+      try {
+        await host.warmEasySession()
+      } catch {
+        /* ignore warm-up errors and return latest context */
+      }
+      return host.getConnectionContext()
+    }
+    return current
   }
 
   return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
@@ -2791,7 +2916,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       if (!host.isWriteSwitchOpen()) {
         return { ok: false, error: '写开关已关闭，已拦截吉利提案写入。' } satisfies GeelyExecuteProposalReply
       }
-      const ctx = host.getConnectionContext()
+      const ctx = await getFreshConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
         return { ok: false, error: '未连接已登录的 EASY 账号，无法执行建案。' } satisfies GeelyExecuteProposalReply
       }
@@ -3048,7 +3173,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       if (isResume && !host.isWriteSwitchOpen()) {
         return { ok: false, error: '写开关已关闭，已拦截吉利提案续传写入。' } satisfies GeelyExecuteProposalReply
       }
-      const ctx = host.getConnectionContext()
+      const ctx = await getFreshConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
         return { ok: false, error: '未连接已登录的 EASY 账号，无法核验或续传。' } satisfies GeelyExecuteProposalReply
       }
@@ -3108,6 +3233,11 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           name: '绑定发明人',
           ok: hasInventors(st),
           detail: st.inventorNames.join('、') || '未绑定',
+        },
+        {
+          name: '绑定申请人',
+          ok: hasApplicant(st),
+          detail: st.applicantNames.join('、') || '未绑定',
         },
         {
           name: '新增并保存子案',
@@ -3417,6 +3547,33 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         return { ok: true, receipt: { ...receipt, easyOrigin: expectedOrigin } } satisfies GeelyExecuteProposalReply
       }
 
+      if (head.revision !== undefined && (receipt.applyCaseId || receipt.caseVolume || receipt.failedStep)) {
+        try {
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: head.revision,
+            payload: {
+              step: 'create-proposal',
+              at: Date.now(),
+              state: 'pending',
+              progress: {
+                phase: 'writing',
+                writeStarted: true,
+                applyId: st.applyId,
+                applyCaseId: receipt.applyCaseId ?? st.subcase?.applyCaseId,
+                caseVolume: receipt.caseVolume ?? st.subcase?.caseVolume,
+                disclosureFileName: disclosureFileName || undefined,
+                lastStep: receipt.failedStep ?? receipt.steps.at(-1)?.name,
+              } satisfies GeelyProposalWalProgress,
+            },
+          })
+        } catch {
+          // ignore revision conflict while preserving pending WAL state
+        }
+      }
+
       return {
         ok: false,
         error: receipt.error || '断点续传未完成',
@@ -3425,7 +3582,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
     }
 
     if (message.action === 'syncWalStates') {
-      const ctx = host.getConnectionContext()
+      const ctx = await getFreshConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
         return { ok: true, receipts: {} } satisfies GeelySyncWalStatesReply
       }
@@ -3511,7 +3668,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
     }
 
     if (message.action === 'listWalHistory') {
-      const ctx = host.getConnectionContext()
+      const ctx = await getFreshConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
         return { ok: true, easyOrigin: '', items: [] } satisfies GeelyListWalHistoryReply
       }
@@ -3579,7 +3736,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
     }
 
     if (message.action === 'openEasyProposal') {
-      const ctx = host.getConnectionContext()
+      const ctx = await getFreshConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
         return { ok: false, error: '未连接已登录的 EASY 账号，无法打开 EASY 提案页。' } satisfies GeelyOpenEasyProposalReply
       }

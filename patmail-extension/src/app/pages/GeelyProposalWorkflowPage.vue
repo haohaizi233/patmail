@@ -1459,6 +1459,10 @@ async function verifyPendingItem(item: GeelyProposalItem): Promise<void> {
     })
     if (res.receipt) {
       receipts.value = { ...receipts.value, [item.id]: res.receipt }
+      const reconciled = reconcileItemStatus({ item, walReceipt: res.receipt })
+      item.checkStatus = reconciled.checkStatus
+      item.checkMessage = reconciled.checkMessage
+      item.existingCount = reconciled.existingCount
       if (isFinalizedReceiptStatus(res.receipt.status)) {
         const nextSel = new Set(selectedIds.value)
         nextSel.delete(item.id)
@@ -1578,13 +1582,32 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
 
   verifyingItemId.value = item.id
   try {
-    const res = await resumeGeelyProposal({
-      item: toGeelySubmitPayload(item, dictInfo.value),
+    const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
+    let res = await resumeGeelyProposal({
+      item: submitPayload,
       applyId: prevReceipt?.applyId,
       uploadFile: uploadPayload,
     })
+    for (let resumeTry = 0; resumeTry < 2; resumeTry += 1) {
+      const errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
+      if (res.ok || classifyStatusError(errText) !== 'transient' || disposed) break
+      statusMessage.value = `${item.caseNumber} 断点续传遇到瞬时异常（${errText.slice(0, 40)}），正在自动重试第 ${resumeTry + 1} 次…`
+      await abortableSleep(1500 * (resumeTry + 1))
+      res = await resumeGeelyProposal({
+        item: submitPayload,
+        applyId: res.receipt?.applyId ?? prevReceipt?.applyId,
+        uploadFile: uploadPayload,
+      })
+    }
     if (res.receipt) {
       receipts.value = { ...receipts.value, [item.id]: res.receipt }
+      const reconciled = reconcileItemStatus({ item, walReceipt: res.receipt })
+      item.checkStatus = reconciled.checkStatus
+      item.checkMessage = reconciled.checkMessage
+      item.existingCount = reconciled.existingCount
+      if (receiptDetail.value?.caseNumber === item.caseNumber) {
+        receiptDetail.value = { ...receiptDetail.value, receipt: res.receipt }
+      }
     }
     if (res.ok && res.receipt?.status === 'created') {
       const nextSel = new Set(selectedIds.value)
@@ -1595,7 +1618,11 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
       errorMessage.value = (!res.ok ? res.error : '') || res.receipt?.error || '断点续传未完成'
     }
     await persistDeskSnapshot()
+    if (showHistoryPanel.value) {
+      void loadWalHistory()
+    }
   } catch (err) {
+    await syncWalReceipts()
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
     verifyingItemId.value = null
@@ -1648,17 +1675,15 @@ async function runBatchCreateProposals(): Promise<void> {
       if (disposed || createStopRequested) break
       const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
       let itemError = ''
-      try {
-        let res = await executeGeelyProposal({
-          item: submitPayload,
-          uploadFile: uploadPayload,
-        })
-        // 容灾：写入已开始但因瞬时错误中断时，自动“核验→断点续传”最多 2 次（续传只补缺失步骤，不重复建案）
+      const runAutoResume = async (
+        initialRes: Awaited<ReturnType<typeof executeGeelyProposal>>
+      ): Promise<Awaited<ReturnType<typeof executeGeelyProposal>>> => {
+        let current = initialRes
         for (let resumeTry = 0; resumeTry < 2; resumeTry += 1) {
-          const pendingReceipt = res.receipt
-          const errText = (!res.ok ? res.error : '') || pendingReceipt?.error || ''
+          const pendingReceipt = current.receipt
+          const errText = (!current.ok ? current.error : '') || pendingReceipt?.error || ''
           if (
-            res.ok ||
+            current.ok ||
             pendingReceipt?.status !== 'pending_verification' ||
             !pendingReceipt.applyId ||
             classifyStatusError(errText) !== 'transient' ||
@@ -1669,19 +1694,57 @@ async function runBatchCreateProposals(): Promise<void> {
           }
           statusMessage.value = `${item.caseNumber} 写入中断（${errText.slice(0, 40)}），正在自动续传第 ${resumeTry + 1} 次…`
           await abortableSleep(1500 * (resumeTry + 1))
-          res = await resumeGeelyProposal({
+          current = await resumeGeelyProposal({
             item: submitPayload,
             applyId: pendingReceipt.applyId,
             uploadFile: uploadPayload,
           })
         }
-        if (res.receipt) {
-          receipts.value = { ...receipts.value, [item.id]: res.receipt }
-          if (isFinalizedReceiptStatus(res.receipt.status)) {
-            const nextSel = new Set(selectedIds.value)
-            nextSel.delete(item.id)
-            selectedIds.value = nextSel
+        return current
+      }
+
+      const applyItemReceipt = (receipt: GeelyProposalExecutionReceipt): void => {
+        receipts.value = { ...receipts.value, [item.id]: receipt }
+        const reconciled = reconcileItemStatus({ item, walReceipt: receipt })
+        item.checkStatus = reconciled.checkStatus
+        item.checkMessage = reconciled.checkMessage
+        item.existingCount = reconciled.existingCount
+        if (isFinalizedReceiptStatus(receipt.status)) {
+          const nextSel = new Set(selectedIds.value)
+          nextSel.delete(item.id)
+          selectedIds.value = nextSel
+        }
+      }
+
+      try {
+        let res = await executeGeelyProposal({
+          item: submitPayload,
+          uploadFile: uploadPayload,
+        })
+        // 容灾 1：写入尚未开始但预检/网络遇到瞬时错误时，自动重试 executeGeelyProposal 最多 2 次
+        for (let preTry = 0; preTry < 2; preTry += 1) {
+          const errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
+          if (
+            res.ok ||
+            res.receipt?.status !== 'failed' ||
+            res.receipt.retryable === false ||
+            classifyStatusError(errText) !== 'transient' ||
+            createStopRequested ||
+            disposed
+          ) {
+            break
           }
+          statusMessage.value = `${item.caseNumber} 预检/连接瞬时异常（${errText.slice(0, 40)}），正在自动重试第 ${preTry + 1} 次…`
+          await abortableSleep(1200 * (preTry + 1))
+          res = await executeGeelyProposal({
+            item: submitPayload,
+            uploadFile: uploadPayload,
+          })
+        }
+        // 容灾 2：写入已开始但因瞬时错误中断时，自动“核验→断点续传”最多 2 次（续传只补缺失步骤，不重复建案）
+        res = await runAutoResume(res)
+        if (res.receipt) {
+          applyItemReceipt(res.receipt)
         }
         if (res.ok && res.receipt?.status === 'created') {
           success += 1
@@ -1692,20 +1755,44 @@ async function runBatchCreateProposals(): Promise<void> {
           itemError = (!res.ok ? res.error : '') || res.receipt?.error || ''
         }
       } catch (err) {
-        failed += 1
-        consecutiveFailures += 1
         const msg = err instanceof Error ? err.message : String(err)
         itemError = msg
-        receipts.value = {
-          ...receipts.value,
-          [item.id]: {
-            caseNumber: item.caseNumber,
-            status: 'failed',
-            steps: [],
-            finishedAt: new Date().toISOString(),
-            error: msg,
-            retryable: true,
-          },
+        // 容灾 3：SW 通道异常（如 port closed）前先同步 WAL，避免丢失已发起写入的 applyId
+        await syncWalReceipts()
+        const syncedReceipt = receipts.value[item.id]
+        if (syncedReceipt?.status === 'pending_verification' && syncedReceipt.applyId) {
+          try {
+            const resumed = await runAutoResume({ ok: false, error: msg, receipt: { ...syncedReceipt, error: msg } })
+            if (resumed.receipt) {
+              applyItemReceipt(resumed.receipt)
+            }
+            if (resumed.ok && resumed.receipt?.status === 'created') {
+              success += 1
+              consecutiveFailures = 0
+              itemError = ''
+            } else {
+              failed += 1
+              consecutiveFailures += 1
+              itemError = (!resumed.ok ? resumed.error : '') || resumed.receipt?.error || msg
+            }
+          } catch (resumeErr) {
+            failed += 1
+            consecutiveFailures += 1
+            itemError = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+          }
+        } else {
+          failed += 1
+          consecutiveFailures += 1
+          if (!syncedReceipt || syncedReceipt.status === 'failed') {
+            applyItemReceipt({
+              caseNumber: item.caseNumber,
+              status: 'failed',
+              steps: [],
+              finishedAt: new Date().toISOString(),
+              error: msg,
+              retryable: true,
+            })
+          }
         }
       }
       createDoneCount.value += 1

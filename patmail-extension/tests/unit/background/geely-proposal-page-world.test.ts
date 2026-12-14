@@ -1670,4 +1670,397 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     expect(executeScript).toHaveBeenCalledTimes(1)
     expect(focusTab).not.toHaveBeenCalled()
   })
+
+  it('retries busy responses on read calls and fails closed if inspect sub-endpoints stay busy', async () => {
+    let contactCalls = 0
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetPatentData') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          a_apply_info: [{ apply_id: 'apply-busy', apply_name: '测试提案' }],
+        })
+      }
+      if (params.Call === 'GetCaseList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [],
+          CaseListCount: 0,
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        contactCalls += 1
+        if (contactCalls === 1) {
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '系统繁忙，请求失败，请稍后重试！' },
+          })
+        }
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [{ contact_name: '张三' }],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+
+    const recovered = await runGeelyEasyInspectProposalPageWorld('apply-busy', 'JL267405')
+    expect(recovered.ok).toBe(true)
+    if (recovered.ok) {
+      expect(recovered.state.contactNames).toEqual(['张三'])
+    }
+    expect(contactCalls).toBe(2)
+
+    // Persistent busy failure on GetCaseContact must fail closed instead of returning empty contactNames
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetPatentData') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          a_apply_info: [{ apply_id: 'apply-busy', apply_name: '测试提案' }],
+        })
+      }
+      if (params.Call === 'GetCaseList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [],
+          CaseListCount: 0,
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '系统繁忙，请求失败，请稍后重试！' },
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const failedClosed = await runGeelyEasyInspectProposalPageWorld('apply-busy', 'JL267405')
+    expect(failedClosed.ok).toBe(false)
+    if (!failedClosed.ok) {
+      expect(failedClosed.error).toContain('系统繁忙')
+    }
+  })
+
+  it('retries SaveApplyCase and UploadFile on explicit busy rejections after confirming absent via readback, and skips duplicate contact', async () => {
+    let saveCaseAttempts = 0
+    let uploadAttempts = 0
+    let addContactCalls = 0
+    let subcaseSaved = false
+    let uploaded = false
+    const samePersonPayload: GeelyProposalSubmitPayload = {
+      ...samplePayload('JL267499'),
+      engineer: { name: '同人', phone: '13800138000', email: 'same@geely.com' },
+      technical: { name: '同人', phone: '13800138000', email: 'same@geely.com' },
+      inventorNames: [],
+      applicantName: '',
+    }
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('UploadFile.ashx')) {
+        uploadAttempts += 1
+        if (uploadAttempts === 1) {
+          return new Response('<Message>系统繁忙，请求失败，请稍后重试！</Message>', { status: 200 })
+        }
+        uploaded = true
+        return new Response('True|ok', { status: 200 })
+      }
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [{ contact_id: 'c-same', contact_name: '同人', mobile: '13800138000' }],
+        })
+      }
+      if (params.Call === 'AddContact') {
+        addContactCalls += 1
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'InitNewApplyCase') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          NEWGUID: 'sub-99',
+          GUIDTWO: 'case-99',
+        })
+      }
+      if (params.Call === 'SaveUndertaker') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetUserDeptInfo') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, DeptInfo: { dept_id: 'd-1' } })
+      }
+      if (params.Call === 'SaveApplyCase') {
+        saveCaseAttempts += 1
+        if (saveCaseAttempts === 1) {
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '系统繁忙，请求失败，请稍后重试！' },
+          })
+        }
+        subcaseSaved = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: subcaseSaved ? [{ apply_case_id: 'sub-99', customer_volume: 'JL267499', case_volume: 'PA26000099CN' }] : [],
+        })
+      }
+      if (params.Call === 'GetFileList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: uploaded ? [{ file_name: '交底书.xlsx' }] : [],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+
+    const res = await runGeelyEasyProposalPageWorld(
+      samePersonPayload,
+      { name: '交底书.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', base64: btoa('ok') },
+      {
+        applyId: 'apply-99',
+        patentCaseTypeId: 'p-1',
+        customerId: 'c-1',
+        businessTypeId: 'b-1',
+        resolvedApplyTypeId: 'at-1',
+        ctrlProcId: 'cp-1',
+        jdsFileTypeId: 'ft-1',
+        agentId: 'ag-1',
+        agentDeptId: 'd-1',
+      },
+      {
+        applyId: 'apply-99',
+        proposalExists: true,
+        patentName: samePersonPayload.patentName,
+        contactNames: [],
+        inventorNames: [],
+        applicantNames: [],
+        subcase: null,
+        fileNames: [],
+      },
+    )
+    expect(res.ok).toBe(true)
+    expect(addContactCalls).toBe(1)
+    expect(saveCaseAttempts).toBe(2)
+    expect(uploadAttempts).toBe(2)
+  })
+
+  it('treats verified empty TableRows: null as not-found for SearchContact and SearchInevntor, and fails closed when TableRowsCount > 0', async () => {
+    let contactCreated = false
+    let inventorInserted = false
+    let addContactCalls = 0
+    const newPersonPayload: GeelyProposalSubmitPayload = {
+      ...samplePayload('JL267415'),
+      engineer: { name: '陈伊南', phone: '13800138001', email: 'chen@geely.com' },
+      technical: { name: '吕成治', phone: '13800138002', email: 'lv@geely.com' },
+      inventorNames: ['新发明人'],
+      applicantName: '',
+    }
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        if (!contactCreated) {
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true, Result: false, Message: '' },
+            TableRows: null,
+            TableRowsCount: 0,
+          })
+        }
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [{ contact_id: 'c-new-lv', contact_name: '吕成治', mobile: '13800138002' }],
+        })
+      }
+      if (params.Call === 'ContactInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          contacttype: [{ value: 'ct-tech', text_zh_cn: '技术联系人' }],
+        })
+      }
+      if (params.Call === 'SaveContactInfo') {
+        contactCreated = true
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          contact_id: 'c-new-lv',
+        })
+      }
+      if (params.Call === 'AddContact') {
+        addContactCalls += 1
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false, Message: '' },
+          TableRows: null,
+          TableRowsCount: 0,
+        })
+      }
+      if (params.Call === 'InsertInventor') {
+        inventorInserted = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+
+    const res = await runGeelyEasyProposalPageWorld(
+      newPersonPayload,
+      null,
+      {
+        applyId: 'apply-415',
+        patentCaseTypeId: 'p-1',
+        customerId: 'c-1',
+        businessTypeId: 'b-1',
+        resolvedApplyTypeId: 'at-1',
+        ctrlProcId: 'cp-1',
+        jdsFileTypeId: '',
+        agentId: 'ag-1',
+        agentDeptId: 'd-1',
+      },
+      {
+        applyId: 'apply-415',
+        proposalExists: true,
+        patentName: newPersonPayload.patentName,
+        contactNames: ['陈伊南'],
+        inventorNames: [],
+        applicantNames: [],
+        subcase: { applyCaseId: 'sub-415', caseVolume: 'PA26000415CN', customerVolume: 'JL267415' },
+        fileNames: [],
+      },
+    )
+    expect(res.ok).toBe(true)
+    expect(contactCreated).toBe(true)
+    expect(addContactCalls).toBe(1)
+    expect(inventorInserted).toBe(true)
+
+    // Non-zero TableRowsCount with TableRows: null must still fail closed
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true, Message: '' },
+          TableRows: null,
+          TableRowsCount: 2,
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const badNull = await runGeelyEasyProposalPageWorld(
+      newPersonPayload,
+      null,
+      {
+        applyId: 'apply-415',
+        patentCaseTypeId: 'p-1',
+        customerId: 'c-1',
+        businessTypeId: 'b-1',
+        resolvedApplyTypeId: 'at-1',
+        ctrlProcId: 'cp-1',
+        jdsFileTypeId: '',
+        agentId: 'ag-1',
+        agentDeptId: 'd-1',
+      },
+      {
+        applyId: 'apply-415',
+        proposalExists: true,
+        patentName: newPersonPayload.patentName,
+        contactNames: ['陈伊南'],
+        inventorNames: [],
+        applicantNames: [],
+        subcase: { applyCaseId: 'sub-415', caseVolume: 'PA26000415CN', customerVolume: 'JL267415' },
+        fileNames: [],
+      },
+    )
+    expect(badNull.ok).toBe(false)
+    expect(badNull.receipt?.error).toContain('查询联系人未返回可核验的列表')
+  })
+
+  it('accepts InitNewApplyCase live envelope with Result=false when Status=true and populates caseVolume on receipt', async () => {
+    let subcaseSaved = false
+    let uploaded = false
+    const seenUploadForms: FormData[] = []
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('UploadFile.ashx')) {
+        if (init?.body instanceof FormData) seenUploadForms.push(init.body)
+        if (seenUploadForms.length === 1) {
+          return new Response('<Message>系统繁忙，请求失败，请稍后重试！</Message>', { status: 200 })
+        }
+        uploaded = true
+        return new Response('True|ok', { status: 200 })
+      }
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'InitNewApplyCase') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false, Message: null },
+          NEWGUID: 'sub-415-live',
+          GUIDTWO: 'case-415-live',
+          dept_id: 'd-live',
+        })
+      }
+      if (params.Call === 'SaveUndertaker') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetUserDeptInfo') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, DeptInfo: { dept_id: 'd-live' } })
+      }
+      if (params.Call === 'SaveApplyCase') {
+        subcaseSaved = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: subcaseSaved ? [{ apply_case_id: 'sub-415-live', customer_volume: 'JL267415', case_volume: 'PA26000415CN' }] : [],
+        })
+      }
+      if (params.Call === 'GetFileList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: uploaded ? [{ file_name: '交底书.xlsx' }] : [],
+        })
+      }
+      if (params.Call === 'SaveApplyInfo') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+
+    const res = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267415'),
+        engineer: { name: '陈伊南', phone: '', email: '' },
+        technical: { name: '吕成治', phone: '', email: '' },
+        inventorNames: ['薛松柏'],
+        applicantName: '',
+      },
+      { name: '交底书.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', base64: btoa('ok') },
+      {
+        applyId: 'apply-415-live',
+        patentCaseTypeId: 'p-1',
+        customerId: 'c-1',
+        businessTypeId: 'b-1',
+        resolvedApplyTypeId: 'at-1',
+        ctrlProcId: 'cp-1',
+        jdsFileTypeId: 'ft-1',
+        agentId: 'ag-1',
+        agentDeptId: 'd-live',
+      },
+      {
+        applyId: 'apply-415-live',
+        proposalExists: true,
+        patentName: samplePayload('JL267415').patentName,
+        contactNames: ['陈伊南', '吕成治'],
+        inventorNames: ['薛松柏'],
+        applicantNames: [],
+        subcase: null,
+        fileNames: [],
+      },
+    )
+
+    expect(res.ok).toBe(true)
+    expect(res.receipt?.applyCaseId).toBe('sub-415-live')
+    expect(res.receipt?.caseVolume).toBe('PA26000415CN')
+    expect(seenUploadForms).toHaveLength(2)
+    expect(seenUploadForms[0]).not.toBe(seenUploadForms[1])
+  })
 })
