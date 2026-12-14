@@ -61,7 +61,7 @@ import {
   type WorkflowParam,
   type WorkflowStep
 } from '../../workflow/catalog'
-import { loadWorkflowCatalog, saveWorkflowCatalog } from '../../workflow/catalog-store'
+import { loadWorkflowCatalog, saveWorkflowCatalog, watchWorkflowCatalog } from '../../workflow/catalog-store'
 import {
   isStyleLabelParam,
   mailStyleChoiceOptions,
@@ -475,9 +475,11 @@ function flushDeskState(): void {
   void recovery.put('workflow-desk', recoveryScope, snapshot).catch(() => undefined)
 }
 
+let stopCatalogWatch = (): void => {}
 function handlePageHide(): void { flushDeskState() }
 window.addEventListener('pagehide', handlePageHide)
 onBeforeUnmount(() => {
+  stopCatalogWatch()
   window.removeEventListener('pagehide', handlePageHide)
   flushDeskState()
 })
@@ -510,6 +512,15 @@ function replaceDraft(next: WorkflowDefinition | null, markDirty: boolean): void
 }
 
 onMounted(async () => {
+  try {
+    if (typeof watchWorkflowCatalog === 'function') {
+      stopCatalogWatch = watchWorkflowCatalog(next => {
+        catalog.value = next
+      })
+    }
+  } catch {
+    // Tests that partially mock catalog-store may omit watchWorkflowCatalog.
+  }
   try {
     const [loadedCatalog, rawDesk] = await Promise.all([
       loadWorkflowCatalog(),

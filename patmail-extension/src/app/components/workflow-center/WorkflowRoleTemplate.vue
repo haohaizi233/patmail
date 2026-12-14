@@ -5,7 +5,9 @@ import { useWorkspaceTemplates } from '../../composables/useWorkspaceTemplates'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import type { WorkflowRegistry } from '../../../workflow/registry/types'
 import { buildTemplateApplyPatch, previewTemplateApply, templateLayoutFromPreferences } from '../../../workflow/templates/apply'
+import { resolveTemplateMatch } from '../../../workflow/templates/matcher'
 import {
+  buildQuickRolePatch,
   inferRoleFromProfile,
   type QuickMatchRole,
   type UserOrgProfile,
@@ -15,6 +17,7 @@ import {
   parseTemplateImportJson,
   serializeTemplateBundle,
   serializeTemplateDocument,
+  serializeWorkspaceConfigExport,
   type TemplateImportParseResult,
 } from '../../../workflow/templates/import-export'
 import { defaultDynamicRules, defaultTemplateLayout } from '../../../workflow/templates/schema'
@@ -24,8 +27,10 @@ import {
   type ImportConflictPolicy,
   type MissingReferencePolicy,
   type TemplateApplyMode,
+  type TemplateUpdatePolicy,
   type WorkspaceTemplate,
 } from '../../../workflow/templates/types'
+import type { ResolvedWorkspace } from '../../../workflow/workspace/types'
 import { downloadNamedBlob } from '../../../utils/download-blob'
 import WorkflowTemplateEditor from './WorkflowTemplateEditor.vue'
 
@@ -35,8 +40,20 @@ const props = defineProps<{
   preferences?: UserWorkspacePreferences
   scope?: string
   profile?: UserOrgProfile
+  resolved?: ResolvedWorkspace
+  canRollback?: boolean
 }>()
-const emit = defineEmits<{ apply: [patch: PreferencePatch]; refreshProfile: [] }>()
+const emit = defineEmits<{
+  apply: [patch: PreferencePatch]
+  bind: [template: WorkspaceTemplate, updateMode?: TemplateUpdatePolicy]
+  acceptUpdate: []
+  deferUpdate: []
+  rollbackUpdate: []
+  setUpdateMode: [mode: TemplateUpdatePolicy]
+  clearPersonal: []
+  unbind: []
+  refreshProfile: []
+}>()
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const tab = ref<'quick' | 'library' | 'editor' | 'import' | 'apply'>('quick')
@@ -48,7 +65,13 @@ const sourceFilter = ref<'all' | 'system' | 'custom' | 'imported'>('all')
 const editingTemplate = ref<WorkspaceTemplate | null>(null)
 const applyingTemplate = ref<WorkspaceTemplate | null>(null)
 const applyMode = ref<TemplateApplyMode>('merge')
+const applyUpdateMode = ref<TemplateUpdatePolicy>('follow')
 const hiddenPolicy = ref<HiddenConflictPolicy>('keep-hidden')
+const updatePolicyOptions: { value: TemplateUpdatePolicy; label: string }[] = [
+  { value: 'follow', label: '智能跟随（默认推荐）' },
+  { value: 'manual', label: '手动确认更新' },
+  { value: 'frozen', label: '冻结工作台' },
+]
 const importParse = ref<TemplateImportParseResult | null>(null)
 const importConflictPolicy = ref<ImportConflictPolicy>('copy')
 const importMissingPolicy = ref<MissingReferencePolicy>('keep')
@@ -113,13 +136,17 @@ function titleOf(id: string): string {
   return props.registry.get(id)?.metadata.title ?? id
 }
 
+const templateMatchCounts = computed(() => {
+  const map = new Map<string, number>()
+  for (const tpl of templatesState.allTemplates.value) {
+    map.set(tpl.id, resolveTemplateMatch(tpl, props.registry).matchedWorkflowIds.length)
+  }
+  return map
+})
+
 function applyQuick(): void {
   if (role.value === '客户专案人员' && !customer.value) return
-  emit('apply', {
-    selectedRoleTemplate: role.value === '客户专案人员' ? `${role.value}:${customer.value}` : role.value,
-    categoryOrder: categoryIds.value,
-    pinnedWorkflowIds: selected.value.slice(0, 4).map(record => record.metadata.id),
-  })
+  emit('apply', buildQuickRolePatch(role.value, customer.value, props.registry))
   dialog.value?.close()
 }
 
@@ -212,6 +239,13 @@ function exportBundle(): void {
   statusMessage.value = `已批量导出 ${list.length} 个模板。`
 }
 
+function exportPersonalConfig(): void {
+  if (!props.preferences) return
+  const json = serializeWorkspaceConfigExport(props.preferences, props.resolved?.templateId ?? null)
+  downloadNamedBlob(new Blob([json], { type: 'application/json;charset=utf-8' }), `patmail-workspace-config.patmail-template.json`)
+  statusMessage.value = '已导出个人工作台配置。'
+}
+
 async function onImportFile(event: Event): Promise<void> {
   const file = (event.target as HTMLInputElement).files?.[0]
   if (!file) return
@@ -240,6 +274,7 @@ async function commitImport(): Promise<void> {
 
 function startApply(tpl: WorkspaceTemplate): void {
   applyingTemplate.value = tpl
+  applyUpdateMode.value = tpl.defaultUpdateMode ?? (tpl.mode === 'dynamic' ? 'follow' : 'manual')
   tab.value = 'apply'
 }
 
@@ -248,6 +283,7 @@ function confirmApply(): void {
   const patch = buildTemplateApplyPatch(applyingTemplate.value, props.preferences, props.registry, {
     mode: applyMode.value,
     hiddenConflictPolicy: hiddenPolicy.value,
+    updateMode: applyUpdateMode.value,
   })
   emit('apply', patch)
   dialog.value?.close()
@@ -336,6 +372,24 @@ defineExpose({
     </form>
 
     <section v-else-if="tab === 'library'" class="wft-library">
+      <div v-if="resolved?.templateId" class="wft-preview-block">
+        <div class="workflow-actions">
+          <strong>当前绑定：{{ resolved.templateName || resolved.templateId }}</strong>
+          <span class="workflow-count-pill">{{ resolved.updateMode === 'follow' ? '智能跟随' : resolved.updateMode === 'manual' ? '手动确认' : '已冻结' }}</span>
+          <span v-if="resolved.hasPendingUpdate" class="workflow-alarm">有待确认更新</span>
+          <ThemeSelect
+            :model-value="resolved.updateMode"
+            :options="updatePolicyOptions"
+            aria-label="当前更新策略"
+            @update:model-value="val => emit('setUpdateMode', val as TemplateUpdatePolicy)"
+          />
+          <button v-if="resolved.hasPendingUpdate" type="button" class="workflow-button workflow-button-primary" @click="emit('acceptUpdate')">接受更新</button>
+          <button v-if="canRollback" type="button" class="workflow-button" @click="emit('rollbackUpdate')">回退上次更新</button>
+          <button type="button" class="workflow-button" @click="emit('clearPersonal')">清除个人布局</button>
+          <button type="button" class="workflow-button" @click="emit('unbind')">取消绑定</button>
+        </div>
+      </div>
+
       <div class="workflow-actions wft-toolbar">
         <input v-model="searchQuery" type="search" class="wft-input wft-search" placeholder="搜索模板名称、岗位或标签…">
         <ThemeSelect v-model="sourceFilter" :options="sourceFilterOptions" aria-label="模板来源" />
@@ -343,6 +397,7 @@ defineExpose({
         <button type="button" class="workflow-button" @click="createTemplate(true)">从当前工作台创建</button>
         <button type="button" class="workflow-button" @click="fileInput?.click()">导入 JSON</button>
         <button type="button" class="workflow-button" @click="exportBundle">批量导出</button>
+        <button v-if="preferences" type="button" class="workflow-button" @click="exportPersonalConfig">导出个人配置</button>
         <input ref="fileInput" type="file" accept=".json,.patmail-template.json" class="wft-file-hidden" @change="onImportFile">
       </div>
 
@@ -351,10 +406,19 @@ defineExpose({
           <div class="wft-item-main">
             <div class="wft-item-title">
               <strong>{{ tpl.name }}</strong>
-              <span class="workflow-count-pill">{{ tpl.source === 'system' ? '系统内置' : tpl.source === 'imported' ? '导入' : '自定义' }}</span>
+              <span class="workflow-count-pill">{{ tpl.generatedBy === 'customer-factory' ? '自动客户专案' : tpl.source === 'system' ? '系统内置' : tpl.source === 'imported' ? '导入' : '自定义' }}</span>
               <span class="workflow-count-pill">{{ tpl.mode === 'dynamic' ? '动态规则' : '静态快照' }}</span>
+              <span class="workflow-count-pill">v{{ tpl.version }}</span>
+              <span class="workflow-count-pill">{{ templateMatchCounts.get(tpl.id) ?? 0 }} 项匹配</span>
+              <span v-if="resolved?.templateId === tpl.id" class="workflow-count-pill">当前使用中</span>
+              <span v-if="resolved?.templateId === tpl.id && resolved?.hasPendingUpdate" class="workflow-alarm">待更新</span>
             </div>
             <p class="wft-meta">{{ tpl.description || '无描述' }}</p>
+            <p v-if="tpl.applicableRoles.length || tpl.customerIds.length" class="wft-meta">
+              <template v-if="tpl.applicableRoles.length">适用岗位：{{ tpl.applicableRoles.join('、') }}</template>
+              <template v-if="tpl.applicableRoles.length && tpl.customerIds.length"> · </template>
+              <template v-if="tpl.customerIds.length">适用客户：{{ tpl.customerIds.map(id => customers.find(c => c.id === id)?.name ?? id).join('、') }}</template>
+            </p>
           </div>
           <div class="workflow-actions">
             <button type="button" class="workflow-button workflow-button-primary" @click="startApply(tpl)">预览并应用</button>
@@ -432,6 +496,10 @@ defineExpose({
         <label class="workflow-field-stack">
           <span>应用模式</span>
           <ThemeSelect v-model="applyMode" :options="applyModeOptions" aria-label="应用模式" />
+        </label>
+        <label class="workflow-field-stack">
+          <span>后续更新策略</span>
+          <ThemeSelect v-model="applyUpdateMode" :options="updatePolicyOptions" aria-label="后续更新策略" />
         </label>
         <label v-if="applyPreview.diff.hiddenConflicts.length" class="workflow-field-stack">
           <span>隐藏工具冲突（{{ applyPreview.diff.hiddenConflicts.length }} 项）</span>

@@ -3,11 +3,11 @@ import { computed, nextTick, provide, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../../dialog'
 import type { useWorkflowPreferences } from '../../composables/useWorkflowPreferences'
+import { useWorkspaceTemplates } from '../../composables/useWorkspaceTemplates'
+import { useResolvedWorkspace } from '../../composables/useResolvedWorkspace'
 import { useGridReorderAnimation } from '../../composables/useGridReorderAnimation'
 import { useRealtimeGridDrag } from '../../composables/useRealtimeGridDrag'
-import { applyAnchorMove } from '../../../workflow/drag/anchor'
 import type { AnchorMoveOp } from '../../../workflow/drag/types'
-import { mergeOrder, moveInOrder } from '../../../workflow/preferences/layout'
 import type { PreferencePatch, UserWorkspacePreferences } from '../../../workflow/preferences/types'
 import type { UserOrgProfile } from '../../../workflow/templates/role-inference'
 import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/registry/registry'
@@ -134,9 +134,7 @@ function moveCategoryAnimated(id: string, delta: -1 | 1): void {
   next.splice(idx + delta, 0, id)
   void animateCategoryReorder(
     { activeId: id, previousOrder: prev, nextOrder: next, reason: 'button' },
-    () => change(current => ({
-      categoryOrder: moveInOrder(mergeOrder(current.categoryOrder, props.registry.categories.map(c => c.id)), id, target),
-    }))
+    () => change(current => resolvedWorkspace.buildOrderOverridePatch(current, 'categories', id, target))
   )
 }
 const categoryDisplayIds = computed(() => displayCategoryOrder(categoryList.value.map(item => item.id)))
@@ -178,6 +176,16 @@ const stats = computed(() => {
   return { total: props.registry.workflows.length, custom, systemAndTool: props.registry.workflows.length - custom }
 })
 const effective = computed(() => updates.value.reduce((current, update) => ({ ...current, ...update(current) }), preferences.value))
+const templatesState = useWorkspaceTemplates(() => scope.value, () => props.registry)
+const resolvedWorkspace = useResolvedWorkspace({
+  registry: () => props.registry,
+  preferencesState: props.state,
+  templatesState,
+  effectivePreferences: () => effective.value,
+  isInteractionActive: () => isCategorySortActive.value,
+})
+const resolvedLayout = computed(() => resolvedWorkspace.resolved.value.effectiveLayout)
+const showTemplateUpdateDiff = ref(false)
 const customers = computed(() => {
   const map = new Map<string, string>()
   for (const { metadata } of props.registry.workflows) {
@@ -236,37 +244,37 @@ const filterSource = computed({
 })
 
 const activeCategory = computed(() => props.registry.categories.find(item => item.id === category.value))
-const categoryList = computed(() => orderItems(props.registry.categories, effective.value.categoryOrder, item => item.id)
-  .filter(item => editing.value || (item.defaultVisible && !effective.value.hiddenCategoryIds.includes(item.id)
+const categoryList = computed(() => orderItems(props.registry.categories, resolvedLayout.value.categoryOrder, item => item.id)
+  .filter(item => editing.value || (item.defaultVisible && !resolvedLayout.value.hiddenCategoryIds.includes(item.id)
     && (item.id !== 'uncategorized' || props.registry.byCategory(item.id).length > 0))))
 const categoryCustomerPreviews = computed(() => new Map(props.registry.categories.map(item => [
   item.id, [...new Set(props.registry.byCategory(item.id).flatMap(record => record.metadata.customerNames))].slice(0, 3).join(' · ')
 ])))
-const hiddenCategories = computed(() => props.registry.categories.filter(item => effective.value.hiddenCategoryIds.includes(item.id)))
+const hiddenCategories = computed(() => props.registry.categories.filter(item => resolvedLayout.value.hiddenCategoryIds.includes(item.id)))
 const searchResults = computed(() => {
   const activeScope = searching.value ? searchScope.value : 'global'
   const scopedCategory = activeScope === 'category' && category.value ? category.value : filters.value.categoryId
   return search.value(query.value, {
     ...filters.value,
     categoryId: searching.value ? scopedCategory : category.value || filters.value.categoryId
-  }).filter(({ workflow }) => (!hiddenOnly.value || effective.value.hiddenWorkflowIds.includes(workflow.metadata.id))
-    && ((activeScope !== 'favorites' && view.value !== 'favorites') || effective.value.favoriteWorkflowIds.includes(workflow.metadata.id)))
+  }).filter(({ workflow }) => (!hiddenOnly.value || resolvedLayout.value.hiddenWorkflowIds.includes(workflow.metadata.id))
+    && ((activeScope !== 'favorites' && view.value !== 'favorites') || resolvedLayout.value.favoriteWorkflowIds.includes(workflow.metadata.id)))
 })
 const resultMap = computed(() => new Map(searchResults.value.map(result => [result.workflow.metadata.id, result])))
 const filteredRecords = computed(() => searchResults.value.map(result => result.workflow))
 const classicRecords = computed(() => sortRecords(
-  filteredRecords.value.filter(record => editing.value || hiddenOnly.value || !effective.value.hiddenWorkflowIds.includes(record.metadata.id)),
-  effective.value.flatWorkflowOrder ?? []
+  filteredRecords.value.filter(record => editing.value || hiddenOnly.value || !resolvedLayout.value.hiddenWorkflowIds.includes(record.metadata.id)),
+  resolvedLayout.value.flatWorkflowOrder ?? []
 ))
-const pinned = computed(() => resolveIds(effective.value.pinnedWorkflowIds, editing.value))
-const favorites = computed(() => sortRecords(filteredRecords.value, effective.value.favoriteOrder))
+const pinned = computed(() => resolveIds(resolvedLayout.value.pinnedWorkflowIds, editing.value))
+const favorites = computed(() => sortRecords(filteredRecords.value, resolvedLayout.value.favoriteOrder))
 const recent = computed(() => resolveIds(effective.value.recentWorkflowIds).slice(0, 10))
 const recommendations = computed(() => resolveIds(props.state.recommendations.value).slice(0, 4))
 const groups = computed(() => props.registry.categories.map(item => ({
   category: item,
   records: sortRecords(filteredRecords.value.filter(record => record.metadata.categoryId === item.id
-    && (!category.value || editing.value || !effective.value.hiddenWorkflowIds.includes(record.metadata.id))),
-  effective.value.workflowOrderByCategory[item.id] ?? [])
+    && (!category.value || editing.value || !resolvedLayout.value.hiddenWorkflowIds.includes(record.metadata.id))),
+  resolvedLayout.value.workflowOrderByCategory[item.id] ?? [])
 })).filter(group => group.records.length > 0))
 const sortable = computed(() => editing.value && !saving.value && !searching.value && !activeFilters.value && !hiddenOnly.value && sort.value === 'personal')
 const selected = computed(() => filteredRecords.value[selection.value])
@@ -274,7 +282,7 @@ const selected = computed(() => filteredRecords.value[selection.value])
 function resolveIds(ids: readonly string[], includeHidden = false): WorkflowRecord[] {
   return ids.flatMap(id => {
     const record = props.registry.get(id)
-    return record && (includeHidden || !effective.value.hiddenWorkflowIds.includes(id)) ? [record] : []
+    return record && (includeHidden || !resolvedLayout.value.hiddenWorkflowIds.includes(id)) ? [record] : []
   })
 }
 function orderItems<T>(items: readonly T[], ids: readonly string[], idOf: (item: T) => string): T[] {
@@ -309,58 +317,16 @@ function change(update: PreferenceUpdate): void {
 }
 function toggle(field: ToggleField, id: string): void {
   if (!ready.value) return
-  const removing = effective.value[field].includes(id)
-  change(current => {
-    const ids = current[field]
-    const value = removing ? ids.filter(item => item !== id) : mergeOrder(ids, [id])
-    return field === 'favoriteWorkflowIds'
-      ? { [field]: value, favoriteOrder: removing ? current.favoriteOrder.filter(item => item !== id) : current.favoriteOrder }
-      : { [field]: value }
-  })
+  change(current => resolvedWorkspace.buildToggleOverridePatch(current, field, id))
 }
 function move(group: SortGroup, id: string, target: string): void {
   if (!sortable.value) return
-  const categoryId = group.slice('category:'.length)
-  change(current => {
-    if (group === 'pinned') return { pinnedWorkflowIds: moveInOrder(current.pinnedWorkflowIds, id, target) }
-    if (group === 'favorites') return { favoriteOrder: moveInOrder(mergeOrder(current.favoriteOrder, current.favoriteWorkflowIds), id, target) }
-    if (group === 'classic') {
-      const allIds = props.registry.workflows.map(record => record.metadata.id)
-      return { flatWorkflowOrder: moveInOrder(mergeOrder(current.flatWorkflowOrder ?? [], allIds), id, target) }
-    }
-    const ids = props.registry.byCategory(categoryId).map(record => record.metadata.id)
-    return { workflowOrderByCategory: { ...current.workflowOrderByCategory,
-      [categoryId]: moveInOrder(mergeOrder(current.workflowOrderByCategory[categoryId] ?? [], ids), id, target) } }
-  })
+  change(current => resolvedWorkspace.buildOrderOverridePatch(current, group, id, target))
 }
 function commitOrder(group: SortGroup | 'categories', movedId: string, projected: string[], anchor: AnchorMoveOp | null): void {
   if (!sortable.value) return
-  change(current => {
-    if (group === 'categories') {
-      const base = mergeOrder(current.categoryOrder, props.registry.categories.map(item => item.id))
-      return { categoryOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
-    }
-    if (group === 'pinned') {
-      return { pinnedWorkflowIds: anchor ? applyAnchorMove(current.pinnedWorkflowIds, anchor) : projected }
-    }
-    if (group === 'favorites') {
-      const base = mergeOrder(current.favoriteOrder, current.favoriteWorkflowIds)
-      return { favoriteOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
-    }
-    if (group === 'classic') {
-      const base = mergeOrder(current.flatWorkflowOrder ?? [], props.registry.workflows.map(record => record.metadata.id))
-      return { flatWorkflowOrder: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base) }
-    }
-    const categoryId = group.slice('category:'.length)
-    const ids = props.registry.byCategory(categoryId).map(record => record.metadata.id)
-    const base = mergeOrder(current.workflowOrderByCategory[categoryId] ?? [], ids)
-    return {
-      workflowOrderByCategory: {
-        ...current.workflowOrderByCategory,
-        [categoryId]: anchor ? applyAnchorMove(base, anchor) : mergeOrder(projected, base),
-      },
-    }
-  })
+  void movedId
+  change(current => resolvedWorkspace.buildOrderOverridePatch(current, group, projected, anchor))
 }
 function currentLocation(): string { return category.value ? `category:${category.value}` : view.value }
 async function navigate(next: Landing, nextCategory = '', remember = true): Promise<void> {
@@ -407,7 +373,7 @@ function searchKey(event: KeyboardEvent): void {
 }
 function setDisplay(field: 'showRecent' | 'showRecommendations', event: Event): void {
   const checked = (event.target as HTMLInputElement).checked
-  change(() => ({ [field]: checked }))
+  change(current => resolvedWorkspace.buildDisplayOverridePatch(current, { [field]: checked }))
 }
 function edit(): void {
   editSessionId += 1
@@ -442,7 +408,8 @@ async function resetLayout(): Promise<void> {
   const ok = await confirmDialog({ title: '恢复默认布局？', message: '将清除自定义顺序、置顶和隐藏设置。', confirmLabel: '恢复默认' })
   if (!ok || target !== scope.value) return
   change(() => ({ categoryOrder: [], workflowOrderByCategory: {}, pinnedWorkflowIds: [], favoriteOrder: [],
-    hiddenCategoryIds: [], hiddenWorkflowIds: [], selectedRoleTemplate: null, preferredLandingView: 'workspace' }))
+    hiddenCategoryIds: [], hiddenWorkflowIds: [], selectedRoleTemplate: null, preferredLandingView: 'workspace',
+    templateBinding: undefined, userOverrides: undefined, templateBaseline: null }))
 }
 async function clearHistory(): Promise<void> {
   const target = scope.value
@@ -555,12 +522,58 @@ watch(ready, value => {
       <p v-if="notice || error" class="workflow-alarm" role="alert">{{ notice || '无法读取或保存工作台偏好。' }}</p>
       <p v-else-if="autoRouteNotice" class="workflow-hint-line" role="status">{{ autoRouteNotice }}</p>
 
+      <div
+        v-if="resolvedWorkspace.hasPendingUpdate.value && !editing"
+        class="workflow-panel workflow-panel-compact"
+        data-testid="workspace-template-update-banner"
+        role="status"
+      >
+        <div class="workflow-actions">
+          <span>
+            「{{ resolvedWorkspace.resolved.value.templateName || '当前模板' }}」已更新
+            <template v-if="resolvedWorkspace.resolved.value.diff.addedWorkflowIds.length">
+              ，新增 {{ resolvedWorkspace.resolved.value.diff.addedWorkflowIds.length }} 项岗位工作流
+            </template>
+            ，您的个人设置已保留。
+          </span>
+          <button type="button" class="workflow-button" @click="showTemplateUpdateDiff = !showTemplateUpdateDiff">
+            {{ showTemplateUpdateDiff ? '收起变化' : '查看变化' }}
+          </button>
+          <button type="button" class="workflow-button workflow-button-primary" @click="resolvedWorkspace.acceptUpdate()">接受更新</button>
+          <button type="button" class="workflow-button" @click="resolvedWorkspace.deferUpdate()">暂缓</button>
+          <button v-if="resolvedWorkspace.canRollback.value" type="button" class="workflow-button" @click="resolvedWorkspace.rollbackUpdate()">回退上次更新</button>
+        </div>
+        <div v-if="showTemplateUpdateDiff" class="wft-preview-block">
+          <p v-if="resolvedWorkspace.resolved.value.diff.addedWorkflowIds.length">
+            新增工作流：{{ resolvedWorkspace.resolved.value.diff.addedWorkflowIds.map(id => registry.get(id)?.metadata.title ?? id).join('、') }}
+          </p>
+          <p v-if="resolvedWorkspace.resolved.value.diff.addedDefaultPins.length">
+            推荐置顶：{{ resolvedWorkspace.resolved.value.diff.addedDefaultPins.map(id => registry.get(id)?.metadata.title ?? id).join('、') }}
+          </p>
+          <p v-if="resolvedWorkspace.resolved.value.diff.preservedOverrides.length">
+            保留个人配置：{{ resolvedWorkspace.resolved.value.diff.preservedOverrides.join('、') }}
+          </p>
+        </div>
+      </div>
+
       <section v-if="editing" class="workflow-panel workflow-panel-compact">
         <div class="workflow-actions">
           <strong class="workflow-panel-title">布局设置</strong>
           <span class="workflow-count-pill">{{ scope === 'local:default' ? '本机档案' : 'EASY 账号档案' }}</span>
+          <span v-if="resolvedWorkspace.resolved.value.templateName" class="workflow-count-pill">
+            模板：{{ resolvedWorkspace.resolved.value.templateName }}（{{ resolvedWorkspace.resolved.value.updateMode === 'follow' ? '智能跟随' : resolvedWorkspace.resolved.value.updateMode === 'manual' ? '手动确认' : '已冻结' }}）
+          </span>
           <button type="button" class="workflow-button" :disabled="saving" @click="resetLayout">恢复默认</button>
           <button type="button" class="workflow-button" :disabled="saving" @click="panel?.open()">岗位模板</button>
+          <button v-if="resolvedWorkspace.resolved.value.templateId" type="button" class="workflow-button" :disabled="saving" @click="resolvedWorkspace.clearPersonalLayout()">清除个人布局</button>
+          <button
+            v-if="resolvedWorkspace.resolved.value.templateId"
+            type="button"
+            class="workflow-button"
+            :disabled="saving"
+            @click="resolvedWorkspace.setUpdateMode(resolvedWorkspace.resolved.value.updateMode === 'frozen' ? 'follow' : 'frozen')"
+          >{{ resolvedWorkspace.resolved.value.updateMode === 'frozen' ? '恢复动态跟随' : '冻结当前布局' }}</button>
+          <button v-if="resolvedWorkspace.resolved.value.templateId" type="button" class="workflow-button" :disabled="saving" @click="resolvedWorkspace.unbindTemplate()">取消模板绑定</button>
           <button type="button" class="workflow-button" :disabled="saving" @click="clearHistory">清除使用记录</button>
           <label class="workflow-toggle-pill">
             <input type="checkbox" :checked="effective.showRecent" :disabled="saving" @change="setDisplay('showRecent', $event)">
@@ -574,7 +587,25 @@ watch(ready, value => {
         <p v-if="!sortable" class="workflow-hint-line">清除筛选并选择个人顺序后可调整排序。</p>
       </section>
 
-      <WorkflowRoleTemplate ref="panel" :registry="registry" :customers="customers" :preferences="effective" :scope="scope" :profile="profile" @apply="patch => change(() => patch)" @refresh-profile="emit('refreshProfile')" />
+      <WorkflowRoleTemplate
+        ref="panel"
+        :registry="registry"
+        :customers="customers"
+        :preferences="effective"
+        :scope="scope"
+        :profile="profile"
+        :resolved="resolvedWorkspace.resolved.value"
+        :can-rollback="resolvedWorkspace.canRollback.value"
+        @apply="patch => change(() => patch)"
+        @bind="(tpl, mode) => resolvedWorkspace.bindTemplate(tpl, mode)"
+        @accept-update="resolvedWorkspace.acceptUpdate()"
+        @defer-update="resolvedWorkspace.deferUpdate()"
+        @rollback-update="resolvedWorkspace.rollbackUpdate()"
+        @set-update-mode="mode => resolvedWorkspace.setUpdateMode(mode)"
+        @clear-personal="resolvedWorkspace.clearPersonalLayout()"
+        @unbind="resolvedWorkspace.unbindTemplate()"
+        @refresh-profile="emit('refreshProfile')"
+      />
 
       <div v-if="searching || category || view !== 'workspace'" class="workflow-filters workflow-panel workflow-panel-compact">
         <label v-if="searching || !category" class="workflow-inline-select">
