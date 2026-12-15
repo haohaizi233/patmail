@@ -199,7 +199,7 @@ function optionLabelOf(key: string): string {
 }
 const unavailableFields = computed(() => Object.keys(LIMIT_PICKER_FIELDS).filter(key => {
   const ids = valueOf(key).split(',').map(id => id.trim()).filter(Boolean)
-  return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !choices(key).some(option => option.value === id)))
+  return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !choices(key).some(option => option.value.trim().toLowerCase() === id.toLowerCase())))
 }))
 function optionsFor(key: string): { value: string; label: string; parent?: string }[] {
   return [{ value: '', label: '不限' }, ...choices(key)]
@@ -475,7 +475,10 @@ async function importTemplateJson(event: Event): Promise<void> {
 
 function search(): void {
   if (!props.canSearch) return
-  if (unavailableFields.value.length) { message.value = '原选项当前不可用，请重新读取选项或显式清除后查询。'; return }
+  if (unavailableFields.value.length) {
+    message.value = `原选项当前不可用（${unavailableFields.value.map(optionLabelOf).join('、')}），请重新读取选项或显式清除后查询。`
+    return
+  }
   const fields: Record<string, string> = {}
   for (const [key, value] of Object.entries(values.value)) {
     if (isLimitMonitorInputField(key)) fields[key] = value

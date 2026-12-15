@@ -67,6 +67,7 @@ export interface BuiltinDownloadNameTemplate {
 export const QIHU360_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-qihu360'
 export const MIDEA_OA_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-midea-oa'
 export const TCL_IPMS_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-tcl-ipms'
+export const CMB_DOWNLOAD_NAME_TEMPLATE_ID = 'builtin-download-name-cmb'
 
 export const QIHU360_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
   id: QIHU360_DOWNLOAD_NAME_TEMPLATE_ID,
@@ -96,7 +97,7 @@ export const MIDEA_OA_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
 
 export const TCL_IPMS_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
   id: TCL_IPMS_DOWNLOAD_NAME_TEMPLATE_ID,
-  name: '内置兜底 · TCL官文 (客户文号-我方文号-文件描述)',
+  name: 'TCL官文',
   newFilename: 'case_volume_customer;-;case_volume;-;file_desc',
   fileNameType: 'colname;txt;colname;txt;colname',
   parts: [
@@ -108,10 +109,23 @@ export const TCL_IPMS_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
   ],
 }
 
+export const CMB_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
+  id: CMB_DOWNLOAD_NAME_TEMPLATE_ID,
+  name: '内置兜底 · 招商官文 (我方文号-文件描述)',
+  newFilename: 'case_volume;-;file_desc',
+  fileNameType: 'colname;txt;colname',
+  parts: [
+    { column: 'case_volume', fixedText: '' },
+    { column: 'fixtxt', fixedText: '-' },
+    { column: 'file_desc', fixedText: '' },
+  ],
+}
+
 export const BUILTIN_DOWNLOAD_NAME_TEMPLATES: readonly BuiltinDownloadNameTemplate[] = [
   QIHU360_DOWNLOAD_NAME_TEMPLATE,
   MIDEA_OA_DOWNLOAD_NAME_TEMPLATE,
   TCL_IPMS_DOWNLOAD_NAME_TEMPLATE,
+  CMB_DOWNLOAD_NAME_TEMPLATE,
 ]
 
 export function findBuiltinDownloadNameTemplate(id: string): BuiltinDownloadNameTemplate | null {

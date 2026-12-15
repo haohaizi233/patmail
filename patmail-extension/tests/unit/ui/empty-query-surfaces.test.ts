@@ -92,3 +92,91 @@ for (const surface of ['文件', '期限', '递交'] as const) {
     expect(surface === '文件' ? query.resolvedFields.apply_tags_id : surface === '期限' ? query.fields.apply_tags_id : query.fields.audit_user_id).toBe(NEW)
   })
 }
+
+it('ignores download-name controls and matches option GUIDs case-insensitively in QueryTemplateSection', async () => {
+  account.userId = 'download-name-and-case'
+  const search = vi.fn()
+  const request: MessageBridge['request'] = async message => {
+    if (message.type === MessageType.LoadDictionary) {
+      const kind = message.payload.kind
+      if (kind === 'picker') {
+        return {
+          type: MessageType.DictionaryResult,
+          payload: { ok: true, data: { kind, ...buildPickerCatalog({ applyTags: { ApplyTags: [{ id: NEW.toLowerCase(), name: '新选项', pid: '' }] } }) } },
+        }
+      }
+      if (kind === 'flow') {
+        return {
+          type: MessageType.DictionaryResult,
+          payload: { ok: true, data: { kind, responseKeys: [], dictionaries: { downloadFileName: { status: 'empty', options: [] } } } },
+        } as unknown as ContentResponse
+      }
+      return { type: MessageType.DictionaryResult, payload: { ok: true, data: { kind, dictionaries: {}, columns: [], nodes: [], rootIds: [], responseKeys: [] } } } as ContentResponse
+    }
+    if (message.type === MessageType.ListHistoryQueries) return { type: MessageType.HistoryQueriesResult, payload: { ok: true, data: [] } }
+    if (message.type === MessageType.ScanFileSearchForm) return { type: MessageType.FileSearchFormResult, payload: { fields: [] } }
+    return { type: MessageType.Error, payload: { message: 'unused' } }
+  }
+  const host = document.body.appendChild(document.createElement('div'))
+  app = createApp({
+    render: () => h(QueryTemplateSection as unknown as Record<string, unknown>, {
+      bridge: { request },
+      userId: account.userId,
+      canSearch: true,
+      mode: 'history',
+      pageSize: 20,
+      seed: { selfilename1: 'app_no', apply_tags_id: NEW.toUpperCase(), case_volume: 'PA01' },
+      seedToken: 1,
+      onSearch: search,
+    }),
+  })
+  app.directive('hint', {})
+  app.provide('bridge', { request })
+  app.mount(host)
+  await settle()
+
+  const submit = button('查询文件', host)!
+  expect(submit.disabled).toBe(false)
+  expect(host.textContent).not.toContain('原选项当前不可用')
+  submit.click()
+  await settle()
+  expect(search).toHaveBeenCalledOnce()
+})
+
+it('names the offending field when an option is unavailable in QueryTemplateSection', async () => {
+  account.userId = 'named-unavailable-field'
+  const request: MessageBridge['request'] = async message => {
+    if (message.type === MessageType.LoadDictionary) {
+      const kind = message.payload.kind
+      if (kind === 'picker') {
+        return {
+          type: MessageType.DictionaryResult,
+          payload: { ok: true, data: { kind, ...buildPickerCatalog({ applyTags: { ApplyTags: [] } }) } },
+        }
+      }
+      return { type: MessageType.DictionaryResult, payload: { ok: true, data: { kind, dictionaries: {}, columns: [], nodes: [], rootIds: [], responseKeys: [] } } } as ContentResponse
+    }
+    if (message.type === MessageType.ListHistoryQueries) return { type: MessageType.HistoryQueriesResult, payload: { ok: true, data: [] } }
+    if (message.type === MessageType.ScanFileSearchForm) return { type: MessageType.FileSearchFormResult, payload: { fields: [] } }
+    return { type: MessageType.Error, payload: { message: 'unused' } }
+  }
+  const host = document.body.appendChild(document.createElement('div'))
+  app = createApp({
+    render: () => h(QueryTemplateSection as unknown as Record<string, unknown>, {
+      bridge: { request },
+      userId: account.userId,
+      canSearch: true,
+      mode: 'history',
+      pageSize: 20,
+      seed: { apply_tags_id: OLD, case_volume: 'PA01' },
+      seedToken: 1,
+    }),
+  })
+  app.directive('hint', {})
+  app.provide('bridge', { request })
+  app.mount(host)
+  await settle()
+
+  expect(button('查询文件', host)!.disabled).toBe(true)
+  expect(host.textContent).toContain('原选项当前不可用（专利标签）')
+})

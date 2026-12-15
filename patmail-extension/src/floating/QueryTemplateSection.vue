@@ -250,7 +250,10 @@ const canSubmit = computed(() => props.canSearch && !baseMissing.value &&
 /** 查询按钮点不动时，把缺什么直接说清楚，不再只靠按钮变色。 */
 const submitHint = computed(() => {
   if (!props.canSearch) return ''
-  if (unavailableFields.value.length) return '原选项当前不可用，请重新读取选项或显式清除后查询。'
+  if (unavailableFields.value.length) {
+    const names = unavailableFields.value.map(key => cellLabels.value[key] || fieldLabel(key)).join('、')
+    return `原选项当前不可用（${names}），请重新读取选项或显式清除后查询。`
+  }
   if (baseMissing.value) return '基础模板不存在或无法解析，换一个模板再查询。'
   if (props.mode === 'customer' && !selectedCustomer.value?.enabled) return '这位客户的发文配置还没启用，先到客户管理里启用再查。'
   return '还缺一项能定位的查询条件：我方文号、申请号、客户名称、文件描述、附件名称或日期起止，任填一项才能查询。'
@@ -687,8 +690,9 @@ function clearAllFilters(): void {
   typedKeys.value = {}
 }
 const unavailableFields = computed(() => Object.keys({ ...FILE_BASIC_OPTION_FIELDS, ...FILE_FLOW_OPTION_FIELDS, ...FILE_PICKER_FIELDS }).filter(key => {
+  if (isDownloadNameControl(key)) return false
   const ids = formValue(key).split(',').map(id => id.trim()).filter(Boolean)
-  return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !optionsFor(key).some(option => option.value === id)))
+  return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !optionsFor(key).some(option => sameOptionValue(option.value, id))))
 }))
 function onText(key: string, event: Event): void {
   setOverride(key, (event.target as HTMLInputElement).value, true)

@@ -22,6 +22,22 @@ describe('选项树', () => {
     expect([...found.expand]).toEqual(['root'])
   })
 
+  it('search includes and expands descendants when matching a folder node', () => {
+    const tree = buildOptionTree([
+      { value: 'cat', label: '国内通知函' },
+      { value: 'dir', label: '办理登记手续通知书', parent: 'cat' },
+      { value: 'leaf', label: '办登授权转达-我所代缴', parent: 'dir' },
+      { value: 'other', label: '审查意见通知书', parent: 'cat' },
+    ])
+    const found = searchOptionTree(tree, '办理登')
+    expect(found.visible.has('cat')).toBe(true)
+    expect(found.visible.has('dir')).toBe(true)
+    expect(found.visible.has('leaf')).toBe(true)
+    expect(found.visible.has('other')).toBe(false)
+    expect(found.expand.has('cat')).toBe(true)
+    expect(found.expand.has('dir')).toBe(true)
+  })
+
   it('treats a flat list as not a tree', () => {
     expect(hasOptionTree([{ value: 'a', label: '甲' }, { value: 'b', label: '乙' }])).toBe(false)
   })

@@ -68,6 +68,22 @@ export function searchOptionTree(tree: OptionTree, query: string): { visible: Se
       trail.add(parent)
       parent = parentOf.get(parent)
     }
+    if (node.childIds.length > 0) {
+      expand.add(node.value)
+      const seen = new Set<string>([node.value])
+      const stack = [...node.childIds]
+      while (stack.length) {
+        const childId = stack.pop()!
+        if (seen.has(childId)) continue
+        seen.add(childId)
+        visible.add(childId)
+        const child = tree.byId.get(childId)
+        if (child && child.childIds.length > 0) {
+          expand.add(childId)
+          stack.push(...child.childIds)
+        }
+      }
+    }
   }
   return { visible, expand }
 }

@@ -422,7 +422,7 @@ function unavailableOptions(fields: Record<string, string>): string[] {
   return Object.keys(FILING_OPTION_KEYS).filter(key => {
     if (key === 'business_coop') return false // 原站明确允许手填签约单位。
     const ids = (fields[key] ?? '').split(',').map(id => id.trim()).filter(Boolean)
-    return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !choices(key).some(option => option.value === id)))
+    return ids.length > 0 && (!['ready', 'partial'].includes(optionStatus(key)) || ids.some(id => !choices(key).some(option => option.value.trim().toLowerCase() === id.toLowerCase())))
   })
 }
 const unavailableFields = computed(() => unavailableOptions(values.value))
@@ -503,8 +503,9 @@ async function showResults(): Promise<void> {
 }
 
 async function executeSearch(query: FilingSearchQuery): Promise<void> {
-  if (unavailableOptions(query.fields ?? {}).length) {
-    pickerMessage.value = '原选项当前不可用，请重新读取选项或显式清除后查询。'
+  const bad = unavailableOptions(query.fields ?? {})
+  if (bad.length) {
+    pickerMessage.value = `原选项当前不可用（${bad.map(optionFieldLabel).join('、')}），请重新读取选项或显式清除后查询。`
     return
   }
   const bridge = activeBridge()
@@ -547,7 +548,10 @@ async function executeSearch(query: FilingSearchQuery): Promise<void> {
 
 async function search(): Promise<void> {
   if (!props.canSearch || searchState.value === 'loading') return
-  if (unavailableFields.value.length) { pickerMessage.value = '原选项当前不可用，请重新读取选项或显式清除后查询。'; return }
+  if (unavailableFields.value.length) {
+    pickerMessage.value = `原选项当前不可用（${unavailableFields.value.map(optionFieldLabel).join('、')}），请重新读取选项或显式清除后查询。`
+    return
+  }
   const draft = filingDraftFields(values.value)
   if (!Object.keys(draft.fields).length) {
     searchState.value = 'error'
