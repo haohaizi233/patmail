@@ -10,6 +10,7 @@ import { computed, inject, ref, watch } from 'vue'
 import { plainClone } from '../../automation/snapshot'
 import { upsertMapping } from '../../mail/rules/description-mapping'
 import { mergeImportedMappings } from '../../mail/rules/description-import'
+import { CMB_BUILTIN_DESCRIPTION_MAPPINGS, resolveCmbBuiltinDescriptionLeaf } from '../../workflow/cmb-transfer'
 import { readXlsxRows } from '../../customer/xlsx-table'
 import type { MailRuleBundle, ProcedureMailTypeMapping } from '../../mail/types'
 import { isQueryGuid } from '../../query/query-validator'
@@ -258,6 +259,93 @@ async function removeMapping(id: string): Promise<void> {
   await persist(bundle => { bundle.mappings = bundle.mappings.filter(item => item.id !== id) })
 }
 
+async function importCmbBuiltinMappings(): Promise<void> {
+  if (!draft.value) return
+  if (!descriptions.value.length) {
+    message.value = '文件描述树还没读到。先重新读取文件描述，再导入。'
+    return
+  }
+  let next = [...draft.value.mappings]
+  let added = 0
+  let upgraded = 0
+  let skipped = 0
+  let unresolved = 0
+  const now = new Date().toISOString()
+  for (const preset of CMB_BUILTIN_DESCRIPTION_MAPPINGS) {
+    const leaf = resolveCmbBuiltinDescriptionLeaf(preset, descriptions.value)
+    if (!leaf) {
+      unresolved += 1
+      continue
+    }
+    const legacyRow = next.find(
+      m =>
+        !m.fileDescriptionId?.trim() &&
+        (m.id === preset.id ||
+          (m.fileDescriptionText?.trim() === preset.fileDescriptionText &&
+            m.mailTypeId.toLowerCase() === preset.mailTypeId.toLowerCase()))
+    )
+    const alreadyHasLeaf = next.some(
+      m => m.id !== legacyRow?.id && m.fileDescriptionId?.toLowerCase() === leaf.id.toLowerCase()
+    )
+    if (alreadyHasLeaf) {
+      if (legacyRow) {
+        next = next.filter(m => m.id !== legacyRow.id)
+        upgraded += 1
+      } else {
+        skipped += 1
+      }
+      continue
+    }
+    if (legacyRow) {
+      const res = upsertMapping(next, {
+        ...legacyRow,
+        fileDescriptionId: leaf.id,
+        fileDescriptionText: leaf.label,
+        mailTypeId: preset.mailTypeId,
+        mailTypeName: preset.mailTypeName,
+        enabled: true,
+        updatedAt: now,
+      })
+      if (res.ok) {
+        next = res.mappings
+        upgraded += 1
+      } else {
+        skipped += 1
+      }
+      continue
+    }
+    const res = upsertMapping(next, {
+      id: preset.id,
+      fileDescriptionId: leaf.id,
+      fileDescriptionText: leaf.label,
+      mailTypeId: preset.mailTypeId,
+      mailTypeName: preset.mailTypeName,
+      enabled: true,
+      version: 1,
+      updatedAt: now,
+    })
+    if (res.ok) {
+      next = res.mappings
+      added += 1
+    } else {
+      skipped += 1
+    }
+  }
+  if (added === 0 && upgraded === 0) {
+    const parts: string[] = []
+    if (skipped > 0) parts.push(`跳过 ${skipped} 条已存在/冲突`)
+    if (unresolved > 0) parts.push(`${unresolved} 条未在原站文件描述树中匹配到叶子节点`)
+    message.value = `招商内置映射未发生变更${parts.length ? `（${parts.join('，')}）` : ''}，未覆盖原配置。`
+    return
+  }
+  await persist(bundle => { bundle.mappings = next })
+  const details: string[] = []
+  if (upgraded > 0) details.push(`补齐叶子节点 ${upgraded} 条`)
+  if (skipped > 0) details.push(`跳过 ${skipped} 条已存在/冲突`)
+  if (unresolved > 0) details.push(`${unresolved} 条未匹配到叶子节点`)
+  message.value = `已导入招商内置映射（新增 ${added} 条${details.length ? `，${details.join('，')}` : ''}）。`
+}
+
 async function importMappingFile(file: File): Promise<void> {
   if (!draft.value || importingMappings.value) return
   if (!/\.xlsx$/i.test(file.name)) {
@@ -409,7 +497,7 @@ async function importRules(): Promise<void> {
   <section v-else-if="!draft" class="card"><p class="empty">发文规则还没有读到。</p></section>
   <div v-else class="rules-page">
     <p v-if="message" class="hint">{{ message }}</p>
-    <DescriptionMailTypeEditor :descriptions="descriptions" :description-loading="descriptionLoading" :description-notice="descriptionNotice" @reload-descriptions="loadDescriptions(true)" :mappings="draft.mappings" :mail-types="mailTypes" :notice="mailTypeNotice" :importing="importingMappings" @save="saveMapping" @remove="removeMapping" @reload="loadMailTypes(true)" @import="importMappingFile" />
+    <DescriptionMailTypeEditor :descriptions="descriptions" :description-loading="descriptionLoading" :description-notice="descriptionNotice" @reload-descriptions="loadDescriptions(true)" :mappings="draft.mappings" :mail-types="mailTypes" :notice="mailTypeNotice" :importing="importingMappings" @save="saveMapping" @remove="removeMapping" @reload="loadMailTypes(true)" @import="importMappingFile" @import-cmb-builtin="importCmbBuiltinMappings" />
     <ProcedureMailTypeMappingEditor :importing="importingProcedureMappings" @import="importProcedureMappingFile" :procedures="procedures" :procedure-loading="procedureLoading" :procedure-notice="procedureNotice" @reload-procedures="loadProcedures(true)" :mail-types="mailTypes" :mappings="draft.procedureMappings ?? []" @save="saveProcedureMapping" @remove="removeProcedureMapping" @reload="loadMailTypes(true)" />
     <div class="rule-columns">
       <RecipientEditor :recipients="draft.recipients" :customers="customers" @save="saveRecipient" />

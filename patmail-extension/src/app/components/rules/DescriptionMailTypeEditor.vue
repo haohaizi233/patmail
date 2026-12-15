@@ -24,6 +24,7 @@ const emit = defineEmits<{
   reload: []
   reloadDescriptions: []
   import: [file: File]
+  importCmbBuiltin: []
 }>()
 const descriptionId = ref('')
 const description = computed(() => props.descriptions.find(item => item.value === descriptionId.value)?.label ?? '')
@@ -123,6 +124,7 @@ watch(() => props.mappings, (rows) => {
     <div class="mapping-head">
       <h2>文件描述映射</h2>
       <div class="mapping-actions">
+        <button type="button" class="text-button" @click="emit('importCmbBuiltin')">导入招商内置映射 (9条)</button>
         <button type="button" class="text-button" @click="exportSheet">导出 Excel</button>
         <label class="text-button file-button">
           {{ importing ? '正在导入…' : '导入 Excel' }}

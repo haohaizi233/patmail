@@ -619,12 +619,27 @@ export async function runCmbEasySendTaskPageWorld(
       currentStep = '创建发文草稿'
       writeStarted = true
       let createErr = ''
+      const formatAttachmentName = (vol: string, desc: string, orig: string): string => {
+        const v = vol.trim()
+        const d = desc.trim()
+        const o = orig.trim()
+        if (!v || !d) return o.replace(/;/g, ' ')
+        const extMatch = o.match(/(\.[a-z0-9]{1,8})$/i)
+        const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf'
+        const raw = `${v}-${d}`
+          .replace(/;/g, ' ')
+          .split('')
+          .map(ch => (/[<>:"/\\|?*]/.test(ch) || ch.charCodeAt(0) < 0x20 ? '_' : ch))
+          .join('')
+          .replace(/^[. ]+|[. ]+$/g, '')
+        return `${raw.slice(0, Math.max(10, 180 - ext.length))}${ext}`
+      }
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         // Strict single-attempt invariant on HTTP 502 / timeout / network errors (postFormOnce throws).
         const createRes = await postFormOnce('Notice.ashx', {
           Call: 'MailCustomer',
           _file_ids: task.files.map(f => f.fileId).join(';'),
-          _file_names: task.files.map(f => f.fileName.replace(/;/g, ' ')).join(';'),
+          _file_names: task.files.map(f => formatAttachmentName(task.caseVolume, f.fileDescription, f.fileName)).join(';'),
           mailstyle: task.files.length > 1 ? '1' : '2',
           mailtype: task.mailTypeId,
           log_pagename: 'FileSearchMail.aspx',
@@ -730,6 +745,7 @@ export async function runCmbEasySendTaskPageWorld(
     }
 
     let signatureHtml = ''
+    let signatureSource = ''
     const wantedSig = task.mailConfig.signatureName.trim()
     if (wantedSig) {
       const sigRows = asArr(sigRes.Signature)
@@ -738,6 +754,7 @@ export async function runCmbEasySendTaskPageWorld(
         sigRows.find(s => asText(s.signature_name).includes(wantedSig))
       if (hitMailSig && asText(hitMailSig.signature_content).trim()) {
         signatureHtml = decodeHtmlEntities(asText(hitMailSig.signature_content))
+        signatureSource = 'EASY'
       } else {
         const settingRows = asArr(sigListRes.TableRows)
         const hitSetting =
@@ -754,17 +771,32 @@ export async function runCmbEasySendTaskPageWorld(
           if (content.trim()) {
             const once = decodeHtmlEntities(content)
             signatureHtml = once.includes('&nbsp;') || once.includes('&lt;') ? decodeHtmlEntities(once) : once
+            signatureSource = 'EASY'
           }
+        }
+      }
+      if (!signatureHtml) {
+        const builtinSig = asText(task.mailConfig.signatureFallbackHtml).trim()
+        if (builtinSig) {
+          signatureHtml = builtinSig
+          signatureSource = '内置兜底'
         }
       }
       if (!signatureHtml) {
         const fallbackMailsetSig = asText(matchedMailset?.Signature).trim()
         if (fallbackMailsetSig) {
           signatureHtml = decodeHtmlEntities(fallbackMailsetSig)
+          signatureSource = '发件箱默认'
         }
       }
     }
-    steps.push({ name: '读取草稿与发件配置', ok: true, detail: wantedSig ? `签名：${signatureHtml ? wantedSig : '未匹配(保留原正文)'}` : '已加载' })
+    steps.push({
+      name: '读取草稿与发件配置',
+      ok: true,
+      detail: wantedSig
+        ? `签名：${signatureHtml ? `${wantedSig}${signatureSource && signatureSource !== 'EASY' ? `（${signatureSource}）` : ''}` : '未匹配(保留原正文)'}`
+        : '已加载',
+    })
 
     // 3. Branch 1 extra attachment: 递交文件合并档
     const existingMailFiles = asArr(existingFilesRes.TableRows)
@@ -859,13 +891,51 @@ export async function runCmbEasySendTaskPageWorld(
 
     // 4. Build recipients & transform body, then SaveMailInfo
     currentStep = '保存邮件草稿'
-    const caseContacts = asArr(caseContactRes.CaseContact ?? caseContactRes.TableRows ?? caseContactRes.rows)
-      .map(r => {
-        const name = asText(r.contact_name ?? r.name).trim()
-        const email = asText(r.email).trim()
-        return email ? `${name}<${email}>` : ''
-      })
-      .filter(Boolean)
+    const autoAppendContact = task.mailConfig.autoAppendCaseContact !== false
+    const caseContacts = autoAppendContact
+      ? asArr(caseContactRes.CaseContact ?? caseContactRes.TableRows ?? caseContactRes.rows)
+          .map(r => {
+            const name = asText(r.contact_name ?? r.name).trim()
+            const email = asText(r.email).trim()
+            return email ? `${name}<${email}>` : ''
+          })
+          .filter(Boolean)
+      : []
+
+    if (autoAppendContact && caseContacts.length === 0 && task.mailConfig.fallbackFirstInventor !== false) {
+      try {
+        let caseId = asText(task.files[0]?.caseId).trim()
+        if (!GUID_RE_LOCAL.test(caseId)) {
+          const mailCaseRes = await postReadForm('Mail.ashx', {
+            Call: 'GetMailCase',
+            mail_id: mailId,
+            pageIndex: '1',
+            pageSize: '10',
+            searchKey: '',
+            _PK: 'case_id',
+            colsel: ';case_volume;case_name;',
+            log_pagename: 'mail.aspx',
+          }).catch(emptyResponse)
+          caseId = asText(asArr(mailCaseRes.TableRows)[0]?.case_id).trim()
+        }
+        if (GUID_RE_LOCAL.test(caseId)) {
+          const patentDataRes = await postReadForm('PatentAction.ashx', {
+            Call: 'GetPatentData',
+            case_id: caseId,
+            log_pagename: 'PatentEdit.aspx',
+          }).catch(emptyResponse)
+          const firstInv = asRec(asArr(patentDataRes.Inventors)[0])
+          const invEmail = asText(firstInv.email).trim()
+          const invName = asText(firstInv.cn_name ?? firstInv.inventor_name ?? firstInv.name).trim()
+          if (invEmail) {
+            caseContacts.push(invName ? `${invName}<${invEmail}>` : invEmail)
+            steps.push({ name: '兜底第一发明人邮箱', ok: true, detail: invName ? `${invName}<${invEmail}>` : invEmail })
+          }
+        }
+      } catch {
+        // non-fatal fallback
+      }
+    }
 
     const mailTo = formatEasyList([task.mailConfig.fixedTo])
     const mailCc = formatEasyList([task.mailConfig.fixedCcFirst, ...caseContacts])
@@ -1013,8 +1083,14 @@ export async function runCmbEasySendTaskPageWorld(
       const nodes = asArr(submitNodesRes.Result)
       const current = nodes.find(n => asText(n.node_code).trim().toUpperCase() === 'FIRST')
       const next = current ? nodes.find(n => asText(n.seq).trim() === asText(current.next).trim()) : undefined
-      if (!current || !next || asText(next.node_code).trim().toUpperCase() !== 'END') {
-        steps.push({ name: currentStep, ok: true, detail: '下一节点非免审(END)，已安全保存为草稿待审核' })
+      const nextNodeCode = asText(next?.node_code).trim().toUpperCase()
+      const isDirectEnd = nextNodeCode === 'END'
+      const reviewerId = asText(task.mailConfig.reviewerId).trim()
+      const reviewerName = asText(task.mailConfig.reviewerName).trim()
+      const canSubmitToReviewer = Boolean(!isDirectEnd && next && reviewerId && reviewerName)
+
+      if (!current || !next || (!isDirectEnd && !canSubmitToReviewer)) {
+        steps.push({ name: currentStep, ok: true, detail: '下一节点非免审(END)且未指定复核人，已安全保存为草稿待审核' })
         return {
           ok: true,
           receipt: {
@@ -1037,7 +1113,7 @@ export async function runCmbEasySendTaskPageWorld(
         steps.push({ name: currentStep, ok: false, detail: '流程状态已变化，已保留草稿' })
         return fail('流程状态已变化，请打开 EASY 核对后再提交。', 'pending_verification')
       }
-      const verifyFlowEnded = async (): Promise<boolean> => {
+      const verifyFlowAdvanced = async (): Promise<boolean> => {
         try {
           const check = await postReadForm('Common.ashx', {
             Call: 'GetFlowInfo',
@@ -1046,11 +1122,15 @@ export async function runCmbEasySendTaskPageWorld(
             flow_sub_type: '',
             log_pagename: 'IhgFlow.aspx',
           })
-          return asText(asRec(check.Result).node_code).trim().toUpperCase() === 'END'
+          const resNode = asRec(check.Result)
+          const code = asText(resNode.node_code).trim().toUpperCase()
+          if (isDirectEnd) return code === 'END'
+          return (code !== '' && code !== 'FIRST') || asText(resNode.cur_user_id).trim().toLowerCase() === reviewerId.toLowerCase()
         } catch {
           return false
         }
       }
+      const submitLabel = isDirectEnd ? '免审发文已提交至 END' : `已提交至复核人「${reviewerName}」`
       // Strict single-attempt on MailSubmit: never blindly replay submit on timeout/502.
       let submitOk = false
       let submitErr = ''
@@ -1059,13 +1139,13 @@ export async function runCmbEasySendTaskPageWorld(
           handler: 'Mail.ashx',
           Call: 'MailSubmit',
           f_audit_type_id: 'submit',
-          f_next_user_id: '',
-          f_next_user_name: '',
+          f_next_user_id: isDirectEnd ? '' : reviewerId,
+          f_next_user_name: isDirectEnd ? '' : reviewerName,
           f_remark: '',
           f_ep_proc: '',
           f_obj_id: mailId,
           f_cur_status: asText(f.status) || '-1',
-          f_status: '5000',
+          f_status: isDirectEnd ? '5000' : asText(next.status) || '5000',
           f_allow_edit: '0',
           f_flow_id: asText(f.flow_id),
           f_flow_type: asText(f.flow_type) || 'CO',
@@ -1073,7 +1153,7 @@ export async function runCmbEasySendTaskPageWorld(
           f_cur_node_id: asText(current.node_id),
           f_cur_node_code: 'FIRST',
           f_next_node_id: asText(next.node_id),
-          f_next_node_code: 'END',
+          f_next_node_code: isDirectEnd ? 'END' : nextNodeCode,
           f_list_id: asText(next.list_id),
           f_cur_node: asText(current.node_name_zh_cn),
           pic_user: '',
@@ -1098,11 +1178,11 @@ export async function runCmbEasySendTaskPageWorld(
       } catch (err) {
         submitErr = err instanceof Error ? err.message : 'MailSubmit 异常'
       }
-      if (!submitOk && (await verifyFlowEnded())) {
-        steps.push({ name: currentStep, ok: true, detail: '回查确认免审发文已提交至 END' })
+      if (!submitOk && (await verifyFlowAdvanced())) {
+        steps.push({ name: currentStep, ok: true, detail: `回查确认${submitLabel}` })
         submitOk = true
       } else if (submitOk) {
-        steps.push({ name: currentStep, ok: true, detail: '免审发文已提交至 END' })
+        steps.push({ name: currentStep, ok: true, detail: submitLabel })
       }
       if (!submitOk) {
         steps.push({ name: currentStep, ok: false, detail: submitErr })

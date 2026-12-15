@@ -633,4 +633,171 @@ describe('cmb-transfer-page-world', () => {
       },
     })
   })
+
+  it('formats _file_names, falls back to first inventor email, and submits to reviewer 张志梅', async () => {
+    const CASE_ID = '99999999-9999-4999-8999-999999999999'
+    const CUSTOMER_ID = '88888888-8888-4888-8888-888888888888'
+    const REVIEWER_ID = '822f9419-8b93-4026-86a7-34ddbf007f63'
+    let createdNames = ''
+    let savedCc = ''
+    let submittedNextUserId = ''
+    let submittedNextUserName = ''
+    let submittedNextCode = ''
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'MailCustomer') {
+        createdNames = params._file_names
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, objid: MAIL_ID })
+      }
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{ mailset_id: MAILSET_ID, SMTPFromEmail: 'sjhcip23@centips.com', is_default: true }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          MailInfo: [{ mail_id: MAIL_ID, customer_id: CUSTOMER_ID, mailset_id: MAILSET_ID, mail_subject: 's', mail_body: '敬启者：' }],
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ file_id: FILE_1, file_name: 'a.pdf' }] })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, CaseContact: [] })
+      }
+      if (params.Call === 'GetPatentData') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Inventors: [{ cn_name: '李发明', email: 'li.inv@cmbchina.com' }],
+        })
+      }
+      if (params.Call === 'SaveMailInfo') {
+        savedCc = params.mail_cc
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetFlowInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: { flow_id: FLOW_ID, flow_type: 'CO', status: '-1', node_code: 'FIRST' },
+        })
+      }
+      if (params.Call === 'GetFlowSubmit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: [
+            { seq: 1, next: 2, node_id: NODE_FIRST, node_code: 'FIRST', node_name_zh_cn: '发起' },
+            { seq: 2, next: 3, node_id: '77777777-7777-4777-8777-777777777777', list_id: LIST_END, node_code: 'AUDIT', status: '2000', node_name_zh_cn: '复核' },
+          ],
+        })
+      }
+      if (params.Call === 'GetUrgencyList') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UrgencyList: [{ urgency_id: 'u-1', seq: 1 }] })
+      }
+      if (params.Call === 'GetFlowLastStatus') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, last_status: null })
+      }
+      if (params.Call === 'MailSubmit') {
+        submittedNextUserId = params.f_next_user_id
+        submittedNextUserName = params.f_next_user_name
+        submittedNextCode = params.f_next_node_code
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const task = sampleTask({
+      needAttachments: false,
+      files: [{ fileId: FILE_1, fileName: '100001.pdf', fileDescription: '办理登记手续通知书', caseId: CASE_ID }],
+      mailConfig: {
+        ...CMB_MAIL_DEFAULTS,
+        reviewerId: REVIEWER_ID,
+        reviewerName: '张志梅',
+        autoAppendCaseContact: true,
+        fallbackFirstInventor: true,
+      },
+    })
+
+    const res = await runCmbEasySendTaskPageWorld(task, '', { Call: 'GetSearchFiles' })
+    expect(res).toMatchObject({ ok: true, receipt: { status: 'submitted' } })
+    expect(createdNames).toBe('PA260001CN-办理登记手续通知书.pdf')
+    expect(savedCc).toContain('李发明(li.inv@cmbchina.com);')
+    expect(submittedNextCode).toBe('AUDIT')
+    expect(submittedNextUserId).toBe(REVIEWER_ID)
+    expect(submittedNextUserName).toBe('张志梅')
+  })
+
+  it('uses built-in signatureFallbackHtml when EASY signature endpoints and mailset Signature are empty', async () => {
+    let savedBody = ''
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      const params = Object.fromEntries(new URLSearchParams(body))
+      if (params.Call === 'MailCustomer') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, objid: MAIL_ID })
+      }
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{
+            mailset_id: MAILSET_ID,
+            SMTPFromEmail: 'sjhcip23@centips.com',
+            Signature: '',
+            is_default: true,
+          }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          MailInfo: [{
+            mail_id: MAIL_ID,
+            customer_id: CUST_ID,
+            mail_type_id: MAIL_TYPE_1,
+            mailset_id: MAILSET_ID,
+            mail_subject: '测试主题',
+            mail_body: savedBody || '<p>敬启者：正文</p>',
+            is_zip: '0',
+          }],
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          TableRows: [{ file_id: FILE_1, file_name: 'PA260001CN-初步审查合格通知书.pdf' }],
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, CaseContact: [] })
+      }
+      if (params.Call === 'GetSignature') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, Signature: [] })
+      }
+      if (params.Call === 'GetMailSignatureSettingList') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, TableRows: [] })
+      }
+      if (params.Call === 'SaveMailInfo') {
+        savedBody = params.mail_body ?? ''
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const task = sampleTask({
+      needAttachments: false,
+      submitFlow: false,
+      mailConfig: {
+        ...CMB_MAIL_DEFAULTS,
+        autoAppendCaseContact: false,
+      },
+    })
+
+    const res = await runCmbEasySendTaskPageWorld(task, '', { Call: 'GetSearchFiles' })
+    fetchMock.mockRestore()
+    expect(res).toMatchObject({ ok: true, receipt: { status: 'draft_saved' } })
+    expect(savedBody).toContain('张志梅（流程管理中心）')
+    expect(savedBody).toContain('patmail-cmb-sig')
+    expect(res.receipt?.steps.some(s => s.detail?.includes('签名：张志梅（内置兜底）'))).toBe(true)
+  })
 })

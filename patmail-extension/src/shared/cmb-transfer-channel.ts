@@ -39,6 +39,7 @@ export interface CmbSendTaskFilePayload {
   fileId: string
   fileName: string
   fileDescription: string
+  caseId?: string
 }
 
 export interface CmbSendTaskPayload {

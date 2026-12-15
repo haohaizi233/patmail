@@ -5,6 +5,8 @@ import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import type { PatentFile } from '../../api/file-search-types'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
+import { fetchMailSenders } from '../../customer/mailset-load'
+import { fetchMailboxSignature } from '../../mail/signature-load'
 import { createRecoveryClient } from '../../recovery/client'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import { scopeFromConnection } from '../../shared/connection'
@@ -32,6 +34,7 @@ import {
 import {
   buildCmbPlanSheets,
   classifyCmbFiles,
+  CMB_BUILTIN_SIGNATURES,
   CMB_DEFAULT_QUERY,
   CMB_MAIL_DEFAULTS,
   CMB_MARK_FN_KEYWORDS,
@@ -39,6 +42,7 @@ import {
   cmbDeskScope,
   parseCmbDeskSnapshot,
   patentFileToCmbRecord,
+  resolveCmbBuiltinSignature,
   type CmbDeskSnapshot,
   type CmbFileRecord,
   type CmbMailConfig,
@@ -64,7 +68,7 @@ const PAGE_SIZE = 100
 const FN_BATCH_SIZE = 20
 const bridge: MessageBridge = createWorkflowBridge('cmb-transfer')
 const recovery = createRecoveryClient()
-const { connection } = useWorkspace()
+const { connection, rules, customers } = useWorkspace()
 const { open: writeSwitchOpen } = useWriteSwitch()
 
 const currentAccount = computed(() => scopeFromConnection(connection.value))
@@ -107,12 +111,276 @@ const mailConfig = reactive<CmbMailConfig>({
   fixedCcFirst: CMB_MAIL_DEFAULTS.fixedCcFirst,
   fixedBcc: [...CMB_MAIL_DEFAULTS.fixedBcc],
   signatureName: CMB_MAIL_DEFAULTS.signatureName,
+  reviewerId: CMB_MAIL_DEFAULTS.reviewerId,
+  reviewerName: CMB_MAIL_DEFAULTS.reviewerName,
+  autoAppendCaseContact: CMB_MAIL_DEFAULTS.autoAppendCaseContact,
+  fallbackFirstInventor: CMB_MAIL_DEFAULTS.fallbackFirstInventor,
+  onlyPdf: CMB_MAIL_DEFAULTS.onlyPdf,
   postFileTempText: CMB_MAIL_DEFAULTS.postFileTempText,
   targetFileDesc: CMB_MAIL_DEFAULTS.targetFileDesc,
   salutationFrom: CMB_MAIL_DEFAULTS.salutationFrom,
   salutationTo: CMB_MAIL_DEFAULTS.salutationTo,
   replyReplacement: CMB_MAIL_DEFAULTS.replyReplacement,
 })
+
+const senderDictItems = ref<Array<{ id: string; label: string }>>([])
+const signatureDictItems = ref<Array<{ id: string; name: string }>>([])
+const reviewerDictItems = ref<Array<{ id: string; name: string }>>([])
+const customerContactItems = ref<Array<{ value: string; label: string; email: string; name: string; contactType: string }>>([])
+const matchedCustomerNames = ref<string[]>([])
+const loadingMailDicts = ref(false)
+const loadingCustomerContacts = ref(false)
+const customToMode = ref(false)
+const customCcMode = ref(false)
+const bccPickerValue = ref('')
+const customBccInput = ref('')
+let customerContactTimer: ReturnType<typeof setTimeout> | null = null
+
+const senderSelectOptions = computed(() => {
+  const opts = senderDictItems.value.map(s => ({ value: s.label, label: s.label }))
+  if (mailConfig.fixedSender && !opts.some(o => o.value === mailConfig.fixedSender)) {
+    opts.unshift({ value: mailConfig.fixedSender, label: mailConfig.fixedSender })
+  }
+  return opts
+})
+const signatureSelectOptions = computed(() => {
+  const opts = signatureDictItems.value.map(s => ({ value: s.name, label: s.name }))
+  for (const name of Object.keys(CMB_BUILTIN_SIGNATURES)) {
+    if (!opts.some(o => o.value === name)) {
+      opts.unshift({ value: name, label: `${name}（内置兜底）` })
+    }
+  }
+  if (mailConfig.signatureName && !opts.some(o => o.value === mailConfig.signatureName)) {
+    opts.unshift({ value: mailConfig.signatureName, label: mailConfig.signatureName })
+  }
+  return opts
+})
+const reviewerSelectOptions = computed(() => {
+  const opts = reviewerDictItems.value.map(r => ({ value: r.id, label: r.name }))
+  if (mailConfig.reviewerId && !opts.some(o => o.value === mailConfig.reviewerId)) {
+    opts.unshift({ value: mailConfig.reviewerId, label: mailConfig.reviewerName || mailConfig.reviewerId })
+  }
+  return opts
+})
+const toSelectOptions = computed(() => {
+  const opts = customerContactItems.value.map(item => ({ value: item.value, label: item.label }))
+  if (mailConfig.fixedTo && !opts.some(o => o.value === mailConfig.fixedTo)) {
+    opts.unshift({ value: mailConfig.fixedTo, label: mailConfig.fixedTo })
+  }
+  return opts
+})
+const ccSelectOptions = computed(() => {
+  const opts = [
+    { value: '', label: '（不设固定抄送）' },
+    ...customerContactItems.value.map(item => ({ value: item.value, label: item.label })),
+  ]
+  if (mailConfig.fixedCcFirst && !opts.some(o => o.value === mailConfig.fixedCcFirst)) {
+    opts.unshift({ value: mailConfig.fixedCcFirst, label: mailConfig.fixedCcFirst })
+  }
+  return opts
+})
+
+function extractEmailKey(addr: string): string {
+  const trimmed = addr.trim()
+  const m = trimmed.match(/<([^>]+)>/)
+  return (m?.[1] ?? trimmed).trim().toLowerCase()
+}
+
+const bccAddOptions = computed(() => {
+  const existing = new Set(mailConfig.fixedBcc.map(extractEmailKey).filter(Boolean))
+  const seen = new Set<string>()
+  const opts: Array<{ value: string; label: string }> = []
+  for (const s of senderDictItems.value) {
+    const key = extractEmailKey(s.label)
+    if (!key || existing.has(key) || seen.has(key)) continue
+    seen.add(key)
+    opts.push({ value: s.label, label: `[发件箱] ${s.label}` })
+  }
+  for (const c of customerContactItems.value) {
+    const key = extractEmailKey(c.value)
+    if (!key || existing.has(key) || seen.has(key)) continue
+    seen.add(key)
+    opts.push({ value: c.value, label: `[客户联系人] ${c.label}` })
+  }
+  return opts
+})
+
+function addBccAddress(raw: string): void {
+  const parts = raw.split(/[\n,;；]+/).map(s => s.trim()).filter(Boolean)
+  if (!parts.length) return
+  const existing = new Set(mailConfig.fixedBcc.map(extractEmailKey).filter(Boolean))
+  const next = [...mailConfig.fixedBcc]
+  for (const part of parts) {
+    const key = extractEmailKey(part)
+    if (!key || existing.has(key)) continue
+    existing.add(key)
+    next.push(part)
+  }
+  mailConfig.fixedBcc = next
+}
+
+function onPickBcc(val: string): void {
+  if (!val) return
+  addBccAddress(val)
+  bccPickerValue.value = ''
+}
+
+function onAddCustomBcc(): void {
+  if (!customBccInput.value.trim()) return
+  addBccAddress(customBccInput.value)
+  customBccInput.value = ''
+}
+
+function removeBccAddress(index: number): void {
+  mailConfig.fixedBcc = mailConfig.fixedBcc.filter((_, idx) => idx !== index)
+}
+
+const selectedReviewerId = computed({
+  get: () => mailConfig.reviewerId ?? '',
+  set: (val: string) => {
+    mailConfig.reviewerId = val
+    const hit = reviewerDictItems.value.find(r => r.id === val)
+    if (hit) mailConfig.reviewerName = hit.name
+    else if (!val) mailConfig.reviewerName = ''
+  },
+})
+
+function compactCustomerName(name: string): string {
+  return name.trim().replace(/\s+/g, '')
+}
+
+async function loadCustomerContacts(force = false): Promise<void> {
+  if (!isConnected.value || loadingCustomerContacts.value) return
+  const key = compactCustomerName(customerName.value)
+  if (!key) {
+    customerContactItems.value = []
+    matchedCustomerNames.value = []
+    return
+  }
+  loadingCustomerContacts.value = true
+  try {
+    const candidates: Array<{ id: string; name: string }> = []
+    const seenIds = new Set<string>()
+    const addCandidate = (id: string, name: string) => {
+      const cleanId = id.trim()
+      if (!cleanId) return
+      const lower = cleanId.toLowerCase()
+      if (seenIds.has(lower)) return
+      seenIds.add(lower)
+      candidates.push({ id: cleanId, name: name.trim() })
+    }
+
+    const profileExact: Array<{ id: string; name: string }> = []
+    const profileLoose: Array<{ id: string; name: string }> = []
+    for (const profile of customers.value) {
+      if (!profile.easyCustomerId) continue
+      const pname = compactCustomerName(profile.name)
+      if (!pname) continue
+      if (pname === key) profileExact.push({ id: profile.easyCustomerId, name: profile.name })
+      else if (pname.includes(key) || key.includes(pname)) profileLoose.push({ id: profile.easyCustomerId, name: profile.name })
+    }
+    for (const c of (profileExact.length > 0 ? profileExact : profileLoose).slice(0, 3)) {
+      addCandidate(c.id, c.name)
+    }
+
+    const listRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'customerList', force } }).catch(() => null)
+    if (listRes && listRes.type === MessageType.DictionaryResult && listRes.payload.ok && listRes.payload.data.kind === 'customerList') {
+      const exact: Array<{ id: string; name: string }> = []
+      const loose: Array<{ id: string; name: string }> = []
+      for (const item of listRes.payload.data.customers) {
+        const cname = compactCustomerName(item.name)
+        if (!cname) continue
+        if (cname === key) exact.push(item)
+        else if (cname.length >= 2 && key.length >= 2 && (cname.includes(key) || key.includes(cname))) loose.push(item)
+      }
+      for (const c of (exact.length > 0 ? exact : loose).slice(0, 3)) {
+        addCandidate(c.id, c.name)
+      }
+    }
+
+    const targets = candidates.slice(0, 3)
+    if (!targets.length) {
+      customerContactItems.value = []
+      matchedCustomerNames.value = []
+      return
+    }
+
+    const dirResults = await Promise.all(
+      targets.map(async c => {
+        const res = await bridge.request({ type: MessageType.ReadCustomerDirectory, payload: { customerId: c.id } }).catch(() => null)
+        return { customer: c, res }
+      })
+    )
+
+    const seenEmails = new Set<string>()
+    const contacts: Array<{ value: string; label: string; email: string; name: string; contactType: string }> = []
+    const matchedNames: string[] = []
+    for (const { customer, res } of dirResults) {
+      if (!res || res.type !== MessageType.CustomerDirectoryResult || !res.payload.ok) continue
+      matchedNames.push(customer.name)
+      for (const row of res.payload.data.rows) {
+        const rawEmail = row.email.trim()
+        if (!rawEmail) continue
+        const emailKey = extractEmailKey(rawEmail)
+        if (!emailKey || seenEmails.has(emailKey)) continue
+        seenEmails.add(emailKey)
+        const name = row.name.trim()
+        const contactType = row.contactType.trim()
+        const value = rawEmail.includes('<') ? rawEmail : `${name || rawEmail}<${rawEmail}>`
+        const label = `${name ? `${name} <${rawEmail}>` : rawEmail}${contactType ? ` · ${contactType}` : ''}`
+        contacts.push({ value, label, email: rawEmail, name, contactType })
+      }
+    }
+    customerContactItems.value = contacts
+    matchedCustomerNames.value = matchedNames
+  } catch {
+    // non-fatal contact directory load
+  } finally {
+    loadingCustomerContacts.value = false
+  }
+}
+
+async function loadMailDictionaries(force = false): Promise<void> {
+  if (!isConnected.value || loadingMailDicts.value) return
+  loadingMailDicts.value = true
+  try {
+    const [senderRes, sigRes, revRes] = await Promise.all([
+      fetchMailSenders(bridge, force),
+      fetchMailboxSignature(bridge, force),
+      bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'reviewer', force } }).catch(() => null),
+      loadCustomerContacts(force),
+    ])
+    senderDictItems.value = senderRes.items.map(s => ({ id: s.id, label: s.label }))
+    signatureDictItems.value = (sigRes.data?.items ?? []).map(s => ({ id: s.id, name: s.name }))
+    if (revRes && revRes.type === MessageType.DictionaryResult && revRes.payload.ok && revRes.payload.data.kind === 'reviewer') {
+      reviewerDictItems.value = revRes.payload.data.reviewers.map(r => ({ id: r.id, name: r.name }))
+    }
+  } catch {
+    // non-fatal dictionary load
+  } finally {
+    loadingMailDicts.value = false
+  }
+}
+
+function syncFromGlobalRules(): void {
+  const bundle = rules.value
+  if (!bundle) {
+    statusMessage.value = '暂未读取到全局发文默认配置。'
+    return
+  }
+  if (bundle.defaultSender?.label) {
+    mailConfig.fixedSender = bundle.defaultSender.label
+  }
+  if (bundle.defaultReviewer?.userId) {
+    mailConfig.reviewerId = bundle.defaultReviewer.userId
+    mailConfig.reviewerName = bundle.defaultReviewer.name || mailConfig.reviewerName
+  }
+  if (bundle.defaultSignatureId) {
+    const hit = signatureDictItems.value.find(s => s.id === bundle.defaultSignatureId)
+    if (hit) mailConfig.signatureName = hit.name
+  }
+  statusMessage.value = '已从「发文规则 / 文件管理」同步默认发件人、签名与复核人。'
+}
 
 const fixedBccText = computed({
   get: () => mailConfig.fixedBcc.join('\n'),
@@ -212,6 +480,11 @@ function loadSavedParams(): void {
       if (typeof m.fixedCcFirst === 'string') mailConfig.fixedCcFirst = m.fixedCcFirst
       if (Array.isArray(m.fixedBcc)) mailConfig.fixedBcc = m.fixedBcc.filter((v): v is string => typeof v === 'string')
       if (typeof m.signatureName === 'string') mailConfig.signatureName = m.signatureName
+      if (typeof m.reviewerId === 'string') mailConfig.reviewerId = m.reviewerId
+      if (typeof m.reviewerName === 'string') mailConfig.reviewerName = m.reviewerName
+      if (typeof m.autoAppendCaseContact === 'boolean') mailConfig.autoAppendCaseContact = m.autoAppendCaseContact
+      if (typeof m.fallbackFirstInventor === 'boolean') mailConfig.fallbackFirstInventor = m.fallbackFirstInventor
+      if (typeof m.onlyPdf === 'boolean') mailConfig.onlyPdf = m.onlyPdf
       if (typeof m.salutationFrom === 'string') mailConfig.salutationFrom = m.salutationFrom
       if (typeof m.salutationTo === 'string') mailConfig.salutationTo = m.salutationTo
       if (typeof m.replyReplacement === 'string') mailConfig.replyReplacement = m.replyReplacement
@@ -283,7 +556,11 @@ async function persistDeskSnapshot(): Promise<void> {
       activeTab: activeTab.value,
       branchFilter: branchFilter.value,
       keyword: keyword.value,
-      mailConfig: { ...mailConfig, fixedBcc: [...mailConfig.fixedBcc] },
+      mailConfig: {
+      ...mailConfig,
+      fixedBcc: [...mailConfig.fixedBcc],
+      signatureFallbackHtml: resolveCmbBuiltinSignature(mailConfig.signatureName) || undefined,
+    },
       files: rawFiles.value,
       selectedFnIds: Array.from(selectedFnIds.value),
       selectedTaskKeys: Array.from(selectedTaskKeys.value),
@@ -298,7 +575,7 @@ async function persistDeskSnapshot(): Promise<void> {
   }
 }
 
-const plan = computed(() => classifyCmbFiles(rawFiles.value))
+const plan = computed(() => classifyCmbFiles(rawFiles.value, { onlyPdf: mailConfig.onlyPdf !== false }))
 
 async function syncWalReceipts(): Promise<void> {
   if (!isConnected.value || rawFiles.value.length === 0) return
@@ -424,17 +701,33 @@ async function restoreDeskSnapshot(): Promise<void> {
   }
 }
 
+watch(customerName, () => {
+  if (customerContactTimer) clearTimeout(customerContactTimer)
+  customerContactTimer = setTimeout(() => {
+    customerContactTimer = null
+    void loadCustomerContacts(false)
+  }, 400)
+})
+
 watch(currentAccount, next => {
-  if (next && rawFiles.value.length === 0) void restoreDeskSnapshot()
-  else if (next && rawFiles.value.length > 0) void syncWalReceipts()
+  if (next) {
+    void loadMailDictionaries(false)
+    if (rawFiles.value.length === 0) void restoreDeskSnapshot()
+    else void syncWalReceipts()
+  }
 })
 
 onMounted(() => {
   loadSavedParams()
   void restoreDeskSnapshot()
+  void loadMailDictionaries(false)
 })
 
 onBeforeUnmount(() => {
+  if (customerContactTimer) {
+    clearTimeout(customerContactTimer)
+    customerContactTimer = null
+  }
   if (deskDirty) {
     void persistDeskSnapshot()
   } else if (deskPersistTimer) {
@@ -769,8 +1062,13 @@ function toSendTaskPayload(task: CmbSendTask): CmbSendTaskPayload {
       fileId: f.fileId,
       fileName: f.fileName,
       fileDescription: f.fileDescription,
+      caseId: f.caseId,
     })),
-    mailConfig: { ...mailConfig, fixedBcc: [...mailConfig.fixedBcc] },
+    mailConfig: {
+      ...mailConfig,
+      fixedBcc: [...mailConfig.fixedBcc],
+      signatureFallbackHtml: resolveCmbBuiltinSignature(mailConfig.signatureName) || undefined,
+    },
     submitFlow: submitFlow.value,
   }
 }
@@ -1164,6 +1462,138 @@ function exportWorkbook(): void {
     </div>
 
     <div class="cmb-card">
+      <div class="cmb-card-head">
+        <div>
+          <h3>2. 发文参数（复用文件管理字典）</h3>
+          <p class="cmb-sub">
+            直接复用 EASY 发件箱、客户联系人、邮件签名与复核人字典；可在执行前按本次业务需要微调。
+            <span v-if="matchedCustomerNames.length > 0" class="cmb-pill pill-blue" style="margin-left: 6px">
+              已加载「{{ matchedCustomerNames.join('、') }}」联系人 {{ customerContactItems.length }} 位
+            </span>
+            <span v-else-if="loadingCustomerContacts" class="cmb-pill pill-muted" style="margin-left: 6px">
+              正在读取客户联系人...
+            </span>
+          </p>
+        </div>
+        <div class="cmb-actions">
+          <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" :disabled="loadingMailDicts || loadingCustomerContacts" @click="loadMailDictionaries(true)">
+            {{ loadingMailDicts || loadingCustomerContacts ? '刷新中...' : '刷新字典' }}
+          </button>
+          <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" @click="syncFromGlobalRules">
+            同步全局发文默认配置
+          </button>
+        </div>
+      </div>
+
+      <div class="cmb-mail-grid">
+        <label class="cmb-field cmb-span-2">
+          <span>发件人</span>
+          <ThemeSelect v-model="mailConfig.fixedSender" :options="senderSelectOptions" />
+        </label>
+        <label class="cmb-field cmb-span-2">
+          <span>邮件签名</span>
+          <ThemeSelect v-model="mailConfig.signatureName" :options="signatureSelectOptions" />
+        </label>
+        <label class="cmb-field cmb-span-2">
+          <span>复核提交人</span>
+          <ThemeSelect v-model="selectedReviewerId" :options="reviewerSelectOptions" />
+        </label>
+
+        <div class="cmb-field cmb-span-3">
+          <div class="cmb-field-label-row">
+            <span>主送 (To)</span>
+            <button type="button" class="cmb-link-toggle" @click="customToMode = !customToMode">
+              {{ customToMode ? '下拉' : '手填' }}
+            </button>
+          </div>
+          <ThemeSelect
+            v-if="!customToMode"
+            v-model="mailConfig.fixedTo"
+            :options="toSelectOptions"
+            placeholder="选择客户联系人"
+          />
+          <input
+            v-else
+            v-model="mailConfig.fixedTo"
+            type="text"
+            class="cmb-input"
+            placeholder="如 zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>"
+          >
+        </div>
+
+        <div class="cmb-field cmb-span-3">
+          <div class="cmb-field-label-row">
+            <span>固定抄送 (CC)</span>
+            <button type="button" class="cmb-link-toggle" @click="customCcMode = !customCcMode">
+              {{ customCcMode ? '下拉' : '手填' }}
+            </button>
+          </div>
+          <ThemeSelect
+            v-if="!customCcMode"
+            v-model="mailConfig.fixedCcFirst"
+            :options="ccSelectOptions"
+            placeholder="选择固定抄送联系人"
+          />
+          <input
+            v-else
+            v-model="mailConfig.fixedCcFirst"
+            type="text"
+            class="cmb-input"
+            placeholder="留空则仅抄送案件技术联系人"
+          >
+        </div>
+
+        <div class="cmb-field cmb-span-6">
+          <span>密送 (BCC)</span>
+          <div v-if="mailConfig.fixedBcc.length > 0" class="cmb-bcc-chips">
+            <span v-for="(addr, idx) in mailConfig.fixedBcc" :key="`${addr}-${idx}`" class="cmb-bcc-chip">
+              <span class="cmb-bcc-chip-text">{{ addr }}</span>
+              <button type="button" class="cmb-bcc-chip-remove" title="移除" @click="removeBccAddress(idx)">×</button>
+            </span>
+          </div>
+          <div class="cmb-bcc-controls">
+            <ThemeSelect
+              :model-value="bccPickerValue"
+              :options="bccAddOptions"
+              placeholder="从发件箱 / 客户联系人添加密送..."
+              @update:model-value="onPickBcc"
+            />
+            <input
+              v-model="customBccInput"
+              type="text"
+              class="cmb-input cmb-bcc-custom"
+              placeholder="或输入自定义密送邮箱后回车"
+              @keydown.enter.prevent="onAddCustomBcc"
+            >
+            <button
+              type="button"
+              class="cmb-btn cmb-btn-ghost cmb-btn-sm"
+              :disabled="!customBccInput.trim()"
+              @click="onAddCustomBcc"
+            >
+              添加
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cmb-fixed-tags">
+        <label class="cmb-check-inline">
+          <input v-model="mailConfig.autoAppendCaseContact" type="checkbox">
+          <span>追加案件技术联系人</span>
+        </label>
+        <label class="cmb-check-inline">
+          <input v-model="mailConfig.fallbackFirstInventor" type="checkbox">
+          <span>无联系人时兜底第一发明人邮箱</span>
+        </label>
+        <label class="cmb-check-inline">
+          <input v-model="mailConfig.onlyPdf" type="checkbox">
+          <span>仅发 PDF（自动排除收据与非 PDF）</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="cmb-card">
       <div class="cmb-stats-bar">
         <div class="cmb-stat">
           <span class="cmb-stat-label">未处理官文</span>
@@ -1180,6 +1610,18 @@ function exportWorkbook(): void {
         <div class="cmb-stat">
           <span class="cmb-stat-label">未配对 / 其他</span>
           <strong class="cmb-stat-val">{{ plan.unpairedNoticeRows.length + plan.unmatchedRows.length }}</strong>
+        </div>
+        <div class="cmb-stat">
+          <span class="cmb-stat-label">受理 vs 申请费</span>
+          <strong class="cmb-stat-val" :class="plan.consistency.acceptanceFeeMatch ? '' : 'warn'">
+            {{ plan.consistency.acceptanceCount }} / {{ plan.consistency.filingFeeNoticeCount }}
+          </strong>
+        </div>
+        <div class="cmb-stat">
+          <span class="cmb-stat-label">公布 vs 实审</span>
+          <strong class="cmb-stat-val" :class="plan.consistency.pubSubstantiveMatch ? '' : 'warn'">
+            {{ plan.consistency.publicationCount }} / {{ plan.consistency.substantiveCount }}
+          </strong>
         </div>
       </div>
 
@@ -1656,6 +2098,138 @@ function exportWorkbook(): void {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 12px;
+}
+
+.cmb-mail-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px 14px;
+  align-items: start;
+}
+
+.cmb-span-2 {
+  grid-column: span 2;
+}
+
+.cmb-span-3 {
+  grid-column: span 3;
+}
+
+.cmb-span-6 {
+  grid-column: 1 / -1;
+}
+
+.cmb-mail-grid .cmb-field {
+  min-width: 0;
+  width: 100%;
+}
+
+.cmb-mail-grid .cmb-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cmb-mail-grid :deep(.theme-select) {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
+.cmb-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted, #7d6272);
+}
+
+.cmb-link-toggle {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--accent, #e45b86);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cmb-link-toggle:hover {
+  text-decoration: underline;
+}
+
+.cmb-bcc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.cmb-bcc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f9edf2;
+  border: 1px solid rgba(226, 204, 214, 0.85);
+  font-size: 12px;
+  color: var(--ink, #4a3140);
+}
+
+.cmb-bcc-chip-text {
+  word-break: break-all;
+}
+
+.cmb-bcc-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted, #7d6272);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cmb-bcc-chip-remove:hover {
+  background: rgba(228, 91, 134, 0.16);
+  color: var(--accent, #e45b86);
+}
+
+.cmb-bcc-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 960px) {
+  .cmb-mail-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cmb-span-2,
+  .cmb-span-3 {
+    grid-column: span 1;
+  }
+
+  .cmb-bcc-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .cmb-mail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .cmb-field {

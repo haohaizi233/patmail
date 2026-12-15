@@ -60,6 +60,12 @@ export interface CmbMailConfig {
   fixedCcFirst: string
   fixedBcc: readonly string[]
   signatureName: string
+  signatureFallbackHtml?: string
+  reviewerId?: string
+  reviewerName?: string
+  autoAppendCaseContact?: boolean
+  fallbackFirstInventor?: boolean
+  onlyPdf?: boolean
   postFileTempText: string
   targetFileDesc: string
   salutationFrom: string
@@ -67,11 +73,21 @@ export interface CmbMailConfig {
   replyReplacement: string
 }
 
+export interface CmbConsistencySummary {
+  acceptanceCount: number
+  filingFeeNoticeCount: number
+  acceptanceFeeMatch: boolean
+  publicationCount: number
+  substantiveCount: number
+  pubSubstantiveMatch: boolean
+}
+
 export interface CmbTransferPlan {
   markFnRows: CmbFileRecord[]
   sendTasks: CmbSendTask[]
   unpairedNoticeRows: CmbFileRecord[]
   unmatchedRows: CmbFileRecord[]
+  consistency: CmbConsistencySummary
 }
 
 export interface CmbSheetSpec {
@@ -173,11 +189,11 @@ export const CMB_SEND_BRANCHES: readonly CmbSendBranch[] = [
     matchMode: 'keyword',
     keywords: ['办理登记手续通知书'],
     mailTypeKeyword: '办登',
-    mailTypeId: '3B0B391D-D2EE-4671-9C0A-B919554C0E35',
-    mailTypeName: '办登授权转达-客户自缴',
+    mailTypeId: 'f5e9386b-7b7c-4d23-aff8-b27e206596a3',
+    mailTypeName: '办登授权转达-我所代缴（可先交费）',
     needAttachments: false,
     replaceReplyText: true,
-    note: '发文正文需替换回复提示语',
+    note: '正文替换回复提示语；无案件联系人时自动兜底第一发明人邮箱',
   },
   {
     id: 'branch-7-reexamination',
@@ -207,6 +223,31 @@ export const CMB_SEND_BRANCHES: readonly CmbSendBranch[] = [
   },
 ]
 
+export const CMB_BUILTIN_SIGNATURES: Readonly<Record<string, string>> = {
+  张志梅:
+    '<p><span style=";font-family:宋体;font-size:16px"></span></p>' +
+    '<div style="text-wrap-mode: wrap; background-color: rgb(255, 255, 255); font-family: 微软雅黑; font-size: 13.3333px;">' +
+    '<span style="font-size: 12px; background-color: transparent;"></span>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; text-wrap-mode: wrap; background-color: rgb(255, 255, 255); font-size: 10px; color: rgb(149, 179, 215);">————————————</span><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);"><br/></span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">Best Regards.</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">张志梅（流程管理中心）&nbsp;</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">恒程知识产权科技有限公司&nbsp;/ 深圳市世纪恒程知识产权代理事务所&nbsp;</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">联系电话：0755-86218128 &nbsp; &nbsp;手机：18871850179</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">总部地址：广东省深圳市南山区西丽街道西丽社区打石一路深圳国际创新谷6栋A座6楼</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">工作地址：湖北省武汉市东湖新技术开发区高新大道438号宜科中心1801</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);">深圳（总部）、北京、广州、佛山、武汉、长沙、杭州、济南、成都、无锡</span></p>' +
+    '<p style="margin-top:5px;margin-right:0;margin-bottom:5px;margin-left:0;text-indent:0"><span style="letter-spacing: 0px; font-family: 微软雅黑; font-size: 12px; text-wrap-mode: wrap; background-color: rgb(255, 255, 255);"><a href="http://www.hcipi.com" target="_blank" style="font-family: 微软雅黑; text-wrap-mode: wrap; font-size: 12px; text-decoration-line: none !important;">www.hcipi.com</a><span style="font-family: 微软雅黑; text-wrap-mode: wrap; font-size: 12px;">&nbsp;</span></span></p>' +
+    '</div>' +
+    '<p><span style=";font-family:宋体;font-size:16px"></span></p>' +
+    '<p style="text-wrap-mode: wrap; font-size: 14px; background-color: rgb(255, 255, 255); font-family: 微软雅黑;"><span style="color: rgb(192, 192, 192); font-size: 11px;">本邮件及任何附件包含保密信息，如果您不是指定收件人，请联系向您发送本邮件</span><span style="color: rgb(192, 192, 192); font-size: 11px;">的恒程人员，并即刻删除本邮件及任何附件，不得复制或披露其中的任何内容。</span></p>' +
+    '<div><span style="color: rgb(192, 192, 192); font-size: 11px;"><br/></span></div>' +
+    '<p><span style=";font-family:宋体;font-size:16px"><br clear="all" style="page-break-before:always"/></span><br/></p><p><br/></p>',
+}
+
+export function resolveCmbBuiltinSignature(name: string): string {
+  return CMB_BUILTIN_SIGNATURES[name.trim()] ?? ''
+}
+
 export const CMB_MAIL_DEFAULTS: CmbMailConfig = {
   fixedSender: 'sjhcip23@centips.com<sjhcip23@centips.com>',
   fixedTo: 'zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>',
@@ -216,11 +257,211 @@ export const CMB_MAIL_DEFAULTS: CmbMailConfig = {
     'sjhcip23@centips.com<sjhcip23@centips.com>',
   ],
   signatureName: '张志梅',
+  signatureFallbackHtml: CMB_BUILTIN_SIGNATURES['张志梅'],
+  reviewerId: '822f9419-8b93-4026-86a7-34ddbf007f63',
+  reviewerName: '张志梅',
+  autoAppendCaseContact: true,
+  fallbackFirstInventor: true,
+  onlyPdf: true,
   postFileTempText: '招商官文',
   targetFileDesc: '递交文件合并档',
   salutationFrom: '敬启者',
   salutationTo: '张老师',
-  replyReplacement: '请查收办登通知书，如需我所代缴办登费请及时回复确认。',
+  replyReplacement: '如无异议，该邮件无需回复',
+}
+
+export interface CmbDescriptionTreeNode {
+  value: string
+  label: string
+  parent?: string
+  selectable?: boolean
+}
+
+const CMB_DESC_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CMB_DESC_CODE_SUFFIX_RE = /\s*(?:\([^)]+\)|（[^）]+）)$/
+
+/**
+ * Resolves a built-in CMB description preset to its unique selectable leaf node
+ * in the live EASY file-description tree so RulesPage binds full leaf paths (`专利 / 官方来文 / ...`).
+ */
+export function resolveCmbBuiltinDescriptionLeaf(
+  preset: { fileDescriptionText: string; preferredLeafLabel?: string },
+  nodes: readonly CmbDescriptionTreeNode[]
+): { id: string; label: string } | null {
+  const byId = new Map<string, CmbDescriptionTreeNode>()
+  const parentIds = new Set<string>()
+  for (const node of nodes) {
+    const id = (node.value || '').trim().toLowerCase()
+    if (!id) continue
+    byId.set(id, node)
+    const pid = (node.parent || '').trim().toLowerCase()
+    if (pid) parentIds.add(pid)
+  }
+
+  const leaves: Array<{ id: string; label: string; base: string; isOfficial: boolean }> = []
+  for (const node of nodes) {
+    const rawId = (node.value || '').trim()
+    const id = rawId.toLowerCase()
+    const label = (node.label || '').trim()
+    if (!label || !CMB_DESC_GUID_RE.test(rawId) || node.selectable === false || parentIds.has(id)) {
+      continue
+    }
+    const ancestors: string[] = []
+    const visited = new Set<string>([id])
+    let curPid = (node.parent || '').trim().toLowerCase()
+    while (curPid && !visited.has(curPid)) {
+      visited.add(curPid)
+      const parent = byId.get(curPid)
+      if (!parent) break
+      ancestors.push((parent.label || '').trim())
+      curPid = (parent.parent || '').trim().toLowerCase()
+    }
+    leaves.push({
+      id: rawId,
+      label,
+      base: label.replace(CMB_DESC_CODE_SUFFIX_RE, '').trim(),
+      isOfficial: ancestors.includes('官方来文'),
+    })
+  }
+
+  const pickSingle = (candidates: typeof leaves): { id: string; label: string } | null => {
+    const official = candidates.filter(c => c.isOfficial)
+    const pool = official.length > 0 ? official : candidates
+    return pool.length === 1 ? { id: pool[0].id, label: pool[0].label } : null
+  }
+
+  const preferred = (preset.preferredLeafLabel || '').trim()
+  if (preferred) {
+    const hit = pickSingle(leaves.filter(l => l.label === preferred))
+    if (hit) return hit
+  }
+
+  const target = (preset.fileDescriptionText || '').trim()
+  if (!target) return null
+  const isClean = (label: string) => !label.includes('作废') && !label.includes('签章')
+
+  const exactMatches = leaves.filter(l => l.label === target && isClean(l.label))
+  const exactHit = pickSingle(exactMatches)
+  if (exactHit) return exactHit
+
+  const baseMatches = leaves.filter(l => l.base === target && isClean(l.label))
+  return pickSingle(baseMatches)
+}
+
+/**
+ * Built-in CMB description -> no-approval EASY mailType mappings for RulesPage ("发文映射").
+ */
+export const CMB_BUILTIN_DESCRIPTION_MAPPINGS: ReadonlyArray<{
+  id: string
+  fileDescriptionText: string
+  preferredLeafLabel: string
+  mailTypeId: string
+  mailTypeName: string
+  enabled: boolean
+  version: number
+}> = [
+  {
+    id: 'builtin-cmb-acceptance',
+    fileDescriptionText: '专利申请受理通知书',
+    preferredLeafLabel: '专利申请受理通知书(200101)',
+    mailTypeId: 'd805399d-005d-45c1-ba67-ccad04cd9b1f',
+    mailTypeName: '递交报告',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-preliminary',
+    fileDescriptionText: '发明专利申请初步审查合格通知书',
+    preferredLeafLabel: '发明专利申请初步审查合格通知书(210304)',
+    mailTypeId: '18b1ec7f-08aa-495a-b013-02123c141c93',
+    mailTypeName: '发明专利申请初步审查合格通知书转达',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-pub',
+    fileDescriptionText: CMB_PAIR_LEFT,
+    preferredLeafLabel: '发明专利申请公布通知书(210305)',
+    mailTypeId: '4e4c56bd-7f9f-4bb0-93c8-ae355865da67',
+    mailTypeName: '发明专利公布及进入实审通知书&进入实审通知书',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-substantive',
+    fileDescriptionText: CMB_PAIR_RIGHT,
+    preferredLeafLabel: '发明专利申请进入实质审查阶段通知书(210307)',
+    mailTypeId: '4e4c56bd-7f9f-4bb0-93c8-ae355865da67',
+    mailTypeName: '发明专利公布及进入实审通知书&进入实审通知书',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-cert',
+    fileDescriptionText: '专利证书',
+    preferredLeafLabel: '专利证书(CERT)',
+    mailTypeId: '9b7e5dbf-86eb-4ea6-b283-8076caa59b0e',
+    mailTypeName: '专利电子证书',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-expiration',
+    fileDescriptionText: '专利权届满终止通知书',
+    preferredLeafLabel: '专利权届满终止通知书(20070201)',
+    mailTypeId: 'daacc3c1-f9f5-456c-a557-d98e6656a44b',
+    mailTypeName: '专利权终止通知书（届满）',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-registration',
+    fileDescriptionText: '办理登记手续通知书',
+    preferredLeafLabel: '办理登记手续通知书(200602)',
+    mailTypeId: 'f5e9386b-7b7c-4d23-aff8-b27e206596a3',
+    mailTypeName: '办登授权转达-我所代缴（可先交费）',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-reexam',
+    fileDescriptionText: '复审决定书',
+    preferredLeafLabel: '复审决定书(200912)',
+    mailTypeId: 'e240b2db-249e-4748-a176-8d5059d4a13b',
+    mailTypeName: '复审决定书',
+    enabled: true,
+    version: 1,
+  },
+  {
+    id: 'builtin-cmb-formality',
+    fileDescriptionText: '手续合格通知书',
+    preferredLeafLabel: '手续合格通知书(200028)',
+    mailTypeId: 'c49e85bb-4d78-4cea-b331-d6addd6f9f88',
+    mailTypeName: '手续合格通知书转达',
+    enabled: true,
+    version: 1,
+  },
+]
+
+export function formatCmbAttachmentName(
+  caseVolume: string,
+  fileDescription: string,
+  origFileName: string
+): string {
+  const vol = (caseVolume || '').trim()
+  const desc = (fileDescription || '').trim()
+  const orig = (origFileName || '').trim()
+  if (!vol || !desc) return orig
+  const extMatch = orig.match(/(\.[a-z0-9]{1,8})$/i)
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf'
+  const raw = `${vol}-${desc}`
+    .replace(/;/g, ' ')
+    .split('')
+    .map(ch => (/[<>:"/\\|?*]/.test(ch) || ch.charCodeAt(0) < 0x20 ? '_' : ch))
+    .join('')
+    .replace(/^[. ]+|[. ]+$/g, '')
+  const maxBase = Math.max(10, 180 - ext.length)
+  return `${raw.slice(0, maxBase)}${ext}`
 }
 
 export function patentFileToCmbRecord(file: PatentFile): CmbFileRecord {
@@ -268,7 +509,11 @@ function makeTask(branch: CmbSendBranch, files: CmbFileRecord[], paired: boolean
   }
 }
 
-export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPlan {
+export function classifyCmbFiles(
+  rows: readonly CmbFileRecord[],
+  opts?: { onlyPdf?: boolean }
+): CmbTransferPlan {
+  const onlyPdf = opts?.onlyPdf !== false
   const markFnRows: CmbFileRecord[] = []
   const sendTasks: CmbSendTask[] = []
   const unpairedNoticeRows: CmbFileRecord[] = []
@@ -279,19 +524,45 @@ export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPla
   const pairBranch = CMB_SEND_BRANCHES.find(b => b.matchMode === 'pair')!
   const singleBranches = CMB_SEND_BRANCHES.filter(b => b.matchMode === 'keyword')
 
+  let acceptanceCount = 0
+  let filingFeeNoticeCount = 0
+  let publicationCount = 0
+  let substantiveCount = 0
+
+  const isNonPdfWithExt = (name: string): boolean => {
+    const trimmed = name.trim()
+    const hasExt = /\.[a-z0-9]{1,8}$/i.test(trimmed)
+    return hasExt && !/\.pdf$/i.test(trimmed)
+  }
+
   for (const row of rows) {
     const desc = row.fileDescription.trim()
+    const fname = (row.fileName || '').trim()
     if (!desc) {
       unmatchedRows.push(row)
       continue
     }
 
+    // SOP: exclude all receipts (收据)
+    if (desc.includes('收据') || fname.includes('收据')) {
+      unmatchedRows.push(row)
+      continue
+    }
+
     if (CMB_MARK_FN_KEYWORDS.some(kw => matchesKeyword(desc, kw))) {
+      if (desc.includes('缴纳申请费通知书')) filingFeeNoticeCount += 1
       markFnRows.push(row)
       continue
     }
 
+    // SOP: only send PDF format for Stage B notices
+    if (onlyPdf && isNonPdfWithExt(fname)) {
+      unmatchedRows.push(row)
+      continue
+    }
+
     if (matchesKeyword(desc, CMB_PAIR_LEFT)) {
+      publicationCount += 1
       const vol = row.caseVolume.trim()
       if (!vol) {
         unpairedNoticeRows.push(row)
@@ -304,6 +575,7 @@ export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPla
     }
 
     if (matchesKeyword(desc, CMB_PAIR_RIGHT)) {
+      substantiveCount += 1
       const vol = row.caseVolume.trim()
       if (!vol) {
         unpairedNoticeRows.push(row)
@@ -319,6 +591,7 @@ export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPla
       branch.keywords.some(kw => matchesKeyword(desc, kw))
     )
     if (matchedBranch) {
+      if (matchedBranch.index === 1) acceptanceCount += 1
       sendTasks.push(makeTask(matchedBranch, [row], false))
       continue
     }
@@ -343,7 +616,20 @@ export function classifyCmbFiles(rows: readonly CmbFileRecord[]): CmbTransferPla
   }
 
   sendTasks.sort((a, b) => a.branchIndex - b.branchIndex || a.caseVolume.localeCompare(b.caseVolume))
-  return { markFnRows, sendTasks, unpairedNoticeRows, unmatchedRows }
+  return {
+    markFnRows,
+    sendTasks,
+    unpairedNoticeRows,
+    unmatchedRows,
+    consistency: {
+      acceptanceCount,
+      filingFeeNoticeCount,
+      acceptanceFeeMatch: acceptanceCount === filingFeeNoticeCount,
+      publicationCount,
+      substantiveCount,
+      pubSubstantiveMatch: publicationCount === substantiveCount,
+    },
+  }
 }
 
 function extractEmailAddress(entry: string): string {
