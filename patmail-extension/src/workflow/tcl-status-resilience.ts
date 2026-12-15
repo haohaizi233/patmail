@@ -74,6 +74,83 @@ export function isTclZipMagic(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05)
 }
 
+export interface TclZipContentSummary {
+  entryCount: number
+  pdfCount: number
+  xmlCount: number
+  nestedZipCount: number
+  isPurePdfZip: boolean
+}
+
+const EMPTY_ZIP_SUMMARY: TclZipContentSummary = {
+  entryCount: 0,
+  pdfCount: 0,
+  xmlCount: 0,
+  nestedZipCount: 0,
+  isPurePdfZip: false,
+}
+
+/**
+ * Inspects a ZIP archive's Central Directory to detect pure-PDF bundles
+ * (no CPC XML metadata and no nested .zip/.rar archives).
+ * Safely returns an empty summary for truncated or non-ZIP stub buffers.
+ */
+export function inspectTclZipContent(bytes: Uint8Array): TclZipContentSummary {
+  if (bytes.byteLength < 22) return { ...EMPTY_ZIP_SUMMARY }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const minEocdOffset = Math.max(0, bytes.byteLength - 65557)
+  let eocdOffset = -1
+  for (let i = bytes.byteLength - 22; i >= minEocdOffset; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i
+      break
+    }
+  }
+  if (eocdOffset < 0) return { ...EMPTY_ZIP_SUMMARY }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true)
+  const cdOffset = view.getUint32(eocdOffset + 16, true)
+  if (totalEntries === 0 || cdOffset >= bytes.byteLength) return { ...EMPTY_ZIP_SUMMARY }
+
+  const decoder = new TextDecoder('utf-8')
+  let offset = cdOffset
+  let entryCount = 0
+  let pdfCount = 0
+  let xmlCount = 0
+  let nestedZipCount = 0
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (offset + 46 > bytes.byteLength) return { ...EMPTY_ZIP_SUMMARY }
+    if (view.getUint32(offset, true) !== 0x02014b50) return { ...EMPTY_ZIP_SUMMARY }
+
+    const fileNameLen = view.getUint16(offset + 28, true)
+    const extraLen = view.getUint16(offset + 30, true)
+    const commentLen = view.getUint16(offset + 32, true)
+    const nameStart = offset + 46
+    const nameEnd = nameStart + fileNameLen
+    if (nameEnd > bytes.byteLength) return { ...EMPTY_ZIP_SUMMARY }
+
+    const name = decoder.decode(bytes.subarray(nameStart, nameEnd))
+    offset = nameEnd + extraLen + commentLen
+    if (offset > bytes.byteLength) return { ...EMPTY_ZIP_SUMMARY }
+
+    if (name.endsWith('/')) continue
+    entryCount += 1
+    const lower = name.toLowerCase()
+    if (lower.endsWith('.pdf')) pdfCount += 1
+    else if (lower.endsWith('.xml')) xmlCount += 1
+    else if (lower.endsWith('.zip') || lower.endsWith('.rar')) nestedZipCount += 1
+  }
+
+  return {
+    entryCount,
+    pdfCount,
+    xmlCount,
+    nestedZipCount,
+    isPurePdfZip: pdfCount > 0 && xmlCount === 0 && nestedZipCount === 0,
+  }
+}
+
 /**
  * Pre-validates EASY DownLoad parameters (mirrors src/api/file-download.ts:buildDownloadParams).
  * Returns a Chinese error message when invalid, or null when valid.
@@ -145,14 +222,27 @@ export function matchTclFileToIpmsDoc(
   file: { applicationNo: string; caseVolume: string; fileName: string },
   items: readonly TclIpmsBatchDocItem[]
 ): TclIpmsBatchDocItem | null {
+  const splitMatchSegs = (raw: string): string[] =>
+    (raw || '')
+      .split('/')
+      .map(s => s.trim())
+      .filter(s => s && s !== '-')
+
   const targetAppNo = normalizeTclAppNo(file.applicationNo)
   if (targetAppNo) {
-    const byAppNo = items.find(it => normalizeTclAppNo(it.matchSn) === targetAppNo)
+    const byAppNo = items.find(it => {
+      if (normalizeTclAppNo(it.matchSn) === targetAppNo) return true
+      return splitMatchSegs(it.matchSn).some(seg => normalizeTclAppNo(seg) === targetAppNo)
+    })
     if (byAppNo) return byAppNo
   }
   const caseVol = (file.caseVolume || '').trim()
   if (caseVol.length >= 6) {
-    const byVol = items.find(it => it.parseFileName && it.parseFileName.includes(caseVol))
+    const byVol = items.find(
+      it =>
+        splitMatchSegs(it.matchSn).some(seg => seg === caseVol) ||
+        Boolean(it.parseFileName && it.parseFileName.includes(caseVol))
+    )
     if (byVol) return byVol
   }
   const stem = (file.fileName || '').replace(/\.[^.]+$/, '').trim()

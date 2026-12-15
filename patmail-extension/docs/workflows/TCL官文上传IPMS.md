@@ -47,11 +47,11 @@ flowchart TD
 |---|---|---|---|
 | 客户名称 | `customer_name_vague` | `TCL实业` | 可在页面微调 |
 | 案件流向 | `flow_direction` | `II,OI` | 内-内（`II`）+ 外-内（`OI`） |
-| 文件来源 | `fileclass` | `cpc` | 仅检索官方来文（CPC 文件） |
+| 文件来源 | `fileclass` | `.zip` | 默认检索「官方来文zip」（国知局原始 CPC 压缩包，嵌套 `.zip`）；可切换为 `cpc`（拆解 PDF） |
 | 文件状态 | `file_status` | `UN` | 仅检索未处理官文 |
 | 上传日期 | `update_s` / `update_e` | `2025-09-22` 至当天 | 可按需调整 |
 | 命名模板 | `GetFileTempNameList` | 自动匹配「中石油官文」 | 可切换其他模板或原文件名 |
-| IPMS 解析方式 | `naming_rule` | `cpc`（CPC 智能解析） | 支持 `cpc` / `ocr` / `case_number` / `apply_number` |
+| IPMS 解析方式 | `naming_rule` | `cpc`（CPC 智能解析） | 默认随 `fileclass` 自动联动（`.zip` → `cpc`，`cpc` → `ocr`）；纯 PDF 压缩包仍会自动纠偏为 `ocr` |
 
 ---
 

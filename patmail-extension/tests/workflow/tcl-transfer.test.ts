@@ -4,6 +4,8 @@ import {
   buildTclExportSheets,
   parseTclDeskSnapshot,
   patentFileToTclRecord,
+  recommendedParseTypeForFileClass,
+  TCL_DEFAULT_QUERY,
   tclDeskScope,
 } from '../../src/workflow/tcl-transfer'
 
@@ -70,7 +72,21 @@ describe('tcl-transfer workflow helpers', () => {
     })
     expect(parsed?.templateId).toBe('tpl-1')
     expect(parsed?.parseType).toBe('ocr')
+    expect(parsed?.fileClass).toBe('.zip')
     expect(parsed?.keyword).toBe('PA01')
     expect(parsed?.files).toHaveLength(1)
+
+    expect(TCL_DEFAULT_QUERY.fileClass).toBe('.zip')
+    expect(TCL_DEFAULT_QUERY.defaultParseType).toBe('cpc')
+    expect(recommendedParseTypeForFileClass('.zip')).toBe('cpc')
+    expect(recommendedParseTypeForFileClass('cpc')).toBe('ocr')
+
+    const parsedPdf = parseTclDeskSnapshot({
+      version: 1,
+      savedAt: 10,
+      fileClass: 'cpc',
+      files: [row],
+    })
+    expect(parsedPdf?.fileClass).toBe('cpc')
   })
 })

@@ -16,10 +16,21 @@ export interface TclFileRecord {
   uploadTime: string
 }
 
+export type TclFileClass = '.zip' | 'cpc'
+
+export const TCL_FILE_CLASS_OPTIONS: ReadonlyArray<{ value: TclFileClass; label: string }> = [
+  { value: '.zip', label: '官方来文zip（原始 CPC 包 · 推荐）' },
+  { value: 'cpc', label: '官方来文(CPC文件)（拆解 PDF）' },
+]
+
+export function recommendedParseTypeForFileClass(fileClass: TclFileClass): TclParseType {
+  return fileClass === '.zip' ? 'cpc' : 'ocr'
+}
+
 export const TCL_DEFAULT_QUERY = {
   customerName: 'TCL实业',
   flowDirection: 'II,OI',
-  fileClass: 'cpc',
+  fileClass: '.zip' as TclFileClass,
   fileStatus: 'UN',
   updateStart: '2025-09-22',
   defaultTemplateKeyword: '中石油官文',
@@ -27,8 +38,8 @@ export const TCL_DEFAULT_QUERY = {
 } as const
 
 export const TCL_PARSE_TYPE_OPTIONS: ReadonlyArray<{ value: TclParseType; label: string }> = [
-  { value: 'cpc', label: 'CPC 智能解析' },
   { value: 'ocr', label: 'OCR 识别解析' },
+  { value: 'cpc', label: 'CPC 智能解析' },
   { value: 'case_number', label: '按案号命名解析' },
   { value: 'apply_number', label: '按申请号命名解析' },
 ]
@@ -96,6 +107,7 @@ export interface TclDeskSnapshot {
   customerName: string
   updateStart: string
   updateEnd: string
+  fileClass: TclFileClass
   templateId: string
   parseType: TclParseType
   keyword: string
@@ -106,6 +118,7 @@ export interface TclDeskSnapshot {
 }
 
 const VALID_PARSE_TYPES = new Set<string>(['cpc', 'ocr', 'case_number', 'apply_number'])
+const VALID_FILE_CLASSES = new Set<string>(['.zip', 'cpc'])
 
 export function tclDeskScope(account: { easyOrigin: string; operatorId: string } | null): string {
   if (!account) return systemScope('local', 'tcl-ipms-transfer:anonymous')
@@ -147,12 +160,17 @@ export function parseTclDeskSnapshot(raw: unknown): TclDeskSnapshot | null {
     typeof raw.parseType === 'string' && VALID_PARSE_TYPES.has(raw.parseType)
       ? (raw.parseType as TclParseType)
       : TCL_DEFAULT_QUERY.defaultParseType
+  const fileClass: TclFileClass =
+    typeof raw.fileClass === 'string' && VALID_FILE_CLASSES.has(raw.fileClass)
+      ? (raw.fileClass as TclFileClass)
+      : TCL_DEFAULT_QUERY.fileClass
   return {
     version: 1,
     savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
     customerName: typeof raw.customerName === 'string' ? raw.customerName : TCL_DEFAULT_QUERY.customerName,
     updateStart: typeof raw.updateStart === 'string' ? raw.updateStart : TCL_DEFAULT_QUERY.updateStart,
     updateEnd: typeof raw.updateEnd === 'string' ? raw.updateEnd : '',
+    fileClass,
     templateId: typeof raw.templateId === 'string' ? raw.templateId : '',
     parseType,
     keyword: typeof raw.keyword === 'string' ? raw.keyword : '',

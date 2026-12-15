@@ -19,12 +19,67 @@ import {
   formatTclIpmsArchiveSummary,
   formatTclIpmsBatchSummary,
   formatTclIpmsDocBadge,
+  inspectTclZipContent,
   isTclBusyOrTransient,
   isTclZipMagic,
   matchTclFileToIpmsDoc,
   normalizeTclAppNo,
   validateTclDownloadInputs,
 } from '../../../src/workflow/tcl-status-resilience'
+
+function buildStoredZip(entryNames: string[]): Uint8Array {
+  const enc = new TextEncoder()
+  const localParts: Uint8Array[] = []
+  const cdParts: Uint8Array[] = []
+  let localOffset = 0
+
+  for (const name of entryNames) {
+    const nameBytes = enc.encode(name)
+    const lfh = new Uint8Array(30 + nameBytes.length)
+    const lv = new DataView(lfh.buffer)
+    lv.setUint32(0, 0x04034b50, true)
+    lv.setUint16(4, 20, true)
+    lv.setUint16(26, nameBytes.length, true)
+    lfh.set(nameBytes, 30)
+    localParts.push(lfh)
+
+    const cdh = new Uint8Array(46 + nameBytes.length)
+    const cv = new DataView(cdh.buffer)
+    cv.setUint32(0, 0x02014b50, true)
+    cv.setUint16(4, 20, true)
+    cv.setUint16(6, 20, true)
+    cv.setUint16(28, nameBytes.length, true)
+    cv.setUint32(42, localOffset, true)
+    cdh.set(nameBytes, 46)
+    cdParts.push(cdh)
+
+    localOffset += lfh.byteLength
+  }
+
+  const cdSize = cdParts.reduce((s, p) => s + p.byteLength, 0)
+  const eocd = new Uint8Array(22)
+  const ev = new DataView(eocd.buffer)
+  ev.setUint32(0, 0x06054b50, true)
+  ev.setUint16(8, entryNames.length, true)
+  ev.setUint16(10, entryNames.length, true)
+  ev.setUint32(12, cdSize, true)
+  ev.setUint32(16, localOffset, true)
+
+  const total = localOffset + cdSize + eocd.byteLength
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const p of [...localParts, ...cdParts, eocd]) {
+    out.set(p, off)
+    off += p.byteLength
+  }
+  return out
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i])
+  return btoa(bin)
+}
 
 const FILE_1 = '11111111-1111-4111-8111-111111111111'
 const TPL_ID = '22222222-2222-4222-8222-222222222222'
@@ -559,7 +614,9 @@ describe('tcl-transfer-page-world', () => {
         return Response.json({ error_code: 0, data: { status: 'MATCHED', result: [] } })
       }
       if (url.includes('/archive/patent_archive/documents')) {
-        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { page_code?: string; file_name?: string }
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown> & { page_code?: string; file_name?: string }
+        // Live IPMS strips file_name/parse_file_name/match_sn when `fl` is sent
+        expect('fl' in body).toBe(false)
         if (body.file_name === '中石油官文_20261215.zip') {
           if (body.page_code === 'UPLOAD') {
             return Response.json({
@@ -569,8 +626,18 @@ describe('tcl-transfer-page-world', () => {
                 un_match_count: 1,
                 repeated_count: 0,
                 record: [
-                  { file_name: '中石油官文_20261215.zip' },
-                  { file_name: '中石油官文_20261215.zip' },
+                  {
+                    sid: 1783905009009315,
+                    file_name: '中石油官文_20261215.zip',
+                    parse_file_name: '200702_专利权终止通知书.pdf',
+                    match_sn: '2017103233100/-',
+                    match_status: 'SUCCESS',
+                    archive_status: 'UNFINISHED',
+                  },
+                  {
+                    sid: 1783905009009316,
+                    file_name: '中石油官文_20261215.zip',
+                  },
                 ],
               },
             })
@@ -621,6 +688,13 @@ describe('tcl-transfer-page-world', () => {
       },
     })
     if (res.ok) {
+      expect(res.archive.batch?.items[0]?.sid).toBe('1783905009009315')
+      expect(
+        matchTclFileToIpmsDoc(
+          { applicationNo: '201710323310.0', caseVolume: 'PA1711644CN', fileName: 'orig.pdf' },
+          res.archive.batch?.items ?? []
+        )
+      ).toMatchObject({ sid: '1783905009009315', matchSn: '2017103233100/-' })
       expect(formatTclIpmsArchiveSummary(res.archive)).toBe(
         'IPMS 回传核验：已上传 21（未匹配 2 / 重复 1） · 待审核 3 · 已归档 1624 · 本批命中 2 条'
       )
@@ -943,5 +1017,117 @@ describe('tcl-transfer-page-world', () => {
     expect(prepareCalls).toBe(1)
     expect(confirmCalls).toBe(2)
     expect(JSON.stringify(second)).not.toContain('should-never-leak')
+  })
+
+  it('inspects ZIP central directory to distinguish pure-PDF vs CPC XML vs nested archives', () => {
+    expect(inspectTclZipContent(buildStoredZip(['a.pdf', 'dir/', 'b.PDF']))).toEqual({
+      entryCount: 2,
+      pdfCount: 2,
+      xmlCount: 0,
+      nestedZipCount: 0,
+      isPurePdfZip: true,
+    })
+    expect(inspectTclZipContent(buildStoredZip(['list.xml', '200702.pdf']))).toEqual({
+      entryCount: 2,
+      pdfCount: 1,
+      xmlCount: 1,
+      nestedZipCount: 0,
+      isPurePdfZip: false,
+    })
+    expect(inspectTclZipContent(buildStoredZip(['1797316695.zip']))).toEqual({
+      entryCount: 1,
+      pdfCount: 0,
+      xmlCount: 0,
+      nestedZipCount: 1,
+      isPurePdfZip: false,
+    })
+    expect(inspectTclZipContent(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))).toEqual({
+      entryCount: 0,
+      pdfCount: 0,
+      xmlCount: 0,
+      nestedZipCount: 0,
+      isPurePdfZip: false,
+    })
+  })
+
+  it('auto-switches pure-PDF ZIP from cpc to ocr while preserving cpc for XML archives', async () => {
+    const confirmCalls: Array<{ parseType: unknown; steps: Array<{ name: string }> }> = []
+    const executeScript = vi.fn(async (injection: { func: unknown; args: unknown[] }) => {
+      if (injection.func === runTclIpmsStageChunkPageWorld) return [{ result: { ok: true } }]
+      if (injection.func === runTclIpmsPrepareUploadPageWorld) {
+        return [{
+          result: {
+            ok: true,
+            preUrl: 'https://s3.local/ok',
+            uri: 's3://b/test.zip',
+            remoteFileName: typeof injection.args[1] === 'string' ? injection.args[1] : 'test.zip',
+            totalBytes: 128,
+            steps: [{ name: '获取上传签名(batchPreSign)', ok: true }, { name: '上传 ZIP 文件流', ok: true }],
+          },
+        }]
+      }
+      if (injection.func === runTclIpmsConfirmUploadPageWorld) {
+        const pt = injection.args[6]
+        const steps = (injection.args[9] as Array<{ name: string; ok: boolean }>) ?? []
+        confirmCalls.push({ parseType: pt, steps })
+        return [{
+          result: {
+            ok: true,
+            receipt: {
+              batchKey: String(injection.args[0]),
+              fileIds: [],
+              archiveName: String(injection.args[2]),
+              byteLength: 128,
+              parseType: pt,
+              status: 'uploaded',
+              steps,
+              finishedAt: new Date().toISOString(),
+              writeStarted: true,
+            },
+          },
+        }]
+      }
+      return [{ result: { ok: true } }]
+    })
+
+    const handler = createTclAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [{ id: 99, url: 'https://ipms.tcl.com/innoe-web/archiving/patent_archive/upload' } as chrome.tabs.Tab],
+      createTab: async () => ({ id: 99 } as chrome.tabs.Tab),
+      executeScript,
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+
+    const purePdfZip = buildStoredZip(['PA1-通知书.pdf', 'PA2-通知书.pdf'])
+    const pdfRes = await handler({
+      channel: TCL_AUTOMATION_CHANNEL,
+      action: 'uploadLocalZip',
+      batchKey: 'local-pure-pdf',
+      archiveName: 'pure.zip',
+      chunksBase64: [bytesToB64(purePdfZip)],
+      byteLength: purePdfZip.byteLength,
+      parseType: 'cpc',
+    }, sender)
+    expect(pdfRes).toMatchObject({ ok: true, receipt: { status: 'uploaded', parseType: 'ocr' } })
+    expect(confirmCalls[0]?.parseType).toBe('ocr')
+    expect(confirmCalls[0]?.steps.some(s => s.name === '解析方式自动纠正')).toBe(true)
+
+    const cpcXmlZip = buildStoredZip(['list.xml', '200702.pdf'])
+    const xmlRes = await handler({
+      channel: TCL_AUTOMATION_CHANNEL,
+      action: 'uploadLocalZip',
+      batchKey: 'local-cpc-xml',
+      archiveName: 'cpc.zip',
+      chunksBase64: [bytesToB64(cpcXmlZip)],
+      byteLength: cpcXmlZip.byteLength,
+      parseType: 'cpc',
+    }, sender)
+    expect(xmlRes).toMatchObject({ ok: true, receipt: { status: 'uploaded', parseType: 'cpc' } })
+    expect(confirmCalls[1]?.parseType).toBe('cpc')
+    expect(confirmCalls[1]?.steps.some(s => s.name === '解析方式自动纠正')).toBe(false)
   })
 })

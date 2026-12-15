@@ -21,7 +21,7 @@ import {
   type TclVerifyIpmsArchiveReply,
   type TclWalProgress,
 } from '../shared/tcl-transfer-channel'
-import { validateTclDownloadInputs } from '../workflow/tcl-status-resilience'
+import { inspectTclZipContent, validateTclDownloadInputs } from '../workflow/tcl-status-resilience'
 import { WorkflowWal } from '../workflow/wal'
 
 const APP_PATH = '/app.html'
@@ -531,7 +531,10 @@ export async function runTclEasyPackZipPageWorld(
 export async function runTclIpmsCheckSessionPageWorld(tabId: number): Promise<TclCheckIpmsSessionReply> {
   try {
     const auth = localStorage.getItem('authorization') || ''
-    const companySid = localStorage.getItem('company_id') || ''
+    const urlCompanySid = typeof location !== 'undefined' && location.search
+      ? new URLSearchParams(location.search).get('X-Consumer-Sub-Company-Sid') || ''
+      : ''
+    const companySid = urlCompanySid || localStorage.getItem('company_id') || ''
     if (!auth) {
       return {
         ok: true,
@@ -614,12 +617,11 @@ export async function runTclIpmsVerifyArchivePageWorld(
       filterFileName = ''
     ) => {
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 12_000)
+      const timer = setTimeout(() => controller.abort(), 20_000)
       try {
         const body: Record<string, unknown> = {
           page_code: pageCode,
           iql: '',
-          fl: 'sid,file_name,parse_file_name,match_sn,match_status,archive_status,approve_status,created_at,is_repeated,archive_error_msg',
           start: 0,
           rows,
         }
@@ -737,18 +739,21 @@ export async function runTclIpmsVerifyArchivePageWorld(
       const recs: Array<Record<string, unknown>> = Array.isArray(data?.record)
         ? data.record.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object' && !Array.isArray(r))
         : []
-      return recs.map(r => ({
-        sid: str(r?.sid) || undefined,
-        fileName: str(r?.file_name),
-        parseFileName: str(r?.parse_file_name),
-        matchSn: str(r?.match_sn),
-        matchStatus: str(r?.match_status),
-        archiveStatus: str(r?.archive_status),
-        approveStatus: str(r?.approve_status),
-        errorMsg: str(r?.archive_error_msg) || undefined,
-        isRepeated: r?.is_repeated === true,
-        stage,
-      }))
+      return recs.map(r => {
+        const sidVal = typeof r?.sid === 'string' || typeof r?.sid === 'number' ? String(r.sid).trim() : ''
+        return {
+          sid: sidVal || undefined,
+          fileName: str(r?.file_name),
+          parseFileName: str(r?.parse_file_name),
+          matchSn: str(r?.match_sn),
+          matchStatus: str(r?.match_status),
+          archiveStatus: str(r?.archive_status),
+          approveStatus: str(r?.approve_status),
+          errorMsg: str(r?.archive_error_msg) || undefined,
+          isRepeated: r?.is_repeated === true,
+          stage,
+        }
+      })
     }
 
     const checkedAt = new Date().toISOString()
@@ -897,7 +902,10 @@ export async function runTclIpmsPrepareUploadPageWorld(
   }
 
   const auth = localStorage.getItem('authorization') || ''
-  const companySid = localStorage.getItem('company_id') || ''
+  const urlCompanySid = typeof location !== 'undefined' && location.search
+    ? new URLSearchParams(location.search).get('X-Consumer-Sub-Company-Sid') || ''
+    : ''
+  const companySid = urlCompanySid || localStorage.getItem('company_id') || ''
   if (!auth) {
     const err = 'TCL IPMS 未登录或登录态已失效，请重新登录后重试。'
     steps.push({ name: '校验 IPMS 登录态', ok: false, detail: err })
@@ -1390,11 +1398,48 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
     uri: string
     remoteFileName: string
     totalBytes: number
+    parseType: TclParseType
     fileGuid?: string
     notice?: string
     steps: TclExecutionStep[]
     expiresAt: number
   }>()
+
+  const autoCorrectParseType = (
+    requested: TclParseType,
+    chunksBase64: readonly string[]
+  ): { parseType: TclParseType; step?: TclExecutionStep } => {
+    if (requested !== 'cpc' || chunksBase64.length === 0) return { parseType: requested }
+    try {
+      const parts = chunksBase64.map(b64 => {
+        const bin = atob(b64)
+        const arr = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i)
+        return arr
+      })
+      const total = parts.reduce((s, p) => s + p.byteLength, 0)
+      const merged = new Uint8Array(total)
+      let off = 0
+      for (const p of parts) {
+        merged.set(p, off)
+        off += p.byteLength
+      }
+      const summary = inspectTclZipContent(merged)
+      if (summary.isPurePdfZip) {
+        return {
+          parseType: 'ocr',
+          step: {
+            name: '解析方式自动纠正',
+            ok: true,
+            detail: `检测到压缩包内为 ${summary.pdfCount} 份纯 PDF（不含 CPC XML），已自动从 cpc 切换为 ocr，避免 IPMS 入库 0 条`,
+          },
+        }
+      }
+    } catch {
+      // fall through with requested parseType
+    }
+    return { parseType: requested }
+  }
 
   const readCachedS3 = (scope: string) => {
     const entry = s3ResumeCache.get(scope)
@@ -1674,6 +1719,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
           async checkpoint => {
             const cachedS3 = readCachedS3(scope)
             if (cachedS3) {
+              const cachedParseType = cachedS3.parseType || parseType
               const priorSteps: TclExecutionStep[] = [
                 ...cachedS3.steps,
                 {
@@ -1689,6 +1735,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 archiveName: cachedS3.remoteFileName,
                 fileGuid: cachedS3.fileGuid,
                 byteLength: cachedS3.totalBytes,
+                parseType: cachedParseType,
                 lastStep: '提交归档解析(archive/uploadPreSign)',
               })
               const confirmRes = await host.executeScript({
@@ -1702,7 +1749,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   cachedS3.preUrl,
                   cachedS3.uri,
                   cachedS3.totalBytes,
-                  parseType,
+                  cachedParseType,
                   cachedS3.fileGuid,
                   cachedS3.notice,
                   priorSteps,
@@ -1718,7 +1765,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 archiveName: cachedS3.remoteFileName,
                 byteLength: cachedS3.totalBytes,
                 fileGuid: cachedS3.fileGuid,
-                parseType,
+                parseType: cachedParseType,
                 status: uploadReply.ok ? 'uploaded' : 'pending_verification',
                 steps: priorSteps,
                 finishedAt: new Date().toISOString(),
@@ -1738,6 +1785,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 archiveName: finalReceipt.archiveName,
                 fileGuid: cachedS3.fileGuid,
                 byteLength: cachedS3.totalBytes,
+                parseType: cachedParseType,
                 lastStep: finalReceipt.steps.at(-1)?.name,
               })
               return { receipt: finalReceipt }
@@ -1792,6 +1840,8 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               Array.isArray(packed.steps) &&
               packed.steps.some(s => s.name.includes('复用 EASY 打包缓存'))
             )
+            const correction = autoCorrectParseType(parseType, packed.chunksBase64)
+            const effectiveParseType = correction.parseType
             const packSteps: TclExecutionStep[] = Array.isArray(packed.steps) && packed.steps.length > 0
               ? packed.steps
               : [{
@@ -1799,6 +1849,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   ok: true,
                   detail: `${items.length} 份 · ${Math.round(packed.byteLength / 1024)} KB${packed.resolvedCount ? ` · 模板重命名 ${packed.resolvedCount} 份` : ''}`,
                 }]
+            const packStepsWithCorrection: TclExecutionStep[] = correction.step
+              ? [...packSteps, correction.step]
+              : packSteps
             await checkpoint({
               phase: 'staging',
               writeStarted: false,
@@ -1806,6 +1859,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               archiveName,
               fileGuid: packed.fileGuid,
               byteLength: packed.byteLength,
+              parseType: effectiveParseType,
               lastStep: '上传 ZIP 文件流',
             })
             const staged = await stageChunksToIpms(ipmsTabId, packed.chunksBase64)
@@ -1817,9 +1871,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   archiveName,
                   byteLength: packed.byteLength,
                   fileGuid: packed.fileGuid,
-                  parseType,
+                  parseType: effectiveParseType,
                   status: 'failed',
-                  steps: [...packSteps, { name: '分块暂存至 IPMS 页面', ok: false, detail: staged.error }],
+                  steps: [...packStepsWithCorrection, { name: '分块暂存至 IPMS 页面', ok: false, detail: staged.error }],
                   finishedAt: new Date().toISOString(),
                   error: staged.error,
                   writeStarted: false,
@@ -1846,9 +1900,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   archiveName,
                   byteLength: packed.byteLength,
                   fileGuid: packed.fileGuid,
-                  parseType,
+                  parseType: effectiveParseType,
                   status: 'failed',
-                  steps: [...packSteps, ...prepSteps],
+                  steps: [...packStepsWithCorrection, ...prepSteps],
                   finishedAt: new Date().toISOString(),
                   error: errMsg,
                   writeStarted: false,
@@ -1858,12 +1912,13 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 },
               }
             }
-            const priorSteps: TclExecutionStep[] = [...packSteps, ...prep.steps]
+            const priorSteps: TclExecutionStep[] = [...packStepsWithCorrection, ...prep.steps]
             s3ResumeCache.set(scope, {
               preUrl: prep.preUrl,
               uri: prep.uri,
               remoteFileName: prep.remoteFileName,
               totalBytes: prep.totalBytes,
+              parseType: effectiveParseType,
               fileGuid: packed.fileGuid,
               notice: packed.notice,
               steps: priorSteps,
@@ -1876,6 +1931,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               archiveName: prep.remoteFileName,
               fileGuid: packed.fileGuid,
               byteLength: prep.totalBytes,
+              parseType: effectiveParseType,
               lastStep: '提交归档解析(archive/uploadPreSign)',
             })
             const confirmRes = await host.executeScript({
@@ -1889,7 +1945,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 prep.preUrl,
                 prep.uri,
                 prep.totalBytes,
-                parseType,
+                effectiveParseType,
                 packed.fileGuid,
                 packed.notice,
                 priorSteps,
@@ -1905,7 +1961,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               archiveName: prep.remoteFileName,
               byteLength: prep.totalBytes,
               fileGuid: packed.fileGuid,
-              parseType,
+              parseType: effectiveParseType,
               status: uploadReply.ok ? 'uploaded' : 'pending_verification',
               steps: priorSteps,
               finishedAt: new Date().toISOString(),
@@ -1925,6 +1981,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               archiveName: finalReceipt.archiveName,
               fileGuid: packed.fileGuid,
               byteLength: prep.totalBytes,
+              parseType: effectiveParseType,
               lastStep: finalReceipt.steps.at(-1)?.name,
             })
             return { receipt: finalReceipt }
@@ -1982,6 +2039,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
           async checkpoint => {
             const cachedS3 = readCachedS3(scope)
             if (cachedS3) {
+              const cachedParseType = cachedS3.parseType || parseType
               const priorSteps: TclExecutionStep[] = [
                 ...cachedS3.steps,
                 {
@@ -1996,6 +2054,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 fileIds: [],
                 archiveName: cachedS3.remoteFileName,
                 byteLength: cachedS3.totalBytes,
+                parseType: cachedParseType,
                 lastStep: '提交归档解析(archive/uploadPreSign)',
               })
               const confirmRes = await host.executeScript({
@@ -2009,7 +2068,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   cachedS3.preUrl,
                   cachedS3.uri,
                   cachedS3.totalBytes,
-                  parseType,
+                  cachedParseType,
                   undefined,
                   undefined,
                   priorSteps,
@@ -2024,7 +2083,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 fileIds: [],
                 archiveName: cachedS3.remoteFileName,
                 byteLength: cachedS3.totalBytes,
-                parseType,
+                parseType: cachedParseType,
                 status: reply.ok ? 'uploaded' : 'pending_verification',
                 steps: priorSteps,
                 finishedAt: new Date().toISOString(),
@@ -2043,12 +2102,16 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 fileIds: [],
                 archiveName: r.archiveName,
                 byteLength: r.byteLength,
+                parseType: cachedParseType,
                 lastStep: r.steps.at(-1)?.name,
               })
               return { receipt: r }
             }
 
-            await checkpoint({ phase: 'staging', writeStarted: false, fileIds: [], archiveName, byteLength: Number(message.byteLength) || 0, lastStep: '上传本地 ZIP' })
+            const correction = autoCorrectParseType(parseType, chunksBase64)
+            const effectiveParseType = correction.parseType
+            const correctionSteps: TclExecutionStep[] = correction.step ? [correction.step] : []
+            await checkpoint({ phase: 'staging', writeStarted: false, fileIds: [], archiveName, byteLength: Number(message.byteLength) || 0, parseType: effectiveParseType, lastStep: '上传本地 ZIP' })
             const staged = await stageChunksToIpms(ipmsTabId, chunksBase64)
             if (!staged.ok) {
               return {
@@ -2057,9 +2120,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   fileIds: [],
                   archiveName,
                   byteLength: Number(message.byteLength) || 0,
-                  parseType,
+                  parseType: effectiveParseType,
                   status: 'failed',
-                  steps: [{ name: '分块暂存至 IPMS 页面', ok: false, detail: staged.error }],
+                  steps: [...correctionSteps, { name: '分块暂存至 IPMS 页面', ok: false, detail: staged.error }],
                   finishedAt: new Date().toISOString(),
                   error: staged.error,
                   writeStarted: false,
@@ -2083,9 +2146,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   fileIds: [],
                   archiveName,
                   byteLength: Number(message.byteLength) || 0,
-                  parseType,
+                  parseType: effectiveParseType,
                   status: 'failed',
-                  steps: prepSteps,
+                  steps: [...correctionSteps, ...prepSteps],
                   finishedAt: new Date().toISOString(),
                   error: errMsg,
                   writeStarted: false,
@@ -2093,12 +2156,14 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 },
               }
             }
+            const priorSteps: TclExecutionStep[] = [...correctionSteps, ...prep.steps]
             s3ResumeCache.set(scope, {
               preUrl: prep.preUrl,
               uri: prep.uri,
               remoteFileName: prep.remoteFileName,
               totalBytes: prep.totalBytes,
-              steps: prep.steps,
+              parseType: effectiveParseType,
+              steps: priorSteps,
               expiresAt: Date.now() + S3_RESUME_TTL_MS,
             })
             await checkpoint({
@@ -2107,6 +2172,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               fileIds: [],
               archiveName: prep.remoteFileName,
               byteLength: prep.totalBytes,
+              parseType: effectiveParseType,
               lastStep: '提交归档解析(archive/uploadPreSign)',
             })
             const confirmRes = await host.executeScript({
@@ -2120,10 +2186,10 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 prep.preUrl,
                 prep.uri,
                 prep.totalBytes,
-                parseType,
+                effectiveParseType,
                 undefined,
                 undefined,
-                prep.steps,
+                priorSteps,
               ],
             })
             const reply = (confirmRes[0]?.result as TclUploadReply | undefined) ?? {
@@ -2135,9 +2201,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               fileIds: [],
               archiveName: prep.remoteFileName,
               byteLength: prep.totalBytes,
-              parseType,
+              parseType: effectiveParseType,
               status: reply.ok ? 'uploaded' : 'pending_verification',
-              steps: prep.steps,
+              steps: priorSteps,
               finishedAt: new Date().toISOString(),
               error: reply.ok ? undefined : reply.error,
               writeStarted: true,
@@ -2153,6 +2219,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               fileIds: [],
               archiveName: r.archiveName,
               byteLength: r.byteLength,
+              parseType: effectiveParseType,
               lastStep: r.steps.at(-1)?.name,
             })
             return { receipt: r }
@@ -2219,7 +2286,9 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
             archiveName: typeof prog.archiveName === 'string' ? prog.archiveName : '',
             byteLength: typeof prog.byteLength === 'number' ? prog.byteLength : 0,
             fileGuid: typeof prog.fileGuid === 'string' ? prog.fileGuid : undefined,
-            parseType: 'cpc',
+            parseType: typeof prog.parseType === 'string' && VALID_PARSE_TYPES.has(prog.parseType)
+              ? (prog.parseType as TclParseType)
+              : 'cpc',
             status,
             steps: typeof prog.lastStep === 'string' ? [{ name: prog.lastStep, ok: status === 'uploaded' }] : [],
             finishedAt: new Date(typeof rec.at === 'number' ? rec.at : Date.now()).toISOString(),

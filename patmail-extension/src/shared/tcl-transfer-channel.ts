@@ -104,6 +104,7 @@ export interface TclWalProgress {
   archiveName?: string
   fileGuid?: string
   byteLength?: number
+  parseType?: TclParseType
   lastStep?: string
 }
 

@@ -34,10 +34,12 @@ import {
   uploadTclLocalZip,
   verifyTclIpmsArchive,
 } from '../services/tcl-automation-client'
+import { batchMarkEasyFilesCompleted } from '../services/easy-file-status-client'
 import {
   formatTclIpmsArchiveSummary,
   formatTclIpmsBatchSummary,
   formatTclIpmsDocBadge,
+  inspectTclZipContent,
   matchTclFileToIpmsDoc,
 } from '../../workflow/tcl-status-resilience'
 import {
@@ -45,10 +47,13 @@ import {
   buildTclExportSheets,
   parseTclDeskSnapshot,
   patentFileToTclRecord,
+  recommendedParseTypeForFileClass,
   TCL_DEFAULT_QUERY,
+  TCL_FILE_CLASS_OPTIONS,
   TCL_PARSE_TYPE_OPTIONS,
   tclDeskScope,
   type TclDeskSnapshot,
+  type TclFileClass,
   type TclFileRecord,
 } from '../../workflow/tcl-transfer'
 
@@ -90,6 +95,7 @@ function todayDate(): string {
 const customerName = ref<string>(TCL_DEFAULT_QUERY.customerName)
 const updateStart = ref<string>(TCL_DEFAULT_QUERY.updateStart)
 const updateEnd = ref<string>(todayDate())
+const fileClass = ref<TclFileClass>(TCL_DEFAULT_QUERY.fileClass)
 const timeoutMs = ref<FileSearchTimeoutMs>(300_000)
 const templateId = ref<string>(TCL_IPMS_DOWNLOAD_NAME_TEMPLATE_ID)
 const parseType = ref<TclParseType>(TCL_DEFAULT_QUERY.defaultParseType)
@@ -111,10 +117,13 @@ const templateOptions = computed(() => [
   { value: '', label: '使用原文件名（不套模板）' },
   ...templateList.value.map(t => ({ value: t.id, label: t.tempName })),
 ])
+const fileClassOptions = TCL_FILE_CLASS_OPTIONS.map(o => ({ value: o.value, label: o.label }))
 const parseTypeOptions = TCL_PARSE_TYPE_OPTIONS.map(o => ({ value: o.value, label: o.label }))
 
 const running = ref(false)
 const uploading = ref(false)
+const markingCompleted = ref(false)
+const markedCompletedIds = ref<Set<string>>(new Set())
 const errorMessage = ref('')
 const statusMessage = ref('')
 const totalPages = ref(1)
@@ -156,6 +165,11 @@ const filteredRows = computed(() => {
 
 const uploadedCount = computed(() =>
   rawFiles.value.filter(r => receiptsByFileId.value[r.fileId]?.status === 'uploaded').length
+)
+const markCompletedFileIds = computed(() =>
+  rawFiles.value
+    .filter(r => receiptsByFileId.value[r.fileId]?.status === 'uploaded' && !markedCompletedIds.value.has(r.fileId))
+    .map(r => r.fileId)
 )
 const pendingCount = computed(() =>
   rawFiles.value.filter(r => receiptsByFileId.value[r.fileId]?.status === 'pending_verification').length
@@ -250,6 +264,7 @@ async function persistDeskSnapshot(): Promise<void> {
       customerName: customerName.value,
       updateStart: updateStart.value,
       updateEnd: updateEnd.value,
+      fileClass: fileClass.value,
       templateId: templateId.value,
       parseType: parseType.value,
       keyword: keyword.value,
@@ -310,6 +325,7 @@ async function restoreDeskSnapshot(): Promise<void> {
     if (snap.customerName) customerName.value = snap.customerName
     if (snap.updateStart) updateStart.value = snap.updateStart
     if (snap.updateEnd) updateEnd.value = snap.updateEnd
+    fileClass.value = snap.fileClass
     if (snap.templateId) templateId.value = snap.templateId
     parseType.value = snap.parseType
     keyword.value = snap.keyword
@@ -422,7 +438,12 @@ async function verifyArchiveStatus(archiveName?: string, waitForIdle = false): P
   }
 }
 
-watch([customerName, updateStart, updateEnd, templateId, parseType, keyword], () => {
+watch(fileClass, next => {
+  if (isRestoringDesk) return
+  parseType.value = recommendedParseTypeForFileClass(next)
+})
+
+watch([customerName, updateStart, updateEnd, fileClass, templateId, parseType, keyword], () => {
   scheduleDeskPersist()
 })
 
@@ -490,7 +511,7 @@ async function startSearch(): Promise<void> {
   const resolvedFields: Record<string, string> = {
     customer_name_vague: customerName.value.trim(),
     flow_direction: TCL_DEFAULT_QUERY.flowDirection,
-    fileclass: TCL_DEFAULT_QUERY.fileClass,
+    fileclass: fileClass.value,
     file_status: TCL_DEFAULT_QUERY.fileStatus,
     update_s: updateStart.value,
     update_e: updateEnd.value,
@@ -658,13 +679,17 @@ async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void
     }
   }
 
+  const allPdfWithCpc = parseType.value === 'cpc' && targets.every(r => /\.pdf$/i.test(r.fileName.trim()))
+  const purePdfTip = allPdfWithCpc
+    ? '\n提示：检测到所选文件均为纯 PDF，打包后若不含 CPC XML 将自动切换为 ocr 识别解析，避免 IPMS 入库 0 条。'
+    : ''
   const confirmed = await confirmDialog({
     title: resumeFileGuid
       ? `确认从断点续传 ${targets.length} 份官文到 TCL IPMS？`
       : `确认打包并直传 ${targets.length} 份官文到 TCL IPMS？`,
     message: resumeFileGuid
-      ? `来源系统：${easyConnectedLabel.value}\n断点缓存：guid ${resumeFileGuid.slice(0, 8)}...\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将跳过重命名与重新打包，直接从已保存的 EASY 打包缓存续传至 IPMS（若缓存已过期将自动回退重新打包）。`
-      : `来源系统：${easyConnectedLabel.value}\n命名模板：${tplName}\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将纯接口内存打包并通过 preSign 三步直传，不落地多余临时文件。`,
+      ? `来源系统：${easyConnectedLabel.value}\n断点缓存：guid ${resumeFileGuid.slice(0, 8)}...\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将跳过重命名与重新打包，直接从已保存的 EASY 打包缓存续传至 IPMS（若缓存已过期将自动回退重新打包）。${purePdfTip}`
+      : `来源系统：${easyConnectedLabel.value}\n命名模板：${tplName}\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将纯接口内存打包并通过 preSign 三步直传，不落地多余临时文件。${purePdfTip}`,
     confirmLabel: resumeFileGuid ? '开始断点续传' : '开始打包并直传',
   })
   if (!confirmed) return
@@ -694,7 +719,11 @@ async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void
       detailReceipt.value = res.receipt
     }
     if (res.ok) {
-      statusMessage.value = `上传成功：${res.receipt.archiveName}（已触发 ${parseType.value} 智能解析）。`
+      const actualParseType = res.receipt.parseType || parseType.value
+      const switchNote = actualParseType !== parseType.value
+        ? `，已自动切换为 ${actualParseType} 解析`
+        : ''
+      statusMessage.value = `上传成功：${res.receipt.archiveName}（已触发 ${actualParseType} 智能解析${switchNote}）。`
       void verifyArchiveStatus(res.receipt.archiveName, true)
     } else {
       errorMessage.value = res.error
@@ -742,6 +771,15 @@ async function onLocalZipSelected(ev: Event): Promise<void> {
   uploading.value = true
   try {
     const bytes = new Uint8Array(await file.arrayBuffer())
+    let effectiveParseType: TclParseType = parseType.value
+    let autoSwitchedToOcr = false
+    if (parseType.value === 'cpc') {
+      const zipInfo = inspectTclZipContent(bytes)
+      if (zipInfo.isPurePdfZip) {
+        effectiveParseType = 'ocr'
+        autoSwitchedToOcr = true
+      }
+    }
     const chunksBase64: string[] = []
     for (let off = 0; off < bytes.byteLength; off += LOCAL_CHUNK_BYTES) {
       chunksBase64.push(bytesToBase64(bytes.subarray(off, Math.min(off + LOCAL_CHUNK_BYTES, bytes.byteLength))))
@@ -751,12 +789,14 @@ async function onLocalZipSelected(ev: Event): Promise<void> {
       archiveName: file.name,
       chunksBase64,
       byteLength: bytes.byteLength,
-      parseType: parseType.value,
+      parseType: effectiveParseType,
       ipmsTabId: ipmsSession.value?.tabId,
     })
     if (res.receipt) detailReceipt.value = res.receipt
     if (res.ok) {
-      statusMessage.value = `本地 ZIP 已上传至 TCL IPMS：${file.name}`
+      statusMessage.value = autoSwitchedToOcr
+        ? `本地 ZIP 已上传至 TCL IPMS：${file.name}（检测到纯 PDF 压缩包，已自动使用 ocr 解析）`
+        : `本地 ZIP 已上传至 TCL IPMS：${file.name}`
       void verifyArchiveStatus(file.name, true)
     } else errorMessage.value = res.error
   } catch (err) {
@@ -776,6 +816,44 @@ function receiptLabel(r?: TclUploadReceipt): string {
   if (r.status === 'uploaded') return '已上传 IPMS'
   if (r.status === 'pending_verification') return '待核验'
   return '失败'
+}
+
+async function markUploadedAsCompleted(): Promise<void> {
+  if (markingCompleted.value || uploading.value || running.value) return
+  const ids = markCompletedFileIds.value
+  if (!ids.length) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先在系统设置开启「写开关」。'
+    return
+  }
+  if (!isEasyConnected.value) {
+    errorMessage.value = '请先连接已登录的 EASY 系统。'
+    return
+  }
+  const confirmed = await confirmDialog({
+    title: `确认将 ${ids.length} 份官文标为「已完成 (SN)」？`,
+    message: '直接复用本次查询结果中的 file_id，通过 SaveFileReceiveInfo (isbatch=true) 批量改为「已完成」，不重新检索 EASY。',
+    confirmLabel: '确认标为已完成',
+  })
+  if (!confirmed) return
+  markingCompleted.value = true
+  try {
+    const res = await batchMarkEasyFilesCompleted('tcl-ipms-transfer', ids)
+    if (res.ok) {
+      const next = new Set(markedCompletedIds.value)
+      for (const id of ids) next.add(id)
+      markedCompletedIds.value = next
+      statusMessage.value = `已在 EASY 批量标为「已完成」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已完成 ${res.skippedCount} 条）` : ''}。`
+    } else {
+      errorMessage.value = res.error
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    markingCompleted.value = false
+  }
 }
 </script>
 
@@ -817,6 +895,10 @@ function receiptLabel(r?: TclUploadReceipt): string {
           <WDatePicker v-model="updateEnd" :disabled="running" />
         </label>
         <label class="tcl-field tcl-field-wide">
+          <span>文件来源</span>
+          <ThemeSelect v-model="fileClass" :options="fileClassOptions" :disabled="running || uploading" />
+        </label>
+        <label class="tcl-field tcl-field-wide">
           <span>EASY 命名模板</span>
           <ThemeSelect v-model="templateId" :options="templateOptions" :disabled="running || uploading" />
         </label>
@@ -856,7 +938,7 @@ function receiptLabel(r?: TclUploadReceipt): string {
 
       <div class="tcl-fixed-tags">
         <span>流向：内-内 (II) / 外-内 (OI)</span>
-        <span>来源：官方来文(CPC文件)</span>
+        <span>来源：{{ fileClass === '.zip' ? '官方来文zip（原始 CPC 包）' : '官方来文(CPC文件)（拆解 PDF）' }}</span>
         <span>状态：未处理 (UN)</span>
         <span>网络提示：ipms.tcl.com 需免 VPN 直连</span>
         <span>保护：WorkflowWal 按 fileId 跨批次防重</span>
@@ -906,6 +988,14 @@ function receiptLabel(r?: TclUploadReceipt): string {
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="() => verifyArchiveStatus()">
             {{ verifyingArchive ? '核验中...' : '核验 IPMS 解析状态' }}
+          </button>
+          <button
+            type="button"
+            class="tcl-btn tcl-btn-ghost tcl-btn-sm"
+            :disabled="markingCompleted || uploading || running || markCompletedFileIds.length === 0"
+            @click="markUploadedAsCompleted"
+          >
+            {{ markingCompleted ? '标记中...' : `一键标为已完成 (${markCompletedFileIds.length})` }}
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" @click="openIpms('loop')">
             查看 IPMS 归档进度
