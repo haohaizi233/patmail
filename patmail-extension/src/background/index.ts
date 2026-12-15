@@ -31,6 +31,7 @@ import { handleEasyPageWorld } from './easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
 import { createCmbAutomationHandler } from './cmb-transfer-page-world'
 import { createTclAutomationHandler } from './tcl-transfer-page-world'
+import { createEasyFileStatusHandler } from './easy-file-status-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { handleJihuaMessage } from './jihua-page-world'
@@ -117,6 +118,15 @@ const handleTclAutomation = createTclAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleEasyFileStatus = createEasyFileStatusHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  warmEasySession,
   executeScript: injection => chrome.scripting.executeScript(injection),
 })
 const handleMideaAutomation = createMideaAutomationHandler({
@@ -417,6 +427,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleGeelyAutomation,
   handleCmbAutomation,
   handleTclAutomation,
+  handleEasyFileStatus,
   handleMideaAutomation,
   handleQihu360Automation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {

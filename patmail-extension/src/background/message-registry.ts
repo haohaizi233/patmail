@@ -9,6 +9,7 @@ import { DOWNLOAD_PROGRESS_CHANNEL, DOWNLOAD_RESULT_CHANNEL } from '../shared/do
 import { NOTICE_STATUS_CHANNEL } from '../shared/notice-status'
 import { PCT_DELETION_PROGRESS_CHANNEL } from '../shared/pct-notice-run'
 import { EASY_PAGE_WORLD_CHANNEL } from '../shared/easy-page-world'
+import { EASY_FILE_STATUS_CHANNEL } from '../shared/easy-file-status-channel'
 import { isRecord } from '../shared/guards'
 import { MessageType, type AppMessage, type BackgroundResponse } from '../shared/message'
 import { HAGUE_HTTP_CHANNEL } from './hague-http'
@@ -122,6 +123,7 @@ export interface BackgroundRegistryDeps {
   handleMideaAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleQihu360Automation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
 
 function err(message: string): BackgroundResponse {
@@ -407,6 +409,26 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
             sendResponse({
               ok: false,
               error: error instanceof Error ? error.message.slice(0, 500) : 'TCL IPMS 自动化没有完成操作。',
+            })
+          })
+        return true
+      },
+    },
+    {
+      channel: EASY_FILE_STATUS_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleEasyFileStatus) {
+          sendResponse({ ok: false, error: 'EASY 批量状态服务未初始化。', updatedCount: 0 })
+          return false
+        }
+        const handler = deps.handleEasyFileStatus.bind(deps)
+        void deps.connectionReady
+          .then(() => handler(message, sender))
+          .then(sendResponse, (error: unknown) => {
+            sendResponse({
+              ok: false,
+              error: error instanceof Error ? error.message.slice(0, 500) : 'EASY 批量修改状态未完成。',
+              updatedCount: 0,
             })
           })
         return true
