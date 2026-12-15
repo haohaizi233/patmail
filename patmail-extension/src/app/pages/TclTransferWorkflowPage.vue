@@ -13,6 +13,7 @@ import { MessageType, type MessageBridge } from '../../shared/message'
 import type {
   TclEasyTemplateOption,
   TclIpmsArchiveStatus,
+  TclIpmsBatchDocItem,
   TclIpmsSessionInfo,
   TclParseType,
   TclUploadReceipt,
@@ -33,6 +34,12 @@ import {
   uploadTclLocalZip,
   verifyTclIpmsArchive,
 } from '../services/tcl-automation-client'
+import {
+  formatTclIpmsArchiveSummary,
+  formatTclIpmsBatchSummary,
+  formatTclIpmsDocBadge,
+  matchTclFileToIpmsDoc,
+} from '../../workflow/tcl-status-resilience'
 import {
   buildTclArchiveName,
   buildTclExportSheets,
@@ -153,6 +160,23 @@ const uploadedCount = computed(() =>
 const pendingCount = computed(() =>
   rawFiles.value.filter(r => receiptsByFileId.value[r.fileId]?.status === 'pending_verification').length
 )
+const latestUploadedArchiveName = computed(() => {
+  if (detailReceipt.value?.archiveName) return detailReceipt.value.archiveName
+  const list = Object.values(receiptsByFileId.value)
+    .filter(r => (r.status === 'uploaded' || r.status === 'pending_verification') && Boolean(r.archiveName))
+    .sort((a, b) => (b.finishedAt || '').localeCompare(a.finishedAt || ''))
+  return list[0]?.archiveName || ''
+})
+const batchDocByFileId = computed<Record<string, TclIpmsBatchDocItem>>(() => {
+  const batch = ipmsArchiveStatus.value?.batch
+  if (!batch || !batch.items.length) return {}
+  const map: Record<string, TclIpmsBatchDocItem> = {}
+  for (const row of rawFiles.value) {
+    const matched = matchTclFileToIpmsDoc(row, batch.items)
+    if (matched) map[row.fileId] = matched
+  }
+  return map
+})
 const selectableRows = computed(() =>
   rawFiles.value.filter(r => {
     const st = receiptsByFileId.value[r.fileId]?.status
@@ -369,18 +393,30 @@ async function openIpms(view: 'upload' | 'loop' = 'upload'): Promise<void> {
     : '已打开 TCL IPMS 页面，登录后点击「刷新连接」。'
 }
 
-async function verifyArchiveStatus(): Promise<void> {
+async function verifyArchiveStatus(archiveName?: string, waitForIdle = false): Promise<void> {
   if (verifyingArchive.value) return
   verifyingArchive.value = true
   errorMessage.value = ''
   try {
-    const res = await verifyTclIpmsArchive(ipmsSession.value?.tabId)
+    const targetName = typeof archiveName === 'string' && archiveName.trim()
+      ? archiveName.trim()
+      : latestUploadedArchiveName.value
+    const res = await verifyTclIpmsArchive(ipmsSession.value?.tabId, targetName || undefined, waitForIdle)
     if (!res.ok) {
       errorMessage.value = res.error
       return
     }
     ipmsArchiveStatus.value = res.archive
-    statusMessage.value = `IPMS 归档状态：${res.archive.status}（结果条数：${res.archive.resultCount}）`
+    if (res.archive.batch) {
+      const summary = formatTclIpmsBatchSummary(res.archive.batch)
+      statusMessage.value = summary
+      const st = (res.archive.batch.parserStatus || '').toUpperCase()
+      if (res.archive.batch.totalCount === 0 && st !== 'RUNNING' && st !== 'INIT') {
+        errorMessage.value = summary
+      }
+    } else {
+      statusMessage.value = formatTclIpmsArchiveSummary(res.archive)
+    }
   } finally {
     verifyingArchive.value = false
   }
@@ -659,6 +695,7 @@ async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void
     }
     if (res.ok) {
       statusMessage.value = `上传成功：${res.receipt.archiveName}（已触发 ${parseType.value} 智能解析）。`
+      void verifyArchiveStatus(res.receipt.archiveName, true)
     } else {
       errorMessage.value = res.error
     }
@@ -718,8 +755,10 @@ async function onLocalZipSelected(ev: Event): Promise<void> {
       ipmsTabId: ipmsSession.value?.tabId,
     })
     if (res.receipt) detailReceipt.value = res.receipt
-    if (res.ok) statusMessage.value = `本地 ZIP 已上传至 TCL IPMS：${file.name}`
-    else errorMessage.value = res.error
+    if (res.ok) {
+      statusMessage.value = `本地 ZIP 已上传至 TCL IPMS：${file.name}`
+      void verifyArchiveStatus(file.name, true)
+    } else errorMessage.value = res.error
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -865,14 +904,20 @@ function receiptLabel(r?: TclUploadReceipt): string {
           >
             上传本地 ZIP
           </button>
-          <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="verifyArchiveStatus">
+          <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="() => verifyArchiveStatus()">
             {{ verifyingArchive ? '核验中...' : '核验 IPMS 解析状态' }}
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" @click="openIpms('loop')">
             查看 IPMS 归档进度
           </button>
-          <span v-if="ipmsArchiveStatus" class="tcl-pill" :class="ipmsArchiveStatus.status === 'RUNNING' || ipmsArchiveStatus.status === 'INIT' ? 'pill-amber' : 'pill-green'">
-            IPMS: {{ ipmsArchiveStatus.status }} ({{ ipmsArchiveStatus.resultCount }})
+          <span
+            v-if="ipmsArchiveStatus"
+            class="tcl-pill"
+            :class="ipmsArchiveStatus.status === 'RUNNING' || ipmsArchiveStatus.status === 'INIT' || (ipmsArchiveStatus.unmatchedCount || 0) > 0 || (ipmsArchiveStatus.backedApproveCount || 0) > 0 ? 'pill-amber' : 'pill-green'"
+          >
+            {{ ipmsArchiveStatus.status === 'RUNNING' || ipmsArchiveStatus.status === 'INIT'
+              ? `IPMS 解析中（${ipmsArchiveStatus.status}）`
+              : `IPMS：已上传 ${ipmsArchiveStatus.uploadedTotal ?? 0} · 待审核 ${ipmsArchiveStatus.approveTotal ?? 0} · 已归档 ${ipmsArchiveStatus.archivedTotal ?? 0}` }}
           </span>
           <input ref="localFileInput" type="file" accept=".zip" class="tcl-hidden-input" @change="onLocalZipSelected">
         </div>
@@ -921,14 +966,31 @@ function receiptLabel(r?: TclUploadReceipt): string {
               <td>{{ row.fileDescription || '-' }}</td>
               <td>{{ row.fileName }}</td>
               <td>
-                <span
-                  class="tcl-pill"
-                  :class="receiptsByFileId[row.fileId]?.status === 'uploaded' ? 'pill-green' : receiptsByFileId[row.fileId]?.status === 'pending_verification' ? 'pill-amber' : receiptsByFileId[row.fileId]?.status === 'failed' ? 'pill-rose' : 'pill-muted'"
-                  :style="receiptsByFileId[row.fileId] ? 'cursor: pointer' : undefined"
-                  @click="receiptsByFileId[row.fileId] && (detailReceipt = receiptsByFileId[row.fileId])"
-                >
-                  {{ receiptLabel(receiptsByFileId[row.fileId]) }}
-                </span>
+                <div class="tcl-status-stack">
+                  <span
+                    class="tcl-pill"
+                    :class="receiptsByFileId[row.fileId]?.status === 'uploaded' ? 'pill-green' : receiptsByFileId[row.fileId]?.status === 'pending_verification' ? 'pill-amber' : receiptsByFileId[row.fileId]?.status === 'failed' ? 'pill-rose' : 'pill-muted'"
+                    :style="receiptsByFileId[row.fileId] ? 'cursor: pointer' : undefined"
+                    @click="receiptsByFileId[row.fileId] && (detailReceipt = receiptsByFileId[row.fileId])"
+                  >
+                    {{ receiptLabel(receiptsByFileId[row.fileId]) }}
+                  </span>
+                  <span
+                    v-if="batchDocByFileId[row.fileId]"
+                    class="tcl-pill"
+                    :class="formatTclIpmsDocBadge(batchDocByFileId[row.fileId]).tone === 'green' ? 'pill-green' : formatTclIpmsDocBadge(batchDocByFileId[row.fileId]).tone === 'amber' ? 'pill-amber' : 'pill-rose'"
+                    :title="`${batchDocByFileId[row.fileId].parseFileName || ''} ${batchDocByFileId[row.fileId].matchSn || ''} ${batchDocByFileId[row.fileId].errorMsg || ''}`.trim()"
+                  >
+                    {{ formatTclIpmsDocBadge(batchDocByFileId[row.fileId]).label }}
+                  </span>
+                  <span
+                    v-else-if="ipmsArchiveStatus?.batch && receiptsByFileId[row.fileId]?.archiveName === ipmsArchiveStatus.batch.archiveName && ipmsArchiveStatus.batch.totalCount === 0 && ipmsArchiveStatus.batch.parserStatus !== 'RUNNING' && ipmsArchiveStatus.batch.parserStatus !== 'INIT'"
+                    class="tcl-pill pill-rose"
+                    title="IPMS 列表中未查到该批次的入库记录"
+                  >
+                    IPMS 未入库
+                  </span>
+                </div>
               </td>
               <td class="mono">{{ row.uploadTime || '-' }}</td>
             </tr>
@@ -972,6 +1034,14 @@ function receiptLabel(r?: TclUploadReceipt): string {
         >
           已保存 EASY 打包断点（guid {{ detailReceipt.fileGuid.slice(0, 8) }}...），点击「断点续传」将跳过重命名与重新打包，直接续传至 IPMS。
         </p>
+        <p
+          v-if="ipmsArchiveStatus?.batch && ipmsArchiveStatus.batch.archiveName === detailReceipt.archiveName"
+          class="tcl-msg"
+          :class="ipmsArchiveStatus.batch.totalCount === 0 && ipmsArchiveStatus.batch.parserStatus !== 'RUNNING' && ipmsArchiveStatus.batch.parserStatus !== 'INIT' ? 'tcl-msg-err' : 'tcl-msg-info'"
+        >
+          {{ formatTclIpmsBatchSummary(ipmsArchiveStatus.batch) }}
+        </p>
+        <p v-else-if="ipmsArchiveStatus" class="tcl-msg tcl-msg-info">{{ formatTclIpmsArchiveSummary(ipmsArchiveStatus) }}</p>
         <p v-if="detailReceipt.notice" class="tcl-msg tcl-msg-info">{{ detailReceipt.notice }}</p>
         <ul v-if="detailReceipt.steps.length" class="tcl-step-list">
           <li v-for="(s, idx) in detailReceipt.steps" :key="`${idx}-${s.name}`" class="tcl-step-item">
@@ -989,7 +1059,7 @@ function receiptLabel(r?: TclUploadReceipt): string {
           >
             {{ detailReceipt.fileGuid || detailReceipt.resumeStage ? '断点续传' : '重新打包并上传' }}
           </button>
-          <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="verifyArchiveStatus">
+          <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="() => verifyArchiveStatus(detailReceipt?.archiveName)">
             {{ verifyingArchive ? '核验中...' : '核验 IPMS 解析状态' }}
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" @click="openIpms('loop')">前往 IPMS 查看归档进度</button>
@@ -1233,6 +1303,13 @@ function receiptLabel(r?: TclUploadReceipt): string {
 
 .tcl-hidden-input {
   display: none;
+}
+
+.tcl-status-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .tcl-input-search {

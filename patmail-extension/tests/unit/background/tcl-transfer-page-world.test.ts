@@ -16,8 +16,13 @@ import { TCL_AUTOMATION_CHANNEL } from '../../../src/shared/tcl-transfer-channel
 import {
   classifyTclUploadRecovery,
   extractTclPreSignFiles,
+  formatTclIpmsArchiveSummary,
+  formatTclIpmsBatchSummary,
+  formatTclIpmsDocBadge,
   isTclBusyOrTransient,
   isTclZipMagic,
+  matchTclFileToIpmsDoc,
+  normalizeTclAppNo,
   validateTclDownloadInputs,
 } from '../../../src/workflow/tcl-status-resilience'
 
@@ -541,6 +546,198 @@ describe('tcl-transfer-page-world', () => {
       'cpc'
     )
     expect(res).toMatchObject({ ok: true, receipt: { status: 'uploaded' } })
+  })
+
+  it('queries upload-result plus UPLOAD/APPROVE/ARCHIVED documents and formats summary', async () => {
+    Object.defineProperty(globalThis, 'localStorage', { value: mockLocalStorage, configurable: true })
+    mockLocalStorage.setItem('authorization', 'Bearer fake-test')
+    mockLocalStorage.setItem('company_id', '1000000000000001')
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('upload-result')) {
+        return Response.json({ error_code: 0, data: { status: 'MATCHED', result: [] } })
+      }
+      if (url.includes('/archive/patent_archive/documents')) {
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { page_code?: string; file_name?: string }
+        if (body.file_name === '中石油官文_20261215.zip') {
+          if (body.page_code === 'UPLOAD') {
+            return Response.json({
+              error_code: 0,
+              data: {
+                total: 2,
+                un_match_count: 1,
+                repeated_count: 0,
+                record: [
+                  { file_name: '中石油官文_20261215.zip' },
+                  { file_name: '中石油官文_20261215.zip' },
+                ],
+              },
+            })
+          }
+          return Response.json({ error_code: 0, data: { total: 0, record: [] } })
+        }
+        if (body.page_code === 'UPLOAD') {
+          return Response.json({
+            error_code: 0,
+            data: {
+              total: 21,
+              un_match_count: 2,
+              repeated_count: 1,
+              record: [
+                { file_name: '中石油官文_20261215.zip' },
+                { file_name: '中石油官文_20261215.zip' },
+              ],
+            },
+          })
+        }
+        if (body.page_code === 'APPROVE') {
+          return Response.json({
+            error_code: 0,
+            data: { total: 3, pending_count: 2, backed_count: 1, record: [] },
+          })
+        }
+        if (body.page_code === 'ARCHIVED') {
+          return Response.json({ error_code: 0, data: { total: 1624, record: [] } })
+        }
+      }
+      return Response.json({})
+    })
+
+    const res = await runTclIpmsVerifyArchivePageWorld('中石油官文_20261215.zip')
+    expect(res).toMatchObject({
+      ok: true,
+      archive: {
+        status: 'MATCHED',
+        resultCount: 21,
+        uploadedTotal: 21,
+        unmatchedCount: 2,
+        repeatedCount: 1,
+        approveTotal: 3,
+        pendingApproveCount: 2,
+        backedApproveCount: 1,
+        archivedTotal: 1624,
+        matchedArchiveCount: 2,
+      },
+    })
+    if (res.ok) {
+      expect(formatTclIpmsArchiveSummary(res.archive)).toBe(
+        'IPMS 回传核验：已上传 21（未匹配 2 / 重复 1） · 待审核 3 · 已归档 1624 · 本批命中 2 条'
+      )
+    }
+    expect(formatTclIpmsArchiveSummary({ status: 'RUNNING', resultCount: 0, checkedAt: '' })).toBe('IPMS 正在解析中（RUNNING）')
+    expect(normalizeTclAppNo('201710323310.0')).toBe('2017103233100')
+    expect(
+      matchTclFileToIpmsDoc(
+        { applicationNo: '201710323310.0', caseVolume: 'PA1711644CN', fileName: 'orig.pdf' },
+        [
+          {
+            fileName: '中石油官文_20261215.zip',
+            parseFileName: '200701.pdf',
+            matchSn: '2017103233100',
+            matchStatus: 'SUCCESS',
+            archiveStatus: 'FINISHED',
+            approveStatus: 'PENDING',
+            stage: 'ARCHIVED',
+          },
+        ]
+      )
+    ).toMatchObject({ stage: 'ARCHIVED', matchSn: '2017103233100' })
+    expect(
+      formatTclIpmsDocBadge({
+        fileName: 'a.zip',
+        parseFileName: 'a.pdf',
+        matchSn: '',
+        matchStatus: 'UN_MATCHED',
+        archiveStatus: 'INIT',
+        approveStatus: '',
+        stage: 'UPLOAD',
+      })
+    ).toEqual({ label: 'IPMS 未匹配', tone: 'rose' })
+    expect(
+      formatTclIpmsBatchSummary({
+        archiveName: 'x.zip',
+        parserStatus: 'MATCHED',
+        uploadedCount: 0,
+        unmatchedCount: 0,
+        repeatedCount: 0,
+        approveCount: 0,
+        archivedCount: 0,
+        totalCount: 0,
+        items: [],
+        checkedAt: '',
+      })
+    ).toContain('未在 IPMS 查到本批')
+  })
+
+  it('waits for idle parser state and filters documents by exact file_name when verifying batch', async () => {
+    Object.defineProperty(globalThis, 'localStorage', { value: mockLocalStorage, configurable: true })
+    mockLocalStorage.setItem('authorization', 'Bearer fake-test')
+    mockLocalStorage.setItem('company_id', '1000000000000001')
+
+    let statusCalls = 0
+    const seenFileNameFilters: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('upload-result')) {
+        statusCalls += 1
+        return Response.json({
+          error_code: 0,
+          data: { status: statusCalls === 1 ? 'RUNNING' : 'MATCHED', result: [] },
+        })
+      }
+      if (url.includes('/archive/patent_archive/documents')) {
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { page_code?: string; file_name?: string }
+        if (body.file_name) {
+          seenFileNameFilters.push(`${body.page_code}:${body.file_name}`)
+          if (body.page_code === 'UPLOAD') {
+            return Response.json({
+              error_code: 0,
+              data: {
+                total: 2,
+                un_match_count: 1,
+                repeated_count: 0,
+                record: [
+                  {
+                    sid: '1',
+                    file_name: body.file_name,
+                    parse_file_name: 'PA1711644CN-终止通知书.pdf',
+                    match_sn: '201710323310.0',
+                    match_status: 'SUCCESS',
+                    archive_status: 'INIT',
+                    approve_status: '',
+                    is_repeated: false,
+                  },
+                ],
+              },
+            })
+          }
+          return Response.json({ error_code: 0, data: { total: 0, record: [] } })
+        }
+        return Response.json({ error_code: 0, data: { total: 0, record: [] } })
+      }
+      return Response.json({})
+    })
+
+    const res = await runTclIpmsVerifyArchivePageWorld('batch_test.zip', true)
+    expect(statusCalls).toBe(2)
+    expect(seenFileNameFilters.sort()).toEqual([
+      'APPROVE:batch_test.zip',
+      'ARCHIVED:batch_test.zip',
+      'UPLOAD:batch_test.zip',
+    ])
+    expect(res).toMatchObject({
+      ok: true,
+      archive: {
+        status: 'MATCHED',
+        batch: {
+          archiveName: 'batch_test.zip',
+          uploadedCount: 2,
+          unmatchedCount: 1,
+          totalCount: 2,
+        },
+      },
+    })
   })
 
   it('exposes pure tcl-status-resilience helpers', () => {

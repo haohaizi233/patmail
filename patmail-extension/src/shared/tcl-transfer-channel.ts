@@ -30,10 +30,46 @@ export interface TclIpmsSessionInfo {
   error?: string
 }
 
+export interface TclIpmsBatchDocItem {
+  sid?: string
+  fileName: string
+  parseFileName: string
+  matchSn: string
+  matchStatus: string
+  archiveStatus: string
+  approveStatus: string
+  errorMsg?: string
+  isRepeated?: boolean
+  stage: 'UPLOAD' | 'APPROVE' | 'ARCHIVED'
+}
+
+export interface TclIpmsBatchVerification {
+  archiveName: string
+  parserStatus: string
+  uploadedCount: number
+  unmatchedCount: number
+  repeatedCount: number
+  approveCount: number
+  archivedCount: number
+  totalCount: number
+  items: TclIpmsBatchDocItem[]
+  checkedAt: string
+}
+
 export interface TclIpmsArchiveStatus {
   status: string
   resultCount: number
   checkedAt: string
+  uploadedTotal?: number
+  unmatchedCount?: number
+  repeatedCount?: number
+  approveTotal?: number
+  pendingApproveCount?: number
+  backedApproveCount?: number
+  archivedTotal?: number
+  matchedArchiveCount?: number
+  recentArchiveNames?: string[]
+  batch?: TclIpmsBatchVerification
 }
 
 export interface TclTransferFileItem {
@@ -75,7 +111,7 @@ export type TclAutomationRequest =
   | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'listTemplates' }
   | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'listIpmsTabs' }
   | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'checkIpmsSession'; tabId?: number }
-  | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'verifyIpmsArchive'; tabId?: number }
+  | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'verifyIpmsArchive'; tabId?: number; archiveName?: string; waitForIdle?: boolean }
   | { channel: typeof TCL_AUTOMATION_CHANNEL; action: 'openIpmsTab'; view?: 'upload' | 'loop' }
   | {
       channel: typeof TCL_AUTOMATION_CHANNEL

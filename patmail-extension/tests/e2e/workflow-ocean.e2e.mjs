@@ -119,7 +119,7 @@ try {
   await page.setViewportSize(originalViewport)
 
   // 1. Default quality is 'static' (0 WebGL init)
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 16)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 17)
   await workbench.click()
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-quality'), 'static')
@@ -271,7 +271,7 @@ try {
 
   const categoryCanvas = await oceanCanvas.elementHandle()
   await page.locator('[data-category-id="official-transfer"]').click()
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 2)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 3)
   await page.getByRole('button', { name: '返回工作台' }).click()
   assert.equal(await oceanCanvas.evaluate((canvas, previous) => canvas === previous, categoryCanvas), true)
   await categoryCanvas.dispose()

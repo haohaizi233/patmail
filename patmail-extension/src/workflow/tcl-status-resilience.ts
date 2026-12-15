@@ -1,3 +1,9 @@
+import type {
+  TclIpmsArchiveStatus,
+  TclIpmsBatchDocItem,
+  TclIpmsBatchVerification,
+} from '../shared/tcl-transfer-channel'
+
 export const TCL_EASY_ENDPOINTS = {
   listTemplates: '/AjaxServers/BaseInfo.ashx',
   getFileName: '/AjaxServers/CaseInfo.ashx',
@@ -10,6 +16,7 @@ export const TCL_IPMS_ENDPOINTS = {
   batchPreSign: '/innoe-webapi/upload/patent_archive/do/batchPreSign',
   archiveUploadPreSign: '/innoe-webapi/archive/patent_archive/do/uploadPreSign',
   uploadResult: '/innoe-webapi/archive/patent_archive/upload-result',
+  documents: '/innoe-webapi/archive/patent_archive/documents',
 } as const
 
 /**
@@ -108,4 +115,80 @@ export function classifyTclUploadRecovery(
     }
   }
   return { recovered: false, reason: '' }
+}
+
+/**
+ * Formats live IPMS archive verification status into a concise Chinese summary.
+ */
+export function formatTclIpmsArchiveSummary(archive: TclIpmsArchiveStatus): string {
+  const st = (archive.status || '').trim().toUpperCase()
+  if (st === 'RUNNING' || st === 'INIT') {
+    return `IPMS 正在解析中（${st}）`
+  }
+  const uploaded = archive.uploadedTotal ?? 0
+  const unmatched = archive.unmatchedCount ?? 0
+  const repeated = archive.repeatedCount ?? 0
+  const approve = archive.approveTotal ?? 0
+  const archived = archive.archivedTotal ?? 0
+  const parts = [`已上传 ${uploaded}（未匹配 ${unmatched} / 重复 ${repeated}）`, `待审核 ${approve}`, `已归档 ${archived}`]
+  if (typeof archive.matchedArchiveCount === 'number' && archive.matchedArchiveCount > 0) {
+    parts.push(`本批命中 ${archive.matchedArchiveCount} 条`)
+  }
+  return `IPMS 回传核验：${parts.join(' · ')}`
+}
+
+export function normalizeTclAppNo(raw: string): string {
+  return (raw || '').replace(/[\s.-]/g, '').toUpperCase()
+}
+
+export function matchTclFileToIpmsDoc(
+  file: { applicationNo: string; caseVolume: string; fileName: string },
+  items: readonly TclIpmsBatchDocItem[]
+): TclIpmsBatchDocItem | null {
+  const targetAppNo = normalizeTclAppNo(file.applicationNo)
+  if (targetAppNo) {
+    const byAppNo = items.find(it => normalizeTclAppNo(it.matchSn) === targetAppNo)
+    if (byAppNo) return byAppNo
+  }
+  const caseVol = (file.caseVolume || '').trim()
+  if (caseVol.length >= 6) {
+    const byVol = items.find(it => it.parseFileName && it.parseFileName.includes(caseVol))
+    if (byVol) return byVol
+  }
+  const stem = (file.fileName || '').replace(/\.[^.]+$/, '').trim()
+  if (stem.length >= 6) {
+    const byStem = items.find(it => it.parseFileName && it.parseFileName.includes(stem))
+    if (byStem) return byStem
+  }
+  return null
+}
+
+export function formatTclIpmsBatchSummary(batch: TclIpmsBatchVerification): string {
+  const st = (batch.parserStatus || '').trim().toUpperCase()
+  if (st === 'RUNNING' || st === 'INIT') {
+    return `本批「${batch.archiveName}」正在 IPMS 解析队列中（${st}）...`
+  }
+  if (batch.totalCount > 0) {
+    const uploadPart = `已上传 ${batch.uploadedCount}${batch.unmatchedCount > 0 ? `/未匹配 ${batch.unmatchedCount}` : ''}`
+    return `本批「${batch.archiveName}」IPMS 已落库 ${batch.totalCount} 条（${uploadPart} · 待审核 ${batch.approveCount} · 已归档 ${batch.archivedCount}）`
+  }
+  return `未在 IPMS 查到本批「${batch.archiveName}」的入库记录（0 条），若包内为纯 PDF 请改选「OCR 智能解析」后重试`
+}
+
+export function formatTclIpmsDocBadge(doc: TclIpmsBatchDocItem): { label: string; tone: 'green' | 'amber' | 'rose' } {
+  if (doc.stage === 'ARCHIVED') {
+    return { label: 'IPMS 已归档', tone: 'green' }
+  }
+  if (doc.stage === 'APPROVE') {
+    return (doc.approveStatus || '').toUpperCase() === 'BACKED'
+      ? { label: 'IPMS 已退回', tone: 'rose' }
+      : { label: 'IPMS 待审核', tone: 'amber' }
+  }
+  if ((doc.matchStatus || '').toUpperCase() === 'UN_MATCHED' || Boolean(doc.errorMsg)) {
+    return { label: 'IPMS 未匹配', tone: 'rose' }
+  }
+  if (doc.isRepeated) {
+    return { label: 'IPMS 重复', tone: 'amber' }
+  }
+  return { label: 'IPMS 已入库', tone: 'green' }
 }

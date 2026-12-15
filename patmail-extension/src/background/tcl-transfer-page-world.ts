@@ -7,6 +7,8 @@ import {
   type TclCheckIpmsSessionReply,
   type TclEasyTemplateOption,
   type TclExecutionStep,
+  type TclIpmsBatchDocItem,
+  type TclIpmsBatchVerification,
   type TclIpmsTabInfo,
   type TclListIpmsTabsReply,
   type TclListTemplatesReply,
@@ -584,18 +586,68 @@ export async function runTclIpmsCheckSessionPageWorld(tabId: number): Promise<Tc
 }
 
 /**
- * Injected into TCL IPMS tab MAIN world: read-only archive parse status check.
- * Uses verified live endpoint GET /innoe-webapi/archive/patent_archive/upload-result.
+ * Injected into TCL IPMS tab MAIN world: read-only archive parse & document status check.
+ * Combines GET /innoe-webapi/archive/patent_archive/upload-result with
+ * POST /innoe-webapi/archive/patent_archive/documents (global counts + optional file_name batch filter).
  * Must stay completely self-contained.
  */
-export async function runTclIpmsVerifyArchivePageWorld(): Promise<TclVerifyIpmsArchiveReply> {
+export async function runTclIpmsVerifyArchivePageWorld(
+  archiveName = '',
+  waitForIdle = false
+): Promise<TclVerifyIpmsArchiveReply> {
   const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
   try {
     const auth = localStorage.getItem('authorization') || ''
-    const companySid = localStorage.getItem('company_id') || ''
+    const urlCompanySid = typeof location !== 'undefined' && location.search
+      ? new URLSearchParams(location.search).get('X-Consumer-Sub-Company-Sid') || ''
+      : ''
+    const companySid = urlCompanySid || localStorage.getItem('company_id') || ''
     if (!auth) return { ok: false, error: '未检测到 TCL IPMS 登录态，请先登录。' }
-    let lastErr = '查询 IPMS 归档进度失败。'
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const baseHeaders: Record<string, string> = {
+      Authorization: auth,
+      ...(companySid ? { 'X-Consumer-Sub-Company-Sid': companySid } : {}),
+    }
+
+    const fetchDocuments = async (
+      pageCode: 'UPLOAD' | 'APPROVE' | 'ARCHIVED',
+      rows: number,
+      filterFileName = ''
+    ) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 12_000)
+      try {
+        const body: Record<string, unknown> = {
+          page_code: pageCode,
+          iql: '',
+          fl: 'sid,file_name,parse_file_name,match_sn,match_status,archive_status,approve_status,created_at,is_repeated,archive_error_msg',
+          start: 0,
+          rows,
+        }
+        if (filterFileName) body.file_name = filterFileName
+        const resp = await fetch('/innoe-webapi/archive/patent_archive/documents', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json;charset=UTF-8',
+            ...baseHeaders,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        })
+        if (!resp.ok) return null
+        const json = (await resp.json()) as Record<string, unknown>
+        if (typeof json.error_code === 'number' && json.error_code !== 0) return null
+        return json.data && typeof json.data === 'object' ? (json.data as Record<string, unknown>) : null
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const readStatusOnce = async (): Promise<
+      { ok: true; status: string; resultCount: number } | { ok: false; error: string; retryable: boolean }
+    > => {
       const controller = new AbortController()
       let timedOut = false
       const timer = setTimeout(() => {
@@ -606,46 +658,152 @@ export async function runTclIpmsVerifyArchivePageWorld(): Promise<TclVerifyIpmsA
         const resp = await fetch('/innoe-webapi/archive/patent_archive/upload-result', {
           method: 'GET',
           credentials: 'include',
-          headers: {
-            Authorization: auth,
-            ...(companySid ? { 'X-Consumer-Sub-Company-Sid': companySid } : {}),
-          },
+          headers: baseHeaders,
           signal: controller.signal,
         })
         if (resp.status === 401 || resp.status === 403) {
-          return { ok: false, error: 'TCL IPMS 登录态已过期或无权限，请重新登录。' }
+          return { ok: false, error: 'TCL IPMS 登录态已过期或无权限，请重新登录。', retryable: false }
         }
         if (!resp.ok) {
-          lastErr = `upload-result HTTP ${resp.status}`
-          if ((resp.status === 408 || resp.status === 429 || resp.status >= 500) && attempt < 3) {
-            await waitMs(250 * attempt)
-            continue
+          return {
+            ok: false,
+            error: `upload-result HTTP ${resp.status}`,
+            retryable: resp.status === 408 || resp.status === 429 || resp.status >= 500,
           }
-          return { ok: false, error: lastErr }
         }
         const json = (await resp.json()) as Record<string, unknown>
         const errCode = typeof json.error_code === 'number' ? json.error_code : 0
         if (errCode !== 0) {
-          return { ok: false, error: typeof json.error_message === 'string' && json.error_message ? json.error_message : `错误码 ${errCode}` }
+          const msg = typeof json.error_message === 'string' && json.error_message ? json.error_message : `错误码 ${errCode}`
+          return { ok: false, error: msg, retryable: false }
         }
         const data = json.data && typeof json.data === 'object' ? (json.data as Record<string, unknown>) : {}
-        const status = typeof data.status === 'string' && data.status.trim() ? data.status.trim().toUpperCase() : 'UNKNOWN'
-        const resultCount = Array.isArray(data.result) ? data.result.length : 0
-        return {
-          ok: true,
-          archive: { status, resultCount, checkedAt: new Date().toISOString() },
-        }
+        const nextStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim().toUpperCase() : 'UNKNOWN'
+        const nextCount = Array.isArray(data.result) ? data.result.length : 0
+        return { ok: true, status: nextStatus, resultCount: nextCount }
       } catch (err) {
-        lastErr = timedOut ? '查询 IPMS 归档进度超时。' : err instanceof Error ? err.message : String(err)
-        if (attempt < 3) {
-          await waitMs(250 * attempt)
-          continue
+        return {
+          ok: false,
+          error: timedOut ? '查询 IPMS 归档进度超时。' : err instanceof Error ? err.message : String(err),
+          retryable: true,
         }
       } finally {
         clearTimeout(timer)
       }
     }
-    return { ok: false, error: lastErr }
+
+    let status = 'UNKNOWN'
+    let resultCount = 0
+    let lastErr = '查询 IPMS 归档进度失败。'
+    let statusOk = false
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const res = await readStatusOnce()
+      if (res.ok) {
+        status = res.status
+        resultCount = res.resultCount
+        statusOk = true
+        break
+      }
+      lastErr = res.error
+      if (!res.retryable || attempt >= 3) return { ok: false, error: lastErr }
+      await waitMs(250 * attempt)
+    }
+    if (!statusOk) return { ok: false, error: lastErr }
+
+    if (waitForIdle && (status === 'RUNNING' || status === 'INIT')) {
+      for (let poll = 0; poll < 5; poll += 1) {
+        await waitMs(1500)
+        const next = await readStatusOnce()
+        if (!next.ok) continue
+        status = next.status
+        resultCount = Math.max(resultCount, next.resultCount)
+        if (status !== 'RUNNING' && status !== 'INIT') break
+      }
+    }
+
+    const cleanArchive = typeof archiveName === 'string' ? archiveName.trim() : ''
+    const [uploadData, approveData, archivedData, bUpload, bApprove, bArchived] = await Promise.all([
+      fetchDocuments('UPLOAD', 1),
+      fetchDocuments('APPROVE', 1),
+      fetchDocuments('ARCHIVED', 1),
+      cleanArchive ? fetchDocuments('UPLOAD', 100, cleanArchive) : Promise.resolve(null),
+      cleanArchive ? fetchDocuments('APPROVE', 100, cleanArchive) : Promise.resolve(null),
+      cleanArchive ? fetchDocuments('ARCHIVED', 100, cleanArchive) : Promise.resolve(null),
+    ])
+
+    const numOrUndef = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+    const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+    const mapDocs = (data: Record<string, unknown> | null, stage: 'UPLOAD' | 'APPROVE' | 'ARCHIVED'): TclIpmsBatchDocItem[] => {
+      const recs: Array<Record<string, unknown>> = Array.isArray(data?.record)
+        ? data.record.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object' && !Array.isArray(r))
+        : []
+      return recs.map(r => ({
+        sid: str(r?.sid) || undefined,
+        fileName: str(r?.file_name),
+        parseFileName: str(r?.parse_file_name),
+        matchSn: str(r?.match_sn),
+        matchStatus: str(r?.match_status),
+        archiveStatus: str(r?.archive_status),
+        approveStatus: str(r?.approve_status),
+        errorMsg: str(r?.archive_error_msg) || undefined,
+        isRepeated: r?.is_repeated === true,
+        stage,
+      }))
+    }
+
+    const checkedAt = new Date().toISOString()
+    let batch: TclIpmsBatchVerification | undefined
+    let matchedArchiveCount: number | undefined
+    if (cleanArchive) {
+      const upItems = mapDocs(bUpload, 'UPLOAD')
+      const appItems = mapDocs(bApprove, 'APPROVE')
+      const archItems = mapDocs(bArchived, 'ARCHIVED')
+      const uploadedCount = numOrUndef(bUpload?.total) ?? upItems.length
+      const unmatchedCount = numOrUndef(bUpload?.un_match_count) ?? 0
+      const repeatedCount = numOrUndef(bUpload?.repeated_count) ?? 0
+      const approveCount = numOrUndef(bApprove?.total) ?? appItems.length
+      const archivedCount = numOrUndef(bArchived?.total) ?? archItems.length
+      const totalCount = uploadedCount + approveCount + archivedCount
+      batch = {
+        archiveName: cleanArchive,
+        parserStatus: status,
+        uploadedCount,
+        unmatchedCount,
+        repeatedCount,
+        approveCount,
+        archivedCount,
+        totalCount,
+        items: [...upItems, ...appItems, ...archItems],
+        checkedAt,
+      }
+      matchedArchiveCount = totalCount
+    }
+
+    const uploadedTotal = numOrUndef(uploadData?.total)
+    const unmatchedCount = numOrUndef(uploadData?.un_match_count)
+    const repeatedCount = numOrUndef(uploadData?.repeated_count)
+    const approveTotal = numOrUndef(approveData?.total)
+    const pendingApproveCount = numOrUndef(approveData?.pending_count)
+    const backedApproveCount = numOrUndef(approveData?.backed_count)
+    const archivedTotal = numOrUndef(archivedData?.total)
+
+    return {
+      ok: true,
+      archive: {
+        status,
+        resultCount: Math.max(resultCount, uploadedTotal ?? 0),
+        checkedAt,
+        uploadedTotal,
+        unmatchedCount,
+        repeatedCount,
+        approveTotal,
+        pendingApproveCount,
+        backedApproveCount,
+        archivedTotal,
+        matchedArchiveCount,
+        batch,
+      },
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '查询 IPMS 归档进度失败。' }
   }
@@ -963,7 +1121,10 @@ export async function runTclIpmsConfirmUploadPageWorld(
   })
 
   const auth = localStorage.getItem('authorization') || ''
-  const companySid = localStorage.getItem('company_id') || ''
+  const urlCompanySid = typeof location !== 'undefined' && location.search
+    ? new URLSearchParams(location.search).get('X-Consumer-Sub-Company-Sid') || ''
+    : ''
+  const companySid = urlCompanySid || localStorage.getItem('company_id') || ''
   if (!auth) {
     return fail('TCL IPMS 未登录或登录态已失效，请重新登录后重试。', 'failed', false)
   }
@@ -973,7 +1134,7 @@ export async function runTclIpmsConfirmUploadPageWorld(
     ...(companySid ? { 'X-Consumer-Sub-Company-Sid': companySid } : {}),
   }
 
-  const readUploadSnapshot = async (timeoutMs: number): Promise<{ status: string; resultCount: number } | null> => {
+  const readUploadSnapshot = async (timeoutMs: number): Promise<{ status: string; resultCount: number; unmatchedCount?: number } | null> => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
@@ -991,8 +1152,34 @@ export async function runTclIpmsConfirmUploadPageWorld(
       if (json.error_code !== 0) return null
       const data = json.data && typeof json.data === 'object' ? (json.data as Record<string, unknown>) : {}
       const status = typeof data.status === 'string' ? data.status.trim().toUpperCase() : ''
-      const resultCount = Array.isArray(data.result) ? data.result.length : 0
-      return { status, resultCount }
+      const uploadResultLen = Array.isArray(data.result) ? data.result.length : 0
+
+      let uploadTotal = 0
+      let unmatchedCount: number | undefined
+      try {
+        const docsResp = await fetch('/innoe-webapi/archive/patent_archive/documents', {
+          method: 'POST',
+          credentials: 'include',
+          headers: apiHeaders,
+          body: JSON.stringify({
+            page_code: 'UPLOAD',
+            iql: '',
+            fl: 'sid',
+            start: 0,
+            rows: 1,
+          }),
+          signal: controller.signal,
+        })
+        if (docsResp.ok) {
+          const docsJson = (await docsResp.json()) as Record<string, unknown>
+          const d = docsJson.data && typeof docsJson.data === 'object' ? (docsJson.data as Record<string, unknown>) : {}
+          if (typeof d.total === 'number' && Number.isFinite(d.total)) uploadTotal = d.total
+          if (typeof d.un_match_count === 'number' && Number.isFinite(d.un_match_count)) unmatchedCount = d.un_match_count
+        }
+      } catch {
+        // best-effort docs readback
+      }
+      return { status, resultCount: Math.max(uploadResultLen, uploadTotal), unmatchedCount }
     } catch {
       return null
     } finally {
@@ -1090,6 +1277,14 @@ export async function runTclIpmsConfirmUploadPageWorld(
       return fail(msg, 'pending_verification', true)
     }
     steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: true, detail: `解析方式：${parseType}` })
+    const postCheck = await readUploadSnapshot(5_000)
+    if (postCheck) {
+      steps.push({
+        name: '回传状态核验(IPMS)',
+        ok: true,
+        detail: `解析状态：${postCheck.status || 'UNKNOWN'} · 已上传 ${postCheck.resultCount}${typeof postCheck.unmatchedCount === 'number' ? ` · 未匹配 ${postCheck.unmatchedCount}` : ''}`,
+      })
+    }
     return {
       ok: true,
       receipt: {
@@ -1328,7 +1523,10 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
         target: { tabId, frameIds: [0] },
         world: 'MAIN',
         func: runTclIpmsVerifyArchivePageWorld,
-        args: [],
+        args: [
+          typeof message.archiveName === 'string' ? message.archiveName.trim() : '',
+          Boolean(message.waitForIdle),
+        ],
       })
       return res[0]?.result ?? { ok: false, error: 'TCL IPMS 未返回归档进度。' }
     }

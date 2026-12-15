@@ -69,6 +69,7 @@ it('separates implementation explanations from usage and includes external platf
     '引用法条自动备注',
     '招商官文转文',
     'PCT官文下载上传',
+    'TCL官文上传IPMS',
   ])
   const usage = leaves(DOC_GROUPS.find(group => group.name === '使用文档')!.entries)
   expect(usage.some(entry => entry.title.includes('下载去重算法'))).toBe(false)

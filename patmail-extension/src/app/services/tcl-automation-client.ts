@@ -45,8 +45,12 @@ export function checkTclIpmsSession(tabId?: number): Promise<TclCheckIpmsSession
   return sendTclCommand({ channel: TCL_AUTOMATION_CHANNEL, action: 'checkIpmsSession', tabId })
 }
 
-export function verifyTclIpmsArchive(tabId?: number): Promise<TclVerifyIpmsArchiveReply> {
-  return sendTclCommand({ channel: TCL_AUTOMATION_CHANNEL, action: 'verifyIpmsArchive', tabId })
+export function verifyTclIpmsArchive(
+  tabId?: number,
+  archiveName?: string,
+  waitForIdle?: boolean
+): Promise<TclVerifyIpmsArchiveReply> {
+  return sendTclCommand({ channel: TCL_AUTOMATION_CHANNEL, action: 'verifyIpmsArchive', tabId, archiveName, waitForIdle })
 }
 
 export function openTclIpmsTab(view: 'upload' | 'loop' = 'upload'): Promise<TclOpenIpmsTabReply> {
