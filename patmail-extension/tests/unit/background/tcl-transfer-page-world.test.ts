@@ -15,6 +15,7 @@ import type { EasyConnectionContext } from '../../../src/shared/connection'
 import { TCL_AUTOMATION_CHANNEL } from '../../../src/shared/tcl-transfer-channel'
 import {
   classifyTclUploadRecovery,
+  extractTclPreSignFiles,
   isTclBusyOrTransient,
   isTclZipMagic,
   validateTclDownloadInputs,
@@ -189,6 +190,8 @@ describe('tcl-transfer-page-world', () => {
         return new Response('', { status: 200 })
       }
       if (url.includes('uploadPreSign')) {
+        expect(url).toContain('/innoe-webapi/archive/patent_archive/do/uploadPreSign')
+        expect(url).not.toContain('/innoe-webapi/upload/patent_archive/do/uploadPreSign')
         const bodyText = typeof init?.body === 'string' ? init.body : '{}'
         const body = JSON.parse(bodyText) as { data: { naming_rule: string; archive_type: string } }
         expect(body.data.naming_rule).toBe('cpc')
@@ -551,5 +554,197 @@ describe('tcl-transfer-page-world', () => {
     expect(classifyTclUploadRecovery({ status: 'MATCHED', resultCount: 1 }, { status: 'MATCHED', resultCount: 2 }).recovered).toBe(true)
     expect(classifyTclUploadRecovery(null, { status: 'RUNNING', resultCount: 0 }).recovered).toBe(true)
     expect(classifyTclUploadRecovery({ status: 'MATCHED', resultCount: 1 }, { status: 'MATCHED', resultCount: 1 }).recovered).toBe(false)
+    expect(
+      extractTclPreSignFiles({
+        error_code: 0,
+        error_message: 'SUCCESS',
+        data: { record: { model: 'patent_archive', pre_sign_files: [{ file_name: 'a.zip', pre_url: 'https://x/y' }] } },
+      })
+    ).toEqual([{ file_name: 'a.zip', pre_url: 'https://x/y' }])
+  })
+
+  it('parses live batchPreSign data.record.pre_sign_files schema and never shows SUCCESS as error', async () => {
+    Object.defineProperty(globalThis, 'localStorage', { value: mockLocalStorage, configurable: true })
+    mockLocalStorage.setItem('authorization', 'Bearer fake-test')
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = urlText(input)
+      if (url.includes('batchPreSign')) {
+        return Response.json({
+          error_code: 0,
+          error_message: 'SUCCESS',
+          data: {
+            record: {
+              model: 'patent_archive',
+              pre_sign_files: [{ file_name: 'live.zip', uri: 's3://inno/live.zip', pre_url: 'https://s3.local/live-put' }],
+            },
+          },
+        })
+      }
+      if (url.startsWith('https://s3.local/live-put')) return new Response('', { status: 200 })
+      return Response.json({})
+    })
+    runTclIpmsStageChunkPageWorld('stg-live', 0, btoa('PK\x03\x04'), 1)
+    const okPrep = await runTclIpmsPrepareUploadPageWorld('stg-live', 'live.zip')
+    expect(okPrep).toMatchObject({ ok: true, remoteFileName: 'live.zip', uri: 's3://inno/live.zip' })
+
+    // Missing pre_url with error_message: "SUCCESS" must produce a diagnostic message, not "SUCCESS"
+    globalThis.fetch = vi.fn(async () => Response.json({ error_code: 0, error_message: 'SUCCESS', data: { record: { pre_sign_files: [] } } }))
+    runTclIpmsStageChunkPageWorld('stg-empty', 0, btoa('PK\x03\x04'), 1)
+    const badPrep = await runTclIpmsPrepareUploadPageWorld('stg-empty', 'empty.zip')
+    expect(badPrep.ok).toBe(false)
+    if (!badPrep.ok) {
+      expect(badPrep.error).not.toBe('SUCCESS')
+      expect(badPrep.error).toContain('pre_url')
+    }
+  })
+
+  it('resumes EASY pack directly from resumeFileGuid and falls back cleanly on cache miss', async () => {
+    const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 8, 7])
+    let downLoadCalls = 0
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = urlText(input)
+      if (url.includes('FileHandler.ashx?guid=cached-guid')) {
+        return new Response(zipBytes, { status: 200 })
+      }
+      if (url.includes('FileHandler.ashx?guid=expired-guid')) {
+        return new Response('Not Found', { status: 404 })
+      }
+      if (url.includes('FileHandler.ashx?guid=fresh-guid')) {
+        return new Response(zipBytes, { status: 200 })
+      }
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'DownLoad') {
+        downLoadCalls += 1
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, file_guid: 'fresh-guid' })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    const hit = await runTclEasyPackZipPageWorld([{ fileId: FILE_1, fileNo: 'F1', fileName: 'orig.pdf' }], '', null, 'cached-guid')
+    expect(hit.ok).toBe(true)
+    expect(downLoadCalls).toBe(0)
+    if (hit.ok) {
+      expect(hit.fileGuid).toBe('cached-guid')
+      expect(hit.steps.some(s => s.name.includes('复用 EASY 打包缓存'))).toBe(true)
+    }
+
+    const miss = await runTclEasyPackZipPageWorld([{ fileId: FILE_1, fileNo: 'F1', fileName: 'orig.pdf' }], '', null, 'expired-guid')
+    expect(miss.ok).toBe(true)
+    expect(downLoadCalls).toBe(1)
+    if (miss.ok) {
+      expect(miss.fileGuid).toBe('fresh-guid')
+      expect(miss.steps.some(s => s.name.includes('缓存已失效'))).toBe(true)
+    }
+  })
+
+  it('reuses in-memory S3 cache on retry without re-packing or leaking preUrl', async () => {
+    let packCalls = 0
+    let prepareCalls = 0
+    let confirmCalls = 0
+    const executeScript = vi.fn(async (injection: { func: unknown }) => {
+      if (injection.func === runTclEasyPackZipPageWorld) {
+        packCalls += 1
+        return [{
+          result: {
+            ok: true,
+            fileGuid: 'g-s3',
+            byteLength: 8,
+            chunksBase64: [btoa('PK\x03\x04')],
+            resolvedCount: 1,
+            notice: '',
+            steps: [{ name: 'EASY 打包官文(DownLoad)', ok: true }],
+          },
+        }]
+      }
+      if (injection.func === runTclIpmsStageChunkPageWorld) return [{ result: { ok: true } }]
+      if (injection.func === runTclIpmsPrepareUploadPageWorld) {
+        prepareCalls += 1
+        return [{
+          result: {
+            ok: true,
+            preUrl: 'https://s3.local/secret?token=should-never-leak',
+            uri: 's3://b/a.zip',
+            remoteFileName: 'a.zip',
+            totalBytes: 8,
+            steps: [{ name: '获取上传签名(batchPreSign)', ok: true }, { name: '上传 ZIP 文件流', ok: true }],
+          },
+        }]
+      }
+      if (injection.func === runTclIpmsConfirmUploadPageWorld) {
+        confirmCalls += 1
+        if (confirmCalls === 1) {
+          return [{
+            result: {
+              ok: false,
+              error: 'TCL IPMS 未登录或登录态已失效，请重新登录后重试。',
+              receipt: {
+                batchKey: 'b-s3',
+                fileIds: [FILE_1],
+                archiveName: 'a.zip',
+                byteLength: 8,
+                fileGuid: 'g-s3',
+                parseType: 'cpc',
+                status: 'failed',
+                steps: [{ name: '校验 IPMS 登录态', ok: false }],
+                finishedAt: new Date().toISOString(),
+                error: 'TCL IPMS 未登录或登录态已失效，请重新登录后重试。',
+                writeStarted: false,
+                retryable: true,
+              },
+            },
+          }]
+        }
+        return [{
+          result: {
+            ok: true,
+            receipt: {
+              batchKey: 'b-s3',
+              fileIds: [FILE_1],
+              archiveName: 'a.zip',
+              byteLength: 8,
+              fileGuid: 'g-s3',
+              parseType: 'cpc',
+              status: 'uploaded',
+              steps: [{ name: '提交归档解析(archive/uploadPreSign)', ok: true }],
+              finishedAt: new Date().toISOString(),
+              writeStarted: true,
+            },
+          },
+        }]
+      }
+      return [{ result: { ok: true } }]
+    })
+
+    const handler = createTclAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [{ id: 99, url: 'https://ipms.tcl.com/innoe-web/archiving/patent_archive/upload' } as chrome.tabs.Tab],
+      createTab: async () => ({ id: 99 } as chrome.tabs.Tab),
+      executeScript,
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const req = {
+      channel: TCL_AUTOMATION_CHANNEL,
+      action: 'transferFromEasy',
+      batchKey: 'b-s3',
+      items: [{ fileId: FILE_1, fileNo: 'F1', fileName: 'f.pdf' }],
+      tempId: TPL_ID,
+      archiveName: 'a.zip',
+      parseType: 'cpc',
+    }
+
+    const first = await handler(req, sender)
+    expect(first).toMatchObject({ ok: false, receipt: { status: 'failed', writeStarted: false, resumeStage: 's3_uploaded' } })
+    expect(JSON.stringify(first)).not.toContain('should-never-leak')
+
+    const second = await handler(req, sender)
+    expect(second).toMatchObject({ ok: true, receipt: { status: 'uploaded', resumedFrom: 's3_uploaded' } })
+    expect(packCalls).toBe(1)
+    expect(prepareCalls).toBe(1)
+    expect(confirmCalls).toBe(2)
+    expect(JSON.stringify(second)).not.toContain('should-never-leak')
   })
 })

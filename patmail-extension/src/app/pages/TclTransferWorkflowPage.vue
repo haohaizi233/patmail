@@ -567,7 +567,7 @@ function toggleRow(fileId: string): void {
   scheduleDeskPersist()
 }
 
-async function runTransferToIpms(): Promise<void> {
+async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void> {
   if (running.value || uploading.value) return
   errorMessage.value = ''
   statusMessage.value = ''
@@ -586,7 +586,13 @@ async function runTransferToIpms(): Promise<void> {
       return
     }
   }
-  const targets = selectableRows.value
+  const resumeIdSet = resumeReceipt ? new Set(resumeReceipt.fileIds) : null
+  const targets = resumeIdSet
+    ? rawFiles.value.filter(r => {
+        const st = receiptsByFileId.value[r.fileId]?.status
+        return resumeIdSet.has(r.fileId) && st !== 'uploaded' && st !== 'pending_verification'
+      })
+    : selectableRows.value
   if (!targets.length) {
     errorMessage.value = '请先勾选待上传的 CPC 官文。'
     return
@@ -595,17 +601,40 @@ async function runTransferToIpms(): Promise<void> {
     templateId.value === TCL_IPMS_DOWNLOAD_NAME_TEMPLATE_ID
       ? TCL_IPMS_DOWNLOAD_NAME_TEMPLATE.name
       : templateList.value.find(t => t.id === templateId.value)?.tempName || '原文件名'
-  const archiveName = buildTclArchiveName(tplName)
+
+  let resumeFileGuid = resumeReceipt?.fileGuid || ''
+  let batchKey = resumeReceipt?.batchKey || targets.map(r => r.fileId).sort().join(',').slice(0, 120)
+  let archiveName = resumeReceipt?.archiveName || buildTclArchiveName(tplName)
+  if (!resumeReceipt) {
+    const sharedGuids = new Set(
+      targets
+        .map(r => receiptsByFileId.value[r.fileId])
+        .filter((rc): rc is TclUploadReceipt => Boolean(rc && rc.status === 'failed' && rc.retryable !== false && rc.fileGuid))
+        .map(rc => rc.fileGuid!)
+    )
+    if (sharedGuids.size === 1) {
+      const firstReceipt = receiptsByFileId.value[targets[0].fileId]
+      if (firstReceipt && firstReceipt.fileIds.length === targets.length) {
+        resumeFileGuid = [...sharedGuids][0]
+        batchKey = firstReceipt.batchKey
+        if (firstReceipt.archiveName) archiveName = firstReceipt.archiveName
+      }
+    }
+  }
+
   const confirmed = await confirmDialog({
-    title: `确认打包并直传 ${targets.length} 份官文到 TCL IPMS？`,
-    message: `来源系统：${easyConnectedLabel.value}\n命名模板：${tplName}\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将纯接口内存打包并通过 preSign 三步直传，不落地多余临时文件。`,
-    confirmLabel: '开始打包并直传',
+    title: resumeFileGuid
+      ? `确认从断点续传 ${targets.length} 份官文到 TCL IPMS？`
+      : `确认打包并直传 ${targets.length} 份官文到 TCL IPMS？`,
+    message: resumeFileGuid
+      ? `来源系统：${easyConnectedLabel.value}\n断点缓存：guid ${resumeFileGuid.slice(0, 8)}...\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将跳过重命名与重新打包，直接从已保存的 EASY 打包缓存续传至 IPMS（若缓存已过期将自动回退重新打包）。`
+      : `来源系统：${easyConnectedLabel.value}\n命名模板：${tplName}\n目标解析：${parseType.value}\n压缩包名：${archiveName}\n将纯接口内存打包并通过 preSign 三步直传，不落地多余临时文件。`,
+    confirmLabel: resumeFileGuid ? '开始断点续传' : '开始打包并直传',
   })
   if (!confirmed) return
 
   uploading.value = true
   try {
-    const batchKey = targets.map(r => r.fileId).sort().join(',').slice(0, 120)
     const res = await transferTclFromEasy({
       batchKey,
       items: targets.map(r => ({ fileId: r.fileId, fileNo: r.fileNo, fileName: r.fileName })),
@@ -613,6 +642,7 @@ async function runTransferToIpms(): Promise<void> {
       archiveName,
       parseType: parseType.value,
       ipmsTabId: ipmsSession.value?.tabId,
+      resumeFileGuid: resumeFileGuid || undefined,
     })
     if (res.receipt) {
       const nextReceipts = { ...receiptsByFileId.value }
@@ -823,7 +853,7 @@ function receiptLabel(r?: TclUploadReceipt): string {
             type="button"
             class="tcl-btn tcl-btn-primary tcl-btn-sm"
             :disabled="uploading || running || selectableRows.length === 0"
-            @click="runTransferToIpms"
+            @click="() => runTransferToIpms()"
           >
             {{ uploading ? '正在打包上传...' : `一键打包并直传 IPMS (${selectableRows.length})` }}
           </button>
@@ -936,6 +966,12 @@ function receiptLabel(r?: TclUploadReceipt): string {
           </div>
         </div>
         <p v-if="detailReceipt.error" class="tcl-msg tcl-msg-err">{{ detailReceipt.error }}</p>
+        <p
+          v-if="detailReceipt.status === 'failed' && detailReceipt.retryable !== false && detailReceipt.fileGuid"
+          class="tcl-msg tcl-msg-info"
+        >
+          已保存 EASY 打包断点（guid {{ detailReceipt.fileGuid.slice(0, 8) }}...），点击「断点续传」将跳过重命名与重新打包，直接续传至 IPMS。
+        </p>
         <p v-if="detailReceipt.notice" class="tcl-msg tcl-msg-info">{{ detailReceipt.notice }}</p>
         <ul v-if="detailReceipt.steps.length" class="tcl-step-list">
           <li v-for="(s, idx) in detailReceipt.steps" :key="`${idx}-${s.name}`" class="tcl-step-item">
@@ -949,9 +985,9 @@ function receiptLabel(r?: TclUploadReceipt): string {
             v-if="detailReceipt.status === 'failed' && detailReceipt.retryable !== false && detailReceipt.fileIds.length > 0 && !uploading"
             type="button"
             class="tcl-btn tcl-btn-primary tcl-btn-sm"
-            @click="() => { detailReceipt = null; void runTransferToIpms() }"
+            @click="() => { const rc = detailReceipt; detailReceipt = null; if (rc) void runTransferToIpms(rc) }"
           >
-            重新打包并上传
+            {{ detailReceipt.fileGuid || detailReceipt.resumeStage ? '断点续传' : '重新打包并上传' }}
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" :disabled="verifyingArchive" @click="verifyArchiveStatus">
             {{ verifyingArchive ? '核验中...' : '核验 IPMS 解析状态' }}

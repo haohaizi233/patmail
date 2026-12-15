@@ -174,7 +174,8 @@ export interface TclEasyPackZipResult {
 export async function runTclEasyPackZipPageWorld(
   items: TclTransferFileItem[],
   tempId: string,
-  overrideRecipe: { newFilename: string; fileNameType: string } | null = null
+  overrideRecipe: { newFilename: string; fileNameType: string } | null = null,
+  resumeFileGuid: string | null = null
 ): Promise<TclEasyPackZipResult | { ok: false; error: string; steps: TclExecutionStep[] }> {
   const DEFAULT_TIMEOUT_MS = 60_000
   const PACK_TIMEOUT_MS = 180_000
@@ -272,7 +273,88 @@ export async function runTclEasyPackZipPageWorld(
     return btoa(binary)
   }
 
+  const fetchZipBytes = async (guid: string, maxAttempts: number): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; error: string }> => {
+    let lastZipErr = '拉取 EASY 打包 ZIP 失败。'
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const dlController = new AbortController()
+      let timedOut = false
+      const dlTimer = setTimeout(() => {
+        timedOut = true
+        dlController.abort()
+      }, PACK_TIMEOUT_MS)
+      try {
+        const zipResp = await fetch(`/AjaxServers/FileHandler.ashx?guid=${encodeURIComponent(guid)}`, {
+          method: 'GET',
+          credentials: 'include',
+          signal: dlController.signal,
+        })
+        if (!zipResp.ok) {
+          lastZipErr = `拉取 EASY 打包 ZIP 失败（HTTP ${zipResp.status}）。`
+          if ((zipResp.status === 408 || zipResp.status === 429 || zipResp.status >= 500) && attempt < maxAttempts) {
+            await waitMs(DL_RETRY_DELAYS[Math.min(attempt - 1, DL_RETRY_DELAYS.length - 1)])
+            continue
+          }
+          return { ok: false, error: lastZipErr }
+        }
+        const buf = new Uint8Array(await zipResp.arrayBuffer())
+        if (buf.byteLength === 0) {
+          return { ok: false, error: 'EASY 返回的 ZIP 压缩包为空。' }
+        }
+        const isZipMagic = buf.byteLength >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)
+        if (!isZipMagic) {
+          return { ok: false, error: 'EASY 返回的不是有效 ZIP 文件（可能登录态已失效），已拦截上传。' }
+        }
+        return { ok: true, bytes: buf }
+      } catch (err) {
+        lastZipErr = timedOut ? '拉取 EASY 打包 ZIP 超时。' : err instanceof Error ? err.message : String(err)
+        if (attempt < maxAttempts) {
+          await waitMs(DL_RETRY_DELAYS[Math.min(attempt - 1, DL_RETRY_DELAYS.length - 1)])
+          continue
+        }
+        return { ok: false, error: lastZipErr }
+      } finally {
+        clearTimeout(dlTimer)
+      }
+    }
+    return { ok: false, error: lastZipErr }
+  }
+
   try {
+    const cleanResumeGuid = typeof resumeFileGuid === 'string' ? resumeFileGuid.trim() : ''
+    if (cleanResumeGuid) {
+      const resumed = await fetchZipBytes(cleanResumeGuid, 2)
+      if (resumed.ok) {
+        const chunksBase64: string[] = []
+        for (let off = 0; off < resumed.bytes.byteLength; off += CHUNK_BYTES) {
+          chunksBase64.push(toBase64(resumed.bytes.subarray(off, Math.min(off + CHUNK_BYTES, resumed.bytes.byteLength))))
+        }
+        steps.push({
+          name: '断点续传：复用 EASY 打包缓存',
+          ok: true,
+          detail: `跳过命名与重新打包 · guid ${cleanResumeGuid.slice(0, 8)}...`,
+        })
+        steps.push({
+          name: '拉取 ZIP 文件流(FileHandler)',
+          ok: true,
+          detail: `${Math.round(resumed.bytes.byteLength / 1024)} KB`,
+        })
+        return {
+          ok: true,
+          fileGuid: cleanResumeGuid,
+          byteLength: resumed.bytes.byteLength,
+          chunksBase64,
+          resolvedCount: 0,
+          notice: '',
+          steps,
+        }
+      }
+      steps.push({
+        name: '断点续传：EASY 缓存已失效',
+        ok: true,
+        detail: '自动回退重新命名并打包',
+      })
+    }
+
     let names = items.map(it => it.fileName.replace(/;/g, ' ').trim())
     let resolvedCount = 0
     const cleanTempId = tempId.trim()
@@ -407,60 +489,12 @@ export async function runTclEasyPackZipPageWorld(
       detail: `${items.length} 份 · guid ${fileGuid.slice(0, 8)}...${notice ? ` · ${notice}` : ''}`,
     })
 
-    let zipBytes: Uint8Array | null = null
-    let lastZipErr = '拉取 EASY 打包 ZIP 失败。'
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      const dlController = new AbortController()
-      let timedOut = false
-      const dlTimer = setTimeout(() => {
-        timedOut = true
-        dlController.abort()
-      }, PACK_TIMEOUT_MS)
-      try {
-        const zipResp = await fetch(`/AjaxServers/FileHandler.ashx?guid=${encodeURIComponent(fileGuid)}`, {
-          method: 'GET',
-          credentials: 'include',
-          signal: dlController.signal,
-        })
-        if (!zipResp.ok) {
-          lastZipErr = `拉取 EASY 打包 ZIP 失败（HTTP ${zipResp.status}）。`
-          if ((zipResp.status === 408 || zipResp.status === 429 || zipResp.status >= 500) && attempt < 4) {
-            await waitMs(DL_RETRY_DELAYS[Math.min(attempt - 1, DL_RETRY_DELAYS.length - 1)])
-            continue
-          }
-          steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: lastZipErr })
-          return { ok: false, error: lastZipErr, steps }
-        }
-        const buf = new Uint8Array(await zipResp.arrayBuffer())
-        if (buf.byteLength === 0) {
-          lastZipErr = 'EASY 返回的 ZIP 压缩包为空。'
-          steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: lastZipErr })
-          return { ok: false, error: lastZipErr, steps }
-        }
-        const isZipMagic = buf.byteLength >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)
-        if (!isZipMagic) {
-          lastZipErr = 'EASY 返回的不是有效 ZIP 文件（可能登录态已失效），已拦截上传。'
-          steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: lastZipErr })
-          return { ok: false, error: lastZipErr, steps }
-        }
-        zipBytes = buf
-        break
-      } catch (err) {
-        lastZipErr = timedOut ? '拉取 EASY 打包 ZIP 超时。' : err instanceof Error ? err.message : String(err)
-        if (attempt < 4) {
-          await waitMs(DL_RETRY_DELAYS[Math.min(attempt - 1, DL_RETRY_DELAYS.length - 1)])
-          continue
-        }
-        steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: lastZipErr })
-        return { ok: false, error: lastZipErr, steps }
-      } finally {
-        clearTimeout(dlTimer)
-      }
+    const fetchedZip = await fetchZipBytes(fileGuid, 4)
+    if (!fetchedZip.ok) {
+      steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: fetchedZip.error })
+      return { ok: false, error: fetchedZip.error, steps }
     }
-    if (!zipBytes) {
-      steps.push({ name: '拉取 ZIP 文件流(FileHandler)', ok: false, detail: lastZipErr })
-      return { ok: false, error: lastZipErr, steps }
-    }
+    const zipBytes = fetchedZip.bytes
     steps.push({
       name: '拉取 ZIP 文件流(FileHandler)',
       ok: true,
@@ -756,23 +790,35 @@ export async function runTclIpmsPrepareUploadPageWorld(
             : `batchPreSign 错误码 ${errCode}`
           return { ok: false, error: msg }
         }
-        const recordObj = (json.record && typeof json.record === 'object' ? json.record : json.data) as Record<string, unknown> | undefined
-        const files = Array.isArray(recordObj?.pre_sign_files)
-          ? recordObj.pre_sign_files
-          : Array.isArray(json.pre_sign_files)
-            ? json.pre_sign_files
-            : []
+        const dataObj = json.data && typeof json.data === 'object' && !Array.isArray(json.data)
+          ? (json.data as Record<string, unknown>)
+          : null
+        const dataRecordObj = dataObj?.record && typeof dataObj.record === 'object' && !Array.isArray(dataObj.record)
+          ? (dataObj.record as Record<string, unknown>)
+          : null
+        const rootRecordObj = json.record && typeof json.record === 'object' && !Array.isArray(json.record)
+          ? (json.record as Record<string, unknown>)
+          : null
+        // Live TCL IPMS returns `data.record.pre_sign_files`.
+        const files = Array.isArray(dataRecordObj?.pre_sign_files)
+          ? dataRecordObj.pre_sign_files
+          : Array.isArray(rootRecordObj?.pre_sign_files)
+            ? rootRecordObj.pre_sign_files
+            : Array.isArray(dataObj?.pre_sign_files)
+              ? dataObj.pre_sign_files
+              : Array.isArray(json.pre_sign_files)
+                ? json.pre_sign_files
+                : []
         const first = (files[0] && typeof files[0] === 'object' ? files[0] : null) as Record<string, unknown> | null
         const nextPreUrl = typeof first?.pre_url === 'string' ? first.pre_url : ''
         const nextUri = typeof first?.uri === 'string' ? first.uri : ''
         const nextName = typeof first?.file_name === 'string' && first.file_name.trim() ? first.file_name.trim() : fileName
         if (!nextPreUrl) {
-          return {
-            ok: false,
-            error: typeof json.error_message === 'string' && json.error_message
-              ? json.error_message
-              : 'batchPreSign 未返回 pre_url。',
-          }
+          const rawErr = typeof json.error_message === 'string' ? json.error_message.trim() : ''
+          const cleanErr = rawErr && rawErr.toUpperCase() !== 'SUCCESS'
+            ? rawErr
+            : 'batchPreSign 响应缺少 pre_url 字段（请检查 IPMS 接口结构）'
+          return { ok: false, error: cleanErr }
         }
         return { ok: true, preUrl: nextPreUrl, uri: nextUri, remoteFileName: nextName }
       } catch (err) {
@@ -982,7 +1028,9 @@ export async function runTclIpmsConfirmUploadPageWorld(
     confirmController.abort()
   }, 60_000)
   try {
-    const confirmResp = await fetch('/innoe-webapi/upload/patent_archive/do/uploadPreSign', {
+    // Verified in live IPMS JS (4054.c5f0bb21.js + 8057.ef5c13e2.js): archiveUploadPreSign
+    // posts to /innoe-webapi/archive/patent_archive/do/uploadPreSign (not /upload/...).
+    const confirmResp = await fetch('/innoe-webapi/archive/patent_archive/do/uploadPreSign', {
       method: 'POST',
       credentials: 'include',
       headers: apiHeaders,
@@ -1007,7 +1055,7 @@ export async function runTclIpmsConfirmUploadPageWorld(
       if (confirmResp.status >= 500) {
         const recovered = await probeRecovery()
         if (recovered) {
-          steps.push({ name: '提交归档解析(uploadPreSign)', ok: true, detail: recovered })
+          steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: true, detail: recovered })
           return {
             ok: true,
             receipt: {
@@ -1027,20 +1075,21 @@ export async function runTclIpmsConfirmUploadPageWorld(
           }
         }
       }
-      const msg = `uploadPreSign HTTP ${confirmResp.status}`
-      steps.push({ name: '提交归档解析(uploadPreSign)', ok: false, detail: msg })
+      const msg = `archive/do/uploadPreSign HTTP ${confirmResp.status}`
+      steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: false, detail: msg })
       return fail(msg, 'pending_verification', true)
     }
     const confirmJson = (await confirmResp.json().catch(() => ({}))) as Record<string, unknown>
     const errCode = typeof confirmJson.error_code === 'number' ? confirmJson.error_code : 0
     if (errCode !== 0) {
-      const msg = typeof confirmJson.error_message === 'string' && confirmJson.error_message
-        ? confirmJson.error_message
-        : `uploadPreSign 返回错误码 ${errCode}`
-      steps.push({ name: '提交归档解析(uploadPreSign)', ok: false, detail: msg })
+      const rawErr = typeof confirmJson.error_message === 'string' ? confirmJson.error_message.trim() : ''
+      const msg = rawErr && rawErr.toUpperCase() !== 'SUCCESS'
+        ? rawErr
+        : `archive/do/uploadPreSign 返回错误码 ${errCode}`
+      steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: false, detail: msg })
       return fail(msg, 'pending_verification', true)
     }
-    steps.push({ name: '提交归档解析(uploadPreSign)', ok: true, detail: `解析方式：${parseType}` })
+    steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: true, detail: `解析方式：${parseType}` })
     return {
       ok: true,
       receipt: {
@@ -1061,7 +1110,7 @@ export async function runTclIpmsConfirmUploadPageWorld(
   } catch (err) {
     const recovered = await probeRecovery()
     if (recovered) {
-      steps.push({ name: '提交归档解析(uploadPreSign)', ok: true, detail: recovered })
+      steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: true, detail: recovered })
       return {
         ok: true,
         receipt: {
@@ -1080,8 +1129,8 @@ export async function runTclIpmsConfirmUploadPageWorld(
         },
       }
     }
-    const msg = confirmTimedOut ? 'uploadPreSign 请求超时，请前往 IPMS 归档进度确认。' : err instanceof Error ? err.message : String(err)
-    steps.push({ name: '提交归档解析(uploadPreSign)', ok: false, detail: msg })
+    const msg = confirmTimedOut ? 'archive/do/uploadPreSign 请求超时，请前往 IPMS 归档进度确认。' : err instanceof Error ? err.message : String(err)
+    steps.push({ name: '提交归档解析(archive/uploadPreSign)', ok: false, detail: msg })
     return fail(msg, 'pending_verification', true)
   } finally {
     clearTimeout(confirmTimer)
@@ -1139,6 +1188,28 @@ export async function runTclIpmsUploadStagedZipPageWorld(
 
 export function createTclAutomationHandler(host: TclAutomationHost) {
   const wal = new TclTransferWal(host.journal)
+  const S3_RESUME_TTL_MS = 10 * 60_000
+  // In-memory only: never persist signed pre_url query tokens into WAL or receipts.
+  const s3ResumeCache = new Map<string, {
+    preUrl: string
+    uri: string
+    remoteFileName: string
+    totalBytes: number
+    fileGuid?: string
+    notice?: string
+    steps: TclExecutionStep[]
+    expiresAt: number
+  }>()
+
+  const readCachedS3 = (scope: string) => {
+    const entry = s3ResumeCache.get(scope)
+    if (!entry) return null
+    if (Date.now() > entry.expiresAt) {
+      s3ResumeCache.delete(scope)
+      return null
+    }
+    return entry
+  }
 
   const getFreshContext = async (): Promise<EasyConnectionContext> => {
     const cur = host.getConnectionContext()
@@ -1384,6 +1455,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
       }
 
       const scope = JSON.stringify(['tcl-ipms-transfer', expectedOrigin, expectedOperator, batchKey])
+      const requestedResumeGuid = typeof message.resumeFileGuid === 'string' ? message.resumeFileGuid.trim() : ''
       const canDispatch = () => {
         const latest = host.getConnectionContext()
         return (
@@ -1402,14 +1474,99 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
           'tcl-transfer-upload',
           canDispatch,
           async checkpoint => {
-            await checkpoint({ phase: 'packing', writeStarted: false, fileIds, archiveName, lastStep: 'EASY 打包官文 ZIP' })
+            const cachedS3 = readCachedS3(scope)
+            if (cachedS3) {
+              const priorSteps: TclExecutionStep[] = [
+                ...cachedS3.steps,
+                {
+                  name: '断点续传：复用已上传对象存储',
+                  ok: true,
+                  detail: `${Math.round(cachedS3.totalBytes / 1024)} KB · 跳过重复上传`,
+                },
+              ]
+              await checkpoint({
+                phase: 'uploading',
+                writeStarted: true,
+                fileIds,
+                archiveName: cachedS3.remoteFileName,
+                fileGuid: cachedS3.fileGuid,
+                byteLength: cachedS3.totalBytes,
+                lastStep: '提交归档解析(archive/uploadPreSign)',
+              })
+              const confirmRes = await host.executeScript({
+                target: { tabId: ipmsTabId, frameIds: [0] },
+                world: 'MAIN',
+                func: runTclIpmsConfirmUploadPageWorld,
+                args: [
+                  batchKey,
+                  fileIds,
+                  cachedS3.remoteFileName,
+                  cachedS3.preUrl,
+                  cachedS3.uri,
+                  cachedS3.totalBytes,
+                  parseType,
+                  cachedS3.fileGuid,
+                  cachedS3.notice,
+                  priorSteps,
+                ],
+              })
+              const uploadReply = (confirmRes[0]?.result as TclUploadReply | undefined) ?? {
+                ok: false,
+                error: 'TCL IPMS 页面未返回上传回执。',
+              }
+              const finalReceipt: TclUploadReceipt = uploadReply.receipt ?? {
+                batchKey,
+                fileIds,
+                archiveName: cachedS3.remoteFileName,
+                byteLength: cachedS3.totalBytes,
+                fileGuid: cachedS3.fileGuid,
+                parseType,
+                status: uploadReply.ok ? 'uploaded' : 'pending_verification',
+                steps: priorSteps,
+                finishedAt: new Date().toISOString(),
+                error: uploadReply.ok ? undefined : uploadReply.error,
+                writeStarted: true,
+              }
+              if (finalReceipt.status === 'uploaded') {
+                s3ResumeCache.delete(scope)
+                finalReceipt.resumedFrom = 's3_uploaded'
+              } else if (finalReceipt.status === 'failed' && finalReceipt.writeStarted === false) {
+                finalReceipt.resumeStage = 's3_uploaded'
+              }
+              await checkpoint({
+                phase: finalReceipt.status === 'uploaded' ? 'completed' : 'uploading',
+                writeStarted: finalReceipt.writeStarted !== false,
+                fileIds,
+                archiveName: finalReceipt.archiveName,
+                fileGuid: cachedS3.fileGuid,
+                byteLength: cachedS3.totalBytes,
+                lastStep: finalReceipt.steps.at(-1)?.name,
+              })
+              return { receipt: finalReceipt }
+            }
+
+            let effectiveResumeGuid = requestedResumeGuid
+            if (!effectiveResumeGuid) {
+              try {
+                const prev = await host.journal({ slot: 'workflow-write', op: 'get', scope })
+                const rec = isRecord(prev.payload) ? prev.payload : null
+                const prog = rec && isRecord(rec.progress) ? rec.progress : null
+                if (typeof prog?.fileGuid === 'string' && prog.fileGuid.trim()) {
+                  effectiveResumeGuid = prog.fileGuid.trim()
+                }
+              } catch {
+                // ignore WAL read error
+              }
+            }
+
+            await checkpoint({ phase: 'packing', writeStarted: false, fileIds, archiveName, fileGuid: effectiveResumeGuid || undefined, lastStep: 'EASY 打包官文 ZIP' })
             const builtin = findBuiltinDownloadNameTemplate(tempId)
             const overrideRecipe = builtin ? { newFilename: builtin.newFilename, fileNameType: builtin.fileNameType } : null
             const packRes = await host.executeScript({
               target: { tabId: easyTabId, frameIds: [0] },
               world: 'MAIN',
               func: runTclEasyPackZipPageWorld,
-              args: [items, tempId, overrideRecipe],
+              args: [items, tempId, overrideRecipe, effectiveResumeGuid || null],
             })
             const packed = packRes[0]?.result as (TclEasyPackZipResult | { ok: false; error: string; steps?: TclExecutionStep[] }) | undefined
             if (!packed?.ok) {
@@ -1431,6 +1588,12 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 },
               }
             }
+            const usedPackedResume = Boolean(
+              effectiveResumeGuid &&
+              packed.fileGuid === effectiveResumeGuid &&
+              Array.isArray(packed.steps) &&
+              packed.steps.some(s => s.name.includes('复用 EASY 打包缓存'))
+            )
             const packSteps: TclExecutionStep[] = Array.isArray(packed.steps) && packed.steps.length > 0
               ? packed.steps
               : [{
@@ -1463,6 +1626,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   error: staged.error,
                   writeStarted: false,
                   retryable: true,
+                  resumeStage: 'packed',
                   notice: packed.notice || undefined,
                 },
               }
@@ -1491,11 +1655,22 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                   error: errMsg,
                   writeStarted: false,
                   retryable: true,
+                  resumeStage: 'packed',
                   notice: packed.notice || undefined,
                 },
               }
             }
             const priorSteps: TclExecutionStep[] = [...packSteps, ...prep.steps]
+            s3ResumeCache.set(scope, {
+              preUrl: prep.preUrl,
+              uri: prep.uri,
+              remoteFileName: prep.remoteFileName,
+              totalBytes: prep.totalBytes,
+              fileGuid: packed.fileGuid,
+              notice: packed.notice,
+              steps: priorSteps,
+              expiresAt: Date.now() + S3_RESUME_TTL_MS,
+            })
             await checkpoint({
               phase: 'uploading',
               writeStarted: true,
@@ -1503,7 +1678,7 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               archiveName: prep.remoteFileName,
               fileGuid: packed.fileGuid,
               byteLength: prep.totalBytes,
-              lastStep: '提交归档解析(uploadPreSign)',
+              lastStep: '提交归档解析(archive/uploadPreSign)',
             })
             const confirmRes = await host.executeScript({
               target: { tabId: ipmsTabId, frameIds: [0] },
@@ -1538,6 +1713,12 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               finishedAt: new Date().toISOString(),
               error: uploadReply.ok ? undefined : uploadReply.error,
               writeStarted: true,
+            }
+            if (finalReceipt.status === 'uploaded') {
+              s3ResumeCache.delete(scope)
+              if (usedPackedResume) finalReceipt.resumedFrom = 'packed'
+            } else if (finalReceipt.status === 'failed' && finalReceipt.writeStarted === false) {
+              finalReceipt.resumeStage = 's3_uploaded'
             }
             await checkpoint({
               phase: finalReceipt.status === 'uploaded' ? 'completed' : 'uploading',
@@ -1601,6 +1782,74 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
           'tcl-local-upload',
           () => host.isWriteSwitchOpen(),
           async checkpoint => {
+            const cachedS3 = readCachedS3(scope)
+            if (cachedS3) {
+              const priorSteps: TclExecutionStep[] = [
+                ...cachedS3.steps,
+                {
+                  name: '断点续传：复用已上传对象存储',
+                  ok: true,
+                  detail: `${Math.round(cachedS3.totalBytes / 1024)} KB · 跳过重复上传`,
+                },
+              ]
+              await checkpoint({
+                phase: 'uploading',
+                writeStarted: true,
+                fileIds: [],
+                archiveName: cachedS3.remoteFileName,
+                byteLength: cachedS3.totalBytes,
+                lastStep: '提交归档解析(archive/uploadPreSign)',
+              })
+              const confirmRes = await host.executeScript({
+                target: { tabId: ipmsTabId, frameIds: [0] },
+                world: 'MAIN',
+                func: runTclIpmsConfirmUploadPageWorld,
+                args: [
+                  batchKey,
+                  [],
+                  cachedS3.remoteFileName,
+                  cachedS3.preUrl,
+                  cachedS3.uri,
+                  cachedS3.totalBytes,
+                  parseType,
+                  undefined,
+                  undefined,
+                  priorSteps,
+                ],
+              })
+              const reply = (confirmRes[0]?.result as TclUploadReply | undefined) ?? {
+                ok: false,
+                error: 'TCL IPMS 页面未返回上传回执。',
+              }
+              const r: TclUploadReceipt = reply.receipt ?? {
+                batchKey,
+                fileIds: [],
+                archiveName: cachedS3.remoteFileName,
+                byteLength: cachedS3.totalBytes,
+                parseType,
+                status: reply.ok ? 'uploaded' : 'pending_verification',
+                steps: priorSteps,
+                finishedAt: new Date().toISOString(),
+                error: reply.ok ? undefined : reply.error,
+                writeStarted: true,
+              }
+              if (r.status === 'uploaded') {
+                s3ResumeCache.delete(scope)
+                r.resumedFrom = 's3_uploaded'
+              } else if (r.status === 'failed' && r.writeStarted === false) {
+                r.resumeStage = 's3_uploaded'
+              }
+              await checkpoint({
+                phase: r.status === 'uploaded' ? 'completed' : 'uploading',
+                writeStarted: r.writeStarted !== false,
+                fileIds: [],
+                archiveName: r.archiveName,
+                byteLength: r.byteLength,
+                lastStep: r.steps.at(-1)?.name,
+              })
+              return { receipt: r }
+            }
+
             await checkpoint({ phase: 'staging', writeStarted: false, fileIds: [], archiveName, byteLength: Number(message.byteLength) || 0, lastStep: '上传本地 ZIP' })
             const staged = await stageChunksToIpms(ipmsTabId, chunksBase64)
             if (!staged.ok) {
@@ -1646,13 +1895,21 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
                 },
               }
             }
+            s3ResumeCache.set(scope, {
+              preUrl: prep.preUrl,
+              uri: prep.uri,
+              remoteFileName: prep.remoteFileName,
+              totalBytes: prep.totalBytes,
+              steps: prep.steps,
+              expiresAt: Date.now() + S3_RESUME_TTL_MS,
+            })
             await checkpoint({
               phase: 'uploading',
               writeStarted: true,
               fileIds: [],
               archiveName: prep.remoteFileName,
               byteLength: prep.totalBytes,
-              lastStep: '提交归档解析(uploadPreSign)',
+              lastStep: '提交归档解析(archive/uploadPreSign)',
             })
             const confirmRes = await host.executeScript({
               target: { tabId: ipmsTabId, frameIds: [0] },
@@ -1686,6 +1943,11 @@ export function createTclAutomationHandler(host: TclAutomationHost) {
               finishedAt: new Date().toISOString(),
               error: reply.ok ? undefined : reply.error,
               writeStarted: true,
+            }
+            if (r.status === 'uploaded') {
+              s3ResumeCache.delete(scope)
+            } else if (r.status === 'failed' && r.writeStarted === false) {
+              r.resumeStage = 's3_uploaded'
             }
             await checkpoint({
               phase: r.status === 'uploaded' ? 'completed' : 'uploading',

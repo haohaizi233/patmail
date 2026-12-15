@@ -5,6 +5,43 @@ export const TCL_EASY_ENDPOINTS = {
   fileHandler: '/AjaxServers/FileHandler.ashx',
 } as const
 
+export const TCL_IPMS_ENDPOINTS = {
+  userInfo: '/innoe-webapi/model/user_info/do/my?flat=1',
+  batchPreSign: '/innoe-webapi/upload/patent_archive/do/batchPreSign',
+  archiveUploadPreSign: '/innoe-webapi/archive/patent_archive/do/uploadPreSign',
+  uploadResult: '/innoe-webapi/archive/patent_archive/upload-result',
+} as const
+
+/**
+ * Extracts `pre_sign_files` across IPMS response envelope variants.
+ * Live TCL IPMS returns `data.record.pre_sign_files`.
+ */
+export function extractTclPreSignFiles(json: unknown): Array<Record<string, unknown>> {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return []
+  const root = json as Record<string, unknown>
+  const data = root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+    ? (root.data as Record<string, unknown>)
+    : null
+  const dataRecord = data?.record && typeof data.record === 'object' && !Array.isArray(data.record)
+    ? (data.record as Record<string, unknown>)
+    : null
+  const rootRecord = root.record && typeof root.record === 'object' && !Array.isArray(root.record)
+    ? (root.record as Record<string, unknown>)
+    : null
+  const candidates = [
+    dataRecord?.pre_sign_files,
+    rootRecord?.pre_sign_files,
+    data?.pre_sign_files,
+    root.pre_sign_files,
+  ]
+  for (const list of candidates) {
+    if (Array.isArray(list)) {
+      return list.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it)))
+    }
+  }
+  return []
+}
+
 export const TCL_RETRY_DELAYS_MS = [500, 1000, 2000, 3500] as const
 
 const TCL_TRANSIENT_RE =

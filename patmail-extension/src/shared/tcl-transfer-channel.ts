@@ -57,6 +57,8 @@ export interface TclUploadReceipt {
   retryable?: boolean
   writeStarted?: boolean
   notice?: string
+  resumedFrom?: 'packed' | 's3_uploaded'
+  resumeStage?: 'packed' | 's3_uploaded'
 }
 
 export interface TclWalProgress {
@@ -84,6 +86,7 @@ export type TclAutomationRequest =
       archiveName: string
       parseType: TclParseType
       ipmsTabId?: number
+      resumeFileGuid?: string
     }
   | {
       channel: typeof TCL_AUTOMATION_CHANNEL

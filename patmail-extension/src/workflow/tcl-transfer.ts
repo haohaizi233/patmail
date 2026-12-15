@@ -53,8 +53,9 @@ export function buildTclArchiveName(templateName = '', now: Date = new Date()): 
   const base = templateName
     .trim()
     .replace(/\.zip$/i, '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .split('')
+    .map(char => (/[<>:"/\\|?*]/.test(char) || char.charCodeAt(0) < 0x20 ? '_' : char))
+    .join('')
     .replace(/^[. ]+|[. ]+$/g, '')
     .slice(0, 60)
   return `${base || 'TCL实业_CPC官文'}_${stamp}.zip`
