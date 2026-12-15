@@ -117,7 +117,11 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
     const scope = JSON.stringify(['qihu360-transfer', QIHU360_IPMS_ORIGIN, operator, taskBusinessKey])
     const subject = JSON.stringify([req.branch, req.managerNo, req.targetNoticeType, req.pdfFileName])
     const mayWrite = () => host.isWriteSwitchOpen() && currentOperator() === operator
-    const attempt: { phase: RecoveryPhase; checkpointedWrite: boolean } = { phase: 'preflight', checkpointedWrite: false }
+    const attempt: { phase: RecoveryPhase; checkpointedWrite: boolean; settled: boolean } = {
+      phase: 'preflight',
+      checkpointedWrite: false,
+      settled: false,
+    }
 
     const run = () => wal.run(
       scope, true, 'qihu360-transfer', mayWrite,
@@ -128,11 +132,13 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
         return { result: await runTask(req, {
           resume,
           resumeTarget: progress?.target,
+          settled: attempt.settled,
           async beforeWrite(next, target) {
             if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
             await checkpoint({ phase: next, subject, ...(target ? { target } : {}) })
             attempt.phase = next
             attempt.checkpointedWrite = true
+            attempt.settled = false
             if (!mayWrite()) throw new Error('360 操作人或写开关已变化，已暂停后续写入。')
           },
         }) }
@@ -141,14 +147,17 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
         initial: { phase: 'preflight', subject },
         canResume: (value): value is TransferProgress => isRecord(value) && value.phase === 'preflight' && value.subject === subject,
         verifyPending: (value, recordedAt) => {
+          const isSettled = recordedAt !== undefined && Date.now() - recordedAt >= LEGACY_SETTLE_MS
           if (req.branch === 'general') {
-            if (value === undefined && recordedAt !== undefined && Date.now() - recordedAt >= LEGACY_SETTLE_MS) {
+            if (value === undefined && isSettled) {
               attempt.phase = 'legacy'
+              attempt.settled = true
               return { phase: 'legacy', subject }
             }
             if (isRecord(value) && value.subject === subject &&
                 (value.phase === 'legacy' || value.phase === 'fields' || value.phase === 'upload' || value.phase === 'uploaded')) {
               attempt.phase = value.phase
+              attempt.settled = isSettled
               return { phase: value.phase, subject }
             }
           }
@@ -158,15 +167,18 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
             if (target?.kind === 'action' && (req.branch === 'rejection' || req.branch === 'examination') &&
                 (phase === 'action-upload' || phase === 'action-trigger' || phase === 'action-save')) {
               attempt.phase = phase
+              attempt.settled = isSettled
               return { phase, subject, target }
             }
             if (target?.kind === 'acceptance' && req.branch === 'acceptance' &&
                 (phase === 'acceptance-upload' || phase === 'acceptance-approve')) {
               attempt.phase = phase
+              attempt.settled = isSettled
               return { phase, subject, target }
             }
           }
           attempt.phase = 'write'
+          attempt.settled = false
           throw new Error('上次 360 IPMS 写入结果未确认，账本缺少可核验的步骤或原站标识，请核对原站。')
         },
       },
@@ -176,6 +188,7 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
       let { result } = await run()
       if (result.status === 'error' && attempt.checkpointedWrite && attempt.phase !== 'write' && mayWrite()) {
         const original = result
+        attempt.settled = false
         const recovered = await run()
         result = recovered.result.status === 'error'
           ? { ...recovered.result, steps: [...original.steps, ...recovered.result.steps], message: `${original.message}；IPMS 核验：${recovered.result.message}` }
@@ -185,7 +198,10 @@ export function createQihu360AutomationHandler(host: Qihu360AutomationHost) {
         return { ok: true, result }
       }
       if ((result.status === 'error' || result.status === 'skipped') && attempt.phase !== 'preflight') {
-        result = { ...result, status: 'pending' }
+        const pendingMessage = !attempt.settled && result.message && !result.message.includes('2 分钟后重试')
+          ? `${result.message}（原站确认未入库时，约 2 分钟后重试将自动安全续传）`
+          : result.message
+        result = { ...result, status: 'pending', message: pendingMessage }
       }
       return { ok: false, error: result.message || '360 IPMS 执行未完成', result }
     } catch (error: unknown) {

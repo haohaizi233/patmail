@@ -34,6 +34,8 @@ export type Qihu360WriteTarget = Qihu360ActionTarget | Qihu360AcceptanceTarget
 export interface Qihu360Execution {
   resume?: Qihu360ResumePhase
   resumeTarget?: Qihu360WriteTarget
+  /** True when the previous pending WAL checkpoint is old enough (>= 120s) for any in-flight HTTP call to have settled. */
+  settled?: boolean
   beforeWrite(phase: Qihu360WritePhase, target?: Qihu360WriteTarget): Promise<void>
 }
 
@@ -471,6 +473,27 @@ async function executeActionBranch(
       req.pdfFileName,
       signal
     )
+  } else if (execution?.resume === 'action-upload' && execution?.settled) {
+    const alreadyUploaded = await findGeneralAttachment(request, caseId, fTypeId, req.pdfFileName, true, signal)
+    if (!alreadyUploaded) {
+      steps.push('原站核验确认答复附件尚未上传，执行安全续传')
+      await execution.beforeWrite('action-upload', target)
+      await postUploadFile(
+        request,
+        {
+          BIZTYPE: 'PATENT',
+          MAINID: caseId,
+          ACTIONID: actionId,
+          GROUPNAME: workClassName,
+          MEMO: `OA通知:${workClassName}`,
+          LOGICKEY: `${req.managerNo} ${workClassName}`,
+          fType: fTypeId,
+        },
+        req.pdfBase64,
+        req.pdfFileName,
+        signal
+      )
+    }
   }
   const attachedRows = await readActionAttachments(request, target, req.pdfFileName, signal)
   steps.push('已核验原站答复附件')
@@ -638,6 +661,30 @@ async function executeAcceptanceBranch(
       req.pdfFileName,
       signal
     )
+  } else if (execution?.resume === 'acceptance-upload' && execution?.settled) {
+    const alreadyUploaded = await findGeneralAttachment(request, dataId, fTypeId, req.pdfFileName, true, signal)
+    if (!alreadyUploaded) {
+      steps.push('原站核验确认受理附件尚未上传，执行安全续传')
+      await execution.beforeWrite('acceptance-upload', target)
+      await postUploadFile(
+        request,
+        {
+          BIZTYPE: 'PATENT',
+          MAINID: dataId,
+          ACTIONID: '',
+          GROUPNAME: '',
+          MEMO: taskName,
+          FINSID: wfFInsId,
+          TASKID: currentTaskId,
+          WFOINSID: wfOInsId,
+          LOGICKEY: req.managerNo,
+          fType: fTypeId,
+        },
+        req.pdfBase64,
+        req.pdfFileName,
+        signal
+      )
+    }
   }
   await requireCaseAttachment(request, dataId, fTypeId, req.pdfFileName, signal)
   steps.push('已核验原站受理通知书附件')
@@ -810,12 +857,21 @@ async function executeGeneralBranch(
     if (runWorkflowId && resume === 'legacy') {
       throw new Error('该通知书配置了后续流程，尚无法确认此前的流程启动结果。')
     }
-    alreadyUploaded = await findGeneralAttachment(request, caseId, fileTypeId, req.pdfFileName, resume === 'legacy', signal)
-    if (!alreadyUploaded && (resume === 'upload' || resume === 'uploaded')) {
+    const isSettled = Boolean(execution?.settled)
+    alreadyUploaded = await findGeneralAttachment(request, caseId, fileTypeId, req.pdfFileName, resume === 'legacy' || isSettled, signal)
+    const canReplayUpload = isSettled && resume === 'upload'
+    if (!alreadyUploaded && ((resume === 'upload' && !canReplayUpload) || resume === 'uploaded')) {
       throw new Error('IPMS 暂未返回该附件，上传结果仍未确认。')
     }
-    if (entityToSave && resume !== 'legacy') {
+    const canReplayFields = resume === 'legacy' || (isSettled && (resume === 'fields' || resume === 'upload'))
+    if (entityToSave && !canReplayFields) {
       throw new Error('IPMS 采集字段暂未读到本次保存结果，已暂停恢复。')
+    }
+    if (entityToSave && isSettled && resume !== 'legacy') {
+      steps.push('原站核验确认采集字段尚未写入，执行安全续传')
+    }
+    if (!alreadyUploaded && isSettled && resume !== 'legacy') {
+      steps.push('原站核验确认附件尚未上传，执行安全续传')
     }
     if (alreadyUploaded) steps.push('IPMS 已核验同名、同类型附件')
   }

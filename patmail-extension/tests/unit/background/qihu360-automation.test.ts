@@ -297,4 +297,45 @@ describe('qihu360-automation background handler', () => {
     expect((await afterRestart(message, APP_SENDER)).ok).toBe(true)
     expect(executeTask).toHaveBeenCalledOnce()
   })
+
+  it('passes settled=true only after the pending checkpoint ages past the settle window', async () => {
+    const req = { ...sampleRequest(), branch: 'general' as const }
+    const subject = JSON.stringify([req.branch, req.managerNo, req.targetNoticeType, req.pdfFileName])
+    const scopeOld = JSON.stringify(['qihu360-transfer', 'https://11.139.66.114:8080', 'alice', 'settled-case'])
+    const scopeFresh = JSON.stringify(['qihu360-transfer', 'https://11.139.66.114:8080', 'alice', 'fresh-case'])
+    const journal = createMemoryJournal()
+
+    await journal({
+      op: 'put', slot: 'workflow-write', scope: scopeOld,
+      payload: { state: 'pending', at: Date.now() - 180_000, progress: { phase: 'fields', subject } },
+    })
+    await journal({
+      op: 'put', slot: 'workflow-write', scope: scopeFresh,
+      payload: { state: 'pending', at: Date.now(), progress: { phase: 'fields', subject } },
+    })
+
+    const seenSettled: boolean[] = []
+    const executeTask = vi.fn(async (_r: Qihu360ExecRequest, execution?: Qihu360Execution) => {
+      seenSettled.push(Boolean(execution?.settled))
+      return execution?.settled
+        ? { status: 'success' as const, message: '已安全续传', steps: [] }
+        : { status: 'error' as const, message: '尚未过静默期', steps: [] }
+    })
+    const handler = createQihu360AutomationHandler({
+      extensionId: 'ext-1', journal, getOperatorId: () => 'Alice', isWriteSwitchOpen: () => true, executeTask,
+    })
+
+    const freshReply = await handler({
+      channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'fresh-case', request: req,
+    }, APP_SENDER)
+    expect(freshReply.ok).toBe(false)
+    expect(freshReply.result?.status).toBe('pending')
+    expect(freshReply.result?.message).toContain('2 分钟后重试')
+
+    const settledReply = await handler({
+      channel: QIHU360_AUTOMATION_CHANNEL, action: 'executeTask', taskBusinessKey: 'settled-case', request: req,
+    }, APP_SENDER)
+    expect(settledReply.ok).toBe(true)
+    expect(seenSettled).toEqual([false, true])
+  })
 })

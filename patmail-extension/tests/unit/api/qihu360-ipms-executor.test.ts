@@ -724,4 +724,86 @@ describe('qihu360-ipms-executor pure API', () => {
     expect(res.message).toContain('0 KB')
   })
 
+  it('replays settled general notice writes safely after readback confirms empty fields/missing attachment', async () => {
+    const setupGeneralFetch = (opts: { openNo: string | null; openDate: string | null; attached: boolean }) => {
+      let saveCalls = 0
+      let uploadCalls = 0
+      let uploaded = opts.attached
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = urlText(input)
+        const bodyStr = typeof init?.body === 'string' ? init.body : ''
+        if (url.endsWith('/common/getdataList')) {
+          if (bodyStr.includes('PMPATENTMAIN')) {
+            return jsonResponse({ PMPATENTMAIN: { Data: [{ ID: 'CASE_P', MANAGERNO: 'P20260294', APPTYPE: '1', COUNTRYCODE: 'CN', STATUSCODENAME: '实审请求' }] } })
+          }
+          if (bodyStr.includes('TSACTION')) {
+            return jsonResponse({ TSACTION: { Data: [{ ID: 'ACT_PUB', ACTIONNAME: '发明专利申请公布通知书' }] } })
+          }
+        }
+        if (url.endsWith('/Common/invoke')) {
+          if (bodyStr.includes('000005PZ6CZG50000A00')) return jsonResponse({ isTrigger: true, triggerList: '1,TRG_PUB' })
+          if (bodyStr.includes('000005PZG55D30000A01')) {
+            return jsonResponse({ Data: [{ ID: 'CASE_P', OPENNO: opts.openNo, OPENDATE: opts.openDate }] })
+          }
+          if (bodyStr.includes('00001G74242DK0000A00')) return jsonResponse('')
+          if (bodyStr.includes('000005PL6C70I0000A00')) {
+            return uploaded
+              ? attachedNotice('ACT_PUB', 'pub.pdf')
+              : jsonResponse({ Count: 0, Total: 0, Data: [] })
+          }
+        }
+        if (url.endsWith('/Common/SaveData')) {
+          saveCalls += 1
+          return jsonResponse(['CASE_P'])
+        }
+        if (url.endsWith('/uploadHandler.ashx?flag=file')) {
+          uploadCalls += 1
+          uploaded = true
+          return jsonResponse({ success: true })
+        }
+        throw new Error(`Unexpected fetch: ${url}`)
+      })
+      return { getSaveCalls: () => saveCalls, getUploadCalls: () => uploadCalls }
+    }
+
+    const req = baseReq({
+      branch: 'general',
+      managerNo: 'P20260294',
+      targetNoticeType: '发明专利申请公布通知书',
+      pdfFileName: 'pub.pdf',
+      fieldValues: { OPENNO: 'CN123456A', OPENDATE: '2026-12-10' },
+      dryRun: false,
+    })
+
+    // Unsettled: must NOT replay
+    const unsettled = setupGeneralFetch({ openNo: null, openDate: null, attached: false })
+    const resUnsettled = await execute360TaskInTab(req, undefined, { resume: 'fields', settled: false, beforeWrite: async () => {} })
+    expect(resUnsettled.status).toBe('error')
+    expect(resUnsettled.message).toContain('IPMS 采集字段暂未读到本次保存结果')
+    expect(unsettled.getSaveCalls()).toBe(0)
+    expect(unsettled.getUploadCalls()).toBe(0)
+
+    // Settled with empty fields & missing attachment: safe replay of both
+    const settledBoth = setupGeneralFetch({ openNo: null, openDate: null, attached: false })
+    const resBoth = await execute360TaskInTab(req, undefined, { resume: 'fields', settled: true, beforeWrite: async () => {} })
+    expect(resBoth.status).toBe('success')
+    expect(settledBoth.getSaveCalls()).toBe(1)
+    expect(settledBoth.getUploadCalls()).toBe(1)
+
+    // Settled during upload phase when fields already saved: skip SaveData, only upload
+    const settledUpload = setupGeneralFetch({ openNo: 'CN123456A', openDate: '2026-12-10', attached: false })
+    const resUpload = await execute360TaskInTab(req, undefined, { resume: 'upload', settled: true, beforeWrite: async () => {} })
+    expect(resUpload.status).toBe('success')
+    expect(settledUpload.getSaveCalls()).toBe(0)
+    expect(settledUpload.getUploadCalls()).toBe(1)
+
+    // Settled with conflicting non-empty field value: fail closed without overwriting
+    const settledConflict = setupGeneralFetch({ openNo: 'CN999999A', openDate: null, attached: false })
+    const resConflict = await execute360TaskInTab(req, undefined, { resume: 'fields', settled: true, beforeWrite: async () => {} })
+    expect(resConflict.status).toBe('error')
+    expect(resConflict.message).toContain('已有不同值')
+    expect(settledConflict.getSaveCalls()).toBe(0)
+    expect(settledConflict.getUploadCalls()).toBe(0)
+  })
+
 })

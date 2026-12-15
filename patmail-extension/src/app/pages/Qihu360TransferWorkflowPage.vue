@@ -26,8 +26,10 @@ import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
+import { confirmDialog } from '../dialog'
 import { runPagedFetch, type PageFetchResult } from '../page-pool'
 import { createWorkflowBridge } from '../services/full-page-bridge'
+import { batchMarkEasyFilesCompleted } from '../services/easy-file-status-client'
 import { execute360TaskViaWal } from '../services/qihu360-automation-client'
 import {
   parseQihu360DeskSnapshot,
@@ -143,6 +145,21 @@ const executing = ref(false)
 const execProgress = ref({ done: 0, total: 0, currentLabel: '' })
 const execStateMap = ref<Map<string, Qihu360ExecResult>>(new Map())
 const doneFileIds = ref<Set<string>>(new Set())
+const markingCompleted = ref(false)
+const markedCompletedIds = ref<Set<string>>(new Set())
+const markCompletedFileIds = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const task of plan.value.tasks) {
+    const id = task.fileId
+    if (!id || seen.has(id) || markedCompletedIds.value.has(id)) continue
+    if (execStateMap.value.get(task.taskKey)?.status === 'success' || doneFileIds.value.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  return out
+})
 
 let disposed = false
 let runToken = 0
@@ -995,6 +1012,36 @@ function clearDoneLedger(): void {
   statusMessage.value = '已清空本地防重台账。'
 }
 
+async function markDoneAsCompleted(): Promise<void> {
+  if (markingCompleted.value || executing.value || running.value) return
+  const ids = markCompletedFileIds.value
+  if (!ids.length) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  const confirmed = await confirmDialog({
+    title: `确认将 ${ids.length} 份已完成转文的官文标为「已完成 (SN)」？`,
+    message: '直接复用本次查询结果中的 file_id，通过 SaveFileReceiveInfo (isbatch=true) 批量改为「已完成」，不重新检索 EASY。',
+    confirmLabel: '确认标为已完成',
+  })
+  if (!confirmed) return
+  markingCompleted.value = true
+  try {
+    const res = await batchMarkEasyFilesCompleted('qihu360-transfer', ids)
+    if (res.ok) {
+      const next = new Set(markedCompletedIds.value)
+      for (const id of ids) next.add(id)
+      markedCompletedIds.value = next
+      statusMessage.value = `已在 EASY 批量标为「已完成」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已完成 ${res.skippedCount} 条）` : ''}。`
+    } else {
+      errorMessage.value = res.error
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    markingCompleted.value = false
+  }
+}
+
 function formatParsedSummary(task: Qihu360TransferTask): string {
   const parsed = parsedMap.value.get(task.taskKey)
   if (!parsed) return task.requiredFields.join(', ')
@@ -1157,6 +1204,15 @@ function exportWorkbook(): void {
             @click="runSingleOrBatch(failedTasksList)"
           >
             核验并重试 ({{ failedTasksList.length }})
+          </button>
+          <button
+            v-if="markCompletedFileIds.length > 0"
+            type="button"
+            class="qihu-btn qihu-btn-ghost qihu-btn-sm"
+            :disabled="markingCompleted || executing || running"
+            @click="markDoneAsCompleted"
+          >
+            {{ markingCompleted ? '标记中...' : `一键标为已完成 (${markCompletedFileIds.length})` }}
           </button>
           <button
             v-if="doneFileIds.size > 0"
