@@ -219,7 +219,7 @@ describe('完整页面入口与连接', () => {
     expect(resumed.payload.connection.sessionStatus).toBe('authenticated')
     expect(resumed.payload.connection.accountOffer).toBeNull()
 
-    const other = host(tabs, [session(userA), session(userB), session(userB)])
+    const other = host(tabs, [session(userA), session(userB), session(userB), session(userB), session(userB), session(userB), session(userB)])
     await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'bind', tabId: 3 } }, other)
     const offered = await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'refreshSession' } }, other)
     if (offered.type !== MessageType.WorkspaceResult) throw new Error('offer')
@@ -234,6 +234,15 @@ describe('完整页面入口与连接', () => {
     if (quiet.type !== MessageType.WorkspaceResult) throw new Error('quiet')
     expect(quiet.payload.connection.accountOffer).toBeNull()
     expect(quiet.payload.connection.operatorId).not.toBe(userB)
+
+    const rechecked = await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'recheckAccountSwitch' } }, other)
+    if (rechecked.type !== MessageType.WorkspaceResult) throw new Error('recheck')
+    expect(rechecked.payload.connection.accountOffer).toMatchObject({ operatorId: userB, tabId: 3 })
+
+    await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'declineAccountSwitch' } }, other)
+    const reloaded = await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'load' } }, other)
+    if (reloaded.type !== MessageType.WorkspaceResult) throw new Error('reload')
+    expect(reloaded.payload.connection.accountOffer).toMatchObject({ operatorId: userB, tabId: 3 })
 
     const adoptHost = host(tabs, [session(userA), session(userB), session(userB)])
     await handleWorkspaceMessage({ type: MessageType.Workspace, payload: { action: 'bind', tabId: 3 } }, adoptHost)

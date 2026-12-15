@@ -787,16 +787,24 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
       ...account
     })
   }
-  if (action.action === 'listTabs' || action.action === 'load' || action.action === 'refreshSession') {
-    const tabs = await ensureEasySession(host, { force: action.action === 'refreshSession' })
+  if (action.action === 'listTabs' || action.action === 'load' || action.action === 'refreshSession' || action.action === 'recheckAccountSwitch') {
+    const clearDeclined =
+      action.action === 'recheckAccountSwitch' ||
+      (action.action === 'load' && host.connection.context.sessionStatus !== 'authenticated')
+    const hadDeclined = Boolean(clearDeclined && host.connection.declinedOperatorId)
+    if (clearDeclined) {
+      host.connection.declinedOperatorId = ''
+    }
+    const force = action.action === 'refreshSession' || action.action === 'recheckAccountSwitch' || hadDeclined
+    const tabs = await ensureEasySession(host, { force })
     const account = await readAccount(host)
     if (!account) return staleResult(host)
     const connected = host.connection.context.sessionStatus === 'authenticated'
     const name = host.connection.context.displayName
     const idle = tabs.length === 0 ? '尚未连接 EASY。' : '已找到 EASY 页面，但还没有读到登录。请刷新该 EASY 页面。'
     return workspaceResult({
-      ok: action.action === 'refreshSession' ? connected : true,
-      message: host.connection.context.message || (connected ? (name ? `已连接 ${name}` : '已连接到当前登录账号。') : action.action === 'refreshSession' ? '已重新检测会话。' : idle),
+      ok: force ? connected : true,
+      message: host.connection.context.message || (connected ? (name ? `已连接 ${name}` : '已连接到当前登录账号。') : force ? '已重新检测会话。' : idle),
       connection: host.connection.context,
       tabs,
       ...account

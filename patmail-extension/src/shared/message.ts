@@ -442,7 +442,7 @@ export interface DualSystemStatusSnapshot {
 }
 
 export type WorkspaceAction =
-  | { action: 'focus' } | { action: 'listTabs' } | { action: 'refreshSession' } | { action: 'openLogin' } | { action: 'load' } | { action: 'declineAccountSwitch' }
+  | { action: 'focus' } | { action: 'listTabs' } | { action: 'refreshSession' } | { action: 'recheckAccountSwitch' } | { action: 'openLogin' } | { action: 'load' } | { action: 'declineAccountSwitch' }
   | { action: 'checkDualSystems' }
   | { action: 'openDualLogin'; mode: CustomerMode }
   | { action: 'setCustomerMode'; mode: CustomerMode }
@@ -1606,7 +1606,7 @@ function isDualSystemStatusSnapshot(value: unknown): value is DualSystemStatusSn
 
 function isWorkspaceAction(value: unknown): value is WorkspaceAction {
   if (!isRecord(value) || typeof value.action !== 'string') return false
-  if (value.action === 'focus' || value.action === 'listTabs' || value.action === 'refreshSession' || value.action === 'openLogin' || value.action === 'load' || value.action === 'declineAccountSwitch' || value.action === 'checkDualSystems') {
+  if (value.action === 'focus' || value.action === 'listTabs' || value.action === 'refreshSession' || value.action === 'recheckAccountSwitch' || value.action === 'openLogin' || value.action === 'load' || value.action === 'declineAccountSwitch' || value.action === 'checkDualSystems') {
     return Object.keys(value).length === 1
   }
   if (value.action === 'openDualLogin') return isCustomerMode(value.mode) && Object.keys(value).length === 2

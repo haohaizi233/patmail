@@ -121,6 +121,23 @@ watch(() => workspace.connection.value.sessionStatus, (status, previous) => {
 })
 
 let askingOperator = ''
+const recheckingAccount = ref(false)
+const isDeclinedStay = computed(() =>
+  workspace.connection.value.sessionStatus !== 'authenticated' &&
+  !workspace.connection.value.accountOffer &&
+  workspace.connection.value.message.includes('仍留在上一位登录人的现场')
+)
+
+async function recheckAccountSwitch(): Promise<void> {
+  if (recheckingAccount.value) return
+  recheckingAccount.value = true
+  try {
+    await workspace.call({ action: 'recheckAccountSwitch' })
+  } finally {
+    recheckingAccount.value = false
+  }
+}
+
 watch(() => workspace.connection.value.accountOffer?.operatorId ?? '', async (operatorId) => {
   if (!operatorId || askingOperator === operatorId) return
   const offer = workspace.connection.value.accountOffer
@@ -133,7 +150,7 @@ watch(() => workspace.connection.value.accountOffer?.operatorId ?? '', async (op
     warn: true,
     confirmLabel: '切换账号',
     cancelLabel: '留在当前现场',
-    message: `当前现场是「${previousName}」留下的。现在登录的是「${nextName}」。切换账号会丢掉当前现场。`
+    message: `当前现场是「${previousName}」留下的。现在登录的是「${nextName}」。切换账号会丢掉当前现场。若选择「留在当前现场」，页面将保持未登录状态，可随时点击右上角「重新检测/切换账号」或刷新页面重新选择。`
   })
   if (workspace.connection.value.accountOffer?.operatorId !== operatorId) {
     askingOperator = ''
@@ -161,6 +178,15 @@ onUnmounted(() => window.removeEventListener('hashchange', onHash))
 <template>
   <Shell :page="pageName" :items="nav" :profile-name="profileName" :profile-dept="profileDept" :avatar-src="avatarSrc" :show-demo="false" :show-settings="true" :show-mode="true" :mode="mode" :mode-busy="modeBusy" :workspace-scrollbar="route === '/workflow'" @navigate="go" @settings="onShellSettings" @mode="onMode" @preview="openZoom()">
     <template #top-actions>
+      <button
+        v-if="isDeclinedStay"
+        type="button"
+        style="height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(224, 120, 148, 0.45); background: #fff0f4; color: #b42646; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;"
+        :disabled="recheckingAccount"
+        @click="recheckAccountSwitch"
+      >
+        {{ recheckingAccount ? '检测中...' : '未登录 · 重新检测/切换账号' }}
+      </button>
       <CheckRainbow />
       <AgentDock />
       <DocsDock />
