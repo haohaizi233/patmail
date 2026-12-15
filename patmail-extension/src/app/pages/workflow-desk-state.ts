@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'qihu360Transfer' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -14,6 +14,7 @@ export interface WorkflowDeskState<T> {
   mismatchCheckView?: 'guide' | 'use'
   geelyProposalView?: 'guide' | 'use'
   cmbTransferView?: 'guide' | 'use'
+  tclTransferView?: 'guide' | 'use'
   qihu360TransferView?: 'guide' | 'use'
   mideaOaFeedbackView?: 'guide' | 'use'
   lawArticleRemarksView?: 'guide' | 'use'
@@ -85,7 +86,7 @@ export function resolveWorkflowView(input: {
 export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draft: unknown) => draft is T): WorkflowDeskState<T> | null {
   if (!value || typeof value !== 'object') return null
   const state = value as Partial<WorkflowDeskState<T>>
-  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'qihu360Transfer', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota']
+  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Transfer', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota']
   if (!screens.includes(String(state.screen))) return null
   const draft = isValidDraft(state.draft) ? state.draft : null
   const screen = state.screen === 'flow' && !draft ? 'sea' : state.screen as WorkflowDeskState<T>['screen']
@@ -102,6 +103,7 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     ...(state.mismatchCheckView === 'guide' || state.mismatchCheckView === 'use' ? { mismatchCheckView: state.mismatchCheckView } : {}),
     ...(state.geelyProposalView === 'guide' || state.geelyProposalView === 'use' ? { geelyProposalView: state.geelyProposalView } : {}),
     ...(state.cmbTransferView === 'guide' || state.cmbTransferView === 'use' ? { cmbTransferView: state.cmbTransferView } : {}),
+    ...(state.tclTransferView === 'guide' || state.tclTransferView === 'use' ? { tclTransferView: state.tclTransferView } : {}),
     ...(state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use' ? { qihu360TransferView: state.qihu360TransferView } : {}),
     ...(state.lawArticleRemarksView === 'guide' || state.lawArticleRemarksView === 'use' ? { lawArticleRemarksView: state.lawArticleRemarksView } : {}),
     ...(state.agentQuotaView === 'guide' || state.agentQuotaView === 'use' ? { agentQuotaView: state.agentQuotaView } : {}),

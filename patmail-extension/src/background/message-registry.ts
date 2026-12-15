@@ -15,6 +15,7 @@ import { HAGUE_HTTP_CHANNEL } from './hague-http'
 import { JIHUA_CHANNEL } from './jihua-page-world'
 import { GEELY_AUTOMATION_CHANNEL } from '../shared/geely-proposal-channel'
 import { CMB_AUTOMATION_CHANNEL } from '../shared/cmb-transfer-channel'
+import { TCL_AUTOMATION_CHANNEL } from '../shared/tcl-transfer-channel'
 import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
 import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
 
@@ -117,6 +118,7 @@ export interface BackgroundRegistryDeps {
   handleJihua(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleGeelyAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleCmbAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleTclAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleMideaAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleQihu360Automation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
@@ -391,6 +393,20 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
             sendResponse({
               ok: false,
               error: error instanceof Error ? error.message.slice(0, 500) : '招商自动化没有完成操作。',
+            })
+          })
+        return true
+      },
+    },
+    {
+      channel: TCL_AUTOMATION_CHANNEL,
+      handle(message, sender, sendResponse) {
+        void deps.connectionReady
+          .then(() => deps.handleTclAutomation(message, sender))
+          .then(sendResponse, (error: unknown) => {
+            sendResponse({
+              ok: false,
+              error: error instanceof Error ? error.message.slice(0, 500) : 'TCL IPMS 自动化没有完成操作。',
             })
           })
         return true

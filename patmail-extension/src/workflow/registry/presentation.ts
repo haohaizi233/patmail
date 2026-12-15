@@ -19,6 +19,7 @@ type WorkflowScreen =
   | 'mismatchCheck'
   | 'geelyProposal'
   | 'cmbTransfer'
+  | 'tclTransfer'
   | 'qihu360Transfer'
   | 'mideaOaFeedback'
   | 'lawArticleRemarks'
@@ -181,6 +182,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '自动转文',
     icon: 'file-folder',
     tone: 'rose',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'tclTransfer',
+    kind: 'tool',
+    toolTarget: 'tclTransfer',
+    cardClass: 'tcl-transfer-workflow-card',
+    title: 'TCL 官文上传 IPMS',
+    summary: '动态复用当前已连接 EASY 系统，按命名模板内存打包 TCL实业未处理 CPC 官文，纯接口三步直传 TCL IPMS 智能解析。',
+    meta: '纯接口 · 内存打包 · preSign 直传',
+    badge: '跨系统上传',
+    icon: 'file-folder',
+    tone: 'sky',
     canUse: true,
     canGuide: true,
     canCopy: false,

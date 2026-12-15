@@ -71,6 +71,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'mismatchCheck',
   'geelyProposal',
   'cmbTransfer',
+  'tclTransfer',
   'qihu360Transfer',
   'mideaOaFeedback',
   'lawArticleRemarks',

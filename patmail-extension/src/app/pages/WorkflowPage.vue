@@ -32,6 +32,7 @@ import feeReduceGuide from '../../../docs/workflows/请求费用减缓.md?raw'
 import mismatchCheckGuide from '../../../docs/workflows/货不对板筛查.md?raw'
 import geelyProposalGuide from '../../../docs/workflows/吉利新建提案.md?raw'
 import cmbTransferGuide from '../../../docs/workflows/招商官文转文.md?raw'
+import tclTransferGuide from '../../../docs/workflows/TCL官文上传IPMS.md?raw'
 import qihu360TransferGuide from '../../../docs/workflows/360转文自动化.md?raw'
 import lawArticleRemarksGuide from '../../../docs/workflows/引用法条自动备注.md?raw'
 import agentQuotaGuide from '../../../docs/workflows/代理人数据统计.md?raw'
@@ -100,6 +101,7 @@ const FeeReduceWorkflowPage = defineAsyncComponent(() => import('./FeeReduceWork
 const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchCheckWorkflowPage.vue').then(module => module.default))
 const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
 const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
+const TclTransferWorkflowPage = defineAsyncComponent(() => import('./TclTransferWorkflowPage.vue').then(module => module.default))
 const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
 const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
 const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
@@ -123,6 +125,7 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   mismatchCheck: 'use',
   geelyProposal: 'use',
   cmbTransfer: 'use',
+  tclTransfer: 'use',
   qihu360Transfer: 'use',
   mideaOaFeedback: 'use',
   lawArticleRemarks: 'use',
@@ -149,6 +152,7 @@ const feeReduceView = ref<WorkflowViewTab>('use')
 const mismatchCheckView = ref<WorkflowViewTab>('use')
 const geelyProposalView = ref<WorkflowViewTab>('use')
 const cmbTransferView = ref<WorkflowViewTab>('use')
+const tclTransferView = ref<WorkflowViewTab>('use')
 const qihu360TransferView = ref<WorkflowViewTab>('use')
 const lawArticleRemarksView = ref<WorkflowViewTab>('use')
 const agentQuotaView = ref<WorkflowViewTab>('use')
@@ -156,7 +160,7 @@ const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
-  cmbTransfer: cmbTransferView, qihu360Transfer: qihu360TransferView, mideaOaFeedback: mideaOaFeedbackView,
+  cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Transfer: qihu360TransferView, mideaOaFeedback: mideaOaFeedbackView,
   lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
@@ -168,6 +172,7 @@ const feeReduceMounted = ref(false)
 const mismatchCheckMounted = ref(false)
 const geelyProposalMounted = ref(false)
 const cmbTransferMounted = ref(false)
+const tclTransferMounted = ref(false)
 const qihu360TransferMounted = ref(false)
 const lawArticleRemarksMounted = ref(false)
 const agentQuotaMounted = ref(false)
@@ -181,6 +186,7 @@ watch(screen, next => {
   if (next === 'mismatchCheck') mismatchCheckMounted.value = true
   if (next === 'geelyProposal') geelyProposalMounted.value = true
   if (next === 'cmbTransfer') cmbTransferMounted.value = true
+  if (next === 'tclTransfer') tclTransferMounted.value = true
   if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
   if (next === 'lawArticleRemarks') lawArticleRemarksMounted.value = true
   if (next === 'agentQuota') agentQuotaMounted.value = true
@@ -452,6 +458,7 @@ function deskState() {
     mismatchCheckView: mismatchCheckView.value === 'guide' ? 'guide' as const : 'use' as const,
     geelyProposalView: geelyProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     cmbTransferView: cmbTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
+    tclTransferView: tclTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     qihu360TransferView: qihu360TransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     lawArticleRemarksView: lawArticleRemarksView.value === 'guide' ? 'guide' as const : 'use' as const,
     agentQuotaView: agentQuotaView.value === 'guide' ? 'guide' as const : 'use' as const,
@@ -484,7 +491,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, qihu360TransferView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -539,6 +546,7 @@ onMounted(async () => {
       mismatchCheckView.value = restored.mismatchCheckView ?? 'use'
       geelyProposalView.value = restored.geelyProposalView ?? 'use'
       cmbTransferView.value = restored.cmbTransferView ?? 'use'
+      tclTransferView.value = restored.tclTransferView ?? 'use'
       qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
       lawArticleRemarksView.value = restored.lawArticleRemarksView ?? 'use'
       agentQuotaView.value = restored.agentQuotaView ?? 'use'
@@ -1349,6 +1357,23 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :guide="cmbTransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <CmbTransferWorkflowPage embedded :is-active="screen === 'cmbTransfer' && cmbTransferView === 'use'" @back="screen = 'sea'" />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="tclTransferMounted"
+    class="workflow-tcl-transfer"
+    :class="{ 'is-hidden-pane': screen !== 'tclTransfer' }"
+    :inert="screen !== 'tclTransfer'"
+    :aria-hidden="screen !== 'tclTransfer' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="tclTransfer"
+      :active="screen === 'tclTransfer'"
+      v-model:view="tclTransferView" :title="registry.get('tclTransfer')?.metadata.title ?? ''"
+      :description="registry.get('tclTransfer')?.metadata.description"
+      :guide="tclTransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <TclTransferWorkflowPage embedded :is-active="screen === 'tclTransfer' && tclTransferView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
   </div>
   <div

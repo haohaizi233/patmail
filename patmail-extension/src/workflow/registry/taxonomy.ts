@@ -109,6 +109,15 @@ export const WORKFLOW_CUSTOMER_REGISTRY = {
     tone: 'rose',
     description: '面向招商银行官文转文与专案协同的动态模板。',
   },
+  tcl: {
+    id: 'tcl',
+    name: 'TCL实业',
+    easyCustomerIds: ['tcl', 'TCL', 'TCL实业'],
+    aliases: ['TCL', 'TCL实业', 'TCL IPMS'],
+    icon: 'file-folder',
+    tone: 'sky',
+    description: '面向 TCL实业 官文打包直传 TCL IPMS 的动态模板。',
+  },
   qihu360: {
     id: 'qihu360',
     name: '奇虎360',

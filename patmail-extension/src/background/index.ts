@@ -30,6 +30,7 @@ import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation
 import { handleEasyPageWorld } from './easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
 import { createCmbAutomationHandler } from './cmb-transfer-page-world'
+import { createTclAutomationHandler } from './tcl-transfer-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { handleJihuaMessage } from './jihua-page-world'
@@ -93,6 +94,23 @@ const handleCmbAutomation = createCmbAutomationHandler({
   isWriteSwitchOpen,
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
   warmEasySession,
+  focusTab: async tabId => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (tab?.windowId != null) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleTclAutomation = createTclAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  warmEasySession,
+  queryTabs: info => chrome.tabs.query(info),
+  createTab: props => chrome.tabs.create(props),
   focusTab: async tabId => {
     const tab = await chrome.tabs.update(tabId, { active: true })
     if (tab?.windowId != null) {
@@ -398,6 +416,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleJihua: handleJihuaMessage,
   handleGeelyAutomation,
   handleCmbAutomation,
+  handleTclAutomation,
   handleMideaAutomation,
   handleQihu360Automation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {

@@ -23,6 +23,7 @@ export const WORKFLOW_CATEGORIES: readonly WorkflowCategory[] = definitions.map(
 
 export const WORKFLOW_CUSTOMERS = {
   cmb: WORKFLOW_CUSTOMER_REGISTRY.cmb.name,
+  tcl: WORKFLOW_CUSTOMER_REGISTRY.tcl.name,
   qihu360: WORKFLOW_CUSTOMER_REGISTRY.qihu360.name,
   jihua: WORKFLOW_CUSTOMER_REGISTRY.jihua.name,
   pengcheng: WORKFLOW_CUSTOMER_REGISTRY.pengcheng.name,
@@ -167,6 +168,18 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['CPC 官文'],
     outputs: ['转文计划'],
     recommendation: { priority: 75, defaultPinForCustomerIds: ['cmb'], lifecycle: 'active' },
+  },
+  tclTransfer: {
+    categoryId: 'official-transfer',
+    operationType: 'write',
+    customerIds: ['tcl'],
+    platforms: ['EASY', 'TCL IPMS'],
+    aliases: ['TCL', 'TCL实业', 'TCL上传'],
+    patentTypes: ['CPC'],
+    roleIds: ['domestic-process', 'customer-specialist'],
+    inputs: ['CPC 官文', 'ZIP'],
+    outputs: ['IPMS 归档回执'],
+    recommendation: { priority: 78, defaultPinForCustomerIds: ['tcl'], lifecycle: 'active' },
   },
   qihu360Transfer: {
     categoryId: 'official-transfer',
