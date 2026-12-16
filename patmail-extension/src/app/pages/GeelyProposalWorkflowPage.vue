@@ -169,9 +169,49 @@ interface GrantUiRow {
   easy: GeelyGrantCaseSnapshot | null
   error: string
 }
+const TABLE_PAGE_SIZE = 50
 const filingRows = ref<FilingUiRow[]>([])
 const grantRows = ref<GrantUiRow[]>([])
 const genericMailRows = ref<GeelyGenericMailRow[]>([])
+const filingPage = ref(1)
+const grantPage = ref(1)
+const genericPage = ref(1)
+const grantSelectedIndices = ref<Set<number>>(new Set())
+const genericSelectedIndices = ref<Set<number>>(new Set())
+
+const totalFilingPages = computed(() => Math.max(1, Math.ceil(filingRows.value.length / TABLE_PAGE_SIZE)))
+const pagedFilingRows = computed(() => {
+  const safePage = Math.min(Math.max(1, filingPage.value), totalFilingPages.value)
+  const start = (safePage - 1) * TABLE_PAGE_SIZE
+  return filingRows.value.slice(start, start + TABLE_PAGE_SIZE)
+})
+
+const totalGrantPages = computed(() => Math.max(1, Math.ceil(grantRows.value.length / TABLE_PAGE_SIZE)))
+const pagedGrantRows = computed(() => {
+  const safePage = Math.min(Math.max(1, grantPage.value), totalGrantPages.value)
+  const start = (safePage - 1) * TABLE_PAGE_SIZE
+  return grantRows.value.slice(start, start + TABLE_PAGE_SIZE).map((row, offset) => ({ row, index: start + offset }))
+})
+
+const totalGenericPages = computed(() => Math.max(1, Math.ceil(genericMailRows.value.length / TABLE_PAGE_SIZE)))
+const pagedGenericMailRows = computed(() => {
+  const safePage = Math.min(Math.max(1, genericPage.value), totalGenericPages.value)
+  const start = (safePage - 1) * TABLE_PAGE_SIZE
+  return genericMailRows.value.slice(start, start + TABLE_PAGE_SIZE).map((row, offset) => ({ row, index: start + offset }))
+})
+
+watch(totalFilingPages, maxPage => {
+  if (filingPage.value > maxPage) filingPage.value = maxPage
+})
+watch(totalGrantPages, maxPage => {
+  if (grantPage.value > maxPage) grantPage.value = maxPage
+})
+watch(totalGenericPages, maxPage => {
+  if (genericPage.value > maxPage) genericPage.value = maxPage
+})
+
+const selectedGrantRows = computed(() => grantRows.value.filter((_, i) => grantSelectedIndices.value.has(i)))
+const selectedGenericMailRows = computed(() => genericMailRows.value.filter((_, i) => genericSelectedIndices.value.has(i)))
 const businessScanning = ref(false)
 const businessInspecting = ref(false)
 const businessSyncing = ref(false)
@@ -240,25 +280,39 @@ async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.v
     const snap = parseGeelyBusinessDeskSnapshot(raw)
     if (selectedBusinessPresetId.value !== presetId) return
     if (!snap) {
-      if (preset.mode === 'filing-sync') filingRows.value = []
-      else if (preset.mode === 'grant-export') grantRows.value = []
-      else genericMailRows.value = []
+      if (preset.mode === 'filing-sync') {
+        filingRows.value = []
+        filingPage.value = 1
+      } else if (preset.mode === 'grant-export') {
+        grantRows.value = []
+        grantSelectedIndices.value = new Set()
+        grantPage.value = 1
+      } else {
+        genericMailRows.value = []
+        genericSelectedIndices.value = new Set()
+        genericPage.value = 1
+      }
       businessStatus.value = ''
       return
     }
     if (preset.mode === 'filing-sync' && snap.filingRows) {
       filingRows.value = snap.filingRows
+      filingPage.value = 1
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.filingRows.length} 条递交记录`
       await hydrateFilingWalReceipts(preset.id)
     } else if (preset.mode === 'grant-export' && snap.grantRows) {
       grantRows.value = snap.grantRows
+      grantSelectedIndices.value = new Set(snap.grantRows.map((_, i) => i))
+      grantPage.value = 1
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.grantRows.length} 条授权办登记录`
     } else if (preset.mode === 'mail-viewer' && snap.genericMailRows) {
       genericMailRows.value = snap.genericMailRows
+      genericSelectedIndices.value = new Set(snap.genericMailRows.map((_, i) => i))
+      genericPage.value = 1
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.genericMailRows.length} 条邮件记录`
@@ -272,6 +326,9 @@ watch(selectedBusinessPresetId, nextId => {
   const preset = resolveGeelyBusinessPreset(nextId)
   businessError.value = ''
   businessStatus.value = ''
+  filingPage.value = 1
+  grantPage.value = 1
+  genericPage.value = 1
   if (preset.id === GEELY_CUSTOM_PRESET_ID) {
     mailKeyword.value = customMailKeyword.value.trim()
   } else {
@@ -418,6 +475,7 @@ async function scanAndLoadBusinessMails(): Promise<void> {
         .map(item => parseGeelyFilingMail(item.subject, item.bodyText))
         .filter(m => m.caseNumber)
       filingRows.value = parsed.map(mail => ({ mail, easy: null, diff: null, receipt: null, error: '', selected: false }))
+      filingPage.value = 1
       await hydrateFilingWalReceipts(selectedBusinessPresetId.value)
       await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
       if (parsed.length > 0 && isConnected.value) {
@@ -433,6 +491,8 @@ async function scanAndLoadBusinessMails(): Promise<void> {
         .map(item => parseGeelyGrantMail(item.subject, item.bodyText))
         .filter(m => m.caseNumber)
       grantRows.value = parsed.map(mail => ({ mail, easy: null, error: '' }))
+      grantSelectedIndices.value = new Set(grantRows.value.map((_, i) => i))
+      grantPage.value = 1
       await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
       if (parsed.length > 0 && isConnected.value) {
         businessScanning.value = false
@@ -444,6 +504,8 @@ async function scanAndLoadBusinessMails(): Promise<void> {
       }
     } else {
       genericMailRows.value = fetched.map(item => parseGeelyGenericMail(item.subject, item.bodyText))
+      genericSelectedIndices.value = new Set(genericMailRows.value.map((_, i) => i))
+      genericPage.value = 1
       businessStatus.value = `已抓取并结构化解析 ${genericMailRows.value.length} 封「${kw}」邮件。`
       await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
     }
@@ -581,7 +643,7 @@ const { colWidths: filingColWidths, tableStyle: filingTableStyle } = useFitColum
   host: filingTableHost,
   autoMode: true,
   noHorizontalScroll: true,
-  watchSource: () => [activeBusinessMode.value, filingRows.value] as const,
+  watchSource: () => [activeBusinessMode.value, filingRows.value, filingPage.value] as const,
   columns: (ctx): FitColumnDefinition[] => {
     const clientNoValues = filingRows.value.map(r => r.mail.caseNumber)
     const ourNoValues = filingRows.value.map(r => r.easy?.caseVolume || '未查案')
@@ -603,12 +665,13 @@ const { colWidths: grantColWidths, tableStyle: grantTableStyle } = useFitColumns
   host: grantTableHost,
   autoMode: true,
   noHorizontalScroll: true,
-  watchSource: () => [activeBusinessMode.value, grantRows.value] as const,
+  watchSource: () => [activeBusinessMode.value, grantRows.value, grantPage.value] as const,
   columns: (ctx): FitColumnDefinition[] => {
     const clientNoValues = grantRows.value.map(r => r.mail.caseNumber)
     const ourNoValues = grantRows.value.map(r => r.easy?.caseVolume || (r.error ? '查询失败' : '待拉取'))
     const appNoValues = grantRows.value.map(r => r.mail.applicationNo || r.easy?.appNo || '-')
     return [
+      { title: '选', values: [], mode: 'lock', fixedWidth: 42 },
       { title: '客户文号', values: clientNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('客户文号', clientNoValues, 'lock').content) + 12 },
       { title: '我方文号', values: ourNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('我方文号', ourNoValues, 'lock').content) + 12 },
       { title: '专利名称', values: grantRows.value.map(r => r.mail.patentName || r.easy?.caseName || '-'), mode: 'grow' },
@@ -626,11 +689,12 @@ const { colWidths: genericColWidths, tableStyle: genericTableStyle } = useFitCol
   host: genericTableHost,
   autoMode: true,
   noHorizontalScroll: true,
-  watchSource: () => [activeBusinessMode.value, genericMailRows.value] as const,
+  watchSource: () => [activeBusinessMode.value, genericMailRows.value, genericPage.value] as const,
   columns: (ctx): FitColumnDefinition[] => {
     const caseNoValues = genericMailRows.value.map(r => r.caseNumber || '-')
     const appNoValues = genericMailRows.value.map(r => r.applicationNo || '-')
     return [
+      { title: '选', values: [], mode: 'lock', fixedWidth: 42 },
       { title: '案卷编号', values: caseNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('案卷编号', caseNoValues, 'lock').content) + 12 },
       { title: '业务类型', values: genericMailRows.value.map(r => r.mailType || '-') },
       { title: '专利名称', values: genericMailRows.value.map(r => r.patentName || r.subject), mode: 'grow' },
@@ -784,7 +848,7 @@ async function inspectAllGrantRows(): Promise<void> {
 }
 
 function buildGrantExportConfig() {
-  const rows = buildGeelyGrantExportRows(grantRows.value)
+  const rows = buildGeelyGrantExportRows(selectedGrantRows.value)
   return {
     title: '导出设置 · 「授权办登意见」表',
     exportKey: 'grant-export',
@@ -803,7 +867,7 @@ function openGrantExportSettings(): void {
 }
 
 function buildGenericMailExportConfig() {
-  const rows = buildGeelyGenericMailExportRows(genericMailRows.value)
+  const rows = buildGeelyGenericMailExportRows(selectedGenericMailRows.value)
   const label = (mailKeyword.value || '邮件清单').replace(/[\\/:*?"<>|]/g, '_')
   return {
     title: `导出设置 · 「${label}」邮件清单`,
@@ -822,9 +886,100 @@ function openGenericMailExportSettings(): void {
   openColumnExportModal(buildGenericMailExportConfig())
 }
 
+const filingActionableTotal = computed(
+  () => filingRows.value.filter(r => r.diff?.hasActionableChanges).length
+)
 const filingActionableCount = computed(
   () => filingRows.value.filter(r => r.selected && r.diff?.hasActionableChanges).length
 )
+
+function selectAllFilingRows(): void {
+  for (const r of filingRows.value) {
+    if (r.diff?.hasActionableChanges) r.selected = true
+  }
+}
+function unselectAllFilingRows(): void {
+  for (const r of filingRows.value) r.selected = false
+}
+function selectPageFilingRows(): void {
+  for (const r of pagedFilingRows.value) {
+    if (r.diff?.hasActionableChanges) r.selected = true
+  }
+}
+function unselectPageFilingRows(): void {
+  for (const r of pagedFilingRows.value) r.selected = false
+}
+
+function toggleGrantRow(index: number): void {
+  const next = new Set(grantSelectedIndices.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  grantSelectedIndices.value = next
+}
+function selectAllGrantRows(): void {
+  grantSelectedIndices.value = new Set(grantRows.value.map((_, i) => i))
+}
+function unselectAllGrantRows(): void {
+  grantSelectedIndices.value = new Set()
+}
+function selectPageGrantRows(): void {
+  const next = new Set(grantSelectedIndices.value)
+  for (const entry of pagedGrantRows.value) next.add(entry.index)
+  grantSelectedIndices.value = next
+}
+function unselectPageGrantRows(): void {
+  const next = new Set(grantSelectedIndices.value)
+  for (const entry of pagedGrantRows.value) next.delete(entry.index)
+  grantSelectedIndices.value = next
+}
+
+function toggleGenericRow(index: number): void {
+  const next = new Set(genericSelectedIndices.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  genericSelectedIndices.value = next
+}
+function selectAllGenericRows(): void {
+  genericSelectedIndices.value = new Set(genericMailRows.value.map((_, i) => i))
+}
+function unselectAllGenericRows(): void {
+  genericSelectedIndices.value = new Set()
+}
+function selectPageGenericRows(): void {
+  const next = new Set(genericSelectedIndices.value)
+  for (const entry of pagedGenericMailRows.value) next.add(entry.index)
+  genericSelectedIndices.value = next
+}
+function unselectPageGenericRows(): void {
+  const next = new Set(genericSelectedIndices.value)
+  for (const entry of pagedGenericMailRows.value) next.delete(entry.index)
+  genericSelectedIndices.value = next
+}
+
+function selectAllProposalItems(): void {
+  const next = new Set(selectedIds.value)
+  for (const item of filteredItems.value) {
+    if (canSelectProposal(item)) next.add(item.id)
+  }
+  selectedIds.value = next
+}
+function unselectAllProposalItems(): void {
+  const next = new Set(selectedIds.value)
+  for (const item of filteredItems.value) next.delete(item.id)
+  selectedIds.value = next
+}
+function selectPageProposalItems(): void {
+  const next = new Set(selectedIds.value)
+  for (const item of pagedItems.value) {
+    if (canSelectProposal(item)) next.add(item.id)
+  }
+  selectedIds.value = next
+}
+function unselectPageProposalItems(): void {
+  const next = new Set(selectedIds.value)
+  for (const item of pagedItems.value) next.delete(item.id)
+  selectedIds.value = next
+}
 const senderFilter = ref('geelyip@geely.com')
 const fetchingMails = ref(false)
 const fetchTargetCount = ref(0)
@@ -1623,6 +1778,7 @@ const hasAnyActiveRows = computed(() => {
 function clearAll(): void {
   if (activeBusinessMode.value === 'filing-sync') {
     filingRows.value = []
+    filingPage.value = 1
     businessError.value = ''
     businessStatus.value = ''
     void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
@@ -1630,6 +1786,8 @@ function clearAll(): void {
   }
   if (activeBusinessMode.value === 'grant-export') {
     grantRows.value = []
+    grantSelectedIndices.value = new Set()
+    grantPage.value = 1
     businessError.value = ''
     businessStatus.value = ''
     void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
@@ -1637,6 +1795,8 @@ function clearAll(): void {
   }
   if (activeBusinessMode.value === 'mail-viewer') {
     genericMailRows.value = []
+    genericSelectedIndices.value = new Set()
+    genericPage.value = 1
     businessError.value = ''
     businessStatus.value = ''
     void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
@@ -1908,7 +2068,6 @@ const summary = computed(() => {
   return { total: items.value.length, ready, skipped, exists, warn }
 })
 
-const TABLE_PAGE_SIZE = 50
 const tablePage = ref(1)
 
 const filteredItems = computed(() => {
@@ -2175,6 +2334,7 @@ async function refreshReceiptDetail(): Promise<void> {
   }
 }
 
+const historyPage = ref(1)
 const filteredHistoryItems = computed(() => {
   const kw = historyKeyword.value.trim().toLowerCase()
   return historyItems.value.filter(entry => {
@@ -2186,6 +2346,18 @@ const filteredHistoryItems = computed(() => {
       (entry.applyId ?? '').toLowerCase().includes(kw)
     )
   })
+})
+const totalHistoryPages = computed(() => Math.max(1, Math.ceil(filteredHistoryItems.value.length / TABLE_PAGE_SIZE)))
+const pagedHistoryItems = computed(() => {
+  const safePage = Math.min(Math.max(1, historyPage.value), totalHistoryPages.value)
+  const start = (safePage - 1) * TABLE_PAGE_SIZE
+  return filteredHistoryItems.value.slice(start, start + TABLE_PAGE_SIZE)
+})
+watch([historyFilter, historyKeyword], () => {
+  historyPage.value = 1
+})
+watch(totalHistoryPages, maxPage => {
+  if (historyPage.value > maxPage) historyPage.value = maxPage
 })
 
 async function loadWalHistory(): Promise<void> {
@@ -2871,6 +3043,15 @@ function stopBatchCreate(): void {
         </div>
         <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
         <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="filingRows.length > 0" class="geely-select-bar">
+          <div class="geely-select-actions">
+            <button type="button" class="geely-select-btn" :disabled="businessSyncing" @click="selectAllFilingRows">勾选所有</button>
+            <button type="button" class="geely-select-btn" :disabled="businessSyncing" @click="unselectAllFilingRows">取消勾选所有</button>
+            <button type="button" class="geely-select-btn" :disabled="businessSyncing" @click="selectPageFilingRows">勾选本页</button>
+            <button type="button" class="geely-select-btn" :disabled="businessSyncing" @click="unselectPageFilingRows">取消勾选本页</button>
+          </div>
+          <span class="geely-select-meta">已选 {{ filingActionableCount }} / 可回填 {{ filingActionableTotal }} 条（共 {{ filingRows.length }} 条）</span>
+        </div>
         <div v-if="filingRows.length > 0" ref="filingTableHost" class="geely-biz-table-wrap">
           <table class="geely-table geely-single-line-table" :style="filingTableStyle">
             <colgroup>
@@ -2890,7 +3071,7 @@ function stopBatchCreate(): void {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in filingRows" :key="row.mail.caseNumber + row.mail.subject">
+              <tr v-for="row in pagedFilingRows" :key="row.mail.caseNumber + row.mail.subject">
                 <td>
                   <input v-model="row.selected" type="checkbox" :disabled="!row.diff?.hasActionableChanges || businessSyncing">
                 </td>
@@ -2916,6 +3097,18 @@ function stopBatchCreate(): void {
             </tbody>
           </table>
         </div>
+        <div v-if="filingRows.length > 0" class="geely-pagination">
+          <span class="geely-page-meta">
+            共 {{ filingRows.length }} 条 · 每页 {{ TABLE_PAGE_SIZE }} 条
+          </span>
+          <div class="geely-page-controls">
+            <button type="button" class="geely-page-btn" :disabled="filingPage <= 1" @click="filingPage = 1">首页</button>
+            <button type="button" class="geely-page-btn" :disabled="filingPage <= 1" @click="filingPage = Math.max(1, filingPage - 1)">上一页</button>
+            <span class="geely-page-indicator">{{ filingPage }} / {{ totalFilingPages }}</span>
+            <button type="button" class="geely-page-btn" :disabled="filingPage >= totalFilingPages" @click="filingPage = Math.min(totalFilingPages, filingPage + 1)">下一页</button>
+            <button type="button" class="geely-page-btn" :disabled="filingPage >= totalFilingPages" @click="filingPage = totalFilingPages">末页</button>
+          </div>
+        </div>
       </div>
 
       <!-- 多业务面板：授权办登意见 -->
@@ -2935,7 +3128,7 @@ function stopBatchCreate(): void {
             <button
               type="button"
               class="ghost geely-btn"
-              :disabled="grantRows.length === 0"
+              :disabled="selectedGrantRows.length === 0"
               @click="exportGrantExcel"
             >
               导出授权办登表 (.xlsx)
@@ -2951,6 +3144,15 @@ function stopBatchCreate(): void {
         </div>
         <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
         <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="grantRows.length > 0" class="geely-select-bar">
+          <div class="geely-select-actions">
+            <button type="button" class="geely-select-btn" @click="selectAllGrantRows">勾选所有</button>
+            <button type="button" class="geely-select-btn" @click="unselectAllGrantRows">取消勾选所有</button>
+            <button type="button" class="geely-select-btn" @click="selectPageGrantRows">勾选本页</button>
+            <button type="button" class="geely-select-btn" @click="unselectPageGrantRows">取消勾选本页</button>
+          </div>
+          <span class="geely-select-meta">已选 {{ selectedGrantRows.length }} / {{ grantRows.length }} 条</span>
+        </div>
         <div v-if="grantRows.length > 0" ref="grantTableHost" class="geely-biz-table-wrap">
           <table class="geely-table geely-single-line-table" :style="grantTableStyle">
             <colgroup>
@@ -2958,6 +3160,7 @@ function stopBatchCreate(): void {
             </colgroup>
             <thead>
               <tr>
+                <th>选</th>
                 <th>客户文号</th>
                 <th>我方文号</th>
                 <th>专利名称</th>
@@ -2970,22 +3173,37 @@ function stopBatchCreate(): void {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in grantRows" :key="row.mail.caseNumber + row.mail.subject">
-                <td class="col-no-clip" v-hint.clip="row.mail.caseNumber"><strong>{{ row.mail.caseNumber }}</strong></td>
-                <td class="geely-muted col-no-clip" v-hint.clip="row.easy?.caseVolume || (row.error ? '查询失败' : '待拉取')">{{ row.easy?.caseVolume || (row.error ? '查询失败' : '待拉取') }}</td>
-                <td v-hint.clip="row.mail.patentName || row.easy?.caseName || '-'">{{ row.mail.patentName || row.easy?.caseName || '-' }}</td>
-                <td class="col-no-clip" v-hint.clip="row.mail.applicationNo || row.easy?.appNo || '-'">{{ row.mail.applicationNo || row.easy?.appNo || '-' }}</td>
-                <td v-hint.clip="grantOpinionText(row)">{{ grantOpinionText(row) }}</td>
-                <td v-hint.clip="row.error || (row.easy ? pickGeelyRegistrationProc(row.easy.procs)?.ctrlProc || '未见办登事项' : '-')">
-                  <span v-if="row.error" class="geely-pill tone-pink">{{ row.error }}</span>
-                  <span v-else>{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.ctrlProc || '未见办登事项') : '-' }}</span>
+              <tr v-for="entry in pagedGrantRows" :key="entry.row.mail.caseNumber + entry.row.mail.subject + entry.index">
+                <td>
+                  <input type="checkbox" :checked="grantSelectedIndices.has(entry.index)" @change="toggleGrantRow(entry.index)">
                 </td>
-                <td v-hint.clip="grantDueText(row)">{{ grantDueText(row) }}</td>
-                <td v-hint.clip="row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.pics || '-') : '-'">{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.pics || '-') : '-' }}</td>
-                <td class="geely-muted" v-hint.clip="row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.procNote || '-') : '-'">{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.procNote || '-') : '-' }}</td>
+                <td class="col-no-clip" v-hint.clip="entry.row.mail.caseNumber"><strong>{{ entry.row.mail.caseNumber }}</strong></td>
+                <td class="geely-muted col-no-clip" v-hint.clip="entry.row.easy?.caseVolume || (entry.row.error ? '查询失败' : '待拉取')">{{ entry.row.easy?.caseVolume || (entry.row.error ? '查询失败' : '待拉取') }}</td>
+                <td v-hint.clip="entry.row.mail.patentName || entry.row.easy?.caseName || '-'">{{ entry.row.mail.patentName || entry.row.easy?.caseName || '-' }}</td>
+                <td class="col-no-clip" v-hint.clip="entry.row.mail.applicationNo || entry.row.easy?.appNo || '-'">{{ entry.row.mail.applicationNo || entry.row.easy?.appNo || '-' }}</td>
+                <td v-hint.clip="grantOpinionText(entry.row)">{{ grantOpinionText(entry.row) }}</td>
+                <td v-hint.clip="entry.row.error || (entry.row.easy ? pickGeelyRegistrationProc(entry.row.easy.procs)?.ctrlProc || '未见办登事项' : '-')">
+                  <span v-if="entry.row.error" class="geely-pill tone-pink">{{ entry.row.error }}</span>
+                  <span v-else>{{ entry.row.easy ? (pickGeelyRegistrationProc(entry.row.easy.procs)?.ctrlProc || '未见办登事项') : '-' }}</span>
+                </td>
+                <td v-hint.clip="grantDueText(entry.row)">{{ grantDueText(entry.row) }}</td>
+                <td v-hint.clip="entry.row.easy ? (pickGeelyRegistrationProc(entry.row.easy.procs)?.pics || '-') : '-'">{{ entry.row.easy ? (pickGeelyRegistrationProc(entry.row.easy.procs)?.pics || '-') : '-' }}</td>
+                <td class="geely-muted" v-hint.clip="entry.row.easy ? (pickGeelyRegistrationProc(entry.row.easy.procs)?.procNote || '-') : '-'">{{ entry.row.easy ? (pickGeelyRegistrationProc(entry.row.easy.procs)?.procNote || '-') : '-' }}</td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div v-if="grantRows.length > 0" class="geely-pagination">
+          <span class="geely-page-meta">
+            共 {{ grantRows.length }} 条 · 每页 {{ TABLE_PAGE_SIZE }} 条
+          </span>
+          <div class="geely-page-controls">
+            <button type="button" class="geely-page-btn" :disabled="grantPage <= 1" @click="grantPage = 1">首页</button>
+            <button type="button" class="geely-page-btn" :disabled="grantPage <= 1" @click="grantPage = Math.max(1, grantPage - 1)">上一页</button>
+            <span class="geely-page-indicator">{{ grantPage }} / {{ totalGrantPages }}</span>
+            <button type="button" class="geely-page-btn" :disabled="grantPage >= totalGrantPages" @click="grantPage = Math.min(totalGrantPages, grantPage + 1)">下一页</button>
+            <button type="button" class="geely-page-btn" :disabled="grantPage >= totalGrantPages" @click="grantPage = totalGrantPages">末页</button>
+          </div>
         </div>
       </div>
 
@@ -2999,7 +3217,7 @@ function stopBatchCreate(): void {
             <button
               type="button"
               class="ghost geely-btn"
-              :disabled="genericMailRows.length === 0"
+              :disabled="selectedGenericMailRows.length === 0"
               @click="exportGenericMailExcel"
             >
               导出邮件清单 (.xlsx)
@@ -3015,6 +3233,15 @@ function stopBatchCreate(): void {
         </div>
         <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
         <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="genericMailRows.length > 0" class="geely-select-bar">
+          <div class="geely-select-actions">
+            <button type="button" class="geely-select-btn" @click="selectAllGenericRows">勾选所有</button>
+            <button type="button" class="geely-select-btn" @click="unselectAllGenericRows">取消勾选所有</button>
+            <button type="button" class="geely-select-btn" @click="selectPageGenericRows">勾选本页</button>
+            <button type="button" class="geely-select-btn" @click="unselectPageGenericRows">取消勾选本页</button>
+          </div>
+          <span class="geely-select-meta">已选 {{ selectedGenericMailRows.length }} / {{ genericMailRows.length }} 条</span>
+        </div>
         <div v-if="genericMailRows.length > 0" ref="genericTableHost" class="geely-biz-table-wrap">
           <table class="geely-table geely-single-line-table" :style="genericTableStyle">
             <colgroup>
@@ -3022,6 +3249,7 @@ function stopBatchCreate(): void {
             </colgroup>
             <thead>
               <tr>
+                <th>选</th>
                 <th>案卷编号</th>
                 <th>业务类型</th>
                 <th>专利名称</th>
@@ -3032,17 +3260,32 @@ function stopBatchCreate(): void {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, idx) in genericMailRows" :key="row.caseNumber + idx">
-                <td class="col-no-clip" v-hint.clip="row.caseNumber || '-'"><strong>{{ row.caseNumber || '-' }}</strong></td>
-                <td class="geely-muted" v-hint.clip="row.mailType || '-'">{{ row.mailType || '-' }}</td>
-                <td v-hint.clip="row.patentName || row.subject">{{ row.patentName || row.subject }}</td>
-                <td class="col-no-clip" v-hint.clip="row.applicationNo || '-'">{{ row.applicationNo || '-' }}</td>
-                <td v-hint.clip="row.country || '-'">{{ row.country || '-' }}</td>
-                <td v-hint.clip="row.engineer || '-'">{{ row.engineer || '-' }}</td>
-                <td v-hint.clip="row.summary || '-'">{{ row.summary || '-' }}</td>
+              <tr v-for="entry in pagedGenericMailRows" :key="entry.row.caseNumber + entry.index">
+                <td>
+                  <input type="checkbox" :checked="genericSelectedIndices.has(entry.index)" @change="toggleGenericRow(entry.index)">
+                </td>
+                <td class="col-no-clip" v-hint.clip="entry.row.caseNumber || '-'"><strong>{{ entry.row.caseNumber || '-' }}</strong></td>
+                <td class="geely-muted" v-hint.clip="entry.row.mailType || '-'">{{ entry.row.mailType || '-' }}</td>
+                <td v-hint.clip="entry.row.patentName || entry.row.subject">{{ entry.row.patentName || entry.row.subject }}</td>
+                <td class="col-no-clip" v-hint.clip="entry.row.applicationNo || '-'">{{ entry.row.applicationNo || '-' }}</td>
+                <td v-hint.clip="entry.row.country || '-'">{{ entry.row.country || '-' }}</td>
+                <td v-hint.clip="entry.row.engineer || '-'">{{ entry.row.engineer || '-' }}</td>
+                <td v-hint.clip="entry.row.summary || '-'">{{ entry.row.summary || '-' }}</td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div v-if="genericMailRows.length > 0" class="geely-pagination">
+          <span class="geely-page-meta">
+            共 {{ genericMailRows.length }} 条 · 每页 {{ TABLE_PAGE_SIZE }} 条
+          </span>
+          <div class="geely-page-controls">
+            <button type="button" class="geely-page-btn" :disabled="genericPage <= 1" @click="genericPage = 1">首页</button>
+            <button type="button" class="geely-page-btn" :disabled="genericPage <= 1" @click="genericPage = Math.max(1, genericPage - 1)">上一页</button>
+            <span class="geely-page-indicator">{{ genericPage }} / {{ totalGenericPages }}</span>
+            <button type="button" class="geely-page-btn" :disabled="genericPage >= totalGenericPages" @click="genericPage = Math.min(totalGenericPages, genericPage + 1)">下一页</button>
+            <button type="button" class="geely-page-btn" :disabled="genericPage >= totalGenericPages" @click="genericPage = totalGenericPages">末页</button>
+          </div>
         </div>
       </div>
 
@@ -3168,6 +3411,16 @@ function stopBatchCreate(): void {
         </div>
       </div>
 
+      <div v-if="filteredItems.length > 0" class="geely-select-bar">
+        <div class="geely-select-actions">
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="selectAllProposalItems">勾选所有</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="unselectAllProposalItems">取消勾选所有</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="selectPageProposalItems">勾选本页</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="unselectPageProposalItems">取消勾选本页</button>
+        </div>
+        <span class="geely-select-meta">已选 {{ selectedTargets.length }} 条（当前筛选 {{ filteredItems.length }} 条）</span>
+      </div>
+
       <div class="geely-table-wrap">
         <table class="geely-table">
           <thead>
@@ -3211,7 +3464,7 @@ function stopBatchCreate(): void {
               <td>{{ item.technical.name || '—' }}</td>
               <td class="col-mid" :title="item.inventorNames.join('、')">{{ item.inventorNames.join('、') || '—' }}</td>
               <td>{{ item.resolvedAgent }}</td>
-              <td>{{ item.procMode.procName }}</td>
+              <td>{{ item.procMode.allocate ? item.procMode.procName : `${item.procMode.procName}（不配案）` }}</td>
               <td class="mono">{{ item.dueDate }}</td>
               <td>
                 <span
@@ -3379,6 +3632,16 @@ function stopBatchCreate(): void {
 
       <p v-if="historyError" class="geely-msg geely-msg-err">{{ historyError }}</p>
 
+      <div v-if="filteredItems.length > 0" class="geely-select-bar">
+        <div class="geely-select-actions">
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="selectAllProposalItems">勾选所有</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="unselectAllProposalItems">取消勾选所有</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="selectPageProposalItems">勾选本页</button>
+          <button type="button" class="geely-select-btn" :disabled="runningCreate" @click="unselectPageProposalItems">取消勾选本页</button>
+        </div>
+        <span class="geely-select-meta">已选 {{ selectedTargets.length }} 条（当前筛选 {{ filteredItems.length }} 条）</span>
+      </div>
+
       <div class="geely-table-wrap">
         <table class="geely-table">
           <thead>
@@ -3397,7 +3660,7 @@ function stopBatchCreate(): void {
                 {{ loadingHistory ? '正在读取本地 WAL 建案历史…' : '当前账号暂无吉利建案历史记录。' }}
               </td>
             </tr>
-            <tr v-for="entry in filteredHistoryItems" :key="`${entry.easyOrigin}-${entry.caseNumber}`">
+            <tr v-for="entry in pagedHistoryItems" :key="`${entry.easyOrigin}-${entry.caseNumber}`">
               <td class="mono">{{ entry.caseNumber }}</td>
               <td>
                 <span
@@ -3432,6 +3695,18 @@ function stopBatchCreate(): void {
             </tr>
           </tbody>
         </table>
+      </div>
+      <div v-if="filteredHistoryItems.length > 0" class="geely-pagination">
+        <span class="geely-page-meta">
+          共 {{ filteredHistoryItems.length }} 条 · 每页 {{ TABLE_PAGE_SIZE }} 条
+        </span>
+        <div class="geely-page-controls">
+          <button type="button" class="geely-page-btn" :disabled="historyPage <= 1" @click="historyPage = 1">首页</button>
+          <button type="button" class="geely-page-btn" :disabled="historyPage <= 1" @click="historyPage = Math.max(1, historyPage - 1)">上一页</button>
+          <span class="geely-page-indicator">{{ historyPage }} / {{ totalHistoryPages }}</span>
+          <button type="button" class="geely-page-btn" :disabled="historyPage >= totalHistoryPages" @click="historyPage = Math.min(totalHistoryPages, historyPage + 1)">下一页</button>
+          <button type="button" class="geely-page-btn" :disabled="historyPage >= totalHistoryPages" @click="historyPage = totalHistoryPages">末页</button>
+        </div>
       </div>
     </section>
 
@@ -4166,6 +4441,50 @@ function stopBatchCreate(): void {
   line-height: 1.4;
   border-radius: 6px;
   cursor: pointer;
+}
+
+.geely-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 8px;
+}
+
+.geely-select-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.geely-select-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(226, 198, 212, 0.9);
+  background: #fff9fc;
+  color: #6b455b;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.geely-select-btn:hover:not(:disabled) {
+  border-color: #ef84b2;
+  background: #fff1f7;
+  color: #c43673;
+}
+
+.geely-select-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.geely-select-meta {
+  font-size: 12px;
+  color: var(--muted, #8a6e7d);
 }
 
 .geely-pagination {

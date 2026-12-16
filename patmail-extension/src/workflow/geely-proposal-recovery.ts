@@ -99,7 +99,7 @@ export function parseGeelyDeskSnapshot(raw: unknown): GeelyDeskSnapshot | null {
     }
     const rawItem = entry as unknown as GeelyProposalItem
     const migratedProcMode =
-      rawItem.patentType === '外观设计' && (!rawItem.procMode?.allocate || rawItem.procMode?.procName === '不分配')
+      rawItem.patentType === '外观设计' && (rawItem.procMode?.allocate !== false || rawItem.procMode?.procName !== '新申请')
         ? resolveGeelyProcMode(rawItem.patentType)
         : rawItem.procMode
     const item: GeelyProposalItem =

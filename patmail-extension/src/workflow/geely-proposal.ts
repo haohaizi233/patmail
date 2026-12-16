@@ -104,6 +104,9 @@ export function resolveGeelyProcMode(patentType: string): GeelyProcMode {
   if (patentType === '发明' || patentType === '实用新型') {
     return { allocate: true, procName: '案前检索' }
   }
+  if (patentType === '外观设计') {
+    return { allocate: false, procName: '新申请' }
+  }
   return { allocate: true, procName: '新申请' }
 }
 

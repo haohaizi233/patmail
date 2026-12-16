@@ -116,7 +116,7 @@ describe('geely-proposal-recovery', () => {
     expect(parsed!.receipts['geely-0-JL267361']?.status).toBe('created')
   })
 
-  it('migrates legacy design-patent procMode from 不分配 to 新申请 when restoring desk snapshots', () => {
+  it('migrates legacy design-patent procMode to 新申请（不配案） when restoring desk snapshots', () => {
     const parsed = parseGeelyDeskSnapshot({
       version: 1,
       items: [
@@ -128,7 +128,14 @@ describe('geely-proposal-recovery', () => {
           procMode: { allocate: false, procName: '不分配' },
         },
         {
-          id: 'geely-1-JL267416',
+          id: 'geely-1-JL267408',
+          caseNumber: 'JL267408',
+          patentName: '轮毂外观设计',
+          patentType: '外观设计',
+          procMode: { allocate: true, procName: '新申请' },
+        },
+        {
+          id: 'geely-2-JL267416',
           caseNumber: 'JL267416',
           patentName: '发明专利',
           patentType: '发明',
@@ -136,7 +143,8 @@ describe('geely-proposal-recovery', () => {
         },
       ],
     })
-    expect(parsed?.items[0].procMode).toEqual({ allocate: true, procName: '新申请' })
-    expect(parsed?.items[1].procMode).toEqual({ allocate: true, procName: '案前检索' })
+    expect(parsed?.items[0].procMode).toEqual({ allocate: false, procName: '新申请' })
+    expect(parsed?.items[1].procMode).toEqual({ allocate: false, procName: '新申请' })
+    expect(parsed?.items[2].procMode).toEqual({ allocate: true, procName: '案前检索' })
   })
 })
