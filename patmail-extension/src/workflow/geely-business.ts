@@ -244,7 +244,7 @@ function parseDelayYears(raw: string): '1' | '2' | '3' | '' {
   if (!text || /无|否|不延迟/.test(text)) return ''
   const m = text.match(/([123])\s*年/)
   if (m) return m[1] as '1' | '2' | '3'
-  if (/^1|2|3$/.test(text)) return text as '1' | '2' | '3'
+  if (/^[123]$/.test(text)) return text as '1' | '2' | '3'
   return ''
 }
 

@@ -150,7 +150,7 @@ export async function runGeelyInspectFilingCasePageWorld(
         pageSize: '50',
         log_pagename: 'CaseInfo.aspx',
       }),
-      postForm('/AjaxServers/CaseInfo.ashx', {
+      postForm('/AjaxServers/PatentAction.ashx', {
         Call: 'GetCaseInventor',
         apply_id: caseId,
         pageIndex: '1',
@@ -158,6 +158,17 @@ export async function runGeelyInspectFilingCasePageWorld(
         log_pagename: 'CaseInfo.aspx',
       }),
     ])
+
+    for (const [label, res] of [
+      ['基本信息', patentRes],
+      ['申请人列表', appsRes],
+      ['发明人列表', invsRes],
+    ] as const) {
+      const ci = asRec(res.ClientInfo)
+      if (ci.Status === false) {
+        return { ok: false, error: `读取案件${label}失败：${asText(ci.Message) || 'EASY 返回异常'}` }
+      }
+    }
 
     const info = asRec(Array.isArray(patentRes.p_case_info) ? patentRes.p_case_info[0] : undefined)
     const adv = asRec(Array.isArray(patentRes.p_case_advance_info) ? patentRes.p_case_advance_info[0] : undefined)
@@ -215,7 +226,7 @@ export async function runGeelyInspectFilingCasePageWorld(
         .map(r => ({
           inventorId: asText(r.inventor_id),
           name: asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name),
-          idNumber: asText(r.identity_card) || asText(r.id_no) || asText(r.card_no) || asText(r.certificate_no),
+          idNumber: asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no) || asText(r.certificate_no),
           country: asText(r.country_name) || asText(r.country),
         }))
         .filter(i => i.name),
@@ -250,6 +261,9 @@ export async function runGeelyExecuteFilingSyncPageWorld(
   const norm = (v: string): string => v.replace(/\s+/g, '').replace(/（/g, '(').replace(/）/g, ')').toLowerCase()
   const escXml = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+  const isBusy = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
   const postForm = async (url: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
     const controller = new AbortController()
     let timedOut = false
@@ -279,6 +293,30 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  const postReadForm = async (url: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const json = await postForm(url, params)
+        const ci = asRec(json.ClientInfo)
+        if (ci.Status === false && isBusy(asText(ci.Message)) && attempt < 3) {
+          await waitMs(250 * attempt)
+          continue
+        }
+        return json
+      } catch (err) {
+        lastErr = err
+        if (err && typeof err === 'object' && 'fatal' in err) throw err
+        if (attempt < 3 && /超时|HTTP\s*(?:408|429|5\d\d)|Failed to fetch|NetworkError/i.test(String(err))) {
+          await waitMs(250 * attempt)
+          continue
+        }
+        throw err
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 回查失败')
   }
 
   const steps: GeelyExecutionStep[] = []
@@ -326,7 +364,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             advEntries.map(([k]) => `&lt;${k}&gt;&lt;/${k}&gt;`).join('') +
             '&lt;/p_case_advance_info&gt;'
           : '')
-      const readRes = await postForm('/AjaxServers/PatentAction.ashx', {
+      const readRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
         Call: 'GetPatentData',
         KeyColumn: 'case_id',
         Element: verifyXml,
@@ -371,7 +409,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
       }
-      const appsRead = await postForm('/AjaxServers/CaseInfo.ashx', {
+      const appsRead = await postReadForm('/AjaxServers/CaseInfo.ashx', {
         Call: 'GetApplicantList',
         obj_id: payload.caseId,
         pageIndex: '1',
@@ -395,7 +433,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     if (payload.inventorsToAdd.length > 0) {
       let poolRows: Array<Record<string, unknown>> = []
       if (payload.customerId) {
-        const poolRes = await postForm('/AjaxServers/PatentAction.ashx', {
+        const poolRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
           Call: 'GetCustomerInventors',
           customer_id: payload.customerId,
           log_pagename: 'AddInventorNew.aspx',
@@ -408,7 +446,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         const targetId = inv.idNumber.trim().toUpperCase()
         const targetName = norm(inv.name)
         const hit = poolRows.find(r => {
-          const rId = (asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
+          const rId = (asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
           const rName = norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name))
           if (targetId && rId && rId === targetId) return true
           if (targetName && rName === targetName && (!targetId || !rId)) return true
@@ -449,7 +487,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
       }
-      const invRead = await postForm('/AjaxServers/CaseInfo.ashx', {
+      const invRead = await postReadForm('/AjaxServers/PatentAction.ashx', {
         Call: 'GetCaseInventor',
         apply_id: payload.caseId,
         pageIndex: '1',
