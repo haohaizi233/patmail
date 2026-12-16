@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
+import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
 import { downloadXlsxRows } from '../../customer/xlsx-table'
 import { createRecoveryClient } from '../../recovery/client'
 import { checkDualEasySystems, openDualEasyLogin } from '../services/full-page-bridge'
+import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import type { DualSystemStatusSnapshot } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
 import {
+  restoreMonthlyWalCheckpoint,
   runMonthlyEasyPipeline,
+  serializeMonthlyWalCheckpoint,
   type MonthlyEasyStreamUpdate,
   type MonthlyEasyTaskData,
   type MonthlyEasyTaskSnapshot,
+  type MonthlyEasyWalCheckpoint,
 } from '../../workflow/monthly-report-easy-fetcher'
 import {
   MONTHLY_CUSTOMER_CATALOG,
@@ -30,7 +35,7 @@ import {
 } from '../../workflow/monthly-report'
 import { batchPatchMonthlyTemplates } from '../../workflow/monthly-report-xlsx-patcher'
 
-withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean }>(), {
+const props = withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean }>(), {
   embedded: false,
   isActive: true,
 })
@@ -39,6 +44,7 @@ const emit = defineEmits<{ (e: 'back'): void }>()
 const recovery = createRecoveryClient()
 const CONFIG_SCOPE = 'monthly-report:config'
 const PAYLOAD_SCOPE = 'monthly-report:payload'
+const CHECKPOINT_SCOPE_PREFIX = 'monthly-report:checkpoint:'
 
 function defaultTargetMonth(): string {
   const d = new Date()
@@ -46,7 +52,10 @@ function defaultTargetMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-const targetMonth = ref(defaultTargetMonth())
+const targetDate = ref(`${defaultTargetMonth()}-01`)
+const targetMonth = computed(() =>
+  /^\d{4}-\d{2}/.test(targetDate.value) ? targetDate.value.slice(0, 7) : defaultTargetMonth(),
+)
 const serviceUrl = ref('http://43.138.138.200:8098')
 const selectedDirector = ref<'全部' | MonthlyDirector>('全部')
 const searchKeyword = ref('')
@@ -59,6 +68,9 @@ const easyProgressDone = ref(0)
 const easyProgressTotal = ref(0)
 const easyRowsFetched = ref(0)
 const easyElapsedMs = ref(0)
+const easyWave = ref<1 | 2>(1)
+const easyAutoRecovered = ref(0)
+const easyRetryingCount = ref(0)
 const easyTasks = ref<MonthlyEasyTaskSnapshot[]>([])
 const showTaskBoard = ref(false)
 const lastTaskDatasets = ref<Record<string, MonthlyEasyTaskData>>({})
@@ -73,9 +85,36 @@ let dualInFlight: Promise<DualSystemStatusSnapshot | null> | null = null
 let lastDualCheckMs = 0
 let dualHeartbeatTimer: ReturnType<typeof setInterval> | null = null
 let lastWalPersistMs = 0
+let lastWalDoneTasks = -1
+let walWriteInFlight: Promise<void> | null = null
+let walPendingCheckpoint: MonthlyEasyWalCheckpoint | null = null
 
-const failedEasyTasks = computed(() => easyTasks.value.filter(t => t.status === 'failed'))
-const failedEasyTaskKeys = computed(() => failedEasyTasks.value.map(t => t.key))
+const resumableTaskKeys = computed(() => easyTasks.value.filter(t => t.status !== 'done').map(t => t.key))
+
+const monthlyTopProgress = computed<TopProgress>(() => {
+  if (fetchingEasy.value) {
+    const total = Math.max(1, easyProgressTotal.value)
+    const done = Math.min(total, easyProgressDone.value)
+    const percent = Math.min(100, Math.round((done / total) * 100))
+    const recoverySuffix = easyAutoRecovered.value > 0 ? ` · 已自动治愈 ${easyAutoRecovered.value} 项` : ''
+    return {
+      visible: true,
+      mode: 'bar',
+      status: 'running',
+      done,
+      total,
+      percent,
+      eta: '',
+      elapsed: `${(easyElapsedMs.value / 1000).toFixed(1)}s`,
+      label: easyWave.value === 2 ? '大客户月报 · 自动容灾补拉第 2 轮' : '大客户月报 · 双库流式取数',
+      summary: `已完成 ${done}/${total} 项 · ${easyRowsFetched.value} 条${recoverySuffix}`,
+      detail: easyProgressLabel.value,
+    }
+  }
+  return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
+})
+
+useTopProgress(monthlyTopProgress, computed(() => props.isActive))
 const statusMessage = ref('')
 const errorMessage = ref('')
 
@@ -208,6 +247,7 @@ async function persistConfig(): Promise<void> {
   try {
     await recovery.put('workflow-desk', CONFIG_SCOPE, {
       serviceUrl: serviceUrl.value,
+      targetDate: targetDate.value,
       targetMonth: targetMonth.value,
       pinnedOverrides: pinnedOverrides.value,
     })
@@ -222,6 +262,54 @@ async function persistPayload(): Promise<void> {
     await recovery.put('workflow-desk', PAYLOAD_SCOPE, JSON.parse(JSON.stringify(rawPayload.value)))
   } catch {
     // ignore WAL errors
+  }
+}
+
+function flushWalCheckpoint(checkpoint: MonthlyEasyWalCheckpoint): Promise<void> {
+  walPendingCheckpoint = checkpoint
+  if (walWriteInFlight) return walWriteInFlight
+  walWriteInFlight = (async () => {
+    while (walPendingCheckpoint) {
+      const next = walPendingCheckpoint
+      walPendingCheckpoint = null
+      try {
+        await recovery.put('workflow-desk', `${CHECKPOINT_SCOPE_PREFIX}${next.month}`, next)
+      } catch {
+        // ignore WAL errors
+      }
+    }
+  })().finally(() => {
+    walWriteInFlight = null
+  })
+  return walWriteInFlight
+}
+
+async function restoreMonthCheckpoint(month: string): Promise<boolean> {
+  try {
+    const raw = await recovery.get('workflow-desk', `${CHECKPOINT_SCOPE_PREFIX}${month}`)
+    const restored = restoreMonthlyWalCheckpoint(raw)
+    if (!restored) return false
+    rawPayload.value = restored.payload
+    easyTasks.value = restored.checkpoint.tasks
+    lastTaskDatasets.value = restored.checkpoint.datasetsByTask
+    lastFetchModes.value = restored.checkpoint.modes
+    easyAutoRecovered.value = restored.checkpoint.autoRecoveredCount
+    easyElapsedMs.value = restored.checkpoint.elapsedMs
+    const doneCount = restored.checkpoint.tasks.filter(t => t.status === 'done').length
+    const totalCount = restored.checkpoint.tasks.length
+    easyProgressDone.value = doneCount
+    easyProgressTotal.value = totalCount
+    easyRowsFetched.value = restored.checkpoint.tasks.reduce((sum, t) => sum + t.rowsFetched, 0)
+    if (restored.resumableKeys.length > 0) {
+      easyProgressLabel.value = `WAL 断点已恢复（${doneCount}/${totalCount} 项已完成，剩余 ${restored.resumableKeys.length} 项可续传）`
+      statusMessage.value = `已从 WAL 恢复 ${month} 取数断点（已完成 ${doneCount}/${totalCount} 项，剩余 ${restored.resumableKeys.length} 项可点击「断点续传」继续）。`
+    } else {
+      easyProgressLabel.value = `已完成 ${month} 全量拉取（${totalCount}/${totalCount} 项）`
+      statusMessage.value = `已从 WAL 恢复 ${month} 完整月报数据（${totalCount}/${totalCount} 项，共 ${easyRowsFetched.value} 条明细）。`
+    }
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -248,15 +336,22 @@ onMounted(async () => {
     const cfg = await recovery.get('workflow-desk', CONFIG_SCOPE) as Record<string, unknown> | null
     if (cfg) {
       if (typeof cfg.serviceUrl === 'string' && cfg.serviceUrl) serviceUrl.value = cfg.serviceUrl
-      if (typeof cfg.targetMonth === 'string' && cfg.targetMonth) targetMonth.value = cfg.targetMonth
+      if (typeof cfg.targetDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(cfg.targetDate)) {
+        targetDate.value = cfg.targetDate
+      } else if (typeof cfg.targetMonth === 'string' && /^\d{4}-\d{2}$/.test(cfg.targetMonth)) {
+        targetDate.value = `${cfg.targetMonth}-01`
+      }
       if (cfg.pinnedOverrides && typeof cfg.pinnedOverrides === 'object') {
         pinnedOverrides.value = cfg.pinnedOverrides as MonthlyPinnedOverrides
       }
     }
-    const saved = await recovery.get('workflow-desk', PAYLOAD_SCOPE) as MonthlyReportPayload | null
-    if (saved && saved.version === 1 && saved.customers) {
-      rawPayload.value = saved
-      statusMessage.value = `已从本地 WAL 恢复 ${saved.month} 月报数据（${Object.keys(saved.customers).length} 家客户）`
+    const restored = await restoreMonthCheckpoint(targetMonth.value)
+    if (!restored) {
+      const saved = await recovery.get('workflow-desk', PAYLOAD_SCOPE) as MonthlyReportPayload | null
+      if (saved && saved.version === 1 && saved.customers) {
+        rawPayload.value = saved
+        statusMessage.value = `已从本地 WAL 恢复 ${saved.month} 月报数据（${Object.keys(saved.customers).length} 家客户）`
+      }
     }
   } catch {
     // ignore restore errors
@@ -274,11 +369,28 @@ onBeforeUnmount(() => {
     clearInterval(dualHeartbeatTimer)
     dualHeartbeatTimer = null
   }
+  if (fetchingEasy.value && easyTasks.value.length) {
+    void flushWalCheckpoint(
+      serializeMonthlyWalCheckpoint(targetMonth.value, lastFetchModes.value, {
+        tasks: easyTasks.value,
+        datasetsByTask: lastTaskDatasets.value,
+        elapsedMs: easyElapsedMs.value,
+        autoRecoveredCount: easyAutoRecovered.value,
+      }),
+    )
+  }
   easyAbortController.value?.abort()
 })
 
-watch([serviceUrl, targetMonth], () => {
+watch([serviceUrl, targetDate], () => {
   void persistConfig()
+})
+
+watch(targetMonth, (newMonth, oldMonth) => {
+  if (!newMonth || newMonth === oldMonth || fetchingEasy.value) return
+  easyTasks.value = []
+  lastTaskDatasets.value = {}
+  void restoreMonthCheckpoint(newMonth)
 })
 
 async function refreshDualStatus(opts?: { silent?: boolean; force?: boolean }): Promise<DualSystemStatusSnapshot | null> {
@@ -317,7 +429,7 @@ function cancelEasyFetch(): void {
   easyAbortController.value?.abort()
 }
 
-function applyStreamUpdate(update: MonthlyEasyStreamUpdate): void {
+function applyStreamUpdate(update: MonthlyEasyStreamUpdate, forceWal = false): void {
   rawPayload.value = update.payload
   easyTasks.value = update.tasks
   lastTaskDatasets.value = update.datasetsByTask
@@ -326,10 +438,17 @@ function applyStreamUpdate(update: MonthlyEasyStreamUpdate): void {
   easyProgressTotal.value = update.totalTasks
   easyRowsFetched.value = update.totalRowsFetched
   easyElapsedMs.value = update.elapsedMs
+  easyWave.value = update.wave
+  easyAutoRecovered.value = update.autoRecoveredCount
+  easyRetryingCount.value = update.retryingCount
   const now = Date.now()
-  if (now - lastWalPersistMs >= 1500) {
+  if (forceWal || update.doneTasks !== lastWalDoneTasks || now - lastWalPersistMs >= 1000) {
     lastWalPersistMs = now
+    lastWalDoneTasks = update.doneTasks
     void persistPayload()
+    void flushWalCheckpoint(
+      serializeMonthlyWalCheckpoint(targetMonth.value, lastFetchModes.value, update),
+    )
   }
 }
 
@@ -350,16 +469,25 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
   easyAbortController.value = controller
   fetchingEasy.value = true
   lastFetchModes.value = modes
+  lastWalDoneTasks = -1
   if (!onlyTaskKeys?.length) {
     easyProgressDone.value = 0
     easyProgressTotal.value = 1
     easyRowsFetched.value = 0
     easyElapsedMs.value = 0
+    easyWave.value = 1
+    easyAutoRecovered.value = 0
+    easyRetryingCount.value = 0
     easyTasks.value = []
     lastTaskDatasets.value = {}
+    try {
+      await recovery.forget('workflow-desk', `${CHECKPOINT_SCOPE_PREFIX}${targetMonth.value}`)
+    } catch {
+      // ignore
+    }
   }
   easyProgressLabel.value = onlyTaskKeys?.length
-    ? `正在补拉 ${onlyTaskKeys.length} 个失败任务…`
+    ? `正在断点续传 ${onlyTaskKeys.length} 个未完成任务…`
     : '正在并行启动双库流式取数…'
 
   try {
@@ -368,13 +496,14 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
       modes,
       signal: controller.signal,
       ...(onlyTaskKeys?.length ? { onlyTaskKeys, existingDatasetsByTask: lastTaskDatasets.value } : {}),
-      onStreamUpdate: applyStreamUpdate,
+      onStreamUpdate: u => applyStreamUpdate(u, false),
     })
-    applyStreamUpdate(finalUpdate)
+    applyStreamUpdate(finalUpdate, true)
     await persistPayload()
+    await flushWalCheckpoint(serializeMonthlyWalCheckpoint(targetMonth.value, modes, finalUpdate))
 
     if (controller.signal.aborted) {
-      statusMessage.value = `已取消取数，已保留已流式回填的 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks} 项任务数据。`
+      statusMessage.value = `已暂停取数并保存 WAL 断点（已完成 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks} 项），刷新页面后仍可点击「断点续传」继续。`
       return
     }
 
@@ -386,12 +515,15 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
 
     if (finalUpdate.failedTasks > 0) {
       showTaskBoard.value = true
+      const firstFailed = finalUpdate.tasks.find(t => t.status === 'failed')
       const hasAuthErr = finalUpdate.tasks.some(t => t.status === 'failed' && t.authExpired)
+      const errDetail = firstFailed?.error ? `（示例原因：${firstFailed.error}）` : ''
       errorMessage.value = hasAuthErr
-        ? `部分任务因会话失效中止（成功 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks}），请重新登录对应 EASY 池后点击「仅重拉失败项」。`
-        : `已完成 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks} 项任务，仍有 ${finalUpdate.failedTasks} 项失败，可点击「仅重拉失败项」增量补全。`
+        ? `部分任务因会话失效中止（成功 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks}），断点已存入 WAL，重新登录后点击「断点续传」即可${errDetail}。`
+        : `已完成两轮容灾拉取（成功 ${finalUpdate.doneTasks}/${finalUpdate.totalTasks}，自动治愈 ${finalUpdate.autoRecoveredCount} 项），断点已保护，可点击「断点续传」增量补全${errDetail}。`
     } else {
-      statusMessage.value = `已完成 ${finalUpdate.payload.month} EASY 双库流式取数（${poolHint}，共拉取 ${finalUpdate.totalRowsFetched} 条明细，耗时 ${(finalUpdate.elapsedMs / 1000).toFixed(1)}s）。`
+      const recoveryHint = finalUpdate.autoRecoveredCount > 0 ? `，自动容灾治愈 ${finalUpdate.autoRecoveredCount} 项` : ''
+      statusMessage.value = `已完成 ${finalUpdate.payload.month} EASY 双库流式取数（${poolHint}，共拉取 ${finalUpdate.totalRowsFetched} 条明细${recoveryHint}，耗时 ${(finalUpdate.elapsedMs / 1000).toFixed(1)}s）。`
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
@@ -405,9 +537,9 @@ async function fetchFromEasyWeb(): Promise<void> {
   await executeEasyPipeline()
 }
 
-async function retryFailedEasyTasks(): Promise<void> {
-  if (!failedEasyTaskKeys.value.length) return
-  await executeEasyPipeline([...failedEasyTaskKeys.value])
+async function resumeFromWalCheckpoint(): Promise<void> {
+  if (!resumableTaskKeys.value.length) return
+  await executeEasyPipeline([...resumableTaskKeys.value])
 }
 
 async function checkServiceHealth(): Promise<void> {
@@ -483,7 +615,9 @@ async function onJsonFileSelected(ev: Event): Promise<void> {
       source: parsed.source || `导入文件: ${file.name}`,
       customers: parsed.customers,
     }
-    if (parsed.month) targetMonth.value = parsed.month
+    if (parsed.month && /^\d{4}-\d{2}$/.test(parsed.month)) {
+      targetDate.value = `${parsed.month}-01`
+    }
     statusMessage.value = `已导入 ${rawPayload.value.month} 离线月报 JSON（${Object.keys(rawPayload.value.customers).length} 家客户）`
     await persistPayload()
   } catch (err) {
@@ -611,36 +745,39 @@ function recognizeHint(name: string): string {
           </button>
         </div>
         <div class="mr-actions">
-          <button type="button" class="solid" :disabled="fetchingEasy || loadingData" @click="fetchFromEasyWeb">
-            {{ fetchingEasy ? '双库流式取数中…' : '从 EASY 网页直连取数（无需 SQL）' }}
+          <button
+            v-if="resumableTaskKeys.length && !fetchingEasy"
+            type="button"
+            class="solid"
+            @click="resumeFromWalCheckpoint"
+          >
+            断点续传（剩余 {{ resumableTaskKeys.length }} 项）
           </button>
           <button
-            v-if="failedEasyTaskKeys.length && !fetchingEasy"
             type="button"
-            class="ghost mr-retry-btn"
-            @click="retryFailedEasyTasks"
+            :class="resumableTaskKeys.length && !fetchingEasy ? 'ghost' : 'solid'"
+            :disabled="fetchingEasy || loadingData"
+            @click="fetchFromEasyWeb"
           >
-            仅重拉失败项 ({{ failedEasyTaskKeys.length }})
+            {{ fetchingEasy ? '双库流式取数中…' : resumableTaskKeys.length ? '全量重拉（覆盖断点）' : '从 EASY 网页直连取数（无需 SQL）' }}
           </button>
           <button v-if="fetchingEasy" type="button" class="ghost" @click="cancelEasyFetch">取消取数</button>
         </div>
       </div>
 
-      <div v-if="fetchingEasy || easyTasks.length" class="mr-progress-wrap">
+      <div v-if="easyTasks.length" class="mr-progress-wrap">
         <div class="mr-progress-head">
-          <span>{{ easyProgressLabel }}</span>
+          <span>
+            {{ easyProgressLabel }}
+            <template v-if="easyWave === 2"> · 自动容灾补拉第 2 轮</template>
+            <template v-if="easyAutoRecovered > 0">（已自动治愈 {{ easyAutoRecovered }} 项）</template>
+          </span>
           <span>
             任务 {{ easyProgressDone }}/{{ easyProgressTotal }} · 明细 {{ easyRowsFetched }} 条 · {{ (easyElapsedMs / 1000).toFixed(1) }}s
             <button type="button" class="mr-link-btn" @click="showTaskBoard = !showTaskBoard">
               {{ showTaskBoard ? '收起流水线明细' : '展开流水线明细' }}
             </button>
           </span>
-        </div>
-        <div class="mr-progress-track">
-          <div
-            class="mr-progress-fill"
-            :style="{ width: `${easyProgressTotal ? Math.min(100, Math.round((easyProgressDone / easyProgressTotal) * 100)) : 0}%` }"
-          />
         </div>
         <div v-if="showTaskBoard && easyTasks.length" class="mr-task-grid">
           <span
@@ -660,8 +797,8 @@ function recognizeHint(name: string): string {
 
       <div class="mr-toolbar">
         <label class="mr-field">
-          <span>目标月份</span>
-          <input v-model="targetMonth" type="month" class="mr-input mr-month">
+          <span>目标月份（{{ targetMonth }}）</span>
+          <WDatePicker v-model="targetDate" placeholder="选择统计月份内任意日期" />
         </label>
         <label class="mr-field mr-field-grow">
           <span>只读 SQL 服务地址（可选备用：公网 FRP 或局域网 192.168.7.197:18790）</span>

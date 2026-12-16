@@ -14,7 +14,9 @@ import {
   aggregateMonthlyEasyDatasets,
   buildDatasetsFromTaskMap,
   resolveMonthlyCustomerGroup,
+  restoreMonthlyWalCheckpoint,
   runMonthlyEasyPipeline,
+  serializeMonthlyWalCheckpoint,
 } from '../../../src/workflow/monthly-report-easy-fetcher'
 import { MessageType, type ContentRequest, type ContentResponse, type MessageBridge } from '../../../src/shared/message'
 import {
@@ -310,104 +312,149 @@ describe('monthly-report domain & lossless XML patcher', () => {
     expect(merged.sungrow).toBeUndefined()
 
     const batchFlags: boolean[] = []
-    let failPctOnce = true
+    const timeoutsSeen: number[] = []
+    const inFlight: Record<'large' | 'sme', number> = { large: 0, sme: 0 }
+    const maxInFlight: Record<'large' | 'sme', number> = { large: 0, sme: 0 }
+    let pctFailBudget = 99
+    let overseasFailBudget = 3 // Wave 1 (1 initial + 2 retries = 3 attempts) all fail with REQUEST_ABORTED, Wave 2 auto-recovers!
     const streamTicks: number[] = []
 
     const createMockBridge = (mode: 'large' | 'sme', expireSme = false): MessageBridge => ({
       async request(message: ContentRequest): Promise<ContentResponse> {
-        if (message.type === MessageType.LoadPatentInit) {
-          if (mode === 'sme' && expireSme) {
+        inFlight[mode]++
+        maxInFlight[mode] = Math.max(maxInFlight[mode], inFlight[mode])
+        try {
+          if (message.type === MessageType.LoadPatentInit) {
+            if (mode === 'sme' && expireSme) {
+              return {
+                type: MessageType.LoadPatentInitResult,
+                payload: { ok: false, error: { code: 'SESSION_EXPIRED', message: '请先在 EASY 原网站登录并检测登录状态。' } },
+              }
+            }
             return {
               type: MessageType.LoadPatentInitResult,
-              payload: { ok: false, error: { code: 'SESSION_EXPIRED', message: '请先在 EASY 原网站登录并检测登录状态。' } },
+              payload: {
+                ok: true,
+                data: {
+                  caseTypeId: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
+                  countries: [], applyTypes: [], bussTypes: [], caseStatuses: [], ctrlProcs: [], procStatuses: [],
+                  caseDirections: [], customerStatuses: [], applyTags: [], reviewStages: [], technicals: [], products: [],
+                  branchDepts: [], depts: [], users: [], agencies: [], caseCoefficients: [], customerFroms: [],
+                  fromStages: [], generationStatuses: [], protectionCenters: [], applicantTypes: [], sourceTypes: [],
+                  customerClasses: [], businessCoops: [], relateTypes: [], savedColumns: [], fieldColumns: {}, warnings: [],
+                },
+              },
             }
           }
-          return {
-            type: MessageType.LoadPatentInitResult,
-            payload: {
-              ok: true,
-              data: {
-                caseTypeId: '31D1A147-2931-43B5-94AE-B72B1525BA8A',
-                countries: [], applyTypes: [], bussTypes: [], caseStatuses: [], ctrlProcs: [], procStatuses: [],
-                caseDirections: [], customerStatuses: [], applyTags: [], reviewStages: [], technicals: [], products: [],
-                branchDepts: [], depts: [], users: [], agencies: [], caseCoefficients: [], customerFroms: [],
-                fromStages: [], generationStatuses: [], protectionCenters: [], applicantTypes: [], sourceTypes: [],
-                customerClasses: [], businessCoops: [], relateTypes: [], savedColumns: [], fieldColumns: {}, warnings: [],
+          if (message.type === MessageType.LoadNoticeInit) {
+            return {
+              type: MessageType.LoadNoticeInitResult,
+              payload: {
+                ok: true,
+                data: {
+                  fileTypes: [], agencies: [], applyTypes: [], directions: [], branches: [], countries: [],
+                  applyTags: [], users: [], cpcAccounts: [], defaultTzsStartDate: '', handCount: 0, nolaiutoCount: 0, warnings: [],
+                },
               },
-            },
+            }
           }
-        }
-        if (message.type === MessageType.LoadNoticeInit) {
-          return {
-            type: MessageType.LoadNoticeInitResult,
-            payload: {
-              ok: true,
-              data: {
-                fileTypes: [], agencies: [], applyTypes: [], directions: [], branches: [], countries: [],
-                applyTags: [], users: [], cpcAccounts: [], defaultTzsStartDate: '', handCount: 0, nolaiutoCount: 0, warnings: [],
-              },
-            },
+          if (message.type === MessageType.SearchNotice) {
+            return {
+              type: MessageType.SearchNoticeResult,
+              payload: { ok: true, data: { tab: 'import', rows: [], total: 0, pageIndex: 1, pageSize: 200 } },
+            }
           }
-        }
-        if (message.type === MessageType.SearchNotice) {
-          return {
-            type: MessageType.SearchNoticeResult,
-            payload: { ok: true, data: { tab: 'import', rows: [], total: 0, pageIndex: 1, pageSize: 200 } },
-          }
-        }
-        if (message.type === MessageType.SearchPatent) {
-          batchFlags.push(message.payload.batch === true)
-          const buss = message.payload.query.fields.business_type
-          if (mode === 'large' && buss === 'CD30AACB-1BDA-4B0D-963A-48B8FDBC1E65' && failPctOnce) {
-            failPctOnce = false
+          if (message.type === MessageType.SearchPatent) {
+            batchFlags.push(message.payload.batch === true)
+            if (message.payload.timeoutMs) timeoutsSeen.push(message.payload.timeoutMs)
+            const buss = message.payload.query.fields.business_type
+            const isLightGeneric = !message.payload.query.fields.applicant
+            if (mode === 'large' && isLightGeneric && buss === 'CD30AACB-1BDA-4B0D-963A-48B8FDBC1E65' && pctFailBudget > 0) {
+              pctFailBudget--
+              return {
+                type: MessageType.SearchPatentResult,
+                payload: { ok: false, error: { code: 'REQUEST_TIMEOUT', message: '单次模拟超时' } },
+              }
+            }
+            if (mode === 'large' && isLightGeneric && buss === '7DAAA467-3A85-47F9-B885-A770974DD492' && overseasFailBudget > 0) {
+              overseasFailBudget--
+              return {
+                type: MessageType.SearchPatentResult,
+                payload: { ok: false, error: { code: 'REQUEST_ABORTED', message: '旧查询已取消或连接中断' } },
+              }
+            }
+            const rows = mode === 'large' && isLightGeneric && buss === 'CD30AACB-1BDA-4B0D-963A-48B8FDBC1E65'
+              ? [{
+                  caseId: 'pct-1', procId: '', caseTypeId: '', caseVolume: 'PCT1', caseVolumeCustomer: '', caseName: '',
+                  applyName: '', applicants: '', picCase: '', foreignPicCase: '', appNo: '', appDate: '2026-10-10',
+                  applyType: '发明', caseStatus: '国际阶段', countryName: 'WO', pctAppNo: '', pctAppDate: '',
+                  ctrlProc: '', picProc: '', procStatus: '', legalDueDate: '', cusDueDate: '', intDueDate: '',
+                  procNote: '', stateIntoDate: '', mentor: '', translate: '', proofread: '', backInventorDate: '', translateCount: '',
+                  raw: { case_id: 'pct-1', case_volume: 'PCT1', customer_name: '美的集团', apply_type: '发明', case_status: '国际阶段', country_name: 'WO' },
+                }]
+              : []
             return {
               type: MessageType.SearchPatentResult,
-              payload: { ok: false, error: { code: 'REQUEST_TIMEOUT', message: '单次模拟失败' } },
+              payload: { ok: true, data: { rows, total: rows.length, pageIndex: 1, pageSize: 100, totalPages: 1 } },
             }
           }
-          const rows = mode === 'large' && buss === 'CD30AACB-1BDA-4B0D-963A-48B8FDBC1E65'
-            ? [{
-                caseId: 'pct-1', procId: '', caseTypeId: '', caseVolume: 'PCT1', caseVolumeCustomer: '', caseName: '',
-                applyName: '', applicants: '', picCase: '', foreignPicCase: '', appNo: '', appDate: '2026-10-10',
-                applyType: '发明', caseStatus: '国际阶段', countryName: 'WO', pctAppNo: '', pctAppDate: '',
-                ctrlProc: '', picProc: '', procStatus: '', legalDueDate: '', cusDueDate: '', intDueDate: '',
-                procNote: '', stateIntoDate: '', mentor: '', translate: '', proofread: '', backInventorDate: '', translateCount: '',
-                raw: { case_id: 'pct-1', case_volume: 'PCT1', customer_name: '美的集团', apply_type: '发明', case_status: '国际阶段', country_name: 'WO' },
-              }]
-            : []
-          return {
-            type: MessageType.SearchPatentResult,
-            payload: { ok: true, data: { rows, total: rows.length, pageIndex: 1, pageSize: 100, totalPages: 1 } },
-          }
+          return { type: MessageType.Error, payload: { message: 'unsupported' } }
+        } finally {
+          inFlight[mode]--
         }
-        return { type: MessageType.Error, payload: { message: 'unsupported' } }
       },
     })
 
-    // 1) 单池(sme)会话失效熔断，large 池正常完成（仅 large:pctCases 模拟失败一次）
+    // 1) 单池(sme)会话失效熔断，large 池正常完成；overseasCases 经二轮自动容灾治愈；pctCases 模拟耗尽重试
     const firstRun = await runMonthlyEasyPipeline({
       month: '2026-10',
       modes: ['large', 'sme'],
+      retryDelaysMs: [0, 0],
+      cooldownMs: 0,
       bridgeFactory: m => createMockBridge(m, true),
       onStreamUpdate: u => streamTicks.push(u.doneTasks),
     })
 
     expect(batchFlags.length).toBeGreaterThan(0)
     expect(batchFlags.every(Boolean)).toBe(true)
+    expect(timeoutsSeen.every(t => t === 60_000 || t === 120_000)).toBe(true)
+    expect(maxInFlight.large).toBeLessThanOrEqual(3)
+    expect(maxInFlight.sme).toBeLessThanOrEqual(3)
     expect(streamTicks.length).toBeGreaterThan(2)
+    expect(firstRun.tasks.some(t => t.key === 'large:apDone:s1')).toBe(true)
+    expect(firstRun.tasks.some(t => t.key === 'large:apDone:s2')).toBe(true)
+    expect(firstRun.tasks.some(t => t.key === 'large:apDone:s3')).toBe(true)
+    expect(firstRun.autoRecoveredCount).toBe(1)
+    expect(firstRun.tasks.find(t => t.key === 'large:overseasCases')?.status).toBe('done')
     expect(firstRun.tasks.some(t => t.mode === 'sme' && t.status === 'failed' && t.authExpired)).toBe(true)
-    expect(firstRun.tasks.some(t => t.mode === 'large' && t.status === 'done')).toBe(true)
     expect(firstRun.tasks.find(t => t.key === 'large:pctCases')?.status).toBe('failed')
 
-    // 2) 仅重拉失败项（onlyTaskKeys）增量补全，同时 sme 恢复在线
+    // 2) 仅重拉失败项（onlyTaskKeys）增量补全
+    pctFailBudget = 0
     const resumed = await runMonthlyEasyPipeline({
       month: '2026-10',
       modes: ['large', 'sme'],
+      retryDelaysMs: [0, 0],
+      cooldownMs: 0,
       onlyTaskKeys: ['large:pctCases'],
       existingDatasetsByTask: firstRun.datasetsByTask,
       bridgeFactory: m => createMockBridge(m, false),
     })
     expect(resumed.failedTasks).toBe(0)
     expect(resumed.payload.customers.美的集团.PCT).toEqual([1, 0, 0])
+
+    // 3) WAL 断点序列化与恢复：running 任务自动归一为 pending，准确计算 resumableKeys 并跳过已完成任务
+    const interruptedUpdate = {
+      ...firstRun,
+      tasks: firstRun.tasks.map(t => (t.key === 'large:apDone:s1' ? { ...t, status: 'running' as const } : t)),
+    }
+    const serialized = serializeMonthlyWalCheckpoint('2026-10', ['large', 'sme'], interruptedUpdate)
+    expect(serialized.tasks.find(t => t.key === 'large:apDone:s1')?.status).toBe('pending')
+
+    const restored = restoreMonthlyWalCheckpoint(serialized)
+    expect(restored).not.toBeNull()
+    expect(restored!.resumableKeys).toContain('large:apDone:s1')
+    expect(restored!.resumableKeys).toContain('large:pctCases')
+    expect(restored!.resumableKeys).not.toContain('large:overseasCases')
   })
 })

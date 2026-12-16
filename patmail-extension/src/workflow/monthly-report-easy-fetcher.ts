@@ -18,6 +18,7 @@ import type {
   NoticeSearchRequest,
 } from '../api/notice-types'
 import { PATENT_CASE_TYPE_ID } from '../api/patent-form'
+import type { FileSearchTimeoutMs } from '../api/file-search-params'
 import type { TreeOption } from '../query/option-tree'
 
 const DEFAULT_GUIDS = {
@@ -465,10 +466,11 @@ export function aggregateMonthlyEasyDatasets(
 }
 
 // ============================================================================
-// Producer-Consumer Concurrent Streaming Pipeline
+// Producer-Consumer Concurrent Streaming Pipeline + WAL Checkpoint Support
 // ============================================================================
 
 export type MonthlyEasyTaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'aborted'
+export type MonthlyEasyTaskLane = 'light' | 'heavy'
 
 export type MonthlyEasyTaskKind =
   | 'apDone'
@@ -506,6 +508,7 @@ export interface MonthlyEasyTaskSnapshot {
   mode: CustomerMode
   label: string
   category: string
+  lane: MonthlyEasyTaskLane
   status: MonthlyEasyTaskStatus
   pagesDone: number
   pagesTotal: number
@@ -525,6 +528,20 @@ export interface MonthlyEasyStreamUpdate {
   totalRowsFetched: number
   elapsedMs: number
   activeLabel: string
+  wave: 1 | 2
+  autoRecoveredCount: number
+  retryingCount: number
+}
+
+export interface MonthlyEasyWalCheckpoint {
+  version: 1
+  month: string
+  modes: CustomerMode[]
+  updatedAt: string
+  elapsedMs: number
+  autoRecoveredCount: number
+  tasks: MonthlyEasyTaskSnapshot[]
+  datasetsByTask: Record<string, MonthlyEasyTaskData>
 }
 
 export interface FetchMonthlyEasyOptions {
@@ -537,6 +554,78 @@ export interface FetchMonthlyEasyOptions {
   signal?: AbortSignal
   /** 仅测试注入用，默认走 createWorkflowBridge('monthly-report', mode)。 */
   bridgeFactory?: (mode: CustomerMode) => MessageBridge
+  /** 仅测试注入用，自定义退避延迟数组。 */
+  retryDelaysMs?: readonly number[]
+  /** 仅测试注入用，自动容灾二轮补拉前冷却毫秒数（默认 2000ms）。 */
+  cooldownMs?: number
+}
+
+/** 序列化 WAL 断点：将中断时的 running 任务归一为 pending，防止刷新后卡死。 */
+export function serializeMonthlyWalCheckpoint(
+  month: string,
+  modes: readonly CustomerMode[],
+  update: Pick<MonthlyEasyStreamUpdate, 'tasks' | 'datasetsByTask' | 'elapsedMs' | 'autoRecoveredCount'>,
+): MonthlyEasyWalCheckpoint {
+  const normalizedTasks: MonthlyEasyTaskSnapshot[] = update.tasks.map(t => ({
+    ...t,
+    status: t.status === 'running' ? 'pending' : t.status,
+  }))
+  const datasetsClone: Record<string, MonthlyEasyTaskData> = {}
+  for (const [k, v] of Object.entries(update.datasetsByTask)) {
+    datasetsClone[k] = {
+      kind: v.kind,
+      ...(v.caseRows ? { caseRows: [...v.caseRows] } : {}),
+      ...(v.noticeRows ? { noticeRows: [...v.noticeRows] } : {}),
+    }
+  }
+  return {
+    version: 1,
+    month,
+    modes: modes.length ? [...modes] : ['large'],
+    updatedAt: new Date().toISOString(),
+    elapsedMs: update.elapsedMs,
+    autoRecoveredCount: update.autoRecoveredCount,
+    tasks: normalizedTasks,
+    datasetsByTask: datasetsClone,
+  }
+}
+
+/** 从 WAL 断点恢复 MonthlyReportPayload 与可续传的未完成任务 key 列表。 */
+export function restoreMonthlyWalCheckpoint(raw: unknown): {
+  checkpoint: MonthlyEasyWalCheckpoint
+  payload: MonthlyReportPayload
+  resumableKeys: string[]
+} | null {
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Partial<MonthlyEasyWalCheckpoint> & { forgotten?: boolean }
+  if (rec.forgotten || rec.version !== 1 || typeof rec.month !== 'string' || !Array.isArray(rec.tasks) || !rec.datasetsByTask) {
+    return null
+  }
+  const modes: CustomerMode[] = Array.isArray(rec.modes) && rec.modes.length
+    ? rec.modes.filter((m): m is CustomerMode => m === 'large' || m === 'sme')
+    : ['large']
+  const tasks: MonthlyEasyTaskSnapshot[] = rec.tasks.map(t => ({
+    ...t,
+    status: t.status === 'running' ? 'pending' : t.status,
+  }))
+  const datasets = buildDatasetsFromTaskMap(rec.datasetsByTask)
+  const sourceTag = `easy-web(${modes.map(m => (m === 'large' ? 'IPEasy-D' : 'IPEasy-X')).join('+')})`
+  const payload = aggregateMonthlyEasyDatasets(rec.month, datasets, sourceTag)
+  const resumableKeys = tasks.filter(t => t.status !== 'done').map(t => t.key)
+  return {
+    checkpoint: {
+      version: 1,
+      month: rec.month,
+      modes,
+      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      elapsedMs: typeof rec.elapsedMs === 'number' ? rec.elapsedMs : 0,
+      autoRecoveredCount: typeof rec.autoRecoveredCount === 'number' ? rec.autoRecoveredCount : 0,
+      tasks,
+      datasetsByTask: rec.datasetsByTask,
+    },
+    payload,
+    resumableKeys,
+  }
 }
 
 /** 按 taskKey 隔离的数据集映射幂等合成为聚合输入，支持局部重跑与双库合并。 */
@@ -610,15 +699,28 @@ export function buildDatasetsFromTaskMap(
   return merged
 }
 
-function monthRange(month: string): { start: string; end: string } {
+interface MonthShard {
+  id: 's1' | 's2' | 's3'
+  tag: string
+  start: string
+  end: string
+}
+
+function monthRange(month: string): { start: string; end: string; shards: MonthShard[] } {
   const m = month.trim().match(/^(\d{4})-(\d{2})$/)
   if (!m) throw new Error(`月份格式无效：${month}`)
   const y = Number(m[1])
   const mo = Number(m[2])
   const lastDay = new Date(y, mo, 0).getDate()
+  const ym = `${m[1]}-${m[2]}`
   return {
-    start: `${m[1]}-${m[2]}-01`,
-    end: `${m[1]}-${m[2]}-${String(lastDay).padStart(2, '0')}`,
+    start: `${ym}-01`,
+    end: `${ym}-${String(lastDay).padStart(2, '0')}`,
+    shards: [
+      { id: 's1', tag: '上旬', start: `${ym}-01`, end: `${ym}-10` },
+      { id: 's2', tag: '中旬', start: `${ym}-11`, end: `${ym}-20` },
+      { id: 's3', tag: '下旬', start: `${ym}-21`, end: `${ym}-${String(lastDay).padStart(2, '0')}` },
+    ],
   }
 }
 
@@ -680,12 +782,7 @@ function toEasyNoticeRow(
 const PATENT_COLSEL =
   ';case_id;case_volume;customer_name;apply_type;country_name;case_status;business_type;ctrl_proc;proc_status;proc_create_time;back_date;doc_date;finish_date;app_date;'
 
-const RETRY_DELAYS_MS = [500, 1500, 3000] as const
-
-function isAbortError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err)
-  return /已取消|abort/i.test(msg)
-}
+const DEFAULT_RETRY_DELAYS_MS = [1000, 2500, 5000] as const
 
 function isAuthExpiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err)
@@ -708,20 +805,52 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-async function retryWithBackoff<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function retryWithBackoff<T>(
+  fn: (attempt: number) => Promise<T>,
+  signal?: AbortSignal,
+  delaysMs: readonly number[] = DEFAULT_RETRY_DELAYS_MS,
+): Promise<T> {
   let lastErr: unknown
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
     if (signal?.aborted) throw new Error('请求已取消。')
     try {
-      return await fn()
+      return await fn(attempt)
     } catch (err) {
       lastErr = err
-      if (signal?.aborted || isAbortError(err) || isAuthExpiredError(err)) throw err
-      if (attempt >= RETRY_DELAYS_MS.length) throw err
-      await sleepWithAbort(RETRY_DELAYS_MS[attempt], signal)
+      // 仅当用户主动取消(signal.aborted)或会话失效时才立即终止；内部超时/REQUEST_ABORTED 必须继续退避重试
+      if (signal?.aborted || isAuthExpiredError(err)) throw err
+      if (attempt >= delaysMs.length) throw err
+      const baseDelay = delaysMs[attempt]
+      const jitter = baseDelay > 0 ? Math.floor(Math.random() * 250) : 0
+      await sleepWithAbort(baseDelay + jitter, signal)
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+}
+
+interface Semaphore {
+  run<T>(fn: () => Promise<T>): Promise<T>
+}
+
+function createSemaphore(maxConcurrent: number): Semaphore {
+  const limit = Math.max(1, maxConcurrent)
+  let active = 0
+  const waiters: Array<() => void> = []
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      if (active >= limit) {
+        await new Promise<void>(resolve => waiters.push(resolve))
+      }
+      active++
+      try {
+        return await fn()
+      } finally {
+        active--
+        const next = waiters.shift()
+        if (next) next()
+      }
+    },
+  }
 }
 
 async function runBoundedPool<T>(
@@ -744,10 +873,15 @@ async function runBoundedPool<T>(
   await Promise.all(runners)
 }
 
-async function loadInstanceIds(bridge: MessageBridge, signal?: AbortSignal): Promise<InstanceIds> {
+async function loadInstanceIds(
+  bridge: MessageBridge,
+  originSem: Semaphore,
+  delaysMs: readonly number[],
+  signal?: AbortSignal,
+): Promise<InstanceIds> {
   const [patRes, noticeRes] = await Promise.all([
-    retryWithBackoff(() => bridge.request({ type: MessageType.LoadPatentInit }, signal), signal),
-    retryWithBackoff(() => bridge.request({ type: MessageType.LoadNoticeInit }, signal), signal),
+    retryWithBackoff(() => originSem.run(() => bridge.request({ type: MessageType.LoadPatentInit }, signal)), signal, delaysMs),
+    retryWithBackoff(() => originSem.run(() => bridge.request({ type: MessageType.LoadNoticeInit }, signal)), signal, delaysMs),
   ])
   const pat: PatentInitData | null =
     patRes.type === MessageType.LoadPatentInitResult && patRes.payload.ok ? patRes.payload.data : null
@@ -780,39 +914,51 @@ async function loadInstanceIds(bridge: MessageBridge, signal?: AbortSignal): Pro
   }
 }
 
+interface StreamFetchPolicy {
+  originSem: Semaphore
+  baseTimeoutMs: FileSearchTimeoutMs
+  pageConcurrency: number
+  delaysMs: readonly number[]
+}
+
 async function fetchPatentPagesStreaming(
   bridge: MessageBridge,
   baseQuery: Omit<PatentSearchQuery, 'pageIndex' | 'pageSize'>,
+  policy: StreamFetchPolicy,
   onPage: (rows: MonthlyEasyCaseRow[], pagesDone: number, pagesTotal: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const fetchPage = async (pageIndex: number) => {
-    const res = await retryWithBackoff(
-      () => bridge.request({
-        type: MessageType.SearchPatent,
-        payload: {
-          query: {
-            ...baseQuery,
-            pageIndex,
-            pageSize: 100,
-            colsel: PATENT_COLSEL,
-            is_first: true,
+    return retryWithBackoff(
+      async (attempt) => {
+        const timeoutMs: FileSearchTimeoutMs = attempt > 0 || policy.baseTimeoutMs === 120_000 ? 120_000 : 60_000
+        const res = await policy.originSem.run(() => bridge.request({
+          type: MessageType.SearchPatent,
+          payload: {
+            query: {
+              ...baseQuery,
+              pageIndex,
+              pageSize: 100,
+              colsel: PATENT_COLSEL,
+              is_first: true,
+            },
+            // 必须为 true，防止 client.ts searchPatents 单槽序列号互相取消导致「旧查询已取消」
+            batch: true,
+            timeoutMs,
           },
-          // 必须为 true，防止 client.ts searchPatents 单槽序列号互相取消导致「旧查询已取消」
-          batch: true,
-          timeoutMs: 60_000,
-        },
-      }, signal),
+        }, signal))
+        if (res.type !== MessageType.SearchPatentResult) {
+          throw new Error(res.type === MessageType.Error ? res.payload.message : '专利查询失败')
+        }
+        if (!res.payload.ok) {
+          const code = res.payload.error.code
+          throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '专利查询失败'}`)
+        }
+        return res.payload.data
+      },
       signal,
+      policy.delaysMs,
     )
-    if (res.type !== MessageType.SearchPatentResult) {
-      throw new Error(res.type === MessageType.Error ? res.payload.message : '专利查询失败')
-    }
-    if (!res.payload.ok) {
-      const code = res.payload.error.code
-      throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '专利查询失败'}`)
-    }
-    return res.payload.data
   }
 
   const first = await fetchPage(1)
@@ -824,7 +970,7 @@ async function fetchPatentPagesStreaming(
   const restPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2)
   await runBoundedPool(
     restPages,
-    2,
+    policy.pageConcurrency,
     async (pageIndex) => {
       const data = await fetchPage(pageIndex)
       pagesDone++
@@ -838,62 +984,67 @@ async function fetchNoticePagesStreaming(
   bridge: MessageBridge,
   partial: Partial<NoticeImportQuery>,
   applyTypeLabel: '发明' | '实用新型' | '外观设计' | '',
+  policy: StreamFetchPolicy,
   onPage: (rows: MonthlyEasyNoticeRow[], pagesDone: number, pagesTotal: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const fetchPage = async (status: '0' | '1', pageIndex: number) => {
-    const query: NoticeSearchRequest = {
-      tab: 'import',
-      query: {
-        case_volume: '',
-        is_fuzzy_query_case_volume: false,
-        post_date_s: '',
-        post_date_e: '',
-        filedesc: '',
-        status,
-        customer_name: '',
-        customer_code: '',
-        introducer: '',
-        sales_help: '',
-        applicant_name: '',
-        apply_type: '',
-        orderby: 'FaWenRQ',
-        agency_id: '',
-        app_no: '',
-        flow_direction: '',
-        assayer: '',
-        xiazairq_s: '',
-        xiazairq_e: '',
-        app_area_name: '',
-        branch_dept_id: '',
-        is_speed_checkd: '',
-        customer_country: '',
-        apply_tags_id: '',
-        hearing_the_case: '',
-        is_hz_interfice: false,
-        files_is_case: '',
-        update_time_s: '',
-        update_time_e: '',
-        update_time_shmm: '',
-        update_time_ehmm: '',
-        ...partial,
-        pageIndex,
-        pageSize: 200,
+    return retryWithBackoff(
+      async (attempt) => {
+        const timeoutMs: FileSearchTimeoutMs = attempt > 0 || policy.baseTimeoutMs === 120_000 ? 120_000 : 60_000
+        const query: NoticeSearchRequest = {
+          tab: 'import',
+          query: {
+            case_volume: '',
+            is_fuzzy_query_case_volume: false,
+            post_date_s: '',
+            post_date_e: '',
+            filedesc: '',
+            status,
+            customer_name: '',
+            customer_code: '',
+            introducer: '',
+            sales_help: '',
+            applicant_name: '',
+            apply_type: '',
+            orderby: 'FaWenRQ',
+            agency_id: '',
+            app_no: '',
+            flow_direction: '',
+            assayer: '',
+            xiazairq_s: '',
+            xiazairq_e: '',
+            app_area_name: '',
+            branch_dept_id: '',
+            is_speed_checkd: '',
+            customer_country: '',
+            apply_tags_id: '',
+            hearing_the_case: '',
+            is_hz_interfice: false,
+            files_is_case: '',
+            update_time_s: '',
+            update_time_e: '',
+            update_time_shmm: '',
+            update_time_ehmm: '',
+            ...partial,
+            pageIndex,
+            pageSize: 200,
+          },
+          timeoutMs,
+        }
+        const res = await policy.originSem.run(() => bridge.request({ type: MessageType.SearchNotice, payload: query }, signal))
+        if (res.type !== MessageType.SearchNoticeResult) {
+          throw new Error(res.type === MessageType.Error ? res.payload.message : '来文查询失败')
+        }
+        if (!res.payload.ok) {
+          const code = res.payload.error.code
+          throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '来文查询失败'}`)
+        }
+        return res.payload.data
       },
-      timeoutMs: 60_000,
-    }
-    const res = await retryWithBackoff(
-      () => bridge.request({ type: MessageType.SearchNotice, payload: query }, signal),
       signal,
+      policy.delaysMs,
     )
-    if (res.type !== MessageType.SearchNoticeResult) {
-      throw new Error(res.type === MessageType.Error ? res.payload.message : '来文查询失败')
-    }
-    if (!res.payload.ok) {
-      const code = res.payload.error.code
-      throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '来文查询失败'}`)
-    }
-    return res.payload.data
   }
 
   const [firstDone, firstTodo] = await Promise.all([fetchPage('1', 1), fetchPage('0', 1)])
@@ -914,7 +1065,7 @@ async function fetchNoticePagesStreaming(
 
   await runBoundedPool(
     extraPages,
-    2,
+    policy.pageConcurrency,
     async (item) => {
       const data = await fetchPage(item.status, item.pageIndex)
       pagesDone++
@@ -929,16 +1080,23 @@ interface TaskSpec {
   mode: CustomerMode
   label: string
   category: string
+  lane: MonthlyEasyTaskLane
   kind: MonthlyEasyTaskKind
   run: (
     ids: InstanceIds,
     bridge: MessageBridge,
+    policy: StreamFetchPolicy,
     onChunk: (chunk: MonthlyEasyTaskData, pagesDone: number, pagesTotal: number) => void,
     signal?: AbortSignal,
   ) => Promise<void>
 }
 
-function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string): TaskSpec[] {
+function buildInstanceTaskSpecs(
+  mode: CustomerMode,
+  start: string,
+  end: string,
+  shards: readonly MonthShard[],
+): TaskSpec[] {
   const poolShort = mode === 'large' ? 'D' : 'X'
   const patentBase = (fields: Record<string, string>, isProc = true): Omit<PatentSearchQuery, 'pageIndex' | 'pageSize'> => ({
     is_proc: isProc,
@@ -958,12 +1116,14 @@ function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string):
     mode,
     label: `[${poolShort}] ${label}`,
     category,
+    lane: 'light',
     kind,
-    run: async (ids, bridge, onChunk, signal) => {
+    run: async (ids, bridge, policy, onChunk, signal) => {
       await fetchNoticePagesStreaming(
         bridge,
         buildPartial(ids),
         applyTypeLabel,
+        policy,
         (rows, pagesDone, pagesTotal) => onChunk({ kind, noticeRows: rows }, pagesDone, pagesTotal),
         signal,
       )
@@ -974,6 +1134,7 @@ function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string):
     suffix: string,
     label: string,
     category: string,
+    lane: MonthlyEasyTaskLane,
     kind: MonthlyEasyTaskKind,
     buildQuery: (ids: InstanceIds) => Omit<PatentSearchQuery, 'pageIndex' | 'pageSize'>,
   ): TaskSpec => ({
@@ -981,18 +1142,38 @@ function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string):
     mode,
     label: `[${poolShort}] ${label}`,
     category,
+    lane,
     kind,
-    run: async (ids, bridge, onChunk, signal) => {
+    run: async (ids, bridge, policy, onChunk, signal) => {
       await fetchPatentPagesStreaming(
         bridge,
         buildQuery(ids),
+        policy,
         (rows, pagesDone, pagesTotal) => onChunk({ kind, caseRows: rows }, pagesDone, pagesTotal),
         signal,
       )
     },
   })
 
-  // 优先级编排：轻快官文/专项目标在前，重型全库分页在后，确保首批数字 1-2s 内流式上屏
+  const makeShardedHeavyTasks = (
+    baseKey: string,
+    baseLabel: string,
+    category: string,
+    kind: MonthlyEasyTaskKind,
+    buildShardQuery: (ids: InstanceIds, shard: MonthShard) => Omit<PatentSearchQuery, 'pageIndex' | 'pageSize'>,
+  ): TaskSpec[] =>
+    shards.map(shard =>
+      makePatentTask(
+        `${baseKey}:${shard.id}`,
+        `${baseLabel}·${shard.tag}`,
+        category,
+        'heavy',
+        kind,
+        ids => buildShardQuery(ids, shard),
+      ),
+    )
+
+  // 轻任务优先：官文、PCT/海外、美の下证书、复审均值
   const specs: TaskSpec[] = [
     makeNoticeTask('noticeReg:inv', '授权登记·发明', '授权登记', 'noticeReg', '发明', ids => ({ filedesc: ids.noticeReg.join(','), post_date_s: start, post_date_e: end, apply_type: ids.inv })),
     makeNoticeTask('noticeReg:um', '授权登记·实用', '授权登记', 'noticeReg', '实用新型', ids => ({ filedesc: ids.noticeReg.join(','), post_date_s: start, post_date_e: end, apply_type: ids.um })),
@@ -1001,34 +1182,15 @@ function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string):
     makeNoticeTask('noticeRej:um', '驳回官文·实用', '驳回量', 'noticeRej', '实用新型', ids => ({ filedesc: ids.noticeRej.join(','), post_date_s: start, post_date_e: end, apply_type: ids.um })),
     makeNoticeTask('noticeRej:des', '驳回官文·外观', '驳回量', 'noticeRej', '外观设计', ids => ({ filedesc: ids.noticeRej.join(','), post_date_s: start, post_date_e: end, apply_type: ids.des })),
     makeNoticeTask('noticeRev', '复审受理官文', '复审', 'noticeRev', '', ids => ({ filedesc: ids.noticeRev.join(','), post_date_s: start, post_date_e: end })),
-    makePatentTask('pctCases', 'PCT国际阶段', 'PCT', 'pctCases', ids => patentBase({ business_type: ids.bussPi, app_date_start: start, app_date_end: end }, false)),
-    makePatentTask('overseasCases', '海外/进国家', '海外', 'overseasCases', ids => patentBase({ business_type: ids.bussPn, app_date_start: start, app_date_end: end }, false)),
+    makePatentTask('pctCases', 'PCT国际阶段', 'PCT', 'light', 'pctCases', ids => patentBase({ business_type: ids.bussPi, app_date_start: start, app_date_end: end }, false)),
+    makePatentTask('overseasCases', '海外/进国家', '海外', 'light', 'overseasCases', ids => patentBase({ business_type: ids.bussPn, app_date_start: start, app_date_end: end }, false)),
+    makePatentTask('replyRev', '复审答复均值', '答复均值', 'light', 'replyRev', ids => patentBase({ i_ctrl_proc: `${ids.ctrlReqRev},${ids.ctrlRevArg}`, back_date_start: start, back_date_end: end })),
   ]
 
   if (mode === 'large') {
     specs.push(
-      makePatentTask('mideaCertDone', '美的下证书', '授权(下证书)', 'mideaCertDone', ids =>
+      makePatentTask('mideaCertDone', '美的下证书', '授权(下证书)', 'light', 'mideaCertDone', ids =>
         patentBase({ customer: '美的', country: 'CN', business_type: ids.bussCp, i_ctrl_proc: ids.ctrlCert, finish_date_start: start, finish_date_end: end })),
-    )
-  }
-
-  specs.push(
-    makePatentTask('apDone', '国内申请量', '申请量', 'apDone', ids =>
-      patentBase({ country: 'CN', i_ctrl_proc: ids.ctrlAp, proc_status: ids.procDone, finish_date_start: start, finish_date_end: end })),
-    makePatentTask('oaDone', 'OA答复量', 'OA答复', 'oaDone', ids =>
-      patentBase({ country: 'CN', i_ctrl_proc: ids.ctrlOa, finish_date_start: start, finish_date_end: end })),
-    makePatentTask('entrustAp', '新申请委案', '委案量', 'entrustAp', ids =>
-      patentBase({ i_ctrl_proc: ids.ctrlAp, proc_create_time_start: start, proc_create_time_end: end })),
-    makePatentTask('draftAp', '撰写初稿均值', '撰写均值', 'draftAp', ids =>
-      patentBase({ i_ctrl_proc: ids.ctrlAp, back_date_start: start, back_date_end: end })),
-    makePatentTask('replyOa', 'OA答复均值', '答复均值', 'replyOa', ids =>
-      patentBase({ i_ctrl_proc: ids.ctrlOa, back_date_start: start, back_date_end: end })),
-    makePatentTask('replyRev', '复审答复均值', '答复均值', 'replyRev', ids =>
-      patentBase({ i_ctrl_proc: `${ids.ctrlReqRev},${ids.ctrlRevArg}`, back_date_start: start, back_date_end: end })),
-  )
-
-  if (mode === 'large') {
-    specs.push(
       makeNoticeTask('sgNoticeReg:inv', '阳光授权·发明', '阳光电源', 'sgNoticeReg', '发明', ids => ({ applicant_name: '阳光', filedesc: ids.noticeReg.join(','), post_date_s: start, post_date_e: end, apply_type: ids.inv })),
       makeNoticeTask('sgNoticeReg:um', '阳光授权·实用', '阳光电源', 'sgNoticeReg', '实用新型', ids => ({ applicant_name: '阳光', filedesc: ids.noticeReg.join(','), post_date_s: start, post_date_e: end, apply_type: ids.um })),
       makeNoticeTask('sgNoticeReg:des', '阳光授权·外观', '阳光电源', 'sgNoticeReg', '外观设计', ids => ({ applicant_name: '阳光', filedesc: ids.noticeReg.join(','), post_date_s: start, post_date_e: end, apply_type: ids.des })),
@@ -1036,31 +1198,47 @@ function buildInstanceTaskSpecs(mode: CustomerMode, start: string, end: string):
       makeNoticeTask('sgNoticeRej:um', '阳光驳回·实用', '阳光电源', 'sgNoticeRej', '实用新型', ids => ({ applicant_name: '阳光', filedesc: ids.noticeRej.join(','), post_date_s: start, post_date_e: end, apply_type: ids.um })),
       makeNoticeTask('sgNoticeRej:des', '阳光驳回·外观', '阳光电源', 'sgNoticeRej', '外观设计', ids => ({ applicant_name: '阳光', filedesc: ids.noticeRej.join(','), post_date_s: start, post_date_e: end, apply_type: ids.des })),
       makeNoticeTask('sgNoticeRev', '阳光复审受理', '阳光电源', 'sgNoticeRev', '', ids => ({ applicant_name: '阳光', filedesc: ids.noticeRev.join(','), post_date_s: start, post_date_e: end })),
-      makePatentTask('sgPctCases', '阳光PCT', '阳光电源', 'sgPctCases', ids => patentBase({ applicant: '阳光', business_type: ids.bussPi, app_date_start: start, app_date_end: end }, false)),
-      makePatentTask('sgOverseasCases', '阳光海外', '阳光电源', 'sgOverseasCases', ids => patentBase({ applicant: '阳光', business_type: ids.bussPn, app_date_start: start, app_date_end: end }, false)),
-      makePatentTask('sgApDone', '阳光申请量', '阳光电源', 'sgApDone', ids => patentBase({ applicant: '阳光', country: 'CN', i_ctrl_proc: ids.ctrlAp, proc_status: ids.procDone, finish_date_start: start, finish_date_end: end })),
-      makePatentTask('sgOaDone', '阳光OA答复', '阳光电源', 'sgOaDone', ids => patentBase({ applicant: '阳光', country: 'CN', i_ctrl_proc: ids.ctrlOa, finish_date_start: start, finish_date_end: end })),
-      makePatentTask('sgEntrustAp', '阳光委案', '阳光电源', 'sgEntrustAp', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlAp, proc_create_time_start: start, proc_create_time_end: end })),
-      makePatentTask('sgDraftAp', '阳光撰写均值', '阳光电源', 'sgDraftAp', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlAp, back_date_start: start, back_date_end: end })),
-      makePatentTask('sgReplyOa', '阳光OA均值', '阳光电源', 'sgReplyOa', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlOa, back_date_start: start, back_date_end: end })),
-      makePatentTask('sgReplyRev', '阳光复审均值', '阳光电源', 'sgReplyRev', ids => patentBase({ applicant: '阳光', i_ctrl_proc: `${ids.ctrlReqRev},${ids.ctrlRevArg}`, back_date_start: start, back_date_end: end })),
+      makePatentTask('sgPctCases', '阳光PCT', '阳光电源', 'light', 'sgPctCases', ids => patentBase({ applicant: '阳光', business_type: ids.bussPi, app_date_start: start, app_date_end: end }, false)),
+      makePatentTask('sgOverseasCases', '阳光海外', '阳光电源', 'light', 'sgOverseasCases', ids => patentBase({ applicant: '阳光', business_type: ids.bussPn, app_date_start: start, app_date_end: end }, false)),
+      makePatentTask('sgApDone', '阳光申请量', '阳光电源', 'light', 'sgApDone', ids => patentBase({ applicant: '阳光', country: 'CN', i_ctrl_proc: ids.ctrlAp, proc_status: ids.procDone, finish_date_start: start, finish_date_end: end })),
+      makePatentTask('sgOaDone', '阳光OA答复', '阳光电源', 'light', 'sgOaDone', ids => patentBase({ applicant: '阳光', country: 'CN', i_ctrl_proc: ids.ctrlOa, finish_date_start: start, finish_date_end: end })),
+      makePatentTask('sgEntrustAp', '阳光委案', '阳光电源', 'light', 'sgEntrustAp', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlAp, proc_create_time_start: start, proc_create_time_end: end })),
+      makePatentTask('sgDraftAp', '阳光撰写均值', '阳光电源', 'light', 'sgDraftAp', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlAp, back_date_start: start, back_date_end: end })),
+      makePatentTask('sgReplyOa', '阳光OA均值', '阳光电源', 'light', 'sgReplyOa', ids => patentBase({ applicant: '阳光', i_ctrl_proc: ids.ctrlOa, back_date_start: start, back_date_end: end })),
+      makePatentTask('sgReplyRev', '阳光复审均值', '阳光电源', 'light', 'sgReplyRev', ids => patentBase({ applicant: '阳光', i_ctrl_proc: `${ids.ctrlReqRev},${ids.ctrlRevArg}`, back_date_start: start, back_date_end: end })),
     )
   }
+
+  // 重型全库 ICSearchList：按上/中/下旬 3 切片，消除深度分页退化与 socket 队头阻塞
+  specs.push(
+    ...makeShardedHeavyTasks('apDone', '国内申请量', '申请量', 'apDone', (ids, shard) =>
+      patentBase({ country: 'CN', i_ctrl_proc: ids.ctrlAp, proc_status: ids.procDone, finish_date_start: shard.start, finish_date_end: shard.end })),
+    ...makeShardedHeavyTasks('oaDone', 'OA答复量', 'OA答复', 'oaDone', (ids, shard) =>
+      patentBase({ country: 'CN', i_ctrl_proc: ids.ctrlOa, finish_date_start: shard.start, finish_date_end: shard.end })),
+    ...makeShardedHeavyTasks('entrustAp', '新申请委案', '委案量', 'entrustAp', (ids, shard) =>
+      patentBase({ i_ctrl_proc: ids.ctrlAp, proc_create_time_start: shard.start, proc_create_time_end: shard.end })),
+    ...makeShardedHeavyTasks('draftAp', '撰写初稿均值', '撰写均值', 'draftAp', (ids, shard) =>
+      patentBase({ i_ctrl_proc: ids.ctrlAp, back_date_start: shard.start, back_date_end: shard.end })),
+    ...makeShardedHeavyTasks('replyOa', 'OA答复均值', '答复均值', 'replyOa', (ids, shard) =>
+      patentBase({ i_ctrl_proc: ids.ctrlOa, back_date_start: shard.start, back_date_end: shard.end })),
+  )
 
   return specs
 }
 
-/** 双库并发生产者-消费者流式取数管线，支持增量流式渲染、单池鉴权熔断与失败项局部重跑。 */
+/** 双库并发生产者-消费者流式取数管线：源级信号量限流 + 旬分片 + 二轮自动容灾补拉。 */
 export async function runMonthlyEasyPipeline(
   options: FetchMonthlyEasyOptions,
 ): Promise<MonthlyEasyStreamUpdate> {
   const startedAt = Date.now()
   const modes: CustomerMode[] = options.modes.length ? [...new Set(options.modes)] : ['large']
-  const { start, end } = monthRange(options.month)
+  const { start, end, shards } = monthRange(options.month)
   const sourceTag = `easy-web(${modes.map(m => (m === 'large' ? 'IPEasy-D' : 'IPEasy-X')).join('+')})`
   const bridgeFactory = options.bridgeFactory ?? ((m: CustomerMode) => createWorkflowBridge('monthly-report', m))
+  const delaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS
+  const cooldownMs = options.cooldownMs ?? 2000
 
-  const allSpecs = modes.flatMap(m => buildInstanceTaskSpecs(m, start, end))
+  const allSpecs = modes.flatMap(m => buildInstanceTaskSpecs(m, start, end, shards))
   const onlySet = options.onlyTaskKeys?.length ? new Set(options.onlyTaskKeys) : null
   const activeSpecs = onlySet ? allSpecs.filter(s => onlySet.has(s.key)) : allSpecs
 
@@ -1085,6 +1263,7 @@ export async function runMonthlyEasyPipeline(
       mode: spec.mode,
       label: spec.label,
       category: spec.category,
+      lane: spec.lane,
       status: onlySet && !onlySet.has(spec.key) ? 'done' : 'pending',
       pagesDone: onlySet && !onlySet.has(spec.key) ? 1 : 0,
       pagesTotal: 1,
@@ -1093,6 +1272,9 @@ export async function runMonthlyEasyPipeline(
   }
 
   let activeLabel = '初始化双库字典…'
+  let wave: 1 | 2 = 1
+  let autoRecoveredCount = 0
+  let retryingCount = 0
   let lastEmitAt = 0
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -1113,6 +1295,9 @@ export async function runMonthlyEasyPipeline(
       totalRowsFetched,
       elapsedMs: Date.now() - startedAt,
       activeLabel,
+      wave,
+      autoRecoveredCount,
+      retryingCount,
     }
   }
 
@@ -1146,24 +1331,120 @@ export async function runMonthlyEasyPipeline(
 
   scheduleEmit(true)
 
-  // 按 origin（large / sme）双池并行执行，单池内有界并发 4
+  const originSemaphores = new Map<CustomerMode, Semaphore>()
+  const bridges = new Map<CustomerMode, MessageBridge>()
+  const instanceIdsMap = new Map<CustomerMode, InstanceIds>()
+  const poolAuthExpiredMap = new Map<CustomerMode, { expired: boolean; message: string }>()
+
+  for (const mode of modes) {
+    originSemaphores.set(mode, createSemaphore(3))
+    bridges.set(mode, bridgeFactory(mode))
+    poolAuthExpiredMap.set(mode, { expired: false, message: '会话已失效，请重新登录' })
+  }
+
+  const runTask = async (
+    spec: TaskSpec,
+    policy: StreamFetchPolicy,
+    isWave2: boolean,
+  ): Promise<void> => {
+    const snap = snapshots.get(spec.key)!
+    if (options.signal?.aborted) {
+      snap.status = 'aborted'
+      snap.error = '已取消'
+      return
+    }
+    const authState = poolAuthExpiredMap.get(spec.mode)!
+    if (authState.expired) {
+      snap.status = 'failed'
+      snap.authExpired = true
+      snap.error = authState.message
+      scheduleEmit(false)
+      return
+    }
+
+    const ids = instanceIdsMap.get(spec.mode)
+    if (!ids) return
+
+    const taskStart = Date.now()
+    snap.status = 'running'
+    snap.error = undefined
+    activeLabel = isWave2 ? `[容灾补拉] ${spec.label}` : `${spec.label} (拉取第 1 页…)`
+    scheduleEmit(false)
+
+    const buffer: MonthlyEasyTaskData = {
+      kind: spec.kind,
+      ...(spec.kind.includes('Notice') || spec.kind.startsWith('notice') ? { noticeRows: [] } : { caseRows: [] }),
+    }
+
+    try {
+      await spec.run(
+        ids,
+        bridges.get(spec.mode)!,
+        policy,
+        (chunk, pagesDone, pagesTotal) => {
+          if (chunk.caseRows) {
+            buffer.caseRows = buffer.caseRows ?? []
+            buffer.caseRows.push(...chunk.caseRows)
+          }
+          if (chunk.noticeRows) {
+            buffer.noticeRows = buffer.noticeRows ?? []
+            buffer.noticeRows.push(...chunk.noticeRows)
+          }
+          datasetsByTask[spec.key] = buffer
+          snap.pagesDone = pagesDone
+          snap.pagesTotal = pagesTotal
+          snap.rowsFetched = (buffer.caseRows?.length ?? 0) + (buffer.noticeRows?.length ?? 0)
+          activeLabel = `${isWave2 ? '[容灾补拉] ' : ''}${spec.label} (${pagesDone}/${pagesTotal} 页 · ${snap.rowsFetched} 条)`
+          scheduleEmit(false)
+        },
+        options.signal,
+      )
+      datasetsByTask[spec.key] = buffer
+      snap.status = 'done'
+      snap.durationMs = Date.now() - taskStart
+      if (isWave2) autoRecoveredCount++
+      scheduleEmit(true)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (options.signal?.aborted) {
+        snap.status = 'aborted'
+        snap.error = '已取消'
+      } else {
+        snap.status = 'failed'
+        snap.error = msg
+        if (isAuthExpiredError(err)) {
+          snap.authExpired = true
+          authState.expired = true
+          authState.message = msg
+        }
+      }
+      snap.durationMs = Date.now() - taskStart
+      scheduleEmit(true)
+    }
+  }
+
+  // Wave 1：双池并行加载字典 -> 轻通道(3并发) -> 重通道(2并发, 串行分页, 120s超时)
   await Promise.all(
     modes.map(async (mode) => {
       const poolSpecs = activeSpecs.filter(s => s.mode === mode)
       if (!poolSpecs.length) return
-      const bridge = bridgeFactory(mode)
-      let poolAuthExpired = false
-      let poolAuthMessage = '会话已失效，请重新登录'
+      const originSem = originSemaphores.get(mode)!
+      const bridge = bridges.get(mode)!
+      const authState = poolAuthExpiredMap.get(mode)!
 
-      let ids: InstanceIds
       try {
         activeLabel = `${mode === 'large' ? '大客户池' : '中小客户池'} · 加载系统字典`
         scheduleEmit(false)
-        ids = await loadInstanceIds(bridge, options.signal)
+        const ids = await loadInstanceIds(bridge, originSem, delaysMs, options.signal)
+        instanceIdsMap.set(mode, ids)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         const auth = isAuthExpiredError(err)
-        const aborted = options.signal?.aborted || isAbortError(err)
+        const aborted = Boolean(options.signal?.aborted)
+        if (auth) {
+          authState.expired = true
+          authState.message = msg
+        }
         for (const spec of poolSpecs) {
           const snap = snapshots.get(spec.key)!
           snap.status = aborted ? 'aborted' : 'failed'
@@ -1174,82 +1455,62 @@ export async function runMonthlyEasyPipeline(
         return
       }
 
+      const lightSpecs = poolSpecs.filter(s => s.lane === 'light')
+      const heavySpecs = poolSpecs.filter(s => s.lane === 'heavy')
+
       await runBoundedPool(
-        poolSpecs,
-        4,
-        async (spec) => {
-          const snap = snapshots.get(spec.key)!
-          if (options.signal?.aborted) {
-            snap.status = 'aborted'
-            snap.error = '已取消'
-            return
-          }
-          if (poolAuthExpired) {
-            snap.status = 'failed'
-            snap.authExpired = true
-            snap.error = poolAuthMessage
-            scheduleEmit(false)
-            return
-          }
+        lightSpecs,
+        3,
+        spec => runTask(spec, { originSem, baseTimeoutMs: 60_000, pageConcurrency: 2, delaysMs }, false),
+        options.signal,
+      )
 
-          const taskStart = Date.now()
-          snap.status = 'running'
-          activeLabel = `${spec.label} (拉取第 1 页…)`
-          scheduleEmit(false)
-
-          const buffer: MonthlyEasyTaskData = {
-            kind: spec.kind,
-            ...(spec.kind.includes('Notice') || spec.kind.startsWith('notice') ? { noticeRows: [] } : { caseRows: [] }),
-          }
-
-          try {
-            await spec.run(
-              ids,
-              bridge,
-              (chunk, pagesDone, pagesTotal) => {
-                if (chunk.caseRows) {
-                  buffer.caseRows = buffer.caseRows ?? []
-                  buffer.caseRows.push(...chunk.caseRows)
-                }
-                if (chunk.noticeRows) {
-                  buffer.noticeRows = buffer.noticeRows ?? []
-                  buffer.noticeRows.push(...chunk.noticeRows)
-                }
-                datasetsByTask[spec.key] = buffer
-                snap.pagesDone = pagesDone
-                snap.pagesTotal = pagesTotal
-                snap.rowsFetched = (buffer.caseRows?.length ?? 0) + (buffer.noticeRows?.length ?? 0)
-                activeLabel = `${spec.label} (${pagesDone}/${pagesTotal} 页 · ${snap.rowsFetched} 条)`
-                scheduleEmit(false)
-              },
-              options.signal,
-            )
-            datasetsByTask[spec.key] = buffer
-            snap.status = 'done'
-            snap.durationMs = Date.now() - taskStart
-            scheduleEmit(true)
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err)
-            if (options.signal?.aborted || isAbortError(err)) {
-              snap.status = 'aborted'
-              snap.error = '已取消'
-            } else {
-              snap.status = 'failed'
-              snap.error = msg
-              if (isAuthExpiredError(err)) {
-                snap.authExpired = true
-                poolAuthExpired = true
-                poolAuthMessage = msg
-              }
-            }
-            snap.durationMs = Date.now() - taskStart
-            scheduleEmit(true)
-          }
-        },
+      await runBoundedPool(
+        heavySpecs,
+        2,
+        spec => runTask(spec, { originSem, baseTimeoutMs: 120_000, pageConcurrency: 1, delaysMs }, false),
         options.signal,
       )
     }),
   )
+
+  // Wave 2：自动冷却二轮单线程容灾补拉（仅针对非鉴权失效、非用户取消的失败任务）
+  if (!options.signal?.aborted) {
+    const wave2Specs = activeSpecs.filter(s => {
+      const snap = snapshots.get(s.key)!
+      return snap.status === 'failed' && !snap.authExpired && instanceIdsMap.has(s.mode)
+    })
+
+    if (wave2Specs.length > 0) {
+      wave = 2
+      retryingCount = wave2Specs.length
+      activeLabel = `冷却缓冲中，准备自动容灾补拉 ${wave2Specs.length} 项…`
+      scheduleEmit(true)
+      try {
+        await sleepWithAbort(cooldownMs, options.signal)
+      } catch {
+        // aborted during cooldown
+      }
+
+      if (!options.signal?.aborted) {
+        const wave2Delays = delaysMs.slice(0, 2)
+        await Promise.all(
+          modes.map(async (mode) => {
+            const modeWave2 = wave2Specs.filter(s => s.mode === mode)
+            if (!modeWave2.length) return
+            const originSem = originSemaphores.get(mode)!
+            await runBoundedPool(
+              modeWave2,
+              1,
+              spec => runTask(spec, { originSem, baseTimeoutMs: 120_000, pageConcurrency: 1, delaysMs: wave2Delays }, true),
+              options.signal,
+            )
+          }),
+        )
+      }
+      retryingCount = 0
+    }
+  }
 
   const finalUpdate = buildUpdate()
   if (pendingTimer) {
