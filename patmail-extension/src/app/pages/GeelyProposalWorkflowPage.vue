@@ -2,29 +2,39 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
+import ColumnExportModal from '../components/ColumnExportModal.vue'
+import { loadSavedExportColumns } from '../export-columns-store'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../api/dictionaries/types'
 import { downloadXlsxRows, downloadXlsxSheets } from '../../customer/xlsx-table'
 import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
 import {
+  type GeelyEasyCaseSnapshot,
   type GeelyExmailCandidate,
   type GeelyExmailFetchItem,
   type GeelyExmailTabInfo,
+  type GeelyFilingSyncReceipt,
+  type GeelyGrantCaseSnapshot,
   type GeelyProposalExecutionReceipt,
   type GeelyProposalSubmitPayload,
   type GeelyUploadFilePayload,
   type GeelyWalHistoryItem,
 } from '../../shared/geely-proposal-channel'
 import {
+  executeGeelyFilingSync,
   executeGeelyProposal,
   fetchGeelyExmailMails,
+  inspectGeelyFilingCase,
+  inspectGeelyGrantCase,
   listGeelyExmailDomesticBatch,
   listGeelyExmailTabs,
   listGeelyWalHistory,
   openGeelyEasyProposal,
   readGeelyExmailBodies,
   resumeGeelyProposal,
+  syncGeelyFilingWalStates,
   syncGeelyWalStates,
   verifyGeelyProposal,
 } from '../services/geely-automation-client'
@@ -35,6 +45,32 @@ import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import { createRecoveryClient } from '../../recovery/client'
 import {
+  GEELY_CUSTOM_PRESET_ID,
+  GEELY_FILING_EXPORT_COLUMNS,
+  GEELY_GENERIC_MAIL_EXPORT_COLUMNS,
+  GEELY_GRANT_EXPORT_COLUMNS,
+  GEELY_MAIL_BUSINESS_PRESETS,
+  buildGeelyFilingExportRows,
+  buildGeelyFilingSyncPayload,
+  buildGeelyGenericMailExportRows,
+  buildGeelyGrantExportRows,
+  computeGeelyFilingDiff,
+  filterExportRowsByColumns,
+  geelyBusinessDeskScope,
+  parseGeelyBusinessDeskSnapshot,
+  parseGeelyFilingMail,
+  parseGeelyGenericMail,
+  parseGeelyGrantMail,
+  pickGeelyRegistrationProc,
+  resolveGeelyBusinessPreset,
+  type GeelyBusinessDeskSnapshot,
+  type GeelyFilingDiff,
+  type GeelyFilingMailParsed,
+  type GeelyGenericMailRow,
+  type GeelyGrantMailParsed,
+} from '../../workflow/geely-business'
+import {
+  GEELY_PROPOSAL_EXPORT_COLUMNS,
   buildGeelyDisclosureRows,
   buildGeelyDisclosureUploadPayload,
   buildGeelyWorkbookSheets,
@@ -111,6 +147,684 @@ const exmailTabs = ref<GeelyExmailTabInfo[]>([])
 const selectedExmailTabId = ref<number | null>(null)
 const caseNumbersInput = ref('')
 const mailKeyword = ref('代理机构确认收到委托')
+const selectedBusinessPresetId = ref('proposal-create')
+const customMailKeyword = ref('')
+const activeBusinessPreset = computed(() => resolveGeelyBusinessPreset(selectedBusinessPresetId.value))
+const activeBusinessMode = computed(() => activeBusinessPreset.value.mode)
+const businessPresetOptions = GEELY_MAIL_BUSINESS_PRESETS.map(p => ({
+  value: p.id,
+  label: p.label,
+}))
+
+interface FilingUiRow {
+  mail: GeelyFilingMailParsed
+  easy: GeelyEasyCaseSnapshot | null
+  diff: GeelyFilingDiff | null
+  receipt: GeelyFilingSyncReceipt | null
+  error: string
+  selected: boolean
+}
+interface GrantUiRow {
+  mail: GeelyGrantMailParsed
+  easy: GeelyGrantCaseSnapshot | null
+  error: string
+}
+const filingRows = ref<FilingUiRow[]>([])
+const grantRows = ref<GrantUiRow[]>([])
+const genericMailRows = ref<GeelyGenericMailRow[]>([])
+const businessScanning = ref(false)
+const businessInspecting = ref(false)
+const businessSyncing = ref(false)
+const businessError = ref('')
+const businessStatus = ref('')
+const businessProgress = ref({ done: 0, total: 0, stage: '', detail: '' })
+
+function formatDateOffset(daysBack: number): string {
+  const d = new Date()
+  d.setDate(d.getDate() - daysBack)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function currentBusinessAccountScope(): string {
+  const acct = currentAccount.value
+  return acct ? `${acct.easyOrigin}:${acct.operatorId}` : 'anon'
+}
+
+async function hydrateFilingWalReceipts(presetId: string): Promise<void> {
+  if (resolveGeelyBusinessPreset(presetId).mode !== 'filing-sync' || !filingRows.value.length) return
+  try {
+    const res = await syncGeelyFilingWalStates(filingRows.value.map(r => r.mail.caseNumber))
+    if (!res.ok) return
+    let changed = false
+    for (const row of filingRows.value) {
+      const hit = res.receipts[row.mail.caseNumber.toUpperCase()]
+      if (!hit) continue
+      if (!row.receipt || (row.receipt.status !== 'synced' && hit.status === 'synced')) {
+        row.receipt = hit
+        if (hit.status === 'synced') row.selected = false
+        changed = true
+      }
+    }
+    if (changed) filingRows.value = [...filingRows.value]
+  } catch {
+    // ignore WAL sync errors
+  }
+}
+
+async function persistBusinessDeskSnapshot(presetId = selectedBusinessPresetId.value): Promise<void> {
+  const preset = resolveGeelyBusinessPreset(presetId)
+  if (preset.mode === 'proposal-create') return
+  try {
+    const snapshot: GeelyBusinessDeskSnapshot = {
+      version: 1,
+      presetId: preset.id,
+      savedAt: Date.now(),
+      statusMessage: businessStatus.value,
+      ...(preset.mode === 'filing-sync' ? { filingRows: filingRows.value } : {}),
+      ...(preset.mode === 'grant-export' ? { grantRows: grantRows.value } : {}),
+      ...(preset.mode === 'mail-viewer' ? { genericMailRows: genericMailRows.value } : {}),
+    }
+    const scope = geelyBusinessDeskScope(currentBusinessAccountScope(), preset.id)
+    await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
+  } catch {
+    // WAL persistence must not block UI
+  }
+}
+
+async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.value): Promise<void> {
+  const preset = resolveGeelyBusinessPreset(presetId)
+  if (preset.mode === 'proposal-create') return
+  try {
+    const scope = geelyBusinessDeskScope(currentBusinessAccountScope(), preset.id)
+    const raw = await recovery.get('workflow-desk', scope)
+    const snap = parseGeelyBusinessDeskSnapshot(raw)
+    if (selectedBusinessPresetId.value !== presetId) return
+    if (!snap) {
+      if (preset.mode === 'filing-sync') filingRows.value = []
+      else if (preset.mode === 'grant-export') grantRows.value = []
+      else genericMailRows.value = []
+      businessStatus.value = ''
+      return
+    }
+    if (preset.mode === 'filing-sync' && snap.filingRows) {
+      filingRows.value = snap.filingRows
+      businessStatus.value = snap.statusMessage
+        ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
+        : `已从本地 WAL 恢复 ${snap.filingRows.length} 条递交记录`
+      await hydrateFilingWalReceipts(preset.id)
+    } else if (preset.mode === 'grant-export' && snap.grantRows) {
+      grantRows.value = snap.grantRows
+      businessStatus.value = snap.statusMessage
+        ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
+        : `已从本地 WAL 恢复 ${snap.grantRows.length} 条授权办登记录`
+    } else if (preset.mode === 'mail-viewer' && snap.genericMailRows) {
+      genericMailRows.value = snap.genericMailRows
+      businessStatus.value = snap.statusMessage
+        ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
+        : `已从本地 WAL 恢复 ${snap.genericMailRows.length} 条邮件记录`
+    }
+  } catch {
+    // ignore restore errors
+  }
+}
+
+watch(selectedBusinessPresetId, nextId => {
+  const preset = resolveGeelyBusinessPreset(nextId)
+  businessError.value = ''
+  businessStatus.value = ''
+  if (preset.id === GEELY_CUSTOM_PRESET_ID) {
+    mailKeyword.value = customMailKeyword.value.trim()
+  } else {
+    mailKeyword.value = preset.keyword
+    if (preset.defaultDaysBack > 0) {
+      startDate.value = formatDateOffset(preset.defaultDaysBack)
+    }
+  }
+  if (preset.mode !== 'proposal-create') {
+    void restoreBusinessDeskSnapshot(preset.id)
+  }
+})
+
+watch(customMailKeyword, val => {
+  if (selectedBusinessPresetId.value === GEELY_CUSTOM_PRESET_ID) {
+    mailKeyword.value = val.trim()
+  }
+})
+
+async function scanAndLoadBusinessMails(): Promise<void> {
+  if (businessScanning.value || businessInspecting.value || businessSyncing.value) return
+  businessError.value = ''
+  businessStatus.value = ''
+  const kw = mailKeyword.value.trim()
+  if (!kw) {
+    businessError.value = '请先输入或选择主题关键词。'
+    return
+  }
+  if (!selectedExmailTabId.value) {
+    await refreshExmailTabs(false)
+    if (!selectedExmailTabId.value) {
+      businessError.value = '请先打开并登录腾讯企业邮（exmail.qq.com）。'
+      return
+    }
+  }
+  businessScanning.value = true
+  businessProgress.value = { done: 0, total: 1, stage: `扫描「${activeBusinessPreset.value.modeBadge}」邮件`, detail: `关键词：${kw}` }
+  try {
+    const manualCases = parseGeelyCaseNumbers(caseNumbersInput.value).valid
+    let fetched: GeelyExmailFetchItem[] = []
+    const exmailTabId = selectedExmailTabId.value
+    if (manualCases.length > 0) {
+      const pool = new PermitPool(CONCURRENCY)
+      let done = 0
+      businessProgress.value = {
+        done: 0,
+        total: manualCases.length,
+        stage: '按文号抓取企业邮',
+        detail: `6 路并发滑动窗口（共 ${manualCases.length} 个文号）`,
+      }
+      await Promise.all(
+        manualCases.map(caseNo =>
+          pool.run(async () => {
+            const res = await fetchGeelyExmailMails({
+              tabId: exmailTabId,
+              caseNumbers: [caseNo],
+              keyword: kw,
+              senderFilter: senderFilter.value.trim() || undefined,
+            })
+            if (!res.ok) throw new Error(res.error)
+            fetched.push(...res.results.filter(r => r.ok && r.bodyText.trim()))
+            done += 1
+            businessProgress.value = {
+              done,
+              total: manualCases.length,
+              stage: '按文号抓取企业邮',
+              detail: `已完成：${caseNo}（已命中 ${fetched.length} 封）`,
+            }
+          })
+        )
+      )
+    } else {
+      const candidates: GeelyExmailCandidate[] = []
+      const seenMailId = new Set<string>()
+      let page = 0
+      const pageCount = 3
+      let hasMore = true
+      while (hasMore && page < 12) {
+        businessProgress.value = {
+          done: page,
+          total: Math.max(businessProgress.value.total, page + pageCount, 1),
+          stage: '扫描企业邮列表',
+          detail: `正在扫描第 ${page + 1}-${page + pageCount} 页…`,
+        }
+        const batch = await listGeelyExmailDomesticBatch({
+          tabId: exmailTabId,
+          keyword: kw,
+          senderFilter: senderFilter.value.trim() || 'geelyip@geely.com',
+          startPage: page,
+          pageCount,
+          dateStart: startDate.value,
+          dateEnd: endDate.value,
+        })
+        if (!batch.ok) throw new Error(batch.error)
+        for (const c of batch.candidates) {
+          if (seenMailId.has(c.mailid)) continue
+          seenMailId.add(c.mailid)
+          candidates.push(c)
+        }
+        hasMore = batch.hasMore
+        page += pageCount
+        businessProgress.value = {
+          done: Math.min(page, Math.max(batch.totalPages, page)),
+          total: Math.max(batch.totalPages, page, 1),
+          stage: '扫描企业邮列表',
+          detail: `已命中 ${candidates.length} 封「${kw}」邮件`,
+        }
+      }
+      if (!candidates.length) {
+        businessStatus.value = `未在 ${startDate.value} ~ ${endDate.value} 扫描到包含「${kw}」的邮件。`
+        return
+      }
+      const pool = new PermitPool(CONCURRENCY)
+      let done = 0
+      businessProgress.value = {
+        done: 0,
+        total: candidates.length,
+        stage: '读取邮件正文',
+        detail: `6 路并发滑动窗口（共 ${candidates.length} 封）`,
+      }
+      await Promise.all(
+        candidates.map(cand =>
+          pool.run(async () => {
+            const bodiesRes = await readGeelyExmailBodies({
+              tabId: exmailTabId,
+              candidates: [cand],
+            })
+            if (!bodiesRes.ok) throw new Error(bodiesRes.error)
+            fetched.push(...bodiesRes.results.filter(r => r.ok && r.bodyText.trim()))
+            done += 1
+            businessProgress.value = {
+              done,
+              total: candidates.length,
+              stage: '读取邮件正文',
+              detail: `已读取 ${done}/${candidates.length} 封（${cand.caseNumber}）`,
+            }
+          })
+        )
+      )
+    }
+
+    if (activeBusinessMode.value === 'filing-sync') {
+      const parsed = fetched
+        .map(item => parseGeelyFilingMail(item.subject, item.bodyText))
+        .filter(m => m.caseNumber)
+      filingRows.value = parsed.map(mail => ({ mail, easy: null, diff: null, receipt: null, error: '', selected: false }))
+      await hydrateFilingWalReceipts(selectedBusinessPresetId.value)
+      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+      if (parsed.length > 0 && isConnected.value) {
+        businessScanning.value = false
+        await inspectAllFilingRows()
+      } else {
+        businessStatus.value = parsed.length > 0
+          ? `已抓取并格式化 ${parsed.length} 封「${kw}」邮件，连接 EASY 后点击「查案并比对原站差异」。`
+          : `未解析到包含有效客户文号的「${kw}」邮件。`
+      }
+    } else if (activeBusinessMode.value === 'grant-export') {
+      const parsed = fetched
+        .map(item => parseGeelyGrantMail(item.subject, item.bodyText))
+        .filter(m => m.caseNumber)
+      grantRows.value = parsed.map(mail => ({ mail, easy: null, error: '' }))
+      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+      if (parsed.length > 0 && isConnected.value) {
+        businessScanning.value = false
+        await inspectAllGrantRows()
+      } else {
+        businessStatus.value = parsed.length > 0
+          ? `已抓取并解析 ${parsed.length} 封「${kw}」邮件，连接 EASY 后点击「拉取 EASY 办登事项」。`
+          : `未解析到包含有效客户文号的「${kw}」邮件。`
+      }
+    } else {
+      genericMailRows.value = fetched.map(item => parseGeelyGenericMail(item.subject, item.bodyText))
+      businessStatus.value = `已抓取并结构化解析 ${genericMailRows.value.length} 封「${kw}」邮件。`
+      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+    }
+  } catch (err) {
+    businessError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    businessScanning.value = false
+  }
+}
+
+async function inspectAllFilingRows(): Promise<void> {
+  if (businessInspecting.value || !filingRows.value.length) return
+  businessError.value = ''
+  businessInspecting.value = true
+  businessProgress.value = { done: 0, total: filingRows.value.length, stage: '查案并比对原站差异', detail: '6 路并发读取 EASY 案件...' }
+  try {
+    const pool = new PermitPool(CONCURRENCY)
+    let diffCount = 0
+    await Promise.all(
+      filingRows.value.map(row =>
+        pool.run(async () => {
+          const res = await inspectGeelyFilingCase(row.mail.caseNumber)
+          if (!res.ok) {
+            row.easy = null
+            row.diff = null
+            row.selected = false
+            row.error = res.error
+          } else {
+            row.error = ''
+            row.easy = res.snapshot
+            row.diff = computeGeelyFilingDiff(row.mail, res.snapshot)
+            row.selected = row.diff.hasActionableChanges
+            if (row.diff.hasActionableChanges) diffCount += 1
+          }
+          businessProgress.value = {
+            ...businessProgress.value,
+            done: businessProgress.value.done + 1,
+            detail: `正在核对：${row.mail.caseNumber}`,
+          }
+        })
+      )
+    )
+    filingRows.value = [...filingRows.value]
+    businessStatus.value = `查案比对完成：共 ${filingRows.value.length} 件，其中 ${diffCount} 件存在可补充差异。`
+    await hydrateFilingWalReceipts(selectedBusinessPresetId.value)
+    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+  } finally {
+    businessInspecting.value = false
+  }
+}
+
+async function syncSelectedFilingRows(): Promise<void> {
+  if (businessSyncing.value) return
+  if (!writeSwitchOpen.value) {
+    businessError.value = '写开关已关闭，请先在系统设置开启「写开关」。'
+    return
+  }
+  const targets = filingRows.value.filter(r => r.selected && r.easy && r.diff?.hasActionableChanges)
+  if (!targets.length) return
+  const confirmed = await confirmDialog({
+    title: `确认智能回填 ${targets.length} 件递交案件？`,
+    message: '仅补充邮件中新增的勾选状态（含费减 85%/70%、提前公开、实审、延迟审查）及缺失申请人/发明人，不会覆盖原站已有信息，每步回查确认并受 WAL 保护。',
+    confirmLabel: '确认回填',
+  })
+  if (!confirmed) return
+  businessError.value = ''
+  businessSyncing.value = true
+  businessProgress.value = { done: 0, total: targets.length, stage: '智能回填 EASY', detail: `共 ${targets.length} 件待补充` }
+  let okCount = 0
+  let failCount = 0
+  try {
+    for (const row of targets) {
+      if (!row.easy || !row.diff) continue
+      businessProgress.value = { ...businessProgress.value, detail: `正在回填：${row.mail.caseNumber}` }
+      const payload = buildGeelyFilingSyncPayload(row.mail, row.easy, row.diff)
+      const res = await executeGeelyFilingSync(payload)
+      if (res.receipt) row.receipt = res.receipt
+      if (res.ok) {
+        okCount += 1
+        row.selected = false
+      } else {
+        failCount += 1
+        row.error = res.error
+      }
+      businessProgress.value = { ...businessProgress.value, done: businessProgress.value.done + 1 }
+      filingRows.value = [...filingRows.value]
+    }
+    businessStatus.value = `智能回填结束：成功 ${okCount} 件，失败/待核验 ${failCount} 件。`
+    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+  } finally {
+    businessSyncing.value = false
+  }
+}
+
+const filingTableHost = ref<HTMLElement | null>(null)
+const grantTableHost = ref<HTMLElement | null>(null)
+const genericTableHost = ref<HTMLElement | null>(null)
+
+function filingKeyFlagsText(row: FilingUiRow): string {
+  const pub = row.mail.aheadPub ? '提前公开' : '常规公开'
+  const exam = row.mail.essenceExam ? '实审' : '否'
+  const fee = row.mail.feeReduce.percent ? `费减${row.mail.feeReduce.percent}%` : '不减缓'
+  return `${pub} · ${exam} · ${fee}`
+}
+
+function filingPartiesText(row: FilingUiRow): string {
+  return `申${row.mail.applicants.length} / 发${row.mail.inventors.length}`
+}
+
+function filingDiffText(row: FilingUiRow): string {
+  if (row.error) return row.error
+  if (!row.diff) return '待查案比对'
+  return row.diff.summaryTags.join(' · ') || '已一致'
+}
+
+function filingReceiptText(row: FilingUiRow): string {
+  if (!row.receipt) return '-'
+  if (row.receipt.status === 'synced') return '已回查确认'
+  if (row.receipt.status === 'no_changes') return '无需修改'
+  if (row.receipt.status === 'pending_verification') return '待核验'
+  return '失败'
+}
+
+function grantOpinionText(row: GrantUiRow): string {
+  return `缴费:${row.mail.shouldPay || '-'} / ${row.mail.payRequirement || '-'} / 分案:${row.mail.isDivisional || '-'}`
+}
+
+function grantDueText(row: GrantUiRow): string {
+  const p = row.easy ? pickGeelyRegistrationProc(row.easy.procs) : null
+  if (!p) return '-'
+  return `内:${p.intDueDate || '-'} / 官:${p.legalDueDate || '-'}`
+}
+
+const { colWidths: filingColWidths, tableStyle: filingTableStyle } = useFitColumns({
+  host: filingTableHost,
+  autoMode: true,
+  noHorizontalScroll: true,
+  watchSource: () => [activeBusinessMode.value, filingRows.value] as const,
+  columns: (ctx): FitColumnDefinition[] => {
+    const clientNoValues = filingRows.value.map(r => r.mail.caseNumber)
+    const ourNoValues = filingRows.value.map(r => r.easy?.caseVolume || '未查案')
+    return [
+      { title: '选', values: [], mode: 'lock', fixedWidth: 42 },
+      { title: '客户文号', values: clientNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('客户文号', clientNoValues, 'lock').content) + 12 },
+      { title: '我方文号', values: ourNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('我方文号', ourNoValues, 'lock').content) + 12 },
+      { title: '专利名称', values: filingRows.value.map(r => r.mail.patentName || '-'), mode: 'grow' },
+      { title: '类型', values: filingRows.value.map(r => r.mail.patentType || '-') },
+      { title: '公开/实审/费减', values: filingRows.value.map(filingKeyFlagsText) },
+      { title: '申请人/发明人', values: filingRows.value.map(filingPartiesText) },
+      { title: '原站差异', values: filingRows.value.map(filingDiffText), mode: 'grow' },
+      { title: '状态回执', values: filingRows.value.map(filingReceiptText) },
+    ]
+  },
+})
+
+const { colWidths: grantColWidths, tableStyle: grantTableStyle } = useFitColumns({
+  host: grantTableHost,
+  autoMode: true,
+  noHorizontalScroll: true,
+  watchSource: () => [activeBusinessMode.value, grantRows.value] as const,
+  columns: (ctx): FitColumnDefinition[] => {
+    const clientNoValues = grantRows.value.map(r => r.mail.caseNumber)
+    const ourNoValues = grantRows.value.map(r => r.easy?.caseVolume || (r.error ? '查询失败' : '待拉取'))
+    const appNoValues = grantRows.value.map(r => r.mail.applicationNo || r.easy?.appNo || '-')
+    return [
+      { title: '客户文号', values: clientNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('客户文号', clientNoValues, 'lock').content) + 12 },
+      { title: '我方文号', values: ourNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('我方文号', ourNoValues, 'lock').content) + 12 },
+      { title: '专利名称', values: grantRows.value.map(r => r.mail.patentName || r.easy?.caseName || '-'), mode: 'grow' },
+      { title: '申请号', values: appNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('申请号', appNoValues, 'lock').content) + 12 },
+      { title: '缴费/分案', values: grantRows.value.map(grantOpinionText) },
+      { title: '处理事项', values: grantRows.value.map(r => r.error || (r.easy ? pickGeelyRegistrationProc(r.easy.procs)?.ctrlProc || '未见办登事项' : '-')) },
+      { title: '内控/官方期限', values: grantRows.value.map(grantDueText) },
+      { title: '处理人', values: grantRows.value.map(r => (r.easy ? pickGeelyRegistrationProc(r.easy.procs)?.pics || '-' : '-')) },
+      { title: '备注', values: grantRows.value.map(r => (r.easy ? pickGeelyRegistrationProc(r.easy.procs)?.procNote || '-' : '-')), mode: 'grow' },
+    ]
+  },
+})
+
+const { colWidths: genericColWidths, tableStyle: genericTableStyle } = useFitColumns({
+  host: genericTableHost,
+  autoMode: true,
+  noHorizontalScroll: true,
+  watchSource: () => [activeBusinessMode.value, genericMailRows.value] as const,
+  columns: (ctx): FitColumnDefinition[] => {
+    const caseNoValues = genericMailRows.value.map(r => r.caseNumber || '-')
+    const appNoValues = genericMailRows.value.map(r => r.applicationNo || '-')
+    return [
+      { title: '案卷编号', values: caseNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('案卷编号', caseNoValues, 'lock').content) + 12 },
+      { title: '业务类型', values: genericMailRows.value.map(r => r.mailType || '-') },
+      { title: '专利名称', values: genericMailRows.value.map(r => r.patentName || r.subject), mode: 'grow' },
+      { title: '申请号', values: appNoValues, mode: 'lock', fixedWidth: Math.ceil(ctx.measure('申请号', appNoValues, 'lock').content) + 12 },
+      { title: '国家', values: genericMailRows.value.map(r => r.country || '-') },
+      { title: '专利工程师', values: genericMailRows.value.map(r => r.engineer || '-') },
+      { title: '核心结论/意见', values: genericMailRows.value.map(r => r.summary || '-'), mode: 'grow' },
+    ]
+  },
+})
+
+const exportModalState = ref<{
+  open: boolean
+  title: string
+  exportKey: string
+  filename: string
+  columns: string[]
+  rows: Array<Record<string, string>>
+  extraSheets?: Array<{ name: string; rows: string[][] }>
+  primarySheetName?: string
+}>({
+  open: false,
+  title: '导出列设置',
+  exportKey: 'default',
+  filename: 'export.xlsx',
+  columns: [],
+  rows: [],
+})
+
+function exportStorageKey(exportKey: string): string {
+  return `geely-export-cols:${currentBusinessAccountScope()}:${exportKey}`
+}
+
+const exportModalStorageKey = computed(() => exportStorageKey(exportModalState.value.exportKey))
+
+function executeColumnExport(
+  config: {
+    filename: string
+    rows: Array<Record<string, string>>
+    extraSheets?: Array<{ name: string; rows: string[][] }>
+    primarySheetName?: string
+  },
+  selectedColumns: string[]
+): void {
+  const matrix = filterExportRowsByColumns(config.rows, selectedColumns)
+  if (matrix.length > 0) {
+    if (config.extraSheets && config.extraSheets.length > 0) {
+      downloadXlsxSheets(
+        [{ name: config.primarySheetName || '明细', rows: matrix }, ...config.extraSheets],
+        config.filename
+      )
+    } else {
+      downloadXlsxRows(matrix, config.filename)
+    }
+  }
+}
+
+async function runDirectExport(config: {
+  exportKey: string
+  filename: string
+  columns: readonly string[]
+  rows: Array<Record<string, string>>
+  extraSheets?: Array<{ name: string; rows: string[][] }>
+  primarySheetName?: string
+}): Promise<void> {
+  if (!config.rows.length) return
+  const selectedColumns = await loadSavedExportColumns(exportStorageKey(config.exportKey), config.columns)
+  executeColumnExport(config, selectedColumns)
+}
+
+function openColumnExportModal(config: {
+  title: string
+  exportKey: string
+  filename: string
+  columns: readonly string[]
+  rows?: Array<Record<string, string>>
+  extraSheets?: Array<{ name: string; rows: string[][] }>
+  primarySheetName?: string
+}): void {
+  exportModalState.value = {
+    open: true,
+    title: config.title,
+    exportKey: config.exportKey,
+    filename: config.filename,
+    columns: [...config.columns],
+    rows: config.rows ?? [],
+    extraSheets: config.extraSheets,
+    primarySheetName: config.primarySheetName,
+  }
+}
+
+function onConfirmColumnExport(selectedColumns: string[]): void {
+  const st = exportModalState.value
+  executeColumnExport(st, selectedColumns)
+  exportModalState.value = { ...st, open: false }
+}
+
+function buildFilingExportConfig() {
+  const rows = buildGeelyFilingExportRows(filingRows.value)
+  return {
+    title: '导出设置 · 「代理机构递交」核对表',
+    exportKey: 'filing-sync',
+    filename: `吉利_代理机构递交核对_${defaultDate.replace(/-/g, '')}.xlsx`,
+    columns: GEELY_FILING_EXPORT_COLUMNS,
+    rows,
+  }
+}
+
+async function exportFilingExcel(): Promise<void> {
+  await runDirectExport(buildFilingExportConfig())
+}
+
+function openFilingExportSettings(): void {
+  openColumnExportModal(buildFilingExportConfig())
+}
+
+async function inspectAllGrantRows(): Promise<void> {
+  if (businessInspecting.value || !grantRows.value.length) return
+  businessError.value = ''
+  businessInspecting.value = true
+  businessProgress.value = { done: 0, total: grantRows.value.length, stage: '拉取 EASY 办登事项', detail: '6 路并发查询处理事项...' }
+  try {
+    const pool = new PermitPool(CONCURRENCY)
+    let hitCount = 0
+    await Promise.all(
+      grantRows.value.map(row =>
+        pool.run(async () => {
+          const res = await inspectGeelyGrantCase(row.mail.caseNumber)
+          if (!res.ok) {
+            row.easy = null
+            row.error = res.error
+          } else {
+            row.error = ''
+            row.easy = res.snapshot
+            hitCount += 1
+          }
+          businessProgress.value = {
+            ...businessProgress.value,
+            done: businessProgress.value.done + 1,
+            detail: `正在查询：${row.mail.caseNumber}`,
+          }
+        })
+      )
+    )
+    grantRows.value = [...grantRows.value]
+    businessStatus.value = `已拉取 EASY 办登事项：命中 ${hitCount}/${grantRows.value.length} 件，可直接导出 Excel。`
+    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+  } finally {
+    businessInspecting.value = false
+  }
+}
+
+function buildGrantExportConfig() {
+  const rows = buildGeelyGrantExportRows(grantRows.value)
+  return {
+    title: '导出设置 · 「授权办登意见」表',
+    exportKey: 'grant-export',
+    filename: `吉利_授权办登意见_${defaultDate.replace(/-/g, '')}.xlsx`,
+    columns: GEELY_GRANT_EXPORT_COLUMNS,
+    rows,
+  }
+}
+
+async function exportGrantExcel(): Promise<void> {
+  await runDirectExport(buildGrantExportConfig())
+}
+
+function openGrantExportSettings(): void {
+  openColumnExportModal(buildGrantExportConfig())
+}
+
+function buildGenericMailExportConfig() {
+  const rows = buildGeelyGenericMailExportRows(genericMailRows.value)
+  const label = (mailKeyword.value || '邮件清单').replace(/[\\/:*?"<>|]/g, '_')
+  return {
+    title: `导出设置 · 「${label}」邮件清单`,
+    exportKey: `mail-viewer:${selectedBusinessPresetId.value}`,
+    filename: `吉利_${label}_${defaultDate.replace(/-/g, '')}.xlsx`,
+    columns: GEELY_GENERIC_MAIL_EXPORT_COLUMNS,
+    rows,
+  }
+}
+
+async function exportGenericMailExcel(): Promise<void> {
+  await runDirectExport(buildGenericMailExportConfig())
+}
+
+function openGenericMailExportSettings(): void {
+  openColumnExportModal(buildGenericMailExportConfig())
+}
+
+const filingActionableCount = computed(
+  () => filingRows.value.filter(r => r.selected && r.diff?.hasActionableChanges).length
+)
 const senderFilter = ref('geelyip@geely.com')
 const fetchingMails = ref(false)
 const fetchTargetCount = ref(0)
@@ -641,12 +1355,15 @@ watch(currentAccount, next => {
   } else if (next && items.value.length > 0) {
     void syncWalReceipts()
   }
+  if (next && activeBusinessMode.value !== 'proposal-create') {
+    void restoreBusinessDeskSnapshot(selectedBusinessPresetId.value)
+  }
   if (next && showHistoryPanel.value) {
     void loadWalHistory()
   }
 })
 
-watch([startDate, endDate, mailKeyword, senderFilter], () => {
+watch([startDate, endDate, mailKeyword, senderFilter, selectedBusinessPresetId, customMailKeyword], () => {
   try {
     localStorage.setItem(
       PARAMS_STORAGE_KEY,
@@ -655,6 +1372,8 @@ watch([startDate, endDate, mailKeyword, senderFilter], () => {
         endDate: endDate.value,
         mailKeyword: mailKeyword.value,
         senderFilter: senderFilter.value,
+        selectedBusinessPresetId: selectedBusinessPresetId.value,
+        customMailKeyword: customMailKeyword.value,
       }),
     )
   } catch {
@@ -713,9 +1432,18 @@ onMounted(() => {
       if (typeof parsed.endDate === 'string' && parsed.endDate) endDate.value = parsed.endDate
       if (typeof parsed.mailKeyword === 'string' && parsed.mailKeyword) mailKeyword.value = parsed.mailKeyword
       if (typeof parsed.senderFilter === 'string' && parsed.senderFilter) senderFilter.value = parsed.senderFilter
+      if (typeof parsed.customMailKeyword === 'string') customMailKeyword.value = parsed.customMailKeyword
+      if (typeof parsed.selectedBusinessPresetId === 'string' && parsed.selectedBusinessPresetId) {
+        selectedBusinessPresetId.value = parsed.selectedBusinessPresetId
+      } else if (typeof parsed.mailKeyword === 'string' && parsed.mailKeyword) {
+        selectedBusinessPresetId.value = resolveGeelyBusinessPreset(parsed.mailKeyword).id
+      }
     }
   } catch {
     // ignore
+  }
+  if (activeBusinessMode.value !== 'proposal-create') {
+    void restoreBusinessDeskSnapshot(selectedBusinessPresetId.value)
   }
   void restoreDeskSnapshot().then(restored => {
     if (!restored && items.value.length === 0 && !scanningMails.value && !fetchingMails.value) {
@@ -759,6 +1487,22 @@ onBeforeUnmount(() => {
 })
 
 const topProgress = computed<TopProgress>(() => {
+  if (businessSyncing.value || businessInspecting.value || businessScanning.value) {
+    const total = Math.max(1, businessProgress.value.total)
+    const done = businessProgress.value.done
+    const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
+    return {
+      visible: true,
+      done,
+      total,
+      percent,
+      eta: '',
+      status: 'running',
+      label: businessProgress.value.stage || activeBusinessPreset.value.label,
+      summary: `已完成 ${done}/${businessProgress.value.total}`,
+      detail: businessProgress.value.detail,
+    }
+  }
   if (runningCreate.value) {
     const total = Math.max(1, createTotalCount.value)
     const done = createDoneCount.value
@@ -869,7 +1613,35 @@ function fillSampleMail(): void {
   ].join('\n')
 }
 
+const hasAnyActiveRows = computed(() => {
+  if (activeBusinessMode.value === 'filing-sync') return filingRows.value.length > 0
+  if (activeBusinessMode.value === 'grant-export') return grantRows.value.length > 0
+  if (activeBusinessMode.value === 'mail-viewer') return genericMailRows.value.length > 0
+  return Boolean(rawMailText.value) || items.value.length > 0
+})
+
 function clearAll(): void {
+  if (activeBusinessMode.value === 'filing-sync') {
+    filingRows.value = []
+    businessError.value = ''
+    businessStatus.value = ''
+    void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
+    return
+  }
+  if (activeBusinessMode.value === 'grant-export') {
+    grantRows.value = []
+    businessError.value = ''
+    businessStatus.value = ''
+    void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
+    return
+  }
+  if (activeBusinessMode.value === 'mail-viewer') {
+    genericMailRows.value = []
+    businessError.value = ''
+    businessStatus.value = ''
+    void recovery.forget('workflow-desk', geelyBusinessDeskScope(currentBusinessAccountScope(), selectedBusinessPresetId.value)).catch(() => undefined)
+    return
+  }
   rawMailText.value = ''
   items.value = []
   selectedIds.value = new Set()
@@ -1171,12 +1943,55 @@ watch(totalTablePages, maxPage => {
   if (tablePage.value > maxPage) tablePage.value = maxPage
 })
 
-function exportExcel(): void {
-  if (!items.value.length) return
-  const sheets = buildGeelyWorkbookSheets(items.value)
+function buildProposalExportConfig() {
   const today = new Date()
   const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
-  downloadXlsxSheets(sheets, `吉利新建提案核对清单_${stamp}.xlsx`)
+  const base = {
+    title: '导出设置 · 「吉利新建提案」核对清单',
+    exportKey: 'proposal-create',
+    filename: `吉利新建提案核对清单_${stamp}.xlsx`,
+    columns: GEELY_PROPOSAL_EXPORT_COLUMNS,
+  }
+  if (!items.value.length) {
+    return { ...base, rows: [] as Array<Record<string, string>>, primarySheetName: '吉利建案清单', extraSheets: [] as Array<{ name: string; rows: string[][] }> }
+  }
+  const sheets = buildGeelyWorkbookSheets(items.value)
+  const primary = sheets[0]
+  if (!primary || primary.rows.length < 2) {
+    return { ...base, rows: [] as Array<Record<string, string>>, primarySheetName: primary?.name || '吉利建案清单', extraSheets: [] as Array<{ name: string; rows: string[][] }>, fallbackSheets: sheets }
+  }
+  const headers = primary.rows[0].map(v => String(v ?? ''))
+  const records = primary.rows.slice(1).map(row => {
+    const rec: Record<string, string> = {}
+    headers.forEach((h, i) => {
+      rec[h] = String(row[i] ?? '')
+    })
+    return rec
+  })
+  const extraSheets = sheets.slice(1).map(s => ({
+    name: s.name,
+    rows: s.rows.map(r => r.map(v => String(v ?? ''))),
+  }))
+  return {
+    ...base,
+    rows: records,
+    primarySheetName: primary.name,
+    extraSheets,
+  }
+}
+
+async function exportExcel(): Promise<void> {
+  if (!items.value.length) return
+  const cfg = buildProposalExportConfig()
+  if ('fallbackSheets' in cfg && cfg.fallbackSheets) {
+    downloadXlsxSheets(cfg.fallbackSheets, cfg.filename)
+    return
+  }
+  await runDirectExport(cfg)
+}
+
+function openProposalExportSettings(): void {
+  openColumnExportModal(buildProposalExportConfig())
 }
 
 function downloadDisclosureExcel(): void {
@@ -1888,7 +2703,7 @@ function stopBatchCreate(): void {
           <button
             type="button"
             class="ghost geely-btn-sm"
-            :disabled="runningPreflight || !rawMailText"
+            :disabled="runningPreflight || businessScanning || businessInspecting || businessSyncing || !hasAnyActiveRows"
             @click="clearAll"
           >
             清空
@@ -1904,73 +2719,334 @@ function stopBatchCreate(): void {
 
       <div class="geely-exmail-drawer">
         <div class="geely-form-row">
-          <label class="geely-field geely-field-select">
+          <div class="geely-field geely-field-select">
             <span>企业邮标签页</span>
+            <div class="geely-tab-row">
+              <ThemeSelect
+                v-model="selectedExmailTabValue"
+                :options="exmailTabOptions"
+                :disabled="fetchingMails || scanningMails || businessScanning || runningCreate"
+                aria-label="企业邮标签页"
+              />
+              <button
+                type="button"
+                class="ghost geely-btn-sm geely-refresh-btn"
+                :disabled="fetchingMails || scanningMails || businessScanning"
+                title="刷新企业邮标签页列表"
+                @click="refreshExmailTabs(false)"
+              >
+                刷新
+              </button>
+            </div>
+          </div>
+          <label class="geely-field geely-field-business">
+            <span>业务场景 / 主题关键词</span>
             <ThemeSelect
-              v-model="selectedExmailTabValue"
-              :options="exmailTabOptions"
-              :disabled="fetchingMails || runningCreate"
-              aria-label="企业邮标签页"
+              v-model="selectedBusinessPresetId"
+              :options="businessPresetOptions"
+              :disabled="fetchingMails || scanningMails || businessScanning || runningCreate"
+              aria-label="业务场景与主题关键词"
             />
           </label>
-          <label class="geely-field">
-            <span>主题关键词</span>
-            <input v-model="mailKeyword" type="text" class="geely-input" :disabled="fetchingMails || runningCreate">
+          <label v-if="selectedBusinessPresetId === GEELY_CUSTOM_PRESET_ID" class="geely-field">
+            <span>自定义关键词</span>
+            <input
+              v-model="customMailKeyword"
+              type="text"
+              class="geely-input"
+              placeholder="输入邮件主题关键词"
+              :disabled="businessScanning"
+            >
           </label>
           <label class="geely-field">
             <span>发件人过滤</span>
-            <input v-model="senderFilter" type="text" class="geely-input" :disabled="fetchingMails || scanningMails || runningCreate">
+            <input v-model="senderFilter" type="text" class="geely-input" :disabled="fetchingMails || scanningMails || businessScanning || runningCreate">
           </label>
           <label class="geely-field geely-date-field">
             <span>开始日期</span>
-            <WDatePicker v-model="startDate" :max="endDate" :disabled="fetchingMails || scanningMails || runningCreate" />
+            <WDatePicker v-model="startDate" :max="endDate" :disabled="fetchingMails || scanningMails || businessScanning || runningCreate" />
           </label>
           <label class="geely-field geely-date-field">
             <span>截止日期</span>
-            <WDatePicker v-model="endDate" :min="startDate" :disabled="fetchingMails || scanningMails || runningCreate" />
+            <WDatePicker v-model="endDate" :min="startDate" :disabled="fetchingMails || scanningMails || businessScanning || runningCreate" />
           </label>
         </div>
+
+        <p class="geely-mode-hint">
+          <span class="geely-pill tone-pink">{{ activeBusinessPreset.modeBadge }}</span>
+          <span>{{ activeBusinessPreset.description }}</span>
+        </p>
 
         <div class="geely-fetch-row">
           <textarea
             v-model="caseNumbersInput"
             class="geely-case-box"
             rows="2"
-            placeholder="输入待抓取文号（如 JL264960、JL264936，支持换行/逗号/空格分隔），或直接点击右侧「一键扫描国内待立案」自动识别近期国内委案..."
-            :disabled="fetchingMails || scanningMails || runningCreate"
+            :placeholder="activeBusinessMode === 'proposal-create'
+              ? '输入待抓取文号（如 JL264960、JL264936，支持换行/逗号/空格分隔），或直接点击右侧「一键扫描国内待立案」自动识别近期国内委案...'
+              : '可选：指定客户文号（如 JL263922、JL262356），留空则按日期范围与主题关键词自动扫描企业邮...'"
+            :disabled="fetchingMails || scanningMails || businessScanning || runningCreate"
           />
-          <button
-            type="button"
-            class="ghost geely-btn"
-            :disabled="fetchingMails || scanningMails || runningCreate"
-            v-hint="'在选中的企业邮标签页依次检索文号并提取委托邮件正文'"
-            @click="fetchMailsFromExmail"
-          >
-            {{ fetchingMails ? '正在抓取企业邮…' : '按文号抓取邮件' }}
-          </button>
-          <button
-            v-if="resumableCursor"
-            type="button"
-            class="geely-btn ghost"
-            :disabled="fetchingMails || scanningMails || runningPreflight || runningCreate"
-            v-hint="`从上次中断的第 ${resumableCursor.nextPage}/${resumableCursor.totalPages} 页继续扫描并追加入表`"
-            @click="scanDomesticMailsFromExmail(true)"
-          >
-            继续扫描 ({{ resumableCursor.nextPage }}/{{ resumableCursor.totalPages }} 页)
-          </button>
-          <button
-            type="button"
-            class="solid geely-btn"
-            :disabled="fetchingMails || scanningMails || runningCreate"
-            v-hint="'自动扫描企业邮近期 JLxxxxxx_代理机构确认收到委托 国内邮件（过滤涉外/PCT/转发）并自动查重'"
-            @click="scanDomesticMailsFromExmail(false)"
-          >
-            {{ scanningMails ? '正在扫描国内件…' : '一键扫描国内待立案' }}
-          </button>
+          <template v-if="activeBusinessMode === 'proposal-create'">
+            <button
+              type="button"
+              class="ghost geely-btn"
+              :disabled="fetchingMails || scanningMails || runningCreate"
+              v-hint="'在选中的企业邮标签页依次检索文号并提取委托邮件正文'"
+              @click="fetchMailsFromExmail"
+            >
+              {{ fetchingMails ? '正在抓取企业邮…' : '按文号抓取邮件' }}
+            </button>
+            <button
+              v-if="resumableCursor"
+              type="button"
+              class="geely-btn ghost"
+              :disabled="fetchingMails || scanningMails || runningPreflight || runningCreate"
+              v-hint="`从上次中断的第 ${resumableCursor.nextPage}/${resumableCursor.totalPages} 页继续扫描并追加入表`"
+              @click="scanDomesticMailsFromExmail(true)"
+            >
+              继续扫描 ({{ resumableCursor.nextPage }}/{{ resumableCursor.totalPages }} 页)
+            </button>
+            <button
+              type="button"
+              class="solid geely-btn"
+              :disabled="fetchingMails || scanningMails || runningCreate"
+              v-hint="'自动扫描企业邮近期 JLxxxxxx_代理机构确认收到委托 国内邮件（过滤涉外/PCT/转发）并自动查重'"
+              @click="scanDomesticMailsFromExmail(false)"
+            >
+              {{ scanningMails ? '正在扫描国内件…' : '一键扫描国内待立案' }}
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="solid geely-btn"
+              :disabled="businessScanning || businessInspecting || businessSyncing"
+              @click="scanAndLoadBusinessMails"
+            >
+              {{ businessScanning ? '正在抓取邮件…' : `抓取「${activeBusinessPreset.modeBadge}」邮件` }}
+            </button>
+          </template>
         </div>
       </div>
 
-      <div class="geely-bottom-actions">
+      <!-- 多业务面板：代理机构递交 -->
+      <div v-if="activeBusinessMode === 'filing-sync'" class="geely-biz-panel">
+        <div class="geely-bottom-actions">
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="ghost geely-btn"
+              :disabled="businessInspecting || businessSyncing || filingRows.length === 0"
+              @click="inspectAllFilingRows"
+            >
+              {{ businessInspecting ? '正在查案比对…' : `查案并比对原站差异 (${filingRows.length})` }}
+            </button>
+            <button
+              type="button"
+              class="ghost geely-btn"
+              :disabled="filingRows.length === 0"
+              @click="exportFilingExcel"
+            >
+              导出核对表 (.xlsx)
+            </button>
+            <button
+              type="button"
+              class="ghost geely-btn"
+              @click="openFilingExportSettings"
+            >
+              导出设置
+            </button>
+          </div>
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="solid geely-btn"
+              :disabled="businessSyncing || filingActionableCount === 0"
+              @click="syncSelectedFilingRows"
+            >
+              {{ businessSyncing ? '正在智能回填…' : `一键智能回填 EASY (${filingActionableCount})` }}
+            </button>
+          </div>
+        </div>
+        <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
+        <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="filingRows.length > 0" ref="filingTableHost" class="geely-biz-table-wrap">
+          <table class="geely-table geely-single-line-table" :style="filingTableStyle">
+            <colgroup>
+              <col v-for="(w, i) in filingColWidths" :key="i" :style="{ width: w + 'px' }">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>选</th>
+                <th>客户文号</th>
+                <th>我方文号</th>
+                <th>专利名称</th>
+                <th>类型</th>
+                <th>公开/实审/费减</th>
+                <th>申请人/发明人</th>
+                <th>原站差异</th>
+                <th>状态回执</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in filingRows" :key="row.mail.caseNumber + row.mail.subject">
+                <td>
+                  <input v-model="row.selected" type="checkbox" :disabled="!row.diff?.hasActionableChanges || businessSyncing">
+                </td>
+                <td class="col-no-clip" v-hint.clip="row.mail.caseNumber"><strong>{{ row.mail.caseNumber }}</strong></td>
+                <td class="geely-muted col-no-clip" v-hint.clip="row.easy?.caseVolume || '未查案'">{{ row.easy?.caseVolume || '未查案' }}</td>
+                <td v-hint.clip="row.mail.patentName || '-'">{{ row.mail.patentName || '-' }}</td>
+                <td v-hint.clip="row.mail.patentType || '-'">{{ row.mail.patentType || '-' }}</td>
+                <td v-hint.clip="filingKeyFlagsText(row)">{{ filingKeyFlagsText(row) }}</td>
+                <td v-hint.clip="filingPartiesText(row)">{{ filingPartiesText(row) }}</td>
+                <td v-hint.clip="filingDiffText(row)">
+                  <span v-if="row.error" class="geely-pill tone-pink">{{ row.error }}</span>
+                  <span v-else-if="!row.diff" class="geely-muted">待查案比对</span>
+                  <span v-else-if="row.diff.summaryTags.length === 0" class="geely-pill tone-mint">已一致</span>
+                  <span v-else class="geely-pill tone-lavender">{{ row.diff.summaryTags.join(' · ') }}</span>
+                </td>
+                <td v-hint.clip="filingReceiptText(row)">
+                  <span v-if="!row.receipt" class="geely-muted">-</span>
+                  <span v-else class="geely-pill" :class="row.receipt.status === 'synced' || row.receipt.status === 'no_changes' ? 'tone-mint' : 'tone-pink'">
+                    {{ filingReceiptText(row) }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 多业务面板：授权办登意见 -->
+      <div v-else-if="activeBusinessMode === 'grant-export'" class="geely-biz-panel">
+        <div class="geely-bottom-actions">
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="solid geely-btn"
+              :disabled="businessInspecting || grantRows.length === 0"
+              @click="inspectAllGrantRows"
+            >
+              {{ businessInspecting ? '正在拉取办登事项…' : `拉取 EASY 办登事项 (${grantRows.length})` }}
+            </button>
+          </div>
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="ghost geely-btn"
+              :disabled="grantRows.length === 0"
+              @click="exportGrantExcel"
+            >
+              导出授权办登表 (.xlsx)
+            </button>
+            <button
+              type="button"
+              class="ghost geely-btn"
+              @click="openGrantExportSettings"
+            >
+              导出设置
+            </button>
+          </div>
+        </div>
+        <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
+        <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="grantRows.length > 0" ref="grantTableHost" class="geely-biz-table-wrap">
+          <table class="geely-table geely-single-line-table" :style="grantTableStyle">
+            <colgroup>
+              <col v-for="(w, i) in grantColWidths" :key="i" :style="{ width: w + 'px' }">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>客户文号</th>
+                <th>我方文号</th>
+                <th>专利名称</th>
+                <th>申请号</th>
+                <th>缴费/分案</th>
+                <th>处理事项</th>
+                <th>内控/官方期限</th>
+                <th>处理人</th>
+                <th>备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in grantRows" :key="row.mail.caseNumber + row.mail.subject">
+                <td class="col-no-clip" v-hint.clip="row.mail.caseNumber"><strong>{{ row.mail.caseNumber }}</strong></td>
+                <td class="geely-muted col-no-clip" v-hint.clip="row.easy?.caseVolume || (row.error ? '查询失败' : '待拉取')">{{ row.easy?.caseVolume || (row.error ? '查询失败' : '待拉取') }}</td>
+                <td v-hint.clip="row.mail.patentName || row.easy?.caseName || '-'">{{ row.mail.patentName || row.easy?.caseName || '-' }}</td>
+                <td class="col-no-clip" v-hint.clip="row.mail.applicationNo || row.easy?.appNo || '-'">{{ row.mail.applicationNo || row.easy?.appNo || '-' }}</td>
+                <td v-hint.clip="grantOpinionText(row)">{{ grantOpinionText(row) }}</td>
+                <td v-hint.clip="row.error || (row.easy ? pickGeelyRegistrationProc(row.easy.procs)?.ctrlProc || '未见办登事项' : '-')">
+                  <span v-if="row.error" class="geely-pill tone-pink">{{ row.error }}</span>
+                  <span v-else>{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.ctrlProc || '未见办登事项') : '-' }}</span>
+                </td>
+                <td v-hint.clip="grantDueText(row)">{{ grantDueText(row) }}</td>
+                <td v-hint.clip="row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.pics || '-') : '-'">{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.pics || '-') : '-' }}</td>
+                <td class="geely-muted" v-hint.clip="row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.procNote || '-') : '-'">{{ row.easy ? (pickGeelyRegistrationProc(row.easy.procs)?.procNote || '-') : '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 多业务面板：其他邮件整理导出 -->
+      <div v-else-if="activeBusinessMode === 'mail-viewer'" class="geely-biz-panel">
+        <div class="geely-bottom-actions">
+          <div class="geely-actions">
+            <span class="geely-muted">共抓取 {{ genericMailRows.length }} 封邮件</span>
+          </div>
+          <div class="geely-actions">
+            <button
+              type="button"
+              class="ghost geely-btn"
+              :disabled="genericMailRows.length === 0"
+              @click="exportGenericMailExcel"
+            >
+              导出邮件清单 (.xlsx)
+            </button>
+            <button
+              type="button"
+              class="ghost geely-btn"
+              @click="openGenericMailExportSettings"
+            >
+              导出设置
+            </button>
+          </div>
+        </div>
+        <p v-if="businessError" class="geely-msg geely-msg-err">{{ businessError }}</p>
+        <p v-else-if="businessStatus" class="geely-msg geely-msg-info">{{ businessStatus }}</p>
+        <div v-if="genericMailRows.length > 0" ref="genericTableHost" class="geely-biz-table-wrap">
+          <table class="geely-table geely-single-line-table" :style="genericTableStyle">
+            <colgroup>
+              <col v-for="(w, i) in genericColWidths" :key="i" :style="{ width: w + 'px' }">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>案卷编号</th>
+                <th>业务类型</th>
+                <th>专利名称</th>
+                <th>申请号</th>
+                <th>国家</th>
+                <th>专利工程师</th>
+                <th>核心结论/意见</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, idx) in genericMailRows" :key="row.caseNumber + idx">
+                <td class="col-no-clip" v-hint.clip="row.caseNumber || '-'"><strong>{{ row.caseNumber || '-' }}</strong></td>
+                <td class="geely-muted" v-hint.clip="row.mailType || '-'">{{ row.mailType || '-' }}</td>
+                <td v-hint.clip="row.patentName || row.subject">{{ row.patentName || row.subject }}</td>
+                <td class="col-no-clip" v-hint.clip="row.applicationNo || '-'">{{ row.applicationNo || '-' }}</td>
+                <td v-hint.clip="row.country || '-'">{{ row.country || '-' }}</td>
+                <td v-hint.clip="row.engineer || '-'">{{ row.engineer || '-' }}</td>
+                <td v-hint.clip="row.summary || '-'">{{ row.summary || '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div v-if="activeBusinessMode === 'proposal-create'" class="geely-bottom-actions">
         <div class="geely-actions">
           <button
             v-if="!runningPreflight"
@@ -1991,6 +3067,13 @@ function stopBatchCreate(): void {
             @click="exportExcel"
           >
             导出核对清单 (.xlsx)
+          </button>
+          <button
+            type="button"
+            class="ghost geely-btn"
+            @click="openProposalExportSettings"
+          >
+            导出设置
           </button>
           <button
             type="button"
@@ -2029,12 +3112,14 @@ function stopBatchCreate(): void {
         </div>
       </div>
 
-      <p v-if="errorMessage" class="geely-msg geely-msg-err">{{ errorMessage }}</p>
-      <p v-else-if="statusMessage" class="geely-msg geely-msg-info">{{ statusMessage }}</p>
+      <template v-if="activeBusinessMode === 'proposal-create'">
+        <p v-if="errorMessage" class="geely-msg geely-msg-err">{{ errorMessage }}</p>
+        <p v-else-if="statusMessage" class="geely-msg geely-msg-info">{{ statusMessage }}</p>
+      </template>
     </section>
 
     <!-- 数据看板与建案清单 -->
-    <section v-if="items.length > 0" class="card geely-card">
+    <section v-if="activeBusinessMode === 'proposal-create' && items.length > 0" class="card geely-card">
       <div class="geely-stats-bar">
         <div class="geely-stat">
           <span class="geely-stat-label">解析总数</span>
@@ -2481,6 +3566,15 @@ function stopBatchCreate(): void {
         </div>
       </div>
     </div>
+    <ColumnExportModal
+      :open="exportModalState.open"
+      :title="exportModalState.title"
+      :columns="exportModalState.columns"
+      :storage-key="exportModalStorageKey"
+      :row-count="exportModalState.rows.length"
+      @close="exportModalState = { ...exportModalState, open: false }"
+      @confirm="onConfirmColumnExport"
+    />
   </div>
 </template>
 
@@ -2635,7 +3729,113 @@ function stopBatchCreate(): void {
 }
 
 .geely-field-select {
-  min-width: 210px;
+  min-width: 250px;
+}
+
+.geely-field-business {
+  min-width: 270px;
+}
+
+.geely-tab-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.geely-tab-row :deep(.theme-select),
+.geely-field-business :deep(.theme-select) {
+  flex: 1;
+  min-width: 0;
+}
+
+.geely-tab-row :deep(.theme-select-trigger),
+.geely-field-business :deep(.theme-select-trigger) {
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft, rgba(226, 204, 214, 0.9));
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
+  box-shadow: none;
+}
+
+.geely-refresh-btn {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.geely-mode-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted, #7d6272);
+}
+
+.geely-biz-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.geely-biz-table-wrap {
+  overflow-x: hidden;
+  border: 1px solid var(--border-soft, rgba(226, 204, 214, 0.75));
+  border-radius: 10px;
+  background: #fff;
+}
+
+.geely-single-line-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.geely-single-line-table th,
+.geely-single-line-table td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.geely-single-line-table td.col-no-clip {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.geely-biz-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.geely-biz-table th,
+.geely-biz-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(226, 204, 214, 0.45);
+  text-align: left;
+  vertical-align: top;
+}
+
+.geely-biz-table th {
+  background: #fff5fa;
+  color: #6b495d;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.geely-muted {
+  font-size: 11px;
+  color: var(--muted, #8e7282);
+}
+
+.geely-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .geely-field > span {

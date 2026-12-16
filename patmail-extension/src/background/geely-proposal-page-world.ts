@@ -9,6 +9,7 @@ import {
   type GeelyExecuteProposalReply,
   type GeelyExecutionStep,
   type GeelyFetchExmailMailsReply,
+  type GeelyFilingSyncPayload,
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
   type GeelyListWalHistoryReply,
@@ -25,6 +26,7 @@ import {
 } from '../shared/geely-proposal-channel'
 import { isRecord } from '../shared/guards'
 import { WorkflowWal } from '../workflow/wal'
+import { createGeelyBusinessActions } from './geely-business-page-world'
 
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
@@ -2678,6 +2680,13 @@ export async function runGeelyExmailAuthProbePageWorld(): Promise<{ authenticate
 
 export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
   const wal = new GeelyProposalWal(host.journal)
+  const business = createGeelyBusinessActions({
+    journal: host.journal,
+    getConnectionContext: () => getFreshConnectionContext(),
+    isWriteSwitchOpen: () => host.isWriteSwitchOpen(),
+    allowsEasyOrigin: origin => host.allowsEasyOrigin(origin),
+    executeScript: injection => host.executeScript(injection),
+  })
   const EXMAIL_AUTH_TTL_MS = 15_000
   const exmailAuthCache = new Map<number, { url: string; authenticated: boolean; checkedAt: number }>()
 
@@ -3776,6 +3785,31 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       }
       await host.focusTab?.(ctx.easyTabId)
       return { ok: true } satisfies GeelyOpenEasyProposalReply
+    }
+
+    if (message.action === 'inspectGeelyFilingCase') {
+      const caseNumber = typeof message.caseNumber === 'string' ? message.caseNumber : ''
+      return business.inspectFilingCase(caseNumber)
+    }
+
+    if (message.action === 'executeGeelyFilingSync') {
+      const p = isRecord(message.payload) ? message.payload : null
+      if (!p || typeof p.caseNumber !== 'string' || typeof p.caseId !== 'string') {
+        return { ok: false, error: '回填参数不完整。' }
+      }
+      return business.executeFilingSync(p as unknown as GeelyFilingSyncPayload)
+    }
+
+    if (message.action === 'inspectGeelyGrantCase') {
+      const caseNumber = typeof message.caseNumber === 'string' ? message.caseNumber : ''
+      return business.inspectGrantCase(caseNumber)
+    }
+
+    if (message.action === 'syncGeelyFilingWalStates') {
+      const list = Array.isArray(message.caseNumbers)
+        ? message.caseNumbers.filter((x): x is string => typeof x === 'string')
+        : []
+      return business.syncFilingWalStates(list)
     }
 
     return { ok: false, error: '不支持的吉利自动化操作。' }

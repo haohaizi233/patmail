@@ -114,6 +114,99 @@ export interface GeelyWalHistoryItem {
   lastStep?: string
 }
 
+export interface GeelyEasyCaseFlags {
+  is_essence_exam: boolean
+  is_ahead_pub: boolean
+  is_confidential_request: boolean
+  is_speed_checkd: boolean
+  is_request_das: boolean
+  hearing_the_case: boolean
+  is_fast_services_case: boolean
+  is_fee_reduce: boolean
+  is_examine_delay: boolean
+}
+
+export interface GeelyEasyCaseApplicant {
+  applicantId: string
+  name: string
+}
+
+export interface GeelyEasyCaseInventor {
+  inventorId: string
+  name: string
+  idNumber: string
+  country: string
+}
+
+export interface GeelyEasyCaseSnapshot {
+  caseId: string
+  caseVolume: string
+  customerVolume: string
+  customerId: string
+  caseName: string
+  appNo: string
+  caseStatus: string
+  countryName: string
+  flags: GeelyEasyCaseFlags
+  feeReduceStage: string
+  feeReduceGrade: string
+  examineDelay: string
+  applicants: GeelyEasyCaseApplicant[]
+  inventors: GeelyEasyCaseInventor[]
+  customerApplicants: GeelyEasyCaseApplicant[]
+}
+
+export interface GeelyEasyProcItem {
+  procId: string
+  ctrlProc: string
+  reviewStage: string
+  procStatus: string
+  intDueDate: string
+  cusDueDate: string
+  legalDueDate: string
+  finishDate: string
+  pics: string
+  foreignPics: string
+  reviseUser: string
+  procNote: string
+}
+
+export interface GeelyGrantCaseSnapshot {
+  caseId: string
+  caseVolume: string
+  customerVolume: string
+  caseName: string
+  appNo: string
+  caseStatus: string
+  countryName: string
+  isFeeReduce: boolean
+  feeReduceGrade: string
+  procs: GeelyEasyProcItem[]
+}
+
+export interface GeelyFilingSyncPayload {
+  caseNumber: string
+  caseId: string
+  caseVolume: string
+  customerId: string
+  basicFields: Record<string, string>
+  advanceFields: Record<string, string>
+  applicantsToAdd: Array<{ applicantId: string; name: string }>
+  inventorsToAdd: Array<{ name: string; country: string; idType: string; idNumber: string }>
+}
+
+export interface GeelyFilingSyncReceipt {
+  caseNumber: string
+  caseId: string
+  caseVolume: string
+  status: 'synced' | 'no_changes' | 'pending_verification' | 'failed'
+  steps: GeelyExecutionStep[]
+  finishedAt: string
+  verifiedByReadback?: boolean
+  error?: string
+  writeStarted?: boolean
+}
+
 export type GeelyAutomationRequest =
   | {
       channel: typeof GEELY_AUTOMATION_CHANNEL
@@ -191,6 +284,26 @@ export type GeelyAutomationRequest =
       title?: string
       caseTypeId?: string
     }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'inspectGeelyFilingCase'
+      caseNumber: string
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'executeGeelyFilingSync'
+      payload: GeelyFilingSyncPayload
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'inspectGeelyGrantCase'
+      caseNumber: string
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'syncGeelyFilingWalStates'
+      caseNumbers: string[]
+    }
 
 export type GeelyListExmailTabsReply =
   | { ok: true; tabs: GeelyExmailTabInfo[] }
@@ -243,3 +356,19 @@ export type GeelyListWalHistoryReply =
 export type GeelyOpenEasyProposalReply =
   | { ok: true }
   | { ok: false; error: string; needsVerification?: boolean }
+
+export type GeelyInspectFilingCaseReply =
+  | { ok: true; snapshot: GeelyEasyCaseSnapshot }
+  | { ok: false; notFound?: boolean; error: string }
+
+export type GeelyExecuteFilingSyncReply =
+  | { ok: true; receipt: GeelyFilingSyncReceipt }
+  | { ok: false; error: string; receipt?: GeelyFilingSyncReceipt }
+
+export type GeelyInspectGrantCaseReply =
+  | { ok: true; snapshot: GeelyGrantCaseSnapshot }
+  | { ok: false; notFound?: boolean; error: string }
+
+export type GeelySyncFilingWalStatesReply =
+  | { ok: true; receipts: Record<string, GeelyFilingSyncReceipt> }
+  | { ok: false; error: string }

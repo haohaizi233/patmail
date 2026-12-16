@@ -1,8 +1,12 @@
 import {
   GEELY_AUTOMATION_CHANNEL,
   type GeelyExmailCandidate,
+  type GeelyExecuteFilingSyncReply,
   type GeelyExecuteProposalReply,
   type GeelyFetchExmailMailsReply,
+  type GeelyFilingSyncPayload,
+  type GeelyInspectFilingCaseReply,
+  type GeelyInspectGrantCaseReply,
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
   type GeelyListWalHistoryReply,
@@ -10,6 +14,7 @@ import {
   type GeelyProposalSubmitPayload,
   type GeelyReadExmailBodiesReply,
   type GeelyScanExmailMailsReply,
+  type GeelySyncFilingWalStatesReply,
   type GeelySyncWalStatesReply,
   type GeelyUploadFilePayload,
 } from '../../shared/geely-proposal-channel'
@@ -128,4 +133,20 @@ export function openGeelyEasyProposal(params: {
   caseTypeId?: string
 }): Promise<GeelyOpenEasyProposalReply> {
   return sendGeelyReadChannel<GeelyOpenEasyProposalReply>({ action: 'openEasyProposal', ...params })
+}
+
+export function inspectGeelyFilingCase(caseNumber: string): Promise<GeelyInspectFilingCaseReply> {
+  return sendGeelyReadChannel<GeelyInspectFilingCaseReply>({ action: 'inspectGeelyFilingCase', caseNumber })
+}
+
+export function executeGeelyFilingSync(payload: GeelyFilingSyncPayload): Promise<GeelyExecuteFilingSyncReply> {
+  return sendGeelyChannelOnce<GeelyExecuteFilingSyncReply>({ action: 'executeGeelyFilingSync', payload })
+}
+
+export function inspectGeelyGrantCase(caseNumber: string): Promise<GeelyInspectGrantCaseReply> {
+  return sendGeelyReadChannel<GeelyInspectGrantCaseReply>({ action: 'inspectGeelyGrantCase', caseNumber })
+}
+
+export function syncGeelyFilingWalStates(caseNumbers: string[]): Promise<GeelySyncFilingWalStatesReply> {
+  return sendGeelyReadChannel<GeelySyncFilingWalStatesReply>({ action: 'syncGeelyFilingWalStates', caseNumbers })
 }

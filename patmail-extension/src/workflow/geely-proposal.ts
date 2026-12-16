@@ -327,12 +327,14 @@ export function toGeelySubmitPayload(
   }
 }
 
+export const GEELY_PROPOSAL_EXPORT_COLUMNS = [
+  '客户文号', '专利名称', '专利类型', 'IPR经办人', 'IPR电话', 'IPR邮箱',
+  '技术联系人', '技术电话', '技术邮箱', '发明人', '申请人',
+  '承办代理人', '流程分配', '计算绝限', '案件备注', '查重状态', '提醒/跳过原因'
+] as const
+
 export function buildGeelyWorkbookSheets(items: readonly GeelyProposalItem[]): XlsxSheetSpec[] {
-  const headers = [
-    '客户文号', '专利名称', '专利类型', 'IPR经办人', 'IPR电话', 'IPR邮箱',
-    '技术联系人', '技术电话', '技术邮箱', '发明人', '申请人',
-    '承办代理人', '流程分配', '计算绝限', '案件备注', '查重状态', '提醒/跳过原因'
-  ]
+  const headers = [...GEELY_PROPOSAL_EXPORT_COLUMNS]
 
   const toCells = (item: GeelyProposalItem): string[] => [
     item.caseNumber,
