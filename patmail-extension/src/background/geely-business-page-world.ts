@@ -173,21 +173,122 @@ export async function runGeelyInspectFilingCasePageWorld(
     const info = asRec(Array.isArray(patentRes.p_case_info) ? patentRes.p_case_info[0] : undefined)
     const adv = asRec(Array.isArray(patentRes.p_case_advance_info) ? patentRes.p_case_advance_info[0] : undefined)
     const customerId = asText(info.customer_id) || asText(picked.customer_id)
+    const cleanCustomerName = asText(picked.customer_name).replace(/^\([^)]+\)\s*/, '').trim()
 
-    let customerApplicants: Array<{ applicantId: string; name: string }> = []
-    if (customerId) {
-      const custRes = await postForm('/AjaxServers/PatentAction.ashx', {
-        Call: 'GetCustApplicant',
-        customer_id: customerId,
-        log_pagename: 'CaseInfo.aspx',
-      }).catch(() => ({ TableRows: [] }))
-      const custRows = Array.isArray(custRes.TableRows) ? custRes.TableRows.map(asRec) : []
-      customerApplicants = custRows
-        .map(r => ({
-          applicantId: asText(r.applicant_id),
-          name: asText(r.applicant_name_cn) || asText(r.applicant_name),
-        }))
-        .filter(a => a.applicantId && a.name)
+    type CachedPoolEntry = {
+      expiresAt: number
+      data?: GeelyEasyCaseSnapshot['customerApplicants']
+      promise?: Promise<GeelyEasyCaseSnapshot['customerApplicants']>
+    }
+    const POOL_CACHE_TTL_MS = 5 * 60 * 1000
+    const cacheRoot = window as unknown as {
+      __patmailGeelyApplicantPoolCache?: Map<string, CachedPoolEntry>
+    }
+    if (!cacheRoot.__patmailGeelyApplicantPoolCache) {
+      cacheRoot.__patmailGeelyApplicantPoolCache = new Map()
+    }
+    const poolCache = cacheRoot.__patmailGeelyApplicantPoolCache
+    const poolCacheKey = `${customerId}::${cleanCustomerName}`
+
+    const loadCustomerApplicantsUncached = async (): Promise<GeelyEasyCaseSnapshot['customerApplicants']> => {
+      const applicantMap = new Map<string, GeelyEasyCaseSnapshot['customerApplicants'][number]>()
+      const upsertApplicantRow = (r: Record<string, unknown>, fromFullList: boolean) => {
+        const applicantId = asText(r.applicant_id)
+        const name = asText(r.applicant_name_cn) || asText(r.applicant_name)
+        if (!applicantId || !name) return
+        const prev = applicantMap.get(applicantId)
+        const next: GeelyEasyCaseSnapshot['customerApplicants'][number] = {
+          applicantId,
+          name,
+          customerId: asText(r.customer_id) || prev?.customerId || '',
+          applicantNameEn: asText(r.applicant_name_en) || prev?.applicantNameEn || '',
+          contactAddressCn: asText(r.contact_address_cn) || prev?.contactAddressCn || '',
+          tel: asText(r.tel) || prev?.tel || '',
+          proxyNo: asText(r.proxy_no) || prev?.proxyNo || '',
+          idNumber: asText(r.id_number) || prev?.idNumber || '',
+          postcode: asText(r.postcode) || prev?.postcode || '',
+          applicantCode: asText(r.applicant_code) || prev?.applicantCode || '',
+        }
+        if (!prev || fromFullList) {
+          applicantMap.set(applicantId, next)
+        }
+      }
+
+      if (cleanCustomerName) {
+        const fetchCustomerApplicantsPage = async (pageIndex: number) =>
+          postForm('/AjaxServers/Customer.ashx', {
+            Call: 'GetApplicantList',
+            pageIndex: String(pageIndex),
+            pageSize: '500',
+            customer_name: cleanCustomerName,
+            applicant_name: '',
+            contact_address: '',
+            applicant_type_id: '',
+            is_feereduction: '',
+            startday: '',
+            endday: '',
+            record_start_date_one: '',
+            record_start_date_two: '',
+            searchrole: '1',
+            country_id: '',
+            is_feemonitor: '',
+            head_user: '',
+            applicant_code: '',
+            contact_address_en: '',
+            colsel: '',
+            _t: String(Date.now()),
+            log_pagename: 'ApplicantList.aspx',
+          }).catch(() => ({ TableRows: [], TableRowsCount: '0' }))
+
+        const page1 = await fetchCustomerApplicantsPage(1)
+        const rows1 = Array.isArray(page1.TableRows) ? page1.TableRows.map(asRec) : []
+        for (const r of rows1) upsertApplicantRow(r, true)
+        const totalCount = Number.parseInt(asText(page1.TableRowsCount) || String(rows1.length), 10) || 0
+        if (totalCount > 500 && rows1.length >= 500) {
+          const page2 = await fetchCustomerApplicantsPage(2)
+          const rows2 = Array.isArray(page2.TableRows) ? page2.TableRows.map(asRec) : []
+          for (const r of rows2) upsertApplicantRow(r, true)
+        }
+      }
+
+      if (customerId) {
+        const custRes = await postForm('/AjaxServers/PatentAction.ashx', {
+          Call: 'GetCustApplicant',
+          customer_id: customerId,
+          log_pagename: 'CaseInfo.aspx',
+        }).catch(() => ({ TableRows: [] }))
+        const custRows = Array.isArray(custRes.TableRows) ? custRes.TableRows.map(asRec) : []
+        for (const r of custRows) upsertApplicantRow(r, false)
+      }
+
+      return [...applicantMap.values()]
+    }
+
+    let customerApplicants: GeelyEasyCaseSnapshot['customerApplicants'] = []
+    if (customerId || cleanCustomerName) {
+      const now = Date.now()
+      const cached = poolCache.get(poolCacheKey)
+      if (cached?.data && cached.expiresAt > now) {
+        customerApplicants = cached.data
+      } else if (cached?.promise) {
+        customerApplicants = await cached.promise
+      } else {
+        const inflight = loadCustomerApplicantsUncached()
+          .then(list => {
+            if (list.length > 0) {
+              poolCache.set(poolCacheKey, { expiresAt: Date.now() + POOL_CACHE_TTL_MS, data: list })
+            } else {
+              poolCache.delete(poolCacheKey)
+            }
+            return list
+          })
+          .catch(err => {
+            poolCache.delete(poolCacheKey)
+            throw err
+          })
+        poolCache.set(poolCacheKey, { expiresAt: now + POOL_CACHE_TTL_MS, promise: inflight })
+        customerApplicants = await inflight
+      }
     }
 
     const appRows = Array.isArray(appsRes.TableRows) ? appsRes.TableRows.map(asRec) : []
@@ -257,7 +358,18 @@ export async function runGeelyExecuteFilingSyncPageWorld(
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asText = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
-  const asBool = (v: unknown): boolean => v === true || String(v).toLowerCase() === 'true'
+  const asField = (v: unknown): string =>
+    typeof v === 'string'
+      ? v.trim()
+      : typeof v === 'boolean'
+        ? v
+          ? '1'
+          : '0'
+        : typeof v === 'number'
+          ? String(v).trim()
+          : ''
+  const asBool = (v: unknown): boolean =>
+    v === true || (typeof v === 'string' && v.toLowerCase() === 'true')
   const norm = (v: string): string => v.replace(/\s+/g, '').replace(/（/g, '(').replace(/）/g, ')').toLowerCase()
   const escXml = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -319,6 +431,46 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     throw lastErr instanceof Error ? lastErr : new Error('EASY 回查失败')
   }
 
+  const postWriteWithRetry = async (
+    url: string,
+    params: Record<string, string>,
+    checkAlreadyDone?: () => Promise<boolean>
+  ): Promise<Record<string, unknown>> => {
+    let lastJson: Record<string, unknown> | null = null
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (attempt > 1 && checkAlreadyDone) {
+        try {
+          if (await checkAlreadyDone()) {
+            return { ClientInfo: { Status: true, Result: true, Message: '回查已生效' } }
+          }
+        } catch {
+          // continue retry
+        }
+      }
+      try {
+        const json = await postForm(url, params)
+        lastJson = json
+        const ci = asRec(json.ClientInfo)
+        if (ci.Status === false && isBusy(asText(ci.Message)) && attempt < 3) {
+          await waitMs(400 * attempt)
+          continue
+        }
+        return json
+      } catch (err) {
+        lastErr = err
+        if (err && typeof err === 'object' && 'fatal' in err) throw err
+        if (attempt < 3 && /超时|HTTP\s*(?:408|429|5\d\d)|Failed to fetch|NetworkError/i.test(String(err))) {
+          await waitMs(400 * attempt)
+          continue
+        }
+        throw err
+      }
+    }
+    if (lastJson) return lastJson
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 写入失败')
+  }
+
   const steps: GeelyExecutionStep[] = []
   let writeStarted = false
 
@@ -342,19 +494,6 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         }
         xml += '&lt;/p_case_advance_info&gt;'
       }
-      writeStarted = true
-      const updateRes = await postForm('/AjaxServers/PatentAction.ashx', {
-        Call: 'UpdatePatentInfo',
-        KeyColumn: 'case_id',
-        Element: xml,
-        log_pagename: 'CaseInfo.aspx',
-      })
-      const uci = asRec(updateRes.ClientInfo)
-      if (uci.Result !== true || uci.Status === false) {
-        steps.push({ name: '更新基本信息', ok: false, detail: asText(uci.Message) || 'UpdatePatentInfo 未返回成功' })
-        return { ok: false, steps, verifiedByReadback: false, writeStarted, error: asText(uci.Message) || '更新基本信息失败' }
-      }
-      // Readback verify
       const verifyXml =
         `&lt;p_case_info&gt;&lt;case_id&gt;${escXml(payload.caseId)}&lt;/case_id&gt;` +
         basicEntries.map(([k]) => `&lt;${k}&gt;&lt;/${k}&gt;`).join('') +
@@ -364,75 +503,488 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             advEntries.map(([k]) => `&lt;${k}&gt;&lt;/${k}&gt;`).join('') +
             '&lt;/p_case_advance_info&gt;'
           : '')
-      const readRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
-        Call: 'GetPatentData',
-        KeyColumn: 'case_id',
-        Element: verifyXml,
-        log_pagename: 'CaseInfo.aspx',
-      })
-      const info = asRec(Array.isArray(readRes.p_case_info) ? readRes.p_case_info[0] : undefined)
-      const adv = asRec(Array.isArray(readRes.p_case_advance_info) ? readRes.p_case_advance_info[0] : undefined)
-      const mismatches: string[] = []
-      for (const [k, wanted] of basicEntries) {
-        const actual = info[k]
-        if (wanted === 'true') {
-          if (!asBool(actual)) mismatches.push(k)
-        } else if (asText(actual) !== wanted) {
-          mismatches.push(k)
+      const verifyUpdateReadback = async (): Promise<string[]> => {
+        const readRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
+          Call: 'GetPatentData',
+          KeyColumn: 'case_id',
+          Element: verifyXml,
+          log_pagename: 'CaseInfo.aspx',
+        })
+        const info = asRec(Array.isArray(readRes.p_case_info) ? readRes.p_case_info[0] : undefined)
+        const adv = asRec(Array.isArray(readRes.p_case_advance_info) ? readRes.p_case_advance_info[0] : undefined)
+        const mismatches: string[] = []
+        for (const [k, wanted] of basicEntries) {
+          const actual = info[k]
+          if (wanted === 'true') {
+            if (!asBool(actual)) mismatches.push(k)
+          } else if (asText(actual) !== wanted) {
+            mismatches.push(k)
+          }
         }
+        for (const [k, wanted] of advEntries) {
+          if (asText(adv[k]) !== wanted) mismatches.push(k)
+        }
+        return mismatches
       }
-      for (const [k, wanted] of advEntries) {
-        if (asText(adv[k]) !== wanted) mismatches.push(k)
+      writeStarted = true
+      const updateRes = await postWriteWithRetry(
+        '/AjaxServers/PatentAction.ashx',
+        {
+          Call: 'UpdatePatentInfo',
+          KeyColumn: 'case_id',
+          Element: xml,
+          log_pagename: 'CaseInfo.aspx',
+        },
+        async () => (await verifyUpdateReadback()).length === 0
+      )
+      const uci = asRec(updateRes.ClientInfo)
+      if (uci.Status === false) {
+        steps.push({ name: '更新基本信息', ok: false, detail: asText(uci.Message) || 'UpdatePatentInfo 未返回成功' })
+        return { ok: false, steps, verifiedByReadback: false, writeStarted, error: asText(uci.Message) || '更新基本信息失败' }
       }
+      // Readback verify (runs even when Status !== false && Result !== true to avoid false negatives)
+      const mismatches = await verifyUpdateReadback()
       if (mismatches.length > 0) {
-        const detail = `回查不一致字段：${mismatches.join('、')}`
+        const detail = uci.Result !== true && asText(uci.Message)
+          ? `${asText(uci.Message)}（回查不一致：${mismatches.join('、')}）`
+          : `回查不一致字段：${mismatches.join('、')}`
         steps.push({ name: '更新基本信息', ok: false, detail })
         return { ok: false, steps, verifiedByReadback: false, writeStarted, error: detail }
       }
       steps.push({ name: '更新基本信息', ok: true, detail: `已回查确认 ${basicEntries.length + advEntries.length} 项` })
     }
 
-    // Step 2: Add missing matched applicants
-    if (payload.applicantsToAdd.length > 0) {
-      for (const app of payload.applicantsToAdd) {
-        writeStarted = true
-        const addRes = await postForm('/AjaxServers/PatentAction.ashx', {
-          Call: 'AddApplicant',
-          applicantid: app.applicantId,
-          applyid: payload.caseId,
+    // Step 2: Add missing applicants (prefer full EASY applicant library first; auto-create only if absent)
+    const createNames = (payload.applicantsToCreate ?? []).map(n => n.trim()).filter(Boolean)
+    const allApplicantsToBind: Array<{ applicantId: string; name: string }> = [...payload.applicantsToAdd]
+    let matchedPoolCount = 0
+    let createdAppCount = 0
+    if (createNames.length > 0) {
+      const scorePoolCandidate = (r: Record<string, unknown>): number => {
+        let completeness = 0
+        if (asText(r.contact_address_cn)) completeness += 30
+        if (asText(r.proxy_no)) completeness += 30
+        const idNum = asText(r.id_number)
+        if (idNum && idNum !== '0') completeness += 20
+        if (asText(r.applicant_name_en)) completeness += 15
+        if (asText(r.tel)) completeness += 10
+        const postcode = asText(r.postcode)
+        if (postcode && postcode !== '0') completeness += 5
+        const code = asText(r.applicant_code)
+        if (code) completeness += 5
+        let score = completeness
+        if (payload.customerId && asText(r.customer_id) === payload.customerId) {
+          score += completeness > 0 ? 1000 : 10
+        }
+        if (code) {
+          if (/预审/.test(code)) score += payload.isPreExam ? 40 : -40
+          if (/PCT/i.test(code)) score += payload.isPct ? 40 : -40
+          if (/国内/.test(code) && !payload.isPct) score += 10
+        }
+        return score
+      }
+
+      const findBestInLibrary = async (name: string): Promise<string> => {
+        const res = await postReadForm('/AjaxServers/Customer.ashx', {
+          Call: 'GetApplicantList',
+          pageIndex: '1',
+          pageSize: '50',
+          customer_name: '',
+          applicant_name: name,
+          contact_address: '',
+          applicant_type_id: '',
+          is_feereduction: '',
+          startday: '',
+          endday: '',
+          record_start_date_one: '',
+          record_start_date_two: '',
+          searchrole: '1',
+          country_id: '',
+          is_feemonitor: '',
+          head_user: '',
+          applicant_code: '',
+          contact_address_en: '',
+          colsel: '',
+          _t: String(Date.now()),
+          log_pagename: 'ApplicantList.aspx',
+        }).catch(() => ({ TableRows: [] }))
+        const targetKey = norm(name)
+        const exactRows = (Array.isArray(res.TableRows) ? res.TableRows.map(asRec) : []).filter(
+          r => asText(r.applicant_id) && norm(asText(r.applicant_name_cn) || asText(r.applicant_name)) === targetKey
+        )
+        let bestId = ''
+        let bestScore = -Infinity
+        for (const r of exactRows) {
+          const s = scorePoolCandidate(r)
+          if (s > bestScore) {
+            bestScore = s
+            bestId = asText(r.applicant_id)
+          }
+        }
+        if (bestId) return bestId
+        if (payload.customerId) {
+          const custRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
+            Call: 'GetCustApplicant',
+            customer_id: payload.customerId,
+            log_pagename: 'CaseInfo.aspx',
+          }).catch(() => ({ TableRows: [] }))
+          const hit = (Array.isArray(custRes.TableRows) ? custRes.TableRows.map(asRec) : []).find(
+            r => asText(r.applicant_id) && norm(asText(r.applicant_name_cn) || asText(r.applicant_name)) === targetKey
+          )
+          if (hit) return asText(hit.applicant_id)
+        }
+        return ''
+      }
+
+      for (const name of createNames) {
+        let aid = await findBestInLibrary(name)
+        if (aid) {
+          matchedPoolCount += 1
+        } else {
+          if (!payload.customerId) {
+            const msg = '缺少 customer_id，无法新建客户申请人'
+            steps.push({ name: '补充申请人', ok: false, detail: msg })
+            return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+          }
+          writeStarted = true
+          const createRes = await postWriteWithRetry(
+            '/AjaxServers/Customer.ashx',
+            {
+              Call: 'SaveApplicantInfo',
+              customer_id: payload.customerId,
+              applicant_id: '',
+              old_applicant_name_cn: '',
+              old_applicant_code: '',
+              applicant_invoice_title: '',
+              applicant_invoice_code: '',
+              applicant_name_cn: name,
+              applicant_name_en: '',
+              applicant_code: '',
+              contact_address_cn: '',
+              contact_address_en: '',
+              applicant_type_id: 'D342061A-1837-4F4D-B9AD-E6A468D12A65',
+              applicant_entity_type_id: '',
+              applicant_name_other: '',
+              contact_name: '',
+              tel: '',
+              mobile: '',
+              fax: '',
+              email: '',
+              country_id: 'CN',
+              province_id: '',
+              city_id: '',
+              trade_area_id: '',
+              postcode: '',
+              applicant_pay_fees: '0',
+              id_type: '',
+              id_number: '',
+              o_cer_no: '',
+              remark: '',
+              is_default: '0',
+              applicantproxy: '',
+              applicantFeeReduction: '',
+              residence_country: 'CN',
+              first: '0',
+              is_tel_showqqs: '0',
+              is_invoice: '0',
+              proxy_no: '',
+              pct_proxy_no: '',
+              is_feemonitor: '0',
+              monitor_type: '',
+              feemonitor_direction: '',
+              is_long_entrust_feemonitor: '0',
+              long_entrust_monitor_type: '',
+              long_entrust_feemonitor_direction: '',
+              business_no: '',
+              jc_id: '',
+              first_name_en: '',
+              first_name_cn: '',
+              last_name_cn: '',
+              last_name_en: '',
+              floor_en: '',
+              floor_cn: '',
+              city_en: '',
+              city_cn: '',
+              registration_code: '',
+              is_fee_reduce_record: '0',
+              case_type: '',
+              is_essence_exam: '0',
+              is_ahead_pub: '0',
+              is_speed_checkd: '0',
+              is_request_das: '0',
+              is_fee_reduce: '0',
+              is_confidential_request: '0',
+              examine_delay: '',
+              other_address: '',
+              creditworthiness: '',
+              charge_dept_id: '',
+              APPagencyFeeOA: '0',
+              jx_applicant_discount: '0',
+              APPagencyFeeXSQ: '0',
+              APPtermDiscountOA: '0',
+              APPtermDiscountXSQ: '0',
+              applicant_name_jp: '',
+              applicant_name_sk: '',
+              cpc_c_name: '',
+              cpc_c_tel: '',
+              cpc_c_postalcode: '',
+              cpc_c_email: '',
+              cpc_c_country_id: '',
+              cpc_c_province_id: '',
+              cpc_c_city: '',
+              cpc_c_city_cn: '',
+              cpc_c_addr: '',
+              hague_c_name: '',
+              hague_c_tel: '',
+              hague_c_postalcode: '',
+              hague_c_email: '',
+              hague_c_country_id: '',
+              hague_c_province_id: '',
+              hague_c_city: '',
+              hague_c_city_cn: '',
+              hague_c_addr: '',
+              cepct_name_cn: '',
+              cepct_first_name_cn: '',
+              cepct_name_en: '',
+              cepct_first_name_en: '',
+              cepct_country_id: '',
+              cepct_divprovince_id: '',
+              cepct_city_id_cn: '',
+              cepct_city_id_en: '',
+              cepct_contact_address_cn: '',
+              cepct_contact_address_en: '',
+              cepct_floor_cn: '',
+              cepct_floor_en: '',
+              cepct_phone: '',
+              cepct_postcode: '',
+              cepct_fax: '',
+              cepct_email: '',
+              cepct_purpose: '',
+              cepct_type: '',
+              poa_name: '',
+              poa_title: '',
+              samename_applicant: '',
+              log_pagename: 'Applicant.aspx',
+            },
+            async () => Boolean(await findBestInLibrary(name))
+          )
+          const cci = asRec(createRes.ClientInfo)
+          const infoArr = Array.isArray(createRes.ApplicantInfo) ? createRes.ApplicantInfo.map(asRec) : []
+          aid = asText(infoArr[0]?.applicant_id) || (await findBestInLibrary(name))
+          if (!aid && (cci.Result !== true || cci.Status === false)) {
+            aid = await findBestInLibrary(name)
+            if (!aid) {
+              const msg = asText(cci.Message) || `新建申请人失败：${name}`
+              steps.push({ name: '补充申请人', ok: false, detail: msg })
+              return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+            }
+          } else if (aid) {
+            createdAppCount += 1
+          }
+        }
+        if (!aid) {
+          const msg = `新建申请人未返回 applicant_id：${name}`
+          steps.push({ name: '补充申请人', ok: false, detail: msg })
+          return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+        }
+        allApplicantsToBind.push({ applicantId: aid, name })
+      }
+      if (createdAppCount > 0) {
+        const cache = (window as unknown as { __patmailGeelyApplicantPoolCache?: Map<string, unknown> })
+          .__patmailGeelyApplicantPoolCache
+        if (cache) {
+          const prefix = `${payload.customerId}::`
+          for (const key of [...cache.keys()]) {
+            if (!payload.customerId || key.startsWith(prefix)) {
+              cache.delete(key)
+            }
+          }
+        }
+      }
+    }
+
+    if (allApplicantsToBind.length > 0) {
+      const readCaseApplicantNames = async (): Promise<Set<string>> => {
+        const res = await postReadForm('/AjaxServers/CaseInfo.ashx', {
+          Call: 'GetApplicantList',
+          obj_id: payload.caseId,
+          pageIndex: '1',
+          pageSize: '50',
           log_pagename: 'CaseInfo.aspx',
         })
+        return new Set(
+          (Array.isArray(res.TableRows) ? res.TableRows.map(asRec) : [])
+            .map(r => norm(asText(r.applicant_name_cn) || asText(r.applicant_name)))
+        )
+      }
+      const preExistingApps = await readCaseApplicantNames().catch(() => new Set<string>())
+      for (const app of allApplicantsToBind) {
+        if (preExistingApps.has(norm(app.name))) continue
+        writeStarted = true
+        const addRes = await postWriteWithRetry(
+          '/AjaxServers/PatentAction.ashx',
+          {
+            Call: 'AddApplicant',
+            applicantid: app.applicantId,
+            applyid: payload.caseId,
+            log_pagename: 'CaseInfo.aspx',
+          },
+          async () => (await readCaseApplicantNames()).has(norm(app.name))
+        )
         const aci = asRec(addRes.ClientInfo)
-        if (aci.Result !== true || aci.Status === false) {
+        if (aci.Status === false) {
+          const msg = asText(aci.Message) || `补充申请人失败：${app.name}`
+          steps.push({ name: '补充申请人', ok: false, detail: msg })
+          return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+        }
+        if (aci.Result !== true && !(await readCaseApplicantNames()).has(norm(app.name))) {
           const msg = asText(aci.Message) || `补充申请人失败：${app.name}`
           steps.push({ name: '补充申请人', ok: false, detail: msg })
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
       }
-      const appsRead = await postReadForm('/AjaxServers/CaseInfo.ashx', {
-        Call: 'GetApplicantList',
-        obj_id: payload.caseId,
-        pageIndex: '1',
-        pageSize: '50',
-        log_pagename: 'CaseInfo.aspx',
-      })
-      const curNames = new Set(
-        (Array.isArray(appsRead.TableRows) ? appsRead.TableRows.map(asRec) : [])
-          .map(r => norm(asText(r.applicant_name_cn) || asText(r.applicant_name)))
-      )
-      const missing = payload.applicantsToAdd.filter(a => !curNames.has(norm(a.name)))
+      const curNames = await readCaseApplicantNames()
+      const missing = allApplicantsToBind.filter(a => !curNames.has(norm(a.name)))
       if (missing.length > 0) {
         const msg = `申请人回查未命中：${missing.map(m => m.name).join('、')}`
         steps.push({ name: '补充申请人', ok: false, detail: msg })
         return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
       }
-      steps.push({ name: '补充申请人', ok: true, detail: `已回查确认 ${payload.applicantsToAdd.length} 位` })
+      const detailParts: string[] = []
+      if (matchedPoolCount > 0) detailParts.push(`库内优选 ${matchedPoolCount}`)
+      if (createdAppCount > 0) detailParts.push(`新建入池 ${createdAppCount}`)
+      steps.push({
+        name: '补充申请人',
+        ok: true,
+        detail: detailParts.length > 0
+          ? `已回查确认 ${allApplicantsToBind.length} 位（${detailParts.join('，')}）`
+          : `已回查确认 ${allApplicantsToBind.length} 位`,
+      })
     }
 
-    // Step 3: Add missing inventors (bind existing pool entries first, InsertInventorNew for truly new)
-    if (payload.inventorsToAdd.length > 0) {
+    // Helper: fill missing id_number on an existing inventor record while preserving all existing fields
+    const patchInventorIdNumber = async (
+      inventorId: string,
+      inv: { name: string; country: string; idType: string; idNumber: string }
+    ): Promise<{ ok: true; patched: boolean } | { ok: false; error: string }> => {
+      const targetId = inv.idNumber.trim().toUpperCase()
+      if (!inventorId || !targetId) return { ok: true, patched: false }
+      const infoRes = await postReadForm('/AjaxServers/Customer.ashx', {
+        Call: 'GetInventorInfo',
+        inventor_id: inventorId,
+        log_pagename: 'Inventor.aspx',
+      })
+      const infoCi = asRec(infoRes.ClientInfo)
+      if (infoCi.Status === false) {
+        return { ok: false, error: asText(infoCi.Message) || `读取发明人详情失败：${inv.name}` }
+      }
+      const row = asRec(Array.isArray(infoRes.InventorInfo) ? infoRes.InventorInfo[0] : undefined)
+      if (asText(row.id_number).toUpperCase() === targetId) {
+        return { ok: true, patched: false }
+      }
+      const saveParams: Record<string, string> = {
+        Call: 'SaveInventorInfo',
+        customer_id: asField(row.customer_id) || payload.customerId,
+        inventor_id: inventorId,
+        inventor_name_cn: asField(row.inventor_name_cn) || inv.name,
+        inventor_name_en: asField(row.inventor_name_en),
+        contact_address_cn: asField(row.contact_address_cn),
+        contact_address_en: asField(row.contact_address_en),
+        country_id: asField(row.country_id) || (inv.country === '中国' || !inv.country ? 'CN' : ''),
+        country_district: asField(row.country_district),
+        id_number: targetId,
+        id_type: asField(row.id_type) || (inv.idType === '居民身份证' ? '身份证' : inv.idType || '身份证'),
+        tel: asField(row.tel),
+        mobile: asField(row.mobile),
+        email: asField(row.email),
+        qq: asField(row.qq),
+        inventor_employer: asField(row.inventor_employer),
+        remark: asField(row.remark),
+        code: asField(row.code),
+        postcode: asField(row.postcode),
+        is_techContact: asField(row.is_techContact) || '0',
+        inventor_name_jp: asField(row.inventor_name_jp),
+        inventor_name_sk: asField(row.inventor_name_sk),
+        city_id: asField(row.city_id),
+        province_id: asField(row.province_id),
+        first_name_en: asField(row.first_name_en),
+        first_name_cn: asField(row.first_name_cn),
+        last_name_cn: asField(row.last_name_cn),
+        last_name_en: asField(row.last_name_en),
+        floor_en: asField(row.floor_en),
+        floor_cn: asField(row.floor_cn),
+        city_en: asField(row.city_en),
+        city_cn: asField(row.city_cn),
+        log_pagename: 'Inventor.aspx',
+      }
+      writeStarted = true
+      const saveRes = await postWriteWithRetry(
+        '/AjaxServers/Customer.ashx',
+        saveParams,
+        async () => {
+          const checkRes = await postReadForm('/AjaxServers/Customer.ashx', {
+            Call: 'GetInventorInfo',
+            inventor_id: inventorId,
+            log_pagename: 'Inventor.aspx',
+          })
+          const r2 = asRec(Array.isArray(checkRes.InventorInfo) ? checkRes.InventorInfo[0] : undefined)
+          return asText(r2.id_number).toUpperCase() === targetId
+        }
+      )
+      const sci = asRec(saveRes.ClientInfo)
+      if (sci.Status === false) {
+        return { ok: false, error: asText(sci.Message) || `补写发明人证件号失败：${inv.name}` }
+      }
+      const savedArr = Array.isArray(saveRes.InventorInfo) ? saveRes.InventorInfo.map(asRec) : []
+      if (sci.Result !== true && savedArr.length === 0) {
+        const checkRes = await postReadForm('/AjaxServers/Customer.ashx', {
+          Call: 'GetInventorInfo',
+          inventor_id: inventorId,
+          log_pagename: 'Inventor.aspx',
+        }).catch(() => ({ InventorInfo: [] }))
+        const r2 = asRec(Array.isArray(checkRes.InventorInfo) ? checkRes.InventorInfo[0] : undefined)
+        if (asText(r2.id_number).toUpperCase() !== targetId) {
+          return { ok: false, error: asText(sci.Message) || `补写发明人证件号失败：${inv.name}` }
+        }
+      }
+      return { ok: true, patched: true }
+    }
+
+    // Step 3: Patch missing inventor IDs + add missing inventors (patch pool entry ID before AddInventor if needed)
+    const idUpdates = payload.inventorsToUpdateId ?? []
+    if (payload.inventorsToAdd.length > 0 || idUpdates.length > 0) {
+      let patchedIdCount = 0
+      for (const u of idUpdates) {
+        const patchRes = await patchInventorIdNumber(u.inventorId, u)
+        if (!patchRes.ok) {
+          steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
+          return { ok: false, steps, verifiedByReadback: false, writeStarted, error: patchRes.error }
+        }
+        if (patchRes.patched) patchedIdCount += 1
+      }
+
+      const readCaseInventors = async (): Promise<Map<string, { inventorId: string; idNumber: string }>> => {
+        const res = await postReadForm('/AjaxServers/PatentAction.ashx', {
+          Call: 'GetCaseInventor',
+          apply_id: payload.caseId,
+          pageIndex: '1',
+          pageSize: '50',
+          log_pagename: 'CaseInfo.aspx',
+        })
+        const m = new Map<string, { inventorId: string; idNumber: string }>()
+        for (const r of Array.isArray(res.TableRows) ? res.TableRows.map(asRec) : []) {
+          const n = norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name))
+          const idNum = (asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
+          const iid = asText(r.inventor_id)
+          if (n) m.set(n, { inventorId: iid, idNumber: idNum })
+        }
+        return m
+      }
+
+      const preCaseInvMap = await readCaseInventors().catch(() => new Map<string, { inventorId: string; idNumber: string }>())
+
       let poolRows: Array<Record<string, unknown>> = []
-      if (payload.customerId) {
+      if (payload.inventorsToAdd.length > 0 && payload.customerId) {
         const poolRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
           Call: 'GetCustomerInventors',
           customer_id: payload.customerId,
@@ -440,11 +992,23 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         }).catch(() => ({ TableRows: [] }))
         poolRows = Array.isArray(poolRes.TableRows) ? poolRes.TableRows.map(asRec) : []
       }
-      const toBind: string[] = []
+      const toBind: Array<{ inventorId: string; inv: { name: string; country: string; idType: string; idNumber: string }; poolHasId: boolean }> = []
       const toInsert: Array<{ name: string; country: string; idType: string; idNumber: string }> = []
       for (const inv of payload.inventorsToAdd) {
         const targetId = inv.idNumber.trim().toUpperCase()
         const targetName = norm(inv.name)
+        const alreadyOnCase = preCaseInvMap.get(targetName)
+        if (alreadyOnCase) {
+          if (targetId && !alreadyOnCase.idNumber && alreadyOnCase.inventorId) {
+            const patchRes = await patchInventorIdNumber(alreadyOnCase.inventorId, inv)
+            if (!patchRes.ok) {
+              steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
+              return { ok: false, steps, verifiedByReadback: false, writeStarted, error: patchRes.error }
+            }
+            if (patchRes.patched) patchedIdCount += 1
+          }
+          continue
+        }
         const hit = poolRows.find(r => {
           const rId = (asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
           const rName = norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name))
@@ -453,19 +1017,40 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           return false
         })
         const hitId = hit ? asText(hit.inventor_id) : ''
-        if (hitId) toBind.push(hitId)
-        else toInsert.push(inv)
+        if (hitId) {
+          const rId = (asText(hit?.id_number) || asText(hit?.identity_card) || asText(hit?.id_no) || asText(hit?.card_no)).trim()
+          toBind.push({ inventorId: hitId, inv, poolHasId: Boolean(rId) })
+        } else {
+          toInsert.push(inv)
+        }
       }
-      for (const invId of toBind) {
+      for (const item of toBind) {
+        if (!item.poolHasId && item.inv.idNumber.trim()) {
+          const patchRes = await patchInventorIdNumber(item.inventorId, item.inv)
+          if (!patchRes.ok) {
+            steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
+            return { ok: false, steps, verifiedByReadback: false, writeStarted, error: patchRes.error }
+          }
+          if (patchRes.patched) patchedIdCount += 1
+        }
         writeStarted = true
-        const bindRes = await postForm('/AjaxServers/PatentAction.ashx', {
-          Call: 'AddInventor',
-          inventor_id: invId,
-          apply_id: payload.caseId,
-          log_pagename: 'SelectInventors.aspx',
-        })
+        const bindRes = await postWriteWithRetry(
+          '/AjaxServers/PatentAction.ashx',
+          {
+            Call: 'AddInventor',
+            inventor_id: item.inventorId,
+            apply_id: payload.caseId,
+            log_pagename: 'SelectInventors.aspx',
+          },
+          async () => (await readCaseInventors()).has(norm(item.inv.name))
+        )
         const bci = asRec(bindRes.ClientInfo)
-        if (bci.Result !== true || bci.Status === false) {
+        if (bci.Status === false) {
+          const msg = asText(bci.Message) || '绑定已有发明人失败'
+          steps.push({ name: '补充发明人', ok: false, detail: msg })
+          return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+        }
+        if (bci.Result !== true && !(await readCaseInventors()).has(norm(item.inv.name))) {
           const msg = asText(bci.Message) || '绑定已有发明人失败'
           steps.push({ name: '补充发明人', ok: false, detail: msg })
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
@@ -473,38 +1058,60 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       }
       if (toInsert.length > 0) {
         writeStarted = true
-        const insRes = await postForm('/AjaxServers/PatentAction.ashx', {
-          Call: 'InsertInventorNew',
-          customer_id: payload.customerId,
-          apply_id: payload.caseId,
-          inventors: JSON.stringify(toInsert),
-          log_pagename: 'AddInventorNew.aspx',
-        })
+        const insRes = await postWriteWithRetry(
+          '/AjaxServers/PatentAction.ashx',
+          {
+            Call: 'InsertInventorNew',
+            customer_id: payload.customerId,
+            apply_id: payload.caseId,
+            inventors: JSON.stringify(toInsert),
+            log_pagename: 'AddInventorNew.aspx',
+          },
+          async () => {
+            const cur = await readCaseInventors()
+            return toInsert.every(item => cur.has(norm(item.name)))
+          }
+        )
         const ici = asRec(insRes.ClientInfo)
-        if (ici.Result !== true || ici.Status === false) {
+        if (ici.Status === false) {
           const msg = asText(ici.Message) || '批量新增发明人失败'
           steps.push({ name: '补充发明人', ok: false, detail: msg })
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
+        if (ici.Result !== true) {
+          const cur = await readCaseInventors()
+          if (!toInsert.every(item => cur.has(norm(item.name)))) {
+            const msg = asText(ici.Message) || '批量新增发明人失败'
+            steps.push({ name: '补充发明人', ok: false, detail: msg })
+            return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
+          }
+        }
       }
-      const invRead = await postReadForm('/AjaxServers/PatentAction.ashx', {
-        Call: 'GetCaseInventor',
-        apply_id: payload.caseId,
-        pageIndex: '1',
-        pageSize: '50',
-        log_pagename: 'CaseInfo.aspx',
+      const curByNameMap = await readCaseInventors()
+      const missingInv = payload.inventorsToAdd.filter(i => {
+        const got = curByNameMap.get(norm(i.name))
+        if (!got) return true
+        const wantId = i.idNumber.trim().toUpperCase()
+        return Boolean(wantId) && got.idNumber !== wantId
       })
-      const curInvNames = new Set(
-        (Array.isArray(invRead.TableRows) ? invRead.TableRows.map(asRec) : [])
-          .map(r => norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name)))
-      )
-      const missingInv = payload.inventorsToAdd.filter(i => !curInvNames.has(norm(i.name)))
-      if (missingInv.length > 0) {
-        const msg = `发明人回查未命中：${missingInv.map(m => m.name).join('、')}`
+      const missingUpdatedIds = idUpdates.filter(u => {
+        const got = curByNameMap.get(norm(u.name))
+        return !got || got.idNumber !== u.idNumber.trim().toUpperCase()
+      })
+      if (missingInv.length > 0 || missingUpdatedIds.length > 0) {
+        const names = [...missingInv.map(m => m.name), ...missingUpdatedIds.map(m => m.name)]
+        const msg = `发明人及证件号回查不一致：${names.join('、')}`
         steps.push({ name: '补充发明人', ok: false, detail: msg })
         return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
       }
-      steps.push({ name: '补充发明人', ok: true, detail: `已回查确认 ${payload.inventorsToAdd.length} 位（关联 ${toBind.length}，新增 ${toInsert.length}）` })
+      const parts: string[] = []
+      if (payload.inventorsToAdd.length > 0) parts.push(`关联 ${toBind.length}，新增 ${toInsert.length}`)
+      if (patchedIdCount > 0) parts.push(`补全证件号 ${patchedIdCount}`)
+      steps.push({
+        name: '补充发明人',
+        ok: true,
+        detail: `已回查确认${parts.length ? `（${parts.join('，')}）` : ''}`,
+      })
     }
 
     return { ok: true, steps, verifiedByReadback: true, writeStarted }
@@ -612,6 +1219,15 @@ export async function runGeelyInspectGrantCasePageWorld(
         log_pagename: 'CaseInfo.aspx',
       }),
     ])
+    for (const [label, res] of [
+      ['基本信息', patentRes],
+      ['处理事项', procRes],
+    ] as const) {
+      const ci = asRec(res.ClientInfo)
+      if (ci.Status === false) {
+        return { ok: false, error: `读取办登案件${label}失败：${asText(ci.Message) || 'EASY 返回异常'}` }
+      }
+    }
     const info = asRec(Array.isArray(patentRes.p_case_info) ? patentRes.p_case_info[0] : undefined)
     const procRows = Array.isArray(procRes.TableRows) ? procRes.TableRows.map(asRec) : []
     const procs: GeelyEasyProcItem[] = procRows.map(p => ({
@@ -651,7 +1267,9 @@ function stablePatchHash(payload: GeelyFilingSyncPayload): string {
     b: Object.entries(payload.basicFields).sort(),
     a: Object.entries(payload.advanceFields).sort(),
     ap: payload.applicantsToAdd.map(x => x.applicantId).sort(),
+    apc: [...(payload.applicantsToCreate ?? [])].sort(),
     iv: payload.inventorsToAdd.map(x => `${x.name}:${x.idNumber}`).sort(),
+    ivu: (payload.inventorsToUpdateId ?? []).map(x => `${x.inventorId}:${x.idNumber}`).sort(),
   })
   let h = 2166136261
   for (let i = 0; i < canonical.length; i += 1) {
@@ -664,10 +1282,13 @@ function stablePatchHash(payload: GeelyFilingSyncPayload): string {
 export function createGeelyBusinessActions(host: GeelyBusinessHost) {
   const wal = new GeelyFilingSyncWal(host.journal)
 
-  return {
-    async inspectFilingCase(caseNumberRaw: string): Promise<GeelyInspectFilingCaseReply> {
-      const caseNumber = caseNumberRaw.trim().toUpperCase()
-      if (!caseNumber) return { ok: false, error: '缺少客户文号。' }
+  const executeEasyReadScriptWithRetry = async <T extends { ok: boolean; error?: string }, TArgs extends unknown[]>(
+    func: (...args: TArgs) => Promise<T>,
+    args: TArgs,
+    fallbackError: string
+  ): Promise<T | { ok: false; error: string }> => {
+    let lastError = ''
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
       const ctx = await host.getConnectionContext()
       if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
         return { ok: false, error: '未连接已登录的 EASY 账号。' }
@@ -675,16 +1296,37 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
       if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
         return { ok: false, error: '当前 EASY 站点不在允许范围内。' }
       }
-      const res = await host.executeScript({
-        target: { tabId: ctx.easyTabId, frameIds: [0] },
-        world: 'MAIN',
-        func: runGeelyInspectFilingCasePageWorld,
-        args: [buildGeelyCaseSearchParams(caseNumber), caseNumber],
-      })
-      return (res[0]?.result as GeelyInspectFilingCaseReply | undefined) ?? {
-        ok: false,
-        error: 'EASY 页面未返回案件信息。',
+      try {
+        const res = await host.executeScript({
+          target: { tabId: ctx.easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func,
+          args,
+        })
+        const reply = res?.[0]?.result as T | undefined
+        if (reply && typeof reply === 'object') {
+          return reply
+        }
+        lastError = fallbackError
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err)
       }
+      if (attempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 350))
+      }
+    }
+    return { ok: false, error: lastError || fallbackError }
+  }
+
+  return {
+    async inspectFilingCase(caseNumberRaw: string): Promise<GeelyInspectFilingCaseReply> {
+      const caseNumber = caseNumberRaw.trim().toUpperCase()
+      if (!caseNumber) return { ok: false, error: '缺少客户文号。' }
+      return executeEasyReadScriptWithRetry(
+        runGeelyInspectFilingCasePageWorld,
+        [buildGeelyCaseSearchParams(caseNumber), caseNumber],
+        'EASY 页面未返回案件信息。'
+      )
     },
 
     async executeFilingSync(payload: GeelyFilingSyncPayload): Promise<GeelyExecuteFilingSyncReply> {
@@ -695,7 +1337,9 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
         Object.keys(payload.basicFields || {}).length > 0 ||
         Object.keys(payload.advanceFields || {}).length > 0 ||
         (payload.applicantsToAdd || []).length > 0 ||
-        (payload.inventorsToAdd || []).length > 0
+        (payload.applicantsToCreate || []).length > 0 ||
+        (payload.inventorsToAdd || []).length > 0 ||
+        (payload.inventorsToUpdateId || []).length > 0
       if (!hasChanges) {
         const receipt: GeelyFilingSyncReceipt = {
           caseNumber: payload.caseNumber,
@@ -754,12 +1398,22 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
       }
 
       try {
+        let verifiedAlreadySatisfied = false
         const execRes = await wal.run(
           scope,
           true,
           'geely-filing-sync',
           canDispatch,
           async checkpoint => {
+            if (verifiedAlreadySatisfied) {
+              await checkpoint({ phase: 'completed', writeStarted: false, lastStep: '回查已一致，自动结单' })
+              return {
+                ok: true,
+                steps: [{ name: 'WAL 核验', ok: true, detail: '已回查确认 EASY 原站状态一致' }],
+                verifiedByReadback: true,
+                writeStarted: false,
+              }
+            }
             await checkpoint({ phase: 'writing', writeStarted: true, lastStep: '开始回填' })
             const injected = await host.executeScript({
               target: { tabId: easyTabId, frameIds: [0] },
@@ -791,6 +1445,10 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
               isRecord(v) && v.writeStarted === false,
             verifyPending: async () => {
               const satisfied = await verifyLiveSatisfied()
+              if (satisfied === true) {
+                verifiedAlreadySatisfied = true
+                return { phase: 'init', writeStarted: false }
+              }
               if (satisfied === false) return { phase: 'init', writeStarted: false }
               return undefined
             },
@@ -909,23 +1567,11 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
     async inspectGrantCase(caseNumberRaw: string): Promise<GeelyInspectGrantCaseReply> {
       const caseNumber = caseNumberRaw.trim().toUpperCase()
       if (!caseNumber) return { ok: false, error: '缺少客户文号。' }
-      const ctx = await host.getConnectionContext()
-      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
-        return { ok: false, error: '未连接已登录的 EASY 账号。' }
-      }
-      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
-        return { ok: false, error: '当前 EASY 站点不在允许范围内。' }
-      }
-      const res = await host.executeScript({
-        target: { tabId: ctx.easyTabId, frameIds: [0] },
-        world: 'MAIN',
-        func: runGeelyInspectGrantCasePageWorld,
-        args: [buildGeelyCaseSearchParams(caseNumber), caseNumber],
-      })
-      return (res[0]?.result as GeelyInspectGrantCaseReply | undefined) ?? {
-        ok: false,
-        error: 'EASY 页面未返回案件处理事项。',
-      }
+      return executeEasyReadScriptWithRetry(
+        runGeelyInspectGrantCasePageWorld,
+        [buildGeelyCaseSearchParams(caseNumber), caseNumber],
+        'EASY 页面未返回案件处理事项。'
+      )
     },
 
     async syncFilingWalStates(caseNumbers: string[]): Promise<GeelySyncFilingWalStatesReply> {

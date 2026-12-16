@@ -7,11 +7,15 @@ import {
   geelyBusinessDeskScope,
   isGeelyFilingPayloadSatisfied,
   parseGeelyBusinessDeskSnapshot,
+  parseGeelyExamineDelay,
   parseGeelyFilingMail,
   parseGeelyGenericMail,
   parseGeelyGrantMail,
+  pickBestGeelyApplicantCandidate,
   pickGeelyRegistrationProc,
   resolveGeelyBusinessPreset,
+  scoreGeelyApplicantCandidate,
+  sortAndDedupeGeelyCandidates,
 } from '../../../src/workflow/geely-business'
 import type { GeelyEasyCaseSnapshot, GeelyGrantCaseSnapshot } from '../../../src/shared/geely-proposal-channel'
 import { xlsxBookBytes, xlsxBytes } from '../../../src/customer/xlsx-table'
@@ -396,5 +400,234 @@ describe('geely-business domain logic', () => {
       ])
     )
     expect(unfrozenXml).not.toContain('<sheetViews>')
+  })
+
+  it('marks unmatched applicants as actionable (+新建申请人) and queues missing inventor ID updates', () => {
+    const mail = parseGeelyFilingMail('JL267033_代理机构递交', REAL_JL263922_MAIL)
+    mail.applicants = ['全新未入池科技有限公司']
+    mail.inventors = [
+      { name: '陈曦', country: '中国', idType: '身份证', idNumber: '230606199211292061' },
+      { name: '简守斌', country: '中国', idType: '身份证', idNumber: '330327198906130418' },
+    ]
+    const easyCase = makeEasyCase({
+      customerVolume: 'JL267033',
+      flags: {
+        is_essence_exam: true,
+        is_ahead_pub: true,
+        is_confidential_request: false,
+        is_speed_checkd: false,
+        is_request_das: true,
+        hearing_the_case: false,
+        is_fast_services_case: false,
+        is_fee_reduce: false,
+        is_examine_delay: false,
+      },
+      applicants: [],
+      inventors: [
+        // Existing inventor on case, missing idNumber on EASY
+        { inventorId: 'inv-cx', name: '陈曦', idNumber: '', country: '中国' },
+      ],
+    })
+
+    const diff = computeGeelyFilingDiff(mail, easyCase)
+    expect(diff.hasActionableChanges).toBe(true)
+    expect(diff.summaryTags).toEqual(['+新建申请人(1)', '+发明人(1)', '+补发明人证件(1)'])
+    expect(diff.inventorsToUpdateId).toEqual([
+      {
+        inventorId: 'inv-cx',
+        name: '陈曦',
+        country: '中国',
+        idType: '身份证',
+        idNumber: '230606199211292061',
+      },
+    ])
+
+    const payload = buildGeelyFilingSyncPayload(mail, easyCase, diff)
+    expect(payload.applicantsToCreate).toEqual(['全新未入池科技有限公司'])
+    expect(payload.inventorsToUpdateId).toHaveLength(1)
+
+    // Pool-only bind where idNumber is still empty on live EASY must NOT count as satisfied
+    const partialAfter = makeEasyCase({
+      flags: { ...easyCase.flags },
+      applicants: [{ applicantId: 'new-app', name: '全新未入池科技有限公司' }],
+      inventors: [
+        { inventorId: 'inv-cx', name: '陈曦', idNumber: '', country: '中国' },
+        { inventorId: 'inv-jsb', name: '简守斌', idNumber: '', country: '中国' },
+      ],
+    })
+    expect(isGeelyFilingPayloadSatisfied(payload, partialAfter)).toBe(false)
+
+    const fullAfter = makeEasyCase({
+      flags: { ...easyCase.flags },
+      applicants: [{ applicantId: 'new-app', name: '全新未入池科技有限公司' }],
+      inventors: [
+        { inventorId: 'inv-cx', name: '陈曦', idNumber: '230606199211292061', country: '中国' },
+        { inventorId: 'inv-jsb', name: '简守斌', idNumber: '330327198906130418', country: '中国' },
+      ],
+    })
+    expect(isGeelyFilingPayloadSatisfied(payload, fullAfter)).toBe(true)
+  })
+
+  it('parses patent-type-aware examine_delay (发明年 / 实用新型1年 / 外观设计月) and verifies readback', () => {
+    // 1. 实用新型 12个月 -> examine_delay = '1' (1年), matching JL266873
+    const umMail = parseGeelyFilingMail(
+      'JL266873_代理机构递交',
+      `案卷编号： JL266873\n专利名称： 多挡位纵置双离合混动变速器\n专利类型： 实用新型\n审查策略： 延迟审查\n延迟时间： 12个月\n`
+    )
+    expect(umMail.examineDelay).toEqual({ enabled: true, value: '1', unit: '年', displayText: '延迟1年' })
+    const umBefore = makeEasyCase({
+      customerVolume: 'JL266873',
+      flags: {
+        is_essence_exam: false,
+        is_ahead_pub: false,
+        is_confidential_request: false,
+        is_speed_checkd: false,
+        is_request_das: false,
+        hearing_the_case: false,
+        is_fast_services_case: false,
+        is_fee_reduce: false,
+        is_examine_delay: false,
+      },
+    })
+    const umDiff = computeGeelyFilingDiff(umMail, umBefore)
+    expect(umDiff.basicFields).toEqual({ is_examine_delay: 'true' })
+    expect(umDiff.advanceFields).toEqual({ examine_delay: '1' })
+    expect(umDiff.summaryTags).toEqual(['+延迟1年'])
+    const umPayload = buildGeelyFilingSyncPayload(umMail, umBefore, umDiff)
+    expect(
+      isGeelyFilingPayloadSatisfied(umPayload, makeEasyCase({ flags: { ...umBefore.flags, is_examine_delay: true }, examineDelay: '1' }))
+    ).toBe(true)
+
+    // 2. 发明 24个月 -> '2' (2年), 3年 -> '3'
+    expect(parseGeelyExamineDelay('24个月', '发明', '延迟审查')).toEqual({
+      enabled: true,
+      value: '2',
+      unit: '年',
+      displayText: '延迟2年',
+    })
+    expect(parseGeelyExamineDelay('3年', '发明', '延迟审查')).toEqual({
+      enabled: true,
+      value: '3',
+      unit: '年',
+      displayText: '延迟3年',
+    })
+
+    // 3. 外观设计 6个月 -> '6', 18个月 -> '18', 2年 -> '24'
+    expect(parseGeelyExamineDelay('6个月', '外观设计', '延迟审查')).toEqual({
+      enabled: true,
+      value: '6',
+      unit: '个月',
+      displayText: '延迟6个月',
+    })
+    expect(parseGeelyExamineDelay('18个月', '外观设计', '延迟审查')).toEqual({
+      enabled: true,
+      value: '18',
+      unit: '个月',
+      displayText: '延迟18个月',
+    })
+    expect(parseGeelyExamineDelay('2年', '外观设计', '延迟审查')).toEqual({
+      enabled: true,
+      value: '24',
+      unit: '个月',
+      displayText: '延迟24个月',
+    })
+  })
+
+  it('picks complete applicant record over empty shell and distinguishes regular vs pre-exam/PCT', () => {
+    const emptyShell = {
+      applicantId: 'app-shell',
+      name: '重庆睿蓝汽车研究院有限公司',
+      customerId: 'cust-geely',
+    }
+    const fullRecord = {
+      applicantId: 'app-full',
+      name: '重庆睿蓝汽车研究院有限公司',
+      customerId: 'cust-geely',
+      applicantNameEn: 'CHONGQING LIVAN AUTOMOTIVE RESEARCH INSTITUTE CO., LTD.',
+      contactAddressCn: '重庆市两江新区',
+      tel: '15105818940',
+      proxyNo: 'ZW0021260001',
+      idNumber: '91500000MA60000000',
+      postcode: '401120',
+      applicantCode: 'A14324',
+    }
+    expect(scoreGeelyApplicantCandidate(fullRecord, { customerId: 'cust-geely' })).toBeGreaterThan(
+      scoreGeelyApplicantCandidate(emptyShell, { customerId: 'cust-geely' })
+    )
+    expect(pickBestGeelyApplicantCandidate([emptyShell, fullRecord], { customerId: 'cust-geely' })?.applicantId).toBe(
+      'app-full'
+    )
+
+    const regularNb = {
+      applicantId: 'app-regular-nb',
+      name: '吉利汽车研究院（宁波）有限公司',
+      customerId: 'cust-geely',
+      applicantNameEn: 'GEELY AUTOMOBILE RESEARCH INSTITUTE (NINGBO) CO., LTD.',
+      contactAddressCn: '杭州湾新区滨海二路818号',
+      tel: '15105818940',
+      proxyNo: 'ZW0021262134',
+      idNumber: '91330201MA282YTKXA',
+      postcode: '315336',
+      applicantCode: 'A6857',
+    }
+    const preExamNb = {
+      ...regularNb,
+      applicantId: 'app-preexam-nb',
+      tel: '17376596208',
+      applicantCode: 'A14900（预审专用）',
+    }
+    expect(pickBestGeelyApplicantCandidate([preExamNb, regularNb], { customerId: 'cust-geely', isPreExam: false })?.applicantId).toBe(
+      'app-regular-nb'
+    )
+    expect(pickBestGeelyApplicantCandidate([regularNb, preExamNb], { customerId: 'cust-geely', isPreExam: true })?.applicantId).toBe(
+      'app-preexam-nb'
+    )
+
+    const regularKf = {
+      applicantId: 'app-regular-kf',
+      name: '宁波吉利汽车研究开发有限公司',
+      customerId: 'cust-geely',
+      contactAddressCn: '宁波市',
+      tel: '15105818940',
+      proxyNo: 'ZW0021261111',
+      idNumber: '913302010000000000',
+      applicantCode: 'A6915',
+    }
+    const pctKf = {
+      ...regularKf,
+      applicantId: 'app-pct-kf',
+      applicantNameEn: 'NINGBO GEELY AUTOMOBILE R&D CO., LTD.',
+      applicantCode: 'A7696（PCT用）',
+    }
+    expect(pickBestGeelyApplicantCandidate([pctKf, regularKf], { customerId: 'cust-geely', isPct: false })?.applicantId).toBe(
+      'app-regular-kf'
+    )
+    expect(pickBestGeelyApplicantCandidate([regularKf, pctKf], { customerId: 'cust-geely', isPct: true })?.applicantId).toBe(
+      'app-pct-kf'
+    )
+
+    const mail = parseGeelyFilingMail('JL263922_代理机构递交', REAL_JL263922_MAIL)
+    const easyCase = makeEasyCase()
+    easyCase.customerId = 'cust-geely'
+    easyCase.customerApplicants = [preExamNb, regularNb]
+    const diff = computeGeelyFilingDiff(mail, easyCase)
+    expect(diff.missingApplicants).toEqual([
+      { name: '吉利汽车研究院（宁波）有限公司', status: 'matched', applicantId: 'app-regular-nb' },
+    ])
+  })
+
+  it('sorts candidates chronologically (newest first) and keeps latest per caseNumber when deduping', () => {
+    const raw = [
+      { caseNumber: 'JL267076', mailid: 'm-old', subject: 'JL267076_代理机构递交(延迟12个月)', sentAt: 1000 },
+      { caseNumber: 'JL267077', mailid: 'm-mid', subject: 'JL267077_代理机构递交', sentAt: 2000 },
+      { caseNumber: 'JL267076', mailid: 'm-new', subject: 'JL267076_代理机构递交(延迟24个月)', sentAt: 3000 },
+    ]
+    const deduped = sortAndDedupeGeelyCandidates(raw, { dedupeByCaseNumber: true })
+    expect(deduped.dedupedCount).toBe(1)
+    expect(deduped.items.map(i => i.mailid)).toEqual(['m-new', 'm-mid'])
+
+    const viewer = sortAndDedupeGeelyCandidates(raw, { dedupeByCaseNumber: false })
+    expect(viewer.dedupedCount).toBe(0)
+    expect(viewer.items.map(i => i.mailid)).toEqual(['m-new', 'm-mid', 'm-old'])
   })
 })

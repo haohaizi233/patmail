@@ -1,6 +1,8 @@
 import type {
+  GeelyEasyCaseApplicant,
   GeelyEasyCaseSnapshot,
   GeelyEasyProcItem,
+  GeelyExmailCandidate,
   GeelyFilingSyncPayload,
   GeelyFilingSyncReceipt,
   GeelyGrantCaseSnapshot,
@@ -104,6 +106,42 @@ export const GEELY_MAIL_BUSINESS_PRESETS: readonly GeelyBusinessPreset[] = [
   },
 ]
 
+export function sortAndDedupeGeelyCandidates(
+  candidates: readonly GeelyExmailCandidate[],
+  options: { dedupeByCaseNumber: boolean }
+): { items: GeelyExmailCandidate[]; dedupedCount: number } {
+  const ordered = candidates
+    .map((cand, index) => ({ cand, index }))
+    .sort((a, b) => {
+      const ta = typeof a.cand.sentAt === 'number' && Number.isFinite(a.cand.sentAt) ? a.cand.sentAt : -1
+      const tb = typeof b.cand.sentAt === 'number' && Number.isFinite(b.cand.sentAt) ? b.cand.sentAt : -1
+      if (ta !== tb) return tb - ta
+      return a.index - b.index
+    })
+    .map(entry => entry.cand)
+
+  const seenMailId = new Set<string>()
+  const seenCase = new Set<string>()
+  const items: GeelyExmailCandidate[] = []
+  let dedupedCount = 0
+
+  for (const cand of ordered) {
+    if (cand.mailid && seenMailId.has(cand.mailid)) continue
+    if (cand.mailid) seenMailId.add(cand.mailid)
+    if (options.dedupeByCaseNumber) {
+      const caseKey = cand.caseNumber.trim().toUpperCase()
+      if (caseKey && seenCase.has(caseKey)) {
+        dedupedCount += 1
+        continue
+      }
+      if (caseKey) seenCase.add(caseKey)
+    }
+    items.push(cand)
+  }
+
+  return { items, dedupedCount }
+}
+
 export function resolveGeelyBusinessPreset(keywordOrId: string): GeelyBusinessPreset {
   const key = keywordOrId.trim()
   const byId = GEELY_MAIL_BUSINESS_PRESETS.find(p => p.id === key)
@@ -128,6 +166,13 @@ export interface GeelyFeeReduceInfo {
   rawText: string
 }
 
+export interface GeelyExamineDelayInfo {
+  enabled: boolean
+  value: string
+  unit: '年' | '个月' | ''
+  displayText: string
+}
+
 export interface GeelyFilingMailParsed {
   caseNumber: string
   subject: string
@@ -139,8 +184,9 @@ export interface GeelyFilingMailParsed {
   feeReduce: GeelyFeeReduceInfo
   accelerateMode: string
   reviewStrategy: string
-  delayYears: '1' | '2' | '3' | ''
+  delayYears: string
   delayRaw: string
+  examineDelay?: GeelyExamineDelayInfo
   confidentialRequest: boolean
   essenceExam: boolean
   sameDayApply: boolean
@@ -156,11 +202,20 @@ export interface GeelyFilingApplicantDiff {
   applicantId?: string
 }
 
+export interface GeelyFilingInventorIdUpdate {
+  inventorId: string
+  name: string
+  country: string
+  idType: string
+  idNumber: string
+}
+
 export interface GeelyFilingDiff {
   basicFields: Record<string, string>
   advanceFields: Record<string, string>
   missingApplicants: GeelyFilingApplicantDiff[]
   missingInventors: GeelyParsedInventor[]
+  inventorsToUpdateId: GeelyFilingInventorIdUpdate[]
   summaryTags: string[]
   hasActionableChanges: boolean
 }
@@ -239,13 +294,69 @@ function parseFeeReduce(raw: string): GeelyFeeReduceInfo {
   return { enabled: false, stage: '', grade: '', percent: null, rawText: text }
 }
 
-function parseDelayYears(raw: string): '1' | '2' | '3' | '' {
-  const text = cleanFieldValue(raw)
-  if (!text || /无|否|不延迟/.test(text)) return ''
-  const m = text.match(/([123])\s*年/)
-  if (m) return m[1] as '1' | '2' | '3'
-  if (/^[123]$/.test(text)) return text as '1' | '2' | '3'
-  return ''
+export function parseGeelyExamineDelay(
+  delayRaw: string,
+  patentType: string,
+  reviewStrategy = ''
+): GeelyExamineDelayInfo {
+  const text = cleanFieldValue(delayRaw)
+  const strategyRequestsDelay = /延迟审查|延时审查/.test(reviewStrategy)
+  if (text && /无|否|不延迟/.test(text)) {
+    return { enabled: false, value: '', unit: '', displayText: '' }
+  }
+
+  const numMatch = text.match(/(\d+)\s*(个月|月|年)?/)
+  const num = numMatch ? Number(numMatch[1]) : NaN
+  const rawUnit = numMatch?.[2] ?? ''
+
+  if (patentType.includes('外观')) {
+    let months = 0
+    if (Number.isInteger(num) && num > 0) {
+      if (rawUnit === '年') months = num * 12
+      else months = num
+    }
+    if (months >= 1 && months <= 36) {
+      return { enabled: true, value: String(months), unit: '个月', displayText: `延迟${months}个月` }
+    }
+    return strategyRequestsDelay
+      ? { enabled: true, value: '', unit: '', displayText: '延迟审查' }
+      : { enabled: false, value: '', unit: '', displayText: '' }
+  }
+
+  if (patentType.includes('实用')) {
+    let years = 0
+    if (Number.isInteger(num) && num > 0) {
+      if (rawUnit === '个月' || rawUnit === '月' || (!rawUnit && num >= 12)) {
+        years = num === 12 ? 1 : 0
+      } else {
+        years = num === 1 ? 1 : 0
+      }
+    }
+    if (years === 1) {
+      return { enabled: true, value: '1', unit: '年', displayText: '延迟1年' }
+    }
+    return strategyRequestsDelay
+      ? { enabled: true, value: '', unit: '', displayText: '延迟审查' }
+      : { enabled: false, value: '', unit: '', displayText: '' }
+  }
+
+  // 发明（或未知类型默认按发明 1/2/3 年）
+  let years = 0
+  if (Number.isInteger(num) && num > 0) {
+    if (rawUnit === '个月' || rawUnit === '月' || (!rawUnit && num >= 12)) {
+      if (num === 12) years = 1
+      else if (num === 24) years = 2
+      else if (num === 36) years = 3
+    } else if (num >= 1 && num <= 3) {
+      years = num
+    }
+  }
+  if (years >= 1 && years <= 3) {
+    return { enabled: true, value: String(years), unit: '年', displayText: `延迟${years}年` }
+  }
+  return strategyRequestsDelay
+    ? { enabled: true, value: '', unit: '', displayText: '延迟审查' }
+    : { enabled: false, value: '', unit: '', displayText: '' }
 }
 
 function extractCaseNumber(subject: string, text: string): string {
@@ -334,6 +445,8 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
   const applyChannel = extractLineField(folded, /申请途径\s*[：:]\s*([^\n]*)/)
   const priorityClaim = extractLineField(folded, /要求优先权\s*[：:]\s*([^\n]*)/)
 
+  const examineDelay = parseGeelyExamineDelay(delayRaw, patentType, reviewStrategy)
+
   return {
     caseNumber,
     subject: subject.trim(),
@@ -345,8 +458,9 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
     feeReduce: parseFeeReduce(feeReduceRaw),
     accelerateMode,
     reviewStrategy,
-    delayYears: parseDelayYears(delayRaw),
+    delayYears: examineDelay.value,
     delayRaw,
+    examineDelay,
     confidentialRequest: parseBoolYes(confidentialRaw),
     essenceExam: parseBoolYes(essenceRaw),
     sameDayApply: parseBoolYes(sameDayRaw),
@@ -355,6 +469,63 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
     priorityClaim,
     rawBody: bodyText,
   }
+}
+
+export interface GeelyApplicantMatchOptions {
+  customerId?: string
+  isPreExam?: boolean
+  isPct?: boolean
+}
+
+export function scoreGeelyApplicantCandidate(
+  candidate: GeelyEasyCaseApplicant,
+  options?: GeelyApplicantMatchOptions
+): number {
+  let completeness = 0
+  if (candidate.contactAddressCn?.trim()) completeness += 30
+  if (candidate.proxyNo?.trim()) completeness += 30
+  const idNum = candidate.idNumber?.trim() || ''
+  if (idNum && idNum !== '0') completeness += 20
+  if (candidate.applicantNameEn?.trim()) completeness += 15
+  if (candidate.tel?.trim()) completeness += 10
+  const postcode = candidate.postcode?.trim() || ''
+  if (postcode && postcode !== '0') completeness += 5
+  const code = candidate.applicantCode?.trim() || ''
+  if (code) completeness += 5
+
+  let score = completeness
+  if (options?.customerId && candidate.customerId && candidate.customerId === options.customerId) {
+    score += completeness > 0 ? 1000 : 10
+  }
+  if (code) {
+    if (/预审/.test(code)) {
+      score += options?.isPreExam ? 40 : -40
+    }
+    if (/PCT/i.test(code)) {
+      score += options?.isPct ? 40 : -40
+    }
+    if (/国内/.test(code) && !options?.isPct) {
+      score += 10
+    }
+  }
+  return score
+}
+
+export function pickBestGeelyApplicantCandidate(
+  candidates: readonly GeelyEasyCaseApplicant[],
+  options?: GeelyApplicantMatchOptions
+): GeelyEasyCaseApplicant | null {
+  let best: GeelyEasyCaseApplicant | null = null
+  let bestScore = -Infinity
+  for (const candidate of candidates) {
+    if (!candidate.applicantId) continue
+    const score = scoreGeelyApplicantCandidate(candidate, options)
+    if (score > bestScore) {
+      bestScore = score
+      best = candidate
+    }
+  }
+  return best
 }
 
 export function computeGeelyFilingDiff(
@@ -410,22 +581,32 @@ export function computeGeelyFilingDiff(
     }
   }
 
-  // Delay examination: only additive when mail specifies 1/2/3 years
-  if (mail.delayYears) {
-    const alreadySame = easyCase.flags.is_examine_delay && easyCase.examineDelay === mail.delayYears
-    if (!alreadySame) {
+  // Delay examination: patent-type-aware (发明 1-3年, 实用新型 1年, 外观设计 1-36个月)
+  const delayInfo = mail.examineDelay ?? parseGeelyExamineDelay(mail.delayRaw, mail.patentType, mail.reviewStrategy)
+  if (delayInfo.enabled) {
+    const needFlag = !easyCase.flags.is_examine_delay
+    const needVal = Boolean(delayInfo.value) && easyCase.examineDelay.trim() !== delayInfo.value
+    if (needFlag || needVal) {
       basicFields.is_examine_delay = 'true'
-      advanceFields.examine_delay = mail.delayYears
-      summaryTags.push(`+延迟审查${mail.delayYears}年`)
+      if (needVal) advanceFields.examine_delay = delayInfo.value
+      summaryTags.push(`+${delayInfo.displayText || '延迟审查'}`)
     }
   }
 
   // Applicants diff
   const existingApps = new Set(easyCase.applicants.map(a => normalizeCompareName(a.name)))
-  const poolApps = new Map<string, string>()
+  const poolAppsByName = new Map<string, GeelyEasyCaseApplicant[]>()
   for (const ca of easyCase.customerApplicants) {
     const key = normalizeCompareName(ca.name)
-    if (key && ca.applicantId) poolApps.set(key, ca.applicantId)
+    if (!key || !ca.applicantId) continue
+    const bucket = poolAppsByName.get(key)
+    if (bucket) bucket.push(ca)
+    else poolAppsByName.set(key, [ca])
+  }
+  const applicantMatchOptions: GeelyApplicantMatchOptions = {
+    customerId: easyCase.customerId,
+    isPreExam: Boolean(mail.accelerateMode && /预审/.test(mail.accelerateMode)),
+    isPct: Boolean(mail.applyChannel && /PCT/i.test(mail.applyChannel)),
   }
   const missingApplicants: GeelyFilingApplicantDiff[] = []
   const seenMissingApp = new Set<string>()
@@ -433,25 +614,50 @@ export function computeGeelyFilingDiff(
     const key = normalizeCompareName(name)
     if (!key || existingApps.has(key) || seenMissingApp.has(key)) continue
     seenMissingApp.add(key)
-    const applicantId = poolApps.get(key)
-    missingApplicants.push(applicantId ? { name, status: 'matched', applicantId } : { name, status: 'unmatched' })
+    const candidates = poolAppsByName.get(key) ?? []
+    const best = pickBestGeelyApplicantCandidate(candidates, applicantMatchOptions)
+    missingApplicants.push(best ? { name, status: 'matched', applicantId: best.applicantId } : { name, status: 'unmatched' })
   }
   if (missingApplicants.length > 0) {
-    summaryTags.push(`+申请人(${missingApplicants.length})`)
+    const matchedCount = missingApplicants.filter(a => a.status === 'matched').length
+    const unmatchedCount = missingApplicants.length - matchedCount
+    if (matchedCount > 0) summaryTags.push(`+申请人(${matchedCount})`)
+    if (unmatchedCount > 0) summaryTags.push(`+新建申请人(${unmatchedCount})`)
   }
 
   // Inventors diff (match by idNumber first when present, else normalized name)
-  const existingInvNames = new Set(easyCase.inventors.map(i => normalizeCompareName(i.name)))
-  const existingInvIds = new Set(
-    easyCase.inventors.map(i => i.idNumber.trim().toUpperCase()).filter(Boolean)
-  )
+  // If an existing inventor on the case lacks idNumber while mail has it, queue SaveInventorInfo ID patch.
+  const existingInvByName = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
+  const existingInvById = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
+  for (const inv of easyCase.inventors) {
+    const nKey = normalizeCompareName(inv.name)
+    if (nKey && !existingInvByName.has(nKey)) existingInvByName.set(nKey, inv)
+    const iKey = inv.idNumber.trim().toUpperCase()
+    if (iKey && !existingInvById.has(iKey)) existingInvById.set(iKey, inv)
+  }
+
   const missingInventors: GeelyParsedInventor[] = []
+  const inventorsToUpdateId: GeelyFilingInventorIdUpdate[] = []
   const seenMissingInv = new Set<string>()
+  const seenUpdateInvId = new Set<string>()
   for (const inv of mail.inventors) {
     const nameKey = normalizeCompareName(inv.name)
     const idKey = inv.idNumber.trim().toUpperCase()
     if (!nameKey) continue
-    if (existingInvNames.has(nameKey) || (idKey && existingInvIds.has(idKey))) continue
+    const matchedExisting = existingInvByName.get(nameKey) ?? (idKey ? existingInvById.get(idKey) : undefined)
+    if (matchedExisting) {
+      if (idKey && !matchedExisting.idNumber.trim() && matchedExisting.inventorId && !seenUpdateInvId.has(matchedExisting.inventorId)) {
+        seenUpdateInvId.add(matchedExisting.inventorId)
+        inventorsToUpdateId.push({
+          inventorId: matchedExisting.inventorId,
+          name: inv.name,
+          country: inv.country || '中国',
+          idType: inv.idType === '居民身份证' ? '身份证' : inv.idType || '身份证',
+          idNumber: idKey,
+        })
+      }
+      continue
+    }
     const dedupKey = idKey || nameKey
     if (seenMissingInv.has(dedupKey)) continue
     seenMissingInv.add(dedupKey)
@@ -460,19 +666,23 @@ export function computeGeelyFilingDiff(
   if (missingInventors.length > 0) {
     summaryTags.push(`+发明人(${missingInventors.length})`)
   }
+  if (inventorsToUpdateId.length > 0) {
+    summaryTags.push(`+补发明人证件(${inventorsToUpdateId.length})`)
+  }
 
-  const hasMatchedApplicants = missingApplicants.some(a => a.status === 'matched' && a.applicantId)
   const hasActionableChanges =
     Object.keys(basicFields).length > 0 ||
     Object.keys(advanceFields).length > 0 ||
-    hasMatchedApplicants ||
-    missingInventors.length > 0
+    missingApplicants.length > 0 ||
+    missingInventors.length > 0 ||
+    inventorsToUpdateId.length > 0
 
   return {
     basicFields,
     advanceFields,
     missingApplicants,
     missingInventors,
+    inventorsToUpdateId,
     summaryTags,
     hasActionableChanges,
   }
@@ -493,12 +703,18 @@ export function buildGeelyFilingSyncPayload(
     applicantsToAdd: diff.missingApplicants
       .filter((a): a is GeelyFilingApplicantDiff & { applicantId: string } => a.status === 'matched' && Boolean(a.applicantId))
       .map(a => ({ applicantId: a.applicantId, name: a.name })),
+    applicantsToCreate: diff.missingApplicants
+      .filter(a => a.status === 'unmatched')
+      .map(a => a.name),
+    isPreExam: Boolean(mail.accelerateMode && /预审/.test(mail.accelerateMode)),
+    isPct: Boolean(mail.applyChannel && /PCT/i.test(mail.applyChannel)),
     inventorsToAdd: diff.missingInventors.map(i => ({
       name: i.name,
       country: i.country || '中国',
       idType: i.idType === '居民身份证' ? '身份证' : i.idType || '身份证',
       idNumber: i.idNumber,
     })),
+    inventorsToUpdateId: diff.inventorsToUpdateId.map(u => ({ ...u })),
   }
 }
 
@@ -649,7 +865,7 @@ export function buildGeelyFilingExportRows(
     保密审查: mail.confidentialRequest ? '是' : '否',
     加快方式: mail.accelerateMode,
     审查策略: mail.reviewStrategy,
-    延迟时间: mail.delayYears ? `${mail.delayYears}年` : mail.delayRaw,
+    延迟时间: (mail.examineDelay ?? parseGeelyExamineDelay(mail.delayRaw, mail.patentType, mail.reviewStrategy)).displayText || mail.delayRaw,
     原站状态: easy?.caseStatus ?? '',
     待补充差异: diff ? diff.summaryTags.join(' · ') || '无需修改' : '未查案',
     同步状态: receipt
@@ -836,22 +1052,34 @@ export function isGeelyFilingPayloadSatisfied(
   for (const [key, wanted] of Object.entries(payload.advanceFields || {})) {
     if (key === 'examine_delay' && live.examineDelay !== wanted) return false
   }
-  if (payload.applicantsToAdd?.length) {
-    const existingApps = new Set(live.applicants.map(a => normalizeCompareName(a.name)))
-    for (const app of payload.applicantsToAdd) {
-      if (!existingApps.has(normalizeCompareName(app.name))) return false
-    }
+  const existingApps = new Set(live.applicants.map(a => normalizeCompareName(a.name)))
+  for (const app of payload.applicantsToAdd ?? []) {
+    if (!existingApps.has(normalizeCompareName(app.name))) return false
   }
-  if (payload.inventorsToAdd?.length) {
-    const existingInvNames = new Set(live.inventors.map(i => normalizeCompareName(i.name)))
-    const existingInvIds = new Set(
-      live.inventors.map(i => i.idNumber.trim().toUpperCase()).filter(Boolean)
-    )
-    for (const inv of payload.inventorsToAdd) {
-      const nameHit = existingInvNames.has(normalizeCompareName(inv.name))
-      const idHit = Boolean(inv.idNumber.trim()) && existingInvIds.has(inv.idNumber.trim().toUpperCase())
-      if (!nameHit && !idHit) return false
-    }
+  for (const name of payload.applicantsToCreate ?? []) {
+    if (!existingApps.has(normalizeCompareName(name))) return false
+  }
+
+  const liveByName = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
+  const liveById = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
+  for (const inv of live.inventors) {
+    const nKey = normalizeCompareName(inv.name)
+    if (nKey && !liveByName.has(nKey)) liveByName.set(nKey, inv)
+    const iKey = inv.idNumber.trim().toUpperCase()
+    if (iKey && !liveById.has(iKey)) liveById.set(iKey, inv)
+  }
+
+  for (const inv of payload.inventorsToAdd ?? []) {
+    const idUpper = inv.idNumber.trim().toUpperCase()
+    const matched = liveByName.get(normalizeCompareName(inv.name)) ?? (idUpper ? liveById.get(idUpper) : undefined)
+    if (!matched) return false
+    if (idUpper && matched.idNumber.trim().toUpperCase() !== idUpper) return false
+  }
+  for (const u of payload.inventorsToUpdateId ?? []) {
+    const idUpper = u.idNumber.trim().toUpperCase()
+    const matched = liveByName.get(normalizeCompareName(u.name)) ?? (idUpper ? liveById.get(idUpper) : undefined)
+    if (!matched) return false
+    if (idUpper && matched.idNumber.trim().toUpperCase() !== idUpper) return false
   }
   return true
 }

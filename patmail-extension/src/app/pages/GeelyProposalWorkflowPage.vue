@@ -17,6 +17,8 @@ import {
   type GeelyExmailTabInfo,
   type GeelyFilingSyncReceipt,
   type GeelyGrantCaseSnapshot,
+  type GeelyInspectFilingCaseReply,
+  type GeelyInspectGrantCaseReply,
   type GeelyProposalExecutionReceipt,
   type GeelyProposalSubmitPayload,
   type GeelyUploadFilePayload,
@@ -58,11 +60,13 @@ import {
   filterExportRowsByColumns,
   geelyBusinessDeskScope,
   parseGeelyBusinessDeskSnapshot,
+  parseGeelyExamineDelay,
   parseGeelyFilingMail,
   parseGeelyGenericMail,
   parseGeelyGrantMail,
   pickGeelyRegistrationProc,
   resolveGeelyBusinessPreset,
+  sortAndDedupeGeelyCandidates,
   type GeelyBusinessDeskSnapshot,
   type GeelyFilingDiff,
   type GeelyFilingMailParsed,
@@ -157,6 +161,9 @@ const businessPresetOptions = GEELY_MAIL_BUSINESS_PRESETS.map(p => ({
 }))
 
 interface FilingUiRow {
+  uid?: string
+  sentAt?: number
+  orderIndex?: number
   mail: GeelyFilingMailParsed
   easy: GeelyEasyCaseSnapshot | null
   diff: GeelyFilingDiff | null
@@ -165,6 +172,9 @@ interface FilingUiRow {
   selected: boolean
 }
 interface GrantUiRow {
+  uid?: string
+  sentAt?: number
+  orderIndex?: number
   mail: GeelyGrantMailParsed
   easy: GeelyGrantCaseSnapshot | null
   error: string
@@ -251,6 +261,8 @@ async function hydrateFilingWalReceipts(presetId: string): Promise<void> {
   }
 }
 
+let businessDeskRestoredScope = ''
+
 async function persistBusinessDeskSnapshot(presetId = selectedBusinessPresetId.value): Promise<void> {
   const preset = resolveGeelyBusinessPreset(presetId)
   if (preset.mode === 'proposal-create') return
@@ -266,19 +278,32 @@ async function persistBusinessDeskSnapshot(presetId = selectedBusinessPresetId.v
     }
     const scope = geelyBusinessDeskScope(currentBusinessAccountScope(), preset.id)
     await recovery.put('workflow-desk', scope, JSON.parse(JSON.stringify(snapshot)))
+    businessDeskRestoredScope = scope
   } catch {
     // WAL persistence must not block UI
   }
 }
 
-async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.value): Promise<void> {
+async function restoreBusinessDeskSnapshot(
+  presetId = selectedBusinessPresetId.value,
+  options?: { force?: boolean }
+): Promise<void> {
   const preset = resolveGeelyBusinessPreset(presetId)
   if (preset.mode === 'proposal-create') return
+  if (businessScanning.value || businessInspecting.value || businessSyncing.value) return
   try {
     const scope = geelyBusinessDeskScope(currentBusinessAccountScope(), preset.id)
+    if (!options?.force && businessDeskRestoredScope === scope) return
     const raw = await recovery.get('workflow-desk', scope)
     const snap = parseGeelyBusinessDeskSnapshot(raw)
-    if (selectedBusinessPresetId.value !== presetId) return
+    if (
+      selectedBusinessPresetId.value !== presetId ||
+      businessScanning.value ||
+      businessInspecting.value ||
+      businessSyncing.value
+    ) {
+      return
+    }
     if (!snap) {
       if (preset.mode === 'filing-sync') {
         filingRows.value = []
@@ -293,14 +318,25 @@ async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.v
         genericPage.value = 1
       }
       businessStatus.value = ''
+      businessDeskRestoredScope = scope
       return
     }
     if (preset.mode === 'filing-sync' && snap.filingRows) {
-      filingRows.value = snap.filingRows
+      filingRows.value = snap.filingRows.map(row => {
+        if (!row.easy) return row
+        const diff = computeGeelyFilingDiff(row.mail, row.easy)
+        const synced = row.receipt?.status === 'synced'
+        return {
+          ...row,
+          diff,
+          selected: synced ? false : diff.hasActionableChanges,
+        }
+      })
       filingPage.value = 1
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.filingRows.length} 条递交记录`
+      businessDeskRestoredScope = scope
       await hydrateFilingWalReceipts(preset.id)
     } else if (preset.mode === 'grant-export' && snap.grantRows) {
       grantRows.value = snap.grantRows
@@ -309,6 +345,7 @@ async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.v
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.grantRows.length} 条授权办登记录`
+      businessDeskRestoredScope = scope
     } else if (preset.mode === 'mail-viewer' && snap.genericMailRows) {
       genericMailRows.value = snap.genericMailRows
       genericSelectedIndices.value = new Set(snap.genericMailRows.map((_, i) => i))
@@ -316,6 +353,7 @@ async function restoreBusinessDeskSnapshot(presetId = selectedBusinessPresetId.v
       businessStatus.value = snap.statusMessage
         ? snap.statusMessage.includes('已从本地 WAL 恢复') ? snap.statusMessage : `${snap.statusMessage}（已从本地 WAL 恢复）`
         : `已从本地 WAL 恢复 ${snap.genericMailRows.length} 条邮件记录`
+      businessDeskRestoredScope = scope
     }
   } catch {
     // ignore restore errors
@@ -338,7 +376,7 @@ watch(selectedBusinessPresetId, nextId => {
     }
   }
   if (preset.mode !== 'proposal-create') {
-    void restoreBusinessDeskSnapshot(preset.id)
+    void restoreBusinessDeskSnapshot(preset.id, { force: true })
   }
 })
 
@@ -347,6 +385,175 @@ watch(customMailKeyword, val => {
     mailKeyword.value = val.trim()
   }
 })
+
+let businessRowSeq = 0
+function nextBusinessRowUid(caseNumber: string): string {
+  businessRowSeq += 1
+  return `${caseNumber}:${Date.now()}:${businessRowSeq}`
+}
+
+function createThrottledFlush(fn: () => void, intervalMs = 150) {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let lastRun = 0
+  return {
+    schedule() {
+      const now = Date.now()
+      if (now - lastRun >= intervalMs) {
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        lastRun = now
+        fn()
+        return
+      }
+      if (!timer) {
+        timer = setTimeout(() => {
+          timer = null
+          lastRun = Date.now()
+          fn()
+        }, Math.max(16, intervalMs - (now - lastRun)))
+      }
+    },
+    flushNow() {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      lastRun = Date.now()
+      fn()
+    },
+  }
+}
+
+function createNonBlockingCheckpoint(presetId: string, every = 10) {
+  let pendingCount = 0
+  let chain: Promise<void> = Promise.resolve()
+  return {
+    tick() {
+      pendingCount += 1
+      if (pendingCount < every) return
+      pendingCount = 0
+      chain = chain.then(() => persistBusinessDeskSnapshot(presetId)).catch(() => undefined)
+    },
+    async flush() {
+      pendingCount = 0
+      await chain
+    },
+  }
+}
+
+function isTransientInspectError(msg: string, notFound?: boolean): boolean {
+  if (notFound === true) return false
+  if (/登录态已失效|未连接已登录|不在允许范围内|缺少客户文号/.test(msg)) return false
+  return true
+}
+
+const INSPECT_RETRY_DELAYS_MS = [400, 1000] as const
+
+interface SharedInspectState<TReply> {
+  authAborted: boolean
+  authAbortMsg: string
+  caseCache: Map<string, Promise<TReply>>
+}
+
+async function inspectSingleFilingCaseWithRetry(
+  caseNumber: string,
+  state: SharedInspectState<GeelyInspectFilingCaseReply>
+): Promise<GeelyInspectFilingCaseReply> {
+  const key = caseNumber.trim().toUpperCase()
+  const existing = state.caseCache.get(key)
+  if (existing) return existing
+
+  const run = (async (): Promise<GeelyInspectFilingCaseReply> => {
+    if (state.authAborted) {
+      return { ok: false, error: state.authAbortMsg || 'EASY 登录态已失效，已跳过' }
+    }
+    let lastErrMsg = ''
+    for (let attempt = 0; attempt <= INSPECT_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (state.authAborted) {
+        return { ok: false, error: state.authAbortMsg || 'EASY 登录态已失效，已跳过' }
+      }
+      try {
+        const res = await inspectGeelyFilingCase(key)
+        if (res?.ok) return res
+        lastErrMsg = res?.error || '查案未返回有效结果'
+        if (/登录态已失效/.test(lastErrMsg)) {
+          state.authAborted = true
+          state.authAbortMsg = lastErrMsg
+          return { ok: false, error: lastErrMsg }
+        }
+        if (!isTransientInspectError(lastErrMsg, res?.notFound) || attempt >= INSPECT_RETRY_DELAYS_MS.length) {
+          return { ok: false, error: lastErrMsg, ...(res?.notFound ? { notFound: true } : {}) }
+        }
+      } catch (err) {
+        lastErrMsg = err instanceof Error ? err.message : String(err)
+        if (/登录态已失效/.test(lastErrMsg)) {
+          state.authAborted = true
+          state.authAbortMsg = lastErrMsg
+          return { ok: false, error: lastErrMsg }
+        }
+        if (attempt >= INSPECT_RETRY_DELAYS_MS.length) {
+          return { ok: false, error: lastErrMsg || '查案未返回有效结果' }
+        }
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, INSPECT_RETRY_DELAYS_MS[attempt]))
+    }
+    return { ok: false, error: lastErrMsg || '查案未返回有效结果' }
+  })()
+
+  state.caseCache.set(key, run)
+  return run
+}
+
+async function inspectSingleGrantCaseWithRetry(
+  caseNumber: string,
+  state: SharedInspectState<GeelyInspectGrantCaseReply>
+): Promise<GeelyInspectGrantCaseReply> {
+  const key = caseNumber.trim().toUpperCase()
+  const existing = state.caseCache.get(key)
+  if (existing) return existing
+
+  const run = (async (): Promise<GeelyInspectGrantCaseReply> => {
+    if (state.authAborted) {
+      return { ok: false, error: state.authAbortMsg || 'EASY 登录态已失效，已跳过' }
+    }
+    let lastErrMsg = ''
+    for (let attempt = 0; attempt <= INSPECT_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (state.authAborted) {
+        return { ok: false, error: state.authAbortMsg || 'EASY 登录态已失效，已跳过' }
+      }
+      try {
+        const res = await inspectGeelyGrantCase(key)
+        if (res?.ok) return res
+        lastErrMsg = res?.error || '查案未返回有效结果'
+        if (/登录态已失效/.test(lastErrMsg)) {
+          state.authAborted = true
+          state.authAbortMsg = lastErrMsg
+          return { ok: false, error: lastErrMsg }
+        }
+        if (!isTransientInspectError(lastErrMsg, res?.notFound) || attempt >= INSPECT_RETRY_DELAYS_MS.length) {
+          return { ok: false, error: lastErrMsg, ...(res?.notFound ? { notFound: true } : {}) }
+        }
+      } catch (err) {
+        lastErrMsg = err instanceof Error ? err.message : String(err)
+        if (/登录态已失效/.test(lastErrMsg)) {
+          state.authAborted = true
+          state.authAbortMsg = lastErrMsg
+          return { ok: false, error: lastErrMsg }
+        }
+        if (attempt >= INSPECT_RETRY_DELAYS_MS.length) {
+          return { ok: false, error: lastErrMsg || '查案未返回有效结果' }
+        }
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, INSPECT_RETRY_DELAYS_MS[attempt]))
+    }
+    return { ok: false, error: lastErrMsg || '查案未返回有效结果' }
+  })()
+
+  state.caseCache.set(key, run)
+  return run
+}
 
 async function scanAndLoadBusinessMails(): Promise<void> {
   if (businessScanning.value || businessInspecting.value || businessSyncing.value) return
@@ -364,54 +571,56 @@ async function scanAndLoadBusinessMails(): Promise<void> {
       return
     }
   }
+  const runPresetId = selectedBusinessPresetId.value
+  const mode = activeBusinessMode.value
   businessScanning.value = true
   businessProgress.value = { done: 0, total: 1, stage: `扫描「${activeBusinessPreset.value.modeBadge}」邮件`, detail: `关键词：${kw}` }
   try {
     const manualCases = parseGeelyCaseNumbers(caseNumbersInput.value).valid
-    let fetched: GeelyExmailFetchItem[] = []
+    const failedExmailItems: string[] = []
+    let hitPageCap = false
     const exmailTabId = selectedExmailTabId.value
-    if (manualCases.length > 0) {
-      const pool = new PermitPool(CONCURRENCY)
-      let done = 0
-      businessProgress.value = {
-        done: 0,
-        total: manualCases.length,
-        stage: '按文号抓取企业邮',
-        detail: `6 路并发滑动窗口（共 ${manualCases.length} 个文号）`,
+    const runExmailWithRetry = async <T extends { ok: boolean; error?: string }>(
+      label: string,
+      fn: () => Promise<T>
+    ): Promise<T | null> => {
+      let lastMsg = ''
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          const res = await fn()
+          if (res.ok) return res
+          lastMsg = res.error || '读取失败'
+          if (lastMsg.includes('登录态已过期')) {
+            void refreshExmailTabs(true)
+            throw new Error(lastMsg)
+          }
+        } catch (err) {
+          lastMsg = err instanceof Error ? err.message : String(err)
+          if (lastMsg.includes('登录态已过期')) throw err
+        }
+        if (attempt < 2) await new Promise<void>(r => setTimeout(r, 350))
       }
-      await Promise.all(
-        manualCases.map(caseNo =>
-          pool.run(async () => {
-            const res = await fetchGeelyExmailMails({
-              tabId: exmailTabId,
-              caseNumbers: [caseNo],
-              keyword: kw,
-              senderFilter: senderFilter.value.trim() || undefined,
-            })
-            if (!res.ok) throw new Error(res.error)
-            fetched.push(...res.results.filter(r => r.ok && r.bodyText.trim()))
-            done += 1
-            businessProgress.value = {
-              done,
-              total: manualCases.length,
-              stage: '按文号抓取企业邮',
-              detail: `已完成：${caseNo}（已命中 ${fetched.length} 封）`,
-            }
-          })
-        )
-      )
-    } else {
-      const candidates: GeelyExmailCandidate[] = []
+      failedExmailItems.push(`${label}(${lastMsg || '读取失败'})`)
+      return null
+    }
+
+    let candidates: GeelyExmailCandidate[] = []
+    let dedupedCount = 0
+    const dedupeByCaseNumber = mode === 'filing-sync' || mode === 'grant-export'
+    if (manualCases.length === 0) {
       const seenMailId = new Set<string>()
+      const BUSINESS_SAFETY_PAGE_CAP = 200
       let page = 0
-      const pageCount = 3
+      let knownTotalPages = 1
       let hasMore = true
-      while (hasMore && page < 12) {
+      while (hasMore && page < BUSINESS_SAFETY_PAGE_CAP) {
+        const pageCount = page === 0 ? 3 : 5
+        const displayEnd = knownTotalPages > page ? Math.min(page + pageCount, knownTotalPages) : page + pageCount
         businessProgress.value = {
           done: page,
-          total: Math.max(businessProgress.value.total, page + pageCount, 1),
+          total: Math.max(businessProgress.value.total, knownTotalPages, page + pageCount, 1),
           stage: '扫描企业邮列表',
-          detail: `正在扫描第 ${page + 1}-${page + pageCount} 页…`,
+          detail: `正在扫描第 ${page + 1}-${displayEnd} / ${Math.max(knownTotalPages, displayEnd)} 页（已命中 ${candidates.length} 封）…`,
         }
         const batch = await listGeelyExmailDomesticBatch({
           tabId: exmailTabId,
@@ -422,7 +631,10 @@ async function scanAndLoadBusinessMails(): Promise<void> {
           dateStart: startDate.value,
           dateEnd: endDate.value,
         })
-        if (!batch.ok) throw new Error(batch.error)
+        if (!batch.ok) {
+          if (batch.error.includes('登录态已过期')) void refreshExmailTabs(true)
+          throw new Error(batch.error)
+        }
         for (const c of batch.candidates) {
           if (seenMailId.has(c.mailid)) continue
           seenMailId.add(c.mailid)
@@ -430,116 +642,350 @@ async function scanAndLoadBusinessMails(): Promise<void> {
         }
         hasMore = batch.hasMore
         page += pageCount
+        knownTotalPages = Math.max(knownTotalPages, batch.totalPages || 0)
         businessProgress.value = {
-          done: Math.min(page, Math.max(batch.totalPages, page)),
-          total: Math.max(batch.totalPages, page, 1),
+          done: Math.min(page, Math.max(knownTotalPages, page)),
+          total: Math.max(knownTotalPages, page, 1),
           stage: '扫描企业邮列表',
-          detail: `已命中 ${candidates.length} 封「${kw}」邮件`,
+          detail: `已扫描 ${Math.min(page, knownTotalPages)}/${Math.max(knownTotalPages, 1)} 页 · 命中 ${candidates.length} 封「${kw}」邮件`,
         }
       }
+      hitPageCap = hasMore && page >= BUSINESS_SAFETY_PAGE_CAP
       if (!candidates.length) {
         businessStatus.value = `未在 ${startDate.value} ~ ${endDate.value} 扫描到包含「${kw}」的邮件。`
         return
       }
-      const pool = new PermitPool(CONCURRENCY)
-      let done = 0
-      businessProgress.value = {
-        done: 0,
-        total: candidates.length,
-        stage: '读取邮件正文',
-        detail: `6 路并发滑动窗口（共 ${candidates.length} 封）`,
+      const deduped = sortAndDedupeGeelyCandidates(candidates, { dedupeByCaseNumber })
+      candidates = deduped.items
+      dedupedCount = deduped.dedupedCount
+    }
+
+    // Decoupled dual-pipeline: Exmail 6-way producer -> throttled UI stream -> EASY 6-way consumer
+    const easyConnected = isConnected.value
+    const exmailTotal = manualCases.length > 0 ? manualCases.length : candidates.length
+    const exmailPool = new PermitPool(CONCURRENCY)
+    const easyPool = new PermitPool(CONCURRENCY)
+    const checkpoint = createNonBlockingCheckpoint(runPresetId, 10)
+    const genericOrderMap = new WeakMap<GeelyGenericMailRow, number>()
+    const sortByOrder = <T extends { orderIndex?: number; sentAt?: number }>(list: T[]): T[] =>
+      [...list].sort((a, b) => {
+        const oa = a.orderIndex ?? Number.MAX_SAFE_INTEGER
+        const ob = b.orderIndex ?? Number.MAX_SAFE_INTEGER
+        if (oa !== ob) return oa - ob
+        return (b.sentAt ?? -1) - (a.sentAt ?? -1)
+      })
+    const flusher = createThrottledFlush(() => {
+      if (mode === 'filing-sync') filingRows.value = sortByOrder(filingRows.value)
+      else if (mode === 'grant-export') grantRows.value = sortByOrder(grantRows.value)
+      else {
+        genericMailRows.value = [...genericMailRows.value].sort(
+          (a, b) => (genericOrderMap.get(a) ?? Number.MAX_SAFE_INTEGER) - (genericOrderMap.get(b) ?? Number.MAX_SAFE_INTEGER)
+        )
       }
+    }, 150)
+
+    if (mode === 'filing-sync') {
+      filingRows.value = []
+      filingPage.value = 1
+    } else if (mode === 'grant-export') {
+      grantRows.value = []
+      grantSelectedIndices.value = new Set()
+      grantPage.value = 1
+    } else {
+      genericMailRows.value = []
+      genericSelectedIndices.value = new Set()
+      genericPage.value = 1
+    }
+
+    let mailDone = 0
+    let parsedCount = 0
+    let easyQueued = 0
+    let easyDone = 0
+    const easyTasks: Promise<void>[] = []
+    const filingState: SharedInspectState<GeelyInspectFilingCaseReply> = {
+      authAborted: false,
+      authAbortMsg: '',
+      caseCache: new Map(),
+    }
+    const grantState: SharedInspectState<GeelyInspectGrantCaseReply> = {
+      authAborted: false,
+      authAbortMsg: '',
+      caseCache: new Map(),
+    }
+
+    if (easyConnected && (mode === 'filing-sync' || mode === 'grant-export')) {
+      businessInspecting.value = true
+    }
+
+    const updateStreamProgress = (lastCase: string) => {
+      if (easyConnected && (mode === 'filing-sync' || mode === 'grant-export')) {
+        const totalUnits = Math.max(exmailTotal + easyQueued, 1)
+        const doneUnits = mailDone + easyDone
+        businessProgress.value = {
+          done: doneUnits,
+          total: totalUnits,
+          stage: '企业邮读取 + EASY 流水线比对',
+          detail: `邮件 ${mailDone}/${exmailTotal} · 查案 ${easyDone}/${easyQueued}${lastCase ? `（${lastCase}）` : ''}`,
+        }
+      } else {
+        businessProgress.value = {
+          done: mailDone,
+          total: Math.max(exmailTotal, 1),
+          stage: '读取并解析邮件正文',
+          detail: `已读取 ${mailDone}/${exmailTotal} 封${lastCase ? `（${lastCase}）` : ''}`,
+        }
+      }
+    }
+
+    updateStreamProgress('')
+
+    const seenCaseInStream = new Set<string>()
+    const handleFetchedItems = (items: GeelyExmailFetchItem[], orderIndex: number, sentAt?: number) => {
+      for (const item of items) {
+        if (mode === 'filing-sync') {
+          const mail = parseGeelyFilingMail(item.subject, item.bodyText)
+          if (!mail.caseNumber) continue
+          const caseKey = mail.caseNumber.trim().toUpperCase()
+          if (seenCaseInStream.has(caseKey)) {
+            dedupedCount += 1
+            continue
+          }
+          seenCaseInStream.add(caseKey)
+          parsedCount += 1
+          const row: FilingUiRow = {
+            uid: nextBusinessRowUid(mail.caseNumber),
+            sentAt,
+            orderIndex,
+            mail,
+            easy: null,
+            diff: null,
+            receipt: null,
+            error: '',
+            selected: false,
+          }
+          filingRows.value.push(row)
+          flusher.schedule()
+          if (easyConnected) {
+            easyQueued += 1
+            easyTasks.push(
+              easyPool.run(async () => {
+                const res = await inspectSingleFilingCaseWithRetry(row.mail.caseNumber, filingState)
+                if (!res.ok) {
+                  row.easy = null
+                  row.diff = null
+                  row.selected = false
+                  row.error = res.error || '查案未返回有效结果'
+                } else {
+                  row.error = ''
+                  row.easy = res.snapshot
+                  row.diff = computeGeelyFilingDiff(row.mail, res.snapshot)
+                  row.selected = row.diff.hasActionableChanges
+                }
+                easyDone += 1
+                flusher.schedule()
+                checkpoint.tick()
+                updateStreamProgress(row.mail.caseNumber)
+              })
+            )
+          }
+        } else if (mode === 'grant-export') {
+          const mail = parseGeelyGrantMail(item.subject, item.bodyText)
+          if (!mail.caseNumber) continue
+          const caseKey = mail.caseNumber.trim().toUpperCase()
+          if (seenCaseInStream.has(caseKey)) {
+            dedupedCount += 1
+            continue
+          }
+          seenCaseInStream.add(caseKey)
+          parsedCount += 1
+          const idx = grantRows.value.length
+          const row: GrantUiRow = {
+            uid: nextBusinessRowUid(mail.caseNumber),
+            sentAt,
+            orderIndex,
+            mail,
+            easy: null,
+            error: '',
+          }
+          grantRows.value.push(row)
+          grantSelectedIndices.value.add(idx)
+          flusher.schedule()
+          if (easyConnected) {
+            easyQueued += 1
+            easyTasks.push(
+              easyPool.run(async () => {
+                const res = await inspectSingleGrantCaseWithRetry(row.mail.caseNumber, grantState)
+                if (!res.ok) {
+                  row.easy = null
+                  row.error = res.error || '查案未返回有效结果'
+                } else {
+                  row.error = ''
+                  row.easy = res.snapshot
+                }
+                easyDone += 1
+                flusher.schedule()
+                checkpoint.tick()
+                updateStreamProgress(row.mail.caseNumber)
+              })
+            )
+          }
+        } else {
+          const parsedRow = parseGeelyGenericMail(item.subject, item.bodyText)
+          parsedCount += 1
+          const idx = genericMailRows.value.length
+          genericOrderMap.set(parsedRow, orderIndex)
+          genericMailRows.value.push(parsedRow)
+          genericSelectedIndices.value.add(idx)
+          flusher.schedule()
+          checkpoint.tick()
+        }
+      }
+    }
+
+    if (manualCases.length > 0) {
       await Promise.all(
-        candidates.map(cand =>
-          pool.run(async () => {
-            const bodiesRes = await readGeelyExmailBodies({
-              tabId: exmailTabId,
-              candidates: [cand],
-            })
-            if (!bodiesRes.ok) throw new Error(bodiesRes.error)
-            fetched.push(...bodiesRes.results.filter(r => r.ok && r.bodyText.trim()))
-            done += 1
-            businessProgress.value = {
-              done,
-              total: candidates.length,
-              stage: '读取邮件正文',
-              detail: `已读取 ${done}/${candidates.length} 封（${cand.caseNumber}）`,
+        manualCases.map((caseNo, idx) =>
+          exmailPool.run(async () => {
+            const res = await runExmailWithRetry(caseNo, () =>
+              fetchGeelyExmailMails({
+                tabId: exmailTabId,
+                caseNumbers: [caseNo],
+                keyword: kw,
+                senderFilter: senderFilter.value.trim() || undefined,
+              })
+            )
+            if (res?.ok) {
+              handleFetchedItems(res.results.filter(r => r.ok && r.bodyText.trim()), idx)
             }
+            mailDone += 1
+            updateStreamProgress(caseNo)
+          })
+        )
+      )
+    } else {
+      await Promise.all(
+        candidates.map((cand, idx) =>
+          exmailPool.run(async () => {
+            const bodiesRes = await runExmailWithRetry(cand.caseNumber || cand.mailid, () =>
+              readGeelyExmailBodies({
+                tabId: exmailTabId,
+                candidates: [cand],
+              })
+            )
+            if (bodiesRes?.ok) {
+              handleFetchedItems(bodiesRes.results.filter(r => r.ok && r.bodyText.trim()), idx, cand.sentAt)
+            }
+            mailDone += 1
+            updateStreamProgress(cand.caseNumber)
           })
         )
       )
     }
 
-    if (activeBusinessMode.value === 'filing-sync') {
-      const parsed = fetched
-        .map(item => parseGeelyFilingMail(item.subject, item.bodyText))
-        .filter(m => m.caseNumber)
-      filingRows.value = parsed.map(mail => ({ mail, easy: null, diff: null, receipt: null, error: '', selected: false }))
-      filingPage.value = 1
-      await hydrateFilingWalReceipts(selectedBusinessPresetId.value)
-      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
-      if (parsed.length > 0 && isConnected.value) {
-        businessScanning.value = false
-        await inspectAllFilingRows()
-      } else {
-        businessStatus.value = parsed.length > 0
-          ? `已抓取并格式化 ${parsed.length} 封「${kw}」邮件，连接 EASY 后点击「查案并比对原站差异」。`
+    businessScanning.value = false
+    await Promise.all(easyTasks)
+    flusher.flushNow()
+    await checkpoint.flush()
+
+    if (mode === 'filing-sync') {
+      await hydrateFilingWalReceipts(runPresetId)
+      if (!easyConnected) {
+        businessStatus.value = parsedCount > 0
+          ? `已抓取并格式化 ${parsedCount} 封「${kw}」邮件，连接 EASY 后点击「查案并比对原站差异」。`
           : `未解析到包含有效客户文号的「${kw}」邮件。`
+      } else if (parsedCount === 0) {
+        businessStatus.value = `未解析到包含有效客户文号的「${kw}」邮件。`
+      } else {
+        const totalDiff = filingRows.value.filter(r => r.diff?.hasActionableChanges).length
+        const totalErr = filingRows.value.filter(r => Boolean(r.error) || !r.easy).length
+        if (filingState.authAborted) {
+          businessError.value = `${filingState.authAbortMsg}（已保存已完成进度，重新登录后可点击「重查失败项」继续）`
+        }
+        businessStatus.value = totalErr > 0
+          ? `查案比对完成：共 ${filingRows.value.length} 件，可补充 ${totalDiff} 件，失败 ${totalErr} 件（可点击「重查失败项」）。`
+          : `查案比对完成：共 ${filingRows.value.length} 件，其中 ${totalDiff} 件存在可补充差异。`
       }
-    } else if (activeBusinessMode.value === 'grant-export') {
-      const parsed = fetched
-        .map(item => parseGeelyGrantMail(item.subject, item.bodyText))
-        .filter(m => m.caseNumber)
-      grantRows.value = parsed.map(mail => ({ mail, easy: null, error: '' }))
+      await persistBusinessDeskSnapshot(runPresetId)
+    } else if (mode === 'grant-export') {
       grantSelectedIndices.value = new Set(grantRows.value.map((_, i) => i))
-      grantPage.value = 1
-      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
-      if (parsed.length > 0 && isConnected.value) {
-        businessScanning.value = false
-        await inspectAllGrantRows()
-      } else {
-        businessStatus.value = parsed.length > 0
-          ? `已抓取并解析 ${parsed.length} 封「${kw}」邮件，连接 EASY 后点击「拉取 EASY 办登事项」。`
+      if (!easyConnected) {
+        businessStatus.value = parsedCount > 0
+          ? `已抓取并解析 ${parsedCount} 封「${kw}」邮件，连接 EASY 后点击「拉取 EASY 办登事项」。`
           : `未解析到包含有效客户文号的「${kw}」邮件。`
+      } else if (parsedCount === 0) {
+        businessStatus.value = `未解析到包含有效客户文号的「${kw}」邮件。`
+      } else {
+        const totalHits = grantRows.value.filter(r => Boolean(r.easy) && !r.error).length
+        const totalErr = grantRows.value.length - totalHits
+        if (grantState.authAborted) {
+          businessError.value = `${grantState.authAbortMsg}（已保存已完成进度，重新登录后可点击「重查失败项」继续）`
+        }
+        businessStatus.value = totalErr > 0
+          ? `已拉取 EASY 办登事项：命中 ${totalHits}/${grantRows.value.length} 件，失败 ${totalErr} 件（可点击「重查失败项」）。`
+          : `已拉取 EASY 办登事项：命中 ${totalHits}/${grantRows.value.length} 件，可直接导出 Excel。`
       }
+      await persistBusinessDeskSnapshot(runPresetId)
     } else {
-      genericMailRows.value = fetched.map(item => parseGeelyGenericMail(item.subject, item.bodyText))
       genericSelectedIndices.value = new Set(genericMailRows.value.map((_, i) => i))
-      genericPage.value = 1
       businessStatus.value = `已抓取并结构化解析 ${genericMailRows.value.length} 封「${kw}」邮件。`
-      await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+      await persistBusinessDeskSnapshot(runPresetId)
+    }
+    if (dedupedCount > 0) {
+      const dedupeTip = `已自动合并 ${dedupedCount} 封同文号历史旧邮件，以最新要求为准`
+      businessStatus.value = businessStatus.value ? `${businessStatus.value}（${dedupeTip}）` : dedupeTip
+    }
+    if (hitPageCap) {
+      const capWarn = `已达安全扫描上限 200 页，如需更早邮件请缩小日期区间分段抓取`
+      businessStatus.value = businessStatus.value ? `${businessStatus.value}（${capWarn}）` : capWarn
+    }
+    if (failedExmailItems.length > 0) {
+      const warn = `部分邮件读取失败(${failedExmailItems.length})：${failedExmailItems.slice(0, 5).join('、')}${failedExmailItems.length > 5 ? '…' : ''}`
+      businessStatus.value = businessStatus.value ? `${businessStatus.value}（${warn}）` : warn
     }
   } catch (err) {
     businessError.value = err instanceof Error ? err.message : String(err)
   } finally {
     businessScanning.value = false
+    businessInspecting.value = false
   }
 }
 
-async function inspectAllFilingRows(): Promise<void> {
+async function inspectAllFilingRows(onlyFailed = false): Promise<void> {
   if (businessInspecting.value || !filingRows.value.length) return
+  const targets = onlyFailed ? filingRows.value.filter(r => Boolean(r.error) || !r.easy) : filingRows.value
+  if (!targets.length) return
+  const runPresetId = selectedBusinessPresetId.value
   businessError.value = ''
   businessInspecting.value = true
-  businessProgress.value = { done: 0, total: filingRows.value.length, stage: '查案并比对原站差异', detail: '6 路并发读取 EASY 案件...' }
+  businessProgress.value = { done: 0, total: targets.length, stage: onlyFailed ? '重查失败递交案件' : '查案并比对原站差异', detail: '6 路并发读取 EASY 案件...' }
+  const state: SharedInspectState<GeelyInspectFilingCaseReply> = {
+    authAborted: false,
+    authAbortMsg: '',
+    caseCache: new Map(),
+  }
+  const flusher = createThrottledFlush(() => {
+    filingRows.value = [...filingRows.value]
+  }, 150)
+  const checkpoint = createNonBlockingCheckpoint(runPresetId, 10)
   try {
     const pool = new PermitPool(CONCURRENCY)
-    let diffCount = 0
     await Promise.all(
-      filingRows.value.map(row =>
+      targets.map(row =>
         pool.run(async () => {
-          const res = await inspectGeelyFilingCase(row.mail.caseNumber)
+          const res = await inspectSingleFilingCaseWithRetry(row.mail.caseNumber, state)
           if (!res.ok) {
             row.easy = null
             row.diff = null
             row.selected = false
-            row.error = res.error
+            row.error = res.error || '查案未返回有效结果'
           } else {
             row.error = ''
             row.easy = res.snapshot
             row.diff = computeGeelyFilingDiff(row.mail, res.snapshot)
             row.selected = row.diff.hasActionableChanges
-            if (row.diff.hasActionableChanges) diffCount += 1
           }
+          flusher.schedule()
+          checkpoint.tick()
           businessProgress.value = {
             ...businessProgress.value,
             done: businessProgress.value.done + 1,
@@ -548,14 +994,24 @@ async function inspectAllFilingRows(): Promise<void> {
         })
       )
     )
-    filingRows.value = [...filingRows.value]
-    businessStatus.value = `查案比对完成：共 ${filingRows.value.length} 件，其中 ${diffCount} 件存在可补充差异。`
-    await hydrateFilingWalReceipts(selectedBusinessPresetId.value)
-    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+    flusher.flushNow()
+    await checkpoint.flush()
+    const totalDiff = filingRows.value.filter(r => r.diff?.hasActionableChanges).length
+    const totalErr = filingRows.value.filter(r => Boolean(r.error) || !r.easy).length
+    if (state.authAborted) {
+      businessError.value = `${state.authAbortMsg}（已保存已完成进度，重新登录后可点击「重查失败项」继续）`
+    }
+    businessStatus.value = totalErr > 0
+      ? `查案比对完成：共 ${filingRows.value.length} 件，可补充 ${totalDiff} 件，失败 ${totalErr} 件（可点击「重查失败项」）。`
+      : `查案比对完成：共 ${filingRows.value.length} 件，其中 ${totalDiff} 件存在可补充差异。`
+    await hydrateFilingWalReceipts(runPresetId)
+    await persistBusinessDeskSnapshot(runPresetId)
   } finally {
     businessInspecting.value = false
   }
 }
+
+const FILING_WRITE_CONCURRENCY = 4
 
 async function syncSelectedFilingRows(): Promise<void> {
   if (businessSyncing.value) return
@@ -567,34 +1023,148 @@ async function syncSelectedFilingRows(): Promise<void> {
   if (!targets.length) return
   const confirmed = await confirmDialog({
     title: `确认智能回填 ${targets.length} 件递交案件？`,
-    message: '仅补充邮件中新增的勾选状态（含费减 85%/70%、提前公开、实审、延迟审查）及缺失申请人/发明人，不会覆盖原站已有信息，每步回查确认并受 WAL 保护。',
+    message: '仅补充邮件中新增的勾选状态（含费减 85%/70%、提前公开、实审、延迟审查）及缺失申请人/发明人，不会覆盖原站已有信息，4 路并发写入、每步回查确认并受 WAL 保护。',
     confirmLabel: '确认回填',
   })
   if (!confirmed) return
+  const runPresetId = selectedBusinessPresetId.value
   businessError.value = ''
   businessSyncing.value = true
-  businessProgress.value = { done: 0, total: targets.length, stage: '智能回填 EASY', detail: `共 ${targets.length} 件待补充` }
+  businessProgress.value = {
+    done: 0,
+    total: targets.length,
+    stage: `智能回填 EASY（${FILING_WRITE_CONCURRENCY} 路并发）`,
+    detail: `共 ${targets.length} 件待补充`,
+  }
   let okCount = 0
   let failCount = 0
+  let skipCount = 0
+  let doneCountLocal = 0
+  let abortReason = ''
+  const writePool = new PermitPool(FILING_WRITE_CONCURRENCY)
+  const caseLocks = new Map<string, Promise<void>>()
+  const latestSnapshots = new Map<string, GeelyEasyCaseSnapshot>()
+  const flusher = createThrottledFlush(() => {
+    filingRows.value = [...filingRows.value]
+  }, 150)
+  const checkpoint = createNonBlockingCheckpoint(runPresetId, 1)
+
+  const runWithCaseLock = async (caseKey: string, task: () => Promise<void>): Promise<void> => {
+    const prev = caseLocks.get(caseKey) ?? Promise.resolve()
+    const current = prev.then(task, task)
+    const settled = current.catch(() => undefined)
+    caseLocks.set(caseKey, settled)
+    await current
+  }
+
   try {
-    for (const row of targets) {
-      if (!row.easy || !row.diff) continue
-      businessProgress.value = { ...businessProgress.value, detail: `正在回填：${row.mail.caseNumber}` }
-      const payload = buildGeelyFilingSyncPayload(row.mail, row.easy, row.diff)
-      const res = await executeGeelyFilingSync(payload)
-      if (res.receipt) row.receipt = res.receipt
-      if (res.ok) {
-        okCount += 1
-        row.selected = false
-      } else {
-        failCount += 1
-        row.error = res.error
-      }
-      businessProgress.value = { ...businessProgress.value, done: businessProgress.value.done + 1 }
-      filingRows.value = [...filingRows.value]
+    await Promise.all(
+      targets.map(row =>
+        writePool.run(() =>
+          runWithCaseLock(row.easy?.caseId || row.mail.caseNumber, async () => {
+            if (!row.easy || !row.diff) return
+            if (abortReason) {
+              skipCount += 1
+              doneCountLocal += 1
+              businessProgress.value = {
+                ...businessProgress.value,
+                done: doneCountLocal,
+                detail: `已跳过：${row.mail.caseNumber}（${abortReason}）`,
+              }
+              return
+            }
+
+            const cachedSnapshot = latestSnapshots.get(row.easy.caseId)
+            if (cachedSnapshot) {
+              row.easy = cachedSnapshot
+              row.diff = computeGeelyFilingDiff(row.mail, cachedSnapshot)
+              if (!row.diff.hasActionableChanges) {
+                row.selected = false
+                row.error = ''
+                row.receipt = {
+                  caseNumber: row.mail.caseNumber,
+                  caseId: cachedSnapshot.caseId,
+                  caseVolume: cachedSnapshot.caseVolume,
+                  status: 'no_changes',
+                  steps: [{ name: '同案协同', ok: true, detail: '同案前序写入已同步完成' }],
+                  finishedAt: new Date().toISOString(),
+                }
+                okCount += 1
+                doneCountLocal += 1
+                flusher.schedule()
+                checkpoint.tick()
+                businessProgress.value = {
+                  ...businessProgress.value,
+                  done: doneCountLocal,
+                  detail: `已完成 ${doneCountLocal}/${targets.length}（成功 ${okCount} · 失败/待核验 ${failCount}）· 最近：${row.mail.caseNumber}`,
+                }
+                return
+              }
+            }
+
+            try {
+              const payload = buildGeelyFilingSyncPayload(row.mail, row.easy, row.diff)
+              const res = await executeGeelyFilingSync(payload)
+              if (res.receipt) row.receipt = res.receipt
+              if (res.ok) {
+                okCount += 1
+                row.selected = false
+                row.error = ''
+                try {
+                  const live = await inspectGeelyFilingCase(row.mail.caseNumber)
+                  if (live.ok) {
+                    latestSnapshots.set(live.snapshot.caseId, live.snapshot)
+                    row.easy = live.snapshot
+                    row.diff = computeGeelyFilingDiff(row.mail, live.snapshot)
+                  }
+                } catch {
+                  // best-effort live refresh after verified write
+                }
+              } else {
+                failCount += 1
+                row.error = res.error || '回填未完成'
+                if (/登录态已失效|写开关已关闭/.test(row.error) && !abortReason) {
+                  abortReason = row.error
+                }
+                if (res.receipt?.writeStarted) {
+                  try {
+                    const live = await inspectGeelyFilingCase(row.mail.caseNumber)
+                    if (live.ok) {
+                      latestSnapshots.set(live.snapshot.caseId, live.snapshot)
+                      row.easy = live.snapshot
+                      row.diff = computeGeelyFilingDiff(row.mail, live.snapshot)
+                    }
+                  } catch {
+                    // keep original error
+                  }
+                }
+              }
+            } catch (err) {
+              failCount += 1
+              row.error = err instanceof Error ? err.message : String(err)
+            }
+
+            doneCountLocal += 1
+            flusher.schedule()
+            checkpoint.tick()
+            businessProgress.value = {
+              ...businessProgress.value,
+              done: doneCountLocal,
+              detail: `已完成 ${doneCountLocal}/${targets.length}（成功 ${okCount} · 失败/待核验 ${failCount}）· 最近：${row.mail.caseNumber}`,
+            }
+          })
+        )
+      )
+    )
+    flusher.flushNow()
+    await checkpoint.flush()
+    if (abortReason) {
+      businessError.value = `${abortReason}（已提前中止后续回填，已跳过 ${skipCount} 件，已完成进度已保存）`
     }
-    businessStatus.value = `智能回填结束：成功 ${okCount} 件，失败/待核验 ${failCount} 件。`
-    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+    businessStatus.value = skipCount > 0
+      ? `智能回填结束：成功 ${okCount} 件，失败/待核验 ${failCount} 件，跳过 ${skipCount} 件。`
+      : `智能回填结束：成功 ${okCount} 件，失败/待核验 ${failCount} 件。`
+    await persistBusinessDeskSnapshot(runPresetId)
   } finally {
     businessSyncing.value = false
   }
@@ -608,7 +1178,10 @@ function filingKeyFlagsText(row: FilingUiRow): string {
   const pub = row.mail.aheadPub ? '提前公开' : '常规公开'
   const exam = row.mail.essenceExam ? '实审' : '否'
   const fee = row.mail.feeReduce.percent ? `费减${row.mail.feeReduce.percent}%` : '不减缓'
-  return `${pub} · ${exam} · ${fee}`
+  const delay = row.mail.examineDelay ?? parseGeelyExamineDelay(row.mail.delayRaw, row.mail.patentType, row.mail.reviewStrategy)
+  return delay.enabled
+    ? `${pub} · ${exam} · ${fee} · ${delay.displayText}`
+    : `${pub} · ${exam} · ${fee}`
 }
 
 function filingPartiesText(row: FilingUiRow): string {
@@ -811,26 +1384,38 @@ function openFilingExportSettings(): void {
   openColumnExportModal(buildFilingExportConfig())
 }
 
-async function inspectAllGrantRows(): Promise<void> {
+async function inspectAllGrantRows(onlyFailed = false): Promise<void> {
   if (businessInspecting.value || !grantRows.value.length) return
+  const targets = onlyFailed ? grantRows.value.filter(r => Boolean(r.error) || !r.easy) : grantRows.value
+  if (!targets.length) return
+  const runPresetId = selectedBusinessPresetId.value
   businessError.value = ''
   businessInspecting.value = true
-  businessProgress.value = { done: 0, total: grantRows.value.length, stage: '拉取 EASY 办登事项', detail: '6 路并发查询处理事项...' }
+  businessProgress.value = { done: 0, total: targets.length, stage: onlyFailed ? '重查失败办登案件' : '拉取 EASY 办登事项', detail: '6 路并发查询处理事项...' }
+  const state: SharedInspectState<GeelyInspectGrantCaseReply> = {
+    authAborted: false,
+    authAbortMsg: '',
+    caseCache: new Map(),
+  }
+  const flusher = createThrottledFlush(() => {
+    grantRows.value = [...grantRows.value]
+  }, 150)
+  const checkpoint = createNonBlockingCheckpoint(runPresetId, 10)
   try {
     const pool = new PermitPool(CONCURRENCY)
-    let hitCount = 0
     await Promise.all(
-      grantRows.value.map(row =>
+      targets.map(row =>
         pool.run(async () => {
-          const res = await inspectGeelyGrantCase(row.mail.caseNumber)
+          const res = await inspectSingleGrantCaseWithRetry(row.mail.caseNumber, state)
           if (!res.ok) {
             row.easy = null
-            row.error = res.error
+            row.error = res.error || '查案未返回有效结果'
           } else {
             row.error = ''
             row.easy = res.snapshot
-            hitCount += 1
           }
+          flusher.schedule()
+          checkpoint.tick()
           businessProgress.value = {
             ...businessProgress.value,
             done: businessProgress.value.done + 1,
@@ -839,13 +1424,28 @@ async function inspectAllGrantRows(): Promise<void> {
         })
       )
     )
-    grantRows.value = [...grantRows.value]
-    businessStatus.value = `已拉取 EASY 办登事项：命中 ${hitCount}/${grantRows.value.length} 件，可直接导出 Excel。`
-    await persistBusinessDeskSnapshot(selectedBusinessPresetId.value)
+    flusher.flushNow()
+    await checkpoint.flush()
+    const totalHits = grantRows.value.filter(r => Boolean(r.easy) && !r.error).length
+    const totalErr = grantRows.value.length - totalHits
+    if (state.authAborted) {
+      businessError.value = `${state.authAbortMsg}（已保存已完成进度，重新登录后可点击「重查失败项」继续）`
+    }
+    businessStatus.value = totalErr > 0
+      ? `已拉取 EASY 办登事项：命中 ${totalHits}/${grantRows.value.length} 件，失败 ${totalErr} 件（可点击「重查失败项」）。`
+      : `已拉取 EASY 办登事项：命中 ${totalHits}/${grantRows.value.length} 件，可直接导出 Excel。`
+    await persistBusinessDeskSnapshot(runPresetId)
   } finally {
     businessInspecting.value = false
   }
 }
+
+const filingFailedCount = computed(
+  () => filingRows.value.filter(r => Boolean(r.error) || !r.easy).length
+)
+const grantFailedCount = computed(
+  () => grantRows.value.filter(r => Boolean(r.error) || !r.easy).length
+)
 
 function buildGrantExportConfig() {
   const rows = buildGeelyGrantExportRows(selectedGrantRows.value)
@@ -1510,7 +2110,13 @@ watch(currentAccount, next => {
   } else if (next && items.value.length > 0) {
     void syncWalReceipts()
   }
-  if (next && activeBusinessMode.value !== 'proposal-create') {
+  if (
+    next &&
+    activeBusinessMode.value !== 'proposal-create' &&
+    !businessScanning.value &&
+    !businessInspecting.value &&
+    !businessSyncing.value
+  ) {
     void restoreBusinessDeskSnapshot(selectedBusinessPresetId.value)
   }
   if (next && showHistoryPanel.value) {
@@ -3010,9 +3616,18 @@ function stopBatchCreate(): void {
               type="button"
               class="ghost geely-btn"
               :disabled="businessInspecting || businessSyncing || filingRows.length === 0"
-              @click="inspectAllFilingRows"
+              @click="inspectAllFilingRows()"
             >
               {{ businessInspecting ? '正在查案比对…' : `查案并比对原站差异 (${filingRows.length})` }}
+            </button>
+            <button
+              v-if="filingFailedCount > 0"
+              type="button"
+              class="ghost geely-btn"
+              :disabled="businessInspecting || businessSyncing"
+              @click="inspectAllFilingRows(true)"
+            >
+              重查失败项 ({{ filingFailedCount }})
             </button>
             <button
               type="button"
@@ -3071,9 +3686,14 @@ function stopBatchCreate(): void {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in pagedFilingRows" :key="row.mail.caseNumber + row.mail.subject">
+              <tr v-for="(row, idx) in pagedFilingRows" :key="row.uid || (row.mail.caseNumber + ':' + row.mail.subject + ':' + idx)">
                 <td>
-                  <input v-model="row.selected" type="checkbox" :disabled="!row.diff?.hasActionableChanges || businessSyncing">
+                  <input
+                    v-model="row.selected"
+                    type="checkbox"
+                    :disabled="!row.diff?.hasActionableChanges || businessSyncing"
+                    v-hint="!row.diff ? '请先查案比对原站差异' : !row.diff.hasActionableChanges ? '当前与原站已一致，无需回填' : ''"
+                  >
                 </td>
                 <td class="col-no-clip" v-hint.clip="row.mail.caseNumber"><strong>{{ row.mail.caseNumber }}</strong></td>
                 <td class="geely-muted col-no-clip" v-hint.clip="row.easy?.caseVolume || '未查案'">{{ row.easy?.caseVolume || '未查案' }}</td>
@@ -3119,9 +3739,18 @@ function stopBatchCreate(): void {
               type="button"
               class="solid geely-btn"
               :disabled="businessInspecting || grantRows.length === 0"
-              @click="inspectAllGrantRows"
+              @click="inspectAllGrantRows()"
             >
               {{ businessInspecting ? '正在拉取办登事项…' : `拉取 EASY 办登事项 (${grantRows.length})` }}
+            </button>
+            <button
+              v-if="grantFailedCount > 0"
+              type="button"
+              class="ghost geely-btn"
+              :disabled="businessInspecting"
+              @click="inspectAllGrantRows(true)"
+            >
+              重查失败项 ({{ grantFailedCount }})
             </button>
           </div>
           <div class="geely-actions">
@@ -3173,7 +3802,7 @@ function stopBatchCreate(): void {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="entry in pagedGrantRows" :key="entry.row.mail.caseNumber + entry.row.mail.subject + entry.index">
+              <tr v-for="entry in pagedGrantRows" :key="entry.row.uid || (entry.row.mail.caseNumber + ':' + entry.row.mail.subject + ':' + entry.index)">
                 <td>
                   <input type="checkbox" :checked="grantSelectedIndices.has(entry.index)" @change="toggleGrantRow(entry.index)">
                 </td>
