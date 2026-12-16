@@ -15,12 +15,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
 import sys
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -115,8 +116,8 @@ X_GROUPS: dict[str, list[str]] = {
 
 def load_env_file(path: str | None) -> dict[str, str]:
     env: dict[str, str] = {}
-    if path and os.path.isfile(path):
-        with open(path, "r", encoding="utf-8") as fh:
+    if path and Path(path).is_file():
+        with Path(path).open(encoding="utf-8") as fh:
             for raw in fh:
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -214,14 +215,14 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
         LEFT JOIN i_case_status cs ON cs.case_status_id=cc.case_status_id
         WHERE cc.customer_id IN ({ph}) AND p.ctrl_proc_id IN (SELECT ctrl_proc_id FROM i_ctrl_proc WHERE ctrl_proc_code='AP')
           AND CONVERT(char(7),p.finish_date,120)={placeholder} {CN} {DONE} {EXCL} GROUP BY at.apply_type_zh_cn""",
-        ids + [ym],
+        [*ids, ym],
     )
     z["OA"] = g(
         f"""SELECT at.apply_type_zh_cn, COUNT(DISTINCT p.case_id) FROM p_proc_info p
         JOIN p_case_info cc ON cc.case_id=p.case_id JOIN i_apply_type at ON at.apply_type_id=cc.apply_type_id
         WHERE cc.customer_id IN ({ph}) AND p.ctrl_proc_id IN (SELECT ctrl_proc_id FROM i_ctrl_proc WHERE ctrl_proc_zh_cn='处理审查意见')
           AND CONVERT(char(7),p.finish_date,120)={placeholder} {CN} GROUP BY at.apply_type_zh_cn""",
-        ids + [ym],
+        [*ids, ym],
     )
     if cert_mode == "cert":
         z["授权"] = g(
@@ -232,7 +233,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
               AND CONVERT(char(7),p.finish_date,120)={placeholder} {CN} {yangc}
               AND (bt.business_type_zh_cn IS NULL OR bt.business_type_zh_cn='普通新申请')
             GROUP BY at.apply_type_zh_cn""",
-            ids + [ym],
+            [*ids, ym],
         )
     else:
         z["授权"] = g(
@@ -240,14 +241,14 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             JOIN p_case_info cc ON cc.case_id=o.case_id JOIN i_apply_type at ON at.apply_type_id=cc.apply_type_id
             WHERE cc.customer_id IN ({ph}) AND o.TongZhiShuMC='办理登记手续通知书'
               AND CONVERT(char(7),o.FaWenRQ,120)={placeholder} {CN} {yangc} GROUP BY at.apply_type_zh_cn""",
-            ids + [ym],
+            [*ids, ym],
         )
     z["驳回"] = g(
         f"""SELECT at.apply_type_zh_cn, COUNT(DISTINCT o.case_id) FROM p_oa_info o
         JOIN p_case_info cc ON cc.case_id=o.case_id JOIN i_apply_type at ON at.apply_type_id=cc.apply_type_id
         WHERE cc.customer_id IN ({ph}) AND o.TongZhiShuMC LIKE '%驳回决定%'
           AND CONVERT(char(7),o.FaWenRQ,120)={placeholder} {CN} GROUP BY at.apply_type_zh_cn""",
-        ids + [ym],
+        [*ids, ym],
     )
     for idx, sub in enumerate(SUBS):
         cur.execute(
@@ -255,7 +256,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             JOIN p_case_info cc ON cc.case_id=o.case_id JOIN i_apply_type at ON at.apply_type_id=cc.apply_type_id
             WHERE cc.customer_id IN ({ph}) AND o.TongZhiShuMC LIKE '复审请求受理通知书'
               AND CONVERT(char(7),o.FaWenRQ,120)={placeholder} {CN} AND at.apply_type_zh_cn={placeholder}""",
-            tuple(ids + [ym, sub]),
+            (*ids, ym, sub),
         )
         z["复审"][idx] = int(cur.fetchone()[0] or 0)
 
@@ -266,7 +267,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             LEFT JOIN i_business_type bt ON bt.business_type_id=cc.business_type_id
             WHERE cc.customer_id IN ({ph}) AND bt.business_type_zh_cn={placeholder}
               AND CONVERT(char(7),cc.app_date,120)={placeholder} GROUP BY at.apply_type_zh_cn""",
-            ids + [btname, ym],
+            [*ids, btname, ym],
         )
 
     for key, cond in (
@@ -280,7 +281,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             LEFT JOIN i_case_status cs ON cs.case_status_id=cc.case_status_id
             WHERE cc.customer_id IN ({ph}) AND p.ctrl_proc_id IN (SELECT ctrl_proc_id FROM i_ctrl_proc WHERE ctrl_proc_code='AP')
               AND CONVERT(char(7),p.create_time,120)={placeholder} {cond} {EXCL} GROUP BY at.apply_type_zh_cn""",
-            ids + [ym],
+            [*ids, ym],
         )
         cur.execute(
             f"""SELECT COUNT(DISTINCT p.case_id) FROM p_proc_info p
@@ -288,7 +289,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             LEFT JOIN i_case_status cs ON cs.case_status_id=cc.case_status_id
             WHERE cc.customer_id IN ({ph}) AND p.ctrl_proc_id IN (SELECT ctrl_proc_id FROM i_ctrl_proc WHERE ctrl_proc_code='AP')
               AND CONVERT(char(7),p.create_time,120)={placeholder} {cond} {EXCL}""",
-            tuple(ids + [ym]),
+            (*ids, ym),
         )
         z[key + "全"] = int(cur.fetchone()[0] or 0)
 
@@ -300,7 +301,7 @@ def extract_metrics(cur: Any, ids: list[str], ym: str, placeholder: str, cert_mo
             JOIN p_case_info cc ON cc.case_id=p.case_id JOIN i_apply_type at ON at.apply_type_id=cc.apply_type_id
             WHERE cc.customer_id IN ({ph}) {conds} AND CONVERT(char(7),p.back_date,120)={placeholder}
               AND p.back_date IS NOT NULL AND {base} IS NOT NULL""",
-            tuple(ids + [ym]),
+            (*ids, ym),
         )
         vals: dict[str, list[int]] = {}
         for sub, dd in cur.fetchall():
@@ -353,7 +354,7 @@ def build_monthly_payload(cfg: dict[str, str], ym: str) -> dict[str, Any]:
     return {
         "version": 1,
         "month": ym,
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "generatedAt": datetime.now(UTC).isoformat(),
         "source": f"{cfg['server']}:{cfg['port']} ({driver})",
         "customers": customers,
     }
@@ -372,10 +373,10 @@ def make_handler(cfg: dict[str, str]):
             self.end_headers()
             self.wfile.write(body)
 
-        def do_OPTIONS(self) -> None:  # noqa: N802
+        def do_OPTIONS(self) -> None:
             self._send_json(200, {"ok": True})
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/health":
                 try:
@@ -398,7 +399,7 @@ def make_handler(cfg: dict[str, str]):
 
             self._send_json(404, {"ok": False, "error": "Not found"})
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             sys.stderr.write(f"[monthly-report] {self.address_string()} - {format % args}\n")
 
     return MonthlyReportHandler
@@ -418,7 +419,7 @@ def main() -> int:
         payload = build_monthly_payload(cfg, args.month)
         raw = json.dumps(payload, ensure_ascii=False, indent=2)
         if args.out:
-            with open(args.out, "w", encoding="utf-8") as fh:
+            with Path(args.out).open("w", encoding="utf-8") as fh:
                 fh.write(raw)
             print(f"Exported {len(payload['customers'])} customers for {args.month} -> {args.out}")
         else:

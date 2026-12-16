@@ -32,6 +32,9 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 "tmp-db-probe.py" = ["S608"]
 # pull-sme-customers.py 是授权本地快照工具：SQL 常量来自本脚本、参数由环境变量提供。
 "patmail-extension/scripts/data/pull-sme-customers.py" = ["S608"]
+# monthly-report-server.py 是授权本地月报统计服务：SQL 片段全部来自模块常量，动态部分仅按驱动切换
+# 占位符（?/%s）或拼入固定条件常量，所有外部值一律经占位符参数绑定，不做字符串拼接。
+"patmail-extension/scripts/data/monthly-report-server.py" = ["S608"]
 # 测试文件允许断言式 exception 抑制、硬编码路径等测试惯用法。
 "patmail-extension/tests/*" = ["S101", "S603", "S607"]
 "tests/*" = ["S101", "S603", "S607"]

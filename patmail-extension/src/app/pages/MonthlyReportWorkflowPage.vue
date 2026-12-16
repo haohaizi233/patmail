@@ -5,7 +5,7 @@ import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
 import { downloadXlsxRows } from '../../customer/xlsx-table'
 import { createRecoveryClient } from '../../recovery/client'
-import { checkDualEasySystems, openDualEasyLogin } from '../services/full-page-bridge'
+import { checkDualEasySystems, createWorkflowBridge, openDualEasyLogin } from '../services/full-page-bridge'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import type { DualSystemStatusSnapshot } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
@@ -495,6 +495,7 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
       month: targetMonth.value.trim(),
       modes,
       signal: controller.signal,
+      bridgeFactory: mode => createWorkflowBridge('monthly-report', mode),
       ...(onlyTaskKeys?.length ? { onlyTaskKeys, existingDatasetsByTask: lastTaskDatasets.value } : {}),
       onStreamUpdate: u => applyStreamUpdate(u, false),
     })
