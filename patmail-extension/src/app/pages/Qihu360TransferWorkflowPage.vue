@@ -537,6 +537,8 @@ async function startFetch(): Promise<void> {
 
   running.value = true
   rawFiles.value = []
+  restoredPlanOverride.value = null
+  markedCompletedIds.value = new Set()
   ipmsMatches.value = new Map()
   selectedTaskKeys.value = new Set()
   parsedMap.value = new Map()
@@ -547,6 +549,7 @@ async function startFetch(): Promise<void> {
   totalPages.value = 1
   completedPages.value = 0
   statusMessage.value = '正在查询第 1 页以探测总页数...'
+  let fetchSucceeded = false
 
   const resolvedFields: Record<string, string> = {
     customer_name_vague: customerName.value.trim(),
@@ -593,6 +596,7 @@ async function startFetch(): Promise<void> {
     appendStreamFiles(firstData.items, token)
 
     if (firstData.total === 0 || totalPages.value <= 1) {
+      fetchSucceeded = true
       statusMessage.value = `检索完成（${selectedStatusLabel.value}）：共 ${rawFiles.value.length} 条 CPC 官文，4 分支计划 ${plan.value.tasks.length} 条，缺客户文号 ${plan.value.missingManagerNoRows.length} 条。`
       return
     }
@@ -643,6 +647,7 @@ async function startFetch(): Promise<void> {
       throw new Error(`部分页面拉取失败（第 ${missed.slice(0, 5).join('、')} 页${missed.length > 5 ? '等' : ''}）。`)
     }
 
+    fetchSucceeded = true
     statusMessage.value = `检索完成（${selectedStatusLabel.value}）：共 ${rawFiles.value.length} 条 CPC 官文，4 分支计划 ${plan.value.tasks.length} 条，缺客户文号 ${plan.value.missingManagerNoRows.length} 条。`
   } catch (err) {
     if (controller.signal.aborted) {
@@ -656,6 +661,8 @@ async function startFetch(): Promise<void> {
       activeController = null
       if (plan.value.tasks.length > 0) {
         void persistDeskSnapshot()
+      } else if (fetchSucceeded) {
+        void recovery.forget('workflow-desk', qihu360DeskScope(currentAccount.value)).catch(() => undefined)
       }
     }
   }
@@ -1028,9 +1035,18 @@ async function markDoneAsCompleted(): Promise<void> {
   try {
     const res = await batchMarkEasyFilesCompleted('qihu360-transfer', ids)
     if (res.ok) {
+      const idSet = new Set(ids)
       const next = new Set(markedCompletedIds.value)
       for (const id of ids) next.add(id)
       markedCompletedIds.value = next
+      rawFiles.value = rawFiles.value.map(r => (idSet.has(r.fileId) ? { ...r, fileStatus: '已完成' } : r))
+      if (restoredPlanOverride.value) {
+        restoredPlanOverride.value = {
+          ...restoredPlanOverride.value,
+          tasks: restoredPlanOverride.value.tasks.map(t => (idSet.has(t.fileId) ? { ...t, fileStatus: '已完成' } : t)),
+        }
+      }
+      await persistDeskSnapshot()
       statusMessage.value = `已在 EASY 批量标为「已完成」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已完成 ${res.skippedCount} 条）` : ''}。`
     } else {
       errorMessage.value = res.error

@@ -503,6 +503,7 @@ async function startSearch(): Promise<void> {
 
   running.value = true
   rawFiles.value = []
+  markedCompletedIds.value = new Set()
   seenFileIds.clear()
   totalPages.value = 1
   completedPages.value = 0
@@ -842,9 +843,12 @@ async function markUploadedAsCompleted(): Promise<void> {
   try {
     const res = await batchMarkEasyFilesCompleted('tcl-ipms-transfer', ids)
     if (res.ok) {
+      const idSet = new Set(ids)
       const next = new Set(markedCompletedIds.value)
       for (const id of ids) next.add(id)
       markedCompletedIds.value = next
+      rawFiles.value = rawFiles.value.map(r => (idSet.has(r.fileId) ? { ...r, fileStatus: '已完成' } : r))
+      await persistDeskSnapshot()
       statusMessage.value = `已在 EASY 批量标为「已完成」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已完成 ${res.skippedCount} 条）` : ''}。`
     } else {
       errorMessage.value = res.error

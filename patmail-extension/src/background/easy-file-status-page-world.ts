@@ -55,10 +55,126 @@ export type EasyBatchFileStatusPageWorldResult =
   | { ok: true; verifiedByReadback?: boolean }
   | { ok: false; error: string; writeStarted: boolean }
 
+export type EasyCheckFileStatusPageWorldResult =
+  | {
+      ok: true
+      matchedIds: string[]
+      unmatchedIds: string[]
+      statusById: Record<string, string>
+    }
+  | {
+      ok: false
+      error: string
+      matchedIds: string[]
+      unmatchedIds: string[]
+      statusById: Record<string, string>
+    }
+
+/**
+ * Injected into the connected EASY tab MAIN world (read-only):
+ * Queries GetFileReceiveInfo for each file_id with bounded concurrency to verify live file_status_id.
+ * Must stay completely self-contained (zero outer references).
+ */
+export async function runEasyCheckFileStatusPageWorld(
+  fileIds: string[],
+  expectedStatusCode: EasyFileStatusCode
+): Promise<EasyCheckFileStatusPageWorldResult> {
+  const TIMEOUT_MS = 20_000
+  const CONCURRENCY = 6
+  const wanted = expectedStatusCode.toUpperCase()
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asText = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+  const postForm = async (params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, TIMEOUT_MS)
+    try {
+      const resp = await fetch('/AjaxServers/CaseInfo.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) {
+        throw Object.assign(new Error(`HTTP ${resp.status}`), { httpStatus: resp.status })
+      }
+      const text = await resp.text()
+      try {
+        return asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { loginExpired: true })
+      }
+    } catch (err) {
+      if (timedOut) throw new Error('请求超时')
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const matchedIds: string[] = []
+  const unmatchedIds: string[] = []
+  const statusById: Record<string, string> = {}
+  let loginExpiredError: string | null = null
+  let cursor = 0
+
+  const worker = async (): Promise<void> => {
+    while (!loginExpiredError) {
+      const index = cursor
+      cursor += 1
+      if (index >= fileIds.length) return
+      const id = fileIds[index]
+      try {
+        const res = await postForm({
+          Call: 'GetFileReceiveInfo',
+          file_id: id,
+          log_pagename: 'FileReceiveInfo.aspx',
+        })
+        const ci = asRec(res.ClientInfo)
+        if (ci.IsLogin === false) {
+          loginExpiredError = 'EASY 登录态已失效，请重新登录后重试。'
+          return
+        }
+        const list = Array.isArray(res.FileReceiveInfo) ? res.FileReceiveInfo : []
+        const info = asRec(list[0])
+        const actual = asText(info.file_status_id).toUpperCase()
+        statusById[id] = actual || '(空)'
+        if (actual === wanted) matchedIds.push(id)
+        else unmatchedIds.push(id)
+      } catch (err) {
+        if (err && typeof err === 'object' && 'loginExpired' in err) {
+          loginExpiredError = err instanceof Error ? err.message : 'EASY 登录态已失效，请重新登录后重试。'
+          return
+        }
+        statusById[id] = '(查询失败)'
+        unmatchedIds.push(id)
+      }
+    }
+  }
+
+  const poolSize = Math.min(CONCURRENCY, Math.max(1, fileIds.length))
+  await Promise.all(Array.from({ length: poolSize }, () => worker()))
+
+  if (loginExpiredError) {
+    return { ok: false, error: loginExpiredError, matchedIds: [], unmatchedIds: fileIds, statusById: {} }
+  }
+  return { ok: true, matchedIds, unmatchedIds, statusById }
+}
+
 /**
  * Injected into the connected EASY tab MAIN world:
  * Batch updates file status via CaseInfo.ashx?Call=SaveFileReceiveInfo (isbatch=true),
- * with bounded busy retry and GetFileReceiveInfo sample readback on ambiguous responses.
+ * always verifies live status via GetFileReceiveInfo readback, and falls back to
+ * single-item SaveFileReceiveInfo (without isbatch) when batch update silently no-ops.
  * Must stay completely self-contained (zero outer references).
  */
 export async function runEasyBatchFileStatusPageWorld(
@@ -109,26 +225,58 @@ export async function runEasyBatchFileStatusPageWorld(
     }
   }
 
-  const verifySamples = async (): Promise<boolean> => {
-    if (!fileIds.length) return false
-    const idxs = new Set<number>([0, Math.floor((fileIds.length - 1) / 2), fileIds.length - 1])
-    const samples = [...idxs].map(i => fileIds[i]).filter(Boolean)
+  const pickReadbackTargets = (ids: string[]): string[] => {
+    if (ids.length <= 10) return ids.filter(Boolean)
+    const idxs = new Set<number>([0, Math.floor((ids.length - 1) / 2), ids.length - 1])
+    for (let i = 1; i < 9; i += 1) {
+      idxs.add(Math.floor((i * (ids.length - 1)) / 9))
+    }
+    return [...idxs].sort((a, b) => a - b).map(i => ids[i]).filter(Boolean)
+  }
+
+  const readbackCheck = async (ids: string[]): Promise<{
+    allMatched: boolean
+    unmatchedIds: string[]
+    statusById: Record<string, string>
+    rowById: Record<string, Record<string, unknown>>
+  }> => {
+    const targets = pickReadbackTargets(ids)
     const wanted = statusCode.toUpperCase()
-    for (const id of samples) {
+    const unmatchedIds: string[] = []
+    const statusById: Record<string, string> = {}
+    const rowById: Record<string, Record<string, unknown>> = {}
+    if (!targets.length) {
+      return { allMatched: false, unmatchedIds: [], statusById, rowById }
+    }
+    for (const id of targets) {
       try {
         const res = await postForm({
           Call: 'GetFileReceiveInfo',
           file_id: id,
-          log_pagename: 'FileSearch.aspx',
+          log_pagename: 'FileReceiveInfo.aspx',
         })
         const list = Array.isArray(res.FileReceiveInfo) ? res.FileReceiveInfo : []
         const info = asRec(list[0])
-        if (asText(info.file_status_id).toUpperCase() !== wanted) return false
+        rowById[id] = info
+        const actual = asText(info.file_status_id).toUpperCase()
+        statusById[id] = actual || '(空)'
+        if (actual !== wanted) unmatchedIds.push(id)
       } catch {
-        return false
+        statusById[id] = '(查询失败)'
+        unmatchedIds.push(id)
       }
     }
-    return samples.length > 0
+    return {
+      allMatched: unmatchedIds.length === 0,
+      unmatchedIds,
+      statusById,
+      rowById,
+    }
+  }
+
+  const formatStatuses = (statusById: Record<string, string>, ids: string[]): string => {
+    const uniq = [...new Set(ids.map(id => statusById[id] || '(空)'))]
+    return uniq.join('、') || '(空)'
   }
 
   let lastMsg = '服务端未返回明确成功回执'
@@ -149,17 +297,59 @@ export async function runEasyBatchFileStatusPageWorld(
         remark,
         fileids: '',
         isbatch: 'true',
-        log_pagename: 'FileSearch.aspx',
+        log_pagename: 'FileReceiveInfo.aspx',
       })
       const ci = asRec(saveRes.ClientInfo)
       if (ci.IsLogin === false) {
         return { ok: false, error: 'EASY 登录态已失效，请重新登录后重试。', writeStarted: false }
       }
       if (ci.Result === true && ci.Status !== false) {
-        return { ok: true }
+        const check = await readbackCheck(fileIds)
+        if (check.allMatched) {
+          return { ok: true, verifiedByReadback: true }
+        }
+        if (check.unmatchedIds.length <= 10) {
+          for (const id of check.unmatchedIds) {
+            const row = check.rowById[id] || {}
+            const singleRes = await postForm({
+              Call: 'SaveFileReceiveInfo',
+              file_id: id,
+              file_status_id: statusCode,
+              file_status: statusLabel,
+              sales_date: asText(row.sales_date),
+              forward_date: asText(row.forward_date),
+              cus_receive_date: asText(row.cus_receive_date),
+              cus_receipt_date: asText(row.cus_receipt_date),
+              receive_name: asText(row.receive_name),
+              remark: remark || asText(row.remark),
+              fileids: asText(row.fileids),
+              log_pagename: 'FileReceiveInfo.aspx',
+            })
+            const sci = asRec(singleRes.ClientInfo)
+            if (sci.IsLogin === false) {
+              return { ok: false, error: 'EASY 登录态已失效，请重新登录后重试。', writeStarted: false }
+            }
+          }
+          const recheck = await readbackCheck(check.unmatchedIds)
+          if (recheck.allMatched) {
+            return { ok: true, verifiedByReadback: true }
+          }
+          const actualStatuses = formatStatuses(recheck.statusById, recheck.unmatchedIds)
+          return {
+            ok: false,
+            error: `EASY 返回保存成功，但回查状态未变更为「${statusLabel}」（当前：${actualStatuses}），已阻止写入完成标记。`,
+            writeStarted: true,
+          }
+        }
+        const actualStatuses = formatStatuses(check.statusById, check.unmatchedIds)
+        return {
+          ok: false,
+          error: `EASY 返回保存成功，但回查状态未变更为「${statusLabel}」（当前：${actualStatuses}），已阻止写入完成标记。`,
+          writeStarted: true,
+        }
       }
       lastMsg = asText(ci.Message) || lastMsg
-      if (await verifySamples()) {
+      if ((await readbackCheck(fileIds)).allMatched) {
         return { ok: true, verifiedByReadback: true }
       }
       if (isBusyText(lastMsg) && attempt < 3) {
@@ -169,7 +359,7 @@ export async function runEasyBatchFileStatusPageWorld(
       break
     } catch (err) {
       lastMsg = err instanceof Error ? err.message : String(err)
-      if (await verifySamples()) {
+      if ((await readbackCheck(fileIds)).allMatched) {
         return { ok: true, verifiedByReadback: true }
       }
       if (err && typeof err === 'object' && 'nonRetryable' in err) {
@@ -268,6 +458,36 @@ export function createEasyFileStatusHandler(host: EasyFileStatusHost) {
       chunks.push(fileIds.slice(i, i + BATCH_SIZE))
     }
 
+    const checkLiveStatus = async (targetIds: string[]): Promise<EasyCheckFileStatusPageWorldResult> => {
+      const injected = await host.executeScript({
+        target: { tabId: easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runEasyCheckFileStatusPageWorld,
+        args: [targetIds, statusCode],
+      })
+      return (injected[0]?.result as EasyCheckFileStatusPageWorldResult | undefined) ?? {
+        ok: false,
+        error: 'EASY 页面未返回文件状态核验结果。',
+        matchedIds: [],
+        unmatchedIds: targetIds,
+        statusById: {},
+      }
+    }
+
+    const executeBatchWrite = async (targetIds: string[]): Promise<EasyBatchFileStatusPageWorldResult> => {
+      const injected = await host.executeScript({
+        target: { tabId: easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runEasyBatchFileStatusPageWorld,
+        args: [targetIds, statusCode, statusLabel, remark],
+      })
+      return (injected[0]?.result as EasyBatchFileStatusPageWorldResult | undefined) ?? {
+        ok: false,
+        error: 'EASY 页面未返回批量修改状态回执。',
+        writeStarted: true,
+      }
+    }
+
     let updatedCount = 0
     let skippedCount = 0
 
@@ -289,17 +509,7 @@ export function createEasyFileStatusHandler(host: EasyFileStatusHost) {
           canDispatch,
           async checkpoint => {
             await checkpoint({ phase: 'writing', writeStarted: true, count: chunkIds.length })
-            const injected = await host.executeScript({
-              target: { tabId: easyTabId, frameIds: [0] },
-              world: 'MAIN',
-              func: runEasyBatchFileStatusPageWorld,
-              args: [chunkIds, statusCode, statusLabel, remark],
-            })
-            const reply = (injected[0]?.result as EasyBatchFileStatusPageWorldResult | undefined) ?? {
-              ok: false,
-              error: 'EASY 页面未返回批量修改状态回执。',
-              writeStarted: true,
-            }
+            const reply = await executeBatchWrite(chunkIds)
             if (reply.ok) {
               await checkpoint({ phase: 'completed', writeStarted: true, count: chunkIds.length })
             }
@@ -309,6 +519,13 @@ export function createEasyFileStatusHandler(host: EasyFileStatusHost) {
             initial: { phase: 'init', writeStarted: false, count: chunkIds.length },
             canResume: (v): v is { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; count: number } =>
               isRecord(v) && v.writeStarted === false,
+            verifyPending: async () => {
+              const check = await checkLiveStatus(chunkIds)
+              if (check.ok && check.unmatchedIds.length > 0) {
+                return { phase: 'init', writeStarted: false, count: chunkIds.length }
+              }
+              return undefined
+            },
           }
         )
         if (!res.ok) {
@@ -322,9 +539,76 @@ export function createEasyFileStatusHandler(host: EasyFileStatusHost) {
         updatedCount += chunkIds.length
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        if (/已完成/.test(msg)) {
-          skippedCount += chunkIds.length
-          continue
+        const isWalCompleted = msg.includes('该工作流写入已完成')
+        const isWalPending = msg.includes('上次工作流写入结果未确认')
+        if (isWalCompleted || isWalPending) {
+          const live = await checkLiveStatus(chunkIds)
+          if (!live.ok) {
+            return {
+              ok: false,
+              error: live.error,
+              updatedCount,
+              failedFileIds: chunkIds,
+            }
+          }
+          skippedCount += live.matchedIds.length
+          if (live.unmatchedIds.length === 0) {
+            continue
+          }
+          const unmatchedIds = live.unmatchedIds
+          const reverifyScope = JSON.stringify([
+            'easy-file-status',
+            expectedOrigin,
+            expectedOperator,
+            workflowId,
+            statusCode,
+            unmatchedIds.map(id => id.toLowerCase()).sort().join(','),
+          ])
+          try {
+            const retryRes = await wal.run(
+              reverifyScope,
+              false,
+              'easy-file-status-reverify',
+              canDispatch,
+              async checkpoint => {
+                await checkpoint({ phase: 'writing', writeStarted: true, count: unmatchedIds.length })
+                const reply = await executeBatchWrite(unmatchedIds)
+                if (reply.ok) {
+                  await checkpoint({ phase: 'completed', writeStarted: true, count: unmatchedIds.length })
+                }
+                return reply
+              },
+              {
+                initial: { phase: 'init', writeStarted: false, count: unmatchedIds.length },
+                canResume: (v): v is { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; count: number } =>
+                  isRecord(v) && v.writeStarted === false,
+                verifyPending: async () => {
+                  const recheck = await checkLiveStatus(unmatchedIds)
+                  if (recheck.ok && recheck.unmatchedIds.length > 0) {
+                    return { phase: 'init', writeStarted: false, count: unmatchedIds.length }
+                  }
+                  return undefined
+                },
+              }
+            )
+            if (!retryRes.ok) {
+              return {
+                ok: false,
+                error: retryRes.error || `批量标记为「${statusLabel}」失败。`,
+                updatedCount,
+                failedFileIds: unmatchedIds,
+              }
+            }
+            updatedCount += unmatchedIds.length
+            continue
+          } catch (retryErr) {
+            return {
+              ok: false,
+              error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+              updatedCount,
+              failedFileIds: unmatchedIds,
+            }
+          }
         }
         return {
           ok: false,
