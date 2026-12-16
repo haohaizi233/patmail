@@ -7,6 +7,7 @@ import {
   configure,
 } from '@zip.js/zip.js'
 import {
+  computeInventionGrantRate,
   formatMonthlyMonthLabel,
   isDirectorSummaryFilename,
   normalizeMonthlyCustomerName,
@@ -42,6 +43,14 @@ function colLetterToIndex(col: string): number {
 
 function decodeXmlEntities(text: string): string {
   return text
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m
+    })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -91,7 +100,7 @@ export function resolveWorkbookSheetPaths(workbookXml: string, relsXml: string):
   const sheetRe = /<sheet\b([^>]*?)\/?>/g
   while ((m = sheetRe.exec(workbookXml)) !== null) {
     const attrs = parseXmlAttrs(m[1])
-    const name = attrs.name
+    const name = attrs.name ? decodeXmlEntities(attrs.name) : ''
     const rid = attrs['r:id']
     if (!name || !rid) continue
     const target = relMap.get(rid)
@@ -412,11 +421,20 @@ export async function patchCustomerMonthlyXlsx(
   }
 }
 
+function formatSummaryOutputFilename(filename: string, targetMonthYm?: string): string {
+  const sanitized = sanitizeWeComFilename(filename)
+  if (!targetMonthYm || !/^\d{4}-\d{2}$/.test(targetMonthYm)) return sanitized
+  const monthNum = Number(targetMonthYm.slice(5, 7))
+  if (!Number.isFinite(monthNum) || monthNum < 1 || monthNum > 12) return sanitized
+  return sanitized.replace(/\d+月份/, `${monthNum}月份`)
+}
+
 export async function patchDirectorSummaryXlsx(
   bytes: Uint8Array,
   filename: string,
   director: string,
-  customers: Record<string, MonthlyCustomerMetrics>
+  customers: Record<string, MonthlyCustomerMetrics>,
+  targetMonthYm?: string
 ): Promise<MonthlyPatchedFileResult> {
   const entries = await readZipEntries(bytes)
   const entryMap = new Map(entries.map(e => [e.filename, e]))
@@ -449,6 +467,8 @@ export async function patchDirectorSummaryXlsx(
     const canonical = normalizeMonthlyCustomerName(rawCustomer)
     const m = customers[canonical] ?? customers[rawCustomer]
     if (!m) continue
+    const rateVal = computeInventionGrantRate(m)
+    const roundedRate = rateVal === null ? 0 : Math.round(rateVal * 10000) / 10000
     const pairs: Array<[string, number, string]> = [
       [`B${r}`, m.申请[0] ?? 0, `${canonical}/申请_发明`],
       [`C${r}`, m.申请[1] ?? 0, `${canonical}/申请_实用`],
@@ -459,10 +479,10 @@ export async function patchDirectorSummaryXlsx(
       [`H${r}`, m.授权[0] ?? 0, `${canonical}/授权_发明`],
       [`I${r}`, m.授权[1] ?? 0, `${canonical}/授权_实用`],
       [`J${r}`, m.授权[2] ?? 0, `${canonical}/授权_外观`],
-      // K 列为发明授权率公式，保留原公式不覆盖
-      [`L${r}`, m.驳回[0] ?? 0, `${canonical}/驳回_发明`],
-      [`M${r}`, m.驳回[1] ?? 0, `${canonical}/驳回_实用`],
-      [`N${r}`, m.驳回[2] ?? 0, `${canonical}/驳回_外观`],
+      [`K${r}`, m.驳回[0] ?? 0, `${canonical}/驳回_发明`],
+      [`L${r}`, m.驳回[1] ?? 0, `${canonical}/驳回_实用`],
+      [`M${r}`, m.驳回[2] ?? 0, `${canonical}/驳回_外观`],
+      [`N${r}`, roundedRate, `${canonical}/发明授权率`],
       [`O${r}`, m.复审[0] ?? 0, `${canonical}/复审_发明`],
       [`P${r}`, m.PCT[0] ?? 0, `${canonical}/PCT_发明`],
     ]
@@ -488,7 +508,7 @@ export async function patchDirectorSummaryXlsx(
 
   return {
     filename,
-    outputFilename: sanitizeWeComFilename(filename),
+    outputFilename: formatSummaryOutputFilename(filename, targetMonthYm),
     kind: 'director-summary',
     customerOrDirector: director,
     matched: true,
@@ -513,14 +533,14 @@ export async function batchPatchMonthlyTemplates(
           if (entry.filename.includes('__MACOSX') || /\.bak/i.test(entry.filename)) continue
           if (!/\.xlsx$/i.test(entry.filename)) continue
           const data = await entry.getData(new Uint8ArrayWriter())
-          const base = entry.filename.split('/').pop() ?? entry.filename
-          expanded.push({ name: base, bytes: data })
+          const cleanRel = entry.filename.replace(/\\/g, '/').replace(/^\/+/, '')
+          expanded.push({ name: cleanRel, bytes: data })
         }
       } finally {
         await reader.close()
       }
     } else if (/\.xlsx$/i.test(f.name) && !/\.bak/i.test(f.name)) {
-      expanded.push(f)
+      expanded.push({ name: f.name.replace(/\\/g, '/').replace(/^\/+/, ''), bytes: f.bytes })
     }
   }
 
@@ -529,18 +549,21 @@ export async function batchPatchMonthlyTemplates(
   const seenNames = new Set<string>()
 
   for (const file of expanded) {
+    const slashIdx = file.name.lastIndexOf('/')
+    const dirPrefix = slashIdx >= 0 ? file.name.slice(0, slashIdx + 1) : ''
+    const baseName = slashIdx >= 0 ? file.name.slice(slashIdx + 1) : file.name
     try {
-      const director = isDirectorSummaryFilename(file.name)
+      const director = isDirectorSummaryFilename(baseName)
       let res: MonthlyPatchedFileResult
       if (director) {
-        res = await patchDirectorSummaryXlsx(file.bytes, file.name, director, payload.customers)
+        res = await patchDirectorSummaryXlsx(file.bytes, baseName, director, payload.customers, payload.month)
       } else {
-        const cname = normalizeMonthlyCustomerName(file.name)
+        const cname = normalizeMonthlyCustomerName(baseName)
         const metrics = payload.customers[cname]
         if (!metrics) {
           res = {
             filename: file.name,
-            outputFilename: sanitizeWeComFilename(file.name),
+            outputFilename: `${dirPrefix}${sanitizeWeComFilename(baseName)}`,
             kind: 'skipped',
             customerOrDirector: cname,
             matched: false,
@@ -551,8 +574,10 @@ export async function batchPatchMonthlyTemplates(
           results.push(res)
           continue
         }
-        res = await patchCustomerMonthlyXlsx(file.bytes, file.name, payload.month, metrics)
+        res = await patchCustomerMonthlyXlsx(file.bytes, baseName, payload.month, metrics)
       }
+      res.filename = file.name
+      res.outputFilename = `${dirPrefix}${res.outputFilename}`
       results.push(res)
       if (res.bytes) {
         let outName = res.outputFilename

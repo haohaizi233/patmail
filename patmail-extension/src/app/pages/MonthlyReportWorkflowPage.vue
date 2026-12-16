@@ -664,15 +664,12 @@ function onDropTemplates(ev: DragEvent): void {
   void readPickedFiles(ev.dataTransfer?.files ?? null)
 }
 
-async function runBatchPatch(): Promise<void> {
-  if (patchingTemplates.value || !effectivePayload.value || !uploadedFiles.value.length) return
+async function runBatchPatchWithFiles(files: Array<{ name: string; bytes: Uint8Array }>, autoDownload = false): Promise<void> {
+  if (patchingTemplates.value || !effectivePayload.value || !files.length) return
   errorMessage.value = ''
   patchingTemplates.value = true
   try {
-    const res = await batchPatchMonthlyTemplates(
-      uploadedFiles.value.map(f => ({ name: f.name, bytes: f.bytes })),
-      effectivePayload.value
-    )
+    const res = await batchPatchMonthlyTemplates(files, effectivePayload.value)
     patchResults.value = res.results
     patchedZipBytes.value = res.zipBytes
     const firstMatched = res.results.find(r => r.diffs.length > 0)
@@ -680,10 +677,34 @@ async function runBatchPatch(): Promise<void> {
     const matchedCount = res.results.filter(r => r.matched).length
     const totalCells = res.results.reduce((sum, r) => sum + r.diffs.length, 0)
     statusMessage.value = `本地保真填表完成：成功匹配 ${matchedCount}/${res.results.length} 个模板文件，共写入 ${totalCells} 个单元格（嵌入图片与公式已保留）。`
+    if (autoDownload) {
+      downloadPatchedZip()
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
     patchingTemplates.value = false
+  }
+}
+
+async function runBatchPatch(): Promise<void> {
+  await runBatchPatchWithFiles(uploadedFiles.value.map(f => ({ name: f.name, bytes: f.bytes })), false)
+}
+
+async function runBuiltinTemplateExport(): Promise<void> {
+  if (patchingTemplates.value || !effectivePayload.value) return
+  errorMessage.value = ''
+  try {
+    const templateUrl = globalThis.chrome?.runtime?.getURL?.('templates/monthly-report-templates.zip')
+      ?? '/templates/monthly-report-templates.zip'
+    const resp = await fetch(templateUrl)
+    if (!resp.ok) {
+      throw new Error(`加载内置模板失败 (HTTP ${resp.status})`)
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer())
+    await runBatchPatchWithFiles([{ name: 'monthly-report-templates.zip', bytes }], true)
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -894,31 +915,40 @@ function recognizeHint(name: string): string {
 
     <div class="mr-card">
       <div class="mr-section-head">
-        <h2>2. 本地模板保真填表（ZIP 内 XML 直改，不丢图片与公式）</h2>
+        <h2>2. 本地模板保真填表（已内置 55 份底板，免上传直出成品 ZIP）</h2>
         <div class="mr-actions">
-          <button type="button" class="ghost" @click="triggerTemplatePick">选择模板 (.xlsx / .zip)</button>
           <button
             type="button"
             class="solid"
-            :disabled="patchingTemplates || !effectivePayload || uploadedFiles.length === 0"
+            :disabled="patchingTemplates || !effectivePayload"
+            @click="runBuiltinTemplateExport"
+          >
+            {{ patchingTemplates ? '正在生成成品 ZIP…' : '一键使用内置模板生成并导出 (.zip)' }}
+          </button>
+          <button type="button" class="ghost" @click="triggerTemplatePick">上传自定义模板覆盖 (.xlsx / .zip)</button>
+          <button
+            v-if="uploadedFiles.length > 0"
+            type="button"
+            class="ghost"
+            :disabled="patchingTemplates || !effectivePayload"
             @click="runBatchPatch"
           >
-            {{ patchingTemplates ? '正在修补 XML…' : '一键保真填表' }}
+            {{ patchingTemplates ? '正在修补 XML…' : '使用已上传模板填表' }}
           </button>
           <button
+            v-if="patchedZipBytes"
             type="button"
-            class="solid"
-            :disabled="!patchedZipBytes"
+            class="ghost"
             @click="downloadPatchedZip"
           >
-            下载成品 ZIP
+            重新下载成品 ZIP
           </button>
           <input ref="fileInputRef" type="file" multiple accept=".xlsx,.zip" hidden @change="onTemplateFilesSelected">
         </div>
       </div>
 
       <div class="mr-dropzone" @dragover.prevent @drop="onDropTemplates">
-        <p>将 4 位总监的模板 `.zip` 或多个 `.xlsx` 拖放到此处，或点击上方「选择模板」。</p>
+        <p>已内置 4 位总监 × 51 家客户共 55 份官方底板；取数后直接点击上方「一键使用内置模板生成并导出 (.zip)」即可。如需临时替换底板，也可将 `.zip` 或 `.xlsx` 拖放到此处。</p>
         <ul v-if="uploadedFiles.length" class="mr-file-list">
           <li v-for="f in uploadedFiles" :key="f.name">
             <strong>{{ f.name }}</strong>

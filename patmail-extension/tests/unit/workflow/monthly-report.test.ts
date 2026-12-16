@@ -94,13 +94,13 @@ async function buildMockDirectorSummaryXlsx(): Promise<Uint8Array> {
   await writer.add(
     'xl/sharedStrings.xml',
     new TextReader(
-      `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>美的集团</t></si></sst>`
+      `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>&#32654;&#30340;&#38598;&#22242;</t></si></sst>`
     )
   )
   await writer.add(
     'xl/worksheets/sheet1.xml',
     new TextReader(
-      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="5"><c r="A5" t="s"><v>0</v></c><c r="B5"><v>0</v></c><c r="C5"><v>0</v></c><c r="D5"><v>0</v></c><c r="E5"><v>0</v></c><c r="F5"><v>0</v></c><c r="G5"><v>0</v></c><c r="H5"><v>0</v></c><c r="I5"><v>0</v></c><c r="J5"><v>0</v></c><c r="K5"><f>H5/(H5+L5)</f><v>0</v></c><c r="L5"><v>0</v></c><c r="M5"><v>0</v></c><c r="N5"><v>0</v></c><c r="O5"><v>0</v></c><c r="P5"><v>0</v></c></row></sheetData></worksheet>`
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="5"><c r="A5" t="s"><v>0</v></c><c r="B5"><v>0</v></c><c r="C5"><v>0</v></c><c r="D5"><v>0</v></c><c r="E5"><v>0</v></c><c r="F5"><v>0</v></c><c r="G5"><v>0</v></c><c r="H5"><v>0</v></c><c r="I5"><v>0</v></c><c r="J5"><v>0</v></c><c r="K5"><v>0</v></c><c r="L5"><v>0</v></c><c r="M5"><v>0</v></c><c r="N5"><f>H5/(H5+K5)</f><v>0</v></c><c r="O5"><v>0</v></c><c r="P5"><v>0</v></c></row></sheetData></worksheet>`
     )
   )
   return writer.close()
@@ -175,7 +175,7 @@ describe('monthly-report domain & lossless XML patcher', () => {
     }
   })
 
-  it('patches director summary B..P cells without touching K formula and bundles output zip', async () => {
+  it('patches director summary B..P cells (K/L/M=rejection, N=grant rate) with numeric XML entities and updates month filename', async () => {
     const sumTemplate = await buildMockDirectorSummaryXlsx()
     const custTemplate = await buildMockCustomerXlsx()
     const m = emptyMonthlyCustomerMetrics()
@@ -186,8 +186,9 @@ describe('monthly-report domain & lossless XML patcher', () => {
     m.复审 = [12, 0, 0]
     m.PCT = [19, 0, 0]
 
-    const sumRes = await patchDirectorSummaryXlsx(sumTemplate, '刘冰11月份大客户报表.xlsx', '刘冰', { 美的集团: m })
-    expect(sumRes.diffs).toHaveLength(14)
+    const sumRes = await patchDirectorSummaryXlsx(sumTemplate, '刘冰9月份大客户报表.xlsx', '刘冰', { 美的集团: m }, '2026-11')
+    expect(sumRes.diffs).toHaveLength(15)
+    expect(sumRes.outputFilename).toBe('刘冰11月份大客户报表.xlsx')
 
     const reader = new ZipReader(new Uint8ArrayReader(sumRes.bytes!))
     try {
@@ -195,11 +196,12 @@ describe('monthly-report domain & lossless XML patcher', () => {
       const sheetEntry = entries.find(e => e.filename === 'xl/worksheets/sheet1.xml')
       if (!sheetEntry || sheetEntry.directory) throw new Error('missing sheet1.xml')
       const sheetXml = await sheetEntry.getData(new TextWriter())
-      expect(sheetXml).toContain('<f>H5/(H5+L5)</f>')
+      expect(sheetXml).toContain('<f>H5/(H5+K5)</f>')
       const matrix = extractSheetMatrix(sheetXml, [])
       expect(matrix.get(5, 2)).toBe('54')
       expect(matrix.get(5, 8)).toBe('64')
-      expect(matrix.get(5, 12)).toBe('21')
+      expect(matrix.get(5, 11)).toBe('21')
+      expect(matrix.get(5, 14)).toBe('0.7529')
       expect(matrix.get(5, 16)).toBe('19')
     } finally {
       await reader.close()
@@ -207,13 +209,14 @@ describe('monthly-report domain & lossless XML patcher', () => {
 
     const batch = await batchPatchMonthlyTemplates(
       [
-        { name: '刘冰11月份大客户报表.xlsx', bytes: sumTemplate },
-        { name: '大客户2026年1-12月报表-美的集团 .xlsx', bytes: custTemplate },
+        { name: '刘冰/刘冰9月份大客户报表.xlsx', bytes: sumTemplate },
+        { name: '刘冰/大客户2026年1-12月报表-美的集团 .xlsx', bytes: custTemplate },
       ],
       { version: 1, month: '2026-11', generatedAt: '2026-12-01T00:00:00Z', source: 'test', customers: { 美的集团: m } }
     )
     expect(batch.results).toHaveLength(2)
     expect(batch.results.every(r => r.matched)).toBe(true)
+    expect(batch.results[0].outputFilename).toBe('刘冰/刘冰11月份大客户报表.xlsx')
     expect(batch.zipBytes.length).toBeGreaterThan(200)
   })
 
