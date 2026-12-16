@@ -41,7 +41,7 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       hasGuide: flow => ['pct-reminder', 'pct-pengcheng', 'file-manage', 'filing-export'].includes(flow.id)
     })
 
-    expect(cards).toHaveLength(18)
+    expect(cards).toHaveLength(19)
     expect(cards.map(c => c.id)).toEqual([
       'pct-reminder',
       'pct-pengcheng',
@@ -60,7 +60,8 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       'qihu360Transfer',
       'mideaOaFeedback',
       'lawArticleRemarks',
-      'agentQuota'
+      'agentQuota',
+      'monthlyReport'
     ])
     expect(cards[0]).toMatchObject({ icon: 'pct-bell', tone: 'rose', canUse: true, canCopy: true, canRemove: false })
     expect(cards[2]).toMatchObject({ icon: 'file-folder', tone: 'peach', canUse: false, canGuide: true, canCopy: true, canRemove: false })
@@ -72,7 +73,7 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
     expect(cards[13]).toMatchObject({ icon: 'file-folder', tone: 'sky', canUse: true, canGuide: true, canCopy: false, canRemove: false })
 
     const stats = buildWorkflowOceanStats(cards)
-    expect(stats).toEqual({ total: 18, systemAndTool: 17, custom: 1 })
+    expect(stats).toEqual({ total: 19, systemAndTool: 18, custom: 1 })
   })
 
   it('resolves ocean theme mode strictly per workflow screen', () => {
@@ -220,7 +221,7 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       app.mount(host)
       await nextTick()
 
-      expect(host.querySelectorAll('.sea-card')).toHaveLength(18)
+      expect(host.querySelectorAll('.sea-card')).toHaveLength(19)
       expect(host.querySelector('.ocean-atmosphere')?.getAttribute('aria-hidden')).toBe('true')
       expect(host.querySelectorAll('button button')).toHaveLength(0)
       expect(host.querySelector('.workflow-ocean')?.getAttribute('data-ocean-quality')).toBe('static')

@@ -61,6 +61,7 @@ it('separates implementation explanations from usage and includes external platf
     '海牙新申请',
     '请款',
     '360转文自动化',
+    '大客户月度报表',
     '代理人数据统计',
     '货不对板筛查',
     '吉利新建提案',

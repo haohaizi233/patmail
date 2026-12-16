@@ -24,6 +24,7 @@ type WorkflowScreen =
   | 'mideaOaFeedback'
   | 'lawArticleRemarks'
   | 'agentQuota'
+  | 'monthlyReport'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -262,6 +263,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '数据统计',
     icon: 'filing-export',
     tone: 'glacier',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'monthlyReport',
+    kind: 'tool',
+    toolTarget: 'monthlyReport',
+    cardClass: 'monthly-report-workflow-card',
+    title: '大客户月度报表',
+    summary: '对接 IPEasy-D/X 11 项校准口径，支持 4 位总监 × 51 家大客户月报核对与本地 ZIP 内 XML 保真填表（保留嵌入图片与公式）。',
+    meta: '双库取数 · 保真 XML 填表 · 成品 ZIP',
+    badge: '月度报表',
+    icon: 'filing-export',
+    tone: 'sakura',
     canUse: true,
     canGuide: true,
     canCopy: false,

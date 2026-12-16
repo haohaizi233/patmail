@@ -227,4 +227,14 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     outputs: ['代理额度统计 Excel', 'CSV'],
     recommendation: { priority: 78, lifecycle: 'active' },
   },
+  monthlyReport: {
+    categoryId: 'data-analytics',
+    operationType: 'readonly',
+    platforms: ['EASY'],
+    aliases: ['大客户月报', '大客户月度报表', '月度报表'],
+    roleIds: ['domestic-process'],
+    inputs: ['只读 SQL 服务 / 离线 JSON', '客户月报模板 (.xlsx / .zip)'],
+    outputs: ['月报核对表 (.xlsx)', '保真成品报表 (.zip)'],
+    recommendation: { priority: 82, lifecycle: 'active' },
+  },
 }

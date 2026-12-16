@@ -76,6 +76,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'mideaOaFeedback',
   'lawArticleRemarks',
   'agentQuota',
+  'monthlyReport',
 ])
 
 const PCT_SKILLS: Array<[string, string]> = [
