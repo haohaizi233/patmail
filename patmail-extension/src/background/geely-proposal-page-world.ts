@@ -705,13 +705,58 @@ export async function runGeelyExmailAutoScanPageWorld(
  * Injected into `https://exmail.qq.com` MAIN world to scan a slice of mail_list pages.
  * Must stay completely self-contained.
  */
+let cachedGbkEncodeMap: Map<string, string> | null = null
+
+function getGbkEncodeMap(): Map<string, string> {
+  if (cachedGbkEncodeMap) return cachedGbkEncodeMap
+  const map = new Map<string, string>()
+  try {
+    const pairs: number[] = []
+    for (let b1 = 0x81; b1 <= 0xfe; b1 += 1) {
+      for (let b2 = 0x40; b2 <= 0xfe; b2 += 1) {
+        if (b2 === 0x7f) continue
+        pairs.push(b1, b2)
+      }
+    }
+    const bytes = new Uint8Array(pairs)
+    const decoded = new TextDecoder('gbk').decode(bytes)
+    for (let i = 0; i < decoded.length; i += 1) {
+      const ch = decoded[i]
+      if (ch && ch !== '\uFFFD' && !map.has(ch)) {
+        const b1 = bytes[i * 2].toString(16).toUpperCase().padStart(2, '0')
+        const b2 = bytes[i * 2 + 1].toString(16).toUpperCase().padStart(2, '0')
+        map.set(ch, `%${b1}%${b2}`)
+      }
+    }
+  } catch {
+    // Fallback cleanly if runtime lacks GBK TextDecoder
+  }
+  cachedGbkEncodeMap = map
+  return map
+}
+
+export function encodeExmailGbkParam(input: string): string {
+  if (!input) return ''
+  const map = getGbkEncodeMap()
+  let out = ''
+  for (const ch of input) {
+    if (ch.charCodeAt(0) < 0x80) {
+      out += encodeURIComponent(ch)
+    } else {
+      out += map.get(ch) ?? encodeURIComponent(ch)
+    }
+  }
+  return out
+}
+
 export async function runGeelyExmailListBatchPageWorld(
   keyword: string,
   senderFilter: string,
   startPage: number,
   pageCount: number,
   dateStart = '',
-  dateEnd = ''
+  dateEnd = '',
+  encodedSearchQuery = ''
 ): Promise<GeelyListExmailBatchReply> {
   const resolveSid = (): string => {
     try {
@@ -798,6 +843,7 @@ export async function runGeelyExmailListBatchPageWorld(
   const parser = new DOMParser()
   const normalizedSender = senderFilter.trim().toLowerCase()
   const searchQuery = senderFilter.trim() || 'geelyip@geely.com'
+  const rawQuery = encodedSearchQuery || encodeURIComponent(searchQuery)
   const cleanKeyword = keyword.trim() || '代理机构确认收到委托'
   const startMs = dateStart.trim() ? new Date(`${dateStart.trim()}T00:00:00`).getTime() : 0
   const endMs = dateEnd.trim() ? new Date(`${dateEnd.trim()}T23:59:59.999`).getTime() : Number.POSITIVE_INFINITY
@@ -820,9 +866,9 @@ export async function runGeelyExmailListBatchPageWorld(
   try {
     const searchUrl = (page: number): string =>
       `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&s=search&folderid=all&page=${page}` +
-      `&subject=${encodeURIComponent(searchQuery)}` +
-      `&sender=${encodeURIComponent(searchQuery)}` +
-      `&receiver=${encodeURIComponent(searchQuery)}` +
+      `&subject=${rawQuery}` +
+      `&sender=${rawQuery}` +
+      `&receiver=${rawQuery}` +
       `&searchmode=&topmails=0&advancesearch=0` +
       (dateRangeParam ? `&daterange=${dateRangeParam}` : '')
 
@@ -846,7 +892,7 @@ export async function runGeelyExmailListBatchPageWorld(
         const pageMatch = /(\d+)\s*\/\s*(\d+)\s*页/.exec(doc.body?.textContent ?? '')
         if (pageMatch) {
           const parsed = Number(pageMatch[2])
-          if (Number.isFinite(parsed) && parsed > 0) {
+          if (Number.isFinite(parsed) && parsed >= 0) {
             totalPages = parsed
             parsedTotal = true
           }
@@ -886,6 +932,7 @@ export async function runGeelyExmailListBatchPageWorld(
             caseNumber: domesticMatch[1].toUpperCase(),
             mailid,
             subject: subj,
+            ...(Number.isFinite(totime) && totime > 0 ? { sentAt: totime } : {}),
           })
         } else if (/JL\d{6}[A-Za-z0-9-]+/i.test(subj)) {
           skippedForeign += 1
@@ -2858,13 +2905,14 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       const pageCount = typeof message.pageCount === 'number' && Number.isFinite(message.pageCount) ? message.pageCount : 2
       const dateStart = typeof message.dateStart === 'string' ? message.dateStart.trim() : ''
       const dateEnd = typeof message.dateEnd === 'string' ? message.dateEnd.trim() : ''
+      const encodedSearchQuery = encodeExmailGbkParam(keyword || senderFilter || 'geelyip@geely.com')
 
       try {
         const results = await host.executeScript({
           target: { tabId, frameIds: [0] },
           world: 'MAIN',
           func: runGeelyExmailListBatchPageWorld,
-          args: [keyword, senderFilter, startPage, pageCount, dateStart, dateEnd],
+          args: [keyword, senderFilter, startPage, pageCount, dateStart, dateEnd, encodedSearchQuery],
         })
         const reply = results[0]?.result
         invalidateExmailAuthIfExpired(tabId, reply)

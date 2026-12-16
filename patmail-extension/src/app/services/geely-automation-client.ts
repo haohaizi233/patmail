@@ -19,8 +19,8 @@ import {
   type GeelyUploadFilePayload,
 } from '../../shared/geely-proposal-channel'
 
-const SW_WAKE_ERROR_RE = /Receiving end does not exist|message port closed/i
-const READ_RETRY_DELAYS_MS = [300, 800] as const
+const SW_WAKE_ERROR_RE = /Receiving end does not exist|message port closed|未返回有效响应/i
+const READ_RETRY_DELAYS_MS = [300, 800, 1500] as const
 
 function sendGeelyChannelOnce<T>(message: Record<string, unknown>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -40,7 +40,11 @@ async function sendGeelyReadChannel<T>(message: Record<string, unknown>): Promis
   let lastError: unknown
   for (let attempt = 0; attempt <= READ_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
-      return await sendGeelyChannelOnce<T>(message)
+      const res = await sendGeelyChannelOnce<T>(message)
+      if (res === undefined || res === null) {
+        throw new Error('扩展后台通道未返回有效响应。')
+      }
+      return res
     } catch (error) {
       lastError = error
       const msg = error instanceof Error ? error.message : String(error)

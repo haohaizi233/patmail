@@ -15,6 +15,7 @@ import {
   resolveGeelyProcMode,
   toGeelySubmitPayload,
 } from '../../src/workflow/geely-proposal'
+import { encodeExmailGbkParam } from '../../src/background/geely-proposal-page-world'
 
 describe('geely-proposal parsing & derivation', () => {
   it('parses multiple Geely entrustment mails and flags suffixed case numbers as skipped', () => {
@@ -224,5 +225,16 @@ describe('geely-proposal parsing & derivation', () => {
     const bin = Buffer.from(payload.base64, 'base64')
     const parsedRows = await readXlsxRows(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength))
     expect(parsedRows).toEqual(rows)
+  })
+
+  it('encodes Exmail GBK search keywords accurately for Chinese and mixed ASCII text', () => {
+    expect(encodeExmailGbkParam('代理机构递交')).toBe('%B4%FA%C0%ED%BB%FA%B9%B9%B5%DD%BD%BB')
+    expect(encodeExmailGbkParam('代理机构确认收到委托')).toBe(
+      '%B4%FA%C0%ED%BB%FA%B9%B9%C8%B7%C8%CF%CA%D5%B5%BD%CE%AF%CD%D0'
+    )
+    expect(encodeExmailGbkParam('geelyip@geely.com')).toBe('geelyip%40geely.com')
+    expect(encodeExmailGbkParam('JL266873_代理机构递交')).toBe(
+      'JL266873_%B4%FA%C0%ED%BB%FA%B9%B9%B5%DD%BD%BB'
+    )
   })
 })

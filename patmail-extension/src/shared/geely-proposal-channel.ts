@@ -51,6 +51,7 @@ export interface GeelyExmailCandidate {
   caseNumber: string
   mailid: string
   subject: string
+  sentAt?: number
 }
 
 export interface GeelyExecutionStep {
@@ -129,6 +130,14 @@ export interface GeelyEasyCaseFlags {
 export interface GeelyEasyCaseApplicant {
   applicantId: string
   name: string
+  customerId?: string
+  applicantNameEn?: string
+  contactAddressCn?: string
+  tel?: string
+  proxyNo?: string
+  idNumber?: string
+  postcode?: string
+  applicantCode?: string
 }
 
 export interface GeelyEasyCaseInventor {
@@ -192,7 +201,11 @@ export interface GeelyFilingSyncPayload {
   basicFields: Record<string, string>
   advanceFields: Record<string, string>
   applicantsToAdd: Array<{ applicantId: string; name: string }>
+  applicantsToCreate?: string[]
+  isPreExam?: boolean
+  isPct?: boolean
   inventorsToAdd: Array<{ name: string; country: string; idType: string; idNumber: string }>
+  inventorsToUpdateId?: Array<{ inventorId: string; name: string; country: string; idType: string; idNumber: string }>
 }
 
 export interface GeelyFilingSyncReceipt {
