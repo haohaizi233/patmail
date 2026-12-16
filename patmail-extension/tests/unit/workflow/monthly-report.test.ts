@@ -359,12 +359,14 @@ describe('monthly-report domain & lossless XML patcher', () => {
             }
           }
           if (message.type === MessageType.SearchNotice) {
+            await new Promise(r => setTimeout(r, 5))
             return {
               type: MessageType.SearchNoticeResult,
               payload: { ok: true, data: { tab: 'import', rows: [], total: 0, pageIndex: 1, pageSize: 200 } },
             }
           }
           if (message.type === MessageType.SearchPatent) {
+            await new Promise(r => setTimeout(r, 5))
             batchFlags.push(message.payload.batch === true)
             if (message.payload.timeoutMs) timeoutsSeen.push(message.payload.timeoutMs)
             const buss = message.payload.query.fields.business_type
@@ -418,8 +420,10 @@ describe('monthly-report domain & lossless XML patcher', () => {
     expect(batchFlags.length).toBeGreaterThan(0)
     expect(batchFlags.every(Boolean)).toBe(true)
     expect(timeoutsSeen.every(t => t === 60_000 || t === 120_000)).toBe(true)
-    expect(maxInFlight.large).toBeLessThanOrEqual(3)
-    expect(maxInFlight.sme).toBeLessThanOrEqual(3)
+    expect(maxInFlight.large).toBeGreaterThan(3)
+    expect(maxInFlight.large).toBeLessThanOrEqual(6)
+    expect(maxInFlight.sme).toBeLessThanOrEqual(6)
+    expect(firstRun.activeConcurrency?.large).toBeLessThanOrEqual(6)
     expect(streamTicks.length).toBeGreaterThan(2)
     expect(firstRun.tasks.some(t => t.key === 'large:apDone:s1')).toBe(true)
     expect(firstRun.tasks.some(t => t.key === 'large:apDone:s2')).toBe(true)

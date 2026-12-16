@@ -531,6 +531,7 @@ export interface MonthlyEasyStreamUpdate {
   wave: 1 | 2
   autoRecoveredCount: number
   retryingCount: number
+  activeConcurrency?: Record<string, number>
 }
 
 export interface MonthlyEasyWalCheckpoint {
@@ -830,25 +831,56 @@ async function retryWithBackoff<T>(
 
 interface Semaphore {
   run<T>(fn: () => Promise<T>): Promise<T>
+  onTimeout(): void
+  onSuccess(): void
+  getLimit(): number
 }
 
-function createSemaphore(maxConcurrent: number): Semaphore {
-  const limit = Math.max(1, maxConcurrent)
+function createAdaptiveSemaphore(initialMax = 6, minLimit = 2): Semaphore {
+  const maxLimit = Math.max(minLimit, initialMax)
+  let currentLimit = maxLimit
   let active = 0
+  let successStreak = 0
   const waiters: Array<() => void> = []
+
+  const pump = () => {
+    while (active < currentLimit && waiters.length > 0) {
+      const next = waiters.shift()
+      if (next) {
+        active++
+        next()
+      }
+    }
+  }
+
   return {
     async run<T>(fn: () => Promise<T>): Promise<T> {
-      if (active >= limit) {
+      if (active < currentLimit) {
+        active++
+      } else {
         await new Promise<void>(resolve => waiters.push(resolve))
       }
-      active++
       try {
         return await fn()
       } finally {
         active--
-        const next = waiters.shift()
-        if (next) next()
+        pump()
       }
+    },
+    onTimeout() {
+      successStreak = 0
+      currentLimit = Math.max(minLimit, currentLimit - 2)
+    },
+    onSuccess() {
+      successStreak++
+      if (successStreak >= 4 && currentLimit < maxLimit) {
+        currentLimit = Math.min(maxLimit, currentLimit + 1)
+        successStreak = 0
+        pump()
+      }
+    },
+    getLimit() {
+      return currentLimit
     },
   }
 }
@@ -925,7 +957,7 @@ async function fetchPatentPagesStreaming(
   bridge: MessageBridge,
   baseQuery: Omit<PatentSearchQuery, 'pageIndex' | 'pageSize'>,
   policy: StreamFetchPolicy,
-  onPage: (rows: MonthlyEasyCaseRow[], pagesDone: number, pagesTotal: number) => void,
+  onPage: (rawRows: PatentSearchRow[], pagesDone: number, pagesTotal: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const fetchPage = async (pageIndex: number) => {
@@ -952,8 +984,12 @@ async function fetchPatentPagesStreaming(
         }
         if (!res.payload.ok) {
           const code = res.payload.error.code
+          if (code === 'REQUEST_TIMEOUT' || code === 'REQUEST_ABORTED') {
+            policy.originSem.onTimeout()
+          }
           throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '专利查询失败'}`)
         }
+        policy.originSem.onSuccess()
         return res.payload.data
       },
       signal,
@@ -964,7 +1000,7 @@ async function fetchPatentPagesStreaming(
   const first = await fetchPage(1)
   const totalPages = Math.max(1, Math.ceil(first.total / 100))
   let pagesDone = 1
-  onPage(first.rows.map(toEasyCaseRow), pagesDone, totalPages)
+  onPage(first.rows, pagesDone, totalPages)
   if (totalPages <= 1) return
 
   const restPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2)
@@ -974,7 +1010,7 @@ async function fetchPatentPagesStreaming(
     async (pageIndex) => {
       const data = await fetchPage(pageIndex)
       pagesDone++
-      onPage(data.rows.map(toEasyCaseRow), pagesDone, totalPages)
+      onPage(data.rows, pagesDone, totalPages)
     },
     signal,
   )
@@ -983,9 +1019,8 @@ async function fetchPatentPagesStreaming(
 async function fetchNoticePagesStreaming(
   bridge: MessageBridge,
   partial: Partial<NoticeImportQuery>,
-  applyTypeLabel: '发明' | '实用新型' | '外观设计' | '',
   policy: StreamFetchPolicy,
-  onPage: (rows: MonthlyEasyNoticeRow[], pagesDone: number, pagesTotal: number) => void,
+  onPage: (rawRows: NoticeRow[], pagesDone: number, pagesTotal: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const fetchPage = async (status: '0' | '1', pageIndex: number) => {
@@ -1038,8 +1073,12 @@ async function fetchNoticePagesStreaming(
         }
         if (!res.payload.ok) {
           const code = res.payload.error.code
+          if (code === 'REQUEST_TIMEOUT' || code === 'REQUEST_ABORTED') {
+            policy.originSem.onTimeout()
+          }
           throw new Error(`${code === 'SESSION_EXPIRED' ? 'SESSION_EXPIRED: ' : ''}${res.payload.error.message || '来文查询失败'}`)
         }
+        policy.originSem.onSuccess()
         return res.payload.data
       },
       signal,
@@ -1052,11 +1091,7 @@ async function fetchNoticePagesStreaming(
   const pagesDone0 = Math.max(1, Math.ceil(firstTodo.total / 200))
   const totalPages = pagesDone1 + pagesDone0
   let pagesDone = 2
-  onPage(
-    [...firstDone.rows, ...firstTodo.rows].map(r => toEasyNoticeRow(r, applyTypeLabel)),
-    pagesDone,
-    totalPages,
-  )
+  onPage([...firstDone.rows, ...firstTodo.rows], pagesDone, totalPages)
 
   const extraPages: Array<{ status: '0' | '1'; pageIndex: number }> = []
   for (let p = 2; p <= pagesDone1; p++) extraPages.push({ status: '1', pageIndex: p })
@@ -1069,10 +1104,17 @@ async function fetchNoticePagesStreaming(
     async (item) => {
       const data = await fetchPage(item.status, item.pageIndex)
       pagesDone++
-      onPage(data.rows.map(r => toEasyNoticeRow(r, applyTypeLabel)), pagesDone, totalPages)
+      onPage(data.rows, pagesDone, totalPages)
     },
     signal,
   )
+}
+
+interface RawConsumerChunk {
+  kind: MonthlyEasyTaskKind
+  applyTypeLabel?: '发明' | '实用新型' | '外观设计' | ''
+  rawCaseRows?: PatentSearchRow[]
+  rawNoticeRows?: NoticeRow[]
 }
 
 interface TaskSpec {
@@ -1086,7 +1128,7 @@ interface TaskSpec {
     ids: InstanceIds,
     bridge: MessageBridge,
     policy: StreamFetchPolicy,
-    onChunk: (chunk: MonthlyEasyTaskData, pagesDone: number, pagesTotal: number) => void,
+    onChunk: (chunk: RawConsumerChunk, pagesDone: number, pagesTotal: number) => void,
     signal?: AbortSignal,
   ) => Promise<void>
 }
@@ -1122,9 +1164,8 @@ function buildInstanceTaskSpecs(
       await fetchNoticePagesStreaming(
         bridge,
         buildPartial(ids),
-        applyTypeLabel,
         policy,
-        (rows, pagesDone, pagesTotal) => onChunk({ kind, noticeRows: rows }, pagesDone, pagesTotal),
+        (rawRows, pagesDone, pagesTotal) => onChunk({ kind, applyTypeLabel, rawNoticeRows: rawRows }, pagesDone, pagesTotal),
         signal,
       )
     },
@@ -1149,7 +1190,7 @@ function buildInstanceTaskSpecs(
         bridge,
         buildQuery(ids),
         policy,
-        (rows, pagesDone, pagesTotal) => onChunk({ kind, caseRows: rows }, pagesDone, pagesTotal),
+        (rawRows, pagesDone, pagesTotal) => onChunk({ kind, rawCaseRows: rawRows }, pagesDone, pagesTotal),
         signal,
       )
     },
@@ -1278,6 +1319,18 @@ export async function runMonthlyEasyPipeline(
   let lastEmitAt = 0
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
 
+  const originSemaphores = new Map<CustomerMode, Semaphore>()
+  const bridges = new Map<CustomerMode, MessageBridge>()
+  const instanceIdsMap = new Map<CustomerMode, InstanceIds>()
+  const poolAuthExpiredMap = new Map<CustomerMode, { expired: boolean; message: string }>()
+
+  for (const mode of modes) {
+    // 双系统各打满 6 并发连接 + AIMD 自适应降压/回升
+    originSemaphores.set(mode, createAdaptiveSemaphore(6, 2))
+    bridges.set(mode, bridgeFactory(mode))
+    poolAuthExpiredMap.set(mode, { expired: false, message: '会话已失效，请重新登录' })
+  }
+
   const buildUpdate = (): MonthlyEasyStreamUpdate => {
     const tasks = allSpecs.map(s => ({ ...snapshots.get(s.key)! }))
     const doneTasks = tasks.filter(t => t.status === 'done').length
@@ -1285,6 +1338,10 @@ export async function runMonthlyEasyPipeline(
     const totalRowsFetched = tasks.reduce((sum, t) => sum + t.rowsFetched, 0)
     const datasets = buildDatasetsFromTaskMap(datasetsByTask)
     const payload = aggregateMonthlyEasyDatasets(options.month, datasets, sourceTag)
+    const activeConcurrency: Record<string, number> = {}
+    for (const [m, sem] of originSemaphores.entries()) {
+      activeConcurrency[m] = sem.getLimit()
+    }
     return {
       payload,
       tasks,
@@ -1298,6 +1355,7 @@ export async function runMonthlyEasyPipeline(
       wave,
       autoRecoveredCount,
       retryingCount,
+      activeConcurrency,
     }
   }
 
@@ -1318,29 +1376,91 @@ export async function runMonthlyEasyPipeline(
       return
     }
     const now = Date.now()
-    if (now - lastEmitAt >= 180) {
+    if (now - lastEmitAt >= 220) {
       flushEmit()
       return
     }
     if (!pendingTimer) {
       pendingTimer = setTimeout(() => {
         flushEmit()
-      }, 180 - (now - lastEmitAt))
+      }, 220 - (now - lastEmitAt))
     }
   }
 
-  scheduleEmit(true)
-
-  const originSemaphores = new Map<CustomerMode, Semaphore>()
-  const bridges = new Map<CustomerMode, MessageBridge>()
-  const instanceIdsMap = new Map<CustomerMode, InstanceIds>()
-  const poolAuthExpiredMap = new Map<CustomerMode, { expired: boolean; message: string }>()
-
-  for (const mode of modes) {
-    originSemaphores.set(mode, createSemaphore(3))
-    bridges.set(mode, bridgeFactory(mode))
-    poolAuthExpiredMap.set(mode, { expired: false, message: '会话已失效，请重新登录' })
+  // 真正解耦的异步 Consumer 队列：Producer 只管入队原始响应，宏任务批量解析并入账 datasetsByTask
+  interface QueuedChunk {
+    taskKey: string
+    label: string
+    isWave2: boolean
+    pagesDone: number
+    pagesTotal: number
+    chunk: RawConsumerChunk
   }
+  const pendingQueue: QueuedChunk[] = []
+  let consumerScheduled = false
+  let consumerDraining = false
+  const drainWaiters: Array<() => void> = []
+
+  const processConsumerBatch = () => {
+    consumerScheduled = false
+    consumerDraining = true
+    try {
+      const batch = pendingQueue.splice(0, pendingQueue.length)
+      for (const item of batch) {
+        const { taskKey, label, isWave2, pagesDone, pagesTotal, chunk } = item
+        const existing = datasetsByTask[taskKey] ?? {
+          kind: chunk.kind,
+          ...(chunk.rawNoticeRows ? { noticeRows: [] } : { caseRows: [] }),
+        }
+        if (chunk.rawCaseRows?.length) {
+          existing.caseRows = existing.caseRows ?? []
+          for (const r of chunk.rawCaseRows) existing.caseRows.push(toEasyCaseRow(r))
+        }
+        if (chunk.rawNoticeRows?.length) {
+          existing.noticeRows = existing.noticeRows ?? []
+          const lbl = chunk.applyTypeLabel ?? ''
+          for (const r of chunk.rawNoticeRows) existing.noticeRows.push(toEasyNoticeRow(r, lbl))
+        }
+        datasetsByTask[taskKey] = existing
+        const snap = snapshots.get(taskKey)
+        if (snap) {
+          snap.pagesDone = pagesDone
+          snap.pagesTotal = pagesTotal
+          snap.rowsFetched = (existing.caseRows?.length ?? 0) + (existing.noticeRows?.length ?? 0)
+          activeLabel = `${isWave2 ? '[容灾补拉] ' : ''}${label} (${pagesDone}/${pagesTotal} 页 · ${snap.rowsFetched} 条)`
+        }
+      }
+      if (batch.length > 0) scheduleEmit(false)
+    } finally {
+      consumerDraining = false
+      if (pendingQueue.length > 0) {
+        consumerScheduled = true
+        setTimeout(processConsumerBatch, 0)
+      } else {
+        while (drainWaiters.length > 0) {
+          const w = drainWaiters.shift()
+          if (w) w()
+        }
+      }
+    }
+  }
+
+  const enqueueChunk = (item: QueuedChunk) => {
+    pendingQueue.push(item)
+    if (!consumerScheduled && !consumerDraining) {
+      consumerScheduled = true
+      setTimeout(processConsumerBatch, 0)
+    }
+  }
+
+  const drainConsumer = (): Promise<void> => {
+    if (pendingQueue.length === 0 && !consumerScheduled && !consumerDraining) {
+      return Promise.resolve()
+    }
+    return new Promise<void>(resolve => drainWaiters.push(resolve))
+  }
+
+  scheduleEmit(true)
 
   const runTask = async (
     spec: TaskSpec,
@@ -1371,40 +1491,36 @@ export async function runMonthlyEasyPipeline(
     activeLabel = isWave2 ? `[容灾补拉] ${spec.label}` : `${spec.label} (拉取第 1 页…)`
     scheduleEmit(false)
 
-    const buffer: MonthlyEasyTaskData = {
-      kind: spec.kind,
-      ...(spec.kind.includes('Notice') || spec.kind.startsWith('notice') ? { noticeRows: [] } : { caseRows: [] }),
-    }
-
     try {
       await spec.run(
         ids,
         bridges.get(spec.mode)!,
         policy,
         (chunk, pagesDone, pagesTotal) => {
-          if (chunk.caseRows) {
-            buffer.caseRows = buffer.caseRows ?? []
-            buffer.caseRows.push(...chunk.caseRows)
-          }
-          if (chunk.noticeRows) {
-            buffer.noticeRows = buffer.noticeRows ?? []
-            buffer.noticeRows.push(...chunk.noticeRows)
-          }
-          datasetsByTask[spec.key] = buffer
-          snap.pagesDone = pagesDone
-          snap.pagesTotal = pagesTotal
-          snap.rowsFetched = (buffer.caseRows?.length ?? 0) + (buffer.noticeRows?.length ?? 0)
-          activeLabel = `${isWave2 ? '[容灾补拉] ' : ''}${spec.label} (${pagesDone}/${pagesTotal} 页 · ${snap.rowsFetched} 条)`
-          scheduleEmit(false)
+          enqueueChunk({
+            taskKey: spec.key,
+            label: spec.label,
+            isWave2,
+            pagesDone,
+            pagesTotal,
+            chunk,
+          })
         },
         options.signal,
       )
-      datasetsByTask[spec.key] = buffer
+      await drainConsumer()
+      if (!datasetsByTask[spec.key]) {
+        datasetsByTask[spec.key] = {
+          kind: spec.kind,
+          ...(spec.kind.includes('Notice') || spec.kind.startsWith('notice') ? { noticeRows: [] } : { caseRows: [] }),
+        }
+      }
       snap.status = 'done'
       snap.durationMs = Date.now() - taskStart
       if (isWave2) autoRecoveredCount++
       scheduleEmit(true)
     } catch (err) {
+      await drainConsumer()
       const msg = err instanceof Error ? err.message : String(err)
       if (options.signal?.aborted) {
         snap.status = 'aborted'
@@ -1423,7 +1539,7 @@ export async function runMonthlyEasyPipeline(
     }
   }
 
-  // Wave 1：双池并行加载字典 -> 轻通道(3并发) -> 重通道(2并发, 串行分页, 120s超时)
+  // Wave 1：双池并行加载字典 -> 同一 6 并发优先级队列（消除轻重屏障，轻任务先发、重分片零空窗补位）
   await Promise.all(
     modes.map(async (mode) => {
       const poolSpecs = activeSpecs.filter(s => s.mode === mode)
@@ -1455,24 +1571,24 @@ export async function runMonthlyEasyPipeline(
         return
       }
 
-      const lightSpecs = poolSpecs.filter(s => s.lane === 'light')
-      const heavySpecs = poolSpecs.filter(s => s.lane === 'heavy')
-
       await runBoundedPool(
-        lightSpecs,
-        3,
-        spec => runTask(spec, { originSem, baseTimeoutMs: 60_000, pageConcurrency: 2, delaysMs }, false),
-        options.signal,
-      )
-
-      await runBoundedPool(
-        heavySpecs,
-        2,
-        spec => runTask(spec, { originSem, baseTimeoutMs: 120_000, pageConcurrency: 1, delaysMs }, false),
+        poolSpecs,
+        6,
+        spec => runTask(
+          spec,
+          {
+            originSem,
+            baseTimeoutMs: spec.lane === 'heavy' ? 120_000 : 60_000,
+            pageConcurrency: 2,
+            delaysMs,
+          },
+          false,
+        ),
         options.signal,
       )
     }),
   )
+  await drainConsumer()
 
   // Wave 2：自动冷却二轮单线程容灾补拉（仅针对非鉴权失效、非用户取消的失败任务）
   if (!options.signal?.aborted) {
@@ -1507,6 +1623,7 @@ export async function runMonthlyEasyPipeline(
             )
           }),
         )
+        await drainConsumer()
       }
       retryingCount = 0
     }
