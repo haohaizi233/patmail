@@ -240,22 +240,22 @@ describe('递交导出表', () => {
     expect(bytes).toContain('customWidth="1"')
   })
 
-  it('列宽按内容算最合适列宽，全角字按两个算', () => {
+  it('列宽按最长行算最合适列宽，全角字按 2.15、半角按 1.05', () => {
     const sheet = filingExportSheet([filingExportRows(filing(), [flowRow()], () => '')[0]])
     const bytes = new TextDecoder().decode(new Uint8Array(xlsxBookBytes([sheet])))
-    // 「我方文号」表头 4 个全角字是 8 单位，内容 PA261111285CND 是 14 半角，取长的再加 2 空。
-    expect(bytes).toContain('<col min="1" max="1" width="16" customWidth="1"/>')
-    // 「处理事项」表头和内容「新申请」都是 4 个全角字，8 单位 + 2 空。
-    expect(bytes).toContain('<col min="4" max="4" width="10" customWidth="1"/>')
-    // 「流程专员（退回者）」9 个全角字是 18 单位，比内容「余佳希」长。
-    expect(bytes).toContain('<col min="5" max="5" width="20" customWidth="1"/>')
+    // 「我方文号」内容 PA261111285CND 是 14 半角 = 14.7，向上取整 +3。
+    expect(bytes).toContain('<col min="1" max="1" width="18" bestFit="1" customWidth="1"/>')
+    // 「处理事项」表头 4 个全角字 = 8.6，向上取整 +3。
+    expect(bytes).toContain('<col min="4" max="4" width="12" bestFit="1" customWidth="1"/>')
+    // 「流程专员（退回者）」9 个全角字 = 19.35，比内容「余佳希」长。
+    expect(bytes).toContain('<col min="5" max="5" width="23" bestFit="1" customWidth="1"/>')
     // 内容比表头长就撑开该列，短列保持小宽度。
     const wide = new TextDecoder().decode(new Uint8Array(xlsxBookBytes([{
       name: 'x',
       rows: [['甲', '说明'], ['乙', '这是一个很长很长很长的中文内容，要把这一列撑开']]
     }])))
-    expect(wide).toContain('<col min="1" max="1" width="6" customWidth="1"/>')
-    expect(wide).toContain('<col min="2" max="2" width="48" customWidth="1"/>')
+    expect(wide).toContain('<col min="1" max="1" width="8" bestFit="1" customWidth="1"/>')
+    expect(wide).toContain('<col min="2" max="2" width="53" bestFit="1" customWidth="1"/>')
   })
 })
 

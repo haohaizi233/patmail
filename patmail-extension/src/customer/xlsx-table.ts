@@ -166,7 +166,7 @@ export interface XlsxBarChart {
   anchor: { firstRow: number; lastRow: number; firstColumn: number; lastColumn: number }
 }
 
-/** 要写出去的一张表。单元格是文本或数字（数字写成数值格，图表引用时读得出来），表头就是每一张的第一行；freezeHeader 会把首行冻结。 */
+/** 要写出去的一张表。单元格是文本或数字（数字写成数值格，图表引用时读得出来），表头就是每一张的第一行；默认冻结首行（freezeHeader: false 可关闭）并按最长行计算最适合列宽。 */
 export interface XlsxSheetSpec {
   name: string
   rows: Array<Array<string | number>>
@@ -235,13 +235,18 @@ function columnRef(index: number): string {
   return letters
 }
 
-/** Excel 的列宽单位约等于一个半角字符。全角字按两个算，和双击「最合适列宽」的目测结果接近。 */
+/** Excel 的列宽单位约等于一个半角字符。多行文本按最长行计算；全角字按 2.15、半角按 1.05，和 Excel 双击「最合适列宽」接近。 */
 function cellWidth(value: string): number {
-  let units = 0
-  for (const char of value) {
-    units += (char.codePointAt(0) ?? 0) > 0x2e80 ? 2 : 1
+  const lines = value.split(/\r?\n/)
+  let maxUnits = 0
+  for (const line of lines) {
+    let units = 0
+    for (const char of line) {
+      units += (char.codePointAt(0) ?? 0) > 0x2e80 ? 2.15 : 1.05
+    }
+    if (units > maxUnits) maxUnits = units
   }
-  return units
+  return maxUnits
 }
 
 /** 每列按最长的内容算最合适列宽，两边留一点空，支持显式覆盖。上限取 Excel 自己的 255。 */
@@ -267,8 +272,8 @@ function bestFitCols(
   const cols: string[] = []
   for (let column = 0; column < widths.length; column += 1) {
     const raw = widths[column]
-    const fitted = raw !== undefined ? Math.min(255, Math.max(6, columnWidths?.[column] !== undefined ? raw : raw + 2)) : 8
-    cols.push(`<col min="${column + 1}" max="${column + 1}" width="${fitted}" customWidth="1"/>`)
+    const fitted = raw !== undefined ? Math.min(255, Math.max(8, columnWidths?.[column] !== undefined ? raw : Math.ceil(raw) + 3)) : 8
+    cols.push(`<col min="${column + 1}" max="${column + 1}" width="${fitted}" bestFit="1" customWidth="1"/>`)
   }
   return `<cols>${cols.join('')}</cols>`
 }
@@ -316,7 +321,7 @@ function stylesXml(): string {
 
 function sheetXml(sheet: XlsxSheetSpec, includeStyles: boolean): string {
   const { rows } = sheet
-  const freezeHeader = sheet.freezeHeader === true
+  const freezeHeader = sheet.freezeHeader !== false && rows.length > 0
   const hasChart = Boolean(sheet.chart)
   const wrapSet = new Set(sheet.wrapColumns ?? [])
   const highlightSet = new Set(sheet.highlightRows ?? [])
@@ -486,7 +491,7 @@ function zipFile(name: string, text: string): { name: string; data: Uint8Array }
   return { name, data: new TextEncoder().encode(text) }
 }
 
-/** 多张表。单元格都是文本，表头就是每一张的第一行；freezeHeader 会把首行冻结，chart 会在表里浮一张横向柱状图。 */
+/** 多张表。单元格都是文本，表头就是每一张的第一行；默认冻结首行（freezeHeader: false 可关闭）并按最长行计算最适合列宽，chart 会在表里浮一张横向柱状图。 */
 export function xlsxBookBytes(sheets: XlsxSheetSpec[]): ArrayBuffer {
   const used = sheets.filter(sheet => sheet.rows.length).slice(0, 8)
   const list: XlsxSheetSpec[] = used.length ? used : [{ name: 'Sheet1', rows: [] as string[][] }]
