@@ -530,6 +530,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `DelContact` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
 | `GetCustApplicant` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
 | `DelApplicant` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
+| `CaseInfo.ashx / DelApplicant`、`DelCaseInventor`、`ApplicantSort`、`InventorSort` | [52](52-吉利新建提案.md#geely-filing-case-roster)。正式案件解除人员关联与调整顺序 |
 | `NewCase` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
 | `UpdatePatentInfo` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |
 | `SaveRelation` | [52](52-吉利新建提案.md#geely-easy-page-proposal)。提案原页面接口 |

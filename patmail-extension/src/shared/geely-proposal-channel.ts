@@ -44,6 +44,8 @@ export interface GeelyExmailFetchItem {
   ok: boolean
   subject: string
   bodyText: string
+  mailId?: string
+  sentAt?: number
   error?: string
 }
 
@@ -143,6 +145,7 @@ export interface GeelyEasyCaseApplicant {
 export interface GeelyEasyCaseInventor {
   inventorId: string
   name: string
+  nameEn?: string
   idNumber: string
   country: string
 }
@@ -163,6 +166,8 @@ export interface GeelyEasyCaseSnapshot {
   applicants: GeelyEasyCaseApplicant[]
   inventors: GeelyEasyCaseInventor[]
   customerApplicants: GeelyEasyCaseApplicant[]
+  applicantRosterComplete?: boolean
+  inventorRosterComplete?: boolean
 }
 
 export interface GeelyEasyProcItem {
@@ -206,6 +211,11 @@ export interface GeelyFilingSyncPayload {
   isPct?: boolean
   inventorsToAdd: Array<{ name: string; country: string; idType: string; idNumber: string }>
   inventorsToUpdateId?: Array<{ inventorId: string; name: string; country: string; idType: string; idNumber: string }>
+  exactApplicants?: string[]
+  exactInventors?: Array<{ name: string; country: string; idType: string; idNumber: string }>
+  approvedApplicantRemovals?: string[]
+  approvedInventorRemovals?: string[]
+  filingMailId?: string
 }
 
 export interface GeelyFilingSyncReceipt {

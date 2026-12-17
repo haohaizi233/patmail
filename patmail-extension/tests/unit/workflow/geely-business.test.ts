@@ -133,6 +133,60 @@ function makeEasyCase(overrides: Partial<GeelyEasyCaseSnapshot> = {}): GeelyEasy
 }
 
 describe('geely-business domain logic', () => {
+  it('keeps the same inventor when the mail uses the English name and the document number matches', () => {
+    const mail = parseGeelyFilingMail('JL263922_代理机构递交',
+      '申请人：甲公司\n所有发明人：Alex Chen、甲\n所有发明人证件信息：\nAlex Chen(美国,护照,TEST-PASS)\n甲(中国,身份证,TEST-A)')
+    const bilingual = { inventorId: 'i1', name: '陈某', nameEn: 'ALEX  CHEN', idNumber: 'test-pass', country: '美国' }
+    const live = makeEasyCase({
+      applicants: [{ applicantId: 'a1', name: '甲公司' }],
+      inventors: [bilingual, { inventorId: 'i2', name: '甲', idNumber: 'TEST-A', country: '中国' }],
+    })
+    const diff = computeGeelyFilingDiff(mail, live)
+    expect(diff.missingInventors).toEqual([])
+    expect(diff.inventorRemovals).toEqual([])
+    expect(diff.hasActionableChanges).toBe(false)
+    const payload = buildGeelyFilingSyncPayload(mail, live, diff)
+    expect(isGeelyFilingPayloadSatisfied(payload, live)).toBe(true)
+    const conflict = { ...live, inventors: [{ ...bilingual, idNumber: 'ANOTHER-PASS' }, live.inventors[1]] }
+    expect(isGeelyFilingPayloadSatisfied(payload, conflict)).toBe(false)
+    const oldCache = { ...live, inventors: [{ ...bilingual, nameEn: '' }, live.inventors[1]] }
+    const unresolved = computeGeelyFilingDiff(mail, oldCache)
+    expect(unresolved.inventorRemovals).toEqual([])
+    expect(unresolved.hasActionableChanges).toBe(false)
+    expect(unresolved.summaryTags.join(' ')).toContain('待核对')
+  })
+
+  it('treats removal and order as changes and rejects a readback containing extra parties', () => {
+    const mail = parseGeelyFilingMail('JL263922_代理机构递交',
+      '申请人：甲公司、乙公司\n所有发明人：乙、甲\n所有发明人证件信息：\n乙(中国,身份证,TEST-B)\n甲(中国,身份证,TEST-A)')
+    const live = makeEasyCase({
+      applicants: [{ applicantId: 'a2', name: '乙公司' }, { applicantId: 'a1', name: '甲公司' }, { applicantId: 'a3', name: '旧公司' }],
+      inventors: [
+        { inventorId: 'i1', name: '甲', country: '中国', idNumber: 'TEST-A' },
+        { inventorId: 'i2', name: '乙', country: '中国', idNumber: 'TEST-B' },
+        { inventorId: 'i3', name: '旧人', country: '中国', idNumber: '' },
+      ],
+    })
+    const diff = computeGeelyFilingDiff(mail, live)
+    expect(diff.hasActionableChanges).toBe(true)
+    const payload = buildGeelyFilingSyncPayload(mail, live, diff)
+    expect(payload.exactApplicants).toEqual(['甲公司', '乙公司'])
+    expect(payload.exactInventors?.map(i => i.name)).toEqual(['乙', '甲'])
+    expect(isGeelyFilingPayloadSatisfied(payload, live)).toBe(false)
+    expect(isGeelyFilingPayloadSatisfied(payload, {
+      ...live, applicants: [live.applicants[1], live.applicants[0]], inventors: [live.inventors[1], live.inventors[0]],
+    })).toBe(true)
+  })
+
+  it('requires a nonempty explicit list before permitting removal and uses the explicit inventor order', () => {
+    const mail = parseGeelyFilingMail('JL263922_代理机构递交',
+      '申请人：\n所有发明人：甲\n所有发明人证件信息：\n旧人(中国,身份证,TEST-X)\n甲(中国,身份证,TEST-A)')
+    const live = makeEasyCase()
+    const payload = buildGeelyFilingSyncPayload(mail, live, computeGeelyFilingDiff(mail, live))
+    expect(payload.exactApplicants).toBeUndefined()
+    expect(payload.exactInventors?.map(i => i.name)).toEqual(['甲'])
+    expect(payload.inventorsToAdd.map(i => i.name)).toEqual(['甲'])
+  })
   it('resolves business presets accurately including custom keyword fallback', () => {
     expect(resolveGeelyBusinessPreset('代理机构确认收到委托').mode).toBe('proposal-create')
     expect(resolveGeelyBusinessPreset('代理机构递交').mode).toBe('filing-sync')

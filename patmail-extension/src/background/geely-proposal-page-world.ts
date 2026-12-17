@@ -281,6 +281,7 @@ export async function runGeelyExmailPageWorld(
   const results: GeelyExmailFetchItem[] = []
   const normalizedSender = senderFilter.trim().toLowerCase()
   const parser = new DOMParser()
+  const latestFiling = keyword.trim() === '代理机构递交'
 
   try {
     for (const rawCaseNumber of caseNumbers) {
@@ -296,6 +297,7 @@ export async function runGeelyExmailPageWorld(
         mailid: string
         fa: string
         subject: string
+        sentAt: number
       }
 
       const parseListRows = (html: string): CandidateRow[] => {
@@ -309,7 +311,7 @@ export async function runGeelyExmailPageWorld(
           const tr = inp.closest('tr')
           const subjectEl = tr?.querySelector<HTMLElement>('td.gt u, .tt')
           const subject = (subjectEl?.textContent ?? tr?.textContent ?? '').replace(/\s+/g, ' ').trim()
-          out.push({ mailid, fa, subject })
+          out.push({ mailid, fa, subject, sentAt: Number(inp.getAttribute('totime')) })
         }
         return out
       }
@@ -320,10 +322,28 @@ export async function runGeelyExmailPageWorld(
         continue
       }
       let allRows = parseListRows(page0.html)
+      const exactSubject = (subject: string) =>
+        subject.toUpperCase().startsWith(`${caseNumber}_`) && subject.includes(keyword)
       const hasSubjectHit = (rows: CandidateRow[]) =>
         rows.some(r => r.subject.toUpperCase().includes(caseNumber))
 
-      if (allRows.length > 0 && !hasSubjectHit(allRows)) {
+      if (latestFiling && allRows.length > 0) {
+        const pageText = parser.parseFromString(page0.html, 'text/html').body?.textContent ?? ''
+        const pageCount = Number(/\d+\s*\/\s*(\d+)\s*页/.exec(pageText)?.[1])
+        if (!Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > 200) {
+          results.push({ caseNumber, ok: false, subject: '', bodyText: '', error: '无法确认企业邮分页和最新递交邮件。' })
+          continue
+        }
+        for (let page = 1; page < pageCount; page += 1) {
+          const next = await fetchDecodedHtml(searchUrl(page))
+          const rows = next.ok ? parseListRows(next.html) : []
+          if (!rows.some(row => !allRows.some(known => known.mailid === row.mailid))) {
+            allRows = []
+            break
+          }
+          allRows.push(...rows)
+        }
+      } else if (allRows.length > 0 && !hasSubjectHit(allRows)) {
         const page1 = await fetchDecodedHtml(searchUrl(1))
         if (page1.ok) {
           allRows = [...allRows, ...parseListRows(page1.html)]
@@ -341,7 +361,10 @@ export async function runGeelyExmailPageWorld(
         r => r.subject.toUpperCase().includes(caseNumber) && !tier1.includes(r)
       )
       const tier3 = senderMatched.filter(r => !tier1.includes(r) && !tier2.includes(r)).slice(0, 3)
-      const candidates = [...tier1, ...tier2, ...tier3]
+      const exactFilingRows = [...new Map(senderMatched.filter(row => exactSubject(row.subject)).map(row => [row.mailid, row])).values()]
+      const candidates = latestFiling
+        ? exactFilingRows.sort((a, b) => b.sentAt - a.sentAt).slice(0, 1)
+        : [...tier1, ...tier2, ...tier3]
 
       if (!candidates.length) {
         results.push({
@@ -349,8 +372,13 @@ export async function runGeelyExmailPageWorld(
           ok: false,
           subject: '',
           bodyText: '',
-          error: `未找到包含 ${caseNumber} 的委托邮件`,
+          error: latestFiling ? `未找到或无法确认 ${caseNumber} 的最新递交邮件` : `未找到包含 ${caseNumber} 的委托邮件`,
         })
+        continue
+      }
+      if (latestFiling && (exactFilingRows.some(row => !Number.isFinite(row.sentAt) || row.sentAt <= 0) ||
+        exactFilingRows[0]?.sentAt === exactFilingRows[1]?.sentAt)) {
+        results.push({ caseNumber, ok: false, subject: '', bodyText: '', error: '存在缺少时间或同时间的递交邮件，无法确认最新一封。' })
         continue
       }
 
@@ -383,11 +411,13 @@ export async function runGeelyExmailPageWorld(
         }
 
         const displaySubject = subj || cand.subject || (keyword ? `${caseNumber}_${keyword}` : caseNumber)
+        if (latestFiling && !exactSubject(displaySubject)) continue
         fetchedItem = {
           caseNumber,
           ok: true,
           subject: displaySubject,
           bodyText: [`主题：${displaySubject}`, bodyText].filter(Boolean).join('\n'),
+          ...(latestFiling ? { mailId: cand.mailid, sentAt: cand.sentAt } : {}),
         }
         break
       }
@@ -398,7 +428,7 @@ export async function runGeelyExmailPageWorld(
           ok: false,
           subject: '',
           bodyText: '',
-          error: `未找到包含 ${caseNumber} 的委托邮件`,
+          error: latestFiling ? `无法读取 ${caseNumber} 的最新递交邮件正文` : `未找到包含 ${caseNumber} 的委托邮件`,
         }
       )
     }
@@ -1144,6 +1174,8 @@ export async function runGeelyExmailReadBodiesPageWorld(
           ok: true,
           subject: subj || cand.subject,
           bodyText: [`主题：${subj || cand.subject}`, bodyText].join('\n'),
+          mailId: cand.mailid,
+          sentAt: cand.sentAt,
         } satisfies GeelyExmailFetchItem
       })
     )

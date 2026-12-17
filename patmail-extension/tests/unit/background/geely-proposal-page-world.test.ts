@@ -1013,6 +1013,29 @@ describe('runGeelyExmailPageWorld pure-HTTP CGI execution', () => {
     expect(res.results[0].bodyText).toContain('发 明 人： 王现强,郑晓楠,阮喆一,万艳娟,王少忠')
   })
 
+  it.each([true, false])('reads only the latest exact filing mail across pages (readable %s)', async readable => {
+    window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=test-sid-filing')
+    const readIds: string[] = []
+    const row = (id: string, when: number, suffix: string) =>
+      `<tr><td><input name="mailid" value="${id}" fa="geelyip@geely.com" totime="${when}"></td><td class="gt"><u>JL267361_${suffix}</u></td></tr>`
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(urlText(input), location.origin)
+      const headers = { 'Content-Type': 'text/html; charset=utf-8' }
+      if (url.pathname.endsWith('mail_list')) {
+        const page = url.searchParams.get('page')
+        return new Response(page === '0'
+          ? `<div>1/2 页</div><table>${row('wrong-subject', 3000, '确认收到委托')}${row('old', 1000, '代理机构递交')}</table>`
+          : `<div>2/2 页</div><table>${row('latest', 2000, '代理机构递交')}</table>`, { headers })
+      }
+      readIds.push(url.searchParams.get('mailid') ?? '')
+      return readable ? new Response('<div id="subject">JL267361_代理机构递交</div><div id="mailContentContainer">申请人：甲公司</div>', { headers })
+        : new Response('', { status: 404 })
+    })
+    const res = await runGeelyExmailPageWorld(['JL267361'], '代理机构递交', 'geelyip@geely.com')
+    expect(readIds).toEqual(['latest'])
+    expect(res).toMatchObject({ ok: true, results: [readable ? { ok: true, mailId: 'latest', sentAt: 2000 } : { ok: false }] })
+  })
+
   it('falls back to Tier 2 when keyword is missing from subject', async () => {
     window.history.replaceState({}, '', '/cgi-bin/frame_html?sid=test-sid-456')
 

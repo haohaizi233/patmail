@@ -38,7 +38,7 @@ export const GEELY_MAIL_BUSINESS_PRESETS: readonly GeelyBusinessPreset[] = [
     label: '代理机构递交 · 智能核对回填',
     mode: 'filing-sync',
     modeBadge: '核对回填',
-    description: '格式化递交指令邮件，自动比对 EASY 基本信息（含费减 85%/70%、提前公开、实审、延迟审查）及申请人/发明人，仅补缺失不覆盖已有。',
+    description: '按最新递交邮件同步申请人、发明人名单和顺序。自动核对费减、提前公开、实审、延迟审查等案件字段。',
     defaultDaysBack: 7,
   },
   {
@@ -180,6 +180,8 @@ export interface GeelyFilingMailParsed {
   patentType: string
   applicants: string[]
   inventors: GeelyParsedInventor[]
+  hasApplicantRoster?: boolean
+  hasInventorRoster?: boolean
   aheadPub: boolean
   feeReduce: GeelyFeeReduceInfo
   accelerateMode: string
@@ -216,6 +218,11 @@ export interface GeelyFilingDiff {
   missingApplicants: GeelyFilingApplicantDiff[]
   missingInventors: GeelyParsedInventor[]
   inventorsToUpdateId: GeelyFilingInventorIdUpdate[]
+  applicantRemovals: string[]
+  inventorRemovals: string[]
+  syncApplicantRoster: boolean
+  syncInventorRoster: boolean
+  inventorIdentityConflict?: boolean
   summaryTags: string[]
   hasActionableChanges: boolean
 }
@@ -378,7 +385,7 @@ function splitNames(raw: string): string[] {
 
 function parseInventorDetails(text: string): GeelyParsedInventor[] {
   const sectionMatch = text.match(
-    /所有发明人证件信息\s*[：:]\s*([\s\S]*?)(?=\n\s*(?:提前公开|费用减缓|加快方式|审查策略|延迟时间|保密审查|申请时提实审|是否同日申请|专利工程师|申请途径|要求优先权|如有任何问题|$))/
+    /所有发明人证件信息\s*[：:]\s*([\s\S]*?)(?=\n\s*(?:提前公开|费用减缓|加快方式|审查策略|延迟时间|保密审查|申请时提实审|是否同日申请|专利工程师|申请途径|要求优先权|如有任何问题)|$)/
   )
   if (!sectionMatch) return []
   const out: GeelyParsedInventor[] = []
@@ -410,9 +417,17 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
   const caseNumber = extractCaseNumber(subject, folded)
   const patentName = extractLineField(folded, /专利名称\s*[：:]\s*([^\n]+)/)
   const patentType = extractLineField(folded, /专利类型\s*[：:]\s*([^\n]+)/)
-  const applicants = splitNames(extractLineField(folded, /申请人\s*[：:]\s*([^\n]+)/))
-  const inventorNames = splitNames(extractLineField(folded, /所有发明人\s*[：:]\s*([^\n]+)/))
+  const applicants = splitNames(extractLineField(folded, /^\s*申请人[^\S\n]*[：:][^\S\n]*([^\n]*)/m))
+  const inventorNames = splitNames(extractLineField(folded, /^\s*所有发明人[^\S\n]*[：:][^\S\n]*([^\n]*)/m))
+  const isRoster = (names: string[]): boolean => names.length > 0 && names.every(name => {
+    const key = normalizeCompareName(name)
+    return Boolean(key) && !/^(?:无|暂无|待定|不详|同上|见附件|n\/?a|[—-]+)$/i.test(key)
+  }) && new Set(names.map(normalizeCompareName)).size === names.length
+  const hasApplicantRoster = isRoster(applicants)
   const detailInventors = parseInventorDetails(folded)
+  const conflictingInventorDetails = detailInventors.some((person, i) => detailInventors.slice(i + 1).some(other =>
+    normalizeCompareName(other.name) === normalizeCompareName(person.name) && other.idNumber !== person.idNumber))
+  const hasInventorRoster = isRoster(inventorNames) && !conflictingInventorDetails
 
   const detailByName = new Map<string, GeelyParsedInventor>()
   for (const inv of detailInventors) {
@@ -426,7 +441,7 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
     seenInv.add(key)
     inventors.push(detailByName.get(key) ?? { name, country: '中国', idType: '身份证', idNumber: '' })
   }
-  for (const inv of detailInventors) {
+  for (const inv of inventorNames.length ? [] : detailInventors) {
     const key = normalizeCompareName(inv.name)
     if (!key || seenInv.has(key)) continue
     seenInv.add(key)
@@ -454,6 +469,8 @@ export function parseGeelyFilingMail(subject: string, bodyText: string): GeelyFi
     patentType,
     applicants,
     inventors,
+    hasApplicantRoster,
+    hasInventorRoster,
     aheadPub: parseBoolYes(aheadPubRaw),
     feeReduce: parseFeeReduce(feeReduceRaw),
     accelerateMode,
@@ -630,8 +647,10 @@ export function computeGeelyFilingDiff(
   const existingInvByName = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
   const existingInvById = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
   for (const inv of easyCase.inventors) {
-    const nKey = normalizeCompareName(inv.name)
-    if (nKey && !existingInvByName.has(nKey)) existingInvByName.set(nKey, inv)
+    for (const name of [inv.name, inv.nameEn ?? '']) {
+      const key = normalizeCompareName(name)
+      if (key && !existingInvByName.has(key)) existingInvByName.set(key, inv)
+    }
     const iKey = inv.idNumber.trim().toUpperCase()
     if (iKey && !existingInvById.has(iKey)) existingInvById.set(iKey, inv)
   }
@@ -640,11 +659,29 @@ export function computeGeelyFilingDiff(
   const inventorsToUpdateId: GeelyFilingInventorIdUpdate[] = []
   const seenMissingInv = new Set<string>()
   const seenUpdateInvId = new Set<string>()
+  const retainedInventors = new Set<string>()
+  let inventorIdentityConflict = false
   for (const inv of mail.inventors) {
     const nameKey = normalizeCompareName(inv.name)
     const idKey = inv.idNumber.trim().toUpperCase()
     if (!nameKey) continue
-    const matchedExisting = existingInvByName.get(nameKey) ?? (idKey ? existingInvById.get(idKey) : undefined)
+    let matchedExisting: GeelyEasyCaseSnapshot['inventors'][number] | undefined
+    if (mail.hasInventorRoster) {
+      const confirmed = easyCase.inventors.filter(row => filingInventorMatches(inv, row))
+      const candidates = confirmed.length ? confirmed : easyCase.inventors.filter(row =>
+        !row.idNumber.trim() && filingInventorNameMatches(inv.name, row))
+      const conflictingDocument = idKey && easyCase.inventors.some(row =>
+        row.idNumber.trim().toUpperCase() === idKey && !filingInventorNameMatches(inv.name, row))
+      if (conflictingDocument || candidates.length > 1 ||
+        (candidates[0] && retainedInventors.has(candidates[0].inventorId))) {
+        inventorIdentityConflict = true
+        continue
+      }
+      matchedExisting = candidates[0]
+      if (matchedExisting) retainedInventors.add(matchedExisting.inventorId)
+    } else {
+      matchedExisting = existingInvByName.get(nameKey) ?? (idKey ? existingInvById.get(idKey) : undefined)
+    }
     if (matchedExisting) {
       if (idKey && !matchedExisting.idNumber.trim() && matchedExisting.inventorId && !seenUpdateInvId.has(matchedExisting.inventorId)) {
         seenUpdateInvId.add(matchedExisting.inventorId)
@@ -663,6 +700,11 @@ export function computeGeelyFilingDiff(
     seenMissingInv.add(dedupKey)
     missingInventors.push(inv)
   }
+  if (inventorIdentityConflict) {
+    missingInventors.length = 0
+    inventorsToUpdateId.length = 0
+    summaryTags.push('发明人姓名或证件待核对')
+  }
   if (missingInventors.length > 0) {
     summaryTags.push(`+发明人(${missingInventors.length})`)
   }
@@ -670,12 +712,37 @@ export function computeGeelyFilingDiff(
     summaryTags.push(`+补发明人证件(${inventorsToUpdateId.length})`)
   }
 
-  const hasActionableChanges =
+  const retainedApplicants = new Set<string>()
+  const applicantRemovals = mail.hasApplicantRoster ? easyCase.applicants.filter(row => {
+    const key = normalizeCompareName(row.name)
+    if (retainedApplicants.has(key) || !mail.applicants.some(name => normalizeCompareName(name) === key)) return true
+    retainedApplicants.add(key)
+    return false
+  }).map(row => row.applicantId) : []
+  const inventorRemovals = mail.hasInventorRoster && !inventorIdentityConflict
+    ? easyCase.inventors.filter(row => !retainedInventors.has(row.inventorId)).map(row => row.inventorId) : []
+  const syncApplicantRoster = Boolean(mail.hasApplicantRoster &&
+    (mail.applicants.length !== easyCase.applicants.length || mail.applicants.some((name, i) =>
+      normalizeCompareName(name) !== normalizeCompareName(easyCase.applicants[i]?.name ?? ''))))
+  const syncInventorRoster = Boolean(mail.hasInventorRoster && !inventorIdentityConflict &&
+    (mail.inventors.length !== easyCase.inventors.length || mail.inventors.some((inv, i) =>
+      !filingInventorMatches(inv, easyCase.inventors[i]))))
+  if (applicantRemovals.length && mail.feeReduce.enabled && mail.feeReduce.grade) {
+    basicFields.is_fee_reduce = 'true'
+    basicFields.fee_reduce_stage = 'a'
+    basicFields.fee_reduce_grade = mail.feeReduce.grade
+  }
+  if (applicantRemovals.length) summaryTags.push(`−申请人(${applicantRemovals.length})`)
+  if (inventorRemovals.length) summaryTags.push(`−发明人(${inventorRemovals.length})`)
+  if (syncApplicantRoster && !applicantRemovals.length && !missingApplicants.length) summaryTags.push('调整申请人顺序')
+  if (syncInventorRoster && !inventorRemovals.length && !missingInventors.length && !inventorsToUpdateId.length) summaryTags.push('调整发明人顺序')
+
+  const hasActionableChanges = !inventorIdentityConflict && (
     Object.keys(basicFields).length > 0 ||
     Object.keys(advanceFields).length > 0 ||
     missingApplicants.length > 0 ||
     missingInventors.length > 0 ||
-    inventorsToUpdateId.length > 0
+    inventorsToUpdateId.length > 0 || syncApplicantRoster || syncInventorRoster)
 
   return {
     basicFields,
@@ -683,6 +750,11 @@ export function computeGeelyFilingDiff(
     missingApplicants,
     missingInventors,
     inventorsToUpdateId,
+    applicantRemovals,
+    inventorRemovals,
+    syncApplicantRoster,
+    syncInventorRoster,
+    inventorIdentityConflict,
     summaryTags,
     hasActionableChanges,
   }
@@ -715,6 +787,8 @@ export function buildGeelyFilingSyncPayload(
       idNumber: i.idNumber,
     })),
     inventorsToUpdateId: diff.inventorsToUpdateId.map(u => ({ ...u })),
+    ...(mail.hasApplicantRoster ? { exactApplicants: [...mail.applicants], approvedApplicantRemovals: diff.applicantRemovals } : {}),
+    ...(mail.hasInventorRoster ? { exactInventors: mail.inventors.map(i => ({ ...i })), approvedInventorRemovals: diff.inventorRemovals } : {}),
   }
 }
 
@@ -977,6 +1051,7 @@ export interface GeelyBusinessDeskSnapshot {
   presetId: string
   savedAt: number
   filingRows?: Array<{
+    mailId?: string
     mail: GeelyFilingMailParsed
     easy: GeelyEasyCaseSnapshot | null
     diff: GeelyFilingDiff | null
@@ -1032,11 +1107,27 @@ export function parseGeelyBusinessDeskSnapshot(raw: unknown): GeelyBusinessDeskS
   return out
 }
 
+function filingInventorNameMatches(name: string, live: GeelyEasyCaseSnapshot['inventors'][number]): boolean {
+  const key = normalizeCompareName(name)
+  return Boolean(key && (key === normalizeCompareName(live.name) || key === normalizeCompareName(live.nameEn ?? '')))
+}
+
+function filingInventorMatches(wanted: { name: string; idNumber: string }, live?: GeelyEasyCaseSnapshot['inventors'][number]): boolean {
+  return Boolean(live && filingInventorNameMatches(wanted.name, live) &&
+    (!wanted.idNumber.trim() || wanted.idNumber.trim().toUpperCase() === live.idNumber.trim().toUpperCase()))
+}
+
 /** Checks whether every requested change in a filing sync payload is already present on live EASY. */
 export function isGeelyFilingPayloadSatisfied(
   payload: GeelyFilingSyncPayload,
   live: GeelyEasyCaseSnapshot
 ): boolean {
+  if ((payload.exactApplicants && live.applicantRosterComplete === false) ||
+    (payload.exactInventors && live.inventorRosterComplete === false)) return false
+  if (payload.exactApplicants && (payload.exactApplicants.length !== live.applicants.length ||
+    payload.exactApplicants.some((name, i) => normalizeCompareName(name) !== normalizeCompareName(live.applicants[i]?.name ?? '')))) return false
+  if (payload.exactInventors && (payload.exactInventors.length !== live.inventors.length ||
+    payload.exactInventors.some((inv, i) => !filingInventorMatches(inv, live.inventors[i])))) return false
   const flagMap = live.flags as unknown as Record<string, boolean>
   for (const [key, wanted] of Object.entries(payload.basicFields || {})) {
     if (wanted === 'true') {
@@ -1060,11 +1151,18 @@ export function isGeelyFilingPayloadSatisfied(
     if (!existingApps.has(normalizeCompareName(name))) return false
   }
 
+  if (payload.exactInventors) {
+    return (payload.inventorsToAdd ?? []).every(inv => live.inventors.some(row => filingInventorMatches(inv, row))) &&
+      (payload.inventorsToUpdateId ?? []).every(inv => live.inventors.some(row =>
+        row.inventorId === inv.inventorId && filingInventorMatches(inv, row)))
+  }
   const liveByName = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
   const liveById = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
   for (const inv of live.inventors) {
-    const nKey = normalizeCompareName(inv.name)
-    if (nKey && !liveByName.has(nKey)) liveByName.set(nKey, inv)
+    for (const name of [inv.name, inv.nameEn ?? '']) {
+      const key = normalizeCompareName(name)
+      if (key && !liveByName.has(key)) liveByName.set(key, inv)
+    }
     const iKey = inv.idNumber.trim().toUpperCase()
     if (iKey && !liveById.has(iKey)) liveById.set(iKey, inv)
   }

@@ -147,14 +147,14 @@ export async function runGeelyInspectFilingCasePageWorld(
         Call: 'GetApplicantList',
         obj_id: caseId,
         pageIndex: '1',
-        pageSize: '50',
+        pageSize: '100',
         log_pagename: 'CaseInfo.aspx',
       }),
       postForm('/AjaxServers/PatentAction.ashx', {
         Call: 'GetCaseInventor',
         apply_id: caseId,
         pageIndex: '1',
-        pageSize: '50',
+        pageSize: '100',
         log_pagename: 'CaseInfo.aspx',
       }),
     ])
@@ -293,6 +293,17 @@ export async function runGeelyInspectFilingCasePageWorld(
 
     const appRows = Array.isArray(appsRes.TableRows) ? appsRes.TableRows.map(asRec) : []
     const invRows = Array.isArray(invsRes.TableRows) ? invsRes.TableRows.map(asRec) : []
+    const rosterComplete = (response: Record<string, unknown>, rows: Record<string, unknown>[], party: 'applicant' | 'inventor'): boolean => {
+      const count = response.TableRowsCount
+      const ids = rows.map(row => asText(row[`${party}_id`]))
+      const named = rows.every(row => party === 'applicant'
+        ? Boolean(asText(row.applicant_name_cn) || asText(row.applicant_name))
+        : Boolean(asText(row.inventor_name_cn) || asText(row.name_cn) || asText(row.inventor_name) || asText(row.inventor_name_en) || asText(row.name_en)))
+      return asBool(asRec(response.ClientInfo).Status) &&
+        (response.TableRows === null || Array.isArray(response.TableRows)) &&
+        (count == null || count === '' ? rows.length < 100 : Number(count) === rows.length) &&
+        named && ids.every(Boolean) && new Set(ids).size === ids.length
+    }
 
     const snapshot: GeelyEasyCaseSnapshot = {
       caseId,
@@ -326,12 +337,15 @@ export async function runGeelyInspectFilingCasePageWorld(
       inventors: invRows
         .map(r => ({
           inventorId: asText(r.inventor_id),
-          name: asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name),
+          name: asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name) || asText(r.inventor_name_en) || asText(r.name_en),
+          nameEn: asText(r.inventor_name_en) || asText(r.name_en),
           idNumber: asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no) || asText(r.certificate_no),
           country: asText(r.country_name) || asText(r.country),
         }))
         .filter(i => i.name),
       customerApplicants,
+      applicantRosterComplete: rosterComplete(appsRes, appRows, 'applicant'),
+      inventorRosterComplete: rosterComplete(invsRes, invRows, 'inventor'),
     }
     return { ok: true, snapshot }
   } catch (err) {
@@ -341,9 +355,7 @@ export async function runGeelyInspectFilingCasePageWorld(
 
 /**
  * Self-contained MAIN-world writer for `代理机构递交`:
- * Incrementally updates basic info (UpdatePatentInfo), adds missing matched applicants (AddApplicant),
- * adds missing inventors (AddInventor for existing customer pool, InsertInventorNew for brand new),
- * and verifies every step via live readback.
+ * Updates basic fields, then reconciles case associations against the confirmed mail.
  */
 export async function runGeelyExecuteFilingSyncPageWorld(
   payload: GeelyFilingSyncPayload
@@ -444,8 +456,8 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           if (await checkAlreadyDone()) {
             return { ClientInfo: { Status: true, Result: true, Message: '回查已生效' } }
           }
-        } catch {
-          // continue retry
+        } catch (err) {
+          if (payload.filingMailId) throw err
         }
       }
       try {
@@ -460,6 +472,12 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       } catch (err) {
         lastErr = err
         if (err && typeof err === 'object' && 'fatal' in err) throw err
+        if (payload.filingMailId) {
+          if (checkAlreadyDone && await checkAlreadyDone()) {
+            return { ClientInfo: { Status: true, Result: true, Message: '回查已生效' } }
+          }
+          throw err
+        }
         if (attempt < 3 && /超时|HTTP\s*(?:408|429|5\d\d)|Failed to fetch|NetworkError/i.test(String(err))) {
           await waitMs(400 * attempt)
           continue
@@ -473,12 +491,114 @@ export async function runGeelyExecuteFilingSyncPageWorld(
 
   const steps: GeelyExecutionStep[] = []
   let writeStarted = false
+  const patentEndpoint = '/AjaxServers/PatentAction.ashx'
+  const caseEndpoint = '/AjaxServers/CaseInfo.ashx'
+  type Party = 'applicant' | 'inventor'
+  type RosterRow = { id: string; name: string; nameEn: string; idNumber: string; flag: string }
+  const inventorName = (row: Record<string, unknown>) =>
+    asText(row.inventor_name_cn) || asText(row.name_cn) || asText(row.inventor_name) || asText(row.inventor_name_en) || asText(row.name_en)
+  const inventorNameEn = (row: Record<string, unknown>) => asText(row.inventor_name_en) || asText(row.name_en)
+  const inventorDocument = (row: Record<string, unknown>) =>
+    (asText(row.id_number) || asText(row.identity_card) || asText(row.id_no) || asText(row.card_no) || asText(row.certificate_no)).toUpperCase()
+  const nameMatches = (name: string, row: Pick<RosterRow, 'name' | 'nameEn'>): boolean => {
+    const key = norm(name)
+    return Boolean(key && (key === norm(row.name) || key === norm(row.nameEn)))
+  }
+  const partyMatches = (person: { name: string; idNumber?: string }, row: RosterRow): boolean => {
+    const number = person.idNumber?.trim().toUpperCase()
+    return nameMatches(person.name, row) && (!number || number === row.idNumber)
+  }
+  const readRoster = async (party: Party): Promise<RosterRow[]> => {
+    const applicant = party === 'applicant'
+    const response = await postReadForm(applicant ? caseEndpoint : patentEndpoint, {
+      ...(applicant ? { Call: 'GetApplicantList', obj_id: payload.caseId } : { Call: 'GetCaseInventor', apply_id: payload.caseId }),
+      pageIndex: '1', pageSize: '100', log_pagename: 'CaseManage.aspx',
+    })
+    const raw = response.TableRows
+    const count = asField(response.TableRowsCount)
+    const rows = Array.isArray(raw) ? raw.map(asRec) : []
+    if (!asBool(asRec(response.ClientInfo).Status) || (raw !== null && !Array.isArray(raw)) ||
+      (count ? Number(count) !== rows.length : rows.length >= 100)) {
+      throw new Error('知易通人员列表未完整返回，暂停同步。')
+    }
+    const mapped = rows.map(r => ({
+      id: asText(r[applicant ? 'applicant_id' : 'inventor_id']),
+      name: applicant ? asText(r.applicant_name_cn) || asText(r.applicant_name) : inventorName(r),
+      nameEn: applicant ? '' : inventorNameEn(r),
+      idNumber: inventorDocument(r),
+      flag: typeof r.flag === 'boolean' ? (r.flag ? 'true' : 'false') : asText(r.flag).toLowerCase(),
+    }))
+    if (mapped.some(row => !row.id || !row.name) || new Set(mapped.map(row => row.id)).size !== mapped.length) {
+      throw new Error('知易通人员关联缺少唯一标识，暂停同步。')
+    }
+    return mapped
+  }
+  const planRoster = (party: Party, rows: RosterRow[], desired: Array<{ name: string; idNumber?: string }>, approved: string[]) => {
+    const ordered = desired.map(person => {
+      const matches = rows.filter(row => partyMatches(person, row))
+      if (party === 'inventor' && matches.length > 1) throw new Error('知易通有多条匹配的发明人关联，请人工核对。')
+      return matches[0]?.id
+    })
+    if (ordered.some(id => !id) || new Set(ordered).size !== ordered.length) {
+      throw new Error('邮件要求的人员尚未全部关联，保留现有名单。')
+    }
+    const ids = ordered
+    const removals = rows.filter(row => !ids.includes(row.id))
+    if (removals.some(row => !approved.includes(row.id))) {
+      throw new Error('知易通名单在核对后有变动，请重新比对并确认。')
+    }
+    return { ids, removals }
+  }
+  const writeRosterStep = async (
+    party: Party, endpoint: string, params: Record<string, string>, expectedIds: string[]
+  ): Promise<RosterRow[]> => {
+    writeStarted = true
+    let failure = ''
+    try {
+      const reply = await postForm(endpoint, { ...params, log_pagename: 'CaseManage.aspx' })
+      const info = asRec(reply.ClientInfo)
+      if (!asBool(info.Result)) failure = asText(info.Message)
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err)
+    }
+    const live = await readRoster(party)
+    if (live.length !== expectedIds.length || live.some((row, index) => row.id !== expectedIds[index])) {
+      throw new Error(`人员关联写入未确认（${params.Call}）${failure ? `：${failure}` : '，请回查后续传。'}`)
+    }
+    return live
+  }
 
   try {
-    // Step 1: UpdatePatentInfo (basic + advance fields)
+    const exactApplicants = payload.exactApplicants?.map(name => ({ name }))
+    const exactInventors = payload.exactInventors
+    for (const target of [exactApplicants, exactInventors]) {
+      if (target && (!target.length || target.some(p => !norm(p.name)) ||
+        new Set(target.map(p => norm(p.name))).size !== target.length)) throw new Error('邮件名单为空或包含重复姓名，暂停名单同步。')
+    }
+    if (exactApplicants) {
+      const allowed = payload.approvedApplicantRemovals ?? []
+      if ((await readRoster('applicant')).some(row =>
+        !exactApplicants.some(person => norm(person.name) === norm(row.name)) && !allowed.includes(row.id))) {
+        throw new Error('知易通申请人名单在核对后有变动，请重新比对并确认。')
+      }
+    }
+    if (exactInventors) {
+      const live = await readRoster('inventor')
+      const allowed = payload.approvedInventorRemovals ?? []
+      if (live.some(row => !exactInventors.some(person => nameMatches(person.name, row) &&
+        (!person.idNumber.trim() || !row.idNumber || person.idNumber.trim().toUpperCase() === row.idNumber)) && !allowed.includes(row.id))) {
+        throw new Error('知易通发明人名单在核对后有变动，请重新比对并确认。')
+      }
+      if (exactInventors.some(person => person.idNumber.trim() && live.some(row =>
+        row.idNumber === person.idNumber.trim().toUpperCase() && !nameMatches(person.name, row)))) {
+        throw new Error('发明人姓名与知易通同证件记录冲突，请核对客户资料。')
+      }
+    }
+    // Apply case fields after party changes because EASY may recalculate the fee ratio on unlink.
     const basicEntries = Object.entries(payload.basicFields || {})
     const advEntries = Object.entries(payload.advanceFields || {})
-    if (basicEntries.length > 0 || advEntries.length > 0) {
+    const updateCaseFields = async (): Promise<void> => {
+      if (!basicEntries.length && !advEntries.length) return
       let xml = ''
       if (basicEntries.length > 0) {
         xml += `&lt;p_case_info&gt;&lt;case_id&gt;${escXml(payload.caseId)}&lt;/case_id&gt;`
@@ -526,6 +646,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         }
         return mismatches
       }
+      if ((await verifyUpdateReadback()).length === 0) return
       writeStarted = true
       const updateRes = await postWriteWithRetry(
         '/AjaxServers/PatentAction.ashx',
@@ -540,7 +661,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       const uci = asRec(updateRes.ClientInfo)
       if (uci.Status === false) {
         steps.push({ name: '更新基本信息', ok: false, detail: asText(uci.Message) || 'UpdatePatentInfo 未返回成功' })
-        return { ok: false, steps, verifiedByReadback: false, writeStarted, error: asText(uci.Message) || '更新基本信息失败' }
+        throw new Error(asText(uci.Message) || '更新基本信息失败')
       }
       // Readback verify (runs even when Status !== false && Result !== true to avoid false negatives)
       const mismatches = await verifyUpdateReadback()
@@ -549,7 +670,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           ? `${asText(uci.Message)}（回查不一致：${mismatches.join('、')}）`
           : `回查不一致字段：${mismatches.join('、')}`
         steps.push({ name: '更新基本信息', ok: false, detail })
-        return { ok: false, steps, verifiedByReadback: false, writeStarted, error: detail }
+        throw new Error(detail)
       }
       steps.push({ name: '更新基本信息', ok: true, detail: `已回查确认 ${basicEntries.length + advEntries.length} 项` })
     }
@@ -805,6 +926,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
 
     if (allApplicantsToBind.length > 0) {
       const readCaseApplicantNames = async (): Promise<Set<string>> => {
+        if (exactApplicants) return new Set((await readRoster('applicant')).map(row => norm(row.name)))
         const res = await postReadForm('/AjaxServers/CaseInfo.ashx', {
           Call: 'GetApplicantList',
           obj_id: payload.caseId,
@@ -817,7 +939,8 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             .map(r => norm(asText(r.applicant_name_cn) || asText(r.applicant_name)))
         )
       }
-      const preExistingApps = await readCaseApplicantNames().catch(() => new Set<string>())
+      const preExistingApps = exactApplicants ? await readCaseApplicantNames()
+        : await readCaseApplicantNames().catch(() => new Set<string>())
       for (const app of allApplicantsToBind) {
         if (preExistingApps.has(norm(app.name))) continue
         writeStarted = true
@@ -954,7 +1077,10 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     const idUpdates = payload.inventorsToUpdateId ?? []
     if (payload.inventorsToAdd.length > 0 || idUpdates.length > 0) {
       let patchedIdCount = 0
+      const exactBeforeUpdates = exactInventors && idUpdates.length ? await readRoster('inventor') : undefined
       for (const u of idUpdates) {
+        if (exactBeforeUpdates && !exactBeforeUpdates.some(row => row.id === u.inventorId && nameMatches(u.name, row) &&
+          (!row.idNumber || partyMatches(u, row)))) throw new Error('待补证件的案件发明人已变化，请重新比对。')
         const patchRes = await patchInventorIdNumber(u.inventorId, u)
         if (!patchRes.ok) {
           steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
@@ -973,18 +1099,31 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         })
         const m = new Map<string, { inventorId: string; idNumber: string }>()
         for (const r of Array.isArray(res.TableRows) ? res.TableRows.map(asRec) : []) {
-          const n = norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name))
-          const idNum = (asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
+          const idNum = inventorDocument(r)
           const iid = asText(r.inventor_id)
-          if (n) m.set(n, { inventorId: iid, idNumber: idNum })
+          for (const name of [inventorName(r), inventorNameEn(r)]) {
+            if (name) m.set(norm(name), { inventorId: iid, idNumber: idNum })
+          }
         }
         return m
       }
 
-      const preCaseInvMap = await readCaseInventors().catch(() => new Map<string, { inventorId: string; idNumber: string }>())
+      const exactCaseInventors = exactInventors ? await readRoster('inventor') : undefined
+      const preCaseInvMap = exactCaseInventors ? undefined
+        : await readCaseInventors().catch(() => new Map<string, { inventorId: string; idNumber: string }>())
+      const hasCaseInventors = async (wanted: Array<{ name: string; idNumber: string }>): Promise<boolean> => {
+        if (!exactInventors) {
+          const live = await readCaseInventors()
+          return wanted.every(person => live.has(norm(person.name)))
+        }
+        const live = await readRoster('inventor')
+        return wanted.every(person => live.some(row => partyMatches(person, row)))
+      }
 
       let poolRows: Array<Record<string, unknown>> = []
-      if (payload.inventorsToAdd.length > 0 && payload.customerId) {
+      const missingFromCase = payload.inventorsToAdd.filter(person =>
+        !exactCaseInventors?.some(row => partyMatches(person, row)))
+      if (missingFromCase.length > 0 && payload.customerId) {
         const poolRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
           Call: 'GetCustomerInventors',
           customer_id: payload.customerId,
@@ -994,10 +1133,15 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       }
       const toBind: Array<{ inventorId: string; inv: { name: string; country: string; idType: string; idNumber: string }; poolHasId: boolean }> = []
       const toInsert: Array<{ name: string; country: string; idType: string; idNumber: string }> = []
-      for (const inv of payload.inventorsToAdd) {
+      for (const inv of missingFromCase) {
         const targetId = inv.idNumber.trim().toUpperCase()
         const targetName = norm(inv.name)
-        const alreadyOnCase = preCaseInvMap.get(targetName)
+        const possibleLinks = exactCaseInventors?.filter(row => nameMatches(inv.name, row) && !row.idNumber) ?? []
+        if (possibleLinks.length > 1) throw new Error('待补证件的发明人匹配多条记录，请人工核对。')
+        const exactMatch = possibleLinks[0]
+        const alreadyOnCase = exactCaseInventors
+          ? (exactMatch ? { inventorId: exactMatch.id, idNumber: exactMatch.idNumber } : undefined)
+          : preCaseInvMap?.get(targetName)
         if (alreadyOnCase) {
           if (targetId && !alreadyOnCase.idNumber && alreadyOnCase.inventorId) {
             const patchRes = await patchInventorIdNumber(alreadyOnCase.inventorId, inv)
@@ -1009,13 +1153,17 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           }
           continue
         }
-        const hit = poolRows.find(r => {
-          const rId = (asText(r.id_number) || asText(r.identity_card) || asText(r.id_no) || asText(r.card_no)).toUpperCase()
-          const rName = norm(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name))
-          if (targetId && rId && rId === targetId) return true
-          if (targetName && rName === targetName && (!targetId || !rId)) return true
-          return false
-        })
+        const matchesPoolName = (row: Record<string, unknown>) =>
+          nameMatches(inv.name, { name: inventorName(row), nameEn: inventorNameEn(row) })
+        const withDocument = targetId ? poolRows.filter(row => inventorDocument(row) === targetId) : []
+        const fullMatches = withDocument.filter(row => !exactInventors || matchesPoolName(row))
+        if (exactInventors && withDocument.length > fullMatches.length) {
+          throw new Error('发明人邮件姓名与客户资料中的同证件人不一致，请人工核对。')
+        }
+        const matches = fullMatches.length ? fullMatches : poolRows.filter(row =>
+          matchesPoolName(row) && (!targetId || !inventorDocument(row)))
+        if (exactInventors && matches.length > 1) throw new Error('客户资料匹配多条发明人记录，请人工核对。')
+        const hit = matches[0]
         const hitId = hit ? asText(hit.inventor_id) : ''
         if (hitId) {
           const rId = (asText(hit?.id_number) || asText(hit?.identity_card) || asText(hit?.id_no) || asText(hit?.card_no)).trim()
@@ -1042,7 +1190,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             apply_id: payload.caseId,
             log_pagename: 'SelectInventors.aspx',
           },
-          async () => (await readCaseInventors()).has(norm(item.inv.name))
+          () => hasCaseInventors([item.inv])
         )
         const bci = asRec(bindRes.ClientInfo)
         if (bci.Status === false) {
@@ -1050,7 +1198,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           steps.push({ name: '补充发明人', ok: false, detail: msg })
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
-        if (bci.Result !== true && !(await readCaseInventors()).has(norm(item.inv.name))) {
+        if (bci.Result !== true && !await hasCaseInventors([item.inv])) {
           const msg = asText(bci.Message) || '绑定已有发明人失败'
           steps.push({ name: '补充发明人', ok: false, detail: msg })
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
@@ -1067,10 +1215,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             inventors: JSON.stringify(toInsert),
             log_pagename: 'AddInventorNew.aspx',
           },
-          async () => {
-            const cur = await readCaseInventors()
-            return toInsert.every(item => cur.has(norm(item.name)))
-          }
+          () => hasCaseInventors(toInsert)
         )
         const ici = asRec(insRes.ClientInfo)
         if (ici.Status === false) {
@@ -1079,23 +1224,25 @@ export async function runGeelyExecuteFilingSyncPageWorld(
           return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
         }
         if (ici.Result !== true) {
-          const cur = await readCaseInventors()
-          if (!toInsert.every(item => cur.has(norm(item.name)))) {
+          if (!await hasCaseInventors(toInsert)) {
             const msg = asText(ici.Message) || '批量新增发明人失败'
             steps.push({ name: '补充发明人', ok: false, detail: msg })
             return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
           }
         }
       }
-      const curByNameMap = await readCaseInventors()
+      const exactLive = exactInventors ? await readRoster('inventor') : undefined
+      const curByNameMap = exactLive ? undefined : await readCaseInventors()
       const missingInv = payload.inventorsToAdd.filter(i => {
-        const got = curByNameMap.get(norm(i.name))
+        if (exactLive) return !exactLive.some(row => partyMatches(i, row))
+        const got = curByNameMap?.get(norm(i.name))
         if (!got) return true
         const wantId = i.idNumber.trim().toUpperCase()
         return Boolean(wantId) && got.idNumber !== wantId
       })
       const missingUpdatedIds = idUpdates.filter(u => {
-        const got = curByNameMap.get(norm(u.name))
+        if (exactLive) return !exactLive.some(row => row.id === u.inventorId && partyMatches(u, row))
+        const got = curByNameMap?.get(norm(u.name))
         return !got || got.idNumber !== u.idNumber.trim().toUpperCase()
       })
       if (missingInv.length > 0 || missingUpdatedIds.length > 0) {
@@ -1114,6 +1261,50 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       })
     }
 
+    const rosters: Array<{ party: Party; desired: Array<{ name: string; idNumber?: string }>; approved: string[] }> = []
+    if (exactApplicants) rosters.push({ party: 'applicant', desired: exactApplicants, approved: payload.approvedApplicantRemovals ?? [] })
+    if (exactInventors) rosters.push({ party: 'inventor', desired: exactInventors, approved: payload.approvedInventorRemovals ?? [] })
+    // Confirm both lists are complete before the first unlink. Re-plan from live state on every resume.
+    for (const { party, desired, approved } of rosters) {
+      const plan = planRoster(party, await readRoster(party), desired, approved)
+      if (party === 'applicant' && plan.removals.some(row => !/^(?:true|false)$/.test(row.flag))) {
+        throw new Error('申请人关联缺少原站 flag，暂停解除关联。')
+      }
+    }
+    for (const { party, desired, approved } of rosters) {
+      const applicant = party === 'applicant'
+      let live = await readRoster(party)
+      const { ids, removals } = planRoster(party, live, desired, approved)
+      for (const row of removals) {
+        if (applicant && !/^(?:true|false)$/.test(row.flag)) throw new Error('申请人关联缺少原站 flag，暂停解除关联。')
+        live = await writeRosterStep(party, applicant ? caseEndpoint : patentEndpoint, applicant
+          ? { Call: 'DelApplicant', applicant_id: row.id, objid: payload.caseId, flag: row.flag }
+          : { Call: 'DelCaseInventor', inventor_id: row.id, apply_id: payload.caseId },
+        live.filter(item => item.id !== row.id).map(item => item.id))
+      }
+      for (let target = 0; target < ids.length; target += 1) {
+        const id = ids[target]
+        for (let index = live.findIndex(row => row.id === id); index > target; index -= 1) {
+          const expected = live.map(row => row.id)
+          expected[index] = expected[index - 1]
+          expected[index - 1] = id
+          live = await writeRosterStep(party, patentEndpoint, {
+            Call: applicant ? 'ApplicantSort' : 'InventorSort',
+            [applicant ? 'applicant_id' : 'inventor_id']: id,
+            apply_id: payload.caseId, Sort: 'UP',
+          }, expected)
+        }
+      }
+      steps.push({ name: applicant ? '同步申请人名单' : '同步发明人名单', ok: true, detail: `已回查 ${ids.length} 位，解除 ${removals.length} 项关联` })
+    }
+    await updateCaseFields()
+    for (const { party, desired, approved } of rosters) {
+      const live = await readRoster(party)
+      const plan = planRoster(party, live, desired, approved)
+      if (live.length !== desired.length || live.some((row, index) => row.id !== plan.ids[index])) {
+        throw new Error('最终人员名单或顺序回查不一致，回填待核验。')
+      }
+    }
     return { ok: true, steps, verifiedByReadback: true, writeStarted }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -1121,7 +1312,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       ok: false,
       steps,
       verifiedByReadback: false,
-      writeStarted: err && typeof err === 'object' && 'fatal' in err ? false : writeStarted,
+      writeStarted,
       error: msg,
     }
   }
@@ -1270,6 +1461,8 @@ function stablePatchHash(payload: GeelyFilingSyncPayload): string {
     apc: [...(payload.applicantsToCreate ?? [])].sort(),
     iv: payload.inventorsToAdd.map(x => `${x.name}:${x.idNumber}`).sort(),
     ivu: (payload.inventorsToUpdateId ?? []).map(x => `${x.inventorId}:${x.idNumber}`).sort(),
+    ...(payload.exactApplicants || payload.exactInventors
+      ? { exactApplicants: payload.exactApplicants, exactInventors: payload.exactInventors } : {}),
   })
   let h = 2166136261
   for (let i = 0; i < canonical.length; i += 1) {
@@ -1281,6 +1474,7 @@ function stablePatchHash(payload: GeelyFilingSyncPayload): string {
 
 export function createGeelyBusinessActions(host: GeelyBusinessHost) {
   const wal = new GeelyFilingSyncWal(host.journal)
+  const casesWriting = new Set<string>()
 
   const executeEasyReadScriptWithRetry = async <T extends { ok: boolean; error?: string }, TArgs extends unknown[]>(
     func: (...args: TArgs) => Promise<T>,
@@ -1333,13 +1527,17 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
       if (!host.isWriteSwitchOpen()) {
         return { ok: false, error: '写开关已关闭，已拦截吉利递交信息回填。' }
       }
+      if ((payload.exactApplicants || payload.exactInventors) && !payload.filingMailId?.trim()) {
+        return { ok: false, error: '缺少最新递交邮件标识，请重新抓取邮件后回填。' }
+      }
       const hasChanges =
         Object.keys(payload.basicFields || {}).length > 0 ||
         Object.keys(payload.advanceFields || {}).length > 0 ||
         (payload.applicantsToAdd || []).length > 0 ||
         (payload.applicantsToCreate || []).length > 0 ||
         (payload.inventorsToAdd || []).length > 0 ||
-        (payload.inventorsToUpdateId || []).length > 0
+        (payload.inventorsToUpdateId || []).length > 0 ||
+        Boolean(payload.exactApplicants || payload.exactInventors)
       if (!hasChanges) {
         const receipt: GeelyFilingSyncReceipt = {
           caseNumber: payload.caseNumber,
@@ -1362,27 +1560,33 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
       const expectedOrigin = ctx.easyOrigin
       const expectedOperator = ctx.operatorId.toLowerCase()
       const easyTabId = ctx.easyTabId
-      const canDispatch = async () => {
+      const canVerify = async () => {
         const latest = await host.getConnectionContext()
         return (
-          host.isWriteSwitchOpen() &&
           latest.sessionStatus === 'authenticated' &&
           latest.easyOrigin === expectedOrigin &&
           latest.operatorId.toLowerCase() === expectedOperator &&
           latest.easyTabId === easyTabId
         )
       }
+      const canDispatch = async () => host.isWriteSwitchOpen() && await canVerify()
+      const intent = payload.filingMailId
+        ? `mail:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload.filingMailId))))
+          .map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+        : stablePatchHash(payload)
+      const caseLock = JSON.stringify([expectedOrigin, expectedOperator, payload.caseId])
       const scope = JSON.stringify([
         'geely-filing-sync',
         expectedOrigin,
         expectedOperator,
         payload.caseNumber.toUpperCase(),
         payload.caseId,
-        stablePatchHash(payload),
+        intent,
       ])
 
       const verifyLiveSatisfied = async (): Promise<boolean | null> => {
         try {
+          if (!await canVerify()) return null
           const check = await host.executeScript({
             target: { tabId: easyTabId, frameIds: [0] },
             world: 'MAIN',
@@ -1390,177 +1594,115 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
             args: [buildGeelyCaseSearchParams(payload.caseNumber), payload.caseNumber],
           })
           const liveReply = check[0]?.result as GeelyInspectFilingCaseReply | undefined
-          if (!liveReply?.ok) return null
+          if (!liveReply?.ok || liveReply.snapshot.caseId !== payload.caseId || !await canVerify()) return null
+          if ((payload.exactApplicants && !liveReply.snapshot.applicantRosterComplete) ||
+            (payload.exactInventors && !liveReply.snapshot.inventorRosterComplete)) return null
           return isGeelyFilingPayloadSatisfied(payload, liveReply.snapshot)
         } catch {
           return null
         }
       }
 
-      try {
-        let verifiedAlreadySatisfied = false
-        const execRes = await wal.run(
-          scope,
-          true,
-          'geely-filing-sync',
-          canDispatch,
-          async checkpoint => {
-            if (verifiedAlreadySatisfied) {
-              await checkpoint({ phase: 'completed', writeStarted: false, lastStep: '回查已一致，自动结单' })
-              return {
-                ok: true,
-                steps: [{ name: 'WAL 核验', ok: true, detail: '已回查确认 EASY 原站状态一致' }],
-                verifiedByReadback: true,
-                writeStarted: false,
-              }
-            }
-            await checkpoint({ phase: 'writing', writeStarted: true, lastStep: '开始回填' })
-            const injected = await host.executeScript({
-              target: { tabId: easyTabId, frameIds: [0] },
-              world: 'MAIN',
-              func: runGeelyExecuteFilingSyncPageWorld,
-              args: [payload],
-            })
-            const reply = (injected[0]?.result as {
-              ok: boolean
-              steps: GeelyExecutionStep[]
-              verifiedByReadback: boolean
-              writeStarted: boolean
-              error?: string
-            } | undefined) ?? {
-              ok: false,
-              steps: [],
-              verifiedByReadback: false,
-              writeStarted: true,
-              error: 'EASY 页面未返回回填回执。',
-            }
-            if (reply.ok && reply.verifiedByReadback) {
-              await checkpoint({ phase: 'completed', writeStarted: true, lastStep: '已回查确认' })
-            }
-            return reply
+      if (casesWriting.has(caseLock)) return { ok: false, error: '该案件已有回填在执行，请等待回执。' }
+      casesWriting.add(caseLock)
+      let dispatchStarted = false
+      let verifiedAlreadySatisfied = false
+      let resumingPending = false
+      const requiresRoster = Boolean(payload.exactApplicants || payload.exactInventors)
+      type FilingReply = Awaited<ReturnType<typeof runGeelyExecuteFilingSyncPageWorld>>
+      const verifiedResult = (): FilingReply => ({
+        ok: true,
+        steps: [{ name: 'WAL 核验', ok: true, detail: '已回查确认 EASY 原站状态一致' }],
+        verifiedByReadback: true,
+        writeStarted: false,
+      })
+      const toReceipt = (reply: FilingReply): GeelyExecuteFilingSyncReply => {
+        const ok = reply.ok && reply.verifiedByReadback
+        const receipt: GeelyFilingSyncReceipt = {
+          caseNumber: payload.caseNumber, caseId: payload.caseId, caseVolume: payload.caseVolume,
+          status: ok ? 'synced' : reply.writeStarted ? 'pending_verification' : 'failed',
+          steps: reply.steps, finishedAt: new Date().toISOString(),
+          verifiedByReadback: reply.verifiedByReadback, writeStarted: reply.writeStarted,
+          ...(reply.error ? { error: reply.error } : {}),
+        }
+        return ok ? { ok: true, receipt } : { ok: false, error: reply.error || '回填未完成', receipt }
+      }
+      const runIntent = async (once: boolean) => wal.run(
+        scope, once, 'geely-filing-sync', canDispatch,
+        async checkpoint => {
+          if (verifiedAlreadySatisfied) return verifiedResult()
+          await checkpoint({ phase: 'writing', writeStarted: true, lastStep: '开始回填' })
+          dispatchStarted = true
+          const injected = await host.executeScript({
+            target: { tabId: easyTabId, frameIds: [0] },
+            world: 'MAIN',
+            func: runGeelyExecuteFilingSyncPageWorld,
+            args: [payload],
+          })
+          const reply = (injected[0]?.result as FilingReply | undefined) ?? {
+            ok: false, steps: [], verifiedByReadback: false, writeStarted: true, error: 'EASY 页面未返回回填回执。',
+          }
+          if (reply.ok && reply.verifiedByReadback && requiresRoster && await verifyLiveSatisfied() !== true) {
+            return { ...reply, ok: false, verifiedByReadback: false, writeStarted: true, error: '最终案件回查未确认，请续传核验。' }
+          }
+          if (reply.ok && reply.verifiedByReadback) {
+            await checkpoint({ phase: 'completed', writeStarted: reply.writeStarted, lastStep: '已回查确认' })
+          }
+          if (!reply.ok && resumingPending) return { ...reply, writeStarted: true }
+          return reply
+        },
+        {
+          initial: { phase: 'init', writeStarted: false },
+          canResume: (value): value is { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; lastStep?: string } =>
+            isRecord(value) && value.writeStarted === false,
+          verifyPending: async () => {
+            const satisfied = await verifyLiveSatisfied()
+            if (satisfied === null) return undefined
+            resumingPending = true
+            verifiedAlreadySatisfied = satisfied
+            return { phase: 'init', writeStarted: false }
           },
-          {
-            initial: { phase: 'init', writeStarted: false },
-            canResume: (v): v is { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; lastStep?: string } =>
-              isRecord(v) && v.writeStarted === false,
-            verifyPending: async () => {
-              const satisfied = await verifyLiveSatisfied()
-              if (satisfied === true) {
-                verifiedAlreadySatisfied = true
-                return { phase: 'init', writeStarted: false }
-              }
-              if (satisfied === false) return { phase: 'init', writeStarted: false }
-              return undefined
-            },
-          }
-        )
-        const receipt: GeelyFilingSyncReceipt = {
-          caseNumber: payload.caseNumber,
-          caseId: payload.caseId,
-          caseVolume: payload.caseVolume,
-          status: execRes.ok ? 'synced' : execRes.writeStarted ? 'pending_verification' : 'failed',
-          steps: execRes.steps,
-          finishedAt: new Date().toISOString(),
-          verifiedByReadback: execRes.verifiedByReadback,
-          writeStarted: execRes.writeStarted,
-          ...(execRes.error ? { error: execRes.error } : {}),
         }
-        return execRes.ok ? { ok: true, receipt } : { ok: false, error: execRes.error || '回填未完成', receipt }
+      )
+      try {
+        if (requiresRoster) {
+          const ready = await verifyLiveSatisfied()
+          if (ready === null) return { ok: false, error: '无法完整回查当前案件及人员名单，请重新查案后回填。' }
+          verifiedAlreadySatisfied = ready
+        }
+        try {
+          const reply = await runIntent(true)
+          return toReceipt({
+            ...reply,
+            verifiedByReadback: reply.verifiedByReadback === true,
+            writeStarted: reply.writeStarted === true,
+          })
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          if (!dispatchStarted && message.includes('该工作流写入已完成')) {
+            const satisfied = await verifyLiveSatisfied()
+            if (satisfied === true) return toReceipt(verifiedResult())
+            if (satisfied === false) {
+              verifiedAlreadySatisfied = false
+              const reply = await runIntent(false)
+              return toReceipt({
+                ...reply,
+                verifiedByReadback: reply.verifiedByReadback === true,
+                writeStarted: reply.writeStarted === true,
+              })
+            }
+          }
+          throw err
+        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const isWalCompleted = msg.includes('该工作流写入已完成')
-        const isWalPending = msg.includes('上次工作流写入结果未确认')
-        if (isWalCompleted || isWalPending) {
-          const satisfied = await verifyLiveSatisfied()
-          if (satisfied === true) {
-            const receipt: GeelyFilingSyncReceipt = {
-              caseNumber: payload.caseNumber,
-              caseId: payload.caseId,
-              caseVolume: payload.caseVolume,
-              status: 'synced',
-              steps: [{ name: 'WAL 核验', ok: true, detail: '已回查确认 EASY 原站状态一致' }],
-              finishedAt: new Date().toISOString(),
-              verifiedByReadback: true,
-            }
-            return { ok: true, receipt }
-          }
-          if (satisfied === false) {
-            const retryRes = await wal.run(
-              scope,
-              false,
-              'geely-filing-sync-reverify',
-              canDispatch,
-              async checkpoint => {
-                await checkpoint({ phase: 'writing', writeStarted: true, lastStep: '补写重试' })
-                const injected = await host.executeScript({
-                  target: { tabId: easyTabId, frameIds: [0] },
-                  world: 'MAIN',
-                  func: runGeelyExecuteFilingSyncPageWorld,
-                  args: [payload],
-                })
-                const reply = (injected[0]?.result as {
-                  ok: boolean
-                  steps: GeelyExecutionStep[]
-                  verifiedByReadback: boolean
-                  writeStarted: boolean
-                  error?: string
-                } | undefined) ?? {
-                  ok: false,
-                  steps: [],
-                  verifiedByReadback: false,
-                  writeStarted: true,
-                  error: 'EASY 页面未返回回填回执。',
-                }
-                if (reply.ok && reply.verifiedByReadback) {
-                  await checkpoint({ phase: 'completed', writeStarted: true, lastStep: '已回查确认' })
-                }
-                return reply
-              },
-              {
-                initial: { phase: 'init', writeStarted: false },
-                canResume: (v): v is { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; lastStep?: string } =>
-                  isRecord(v) && v.writeStarted === false,
-                verifyPending: async () => {
-                  const s = await verifyLiveSatisfied()
-                  if (s === false) return { phase: 'init', writeStarted: false }
-                  return undefined
-                },
-              }
-            )
-            const receipt: GeelyFilingSyncReceipt = {
-              caseNumber: payload.caseNumber,
-              caseId: payload.caseId,
-              caseVolume: payload.caseVolume,
-              status: retryRes.ok ? 'synced' : retryRes.writeStarted ? 'pending_verification' : 'failed',
-              steps: retryRes.steps,
-              finishedAt: new Date().toISOString(),
-              verifiedByReadback: retryRes.verifiedByReadback,
-              writeStarted: retryRes.writeStarted,
-              ...(retryRes.error ? { error: retryRes.error } : {}),
-            }
-            return retryRes.ok ? { ok: true, receipt } : { ok: false, error: retryRes.error || '回填未完成', receipt }
-          }
-          const receipt: GeelyFilingSyncReceipt = {
-            caseNumber: payload.caseNumber,
-            caseId: payload.caseId,
-            caseVolume: payload.caseVolume,
-            status: 'pending_verification',
-            steps: [{ name: 'WAL 核验', ok: false, detail: '无法连通 EASY 核验，请稍后重试' }],
-            finishedAt: new Date().toISOString(),
-            error: msg,
-          }
-          return { ok: false, error: msg, receipt }
-        }
-        const receipt: GeelyFilingSyncReceipt = {
-          caseNumber: payload.caseNumber,
-          caseId: payload.caseId,
-          caseVolume: payload.caseVolume,
-          status: 'failed',
-          steps: [{ name: 'WAL 保护', ok: false, detail: msg }],
-          finishedAt: new Date().toISOString(),
-          error: msg,
-        }
-        return { ok: false, error: msg, receipt }
+        const error = err instanceof Error ? err.message : String(err)
+        const pending = dispatchStarted || /上次工作流写入结果未确认|该工作流写入已完成/.test(error)
+        return toReceipt({
+          ok: false, verifiedByReadback: false, writeStarted: pending, error,
+          steps: [{ name: 'WAL 核验', ok: false, detail: pending ? '写入结果待原站核验' : error }],
+        })
+      } finally {
+        casesWriting.delete(caseLock)
       }
     },
 
