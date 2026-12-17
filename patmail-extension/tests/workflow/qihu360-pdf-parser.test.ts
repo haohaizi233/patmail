@@ -14,7 +14,7 @@ import {
 import type { Qihu360TransferTask } from '../../src/workflow/qihu360-transfer'
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
-  GlobalWorkerOptions: undefined,
+  GlobalWorkerOptions: { workerSrc: '' },
   getDocument({ data }: { data: Uint8Array }) {
     const { port1, port2 } = new MessageChannel()
     try {
@@ -27,8 +27,8 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
       promise: Promise.resolve({
         numPages: 1,
         getPage: async () => ({ getTextContent: async () => ({ items: [{ str: 'PDF text' }] }) }),
-        destroy: async () => {},
       }),
+      destroy: async () => {},
     }
   },
 }))

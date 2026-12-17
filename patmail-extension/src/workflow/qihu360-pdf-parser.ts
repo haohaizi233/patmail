@@ -207,56 +207,32 @@ export function extract360TaskFieldsFromPdfText(
   }
 }
 
-interface PdfTextContentItem {
-  str?: string
-}
-
-interface PdfPageLike {
-  getTextContent(): Promise<{ items: PdfTextContentItem[] }>
-}
-
-interface PdfDocumentLike {
-  numPages: number
-  getPage(pageNumber: number): Promise<PdfPageLike>
-  destroy(): Promise<void>
-}
-
-interface PdfJsModuleLike {
-  GlobalWorkerOptions?: { workerSrc: string }
-  getDocument(src: {
-    data: Uint8Array
-    isEvalSupported: boolean
-    useSystemFonts: boolean
-    disableFontFace: boolean
-  }): { promise: Promise<PdfDocumentLike> }
-}
-
 /** Extract plain text from the first `maxPages` pages of a PDF byte array. */
 export async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 1): Promise<string> {
-  const pdfjs = (await import('pdfjs-dist/legacy/build/pdf.mjs')) as unknown as PdfJsModuleLike
-  if (typeof window !== 'undefined' && pdfjs.GlobalWorkerOptions) {
-    const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.mjs?url')
+  await import('./pdf-promise-compat')
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+  if (typeof window !== 'undefined') {
+    const { default: workerUrl } = await import('./qihu360-pdf.worker?worker&url')
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
   }
   const task = pdfjs.getDocument({
     // PDF.js transfers its input to the worker. Keep the caller's bytes available for upload.
     data: bytes.slice(),
-    isEvalSupported: false,
     useSystemFonts: true,
     disableFontFace: true,
   })
-  const doc = await task.promise
   try {
+    const doc = await task.promise
     const limit = Math.min(doc.numPages, Math.max(1, maxPages))
     const pages: string[] = []
     for (let p = 1; p <= limit; p += 1) {
       const page = await doc.getPage(p)
       const content = await page.getTextContent()
-      const line = content.items.map(item => item.str ?? '').join(' ')
+      const line = content.items.map(item => 'str' in item ? item.str : '').join(' ')
       pages.push(line)
     }
     return pages.join('\n')
   } finally {
-    await doc.destroy()
+    await task.destroy()
   }
 }

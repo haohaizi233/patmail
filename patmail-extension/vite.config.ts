@@ -12,6 +12,16 @@ export default defineConfig(({ mode }) => {
     server: { fs: { allow: [resolve(root, '..')] } },
     publicDir: resolve(root, '../public'),
     plugins: [vue(), copyManifestPlugin(profile)],
+    worker: {
+      format: 'es',
+      // PDF.js also imports the worker module on the main thread if a Worker cannot start.
+      plugins: () => [{
+        name: 'preserve-pdf-worker-exports',
+        options(options) {
+          return { ...options, preserveEntrySignatures: 'strict' }
+        },
+      }],
+    },
     build: {
       outDir: profile.outDir,
       emptyOutDir: true,
