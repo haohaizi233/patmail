@@ -7,8 +7,8 @@ import { easyOrigin, easyFixtureUrl } from './support/easy-mock.mjs'
 const operator = '11111111-1111-1111-1111-111111111111'
 const guid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const cases = [
-  { volume: 'PA23112906CND-NYS', caseId: guid(1), procId: guid(3), remark: '原人工备注', writes: 0 },
-  { volume: 'DEMO-P002', caseId: guid(2), procId: guid(4), remark: '原人工备注', writes: 0 },
+  { volume: 'PA23112906CND-NYS', caseId: guid(1), procId: guid(3), stage: '一通', remark: '原人工备注', writes: 0 },
+  { volume: 'PA23112906CND-NYS', caseId: guid(1), procId: guid(4), stage: '二通', remark: '原人工备注', writes: 0 },
 ]
 const context = await launchExtensionContext(distDir, { viewport: { width: 1440, height: 900 } })
 
@@ -32,7 +32,9 @@ await context.route(/^https?:/, route => {
     case 'ICSearchList':
       return reply({ TableRowsCount: row ? 1 : 0, TableRows: row ? [{ case_volume: row.volume, case_id: row.caseId }] : null })
     case 'GetProcList':
-      return reply({ TableRows: [{ case_id: row.caseId, proc_id: row.procId, ctrl_proc: '处理审查意见' }] }, false)
+      return reply({ TableRows: cases.filter(item => item.caseId === row.caseId).map(item => ({
+        case_id: item.caseId, proc_id: item.procId, ctrl_proc: '处理审查意见', review_stage: item.stage,
+      })) }, false)
     case 'LoadNoticeInfo':
       return reply({ HeBoList: [{ reject_law: '第22条' }, { reject_law: '第22条' }, { reject_law: '第26条' }] }, false)
     case 'GetPatentData':
@@ -68,7 +70,7 @@ try {
 
   await app.getByLabel('搜索工作流').fill('引用法条自动备注')
   await app.locator('[data-workflow-id="lawArticleRemarks"]').getByRole('button', { name: '开始使用', exact: true }).click()
-  await app.getByRole('textbox', { name: '我方文号' }).fill(cases.map(row => row.volume).join('\n'))
+  await app.getByRole('textbox', { name: '我方文号' }).fill(cases[0].volume)
   await app.getByRole('button', { name: '预检引用法条' }).click()
   await app.getByRole('button', { name: '批量写入（2）' }).waitFor()
   await app.locator('[role="progressbar"]').waitFor()
@@ -78,20 +80,24 @@ try {
   await app.reload()
   await app.getByRole('button', { name: '批量写入（2）' }).waitFor()
   await app.locator('[role="progressbar"]').waitFor()
-  await app.getByRole('row').filter({ hasText: 'PA23112906CND-NYS' }).getByText('可写入', { exact: true }).waitFor()
+  const first = app.getByRole('row').filter({ hasText: '一通' })
+  const second = app.getByRole('row').filter({ hasText: '二通' })
+  await first.getByText('可写入', { exact: true }).waitFor()
+  await second.getByRole('checkbox').uncheck()
+  await app.getByRole('button', { name: '批量写入（1）' }).waitFor()
+  assert.equal(await first.getByRole('checkbox').isChecked(), true)
+  await second.getByRole('checkbox').check()
 
   await app.getByRole('button', { name: '批量写入（2）' }).click()
   await app.getByRole('button', { name: '开始写入', exact: true }).click()
-  const first = app.getByRole('row').filter({ hasText: cases[0].volume })
-  const second = app.getByRole('row').filter({ hasText: cases[1].volume })
   await first.getByText('待核验', { exact: true }).waitFor()
   await second.getByText('写入成功', { exact: true }).waitFor()
   assert.deepEqual(cases.map(row => row.writes), [1, 1])
 
   // 容灾点 2：写入中途（PA23112906CND-NYS 处于待核验）刷新页面，验证 WAL 恢复待核验与已写入状态
   await app.reload()
-  await app.getByRole('row').filter({ hasText: 'PA23112906CND-NYS' }).getByText('待核验', { exact: true }).waitFor()
-  await app.getByRole('row').filter({ hasText: 'DEMO-P002' }).getByText('写入成功', { exact: true }).waitFor()
+  await first.getByText('待核验', { exact: true }).waitFor()
+  await second.getByText('写入成功', { exact: true }).waitFor()
 
   const unfinishedDownload = app.waitForEvent('download')
   await app.getByRole('button', { name: '导出未完成文号' }).click()
@@ -107,7 +113,7 @@ try {
   await app.getByText('写开关已关闭，可继续预检、回读和导出。', { exact: true }).waitFor()
   cases[0].remark += '\n第22条\n第26条'
   await app.getByRole('button', { name: '回读核验' }).click()
-  await app.getByRole('row').filter({ hasText: 'PA23112906CND-NYS' }).getByText('回读确认', { exact: true }).waitFor()
+  await first.getByText('回读确认', { exact: true }).waitFor()
   assert.deepEqual(cases.map(row => row.writes), [1, 1])
 
   // 容灾点 3：切换到中小客户后刷新页面，不应回退到全局大客户；再切回大客户仍保留大客户 WAL 现场
@@ -116,7 +122,7 @@ try {
   await app.getByRole('radio', { name: /中小客户/ }).waitFor()
   assert.equal(await app.getByRole('radio', { name: /中小客户/ }).getAttribute('aria-checked'), 'true')
   await app.getByRole('radio', { name: /大客户/ }).click()
-  await app.getByRole('row').filter({ hasText: 'PA23112906CND-NYS' }).getByText('回读确认', { exact: true }).waitFor()
+  await first.getByText('回读确认', { exact: true }).waitFor()
   console.log('Law remarks E2E passed: PA23112906CND-NYS progressbar, WAL reload recovery (preflight + pending), mode persistence across reload, and read-only receipt verification.')
 } finally {
   await context.close()

@@ -22,6 +22,8 @@ export interface LawRemarkRow {
   status: LawRemarkStatus
   message: string
   process?: string
+  procId?: string
+  stage?: string
   original?: string
   proposed?: string
   target?: LawRemarkTarget
@@ -51,6 +53,8 @@ export function isLawRemarkRow(value: unknown): value is LawRemarkRow {
   return isRecord(value) && isLawVolume(value.volume) &&
     LAW_REMARK_STATUSES.some(status => value.status === status) && typeof value.message === 'string' &&
     (value.process === undefined || typeof value.process === 'string') &&
+    (value.procId === undefined || isLawId(value.procId)) &&
+    (value.stage === undefined || typeof value.stage === 'string') &&
     (value.original === undefined || typeof value.original === 'string') &&
     (value.proposed === undefined || typeof value.proposed === 'string') &&
     (value.target === undefined || isLawRemarkTarget(value.target))

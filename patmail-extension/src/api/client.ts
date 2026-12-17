@@ -1743,7 +1743,7 @@ export class EasyRuntime {
     return this.notice.uploadNoticeExcel(request)
   }
 
-  async readLawRemark(volume: string): Promise<ApiResult<LawRemarkRow>> {
+  async readLawRemark(volume: string): Promise<ApiResult<LawRemarkRow[]>> {
     if (!(await this.confirmAccountRead())) return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录。')
     try {
       return { ok: true, data: await new LawRemarksClient(this.transport).preview(volume) }

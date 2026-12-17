@@ -560,7 +560,7 @@ export type ContentResponse =
   | Response<'NOTICE_ACTION_RESULT', ApiResult<NoticeActionResult>>
   | Response<'EXPORT_NOTICE_RESULT', ApiResult<NoticeExportResult>>
   | Response<'UPLOAD_NOTICE_EXCEL_RESULT', ApiResult<NoticeExcelUploadResult>>
-  | Response<'READ_LAW_REMARK_RESULT', ApiResult<LawRemarkRow>>
+  | Response<'READ_LAW_REMARK_RESULT', ApiResult<LawRemarkRow[]>>
   | Response<'WRITE_LAW_REMARK_RESULT', ApiResult<LawRemarkRow>>
   | Response<'INSPECT_FEE_REDUCE_CASES_RESULT', ApiResult<FeeReduceInspectResult>>
   | Response<'READ_FEE_REDUCE_REVIEWERS_RESULT', ApiResult<FeeReduceReviewersResult>>
@@ -1340,6 +1340,8 @@ export function isMessage(value: unknown): value is AppMessage {
     case MessageType.UploadNoticeExcelResult:
       return isRecord(value.payload)
     case MessageType.ReadLawRemarkResult:
+      return isApiResult(value.payload, (data): data is LawRemarkRow[] =>
+        Array.isArray(data) && data.length > 0 && data.every(isLawRemarkRow))
     case MessageType.WriteLawRemarkResult:
       return isApiResult(value.payload, isLawRemarkRow)
     case MessageType.InspectFeeReduceCasesResult:

@@ -273,7 +273,7 @@ function scopeMatches(current: ExpectedAccountScope | null, expected: ExpectedAc
 const currentScope = computed(() => dualEasy.scopeForMode(dualEasy.selectedMode.value))
 const connected = computed(() => !!currentScope.value)
 const canUsePreview = computed(() => scopeMatches(currentScope.value, scope.value))
-const ready = computed(() => rows.value.filter(row => row.status === 'ready' && selected.value.includes(row.volume)))
+const ready = computed(() => rows.value.filter(row => row.status === 'ready' && selected.value.includes(rowKey(row))))
 const pending = computed(() => rows.value.filter(row => row.status === 'pending' && row.target))
 const retryable = computed(() => rows.value.filter(row => ['queued', 'failed', 'stale'].includes(row.status)))
 const hasQueuedRows = computed(() => rows.value.some(row => row.status === 'queued'))
@@ -361,12 +361,28 @@ const labels: Record<LawRemarkStatus, string> = {
   verified: '回读确认', stale: '需重新预检', pending: '待核验', failed: '失败'
 }
 
-function replaceRow(row: LawRemarkRow): void {
-  const index = rows.value.findIndex(item => item.volume === row.volume)
-  if (index === -1) rows.value.push(row)
-  else rows.value.splice(index, 1, row)
-  selected.value = selected.value.filter(volume => volume !== row.volume)
-  if (row.status === 'ready') selected.value.push(row.volume)
+function rowKey(row: LawRemarkRow): string {
+  return row.procId ? `proc:${row.procId.toLowerCase()}` : row.volume
+}
+
+function replacePreview(volume: string, results: LawRemarkRow[]): void {
+  const previous = rows.value.filter(row => row.volume === volume)
+  const next = new Map(results.map(row => [rowKey(row), row]))
+  const readFailed = results.some(row => !row.procId && row.status === 'failed')
+  for (const row of previous) {
+    if (row.status === 'pending' || row.status === 'saved' || row.status === 'verified' ||
+        (readFailed && row.procId)) next.set(rowKey(row), row)
+  }
+  const previousKeys = new Map(previous.map(row => [rowKey(row), row.status]))
+  const checked = new Set(selected.value)
+  for (const key of previousKeys.keys()) if (next.get(key)?.status !== 'ready') checked.delete(key)
+  for (const [key, row] of next) {
+    if (row.status === 'ready' && previousKeys.get(key) !== 'ready') checked.add(key)
+  }
+
+  const index = rows.value.findIndex(row => row.volume === volume)
+  rows.value.splice(index, previous.length, ...next.values())
+  selected.value = [...checked]
 }
 
 function errorText(error: unknown, fallback: string): string {
@@ -404,7 +420,7 @@ async function preflight(retry = false): Promise<void> {
   const activeBridge = bridges[mode]
   const account = retry ? scope.value : currentScope.value
   if (!account || !scopeMatches(dualEasy.scopeForMode(mode), account) || busy.value) return
-  const volumes = retry ? retryable.value.map(row => row.volume) : parseLawRemarkVolumes(text.value)
+  const volumes = retry ? [...new Set(retryable.value.map(row => row.volume))] : parseLawRemarkVolumes(text.value)
   if (!volumes.length) {
     notice.value = '请输入至少 1 个我方文号。'
     return
@@ -443,14 +459,14 @@ async function preflight(retry = false): Promise<void> {
           try {
             const reply = await activeBridge.request({ type: MessageType.ReadLawRemark, payload: { volume, expectedScope: account } })
             if (reply.type === MessageType.ReadLawRemarkResult && reply.payload.ok) {
-              replaceRow(reply.payload.data)
+              replacePreview(volume, reply.payload.data)
             } else {
               const message = reply.type === MessageType.ReadLawRemarkResult && !reply.payload.ok ? reply.payload.error.message
                 : reply.type === MessageType.Error ? reply.payload.message : 'EASY 未返回预检结果。'
-              replaceRow({ volume, status: 'failed', message })
+              replacePreview(volume, [{ volume, status: 'failed', message }])
             }
           } catch (error) {
-            replaceRow({ volume, status: 'failed', message: errorText(error, '预检失败。') })
+            replacePreview(volume, [{ volume, status: 'failed', message: errorText(error, '预检失败。') }])
           }
           processed += 1
           progressDone.value = processed
@@ -522,7 +538,7 @@ async function runWrite(verifyOnly = false): Promise<void> {
   try {
     if (!verifyOnly && !(await confirmDialog({
       title: '确认写入引用法条',
-      message: `将为 ${targets.length} 件已勾选的案件补充处理事项备注。`,
+      message: `将为 ${targets.length} 条已勾选的处理审查意见补充事项备注。`,
       confirmLabel: '开始写入'
     }))) return
     phase.value = verifyOnly ? 'verifying' : 'writing'
@@ -546,7 +562,9 @@ async function runWrite(verifyOnly = false): Promise<void> {
         if (!verifyOnly && result.status === 'pending' && scopeMatches(dualEasy.scopeForMode(mode), account) && writeOpen.value) {
           result = await submitRow(activeBridge, result, account, true)
         }
-        replaceRow(result)
+        const key = rowKey(row)
+        rows.value.splice(rows.value.findIndex(item => rowKey(item) === key), 1, result)
+        selected.value = selected.value.filter(value => value !== key)
         completed += 1
         progressDone.value = completed
         progress.value = `${completed} / ${targets.length}`
@@ -572,15 +590,15 @@ async function runWrite(verifyOnly = false): Promise<void> {
 
 function exportResults(): void {
   downloadXlsxRows([
-    ['我方文号', '处理事项', '状态', '说明', '原备注', '拟写入备注'],
-    ...rows.value.map(row => [row.volume, row.process ?? '', labels[row.status], row.message, row.original ?? '', row.proposed ?? ''])
+    ['我方文号', '处理事项', '案件阶段', '状态', '说明', '原备注', '拟写入备注'],
+    ...rows.value.map(row => [row.volume, row.process ?? '', row.stage ?? '', labels[row.status], row.message, row.original ?? '', row.proposed ?? ''])
   ], '引用法条备注核对清单.xlsx', '处理结果')
 }
 
 function exportUnfinished(): void {
   downloadXlsxRows([
-    ['我方文号', '状态', '说明'],
-    ...unfinished.value.map(row => [row.volume, labels[row.status], row.message])
+    ['我方文号', '处理事项', '案件阶段', '状态', '说明'],
+    ...unfinished.value.map(row => [row.volume, row.process ?? '', row.stage ?? '', labels[row.status], row.message])
   ], '引用法条未完成文号.xlsx', '未完成文号')
 }
 function onPageHide(): void {
@@ -645,7 +663,7 @@ onBeforeUnmount(() => {
       <div class="law-results-head">
         <div>
           <h3>预检与写入结果</h3>
-          <span class="law-muted">共 {{ rows.length }} 件 · 可写 {{ counts.ready }} · 保护拦截 {{ counts.guarded }} · 已确认 {{ counts.done }} · 待核验 {{ pending.length }}</span>
+          <span class="law-muted">共 {{ rows.length }} 条结果 · 可写 {{ counts.ready }} · 保护拦截 {{ counts.guarded }} · 已确认 {{ counts.done }} · 待核验 {{ pending.length }}</span>
         </div>
         <div class="law-actions">
           <button class="btn btn-ghost" :disabled="!!busy" @click="exportResults">导出结果</button>
@@ -668,13 +686,14 @@ onBeforeUnmount(() => {
       <div class="law-table-scroll">
         <table class="law-table">
           <thead>
-            <tr><th scope="col">写入</th><th scope="col">我方文号</th><th scope="col">处理事项</th><th scope="col">状态</th><th scope="col">备注核对</th></tr>
+            <tr><th scope="col">写入</th><th scope="col">我方文号</th><th scope="col">处理事项</th><th scope="col">案件阶段</th><th scope="col">状态</th><th scope="col">备注核对</th></tr>
           </thead>
           <tbody>
-            <tr v-for="row in filteredRows" :key="row.volume">
-              <td><input v-model="selected" type="checkbox" :value="row.volume" :disabled="!!busy || row.status !== 'ready' || !canUsePreview" :aria-label="`写入 ${row.volume}`" /></td>
+            <tr v-for="row in filteredRows" :key="rowKey(row)">
+              <td><input v-model="selected" type="checkbox" :value="rowKey(row)" :disabled="!!busy || row.status !== 'ready' || !canUsePreview" :aria-label="`写入 ${row.volume} ${row.stage || row.process || ''}`" /></td>
               <td class="law-volume">{{ row.volume }}</td>
               <td>{{ row.process || '—' }}</td>
+              <td>{{ row.stage || '—' }}</td>
               <td>
                 <span class="law-badge" :data-status="row.status">{{ labels[row.status] }}</span>
                 <span v-if="row.status === 'unsupported'" class="law-guard-tag">{{ guardLabels[classifyLawRemarkGuardReason(row.message)] }}</span>

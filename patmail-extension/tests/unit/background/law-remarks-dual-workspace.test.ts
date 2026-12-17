@@ -86,7 +86,7 @@ describe('dual-system targetMode routing for law-remarks workflow', () => {
       if (message.type === MessageType.ReadLawRemark) {
         return {
           type: MessageType.ReadLawRemarkResult,
-          payload: { ok: true, data: { volume: 'SME-001', status: 'ready', message: '可写入' } },
+          payload: { ok: true, data: [{ volume: 'SME-001', status: 'ready', message: '可写入' }] },
         }
       }
       if (message.type === MessageType.ExecuteLawRemark) {

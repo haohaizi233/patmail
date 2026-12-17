@@ -7,6 +7,7 @@ import { lawRemarkVolumesFromSheet } from '../../../src/workflow/law-remarks'
 const caseId = '11111111-1111-1111-1111-111111111111'
 const firstProc = '22222222-2222-2222-2222-222222222222'
 const lastProc = '33333333-3333-3333-3333-333333333333'
+const correctionProc = '44444444-4444-4444-4444-444444444444'
 const origin = 'http://183.36.43.66:88'
 const volume = 'P-DEMO-01'
 
@@ -55,7 +56,7 @@ function fixture() {
   })
   const client = new LawRemarksClient(new EasyTransport(origin, { fetcher: post }))
   const prepare = async (): Promise<LawRemarkWrite> => {
-    const row = await client.preview(volume)
+    const [row] = await client.preview(volume)
     expect(row).toMatchObject({ status: 'ready', original: '人工备注 & 原因\n第22条', proposed: '人工备注 & 原因\n第22条\n第26条' })
     if (!row.target) throw new Error('No preview target')
     return { ...row.target, volume, expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'operator', connectionVersion: 1 } }
@@ -69,21 +70,21 @@ describe('EASY law remarks workflow', () => {
     expect(lawRemarkVolumesFromSheet([['文号', '我方文号'], ['客户-1', 'P1']])).toEqual(['P1'])
   })
 
-  it('uses the last numbered process, preserves the manual note, and confirms the save by reading back', async () => {
+  it('preserves the manual note and confirms the save by reading back', async () => {
     const { client, state, prepare } = fixture()
     const target = await prepare()
     expect(await client.write(target, async () => true)).toMatchObject({ ok: true, data: { status: 'saved' } })
     expect(state.writes).toBe(1)
-    expect(await client.preview(volume)).toMatchObject({ status: 'already-present' })
+    expect(await client.preview(volume)).toMatchObject([{ status: 'already-present' }])
   })
 
   it('does not write on ambiguous case matches, absent clauses or a changed version', async () => {
     const { client, state, prepare } = fixture()
     state.duplicateCase = true
-    expect(await client.preview(volume)).toMatchObject({ status: 'ambiguous' })
+    expect(await client.preview(volume)).toMatchObject([{ status: 'ambiguous' }])
     state.duplicateCase = false
     state.lists = false
-    expect(await client.preview(volume)).toMatchObject({ status: 'no-laws' })
+    expect(await client.preview(volume)).toMatchObject([{ status: 'no-laws' }])
     state.lists = true
     const target = await prepare()
     state.versionOkay = false
@@ -152,16 +153,22 @@ describe('EASY law remarks workflow', () => {
         case 'ICSearchList':
           return reply({ TableRowsCount: 1, TableRows: [{ case_id: caseId, case_volume: volume }] }, true)
         case 'GetProcList':
-          return reply({ TableRows: [{ case_id: caseId, proc_id: lastProc, ctrl_proc: '处理审查意见' }] })
+          expect(form.get('nofinish')).toBe('')
+          return reply({ TableRows: [
+            { case_id: caseId, proc_id: firstProc, ctrl_proc: '处理审查意见', review_stage: '一通' },
+            { case_id: caseId, proc_id: lastProc, ctrl_proc: '处理审查意见', review_stage: '二通', proc_status: '完成', finish_date: '2026-12-15' },
+            { case_id: caseId, proc_id: correctionProc, ctrl_proc: '电话补正' },
+          ] })
         case 'LoadNoticeInfo':
-          return reply({ HeBoList: [{ reject_law: '第26条' }] })
+          expect(form.get('proc_id')).not.toBe(correctionProc)
+          return reply({ HeBoList: form.get('proc_id') === firstProc ? null : [{ reject_law: '第26条' }] })
         case 'GetPatentData':
           return reply({
             p_proc_info: [{
               case_id: caseId,
               proc_id: lastProc,
               int_due_date: '2027-02-12',
-              finish_date: '',
+              finish_date: '2026-12-15',
               proc_note: state.note,
             }],
           })
@@ -178,16 +185,22 @@ describe('EASY law remarks workflow', () => {
       }
     })
     const client = new LawRemarksClient(new EasyTransport(origin, { fetcher: post }), async () => schema)
-    const preview = await client.preview(volume)
+    const results = await client.preview(volume)
+    expect(results).toMatchObject([
+      { procId: firstProc, stage: '一通', status: 'no-laws' },
+      { procId: lastProc, stage: '二通', status: 'ready' },
+    ])
+    const [, preview] = results
     if (!preview.target) throw new Error('Missing preview target')
     const writeRes = await client.write(
       { ...preview.target, volume, expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'op', connectionVersion: 1 } },
       async () => true,
     )
     expect(writeRes).toMatchObject({ ok: true, data: { status: 'saved' } })
+    expect(state.savedElement).toContain(`&lt;proc_id&gt;${lastProc}&lt;/proc_id&gt;`)
     expect(state.savedElement).toContain(`&lt;case_id&gt;${caseId}&lt;/case_id&gt;`)
     expect(state.savedElement).toContain('&lt;int_due_date&gt;2027-02-12&lt;/int_due_date&gt;')
-    expect(state.savedElement).toContain('&lt;finish_date&gt;_date_null&lt;/finish_date&gt;')
+    expect(state.savedElement).toContain('&lt;finish_date&gt;2026-12-15&lt;/finish_date&gt;')
     expect(state.savedElement).toContain('&lt;proc_note&gt;人工备注 &amp;amp; 原因\n第22条\n第26条&lt;/proc_note&gt;')
   })
 
