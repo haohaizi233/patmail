@@ -41,6 +41,19 @@ describe('GetSearchFiles 响应标准化', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_RESPONSE' } })
   })
 
+  it.each([null, []])('rejects missing rows on a page covered by a positive total (%j)', rows => {
+    expect(normalizeFileSearch({ TableRows: rows, TableRowsCount: '24', ClientInfo: clientInfo }, query))
+      .toMatchObject({ ok: false, error: { code: 'INVALID_RESPONSE' } })
+  })
+
+  it('accepts an empty page beyond the last page but rejects extra rows beyond the reported total', () => {
+    expect(normalizeFileSearch({ TableRows: null, TableRowsCount: '20', ClientInfo: clientInfo }, query))
+      .toMatchObject({ ok: true, data: { total: 20, items: [] } })
+    expect(normalizeFileSearch({
+      TableRows: [{ file_id: 'F-1', file_name: '通知书' }], TableRowsCount: '0', ClientInfo: clientInfo,
+    }, { ...query, pageIndex: 1 })).toMatchObject({ ok: false, error: { code: 'INVALID_RESPONSE' } })
+  })
+
   it('rejects false ClientInfo booleans and malformed rows before showing a false empty state', () => {
     expect(normalizeFileSearch({ TableRows: [], TableRowsCount: '0', ClientInfo: { ...clientInfo, IsLogin: false } }, query))
       .toMatchObject({ ok: false, error: { code: 'SESSION_EXPIRED' } })

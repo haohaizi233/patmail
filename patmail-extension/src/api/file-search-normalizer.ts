@@ -23,6 +23,11 @@ const OPTIONAL_FIELDS = {
   post_date: 'officialPostDate'
 } as const
 
+export function fileSearchPageCountMatches(total: number, rows: number, pageIndex: number, pageSize: number): boolean {
+  const available = Math.max(0, Math.min(pageSize, total - (pageIndex - 1) * pageSize))
+  return available === 0 ? rows === 0 : rows > 0 && rows <= available
+}
+
 /** 外部响应必须先确认业务状态，才允许解释 TableRows。 */
 export function normalizeFileSearch(response: unknown, query: FileSearchQuery): ApiResult<FileSearchResult> {
   if (!isRecord(response)) return apiError('INVALID_RESPONSE', '文件查询响应不是对象。')
@@ -43,8 +48,13 @@ export function normalizeFileSearch(response: unknown, query: FileSearchQuery): 
       !Number.isSafeInteger(Number(totalText))) {
     return apiError('INVALID_RESPONSE', 'TableRowsCount 不是有效非负整数。')
   }
+  const total = Number(totalText)
+  const rows = response.TableRows ?? []
+  if (!fileSearchPageCountMatches(total, rows.length, query.pageIndex, query.pageSize)) {
+    return apiError('INVALID_RESPONSE', `EASY 文件查询总数与明细不一致（共 ${total} 条，第 ${query.pageIndex} 页返回 ${rows.length} 条）。`)
+  }
   const items: FileSearchResult['items'] = []
-  for (const row of response.TableRows ?? []) {
+  for (const row of rows) {
     if (!isRecord(row) || typeof row.file_id !== 'string' || !row.file_id.trim() ||
         typeof row.file_name !== 'string' || !row.file_name.trim()) {
       return apiError('INVALID_RESPONSE', '文件记录缺少必要标识或名称。')
@@ -61,7 +71,6 @@ export function normalizeFileSearch(response: unknown, query: FileSearchQuery): 
     }
     items.push(file)
   }
-  const total = Number(totalText)
   return { ok: true, data: {
     items, total, pageIndex: query.pageIndex, pageSize: query.pageSize,
     totalPages: Math.ceil(total / query.pageSize)

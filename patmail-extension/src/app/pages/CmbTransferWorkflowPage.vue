@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
+import { fileSearchPageCountMatches } from '../../api/file-search-normalizer'
 import type { PatentFile } from '../../api/file-search-types'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
 import { fetchMailSenders } from '../../customer/mailset-load'
@@ -418,7 +419,9 @@ const detailTaskKey = ref<string | null>(null)
 let fnStopRequested = false
 let sendStopRequested = false
 let deskRestoredScope: string | null = null
+let deskRestoreRun = 0
 let isRestoringDesk = false
+let queryEditVersion = 0
 let deskPersistTimer: ReturnType<typeof setTimeout> | null = null
 let deskDirty = false
 
@@ -494,6 +497,8 @@ function loadSavedParams(): void {
   }
 }
 
+watch([customerName, updateStart, updateEnd], () => { queryEditVersion += 1 }, { flush: 'sync' })
+
 watch([customerName, updateStart, updateEnd, timeoutMs, submitFlow], () => {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
@@ -527,7 +532,7 @@ watch(
 )
 
 function scheduleDeskPersist(): void {
-  if (isRestoringDesk || disposed || !deskRestoredScope) return
+  if (isRestoringDesk || disposed || running.value || !deskRestoredScope) return
   deskDirty = true
   if (deskPersistTimer) clearTimeout(deskPersistTimer)
   deskPersistTimer = setTimeout(() => {
@@ -538,12 +543,16 @@ function scheduleDeskPersist(): void {
   }, 150)
 }
 
-async function persistDeskSnapshot(): Promise<void> {
+function cancelScheduledDeskPersist(): void {
   if (deskPersistTimer) {
     clearTimeout(deskPersistTimer)
     deskPersistTimer = null
   }
   deskDirty = false
+}
+
+async function persistDeskSnapshot(): Promise<void> {
+  cancelScheduledDeskPersist()
   try {
     const scope = cmbDeskScope(currentAccount.value)
     const snapshot: CmbDeskSnapshot = {
@@ -579,12 +588,14 @@ const plan = computed(() => classifyCmbFiles(rawFiles.value, { onlyPdf: mailConf
 
 async function syncWalReceipts(): Promise<void> {
   if (!isConnected.value || rawFiles.value.length === 0) return
+  const scope = cmbDeskScope(currentAccount.value)
+  const searchRun = runToken
   const taskKeys = plan.value.sendTasks.map(t => t.taskKey)
   const fnFileIds = plan.value.markFnRows.map(r => r.fileId)
   if (!taskKeys.length && !fnFileIds.length) return
   try {
     const res = await syncCmbWalStates({ taskKeys, fnFileIds })
-    if (!res.ok) return
+    if (!res.ok || disposed || searchRun !== runToken || scope !== cmbDeskScope(currentAccount.value)) return
     let changed = false
     if (Object.keys(res.sendReceipts).length > 0) {
       const nextSend = { ...sendReceiptsByTaskKey.value }
@@ -627,7 +638,7 @@ async function syncWalReceipts(): Promise<void> {
       fnReceiptsByFileId.value = nextFn
       selectedFnIds.value = nextSelFn
     }
-    if (changed) void persistDeskSnapshot()
+    if (changed && !running.value) void persistDeskSnapshot()
   } catch {
     // passive WAL sync should not break UI
   }
@@ -652,18 +663,24 @@ function syncDefaultSelections(): void {
 async function restoreDeskSnapshot(): Promise<void> {
   const scope = cmbDeskScope(currentAccount.value)
   if (deskRestoredScope === scope) return
+  const restoreRun = ++deskRestoreRun
+  const searchRun = runToken
+  const queryVersionAtStart = queryEditVersion
   isRestoringDesk = true
   try {
     const raw = await recovery.get('workflow-desk', scope)
+    if (disposed || restoreRun !== deskRestoreRun || searchRun !== runToken ||
+      scope !== cmbDeskScope(currentAccount.value) || running.value || runningFn.value || runningSend.value) return
     const snap = parseCmbDeskSnapshot(raw)
     if (!snap) {
       deskRestoredScope = scope
       return
     }
-    if (running.value || runningFn.value || runningSend.value) return
-    if (snap.customerName) customerName.value = snap.customerName
-    if (snap.updateStart) updateStart.value = snap.updateStart
-    if (snap.updateEnd) updateEnd.value = snap.updateEnd
+    if (queryVersionAtStart === queryEditVersion) {
+      if (snap.customerName) customerName.value = snap.customerName
+      if (snap.updateStart) updateStart.value = snap.updateStart
+      if (snap.updateEnd) updateEnd.value = snap.updateEnd
+    }
     submitFlow.value = snap.submitFlow
     if (snap.activeTab) activeTab.value = snap.activeTab
     if (typeof snap.branchFilter === 'string') branchFilter.value = snap.branchFilter
@@ -697,7 +714,7 @@ async function restoreDeskSnapshot(): Promise<void> {
   } catch {
     // ignore restore errors
   } finally {
-    isRestoringDesk = false
+    if (restoreRun === deskRestoreRun) isRestoringDesk = false
   }
 }
 
@@ -925,10 +942,11 @@ async function startFetch(): Promise<void> {
   activeController?.abort()
   const controller = new AbortController()
   activeController = controller
+  const previousFiles = rawFiles.value
+  let firstPageAccepted = false
 
+  cancelScheduledDeskPersist()
   running.value = true
-  rawFiles.value = []
-  seenFileIds.clear()
   totalCount.value = 0
   totalPages.value = 1
   completedPages.value = 0
@@ -959,7 +977,8 @@ async function startFetch(): Promise<void> {
       },
     }, controller.signal), controller.signal)
 
-    if (disposed || token !== runToken || controller.signal.aborted) return
+    if (disposed || token !== runToken) return
+    controller.signal.throwIfAborted()
 
     if (firstRes.type === MessageType.Error) {
       throw new Error(firstRes.payload.message)
@@ -971,13 +990,20 @@ async function startFetch(): Promise<void> {
     }
 
     const firstData = firstRes.payload.data
+    if (!fileSearchPageCountMatches(firstData.total, firstData.items.length, 1, PAGE_SIZE)) {
+      throw new Error(`EASY 文件查询总数与明细不一致（共 ${firstData.total} 条，第 1 页返回 ${firstData.items.length} 条）。`)
+    }
+    firstPageAccepted = true
+    rawFiles.value = []
+    seenFileIds.clear()
     totalCount.value = firstData.total
-    totalPages.value = Math.max(1, firstData.totalPages)
+    totalPages.value = Math.max(1, Math.ceil(firstData.total / PAGE_SIZE))
     completedPages.value = 1
     appendStreamFiles(firstData.items, token)
 
     if (firstData.total > 0 && totalPages.value > 1) {
       const remaining = Array.from({ length: totalPages.value - 1 }, (_, i) => i + 2)
+      const inconsistentPages = new Set<number>()
       statusMessage.value = `6 路并发流式拉取中：已完成 1/${totalPages.value} 页（已入库 ${rawFiles.value.length} 条）`
 
       const fetchPage = async (page: number): Promise<PageFetchResult<PatentFile>> => {
@@ -998,7 +1024,15 @@ async function startFetch(): Promise<void> {
         }, controller.signal), controller.signal)
 
         if (res.type === MessageType.SearchFilesResult && res.payload.ok) {
-          return { ok: true, rows: res.payload.data.items }
+          const { total, items } = res.payload.data
+          if (total === firstData.total && fileSearchPageCountMatches(total, items.length, page, PAGE_SIZE)) {
+            inconsistentPages.delete(page)
+            return { ok: true, rows: items }
+          }
+          inconsistentPages.add(page)
+        }
+        if (res.type === MessageType.SearchFilesResult && !res.payload.ok && res.payload.error.code === 'INVALID_RESPONSE') {
+          inconsistentPages.add(page)
         }
         const sessionExpired = res.type === MessageType.SearchFilesResult && !res.payload.ok && res.payload.error.code === 'SESSION_EXPIRED'
         return { ok: false, session: sessionExpired }
@@ -1016,21 +1050,40 @@ async function startFetch(): Promise<void> {
         },
       })
 
-      if (disposed || token !== runToken || controller.signal.aborted) return
+      if (disposed || token !== runToken) return
+      controller.signal.throwIfAborted()
       if (missed.length > 0) {
-        throw new Error(`部分页面拉取失败（第 ${missed.slice(0, 5).join('、')} 页${missed.length > 5 ? '等' : ''}）。`)
+        const pages = `第 ${missed.slice(0, 5).join('、')}${missed.length > 5 ? ' 等' : ''} 页`
+        const reason = missed.some(page => inconsistentPages.has(page)) ? '，含 EASY 响应不一致或无效的分页' : ''
+        throw new Error(`部分页面拉取失败（${pages}${reason}）。`)
       }
     }
 
+    if (rawFiles.value.length !== firstData.total) {
+      throw new Error(`EASY 报告 ${firstData.total} 条，实际取得 ${rawFiles.value.length} 条，结果不完整。`)
+    }
     syncDefaultSelections()
     await syncWalReceipts()
+    if (disposed || token !== runToken) return
+    controller.signal.throwIfAborted()
     statusMessage.value = `检索完成：共 ${rawFiles.value.length} 条未处理 CPC 官文，待标 FN ${plan.value.markFnRows.length} 条，8 分支计划 ${plan.value.sendTasks.length} 封。`
     await persistDeskSnapshot()
   } catch (err) {
+    if (disposed || token !== runToken) return
     if (controller.signal.aborted) {
-      statusMessage.value = `已停止检索（已保留已拉取的 ${rawFiles.value.length} 条结果）。`
+      statusMessage.value = firstPageAccepted
+        ? `已停止检索（保留本次已拉取的 ${rawFiles.value.length} 条结果）。`
+        : previousFiles.length ? `已停止检索（保留上次的 ${previousFiles.length} 条结果）。` : '已停止检索。'
     } else {
-      errorMessage.value = err instanceof Error ? err.message : String(err)
+      statusMessage.value = ''
+      if (firstPageAccepted) {
+        rawFiles.value = previousFiles
+        seenFileIds.clear()
+        for (const file of previousFiles) seenFileIds.add(file.fileId)
+      }
+      const reason = err instanceof Error ? err.message : String(err)
+      const retained = previousFiles.length ? `保留上次的 ${previousFiles.length} 条结果。` : ''
+      errorMessage.value = `检索未完成。${reason}${retained}`
     }
   } finally {
     if (!disposed && token === runToken) {
