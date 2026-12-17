@@ -35,7 +35,7 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
       'download-editor', 'prewarm-pagination', 'jihua-upload', 'billing', 'browser-download-store',
       'native-stream-lifetime', 'native-pipeline-fault', 'resume-protocol', 'docs', 'workflow-ocean',
       'workflow-scroll', 'workflow-center-v3', 'workflow-drag-realtime', 'workflow-nav-flicker',
-      'workflow-custom-capabilities', 'law-remarks', 'workspace-template-v21'
+      'workflow-custom-capabilities', 'law-remarks', 'qihu360-pdf-compat', 'workspace-template-v21'
     ]
     for (const file of files) writeFileSync(join(root, `tests/e2e/${file}.e2e.mjs`), '')
     const run = (group: string) => {
