@@ -111,7 +111,7 @@ export const TCL_IPMS_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
 
 export const CMB_DOWNLOAD_NAME_TEMPLATE: BuiltinDownloadNameTemplate = {
   id: CMB_DOWNLOAD_NAME_TEMPLATE_ID,
-  name: '内置兜底 · 招商官文 (我方文号-文件描述)',
+  name: '招商官文',
   newFilename: 'case_volume;-;file_desc',
   fileNameType: 'colname;txt;colname',
   parts: [
