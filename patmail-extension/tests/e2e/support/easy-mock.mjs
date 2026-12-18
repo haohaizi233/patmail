@@ -169,29 +169,38 @@ async function extensionRoute(route, request, pathName, params, authenticated, a
     const empty = params.get('file_name') === 'empty'
     const failed = params.get('file_name') === 'error'
     const pageIndex = Number(params.get('pageIndex'))
-    const revoke = params.get('case_volume') === 'E2E-REVOKE'
+    const caseVolume = params.get('case_volume')
+    const revoke = caseVolume === 'E2E-REVOKE'
     const revokeFirst = revoke && state.revokeReads === 0
     if (revoke) state.revokeReads += 1
+    const crossPageTotal = 61
+    const pageSize = Number(params.get('pageSize'))
+    const crossPage = caseVolume === 'E2E-PAGE'
+    const pageRowCount = crossPage ? Math.max(0, Math.min(pageSize, crossPageTotal - (pageIndex - 1) * pageSize)) : 1
+    const pageRows = Array.from({ length: pageRowCount }, (_, index) => {
+      const id = index === 0 ? String(pageIndex) : `${pageIndex}-${index}`
+      return {
+        file_id: `file-${id}`, file_name: `通知书-${id}.pdf`,
+        file_desc: '审查意见通知书', case_volume: caseVolume,
+        app_no: 'CN123', customer_name: '测试客户', post_date: '2026-09-24', file_status: '已发文'
+      }
+    })
     const body = !authenticated
       ? { ClientInfo: { IsLogin: false, Status: false, Result: false }, TableRows: null, TableRowsCount: '0' }
       : failed
         ? { ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '模拟业务失败' }, TableRows: null, TableRowsCount: '0' }
         : {
             ClientInfo: { IsLogin: true, Status: true, Result: true },
-            TableRowsCount: empty ? '0' : '21',
-            TableRows: empty ? null : params.get('file_name') === 'dup-id' ? [
+            TableRowsCount: empty ? '0' : crossPage ? String(crossPageTotal) : '21',
+            TableRows: empty ? null : params.get('file_name') === 'dup-id' && pageIndex === 1 ? [
               { file_id: 'file-dup', file_name: '重复.pdf', file_desc: '专利证书', case_volume: params.get('case_volume'), app_no: 'CN123', customer_name: '测试客户', post_date: '2026-09-24', file_status: '已发文' },
               { file_id: 'file-dup', file_name: '重复.pdf', file_desc: '审查意见通知书', case_volume: params.get('case_volume'), app_no: 'CN123', customer_name: '测试客户', post_date: '2026-09-24', file_status: '已发文' }
-            ] : [revoke ? {
+            ] : revoke ? [{
               file_id: revokeFirst ? 'file-revoke-a' : 'file-revoke-b',
               file_name: revokeFirst ? '文件A.pdf' : '文件B.pdf',
               file_desc: '专利证书', case_volume: 'E2E-REVOKE',
               app_no: 'CN123', customer_name: '测试客户', post_date: '2026-09-24', file_status: '已发文'
-            } : {
-              file_id: `file-${pageIndex}`, file_name: `通知书-${pageIndex}.pdf`,
-              file_desc: '审查意见通知书', case_volume: params.get('case_volume'),
-              app_no: 'CN123', customer_name: '测试客户', post_date: '2026-09-24', file_status: '已发文'
-            }]
+            }] : pageRows
           }
     await route.fulfill({ status: 200, contentType: 'text/plain; charset=utf-8', body: JSON.stringify(body) })
     return
