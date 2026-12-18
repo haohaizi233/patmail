@@ -72,9 +72,10 @@ export class HagueDeepDiagnostics {
       this.log('hague.script.analysis',{source:'hague',scriptHash:hash,callCount:Array.isArray(result.calls)?result.calls.length:0,unresolvedCount:Array.isArray(result.unresolved)?result.unresolved.length:0,origin:'https://hague.wipo.int',path:safeHagueUrl(params.url).path,evidence:'static_analysis'})
       for (const call of (Array.isArray(result.calls)?result.calls:[]).slice(0,200)) {
         const trace = sanitizeTraceEvent({version:1,eventId:randomUUID(),source:'cdp',phase:'protocol.analyzed',timestamp:new Date().toISOString(),operation:'protocol',
-          sourceComponent:call.source,form:call.form,process:call.process,update:call.update,event:call.event,parameterNames:call.parameterNames,
+          targetId:target.targetId,sessionId:target.sessionId,
+          sourceComponent:call.source,form:call.form,process:call.process,update:call.update,event:call.event,parameterNames:call.parameterNames,unresolvedReasons:call.unresolvedReasons,
           astCallType:call.kind,astConfidence:call.confidence==='static'?'static':'unresolved',sourceLocation:{scriptId:params.scriptId,scriptHash:hash,urlPath:safeHagueUrl(params.url).path,line:Number.isInteger(call.location?.line)?call.location.line+(params.startLine??0):undefined,column:Number.isInteger(call.location?.column)?call.location.column+(call.location?.line===1?(params.startColumn??0):0):undefined},
-          correlationConfidence:'unmatched',protocolStatus:'not_observed',businessStatus:'unknown',certainty:'unknown',evidenceCodes:['PROTOCOL_STATIC']})
+          evidenceCodes:['PROTOCOL_STATIC']})
         if(trace) this.log('hague.script.analysis',trace)
       }
 

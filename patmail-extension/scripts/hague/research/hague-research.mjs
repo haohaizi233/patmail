@@ -131,9 +131,6 @@ export class HagueResearchDiagnostics {
       timestamp: new Date().toISOString(),
       operation: 'protocol',
       mode: this.mode,
-      protocolStatus: 'not_observed',
-      businessStatus: 'unknown',
-      certainty: 'unknown',
       ...fields
     })
   }
@@ -188,14 +185,25 @@ export class HagueResearchDiagnostics {
           ...(edge.matches?.length === 1 ? { astCallType: edge.matches[0].kind, sourceComponent: edge.matches[0].source, form: edge.matches[0].form, process: edge.matches[0].process, update: edge.matches[0].update, event: edge.matches[0].event, parameterNames: edge.matches[0].parameterNames } : {}),
           astCorrelationConfidence: edge.astCorrelationConfidence,
           astConfidence: edge.astConfidence,
-          unresolvedReasons: edge.reasons?.map(reason => ({ multiple_calls: 'multiple_candidates', script_identity_missing: 'missing_initiator', dynamic_or_decoded_call: 'dynamic_code' }[reason] ?? reason)),
+          unresolvedReasons: [...new Set([
+            ...(edge.reasons ?? []).map(reason => ({ multiple_calls: 'multiple_candidates', dynamic_or_decoded_call: 'dynamic_code' }[reason] ?? reason)),
+            ...(edge.matches?.length === 1 ? edge.matches[0].unresolvedReasons ?? [] : [])
+          ])],
           sourceLocation: edge.matches?.length === 1 ? { ...edge.matches[0].location, functionName: edge.functionName } : undefined,
           sessionId,
           targetId: target.targetId,
+          frameId: p.frameId,
+          loaderId: p.loaderId,
           cdpRequestId: p.requestId
         })
       }
-    }).catch(() => {})
+    }).catch(() => {
+      if (!this.valid(admitted)) return
+      this.emit('analysis.skipped', {
+        analysisKind: 'correlation', skipReason: 'analysis_error',
+        sessionId, targetId: target.targetId, frameId: p.frameId, loaderId: p.loaderId, cdpRequestId: p.requestId
+      })
+    })
   }
 
   response(sessionId, p) {

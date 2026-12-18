@@ -1,6 +1,6 @@
 import { sanitizeTraceEvent } from '../schema.mjs'
 
-const identityKeys=['sessionId','targetId','frameId','documentId','traceId','caseRunId','requestId','cdpRequestId','stepIndex']
+const identityKeys=['sessionId','targetId','frameId','loaderId','documentId','traceId','caseRunId','requestId','cdpRequestId','stepIndex']
 const conflict=(a,b)=>identityKeys.some(k=>a[k]!==undefined && b[k]!==undefined && a[k]!==b[k])
 const countKeys=['applicants','creators','priorities','designs','reproductions']
 
@@ -28,7 +28,8 @@ export function analyzeEvidence(input = [], selector) {
   const requests=events.filter(e=>['request.dispatched','request.prepared','request.finished','request.failed','http.response'].includes(e.phase))
   // A CDP request selector stripped of provenance cannot claim an exact edge.
   const anchor=selector?.cdpRequestId && !selector.source ? {...selector,source:'cdp',correlationConfidence:undefined} : selector??requests[0]??events[0]
-  if(anchor)events=events.filter(e=>e===anchor || sameRequest(anchor,e) ||
+  if(anchor)events=events.filter(e=>e===anchor || originals.get(e)===selector ||
+    (anchor.eventId && e.eventId===anchor.eventId && anchor.source===e.source && anchor.phase===e.phase && !conflict(anchor,e)) || sameRequest(anchor,e) ||
     // Case/step summaries may stand alone; request-scoped reports require an explicit request edge.
     (!anchor.requestId && !anchor.cdpRequestId && e.source!=='cdp' && anchor.source!=='cdp' && !conflict(anchor,e) && anchor.traceId && e.traceId===anchor.traceId && anchor.caseRunId && e.caseRunId===anchor.caseRunId && anchor.stepIndex!==undefined && e.stepIndex===anchor.stepIndex))
   const dispatched=events.some(e=>e.phase==='request.dispatched')

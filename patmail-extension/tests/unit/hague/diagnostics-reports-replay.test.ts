@@ -11,6 +11,26 @@ describe('safe diagnostic reports and offline replay', () => {
     expect(report.summary.cdpMissing).toBe(true)
     expect(report.summary.confirmedSuccess).toBe(false)
   })
+  it('discards periodic status from execution evidence while preserving legacy replay', () => {
+    const status = event({ source: 'cdp', phase: 'research.status', caseRunId: undefined, httpStatus: undefined, certainty: 'unknown', businessStatus: 'unknown', mode: 'basic' })
+    const report = replayDiagnostics(exportDiagnostics([status, {...status, timestamp: '2026-11-13T00:01:00.000Z', mode: 'research'}], 'jsonl')).report
+    expect(report.researchStatus?.mode).toBe('research')
+    expect(report.timeline).toEqual([])
+    expect(report.summary).toMatchObject({executionCount: 0, firstUncertainEvent: null, hasUncertainty:false, cdpMissing:true})
+  })
+  it('separates AST and passive network evidence from uncertain local writes', () => {
+    const observer = { source: 'cdp', caseRunId: undefined, traceId: undefined, businessStatus: 'unknown', certainty: 'unknown' }
+    const ast = event({...observer, phase:'correlation.resolved', astCorrelationConfidence:'unmatched'})
+    const blocked = event({phase:'preflight.blocked',httpStatus:undefined,transportStatus:'not_dispatched'})
+    const report = buildDiagnosticReport([event(observer), ast, blocked])
+    expect(report.ast).toHaveLength(1)
+    expect(report.timeline.map(({event})=>event.phase)).toEqual(['http.response','preflight.blocked'])
+    expect(report.summary).toMatchObject({preflightBlocked:1, firstUncertainEvent:null, confirmedSuccess:false, unresolvedWrite:false, cdpMissing:false})
+    const uncertain = event({phase:'step.uncertain',sideEffectMayHaveOccurred:true,certainty:'unknown'})
+    expect(buildDiagnosticReport([ast, uncertain]).summary).toMatchObject({unresolvedWrite:true,firstUncertainEvent:{phase:'step.uncertain'}})
+    const receipt = event({phase:'business.validated',businessStatus:'confirmed',evidenceCodes:['BUSINESS_RECEIPT_VERIFIED']})
+    expect(buildDiagnosticReport([ast, uncertain, receipt]).summary).toMatchObject({unresolvedWrite:false,firstUncertainEvent:null})
+  })
   it('exports only sanitized fields and aliases cases', () => {
     const raw = event({ body: 'SECRET', reference: 'SECRET', caseVolume: 'SECRET', headers: { Cookie: 'SECRET' }, applicantName: 'SECRET', email: 'SECRET', address: 'SECRET', priorityNumber: 'SECRET', filename: 'SECRET', viewState: 'SECRET', base64: 'SECRET', parameterValues: ['SECRET'], sourceLocation: { functionName: 'SECRET' } })
     for (const format of ['json', 'jsonl', 'markdown'] as const) expect(exportDiagnostics([raw], format)).not.toContain('SECRET')

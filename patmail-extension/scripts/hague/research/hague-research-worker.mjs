@@ -39,7 +39,7 @@ parentPort.on('message', async (msg) => {
         calls: result.calls
       })
     } else if (kind === 'lookup') {
-      const locations = Array.isArray(value.sourceLocations) ? value.sourceLocations.slice(0, 20) : [value.sourceLocation]
+      const locations = (Array.isArray(value.sourceLocations) ? value.sourceLocations.slice(0, 20) : [value.sourceLocation]).filter(Boolean)
       const matches = new Map()
       let ambiguous = false
       for (const sourceLocation of locations) {
@@ -59,7 +59,7 @@ parentPort.on('message', async (msg) => {
           astCorrelationConfidence: ambiguous || matches.size > 1 ? 'ambiguous' : 'unmatched',
           correlationConfidence: 'unmatched',
           matches: [],
-          reasons: [ambiguous || matches.size > 1 ? 'multiple_calls' : 'source_location_missing']
+          reasons: [ambiguous || matches.size > 1 ? 'multiple_calls' : locations.length ? 'source_location_missing' : 'missing_initiator']
         }
       }
     } else if (kind === 'state') {

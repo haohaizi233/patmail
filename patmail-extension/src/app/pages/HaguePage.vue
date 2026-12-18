@@ -39,6 +39,7 @@ import { confirmDialog } from '../dialog'
 import { readDroppedFolders } from '../../hague/dropped-folders'
 import HagueDiagnostics from '../components/HagueDiagnostics.vue'
 import type { TraceContext } from '../../hague/diagnostics/trace'
+import { emitTrace, makeTraceContext } from '../../hague/diagnostics/store'
 
 let alive = true
 const props = withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean }>(), { isActive: true })
@@ -297,7 +298,17 @@ async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resum
       open:()=>draftTransport.value==='http'?Promise.resolve(tabId):batch?openDraftTab():Promise.resolve(tabId),
       save:(row,value)=>storeDraft(row,checkpointFor(row,value)),
       update:value=>{pendingBatch=value;queueDraftDisplay()},
-      error:(row,message,kind)=>{draftErrors.value[row.folder.path]=message;draftSkipped.value[row.folder.path]=kind==='skipped';if(kind==='failed'&&/登录|login/i.test(message))stopWithReason(`原站业务请求未通过登录校验：${message}`)},
+      error:(row,message,kind)=>{
+        draftErrors.value[row.folder.path]=message
+        draftSkipped.value[row.folder.path]=kind==='skipped'
+        const caseRunId=runIds.get(row.folder.path)
+        if(kind==='skipped'&&caseRunId) {
+          emitTrace(makeTraceContext(caseRunId,0,'prepare',draftTransport.value,tabId),'preflight.blocked',{
+            transportStatus:'not_dispatched',sideEffectMayHaveOccurred:false,
+          })
+        }
+        if(kind==='failed'&&/登录|login/i.test(message))stopWithReason(`原站业务请求未通过登录校验：${message}`)
+      },
       run:async(row,plan,workerTab,update)=>{
         const previous = previousCheckpoints.get(row)
         if (previous && typeof chrome !== 'undefined' && chrome.storage?.local) {
@@ -530,7 +541,7 @@ function exportData(): void {
       <OaSessionCard :disabled="busy || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
     </Teleport>
     <OaSessionCard v-else-if="!canTeleport" :disabled="busy || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
-    <HagueDiagnostics />
+    <HagueDiagnostics :skipped-before-draft="!draftRunning && allDraftsSkipped(draftBatch)" />
     <section class="card hague-prepare">
       <header class="card-head">
         <h2>批量材料准备</h2>
