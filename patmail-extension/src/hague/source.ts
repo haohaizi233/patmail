@@ -95,6 +95,47 @@ export function generateDraftPriority(priority: Priority, random = crypto.getRan
   const check = [...digits].reduce((sum, d, i) => sum + Number(d) * [2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5][i], 0) % 11
   return { ...priority, number: `${digits}.${check === 10 ? 'X' : check}`, originalNumber: priority.originalNumber ?? priority.number, generated: true, requiresReview: true }
 }
+const missingPublicationWarning = '案件备注未能确定公开月份，需人工核对；未默认立即公开。'
+
+function readPublicationClause(clause: string, labelled = false): number | null | undefined {
+  const text = clause.trim().replace(/^(?:(?:客户|原|又|另|重新|最新)?要求)\s*:?\s*/, '')
+  if (/^立即公开$/.test(text)) return 0
+  const normal = /^(?:正常|标准)公开(?:\s*\(\s*(\d+)\s*个?月\s*(?:后\s*公开)?\s*\))?$/.exec(text)
+  if (normal) return normal[1] && Number(normal[1]) !== 12 ? null : 12
+  const months = /^(?:(正常|标准)\s*|(?:延迟|延期)\s*)?(公开\s*:?\s*)?(-?\d+)\s*个?月\s*((?:后\s*)?(?:正常|标准)?公开)?$/.exec(text)
+  if (months && (labelled || months[2] || months[4])) {
+    const count = Number(months[3])
+    return (months[1] || /正常|标准/.test(months[4] ?? '')) && count !== 12 ? null : count
+  }
+  if (labelled || /^(?:立即公开|(?:正常|标准)(?:公开|\s*-?\d)|(?:延迟|延期|公开\s*:)|-?\d+(?:\.\d+)?\s*个?月.*公开|待(?:客户)?确认)/.test(text)) return null
+}
+
+function publicationChoices(remark: string): Set<number | null> {
+  const text = remark.normalize('NFKC')
+    .replace(/\(\s*已申请提前公开\s*\)/g, '')
+  const choices = new Set<number | null>()
+  const exclusions = new Set<number>()
+  for (const section of text.split(/[;\n。]/)) {
+    const segments = section.split(/公开(?:情况|时间|方式)[^\S\n]*:?[^\S\n]*/)
+    for (const [index, segment] of segments.entries()) {
+      const clauses = segment.split(/[,、]/)
+      if (index > 0) choices.add(readPublicationClause(clauses.shift() ?? '', true) ?? null)
+      for (const clause of clauses) {
+        const prohibition = /^\s*(?:不(?:要|会|接受|要求|同意)?|无需|暂不)\s*(.+)/.exec(clause)
+        if (prohibition) {
+          const excluded = readPublicationClause(prohibition[1])
+          if (typeof excluded === 'number') exclusions.add(excluded)
+          continue
+        }
+        const choice = readPublicationClause(clause)
+        if (choice !== undefined) choices.add(choice)
+      }
+    }
+  }
+  if ([...exclusions].some(months => choices.has(months))) choices.add(null)
+  return choices
+}
+
 export function sourceRequirements(source: string): { parties: string[] | null; publicationMonths: number | null; remark: string; unrecognized: string[]; reviewNotes:string[] } {
   const data: unknown = JSON.parse(source)
   const pages = record(data) && Array.isArray(data.GetCaseInfo) ? data.GetCaseInfo : []
@@ -114,19 +155,7 @@ export function sourceRequirements(source: string): { parties: string[] | null; 
   // Remove complete filing/certificate identifiers BEFORE comma tokenization (35/523,448, D1,123,008 S).
   residue=residue.replace(/[A-Za-z]*\/?\d[\dA-Za-z.,/–-]*(?:\s+[A-Z](?=$|[\s、,，]))?/g,'').replace(/申请号|授权公告号|授权号|公告号|证书号|公告日|届满日|设计|编号/g,'')
   const unrecognized=residue.split(/[、,，/\s]+|以及|和|及/).map(s=>s.trim()).filter(Boolean)
-  // The filing instructions name the publication-status field as authoritative.
-  // Parenthetical procedural history (e.g. 已申请提前公开) does not override 正常公开.
-  const publicationFields=[...remark.matchAll(/公开(?:情况|时间|方式)\s*[:：]?\s*([^；;\n。]+)/g)]
-  const readPublicationField=(text:string):number|null=>{
-    const requirement=text.trim().replace(/^(?:客户)?要求\s*[:：]?\s*/,'')
-    if(/^立即公开/.test(requirement))return 0
-    if(/^(?:正常|标准)公开/.test(requirement))return 12
-    const months=/^(?:延迟|延期)?\s*(-?\d+)\s*个?月/.exec(requirement)
-    return months?Number(months[1]):null
-  }
-  const publicationText=remark.replace(/(?:不(?:要|会)?|未|非|无需|暂不)\s*(?:立即公开|正常公开|标准公开)/g,'')
-  const fallbackMonths=[...publicationText.matchAll(/公开\s*[:：]?\s*(-?\d+)\s*个?月|(-?\d+)\s*个?月(?:后)?公开/g)].map(m=>Number(m[1]??m[2]))
-  const choices=new Set(publicationFields.length?publicationFields.map(m=>readPublicationField(m[1])):[...fallbackMonths,...(/立即公开/.test(publicationText)?[0]:[]),...(/正常公开|标准公开/.test(publicationText)?[12]:[])])
+  const choices = publicationChoices(remark)
   let publicationMonths=choices.size===1?[...choices][0]:null
   const reviewNotes:string[]=[]
   if(designationConflict)reviewNotes.push('备注包含多段指定缔约方清单且存在冲突，需人工确认本案最终指定清单；未合并或只取第一段。')
@@ -135,6 +164,27 @@ export function sourceRequirements(source: string): { parties: string[] | null; 
   if(/不申请|不指定|仅申请/.test(remark))reviewNotes.push('备注存在按款式限定指定国的条件，需确认本案对应款式；未自动改写主指定清单。')
   if(/海牙美国同日递交/.test(remark)&&!parties?.includes('US'))reviewNotes.push('备注另提海牙美国同日递交，与主指定清单的关系需人工确认；未自动追加美国。')
   return { parties, publicationMonths, remark, unrecognized,reviewNotes }
+}
+
+export function recoverPublicationDecision(decision: Decision, source: string): Decision {
+  if (decision.publicationMonths !== null || !decision.warnings.includes(missingPublicationWarning)) return decision
+  let months: number | null
+  try {
+    months = sourceRequirements(source).publicationMonths
+  } catch {
+    return decision
+  }
+  if (months === null) return decision
+  return {
+    ...decision,
+    publicationMonths: months,
+    warnings: decision.warnings.filter(warning => warning !== missingPublicationWarning),
+    evidence: [...decision.evidence, publicationEvidence(months)],
+  }
+}
+
+function publicationEvidence(months: number): string {
+  return `公开时间按知易通案件备注校验：${months === 0 ? '立即公开' : `${months} 个月`}。`
 }
 /** Semantic projection for arbitration. Database identifiers and personal contact metadata stay local. */
 export function parsedHagueSource(source: string): unknown {
@@ -225,11 +275,12 @@ export function applySourceFields(result: Decision, source: string): Decision {
   } else if (requirements.parties) result.warnings.push('案件备注的指定地区未完整识别，请核对原始清单。')
   if (requirements.unrecognized.length) result.warnings.push(`指定缔约方有未识别项目：${requirements.unrecognized.join('、')}，请核对原始清单，不能遗漏。`)
   if(hasRequirementSource&&!requirements.parties?.length){result.parties=[];result.warnings.push('案件备注未能确定指定缔约方，需人工核对。')}
-  if (requirements.publicationMonths !== null && requirements.publicationMonths <= 30) {
+  if (requirements.publicationMonths !== null) {
     result.publicationMonths = requirements.publicationMonths
     result.warnings = result.warnings.filter(w => !/公开.*(?:缺失|没有|未读|未提供)/.test(w))
+    result.evidence.push(publicationEvidence(requirements.publicationMonths))
   }
-  else if(hasRequirementSource){result.publicationMonths=null;if(!requirements.reviewNotes.some(n=>/公开/.test(n)))result.warnings.push('案件备注未能确定公开月份，需人工核对；未默认立即公开。')}
+  else if(hasRequirementSource){result.publicationMonths=null;if(!requirements.reviewNotes.some(n=>/公开/.test(n)))result.warnings.push(missingPublicationWarning)}
   result.warnings.push(...requirements.reviewNotes)
   const raw = sourceRows(source, 'GetCasePriority')
   // These are explicit named API columns: never ask the model to infer them from IDs or seq.

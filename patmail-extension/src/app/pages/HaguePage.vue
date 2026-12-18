@@ -5,12 +5,13 @@ import {beforeSummaryExport} from '../../hague/reproductions'
 import PageHead from '../../shell/components/PageHead.vue'
 import Bunny from '../../shell/components/Bunny.vue'
 import { bg } from '../../shell/assets'
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createRecoveryClient } from '../../recovery/client'
 import { HAGUE_HTTP_CHANNEL } from '../../background/hague-http'
 import { HAGUE_WORKSPACE_SCOPE,workspaceRows,saveWorkspaceMaterials,pruneWorkspaceMaterials,restoreWorkspaceRows,checkpointForBatch,withHagueBatchLock,type HagueWorkspace,type ActiveDraftBatch } from '../../hague/workspace-recovery'
 import { discoverCases, readFiling, validateImages, imageNumber, validCaseVolume } from '../../hague/materials'
 import { arbitrate } from '../../hague/arbitration'
+import { recoverPublicationDecision } from '../../hague/source'
 import { createFullPageBridge } from '../services/full-page-bridge'
 import OaSessionCard from '../components/OaSessionCard.vue'
 import { useOaSession } from '../composables/useOaSession'
@@ -72,13 +73,19 @@ const elapsed = ref(0)
 let startedAt = Date.now()
 const tick = window.setInterval(() => { if (busy.value) elapsed.value = Math.floor((Date.now() - startedAt) / 1000) }, 1000)
 const zipProgress = ref<{done:number;total:number;error?:boolean}|null>(null)
+const skippedDraftStage = '本批全部跳过，未开始草稿写入。'
+function allDraftsSkipped(batch: DraftBatchProgress): boolean {
+  return batch.cases > 0 && batch.skipped === batch.cases && batch.total === 0
+}
 const rainbow = computed(() => {
   if(zipProgress.value){const p=zipProgress.value,status=busy.value?'run':p.error?'hold':'done';return {...taskCheckSnapshot(p.done,p.total,startedAt,Date.now(),status),visible:true,status,label:'海牙导出',summary:`PDF 打包 ${p.done}/${p.total} 件`,detail:busy.value?'正在生成 PDF 并流式下载 ZIP':p.error?'导出中断，请检查提示':'浏览器已确认下载完成'} as const}
   if (draftRunning.value || draftProgress.value) {
     const d = draftProgress.value
     const b=draftBatch.value,status=draftRunning.value?'run':b.failed||b.skipped||b.stopped?'hold':'done'
-    const snap = taskCheckSnapshot(b.done, b.total || 1, startedAt, Date.now(), status)
-    return { ...snap, visible:true, status, label:'海牙草稿', summary:`本批 ${b.settled}/${b.cases} 件 · 成功 ${b.succeeded} · 异常 ${b.failed} · 跳过 ${b.skipped} · 运行 ${b.active} 路 · ${b.done}/${b.total} 步`,detail:`${d?.stage ?? '检查目标页面'}${stopping.value ? ' · 当前步骤结束后停止' : ''}` } as const
+    const skipped = !draftRunning.value && allDraftsSkipped(b)
+    const snap = taskCheckSnapshot(skipped ? b.settled : b.done, skipped ? b.cases : b.total, startedAt, Date.now(), status)
+    const steps = b.total > 0 ? ` · ${b.done}/${b.total} 步` : ''
+    return { ...snap, visible:true, status, label:'海牙草稿', summary:`本批 ${b.settled}/${b.cases} 件 · 成功 ${b.succeeded} · 异常 ${b.failed} · 跳过 ${b.skipped} · 运行 ${b.active} 路${steps}`,detail:skipped ? skippedDraftStage : `${d?.stage ?? '检查目标页面'}${stopping.value ? ' · 当前步骤结束后停止' : ''}` } as const
   }
   const p = progress.value
   const imp = importing.value
@@ -142,7 +149,18 @@ onMounted(async()=>{
       draftBatch.value=snapshot.batch;draftProgress.value=snapshot.current;activeBatch=snapshot.activeBatch
       // The case storage is the authoritative, awaited pre-send journal.
       await Promise.all(rows.value.map(loadDraft))
+      if(!alive)return
       for(const job of activeBatch?.jobs??[]){const row=rows.value.find(row=>row.folder.path===job.path);if(row)row.draft=checkpointForBatch(row.draft,job.caseRunId)}
+      if (!activeBatch) {
+        for (const row of rows.value) {
+          if (row.draft || !row.decision || !row.source) continue
+          row.decision = recoverPublicationDecision(row.decision, row.source)
+        }
+        // Keep the migration local during restore. The next normal workspace
+        // save includes it, without replacing newer work from another tab.
+        await nextTick()
+        if (!alive) return
+      }
       workspaceReady.value=true
       notice.value=`已恢复 ${restored.length} 件材料及工作台。`
       if(activeBatch&&alive){
@@ -326,6 +344,9 @@ async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resum
       }
     },controller.signal)
     flushDraftDisplay()
+    if (draftProgress.value && allDraftsSkipped(result)) {
+      draftProgress.value = { ...draftProgress.value, status: 'stopped', stage: skippedDraftStage }
+    }
     notice.value=`草稿批次${result.stopped?'已停止':'已结束'}：成功 ${result.succeeded}，异常 ${result.failed}，跳过 ${result.skipped}。${result.stopped?`停止原因：${stopReason.value||'当前草稿未执行完成，检查点已保留。'}`:''}${result.failed||result.skipped?'请在各案查看原因及原站现场。':''}`
     activeBatch=undefined
     await persistWorkspace()

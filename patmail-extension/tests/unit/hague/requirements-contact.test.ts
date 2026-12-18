@@ -83,3 +83,24 @@ it('keeps a conditional-party issue once after source revalidation', () => {
   expect(r.warnings.filter(w => /款式/.test(w))).toHaveLength(1)
   expect(r.parties).toEqual(['EM', 'GB'])
 })
+
+it.each([
+  ['公开情况：正常12个月后公开；没有公开过', 12],
+  ['公开时间：正常１２个月后公开（已申请提前公开）', 12],
+  ['公开方式：延期公开：6个月', 6],
+  ['公开方式：正常公开（12个月）', 12],
+  ['公开方式：正常公开（6个月）', null],
+  ['正常12个月后公开', 12],
+  ['公开情况：正常6个月后公开', null],
+  ['公开情况：正常12个月后公开，另要求立即公开', null],
+  ['公开情况：正常12个月后公开；公开时间：待客户确认', null],
+  ['公开情况：不接受正常12个月后公开', null],
+  ['公开情况：正常12个月后公开或立即公开', null],
+  ['公开情况：1.5个月后公开', null],
+  ['不接受延迟6个月后公开', null],
+  ['公开方式：立即公开，不同意立即公开', null],
+])('reads a publication requirement conservatively (%s)', (remark, months) => {
+  const input = source({}, `海牙进入欧盟；${remark}`)
+  expect(sourceRequirements(input).publicationMonths).toBe(months)
+  expect(applySourceFields(decision(), input).publicationMonths).toBe(months)
+})

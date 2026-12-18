@@ -4,6 +4,7 @@ import type {HagueRow} from '../../../src/hague/workflow'
 import type {DraftCheckpoint} from '../../../src/hague/draft-contract'
 import type {HagueWorkspace} from '../../../src/hague/workspace-recovery'
 import HaguePage from '../../../src/app/pages/HaguePage.vue'
+import { topProgress } from '../../../src/app/composables/useTopProgress'
 type Runner=typeof import('../../../src/hague/draft-runner').runDraftPlan
 const mocks=vi.hoisted(()=>({get:vi.fn<()=>Promise<HagueWorkspace|null>>(),put:vi.fn<(slot:string,scope:string,payload:unknown)=>Promise<void>>(),restore:vi.fn(),run:vi.fn<Runner>(),verify:vi.fn(),http:vi.fn()}))
 vi.mock('../../../src/recovery/client',()=>({createRecoveryClient:()=>({get:mocks.get,put:mocks.put})}))
@@ -54,11 +55,38 @@ it('does not write when restored material bytes cannot be recovered',async()=>{
  // Read-only automatic login detection is independent of material recovery.
  expect(mocks.run).not.toHaveBeenCalled()
 })
+
+it('recovers the missing publication value from an old skipped workspace without resuming writes', async () => {
+ const {rows}=setup()
+ const snapshot=(await mocks.get())!
+ const source = JSON.stringify({ GetCaseInfo: [{ CaseInfo: [{ remark: '海牙进入欧盟；公开情况：正常12个月后公开；没有公开过' }] }] })
+ for (const row of rows) {
+  row.source = source
+  row.decision!.publicationMonths = null
+  row.decision!.warnings = ['案件备注未能确定公开月份，需人工核对；未默认立即公开。', '其它独立提示']
+ }
+ mocks.get.mockResolvedValue({...snapshot, selected:1, activeBatch:undefined,
+  current:{tabId:9,next:0,total:0,status:'running',stage:'准备独立接口链'},
+  batch:{cases:2,settled:2,succeeded:0,failed:0,skipped:2,active:0,done:0,total:0,stopped:false}})
+ vi.stubGlobal('chrome',{storage:{local:{get:async()=>({}),set:vi.fn(async()=>{})}}})
+ const root=mount()
+ await vi.waitFor(()=>expect(root.textContent).toContain('12 个月'))
+ expect(root.textContent).not.toContain('案件备注未能确定公开月份')
+ expect(root.textContent).toContain('其它独立提示')
+ expect(topProgress.value.detail).toContain('未开始草稿写入')
+ expect(topProgress.value).toMatchObject({done:2,total:2,status:'hold'})
+ expect(mocks.put).not.toHaveBeenCalled()
+ expect(mocks.run).not.toHaveBeenCalled()
+})
 it('reactively displays canonical checkpoints newer than the workspace snapshot without an active batch',async()=>{
- setup();const snapshot=await mocks.get();mocks.get.mockResolvedValue({...snapshot!,activeBatch:undefined})
+ const {rows}=setup();const snapshot=await mocks.get();mocks.get.mockResolvedValue({...snapshot!,activeBatch:undefined})
+ rows[1].source=JSON.stringify({GetCaseInfo:[{CaseInfo:[{remark:'公开情况：正常12个月后公开'}]}]})
+ rows[1].decision!.publicationMonths=null
+ rows[1].decision!.warnings=['案件备注未能确定公开月份，需人工核对；未默认立即公开。']
  const root=mount()
  await vi.waitFor(()=>expect(root.textContent).toContain('本机记录曾保存 1 件'))
  expect(root.textContent).toContain('已恢复 2 件材料及工作台')
+ expect(root.textContent).toContain('公开时间待核对')
  expect(mocks.verify).not.toHaveBeenCalled();expect(mocks.run).not.toHaveBeenCalled()
 })
 it('exports the review JSON with a UTF-8 signature and intact Chinese text', async () => {
