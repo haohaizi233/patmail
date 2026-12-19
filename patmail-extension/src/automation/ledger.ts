@@ -178,7 +178,7 @@ export function indexedTransactionStore(): TransactionStore | null {
             if (value !== undefined && !Array.isArray(value)) throw new Error('Execution ledger is malformed')
             resolve(work({ leases: (value ?? []) as ExecutionLease[] }))
           } catch (error) {
-            reject(error)
+            reject(error instanceof Error ? error : new Error(String(error)))
           }
         }
         request.onerror = () => reject(request.error ?? new Error('Execution ledger read failed'))
