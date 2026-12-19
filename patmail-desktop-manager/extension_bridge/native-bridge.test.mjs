@@ -127,6 +127,17 @@ test('downloads and automation jobs block', async () => {
   assert.ok(brokenJobs.reasons.includes('audit_failed:automation_jobs'));
 });
 
+test('a job started and completed during the audit invalidates its proof', async () => {
+  let revision = 0;
+  const audit = await auditGlobalQuiescence({
+    ...silentSources,
+    activityRevision: () => revision,
+    activeJobs: () => { revision++; return 0; }
+  });
+  assert.equal(audit.silent, false);
+  assert.ok(audit.reasons.includes('audit_changed:business_activity'));
+});
+
 test('a missing slot in the transport reply is an audit failure', async () => {
   const partial = async (request) => {
     if (request.slot === 'filing-export') return {};

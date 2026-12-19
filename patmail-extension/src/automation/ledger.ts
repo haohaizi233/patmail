@@ -5,6 +5,7 @@ export interface LedgerState {
 }
 
 export interface TransactionStore {
+  read<T>(work: (state: LedgerState) => T): Promise<T>
   /** 回调必须同步完成，不能在里面等待网络。 */
   run<T>(work: (state: LedgerState) => T): Promise<T>
 }
@@ -13,6 +14,9 @@ export function memoryTransactionStore(): TransactionStore {
   let state: LedgerState = { leases: [] }
   let chain: Promise<void> = Promise.resolve()
   return {
+    read(work) {
+      return chain.then(() => work({ leases: state.leases.map(item => ({ ...item })) }))
+    },
     run(work) {
       const job = chain.then(() => {
         const draft: LedgerState = { leases: state.leases.map(item => ({ ...item })) }
@@ -38,8 +42,9 @@ export class ExecutionLedger {
 
   /** Count unresolved executions across all sites and operators. */
   unresolvedCount(): Promise<number> {
-    return this.store.run(state => state.leases.filter(item =>
-      item.status !== 'COMPLETED' && !(item.status === 'RELEASED' && item.requestSent === false)
+    return this.store.read(state => state.leases.filter(item =>
+      !(item.status === 'COMPLETED' && item.requestSent === true) &&
+      !(item.status === 'RELEASED' && item.requestSent === false)
     ).length)
   }
 
@@ -162,6 +167,24 @@ export function indexedTransactionStore(): TransactionStore | null {
     request.onerror = () => reject(request.error)
   })
   return {
+    async read(work) {
+      database ??= await open
+      return await new Promise((resolve, reject) => {
+        const tx = database!.transaction('state', 'readonly')
+        const request = tx.objectStore('state').get('leases')
+        request.onsuccess = () => {
+          try {
+            const value: unknown = request.result
+            if (value !== undefined && !Array.isArray(value)) throw new Error('Execution ledger is malformed')
+            resolve(work({ leases: (value ?? []) as ExecutionLease[] }))
+          } catch (error) {
+            reject(error)
+          }
+        }
+        request.onerror = () => reject(request.error ?? new Error('Execution ledger read failed'))
+        tx.onabort = () => reject(tx.error ?? new Error('Execution ledger read aborted'))
+      })
+    },
     async run(work) {
       database ??= await open
       return await new Promise((resolve, reject) => {

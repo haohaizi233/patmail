@@ -70,6 +70,7 @@ const ownerId = globalThis.crypto.randomUUID()
 const transactions = indexedTransactionStore()
 const ledger = transactions ? new ExecutionLedger(transactions, ownerId) : null
 let activeRequests = 0
+let activityRevision = 0
 const tasks = globalThis.indexedDB ? new IndexedTaskStore(globalThis.indexedDB) : null
 const evidence = globalThis.indexedDB ? new IndexedEvidenceStore(globalThis.indexedDB) : new MemoryEvidenceStore()
 const connection = new EasyConnectionController()
@@ -529,6 +530,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     throw error
   }
   if (routed === 'ignored') { finish(); return }
+  activityRevision += 1
   if (routed === 'handled') return true
   const requestId = isRecord(message) && message.channel === CALL_CHANNEL && typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 80
     ? message.id : null
@@ -550,6 +552,7 @@ if (typeof chrome.runtime.connectNative === 'function' && chrome.alarms?.onAlarm
     recoveryTransport: dispatchRecoveryRequest,
     downloadsApi: chrome.downloads,
     storageApi: chrome.storage.local,
+    activityRevision: () => activityRevision,
     activeJobs: async () => {
       if (!ledger) throw new Error('Execution ledger unavailable')
       const unresolved = await ledger.unresolvedCount()

@@ -126,7 +126,8 @@ export function bridgeRequest(command, runtime = chrome.runtime, extraPayload = 
 export async function auditGlobalQuiescence(sources = auditSources) {
   const reasons = [];
   const walHeads = {};
-  const {recoveryTransport, downloadsApi, activeJobs} = sources || {};
+  const {recoveryTransport, downloadsApi, activeJobs, activityRevision} = sources || {};
+  const revisionBefore = activityRevision?.();
 
   if (typeof recoveryTransport !== 'function') {
     return {silent: false, reasons: ['audit_unavailable:recovery_transport'], evidence: null};
@@ -191,6 +192,9 @@ export async function auditGlobalQuiescence(sources = auditSources) {
     }
   }
 
+  if (activityRevision && revisionBefore !== activityRevision()) {
+    reasons.push('audit_changed:business_activity');
+  }
   return {
     silent: reasons.length === 0,
     reasons,

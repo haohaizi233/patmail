@@ -4,4 +4,5 @@ export function startDesktopBridge(runtime: typeof chrome.runtime, alarms: typeo
   downloadsApi: typeof chrome.downloads
   storageApi: typeof chrome.storage.local
   activeJobs: () => number | Promise<number>
+  activityRevision: () => number
 }): void

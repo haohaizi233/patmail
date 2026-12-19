@@ -74,7 +74,7 @@ describe('chatCompletion', () => {
     expect(requests).toBe(0)
   })
 
-  it('sends the built-in model request without a separately saved approval or personal key', async () => {
+  it('uses the built-in endpoint without separate approval, but requires a locally saved key', async () => {
     const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
       expect(url).toBe(`${builtInEndpoint}/chat/completions`)
       expect(init?.redirect).toBe('error')
@@ -84,11 +84,8 @@ describe('chatCompletion', () => {
       messages: [], fetcher,
     })).resolves.toMatchObject({ choices: [{ content: 'available' }] })
 
-    if (effectiveAgentApiKey(AGENT_CONFIG_DEFAULT)) {
-      await expect(chatCompletion({ ...AGENT_CONFIG_DEFAULT, approvedEndpoint: undefined }, {
-        messages: [], fetcher,
-      })).resolves.toMatchObject({ choices: [{ content: 'available' }] })
-    }
+    expect(effectiveAgentApiKey(AGENT_CONFIG_DEFAULT)).toBe('')
+    expect(agentConnectionIssue(AGENT_CONFIG_DEFAULT)).not.toBe('')
   })
 
   it('allows a directly approved loopback and redacts request payload credentials', async () => {

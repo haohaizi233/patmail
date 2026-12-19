@@ -329,7 +329,9 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
     {
       channel: DOCUMENT_EXPORT_CHANNEL,
       handle(message, sender, sendResponse) {
-        void deps.handleDocumentExport(message, sender).then(sendResponse)
+        void deps.handleDocumentExport(message, sender).then(sendResponse, () => {
+          sendResponse({ ok: false, error: 'Document export failed' })
+        })
         return true
       },
     },

@@ -24,6 +24,9 @@ function ledgerWith(leases: ExecutionLease[]): ExecutionLedger {
   const initial: LedgerState = { leases }
   return new ExecutionLedger(
     {
+      read<T>(work: (state: LedgerState) => T): Promise<T> {
+        return Promise.resolve(work({ leases: initial.leases.map(item => ({ ...item })) }))
+      },
       run<T>(work: (state: LedgerState) => T): Promise<T> {
         return store.run(state => {
           state.leases = initial.leases.map(item => ({ ...item }))
