@@ -355,13 +355,14 @@ class InstallFlow:
         install_root: Path | None = None,
         expected_extension_id: str | None = None,
         require_pin: bool = False,
+        auto_pin: bool = True,
     ) -> InstallReport:
         report = InstallReport()
         with self.jobs.running():
             root = Path(install_root) if install_root is not None else default_install_root()
             self._row = self._begin_row(root, Path(source), report)
             try:
-                self._run(report, Path(source), install_root, expected_extension_id, require_pin)
+                self._run(report, Path(source), install_root, expected_extension_id, require_pin, auto_pin)
             finally:
                 self._finish_row(report)
                 self._row = None
@@ -478,7 +479,21 @@ class InstallFlow:
         if self._observer is not None:
             # Real progress for the UI: one event per audited step, exactly
             # as the journal records it — never a synthesized percentage.
-            self._observer({"event": "step", "index": len(report.steps) - 1, **result.describe()})
+            phase = (
+                "WAITING_USER"
+                if result.needs_user_confirmation
+                else "SUCCEEDED"
+                if result.ok
+                else "FAILED"
+            )
+            self._observer(
+                {
+                    "event": "step",
+                    "phase": phase,
+                    "index": len(report.steps) - 1,
+                    **result.describe(),
+                }
+            )
 
     def _journal_step(self, result: OperationResult) -> None:
         """Advance the shared journal by one audited step."""
@@ -535,6 +550,7 @@ class InstallFlow:
         install_root: Path | None,
         expected_extension_id: str | None,
         require_pin: bool,
+        auto_pin: bool = True,
     ) -> None:
         # 0. Browser version gate (never install into an unsupported browser).
         def version_gate() -> OperationResult:
@@ -633,10 +649,13 @@ class InstallFlow:
                 self._abort(report)
                 return
 
-        pin = self._record(report, lambda: self.automator.pin_extension(extension_id))
-        if not pin.ok and require_pin:
-            self._abort(report)
-            return
+        pin_ok = True
+        if auto_pin:
+            pin = self._record(report, lambda: self.automator.pin_extension(extension_id))
+            pin_ok = pin.ok
+            if not pin.ok and require_pin:
+                self._abort(report)
+                return
 
         verify = self._record(report, lambda: self.automator.verify_extension(extension_id, version))
         if not verify.ok:
@@ -645,7 +664,7 @@ class InstallFlow:
 
         handshake_ok = self._handshake is None or self._wait_handshake(report, version)
 
-        warnings = bool(verify.evidence.get("warnings")) or not pin.ok
+        warnings = bool(verify.evidence.get("warnings")) or (auto_pin and not pin_ok)
         report.status = (
             UpdateState.COMPLETED_WITH_WARNINGS if warnings or not handshake_ok else UpdateState.COMPLETED
         )

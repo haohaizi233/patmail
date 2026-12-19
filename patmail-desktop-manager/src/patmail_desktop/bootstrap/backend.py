@@ -72,7 +72,7 @@ DEFAULTS: dict[str, Any] = {
     "checkMinutes": 60,
     "autoInstall": False,
     "retain": 3,
-    "theme": "dark",
+    "theme": "light",
 }
 
 
@@ -728,11 +728,67 @@ class DesktopBackend:
         target = next((item for item in profiles_raw if item.directory_name == binding.get("profile")), None)
         if target is None and len(profiles_raw) == 1:
             target = profiles_raw[0]
+        trust_valid = False
+        trust_keys: dict[str, Ed25519PublicKey] = {}
         try:
-            self._trust()
-            package_available = True
+            trust_keys = self._trust()
+            trust_valid = True
         except (OSError, ValueError, TypeError):
-            package_available = False
+            trust_valid = False
+
+        local_bundle_path = ""
+        local_bundle_present = False
+        local_bundle_verified = False
+        package_error_code = ""
+        package_user_message = ""
+        package_next_step = ""
+        try:
+            bundle = self._extension_source()
+            local_bundle_present = True
+            local_bundle_path = str(bundle)
+            if trust_valid:
+                try:
+                    assert_safe_ancestry(bundle)
+                    manifest_path = bundle / "update-manifest.json"
+                    signature_path = bundle / "update-manifest.sig"
+                    for item, limit in ((manifest_path, 256 * 1024), (signature_path, 64)):
+                        assert_regular_path(item)
+                        if not item.is_file() or item.stat().st_size > limit:
+                            raise ValueError("签名发布产物大小无效")
+                    signed = verify_manifest(
+                        manifest_path.read_bytes(), signature_path.read_bytes(), trust_keys
+                    )
+                    pkg = bundle / signed.manifest.packageName
+                    assert_safe_ancestry(pkg)
+                    if (
+                        pkg.is_file()
+                        and pkg.stat().st_size == signed.manifest.packageSize
+                        and digest_file(pkg) == signed.manifest.sha256
+                    ):
+                        local_bundle_verified = True
+                    else:
+                        info = error_info(ErrorCode.PACKAGE_INTEGRITY_INVALID)
+                        package_error_code = info.code.value
+                        package_user_message = info.user_message
+                        package_next_step = info.next_step
+                except (OSError, ValueError, TypeError):
+                    info = error_info(ErrorCode.PACKAGE_SIGNATURE_INVALID)
+                    package_error_code = info.code.value
+                    package_user_message = info.user_message
+                    package_next_step = info.next_step
+        except LifecycleError:
+            local_bundle_present = False
+
+        remote_available = self._release is not None
+        if not trust_valid and not package_error_code:
+            package_error_code = ErrorCode.PACKAGE_SIGNATURE_INVALID.value
+            package_user_message = "尚未配置组织批准的发布公钥，暂时无法校验安装包。"
+            package_next_step = "请联系技术支持配置发布公钥后点击「重新检测」。"
+        package_available = trust_valid and (not local_bundle_present or local_bundle_verified)
+        can_start_install = trust_valid and (local_bundle_verified or remote_available or not local_bundle_present)
+        if local_bundle_present and not local_bundle_verified:
+            can_start_install = False
+
         extension_id = str(binding.get("extensionId", ""))
         install_state: dict[str, Any] = {
             "installed": False,
@@ -769,11 +825,37 @@ class DesktopBackend:
                 if target is not None
                 else None
             ),
-            "packageSource": {"path": "", "ready": package_available},
+            "packageSource": {
+                "path": local_bundle_path,
+                "ready": package_available,
+                "trustValid": trust_valid,
+                "localBundlePresent": local_bundle_present,
+                "localBundleVerified": local_bundle_verified,
+                "remoteAvailable": remote_available,
+                "canStartInstall": can_start_install,
+                "errorCode": package_error_code,
+                "userMessage": package_user_message,
+                "nextStep": package_next_step,
+            },
             "installState": install_state,
             "installReady": ready,
             "installReadiness": readiness,
         }
+
+    def _admission_required(self, binding: Mapping[str, Any]) -> bool:
+        """Whether a repair/uninstall must first prove business quiescence.
+
+        A bound extension with a live v2 session is always gated (fail-closed:
+        a refusal blocks the operation). A legacy (v1) or disconnected
+        extension cannot produce a proof at all, so demanding one would make
+        it impossible to repair or remove; those are the escape hatches.
+        Injected coordinators (tests, alternate wiring) stay fully gated.
+        """
+        if not binding:
+            return False
+        if not isinstance(self.coordinator, PollingBrowserCoordinator):
+            return True
+        return bool(self._sessions.snapshot(str(binding.get("extensionId", ""))))
 
     def _run_install(self, action: str, arguments: dict[str, object], progress: Progress) -> dict[str, Any]:
         if not self._install_lock.acquire(blocking=False):
@@ -826,13 +908,18 @@ class DesktopBackend:
                 profile=profile,
                 automator=self._build_automator(installation, profile),
                 jobs=self._jobs,
-                coordinator=self.coordinator if binding else None,
+                coordinator=self.coordinator if self._admission_required(binding) else None,
                 handshake=self._handshake_probe,
                 journal=self.db,
                 observer=lambda event: progress(event),
             )
+            auto_pin = arguments.get("pin", True) is not False
             report = flow.run(
-                source, install_root=self.root, expected_extension_id=expected, require_pin=False
+                source,
+                install_root=self.root,
+                expected_extension_id=expected,
+                require_pin=False,
+                auto_pin=auto_pin,
             )
             outcome = self._classify_report(report)
             if report.ok:
@@ -866,12 +953,17 @@ class DesktopBackend:
             for other in discover_profiles(installation.user_data_dir):
                 if other.directory_name != profile.directory_name and find_managed(other.path, extension_id):
                     raise ValueError("其他浏览器配置仍使用此扩展；请先在对应配置中移除扩展")
+            # Uninstall is the escape hatch for a legacy (protocol v1) or
+            # disconnected extension: with no live v2 session there is no
+            # business-quiescence proof to obtain, so demanding one would make
+            # the extension impossible to remove. A live session that refuses
+            # admission (writers active) still blocks the uninstall.
             flow = InstallFlow(
                 installation=installation,
                 profile=profile,
                 automator=self._build_automator(installation, profile),
                 jobs=self._jobs,
-                coordinator=self.coordinator if binding else None,
+                coordinator=self.coordinator if self._admission_required(binding) else None,
                 journal=self.db,
                 observer=lambda event: progress(event),
             )

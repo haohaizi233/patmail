@@ -52,6 +52,38 @@ test('unknown head states are never silence', async () => {
   assert.ok(audit.reasons.includes('wal_unknown:mail-exec:m:mystery'));
 });
 
+test('real desk checkpoints and submitted mail marks are not unfinished writes', async () => {
+  const payloads = {
+    'file-query': {pageIndex: 1, rows: []},
+    'limit-mail': [{procId: 'p', mailId: 'm', state: 'submitted'}],
+    'file-mail': [{fileId: 'f', mailId: 'm', state: 'submitted'}],
+    'limit-mail-intent': {p: {mailId: 'm', at: 1, state: 'submitted'}}
+  };
+  const audit = await auditGlobalQuiescence({
+    ...silentSources,
+    recoveryTransport: async ({slot}) => ({
+      payload: Object.hasOwn(payloads, slot) ? [{scope: 'local', payload: payloads[slot]}] : []
+    })
+  });
+  assert.equal(audit.silent, true);
+  assert.equal(audit.evidence.walHeads['file-query'][0].state, 'snapshot');
+  assert.equal(audit.evidence.walHeads['limit-mail-intent'][0].state, 'completed');
+});
+
+test('unconfirmed mail and fake snapshot write receipts stay blocked', async () => {
+  const audit = await auditGlobalQuiescence({
+    ...silentSources,
+    recoveryTransport: async ({slot}) => ({
+      payload: slot === 'limit-mail-intent'
+        ? [{scope: 'local', payload: {p: {state: 'unknown', mailId: '', at: 1}}}]
+        : slot === 'workflow-write' ? [{scope: 'write', payload: {state: 'snapshot'}}] : []
+    })
+  });
+  assert.equal(audit.silent, false);
+  assert.ok(audit.reasons.includes('wal_pending:limit-mail-intent:local'));
+  assert.ok(audit.reasons.some(r => r.startsWith('wal_unknown:workflow-write:write:')));
+});
+
 test('unwired or failing sources deny', async () => {
   const unwired = await auditGlobalQuiescence({});
   assert.equal(unwired.silent, false);

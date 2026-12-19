@@ -332,6 +332,37 @@ def test_uninstall_admission_stays_fail_closed(tmp_path, monkeypatch, fakes):
     assert backend.settings().get("binding"), "a refused uninstall never touches the binding"
 
 
+def test_uninstall_of_legacy_or_disconnected_extension_is_not_blocked(tmp_path, monkeypatch, fakes):
+    """No live v2 session means no quiescence proof exists: uninstall must still work."""
+    from patmail_desktop.infrastructure.native_sessions import PollingBrowserCoordinator
+
+    backend, automator = make_backend(tmp_path, monkeypatch, fakes)
+    source = make_source(tmp_path / "pkg")
+    assert (
+        backend.invoke("install_extension", {"source": str(source)}, lambda _e: None)["installStatus"]
+        == "COMPLETED"
+    )
+    backend.coordinator = PollingBrowserCoordinator(backend._sessions, backend._bound_id)
+    result = backend.invoke("uninstall_extension", {}, lambda _e: None)
+    assert result["installStatus"] == "COMPLETED"
+    assert "business_admission" not in [step["operation"] for step in result["steps"]]
+    assert "remove_extension" in automator.calls
+    assert not backend.settings().get("binding")
+
+
+def test_repair_of_legacy_or_disconnected_extension_is_not_blocked(tmp_path, monkeypatch, fakes):
+    from patmail_desktop.infrastructure.native_sessions import PollingBrowserCoordinator
+
+    backend, _ = make_backend(tmp_path, monkeypatch, fakes)
+    source = make_source(tmp_path / "pkg")
+    expected = extension_id_from_path(backend.root / "current")
+    backend.db.set_settings({"binding": {"path": str(backend.root / "current"), "extensionId": expected}})
+    backend.coordinator = PollingBrowserCoordinator(backend._sessions, backend._bound_id)
+    result = backend.invoke("repair_extension", {"source": str(source)}, lambda _e: None)
+    assert result["installStatus"] == "COMPLETED"
+    assert "business_admission" not in [step["operation"] for step in result["steps"]]
+
+
 # --------------------------------------------------------- single ops
 
 

@@ -1,7 +1,9 @@
 import QtQuick
 import "../theme" as T
+
 Rectangle {
     color: T.Theme.surface
-    radius: 10
+    radius: T.Theme.radiusLg
     border.color: T.Theme.border
+    border.width: 1
 }

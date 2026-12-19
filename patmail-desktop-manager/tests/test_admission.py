@@ -47,6 +47,14 @@ def test_complete_silent_proof_is_admitted():
     assert decision.evidence["extensionVersion"] == "2.0.0"
 
 
+def test_snapshot_is_only_admitted_for_known_checkpoint_slots():
+    payload = evidence()
+    payload["walHeads"]["file-query"] = [{"scope": "local", "state": "snapshot", "at": None}]
+    assert decision_of(payload).admitted
+    payload["walHeads"]["workflow-write"] = [{"scope": "write", "state": "snapshot", "at": None}]
+    assert not decision_of(payload).admitted
+
+
 def test_pending_write_anywhere_blocks_admission():
     payload = evidence()
     payload["walHeads"]["file-mail"] = [{"scope": "mail:9", "state": "pending", "at": 1.0}]

@@ -34,6 +34,32 @@ export const REQUIRED_WRITER_SLOTS = Object.freeze([
   'filing-export', 'file-query'
 ]);
 const RESOLVED_STATES = new Set(['completed', 'not-sent']);
+// These slots persist UI/query checkpoints, not external write receipts.
+// External writes are independently guarded by workflow-write and the job ledger.
+const SNAPSHOT_SLOTS = new Set(['workflow-desk', 'billing-desk', 'limit-query', 'file-desk', 'filing-export', 'file-query']);
+const MAIL_MARK_SLOTS = new Set(['limit-mail', 'file-mail', 'limit-mail-intent']);
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function headState(slot, head) {
+  if (typeof head?.scope !== 'string' || !head.scope) return '';
+  const payload = head.payload;
+  if (SNAPSHOT_SLOTS.has(slot) && record(payload) && !Object.hasOwn(payload, 'state')) return 'snapshot';
+  if (slot === 'workflow-exec' && head.scope === 'local|hague-workspace-v1' &&
+      record(payload) && payload.version === 1 && Array.isArray(payload.rows) &&
+      record(payload.batch) && payload.batch.active === 0 && !payload.activeBatch &&
+      (payload.current === null || payload.current?.status === 'saved')) return 'snapshot';
+  if (MAIL_MARK_SLOTS.has(slot)) {
+    const marks = slot === 'limit-mail-intent'
+      ? (record(payload) ? Object.values(payload) : null)
+      : (Array.isArray(payload) ? payload : null);
+    if (marks && marks.every(mark => record(mark) && typeof mark.mailId === 'string')) {
+      if (marks.every(mark => mark.state === 'submitted' && mark.mailId.length > 0)) return 'completed';
+      if (marks.some(mark => mark.state === 'created' || mark.state === 'unknown')) return 'pending';
+    }
+    return '';
+  }
+  return typeof payload?.state === 'string' && payload.state !== 'snapshot' ? payload.state : '';
+}
 
 let onStarted = false;
 let port;
@@ -118,12 +144,12 @@ export async function auditGlobalQuiescence(sources = auditSources) {
     }
     walHeads[slot] = heads.map((head) => ({
       scope: typeof head?.scope === 'string' ? head.scope : '',
-      state: typeof head?.payload?.state === 'string' ? head.payload.state : '',
+      state: headState(slot, head),
       at: typeof head?.payload?.at === 'number' ? head.payload.at : null
     }));
     for (const entry of walHeads[slot]) {
       if (entry.state === 'pending') reasons.push(`wal_pending:${slot}:${entry.scope}`);
-      else if (!RESOLVED_STATES.has(entry.state)) reasons.push(`wal_unknown:${slot}:${entry.scope}:${entry.state}`);
+      else if (!RESOLVED_STATES.has(entry.state) && entry.state !== 'snapshot') reasons.push(`wal_unknown:${slot}:${entry.scope}:${entry.state}`);
     }
   }
 

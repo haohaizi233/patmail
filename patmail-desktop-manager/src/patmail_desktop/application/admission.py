@@ -40,6 +40,7 @@ REQUIRED_WRITER_SLOTS: tuple[str, ...] = (
 )
 
 RESOLVED_STATES = frozenset({"completed", "not-sent"})
+SNAPSHOT_SLOTS = frozenset({"workflow-desk", "billing-desk", "limit-query", "file-desk", "filing-export", "file-query"})
 EVIDENCE_MAX_AGE_SECONDS = 30.0
 CLOCK_SKEW_SECONDS = 30.0
 
@@ -203,6 +204,10 @@ def _verify_evidence(
         for head in heads:
             if head.state == "pending":
                 reasons.append(f"未完成写入：{slot}:{head.scope}")
+            elif head.state == "snapshot" and (
+                slot in SNAPSHOT_SLOTS or (slot == "workflow-exec" and head.scope == "local|hague-workspace-v1")
+            ):
+                continue
             elif head.state not in RESOLVED_STATES:
                 reasons.append(f"无法确认的写入状态：{slot}:{head.scope}={head.state}")
     if evidence.downloads_in_progress:

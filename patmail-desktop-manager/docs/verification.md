@@ -378,3 +378,40 @@ Inno Setup 编译成功。桌面和 Native Host 的 PE 架构为 AMD64，安装�
 - 实际 dist 的本地开发签名 ZIP：75,467,256 bytes；SHA-256 `d6b67a366398af8f611a70b19d0467b262ca01a9cea772218154949a1613d10f`；签名、摘要、安全解压、manifest 版本核对 PASS。
 - Python：208 passed / 1 skipped / 1 failed（既有 Named Pipe WinError 5）。Ruff/Mypy PASS。PyInstaller 不可用，当前仍无实际 Setup.exe；通过 main 推送触发 Windows 构建 artifact，其结果需要远端 CI 验证。
 - 本地开发签名私钥及真实 dist、ZIP、运行日志和临时探针不提交公开仓库。正式 tag 构建要求组织密钥；开发构建的签名只用于验收。
+
+---
+
+## Phase 3F —— 前端全面重构与产品化体验升级（2026-12-20）
+
+只记录本轮实际执行的验证；历史证据与真实 Windows 浏览器实机验收分别标注。
+
+### 本轮已完成变更
+
+1. **统一生命周期状态架构**：
+   - `presentation/viewmodels/desktop.py` 新增统一可观察的 `LifecycleStore`（`vm.lifecycle`），区分 `unknown / checking / ok / warning / error / not_installed`。
+   - `PageState` 拆分持久状态（`values`）、瞬时操作结果（`lastResult`）与诊断信息（`diagnostics`），使用 `replace()` 避免 `{**old, **new}` 残余污染。
+   - 新增按 action 的 `generation / requestId` 防覆盖机制与准确 `_pending_actions` 计数。
+   - 操作完成（install / repair / uninstall / enable / pin / rollback / install_update / recover / bind）后统一去重排序刷新 `browser_env / extension_state / inspect_extension / status / history / list_logs`。
+   - 卸载成功后立即清除旧绑定、版本与连接状态并触发真实读回。
+   - 多 Profile 默认定位绑定或目标配置，执行安装/修复/卸载期间冻结 `frozenProfile` 与 `frozenExtensionId`。
+   - `bootstrap/backend.py` 拆分 `packageSource`（`trustValid / localBundlePresent / localBundleVerified / remoteAvailable / canStartInstall`），支持 `pin` 参数透传至 `InstallFlow`。
+2. **双模式信息架构**：
+   - 新增独立 `InstallationWizard.qml`（阶段：环境检测 → 安装确认 → 正在安装 → 安装结果），严格区分 `COMPLETED`、`COMPLETED_WITH_WARNINGS`、等待用户确认与失败。
+   - `Main.qml` 与 `AppShell.qml` 收敛为 4 个一级导航（概览、扩展管理、版本更新、设置），历史/服务/安全/日志归入可折叠的「高级诊断」分组；新增全局运行任务条与退出前关键任务确认。
+3. **页面与设计系统升级**：
+   - `Theme.qml` 以浅色模式为默认基准，完整适配深色与跟随系统；新增 `StatusIndicator`、`EnvironmentCheckRow`、`ConfirmDialog`、`ProductStatus`。
+   - 重构 `OverviewPage.qml`、`ExtensionsPage.qml`、`UpdatesPage.qml`、`SettingsPage.qml`，消除空白版本指标、未开始节点、重复卸载弹窗与内部枚举直出。
+   - 视觉截图验收中发现并修复 QML `onAccent` 触发信号名冲突导致浅色主按钮文字变黑的问题（改为 `accentText`），并移除时间线上的原始错误码枚举。
+4. **本地构建前置检查**：
+   - `start.py` 新增 `preflight_desktop_build()`，在调用构建脚本前检查 Python 版本、PySide6、PyInstaller、cryptography、Inno Setup 6、扩展 `dist` 与签名密钥配置。
+
+### 本轮实测结果
+
+| 检查项 | 结果 | 证据 |
+|---|---|---|
+| Phase 3F P0 状态行为测试（12 项） | PASS | `tests/test_phase3f_state.py`（10 个用例全通过） |
+| 桌面冒烟 + 后端安装 + 安装流回归 | PASS | `pytest` 68 passed（`test_desktop_smoke.py` / `test_phase3f_state.py` / `test_backend_install.py` / `test_install_flow.py`） |
+| 静态检查 | PASS | `ruff check`（本轮改动文件 0 问题） |
+| 双主题真实 QML 渲染截图 | PASS | `scripts/phase3d_theme_shots.py`（20 张 Windows DirectWrite PNG，含 `light/dark`、向导与管理中心） |
+| 真实 Chrome UI 自动化安装/固定/卸载/OTA | NOT RUN（沿用 Phase 3C/3D 历史证据） | 需在真实 Windows Chrome 环境复跑端到端脚本 |
+| 远端 GitHub Actions CI | NOT RUN（尚未推送本轮改动） | 待提交推送后确认 |
