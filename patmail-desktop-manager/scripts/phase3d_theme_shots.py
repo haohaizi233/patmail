@@ -20,6 +20,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -74,7 +75,7 @@ STATUS = {
     "pending": [],
     "settings": {"theme": "dark", "channel": "stable", "minimizeToTray": True},
 }
-BROWSER_ENV = {
+BROWSER_ENV: dict[str, Any] = {
     "browserEnv": {
         "found": True,
         "path": "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -199,7 +200,10 @@ def main() -> int:
                 return 1
             raw_window = engine.rootObjects()[0]
             # rootObjects() downcasts to QWindow; re-wrap to reach grabWindow.
-            window = shiboken6.wrapInstance(int(shiboken6.getCppPointer(raw_window)[0]), QQuickWindow)
+            window = cast(
+                QQuickWindow,
+                shiboken6.wrapInstance(int(shiboken6.getCppPointer(raw_window)[0]), QQuickWindow),
+            )
             window.setProperty("fixtureLabel", "3D 验收")
             window.setProperty("previewTheme", theme)
             window.show()

@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any, TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -52,7 +53,13 @@ FIXTURE_MANIFEST = {
 HOST_KEY = r"Software\Google\Chrome\NativeMessagingHosts\com.patmail.desktop_manager"
 
 
-def host_registration() -> dict[str, object]:
+class HostRegistration(TypedDict, total=False):
+    present: bool
+    manifestPath: str
+    allowedOrigins: list[str]
+
+
+def host_registration() -> HostRegistration:
     """Snapshot the user-level Native Messaging registration (ownership included)."""
     import winreg
 
@@ -66,7 +73,10 @@ def host_registration() -> dict[str, object]:
     if manifest is not None and manifest.is_file():
         try:
             raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
-            origins = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            entries = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            origins = (
+                [entry for entry in entries if isinstance(entry, str)] if isinstance(entries, list) else []
+            )
         except (OSError, ValueError):
             origins = []
     return {
@@ -87,7 +97,7 @@ def main() -> int:
     args = parser.parse_args()
 
     installations = [item for item in discover_installations() if item.channel == "stable"]
-    evidence: dict[str, object] = {"probe": "phase3b-install-flow", "fixture": FIXTURE_MANIFEST}
+    evidence: dict[str, Any] = {"probe": "phase3b-install-flow", "fixture": FIXTURE_MANIFEST}
     if not installations:
         evidence["error"] = "no stable Chrome installation found"
         print(json.dumps(evidence, ensure_ascii=False, indent=2))
@@ -156,7 +166,7 @@ def main() -> int:
                 sorted(entry.name for entry in install_root.iterdir()) if install_root.exists() else []
             )
             evidence["hostRegistration:afterUninstall"] = host_registration()
-            if evidence["hostRegistration:afterUninstall"].get("present"):  # type: ignore[union-attr]
+            if evidence["hostRegistration:afterUninstall"].get("present"):
                 # Best-effort acceptance hygiene — not product behavior: the
                 # flow keeps a registration whose UI removal went unproven,
                 # so the probe retires its own fixture registration itself.

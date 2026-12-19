@@ -48,6 +48,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -712,7 +713,12 @@ def phase_t17(evidence, backend, tmp_path, target, private_key, automator, exten
 
 
 # ------------------------------------------------------- service stop/restart
-_current_service: dict[str, object] = {}
+class CurrentService(TypedDict, total=False):
+    service: PipeService | None
+    traffic: Traffic
+
+
+_current_service: CurrentService = {}
 
 
 def stop_current_service(backend) -> None:
@@ -739,7 +745,7 @@ def traffic_acks(backend) -> list[dict]:
     return list(_current_service["traffic"].acks)
 
 
-def backend_traffic(backend) -> dict[str, object]:
+def backend_traffic(backend) -> dict[str, list[dict]]:
     traffic: Traffic = _current_service["traffic"]
     return {"heartbeats": list(traffic.heartbeats)}
 

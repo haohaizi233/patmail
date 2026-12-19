@@ -34,6 +34,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any, TypedDict
 from zipfile import ZipFile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -44,7 +45,7 @@ from patmail_desktop.bootstrap import backend as backend_module  # noqa: E402
 from patmail_desktop.bootstrap.backend import DesktopBackend  # noqa: E402
 from patmail_desktop.infrastructure.browser_automation.chrome import ChromeUiAutomator  # noqa: E402
 from patmail_desktop.infrastructure.browser_automation.uia_backend import UiaBackend  # noqa: E402
-from patmail_desktop.infrastructure.chrome_env import discover_installations  # noqa: E402
+from patmail_desktop.infrastructure.chrome_env import ChromeInstallation, discover_installations  # noqa: E402
 from patmail_desktop.infrastructure.chrome_profiles import ChromeProfile  # noqa: E402
 from patmail_desktop.infrastructure.extension_identity import extension_id_from_path  # noqa: E402
 from patmail_desktop.infrastructure.extension_state import installed_extensions  # noqa: E402
@@ -66,8 +67,23 @@ class AdmitAll:
     def prepare(self, transaction_id: str) -> None:
         return
 
+    def reload(self, transaction_id: str) -> None:
+        raise RuntimeError("Install-only fixture cannot reload an OTA transaction")
 
-def host_registration() -> dict[str, object]:
+    def healthy(self, version: str) -> bool:
+        return False
+
+    def restore(self, transaction_id: str) -> None:
+        raise RuntimeError("Install-only fixture cannot restore an OTA transaction")
+
+
+class HostRegistration(TypedDict, total=False):
+    present: bool
+    manifestPath: str
+    allowedOrigins: list[str]
+
+
+def host_registration() -> HostRegistration:
     """Snapshot the user-level Native Messaging registration (ownership included)."""
     import winreg
 
@@ -81,7 +97,10 @@ def host_registration() -> dict[str, object]:
     if manifest is not None and manifest.is_file():
         try:
             raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
-            origins = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            entries = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            origins = (
+                [entry for entry in entries if isinstance(entry, str)] if isinstance(entries, list) else []
+            )
         except (OSError, ValueError):
             origins = []
     return {"present": True, "manifestPath": str(manifest), "allowedOrigins": origins}
@@ -98,14 +117,15 @@ def main() -> int:
     args = parser.parse_args()
 
     installations = [item for item in discover_installations() if item.channel == "stable"]
-    evidence: dict[str, object] = {"probe": "phase3d-install-roundtrip", "fixture": FIXTURE_MANIFEST}
+    evidence: dict[str, Any] = {"probe": "phase3d-install-roundtrip", "fixture": FIXTURE_MANIFEST}
     if not installations:
         evidence["error"] = "no stable Chrome installation found"
         print(json.dumps(evidence, ensure_ascii=False, indent=2))
         return 1
     installation = installations[0]
     evidence["installation"] = installation.describe()
-    evidence["hostRegistration:before"] = host_registration()
+    before = host_registration()
+    evidence["hostRegistration:before"] = before
 
     with tempfile.TemporaryDirectory(prefix="patmail-phase3d-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
@@ -125,8 +145,9 @@ def main() -> int:
         (source / "background.js").write_text("// service worker", encoding="utf-8")
 
         events: list[dict[str, object]] = []
+        uia_backend = UiaBackend()
         automator = ChromeUiAutomator(
-            installation, profile, UiaBackend(), timeout=args.timeout, poll_interval=0.25
+            installation, profile, uia_backend, timeout=args.timeout, poll_interval=0.25
         )
         manager = DesktopBackend(
             data_dir=tmp_path / "manager-data",
@@ -168,16 +189,24 @@ def main() -> int:
         payload = canonical_manifest(model)
         (bundle / "update-manifest.json").write_bytes(payload)
         (bundle / "update-manifest.sig").write_bytes(key.sign(payload))
-        manager._environment = lambda profile_name="": (installation, profile)  # type: ignore[method-assign]
-        backend_module.discover_browser = lambda: installation  # type: ignore[assignment]
-        backend_module.discover_profiles = lambda _dir: [profile]  # type: ignore[assignment]
+
+        def fixture_environment(profile_name: str = "") -> tuple[ChromeInstallation, ChromeProfile]:
+            return installation, profile
+
+        def fixture_discover_browser(**_kwargs: object) -> ChromeInstallation:
+            return installation
+
+        def fixture_discover_profiles(user_data_dir: Path) -> list[ChromeProfile]:
+            return [profile]
+
+        manager._environment = fixture_environment  # type: ignore[method-assign]
+        backend_module.discover_browser = fixture_discover_browser
+        backend_module.discover_profiles = fixture_discover_profiles
 
         expected_id = extension_id_from_path(manager.root / "current")
         evidence["expectedExtensionId"] = expected_id
-        before = evidence["hostRegistration:before"]
-        if before.get("present") and not any(  # type: ignore[union-attr]
-            expected_id in str(origin)
-            for origin in before.get("allowedOrigins", [])  # type: ignore[union-attr]
+        if before.get("present") and not any(
+            expected_id in str(origin) for origin in before.get("allowedOrigins", [])
         ):
             evidence["error"] = (
                 "a Native Messaging host registration for another extension exists; refusing to overwrite it"
@@ -187,10 +216,13 @@ def main() -> int:
 
         try:
             env_before = manager.invoke("browser_env", {})
+            browser_env = env_before["browserEnv"]
+            if not isinstance(browser_env, dict):
+                raise ValueError("Invalid browser environment response")
             evidence["browserEnv:before"] = {
-                "found": env_before["browserEnv"]["found"],
-                "version": env_before["browserEnv"]["version"],
-                "policyAllowed": env_before["browserEnv"]["policyAllowed"],
+                "found": browser_env["found"],
+                "version": browser_env["version"],
+                "policyAllowed": browser_env["policyAllowed"],
                 "targetProfile": env_before["targetProfile"],
                 "packageSource": env_before["packageSource"],
                 "installState": env_before["installState"],
@@ -228,15 +260,13 @@ def main() -> int:
                 sorted(entry.name for entry in manager.root.iterdir()) if manager.root.exists() else []
             )
             evidence["hostRegistration:afterUninstall"] = host_registration()
-            if evidence["hostRegistration:afterUninstall"].get("present"):  # type: ignore[union-attr]
+            if evidence["hostRegistration:afterUninstall"].get("present"):
                 # Best-effort acceptance hygiene — not product behavior: the
                 # flow keeps a registration whose UI removal went unproven,
                 # so the probe retires its own fixture registration itself.
                 from patmail_desktop.application.install_flow import load_native_unregistrar
 
-                extension_id = str(
-                    (evidence.get("install") or {}).get("extensionId", "")  # type: ignore[union-attr]
-                )
+                extension_id = str((evidence.get("install") or {}).get("extensionId", ""))
                 forced: dict[str, object] = {}
                 try:
                     load_native_unregistrar()(extension_id)
@@ -251,22 +281,22 @@ def main() -> int:
             from patmail_desktop.application.install_flow import native_host_dir
 
             evidence["nativeHostDir"] = str(native_host_dir())
-            automator.backend.terminate_launches()
+            uia_backend.terminate_launches()
             time.sleep(1.0)
 
     checks = {
         "installReportedHandshakeGap": (evidence.get("install") or {}).get("installStatus")
-        == "COMPLETED_WITH_WARNINGS",  # type: ignore[union-attr]
+        == "COMPLETED_WITH_WARNINGS",
         "progressStreamed": bool(evidence.get("progressEvents")),
-        "stateReadBack": (evidence.get("extensionStateAfterInstall") or {}).get("installed") is True,  # type: ignore[union-attr]
+        "stateReadBack": (evidence.get("extensionStateAfterInstall") or {}).get("installed") is True,
         "bindingAdopted": bool(evidence.get("bindingAfterInstall")),
-        "uninstallCompleted": (evidence.get("uninstall") or {}).get("installStatus") == "COMPLETED",  # type: ignore[union-attr]
+        "uninstallCompleted": (evidence.get("uninstall") or {}).get("installStatus") == "COMPLETED",
         "bindingCleared": not evidence.get("bindingAfterUninstall"),
         "profileClean": not evidence.get("profileExtensionsAfterUninstall"),
         "installRootClean": not evidence.get("installRootAfterUninstall"),
         "hostRegistrationClean": not (
-            evidence.get("hostRegistration:final") or evidence.get("hostRegistration:afterUninstall")
-        ).get("present"),  # type: ignore[union-attr]
+            evidence.get("hostRegistration:final") or evidence.get("hostRegistration:afterUninstall") or {}
+        ).get("present"),
     }
     evidence["checks"] = checks
     evidence["result"] = "PASS" if all(checks.values()) else "FAIL"

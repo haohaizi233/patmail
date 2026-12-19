@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -57,7 +58,13 @@ FIXTURE_MANIFEST = {
 HOST_KEY = r"Software\Google\Chrome\NativeMessagingHosts\com.patmail.desktop_manager"
 
 
-def host_registration() -> dict[str, object]:
+class HostRegistration(TypedDict, total=False):
+    present: bool
+    manifestPath: str
+    allowedOrigins: list[str]
+
+
+def host_registration() -> HostRegistration:
     """Snapshot the user-level Native Messaging registration (ownership included)."""
     import winreg
 
@@ -71,7 +78,10 @@ def host_registration() -> dict[str, object]:
     if manifest is not None and manifest.is_file():
         try:
             raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
-            origins = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            entries = raw.get("allowed_origins", []) if isinstance(raw, dict) else []
+            origins = (
+                [entry for entry in entries if isinstance(entry, str)] if isinstance(entries, list) else []
+            )
         except (OSError, ValueError):
             origins = []
     return {"present": True, "manifestPath": str(manifest), "allowedOrigins": origins}
