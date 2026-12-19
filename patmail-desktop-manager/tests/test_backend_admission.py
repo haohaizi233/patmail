@@ -11,10 +11,29 @@ from threading import Thread
 from time import monotonic, sleep
 
 from patmail_desktop.application.admission import REQUIRED_WRITER_SLOTS
+from patmail_desktop.application.install_flow import InstallReport
 from patmail_desktop.bootstrap.backend import DesktopBackend
+from patmail_desktop.domain.errors import ErrorCode
 from patmail_desktop.domain.models import UpdateState
+from patmail_desktop.infrastructure.browser_automation.capabilities import OperationResult
 
 EXTENSION = "a" * 32
+
+
+def test_admission_failure_explains_old_bridge_without_exposing_scope():
+    report = InstallReport(
+        steps=[
+            OperationResult.failure(
+                "business_admission",
+                ErrorCode.BUSINESS_ADMISSION_UNAVAILABLE,
+                diagnostics="wal_unknown:file-query:private-scope:; audit_unavailable:automation_jobs",
+            )
+        ]
+    )
+    result = DesktopBackend._classify_report(report)
+    assert "自动化任务审核" in result["userMessage"]
+    assert "修复版扩展" in result["nextStep"]
+    assert "private-scope" not in result["userMessage"]
 
 
 def live_evidence(**overrides):
@@ -125,6 +144,16 @@ def test_desktop_side_writers_block_admission_too(tmp_path):
         outcome = run_command(backend, nonce, live_evidence())
     assert outcome["status"] == "rejected"
     assert "自动化作业" in outcome["detail"]
+
+
+def test_real_native_admission_excludes_only_the_requesting_job(tmp_path):
+    backend, nonce = bound_backend(tmp_path)
+    with backend._jobs.running("uninstall-transaction"):
+        result = run_command(backend, nonce, live_evidence(), transaction_id="uninstall-transaction")
+        assert result["status"] == "accepted"
+        with backend._jobs.running("other-transaction"):
+            result = run_command(backend, nonce, live_evidence(), transaction_id="uninstall-transaction")
+            assert result["status"] == "rejected"
 
 
 def pend_row(backend, key="row-1"):

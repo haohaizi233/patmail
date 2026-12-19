@@ -262,8 +262,8 @@ def test_pin_is_skipped_when_already_pinned_and_flagged_when_unconfirmed():
         elements_by_window={
             WINDOW: [
                 ElementInfo("menu", "扩展程序", "Button", depth=1),
-                ElementInfo("entry", "PatMail", "ListItem", depth=3),
-                ElementInfo("pin", "固定", "Button", depth=3),
+                ElementInfo("entry", "PatMail", "ListItem", depth=3, parent_key="menu-row"),
+                ElementInfo("pin", "固定", "Button", depth=3, parent_key="menu-row"),
             ]
         }
     )
@@ -323,7 +323,7 @@ def test_enable_extension_requires_readback_confirmation():
 
 def test_results_carry_structured_diagnostics():
     backend = FakeBackend(elements_by_window={WINDOW: []})
-    tool = automator(backend, lambda *_: None, timeout=0.005)
+    tool = automator(backend, lambda *_: snapshot(pinned=False), timeout=0.005)
     tool.open_extensions_page()
     described = tool.pin_extension("a" * 32).describe()
     assert described["operation"] == "pin_extension"
@@ -791,7 +791,7 @@ def card_tree(extra=()) -> list[ElementInfo]:
         ),
         ElementInfo(
             "58:Text:id",
-            "ID：fjebabccpolmbnnnjicpofgeegfbmcbi",
+            "ID：aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Text",
             depth=9,
             parent_key=CARD_PARENT,
@@ -889,7 +889,7 @@ def test_remove_matches_the_card_by_extension_id_when_the_name_is_unfamiliar():
     backend = FakeBackend(elements_by_window={WINDOW: card_tree()})
     tool = automator(backend, lambda *_: snapshot(name="Renamed Later"), timeout=0.02)
     tool.open_extensions_page()
-    result = tool.remove_extension("fjebabccpolmbnnnjicpofgeegfbmcbi")
+    result = tool.remove_extension("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert backend.actions and backend.actions[0][2] == ALPHA_REMOVE, (
         "the card carrying this extension id is the only valid target"
     )
@@ -1006,7 +1006,7 @@ def enable_tree(extra=()) -> list[ElementInfo]:
         ),
         ElementInfo(
             "58:Text:id",
-            "ID：fjebabccpolmbnnnjicpofgeegfbmcbi",
+            "ID：aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Text",
             depth=9,
             parent_key=CARD_PARENT,
@@ -1100,3 +1100,151 @@ def test_enable_refuses_when_two_cards_could_be_ours():
     assert result.error is ErrorCode.EXTENSION_ENABLE_FAILED
     assert "cardCandidates" in result.evidence
     assert backend.actions == [], "an unproven card is never toggled"
+
+
+def test_nested_breadth_first_card_uses_the_actual_parent_not_global_order():
+    tree = [
+        ElementInfo("doc", "Extensions", "Document"),
+        ElementInfo("other-card", "", "Group", parent_key="doc"),
+        ElementInfo("our-card", "", "Group", parent_key="doc"),
+        ElementInfo("other-name", "Other", "Text", "name", parent_key="other-card"),
+        ElementInfo("our-heading", "PatMail", "Heading", "extensionName", parent_key="our-card"),
+        ElementInfo("other-controls", "", "Group", parent_key="other-card"),
+        ElementInfo("our-controls", "", "Group", parent_key="our-card"),
+        ElementInfo("other-remove", "Remove", "Button", "removeButton", parent_key="other-controls"),
+        ElementInfo("our-remove", "Remove", "Button", "removeButton", parent_key="our-controls"),
+    ]
+    backend = FakeBackend(elements_by_window={WINDOW: tree})
+    tool = automator(backend, lambda *_: snapshot(), timeout=0.02)
+    tool.open_extensions_page()
+    tool.remove_extension("a" * 32)
+    assert ("invoke", WINDOW, "our-remove", None) in backend.actions
+    assert not any(action[2] == "other-remove" for action in backend.actions)
+
+
+def test_details_url_fallback_proves_identity_before_remove():
+    extension_id = "a" * 32
+    url = f"chrome://extensions/?id={extension_id}"
+    backend = FakeBackend(
+        elements_by_window={
+            WINDOW: [ElementInfo("omni", "Address bar", "Edit", value="chrome://extensions/")]
+        }
+    )
+
+    def submit(window_id, _key):
+        backend.elements_by_window[window_id] = [
+            ElementInfo("omni", "Address bar", "Edit", value=url),
+            ElementInfo("heading", "PatMail", "Heading"),
+            ElementInfo("detail-remove", "Remove extension", "Button"),
+        ]
+
+    backend.submit = submit
+    tool = automator(
+        backend,
+        lambda *_: None if any(a[2] == "detail-remove" for a in backend.actions) else snapshot(),
+        timeout=0.03,
+    )
+    tool.open_extensions_page()
+    result = tool.remove_extension(extension_id)
+    assert result.ok
+    assert ("set_value", WINDOW, "omni", url) in backend.actions
+    assert ("invoke", WINDOW, "detail-remove", None) in backend.actions
+
+
+def test_details_fallback_never_clicks_if_url_does_not_match():
+    backend = FakeBackend(
+        elements_by_window={
+            WINDOW: [ElementInfo("omni", "Address bar", "Edit", value="chrome://extensions/?id=" + "b" * 32)]
+        }
+    )
+    tool = automator(backend, lambda *_: snapshot(), timeout=0.01)
+    tool.open_extensions_page()
+    result = tool.remove_extension("a" * 32)
+    assert not result.ok
+    assert all(action[0] not in ("invoke", "activate") for action in backend.actions)
+
+
+def test_inline_remove_dialog_and_similarly_named_foreign_dialog():
+    backend = FakeBackend(elements_by_window={WINDOW: card_tree()})
+    original = backend.invoke
+
+    def invoke(window_id, key):
+        original(window_id, key)
+        if key == ALPHA_REMOVE:
+            backend.elements_by_window[window_id] += [
+                ElementInfo("modal", 'Remove "PatMail Probe Alpha"?', "Dialog"),
+                ElementInfo("modal-confirm", "Remove", "Button", parent_key="modal"),
+                ElementInfo("modal-cancel", "Cancel", "Button", parent_key="modal"),
+            ]
+
+    backend.invoke = invoke
+    tool = automator(
+        backend,
+        lambda *_: (
+            None
+            if any(a[2] == "modal-confirm" for a in backend.actions)
+            else snapshot(name="PatMail Probe Alpha")
+        ),
+        timeout=0.03,
+    )
+    tool.open_extensions_page()
+    result = tool.remove_extension("a" * 32)
+    assert result.ok
+    assert ("activate", WINDOW, "modal-confirm", None) in backend.actions
+
+
+def test_pin_targets_only_the_named_row():
+    backend = FakeBackend(
+        elements_by_window={
+            WINDOW: [
+                ElementInfo("toolbar", "Extensions", "Button"),
+                ElementInfo("other-row", "", "Group"),
+                ElementInfo("our-row", "", "Group"),
+                ElementInfo("other", "Other", "Text", parent_key="other-row"),
+                ElementInfo("ours", "PatMail", "Text", parent_key="our-row"),
+                ElementInfo("other-pin", "Pin", "Button", parent_key="other-row"),
+                ElementInfo("our-pin", "Pin", "Button", parent_key="our-row"),
+            ]
+        }
+    )
+    tool = automator(backend, lambda *_: snapshot(pinned=False), timeout=0.01)
+    tool.open_extensions_page()
+    tool.pin_extension("a" * 32)
+    assert ("invoke", WINDOW, "our-pin", None) in backend.actions
+    assert all(a[2] != "other-pin" for a in backend.actions)
+
+
+def test_dedicated_details_failure_returns_to_list_with_fresh_budget():
+    extension_id = "a" * 32
+    url = f"chrome://extensions/?id={extension_id}"
+    backend = FakeBackend(
+        elements_by_window={
+            WINDOW: [
+                ElementInfo("omni", "Address bar", "Edit", value=url),
+                ElementInfo("heading", "PatMail Probe Alpha", "Heading"),
+            ]
+        }
+    )
+
+    def submit(window_id, _key):
+        address = backend.actions[-1][3]
+        assert address == "chrome://extensions/"
+        backend.elements_by_window[window_id] = [
+            ElementInfo("omni", "Address bar", "Edit", value=address),
+            *card_tree(),
+        ]
+
+    backend.submit = submit
+    tool = automator(
+        backend,
+        lambda *_: (
+            None
+            if any(a[2] == ALPHA_REMOVE for a in backend.actions)
+            else snapshot(name="PatMail Probe Alpha")
+        ),
+        timeout=0.02,
+    )
+    assert tool.launch_browser(url).ok
+    assert tool.remove_extension(extension_id).ok
+    assert ("set_value", WINDOW, "omni", "chrome://extensions/") in backend.actions
+    assert ("invoke", WINDOW, ALPHA_REMOVE, None) in backend.actions

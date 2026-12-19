@@ -47,17 +47,25 @@ class UiaBackend:
         access remains UIA-only.
         """
         import ctypes
+        from ctypes import wintypes
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        wnd_enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
         buffer = ctypes.create_unicode_buffer(512)
         result: list[tuple[int, str, int]] = []
 
         def callback(handle: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(handle):
+                return True
             user32.GetWindowTextW(handle, buffer, 512)
             title = buffer.value
             if title:
-                identifier = ctypes.c_ulong()
+                identifier = wintypes.DWORD()
                 user32.GetWindowThreadProcessId(handle, ctypes.byref(identifier))
                 result.append((int(handle), title, int(identifier.value)))
             return True
@@ -110,6 +118,8 @@ class UiaBackend:
 
     def invoke(self, window_id: int, key: str) -> None:
         node = self._node(window_id, key)
+        if not node.is_visible() or not node.is_enabled():
+            raise RuntimeError("UIA control is no longer visible and enabled")
         try:
             node.iface_invoke.Invoke()
         except Exception:
@@ -126,6 +136,8 @@ class UiaBackend:
         succeeded, so a control that cannot be focused is never typed at.
         """
         node = self._node(window_id, key)
+        if not node.is_visible() or not node.is_enabled():
+            raise RuntimeError("UIA control is no longer visible and enabled")
         node.set_focus()
         time.sleep(0.2)
         node.type_keys("{SPACE}", set_foreground=False)
@@ -181,14 +193,18 @@ class UiaBackend:
 
 def _process_running(pid: int) -> bool:
     import ctypes
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return False
     try:
-        code = ctypes.c_ulong()
+        code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
             return False
         return code.value == 259  # STILL_ACTIVE
@@ -198,18 +214,34 @@ def _process_running(pid: int) -> bool:
 
 def _process_info(pid: int) -> dict[str, str]:
     import ctypes
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
     kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
     ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
 
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return {}
     try:
         info: dict[str, str] = {}
-        size = ctypes.c_ulong(32768)
+        size = wintypes.DWORD(32768)
         buffer = ctypes.create_unicode_buffer(size.value)
         if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
             info["exe"] = buffer.value

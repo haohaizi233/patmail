@@ -122,21 +122,26 @@ class ActiveJobRegistry:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._count = 0
+        self._running: dict[str, int] = {}
 
     @contextmanager
-    def running(self) -> Iterator[None]:
+    def running(self, transaction_id: str = "") -> Iterator[None]:
+        transaction_id = transaction_id or uuid4().hex
         with self._lock:
-            self._count += 1
+            self._running[transaction_id] = self._running.get(transaction_id, 0) + 1
         try:
             yield
         finally:
             with self._lock:
-                self._count -= 1
+                remaining = self._running[transaction_id] - 1
+                if remaining:
+                    self._running[transaction_id] = remaining
+                else:
+                    del self._running[transaction_id]
 
-    def active_count(self) -> int:
+    def active_count(self, exclude_transaction: str = "") -> int:
         with self._lock:
-            return self._count
+            return sum(count for key, count in self._running.items() if key != exclude_transaction)
 
 
 @dataclass(frozen=True)
@@ -357,8 +362,8 @@ class InstallFlow:
         require_pin: bool = False,
         auto_pin: bool = True,
     ) -> InstallReport:
-        report = InstallReport()
-        with self.jobs.running():
+        report = InstallReport(transaction_id=uuid4().hex)
+        with self.jobs.running(report.transaction_id):
             root = Path(install_root) if install_root is not None else default_install_root()
             self._row = self._begin_row(root, Path(source), report)
             try:
@@ -383,7 +388,7 @@ class InstallFlow:
             closed = {key: value for key, value in stale.items() if key != "state"}
             self._journal.save(closed, UpdateState.FAILED, "被新的安装/修复运行接管；该运行重新核实机器状态")
         row = {
-            "id": uuid4().hex,
+            "id": report.transaction_id,
             "kind": "install",
             "target": str(install_root / "current"),
             "source": str(source),
@@ -427,6 +432,7 @@ class InstallFlow:
         *,
         install_root: Path | None = None,
         unregistrar: NativeUnregistrar | None = None,
+        remove_managed_package: bool = True,
     ) -> InstallReport:
         """Remove the extension and retire its host registration and package.
 
@@ -436,9 +442,11 @@ class InstallFlow:
         touched.
         """
         root = Path(install_root) if install_root is not None else default_install_root()
-        report = InstallReport(extension_id=extension_id, install_path=str(root / "current"))
-        with self.jobs.running():
-            self._uninstall(report, extension_id, root, unregistrar)
+        report = InstallReport(
+            extension_id=extension_id, install_path=str(root / "current"), transaction_id=uuid4().hex
+        )
+        with self.jobs.running(report.transaction_id):
+            self._uninstall(report, extension_id, root, unregistrar, remove_managed_package)
         return report
 
     def _uninstall(
@@ -447,14 +455,25 @@ class InstallFlow:
         extension_id: str,
         install_root: Path,
         unregistrar: NativeUnregistrar | None,
+        remove_managed_package: bool,
     ) -> None:
         if not self._admit(report):
             return
-        opened = self._record(report, self.automator.launch_browser)
-        if not opened.ok:
-            self._abort(report)
-            return
-        removed = self._record(report, lambda: self.automator.remove_extension(extension_id))
+        # Manual removal or interrupted cleanup must remain recoverable even
+        # when Chrome UIA can no longer open a window.
+        absence = getattr(self.automator, "confirm_absence", None)
+        removed = absence(extension_id) if callable(absence) else None
+        if removed is None:
+            opened = self._record(
+                report,
+                lambda: self.automator.launch_browser(f"chrome://extensions/?id={extension_id}"),
+            )
+            if not opened.ok:
+                self._abort(report)
+                return
+            removed = self._record(report, lambda: self.automator.remove_extension(extension_id))
+        else:
+            self._append_step(report, removed)
         if not removed.ok:
             self._abort(report)
             return
@@ -462,10 +481,11 @@ class InstallFlow:
         if not host.ok:
             self._abort(report)
             return
-        package = self._record(report, lambda: self._remove_package(install_root))
-        if not package.ok:
-            self._abort(report)
-            return
+        if remove_managed_package:
+            package = self._record(report, lambda: self._remove_package(install_root))
+            if not package.ok:
+                self._abort(report)
+                return
         report.status = UpdateState.COMPLETED
 
     def _record(self, report: InstallReport, call: Callable[[], OperationResult]) -> OperationResult:
@@ -518,7 +538,7 @@ class InstallFlow:
             return True
         # The run's own journal row is the requester — it must never count as
         # unfinished desktop work in the admission probe.
-        transaction = self._row["id"] if self._row else ""
+        transaction = report.transaction_id
 
         def admit() -> OperationResult:
             try:
@@ -711,11 +731,17 @@ class InstallFlow:
         started = time.monotonic()
         target = install_root / "current"
         try:
+            target = check_target(install_root, target)
+            if target.exists() and not target.is_dir():
+                raise ValueError("managed extension path is not a directory")
             if target.is_dir():
+                for entry in target.rglob("*"):
+                    assert_regular_path(entry)
                 retired = target.with_name(f".retired-{time.time_ns()}")
+                check_target(install_root, retired)
                 target.rename(retired)
-                shutil.rmtree(retired, ignore_errors=True)
-        except OSError as error:
+                shutil.rmtree(retired)
+        except (OSError, ValueError) as error:
             return OperationResult.failure(
                 "remove_package",
                 ErrorCode.INSTALL_STATE_INCONSISTENT,

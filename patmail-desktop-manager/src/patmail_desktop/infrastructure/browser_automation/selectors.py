@@ -52,9 +52,9 @@ LOAD_UNPACKED = ControlSpec(
 )
 REMOVE_BUTTON = ControlSpec(
     "remove",
-    ("移除", "Remove"),
+    ("移除", "删除", "Remove"),
     ("Button",),
-    automation_ids=("removeButton",),
+    automation_ids=("removeButton", "remove-extension"),
 )
 ENABLE_TOGGLE = ControlSpec(
     "enable_toggle",
@@ -118,8 +118,8 @@ CANCEL_BUTTON = ControlSpec(
 EXTENSION_NAME_TEXT = ControlSpec(
     "extension_name_text",
     (),
-    ("Text",),
-    automation_ids=("name",),
+    ("Text", "Heading"),
+    automation_ids=("name", "extensionName", "extension-name"),
 )
 
 

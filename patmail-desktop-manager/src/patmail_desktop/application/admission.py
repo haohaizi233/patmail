@@ -258,7 +258,7 @@ class DesktopQuiescence:
         *,
         pending_transactions: Callable[[str], int],
         active_downloads: Callable[[], int],
-        active_jobs: Callable[[], int],
+        active_jobs: Callable[[str], int],
     ) -> None:
         self._pending_transactions = pending_transactions
         self._active_downloads = active_downloads
@@ -270,7 +270,7 @@ class DesktopQuiescence:
         try:
             transactions = self._pending_transactions(active_transaction)
             downloads = self._active_downloads()
-            jobs = self._active_jobs()
+            jobs = self._active_jobs(active_transaction)
         except Exception as error:  # unknown state is never silence
             return _deny([f"桌面侧静默探测失败：{error}"])
         evidence = {

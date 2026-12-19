@@ -1,6 +1,12 @@
 import json
 
-from patmail_desktop.infrastructure.extension_state import find_managed, installed_extensions
+import pytest
+
+from patmail_desktop.infrastructure.extension_state import (
+    ProfileStateUnavailable,
+    find_managed,
+    installed_extensions,
+)
 
 SETTINGS = {
     "extensions": {
@@ -51,6 +57,18 @@ def test_missing_or_corrupt_profile_files_yield_nothing(tmp_path):
     (tmp_path / "Secure Preferences").write_text("{not json", encoding="utf-8")
     assert installed_extensions(tmp_path) == {}
     assert find_managed(tmp_path, "a" * 32) is None
+
+
+def test_strict_profile_read_does_not_confuse_corruption_with_absence(tmp_path):
+    (tmp_path / "Preferences").write_text(json.dumps(SETTINGS), encoding="utf-8")
+    (tmp_path / "Secure Preferences").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ProfileStateUnavailable):
+        find_managed(tmp_path, "a" * 32, strict=True)
+
+
+def test_strict_profile_read_can_prove_absence_from_readable_preferences(tmp_path):
+    (tmp_path / "Preferences").write_text(json.dumps(SETTINGS), encoding="utf-8")
+    assert find_managed(tmp_path, "c" * 32, strict=True) is None
 
 
 def test_chrome156_style_records_without_manifest_or_state(tmp_path):

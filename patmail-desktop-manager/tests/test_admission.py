@@ -12,6 +12,7 @@ from patmail_desktop.application.admission import (
     NativeAckVerifier,
     verify_extension_proof,
 )
+from patmail_desktop.application.install_flow import ActiveJobRegistry
 from patmail_desktop.infrastructure.native_sessions import NativeSessions, PollingBrowserCoordinator
 
 NOW = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
@@ -53,6 +54,21 @@ def test_snapshot_is_only_admitted_for_known_checkpoint_slots():
     assert decision_of(payload).admitted
     payload["walHeads"]["workflow-write"] = [{"scope": "write", "state": "snapshot", "at": None}]
     assert not decision_of(payload).admitted
+
+
+def test_desktop_does_not_count_the_requesting_install_or_uninstall_as_another_job():
+    jobs = ActiveJobRegistry()
+    silence = DesktopQuiescence(
+        pending_transactions=lambda _active: 0,
+        active_downloads=lambda: 0,
+        active_jobs=jobs.active_count,
+    )
+    with jobs.running("uninstall-transaction"):
+        assert silence.probe("uninstall-transaction").admitted
+        assert not silence.probe().admitted
+        with jobs.running("other-transaction"):
+            assert not silence.probe("uninstall-transaction").admitted
+    assert silence.probe().admitted
 
 
 def test_pending_write_anywhere_blocks_admission():
@@ -120,11 +136,11 @@ def test_malformed_evidence_denies_without_crashing():
 
 def test_desktop_quiescence_requires_all_sources_silent():
     quiescence = DesktopQuiescence(
-        pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda: 0
+        pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda _active: 0
     )
     assert quiescence.probe().admitted is True
     busy = DesktopQuiescence(
-        pending_transactions=lambda _active: 1, active_downloads=lambda: 2, active_jobs=lambda: 0
+        pending_transactions=lambda _active: 1, active_downloads=lambda: 2, active_jobs=lambda _active: 0
     )
     decision = busy.probe()
     assert decision.admitted is False
@@ -134,7 +150,9 @@ def test_desktop_quiescence_requires_all_sources_silent():
         raise RuntimeError("source unavailable")
 
     assert (
-        DesktopQuiescence(pending_transactions=broken, active_downloads=lambda: 0, active_jobs=lambda: 0)
+        DesktopQuiescence(
+            pending_transactions=broken, active_downloads=lambda: 0, active_jobs=lambda _active: 0
+        )
         .probe()
         .admitted
         is False
@@ -144,7 +162,7 @@ def test_desktop_quiescence_requires_all_sources_silent():
 def test_global_admission_combines_both_proofs():
     admission = GlobalAdmission(
         DesktopQuiescence(
-            pending_transactions=lambda _active: 1, active_downloads=lambda: 0, active_jobs=lambda: 0
+            pending_transactions=lambda _active: 1, active_downloads=lambda: 0, active_jobs=lambda _active: 0
         )
     )
     busy_desktop = admission.evaluate(evidence(), command_issued_at=NOW - timedelta(seconds=5), now=NOW)
@@ -153,7 +171,7 @@ def test_global_admission_combines_both_proofs():
 
     silent = GlobalAdmission(
         DesktopQuiescence(
-            pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda: 0
+            pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda _active: 0
         )
     )
     payload = evidence()
@@ -165,7 +183,7 @@ def test_global_admission_combines_both_proofs():
 
 def silent_verifier():
     quiescence = DesktopQuiescence(
-        pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda: 0
+        pending_transactions=lambda _active: 0, active_downloads=lambda: 0, active_jobs=lambda _active: 0
     )
     return NativeAckVerifier(GlobalAdmission(quiescence))
 
@@ -187,7 +205,7 @@ def test_the_ack_transaction_excludes_only_its_own_journal_row():
     quiescence = DesktopQuiescence(
         pending_transactions=lambda active: 0 if active == "row-7" else 1,
         active_downloads=lambda: 0,
-        active_jobs=lambda: 0,
+        active_jobs=lambda _active: 0,
     )
     verifier = NativeAckVerifier(GlobalAdmission(quiescence))
     now_iso = datetime.now(UTC).isoformat()

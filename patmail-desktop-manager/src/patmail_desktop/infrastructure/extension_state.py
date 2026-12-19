@@ -71,12 +71,24 @@ class InstalledExtension:
         }
 
 
-def _load_json(path: Path) -> dict[str, Any]:
-    if not path.is_file() or path.stat().st_size > MAX_PREFERENCES:
-        return {}
+class ProfileStateUnavailable(RuntimeError):
+    """A profile read failed; this is not evidence of absence."""
+
+
+def _load_json(path: Path, *, strict: bool = False) -> dict[str, Any]:
     try:
+        if path.stat().st_size > MAX_PREFERENCES:
+            if strict:
+                raise ProfileStateUnavailable(f"Profile file too large: {path.name}")
+            return {}
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        if not isinstance(raw, dict) and strict:
+            raise ProfileStateUnavailable(f"Invalid profile file: {path.name}")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        if strict:
+            raise ProfileStateUnavailable(f"Cannot read profile file: {path.name}") from error
         return {}
     return raw if isinstance(raw, dict) else {}
 
@@ -124,12 +136,14 @@ def _record_state(entry: dict[str, Any]) -> int:
     return 1
 
 
-def installed_extensions(profile_dir: Path) -> dict[str, InstalledExtension]:
+def installed_extensions(profile_dir: Path, *, strict: bool = False) -> dict[str, InstalledExtension]:
     """Every extension Chrome has recorded for this profile (read-only)."""
     documents = [
-        _load_json(profile_dir / "Secure Preferences"),
-        _load_json(profile_dir / "Preferences"),
+        _load_json(profile_dir / "Secure Preferences", strict=strict),
+        _load_json(profile_dir / "Preferences", strict=strict),
     ]
+    if strict and not any(documents):
+        raise ProfileStateUnavailable("No readable Chrome profile state")
     pinned: set[str] = set()
     for document in documents:
         pinned |= _pinned_ids(document)
@@ -138,9 +152,16 @@ def installed_extensions(profile_dir: Path) -> dict[str, InstalledExtension]:
     for document in documents:
         extensions = document.get("extensions")
         settings = extensions.get("settings") if isinstance(extensions, dict) else None
+        if strict and (
+            (extensions is not None and not isinstance(extensions, dict))
+            or (settings is not None and not isinstance(settings, dict))
+        ):
+            raise ProfileStateUnavailable("Invalid extension settings")
         if not isinstance(settings, dict):
             continue
         for extension_id, entry in settings.items():
+            if strict and not isinstance(entry, dict):
+                raise ProfileStateUnavailable("Invalid extension record")
             if not isinstance(entry, dict) or extension_id in result:
                 continue
             manifest = entry.get("manifest")
@@ -166,5 +187,5 @@ def installed_extensions(profile_dir: Path) -> dict[str, InstalledExtension]:
     return result
 
 
-def find_managed(profile_dir: Path, extension_id: str) -> InstalledExtension | None:
-    return installed_extensions(profile_dir).get(extension_id)
+def find_managed(profile_dir: Path, extension_id: str, *, strict: bool = False) -> InstalledExtension | None:
+    return installed_extensions(profile_dir, strict=strict).get(extension_id)

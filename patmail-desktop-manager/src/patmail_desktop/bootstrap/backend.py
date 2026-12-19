@@ -620,14 +620,40 @@ class DesktopBackend:
         failing = next((step for step in report.steps if step.error is not None), None)
         if failing is not None and failing.error is not None:
             info = error_info(failing.error)
+            message, next_step = info.user_message, info.next_step
+            if failing.operation == "remove_extension" and failing.error in {
+                ErrorCode.UI_SELECTOR_NOT_FOUND,
+                ErrorCode.USER_CONFIRMATION_REQUIRED,
+            }:
+                message = "暂时无法确认 PatMail 的移除按钮，尚未清理扩展文件或通信组件。"
+                next_step = (
+                    "在目标 Chrome 用户配置打开 chrome://extensions/?id="
+                    f"{report.extension_id}，检查 PatMail 后手动移除；"
+                    "再回到管理器点卸载，完成剩余清理。"
+                )
+            if failing.error == ErrorCode.BUSINESS_ADMISSION_UNAVAILABLE:
+                # Expose actionable categories, not WAL scopes or business IDs.
+                detail = failing.diagnostics
+                if "audit_unavailable:automation_jobs" in detail:
+                    message = "当前扩展未提供自动化任务审核，无法安全卸载或更新。"
+                    next_step = "请确认业务已结束，备份必要记录后使用修复版扩展，再重新检测。"
+                elif "wal_pending:" in detail or "wal_unknown:" in detail:
+                    message = "存在未完成或待核验的业务记录，本次操作已暂停。"
+                    next_step = "请先到业务工作台核实处理结果，再重新操作；不要清除恢复记录。"
+                elif "downloads_in_progress:" in detail or "automation_jobs_active:" in detail:
+                    message = "扩展中仍有任务或下载未结束，本次操作已暂停。"
+                    next_step = "等待任务结束或在工作台安全停止后再试。"
+                elif "audit_changed:business_activity" in detail:
+                    message = "审核期间有新的业务活动，本次操作已暂停。"
+                    next_step = "停止发起新任务，等待当前活动结束后重试。"
             outcome.update(
                 {
                     "errorCode": failing.error.value,
-                    "userMessage": info.user_message,
-                    "nextStep": info.next_step,
+                    "userMessage": message,
+                    "nextStep": next_step,
                     "retryable": info.retryable or failing.retryable,
                     "needsUser": report.needs_user,
-                    "error": info.user_message,
+                    "error": message,
                 }
             )
         elif not report.ok:
@@ -953,7 +979,9 @@ class DesktopBackend:
             # A single managed package can be used by other Chrome profiles. Do
             # not delete it or its global per-user host registration in that case.
             for other in discover_profiles(installation.user_data_dir):
-                if other.directory_name != profile.directory_name and find_managed(other.path, extension_id):
+                if other.directory_name != profile.directory_name and find_managed(
+                    other.path, extension_id, strict=True
+                ):
                     raise ValueError("其他浏览器配置仍使用此扩展；请先在对应配置中移除扩展")
             # Uninstall is the escape hatch for a legacy (protocol v1) or
             # disconnected extension: with no live v2 session there is no
@@ -972,8 +1000,35 @@ class DesktopBackend:
             # The stable install path lives under the manager's own root so the
             # OTA binding checks (``check_target``) and the first-install flow
             # agree on one whitelist — one root, one identity, one story.
-            report = flow.uninstall(extension_id, install_root=self.root)
+            report = flow.uninstall(
+                extension_id,
+                install_root=self.root,
+                remove_managed_package=Path(str(binding.get("path", ""))).resolve()
+                == (self.root / "current").resolve(),
+            )
             outcome = self._classify_report(report)
+            # The uninstall flow can fail before touching disk; keep its
+            # last actual stage for diagnosis without retaining UI trees,
+            # WAL scopes, or other extension names.
+            self.db.set_settings(
+                {
+                    "lastUninstallReport": {
+                        "transactionId": report.transaction_id,
+                        "status": report.status.value,
+                        "steps": [
+                            {
+                                "operation": step.operation,
+                                "status": step.status.value,
+                                "error": step.error.value if step.error else "",
+                                "confirm": step.evidence.get("confirm", ""),
+                                "match": step.evidence.get("match", ""),
+                                "cardCandidateCount": len(step.evidence.get("cardCandidates", [])),
+                            }
+                            for step in report.steps
+                        ],
+                    }
+                }
+            )
             if report.ok:
                 self.db.set_settings({"binding": {}})
                 self._native_status = {}
@@ -988,7 +1043,7 @@ class DesktopBackend:
         if not re.fullmatch(r"[a-p]{32}", extension_id):
             raise ValueError("扩展 ID 无效")
         automator = self._build_automator(installation, profile)
-        page = automator.open_extensions_page()
+        page = automator.launch_browser()
         if not page.ok:
             return self._describe_outcome(page)
         call = automator.enable_extension if action == "enable_extension" else automator.pin_extension

@@ -526,7 +526,7 @@ def test_the_update_transaction_admits_its_own_commands_end_to_end(tmp_path, ota
                         [row for row in db.pending() if row.get("id") != active]
                     ),
                     active_downloads=lambda: 0,
-                    active_jobs=lambda: 0,
+                    active_jobs=lambda _active: 0,
                 )
             )
         )

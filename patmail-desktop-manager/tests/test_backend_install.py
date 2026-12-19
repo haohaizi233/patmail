@@ -474,7 +474,7 @@ def test_uninstall_refuses_when_other_profile_uses_package(tmp_path, monkeypatch
     backend.db.set_settings({"binding": {"path": str(backend.root / "current"), "extensionId": identity}})
     other = ChromeProfile("Profile 2", tmp_path / "Profile 2", "Other", "", False)
     monkeypatch.setattr(backend_module, "discover_profiles", lambda _dir: [profile(), other])
-    monkeypatch.setattr(backend_module, "find_managed", lambda _path, _id: object())
+    monkeypatch.setattr(backend_module, "find_managed", lambda _path, _id, **_kwargs: object())
     with pytest.raises(ValueError, match="其他浏览器配置"):
         backend.invoke("uninstall_extension", {})
     assert not automator.calls and not fakes[1].calls
@@ -504,3 +504,18 @@ def test_frozen_host_paths_ignore_source_override(tmp_path, monkeypatch):
     monkeypatch.setenv("PATMAIL_NATIVE_HOST_DIR", str(tmp_path / "unsafe"))
     assert install_flow_module.native_host_dir() == tmp_path / "tools"
     assert install_flow_module.native_host_executable() == host
+
+
+def test_uninstall_imported_extension_preserves_unrelated_managed_package(tmp_path, monkeypatch, fakes):
+    backend, automator = make_backend(tmp_path, monkeypatch, fakes)
+    current = backend.root / "current"
+    current.mkdir(parents=True, exist_ok=True)
+    (current / "sentinel.txt").write_text("preserve", encoding="utf-8")
+    imported = tmp_path / "imported"
+    imported.mkdir()
+    backend.db.set_settings({"binding": {"path": str(imported), "extensionId": "a" * 32}})
+    result = backend.invoke("uninstall_extension", {}, lambda _e: None)
+    assert result["installStatus"] == "COMPLETED"
+    assert "remove_extension" in automator.calls
+    assert (current / "sentinel.txt").read_text(encoding="utf-8") == "preserve"
+    assert imported.is_dir()

@@ -26,7 +26,11 @@ from patmail_desktop.infrastructure.browser_automation.capabilities import (
 )
 from patmail_desktop.infrastructure.chrome_env import ChromeInstallation
 from patmail_desktop.infrastructure.chrome_profiles import ChromeProfile
-from patmail_desktop.infrastructure.extension_state import ExtensionSnapshot, find_managed
+from patmail_desktop.infrastructure.extension_state import (
+    ExtensionSnapshot,
+    ProfileStateUnavailable,
+    find_managed,
+)
 
 EXTENSIONS_URL = "chrome://extensions/"
 PAGE_TITLE_TOKENS = ("扩展程序", "Extensions")
@@ -54,6 +58,20 @@ BRAND_TOKENS = {"stable": "Google Chrome", "beta": "Google Chrome", "dev": "Goog
 StateReader = Callable[[Path, str], ExtensionSnapshot | None]
 
 
+def _matches_remove_prompt(title: str, name: str) -> bool:
+    if not name.strip():
+        return False
+    # Do not accept a prefix match such as PatMail vs PatMail Backup.
+    normalized = title.strip().casefold()
+    prefix = r"(?:要\s*)?(?:remove|delete|移除|删除)\s*"
+    quotes = r"""["'“”‘’「」『』\s]*"""
+    suffix = r"(?:吗|么)?\s*[?？!！。.]?"
+    return (
+        re.fullmatch(prefix + quotes + re.escape(name.strip().casefold()) + quotes + suffix, normalized)
+        is not None
+    )
+
+
 class ChromeUiAutomator:
     """Capability surface for one browser installation + one profile."""
 
@@ -78,6 +96,7 @@ class ChromeUiAutomator:
         self._window_pid = 0
         self._launch_pid = 0
         self._windows_before_launch: frozenset[int] = frozenset()
+        self._dedicated_window_requested = False
         self._state_reader = state_reader or _default_state_reader
 
     # ------------------------------------------------------------------ shared
@@ -255,7 +274,7 @@ class ChromeUiAutomator:
                     continue
                 if not any(token.casefold() in title.casefold() for token in title_tokens):
                     continue
-                if name_token and name_token.casefold() not in title.casefold():
+                if name_token and not _matches_remove_prompt(title, name_token):
                     continue
                 info = self.backend.process_info(process_id)
                 if info:
@@ -345,6 +364,8 @@ class ChromeUiAutomator:
         if not info:
             return "unknown"
         exe = info.get("exe", "")
+        if not exe:
+            return "unknown"
         if exe:
             try:
                 ours = str(Path(self.installation.exe_path).resolve()).casefold()
@@ -445,7 +466,13 @@ class ChromeUiAutomator:
                 # Our instance owns the window; it has simply not appeared yet.
                 time.sleep(self.poll_interval)
                 continue
-            owned = [w for w in candidates if w[1] and self._owns_target_process(w[2])]
+            owned = [
+                w
+                for w in candidates
+                if w[1]
+                and self._owns_target_process(w[2])
+                and (not self._dedicated_window_requested or w[0] not in self._windows_before_launch)
+            ]
             if owned:
                 pick = self._prefer_browser_window(owned)
                 return pick[0], pick[2], "owned-process"
@@ -468,6 +495,11 @@ class ChromeUiAutomator:
                 branded = [w for w in branded if w[0] not in self._windows_before_launch]
                 probed = [self.backend.process_info(w[2]) for w in candidates if w[1]]
                 if any(probed):
+                    time.sleep(self.poll_interval)
+                    continue
+                if self._dedicated_window_requested:
+                    # A brand/title match alone cannot prove a specific
+                    # Chrome profile after a process handoff.
                     time.sleep(self.poll_interval)
                     continue
             for group, reason in ((named, "profile-title"), (branded, "brand-title")):
@@ -502,6 +534,24 @@ class ChromeUiAutomator:
                 return title
         return ""
 
+    @staticmethod
+    def _descendants(elements: list[ElementInfo], key: str) -> list[ElementInfo]:
+        """Return a subtree regardless of breadth-first or depth-first enumeration."""
+        children: dict[str, list[ElementInfo]] = {}
+        for element in elements:
+            children.setdefault(element.parent_key, []).append(element)
+        result: list[ElementInfo] = []
+        seen = {key}
+        queue = list(children.get(key, []))
+        while queue:
+            element = queue.pop()
+            if element.key in seen:
+                continue
+            seen.add(element.key)
+            result.append(element)
+            queue.extend(children.get(element.key, []))
+        return result
+
     def _card_control(
         self,
         elements: list[ElementInfo],
@@ -509,52 +559,117 @@ class ChromeUiAutomator:
         name: str,
         spec: selectors.ControlSpec,
     ) -> tuple[ElementInfo | None, list[dict[str, Any]]]:
-        """Locate ``spec`` inside *this extension's* card — or prove nothing.
+        """Resolve a uniquely owned control in either nested or flattened cards.
 
-        On chrome://extensions every card is flattened into one container as
-        *ordered siblings* (measured on Chrome 156), so a bare "first match"
-        would act on whatever extension happens to be listed first — never
-        acceptable for a destructive control. Cards are delimited by the name
-        text node of each card (``EXTENSION_NAME_TEXT``); a card is ours when
-        its name text equals the extension name or the segment carries our
-        extension id. Returns the control only when exactly one of our cards
-        holds exactly one match — anything else stays ``None`` and the caller
-        refuses to click. The second return value describes the candidate
-        cards for diagnostics.
+        A list ordering alone cannot prove ownership when UIA enumerates the
+        tree breadth-first. Prefer the smallest actual ancestor that contains
+        just one name anchor and the desired control; support the observed
+        flattened sibling layout using each sibling's descendants as well.
+        Explicit extension IDs override a matching display name.
         """
-        positions = {element.key: index for index, element in enumerate(elements)}
-        delimiters = [e for e in elements if selectors.EXTENSION_NAME_TEXT.matches(e)]
+        by_key = {element.key: element for element in elements}
+        anchors = [e for e in elements if selectors.EXTENSION_NAME_TEXT.matches(e)]
         wanted = name.strip().casefold()
+        if not anchors:
+            anchors = [
+                e
+                for e in elements
+                if e.control_type in ("Text", "Heading") and wanted and e.name.strip().casefold() == wanted
+            ]
+        anchor_keys = {e.key for e in anchors}
         found: list[ElementInfo] = []
         candidates: list[dict[str, Any]] = []
-        for index, anchor in enumerate(delimiters):
-            start = positions[anchor.key]
-            stop = len(elements)
-            for later in delimiters[index + 1 :]:
-                if later.parent_key == anchor.parent_key:
-                    stop = positions[later.key]
-                    break
+        for anchor in anchors:
+            segment: list[ElementInfo] = []
             parent = anchor.parent_key
-            segment = [e for e in elements[start:stop] if e.parent_key == parent or e.key == anchor.key]
-            ours = (wanted and anchor.name.strip().casefold() == wanted) or any(
-                extension_id.casefold() in e.name.casefold() for e in segment
+            visited: set[str] = set()
+            while parent and parent not in visited:
+                visited.add(parent)
+                subtree = self._descendants(elements, parent)
+                nested_anchors = anchor_keys.intersection(e.key for e in subtree)
+                if nested_anchors == {anchor.key} and any(spec.matches(e) for e in subtree):
+                    segment = subtree
+                    break
+                if len(nested_anchors) > 1:
+                    break
+                parent_node = by_key.get(parent)
+                parent = parent_node.parent_key if parent_node else ""
+            if not segment:
+                # Flattened WebUI: boundaries are direct sibling anchors,
+                # not indexes of unrelated descendants in the global walk.
+                siblings = [e for e in elements if e.parent_key == anchor.parent_key]
+                try:
+                    start = siblings.index(anchor)
+                except ValueError:
+                    continue
+                for sibling in siblings[start:]:
+                    if sibling.key != anchor.key and sibling.key in anchor_keys:
+                        break
+                    subtree = [sibling, *self._descendants(elements, sibling.key)]
+                    if any(e.key in anchor_keys - {anchor.key} for e in subtree):
+                        break
+                    segment.extend(subtree)
+            ids = {
+                value
+                for e in segment
+                for value in re.findall(r"(?<![a-p])[a-p]{32}(?![a-p])", e.name.lower())
+            }
+            ours = (
+                extension_id.casefold() in ids
+                if ids
+                else bool(wanted and anchor.name.strip().casefold() == wanted)
             )
-            matches = [e for e in segment if spec.matches(e)]
+            matches = [e for e in segment if spec.matches(e) and e.enabled]
             candidates.append(
-                {
-                    "cardName": anchor.name,
-                    "ours": ours,
-                    "matches": [e.describe() for e in matches],
-                }
+                {"cardName": anchor.name, "ours": ours, "matches": [e.describe() for e in matches]}
             )
-            if not ours:
-                continue
-            if len(matches) != 1:
-                return None, candidates  # ambiguous inside one card: never guess
-            found.append(matches[0])
+            if ours:
+                if len(matches) != 1:
+                    return None, candidates
+                found.append(matches[0])
         if len(found) != 1:
-            return None, candidates  # zero or several matching cards: never guess
+            return None, candidates
         return found[0], candidates
+
+    def _detail_control(
+        self, extension_id: str, name: str, spec: selectors.ControlSpec
+    ) -> ElementInfo | None:
+        """Use the browser's exact ID-scoped details URL as a fallback.
+
+        A title is not proof. Require the actual omnibox value, the target
+        name/ID in the page, and exactly one enabled matching control.
+        """
+        if not re.fullmatch(r"[a-p]{32}", extension_id) or not self._window_id:
+            return None
+        if not self._page_open():
+            return None
+        url = f"{EXTENSIONS_URL}?id={extension_id}"
+        tree = self.backend.elements(self._window_id)
+        omnibox = selectors.first(selectors.OMNIBOX, tree)
+        if omnibox is None:
+            return None
+        if (omnibox.value or "").strip() != url:
+            try:
+                self.backend.set_value(self._window_id, omnibox.key, url)
+                self.backend.submit(self._window_id, omnibox.key)
+            except Exception:
+                return None
+        deadline = self.clock() + self.timeout
+        while self.clock() < deadline:
+            tree = self.backend.elements(self._window_id)
+            address = selectors.first(selectors.OMNIBOX, tree)
+            if address is not None and (address.value or "").strip() == url:
+                identity = any(
+                    e.control_type in ("Text", "Heading")
+                    and (e.name.strip().casefold() == name.strip().casefold() or extension_id in e.name)
+                    for e in tree
+                    if e.name.strip()
+                )
+                matches = [e for e in tree if spec.matches(e) and e.enabled]
+                if identity and len(matches) == 1:
+                    return matches[0]
+            time.sleep(self.poll_interval)
+        return None
 
     def _wait_element(
         self,
@@ -574,9 +689,16 @@ class ChromeUiAutomator:
         return None
 
     def _page_open(self) -> bool:
-        return any(
+        title_matches = any(
             token.casefold() in self._title_of(self._window_id).casefold() for token in PAGE_TITLE_TOKENS
         )
+        if not title_matches:
+            return False
+        if self._dedicated_window_requested:
+            address = selectors.first(selectors.OMNIBOX, self.backend.elements(self._window_id))
+            if address and address.value:
+                return bool(re.fullmatch(r"chrome://extensions/?(?:\?id=[a-p]{32})?", address.value.strip()))
+        return True
 
     def open_extensions_page(self, *, started: float | None = None) -> OperationResult:
         """Reach chrome://extensions/ through the normal browser UI.
@@ -676,10 +798,12 @@ class ChromeUiAutomator:
             "--force-renderer-accessibility",
             "--no-first-run",
             "--no-default-browser-check",
+            "--new-window",
             url,
         ]
         try:
             self._windows_before_launch = frozenset(w[0] for w in self.backend.window_titles())
+            self._dedicated_window_requested = True
             self._launch_pid = self.backend.launch(str(self.installation.exe_path), arguments)
         except OSError as error:
             return self._failure(
@@ -889,6 +1013,8 @@ class ChromeUiAutomator:
                 break
             time.sleep(self.poll_interval)
         if toggle is None:
+            toggle = self._detail_control(extension_id, snapshot.name, selectors.ENABLE_TOGGLE)
+        if toggle is None:
             if any(candidate["matches"] for candidate in candidates):
                 return self._needs_user(
                     "enable_extension",
@@ -935,6 +1061,13 @@ class ChromeUiAutomator:
                 status=OperationStatus.SKIPPED,
                 evidence={"pinned": True, "changed": False},
             )
+        if snapshot is None:
+            return self._failure(
+                "pin_extension",
+                started,
+                ErrorCode.EXTENSION_INSTALL_FAILED,
+                diagnostics="target extension not present",
+            )
         menu = self._wait_element(selectors.EXTENSIONS_TOOLBAR, started)
         if menu is None:
             return self._needs_user(
@@ -949,16 +1082,25 @@ class ChromeUiAutomator:
             return self._failure(
                 "pin_extension", started, ErrorCode.EXTENSION_PIN_FAILED, diagnostics=str(error)
             )
+
         # Verify the menu actually opened: Chromium-rendered popup triggers can
         # return S_OK from UIA Invoke with no effect (measured on the removal
         # confirmation). If nothing materialized, drive the same control with
         # focus + Space — the mechanism proven to work against those popups —
         # and only then wait the full budget.
-        probe = self.clock()
-        entry = self._wait_element(selectors.EXTENSION_MENU_ITEM, probe, timeout=3.0)
-        pin = self._wait_element(selectors.PIN_TOGGLE, probe, timeout=3.0)
+        def locate_pin(budget: float) -> ElementInfo | None:
+            deadline = self.clock() + budget
+            while self.clock() < deadline:
+                elements = self.backend.elements(self._window_id)
+                pin = self._pin_control(elements, snapshot.name)
+                if pin is not None:
+                    return pin
+                time.sleep(self.poll_interval)
+            return None
+
+        pin = locate_pin(min(3.0, self.timeout))
         menu_open = "invoke"
-        if entry is None or pin is None:
+        if pin is None:
             try:
                 self.backend.activate(self._window_id, menu.key)
             except Exception as error:
@@ -966,14 +1108,8 @@ class ChromeUiAutomator:
                     "pin_extension", started, ErrorCode.EXTENSION_PIN_FAILED, diagnostics=str(error)
                 )
             menu_open = "activate"
-            entry = self._wait_element(selectors.EXTENSION_MENU_ITEM, started)
-            pin = self._wait_element(selectors.PIN_TOGGLE, started)
-        if entry is None or pin is None:
-            exposed = [
-                {"name": element.name, "type": element.control_type}
-                for element in self.backend.elements(self._window_id)
-                if element.name
-            ]
+            pin = locate_pin(self.timeout)
+        if pin is None:
             return self._needs_user(
                 "pin_extension",
                 started,
@@ -981,7 +1117,7 @@ class ChromeUiAutomator:
                 diagnostics="extension entry or pin toggle not exposed; manual pin required",
                 evidence={
                     "menuOpen": menu_open,
-                    "candidates": exposed[:40],
+                    "target": snapshot.name,
                 },
             )
         try:
@@ -1001,6 +1137,52 @@ class ChromeUiAutomator:
                 evidence={"pinned": "unconfirmed"},
             )
         return self._success("pin_extension", started, evidence={"pinned": True, "changed": True})
+
+    def _pin_control(self, elements: list[ElementInfo], name: str) -> ElementInfo | None:
+        wanted = name.strip().casefold()
+        if not wanted:
+            return None
+        pins = [
+            e
+            for e in elements
+            if selectors.PIN_TOGGLE.matches(e)
+            and e.enabled
+            and "unpin" not in e.name.casefold()
+            and "取消固定" not in e.name
+            and e.toggle_state is not True
+        ]
+        # An accessible name that specifically identifies the extension is
+        # stronger than a generic Pin button beside an unrelated item.
+        explicit = [
+            e
+            for e in pins
+            if re.fullmatch(
+                r"(?:pin|固定)(?: extension|扩展程序)?\s*[:：]?\s*" + re.escape(wanted),
+                e.name.strip().casefold(),
+            )
+        ]
+        if len(explicit) == 1:
+            return explicit[0]
+        if explicit:
+            return None
+        anchors = [e for e in elements if e.name.strip().casefold() == wanted]
+        by_key = {e.key: e for e in elements}
+        scoped: dict[str, ElementInfo] = {}
+        for anchor in anchors:
+            parent = anchor.parent_key
+            while parent:
+                node = by_key.get(parent)
+                if node and node.control_type in ("Document", "Window", "Menu"):
+                    break
+                subtree = self._descendants(elements, parent)
+                matches = [e for e in pins if e in subtree]
+                all_pins = [e for e in subtree if selectors.PIN_TOGGLE.matches(e)]
+                if all_pins:
+                    if len(matches) == len(all_pins) == 1:
+                        scoped[matches[0].key] = matches[0]
+                    break
+                parent = node.parent_key if node else ""
+        return next(iter(scoped.values())) if len(scoped) == 1 else None
 
     def inspect_pin_state(self, extension_id: str) -> OperationResult:
         started = self.clock()
@@ -1030,8 +1212,52 @@ class ChromeUiAutomator:
         )
 
     def remove_extension(self, extension_id: str) -> OperationResult:
+        try:
+            return self._remove_extension(extension_id)
+        except ProfileStateUnavailable as error:
+            return self._failure(
+                "remove_extension",
+                self.clock(),
+                ErrorCode.INSTALL_STATE_INCONSISTENT,
+                diagnostics=str(error),
+            )
+
+    def confirm_absence(self, extension_id: str) -> OperationResult | None:
+        """Read-only manual-removal recovery. None means still installed."""
         started = self.clock()
-        snapshot = self._snapshot(extension_id)
+        try:
+            for attempt in range(2):
+                if self._state_reader is _default_state_reader:
+                    snapshot = _default_state_reader(self.profile.path, extension_id, strict=True)
+                else:
+                    snapshot = self._snapshot(extension_id)
+                if snapshot is not None:
+                    return None
+                if attempt == 0:
+                    time.sleep(self.poll_interval)
+        except ProfileStateUnavailable as error:
+            return self._failure(
+                "remove_extension", started, ErrorCode.INSTALL_STATE_INCONSISTENT, diagnostics=str(error)
+            )
+        return self._success(
+            "remove_extension",
+            started,
+            status=OperationStatus.SKIPPED,
+            evidence={"removed": True, "changed": False},
+        )
+
+    def _remove_extension(self, extension_id: str) -> OperationResult:
+        started = self.clock()
+
+        def read() -> ExtensionSnapshot | None:
+            if self._state_reader is _default_state_reader:
+                return _default_state_reader(self.profile.path, extension_id, strict=True)
+            return self._snapshot(extension_id)
+
+        snapshot = read()
+        if snapshot is None:
+            time.sleep(self.poll_interval)
+            snapshot = read()
         if snapshot is None:
             return self._success(
                 "remove_extension",
@@ -1039,9 +1265,30 @@ class ChromeUiAutomator:
                 status=OperationStatus.SKIPPED,
                 evidence={"removed": True, "changed": False},
             )
+        if self._inline_remove_confirmation(snapshot.name) is not None:
+            return self._needs_user(
+                "remove_extension",
+                started,
+                ErrorCode.USER_CONFIRMATION_REQUIRED,
+                diagnostics="a previous removal confirmation is still open; cancel or finish it first",
+            )
         remove: ElementInfo | None = None
         candidates: list[dict[str, Any]] = []
-        while self.clock() - started < self.timeout:
+        if self._dedicated_window_requested:
+            remove = self._detail_control(extension_id, snapshot.name, selectors.REMOVE_BUTTON)
+            if remove is None:
+                # The details page and card list are distinct views. A real
+                # fallback must return to the list and get a fresh wait budget.
+                tree = self.backend.elements(self._window_id)
+                address = selectors.first(selectors.OMNIBOX, tree)
+                if address is not None:
+                    try:
+                        self.backend.set_value(self._window_id, address.key, EXTENSIONS_URL)
+                        self.backend.submit(self._window_id, address.key)
+                    except Exception:
+                        pass
+        card_started = self.clock()
+        while remove is None and self.clock() - card_started < self.timeout:
             remove, candidates = self._card_control(
                 self.backend.elements(self._window_id),
                 extension_id,
@@ -1051,6 +1298,8 @@ class ChromeUiAutomator:
             if remove is not None:
                 break
             time.sleep(self.poll_interval)
+        if remove is None and not self._dedicated_window_requested:
+            remove = self._detail_control(extension_id, snapshot.name, selectors.REMOVE_BUTTON)
         if remove is None:
             if any(candidate["matches"] for candidate in candidates):
                 return self._needs_user(
@@ -1083,7 +1332,18 @@ class ChromeUiAutomator:
         # dialog that is not provably ours, or that asks about another
         # extension, is never driven — the state read-back decides instead.
         confirmation = self._confirm_removal(known, snapshot.name)
-        remaining = self._readback(extension_id, lambda snap: snap is None)
+        remaining = read()
+        deadline = self.clock() + self.timeout
+        while True:
+            if remaining is None:
+                time.sleep(self.poll_interval)
+                remaining = read()
+                if remaining is None:
+                    break
+            if self.clock() >= deadline:
+                break
+            time.sleep(self.poll_interval)
+            remaining = read()
         if remaining is not None:
             evidence: dict[str, Any] = {
                 "card": remove.describe(),
@@ -1128,6 +1388,13 @@ class ChromeUiAutomator:
             budget=min(5.0, self.timeout),
         )
         if found is None:
+            inline = self._inline_remove_confirmation(name)
+            if inline is not None:
+                try:
+                    self.backend.activate(self._window_id, inline.key)
+                except Exception:
+                    return {"confirm": "activate-failed", "match": "inline-dialog"}
+                return {"confirm": "confirmed", "match": "inline-dialog", "dialog": self._window_id}
             return {"confirm": "no-drivable-dialog"}
         dialog, _dialog_pid, match_tier = found
         confirm = selectors.first(selectors.REMOVE_BUTTON, self.backend.elements(dialog))
@@ -1143,6 +1410,22 @@ class ChromeUiAutomator:
                 "error": str(error),
             }
         return {"confirm": "confirmed", "match": match_tier, "dialog": dialog}
+
+    def _inline_remove_confirmation(self, name: str) -> ElementInfo | None:
+        """Chrome may expose a modal dialog inside the browser's UIA tree."""
+        tree = self.backend.elements(self._window_id)
+        candidates: list[ElementInfo] = []
+        for root in tree:
+            if root.control_type not in ("Dialog", "Pane", "Group") or not _matches_remove_prompt(
+                root.name, name
+            ):
+                continue
+            subtree = self._descendants(tree, root.key)
+            confirm = [e for e in subtree if selectors.REMOVE_BUTTON.matches(e) and e.enabled]
+            cancel = [e for e in subtree if selectors.CANCEL_BUTTON.matches(e) and e.enabled]
+            if len(confirm) == len(cancel) == 1:
+                candidates.append(confirm[0])
+        return candidates[0] if len(candidates) == 1 else None
 
     def verify_extension(self, extension_id: str, expected_version: str = "") -> OperationResult:
         started = self.clock()
@@ -1182,8 +1465,10 @@ class ChromeUiAutomator:
         }
 
 
-def _default_state_reader(profile_dir: Path, extension_id: str) -> ExtensionSnapshot | None:
-    record = find_managed(profile_dir, extension_id)
+def _default_state_reader(
+    profile_dir: Path, extension_id: str, *, strict: bool = False
+) -> ExtensionSnapshot | None:
+    record = find_managed(profile_dir, extension_id, strict=strict)
     if record is None:
         return None
     return ExtensionSnapshot(
