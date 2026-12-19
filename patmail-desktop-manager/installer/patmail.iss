@@ -2,6 +2,9 @@
 #ifndef AppVersion
 #define AppVersion "0.2.0"
 #endif
+#ifndef PackageDir
+#define PackageDir "..\dist\package"
+#endif
 
 [Setup]
 #ifdef IsolatedSmoke
@@ -46,7 +49,7 @@ CloseApplications=&自动关闭上述组件并继续升级（推荐）
 DontCloseApplications=&暂不关闭（可能无法覆盖被占用的文件）
 
 [Files]
-Source: "..\dist\package\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
+Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
 
 [Tasks]
 Name: "startmenu"; Description: "创建开始菜单快捷方式"; Flags: unchecked

@@ -189,12 +189,18 @@ def unregister(extension_id: str) -> None:
     """
     import winreg
 
+    _validate_extension_id(extension_id)
     base = _base_dir()
     manifest = base / "manifest.json"
+    present, registered = _query_registry()
+    if present and (
+        not registered or Path(registered).resolve() != manifest.resolve() or not manifest.is_file()
+    ):
+        raise ValueError("native host registration cannot be attributed to this manager")
     if manifest.is_file():
         raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
         origins = raw.get("allowed_origins") if isinstance(raw, dict) else None
-        if not isinstance(origins, list) or f"chrome-extension://{extension_id}/" not in origins:
+        if origins != [f"chrome-extension://{extension_id}/"]:
             raise ValueError("native host manifest belongs to another extension; refusing to remove")
     key_path = _key_path()
     try:
