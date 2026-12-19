@@ -143,15 +143,27 @@ def main() -> int:
             for child in source.iterdir():
                 zip_file.write(child, child.name)
         key = Ed25519PrivateKey.generate()
-        (manager.data_dir / "trusted_keys.json").write_text(json.dumps({
-            "fixture": base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
-        }), encoding="utf-8")
+        (manager.data_dir / "trusted_keys.json").write_text(
+            json.dumps({"fixture": base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")}),
+            encoding="utf-8",
+        )
         model = UpdateManifest(
-            schemaVersion=1, productId="patmail-extension", version="0.0.2", manifestVersion="0.0.2",
-            channel="stable", publishedAt="2026-12-19T00:00:00Z", minDesktopVersion="0.1.0",
-            minBackendVersion="0.0.0", minBrowserVersion="114", packageName=package.name,
-            packageSize=package.stat().st_size, sha256=digest_file(package), keyId="fixture",
-            rolloutPercentage=100, releaseNotes="isolated fixture", migrationRequirements=[],
+            schemaVersion=1,
+            productId="patmail-extension",
+            version="0.0.2",
+            manifestVersion="0.0.2",
+            channel="stable",
+            publishedAt="2026-12-19T00:00:00Z",
+            minDesktopVersion="0.1.0",
+            minBackendVersion="0.0.0",
+            minBrowserVersion="114",
+            packageName=package.name,
+            packageSize=package.stat().st_size,
+            sha256=digest_file(package),
+            keyId="fixture",
+            rolloutPercentage=100,
+            releaseNotes="isolated fixture",
+            migrationRequirements=[],
         )
         payload = canonical_manifest(model)
         (bundle / "update-manifest.json").write_bytes(payload)
@@ -164,11 +176,11 @@ def main() -> int:
         evidence["expectedExtensionId"] = expected_id
         before = evidence["hostRegistration:before"]
         if before.get("present") and not any(  # type: ignore[union-attr]
-            expected_id in str(origin) for origin in before.get("allowedOrigins", [])  # type: ignore[union-attr]
+            expected_id in str(origin)
+            for origin in before.get("allowedOrigins", [])  # type: ignore[union-attr]
         ):
             evidence["error"] = (
-                "a Native Messaging host registration for another extension exists; "
-                "refusing to overwrite it"
+                "a Native Messaging host registration for another extension exists; refusing to overwrite it"
             )
             print(json.dumps(evidence, ensure_ascii=False, indent=2))
             return 2
@@ -185,16 +197,12 @@ def main() -> int:
             }
 
             started = time.monotonic()
-            install = manager.invoke(
-                "install_extension", {"source": str(bundle)}, events.append
-            )
+            install = manager.invoke("install_extension", {"source": str(bundle)}, events.append)
             evidence["install"] = install
             evidence["installElapsedMs"] = int((time.monotonic() - started) * 1000)
             evidence["progressEvents"] = [e.get("operation") for e in events]
             evidence["hostRegistration:afterInstall"] = host_registration()
-            evidence["installRootAfterInstall"] = (
-                sorted(entry.name for entry in manager.root.iterdir())
-            )
+            evidence["installRootAfterInstall"] = sorted(entry.name for entry in manager.root.iterdir())
 
             state = manager.invoke("extension_state", {})
             evidence["extensionStateAfterInstall"] = state.get("extensionState")
@@ -202,8 +210,11 @@ def main() -> int:
             evidence["profileExtensionsAfterInstall"] = profile_rows(profile)
         finally:
             unstarted = time.monotonic()
-            removal = (manager.invoke("uninstall_extension", {}, events.append)
-                       if manager.settings().get("binding") else {"installStatus": "NOT_RUN"})
+            removal = (
+                manager.invoke("uninstall_extension", {}, events.append)
+                if manager.settings().get("binding")
+                else {"installStatus": "NOT_RUN"}
+            )
             evidence["uninstall"] = removal
             evidence["uninstallElapsedMs"] = int((time.monotonic() - unstarted) * 1000)
             env_after = manager.invoke("browser_env", {})
@@ -214,9 +225,7 @@ def main() -> int:
             evidence["bindingAfterUninstall"] = manager.settings().get("binding")
             evidence["profileExtensionsAfterUninstall"] = profile_rows(profile)
             evidence["installRootAfterUninstall"] = (
-                sorted(entry.name for entry in manager.root.iterdir())
-                if manager.root.exists()
-                else []
+                sorted(entry.name for entry in manager.root.iterdir()) if manager.root.exists() else []
             )
             evidence["hostRegistration:afterUninstall"] = host_registration()
             if evidence["hostRegistration:afterUninstall"].get("present"):  # type: ignore[union-attr]
@@ -246,7 +255,8 @@ def main() -> int:
             time.sleep(1.0)
 
     checks = {
-        "installReportedHandshakeGap": (evidence.get("install") or {}).get("installStatus") == "COMPLETED_WITH_WARNINGS",  # type: ignore[union-attr]
+        "installReportedHandshakeGap": (evidence.get("install") or {}).get("installStatus")
+        == "COMPLETED_WITH_WARNINGS",  # type: ignore[union-attr]
         "progressStreamed": bool(evidence.get("progressEvents")),
         "stateReadBack": (evidence.get("extensionStateAfterInstall") or {}).get("installed") is True,  # type: ignore[union-attr]
         "bindingAdopted": bool(evidence.get("bindingAfterInstall")),

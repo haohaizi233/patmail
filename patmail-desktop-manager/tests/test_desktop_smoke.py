@@ -74,7 +74,15 @@ def test_install_steps_stream_real_progress_into_the_viewmodel(qtbot) -> None:
         def invoke(self, action, arguments, progress):
             if action == "install_extension":
                 progress({"event": "step", "index": 0, "operation": "prepare_package", "status": "SUCCESS"})
-                progress({"event": "step", "index": 1, "operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"})
+                progress(
+                    {
+                        "event": "step",
+                        "index": 1,
+                        "operation": "load_unpacked_extension",
+                        "status": "FAILED",
+                        "error": "UI_SELECTOR_NOT_FOUND",
+                    }
+                )
                 return {
                     "installStatus": "FAILED",
                     "error": "暂时无法定位浏览器中的操作入口。",
@@ -82,7 +90,11 @@ def test_install_steps_stream_real_progress_into_the_viewmodel(qtbot) -> None:
                     "nextStep": "请保持扩展管理页面打开后重试。",
                     "steps": [
                         {"operation": "prepare_package", "status": "SUCCESS"},
-                        {"operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"},
+                        {
+                            "operation": "load_unpacked_extension",
+                            "status": "FAILED",
+                            "error": "UI_SELECTOR_NOT_FOUND",
+                        },
                     ],
                 }
             return super().invoke(action, arguments, progress)
@@ -90,9 +102,7 @@ def test_install_steps_stream_real_progress_into_the_viewmodel(qtbot) -> None:
     vm = DesktopViewModel(Backend())
     try:
         vm.runWith("install_extension", {"source": "", "profile": ""})
-        qtbot.waitUntil(
-            lambda: bool(vm.installSteps) and vm.installSteps[-1]["mode"] == "失败", timeout=2000
-        )
+        qtbot.waitUntil(lambda: bool(vm.installSteps) and vm.installSteps[-1]["mode"] == "失败", timeout=2000)
         steps = vm.installSteps
         assert [step["operation"] for step in steps] == ["prepare_package", "load_unpacked_extension"]
         assert steps[0]["mode"] == "完成" and steps[1]["mode"] == "失败"

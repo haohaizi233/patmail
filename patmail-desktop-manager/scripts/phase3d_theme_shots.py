@@ -66,7 +66,10 @@ STATUS = {
     "browser": "已握手 · 2.0.2 · 准入前置未满足",
     "installReady": False,
     "installReadiness": ["已绑定扩展尚未建立有效会话"],
-    "binding": {"path": "C:/Users/staff/AppData/Local/Patmail/extension/current", "extensionId": "fjebabccpolmbnnnjicpofgeegfbmcbi"},
+    "binding": {
+        "path": "C:/Users/staff/AppData/Local/Patmail/extension/current",
+        "extensionId": "fjebabccpolmbnnnjicpofgeegfbmcbi",
+    },
     "latestVersion": "2.0.2",
     "pending": [],
     "settings": {"theme": "dark", "channel": "stable", "minimizeToTray": True},
@@ -111,7 +114,11 @@ EXTENSION_STATE = {
 LOGS = {
     "logs": [
         {"timestamp": "2026-12-19 20:41:03", "state": "COMPLETED", "message": "install finished: COMPLETED"},
-        {"timestamp": "2026-12-19 20:40:12", "state": "LOADING_EXTENSION", "message": "load_unpacked_extension: SUCCESS"},
+        {
+            "timestamp": "2026-12-19 20:40:12",
+            "state": "LOADING_EXTENSION",
+            "message": "load_unpacked_extension: SUCCESS",
+        },
     ]
 }
 
@@ -128,9 +135,22 @@ class FixtureBackend:
                 progress({"event": "step", "index": index, **step})
             return dict(self.install_outcome)
         if action == "browser_env":
-            return {**BROWSER_ENV, **({} if self.install_outcome["installStatus"] == "COMPLETED" else {
-                "installState": {**BROWSER_ENV["installState"], "installed": False, "version": "", "enabled": False, "pinned": False}
-            })}
+            return {
+                **BROWSER_ENV,
+                **(
+                    {}
+                    if self.install_outcome["installStatus"] == "COMPLETED"
+                    else {
+                        "installState": {
+                            **BROWSER_ENV["installState"],
+                            "installed": False,
+                            "version": "",
+                            "enabled": False,
+                            "pinned": False,
+                        }
+                    }
+                ),
+            }
         if action == "extension_state":
             return dict(EXTENSION_STATE)
         if action == "list_logs":
@@ -179,9 +199,7 @@ def main() -> int:
                 return 1
             raw_window = engine.rootObjects()[0]
             # rootObjects() downcasts to QWindow; re-wrap to reach grabWindow.
-            window = shiboken6.wrapInstance(
-                int(shiboken6.getCppPointer(raw_window)[0]), QQuickWindow
-            )
+            window = shiboken6.wrapInstance(int(shiboken6.getCppPointer(raw_window)[0]), QQuickWindow)
             window.setProperty("fixtureLabel", "3D 验收")
             window.setProperty("previewTheme", theme)
             window.show()
@@ -209,7 +227,9 @@ def main() -> int:
                         print(f"grab failed: {target}")
                         vm.close()
                         return 1
-                    shots.append({"shot": str(target), "theme": theme, "page": page_name, "state": state_name})
+                    shots.append(
+                        {"shot": str(target), "theme": theme, "page": page_name, "state": state_name}
+                    )
             finally:
                 window.close()
                 vm.close()

@@ -1,4 +1,5 @@
 """Create the signed offline release included in the Windows installer."""
+
 from __future__ import annotations
 
 import argparse
@@ -36,10 +37,18 @@ def signing_key(dev: bool, key_path: Path) -> tuple[Ed25519PrivateKey, str]:
         if not key_path.exists():
             key = Ed25519PrivateKey.generate()
             with key_path.open("xb") as stream:
-                stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+                stream.write(
+                    key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption(),
+                    )
+                )
         data = key_path.read_bytes()
     else:
-        raise ValueError("Organization signing key required; use --development-signing only for local test installers")
+        raise ValueError(
+            "Organization signing key required; use --development-signing only for local test installers"
+        )
     loaded = serialization.load_pem_private_key(data, password=None)
     if not isinstance(loaded, Ed25519PrivateKey):
         raise ValueError("Expected an Ed25519 signing key")
@@ -55,18 +64,31 @@ def make_bundle(source: Path, output: Path, key: Ed25519PrivateKey, key_id: str)
     package = output / f"patmail-extension-v{version}.zip"
     pack(source, package)
     model = UpdateManifest(
-        schemaVersion=1, productId="patmail-extension", version=str(version), manifestVersion=manifest["version"],
-        channel="beta" if version.prerelease else "stable", publishedAt=datetime.now(UTC).isoformat(),
-        minDesktopVersion="0.2.0", minBackendVersion="0.0.0", minBrowserVersion=manifest["minimum_chrome_version"],
-        packageName=package.name, packageSize=package.stat().st_size, sha256=digest_file(package),
-        keyId=key_id, rolloutPercentage=100, releaseNotes="Windows offline installation bundle", migrationRequirements=[],
+        schemaVersion=1,
+        productId="patmail-extension",
+        version=str(version),
+        manifestVersion=manifest["version"],
+        channel="beta" if version.prerelease else "stable",
+        publishedAt=datetime.now(UTC).isoformat(),
+        minDesktopVersion="0.2.0",
+        minBackendVersion="0.0.0",
+        minBrowserVersion=manifest["minimum_chrome_version"],
+        packageName=package.name,
+        packageSize=package.stat().st_size,
+        sha256=digest_file(package),
+        keyId=key_id,
+        rolloutPercentage=100,
+        releaseNotes="Windows offline installation bundle",
+        migrationRequirements=[],
     )
     payload = canonical_manifest(model)
     signature = key.sign(payload)
     verify_manifest(payload, signature, {key_id: key.public_key()})
     (output / "update-manifest.json").write_bytes(payload)
     (output / "update-manifest.sig").write_bytes(signature)
-    (output / "trusted_keys.json").write_text(json.dumps({key_id: base64.b64encode(key.public_key().public_bytes_raw()).decode()}), encoding="utf-8")
+    (output / "trusted_keys.json").write_text(
+        json.dumps({key_id: base64.b64encode(key.public_key().public_bytes_raw()).decode()}), encoding="utf-8"
+    )
 
 
 def main() -> None:
@@ -75,7 +97,9 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--development-signing", action="store_true")
     args = parser.parse_args()
-    key, key_id = signing_key(args.development_signing, Path(__file__).resolve().parents[1] / "build" / "local-signing" / "dev.pem")
+    key, key_id = signing_key(
+        args.development_signing, Path(__file__).resolve().parents[1] / "build" / "local-signing" / "dev.pem"
+    )
     make_bundle(args.dist, args.output, key, key_id)
     print(f"Signed offline extension release prepared ({key_id}): {args.output}")
 

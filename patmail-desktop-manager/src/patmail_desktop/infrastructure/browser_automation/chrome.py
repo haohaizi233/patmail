@@ -197,9 +197,7 @@ class ChromeUiAutomator:
             time.sleep(self.poll_interval)
         return None
 
-    def _wait_dialog(
-        self, started: float, exclude: frozenset[int]
-    ) -> tuple[int, int, str] | None:
+    def _wait_dialog(self, started: float, exclude: frozenset[int]) -> tuple[int, int, str] | None:
         """Locate the Load-unpacked folder dialog opened by our click."""
         return self._wait_owned_dialog(
             exclude,
@@ -273,10 +271,7 @@ class ChromeUiAutomator:
                 candidates.append((window_id, title, process_id))
             if not probing_available:
                 for window_id, title, process_id in candidates:
-                    if any(
-                        token.casefold() in title.casefold()
-                        for token in self_describing_tokens
-                    ):
+                    if any(token.casefold() in title.casefold() for token in self_describing_tokens):
                         degraded = (window_id, process_id, "title-structure")
                         break
             if degraded is not None:
@@ -316,9 +311,7 @@ class ChromeUiAutomator:
                 if attribution == "ours":
                     ours.append((window_id, title))
                 elif attribution == "unknown":
-                    unproven.append(
-                        {"title": title, "attribution": attribution, "windowId": window_id}
-                    )
+                    unproven.append({"title": title, "attribution": attribution, "windowId": window_id})
                 # foreign: someone else's dialog — never driven, never blocking
             if not ours:
                 return unproven
@@ -484,9 +477,7 @@ class ChromeUiAutomator:
             time.sleep(self.poll_interval)
         return None
 
-    def _prefer_browser_window(
-        self, windows: list[tuple[int, str, int]]
-    ) -> tuple[int, str, int]:
+    def _prefer_browser_window(self, windows: list[tuple[int, str, int]]) -> tuple[int, str, int]:
         """Prefer the main browser window among *proven* candidates.
 
         Ownership is decided by the caller; this only orders what is most
@@ -544,11 +535,7 @@ class ChromeUiAutomator:
                     stop = positions[later.key]
                     break
             parent = anchor.parent_key
-            segment = [
-                e
-                for e in elements[start:stop]
-                if e.parent_key == parent or e.key == anchor.key
-            ]
+            segment = [e for e in elements[start:stop] if e.parent_key == parent or e.key == anchor.key]
             ours = (wanted and anchor.name.strip().casefold() == wanted) or any(
                 extension_id.casefold() in e.name.casefold() for e in segment
             )
@@ -587,7 +574,9 @@ class ChromeUiAutomator:
         return None
 
     def _page_open(self) -> bool:
-        return any(token.casefold() in self._title_of(self._window_id).casefold() for token in PAGE_TITLE_TOKENS)
+        return any(
+            token.casefold() in self._title_of(self._window_id).casefold() for token in PAGE_TITLE_TOKENS
+        )
 
     def open_extensions_page(self, *, started: float | None = None) -> OperationResult:
         """Reach chrome://extensions/ through the normal browser UI.
@@ -756,9 +745,7 @@ class ChromeUiAutomator:
                 ErrorCode.USER_CONFIRMATION_REQUIRED,
                 diagnostics="toggle did not report enabled; policy or UI may require the user",
             )
-        return self._success(
-            "enable_developer_mode", started, evidence={"enabled": True, "changed": True}
-        )
+        return self._success("enable_developer_mode", started, evidence={"enabled": True, "changed": True})
 
     def load_unpacked_extension(self, path: Path) -> OperationResult:
         started = self.clock()
@@ -803,9 +790,7 @@ class ChromeUiAutomator:
                 current.append(
                     {
                         "title": title,
-                        "attribution": self._classify_process(
-                            self.backend.process_info(process_id)
-                        ),
+                        "attribution": self._classify_process(self.backend.process_info(process_id)),
                         "windowId": window_id,
                     }
                 )
@@ -938,9 +923,7 @@ class ChromeUiAutomator:
                 ErrorCode.EXTENSION_ENABLE_FAILED,
                 diagnostics="state read-back still reports disabled",
             )
-        return self._success(
-            "enable_extension", started, evidence={"enabled": True, "changed": True}
-        )
+        return self._success("enable_extension", started, evidence={"enabled": True, "changed": True})
 
     def pin_extension(self, extension_id: str) -> OperationResult:
         started = self.clock()
@@ -1017,9 +1000,7 @@ class ChromeUiAutomator:
                 diagnostics="pin state unconfirmed after click; reported as pending confirmation",
                 evidence={"pinned": "unconfirmed"},
             )
-        return self._success(
-            "pin_extension", started, evidence={"pinned": True, "changed": True}
-        )
+        return self._success("pin_extension", started, evidence={"pinned": True, "changed": True})
 
     def inspect_pin_state(self, extension_id: str) -> OperationResult:
         started = self.clock()
@@ -1111,16 +1092,11 @@ class ChromeUiAutomator:
             open_dialogs = [
                 {
                     "title": title,
-                    "attribution": self._classify_process(
-                        self.backend.process_info(process_id)
-                    ),
+                    "attribution": self._classify_process(self.backend.process_info(process_id)),
                     "windowId": window_id,
                 }
                 for window_id, title, process_id in self.backend.window_titles()
-                if any(
-                    token.casefold() in title.casefold()
-                    for token in REMOVE_DIALOG_TITLE_TOKENS
-                )
+                if any(token.casefold() in title.casefold() for token in REMOVE_DIALOG_TITLE_TOKENS)
             ]
             if open_dialogs:
                 evidence["removeDialogs"] = open_dialogs

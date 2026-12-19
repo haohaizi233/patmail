@@ -56,26 +56,18 @@ class FakeBackend:
         remove_trigger="",
     ):
         self.elements_by_window = elements_by_window or {}
-        self.windows = (
-            windows
-            if windows is not None
-            else [(WINDOW, "扩展程序 - Google Chrome", BROWSER_PID)]
-        )
+        self.windows = windows if windows is not None else [(WINDOW, "扩展程序 - Google Chrome", BROWSER_PID)]
         self.actions: list[tuple[str, int, str, object]] = []
         self.launched: list[list[str]] = []
         self.toggle_state = True
         self.processes: dict[int, dict[str, str]] = {}
         self.running: dict[int, bool] = {}
         self.dialog_window = dialog_window or (DIALOG, "选择文件夹", DIALOG_PID)
-        self.dialog_elements = (
-            FOLDER_DIALOG_ELEMENTS if dialog_elements is None else dialog_elements
-        )
+        self.dialog_elements = FOLDER_DIALOG_ELEMENTS if dialog_elements is None else dialog_elements
         self.dialog_process_info = dialog_process_info
         self.remove_dialog_window = remove_dialog_window
         self.remove_dialog_elements = (
-            REMOVE_DIALOG_ELEMENTS
-            if remove_dialog_elements is None
-            else remove_dialog_elements
+            REMOVE_DIALOG_ELEMENTS if remove_dialog_elements is None else remove_dialog_elements
         )
         self.remove_dialog_process_info = remove_dialog_process_info
         self.remove_trigger = remove_trigger
@@ -234,12 +226,10 @@ def test_load_unpacked_uses_the_folder_dialog_and_verifies_readback(tmp_path):
     root.mkdir()
     (root / "manifest.json").write_text('{"manifest_version": 3}', encoding="utf-8")
     backend = FakeBackend(
-        elements_by_window={
-            WINDOW: [ElementInfo("load-unpacked", "加载已解压的扩展程序", "Button", depth=2)]
-        }
+        elements_by_window={WINDOW: [ElementInfo("load-unpacked", "加载已解压的扩展程序", "Button", depth=2)]}
     )
     seen: list[str] = []
-    tool = automator(backend, lambda *_: (seen.append("read") or snapshot()))
+    tool = automator(backend, lambda *_: seen.append("read") or snapshot())
     tool.open_extensions_page()
     result = tool.load_unpacked_extension(root)
     assert result.ok and result.evidence["selectedPath"] == str(root)
@@ -256,9 +246,7 @@ def test_closed_dialog_is_not_success_when_profile_reports_nothing(tmp_path):
     root.mkdir()
     (root / "manifest.json").write_text('{"manifest_version": 3}', encoding="utf-8")
     backend = FakeBackend(
-        elements_by_window={
-            WINDOW: [ElementInfo("load-unpacked", "加载已解压的扩展程序", "Button", depth=2)]
-        }
+        elements_by_window={WINDOW: [ElementInfo("load-unpacked", "加载已解压的扩展程序", "Button", depth=2)]}
     )
     tool = automator(backend, lambda *_: None)
     tool.open_extensions_page()
@@ -297,12 +285,21 @@ def test_enable_extension_requires_readback_confirmation():
         elements_by_window={
             WINDOW: [
                 ElementInfo(
-                    "50:Text:name", "PatMail", "Text",
-                    automation_id="name", depth=4, parent_key=CARD_PARENT,
+                    "50:Text:name",
+                    "PatMail",
+                    "Text",
+                    automation_id="name",
+                    depth=4,
+                    parent_key=CARD_PARENT,
                 ),
                 ElementInfo(
-                    "t", "启用", "CheckBox", automation_id="enableToggle",
-                    toggle_state=False, depth=4, parent_key=CARD_PARENT,
+                    "t",
+                    "启用",
+                    "CheckBox",
+                    automation_id="enableToggle",
+                    toggle_state=False,
+                    depth=4,
+                    parent_key=CARD_PARENT,
                 ),
             ]
         }
@@ -318,8 +315,7 @@ def test_enable_extension_requires_readback_confirmation():
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.error is ErrorCode.EXTENSION_ENABLE_FAILED
     assert backend.actions == [("toggle", WINDOW, "t", True)], (
-        "the attributable toggle is clicked, but success still requires the "
-        "state read-back to confirm"
+        "the attributable toggle is clicked, but success still requires the state read-back to confirm"
     )
     states["enabled"] = True
     assert tool.enable_extension("a" * 32).status is OperationStatus.SKIPPED
@@ -406,9 +402,7 @@ def test_launched_instance_never_borrows_a_foreign_window():
         windows=[foreign],
     )
     backend.running = {BROWSER_PID: True}
-    backend.processes = {
-        77: {"exe": CHROME_EXE, "commandLine": "chrome.exe --user-data-dir=C:/Other"}
-    }
+    backend.processes = {77: {"exe": CHROME_EXE, "commandLine": "chrome.exe --user-data-dir=C:/Other"}}
     tool = automator(backend, lambda *_: None, timeout=0.5)
     result = tool.launch_browser()
     assert result.ok
@@ -494,9 +488,7 @@ def ext_root(tmp_path) -> Path:
     return root
 
 
-LOAD_UNPACKED_BUTTON = ElementInfo(
-    "load-unpacked", "加载已解压的扩展程序", "Button", depth=2
-)
+LOAD_UNPACKED_BUTTON = ElementInfo("load-unpacked", "加载已解压的扩展程序", "Button", depth=2)
 
 
 def test_stale_folder_dialog_is_dismissed_before_clicking(tmp_path):
@@ -541,9 +533,7 @@ def test_unremovable_stale_dialog_stops_with_precise_guidance(tmp_path):
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.error is ErrorCode.USER_CONFIRMATION_REQUIRED
     assert result.evidence == {
-        "blockedDialogs": [
-            {"title": "选择扩展程序目录。", "attribution": "ours", "windowId": DIALOG}
-        ]
+        "blockedDialogs": [{"title": "选择扩展程序目录。", "attribution": "ours", "windowId": DIALOG}]
     }
     kinds = [action[0] for action in backend.actions]
     assert kinds == [], "the click must not proceed through an unproven dialog state"
@@ -570,9 +560,7 @@ def test_unattributed_stale_dialog_blocks_the_click_but_is_never_driven(tmp_path
     result = tool.load_unpacked_extension(root)
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.evidence == {
-        "blockedDialogs": [
-            {"title": "选择扩展程序目录。", "attribution": "unknown", "windowId": DIALOG}
-        ]
+        "blockedDialogs": [{"title": "选择扩展程序目录。", "attribution": "unknown", "windowId": DIALOG}]
     }
     assert [action[0] for action in backend.actions] == [], "an unattributed dialog is never driven"
 
@@ -595,13 +583,13 @@ def test_foreign_stale_dialog_is_never_touched_and_never_blocks(tmp_path):
     result = tool.load_unpacked_extension(root)
     assert result.ok
     assert result.evidence["match"] == "owned-process"
-    assert all(
-        action[1] != STALE_DIALOG for action in backend.actions
-    ), "another application's dialog is never driven"
+    assert all(action[1] != STALE_DIALOG for action in backend.actions), (
+        "another application's dialog is never driven"
+    )
 
 
 def test_generic_title_dialog_without_ownership_is_never_driven(tmp_path):
-    """"选择文件夹" could be any application's picker; without a proof of
+    """ "选择文件夹" could be any application's picker; without a proof of
     ownership the generic title is never trusted, not even degraded."""
     root = ext_root(tmp_path)
     backend = FakeBackend(
@@ -614,9 +602,7 @@ def test_generic_title_dialog_without_ownership_is_never_driven(tmp_path):
     result = tool.load_unpacked_extension(root)
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.evidence == {
-        "dialogCandidates": [
-            {"title": "选择文件夹", "attribution": "unknown", "windowId": DIALOG}
-        ]
+        "dialogCandidates": [{"title": "选择文件夹", "attribution": "unknown", "windowId": DIALOG}]
     }
     assert [action[0] for action in backend.actions] == ["invoke"], "the dialog is never driven"
 
@@ -654,9 +640,7 @@ def test_partial_process_evidence_never_degrades_to_title_trust(tmp_path):
     result = tool.load_unpacked_extension(root)
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.evidence == {
-        "dialogCandidates": [
-            {"title": "选择扩展程序目录。", "attribution": "unknown", "windowId": DIALOG}
-        ]
+        "dialogCandidates": [{"title": "选择扩展程序目录。", "attribution": "unknown", "windowId": DIALOG}]
     }
     assert [action[0] for action in backend.actions] == ["invoke"], "the dialog is never driven"
 
@@ -701,9 +685,7 @@ def test_foreign_fresh_dialog_is_never_driven(tmp_path):
     result = tool.load_unpacked_extension(root)
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.evidence == {
-        "dialogCandidates": [
-            {"title": "选择文件夹", "attribution": "foreign", "windowId": DIALOG}
-        ]
+        "dialogCandidates": [{"title": "选择文件夹", "attribution": "foreign", "windowId": DIALOG}]
     }
     assert [action[0] for action in backend.actions] == ["invoke"], "the dialog is never driven"
 
@@ -719,9 +701,7 @@ def test_our_dialog_without_the_expected_layout_is_never_driven(tmp_path):
     result = tool.load_unpacked_extension(root)
     assert result.status is OperationStatus.NEEDS_USER_CONFIRMATION
     assert result.evidence == {
-        "dialogCandidates": [
-            {"title": "选择文件夹", "attribution": "ours", "windowId": DIALOG}
-        ]
+        "dialogCandidates": [{"title": "选择文件夹", "attribution": "ours", "windowId": DIALOG}]
     }
     assert [action[0] for action in backend.actions] == ["invoke"], "the dialog is never driven"
 
@@ -802,28 +782,50 @@ def card_tree(extra=()) -> list[ElementInfo]:
     the shape measured on real Chrome 156 (see verification notes)."""
     return [
         ElementInfo(
-            "56:Text:name", "PatMail Probe Alpha", "Text",
-            automation_id="name", depth=9, parent_key=CARD_PARENT,
+            "56:Text:name",
+            "PatMail Probe Alpha",
+            "Text",
+            automation_id="name",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "58:Text:id", "ID：fjebabccpolmbnnnjicpofgeegfbmcbi", "Text",
-            depth=9, parent_key=CARD_PARENT,
+            "58:Text:id",
+            "ID：fjebabccpolmbnnnjicpofgeegfbmcbi",
+            "Text",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            ALPHA_REMOVE, "移除", "Button",
-            automation_id="removeButton", depth=9, parent_key=CARD_PARENT,
+            ALPHA_REMOVE,
+            "移除",
+            "Button",
+            automation_id="removeButton",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "64:Text:name", "PatMail Probe Beta", "Text",
-            automation_id="name", depth=9, parent_key=CARD_PARENT,
+            "64:Text:name",
+            "PatMail Probe Beta",
+            "Text",
+            automation_id="name",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "66:Text:id", "ID：bcgaacobgnnalbcaenlnbdliijjfnece", "Text",
-            depth=9, parent_key=CARD_PARENT,
+            "66:Text:id",
+            "ID：bcgaacobgnnalbcaenlnbdliijjfnece",
+            "Text",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            BETA_REMOVE, "移除", "Button",
-            automation_id="removeButton", depth=9, parent_key=CARD_PARENT,
+            BETA_REMOVE,
+            "移除",
+            "Button",
+            automation_id="removeButton",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         *extra,
     ]
@@ -899,12 +901,20 @@ def test_remove_refuses_when_two_cards_could_be_ours():
     duplicated = card_tree(
         extra=[
             ElementInfo(
-                "70:Text:name", "PatMail Probe Alpha", "Text",
-                automation_id="name", depth=9, parent_key=CARD_PARENT,
+                "70:Text:name",
+                "PatMail Probe Alpha",
+                "Text",
+                automation_id="name",
+                depth=9,
+                parent_key=CARD_PARENT,
             ),
             ElementInfo(
-                "72:Button:removeButton", "移除", "Button",
-                automation_id="removeButton", depth=9, parent_key=CARD_PARENT,
+                "72:Button:removeButton",
+                "移除",
+                "Button",
+                automation_id="removeButton",
+                depth=9,
+                parent_key=CARD_PARENT,
             ),
         ]
     )
@@ -987,30 +997,52 @@ def enable_tree(extra=()) -> list[ElementInfo]:
     own enable toggle — the same shape as the remove fixtures."""
     return [
         ElementInfo(
-            "56:Text:name", "PatMail Probe Alpha", "Text",
-            automation_id="name", depth=9, parent_key=CARD_PARENT,
+            "56:Text:name",
+            "PatMail Probe Alpha",
+            "Text",
+            automation_id="name",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "58:Text:id", "ID：fjebabccpolmbnnnjicpofgeegfbmcbi", "Text",
-            depth=9, parent_key=CARD_PARENT,
+            "58:Text:id",
+            "ID：fjebabccpolmbnnnjicpofgeegfbmcbi",
+            "Text",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            ALPHA_TOGGLE, "启用", "CheckBox",
-            automation_id="enableToggle", toggle_state=False,
-            depth=9, parent_key=CARD_PARENT,
+            ALPHA_TOGGLE,
+            "启用",
+            "CheckBox",
+            automation_id="enableToggle",
+            toggle_state=False,
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "64:Text:name", "PatMail Probe Beta", "Text",
-            automation_id="name", depth=9, parent_key=CARD_PARENT,
+            "64:Text:name",
+            "PatMail Probe Beta",
+            "Text",
+            automation_id="name",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            "66:Text:id", "ID：bcgaacobgnnalbcaenlnbdliijjfnece", "Text",
-            depth=9, parent_key=CARD_PARENT,
+            "66:Text:id",
+            "ID：bcgaacobgnnalbcaenlnbdliijjfnece",
+            "Text",
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         ElementInfo(
-            BETA_TOGGLE, "启用", "CheckBox",
-            automation_id="enableToggle", toggle_state=False,
-            depth=9, parent_key=CARD_PARENT,
+            BETA_TOGGLE,
+            "启用",
+            "CheckBox",
+            automation_id="enableToggle",
+            toggle_state=False,
+            depth=9,
+            parent_key=CARD_PARENT,
         ),
         *extra,
     ]
@@ -1042,13 +1074,21 @@ def test_enable_refuses_when_two_cards_could_be_ours():
     duplicated = enable_tree(
         extra=[
             ElementInfo(
-                "70:Text:name", "PatMail Probe Alpha", "Text",
-                automation_id="name", depth=9, parent_key=CARD_PARENT,
+                "70:Text:name",
+                "PatMail Probe Alpha",
+                "Text",
+                automation_id="name",
+                depth=9,
+                parent_key=CARD_PARENT,
             ),
             ElementInfo(
-                "72:CheckBox:enableToggle", "启用", "CheckBox",
-                automation_id="enableToggle", toggle_state=False,
-                depth=9, parent_key=CARD_PARENT,
+                "72:CheckBox:enableToggle",
+                "启用",
+                "CheckBox",
+                automation_id="enableToggle",
+                toggle_state=False,
+                depth=9,
+                parent_key=CARD_PARENT,
             ),
         ]
     )

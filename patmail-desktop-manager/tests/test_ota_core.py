@@ -475,9 +475,7 @@ class LoopExtension:
         from time import sleep
 
         while self.running:
-            reply = self.sessions.receive(
-                self.extension, "poll_commands", {"sessionNonce": self.nonce}
-            )
+            reply = self.sessions.receive(self.extension, "poll_commands", {"sessionNonce": self.nonce})
             for envelope in list(reply.get("commands") or []):
                 self.envelopes.append(dict(envelope))
                 self.sessions.receive(

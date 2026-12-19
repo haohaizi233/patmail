@@ -145,9 +145,7 @@ class DesktopBackend:
             received = request.get("payload")
             if not isinstance(received, dict):
                 return {"ok": False, "error": "invalid_payload"}
-            return self._sessions.receive(
-                extension_id, str(request.get("command", "")), received
-            )
+            return self._sessions.receive(extension_id, str(request.get("command", "")), received)
         if request.get("protocolVersion") != 1:
             return {"ok": False, "error": "unsupported_protocol"}
         if request.get("command") not in {"hello", "heartbeat", "status"}:
@@ -462,9 +460,7 @@ class DesktopBackend:
                 legacy = self._native_status
                 fresh = monotonic() - float(str(legacy.get("received", "-1000"))) < 180
                 reasons.append(
-                    "旧版扩展协议无法提供业务准入证明，请更新扩展"
-                    if fresh
-                    else "已绑定扩展尚未建立有效会话"
+                    "旧版扩展协议无法提供业务准入证明，请更新扩展" if fresh else "已绑定扩展尚未建立有效会话"
                 )
         return not reasons, reasons
 
@@ -492,7 +488,9 @@ class DesktopBackend:
             candidates.append(Path(sys.executable).resolve().parent / "extension-release")
         candidates.append(self.data_dir / "extension-release")
         for candidate in candidates:
-            if (candidate / "update-manifest.json").is_file() and (candidate / "update-manifest.sig").is_file():
+            if (candidate / "update-manifest.json").is_file() and (
+                candidate / "update-manifest.sig"
+            ).is_file():
                 return candidate
         raise LifecycleError(ErrorCode.PACKAGE_SIGNATURE_INVALID, "no signed offline release bundle")
 
@@ -518,7 +516,9 @@ class DesktopBackend:
                 if not item.is_file() or item.stat().st_size > limit:
                     raise ValueError("签名发布产物大小无效")
             try:
-                signed = verify_manifest(manifest_path.read_bytes(), signature_path.read_bytes(), self._trust())
+                signed = verify_manifest(
+                    manifest_path.read_bytes(), signature_path.read_bytes(), self._trust()
+                )
             except (OSError, ValueError, TypeError) as error:
                 raise LifecycleError(ErrorCode.PACKAGE_SIGNATURE_INVALID, str(error)) from error
             package = bundle / signed.manifest.packageName
@@ -529,14 +529,21 @@ class DesktopBackend:
             if signed is None or package is None:
                 raise ValueError("暂无经过验证的正式发布")
         model = signed.manifest
-        if (model.channel != self.settings()["channel"]
-                or Version.parse(model.minDesktopVersion) > Version.parse(desktop_version())
-                or chrome_version(installation.version) < chrome_version(model.minBrowserVersion)
-                or model.minBackendVersion != "0.0.0" or model.migrationRequirements
-                or not self.policy.policy().allows(model.version, self.device_id, model.rolloutPercentage)):
+        if (
+            model.channel != self.settings()["channel"]
+            or Version.parse(model.minDesktopVersion) > Version.parse(desktop_version())
+            or chrome_version(installation.version) < chrome_version(model.minBrowserVersion)
+            or model.minBackendVersion != "0.0.0"
+            or model.migrationRequirements
+            or not self.policy.policy().allows(model.version, self.device_id, model.rolloutPercentage)
+        ):
             raise ValueError("发布版本、浏览器兼容性或迁移条件不满足")
         assert_safe_ancestry(package)
-        if not package.is_file() or package.stat().st_size != model.packageSize or digest_file(package) != model.sha256:
+        if (
+            not package.is_file()
+            or package.stat().st_size != model.packageSize
+            or digest_file(package) != model.sha256
+        ):
             raise ValueError("安装包完整性校验失败")
         # Copy then verify the private staging copy; never extract bytes from a
         # mutable user-supplied path after its validation.
@@ -563,12 +570,22 @@ class DesktopBackend:
         snapshot = self._sessions.snapshot(extension_id) if extension_id else {}
         return dict(snapshot) if isinstance(snapshot, dict) else {}
 
-    def _adopt_binding(self, report: InstallReport, profile: ChromeProfile, installation: ChromeInstallation) -> None:
+    def _adopt_binding(
+        self, report: InstallReport, profile: ChromeProfile, installation: ChromeInstallation
+    ) -> None:
         """A completed install becomes the managed extension from now on."""
         if not report.extension_id or not report.install_path:
             return
-        self.db.set_settings({"binding": {"path": report.install_path, "extensionId": report.extension_id,
-                                           "profile": profile.directory_name, "userDataDir": str(installation.user_data_dir)}})
+        self.db.set_settings(
+            {
+                "binding": {
+                    "path": report.install_path,
+                    "extensionId": report.extension_id,
+                    "profile": profile.directory_name,
+                    "userDataDir": str(installation.user_data_dir),
+                }
+            }
+        )
         self._native_status = {}
         # Keep the genuine just-established session after adopting its identity.
 
@@ -654,7 +671,9 @@ class DesktopBackend:
             installation = discover_browser()
         except LifecycleError as error:
             info = error.info
-            env.update({"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step})
+            env.update(
+                {"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step}
+            )
             try:
                 candidates = discover_installations()
             except Exception:  # discovery is best-effort context for the message
@@ -671,7 +690,10 @@ class DesktopBackend:
                     }
                 )
         if installation is not None:
-            allowed = not installation.policy.extension_install_blocked and installation.policy.developer_mode_allowed
+            allowed = (
+                not installation.policy.extension_install_blocked
+                and installation.policy.developer_mode_allowed
+            )
             env.update(
                 {
                     "found": True,
@@ -684,14 +706,24 @@ class DesktopBackend:
             )
             if not allowed:
                 info = error_info(ErrorCode.BROWSER_POLICY_RESTRICTED)
-                env.update({"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step})
+                env.update(
+                    {
+                        "errorCode": info.code.value,
+                        "userMessage": info.user_message,
+                        "nextStep": info.next_step,
+                    }
+                )
             else:
                 try:
                     profiles_raw = discover_profiles(installation.user_data_dir)
                 except LifecycleError as error:
                     info = error.info
                     env.update(
-                        {"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step}
+                        {
+                            "errorCode": info.code.value,
+                            "userMessage": info.user_message,
+                            "nextStep": info.next_step,
+                        }
                     )
         target = next((item for item in profiles_raw if item.directory_name == binding.get("profile")), None)
         if target is None and len(profiles_raw) == 1:
@@ -725,7 +757,11 @@ class DesktopBackend:
         return {
             "browserEnv": env,
             "profiles": [
-                {"directoryName": item.directory_name, "displayName": item.display_name, "isDefault": item.is_default}
+                {
+                    "directoryName": item.directory_name,
+                    "displayName": item.display_name,
+                    "isDefault": item.is_default,
+                }
                 for item in profiles_raw
             ],
             "targetProfile": (
@@ -746,27 +782,41 @@ class DesktopBackend:
         try:
             installation, profile = self._environment(str(arguments.get("profile", "")))
             try:
-                source = self._verified_install_source(str(arguments.get("source", "") or ""), installation, progress)
+                source = self._verified_install_source(
+                    str(arguments.get("source", "") or ""), installation, progress
+                )
             except (ValueError, OSError, LifecycleError, httpx.HTTPError) as error:
                 report = InstallReport()
-                report.steps.append(OperationResult.failure(
-                    "verify_package", error.code if isinstance(error, LifecycleError) else ErrorCode.PACKAGE_INTEGRITY_INVALID,
-                    diagnostics=str(error)
-                ))
+                report.steps.append(
+                    OperationResult.failure(
+                        "verify_package",
+                        error.code
+                        if isinstance(error, LifecycleError)
+                        else ErrorCode.PACKAGE_INTEGRITY_INVALID,
+                        diagnostics=str(error),
+                    )
+                )
                 return self._classify_report(report)
             binding = self.settings().get("binding") or {}
             expected = str(binding.get("extensionId", "")) or None
             identity = identify(source)
-            final_id = identity.extension_id if identity.source == "manifest-key" else extension_id_from_path(self.root / "current")
+            final_id = (
+                identity.extension_id
+                if identity.source == "manifest-key"
+                else extension_id_from_path(self.root / "current")
+            )
             # A direct install or repair must not replace a different existing
             # tree outside the recoverable OTA switch transaction.
             target = self.root / "current"
             if target.exists() and tree_digest(target) != tree_digest(source):
                 report = InstallReport()
-                report.steps.append(OperationResult.failure(
-                    "prepare_package", ErrorCode.RECOVERY_REQUIRED,
-                    diagnostics="受管旧版本与签名发布内容不同，请使用更新中心的事务化更新或联系技术支持"
-                ))
+                report.steps.append(
+                    OperationResult.failure(
+                        "prepare_package",
+                        ErrorCode.RECOVERY_REQUIRED,
+                        diagnostics="受管旧版本与签名发布内容不同，请使用更新中心的事务化更新或联系技术支持",
+                    )
+                )
                 return self._classify_report(report)
             if not binding:
                 self._sessions.invalidate()
@@ -781,13 +831,19 @@ class DesktopBackend:
                 journal=self.db,
                 observer=lambda event: progress(event),
             )
-            report = flow.run(source, install_root=self.root, expected_extension_id=expected, require_pin=False)
+            report = flow.run(
+                source, install_root=self.root, expected_extension_id=expected, require_pin=False
+            )
             outcome = self._classify_report(report)
             if report.ok:
                 self._adopt_binding(report, profile, installation)
             return outcome
         finally:
-            if source is not None and source.parent.parent == self.root and source.parent.name.startswith(".verified-"):
+            if (
+                source is not None
+                and source.parent.parent == self.root
+                and source.parent.name.startswith(".verified-")
+            ):
                 shutil.rmtree(source.parent, ignore_errors=True)
             if self._installing_id and not self._bound_id():
                 self._sessions.invalidate()
@@ -907,8 +963,7 @@ class DesktopBackend:
                 "installReady": ready,
                 "installReadiness": readiness,
                 "browser": (
-                    f"已握手 · {native['runningVersion']} · "
-                    f"{'准入前置已就绪' if ready else '准入前置未满足'}"
+                    f"已握手 · {native['runningVersion']} · {'准入前置已就绪' if ready else '准入前置未满足'}"
                 )
                 if native
                 else "尚未收到已绑定扩展的握手",

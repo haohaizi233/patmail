@@ -79,7 +79,9 @@ def discover_profiles(user_data_dir: Path) -> list[ChromeProfile]:
         )
     if not profiles:
         raise LifecycleError(ErrorCode.PROFILE_NOT_FOUND, f"no usable profile under {user_data_dir}")
-    profiles.sort(key=lambda item: (not item.is_default, item.directory_name != "Default", item.directory_name))
+    profiles.sort(
+        key=lambda item: (not item.is_default, item.directory_name != "Default", item.directory_name)
+    )
     return profiles
 
 
@@ -102,4 +104,6 @@ def select_profile(user_data_dir: Path, directory_name: str | None = None) -> Ch
 
 
 def _valid_directory(name: str) -> bool:
-    return bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name and "\x00" not in name
+    return (
+        bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name and "\x00" not in name
+    )

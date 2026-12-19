@@ -222,7 +222,9 @@ def _process_info(pid: int) -> dict[str, str]:
             ]
 
         needed = ctypes.c_ulong()
-        ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(needed))  # ProcessCommandLineInformation
+        ntdll.NtQueryInformationProcess(
+            handle, 60, None, 0, ctypes.byref(needed)
+        )  # ProcessCommandLineInformation
         if needed.value:
             raw = ctypes.create_string_buffer(needed.value)
             status = ntdll.NtQueryInformationProcess(handle, 60, raw, needed.value, ctypes.byref(needed))

@@ -77,3 +77,9 @@ pnpm scan:secrets --write-baseline  # 把当前发现登记进例外表（必须
 - 第三方 Action 全部锁定完整 Commit SHA（`actions/checkout`、`setup-node`、`setup-python`、`cache`、`upload/download-artifact`），Dependabot 负责升级。
 - workflow 级 `permissions: contents: read`，非必要不给 `contents: write`；并发取消只作用于同分支 / 同 PR（`concurrency.group` 含 `github.ref`）。
 - 不在 CI 输出未经校验的脚本插值（`${{ github.* }}` 不直接进 `run:` 拼接执行）；制品保留 14–30 天。
+
+### Native Messaging（桌面管理器）
+
+- `nativeMessaging` 仅用于连接固定主机 `com.patmail.desktop_manager`；不开放任意命令、文件读取或外部程序启动。
+- HKCU 注册清单的 allowed_origins 限定经验证的扩展 ID；主机验证协议版本、请求 ID、消息大小及会话。发送握手、心跳与有限的 OTA 回执。
+- WAL 和下载审计使用真实来源；全局作业覆盖未完成时拒绝更新，不伪造静默。正常安装及修复仍需组织签名、Chrome 用户确认及可恢复事务。

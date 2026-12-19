@@ -178,9 +178,7 @@ def _round_t12(evidence, installation, profile, automator, source, install_root)
     report = flow.run(source, install_root=install_root, expected_extension_id=expected)
     prepare = step_by_operation(report, "prepare_package")
     checks["blockedWithIdentityError"] = (
-        prepare is not None
-        and not prepare.ok
-        and prepare.error == ErrorCode.EXTENSION_ID_MISMATCH
+        prepare is not None and not prepare.ok and prepare.error == ErrorCode.EXTENSION_ID_MISMATCH
     )
     checks["reportedFailed"] = report.status.value == "FAILED"
     checks["noPackageTree"] = not (install_root / "current").exists()
@@ -226,8 +224,8 @@ def _round_t13(evidence, installation, profile, automator, source, install_root,
         not host_registration().get("present") and not (sabotage / "PatMail" / "native-host").exists()
     )
     checks["packagePreparedButRunFailed"] = (
-        (install_root / "current").is_dir() and report.status.value == "FAILED"
-    )
+        install_root / "current"
+    ).is_dir() and report.status.value == "FAILED"
     evidence["rounds"]["t13"] = {"report": report.describe(), "checks": checks}
 
     # Positive control: the real registrar writes a real registration and the
@@ -235,7 +233,9 @@ def _round_t13(evidence, installation, profile, automator, source, install_root,
     positive: dict[str, object] = {}
     extension_id = extension_id_from_path(install_root / "current")
     try:
-        target = load_native_registrar()(extension_id, Path(__file__).resolve().parent.parent / "native_host" / "main.py")
+        target = load_native_registrar()(
+            extension_id, Path(__file__).resolve().parent.parent / "native_host" / "main.py"
+        )
         registered = host_registration()
         positive["registered"] = registered
         positive["ownsRegistration"] = bool(
@@ -266,9 +266,7 @@ def _round_t14(evidence, installation, profile, automator, source, install_root,
     evidence["rounds"] = evidence["rounds"] if isinstance(evidence["rounds"], dict) else {}
     handshake = step_by_operation(report, "native_handshake")
     checks["handshakeTimedOut"] = (
-        handshake is not None
-        and not handshake.ok
-        and handshake.error == ErrorCode.NATIVE_HANDSHAKE_TIMEOUT
+        handshake is not None and not handshake.ok and handshake.error == ErrorCode.NATIVE_HANDSHAKE_TIMEOUT
     )
     checks["neverFullSuccess"] = report.status.value == "COMPLETED_WITH_WARNINGS"
     checks["installProvenByReadback"] = any(

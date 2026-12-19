@@ -120,9 +120,7 @@ def _restore_registry(was_present: bool, previous: str | None) -> None:
 
     with suppress(OSError):
         if was_present:
-            with winreg.CreateKeyEx(
-                winreg.HKEY_CURRENT_USER, _key_path(), 0, winreg.KEY_SET_VALUE
-            ) as key:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _key_path(), 0, winreg.KEY_SET_VALUE) as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(previous or ""))
             return
         with winreg.OpenKeyEx(winreg.HKEY_CURRENT_USER, _key_path(), 0, winreg.KEY_SET_VALUE) as key:

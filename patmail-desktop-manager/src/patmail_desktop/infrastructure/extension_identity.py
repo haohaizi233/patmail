@@ -40,9 +40,7 @@ def chromium_id(digest_input: bytes) -> str:
     """
     digest = hashlib.sha256(digest_input).digest()
     return "".join(
-        chr(ord("a") + nibble)
-        for byte in digest[:16]
-        for nibble in ((byte >> 4) & 0x0F, byte & 0x0F)
+        chr(ord("a") + nibble) for byte in digest[:16] for nibble in ((byte >> 4) & 0x0F, byte & 0x0F)
     )
 
 

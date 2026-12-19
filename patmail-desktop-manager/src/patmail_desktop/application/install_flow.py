@@ -289,8 +289,7 @@ def prepare_extension_package(
     if expected_extension_id is not None and final.extension_id != expected_extension_id.lower():
         raise LifecycleError(
             ErrorCode.EXTENSION_ID_MISMATCH,
-            f"install path derives {final.extension_id} via {final.source}, "
-            f"expected {expected_extension_id}",
+            f"install path derives {final.extension_id} via {final.source}, expected {expected_extension_id}",
         )
     staging = root / f".stage-{time.time_ns()}"
     try:
@@ -368,9 +367,7 @@ class InstallFlow:
                 self._row = None
         return report
 
-    def _begin_row(
-        self, install_root: Path, source: Path, report: InstallReport
-    ) -> dict[str, Any] | None:
+    def _begin_row(self, install_root: Path, source: Path, report: InstallReport) -> dict[str, Any] | None:
         """Open one journal row; any earlier interrupted install is retired.
 
         A superseded run is closed as FAILED with its reason — it never
@@ -383,9 +380,7 @@ class InstallFlow:
             if stale.get("kind") != "install":
                 continue
             closed = {key: value for key, value in stale.items() if key != "state"}
-            self._journal.save(
-                closed, UpdateState.FAILED, "被新的安装/修复运行接管；该运行重新核实机器状态"
-            )
+            self._journal.save(closed, UpdateState.FAILED, "被新的安装/修复运行接管；该运行重新核实机器状态")
         row = {
             "id": uuid4().hex,
             "kind": "install",
@@ -472,9 +467,7 @@ class InstallFlow:
             return
         report.status = UpdateState.COMPLETED
 
-    def _record(
-        self, report: InstallReport, call: Callable[[], OperationResult]
-    ) -> OperationResult:
+    def _record(self, report: InstallReport, call: Callable[[], OperationResult]) -> OperationResult:
         result = call()
         self._append_step(report, result)
         return result
@@ -527,9 +520,7 @@ class InstallFlow:
                     profile=self.profile.directory_name,
                     diagnostics=str(error),
                 )
-            return OperationResult.success(
-                "business_admission", diagnostics="全局业务静默已证明"
-            )
+            return OperationResult.success("business_admission", diagnostics="全局业务静默已证明")
 
         result = self._record(report, admit)
         if not result.ok:
@@ -647,9 +638,7 @@ class InstallFlow:
             self._abort(report)
             return
 
-        verify = self._record(
-            report, lambda: self.automator.verify_extension(extension_id, version)
-        )
+        verify = self._record(report, lambda: self.automator.verify_extension(extension_id, version))
         if not verify.ok:
             self._abort(report)
             return
@@ -658,9 +647,7 @@ class InstallFlow:
 
         warnings = bool(verify.evidence.get("warnings")) or not pin.ok
         report.status = (
-            UpdateState.COMPLETED_WITH_WARNINGS
-            if warnings or not handshake_ok
-            else UpdateState.COMPLETED
+            UpdateState.COMPLETED_WITH_WARNINGS if warnings or not handshake_ok else UpdateState.COMPLETED
         )
 
     def _register_native_host(self, extension_id: str) -> OperationResult:

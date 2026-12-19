@@ -119,8 +119,7 @@ def main() -> int:
             expected_id in str(origin) for origin in before.get("allowedOrigins", [])
         ):
             evidence["error"] = (
-                "a Native Messaging host registration for another extension exists; "
-                "refusing to overwrite it"
+                "a Native Messaging host registration for another extension exists; refusing to overwrite it"
             )
             print(json.dumps(evidence, ensure_ascii=False, indent=2))
             return 2

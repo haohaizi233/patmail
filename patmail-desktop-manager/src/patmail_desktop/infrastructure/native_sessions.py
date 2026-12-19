@@ -125,9 +125,7 @@ class NativeSessions:
                     }
                     self._changed.notify_all()
                     return {"ok": True}
-                decision = self._verify_extension_proof(
-                    payload, str(pending.envelope.get("issuedAt", ""))
-                )
+                decision = self._verify_extension_proof(payload, str(pending.envelope.get("issuedAt", "")))
                 if decision.get("admitted") is True:
                     pending.response = {
                         "status": "accepted",

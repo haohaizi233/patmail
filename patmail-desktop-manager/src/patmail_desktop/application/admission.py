@@ -70,9 +70,7 @@ class ExtensionEvidence:
         described: dict[str, Any] = {
             "auditedAt": self.audited_at.isoformat(),
             "walHeads": {
-                slot: [
-                    {"scope": head.scope, "state": head.state, "at": head.at} for head in heads
-                ]
+                slot: [{"scope": head.scope, "state": head.state, "at": head.at} for head in heads]
                 for slot, heads in self.wal_heads.items()
             },
             "downloadsInProgress": self.downloads_in_progress,

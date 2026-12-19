@@ -49,15 +49,27 @@ def make_source(where: Path) -> Path:
         archive.writestr("manifest.json", '{"manifest_version":3,"name":"PatMail","version":"2.0.0"}')
         archive.writestr("background.js", "// fixture service worker")
     key = Ed25519PrivateKey.generate()
-    (where.parent / "trusted_keys.json").write_text(json.dumps({
-        "test": base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
-    }), encoding="utf-8")
+    (where.parent / "trusted_keys.json").write_text(
+        json.dumps({"test": base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")}),
+        encoding="utf-8",
+    )
     model = UpdateManifest(
-        schemaVersion=1, productId="patmail-extension", version="2.0.0", manifestVersion="2.0.0",
-        channel="stable", publishedAt="2026-12-19T00:00:00Z", minDesktopVersion="0.1.0",
-        minBackendVersion="0.0.0", minBrowserVersion="114", packageName=package.name,
-        packageSize=package.stat().st_size, sha256=digest_file(package), keyId="test",
-        rolloutPercentage=100, releaseNotes="fixture", migrationRequirements=[],
+        schemaVersion=1,
+        productId="patmail-extension",
+        version="2.0.0",
+        manifestVersion="2.0.0",
+        channel="stable",
+        publishedAt="2026-12-19T00:00:00Z",
+        minDesktopVersion="0.1.0",
+        minBackendVersion="0.0.0",
+        minBrowserVersion="114",
+        packageName=package.name,
+        packageSize=package.stat().st_size,
+        sha256=digest_file(package),
+        keyId="test",
+        rolloutPercentage=100,
+        releaseNotes="fixture",
+        migrationRequirements=[],
     )
     payload = canonical_manifest(model)
     (where / "update-manifest.json").write_bytes(payload)
@@ -101,9 +113,7 @@ class FakeAutomator:
             "enable_extension": OperationResult.success("enable_extension"),
             "pin_extension": OperationResult.success("pin_extension"),
             "remove_extension": OperationResult.success("remove_extension"),
-            "verify_extension": OperationResult.success(
-                "verify_extension", evidence={"warnings": []}
-            ),
+            "verify_extension": OperationResult.success("verify_extension", evidence={"warnings": []}),
         }
         self.results.update(results or {})
 
@@ -240,8 +250,12 @@ def test_install_extension_completes_and_adopts_the_binding(tmp_path, monkeypatc
     assert registrar.calls and registrar.calls[0][0] == final_id
     assert automator.calls == SUCCESS_ORDER[4:-1]
     binding = backend.settings()["binding"]
-    assert binding == {"path": str(backend.root / "current"), "extensionId": final_id,
-                       "profile": profile().directory_name, "userDataDir": str(installation().user_data_dir)}
+    assert binding == {
+        "path": str(backend.root / "current"),
+        "extensionId": final_id,
+        "profile": profile().directory_name,
+        "userDataDir": str(installation().user_data_dir),
+    }
 
 
 def test_install_failure_is_classified_for_the_employee(tmp_path, monkeypatch, fakes):
@@ -296,7 +310,10 @@ def test_uninstall_removes_the_extension_and_clears_the_binding(tmp_path, monkey
     registrar, unregistrar = fakes
     backend, automator = make_backend(tmp_path, monkeypatch, fakes)
     source = make_source(tmp_path / "pkg")
-    assert backend.invoke("install_extension", {"source": str(source)}, lambda _e: None)["installStatus"] == "COMPLETED"
+    assert (
+        backend.invoke("install_extension", {"source": str(source)}, lambda _e: None)["installStatus"]
+        == "COMPLETED"
+    )
     result = backend.invoke("uninstall_extension", {}, lambda _e: None)
     assert result["installStatus"] == "COMPLETED"
     assert "remove_extension" in automator.calls
@@ -406,12 +423,14 @@ def test_first_handshake_admits_only_pending_verified_identity(tmp_path, monkeyp
     original = automator.load_unpacked_extension
     identity = extension_id_from_path(backend.root / "current")
     monkeypatch.setattr(backend, "_handshake_probe", DesktopBackend._handshake_probe.__get__(backend))
+
     def load(path):
         result = original(path)
         message = {"protocolVersion": 2, "command": "hello", "payload": {"extensionVersion": "2.0.0"}}
         assert backend.native_message({**message, "extensionId": "a" * 32})["ok"] is False
         assert backend.native_message({**message, "extensionId": identity})["ok"] is True
         return result
+
     monkeypatch.setattr(automator, "load_unpacked_extension", load)
     outcome = backend.invoke("install_extension", {"source": str(bundle)})
     assert outcome["installStatus"] == "COMPLETED"

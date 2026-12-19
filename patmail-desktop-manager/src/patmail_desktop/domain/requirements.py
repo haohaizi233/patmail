@@ -28,7 +28,9 @@ def manifest_browser_requirement(manifest: dict[str, Any]) -> str:
 
 def _numeric(value: str) -> tuple[int, ...]:
     parts = value.split(".")
-    if not 1 <= len(parts) <= 4 or any(not part.isdigit() or (len(part) > 1 and part[0] == "0") for part in parts):
+    if not 1 <= len(parts) <= 4 or any(
+        not part.isdigit() or (len(part) > 1 and part[0] == "0") for part in parts
+    ):
         raise ValueError("无效的浏览器版本号")
     return tuple(int(part) for part in parts)
 

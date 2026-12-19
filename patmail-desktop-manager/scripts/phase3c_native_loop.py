@@ -277,9 +277,7 @@ def crash_worker(argv: list[str]) -> int:
 
     blob = json.loads(args.signed.read_text(encoding="utf-8"))
     key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(blob["publicKey"]))
-    signed = verify_manifest(
-        bytes.fromhex(blob["payload"]), bytes.fromhex(blob["signature"]), {KEY_ID: key}
-    )
+    signed = verify_manifest(bytes.fromhex(blob["payload"]), bytes.fromhex(blob["signature"]), {KEY_ID: key})
 
     backend = DesktopBackend(args.data_dir)
     log_path = args.work_dir / "worker-traffic.jsonl"
@@ -289,7 +287,10 @@ def crash_worker(argv: list[str]) -> int:
         response = backend.native_message(request)
         traffic.record(request, response)
         with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"request": request.get("command"), "ok": response.get("ok")}, ensure_ascii=False) + "\n")
+            handle.write(
+                json.dumps({"request": request.get("command"), "ok": response.get("ok")}, ensure_ascii=False)
+                + "\n"
+            )
         return response
 
     service = PipeService(handler)
@@ -379,15 +380,12 @@ def main() -> int:
         service = PipeService(handler)
         traffic_recorder = traffic
         _current_service.update({"service": service, "traffic": traffic_recorder})
-        automator = ChromeUiAutomator(
-            installation, profile, UiaBackend(), timeout=45.0, poll_interval=0.25
-        )
+        automator = ChromeUiAutomator(installation, profile, UiaBackend(), timeout=45.0, poll_interval=0.25)
+
         def flush() -> None:
             """Persist evidence after every phase; real-machine runs are costly."""
             if args.out:
-                args.out.write_text(
-                    json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
+                args.out.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
 
         try:
             service.start()
@@ -434,9 +432,7 @@ def main() -> int:
             raise
         finally:
             evidence["traffic"] = traffic.describe()
-            evidence["cleanup"] = cleanup(
-                backend, automator, extension_id, install_root, profile, tmp_path
-            )
+            evidence["cleanup"] = cleanup(backend, automator, extension_id, install_root, profile, tmp_path)
             flush()
 
     text = json.dumps(evidence, ensure_ascii=False, indent=2)
@@ -468,9 +464,7 @@ def phase_a14(evidence, backend, traffic, args) -> None:
     # Session liveness: heartbeats/polls keep advancing lastHeartbeat.
     time.sleep(2.0)
     later = backend._sessions.snapshot(ext_id)
-    checks["lastHeartbeatAdvances"] = bool(
-        later and later.get("lastHeartbeat") != first.get("lastHeartbeat")
-    )
+    checks["lastHeartbeatAdvances"] = bool(later and later.get("lastHeartbeat") != first.get("lastHeartbeat"))
     evidence["a14"] = {
         "checks": checks,
         "firstSession": first,
@@ -516,12 +510,10 @@ def phase_t15(evidence, backend, tmp_path, target, private_key) -> None:
     started = time.monotonic()
     state = engine.install(target, archive, signed)
     checks["updateCommitted"] = state is UpdateState.COMMITTED
-    checks["identityPreserved"] = (
-        extension_id_from_path(target) == identity_before == ext_id
+    checks["identityPreserved"] = extension_id_from_path(target) == identity_before == ext_id
+    checks["versionSwappedOnDisk"] = (
+        json.loads((target / "manifest.json").read_text(encoding="utf-8"))["version"] == "0.0.4"
     )
-    checks["versionSwappedOnDisk"] = json.loads((target / "manifest.json").read_text(encoding="utf-8"))[
-        "version"
-    ] == "0.0.4"
     running = wait_for(
         lambda: (lambda snap: snap if snap.get("runningVersion") == "0.0.4" else None)(
             backend._sessions.snapshot(ext_id)
@@ -553,8 +545,7 @@ def phase_t15(evidence, backend, tmp_path, target, private_key) -> None:
         (
             h
             for h in backend_traffic(backend)["heartbeats"]
-            if ((h["payload"].get("boot") or {}).get("updateLease") or {}).get("commandId")
-            == lease_command
+            if ((h["payload"].get("boot") or {}).get("updateLease") or {}).get("commandId") == lease_command
         ),
         None,
     )
@@ -562,9 +553,7 @@ def phase_t15(evidence, backend, tmp_path, target, private_key) -> None:
     rows = backend.db.events()
     checks["journalRowBoundToCommands"] = bool(
         prepare_ack
-        and any(
-            row.get("transaction_id") == prepare_ack["payload"].get("transactionId") for row in rows
-        )
+        and any(row.get("transaction_id") == prepare_ack["payload"].get("transactionId") for row in rows)
     )
     evidence["t15"] = {
         "checks": checks,
@@ -769,12 +758,8 @@ def cleanup(backend, automator, extension_id, install_root, profile, tmp_path) -
     return {
         "hostRegistration:final": host_registration(),
         "unregisterError": unregister_error,
-        "installRootEntries": sorted(e.name for e in install_root.iterdir())
-        if install_root.exists()
-        else [],
-        "profileExtensions": [
-            item.describe() for item in installed_extensions(profile.path).values()
-        ],
+        "installRootEntries": sorted(e.name for e in install_root.iterdir()) if install_root.exists() else [],
+        "profileExtensions": [item.describe() for item in installed_extensions(profile.path).values()],
     }
 
 

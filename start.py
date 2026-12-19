@@ -222,7 +222,7 @@ def build_desktop_installer(development_signing: bool) -> None:
     args = [shell, "-NoProfile", "-File", str(manager / "scripts" / "build_windows.ps1")]
     if development_signing:
         args.append("-DevelopmentSigning")
-    result = subprocess.run(args, cwd=manager, env=tool_env(), check=False)
+    result = subprocess.run(args, cwd=manager, env=tool_env(), check=False)  # nosec B603 -- fixed local PowerShell script and boolean switch, no shell/user command
     if result.returncode:
         fail(f"桌面安装包构建失败，退出码 {result.returncode}。")
     print(f"安装包：{manager / 'dist' / 'installer' / 'PatmailDesktopManager-Setup-x64.exe'}")

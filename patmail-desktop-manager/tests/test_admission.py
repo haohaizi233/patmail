@@ -125,9 +125,12 @@ def test_desktop_quiescence_requires_all_sources_silent():
     def broken(_active):
         raise RuntimeError("source unavailable")
 
-    assert DesktopQuiescence(
-        pending_transactions=broken, active_downloads=lambda: 0, active_jobs=lambda: 0
-    ).probe().admitted is False
+    assert (
+        DesktopQuiescence(pending_transactions=broken, active_downloads=lambda: 0, active_jobs=lambda: 0)
+        .probe()
+        .admitted
+        is False
+    )
 
 
 def test_global_admission_combines_both_proofs():

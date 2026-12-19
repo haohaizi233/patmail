@@ -115,9 +115,7 @@ class FakeAutomator:
             "enable_extension": OperationResult.success("enable_extension"),
             "pin_extension": OperationResult.success("pin_extension"),
             "remove_extension": OperationResult.success("remove_extension"),
-            "verify_extension": OperationResult.success(
-                "verify_extension", evidence={"warnings": []}
-            ),
+            "verify_extension": OperationResult.success("verify_extension", evidence={"warnings": []}),
         }
         self.results.update(results or {})
 
@@ -420,9 +418,7 @@ def test_repair_admission_stays_fail_closed(tmp_path, error):
     coordinator = FakeCoordinator(error)
     automator = FakeAutomator()
     registrar = FakeRegistrar()
-    report, install_root = run_flow(
-        tmp_path, automator, registrar=registrar, coordinator=coordinator
-    )
+    report, install_root = run_flow(tmp_path, automator, registrar=registrar, coordinator=coordinator)
     assert report.status is UpdateState.FAILED
     assert report.steps[-1].operation == "business_admission"
     assert report.steps[-1].error is ErrorCode.BUSINESS_ADMISSION_UNAVAILABLE

@@ -79,9 +79,7 @@ def main() -> int:
         fixture = build_fixture(Path(tmp))
 
         backend = UiaBackend()
-        tool = ChromeUiAutomator(
-            installation, profile, backend, timeout=args.timeout, poll_interval=0.25
-        )
+        tool = ChromeUiAutomator(installation, profile, backend, timeout=args.timeout, poll_interval=0.25)
         launched = tool.launch_browser()
         evidence["launch"] = launched.describe()
         evidence["allWindows"] = [list(item) for item in backend.window_titles()[:60]]

@@ -17,9 +17,7 @@ from patmail_desktop.infrastructure.extension_identity import (
 def test_derived_ids_use_chromium_a_p_mapping():
     digest = hashlib.sha256(b"example").digest()
     expected = "".join(
-        chr(ord("a") + nibble)
-        for byte in digest[:16]
-        for nibble in ((byte >> 4) & 0x0F, byte & 0x0F)
+        chr(ord("a") + nibble) for byte in digest[:16] for nibble in ((byte >> 4) & 0x0F, byte & 0x0F)
     )
     assert chromium_id(b"example") == expected
     assert len(chromium_id(b"example")) == 32
@@ -30,8 +28,7 @@ def test_golden_vector_matches_real_chrome_install_record():
     """Observed from a real Chrome 156 "Load unpacked" install: Chrome hashes
     the normalized native path as UTF-16 code units (high nibble first)."""
     recorded_path = (
-        "C:\\Users\\Administrator\\AppData\\Local\\Temp"
-        "\\patmail-dialogrt-419h8hgb\\extension-fixture"
+        "C:\\Users\\Administrator\\AppData\\Local\\Temp\\patmail-dialogrt-419h8hgb\\extension-fixture"
     )
     assert chromium_id(recorded_path.encode("utf-16-le")) == "llaeplehkmmjfhmnponfeagljfobelhp"
 
