@@ -359,7 +359,7 @@ class LifecycleStore(QObject):
 
     @Property(str, notify=changed)
     def selectedProfileName(self) -> str:
-        target = self.selectedProfile
+        target = self._frozen_profile or self._selected_profile
         for item in self._profiles:
             if item.get("directoryName") == target:
                 return str(item.get("displayName") or target)
@@ -530,7 +530,7 @@ class LifecycleStore(QObject):
     @Property(str, notify=changed)
     def overallSummary(self) -> str:
         if self._current_operation:
-            return self.currentOperationLabel
+            return OPERATION_LABELS.get(self._current_operation, self._current_operation)
         if self._required_user_action.get("needed"):
             return str(self._required_user_action.get("title") or "需要你的操作")
         if self._installation_status == "unknown":
@@ -1227,8 +1227,8 @@ class DesktopViewModel(QObject):
 
         # Freeze target profile & extension id for lifecycle mutating operations.
         if action in INSTALL_ACTIONS:
-            profile = str(args.get("profile") or "") or self._lifecycle.selectedProfile
-            ext_id = str(args.get("extension_id") or "") or self._lifecycle.extensionId
+            profile = str(args.get("profile") or "") or str(self._lifecycle.selectedProfile)
+            ext_id = str(args.get("extension_id") or "") or str(self._lifecycle.extensionId)
             if profile and "profile" not in args:
                 args["profile"] = profile
             elif not args.get("profile") and profile:
@@ -1414,7 +1414,7 @@ class DesktopViewModel(QObject):
             elif action == "status":
                 if not error:
                     # Preserve browser_env keys that belong to the overview environment probe.
-                    keep = {
+                    keep: dict[str, Any] = {
                         k: state.snapshot()[k]
                         for k in ("browserEnv", "profiles", "targetProfile", "packageSource", "installState")
                         if k in state.snapshot()
@@ -1425,8 +1425,10 @@ class DesktopViewModel(QObject):
                         self._sections[7].replace(value["settings"])
             elif action in {"inspect_extension"}:
                 if not error:
-                    keep = {k: state.snapshot()[k] for k in ("extensionState",) if k in state.snapshot()}
-                    state.replace({**keep, **value})
+                    keep_state: dict[str, Any] = {
+                        k: state.snapshot()[k] for k in ("extensionState",) if k in state.snapshot()
+                    }
+                    state.replace({**keep_state, **value})
                     self._lifecycle.apply_status(value)
             elif action in {"history", "services", "security", "list_logs", "settings", "save_settings"}:
                 if not error:

@@ -214,7 +214,7 @@ def find_inno_setup() -> str | None:
     if found:
         return found
     candidates = (
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
     )
     for item in candidates:
@@ -242,7 +242,7 @@ def preflight_desktop_build(manager: Path, python: Path, development_signing: bo
         "}\n"
         "print(json.dumps(info))\n"
     )
-    probe = subprocess.run(
+    probe = subprocess.run(  # noqa: S603  # nosec B603 -- fixed local venv python with inline probe script, no shell/user command
         [str(python), "-c", check_script],
         capture_output=True,
         text=True,

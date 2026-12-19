@@ -293,7 +293,7 @@ def capture(
         vm.run("browser_env")
         vm.run("status")
         vm.run("extension_state")
-        wait_for(app, lambda: vm.lifecycle.environmentChecked and not vm.busy)
+        wait_for(app, lambda: bool(getattr(vm.lifecycle, "environmentChecked", False)) and not vm.busy)
         if drive_install:
             vm.runWith("install_extension", {"source": "", "profile": "Profile 1"})
             wait_for(app, lambda: not vm.busy)

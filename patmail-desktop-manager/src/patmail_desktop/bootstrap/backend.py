@@ -751,9 +751,9 @@ class DesktopBackend:
                     assert_safe_ancestry(bundle)
                     manifest_path = bundle / "update-manifest.json"
                     signature_path = bundle / "update-manifest.sig"
-                    for item, limit in ((manifest_path, 256 * 1024), (signature_path, 64)):
-                        assert_regular_path(item)
-                        if not item.is_file() or item.stat().st_size > limit:
+                    for artifact, limit in ((manifest_path, 256 * 1024), (signature_path, 64)):
+                        assert_regular_path(artifact)
+                        if not artifact.is_file() or artifact.stat().st_size > limit:
                             raise ValueError("签名发布产物大小无效")
                     signed = verify_manifest(
                         manifest_path.read_bytes(), signature_path.read_bytes(), trust_keys
