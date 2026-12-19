@@ -38,6 +38,9 @@ function manifestIdentity(manifest: Record<string, unknown>): string {
 
 /** Durable disk cache owns bytes; leases authorize a single source and visible file host. */
 export class BrowserStreamDownloads {
+  activeCount(): number {
+    return this.tasks.size + this.queues.size + this.pendingCloses.size + this.cacheWork.size
+  }
   private readonly leases = new Map<string, Lease>()
   private readonly tasks = new Map<string, Lease>()
   private readonly pendingCloses = new Map<string, Lease>()

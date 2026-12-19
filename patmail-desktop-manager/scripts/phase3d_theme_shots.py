@@ -58,7 +58,14 @@ class ScenarioBackend:
                     },
                     "profiles": [],
                     "targetProfile": None,
-                    "packageSource": {"ready": True, "trustValid": True, "localBundlePresent": True, "localBundleVerified": True, "remoteAvailable": False, "canStartInstall": True},
+                    "packageSource": {
+                        "ready": True,
+                        "trustValid": True,
+                        "localBundlePresent": True,
+                        "localBundleVerified": True,
+                        "remoteAvailable": False,
+                        "canStartInstall": True,
+                    },
                     "installState": {"installed": False},
                     "installReady": False,
                     "installReadiness": [],
@@ -123,7 +130,9 @@ class ScenarioBackend:
                     "extensionId": EXT_ID if self.installed else "",
                     "enabled": self.enabled,
                     "pinned": self.pinned,
-                    "path": "C:/Users/staff/AppData/Local/Patmail/extension/current" if self.installed else "",
+                    "path": "C:/Users/staff/AppData/Local/Patmail/extension/current"
+                    if self.installed
+                    else "",
                 },
                 "installReady": self.connected,
                 "installReadiness": [] if self.connected else ["已绑定扩展尚未建立有效会话"],
@@ -149,7 +158,11 @@ class ScenarioBackend:
                 "version": "2.0.2" if self.installed else "",
                 "runningVersion": "2.0.2" if (self.installed and self.connected) else "",
                 "binding": (
-                    {"extensionId": EXT_ID, "path": "C:/Users/staff/AppData/Local/Patmail/extension/current", "profile": "Profile 1"}
+                    {
+                        "extensionId": EXT_ID,
+                        "path": "C:/Users/staff/AppData/Local/Patmail/extension/current",
+                        "profile": "Profile 1",
+                    }
                     if self.installed
                     else {}
                 ),
@@ -162,7 +175,15 @@ class ScenarioBackend:
         if action == "install_extension":
             if self.scenario == "install_failure":
                 progress({"event": "step", "index": 0, "operation": "prepare_package", "status": "SUCCESS"})
-                progress({"event": "step", "index": 1, "operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"})
+                progress(
+                    {
+                        "event": "step",
+                        "index": 1,
+                        "operation": "load_unpacked_extension",
+                        "status": "FAILED",
+                        "error": "UI_SELECTOR_NOT_FOUND",
+                    }
+                )
                 return {
                     "installStatus": "FAILED",
                     "errorCode": "UI_SELECTOR_NOT_FOUND",
@@ -171,7 +192,11 @@ class ScenarioBackend:
                     "error": "暂时无法定位浏览器中的操作入口。",
                     "steps": [
                         {"operation": "prepare_package", "status": "SUCCESS"},
-                        {"operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"},
+                        {
+                            "operation": "load_unpacked_extension",
+                            "status": "FAILED",
+                            "error": "UI_SELECTOR_NOT_FOUND",
+                        },
                     ],
                 }
             self.installed = True
@@ -180,9 +205,15 @@ class ScenarioBackend:
             self.connected = True
             status = "COMPLETED_WITH_WARNINGS" if self.scenario == "install_unpinned" else "COMPLETED"
             msg = "扩展已安装，但未固定到工具栏。" if self.scenario == "install_unpinned" else "安装完成"
-            hint = "点击浏览器右上角拼图图标，手动把 Patmail 固定到工具栏。" if self.scenario == "install_unpinned" else ""
+            hint = (
+                "点击浏览器右上角拼图图标，手动把 Patmail 固定到工具栏。"
+                if self.scenario == "install_unpinned"
+                else ""
+            )
             progress({"event": "step", "index": 0, "operation": "prepare_package", "status": "SUCCESS"})
-            progress({"event": "step", "index": 1, "operation": "load_unpacked_extension", "status": "SUCCESS"})
+            progress(
+                {"event": "step", "index": 1, "operation": "load_unpacked_extension", "status": "SUCCESS"}
+            )
             progress({"event": "step", "index": 2, "operation": "verify_extension", "status": "SUCCESS"})
             return {
                 "installStatus": status,
@@ -223,11 +254,27 @@ def wait_for(app: QApplication, predicate: Any, timeout: float = 4.0) -> bool:
     return bool(predicate())
 
 
-def capture(app: QApplication, scenario: str, theme: str, out_dir: Path, *, view_mode: str = "auto", page: int = 0, drive_install: bool = False) -> Path:
+def capture(
+    app: QApplication,
+    scenario: str,
+    theme: str,
+    out_dir: Path,
+    *,
+    view_mode: str = "auto",
+    page: int = 0,
+    drive_install: bool = False,
+) -> Path:
     vm = DesktopViewModel(ScenarioBackend(scenario))
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("vm", vm)
-    qml = Path(__file__).resolve().parent.parent / "src" / "patmail_desktop" / "presentation" / "qml" / "Main.qml"
+    qml = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "patmail_desktop"
+        / "presentation"
+        / "qml"
+        / "Main.qml"
+    )
     engine.load(str(qml))
     if not engine.rootObjects():
         vm.close()
@@ -287,7 +334,9 @@ def main() -> int:
     saved: list[Path] = []
     for scenario, mode, page, drive_install in plan:
         for theme in ("light", "dark"):
-            path = capture(app, scenario, theme, args.out, view_mode=mode, page=page, drive_install=drive_install)
+            path = capture(
+                app, scenario, theme, args.out, view_mode=mode, page=page, drive_install=drive_install
+            )
             saved.append(path)
             print(path)
     print(f"captured {len(saved)} screenshots")

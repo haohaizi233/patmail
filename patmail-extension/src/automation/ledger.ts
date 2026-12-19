@@ -36,6 +36,13 @@ function retain(leases: ExecutionLease[]): ExecutionLease[] {
 export class ExecutionLedger {
   constructor(private readonly store: TransactionStore, private readonly ownerId: string) {}
 
+  /** Count unresolved executions across all sites and operators. */
+  unresolvedCount(): Promise<number> {
+    return this.store.run(state => state.leases.filter(item =>
+      item.status !== 'COMPLETED' && !(item.status === 'RELEASED' && item.requestSent === false)
+    ).length)
+  }
+
   claim(origin: string, operatorId: string, taskFingerprint: string): Promise<{ ok: true; lease: ExecutionLease } | { ok: false; lease: ExecutionLease | null; reason: string }> {
     return this.store.run(state => {
       const blocking = state.leases.find(item => item.origin === origin && item.operatorId === operatorId && item.taskFingerprint === taskFingerprint && item.status !== 'RELEASED' && item.status !== 'COMPLETED')

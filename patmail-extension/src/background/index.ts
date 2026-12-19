@@ -60,11 +60,6 @@ workerScope.addEventListener('activate', event => { event.waitUntil(workerScope.
 const browserDownloads = new BrowserStreamDownloads(createBrowserDownloadStore(), nativeTarget.host, nativeTarget.status)
 const documentDownloads = new BrowserStreamDownloads(createBrowserDownloadStore(), request => nativeTarget.host(request), targetId => nativeTarget.status(targetId))
 
-// handshake and truthful WAL/download audit; OTA stays denied until every job writer is covered.
-if (typeof chrome.runtime.connectNative === 'function' && chrome.alarms?.onAlarm) {
-  startDesktopBridge(chrome.runtime, chrome.alarms, { recoveryTransport: dispatchRecoveryRequest, downloadsApi: chrome.downloads, storageApi: chrome.storage.local })
-}
-
 watchWriteSwitch()
 // 扩展 Service Worker 不能用顶层 await，否则 Chrome 直接拒绝启动，工具栏点击没有监听。
 void hydrateWriteSwitch()
@@ -74,6 +69,7 @@ void prepareApiDocs()
 const ownerId = globalThis.crypto.randomUUID()
 const transactions = indexedTransactionStore()
 const ledger = transactions ? new ExecutionLedger(transactions, ownerId) : null
+let activeRequests = 0
 const tasks = globalThis.indexedDB ? new IndexedTaskStore(globalThis.indexedDB) : null
 const evidence = globalThis.indexedDB ? new IndexedEvidenceStore(globalThis.indexedDB) : new MemoryEvidenceStore()
 const connection = new EasyConnectionController()
@@ -514,8 +510,25 @@ chrome.runtime.onConnect.addListener(port => {
 
 /** MV3 Service Worker 是租约、任务和证据的唯一写入方。 */
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
-  const routed = messageRegistry.dispatchChannel(message, sender, sendResponse)
-  if (routed === 'ignored') return
+  activeRequests += 1
+  let finished = false
+  const finish = () => {
+    if (!finished) {
+      finished = true
+      activeRequests -= 1
+    }
+  }
+  const trackedResponse = (response: unknown) => {
+    try { sendResponse(response) } finally { finish() }
+  }
+  let routed
+  try {
+    routed = messageRegistry.dispatchChannel(message, sender, trackedResponse)
+  } catch (error) {
+    finish()
+    throw error
+  }
+  if (routed === 'ignored') { finish(); return }
   if (routed === 'handled') return true
   const requestId = isRecord(message) && message.channel === CALL_CHANNEL && typeof message.id === 'string' && message.id.length > 0 && message.id.length <= 80
     ? message.id : null
@@ -526,6 +539,22 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       type: MessageType.Error,
       payload: { message: error instanceof Error ? error.message : '后台没有完成。' }
     }, requestId, sendResponse)
-  )
+  ).finally(finish)
   return true
 })
+
+// A native connection alone does not prove business silence. Audit the durable
+// execution ledger across all accounts, live handlers and stream sessions.
+if (typeof chrome.runtime.connectNative === 'function' && chrome.alarms?.onAlarm) {
+  startDesktopBridge(chrome.runtime, chrome.alarms, {
+    recoveryTransport: dispatchRecoveryRequest,
+    downloadsApi: chrome.downloads,
+    storageApi: chrome.storage.local,
+    activeJobs: async () => {
+      if (!ledger) throw new Error('Execution ledger unavailable')
+      const unresolved = await ledger.unresolvedCount()
+      return unresolved + activeRequests + browserDownloads.activeCount() +
+        documentDownloads.activeCount() + streamDownloads.activeCount()
+    }
+  })
+}

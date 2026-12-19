@@ -209,6 +209,82 @@ def build_extension(runner: str) -> None:
     print()
 
 
+def find_inno_setup() -> str | None:
+    found = command("ISCC")
+    if found:
+        return found
+    candidates = (
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+    )
+    for item in candidates:
+        if item.is_file():
+            return str(item)
+    return None
+
+
+def preflight_desktop_build(manager: Path, python: Path, development_signing: bool) -> None:
+    issues: list[str] = []
+    if not python.is_file():
+        fail(
+            f"未找到桌面管理器的虚拟环境：{python}\n"
+            f"请先在 patmail-desktop-manager 执行：\n"
+            f"  python -m venv .venv\n"
+            f'  .venv\\Scripts\\python.exe -m pip install -e ".[build]"'
+        )
+    check_script = (
+        "import importlib.util, json, sys\n"
+        "info = {\n"
+        "  'version': list(sys.version_info[:3]),\n"
+        "  'pyside6': importlib.util.find_spec('PySide6') is not None,\n"
+        "  'pyinstaller': importlib.util.find_spec('PyInstaller') is not None,\n"
+        "  'cryptography': importlib.util.find_spec('cryptography') is not None,\n"
+        "}\n"
+        "print(json.dumps(info))\n"
+    )
+    probe = subprocess.run(
+        [str(python), "-c", check_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        issues.append(f"无法运行虚拟环境 Python：{probe.stderr.strip() or python}")
+    else:
+        info = json.loads(probe.stdout.strip())
+        ver = tuple(info.get("version", (0, 0, 0)))
+        if ver < (3, 12):
+            issues.append(f"Python 版本过低（当前 {'.'.join(map(str, ver))}），需要 >= 3.12。")
+        if not info.get("pyside6"):
+            issues.append('缺少 PySide6。请运行：.venv\\Scripts\\python.exe -m pip install -e ".[build]"')
+        if not info.get("pyinstaller"):
+            issues.append('缺少 PyInstaller。请运行：.venv\\Scripts\\python.exe -m pip install -e ".[build]"')
+        if not info.get("cryptography"):
+            issues.append('缺少 cryptography。请运行：.venv\\Scripts\\python.exe -m pip install -e ".[build]"')
+
+    if not find_inno_setup():
+        issues.append("未找到 Inno Setup 6 (ISCC.exe)。请安装 Inno Setup 6 后重试。")
+
+    dist_manifest = EXTENSION / "dist" / "manifest.json"
+    if not dist_manifest.is_file():
+        issues.append(f"扩展构建产物不完整，缺少 {dist_manifest}。")
+
+    if not development_signing:
+        has_prod_key = bool(
+            os.environ.get("PATMAIL_SIGNING_PRIVATE_KEY")
+            or os.environ.get("PATMAIL_SIGNING_KEY_PATH")
+            or (manager / "signing" / "release_private.pem").is_file()
+        )
+        if not has_prod_key:
+            issues.append(
+                "已启用 --production-signing，但未检测到正式签名密钥配置（PATMAIL_SIGNING_PRIVATE_KEY / PATMAIL_SIGNING_KEY_PATH）。"
+            )
+
+    if issues:
+        fail("桌面构建前置检查未通过：\n- " + "\n- ".join(issues))
+    print("桌面构建前置检查通过（Python / PySide6 / PyInstaller / Inno Setup / 扩展 dist / 签名配置）。")
+
+
 def build_desktop_installer(development_signing: bool) -> None:
     if sys.platform != "win32":
         fail("桌面安装器需要 Windows 构建环境；仅构建扩展请使用 --dist-only。")
@@ -217,8 +293,7 @@ def build_desktop_installer(development_signing: bool) -> None:
         fail("未找到 PowerShell，无法构建桌面安装器。")
     manager = ROOT / "patmail-desktop-manager"
     python = manager / ".venv" / "Scripts" / "python.exe"
-    if not python.is_file():
-        fail("请先在 patmail-desktop-manager 建立 .venv 并安装 .[build] 依赖。")
+    preflight_desktop_build(manager, python, development_signing)
     args = [shell, "-NoProfile", "-File", str(manager / "scripts" / "build_windows.ps1")]
     if development_signing:
         args.append("-DevelopmentSigning")

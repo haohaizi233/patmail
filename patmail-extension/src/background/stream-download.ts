@@ -13,6 +13,9 @@ const encodedBytes = (bytes: Uint8Array) => {
 }
 /** 任务URL稳定，写入令牌可轮换；下载中断只暂停，明确丢弃才删除。 */
 export class LocalStreamDownloads {
+  activeCount(): number {
+    return this.jobs.size
+  }
   private readonly jobs = new Map<string, Job>()
   constructor(private readonly downloads: Downloads, private readonly fetcher: typeof fetch = globalThis.fetch.bind(globalThis)) {}
   private async relay(path: string, init?: RequestInit): Promise<Response> {

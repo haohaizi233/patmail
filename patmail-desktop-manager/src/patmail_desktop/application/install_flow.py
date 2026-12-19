@@ -480,11 +480,7 @@ class InstallFlow:
             # Real progress for the UI: one event per audited step, exactly
             # as the journal records it — never a synthesized percentage.
             phase = (
-                "WAITING_USER"
-                if result.needs_user_confirmation
-                else "SUCCEEDED"
-                if result.ok
-                else "FAILED"
+                "WAITING_USER" if result.needs_user_confirmation else "SUCCEEDED" if result.ok else "FAILED"
             )
             self._observer(
                 {

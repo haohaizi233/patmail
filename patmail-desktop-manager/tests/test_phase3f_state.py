@@ -89,7 +89,11 @@ class StatefulFakeBackend:
                 "version": "2.0.2" if self.installed else "",
                 "runningVersion": "2.0.2" if (self.installed and self.connected) else "",
                 "binding": (
-                    {"extensionId": EXT_ID, "path": "C:/ext/current", "profile": self.bound_profile or "Profile 1"}
+                    {
+                        "extensionId": EXT_ID,
+                        "path": "C:/ext/current",
+                        "profile": self.bound_profile or "Profile 1",
+                    }
                     if self.installed
                     else {}
                 ),
@@ -109,8 +113,24 @@ class StatefulFakeBackend:
             self.pinned = bool(arguments.get("pin", True))
             self.connected = True
             self.bound_profile = str(arguments.get("profile") or "Profile 1")
-            progress({"event": "step", "index": 0, "operation": "prepare_package", "status": "SUCCESS", "phase": "SUCCEEDED"})
-            progress({"event": "step", "index": 1, "operation": "verify_extension", "status": "SUCCESS", "phase": "SUCCEEDED"})
+            progress(
+                {
+                    "event": "step",
+                    "index": 0,
+                    "operation": "prepare_package",
+                    "status": "SUCCESS",
+                    "phase": "SUCCEEDED",
+                }
+            )
+            progress(
+                {
+                    "event": "step",
+                    "index": 1,
+                    "operation": "verify_extension",
+                    "status": "SUCCESS",
+                    "phase": "SUCCEEDED",
+                }
+            )
             return {
                 "installStatus": "COMPLETED",
                 "extensionId": EXT_ID,
@@ -155,14 +175,18 @@ def test_p0_1_and_2_install_refreshes_real_state_and_prevents_reinstall(qtbot) -
         assert vm.lifecycle.isInstalled is False
 
         vm.runWith("install_extension", {"source": "", "profile": "Profile 1"})
-        qtbot.waitUntil(lambda: vm.lifecycle.isInstalled and vm.lifecycle.connectionStatus == "connected", timeout=2000)
+        qtbot.waitUntil(
+            lambda: vm.lifecycle.isInstalled and vm.lifecycle.connectionStatus == "connected", timeout=2000
+        )
         assert vm.lifecycle.installedVersion == "2.0.2"
         assert vm.lifecycle.canInstall is False, "already installed extension must not be installable again"
         assert vm.lifecycle.healthStatus == "ok"
         # Real read-back refreshes happened after install.
         after_install_actions = [a for a, _ in backend.calls]
         assert "browser_env" in after_install_actions[after_install_actions.index("install_extension") + 1 :]
-        assert "extension_state" in after_install_actions[after_install_actions.index("install_extension") + 1 :]
+        assert (
+            "extension_state" in after_install_actions[after_install_actions.index("install_extension") + 1 :]
+        )
     finally:
         vm.close()
 
@@ -218,12 +242,16 @@ def test_p0_5_previous_failure_does_not_pollute_next_success(qtbot) -> None:
         "userMessage": "暂时无法定位浏览器中的操作入口。",
         "nextStep": "请保持扩展管理页面打开后重试。",
         "error": "暂时无法定位浏览器中的操作入口。",
-        "steps": [{"operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"}],
+        "steps": [
+            {"operation": "load_unpacked_extension", "status": "FAILED", "error": "UI_SELECTOR_NOT_FOUND"}
+        ],
     }
     vm = DesktopViewModel(backend)
     try:
         vm.runWith("install_extension", {"source": "", "profile": "Profile 1"})
-        qtbot.waitUntil(lambda: vm.lifecycle.operationResult.get("errorCode") == "UI_SELECTOR_NOT_FOUND", timeout=2000)
+        qtbot.waitUntil(
+            lambda: vm.lifecycle.operationResult.get("errorCode") == "UI_SELECTOR_NOT_FOUND", timeout=2000
+        )
 
         # Next successful install must clear stale errorCode / userMessage / nextStep.
         vm.runWith("install_extension", {"source": "", "profile": "Profile 1"})

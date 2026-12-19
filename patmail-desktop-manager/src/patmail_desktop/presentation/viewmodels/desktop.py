@@ -34,12 +34,35 @@ LIFECYCLE_ACTIONS = frozenset(
     }
 )
 INSTALL_ACTIONS = frozenset({"install_extension", "repair_extension", "uninstall_extension"})
-UPDATE_ACTIONS = frozenset({"check_updates", "download", "install_update", "recover", "rollback", "auto_cycle"})
+UPDATE_ACTIONS = frozenset(
+    {"check_updates", "download", "install_update", "recover", "rollback", "auto_cycle"}
+)
 REFRESH_PRIORITY = ("browser_env", "extension_state", "inspect_extension", "status", "history", "list_logs")
 POST_OP_REFRESH: dict[str, tuple[str, ...]] = {
-    "install_extension": ("browser_env", "extension_state", "inspect_extension", "status", "history", "list_logs"),
-    "repair_extension": ("browser_env", "extension_state", "inspect_extension", "status", "history", "list_logs"),
-    "uninstall_extension": ("browser_env", "extension_state", "inspect_extension", "status", "history", "list_logs"),
+    "install_extension": (
+        "browser_env",
+        "extension_state",
+        "inspect_extension",
+        "status",
+        "history",
+        "list_logs",
+    ),
+    "repair_extension": (
+        "browser_env",
+        "extension_state",
+        "inspect_extension",
+        "status",
+        "history",
+        "list_logs",
+    ),
+    "uninstall_extension": (
+        "browser_env",
+        "extension_state",
+        "inspect_extension",
+        "status",
+        "history",
+        "list_logs",
+    ),
     "enable_extension": ("extension_state", "browser_env", "status", "list_logs"),
     "pin_extension": ("extension_state", "browser_env", "status", "list_logs"),
     "rollback": ("status", "extension_state", "inspect_extension", "history", "list_logs"),
@@ -92,9 +115,17 @@ STEP_MODES = {
 
 # Five user-facing aggregated stages for the InstallationWizard.
 USER_STAGES: tuple[tuple[str, str, frozenset[str]], ...] = (
-    ("env", "检查安装环境", frozenset({"check_browser_version", "check_browser_policy", "business_admission"})),
+    (
+        "env",
+        "检查安装环境",
+        frozenset({"check_browser_version", "check_browser_policy", "business_admission"}),
+    ),
     ("package", "准备扩展文件", frozenset({"verify_package", "prepare_package", "register_native_host"})),
-    ("install", "安装浏览器扩展", frozenset({"launch_browser", "enable_developer_mode", "load_unpacked_extension"})),
+    (
+        "install",
+        "安装浏览器扩展",
+        frozenset({"launch_browser", "enable_developer_mode", "load_unpacked_extension"}),
+    ),
     ("configure", "配置并固定扩展", frozenset({"enable_extension", "pin_extension"})),
     ("verify", "验证运行状态", frozenset({"verify_extension", "native_handshake"})),
 )
@@ -531,7 +562,10 @@ class LifecycleStore(QObject):
         for key, label, ops in USER_STAGES:
             present = [by_op[op] for op in ops if op in by_op]
             if not present:
-                if self._current_operation in {"install_extension", "repair_extension"} and not active_assigned:
+                if (
+                    self._current_operation in {"install_extension", "repair_extension"}
+                    and not active_assigned
+                ):
                     mode = "进行中"
                     active_assigned = True
                 else:
@@ -604,7 +638,9 @@ class LifecycleStore(QObject):
 
     def set_install_steps(self, steps: list[dict[str, Any]]) -> None:
         self._install_steps = list(steps)
-        waiting = next((s for s in self._install_steps if s.get("needsUser") or s.get("mode") == "等待"), None)
+        waiting = next(
+            (s for s in self._install_steps if s.get("needsUser") or s.get("mode") == "等待"), None
+        )
         if waiting is not None:
             self._required_user_action = {
                 "needed": True,
@@ -1418,15 +1454,25 @@ class DesktopViewModel(QObject):
                     }
                 )
                 self._lifecycle.finish_operation(action, payload, error)
-                if action == "uninstall_extension" and str(value.get("installStatus", "")).startswith("COMPLETED"):
+                if action == "uninstall_extension" and str(value.get("installStatus", "")).startswith(
+                    "COMPLETED"
+                ):
                     self._sections[0].replace(
                         {
                             **{
                                 k: v
                                 for k, v in self._sections[0].snapshot().items()
-                                if k not in ("version", "runningVersion", "binding", "manifest", "installState")
+                                if k
+                                not in ("version", "runningVersion", "binding", "manifest", "installState")
                             },
-                            "installState": {"installed": False, "version": "", "extensionId": "", "enabled": False, "pinned": False, "path": ""},
+                            "installState": {
+                                "installed": False,
+                                "version": "",
+                                "extensionId": "",
+                                "enabled": False,
+                                "pinned": False,
+                                "path": "",
+                            },
                             "browser": "尚未收到已绑定扩展的握手",
                             "installReady": False,
                         }

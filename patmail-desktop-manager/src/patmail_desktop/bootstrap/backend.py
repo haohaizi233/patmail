@@ -785,7 +785,9 @@ class DesktopBackend:
             package_user_message = "尚未配置组织批准的发布公钥，暂时无法校验安装包。"
             package_next_step = "请联系技术支持配置发布公钥后点击「重新检测」。"
         package_available = trust_valid and (not local_bundle_present or local_bundle_verified)
-        can_start_install = trust_valid and (local_bundle_verified or remote_available or not local_bundle_present)
+        can_start_install = trust_valid and (
+            local_bundle_verified or remote_available or not local_bundle_present
+        )
         if local_bundle_present and not local_bundle_verified:
             can_start_install = False
 
