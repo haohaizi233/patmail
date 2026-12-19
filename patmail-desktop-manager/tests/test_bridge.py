@@ -34,12 +34,12 @@ def test_native_protocol_rejects_oversized_frame():
 def test_browser_prepare_fails_closed_without_business_admission():
     coordinator = DesktopBrowserCoordinator(Transport({"ok": True}), "fixed-id")
     with pytest.raises(RuntimeError, match="admission"):
-        coordinator.prepare()
+        coordinator.prepare("txn-1")
 
 
 def test_browser_health_requires_business_ready_and_matching_version():
     coordinator = DesktopBrowserCoordinator(Transport({"ok": True, "idle": True}), "fixed-id")
-    coordinator.prepare()
+    coordinator.prepare("txn-1")
     assert not coordinator.healthy("1.2.3")
 
 

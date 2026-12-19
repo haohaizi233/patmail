@@ -27,10 +27,16 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 try {
     $install = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR=`"$target`" /LOG=`"$log`"" -WindowStyle Hidden -PassThru -Wait
     if ($install.ExitCode -ne 0) { throw "Installer returned $($install.ExitCode)" }
-    foreach ($name in @('PatmailDesktopManager.exe', 'PatmailNativeHost.exe')) {
+    foreach ($name in @('PatmailDesktopManager.exe', 'PatmailNativeHost.exe', 'tools\register.py')) {
         $installed = (Get-FileHash -LiteralPath (Join-Path $target $name)).Hash
         $built = (Get-FileHash -LiteralPath (Join-Path 'dist\package' $name)).Hash
         if ($installed -ne $built) { throw "Installed $name differs from the packaged build" }
+    }
+    foreach ($file in Get-ChildItem -LiteralPath 'dist\package\extension-release' -File) {
+        $installedFile = Join-Path $target ('extension-release\' + $file.Name)
+        if ((Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "Embedded extension release artifact differs: $($file.Name)"
+        }
     }
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $gui = Start-Process -FilePath (Join-Path $target 'PatmailDesktopManager.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru -Wait

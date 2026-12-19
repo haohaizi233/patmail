@@ -60,16 +60,16 @@ class Browser:
         self.versions = versions
         self.gated = False
 
-    def prepare(self) -> None:
+    def prepare(self, transaction_id: str) -> None:
         self.gated = True
 
-    def reload(self) -> None:
+    def reload(self, transaction_id: str) -> None:
         assert self.gated
 
     def healthy(self, version: str) -> bool:
         return version in self.versions
 
-    def restore(self) -> None:
+    def restore(self, transaction_id: str) -> None:
         self.gated = False
 
 
@@ -332,8 +332,8 @@ def test_release_gate_rechecks_disk_after_business_wait(tmp_path, ota):
     db = Repository(tmp_path / "state.db")
 
     class Stale(Browser):
-        def prepare(self) -> None:
-            super().prepare()
+        def prepare(self, transaction_id: str) -> None:
+            super().prepare(transaction_id)
             (target / "modified.txt").write_text("local edit", encoding="utf-8")
 
     with pytest.raises(ValueError, match="等待期间"):
@@ -347,13 +347,13 @@ def test_worker_crash_after_reload_requires_manual_recovery(tmp_path, ota):
     db = Repository(tmp_path / "state.db")
 
     class BrokenWorker(Browser):
-        def reload(self) -> None:
+        def reload(self, transaction_id: str) -> None:
             raise ConnectionError
 
         def healthy(self, version: str) -> bool:
             raise TimeoutError
 
-        def restore(self) -> None:
+        def restore(self, transaction_id: str) -> None:
             raise ConnectionError
 
     engine = TransactionEngine(db, root, BrokenWorker())
@@ -378,3 +378,171 @@ def test_backup_failure_preserves_original_files(tmp_path, ota, monkeypatch):
         == UpdateState.ROLLED_BACK
     )
     assert json.loads((target / "manifest.json").read_text())["version"] == "1.0.0"
+
+
+# -------------------------------------------- first-install recovery (shared journal)
+
+
+def install_row(tmp_path):
+    from uuid import uuid4
+
+    return {
+        "id": uuid4().hex,
+        "kind": "install",
+        "target": str(tmp_path / "install-root" / "current"),
+        "source": str(tmp_path / "src"),
+        "version": "2.0.0",
+    }
+
+
+def test_recover_fails_an_install_interrupted_before_the_browser(tmp_path):
+    root = tmp_path / "extensions"
+    root.mkdir()
+    db = Repository(tmp_path / "state.db")
+    row = install_row(tmp_path)
+    db.save(row, UpdateState.PREPARING_FILES, "crashed")
+    engine = TransactionEngine(db, root, Browser("1.0.0"))
+    assert engine.recover() == [UpdateState.FAILED]
+    assert db.pending() == [], "a pre-browser interruption is closed as failed"
+    event = next(e for e in db.events() if e["transaction_id"] == row["id"])
+    assert "安装在浏览器介入前中断" in event["detail"]
+
+
+def test_recover_defers_an_install_interrupted_inside_the_browser(tmp_path):
+    root = tmp_path / "extensions"
+    root.mkdir()
+    db = Repository(tmp_path / "state.db")
+    row = install_row(tmp_path)
+    db.save(row, UpdateState.LOADING_EXTENSION, "crashed")
+    engine = TransactionEngine(db, root, Browser("1.0.0"))
+    assert engine.recover() == [UpdateState.RECOVERY_REQUIRED]
+    pending = db.pending()
+    assert [entry["state"] for entry in pending] == [UpdateState.RECOVERY_REQUIRED.value]
+    event = next(e for e in db.events() if e["transaction_id"] == row["id"])
+    assert "修复安装" in event["detail"]
+
+
+def test_recover_cleans_abandoned_install_staging_dirs(tmp_path):
+    root = tmp_path / "extensions"
+    root.mkdir()
+    install_root = tmp_path / "install-root"
+    (install_root / "current").mkdir(parents=True)
+    (install_root / "current" / "manifest.json").write_text("{}", encoding="utf-8")
+    (install_root / ".stage-123").mkdir()
+    (install_root / ".replaced-456").mkdir()
+    db = Repository(tmp_path / "state.db")
+    db.save(install_row(tmp_path), UpdateState.PREPARING_FILES, "crashed")
+    TransactionEngine(db, root, Browser("1.0.0")).recover()
+    assert not (install_root / ".stage-123").exists()
+    assert not (install_root / ".replaced-456").exists()
+    assert (install_root / "current" / "manifest.json").is_file(), "the installed tree is untouched"
+
+
+def loop_evidence(version: str) -> dict:
+    from datetime import UTC, datetime
+
+    from patmail_desktop.application.admission import REQUIRED_WRITER_SLOTS
+
+    return {
+        "auditedAt": datetime.now(UTC).isoformat(),
+        "walHeads": {slot: [] for slot in REQUIRED_WRITER_SLOTS},
+        "downloadsInProgress": 0,
+        "automationJobsActive": 0,
+        "extensionVersion": version,
+    }
+
+
+class LoopExtension:
+    """A stand-in bound extension: polls for commands, acks audited silence
+    and re-handshakes with the on-disk version after a reload — the same
+    observable behaviour as the production bridge + reloaded Service Worker."""
+
+    def __init__(self, sessions, extension_id: str, target):
+        from threading import Thread
+
+        self.sessions, self.extension, self.target = sessions, extension_id, target
+        self.envelopes: list[dict] = []
+        self.running = True
+        hello = sessions.receive(extension_id, "hello", {"extensionVersion": self.version()})
+        self.nonce = str(hello["sessionNonce"])
+        self.thread = Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def version(self) -> str:
+        return json.loads((self.target / "manifest.json").read_text(encoding="utf-8"))["version"]
+
+    def _run(self) -> None:
+        from time import sleep
+
+        while self.running:
+            reply = self.sessions.receive(
+                self.extension, "poll_commands", {"sessionNonce": self.nonce}
+            )
+            for envelope in list(reply.get("commands") or []):
+                self.envelopes.append(dict(envelope))
+                self.sessions.receive(
+                    self.extension,
+                    "ack_command",
+                    {
+                        "sessionNonce": self.nonce,
+                        "commandId": envelope["commandId"],
+                        "transactionId": envelope["transactionId"],
+                        "status": "accepted",
+                        **loop_evidence(self.version()),
+                    },
+                )
+                if envelope["action"] == "reload":
+                    sleep(0.05)  # the real worker restarts its runtime after the ack
+                    hello = self.sessions.receive(
+                        self.extension, "hello", {"extensionVersion": self.version()}
+                    )
+                    self.nonce = str(hello["sessionNonce"])
+            sleep(0.01)
+
+    def stop(self) -> None:
+        self.running = False
+        self.thread.join(2)
+
+
+def test_the_update_transaction_admits_its_own_commands_end_to_end(tmp_path, ota):
+    """Engine → sessions → verified admission → shared journal, no mocks below
+    the extension. Without transaction-bound exclusion the desktop probe would
+    count the engine's own journal row as debt and deadlock every update."""
+    from patmail_desktop.application.admission import (
+        DesktopQuiescence,
+        GlobalAdmission,
+        NativeAckVerifier,
+    )
+    from patmail_desktop.infrastructure.native_sessions import (
+        NativeSessions,
+        PollingBrowserCoordinator,
+    )
+
+    root, target, archive, verified = ota
+    db = Repository(tmp_path / "state.db")
+    sessions = NativeSessions(
+        NativeAckVerifier(
+            GlobalAdmission(
+                DesktopQuiescence(
+                    pending_transactions=lambda active: len(
+                        [row for row in db.pending() if row.get("id") != active]
+                    ),
+                    active_downloads=lambda: 0,
+                    active_jobs=lambda: 0,
+                )
+            )
+        )
+    )
+    extension = "a" * 32
+    runner = LoopExtension(sessions, extension, target)
+    try:
+        coordinator = PollingBrowserCoordinator(sessions, lambda: extension, health_budget=3.0)
+        state = TransactionEngine(db, root, coordinator).install(target, archive, verified)
+    finally:
+        runner.stop()
+    assert state == UpdateState.COMMITTED
+    assert json.loads((target / "manifest.json").read_text())["version"] == "1.1.0"
+    assert [entry["action"] for entry in runner.envelopes] == ["prepare", "reload", "restore"]
+    # the envelope carries the journal row id of the requesting transaction
+    assert {entry["transactionId"] for entry in runner.envelopes} == {runner.envelopes[0]["transactionId"]}
+    assert runner.envelopes[0]["transactionId"]

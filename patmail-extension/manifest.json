@@ -4,7 +4,7 @@
   "name": "PatMail",
   "version": "2.0.0",
   "description": "专利发文辅助插件：页面语义扫描、只读文件查询与本地查询模板。",
-  "permissions": ["tabs", "storage", "unlimitedStorage", "scripting", "alarms", "downloads", "webNavigation", "debugger"],
+  "permissions": ["tabs", "storage", "unlimitedStorage", "scripting", "alarms", "downloads", "webNavigation", "debugger", "nativeMessaging"],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },

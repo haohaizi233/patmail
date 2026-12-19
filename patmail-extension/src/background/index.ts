@@ -21,6 +21,7 @@ import { customerMode, hydrateCustomerMode, preferredModeOrigin, originMatchesMo
 import { LocalStreamDownloads } from './stream-download'
 import { trustedOrigin } from '../api/config'
 import { dispatchRecoveryRequest, handleRecoveryMessage } from './recovery'
+import { startDesktopBridge } from '../../../patmail-desktop-manager/extension_bridge/native-bridge.js'
 import { handleFeeReduceCheckpoint } from './fee-reduce-checkpoint'
 import { BrowserStreamDownloads } from './browser-download'
 import { createBrowserDownloadStore } from '../browser-download/store'
@@ -58,6 +59,11 @@ workerScope.addEventListener('activate', event => { event.waitUntil(workerScope.
 // eslint-disable-next-line @typescript-eslint/unbound-method -- 存量豁免：保留原型方法引用
 const browserDownloads = new BrowserStreamDownloads(createBrowserDownloadStore(), nativeTarget.host, nativeTarget.status)
 const documentDownloads = new BrowserStreamDownloads(createBrowserDownloadStore(), request => nativeTarget.host(request), targetId => nativeTarget.status(targetId))
+
+// handshake and truthful WAL/download audit; OTA stays denied until every job writer is covered.
+if (typeof chrome.runtime.connectNative === 'function' && chrome.alarms?.onAlarm) {
+  startDesktopBridge(chrome.runtime, chrome.alarms, { recoveryTransport: dispatchRecoveryRequest, downloadsApi: chrome.downloads, storageApi: chrome.storage.local })
+}
 
 watchWriteSwitch()
 // 扩展 Service Worker 不能用顶层 await，否则 Chrome 直接拒绝启动，工具栏点击没有监听。

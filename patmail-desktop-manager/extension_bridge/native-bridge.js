@@ -1,11 +1,46 @@
 // Import from the PatMail MV3 service worker and call startDesktopBridge().
+//
+// Business commands (prepare / reload / restore) are only acknowledged as
+// "accepted" after a *global quiescence audit* (spec §8): every durable WAL
+// writer slot is resolved, no download is in flight and no automation job is
+// running. The audit result travels with the ack as evidence (flat, matching
+// the desktop verifier's envelope contract) and the desktop verifies it
+// independently. Anything unwired, unknown or failing denies — there is no
+// mock path and no unconditional allow.
+//
+// An "accepted" command also drives its side effects, in this order:
+//   prepare → persist an update lease into chrome.storage.local before the
+//             receipt is sent, so the reloaded Service Worker recognizes the
+//             same admitted transaction (durable lease, spec §8);
+//   reload  → call chrome.runtime.reload() *after* the receipt is delivered
+//             (only ever after the audited ack was accepted);
+//   restore → retire the lease before its receipt.
+// A lease that cannot be persisted denies the command (fail-closed).
+//
+// Wiring (from the extension's service worker):
+//   import { startDesktopBridge } from './native-bridge.js'
+//   startDesktopBridge(chrome.runtime, chrome.alarms, {
+//     recoveryTransport,           // RecoveryTransport (recovery/client.ts)
+//     downloadsApi: chrome.downloads,
+//     activeJobs: () => number,    // live automation jobs the extension owns
+//     storageApi: chrome.storage.local, // durable update lease (defaults to it)
+//   })
 const HOST = 'com.patmail.desktop_manager';
 const ALARM = 'patmail.desktop.heartbeat';
+
+export const REQUIRED_WRITER_SLOTS = Object.freeze([
+  'workflow-desk', 'billing-desk', 'limit-query', 'limit-mail', 'limit-mail-intent',
+  'file-mail', 'file-desk', 'workflow-exec', 'workflow-write', 'mail-exec',
+  'filing-export', 'file-query'
+]);
+const RESOLVED_STATES = new Set(['completed', 'not-sent']);
+
 let onStarted = false;
 let port;
 const pending = new Map();
 let sessionNonce;
 let pollBusy = false;
+let auditSources = {};
 
 function connect(runtime) {
   if (port) return port;
@@ -61,6 +96,182 @@ export function bridgeRequest(command, runtime = chrome.runtime, extraPayload = 
   });
 }
 
+/** Prove global business silence across every writer this extension owns. */
+export async function auditGlobalQuiescence(sources = auditSources) {
+  const reasons = [];
+  const walHeads = {};
+  const {recoveryTransport, downloadsApi, activeJobs} = sources || {};
+
+  if (typeof recoveryTransport !== 'function') {
+    return {silent: false, reasons: ['audit_unavailable:recovery_transport'], evidence: null};
+  }
+  for (const slot of REQUIRED_WRITER_SLOTS) {
+    let heads;
+    try {
+      const reply = await recoveryTransport({op: 'heads', slot});
+      heads = reply?.payload;
+    } catch {
+      return {silent: false, reasons: [`audit_failed:${slot}`], evidence: null};
+    }
+    if (!Array.isArray(heads)) {
+      return {silent: false, reasons: [`audit_failed:${slot}`], evidence: null};
+    }
+    walHeads[slot] = heads.map((head) => ({
+      scope: typeof head?.scope === 'string' ? head.scope : '',
+      state: typeof head?.payload?.state === 'string' ? head.payload.state : '',
+      at: typeof head?.payload?.at === 'number' ? head.payload.at : null
+    }));
+    for (const entry of walHeads[slot]) {
+      if (entry.state === 'pending') reasons.push(`wal_pending:${slot}:${entry.scope}`);
+      else if (!RESOLVED_STATES.has(entry.state)) reasons.push(`wal_unknown:${slot}:${entry.scope}:${entry.state}`);
+    }
+  }
+
+  let downloadsInProgress = 0;
+  if (typeof downloadsApi?.search !== 'function') {
+    reasons.push('audit_unavailable:downloads');
+  } else {
+    try {
+      const items = await downloadsApi.search({state: 'in_progress'});
+      if (!Array.isArray(items)) {
+        downloadsInProgress = -1;
+        reasons.push('audit_failed:downloads');
+      } else {
+        downloadsInProgress = items.length;
+        if (items.length) reasons.push(`downloads_in_progress:${items.length}`);
+      }
+    } catch {
+      downloadsInProgress = -1;
+      reasons.push('audit_failed:downloads');
+    }
+  }
+
+  let automationJobsActive = 0;
+  if (typeof activeJobs !== 'function') {
+    reasons.push('audit_unavailable:automation_jobs');
+  } else {
+    try {
+      const jobs = await activeJobs();
+      if (!Number.isInteger(jobs) || jobs < 0) {
+        automationJobsActive = -1;
+        reasons.push('audit_failed:automation_jobs');
+      } else {
+        automationJobsActive = jobs;
+        if (jobs > 0) reasons.push(`automation_jobs_active:${jobs}`);
+      }
+    } catch {
+      automationJobsActive = -1;
+      reasons.push('audit_failed:automation_jobs');
+    }
+  }
+
+  return {
+    silent: reasons.length === 0,
+    reasons,
+    evidence: {auditedAt: new Date().toISOString(), walHeads, downloadsInProgress, automationJobsActive}
+  };
+}
+
+/** How long an admitted update lease stays recognizable across reloads. */
+export const LEASE_TTL_MS = 120_000;
+
+function storageOf(sources) {
+  return sources?.storageApi ?? (typeof chrome !== 'undefined' ? chrome.storage?.local : undefined);
+}
+
+/** The persisted update lease, or null when absent/expired/unreadable. */
+export async function readUpdateLease(storage, now = Date.now()) {
+  if (!storage || typeof storage.get !== 'function') return null;
+  try {
+    const stored = await storage.get('updateLease');
+    const lease = stored?.updateLease;
+    if (!lease || typeof lease !== 'object') return null;
+    if (!Number.isFinite(lease.expiresAt) || lease.expiresAt <= now) return null;
+    return lease;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Apply one accepted command's lease side effect *before* its receipt.
+ * prepare → persist the grant, reload → extend it, restore → retire it.
+ * Returns the post-transition lease state; throws when persistence fails
+ * (the caller must then deny the command).
+ */
+export async function applyLeaseTransition(command, storage, now = Date.now()) {
+  if (command.action === 'restore') {
+    if (storage && typeof storage.remove === 'function') await storage.remove('updateLease');
+    return null;
+  }
+  if (command.action === 'prepare') {
+    if (!storage || typeof storage.set !== 'function') {
+      throw new Error('update lease storage unavailable');
+    }
+    const lease = {
+      commandId: command.commandId,
+      transactionId: command.transactionId,
+      action: 'prepare',
+      grantedAt: now,
+      expiresAt: now + LEASE_TTL_MS
+    };
+    await storage.set({updateLease: lease});
+    return lease;
+  }
+  const existing = await readUpdateLease(storage, now);
+  if (command.action === 'reload' && existing && typeof storage?.set === 'function') {
+    const extended = {...existing, expiresAt: now + LEASE_TTL_MS};
+    await storage.set({updateLease: extended});
+    return extended;
+  }
+  return existing;
+}
+
+/** Post-receipt side effects of an accepted command (spec §8: the bound
+ * extension itself calls chrome.runtime.reload(), and only after the audited
+ * ack was accepted). */
+export function finishAcceptedCommand(command, runtime) {
+  if (command.action === 'reload' && typeof runtime?.reload === 'function') runtime.reload();
+}
+
+/** Flat receipt envelope — the desktop verifier's contract (test_backend_admission). */
+export function buildReceipt(command, audit, priorLease, lease, extensionVersion) {
+  const base = {commandId: command.commandId, transactionId: command.transactionId};
+  if (!audit.silent) {
+    return {...base, status: 'rejected', detail: (audit.reasons || []).join('; ').slice(0, 400)};
+  }
+  return {
+    ...base,
+    status: 'accepted',
+    ...audit.evidence,
+    extensionVersion,
+    priorLease: priorLease ?? null,
+    updateLease: lease ?? null
+  };
+}
+
+/**
+ * Build one command receipt and apply its lease side effects.
+ * A lease that cannot be persisted denies the command (fail-closed).
+ */
+export async function commandExchange(command, audit, runtime, storage, now = Date.now()) {
+  const priorLease = await readUpdateLease(storage, now);
+  let lease = null;
+  let effective = audit;
+  if (audit.silent) {
+    try {
+      lease = await applyLeaseTransition(command, storage, now);
+    } catch (error) {
+      effective = {
+        silent: false,
+        reasons: [...audit.reasons, `lease_persist_failed:${String(error?.message || error)}`],
+        evidence: null
+      };
+    }
+  }
+  return buildReceipt(command, effective, priorLease, lease, runtime.getManifest().version);
+}
+
 function validCommand(command) {
   return command && typeof command.commandId === 'string' && typeof command.transactionId === 'string' &&
     typeof command.issuedAt === 'string' && typeof command.expiresAt === 'string' &&
@@ -80,30 +291,32 @@ async function poll(runtime) {
       return;
     }
     if (result?.sessionNonce !== sessionNonce || !Array.isArray(result.commands) || result.commands.length > 1) return;
+    const storage = storageOf(auditSources);
     for (const command of result.commands) {
       if (!validCommand(command)) continue;
-      // No business action is admitted until the extension implements and verifies
-      // global quiescence across every writer and durable WAL.
-      await bridgeRequest('ack_command', runtime, {
-        commandId: command.commandId, transactionId: command.transactionId,
-        status: 'rejected', detail: 'global_business_admission_unavailable'
-      });
+      const audit = await auditGlobalQuiescence(auditSources);
+      const receipt = await commandExchange(command, audit, runtime, storage);
+      await bridgeRequest('ack_command', runtime, receipt);
+      if (receipt.status === 'accepted') finishAcceptedCommand(command, runtime);
     }
   } catch { /* disconnected desktop remains fail-closed */ }
   finally { pollBusy = false; }
 }
 
-export function startDesktopBridge(runtime = chrome.runtime, alarms = chrome.alarms) {
+export function startDesktopBridge(runtime = chrome.runtime, alarms = chrome.alarms, options = {}) {
   if (onStarted) return;
   onStarted = true;
+  auditSources = options || {};
   const hello = () => { void bridgeRequest('hello', runtime).then(() => poll(runtime)).catch(() => {}); };
   runtime.onStartup.addListener(hello);
   runtime.onInstalled.addListener(hello);
   alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM) void bridgeRequest('heartbeat', runtime).then(() => poll(runtime)).catch(() => {});
+    if (alarm.name === ALARM) {
+      if (!sessionNonce) hello();
+      else void bridgeRequest('heartbeat', runtime).then(() => poll(runtime)).catch(() => {});
+    }
   });
   alarms.create(ALARM, {periodInMinutes: 1});
   setInterval(() => { if (port && sessionNonce) void poll(runtime); }, 1250);
   hello();
 }
-

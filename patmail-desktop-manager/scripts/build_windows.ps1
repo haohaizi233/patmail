@@ -1,3 +1,4 @@
+param([switch]$DevelopmentSigning)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $python = (Resolve-Path '.venv\Scripts\python.exe').Path
@@ -21,6 +22,13 @@ if (Test-Path -LiteralPath $package) {
 New-Item -ItemType Directory -Path $package | Out-Null
 Copy-Item dist\PatmailDesktopManager\* $package -Recurse
 Copy-Item dist\native-host\PatmailNativeHost.exe $package
+New-Item -ItemType Directory -Path (Join-Path $package 'tools') | Out-Null
+Copy-Item native_host\register.py (Join-Path $package 'tools\register.py')
+$bundleArgs = @('-m', 'scripts.prepare_bundle', '--dist', (Resolve-Path -LiteralPath '..\patmail-extension\dist').Path, '--output', (Join-Path $package 'extension-release'))
+if ($DevelopmentSigning) { $bundleArgs += '--development-signing' }
+& $python @bundleArgs
+if ($LASTEXITCODE -ne 0) { throw 'Signed extension bundle failed' }
+
 $env:QT_QPA_PLATFORM = 'offscreen'
 $smoke = Start-Process -FilePath (Join-Path $package 'PatmailDesktopManager.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru -Wait
 if ($smoke.ExitCode -ne 0) { throw "Packaged GUI smoke test exited $($smoke.ExitCode)" }

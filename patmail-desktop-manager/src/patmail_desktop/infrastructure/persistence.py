@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from patmail_desktop.domain.models import UpdateState
+from patmail_desktop.domain.models import TERMINAL_STATES, UpdateState
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS installed_extensions(target TEXT PRIMARY KEY, version TEXT NOT NULL, digest TEXT NOT NULL);
@@ -71,12 +71,12 @@ class Repository:
             )
 
     def pending(self) -> list[dict[str, Any]]:
+        finished = ",".join(f"'{state.value}'" for state in sorted(TERMINAL_STATES, key=str))
         with self.open() as db:
             return [
                 {**json.loads(row["payload"]), "state": row["state"]}
                 for row in db.execute(
-                    "SELECT state, payload FROM update_transactions WHERE state NOT IN "
-                    "('COMMITTED','ROLLED_BACK','FAILED','CANCELLED') ORDER BY rowid"
+                    f"SELECT state, payload FROM update_transactions WHERE state NOT IN ({finished}) ORDER BY rowid"
                 )
             ]
 
@@ -93,26 +93,41 @@ class Repository:
 
     def commit(self, row: dict[str, Any]) -> None:
         with self.open() as db:
-            key, target = row["id"], row["target"]
+            key = row["id"]
             db.execute("UPDATE update_transactions SET state = 'COMMITTED' WHERE id = ?", (key,))
             db.execute(
                 "INSERT INTO update_events(transaction_id, state, detail) VALUES (?, 'COMMITTED', '')", (key,)
             )
+            self._record_release(db, row)
+
+    def record_release(self, row: dict[str, Any]) -> None:
+        """Bookkeep a verified release without touching transaction state.
+
+        First-install rows keep their own terminal state (COMPLETED /
+        COMPLETED_WITH_WARNINGS) while still landing in the shared release
+        bookkeeping the OTA engine verifies against.
+        """
+        with self.open() as db:
+            self._record_release(db, row)
+
+    @staticmethod
+    def _record_release(db: sqlite3.Connection, row: dict[str, Any]) -> None:
+        target = row["target"]
+        db.execute(
+            """INSERT INTO installed_extensions VALUES (?, ?, ?) ON CONFLICT(target) DO UPDATE
+            SET version = excluded.version, digest = excluded.digest""",
+            (target, row["version"], row["new_digest"]),
+        )
+        db.execute(
+            """INSERT INTO installed_versions(target,version,digest,backup,channel,size,notes)
+            VALUES (?,?,?,'',?,?,?) ON CONFLICT(target,version,digest) DO UPDATE SET backup = '' """,
+            (target, row["version"], row["new_digest"], row["channel"], row["size"], row["notes"]),
+        )
+        if row.get("old_semver"):
             db.execute(
-                """INSERT INTO installed_extensions VALUES (?, ?, ?) ON CONFLICT(target) DO UPDATE
-                SET version = excluded.version, digest = excluded.digest""",
-                (target, row["version"], row["new_digest"]),
+                "UPDATE installed_versions SET backup = ? WHERE target = ? AND version = ? AND digest = ?",
+                (row["backup"], target, row["old_semver"], row["old_digest"]),
             )
-            db.execute(
-                """INSERT INTO installed_versions(target,version,digest,backup,channel,size,notes)
-                VALUES (?,?,?,'',?,?,?) ON CONFLICT(target,version,digest) DO UPDATE SET backup = '' """,
-                (target, row["version"], row["new_digest"], row["channel"], row["size"], row["notes"]),
-            )
-            if row.get("old_semver"):
-                db.execute(
-                    "UPDATE installed_versions SET backup = ? WHERE target = ? AND version = ? AND digest = ?",
-                    (row["backup"], target, row["old_semver"], row["old_digest"]),
-                )
 
     def history(self) -> list[dict[str, Any]]:
         with self.open() as db:

@@ -1,7 +1,13 @@
 name: Desktop Build Windows
 on:
+  push:
+    branches: [main]
+    paths: ["start.py", "patmail-desktop-manager/**", "patmail-extension/**", ".github/workflows/desktop-build-windows.yml"]
   workflow_dispatch:
   workflow_call:
+    secrets:
+      PATMAIL_OTA_ED25519_PEM:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -18,6 +24,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
+      - uses: ./.github/actions/setup-patmail
+      - name: Build extension dist for installer
+        run: pnpm build:ci
+        working-directory: patmail-extension
+        env:
+          SME_SNAPSHOT_STUB: "1"
       - run: python -m venv .venv
       - run: .venv\Scripts\python.exe -m pip install -e '.[build]'
       - name: Install Inno Setup when absent
@@ -26,18 +38,21 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup provisioning failed' }
           }
-      - run: ./patmail-desktop-manager/scripts/build_windows.ps1
+      - name: Build installer with signed embedded dist
         working-directory: .
-      - run: ./patmail-desktop-manager/scripts/test_installer.ps1
+        env:
+          PATMAIL_OTA_ED25519_PEM: ${{ github.ref_type == 'tag' && secrets.PATMAIL_OTA_ED25519_PEM || '' }}
+          PATMAIL_OTA_KEY_ID: ${{ github.ref_type == 'tag' && vars.PATMAIL_OTA_KEY_ID || '' }}
+        run: |
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            ./patmail-desktop-manager/scripts/build_windows.ps1
+          } else {
+            ./patmail-desktop-manager/scripts/build_windows.ps1 -DevelopmentSigning
+          }
+      - run: ./patmail-desktop-manager/scripts/test_installer.ps1 -Isolated
         working-directory: .
       - name: Assemble artifacts
-        run: |
-          New-Item -ItemType Directory dist\release | Out-Null
-          Copy-Item dist\installer\*.exe dist\release\
-          Compress-Archive -Path dist\package\* -DestinationPath dist\release\PatmailDesktopManager-x64.zip
-          Get-ChildItem dist\release -File | ForEach-Object {
-            "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
-          } | Set-Content -Encoding ascii dist\release\checksums.sha256
+        run: ./scripts/assemble_release.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: patmail-desktop-windows-x64

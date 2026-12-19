@@ -9,3 +9,7 @@ build/
 dist/
 *.part
 *.spec
+
+.probe*/
+docs/evidence/
+scripts/_probe_btn_color.py

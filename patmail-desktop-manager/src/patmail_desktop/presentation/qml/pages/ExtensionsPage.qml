@@ -7,6 +7,15 @@ import "../theme" as T
 C.PageFrame {
     id: page
     readonly property var binding: state.values.binding
+    readonly property var extState: state.values.extensionState || ({})
+    readonly property var lastOp: state.values.operationStatus !== undefined ? state.values : null
+    readonly property bool installed: !!extState.installed
+
+    function refresh() {
+        vm.run("inspect_extension")
+        vm.run("extension_state")
+    }
+
     C.Panel {
         Layout.fillWidth: true
         implicitHeight: 203
@@ -28,6 +37,81 @@ C.PageFrame {
             Item { Layout.fillHeight: true }
         }
     }
+
+    // ------------------------------------------------ 生命周期管理面板
+    C.Panel {
+        Layout.fillWidth: true
+        implicitHeight: lifecycle.implicitHeight + 32
+        ColumnLayout {
+            id: lifecycle
+            anchors.fill: parent; anchors.margins: 18; spacing: 12
+            RowLayout {
+                C.SectionHeading { text: "扩展管理" }
+                Item { Layout.fillWidth: true }
+                C.AppBadge {
+                    text: !page.installed ? "未安装" : (page.extState.enabled ? "已启用" : "已禁用")
+                    tone: !page.installed ? T.Theme.muted : (page.extState.enabled ? T.Theme.success : T.Theme.caution)
+                }
+                C.AppBadge {
+                    visible: page.installed
+                    text: page.extState.pinned ? "已固定到工具栏" : "未固定"
+                    tone: page.extState.pinned ? T.Theme.success : T.Theme.muted
+                }
+            }
+            GridLayout {
+                visible: page.installed
+                Layout.fillWidth: true; columns: 3; columnSpacing: 18
+                C.FieldValue { Layout.fillWidth: true; label: "扩展名称"; value: page.extState.name || "" }
+                C.FieldValue { Layout.fillWidth: true; label: "版本"; value: page.extState.version || "" }
+                C.FieldValue { Layout.fillWidth: true; label: "运行状态"; value: page.extState.enabled ? "启用" : "禁用" }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                C.AppButton {
+                    visible: page.installed && !page.extState.enabled
+                    text: "启用扩展"
+                    primary: true
+                    enabled: !page.state.busy
+                    onClicked: vm.runWith("enable_extension", {"extension_id": page.extState.extensionId || (page.binding ? page.binding.extensionId : "")})
+                }
+                C.AppButton {
+                    visible: page.installed && !page.extState.pinned
+                    text: "固定到工具栏"
+                    enabled: !page.state.busy
+                    onClicked: vm.runWith("pin_extension", {"extension_id": page.extState.extensionId || (page.binding ? page.binding.extensionId : "")})
+                }
+                C.AppButton {
+                    visible: page.installed
+                    text: "修复安装"
+                    enabled: !page.state.busy
+                    onClicked: vm.runWith("repair_extension", {"source": "", "profile": ""})
+                }
+                C.AppButton {
+                    visible: page.installed
+                    text: "卸载"
+                    destructive: true
+                    enabled: !page.state.busy
+                    onClicked: uninstallConfirm.open()
+                }
+                C.AppButton {
+                    text: "重新检测"
+                    enabled: !page.state.busy
+                    onClicked: page.refresh()
+                }
+                Item { Layout.fillWidth: true }
+            }
+            C.StatusBanner {
+                visible: !!page.lastOp && (!!page.lastOp.userMessage || !!page.lastOp.message)
+                tone: page.lastOp && page.lastOp.userMessage ? (page.lastOp.needsUser ? "caution" : "danger") : "success"
+                title: page.lastOp ? (page.lastOp.userMessage || page.lastOp.message || "") : ""
+                detail: ""
+                hint: page.lastOp ? (page.lastOp.nextStep || "") : ""
+                Layout.fillWidth: true
+            }
+        }
+    }
+
     C.Panel {
         Layout.fillWidth: true
         implicitHeight: 123
@@ -38,6 +122,38 @@ C.PageFrame {
             Item { Layout.fillHeight: true }
         }
     }
+
+    // ---------------------------------------------------------- 卸载确认
+    Dialog {
+        id: uninstallConfirm
+        objectName: "uninstallConfirm"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: "卸载 Patmail 扩展"
+        width: Math.min(460, parent.width - 40)
+        contentItem: ColumnLayout {
+            spacing: 12
+            C.BodyText {
+                text: "将从浏览器中移除 Patmail 扩展，并清理桌面组件注册。之后可以随时重新安装。"
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+                C.AppButton { text: "取消"; onClicked: uninstallConfirm.close() }
+                C.AppButton {
+                    destructive: true
+                    text: "确认卸载"
+                    onClicked: {
+                        uninstallConfirm.close()
+                        vm.runWith("uninstall_extension", {"source": "", "profile": "", "extension_id": page.extState.extensionId || (page.binding ? page.binding.extensionId : "")})
+                    }
+                }
+            }
+        }
+    }
+
     Dialog {
         id: wizard
         objectName: "bindingWizard"

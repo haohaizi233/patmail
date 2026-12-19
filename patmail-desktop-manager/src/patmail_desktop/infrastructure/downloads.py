@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 import httpx
 
@@ -50,8 +50,42 @@ class DownloadManager:
     ) -> None:
         self.timeout, self.max_bytes, self.retries = timeout, max_bytes, retries
         self.client_factory = client_factory or (lambda: httpx.Client(timeout=self.timeout))
+        self._active = 0
+        self._active_lock = Lock()
+
+    def active_count(self) -> int:
+        """Downloads currently in flight — the business-admission source."""
+        with self._active_lock:
+            return self._active
 
     def download(
+        self,
+        url: str,
+        destination: Path,
+        expected_sha256: str,
+        expected_size: int | None = None,
+        progress: Progress | None = None,
+        cancel: Event | None = None,
+        *,
+        request_headers: Mapping[str, str] | None = None,
+    ) -> Path:
+        with self._active_lock:
+            self._active += 1
+        try:
+            return self._download(
+                url,
+                destination,
+                expected_sha256,
+                expected_size,
+                progress,
+                cancel,
+                request_headers=request_headers,
+            )
+        finally:
+            with self._active_lock:
+                self._active -= 1
+
+    def _download(
         self,
         url: str,
         destination: Path,

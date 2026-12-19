@@ -9,16 +9,17 @@
 | v2 `hello` | 请求报告 `extensionVersion`，桌面签发本次连接的 `sessionNonce`。新版会话启用后刷新连接时效 |
 | v2 `status`、`heartbeat` | 校验本次连接的会话标识并刷新连接时间。状态当前返回 `idle:false` |
 | v2 `poll_commands` | 返回当前会话的零条或一条控制消息，包含 `commandId`、`transactionId`、`action`、`issuedAt`、`expiresAt` |
-| v2 `ack_command` | 回执关联同一会话、命令 ID 和事务 ID。当前扩展只回 `status:rejected`，原因为 `global_business_admission_unavailable` |
+| v2 `ack_command` | 回执关联同一会话、命令 ID 和事务 ID。经全局静默审计通过才回 `status:accepted`，证据**平铺**在回执字段（桌面校验契约），含 `updateLease`/`priorLease`；审计不通过或租约无法持久化一律 `status:rejected` 并附原因 |
+| v2 事务副作用 | `prepare` 在回执**前**把更新准入租约写入 `chrome.storage.local`（新旧 Service Worker 均可识别）；`reload` 在回执**送达后**由扩展自己调用 `chrome.runtime.reload()`；`restore` 回执前注销租约。租约 120 秒有效，每次获准命令续期 |
 | v1 `hello`、`status`、`heartbeat` | 兼容版本与连接状态报告，`businessReady:false` |
 | v1 业务指令 | 返回 `business_admission_unavailable` |
 
-命令由桌面排队，扩展通过轮询取得，再回传拒绝结果。过期会话重新握手，过期命令和不匹配的回执会被拒绝。当前 v2 轮询和回执用于观察更新事务准入，正式 OTA 仍等待下面的验收。[扩展桥](../extension_bridge/native-bridge.js) · [Native Host](../native_host/main.py) · [桌面会话处理](../src/patmail_desktop/infrastructure/native_sessions.py)
+命令由桌面排队，扩展通过轮询取得，再回传带审计证据的回执。过期会话重新握手，过期命令和不匹配的回执会被拒绝。正式 OTA 的准入由扩展回执与桌面侧 `GlobalAdmission` 双向证明，两端各自 fail-closed。[扩展桥](../extension_bridge/native-bridge.js) · [Native Host](../native_host/main.py) · [桌面会话处理](../src/patmail_desktop/infrastructure/native_sessions.py)
 
 ## 接入测试环境
 
 1. 将 `extension_bridge/native-bridge.js` 并入经审查的 PatMail MV3 构建，在 Service Worker 中导入并调用 `startDesktopBridge()`，保留 `alarms` 权限并新增 `nativeMessaging`。
-2. 用户审查并授权扩展权限、绑定扩展及 ID。管理员在批准的环境中运行 `native_host/register.py`，以 `--host` 指向安装后的 `PatmailNativeHost.exe`。注册工具使用 HKCU 并限制 allowed_origins。生产应固定可信扩展 ID。
+2. 用户审查并授权扩展权限、绑定扩展及 ID。管理员在批准的环境中运行 `native_host/register.py`，以 `--host` 指向安装后的 `PatmailNativeHost.exe`（打包前指向 `main.py` 时注册器自动生成 `host.bat` 启动器，因为 Chrome 不能直接启动 Python 源文件）。注册工具使用 HKCU 并限制 allowed_origins，失败时完整回滚、不留半注册。生产应固定可信扩展 ID。
 3. 重启扩展后，在「本地服务」检查握手。日常使用的浏览器和注册表没有在开发验证时被注册或修改。
 
 ## 启用真实 OTA 前的验收

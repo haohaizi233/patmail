@@ -2,6 +2,8 @@ import base64
 import hashlib
 import json
 import re
+import shutil
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from threading import Event, Lock
@@ -12,21 +14,47 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from semver import Version
 
+from patmail_desktop.application.admission import (
+    DesktopQuiescence,
+    GlobalAdmission,
+    NativeAckVerifier,
+)
+from patmail_desktop.application.install_flow import (
+    ActiveJobRegistry,
+    InstallFlow,
+    InstallReport,
+)
 from patmail_desktop.application.transaction import TransactionEngine
+from patmail_desktop.domain.errors import ErrorCode, LifecycleError, error_info
 from patmail_desktop.domain.models import BrowserCoordinator
 from patmail_desktop.domain.policy import LocalPolicyProvider, PolicyProvider, UpdateOutcome
+from patmail_desktop.infrastructure.browser_automation.capabilities import OperationResult
+from patmail_desktop.infrastructure.browser_automation.chrome import ChromeUiAutomator
+from patmail_desktop.infrastructure.browser_automation.uia_backend import UiaBackend
+from patmail_desktop.infrastructure.chrome_env import (
+    ChromeInstallation,
+    discover_browser,
+    discover_installations,
+)
+from patmail_desktop.infrastructure.chrome_profiles import ChromeProfile, discover_profiles, select_profile
 from patmail_desktop.infrastructure.credentials import github_token
 from patmail_desktop.infrastructure.downloads import DownloadManager, https_asset
+from patmail_desktop.infrastructure.extension_identity import extension_id_from_path, identify
+from patmail_desktop.infrastructure.extension_state import find_managed
 from patmail_desktop.infrastructure.native_sessions import NativeSessions, PollingBrowserCoordinator
 from patmail_desktop.infrastructure.persistence import Repository
 from patmail_desktop.infrastructure.releases import GitHubReleaseProvider, Release
 from patmail_desktop.infrastructure.security import (
     MAX_PACKAGE,
     VerifiedManifest,
+    assert_regular_path,
+    assert_safe_ancestry,
     check_target,
     chrome_version,
     digest_file,
     extension_manifest,
+    safe_extract,
+    tree_digest,
     verify_manifest,
 )
 from patmail_desktop.version import desktop_version
@@ -49,16 +77,16 @@ DEFAULTS: dict[str, Any] = {
 
 
 class DisconnectedBrowser:
-    def prepare(self) -> None:
+    def prepare(self, transaction_id: str) -> None:
         raise ConnectionError("浏览器尚未证明业务准入已关闭且现有任务已结束")
 
-    def reload(self) -> None:
+    def reload(self, transaction_id: str) -> None:
         raise ConnectionError("Native Messaging 未连接")
 
     def healthy(self, version: str) -> bool:
         return False
 
-    def restore(self) -> None:
+    def restore(self, transaction_id: str) -> None:
         return
 
 
@@ -68,6 +96,7 @@ class DesktopBackend:
         data_dir: Path,
         coordinator: BrowserCoordinator | None = None,
         policy: PolicyProvider | None = None,
+        automator_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.data_dir = data_dir.absolute()
         self.root = self.data_dir / "extensions"
@@ -76,7 +105,21 @@ class DesktopBackend:
         self.policy = policy or LocalPolicyProvider()
         self.device_id = str(self.db.settings().get("deviceId") or uuid4().hex)
         self.db.set_settings({"deviceId": self.device_id})
-        self._sessions = NativeSessions()
+        self._downloads = DownloadManager(max_bytes=MAX_PACKAGE)
+        self._jobs = ActiveJobRegistry()
+        self._automator_factory = automator_factory
+        admission = GlobalAdmission(
+            DesktopQuiescence(
+                # The requesting transaction's own journal row is the update
+                # itself — only *other* unfinished transactions are debt.
+                pending_transactions=lambda active: len(
+                    [row for row in self.db.pending() if row.get("id") != active]
+                ),
+                active_downloads=self._downloads.active_count,
+                active_jobs=self._jobs.active_count,
+            )
+        )
+        self._sessions = NativeSessions(NativeAckVerifier(admission))
         self.coordinator = coordinator or PollingBrowserCoordinator(self._sessions, self._bound_id)
         self._release: Release | None = None
         self._etag: str | None = None
@@ -86,6 +129,8 @@ class DesktopBackend:
         self._signed: VerifiedManifest | None = None
         self._package: Path | None = None
         self._native_status: dict[str, object] = {}
+        self._installing_id = ""
+        self._install_lock = Lock()
 
     def _bound_id(self) -> str:
         binding = self.settings().get("binding") or {}
@@ -93,14 +138,15 @@ class DesktopBackend:
 
     def native_message(self, request: Mapping[str, Any]) -> dict[str, Any]:
         binding = self.settings().get("binding", {})
-        if not binding or request.get("extensionId") != binding.get("extensionId"):
+        extension_id = str(binding.get("extensionId", "")) if binding else self._installing_id
+        if not extension_id or request.get("extensionId") != extension_id:
             return {"ok": False, "error": "extension_not_bound"}
         if request.get("protocolVersion") == 2:
             received = request.get("payload")
             if not isinstance(received, dict):
                 return {"ok": False, "error": "invalid_payload"}
             return self._sessions.receive(
-                str(binding["extensionId"]), str(request.get("command", "")), received
+                extension_id, str(request.get("command", "")), received
             )
         if request.get("protocolVersion") != 1:
             return {"ok": False, "error": "unsupported_protocol"}
@@ -199,9 +245,13 @@ class DesktopBackend:
 
     def _trust(self) -> dict[str, Ed25519PublicKey]:
         path = self.data_dir / "trusted_keys.json"
+        if not path.exists() and getattr(sys, "frozen", False):
+            path = Path(sys.executable).resolve().parent / "extension-release" / "trusted_keys.json"
         if not path.is_file() or path.stat().st_size > 16_384:
             raise ValueError("尚未配置组织批准的发布公钥")
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError("组织批准的发布公钥不能为空")
         return {
             key: Ed25519PublicKey.from_public_bytes(base64.b64decode(value, validate=True))
             for key, value in raw.items()
@@ -349,7 +399,7 @@ class DesktopBackend:
             or cache.stat().st_size != model.packageSize
             or digest_file(cache) != model.sha256
         ):
-            DownloadManager(max_bytes=MAX_PACKAGE).download(
+            self._downloads.download(
                 package_url,
                 cache,
                 model.sha256,
@@ -378,6 +428,441 @@ class DesktopBackend:
                 if len(data) > limit:
                     raise ValueError("发布产物大小超出限制")
         return bytes(data)
+
+    def _install_readiness(self) -> tuple[bool, list[str]]:
+        """Whether an install/update can possibly succeed right now.
+
+        This is a pre-gate for the UI only — the *authoritative* business
+        admission is still proven per command by the extension's audited ack
+        (see application.admission) and stays fail-closed there. Ready here
+        means: a bound extension session is live and every desktop-side
+        writer is silent.
+        """
+        from time import monotonic
+
+        reasons: list[str] = []
+        binding = self.settings().get("binding")
+        if not binding:
+            reasons.append("尚未绑定扩展")
+        try:
+            pending = len(self.db.pending())
+            downloads = self._downloads.active_count()
+            jobs = self._jobs.active_count()
+        except Exception as error:  # unknown state is never readiness
+            return False, [f"桌面侧状态无法确认：{error}"]
+        if pending:
+            reasons.append(f"桌面侧仍有 {pending} 个未完成安装事务")
+        if downloads:
+            reasons.append(f"桌面侧仍有 {downloads} 个下载进行中")
+        if jobs:
+            reasons.append(f"桌面侧仍有 {jobs} 个自动化作业运行中")
+        if binding:
+            session = self._sessions.snapshot(str(binding["extensionId"]))
+            if not session:
+                legacy = self._native_status
+                fresh = monotonic() - float(str(legacy.get("received", "-1000"))) < 180
+                reasons.append(
+                    "旧版扩展协议无法提供业务准入证明，请更新扩展"
+                    if fresh
+                    else "已绑定扩展尚未建立有效会话"
+                )
+        return not reasons, reasons
+
+    # ------------------------------------------------- Phase 3D lifecycle
+    def _environment(self, profile_name: str = "") -> tuple[ChromeInstallation, ChromeProfile]:
+        """Resolve the target browser + profile for one lifecycle operation."""
+        installation = discover_browser()
+        binding = self.settings().get("binding") or {}
+        bound_profile = str(binding.get("profile", ""))
+        if binding.get("userDataDir") and Path(str(binding["userDataDir"])) != installation.user_data_dir:
+            raise LifecycleError(ErrorCode.PROFILE_NOT_FOUND, "当前浏览器用户数据目录与受管绑定不一致")
+        if bound_profile and profile_name and bound_profile != profile_name:
+            raise LifecycleError(ErrorCode.PROFILE_AMBIGUOUS, "当前管理器只能管理已绑定的浏览器配置")
+        return installation, select_profile(installation.user_data_dir, profile_name or bound_profile or None)
+
+    def _build_automator(self, installation: ChromeInstallation, profile: ChromeProfile) -> Any:
+        if self._automator_factory is not None:
+            return self._automator_factory()
+        return ChromeUiAutomator(installation, profile, UiaBackend())
+
+    def _extension_source(self) -> Path:
+        """Locate a signed offline release bundle, not an arbitrary unpacked tree."""
+        candidates = []
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).resolve().parent / "extension-release")
+        candidates.append(self.data_dir / "extension-release")
+        for candidate in candidates:
+            if (candidate / "update-manifest.json").is_file() and (candidate / "update-manifest.sig").is_file():
+                return candidate
+        raise LifecycleError(ErrorCode.PACKAGE_SIGNATURE_INVALID, "no signed offline release bundle")
+
+    def _verified_install_source(
+        self, source_value: str, installation: ChromeInstallation, progress: Progress
+    ) -> Path:
+        """Authenticate release bytes before writing the managed extension or touching Chrome."""
+        signed: VerifiedManifest | None
+        package: Path | None
+        if source_value:
+            bundle = Path(source_value).absolute()
+        else:
+            try:
+                bundle = self._extension_source()
+            except LifecycleError:
+                bundle = None
+        if bundle is not None:
+            assert_safe_ancestry(bundle)
+            manifest_path = bundle / "update-manifest.json"
+            signature_path = bundle / "update-manifest.sig"
+            for item, limit in ((manifest_path, 256 * 1024), (signature_path, 64)):
+                assert_regular_path(item)
+                if not item.is_file() or item.stat().st_size > limit:
+                    raise ValueError("签名发布产物大小无效")
+            try:
+                signed = verify_manifest(manifest_path.read_bytes(), signature_path.read_bytes(), self._trust())
+            except (OSError, ValueError, TypeError) as error:
+                raise LifecycleError(ErrorCode.PACKAGE_SIGNATURE_INVALID, str(error)) from error
+            package = bundle / signed.manifest.packageName
+        else:
+            self._check()
+            self._download(progress)
+            signed, package = self._signed, self._package
+            if signed is None or package is None:
+                raise ValueError("暂无经过验证的正式发布")
+        model = signed.manifest
+        if (model.channel != self.settings()["channel"]
+                or Version.parse(model.minDesktopVersion) > Version.parse(desktop_version())
+                or chrome_version(installation.version) < chrome_version(model.minBrowserVersion)
+                or model.minBackendVersion != "0.0.0" or model.migrationRequirements
+                or not self.policy.policy().allows(model.version, self.device_id, model.rolloutPercentage)):
+            raise ValueError("发布版本、浏览器兼容性或迁移条件不满足")
+        assert_safe_ancestry(package)
+        if not package.is_file() or package.stat().st_size != model.packageSize or digest_file(package) != model.sha256:
+            raise ValueError("安装包完整性校验失败")
+        # Copy then verify the private staging copy; never extract bytes from a
+        # mutable user-supplied path after its validation.
+        stage = self.root / (".verified-" + uuid4().hex)
+        check_target(self.root, stage)
+        stage.mkdir()
+        try:
+            copied = stage / model.packageName
+            shutil.copyfile(package, copied)
+            if copied.stat().st_size != model.packageSize or digest_file(copied) != model.sha256:
+                raise ValueError("安装包在复制时发生变化")
+            extracted = stage / "extension"
+            safe_extract(copied, extracted)
+            manifest = extension_manifest(extracted)
+            if manifest["version"] != model.manifestVersion or "patmail" not in manifest["name"].casefold():
+                raise ValueError("安装包身份或版本与已签名发布不一致")
+            return extracted
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+    def _handshake_probe(self) -> dict[str, Any]:
+        extension_id = self._bound_id() or self._installing_id
+        snapshot = self._sessions.snapshot(extension_id) if extension_id else {}
+        return dict(snapshot) if isinstance(snapshot, dict) else {}
+
+    def _adopt_binding(self, report: InstallReport, profile: ChromeProfile, installation: ChromeInstallation) -> None:
+        """A completed install becomes the managed extension from now on."""
+        if not report.extension_id or not report.install_path:
+            return
+        self.db.set_settings({"binding": {"path": report.install_path, "extensionId": report.extension_id,
+                                           "profile": profile.directory_name, "userDataDir": str(installation.user_data_dir)}})
+        self._native_status = {}
+        # Keep the genuine just-established session after adopting its identity.
+
+    @staticmethod
+    def _describe_outcome(result: OperationResult) -> dict[str, Any]:
+        """OperationResult plus employee-facing classification of its error."""
+        outcome = result.describe()
+        # Page state merges whole dictionaries: keep operation outcomes from
+        # colliding with the ``status`` action's own keys.
+        outcome["operationStatus"] = outcome.pop("status")
+        if result.error is not None:
+            info = error_info(result.error)
+            outcome.update(
+                {
+                    "errorCode": result.error.value,
+                    "userMessage": info.user_message,
+                    "nextStep": info.next_step,
+                    "retryable": info.retryable or result.retryable,
+                    "error": info.user_message,
+                }
+            )
+        else:
+            outcome["message"] = "完成"
+        return outcome
+
+    @staticmethod
+    def _classify_report(report: InstallReport) -> dict[str, Any]:
+        """InstallReport plus employee-facing classification of its failure."""
+        outcome = report.describe()
+        # ``installStatus`` never collides with the ``status`` action keys.
+        outcome["installStatus"] = outcome.pop("status")
+        failing = next((step for step in report.steps if step.error is not None), None)
+        if failing is not None and failing.error is not None:
+            info = error_info(failing.error)
+            outcome.update(
+                {
+                    "errorCode": failing.error.value,
+                    "userMessage": info.user_message,
+                    "nextStep": info.next_step,
+                    "retryable": info.retryable or failing.retryable,
+                    "needsUser": report.needs_user,
+                    "error": info.user_message,
+                }
+            )
+        elif not report.ok:
+            info = error_info(ErrorCode.INTERNAL_ERROR)
+            outcome.update(
+                {
+                    "errorCode": info.code.value,
+                    "userMessage": info.user_message,
+                    "nextStep": info.next_step,
+                    "retryable": info.retryable,
+                    "needsUser": False,
+                    "error": info.user_message,
+                }
+            )
+        else:
+            outcome["message"] = "安装完成" if report.status.value.startswith("COMPLETED") else "完成"
+        return outcome
+
+    def _browser_env(self) -> dict[str, Any]:
+        """Employee-facing environment detection for the install guide.
+
+        Technical noise (registry paths, digests, selectors) never lands
+        here — the wizard shows whether an install is possible, where it
+        would go, and what to do when it is not.
+        """
+        binding = self.settings().get("binding") or {}
+        env: dict[str, Any] = {
+            "found": False,
+            "path": "",
+            "version": "",
+            "channel": "",
+            "supported": False,
+            "policyAllowed": False,
+            "errorCode": "",
+            "userMessage": "",
+            "nextStep": "",
+        }
+        profiles_raw: list[ChromeProfile] = []
+        installation: ChromeInstallation | None = None
+        try:
+            installation = discover_browser()
+        except LifecycleError as error:
+            info = error.info
+            env.update({"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step})
+            try:
+                candidates = discover_installations()
+            except Exception:  # discovery is best-effort context for the message
+                candidates = []
+            if candidates:
+                item = candidates[0]
+                env.update(
+                    {
+                        "found": True,
+                        "path": str(item.exe_path),
+                        "version": item.version,
+                        "channel": item.channel,
+                        "supported": item.supported,
+                    }
+                )
+        if installation is not None:
+            allowed = not installation.policy.extension_install_blocked and installation.policy.developer_mode_allowed
+            env.update(
+                {
+                    "found": True,
+                    "path": str(installation.exe_path),
+                    "version": installation.version,
+                    "channel": installation.channel,
+                    "supported": installation.supported,
+                    "policyAllowed": allowed,
+                }
+            )
+            if not allowed:
+                info = error_info(ErrorCode.BROWSER_POLICY_RESTRICTED)
+                env.update({"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step})
+            else:
+                try:
+                    profiles_raw = discover_profiles(installation.user_data_dir)
+                except LifecycleError as error:
+                    info = error.info
+                    env.update(
+                        {"errorCode": info.code.value, "userMessage": info.user_message, "nextStep": info.next_step}
+                    )
+        target = next((item for item in profiles_raw if item.directory_name == binding.get("profile")), None)
+        if target is None and len(profiles_raw) == 1:
+            target = profiles_raw[0]
+        try:
+            self._trust()
+            package_available = True
+        except (OSError, ValueError, TypeError):
+            package_available = False
+        extension_id = str(binding.get("extensionId", ""))
+        install_state: dict[str, Any] = {
+            "installed": False,
+            "version": "",
+            "extensionId": extension_id,
+            "enabled": False,
+            "pinned": False,
+            "path": str(binding.get("path", "")),
+        }
+        if extension_id and target is not None:
+            record = find_managed(target.path, extension_id)
+            if record is not None:
+                install_state = {
+                    "installed": True,
+                    "version": record.version,
+                    "extensionId": record.extension_id,
+                    "enabled": record.enabled,
+                    "pinned": record.pinned,
+                    "path": record.path,
+                }
+        ready, readiness = self._install_readiness()
+        return {
+            "browserEnv": env,
+            "profiles": [
+                {"directoryName": item.directory_name, "displayName": item.display_name, "isDefault": item.is_default}
+                for item in profiles_raw
+            ],
+            "targetProfile": (
+                {"directoryName": target.directory_name, "displayName": target.display_name}
+                if target is not None
+                else None
+            ),
+            "packageSource": {"path": "", "ready": package_available},
+            "installState": install_state,
+            "installReady": ready,
+            "installReadiness": readiness,
+        }
+
+    def _run_install(self, action: str, arguments: dict[str, object], progress: Progress) -> dict[str, Any]:
+        if not self._install_lock.acquire(blocking=False):
+            raise ValueError("已有安装事务正在运行")
+        source: Path | None = None
+        try:
+            installation, profile = self._environment(str(arguments.get("profile", "")))
+            try:
+                source = self._verified_install_source(str(arguments.get("source", "") or ""), installation, progress)
+            except (ValueError, OSError, LifecycleError, httpx.HTTPError) as error:
+                report = InstallReport()
+                report.steps.append(OperationResult.failure(
+                    "verify_package", error.code if isinstance(error, LifecycleError) else ErrorCode.PACKAGE_INTEGRITY_INVALID,
+                    diagnostics=str(error)
+                ))
+                return self._classify_report(report)
+            binding = self.settings().get("binding") or {}
+            expected = str(binding.get("extensionId", "")) or None
+            identity = identify(source)
+            final_id = identity.extension_id if identity.source == "manifest-key" else extension_id_from_path(self.root / "current")
+            # A direct install or repair must not replace a different existing
+            # tree outside the recoverable OTA switch transaction.
+            target = self.root / "current"
+            if target.exists() and tree_digest(target) != tree_digest(source):
+                report = InstallReport()
+                report.steps.append(OperationResult.failure(
+                    "prepare_package", ErrorCode.RECOVERY_REQUIRED,
+                    diagnostics="受管旧版本与签名发布内容不同，请使用更新中心的事务化更新或联系技术支持"
+                ))
+                return self._classify_report(report)
+            if not binding:
+                self._sessions.invalidate()
+                self._installing_id = final_id
+            flow = InstallFlow(
+                installation=installation,
+                profile=profile,
+                automator=self._build_automator(installation, profile),
+                jobs=self._jobs,
+                coordinator=self.coordinator if binding else None,
+                handshake=self._handshake_probe,
+                journal=self.db,
+                observer=lambda event: progress(event),
+            )
+            report = flow.run(source, install_root=self.root, expected_extension_id=expected, require_pin=False)
+            outcome = self._classify_report(report)
+            if report.ok:
+                self._adopt_binding(report, profile, installation)
+            return outcome
+        finally:
+            if source is not None and source.parent.parent == self.root and source.parent.name.startswith(".verified-"):
+                shutil.rmtree(source.parent, ignore_errors=True)
+            if self._installing_id and not self._bound_id():
+                self._sessions.invalidate()
+            self._installing_id = ""
+            self._install_lock.release()
+
+    def _run_uninstall(self, arguments: dict[str, object], progress: Progress) -> dict[str, Any]:
+        if not self._install_lock.acquire(blocking=False):
+            raise ValueError("已有安装或卸载事务正在运行")
+        try:
+            installation, profile = self._environment(str(arguments.get("profile", "")))
+            binding = self.settings().get("binding") or {}
+            extension_id = str(arguments.get("extension_id", "") or binding.get("extensionId", ""))
+            if not re.fullmatch(r"[a-p]{32}", extension_id):
+                raise ValueError("扩展 ID 无效")
+            if not binding or extension_id != str(binding.get("extensionId", "")):
+                raise ValueError("只能卸载管理器已绑定的 PatMail 扩展")
+            # A single managed package can be used by other Chrome profiles. Do
+            # not delete it or its global per-user host registration in that case.
+            for other in discover_profiles(installation.user_data_dir):
+                if other.directory_name != profile.directory_name and find_managed(other.path, extension_id):
+                    raise ValueError("其他浏览器配置仍使用此扩展；请先在对应配置中移除扩展")
+            flow = InstallFlow(
+                installation=installation,
+                profile=profile,
+                automator=self._build_automator(installation, profile),
+                jobs=self._jobs,
+                coordinator=self.coordinator if binding else None,
+                journal=self.db,
+                observer=lambda event: progress(event),
+            )
+            # The stable install path lives under the manager's own root so the
+            # OTA binding checks (``check_target``) and the first-install flow
+            # agree on one whitelist — one root, one identity, one story.
+            report = flow.uninstall(extension_id, install_root=self.root)
+            outcome = self._classify_report(report)
+            if report.ok:
+                self.db.set_settings({"binding": {}})
+                self._native_status = {}
+                self._sessions.invalidate()
+            return outcome
+        finally:
+            self._install_lock.release()
+
+    def _run_extension_op(self, action: str, arguments: dict[str, object]) -> dict[str, Any]:
+        installation, profile = self._environment(str(arguments.get("profile", "")))
+        extension_id = str(arguments.get("extension_id", "") or self._bound_id())
+        if not re.fullmatch(r"[a-p]{32}", extension_id):
+            raise ValueError("扩展 ID 无效")
+        automator = self._build_automator(installation, profile)
+        page = automator.open_extensions_page()
+        if not page.ok:
+            return self._describe_outcome(page)
+        call = automator.enable_extension if action == "enable_extension" else automator.pin_extension
+        return self._describe_outcome(call(extension_id))
+
+    def _extension_state(self) -> dict[str, Any]:
+        binding = self.settings().get("binding") or {}
+        extension_id = str(binding.get("extensionId", ""))
+        if not extension_id:
+            return {"extensionState": {"installed": False}}
+        try:
+            installation, profile = self._environment()
+        except LifecycleError as error:
+            info = error.info
+            return {
+                "extensionState": {"installed": False},
+                "error": info.user_message,
+                "errorCode": info.code.value,
+                "nextStep": info.next_step,
+            }
+        record = find_managed(profile.path, extension_id)
+        if record is None:
+            return {"extensionState": {"installed": False, "extensionId": extension_id}}
+        return {"extensionState": {"installed": True, **record.describe()}}
 
     def invoke(
         self, action: str, arguments: dict[str, object], progress: Progress | None = None
@@ -412,14 +897,19 @@ class DesktopBackend:
             connected = monotonic() - float(str(status.get("received", "-1000"))) < 180
             if connected and not native:
                 native = {"runningVersion": status["extensionVersion"], "protocolVersion": 1}
+            ready, readiness = self._install_readiness()
             return {
                 "status": "管理器运行中",
                 "version": manifest.get("version", ""),
                 "path": str(self.root),
                 **native,
                 "desktopVersion": desktop_version(),
-                "installReady": False,
-                "browser": f"已握手 · {native['runningVersion']} · 业务准入未验证"
+                "installReady": ready,
+                "installReadiness": readiness,
+                "browser": (
+                    f"已握手 · {native['runningVersion']} · "
+                    f"{'准入前置已就绪' if ready else '准入前置未满足'}"
+                )
                 if native
                 else "尚未收到已绑定扩展的握手",
                 "binding": binding,
@@ -473,4 +963,14 @@ class DesktopBackend:
                 )
             )
             return {"state": state.value, "message": state.value}
+        if action == "browser_env":
+            return self._browser_env()
+        if action == "extension_state":
+            return self._extension_state()
+        if action in {"install_extension", "repair_extension"}:
+            return self._run_install(action, arguments, progress)
+        if action == "uninstall_extension":
+            return self._run_uninstall(arguments, progress)
+        if action in {"enable_extension", "pin_extension"}:
+            return self._run_extension_op(action, arguments)
         raise ValueError(f"不支持的操作：{action}")

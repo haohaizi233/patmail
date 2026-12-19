@@ -27,7 +27,6 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\PatmailDesktopManager.exe
 [Files]
 Source: "..\dist\package\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\native_host\register.py"; DestDir: "{app}\tools"; Flags: ignoreversion
 [Tasks]
 Name: "startmenu"; Description: "Create a Start menu shortcut"; Flags: unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked

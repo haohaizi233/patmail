@@ -21,6 +21,7 @@ jobs:
   build:
     needs: [quality, version]
     uses: ./.github/workflows/desktop-build-windows.yml
+    secrets: inherit
   draft:
     needs: build
     runs-on: ubuntu-latest

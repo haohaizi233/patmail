@@ -20,3 +20,15 @@ Windows 构建工作流上传便携压缩包、Inno Setup 安装包及 SHA-256 �
 组织批准的公钥保存在客户端部署的 `trusted_keys.json`。换钥时先部署同时信任新旧 keyId 的配置，迁移签名端后再撤下旧公钥。私有 GitHub 仓库可在 Windows 凭据管理器为 `PatmailDesktop/GitHub/<owner>/<repository>` 创建 Generic Credential，密码字段保存只读 PAT。Token 只用于配置的 GitHub 仓库，跨源重定向时不发送。企业镜像需要提供兼容 GitHub Release API 的 HTTPS 路径。
 
 隔离 Chromium 回归可运行 `node tests/windows/browser_reload.cjs --restart`。省略参数会测试运行时热重载。Playwright 从兄弟 PatMail 仓库读取，也可用 `PATMAIL_PLAYWRIGHT_ENTRY` 指定已安装 Playwright 模块的路径。
+
+## Phase 3 安装包收口
+
+- `scripts/build_windows.ps1` 会将 `PatmailNativeHost.exe` 与 `tools/register.py` 一并复制进 onedir 完整包，安装器与便携包使用同一目录，冻结后的管理器不依赖源码目录或 Python。
+- `scripts/assemble_release.ps1` 只将正式命名的 Setup.exe 与完整便携 ZIP 放入新的 `dist/release/`，生成 `release-manifest.json`、SHA-256 文件及真实 Authenticode 状态。现有目录不覆盖；正式签名应在组装前由组织授权的签名设施完成。
+- 现有根目录 `desktop-build-windows.yml` 调用组装脚本；构建并不是上线许可。真实 Windows/Chrome、签名发布和业务准入需另行放行。
+- Chrome 企业策略：[ExtensionInstallForcelist](https://chromeenterprise.google/policies/extension-install-forcelist/) 与 [ExtensionSettings](https://chromeenterprise.google/policies/extension-settings/)（含 `toolbar_pin`）。Windows 非商店强制安装须符合 AD、Azure AD 或 Chrome Enterprise Core 管理条件；普通设备只用用户授权的正常 UI 流程。
+- 本次环境缺 PyInstaller，未产出 EXE，禁止把脚本语法通过等同于包体验收。
+
+### dist 联动安装器
+
+根目录 `python start.py` 默认在 Windows 编译后调用 `scripts/build_windows.ps1 -DevelopmentSigning`。本地已有环境和组织密钥时可使用 `--production-signing`。构建产生的 `extension-release/` 包含实际 dist ZIP、签名、清单和公钥，由 Inno Setup 嵌入 Setup.exe；不需要员工自行下载扩展。仓库主分支构建生成开发验收 artifact（CI 快照为测试数据），正式 tag 构建必须传入组织签名密钥，缺失时失败。

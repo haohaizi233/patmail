@@ -6,8 +6,56 @@ from typing import Any
 from PySide6.QtCore import Property, QIODevice, QObject, QSaveFile, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
-READS = frozenset({"status", "services", "security", "history", "list_logs", "settings", "inspect_extension"})
+READS = frozenset(
+    {
+        "status",
+        "services",
+        "security",
+        "history",
+        "list_logs",
+        "settings",
+        "inspect_extension",
+        "browser_env",
+        "extension_state",
+    }
+)
 PAGES = ("status", "inspect_extension", "status", "history", "services", "security", "list_logs", "settings")
+LIFECYCLE_ACTIONS = frozenset(
+    {
+        "install_extension",
+        "repair_extension",
+        "uninstall_extension",
+        "enable_extension",
+        "pin_extension",
+        "extension_state",
+        "browser_env",
+    }
+)
+INSTALL_ACTIONS = frozenset({"install_extension", "repair_extension", "uninstall_extension"})
+STEP_LABELS = {
+    "check_browser_version": "检查浏览器版本",
+    "check_browser_policy": "检查企业策略",
+    "business_admission": "确认业务空闲",
+    "prepare_package": "准备扩展文件",
+    "register_native_host": "注册桌面组件",
+    "unregister_native_host": "注销桌面组件",
+    "launch_browser": "打开浏览器",
+    "enable_developer_mode": "启用开发者模式",
+    "load_unpacked_extension": "加载扩展到浏览器",
+    "enable_extension": "启用扩展",
+    "pin_extension": "固定到工具栏",
+    "verify_extension": "验证安装结果",
+    "native_handshake": "建立桌面通信",
+    "remove_extension": "移除扩展",
+    "remove_package": "清理安装文件",
+}
+STEP_MODES = {
+    "SUCCESS": "完成",
+    "SKIPPED": "完成",
+    "NEEDS_USER_CONFIRMATION": "等待",
+    "FAILED": "失败",
+    "UNSUPPORTED": "等待",
+}
 STAGES = (
     ("CHECKING", "检查版本"),
     ("DOWNLOADING", "下载更新包"),
@@ -90,6 +138,7 @@ class DesktopViewModel(QObject):
     messageChanged = Signal()
     progressChanged = Signal()
     logsChanged = Signal()
+    installStepsChanged = Signal()
     resultReady = Signal(str, object)
 
     def __init__(self, backend: Any) -> None:
@@ -105,6 +154,7 @@ class DesktopViewModel(QObject):
         self._reader = self._worker(backend)
         self._operator = self._worker(backend)
         self._latest_progress: dict[str, Any] | None = None
+        self._install_steps: list[dict[str, Any]] = []
         self._progress_timer = QTimer(self)
         self._progress_timer.setSingleShot(True)
         self._progress_timer.timeout.connect(self._flush_progress)
@@ -172,6 +222,11 @@ class DesktopViewModel(QObject):
             )
         return result
 
+    @Property(list, notify=installStepsChanged)
+    def installSteps(self) -> list[dict[str, Any]]:
+        """Real audited steps of the running/last install flow (no synthesis)."""
+        return list(self._install_steps)
+
     @Slot(int, result=QObject)
     def section(self, page: int) -> PageState:
         return self._sections[max(0, min(page, len(self._sections) - 1))]
@@ -182,10 +237,20 @@ class DesktopViewModel(QObject):
             self._request(PAGES[page])
             if page == 0:
                 self._request("list_logs")
+                self._request("browser_env")
+            if page == 1:
+                self._request("extension_state")
 
     def _section_for(self, action: str) -> PageState:
-        if action in {"bind", "inspect_extension"}:
+        if action in {"bind", "inspect_extension"} or action in {
+            "uninstall_extension",
+            "enable_extension",
+            "pin_extension",
+            "extension_state",
+        }:
             return self._sections[1]
+        if action in {"install_extension", "repair_extension", "browser_env"}:
+            return self._sections[0]
         if action.startswith("install") or action in {"check_updates", "download", "recover", "auto_cycle"}:
             return self._sections[2]
         if action in {"history", "rollback"}:
@@ -213,6 +278,9 @@ class DesktopViewModel(QObject):
             return
         self._pending.add(action)
         self._section_for(action).start()
+        if action in INSTALL_ACTIONS:
+            self._install_steps = []
+            self.installStepsChanged.emit()
         if action == "download":
             self._progress = 0
             self.progressChanged.emit()
@@ -228,6 +296,10 @@ class DesktopViewModel(QObject):
     @Slot(str)
     def run(self, action: str) -> None:
         self._request(action)
+
+    @Slot(str, "QVariantMap")
+    def runWith(self, action: str, arguments: dict) -> None:
+        self._request(action, dict(arguments))
 
     @Slot()
     def cancel(self) -> None:
@@ -290,6 +362,9 @@ class DesktopViewModel(QObject):
     def _on_progress(self, action: str, value: object) -> None:
         if not isinstance(value, dict) or action not in self._pending:
             return
+        if value.get("event") == "step":
+            self._append_install_step(value)
+            return
         if "fraction" in value or "percent" in value:
             self._latest_progress = value
             if not self._progress_timer.isActive():
@@ -297,6 +372,26 @@ class DesktopViewModel(QObject):
         else:
             self._flush_progress()
             self._set_update(value)
+
+    def _append_install_step(self, event: dict[str, Any]) -> None:
+        operation = str(event.get("operation", ""))
+        status = str(event.get("status", ""))
+        entry = {
+            "operation": operation,
+            "label": STEP_LABELS.get(operation, operation),
+            "mode": STEP_MODES.get(status, "进行中"),
+            "status": status,
+            "needsUser": bool(event.get("needsUserConfirmation")),
+            "error": str(event.get("error") or ""),
+        }
+        steps = list(self._install_steps)
+        index = int(event.get("index", len(steps)))
+        if 0 <= index < len(steps):
+            steps[index] = entry
+        else:
+            steps.append(entry)
+        self._install_steps = steps
+        self.installStepsChanged.emit()
 
     @Slot()
     def _flush_progress(self) -> None:
@@ -316,7 +411,7 @@ class DesktopViewModel(QObject):
         error = ""
         if isinstance(value, dict):
             error = str(value.get("error") or "")
-            if not error:
+            if not error or action in LIFECYCLE_ACTIONS:
                 if action in {
                     "check_updates",
                     "download",
@@ -336,6 +431,11 @@ class DesktopViewModel(QObject):
                     self._sections[7].update(value["settings"])
             elif action in {"check_updates", "download", "install_update"}:
                 self._set_update({"state": "FAILED"})
+            if action in INSTALL_ACTIONS and isinstance(value.get("steps"), list):
+                self._install_steps = []
+                for index, step in enumerate(value["steps"]):
+                    if isinstance(step, dict):
+                        self._append_install_step({"index": index, **step})
             self._notice(error or str(value.get("message") or "完成"))
         else:
             self._notice("完成")

@@ -1,6 +1,7 @@
 """PatMail 开发构建入口。
 
-在 patmail-extension 执行一次生产构建，结果写入 dist。
+在 patmail-extension 执行一次生产构建，结果写入 dist；Windows 默认继续构建带签名扩展的安装器。
+使用 --dist-only 保留仅扩展构建，--production-signing 要求组织正式签名密钥。
 
 - 插件工作台是 dist 里的扩展页面，不另开本地端口
 - 管理端原型是项目根目录的 Vite 开发预览，需要时手动运行根目录的 `pnpm dev`，本脚本不再启动它
@@ -9,6 +10,7 @@
 
 from __future__ import annotations
 
+import argparse
 import functools
 import json
 import os
@@ -207,7 +209,30 @@ def build_extension(runner: str) -> None:
     print()
 
 
+def build_desktop_installer(development_signing: bool) -> None:
+    if sys.platform != "win32":
+        fail("桌面安装器需要 Windows 构建环境；仅构建扩展请使用 --dist-only。")
+    shell = command("pwsh") or command("powershell")
+    if shell is None:
+        fail("未找到 PowerShell，无法构建桌面安装器。")
+    manager = ROOT / "patmail-desktop-manager"
+    python = manager / ".venv" / "Scripts" / "python.exe"
+    if not python.is_file():
+        fail("请先在 patmail-desktop-manager 建立 .venv 并安装 .[build] 依赖。")
+    args = [shell, "-NoProfile", "-File", str(manager / "scripts" / "build_windows.ps1")]
+    if development_signing:
+        args.append("-DevelopmentSigning")
+    result = subprocess.run(args, cwd=manager, env=tool_env(), check=False)
+    if result.returncode:
+        fail(f"桌面安装包构建失败，退出码 {result.returncode}。")
+    print(f"安装包：{manager / 'dist' / 'installer' / 'PatmailDesktopManager-Setup-x64.exe'}")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dist-only", action="store_true", help="仅编译扩展，不构建 Windows 安装器")
+    parser.add_argument("--production-signing", action="store_true", help="必须使用组织配置的正式签名密钥")
+    args = parser.parse_args()
     reconfigure_output()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -226,6 +251,8 @@ def main() -> None:
     print()
 
     build_extension(runner)
+    if not args.dist_only:
+        build_desktop_installer(development_signing=not args.production_signing)
 
 
 def start_stream_bridge() -> None:

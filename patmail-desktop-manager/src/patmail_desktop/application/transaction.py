@@ -7,7 +7,7 @@ from uuid import uuid4
 from filelock import FileLock
 from semver import Version
 
-from patmail_desktop.domain.models import BrowserCoordinator, UpdateState
+from patmail_desktop.domain.models import BROWSER_TOUCHED_STATES, BrowserCoordinator, UpdateState
 from patmail_desktop.infrastructure.persistence import Repository
 from patmail_desktop.infrastructure.security import (
     VerifiedManifest,
@@ -163,7 +163,7 @@ class TransactionEngine:
         stage = self._owned(row["stage"], ".staging-")
         self._save(row, UpdateState.WAITING_FOR_IDLE)
         try:
-            self.browser.prepare()
+            self.browser.prepare(row["id"])
             if tree_digest(target) != row["old_digest"] or tree_digest(stage) != row["new_digest"]:
                 raise ValueError("等待期间扩展目录内容发生变化")
             self._save(row, UpdateState.BACKING_UP)
@@ -175,7 +175,7 @@ class TransactionEngine:
             if tree_digest(target) != row["new_digest"]:
                 raise ValueError("目录切换后摘要不一致")
             self._save(row, UpdateState.RELOADING)
-            self.browser.reload()
+            self.browser.reload(row["id"])
             self._save(row, UpdateState.HEALTH_CHECKING)
             if not self._health(row, "runtime_version"):
                 raise RuntimeError("新版运行健康检查失败")
@@ -190,7 +190,7 @@ class TransactionEngine:
                 raise
             return self._restore_disk(row)
         finally:
-            self._release()
+            self._release(row["id"])
         if self.progress:
             self.progress(UpdateState.COMMITTED)
         self._prune(row)
@@ -225,7 +225,7 @@ class TransactionEngine:
                 raise ValueError("文件恢复后摘要不一致")
             self._discard(self._owned(row["stage"], ".staging-"))
             try:
-                self.browser.reload()
+                self.browser.reload(row["id"])
             except Exception:
                 # The operator may have already manually reloaded during recovery.
                 pass
@@ -243,14 +243,17 @@ class TransactionEngine:
         with self.lock:
             states = []
             for row in self.db.pending():
+                if row.get("kind") == "install":
+                    states.append(self._recover_install(row))
+                    continue
                 if row["state"] in (UpdateState.STAGING, UpdateState.WAITING_FOR_IDLE):
                     self._discard(self._owned(row["stage"], ".staging-"))
                     self._save(row, UpdateState.FAILED, "目录切换前中断")
-                    self._release()
+                    self._release(row["id"])
                     states.append(UpdateState.FAILED)
                 else:
                     try:
-                        self.browser.prepare()
+                        self.browser.prepare(row["id"])
                     except Exception:
                         # Recovery may proceed without a worker only when its absence is explicit.
                         if not bool(getattr(self.browser, "recovery_without_worker", False)):
@@ -260,12 +263,45 @@ class TransactionEngine:
                     try:
                         states.append(self._restore_disk(row))
                     finally:
-                        self._release()
+                        self._release(row["id"])
             return states
 
-    def _release(self) -> None:
+    def _recover_install(self, row: dict[str, Any]) -> UpdateState:
+        """Close an interrupted first-install honestly, never by guess.
+
+        Before the browser is involved nothing was loaded — the run is
+        failed (re-running the install re-proves the machine state). Once
+        browser steps began, the profile may already carry the extension:
+        that row waits for a repair run instead of pretending otherwise.
+        """
+        cleaned = {key: value for key, value in row.items() if key != "state"}
+        target = cleaned.get("target")
+        if isinstance(target, str):
+            self._discard_install_debris(Path(target))
+        if str(row.get("state", "")) in BROWSER_TOUCHED_STATES:
+            self._save(
+                cleaned,
+                UpdateState.RECOVERY_REQUIRED,
+                "安装在浏览器介入后中断；请运行修复安装以重新核实",
+            )
+            return UpdateState.RECOVERY_REQUIRED
+        self._save(cleaned, UpdateState.FAILED, "安装在浏览器介入前中断；重新运行安装即可")
+        return UpdateState.FAILED
+
+    @staticmethod
+    def _discard_install_debris(target: Path) -> None:
+        """Remove staging leftovers a crashed install may have abandoned."""
         try:
-            self.browser.restore()
+            siblings = list(target.parent.iterdir())
+        except OSError:
+            return
+        for entry in siblings:
+            if entry.name.startswith((".stage-", ".replaced-")):
+                TransactionEngine._discard(entry)
+
+    def _release(self, transaction_id: str) -> None:
+        try:
+            self.browser.restore(transaction_id)
         except Exception:
             # Disconnected workers must release their gate by a bounded lease.
             pass

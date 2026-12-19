@@ -147,16 +147,20 @@ class DesktopBrowserCoordinator:
         self.extension_id = extension_id
         self._prepared = False
 
-    def prepare(self) -> None:
-        response = self.transport.request({"command": "prepare", "extensionId": self.extension_id})
+    def prepare(self, transaction_id: str) -> None:
+        response = self.transport.request(
+            {"command": "prepare", "extensionId": self.extension_id, "transactionId": transaction_id}
+        )
         if response.get("ok") is not True or response.get("idle") is not True:
             raise RuntimeError("browser business admission could not be established")
         self._prepared = True
 
-    def reload(self) -> None:
+    def reload(self, transaction_id: str) -> None:
         if (
             not self._prepared
-            or self.transport.request({"command": "reload", "extensionId": self.extension_id}).get("ok")
+            or self.transport.request(
+                {"command": "reload", "extensionId": self.extension_id, "transactionId": transaction_id}
+            ).get("ok")
             is not True
         ):
             raise RuntimeError("extension reload was not confirmed")
@@ -170,10 +174,12 @@ class DesktopBrowserCoordinator:
             and response.get("businessReady") is True
         )
 
-    def restore(self) -> None:
+    def restore(self, transaction_id: str) -> None:
         if (
             not self._prepared
-            or self.transport.request({"command": "restore", "extensionId": self.extension_id}).get("ok")
+            or self.transport.request(
+                {"command": "restore", "extensionId": self.extension_id, "transactionId": transaction_id}
+            ).get("ok")
             is not True
         ):
             raise RuntimeError("extension restore was not confirmed")
