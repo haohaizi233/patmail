@@ -816,24 +816,39 @@ export async function runQihu360EasyCreateProposalPageWorld(
         pageSize: '20',
         pageIndex: '1',
         _PK: 'file_id',
-        searchKey: '',
+        colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
         log_pagename: 'ApplyPatent.aspx',
       }, true)).TableRows)
       const hasFile = existingFiles.some(f => asText(f.file_name) === uploadFile.name)
       if (hasFile) {
         steps.push({ name: '交底书附件已存在', ok: true, detail: uploadFile.name })
       } else {
+        const cleanFileName = uploadFile.name.replaceAll('&amp;', '')
+        const blob = base64ToBlob(uploadFile.base64, uploadFile.mimeType)
+        const fileObj = new File([blob], uploadFile.name, { type: uploadFile.mimeType || 'application/octet-stream' })
         try {
           await recoverWrite(
             '上传技术交底书',
             async () => {
               const fd = new FormData()
-              fd.append('Files[]', base64ToBlob(uploadFile.base64, uploadFile.mimeType), uploadFile.name)
+              fd.append('Files[]', fileObj)
               fd.append('Call', 'MUpload')
               fd.append('objid', applyId)
-              fd.append(`file_type_${uploadFile.name}`, jdsFileTypeId)
+              fd.append(`file_type_${cleanFileName}`, jdsFileTypeId)
+              fd.append(`post_date_${cleanFileName}`, '')
+              fd.append(`receipt_date_${cleanFileName}`, '')
+              fd.append(`priority_${cleanFileName}`, '')
+              fd.append(`remark_${cleanFileName}`, '')
+              fd.append(`secret_level_${cleanFileName}`, '')
+              fd.append('case_type_id', caseTypeId)
               fd.append('log_model', 'APPLY')
+              fd.append('log_pagename', 'ApplyPatent.aspx')
               fd.append('apply_name', patentTitle)
+              fd.append('case_name', patentTitle)
+              fd.append('case_volume', caseVolume)
+              fd.append('case_volume_customer', managerNo)
+              fd.append('val_type', '')
+              fd.append('flow_node_id', '')
               const controller = new AbortController()
               let timedOut = false
               const timer = setTimeout(() => {
@@ -848,9 +863,11 @@ export async function runQihu360EasyCreateProposalPageWorld(
                   signal: controller.signal,
                 })
                 const uploadText = await upResp.text()
-                if (!upResp.ok || !/true/i.test(uploadText)) {
-                  const err = new Error(`UploadFile 返回异常：${uploadText.slice(0, 120)}`)
-                  if (upResp.status === 408 || upResp.status === 429 || upResp.status >= 500 || isBusyMsg(uploadText)) {
+                if (!upResp.ok || !/^\s*True(?:[|あ]|\s*$)/i.test(uploadText)) {
+                  const msgMatch = /<Message>([^<]+)<\/Message>/i.exec(uploadText)
+                  const serverMsg = msgMatch?.[1]?.trim() ?? ''
+                  const err = new Error(serverMsg ? `UploadFile 返回异常：${serverMsg}` : `UploadFile 返回异常：${uploadText.slice(0, 120)}`)
+                  if (upResp.status === 408 || upResp.status === 429 || upResp.status >= 500 || isBusyMsg(serverMsg || uploadText)) {
                     throw Object.assign(err, { busy: true })
                   }
                   throw err
@@ -870,7 +887,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
                 pageSize: '20',
                 pageIndex: '1',
                 _PK: 'file_id',
-                searchKey: '',
+                colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
                 log_pagename: 'ApplyPatent.aspx',
               }, true)).TableRows)
               return files.some(f => asText(f.file_name) === uploadFile.name) ? true : undefined

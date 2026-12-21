@@ -55,11 +55,17 @@ describe('qihu360-proposal-page-world', () => {
     const calls: string[] = []
     let savedCaseElement = ''
     let savedCaseParams: Record<string, string> = {}
+    const uploadedFields: Record<string, string> = {}
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url.includes('UploadFile.ashx')) {
         calls.push('MUpload')
+        if (init?.body instanceof FormData) {
+          init.body.forEach((v, k) => {
+            if (typeof v === 'string') uploadedFields[k] = v
+          })
+        }
         return new Response('True')
       }
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
@@ -148,6 +154,11 @@ describe('qihu360-proposal-page-world', () => {
     expect(savedCaseElement).toContain('<fee_reduce_stage>a</fee_reduce_stage>')
     expect(savedCaseElement).toContain('<customer_volume>P20260411</customer_volume>')
     expect(calls).toContain('MUpload')
+    expect(uploadedFields.case_type_id).toBe('31D1A147-2931-43B5-94AE-B72B1525BA8A')
+    expect(uploadedFields.case_volume).toBe('PA26319999CN')
+    expect(uploadedFields.case_volume_customer).toBe('P20260411')
+    expect(uploadedFields.log_pagename).toBe('ApplyPatent.aspx')
+    expect(uploadedFields['file_type_交底书.docx']).toBe('ft-jds')
     expect(calls).toContain('UpdatePatentInfo')
   })
 
