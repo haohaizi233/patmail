@@ -23,7 +23,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 按「入口 + Call」去重后，本索引共 **586** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
 
-表里的「骨架」指向原始抓包结构，数字指向对应专题。44–50 按 Handler 和 Call 提供请求、参数及回执，工作流时序仍可在各专题中查阅。
+表里的数字指向对应专题。14–43 已于 2026-12-21 完成 EASY 原站原生 CDP 只读实测与前端 `.aspx`/`.js` 源码交叉核验（保留原 HAR 抓包结构并脱敏）；44–50 按 Handler 和 Call 提供请求、参数及回执，工作流时序仍可在各专题中查阅。
 
 索引按扩展代码中的静态路由、仓库已保存的 HAR 请求和历史 EASY 页面脚本交叉核对。只有页面调用证据的接口记录观察到的字段和来源。扩展的通用工具 `call_easy` 另按经确认的只读 Handler 与 Call 组合授权。[历史页面接口](55-历史页面接口.md) · [通用只读调用约定](../patmail-extension/src/api/README.md)
 
@@ -89,6 +89,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [55-历史页面接口.md](55-历史页面接口.md) | 历史 EASY 页面脚本中的请求参数与响应读取证据 |
 | [56-引用法条备注.md](56-引用法条备注.md) | 处理事项引用法条、版本核验、备注保存和回读 |
 | [57-大客户月度报表与统计接口.md](57-大客户月度报表与统计接口.md) | 大客户月度报表双库取数、统计图表、业务查询与官文口径映射 |
+| [58-360立案.md](58-360立案.md) | 360 OA 新申请委托读取、附件下载与 EASY 提案/子案创建契约 |
 
 14–30 是第一段抓包的 210 个 Call。31–40 是第二段抓包里索引原先没有的 68 个，其中 67 个是业务 Call，1 个是编辑器 `controller.ashx?action=config`。01–13 是页面专题，和抓包文档有重叠，不另加个数。41–43 是第三段抓包里索引原先没有的 39 个。44–50 涵盖费用查询、高级导出、运行期补充、来文管理、费减、PCT 官文和专利查询。48–49 的流程步骤与原站接口均可从下表定位。专利查询权限页面、下载清单页面及扩展消息在专题内记录，入口表继续按业务 Handler 与 Call 去重。
 
@@ -167,96 +168,96 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetContractInfo` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
 | `LoadWritingType` | [55](55-历史页面接口.md#archived-caseinfoashx)。历史页面脚本 |
 | `AddReceiveFile` | [06](06-文件操作.md#上传)。上传完成后挂到收文 |
-| `ApplyCaseSearchBaseData` | [骨架](14-案件信息-基础与详情.md#applycasesearchbasedata) |
+| `ApplyCaseSearchBaseData` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
 | `BatchDelFile` | [06](06-文件操作.md#删除)。确认后删除，未调用 |
-| `BusinessCaseSearch` | [骨架](14-案件信息-基础与详情.md#businesscasesearch) |
-| `CaseButtonConfig` | [骨架](14-案件信息-基础与详情.md#casebuttonconfig) |
-| `CheckCaseAuthority` | [骨架](42-案件页读取.md#caseinfoashx-checkcaseauthority) |
+| `BusinessCaseSearch` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `CaseButtonConfig` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `CheckCaseAuthority` | [42](42-案件页读取.md#42-案件页读取.md) |
 | `CheckCtrlProc` | [48](48-费用减缓递交.md#caseinfoashx-checkctrlproc)。递交前核对处理事项 |
-| `DeptCaseInit` | [骨架](14-案件信息-基础与详情.md#deptcaseinit) |
-| `GetAencyList` | [骨架](14-案件信息-基础与详情.md#getaencylist) · [10](10-邮件签名.md#getaencylist) |
-| `GetAgentBusinessLevel` | [骨架](14-案件信息-基础与详情.md#getagentbusinesslevel) |
-| `GetAgentContact` | [骨架](14-案件信息-基础与详情.md#getagentcontact) |
-| `GetAllocateTsFinishedList` | [骨架](14-案件信息-基础与详情.md#getallocatetsfinishedlist) |
-| `GetApplicantDemand` | [骨架](14-案件信息-基础与详情.md#getapplicantdemand) |
-| `GetApplicantList` | [骨架](14-案件信息-基础与详情.md#getapplicantlist) |
-| `GetApplyTags` | [骨架](14-案件信息-基础与详情.md#getapplytags) · [02](02-公共数据.md#getapplytags) |
+| `DeptCaseInit` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetAencyList` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) · [10](10-邮件签名.md#getaencylist) |
+| `GetAgentBusinessLevel` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetAgentContact` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetAllocateTsFinishedList` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetApplicantDemand` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetApplicantList` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetApplyTags` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) · [02](02-公共数据.md#getapplytags) |
 | `GetApprovalByFileNo` | [06](06-文件操作.md#下载)。下载前的审批检查 |
-| `GetBasicData` | [骨架](14-案件信息-基础与详情.md#getbasicdata) |
-| `GetBoxSetUpInfo` | [骨架](14-案件信息-基础与详情.md#getboxsetupinfo) |
-| `GetBranchDept` | [骨架](14-案件信息-基础与详情.md#getbranchdept) |
-| `GetCaseAgent` | [骨架](14-案件信息-基础与详情.md#getcaseagent) |
-| `GetCaseBusFlow` | [骨架](14-案件信息-基础与详情.md#getcasebusflow) · [12](12-案件流程图.md#getcasebusflow) |
-| `GetCaseDemand` | [骨架](14-案件信息-基础与详情.md#getcasedemand) |
-| `GetCaseInfo` | [骨架](14-案件信息-基础与详情.md#getcaseinfo) · [01](01-案件信息.md#getcaseinfo) |
-| `GetCaseInfoBase` | [骨架](14-案件信息-基础与详情.md#getcaseinfobase) |
-| `GetCaseMailAndPackage` | [骨架](14-案件信息-基础与详情.md#getcasemailandpackage) |
-| `GetCasePriority` | [骨架](14-案件信息-基础与详情.md#getcasepriority) |
+| `GetBasicData` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetBoxSetUpInfo` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetBranchDept` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetCaseAgent` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetCaseBusFlow` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) · [12](12-案件流程图.md#getcasebusflow) |
+| `GetCaseDemand` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetCaseInfo` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) · [01](01-案件信息.md#getcaseinfo) |
+| `GetCaseInfoBase` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetCaseMailAndPackage` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
+| `GetCasePriority` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md) |
 | `GetCaseSales` | [01](01-案件信息.md#getcasesales) |
-| `GetCaseSalesAssistant` | [骨架](42-案件页读取.md#caseinfoashx-getcasesalesassistant) |
-| `GetCaseSendList` | [骨架](15-案件信息-费用流程与文件.md#getcasesendlist) |
-| `GetColorConfig` | [骨架](15-案件信息-费用流程与文件.md#getcolorconfig) |
-| `GetDefaultApplicantTree` | [骨架](15-案件信息-费用流程与文件.md#getdefaultapplicanttree) |
-| `GetDelCaseRoles` | [骨架](15-案件信息-费用流程与文件.md#getdelcaseroles) |
+| `GetCaseSalesAssistant` | [42](42-案件页读取.md#42-案件页读取.md) |
+| `GetCaseSendList` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetColorConfig` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetDefaultApplicantTree` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetDelCaseRoles` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
 | `GetDelFileInfo` | [06](06-文件操作.md#删除)。删除前的提示，未调用 |
-| `GetDictionary` | [骨架](15-案件信息-费用流程与文件.md#getdictionary) |
-| `GetEditCustomerFieldRoles` | [骨架](15-案件信息-费用流程与文件.md#geteditcustomerfieldroles) |
-| `GetFeeListByCase` | [骨架](15-案件信息-费用流程与文件.md#getfeelistbycase) · [01](01-案件信息.md#getfeelistbycase) · [44](44-费用查询.md#caseinfoashx-getfeelistbycase) |
+| `GetDictionary` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetEditCustomerFieldRoles` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetFeeListByCase` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) · [01](01-案件信息.md#getfeelistbycase) · [44](44-费用查询.md#caseinfoashx-getfeelistbycase) |
 | `GetFileName` | [06](06-文件操作.md#getfilename) |
 | `GetFileNameByConfig` | [06](06-文件操作.md#getfilename)。没有配置重命名时的替代 Call，这次没单独调用 |
 | `GetFileReceiveInfo` | [06](06-文件操作.md#getfilereceiveinfo) |
-| `GetFinishedList` | [骨架](15-案件信息-费用流程与文件.md#getfinishedlist) |
-| `GetFlowdirection` | [骨架](15-案件信息-费用流程与文件.md#getflowdirection) · [02](02-公共数据.md#getflowdirection) |
+| `GetFinishedList` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetFlowdirection` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) · [02](02-公共数据.md#getflowdirection) |
 | `GetFlowNodeInfo` | [12](12-案件流程图.md#getflownodeinfo)。只描述已办节点的这一步 |
 | `GetFlowUser` | [01](01-案件信息.md#getflowuser) |
-| `GetFormPath` | [骨架](15-案件信息-费用流程与文件.md#getformpath) |
-| `GetIPFile` | [骨架](41-发文页读取.md#caseinfoashx-getipfile) |
-| `GetIPProcessClaseCount` | [骨架](15-案件信息-费用流程与文件.md#getipprocessclasecount) |
-| `GetIPProcessList` | [骨架](15-案件信息-费用流程与文件.md#getipprocesslist) |
-| `GetIPProcessListCount` | [骨架](43-首页与待办.md#caseinfoashx-getipprocesslistcount) |
-| `GetKyxAencyList` | [骨架](35-案件客户与专利费用.md#caseinfoashx-getkyxaencylist) |
-| `GetMyFavoriteCase` | [骨架](14-案件信息-基础与详情.md#未带-call-的请求)。参数名是小写 call，没有大写 Call |
-| `GetMyTsFavoriteCase` | [骨架](15-案件信息-费用流程与文件.md#getmytsfavoritecase) |
-| `GetOfficeInfoForCase` | [骨架](15-案件信息-费用流程与文件.md#getofficeinfoforcase) |
-| `GetPatentFamily` | [骨架](42-案件页读取.md#caseinfoashx-getpatentfamily) |
+| `GetFormPath` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetIPFile` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetIPProcessClaseCount` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetIPProcessList` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetIPProcessListCount` | [43](43-首页与待办.md#43-首页与待办.md) |
+| `GetKyxAencyList` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
+| `GetMyFavoriteCase` | [14](14-案件信息-基础与详情.md#14-案件信息-基础与详情.md)。参数名是小写 call，没有大写 Call |
+| `GetMyTsFavoriteCase` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetOfficeInfoForCase` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetPatentFamily` | [42](42-案件页读取.md#42-案件页读取.md) |
 | `GetProcInfo` | [48](48-费用减缓递交.md#caseinfoashx-getprocinfo)。已注册路由，业务请求及响应待核对 |
 | `GetProcList` | [12](12-案件流程图.md#getproclist)。处理事项表，没有子流程节点 |
 | `LoadNoticeInfo` | [56](56-引用法条备注.md)。按事项读取关联来文和引用法条 |
-| `GetProcStage` | [骨架](42-案件页读取.md#caseinfoashx-getprocstage) |
-| `GetRecentCase` | [骨架](15-案件信息-费用流程与文件.md#getrecentcase) |
-| `GetRelateUser` | [骨架](15-案件信息-费用流程与文件.md#getrelateuser) |
-| `GetRightClickMenuPermissionsSjhc` | [骨架](15-案件信息-费用流程与文件.md#getrightclickmenupermissionssjhc) |
+| `GetProcStage` | [42](42-案件页读取.md#42-案件页读取.md) |
+| `GetRecentCase` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetRelateUser` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetRightClickMenuPermissionsSjhc` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
 | `GetSalesAssistant` | [01](01-案件信息.md#getsalesassistant)。现有参数返回系统繁忙 |
-| `GetSearchFiles` | [骨架](15-案件信息-费用流程与文件.md#getsearchfiles) · [04](04-文件查询.md) · [05](05-文件查询字段映射.md) |
-| `GetSecretLevel` | [骨架](35-案件客户与专利费用.md#caseinfoashx-getsecretlevel) |
-| `GetSumFeeListByCase` | [骨架](15-案件信息-费用流程与文件.md#getsumfeelistbycase) |
-| `GetTechRelate` | [骨架](15-案件信息-费用流程与文件.md#gettechrelate) |
-| `GetTechService` | [骨架](15-案件信息-费用流程与文件.md#gettechservice) |
-| `GetTechServiceProcStatus` | [骨架](15-案件信息-费用流程与文件.md#gettechserviceprocstatus) |
-| `GetTradeGoods` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-gettradegoods) |
-| `GetTradeRelatedMessage` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-gettraderelatedmessage) |
-| `GetTsAllocateList` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-gettsallocatelist) |
-| `GetTsFinishedList` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-gettsfinishedlist) |
-| `GetTsProcessList` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-gettsprocesslist) |
-| `GetUnFinishProc` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-getunfinishproc) |
-| `GetVoiceFile` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-getvoicefile) |
+| `GetSearchFiles` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) · [04](04-文件查询.md) · [05](05-文件查询字段映射.md) |
+| `GetSecretLevel` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
+| `GetSumFeeListByCase` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetTechRelate` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetTechService` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetTechServiceProcStatus` | [15](15-案件信息-费用流程与文件.md#15-案件信息-费用流程与文件.md) |
+| `GetTradeGoods` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetTradeRelatedMessage` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetTsAllocateList` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetTsFinishedList` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetTsProcessList` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetUnFinishProc` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `GetVoiceFile` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
 | `GetZLLanguage` | [50](50-专利查询与导出.md#caseinfoashx-getzllanguage)。专利语种字典 |
-| `HasFavorite` | [骨架](42-案件页读取.md#caseinfoashx-hasfavorite) |
+| `HasFavorite` | [42](42-案件页读取.md#42-案件页读取.md) |
 | `ICCaseSearchToExcel` | [50](50-专利查询与导出.md#caseinfoashx-iccasesearchtoexcel)。按专利查询条件生成 Excel |
-| `ICSearchList` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-icsearchlist) · [13](13-案件查询.md#2-icsearchlist) · [50](50-专利查询与导出.md#caseinfoashx-icsearchlist) |
-| `ICSearchList1` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-icsearchlist1) |
-| `IPCaseSearch` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-ipcasesearch) |
-| `IPCaseSearch2` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-ipcasesearch2) |
-| `IPCaseSearch3` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-ipcasesearch3) |
-| `IPGetBasicData` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-ipgetbasicdata) · [02](02-公共数据.md#ipgetbasicdata) |
-| `IPGetBasicDataCustomer` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-ipgetbasicdatacustomer) |
-| `LawCaseSearch` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-lawcasesearch) |
-| `LawGetBasicData` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-lawgetbasicdata) |
+| `ICSearchList` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) · [13](13-案件查询.md#2-icsearchlist) · [50](50-专利查询与导出.md#caseinfoashx-icsearchlist) |
+| `ICSearchList1` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `IPCaseSearch` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `IPCaseSearch2` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `IPCaseSearch3` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `IPGetBasicData` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) · [02](02-公共数据.md#ipgetbasicdata) |
+| `IPGetBasicDataCustomer` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `LawCaseSearch` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
+| `LawGetBasicData` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) |
 | `LoadAgency` | [09](09-期限监控.md#1-打开列表)。期限页代理机构框 |
-| `LoadTipCaseStatus` | [骨架](42-案件页读取.md#caseinfoashx-loadtipcasestatus) |
+| `LoadTipCaseStatus` | [42](42-案件页读取.md#42-案件页读取.md) |
 | `SaveFileReceiveInfo` | [06](06-文件操作.md#savefilereceiveinfo)。页面参数已核对，未调用 |
 | `SearchQueryHisDelete` | [03](03-历史查询条件.md#searchqueryhisdelete) |
-| `SearchQueryHisList` | [骨架](16-案件查询与基础枚举.md#caseinfoashx-searchqueryhislist) · [03](03-历史查询条件.md#searchqueryhislist) |
+| `SearchQueryHisList` | [16](16-案件查询与基础枚举.md#16-案件查询与基础枚举.md) · [03](03-历史查询条件.md#searchqueryhislist) |
 | `SearchQueryHisSave` | [03](03-历史查询条件.md#searchqueryhissave) |
 | `GetIsNewCPC` | [46](46-会话与辅助接口.md#caseinfoashx-getisnewcpc)。递交流程打开表单前只读探测新旧 CPC 版本 |
 | `VerificateFiling` | [48](48-费用减缓递交.md#caseinfoashx-verificatefiling)。新建递交单前预检 |
@@ -318,64 +319,64 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetUserInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取当前用户信息 |
 | `LoadBusinessType` | [52](52-吉利新建提案.md#geely-easy-current-calls)。加载业务类型 |
 | `AddCurUserReadLog` | [08](08-流程审批.md#commonashx-addcuruserreadlog)。历史样本中的发文阅读留痕，仅供查阅 |
-| `AddUserReadLog` | [骨架](42-案件页读取.md#commonashx-adduserreadlog) |
-| `CheckCaseCustomerAuthority` | [骨架](17-公共-流程配置与树.md#checkcasecustomerauthority) |
+| `AddUserReadLog` | [42](42-案件页读取.md#42-案件页读取.md) |
+| `CheckCaseCustomerAuthority` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
 | `FlowSubmit` | [08](08-流程审批.md#mailsubmit)。通用提交。这次发文没有调用 |
 | `GetAccepttype` | [06](06-文件操作.md#上传)。允许的上传扩展名 |
-| `GetAllProvinceCity` | [骨架](17-公共-流程配置与树.md#getallprovincecity) |
-| `GetAllPublishConfig` | [骨架](17-公共-流程配置与树.md#getallpublishconfig) |
+| `GetAllProvinceCity` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetAllPublishConfig` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
 | `GetApendNextNode` | [08](08-流程审批.md#getflowsubmit)。这次 Result 为 null |
-| `GetCtrlProc` | [骨架](17-公共-流程配置与树.md#getctrlproc) |
-| `GetCustomField` | [骨架](17-公共-流程配置与树.md#getcustomfield) |
-| `GetFileType` | [骨架](17-公共-流程配置与树.md#getfiletype) · [02](02-公共数据.md#getfiletype) |
-| `GetFlowHistory` | [骨架](17-公共-流程配置与树.md#getflowhistory) · [08](08-流程审批.md#getflowhistory) |
+| `GetCtrlProc` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetCustomField` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetFileType` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) · [02](02-公共数据.md#getfiletype) |
+| `GetFlowHistory` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) · [08](08-流程审批.md#getflowhistory) |
 | `GetFlowInfo` | [08](08-流程审批.md#getflowinfo)。发文邮件审批，不是案件页流程图 |
 | `GetFlowLastStatus` | [08](08-流程审批.md#getflowsubmit) |
 | `GetFlowSubmit` | [08](08-流程审批.md#getflowsubmit)。Result=false 时节点数组仍可能有数据 |
-| `GetGUID` | [骨架](36-公共补充.md#commonashx-getguid) |
-| `GetIPCountByParentMenuId` | [骨架](17-公共-流程配置与树.md#getipcountbyparentmenuid) |
-| `GetMailType` | [骨架](36-公共补充.md#commonashx-getmailtype) |
+| `GetGUID` | [36](36-公共补充.md#36-公共补充.md) |
+| `GetIPCountByParentMenuId` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetMailType` | [36](36-公共补充.md#36-公共补充.md) |
 | `GetMailTypeNew` | [09](09-期限监控.md#4-进入邮件页) |
 | `GetPicProcessCount` | [08](08-流程审批.md#getflowsubmit)。只用于显示待办数量 |
-| `GetProcess` | [骨架](17-公共-流程配置与树.md#getprocess) |
-| `GetProcessByType` | [骨架](17-公共-流程配置与树.md#getprocessbytype) |
-| `GetProcessByType_AC` | [骨架](17-公共-流程配置与树.md#getprocessbytype_ac) |
-| `GetProcessByType_AP` | [骨架](17-公共-流程配置与树.md#getprocessbytype_ap) |
-| `GetProcessByType_CO` | [骨架](17-公共-流程配置与树.md#getprocessbytype_co)。pageSize=10 时单条响应约 21MB |
-| `GetProcessByType_DR` | [骨架](17-公共-流程配置与树.md#getprocessbytype_dr) |
-| `GetProcessByType_EF` | [骨架](17-公共-流程配置与树.md#getprocessbytype_ef) |
-| `GetProcessByType_RE` | [骨架](17-公共-流程配置与树.md#getprocessbytype_re) |
-| `GetProcessByTypeAC` | [骨架](36-公共补充.md#commonashx-getprocessbytypeac)。与 GetProcessByType_AC 不是同一个 Call |
-| `GetProcessByTypeCO` | [骨架](17-公共-流程配置与树.md#getprocessbytypeco) |
-| `GetProcessByTypeEF` | [骨架](43-首页与待办.md#commonashx-getprocessbytypeef)。与 GetProcessByType_EF 不是同一个 Call |
-| `GetProcessNew` | [骨架](17-公共-流程配置与树.md#getprocessnew) |
-| `GetPublishConfig` | [骨架](17-公共-流程配置与树.md#getpublishconfig)。参数名是 cfg_type。与 BaseInfo.ashx、Bill.ashx 的同名 Call 不是一个接口 |
-| `GetTreeAgent` | [骨架](17-公共-流程配置与树.md#gettreeagent) · [02](02-公共数据.md#gettreeagent) |
-| `GetTreeAgentCN` | [骨架](36-公共补充.md#commonashx-gettreeagentcn) |
-| `GetTreeAgentUser` | [骨架](17-公共-流程配置与树.md#gettreeagentuser) |
+| `GetProcess` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType_AC` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType_AP` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType_CO` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md)。pageSize=10 时单条响应约 21MB |
+| `GetProcessByType_DR` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType_EF` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByType_RE` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByTypeAC` | [36](36-公共补充.md#36-公共补充.md)。与 GetProcessByType_AC 不是同一个 Call |
+| `GetProcessByTypeCO` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetProcessByTypeEF` | [43](43-首页与待办.md#43-首页与待办.md)。与 GetProcessByType_EF 不是同一个 Call |
+| `GetProcessNew` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `GetPublishConfig` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md)。参数名是 cfg_type。与 BaseInfo.ashx、Bill.ashx 的同名 Call 不是一个接口 |
+| `GetTreeAgent` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) · [02](02-公共数据.md#gettreeagent) |
+| `GetTreeAgentCN` | [36](36-公共补充.md#36-公共补充.md) |
+| `GetTreeAgentUser` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
 | `GetTreeUser` | [02](02-公共数据.md#gettreeuser)。与 WadeButtAction.ashx 的同名 Call 不是一个接口 |
-| `GetUnReadPageMessCount` | [骨架](43-首页与待办.md#commonashx-getunreadpagemesscount) |
+| `GetUnReadPageMessCount` | [43](43-首页与待办.md#43-首页与待办.md) |
 | `GetUrgencyList` | [08](08-流程审批.md#geturgencylist) |
-| `GetWayMode` | [骨架](36-公共补充.md#commonashx-getwaymode) |
-| `GetWebConfigValue` | [骨架](17-公共-流程配置与树.md#getwebconfigvalue) |
-| `LoadCountry` | [骨架](18-公共-字典与列表列.md#commonashx-loadcountry) |
-| `LoadCtrlProc` | [骨架](18-公共-字典与列表列.md#commonashx-loadctrlproc) |
-| `LoadCtrlProcByCaseType` | [骨架](36-公共补充.md#commonashx-loadctrlprocbycasetype) |
-| `LoadCustomerGroupTree` | [骨架](18-公共-字典与列表列.md#commonashx-loadcustomergrouptree) |
+| `GetWayMode` | [36](36-公共补充.md#36-公共补充.md) |
+| `GetWebConfigValue` | [17](17-公共-流程配置与树.md#17-公共-流程配置与树.md) |
+| `LoadCountry` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadCtrlProc` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadCtrlProcByCaseType` | [36](36-公共补充.md#36-公共补充.md) |
+| `LoadCustomerGroupTree` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
 | `LoadDeptTree` | [02](02-公共数据.md#loaddepttree) |
-| `LoadFeeStage` | [骨架](36-公共补充.md#commonashx-loadfeestage) |
-| `LoadFileTypeByCaseType` | [骨架](18-公共-字典与列表列.md#commonashx-loadfiletypebycasetype) · [02](02-公共数据.md#loadfiletypebycasetype) |
+| `LoadFeeStage` | [36](36-公共补充.md#36-公共补充.md) |
+| `LoadFileTypeByCaseType` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) · [02](02-公共数据.md#loadfiletypebycasetype) |
 | `LoadFileTypeByTypeID` | [47](47-来文管理.md#commonashx-loadfiletypebytypeid)。来文详情名称树 |
-| `LoadListColumn` | [骨架](18-公共-字典与列表列.md#commonashx-loadlistcolumn) |
+| `LoadListColumn` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
 | `LoadMailType` | [09](09-期限监控.md#3-从列表创建发文) |
-| `LoadOAProblem` | [骨架](18-公共-字典与列表列.md#commonashx-loadoaproblem) |
-| `LoadProcStatusNew` | [骨架](18-公共-字典与列表列.md#commonashx-loadprocstatusnew) |
+| `LoadOAProblem` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadProcStatusNew` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
 | `LoadSearchCase` | [47](47-来文管理.md#commonashx-loadsearchcase)。来文详情改绑案件时按我方文号关键词联想搜索 |
-| `LoadSentenceResult` | [骨架](18-公共-字典与列表列.md#commonashx-loadsentenceresult) |
-| `LoadTradeLaw` | [骨架](18-公共-字典与列表列.md#commonashx-loadtradelaw) |
-| `LoadTreeIndustryCls` | [骨架](18-公共-字典与列表列.md#commonashx-loadtreeindustrycls) |
-| `LoadTreeSalesUser` | [骨架](18-公共-字典与列表列.md#commonashx-loadtreesalesuser) |
-| `LoadUserRank` | [骨架](18-公共-字典与列表列.md#commonashx-loaduserrank) |
+| `LoadSentenceResult` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadTradeLaw` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadTreeIndustryCls` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadTreeSalesUser` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
+| `LoadUserRank` | [18](18-公共-字典与列表列.md#18-公共-字典与列表列.md) |
 | `GetProcessByTypeAP` | [46](46-会话与辅助接口.md#commonashx-getprocessbytypeap)。待办中心提案流程列表 |
 | `GetQueryOutConfig` | [45](45-清单导出与模板.md#commonashx-getqueryoutconfig)。高级导出模板列表与栏位明细 |
 | `LoadTechnical` | [46](46-会话与辅助接口.md#commonashx-loadtechnical)。费用高级查询技术领域树 |
@@ -402,47 +403,47 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `SaveContactInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存联系人 |
 | `SaveInventorInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存发明人 |
 | `AllowShowCustomer` | [11](11-客户要求.md#allowshowcustomer)。响应正文未保存 |
-| `CheckAbutmentCustomer` | [骨架](43-首页与待办.md#customerashx-checkabutmentcustomer) |
-| `ContactInit` | [骨架](19-客户-资料与合同.md#contactinit) |
-| `ContractDraftList` | [骨架](19-客户-资料与合同.md#contractdraftlist) |
-| `ContractFinished` | [骨架](19-客户-资料与合同.md#contractfinished) |
-| `GetAllFileList` | [骨架](19-客户-资料与合同.md#getallfilelist) |
-| `GetApplicantList` | [骨架](19-客户-资料与合同.md#getapplicantlist) |
-| `GetApplicantType` | [骨架](19-客户-资料与合同.md#getapplicanttype) |
-| `GetApplyContractFinishedList` | [骨架](19-客户-资料与合同.md#getapplycontractfinishedlist) |
-| `GetApplyContractList` | [骨架](19-客户-资料与合同.md#getapplycontractlist) |
-| `GetConTotalRecieveAmount` | [骨架](19-客户-资料与合同.md#getcontotalrecieveamount) |
-| `GetContractCaseList` | [骨架](19-客户-资料与合同.md#getcontractcaselist) |
-| `GetContractFlow` | [骨架](19-客户-资料与合同.md#getcontractflow) |
-| `GetContractFlowProcessed` | [骨架](19-客户-资料与合同.md#getcontractflowprocessed) |
-| `GetContractInvoiceList` | [骨架](19-客户-资料与合同.md#getcontractinvoicelist) |
-| `GetCtrProcInitData` | [骨架](19-客户-资料与合同.md#getctrprocinitdata) |
-| `GetCtrProcListList` | [骨架](19-客户-资料与合同.md#getctrproclistlist) |
-| `GetCusCaseTypelistAll` | [骨架](19-客户-资料与合同.md#getcuscasetypelistall) |
-| `GetCusContractlistAll` | [骨架](19-客户-资料与合同.md#getcuscontractlistall) |
-| `GetCustomerBackInfo` | [骨架](19-客户-资料与合同.md#getcustomerbackinfo) |
-| `GetCustomerBlackList` | [骨架](19-客户-资料与合同.md#getcustomerblacklist) |
+| `CheckAbutmentCustomer` | [43](43-首页与待办.md#43-首页与待办.md) |
+| `ContactInit` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `ContractDraftList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `ContractFinished` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetAllFileList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetApplicantList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetApplicantType` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetApplyContractFinishedList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetApplyContractList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetConTotalRecieveAmount` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetContractCaseList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetContractFlow` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetContractFlowProcessed` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetContractInvoiceList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCtrProcInitData` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCtrProcListList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCusCaseTypelistAll` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCusContractlistAll` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCustomerBackInfo` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCustomerBlackList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
 | `GetCustomerContact` | [11](11-客户要求.md#getcustomercontact)。与邮件页 Mail.ashx 的同名 Call 不是一个接口 |
 | `GetCustomerDemand` | [11](11-客户要求.md#getcustomerdemand)。客户级要求，不发文。响应正文未保存 |
 | `GetCustomerInfo` | [11](11-客户要求.md#getcustomerinfo)。响应正文未保存 |
-| `GetCustomerInit` | [骨架](19-客户-资料与合同.md#getcustomerinit) |
-| `GetCustomerlist` | [骨架](19-客户-资料与合同.md#getcustomerlist) · [11](11-客户要求.md#getcustomerlist) |
-| `GetCustomerVisit` | [骨架](19-客户-资料与合同.md#getcustomervisit) |
+| `GetCustomerInit` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
+| `GetCustomerlist` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) · [11](11-客户要求.md#getcustomerlist) |
+| `GetCustomerVisit` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
 | `GetDemandInfo` | [11](11-客户要求.md#getdemandinfo)。这次抓包没有这条请求 |
-| `GetInventorList` | [骨架](20-客户-跟进.md#customerashx-getinventorlist) |
-| `GetLocalAgency` | [骨架](35-案件客户与专利费用.md#customerashx-getlocalagency) |
-| `GetOfficeClassification` | [骨架](35-案件客户与专利费用.md#customerashx-getofficeclassification) |
-| `GetPostrecordList` | [骨架](20-客户-跟进.md#customerashx-getpostrecordlist) |
-| `GetRelationship` | [骨架](20-客户-跟进.md#customerashx-getrelationship) |
-| `GetRemidList` | [骨架](20-客户-跟进.md#customerashx-getremidlist) |
-| `GetRequestList` | [骨架](20-客户-跟进.md#customerashx-getrequestlist) |
-| `GetResearchGroupInfo` | [骨架](42-案件页读取.md#customerashx-getresearchgroupinfo) |
-| `GetTrControl` | [骨架](20-客户-跟进.md#customerashx-gettrcontrol) |
-| `GetUrgemaillist` | [骨架](20-客户-跟进.md#customerashx-geturgemaillist) |
-| `InitContractStatus` | [骨架](20-客户-跟进.md#customerashx-initcontractstatus) |
-| `InitFollowStatus` | [骨架](20-客户-跟进.md#customerashx-initfollowstatus) |
-| `LoadFollowList` | [骨架](20-客户-跟进.md#customerashx-loadfollowlist) |
-| `SkipFAQ` | [骨架](41-发文页读取.md#customerashx-skipfaq) |
+| `GetInventorList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetLocalAgency` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
+| `GetOfficeClassification` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
+| `GetPostrecordList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetRelationship` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetRemidList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetRequestList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetResearchGroupInfo` | [42](42-案件页读取.md#42-案件页读取.md) |
+| `GetTrControl` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `GetUrgemaillist` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `InitContractStatus` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `InitFollowStatus` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `LoadFollowList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
+| `SkipFAQ` | [41](41-发文页读取.md#41-发文页读取.md) |
 
 <a id="mailashx"></a>
 
@@ -460,18 +461,18 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetCustomerContact` | [09](09-期限监控.md#联系人与规则)。与 Customer.ashx 的同名 Call 不是一个接口 |
 | `GetCustomerflow` | [09](09-期限监控.md#邮件页其余读取) |
 | `Getforeignpic` | [09](09-期限监控.md#邮件页其余读取) |
-| `GetImapMailList` | [骨架](38-发文列表.md#mailashx-getimapmaillist) |
+| `GetImapMailList` | [38](38-发文列表.md#38-发文列表.md) |
 | `GetMailCase` | [09](09-期限监控.md#getmailcase-getmailfile) |
-| `Getmaildo` | [骨架](38-发文列表.md#mailashx-getmaildo) |
-| `Getmaildraft` | [骨架](38-发文列表.md#mailashx-getmaildraft) |
+| `Getmaildo` | [38](38-发文列表.md#38-发文列表.md) |
+| `Getmaildraft` | [38](38-发文列表.md#38-发文列表.md) |
 | `GetMailFile` | [09](09-期限监控.md#getmailcase-getmailfile) |
-| `GetMailFlowNode` | [骨架](38-发文列表.md#mailashx-getmailflownode) |
+| `GetMailFlowNode` | [38](38-发文列表.md#38-发文列表.md) |
 | `GetMailInfo` | [09](09-期限监控.md#getmailinfo) |
-| `Getmaillist` | [骨架](38-发文列表.md#mailashx-getmaillist) |
+| `Getmaillist` | [38](38-发文列表.md#38-发文列表.md) |
 | `GetMailRule` | [09](09-期限监控.md#联系人与规则) |
 | `GetPicsContact` | [09](09-期限监控.md#联系人与规则) |
-| `GetReceiveMailBaseData` | [骨架](38-发文列表.md#mailashx-getreceivemailbasedata) |
-| `GetReceiveMailList` | [骨架](38-发文列表.md#mailashx-getreceivemaillist) |
+| `GetReceiveMailBaseData` | [38](38-发文列表.md#38-发文列表.md) |
+| `GetReceiveMailList` | [38](38-发文列表.md#38-发文列表.md) |
 | `GetRecentContact` | [09](09-期限监控.md#联系人与规则)。第二段样本 RecentContact 共 10 条 |
 | `GetSalesContact` | [09](09-期限监控.md#联系人与规则) |
 | `GetSignature` | [10](10-邮件签名.md#getsignature)。发文页下拉。个人设置是 Login.ashx。第二段样本 Signature 为 null |
@@ -489,29 +490,29 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `FeeSearchInit` | [骨架](33-账单请款.md#billashx-feesearchinit) |
-| `GetAccountList` | [骨架](33-账单请款.md#billashx-getaccountlist)。与 FilingApiAction.ashx 的同名 Call 不是一个接口 |
-| `GetAllBillFileList` | [骨架](33-账单请款.md#billashx-getallbillfilelist) |
-| `GetAllOfficeFileList` | [骨架](33-账单请款.md#billashx-getallofficefilelist) |
-| `GetAllRequestFileList` | [骨架](33-账单请款.md#billashx-getallrequestfilelist) |
-| `GetBillInDetail` | [骨架](33-账单请款.md#billashx-getbillindetail) |
-| `GetBillInDraft` | [骨架](33-账单请款.md#billashx-getbillindraft) |
-| `GetBillOutDetail` | [骨架](33-账单请款.md#billashx-getbilloutdetail) |
-| `GetBillOutDraft` | [骨架](33-账单请款.md#billashx-getbilloutdraft) |
-| `GetBillSearchInit` | [骨架](33-账单请款.md#billashx-getbillsearchinit) |
-| `GetCliamList` | [骨架](34-账单官费到款.md#billashx-getcliamlist) |
-| `GetFeeListInitData` | [骨架](34-账单官费到款.md#billashx-getfeelistinitdata) |
-| `GetManageList` | [骨架](28-账单与发票.md#billashx-getmanagelist) |
-| `GetNodesByDept` | [骨架](34-账单官费到款.md#billashx-getnodesbydept) |
-| `GetOfficeDetail` | [骨架](34-账单官费到款.md#billashx-getofficedetail) |
-| `GetOfficeInit` | [骨架](34-账单官费到款.md#billashx-getofficeinit) |
-| `GetOfficeList` | [骨架](34-账单官费到款.md#billashx-getofficelist) |
-| `GetPaymentPlanList` | [骨架](28-账单与发票.md#billashx-getpaymentplanlist) |
-| `GetPublishConfig` | [骨架](34-账单官费到款.md#billashx-getpublishconfig)。与 Common.ashx、BaseInfo.ashx 的同名 Call 不是一个接口 |
-| `GetRequestCustomerList` | [骨架](34-账单官费到款.md#billashx-getrequestcustomerlist) |
-| `GetRequestDraft` | [骨架](34-账单官费到款.md#billashx-getrequestdraft) |
-| `GetRequsetBaseInfo` | [骨架](34-账单官费到款.md#billashx-getrequsetbaseinfo) |
-| `InitPaymentPlanBase` | [骨架](28-账单与发票.md#billashx-initpaymentplanbase) |
+| `FeeSearchInit` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetAccountList` | [33](33-账单请款.md#33-账单请款.md)。与 FilingApiAction.ashx 的同名 Call 不是一个接口 |
+| `GetAllBillFileList` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetAllOfficeFileList` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetAllRequestFileList` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetBillInDetail` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetBillInDraft` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetBillOutDetail` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetBillOutDraft` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetBillSearchInit` | [33](33-账单请款.md#33-账单请款.md) |
+| `GetCliamList` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetFeeListInitData` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetManageList` | [28](28-账单与发票.md#28-账单与发票.md) |
+| `GetNodesByDept` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetOfficeDetail` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetOfficeInit` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetOfficeList` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetPaymentPlanList` | [28](28-账单与发票.md#28-账单与发票.md) |
+| `GetPublishConfig` | [34](34-账单官费到款.md#34-账单官费到款.md)。与 Common.ashx、BaseInfo.ashx 的同名 Call 不是一个接口 |
+| `GetRequestCustomerList` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetRequestDraft` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `GetRequsetBaseInfo` | [34](34-账单官费到款.md#34-账单官费到款.md) |
+| `InitPaymentPlanBase` | [28](28-账单与发票.md#28-账单与发票.md) |
 
 <a id="patentactionashx"></a>
 
@@ -549,31 +550,31 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `SaveUndertaker` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存承办人 |
 | `GetUserDeptInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取承办人部门 |
 | `SaveApplyCase` | [52](52-吉利新建提案.md#geely-easy-current-calls)。提交建案 |
-| `ApplyDraftList` | [骨架](21-专利动作.md#patentactionashx-applydraftlist) |
-| `ApplyEntrustList` | [骨架](21-专利动作.md#patentactionashx-applyentrustlist) |
-| `GetApplyFlowNode` | [骨架](21-专利动作.md#patentactionashx-getapplyflownode) |
-| `GetApplyTags` | [骨架](21-专利动作.md#patentactionashx-getapplytags) |
-| `GetCaseApplicant` | [骨架](41-发文页读取.md#patentactionashx-getcaseapplicant) |
-| `GetCaseContact` | [骨架](21-专利动作.md#patentactionashx-getcasecontact) |
-| `GetCaseInventor` | [骨架](21-专利动作.md#patentactionashx-getcaseinventor) |
-| `GetCasePriority` | [骨架](21-专利动作.md#patentactionashx-getcasepriority) |
-| `GetCustomerCaseAgency` | [骨架](21-专利动作.md#patentactionashx-getcustomercaseagency) |
-| `GetDemandBuCaseid` | [骨架](21-专利动作.md#patentactionashx-getdemandbucaseid) · [09](09-期限监控.md#4-进入邮件页) |
-| `GetFamilyOtherRelatedList` | [骨架](21-专利动作.md#patentactionashx-getfamilyotherrelatedlist) |
-| `GetFieldColumn` | [骨架](21-专利动作.md#patentactionashx-getfieldcolumn) · [09](09-期限监控.md#1-打开列表) |
-| `GetFileList` | [骨架](21-专利动作.md#patentactionashx-getfilelist) |
-| `GetGoodsType` | [骨架](21-专利动作.md#patentactionashx-getgoodstype) |
-| `GetIdsBaseInfo` | [骨架](21-专利动作.md#patentactionashx-getidsbaseinfo) |
-| `GetImagePath` | [骨架](21-专利动作.md#patentactionashx-getimagepath) |
-| `GetInnerTradeCase` | [骨架](21-专利动作.md#patentactionashx-getinnertradecase) |
-| `GetOtherRelatedList` | [骨架](21-专利动作.md#patentactionashx-getotherrelatedlist) |
-| `GetPatentData` | [骨架](21-专利动作.md#patentactionashx-getpatentdata) |
+| `ApplyDraftList` | [21](21-专利动作.md#21-专利动作.md) |
+| `ApplyEntrustList` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetApplyFlowNode` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetApplyTags` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetCaseApplicant` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetCaseContact` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetCaseInventor` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetCasePriority` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetCustomerCaseAgency` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetDemandBuCaseid` | [21](21-专利动作.md#21-专利动作.md) · [09](09-期限监控.md#4-进入邮件页) |
+| `GetFamilyOtherRelatedList` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetFieldColumn` | [21](21-专利动作.md#21-专利动作.md) · [09](09-期限监控.md#1-打开列表) |
+| `GetFileList` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetGoodsType` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetIdsBaseInfo` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetImagePath` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetInnerTradeCase` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetOtherRelatedList` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetPatentData` | [21](21-专利动作.md#21-专利动作.md) |
 | `GetOldUpdateTime` | [56](56-引用法条备注.md)。读取事项版本值 |
 | `IsNewInfo` | [56](56-引用法条备注.md)。保存前核对事项版本 |
 | `SaveProcInfo` | [56](56-引用法条备注.md)。保存处理事项备注 |
-| `GetQuoteTradeList` | [骨架](21-专利动作.md#patentactionashx-getquotetradelist) |
-| `GetTAdvanceList` | [骨架](21-专利动作.md#patentactionashx-gettadvancelist) |
-| `LoadAutoFeeType` | [骨架](35-案件客户与专利费用.md#patentactionashx-loadautofeetype) |
+| `GetQuoteTradeList` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetTAdvanceList` | [21](21-专利动作.md#21-专利动作.md) |
+| `LoadAutoFeeType` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
 
 <a id="reportashx"></a>
 
@@ -585,28 +586,28 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 |---|---|
 | `GetCaseInfo` | [55](55-历史页面接口.md#archived-reportashx)。历史页面脚本 |
 | `GetFlowNodeCF` | [55](55-历史页面接口.md#archived-reportashx)。历史页面脚本 |
-| `CustomizedInit` | [骨架](40-报表.md#reportashx-customizedinit) |
+| `CustomizedInit` | [40](40-报表.md#40-报表.md) |
 | `FeeSearch` | [44](44-费用查询.md#reportashx-feesearch) |
 | `FeeSearchTotalAmount` | [44](44-费用查询.md#reportashx-feesearchtotalamount) |
 | `FlowMonitorInfo` | [09](09-期限监控.md#2-getlimitmonitorcaselist)。type=flow 时列表 Call 改成这个，响应未核对 |
-| `GetBjshBatchMailReportConfig` | [骨架](40-报表.md#reportashx-getbjshbatchmailreportconfig) |
-| `GetCommonReportList` | [骨架](40-报表.md#reportashx-getcommonreportlist) |
-| `GetCtrlproc` | [骨架](40-报表.md#reportashx-getctrlproc) |
-| `GetCustomizedInfo` | [骨架](40-报表.md#reportashx-getcustomizedinfo) |
-| `GetCustomzedReportList` | [骨架](40-报表.md#reportashx-getcustomzedreportlist) |
-| `GetDecimalNum` | [骨架](40-报表.md#reportashx-getdecimalnum) |
-| `GetFlowNode` | [骨架](40-报表.md#reportashx-getflownode) |
-| `GetLimitMonitorCaseList` | [骨架](27-期限监控列表.md#reportashx-getlimitmonitorcaselist) · [09](09-期限监控.md#2-getlimitmonitorcaselist) |
-| `GetPointInfo` | [骨架](40-报表.md#reportashx-getpointinfo) |
-| `GetPointTags` | [骨架](27-期限监控列表.md#reportashx-getpointtags) |
-| `LimitMonitorGetCtrlproc` | [骨架](27-期限监控列表.md#reportashx-limitmonitorgetctrlproc) · [09](09-期限监控.md#1-打开列表) · [50](50-专利查询与导出.md#reportashx-limitmonitorgetctrlproc) |
+| `GetBjshBatchMailReportConfig` | [40](40-报表.md#40-报表.md) |
+| `GetCommonReportList` | [40](40-报表.md#40-报表.md) |
+| `GetCtrlproc` | [40](40-报表.md#40-报表.md) |
+| `GetCustomizedInfo` | [40](40-报表.md#40-报表.md) |
+| `GetCustomzedReportList` | [40](40-报表.md#40-报表.md) |
+| `GetDecimalNum` | [40](40-报表.md#40-报表.md) |
+| `GetFlowNode` | [40](40-报表.md#40-报表.md) |
+| `GetLimitMonitorCaseList` | [27](27-期限监控列表.md#27-期限监控列表.md) · [09](09-期限监控.md#2-getlimitmonitorcaselist) |
+| `GetPointInfo` | [40](40-报表.md#40-报表.md) |
+| `GetPointTags` | [27](27-期限监控列表.md#27-期限监控列表.md) |
+| `LimitMonitorGetCtrlproc` | [27](27-期限监控列表.md#27-期限监控列表.md) · [09](09-期限监控.md#1-打开列表) · [50](50-专利查询与导出.md#reportashx-limitmonitorgetctrlproc) |
 | `LimitMonitorGetCtrlprocNew` | [09](09-期限监控.md#4-进入邮件页)。第二段样本 CtrlProc 共 432 条 |
-| `LimitMonitorGetFeeType` | [骨架](27-期限监控列表.md#reportashx-limitmonitorgetfeetype) · [09](09-期限监控.md#1-打开列表) |
-| `LimitMonitorGetIdsCtrlproc` | [骨架](27-期限监控列表.md#reportashx-limitmonitorgetidsctrlproc) |
-| `LimitMonitorInit` | [骨架](27-期限监控列表.md#reportashx-limitmonitorinit) · [09](09-期限监控.md#1-打开列表) |
-| `PointSearch` | [骨架](40-报表.md#reportashx-pointsearch) |
-| `ProjectFeeSearch` | [骨架](40-报表.md#reportashx-projectfeesearch) |
-| `ReportBaseData` | [骨架](40-报表.md#reportashx-reportbasedata) |
+| `LimitMonitorGetFeeType` | [27](27-期限监控列表.md#27-期限监控列表.md) · [09](09-期限监控.md#1-打开列表) |
+| `LimitMonitorGetIdsCtrlproc` | [27](27-期限监控列表.md#27-期限监控列表.md) |
+| `LimitMonitorInit` | [27](27-期限监控列表.md#27-期限监控列表.md) · [09](09-期限监控.md#1-打开列表) |
+| `PointSearch` | [40](40-报表.md#40-报表.md) |
+| `ProjectFeeSearch` | [40](40-报表.md#40-报表.md) |
+| `ReportBaseData` | [40](40-报表.md#40-报表.md) |
 | `ExcelFeeListByChecked` | [45](45-清单导出与模板.md#reportashx-excelfeelistbychecked)。按勾选 `fee_ids` 服务端生成费用 Excel |
 | `ExcelFeeListByCond` | [45](45-清单导出与模板.md#reportashx-excelfeelistbycond)。按当前查询条件服务端生成全量费用 Excel |
 | `ExcelFeeListCountByCond` | [45](45-清单导出与模板.md#reportashx-excelfeelistcountbycond)。按案件汇总官费/代理费/第三方费导出 Excel |
@@ -631,22 +632,22 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `DownLoad` | [06](06-文件操作.md#下载)。2026-10-26 抓包已核对：`file_guid` 非空即成功，包内条目名等于 `file_name` |
 | `DownLoadFiles` | [06](06-文件操作.md#下载)。没有重新执行 |
 | `DownLoadZip` | [06](06-文件操作.md#下载)。没有重新执行 |
-| `GetBaseData` | [骨架](31-基础信息补充.md#baseinfoashx-getbasedata) |
-| `GetBaseInfo` | [骨架](31-基础信息补充.md#baseinfoashx-getbaseinfo) |
+| `GetBaseData` | [31](31-基础信息补充.md#31-基础信息补充.md) |
+| `GetBaseInfo` | [31](31-基础信息补充.md#31-基础信息补充.md) |
 | `GetCaseInfo` | [13](13-案件查询.md#3-点行时的-getcaseinfo)。只返回三个字段，不是案件详情 |
-| `GetCustomField` | [骨架](22-基础信息.md#baseinfoashx-getcustomfield) |
-| `GetDeptBranch` | [骨架](22-基础信息.md#baseinfoashx-getdeptbranch) · [02](02-公共数据.md#getdeptbranch) |
+| `GetCustomField` | [22](22-基础信息.md#22-基础信息.md) |
+| `GetDeptBranch` | [22](22-基础信息.md#22-基础信息.md) · [02](02-公共数据.md#getdeptbranch) |
 | `GetDownloadList` | [50](50-专利查询与导出.md#baseinfoashx-getdownloadlist)。由专利导出专用队列入口读取 |
-| `GetFileTempNameList` | [骨架](22-基础信息.md#baseinfoashx-getfiletempnamelist) · [06](06-文件操作.md#getfiletempnamelist) |
-| `GetFileTempZipNameList` | [骨架](22-基础信息.md#baseinfoashx-getfiletempzipnamelist) · [06](06-文件操作.md#getfiletempnamelist) |
-| `GetHideApplyType` | [骨架](22-基础信息.md#baseinfoashx-gethideapplytype) |
-| `GetMenuPermit` | [骨架](43-首页与待办.md#baseinfoashx-getmenupermit) |
-| `GetProjectMenu` | [骨架](31-基础信息补充.md#baseinfoashx-getprojectmenu) |
-| `GetProjectTypeDic` | [骨架](22-基础信息.md#baseinfoashx-getprojecttypedic) |
-| `GetPublishConfig` | [骨架](22-基础信息.md#baseinfoashx-getpublishconfig) · [47](47-来文管理.md#1-初始化字典热加载与角标计数)。参数是成对的 type 和 key |
-| `GetSet` | [骨架](43-首页与待办.md#baseinfoashx-getset) |
-| `GetStageByProjectTypeID` | [骨架](22-基础信息.md#baseinfoashx-getstagebyprojecttypeid) |
-| `GetUserDetail` | [骨架](31-基础信息补充.md#baseinfoashx-getuserdetail) |
+| `GetFileTempNameList` | [22](22-基础信息.md#22-基础信息.md) · [06](06-文件操作.md#getfiletempnamelist) |
+| `GetFileTempZipNameList` | [22](22-基础信息.md#22-基础信息.md) · [06](06-文件操作.md#getfiletempnamelist) |
+| `GetHideApplyType` | [22](22-基础信息.md#22-基础信息.md) |
+| `GetMenuPermit` | [43](43-首页与待办.md#43-首页与待办.md) |
+| `GetProjectMenu` | [31](31-基础信息补充.md#31-基础信息补充.md) |
+| `GetProjectTypeDic` | [22](22-基础信息.md#22-基础信息.md) |
+| `GetPublishConfig` | [22](22-基础信息.md#22-基础信息.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数)。参数是成对的 type 和 key |
+| `GetSet` | [43](43-首页与待办.md#43-首页与待办.md) |
+| `GetStageByProjectTypeID` | [22](22-基础信息.md#22-基础信息.md) |
+| `GetUserDetail` | [31](31-基础信息补充.md#31-基础信息补充.md) |
 | `SaveFileTepmName` | [06](06-文件操作.md#savefiletepmname)。Call 名里的 Tepm 是页面原文，2026-11-01 抓包已核对 |
 | `GetProducts` | [46](46-会话与辅助接口.md#baseinfoashx-getproducts)。费用高级查询产品类别树 |
 
@@ -660,17 +661,17 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 |---|---|
 | `ChangeNolaiuto` | [47](47-来文管理.md#noticeashx-changenolaiuto)。切换无需导入状态（`value=1/0`） |
 | `CheckImportNotice` | [47](47-来文管理.md#noticeashx-checkimportnotice)。导入前检查重复通知书或费减异常 |
-| `GetAgency` | [骨架](25-官文.md#noticeashx-getagency) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
-| `GetApplyType` | [骨架](25-官文.md#noticeashx-getapplytype) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
+| `GetAgency` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
+| `GetApplyType` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
 | `GetCasechargedept` | [47](47-来文管理.md#noticeashx-getcasechargedept)。来文详情选定案件后联动读取承办部门（`DeptInfo.dept_name`） |
-| `GetDirectionType` | [骨架](25-官文.md#noticeashx-getdirectiontype) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
-| `GethandExcelList` | [骨架](25-官文.md#noticeashx-gethandexcellist) · [47](47-来文管理.md#21-页签与接口路由总表) |
+| `GetDirectionType` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
+| `GethandExcelList` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#21-页签与接口路由总表) |
 | `GetHandHisList` | [47](47-来文管理.md#21-页签与接口路由总表)。异常处理记录页签检索 |
-| `GetHandNoticeList` | [骨架](25-官文.md#noticeashx-gethandnoticelist) · [47](47-来文管理.md#21-页签与接口路由总表) |
+| `GetHandNoticeList` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#21-页签与接口路由总表) |
 | `GetImportNoticeList` | [47](47-来文管理.md#noticeashx-getimportnoticelist)。导入来文「已完成 `status=1`」页签检索 |
-| `GetMailNoticeList` | [骨架](37-登录邮箱与官文通知.md#noticeashx-getmailnoticelist) |
+| `GetMailNoticeList` | [37](37-登录邮箱与官文通知.md#37-登录邮箱与官文通知.md) |
 | `GetNolaiuto` | [47](47-来文管理.md#21-页签与接口路由总表)。无需导入来文页签检索 |
-| `GetNolaiutoCount` | [骨架](25-官文.md#noticeashx-getnolaiutocount) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
+| `GetNolaiutoCount` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
 | `GetNoticeCaseType` | [47](47-来文管理.md#noticeashx-getnoticecasetype)。来文详情选定案件后联动读取案件类型（`CaseTypeInfo.case_type_id`） |
 | `GetNoticeDetail` | [47](47-来文管理.md#noticeashx-getnoticedetail)。读取来文详情 `NoticeInfo` |
 | `GetNoticeduibi` | [47](47-来文管理.md#noticeashx-getnoticeduibi)。来文详情「对比文件」子表（`TableRows[]`） |
@@ -687,7 +688,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `ReMatchNotice` | [47](47-来文管理.md#noticeashx-rematchnotice)。重新匹配案件 |
 | `ReportNoticeExcel` | [47](47-来文管理.md#5-四大服务端-excel-导出接口ihgadvexport-协议)。导出导入来文清单 |
 | `SaveNoticeDetail` | [47](47-来文管理.md#noticeashx-savenoticedetail)。保存手工修正后的来文详情 |
-| `SearchNotice` | [骨架](25-官文.md#noticeashx-searchnotice) · [47](47-来文管理.md#noticeashx-searchnotice) |
+| `SearchNotice` | [25](25-官文.md#25-官文.md) · [47](47-来文管理.md#noticeashx-searchnotice) |
 | `UpdateCaseName` | [47](47-来文管理.md#noticeashx-updatecasename)。批量更新来文案件名称 |
 | `UpdateHandExcel` | [47](47-来文管理.md#noticeashx-updatehandexcel)。更新电子申请清单为已处理 |
 | `UpdateProcessstatus` | [47](47-来文管理.md#noticeashx-updateprocessstatus)。更新来文处理状态为已完成 |
@@ -703,11 +704,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 |---|---|
 | `ChangeLanguage` | [55](55-历史页面接口.md#archived-loginashx)。历史页面脚本 |
 | `DeletSignatureset` | [10](10-邮件签名.md#保存和删除)。Call 的拼写是 Delet。未调用 |
-| `GetAgentSignature` | [骨架](37-登录邮箱与官文通知.md#loginashx-getagentsignature) |
-| `GetBankList` | [骨架](37-登录邮箱与官文通知.md#loginashx-getbanklist) |
-| `GetCompanyInfo` | [骨架](41-发文页读取.md#loginashx-getcompanyinfo) |
+| `GetAgentSignature` | [37](37-登录邮箱与官文通知.md#37-登录邮箱与官文通知.md) |
+| `GetBankList` | [37](37-登录邮箱与官文通知.md#37-登录邮箱与官文通知.md) |
+| `GetCompanyInfo` | [41](41-发文页读取.md#41-发文页读取.md) |
 | `Getmailset` | [10](10-邮件签名.md#getmailset)。第二段抓包有 2 次。页面仍只读 mailsetinfo[0].Signature |
-| `GetMailSettingList` | [骨架](37-登录邮箱与官文通知.md#loginashx-getmailsettinglist) |
+| `GetMailSettingList` | [37](37-登录邮箱与官文通知.md#37-登录邮箱与官文通知.md) |
 | `GetMailSignatureSettingList` | [10](10-邮件签名.md#getmailsignaturesettinglist)。第二段抓包 TableRows 为 null，TableRowsCount 为字符串 0 |
 | `GetSignatureset` | [10](10-邮件签名.md#getsignatureset)。响应正文未保存 |
 | `SaveSignatureset` | [10](10-邮件签名.md#保存和删除)。未调用 |
@@ -721,12 +722,12 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `Geteflowcheck` | [骨架](26-核稿.md#eflowashx-geteflowcheck) |
-| `GeteflowInList` | [骨架](26-核稿.md#eflowashx-geteflowinlist) |
-| `Geteflowwrite` | [骨架](26-核稿.md#eflowashx-geteflowwrite) |
-| `GetTsEflowcheck` | [骨架](26-核稿.md#eflowashx-gettseflowcheck) |
-| `GetTsEflowFinishList` | [骨架](26-核稿.md#eflowashx-gettseflowfinishlist) |
-| `GetTsEflowwrite` | [骨架](26-核稿.md#eflowashx-gettseflowwrite) |
+| `Geteflowcheck` | [26](26-核稿.md#26-核稿.md) |
+| `GeteflowInList` | [26](26-核稿.md#26-核稿.md) |
+| `Geteflowwrite` | [26](26-核稿.md#26-核稿.md) |
+| `GetTsEflowcheck` | [26](26-核稿.md#26-核稿.md) |
+| `GetTsEflowFinishList` | [26](26-核稿.md#26-核稿.md) |
+| `GetTsEflowwrite` | [26](26-核稿.md#26-核稿.md) |
 
 <a id="filingactionashx"></a>
 
@@ -741,29 +742,29 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `CheckSplitPDF` | [48](48-费用减缓递交.md#filingactionashx-checksplitpdf)。检查 PDF 拆分 |
 | `ConvertSubmit` | [48](48-费用减缓递交.md#filingactionashx-convertsubmit)。发起 XML 转档 |
 | `FilingSubmit` | [48](48-费用减缓递交.md#filingactionashx-filingsubmit)。提交流程人员初核 |
-| `GetApplicantFeeReduce` | [骨架](41-发文页读取.md#filingactionashx-getapplicantfeereduce) |
-| `GetAttachFiles` | [骨架](41-发文页读取.md#filingactionashx-getattachfiles) |
-| `GetAttached` | [骨架](41-发文页读取.md#filingactionashx-getattached) |
-| `GetCaseByFiling` | [骨架](41-发文页读取.md#filingactionashx-getcasebyfiling) |
-| `GetCaseConMail` | [骨架](41-发文页读取.md#filingactionashx-getcaseconmail)。数据在 `TableRowsS`，`TableRows` 为 null |
-| `GetCaseExpandInfo` | [骨架](41-发文页读取.md#filingactionashx-getcaseexpandinfo) |
-| `GetConvertStatus` | [骨架](41-发文页读取.md#filingactionashx-getconvertstatus) · [48](48-费用减缓递交.md#filingactionashx-getconvertstatus) |
-| `GetConvertedFile` | [骨架](41-发文页读取.md#filingactionashx-getconvertedfile) · [48](48-费用减缓递交.md#filingactionashx-getconvertedfile) |
-| `GetFilingFlowNode` | [骨架](23-递交.md#filingactionashx-getfilingflownode) |
-| `GetFilingInfo` | [骨架](41-发文页读取.md#filingactionashx-getfilinginfo)。顶层键随 `Code` 变 |
-| `GetFilingInfoBase` | [骨架](41-发文页读取.md#filingactionashx-getfilinginfobase) |
-| `GetFilingTypeInfo` | [骨架](41-发文页读取.md#filingactionashx-getfilingtypeinfo)。业务键名随 `type_code` 变 |
-| `GetFinished` | [骨架](23-递交.md#filingactionashx-getfinished) |
-| `GetGeneralEntrustFileList` | [骨架](41-发文页读取.md#filingactionashx-getgeneralentrustfilelist) |
-| `GetHasPriority` | [骨架](41-发文页读取.md#filingactionashx-gethaspriority) |
-| `GetProcess` | [骨架](23-递交.md#filingactionashx-getprocess) |
-| `GetProcessDraft` | [骨架](23-递交.md#filingactionashx-getprocessdraft) |
-| `GetProcessing` | [骨架](23-递交.md#filingactionashx-getprocessing) |
-| `GetRecFileList` | [骨架](41-发文页读取.md#filingactionashx-getrecfilelist) |
-| `GetRespInfoCaseList` | [骨架](23-递交.md#filingactionashx-getrespinfocaselist) |
-| `GetRespInfoList` | [骨架](41-发文页读取.md#filingactionashx-getrespinfolist) |
-| `GetSelecteFile` | [骨架](41-发文页读取.md#filingactionashx-getselectefile) |
-| `InitFilingContact` | [骨架](41-发文页读取.md#filingactionashx-initfilingcontact) |
+| `GetApplicantFeeReduce` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetAttachFiles` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetAttached` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetCaseByFiling` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetCaseConMail` | [41](41-发文页读取.md#41-发文页读取.md)。数据在 `TableRowsS`，`TableRows` 为 null |
+| `GetCaseExpandInfo` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetConvertStatus` | [41](41-发文页读取.md#41-发文页读取.md) · [48](48-费用减缓递交.md#filingactionashx-getconvertstatus) |
+| `GetConvertedFile` | [41](41-发文页读取.md#41-发文页读取.md) · [48](48-费用减缓递交.md#filingactionashx-getconvertedfile) |
+| `GetFilingFlowNode` | [23](23-递交.md#23-递交.md) |
+| `GetFilingInfo` | [41](41-发文页读取.md#41-发文页读取.md)。顶层键随 `Code` 变 |
+| `GetFilingInfoBase` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetFilingTypeInfo` | [41](41-发文页读取.md#41-发文页读取.md)。业务键名随 `type_code` 变 |
+| `GetFinished` | [23](23-递交.md#23-递交.md) |
+| `GetGeneralEntrustFileList` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetHasPriority` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetProcess` | [23](23-递交.md#23-递交.md) |
+| `GetProcessDraft` | [23](23-递交.md#23-递交.md) |
+| `GetProcessing` | [23](23-递交.md#23-递交.md) |
+| `GetRecFileList` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetRespInfoCaseList` | [23](23-递交.md#23-递交.md) |
+| `GetRespInfoList` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetSelecteFile` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `InitFilingContact` | [41](41-发文页读取.md#41-发文页读取.md) |
 | `SaveFeeReduceRspInfo` | [48](48-费用减缓递交.md#filingactionashx-savefeereducerspinfo)。保存费减请求表单 |
 | `SaveFilingType` | [48](48-费用减缓递交.md#filingactionashx-savefilingtype)。保存递交文件类型 |
 
@@ -775,11 +776,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `GetBatchList` | [骨架](32-批处理.md#batchashx-getbatchlist) |
-| `GetContractAgencyFeeList` | [骨架](32-批处理.md#batchashx-getcontractagencyfeelist) |
-| `GetInitBatchControl` | [骨架](32-批处理.md#batchashx-getinitbatchcontrol) |
-| `GetUploadAllFile` | [骨架](32-批处理.md#batchashx-getuploadallfile) |
-| `GetUploadAllFileLog` | [骨架](32-批处理.md#batchashx-getuploadallfilelog) |
+| `GetBatchList` | [32](32-批处理.md#32-批处理.md) |
+| `GetContractAgencyFeeList` | [32](32-批处理.md#32-批处理.md) |
+| `GetInitBatchControl` | [32](32-批处理.md#32-批处理.md) |
+| `GetUploadAllFile` | [32](32-批处理.md#32-批处理.md) |
+| `GetUploadAllFileLog` | [32](32-批处理.md#32-批处理.md) |
 
 <a id="crmactionashx"></a>
 
@@ -789,12 +790,12 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `GetContractEditFeeAuth` | [骨架](29-合同CRM.md#crmactionashx-getcontracteditfeeauth) |
-| `GetContractInfo` | [骨架](29-合同CRM.md#crmactionashx-getcontractinfo) |
-| `GetContractVoidEditAuth` | [骨架](29-合同CRM.md#crmactionashx-getcontractvoideditauth) |
-| `GetHeadUserId` | [骨架](42-案件页读取.md#crmactionashx-getheaduserid) |
-| `GetPerFlag` | [骨架](29-合同CRM.md#crmactionashx-getperflag) |
-| `LoadFileType` | [骨架](29-合同CRM.md#crmactionashx-loadfiletype) |
+| `GetContractEditFeeAuth` | [29](29-合同CRM.md#29-合同CRM.md) |
+| `GetContractInfo` | [29](29-合同CRM.md#29-合同CRM.md) |
+| `GetContractVoidEditAuth` | [29](29-合同CRM.md#29-合同CRM.md) |
+| `GetHeadUserId` | [42](42-案件页读取.md#42-案件页读取.md) |
+| `GetPerFlag` | [29](29-合同CRM.md#29-合同CRM.md) |
+| `LoadFileType` | [29](29-合同CRM.md#29-合同CRM.md) |
 
 <a id="wadebuttactionashx"></a>
 
@@ -805,11 +806,11 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | Call | 文档 |
 |---|---|
 | `LoadCustomerConfig` | [55](55-历史页面接口.md#archived-wadebuttactionashx)。历史页面脚本 |
-| `GetCustomerConfigList` | [骨架](30-外联配置.md#wadebuttactionashx-getcustomerconfiglist) |
-| `GetTreeUser` | [骨架](30-外联配置.md#wadebuttactionashx-gettreeuser) |
-| `LoadAPIURL` | [骨架](30-外联配置.md#wadebuttactionashx-loadapiurl) |
-| `LoadCustomerConfigNOVPN` | [骨架](30-外联配置.md#wadebuttactionashx-loadcustomerconfignovpn) |
-| `LoadCustomerConfigVPN` | [骨架](30-外联配置.md#wadebuttactionashx-loadcustomerconfigvpn) |
+| `GetCustomerConfigList` | [30](30-外联配置.md#30-外联配置.md) |
+| `GetTreeUser` | [30](30-外联配置.md#30-外联配置.md) |
+| `LoadAPIURL` | [30](30-外联配置.md#30-外联配置.md) |
+| `LoadCustomerConfigNOVPN` | [30](30-外联配置.md#30-外联配置.md) |
+| `LoadCustomerConfigVPN` | [30](30-外联配置.md#30-外联配置.md) |
 
 <a id="udactionashx"></a>
 
@@ -819,10 +820,10 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `GetFinish` | [骨架](24-数据更新.md#udactionashx-getfinish) |
-| `GetProcessing` | [骨架](24-数据更新.md#udactionashx-getprocessing) |
-| `GetProcessList` | [骨架](24-数据更新.md#udactionashx-getprocesslist) |
-| `GetUTypeConfig` | [骨架](24-数据更新.md#udactionashx-getutypeconfig) |
+| `GetFinish` | [24](24-数据更新.md#24-数据更新.md) |
+| `GetProcessing` | [24](24-数据更新.md#24-数据更新.md) |
+| `GetProcessList` | [24](24-数据更新.md#24-数据更新.md) |
+| `GetUTypeConfig` | [24](24-数据更新.md#24-数据更新.md) |
 
 <a id="filingapiactionashx"></a>
 
@@ -837,21 +838,21 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `DownloadAndAnalyseCert` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。触发下载并解析专利电子证书 |
 | `ExportExcelTwoTzsList` | [47](47-来文管理.md#5-四大服务端-excel-导出接口ihgadvexport-协议)。导出「来文二次下载」核对清单 · [49](49-PCT官文下载与导入.md#filingapiactionashx-exportexceltwotzslist) |
 | `ExportExcelTzsList` | [47](47-来文管理.md#5-四大服务端-excel-导出接口ihgadvexport-协议)。导出「来文下载」清单 |
-| `GetAccountList` | [骨架](23-递交.md#filingapiactionashx-getaccountlist) |
+| `GetAccountList` | [23](23-递交.md#23-递交.md) |
 | `GetAnalyseCertStatus` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。轮询电子证书下载解析状态 |
 | `GetCertList` | [47](47-来文管理.md#23-其余页签检索参数与静态枚举)。查询专利电子证书下载列表 |
 | `GetCertListExport` | [47](47-来文管理.md#5-四大服务端-excel-导出接口ihgadvexport-协议)。导出「专利电子证书下载」清单 |
 | `GetCertListStatus` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。轮询获取专利电子证书列表状态 |
-| `GetCheckInfo` | [骨架](41-发文页读取.md#filingapiactionashx-getcheckinfo) |
-| `GetCPCBusineeType` | [骨架](41-发文页读取.md#filingapiactionashx-getcpcbusineetype) · [48](48-费用减缓递交.md#filingapiactionashx-getcpcbusineetype) |
+| `GetCheckInfo` | [41](41-发文页读取.md#41-发文页读取.md) |
+| `GetCPCBusineeType` | [41](41-发文页读取.md#41-发文页读取.md) · [48](48-费用减缓递交.md#filingapiactionashx-getcpcbusineetype) |
 | `GetCpcCertList` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。触发从 CPC 拉取电子证书列表 |
-| `GetCpcNoticeAccount` | [骨架](23-递交.md#filingapiactionashx-getcpcnoticeaccount) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
+| `GetCpcNoticeAccount` | [23](23-递交.md#23-递交.md) · [47](47-来文管理.md#1-初始化字典热加载与角标计数) |
 | `GetCPCTzsDate` | [47](47-来文管理.md#1-初始化字典热加载与角标计数)。读取来文下载默认起始时间 |
 | `GetCpcTzsUser` | [47](47-来文管理.md#41-cpc-账号登录态校验)。批量检查 CPC 账号在线时长与扫码过期状态 |
 | `GetFileListByAppNo` | [47](47-来文管理.md#43-案件已有官文列表)。按申请号读取该案已入库官文列表（对应原站 `NoHandFileList.aspx`） |
 | `GetReaplyTzsStatus` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。二次下载后按 `fids` 回查单行状态（原站拼写 `Reaply`） |
 | `GetReplayTzsList` | [47](47-来文管理.md#23-其余页签检索参数与静态枚举)。查询来文二次下载云端列表 |
-| `GetSubmitList` | [骨架](23-递交.md#filingapiactionashx-getsubmitlist) |
+| `GetSubmitList` | [23](23-递交.md#23-递交.md) |
 | `GetTzsList` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。触发从 CPC 拉取通知书列表 |
 | `GetTzsListStatus` | [47](47-来文管理.md#42-异步列表拉取解析下载与删除)。轮询 CPC 通知书列表拉取状态 |
 | `GetUnProcessTzsList` | [47](47-来文管理.md#23-其余页签检索参数与静态枚举)。查询来文下载列表 |
@@ -868,9 +869,9 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `GetAllProvinceCityCode` | [骨架](23-递交.md#filingtradeactionashx-getallprovincecitycode) |
-| `GetFinished` | [骨架](23-递交.md#filingtradeactionashx-getfinished) |
-| `GetProcessDraft` | [骨架](23-递交.md#filingtradeactionashx-getprocessdraft) |
+| `GetAllProvinceCityCode` | [23](23-递交.md#23-递交.md) |
+| `GetFinished` | [23](23-递交.md#23-递交.md) |
+| `GetProcessDraft` | [23](23-递交.md#23-递交.md) |
 
 <a id="mailactionashx"></a>
 
@@ -881,9 +882,9 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | Call | 文档 |
 |---|---|
 | `IsAttachmentExists` | [55](55-历史页面接口.md#archived-mailactionashx)。历史页面脚本 |
-| `gettype` | [骨架](39-外部邮件.md#mailactionashx-gettype) |
-| `GetUserMailList` | [骨架](39-外部邮件.md#mailactionashx-getusermaillist) |
-| `ReceiveIMAP` | [骨架](39-外部邮件.md#mailactionashx-receiveimap) |
+| `gettype` | [39](39-外部邮件.md#39-外部邮件.md) |
+| `GetUserMailList` | [39](39-外部邮件.md#39-外部邮件.md) |
+| `ReceiveIMAP` | [39](39-外部邮件.md#39-外部邮件.md) |
 
 <a id="agencyepeflowaspx"></a>
 
@@ -893,8 +894,8 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `Geteflowcheck` | [骨架](26-核稿.md#agencyepeflowaspx-geteflowcheck)。打到页面自身，响应是 HTML。与 Eflow.ashx 的同名 Call 不是一个接口 |
-| `（无 Call）` | [骨架](26-核稿.md#agencyepeflowaspx-未带-call)。打到页面自身，响应是 HTML |
+| `Geteflowcheck` | [26](26-核稿.md#26-核稿.md)。打到页面自身，响应是 HTML。与 Eflow.ashx 的同名 Call 不是一个接口 |
+| `（无 Call）` | [26](26-核稿.md#26-核稿.md)。打到页面自身，响应是 HTML |
 
 <a id="ajaxserversundefined"></a>
 
@@ -904,7 +905,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `Genetic_Registered` | [骨架](41-发文页读取.md#undefined-genetic_registered)。前端把入口拼成 `/AjaxServers/undefined`，HTTP 404 |
+| `Genetic_Registered` | [41](41-发文页读取.md#41-发文页读取.md)。前端把入口拼成 `/AjaxServers/undefined`，HTTP 404 |
 
 <a id="batcheflowlist"></a>
 
@@ -914,7 +915,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `undefined/api/DataPush/BatchEflowList` | [骨架](26-核稿.md#batcheflowlist-undefinedapidatapushbatcheflowlist)。前端把路径拼错，HTTP 404 |
+| `undefined/api/DataPush/BatchEflowList` | [26](26-核稿.md#26-核稿.md)。前端把路径拼错，HTTP 404 |
 
 <a id="cfinvoiceashx"></a>
 
@@ -927,7 +928,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `AddUpdateFeeinfo` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
 | `ChangeFeeinfo` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
 | `UpadteAppFeeStatus` | [55](55-历史页面接口.md#archived-cfinvoiceashx)。历史页面脚本 |
-| `GetBiologyList` | [骨架](28-账单与发票.md#cfinvoiceashx-getbiologylist) |
+| `GetBiologyList` | [28](28-账单与发票.md#28-账单与发票.md) |
 
 <a id="controllerashx"></a>
 
@@ -937,7 +938,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `config` | [骨架](37-登录邮箱与官文通知.md#controllerashx-config)。GET /ueditor/controller.ashx?action=config，编辑器配置，不是业务发文接口 |
+| `config` | [37](37-登录邮箱与官文通知.md#37-登录邮箱与官文通知.md)。GET /ueditor/controller.ashx?action=config，编辑器配置，不是业务发文接口 |
 
 <a id="customerashx-lower"></a>
 
@@ -947,7 +948,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `GetBrachDept` | [骨架](19-客户-资料与合同.md#customerashx-getbrachdept)。路径是小写 customer.ashx，响应键 BrachDeptinfo |
+| `GetBrachDept` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md)。路径是小写 customer.ashx，响应键 BrachDeptinfo |
 
 <a id="filehandlernewashx"></a>
 
@@ -967,7 +968,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 | Call | 文档 |
 |---|---|
-| `IsUSFilingAvaliable` | [骨架](23-递交.md#filingusactionashx-isusfilingavaliable) |
+| `IsUSFilingAvaliable` | [23](23-递交.md#23-递交.md) |
 
 <a id="ruleashx"></a>
 
@@ -988,7 +989,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | Call | 文档 |
 |---|---|
 | `GetFilePointInfo` | [55](55-历史页面接口.md#archived-tnoticeashx)。历史页面脚本 |
-| `SearchUnImportNotices` | [骨架](25-官文.md#tnoticeashx-searchunimportnotices) |
+| `SearchUnImportNotices` | [25](25-官文.md#25-官文.md) |
 
 <a id="uploadfileaspx"></a>
 
