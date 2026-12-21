@@ -31,6 +31,7 @@ assert.deepEqual(
     '引用法条自动备注.md',
     '招商官文转文.md',
     'TCL官文上传IPMS.md',
+    '云南电网立案.md',
   ].sort(),
 )
 const context = await launchExtensionContext(dist, { viewport: { width: 1440, height: 1000 } })
