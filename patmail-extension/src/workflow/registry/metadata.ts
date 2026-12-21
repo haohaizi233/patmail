@@ -30,6 +30,7 @@ export const WORKFLOW_CUSTOMERS = {
   geely: WORKFLOW_CUSTOMER_REGISTRY.geely.name,
   goertek: WORKFLOW_CUSTOMER_REGISTRY.goertek.name,
   midea: WORKFLOW_CUSTOMER_REGISTRY.midea.name,
+  yunnanGrid: WORKFLOW_CUSTOMER_REGISTRY.yunnanGrid.name,
 } as const
 
 export type MetadataPreset = Pick<WorkflowMetadata, 'categoryId' | 'operationType'>
@@ -205,6 +206,19 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['360 OA 新申请委托', '技术交底书'],
     outputs: ['建案核对清单', '提案建案回执'],
     recommendation: { priority: 86, defaultPinForCustomerIds: ['qihu360'], lifecycle: 'active' },
+  },
+  yunnanGridProposal: {
+    categoryId: 'proposal-management',
+    operationType: 'hybrid',
+    customerIds: ['yunnanGrid'],
+    platforms: ['EASY'],
+    aliases: ['云南电网', '云南电网立案', '云南电网新申请'],
+    tags: ['微信委案', '查新检索报告'],
+    patentTypes: ['发明', '实用新型', '外观设计'],
+    roleIds: ['customer-specialist', 'domestic-process'],
+    inputs: ['微信委案文案', '技术交底书 (.docx/.doc/.pdf/.zip)'],
+    outputs: ['查新检索报告 (.docx)', '建案核对清单', '提案建案回执'],
+    recommendation: { priority: 87, defaultPinForCustomerIds: ['yunnanGrid'], lifecycle: 'active' },
   },
   lawArticleRemarks: {
     categoryId: 'official-sync',

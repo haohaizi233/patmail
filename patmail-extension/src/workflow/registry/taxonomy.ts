@@ -172,6 +172,15 @@ export const WORKFLOW_CUSTOMER_REGISTRY = {
     tone: 'sakura',
     description: '面向美的 OA 复审补正反馈与涉外请款的动态模板。',
   },
+  yunnanGrid: {
+    id: 'yunnanGrid',
+    name: '云南电网',
+    easyCustomerIds: ['yunnanGrid', '云南电网', '云南电网有限责任公司'],
+    aliases: ['云南电网', '云南电网有限责任公司', '南网云南'],
+    icon: 'file-folder',
+    tone: 'peach',
+    description: '面向云南电网微信委案批量立案、交底书智能匹配与查新检索报告随案上传。',
+  },
 } as const satisfies Record<string, WorkflowCustomerDefinition>
 
 export type BuiltinCustomerId = keyof typeof WORKFLOW_CUSTOMER_REGISTRY

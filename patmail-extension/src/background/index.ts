@@ -36,6 +36,7 @@ import { createEasyFileStatusHandler } from './easy-file-status-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
+import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -156,6 +157,21 @@ const handleQihu360Automation = createQihu360AutomationHandler({
   isWriteSwitchOpen,
 })
 const handleQihu360ProposalAutomation = createQihu360ProposalAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  warmEasySession,
+  focusTab: async tabId => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (tab?.windowId != null) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handleYunnanGridProposalAutomation = createYunnanGridProposalAutomationHandler({
   extensionId: chrome.runtime.id,
   journal: dispatchRecoveryRequest,
   getConnectionContext: () => connection.context,
@@ -450,6 +466,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleMideaAutomation,
   handleQihu360Automation,
   handleQihu360ProposalAutomation,
+  handleYunnanGridProposalAutomation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),

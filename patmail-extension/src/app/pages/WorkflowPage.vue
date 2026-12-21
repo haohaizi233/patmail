@@ -35,6 +35,7 @@ import cmbTransferGuide from '../../../docs/workflows/招商官文转文.md?raw'
 import tclTransferGuide from '../../../docs/workflows/TCL官文上传IPMS.md?raw'
 import qihu360TransferGuide from '../../../docs/workflows/360转文自动化.md?raw'
 import qihu360ProposalGuide from '../../../docs/workflows/360立案.md?raw'
+import yunnanGridProposalGuide from '../../../docs/workflows/云南电网立案.md?raw'
 import lawArticleRemarksGuide from '../../../docs/workflows/引用法条自动备注.md?raw'
 import agentQuotaGuide from '../../../docs/workflows/代理人数据统计.md?raw'
 import monthlyReportGuide from '../../../docs/workflows/大客户月度报表.md?raw'
@@ -106,6 +107,7 @@ const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransfer
 const TclTransferWorkflowPage = defineAsyncComponent(() => import('./TclTransferWorkflowPage.vue').then(module => module.default))
 const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
 const Qihu360ProposalWorkflowPage = defineAsyncComponent(() => import('./Qihu360ProposalWorkflowPage.vue').then(module => module.default))
+const YunnanGridProposalWorkflowPage = defineAsyncComponent(() => import('./YunnanGridProposalWorkflowPage.vue').then(module => module.default))
 const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
 const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
 const MonthlyReportWorkflowPage = defineAsyncComponent(() => import('./MonthlyReportWorkflowPage.vue'))
@@ -132,6 +134,7 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   tclTransfer: 'use',
   qihu360Transfer: 'use',
   qihu360Proposal: 'use',
+  yunnanGridProposal: 'use',
   mideaOaFeedback: 'use',
   lawArticleRemarks: 'use',
   agentQuota: 'use',
@@ -161,6 +164,7 @@ const cmbTransferView = ref<WorkflowViewTab>('use')
 const tclTransferView = ref<WorkflowViewTab>('use')
 const qihu360TransferView = ref<WorkflowViewTab>('use')
 const qihu360ProposalView = ref<WorkflowViewTab>('use')
+const yunnanGridProposalView = ref<WorkflowViewTab>('use')
 const lawArticleRemarksView = ref<WorkflowViewTab>('use')
 const agentQuotaView = ref<WorkflowViewTab>('use')
 const monthlyReportView = ref<WorkflowViewTab>('use')
@@ -168,7 +172,7 @@ const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
-  cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Transfer: qihu360TransferView, qihu360Proposal: qihu360ProposalView, mideaOaFeedback: mideaOaFeedbackView,
+  cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Transfer: qihu360TransferView, qihu360Proposal: qihu360ProposalView, yunnanGridProposal: yunnanGridProposalView, mideaOaFeedback: mideaOaFeedbackView,
   lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView, monthlyReport: monthlyReportView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
@@ -183,6 +187,7 @@ const cmbTransferMounted = ref(false)
 const tclTransferMounted = ref(false)
 const qihu360TransferMounted = ref(false)
 const qihu360ProposalMounted = ref(false)
+const yunnanGridProposalMounted = ref(false)
 const lawArticleRemarksMounted = ref(false)
 const agentQuotaMounted = ref(false)
 const monthlyReportMounted = ref(false)
@@ -199,6 +204,7 @@ watch(screen, next => {
   if (next === 'tclTransfer') tclTransferMounted.value = true
   if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
   if (next === 'qihu360Proposal') qihu360ProposalMounted.value = true
+  if (next === 'yunnanGridProposal') yunnanGridProposalMounted.value = true
   if (next === 'lawArticleRemarks') lawArticleRemarksMounted.value = true
   if (next === 'agentQuota') agentQuotaMounted.value = true
   if (next === 'monthlyReport') monthlyReportMounted.value = true
@@ -473,6 +479,7 @@ function deskState() {
     tclTransferView: tclTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     qihu360TransferView: qihu360TransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     qihu360ProposalView: qihu360ProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
+    yunnanGridProposalView: yunnanGridProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     lawArticleRemarksView: lawArticleRemarksView.value === 'guide' ? 'guide' as const : 'use' as const,
     agentQuotaView: agentQuotaView.value === 'guide' ? 'guide' as const : 'use' as const,
     monthlyReportView: monthlyReportView.value === 'guide' ? 'guide' as const : 'use' as const,
@@ -505,7 +512,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, qihu360ProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, qihu360ProposalView, yunnanGridProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -563,6 +570,7 @@ onMounted(async () => {
       tclTransferView.value = restored.tclTransferView ?? 'use'
       qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
       qihu360ProposalView.value = restored.qihu360ProposalView ?? 'use'
+      yunnanGridProposalView.value = restored.yunnanGridProposalView ?? 'use'
       lawArticleRemarksView.value = restored.lawArticleRemarksView ?? 'use'
       agentQuotaView.value = restored.agentQuotaView ?? 'use'
       monthlyReportView.value = restored.monthlyReportView ?? 'use'
@@ -1424,6 +1432,23 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :guide="qihu360ProposalGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <Qihu360ProposalWorkflowPage embedded :is-active="screen === 'qihu360Proposal' && qihu360ProposalView === 'use'" @back="screen = 'sea'" />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="yunnanGridProposalMounted"
+    class="workflow-yunnan-grid-proposal"
+    :class="{ 'is-hidden-pane': screen !== 'yunnanGridProposal' }"
+    :inert="screen !== 'yunnanGridProposal'"
+    :aria-hidden="screen !== 'yunnanGridProposal' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="yunnanGridProposal"
+      :active="screen === 'yunnanGridProposal'"
+      v-model:view="yunnanGridProposalView" :title="registry.get('yunnanGridProposal')?.metadata.title ?? ''"
+      :description="registry.get('yunnanGridProposal')?.metadata.description"
+      :guide="yunnanGridProposalGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <YunnanGridProposalWorkflowPage embedded :is-active="screen === 'yunnanGridProposal' && yunnanGridProposalView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
   </div>
   <div

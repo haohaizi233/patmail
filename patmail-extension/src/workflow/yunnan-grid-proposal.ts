@@ -573,7 +573,7 @@ export function matchYunnanGridFilesToItems(
 ): YunnanGridProposalItem[] {
   const fileById = new Map(files.map(f => [f.id, f]))
   const usedFileIds = new Set<string>()
-  const result = items.map(item => {
+  const result: YunnanGridProposalItem[] = items.map((item): YunnanGridProposalItem => {
     if (item.matchConfidence === 'manual' && item.matchedFileId && fileById.has(item.matchedFileId)) {
       usedFileIds.add(item.matchedFileId)
       return { ...item }
@@ -582,7 +582,7 @@ export function matchYunnanGridFilesToItems(
       ...item,
       matchedFileId: '',
       matchedFileName: '',
-      matchConfidence: 'unmatched' as YunnanGridFileMatchConfidence,
+      matchConfidence: 'unmatched',
       matchScore: 0,
     }
   })

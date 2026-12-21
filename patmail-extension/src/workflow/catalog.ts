@@ -74,6 +74,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'tclTransfer',
   'qihu360Transfer',
   'qihu360Proposal',
+  'yunnanGridProposal',
   'mideaOaFeedback',
   'lawArticleRemarks',
   'agentQuota',

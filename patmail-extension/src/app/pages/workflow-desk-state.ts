@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'qihu360Proposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'qihu360Proposal' | 'yunnanGridProposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -17,6 +17,7 @@ export interface WorkflowDeskState<T> {
   tclTransferView?: 'guide' | 'use'
   qihu360TransferView?: 'guide' | 'use'
   qihu360ProposalView?: 'guide' | 'use'
+  yunnanGridProposalView?: 'guide' | 'use'
   mideaOaFeedbackView?: 'guide' | 'use'
   lawArticleRemarksView?: 'guide' | 'use'
   agentQuotaView?: 'guide' | 'use'
@@ -88,7 +89,7 @@ export function resolveWorkflowView(input: {
 export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draft: unknown) => draft is T): WorkflowDeskState<T> | null {
   if (!value || typeof value !== 'object') return null
   const state = value as Partial<WorkflowDeskState<T>>
-  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Transfer', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport']
+  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Transfer', 'qihu360Proposal', 'yunnanGridProposal', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport']
   if (!screens.includes(String(state.screen))) return null
   const draft = isValidDraft(state.draft) ? state.draft : null
   const screen = state.screen === 'flow' && !draft ? 'sea' : state.screen as WorkflowDeskState<T>['screen']
@@ -107,6 +108,8 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     ...(state.cmbTransferView === 'guide' || state.cmbTransferView === 'use' ? { cmbTransferView: state.cmbTransferView } : {}),
     ...(state.tclTransferView === 'guide' || state.tclTransferView === 'use' ? { tclTransferView: state.tclTransferView } : {}),
     ...(state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use' ? { qihu360TransferView: state.qihu360TransferView } : {}),
+    ...(state.qihu360ProposalView === 'guide' || state.qihu360ProposalView === 'use' ? { qihu360ProposalView: state.qihu360ProposalView } : {}),
+    ...(state.yunnanGridProposalView === 'guide' || state.yunnanGridProposalView === 'use' ? { yunnanGridProposalView: state.yunnanGridProposalView } : {}),
     ...(state.lawArticleRemarksView === 'guide' || state.lawArticleRemarksView === 'use' ? { lawArticleRemarksView: state.lawArticleRemarksView } : {}),
     ...(state.agentQuotaView === 'guide' || state.agentQuotaView === 'use' ? { agentQuotaView: state.agentQuotaView } : {}),
     ...(state.monthlyReportView === 'guide' || state.monthlyReportView === 'use' ? { monthlyReportView: state.monthlyReportView } : {}),

@@ -91,8 +91,8 @@ export async function extractFilesFromDataTransfer(dataTransfer: DataTransfer | 
   const fileItems = items.filter(item => item.kind === 'file')
   if (fileItems.length > 0) {
     for (const item of fileItems) {
-      const entryFn = (item as DataTransferItem & { webkitGetAsEntry?: () => MinimalFileSystemEntry | null }).webkitGetAsEntry
-      const entry = typeof entryFn === 'function' ? entryFn.call(item) : null
+      const itemWithEntry = item as DataTransferItem & { webkitGetAsEntry?: () => MinimalFileSystemEntry | null }
+      const entry = typeof itemWithEntry.webkitGetAsEntry === 'function' ? itemWithEntry.webkitGetAsEntry() : null
       if (entry && entry.isDirectory) {
         const inner = await readAllEntryFiles(entry)
         for (const f of inner) pushUnique(f)

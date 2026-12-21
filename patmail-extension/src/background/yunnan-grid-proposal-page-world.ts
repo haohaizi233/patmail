@@ -1125,7 +1125,7 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
           args: [],
         })
         return (
-          (res[0]?.result as YunnanGridListUndertakersReply | undefined) ?? {
+          res[0]?.result ?? {
             ok: false,
             error: 'EASY 页面未返回人员列表。',
           }
@@ -1593,7 +1593,7 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
         args: [applyId, title, caseTypeId],
       })
       if (host.focusTab) await host.focusTab(ctx.easyTabId).catch(() => undefined)
-      return (res[0]?.result as YunnanGridOpenEasyProposalReply | undefined) ?? { ok: true }
+      return res[0]?.result ?? { ok: true }
     }
 
     if (message.action === 'openEasyCase') {
@@ -1618,7 +1618,7 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
         args: [{ caseId, caseVolume, patentTitle, customerName }, duplicateSearchParams],
       })
       if (host.focusTab) await host.focusTab(ctx.easyTabId).catch(() => undefined)
-      return (res[0]?.result as YunnanGridOpenEasyProposalReply | undefined) ?? { ok: true }
+      return res[0]?.result ?? { ok: true }
     }
 
     return { ok: false, error: `未知操作：${String(message.action)}` }

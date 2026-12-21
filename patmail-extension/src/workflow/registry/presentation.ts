@@ -22,6 +22,7 @@ type WorkflowScreen =
   | 'tclTransfer'
   | 'qihu360Transfer'
   | 'qihu360Proposal'
+  | 'yunnanGridProposal'
   | 'mideaOaFeedback'
   | 'lawArticleRemarks'
   | 'agentQuota'
@@ -232,6 +233,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '自动建案',
     icon: 'file-folder',
     tone: 'sky',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'yunnanGridProposal',
+    kind: 'tool',
+    toolTarget: 'yunnanGridProposal',
+    cardClass: 'yunnan-grid-proposal-workflow-card',
+    title: '云南电网立案',
+    summary: '批量解析微信委案文案，智能匹配技术交底书并自动随案上传内置查新检索报告，支持一键建案与提审。',
+    meta: '微信文案解析 · 智能匹配 · 内置检索报告',
+    badge: '自动建案',
+    icon: 'file-folder',
+    tone: 'peach',
     canUse: true,
     canGuide: true,
     canCopy: false,

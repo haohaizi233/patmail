@@ -8,7 +8,7 @@ describe('Workflow Center registry', () => {
   const search = buildWorkflowSearch(registry)
   it('registers every built-in entry and groups official transfers', () => {
     const ids = registry.workflows.map(workflow => workflow.metadata.id)
-    expect(ids).toHaveLength(19)
+    expect(ids).toHaveLength(20)
     expect(registry.byCategory('official-sync').map(workflow => workflow.metadata.id)).toContain('lawArticleRemarks')
     expect(registry.byCategory('data-analytics').map(workflow => workflow.metadata.id)).toContain('agentQuota')
     expect(registry.byCategory('data-analytics').map(workflow => workflow.metadata.id)).toContain('monthlyReport')
