@@ -518,13 +518,17 @@ async function runPreflightCheck(): Promise<void> {
           item.checkStatus = 'checking'
           item.checkMessage = '查重中...'
           try {
+            const managerNoUpper = item.managerNo.trim().toUpperCase()
             const res = await bridge.request({
               type: MessageType.SearchFiles,
               payload: {
                 query: {
-                  resolvedFields: { case_volume_customer: item.managerNo.trim() },
+                  resolvedFields: {
+                    customer_name_vague: '360',
+                    case_volume_customer: item.managerNo.trim(),
+                  },
                   pageIndex: 1,
-                  pageSize: 10,
+                  pageSize: 50,
                 },
                 timeoutMs: 60_000,
                 batch: true,
@@ -538,10 +542,14 @@ async function runPreflightCheck(): Promise<void> {
               throw new Error(msg)
             }
             const total = res.payload.data.total
-            item.existingCount = total
-            if (total > 0) {
+            const rows = res.payload.data.items
+            const exactCount = rows.length > 0
+              ? rows.filter(f => (f.customerVolume || '').trim().toUpperCase() === managerNoUpper).length
+              : total
+            item.existingCount = exactCount
+            if (exactCount > 0) {
               item.checkStatus = 'exists'
-              item.checkMessage = `库中已存在 (${total})`
+              item.checkMessage = `库中已存在 (${exactCount})`
             } else {
               item.checkStatus = 'available'
               item.checkMessage = '未建案，可新建'
@@ -786,8 +794,11 @@ function exportExcel(): void {
   downloadXlsxSheets(sheets, `360立案清单_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.xlsx`)
 }
 
-function receiptBadgeText(r?: Qihu360ProposalReceipt): string {
-  if (!r) return '未立案'
+function receiptBadgeText(r?: Qihu360ProposalReceipt, item?: Qihu360OaDelegationItem): string {
+  if (!r) {
+    if (item?.checkStatus === 'exists') return '无需重复立案'
+    return '待立案'
+  }
   if (r.status === 'created') {
     if (r.flowSubmitted) return `${r.flowSubmitLabel || '已提审'}${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
     return `已建案未提审${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
@@ -1074,7 +1085,7 @@ onBeforeUnmount(() => {
               <td>
                 <div class="q360p-ops">
                   <span class="q360p-pill" :class="receiptBadgeClass(receipts[item.id])">
-                    {{ receiptBadgeText(receipts[item.id]) }}
+                    {{ receiptBadgeText(receipts[item.id], item) }}
                   </span>
                   <button
                     v-if="receipts[item.id]"
@@ -1134,7 +1145,7 @@ onBeforeUnmount(() => {
             <h4>360 立案回执详情 · {{ detailItem.managerNo }}</h4>
             <p class="q360p-sub">{{ detailItem.patentTitle }}</p>
           </div>
-          <span class="q360p-pill" :class="receiptBadgeClass(detailReceipt)">{{ receiptBadgeText(detailReceipt) }}</span>
+          <span class="q360p-pill" :class="receiptBadgeClass(detailReceipt)">{{ receiptBadgeText(detailReceipt, detailItem) }}</span>
         </div>
         <div class="q360p-modal-meta">
           <div><span>apply_id</span><strong class="mono">{{ detailReceipt.applyId || '-' }}</strong></div>

@@ -96,7 +96,7 @@ describe('workspace templates system', () => {
     expect(res.matchedWorkflowIds).toContain('cmbTransfer')
     expect(res.matchedWorkflowIds).not.toContain('qihu360Transfer')
     expect(res.excludedWorkflowIds).toEqual(['qihu360Transfer'])
-    expect(res.resolvedLayout.pinnedWorkflowIds).toEqual(['cmbTransfer'])
+    expect(res.resolvedLayout.pinnedWorkflowIds).toEqual(['cmbTransfer', 'qihu360Proposal'])
   })
 
   it('round-trips single template and template bundle JSON serialization', () => {

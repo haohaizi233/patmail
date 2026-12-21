@@ -173,7 +173,7 @@ describe('Geely batch creation UI resilience', () => {
       // persisted after each item + final
       expect(recovery.put.mock.calls.length).toBeGreaterThanOrEqual(2)
       expect(root.textContent).toContain('已熔断停止后续建案')
-      expect(root.textContent).toContain('建案成功')
+      expect(root.textContent).toContain('已建案未提审')
 
       // Created item is deselected and disabled, leaving only the failed item selectable
       const checkboxes = Array.from(root.querySelectorAll<HTMLInputElement>('tbody input[type="checkbox"]'))
@@ -252,7 +252,7 @@ describe('Geely batch creation UI resilience', () => {
       expect(findButton('打开 EASY')).toBeTruthy()
       const actions = findButton('查看回执')?.closest('.geely-receipt-actions')
       expect(actions?.contains(findButton('打开 EASY') ?? null)).toBe(true)
-      expect(actions?.querySelector('.geely-pill')?.textContent).toContain('建案成功')
+      expect(actions?.querySelector('.geely-pill')?.textContent).toContain('已建案未提审')
 
       findButton('查看回执')?.click()
       await settle()
@@ -517,7 +517,7 @@ describe('Geely batch creation UI resilience', () => {
       )
       expect(resumeGeelyProposal).toHaveBeenCalledTimes(2)
       expect(root.textContent).toContain('PA26000415CN')
-      expect(root.textContent).toContain('建案成功')
+      expect(root.textContent).toContain('已建案未提审')
     } finally {
       vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       app.unmount()

@@ -2530,7 +2530,7 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     let submittedParams: Record<string, string> | null = null
     let currentNode = 'FIRST'
     let currentStatus = 0
-    let nextNodeCode = ''
+    const nextNodeCode: string = ''
 
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
@@ -2673,8 +2673,9 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     const dupRun = await handler(
       { channel: GEELY_AUTOMATION_CHANNEL, action: 'submitProposalFlow', caseNumber: 'JL267493', applyId, options: { reviewerId: 'rev-1', reviewerName: '张志梅', urgencyId: '', remark: '' } },
       sender
-    )
-    expect(dupRun).toMatchObject({ ok: false, error: expect.stringContaining('已完成') })
+    ) as { ok?: boolean; error?: string }
+    expect(dupRun.ok).toBe(false)
+    expect(dupRun.error).toContain('已完成')
     expect(executeScript).toHaveBeenCalledTimes(1)
   })
 

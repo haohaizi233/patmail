@@ -60,6 +60,7 @@ it('separates implementation explanations from usage and includes external platf
     '季华实验室-文件导入',
     '海牙新申请',
     '请款',
+    '360立案',
     '360转文自动化',
     '大客户月度报表',
     '代理人数据统计',

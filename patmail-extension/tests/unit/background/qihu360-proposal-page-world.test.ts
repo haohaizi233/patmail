@@ -56,7 +56,7 @@ describe('qihu360-proposal-page-world', () => {
     let savedCaseParams: Record<string, string> = {}
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url.includes('UploadFile.ashx')) {
         calls.push('MUpload')
         return new Response('True')
@@ -138,16 +138,42 @@ describe('qihu360-proposal-page-world', () => {
     expect(calls).toContain('UpdatePatentInfo')
   })
 
-  it('enforces duplicate check, write switch gate, and WAL idempotency', async () => {
+  it('enforces exact duplicate check, write switch gate, and WAL idempotency', async () => {
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
       if (params.Call === 'GetSearchFiles') {
-        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRowsCount: 1, TableRows: [{}] })
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRowsCount: 2,
+          TableRows: [
+            { case_volume_customer: 'P20260411-OTHER' },
+            { case_volume_customer: 'P20260411' },
+          ],
+        })
       }
       return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
     })
     const dup = await runQihu360EasyCreateProposalPageWorld(samplePayload, null)
     expect(dup.status).toBe('already_submitted')
+
+    // Non-exact rows from other customers/prefixes must NOT trigger false duplicate hit
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetSearchFiles') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRowsCount: 1,
+          TableRows: [{ case_volume_customer: 'P20260411-OTHER' }],
+        })
+      }
+      if (params.Call === 'GetGUID') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: '' })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+    const notDup = await runQihu360EasyCreateProposalPageWorld(samplePayload, null)
+    expect(notDup.status).not.toBe('already_submitted')
+    expect(notDup.failedStep).toBe('生成提案GUID')
 
     let writeOpen = false
     const executeScript = vi.fn(async () => [{

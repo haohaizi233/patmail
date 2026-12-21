@@ -224,14 +224,14 @@ export async function runQihu360EasyCreateProposalPageWorld(
   }
 
   const findFileTypeId = (raw: unknown, targetName: string): string => {
-    const stack: unknown[] = Array.isArray(raw) ? [...raw] : [raw]
+    const stack: unknown[] = Array.isArray(raw) ? [...(raw as unknown[])] : [raw]
     while (stack.length > 0) {
       const node = asRec(stack.pop())
       const id = asText(node.id || node.file_type_id || node.value)
       const text = asText(node.text || node.name || node.file_type_name || node.label)
       if (id && text && text.includes(targetName)) return id
       const children = node.children || node.nodes || node.items
-      if (Array.isArray(children)) stack.push(...children)
+      if (Array.isArray(children)) stack.push(...(children as unknown[]))
     }
     return ''
   }
@@ -248,19 +248,24 @@ export async function runQihu360EasyCreateProposalPageWorld(
     if (!applyId) {
       const dupRes = await postForm('CaseInfo.ashx', {
         Call: 'GetSearchFiles',
+        customer_name_vague: customerKey.startsWith('360') ? '360' : customerKey,
         customer_volume: managerNo,
         case_volume_customer: managerNo,
         pageIndex: '1',
-        pageSize: '10',
+        pageSize: '50',
         log_pagename: 'FileSearch.aspx',
       }, true)
       const dupCi = asRec(dupRes.ClientInfo)
       if (dupCi.Status === false) {
         return fail('建案前客户文号查重', asText(dupCi.Message) || 'EASY 查重接口繁忙，已拦截写入。', 'failed', true)
       }
-      const dupTotal = Number(dupRes.TableRowsCount ?? dupRes.Total ?? asArr(dupRes.TableRows).length ?? 0)
-      if (dupTotal > 0) {
-        steps.push({ name: '建案前客户文号查重', ok: true, detail: `库中已存在 ${dupTotal} 条匹配记录，跳过新建。` })
+      const dupRows = asArr(dupRes.TableRows)
+      const managerNoUpper = managerNo.toUpperCase()
+      const exactMatches = dupRows.filter(
+        r => asText(r.case_volume_customer || r.customer_volume).toUpperCase() === managerNoUpper
+      )
+      if (exactMatches.length > 0) {
+        steps.push({ name: '建案前客户文号查重', ok: true, detail: `库中已存在 ${exactMatches.length} 条精确匹配记录，跳过新建。` })
         return {
           managerNo,
           status: 'already_submitted',
@@ -751,7 +756,9 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
                   detailRow = detail.detailRow
                   attachments = detail.attachments
                 } catch (err) {
-                  warnings.push(`${String(taskRow['DATAID.MANAGERNO'] || dataId)}: ${err instanceof Error ? err.message : String(err)}`)
+                  const rawLabel = taskRow['DATAID.MANAGERNO']
+                  const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : dataId
+                  warnings.push(`${label}: ${err instanceof Error ? err.message : String(err)}`)
                 }
               }
               return normalizeOaDelegation(taskRow, detailRow, attachments)

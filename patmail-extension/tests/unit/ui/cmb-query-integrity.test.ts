@@ -57,7 +57,7 @@ async function settle() {
 
 describe('招商官文检索完整性', () => {
   beforeEach(() => {
-    localStorage.clear()
+    globalThis.localStorage?.clear()
     get.mockReset().mockResolvedValue(null)
     put.mockClear()
     request.mockReset().mockImplementation(async message => message.type === MessageType.SearchFiles
