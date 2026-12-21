@@ -2269,16 +2269,113 @@ export async function runGeelyEasyProposalPageWorld(
       )
     }
 
-    const findContactId = (rows: Record<string, unknown>[], name: string, phone: string): string => {
-      const hasPhone = Boolean(phone && phone !== '/')
-      const matches = rows.filter(row => asText(row.contact_name).trim() === name)
-      const matchingPhone = hasPhone ? matches.filter(row => asText(row.mobile).trim() === phone) : []
-      const exact = matchingPhone.length > 0 ? matchingPhone : matches
-      const ids = new Set(exact.map(row => asText(row.contact_id).trim()).filter(Boolean))
-      if (ids.size > 1 || (exact.length > 0 && ids.size === 0)) {
-        throw new Error(`联系人「${name}」没有唯一可确认的 ID，请先核对 EASY。`)
+    const normEntityVal = (v: unknown): string => {
+      const s = asText(v).trim()
+      if (!s || s === '/' || s === '-' || s === '—' || s === '无' || /^n\/a$/i.test(s)) return ''
+      return s
+    }
+    const normPhone = (v: unknown): string => normEntityVal(v).replace(/[\s-]/g, '')
+    const normEmail = (v: unknown): string => normEntityVal(v).toLowerCase()
+    const normOrderNum = (v: unknown): number => {
+      const s = asText(v).trim()
+      if (!s) return Number.MAX_SAFE_INTEGER
+      const n = Number(s)
+      return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER
+    }
+
+    const resolveContactMatch = (
+      rows: Record<string, unknown>[],
+      contact: { name: string; phone: string; email: string },
+      label: 'IPR经办人' | '技术联系人'
+    ): { id: string; deduplicated: boolean; duplicateCount: number } => {
+      const name = contact.name.trim()
+      const exactRows = rows.filter(row => asText(row.contact_name).trim() === name)
+      if (exactRows.length === 0) return { id: '', deduplicated: false, duplicateCount: 0 }
+
+      const byId = new Map<string, Record<string, unknown>>()
+      for (const row of exactRows) {
+        const id = asText(row.contact_id).trim()
+        if (!id) continue
+        if (!byId.has(id)) byId.set(id, row)
       }
-      return [...ids][0] ?? ''
+      if (byId.size === 0) {
+        throw new Error(`联系人「${name}」缺少 ID，请先核对 EASY。`)
+      }
+
+      const matches = [...byId.entries()].map(([id, row]) => ({ id, row }))
+      if (matches.length === 1) return { id: matches[0].id, deduplicated: false, duplicateCount: 1 }
+
+      let pool = matches
+      const targetPhone = normPhone(contact.phone)
+      if (targetPhone) {
+        const phoneHits = pool.filter(
+          item => normPhone(item.row.mobile) === targetPhone || normPhone(item.row.tel) === targetPhone
+        )
+        if (phoneHits.length > 0) pool = phoneHits
+      }
+
+      const targetEmail = normEmail(contact.email)
+      if (pool.length > 1 && targetEmail) {
+        const emailHits = pool.filter(
+          item => normEmail(item.row.email) === targetEmail || normEmail(item.row.personal_email) === targetEmail
+        )
+        if (emailHits.length > 0) pool = emailHits
+      }
+
+      if (pool.length > 1) {
+        const typeHits = pool.filter(item => normEntityVal(item.row.contact_type) === label)
+        if (typeHits.length > 0) pool = typeHits
+      }
+
+      if (pool.length > 1) {
+        const isPopulated = (row: Record<string, unknown>): boolean =>
+          Boolean(
+            normPhone(row.mobile) ||
+              normPhone(row.tel) ||
+              normEmail(row.email) ||
+              normEmail(row.personal_email) ||
+              normEntityVal(row.contact_type)
+          )
+        const populated = pool.filter(item => isPopulated(item.row))
+        if (populated.length > 0 && populated.length < pool.length) pool = populated
+      }
+
+      if (pool.length === 1) {
+        return { id: pool[0].id, deduplicated: true, duplicateCount: matches.length }
+      }
+
+      const phones = new Set(pool.map(item => normPhone(item.row.mobile) || normPhone(item.row.tel)).filter(Boolean))
+      const emails = new Set(
+        pool.map(item => normEmail(item.row.email) || normEmail(item.row.personal_email)).filter(Boolean)
+      )
+      const types = new Set(pool.map(item => normEntityVal(item.row.contact_type)).filter(Boolean))
+
+      const isClone = phones.size <= 1 && emails.size <= 1 && types.size <= 1 && (phones.size === 1 || emails.size === 1)
+      const isSameEmailPhoneChange = emails.size === 1 && types.size <= 1
+      if (!isClone && !isSameEmailPhoneChange) {
+        throw new Error(`联系人「${name}」在 EASY 存在多条不完全一致的同名记录（${pool.length} 条），请先核对 EASY。`)
+      }
+
+      const completeness = (row: Record<string, unknown>): number => {
+        let score = 0
+        if (normEmail(row.email) || normEmail(row.personal_email)) score += 2
+        if (normPhone(row.mobile) || normPhone(row.tel)) score += 2
+        const cType = normEntityVal(row.contact_type)
+        if (cType === label) score += 1
+        else if (cType) score += 1
+        return score
+      }
+
+      const sorted = [...pool].sort((a, b) => {
+        const scoreDiff = completeness(b.row) - completeness(a.row)
+        if (scoreDiff !== 0) return scoreDiff
+        const seqDiff = normOrderNum(a.row.seq) - normOrderNum(b.row.seq)
+        if (seqDiff !== 0) return seqDiff
+        const snDiff = normOrderNum(a.row.sn) - normOrderNum(b.row.sn)
+        if (snDiff !== 0) return snDiff
+        return a.id.localeCompare(b.id)
+      })
+      return { id: sorted[0].id, deduplicated: true, duplicateCount: matches.length }
     }
 
     const bindOrCreateContact = async (
@@ -2288,6 +2385,7 @@ export async function runGeelyEasyProposalPageWorld(
       const name = contact.name.trim()
       if (!name) return '未提供'
 
+      let dedupInfo: { deduplicated: boolean; duplicateCount: number } = { deduplicated: false, duplicateCount: 0 }
       const searchContact = async (): Promise<string | undefined> => {
         const searchRes = await postReadForm('PatentAction.ashx', {
           Call: 'SearchContact',
@@ -2302,7 +2400,9 @@ export async function runGeelyEasyProposalPageWorld(
         }
         const rows = asArr(searchRes.TableRows)
         if (rows.length >= 50) throw new Error(`联系人「${name}」候选列表过长，无法确认唯一匹配。`)
-        return findContactId(rows, name, contact.phone.trim()) || undefined
+        const match = resolveContactMatch(rows, contact, label)
+        dedupInfo = { deduplicated: match.deduplicated, duplicateCount: match.duplicateCount }
+        return match.id || undefined
       }
       let contactId = await searchContact()
 
@@ -2333,7 +2433,9 @@ export async function runGeelyEasyProposalPageWorld(
         contactid: idToBind,
         applyid: applyId,
       }, `绑定${label}(${name})`, () => verifyBinding('GetCaseContact', 'contact_id', idToBind))
-      return name
+      return dedupInfo.deduplicated
+        ? `${name} (原站 ${dedupInfo.duplicateCount} 条同人记录已自动去重)`
+        : name
     }
 
     currentStep = '绑定 IPR 经办人'
@@ -2363,8 +2465,10 @@ export async function runGeelyEasyProposalPageWorld(
       if (missingInventors.length === 0) {
         steps.push({ name: '绑定发明人', ok: true, detail: `${cleanInventors.join('、')} (已绑定)` })
       } else {
-        const searchInventorExact = async (invName: string): Promise<string | undefined> => {
-          const ids = new Set<string>()
+        const searchInventorExact = async (
+          invName: string
+        ): Promise<{ id: string; deduplicated: boolean; duplicateCount: number } | undefined> => {
+          const byId = new Map<string, Record<string, unknown>>()
           for (let page = 1; page <= 5; page += 1) {
             const res = await postReadForm('PatentAction.ashx', {
               Call: 'SearchInevntor',
@@ -2381,17 +2485,52 @@ export async function runGeelyEasyProposalPageWorld(
             for (const row of rows.filter(row => asText(row.inventor_name_cn).trim() === invName)) {
               const id = asText(row.inventor_id).trim()
               if (!id) throw new Error(`发明人「${invName}」缺少 ID，请先核对 EASY。`)
-              ids.add(id)
+              if (!byId.has(id)) byId.set(id, row)
             }
-            if (ids.size > 1) throw new Error(`发明人「${invName}」有多个同名 ID，请先核对 EASY。`)
-            if (rows.length < 50) return [...ids][0]
+            if (rows.length < 50) {
+              const dedupRows = [...byId.entries()].map(([id, row]) => ({ id, row }))
+              if (dedupRows.length === 0) return undefined
+              if (dedupRows.length === 1) {
+                return { id: dedupRows[0].id, deduplicated: false, duplicateCount: 1 }
+              }
+              const idNumbers = new Set(dedupRows.map(item => normEntityVal(item.row.id_number)).filter(Boolean))
+              const codes = new Set(dedupRows.map(item => normEntityVal(item.row.code)).filter(Boolean))
+              const emails = new Set(dedupRows.map(item => normEmail(item.row.email)).filter(Boolean))
+              const mobiles = new Set(dedupRows.map(item => normPhone(item.row.mobile)).filter(Boolean))
+              const noConflict =
+                idNumbers.size <= 1 && codes.size <= 1 && emails.size <= 1 && mobiles.size <= 1
+              const hasAnchor =
+                idNumbers.size === 1 || codes.size === 1 || emails.size === 1 || mobiles.size === 1
+              if (!noConflict || !hasAnchor) {
+                throw new Error(
+                  `发明人「${invName}」在 EASY 存在多个不同身份记录（${dedupRows.length} 条），请先核对 EASY。`
+                )
+              }
+              const invCompleteness = (row: Record<string, unknown>): number => {
+                let score = 0
+                if (normEntityVal(row.id_number)) score += 8
+                if (normEntityVal(row.code)) score += 4
+                if (normEmail(row.email)) score += 2
+                if (normPhone(row.mobile)) score += 1
+                return score
+              }
+              const sorted = [...dedupRows].sort((a, b) => {
+                const scoreDiff = invCompleteness(b.row) - invCompleteness(a.row)
+                if (scoreDiff !== 0) return scoreDiff
+                const snDiff = normOrderNum(a.row.sn) - normOrderNum(b.row.sn)
+                if (snDiff !== 0) return snDiff
+                return a.id.localeCompare(b.id)
+              })
+              return { id: sorted[0].id, deduplicated: true, duplicateCount: dedupRows.length }
+            }
           }
           throw new Error(`发明人「${invName}」查询超过分页上限，无法确认唯一匹配。`)
         }
 
+        const dedupNotes: string[] = []
         for (const invName of missingInventors) {
-          const inventorId = await searchInventorExact(invName)
-          if (!inventorId) {
+          const match = await searchInventorExact(invName)
+          if (!match) {
             // EASY's own "新增发明人" dialog calls PatentAction.InsertInventor: it creates the inventor
             // under the customer AND binds it to this proposal in one server call (all keys required).
             await recoverWrite(`新建并绑定发明人(${invName})`, async () => {
@@ -2416,14 +2555,21 @@ export async function runGeelyEasyProposalPageWorld(
             })
             continue
           }
-          const idToBind = inventorId
+          if (match.deduplicated) {
+            dedupNotes.push(`${invName} ${match.duplicateCount} 条已去重`)
+          }
+          const idToBind = match.id
           await saveWithReadback('PatentAction.ashx', {
             Call: 'AddInventor',
             inventor_id: idToBind,
             apply_id: applyId,
           }, `绑定发明人(${invName})`, () => verifyBinding('GetCaseInventor', 'inventor_id', idToBind))
         }
-        steps.push({ name: '绑定发明人', ok: true, detail: cleanInventors.join('、') })
+        const invDetail =
+          dedupNotes.length > 0
+            ? `${cleanInventors.join('、')} (原站重复记录：${dedupNotes.join('；')})`
+            : cleanInventors.join('、')
+        steps.push({ name: '绑定发明人', ok: true, detail: invDetail })
       }
     }
 
@@ -2445,20 +2591,62 @@ export async function runGeelyEasyProposalPageWorld(
         })
         assertReadable(appRes, '查询申请人')
         const appRows = asArr(appRes.TableRows)
-        const applicants = new Set(appRows
-          .filter(row => asText(row.applicant_name_cn).trim() === appName)
-          .map(row => asText(row.applicant_id).trim()).filter(Boolean))
-        const applicantId = applicants.size === 1 ? [...applicants][0] : ''
-        if (!applicantId) {
+        const appById = new Map<string, Record<string, unknown>>()
+        for (const row of appRows.filter(row => asText(row.applicant_name_cn).trim() === appName)) {
+          const id = asText(row.applicant_id).trim()
+          if (!id) continue
+          if (!appById.has(id)) appById.set(id, row)
+        }
+        const dedupApplicants = [...appById.entries()].map(([id, row]) => ({ id, row }))
+        let applicantId = ''
+        let applicantDeduped = false
+        if (dedupApplicants.length === 0) {
           steps.push({ name: currentStep, ok: false, detail: `未查询到申请人「${appName}」` })
           return failReceipt(`未在 EASY 查询到申请人「${appName}」。`)
+        } else if (dedupApplicants.length === 1) {
+          applicantId = dedupApplicants[0].id
+        } else {
+          const codes = new Set(dedupApplicants.map(item => normEntityVal(item.row.applicant_code)).filter(Boolean))
+          const countries = new Set(dedupApplicants.map(item => normEntityVal(item.row.country_zh_cn)).filter(Boolean))
+          const addresses = new Set(
+            dedupApplicants.map(item => normEntityVal(item.row.contact_address_cn)).filter(Boolean)
+          )
+          const remarks = new Set(dedupApplicants.map(item => normEntityVal(item.row.remark)).filter(Boolean))
+          const isExactClone =
+            codes.size <= 1 && countries.size <= 1 && addresses.size <= 1 && remarks.size <= 1
+          if (!isExactClone) {
+            const codeSummary = [...codes].join(' / ') || `${dedupApplicants.length} 条记录`
+            const msg = `申请人「${appName}」在 EASY 存在多个不同档案（${codeSummary}），请先核对 EASY。`
+            steps.push({ name: currentStep, ok: false, detail: msg })
+            return failReceipt(msg)
+          }
+          const appCompleteness = (row: Record<string, unknown>): number => {
+            let score = 0
+            if (normEntityVal(row.applicant_code)) score += 4
+            if (normEntityVal(row.contact_address_cn)) score += 2
+            if (normEntityVal(row.country_zh_cn)) score += 1
+            if (normEntityVal(row.remark)) score += 1
+            return score
+          }
+          const sorted = [...dedupApplicants].sort((a, b) => {
+            const scoreDiff = appCompleteness(b.row) - appCompleteness(a.row)
+            if (scoreDiff !== 0) return scoreDiff
+            const snDiff = normOrderNum(a.row.sn) - normOrderNum(b.row.sn)
+            if (snDiff !== 0) return snDiff
+            return a.id.localeCompare(b.id)
+          })
+          applicantId = sorted[0].id
+          applicantDeduped = true
         }
         await saveWithReadback('PatentAction.ashx', {
           Call: 'AddApplicant',
           applicantid: applicantId,
           applyid: applyId,
         }, `绑定申请人(${appName})`, () => verifyBinding('GetCaseApplicant', 'applicant_id', applicantId))
-        steps.push({ name: '绑定申请人', ok: true, detail: appName })
+        const appDetail = applicantDeduped
+          ? `${appName} (原站 ${dedupApplicants.length} 条重复记录已自动去重)`
+          : appName
+        steps.push({ name: '绑定申请人', ok: true, detail: appDetail })
       }
     }
 

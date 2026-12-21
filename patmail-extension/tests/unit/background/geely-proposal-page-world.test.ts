@@ -2086,4 +2086,440 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     expect(seenUploadForms).toHaveLength(2)
     expect(seenUploadForms[0]).not.toBe(seenUploadForms[1])
   })
+
+  it('deduplicates identical clone contacts and prefers lower seq (LiuShuai case)', async () => {
+    const boundContactIds: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            {
+              contact_id: '566288ee-dc2b-4f58-b712-b932e203fdf4',
+              contact_name: '刘帅',
+              mobile: '18946771108',
+              email: 'Shuai.Liu10@geely.com',
+              contact_type: 'IPR经办人',
+              seq: 2,
+              sn: 2,
+            },
+            {
+              contact_id: '7bccdf06-fe39-47f4-bef4-79395ba41ed3',
+              contact_name: '刘帅',
+              mobile: '18946771108',
+              email: 'Shuai.Liu10@geely.com',
+              contact_type: 'IPR经办人',
+              seq: 0,
+              sn: 1,
+            },
+          ],
+        })
+      }
+      if (params.Call === 'AddContact') {
+        boundContactIds.push(params.contactid)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundContactIds.map(id => ({ contact_id: id, contact_name: '刘帅' })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+
+    const res = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267490'),
+        engineer: { name: '刘帅', phone: '18946771108', email: 'Shuai.Liu10@geely.com' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: [],
+        applicantName: '',
+      },
+      null,
+      {
+        applyId: 'apply-490',
+        patentCaseTypeId: 'p-1',
+        customerId: 'c-1',
+        businessTypeId: 'b-1',
+        resolvedApplyTypeId: 'at-1',
+        ctrlProcId: 'cp-1',
+        jdsFileTypeId: '',
+        agentId: 'ag-1',
+        agentDeptId: 'd-1',
+      },
+      {
+        applyId: 'apply-490',
+        proposalExists: true,
+        patentName: samplePayload('JL267490').patentName,
+        contactNames: [],
+        inventorNames: [],
+        applicantNames: [],
+        subcase: { applyCaseId: 'sub-490', caseVolume: 'PA26000490CN', customerVolume: 'JL267490' },
+        fileNames: [],
+      },
+    )
+
+    expect(res.ok).toBe(true)
+    expect(boundContactIds).toEqual(['7bccdf06-fe39-47f4-bef4-79395ba41ed3'])
+    const engStep = res.receipt?.steps.find(s => s.name === '绑定 IPR 经办人')
+    expect(engStep?.ok).toBe(true)
+    expect(engStep?.detail).toContain('原站 2 条同人记录已自动去重')
+  })
+
+  it('drops empty placeholder contact rows and folds same-email records, while failing closed on ambiguous homonyms', async () => {
+    const basePreflight = {
+      applyId: 'apply-dup',
+      patentCaseTypeId: 'p-1',
+      customerId: 'c-1',
+      businessTypeId: 'b-1',
+      resolvedApplyTypeId: 'at-1',
+      ctrlProcId: 'cp-1',
+      jdsFileTypeId: '',
+      agentId: 'ag-1',
+      agentDeptId: 'd-1',
+    }
+    const baseState = {
+      applyId: 'apply-dup',
+      proposalExists: true,
+      patentName: samplePayload('JL267491').patentName,
+      contactNames: [],
+      inventorNames: [],
+      applicantNames: [],
+      subcase: { applyCaseId: 'sub-491', caseVolume: 'PA26000491CN', customerVolume: 'JL267491' },
+      fileNames: [],
+    }
+
+    // 1. Populated rows + blank placeholder rows (seq: 9999)
+    let boundIds: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { contact_id: 'blank-1', contact_name: '马雪松', mobile: '', email: '', contact_type: '', seq: 9999, sn: 1 },
+            { contact_id: 'blank-2', contact_name: '马雪松', mobile: '', email: '', contact_type: '', seq: 9999, sn: 2 },
+            { contact_id: 'real-2', contact_name: '马雪松', mobile: '/', email: 'Xuesong.Ma@zeekrlife.com', contact_type: '技术联系人', seq: 9999, sn: 4 },
+            { contact_id: 'real-1', contact_name: '马雪松', mobile: '/', email: 'Xuesong.Ma@zeekrlife.com', contact_type: '技术联系人', seq: 9999, sn: 3 },
+          ],
+        })
+      }
+      if (params.Call === 'AddContact') {
+        boundIds.push(params.contactid)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundIds.map(id => ({ contact_id: id, contact_name: '马雪松' })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const placeholderRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267491'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '马雪松', phone: '/', email: '' },
+        inventorNames: [],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(placeholderRes.ok).toBe(true)
+    expect(boundIds).toEqual(['real-1'])
+
+    // 2. Same email + same contact_type with different mobile (phone change)
+    boundIds = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { contact_id: 'z-old', contact_name: '周云干', mobile: '18626880016', email: 'Yungan.Zhou@geely.com', contact_type: 'IPR经办人', seq: 10260, sn: 2 },
+            { contact_id: 'z-new', contact_name: '周云干', mobile: '15690218316', email: 'Yungan.Zhou@geely.com', contact_type: 'IPR经办人', seq: 5, sn: 1 },
+          ],
+        })
+      }
+      if (params.Call === 'AddContact') {
+        boundIds.push(params.contactid)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundIds.map(id => ({ contact_id: id, contact_name: '周云干' })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const sameEmailRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267491'),
+        engineer: { name: '周云干', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: [],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(sameEmailRes.ok).toBe(true)
+    expect(boundIds).toEqual(['z-new'])
+
+    // 3. True homonym conflict (different email and different mobile) -> fail closed
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchContact') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { contact_id: 'h-1', contact_name: '王伟', mobile: '13800001111', email: 'wei.wang1@geely.com', contact_type: 'IPR经办人', seq: 0, sn: 1 },
+            { contact_id: 'h-2', contact_name: '王伟', mobile: '13900002222', email: 'wei.wang2@geely.com', contact_type: 'IPR经办人', seq: 1, sn: 2 },
+          ],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const homonymRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267491'),
+        engineer: { name: '王伟', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: [],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(homonymRes.ok).toBe(false)
+    expect(homonymRes.receipt?.error).toContain('不完全一致的同名记录')
+  })
+
+  it('deduplicates identical-identity inventors and fails closed on conflicting or empty homonyms', async () => {
+    const basePreflight = {
+      applyId: 'apply-inv',
+      patentCaseTypeId: 'p-1',
+      customerId: 'c-1',
+      businessTypeId: 'b-1',
+      resolvedApplyTypeId: 'at-1',
+      ctrlProcId: 'cp-1',
+      jdsFileTypeId: '',
+      agentId: 'ag-1',
+      agentDeptId: 'd-1',
+    }
+    const baseState = {
+      applyId: 'apply-inv',
+      proposalExists: true,
+      patentName: samplePayload('JL267492').patentName,
+      contactNames: [],
+      inventorNames: [],
+      applicantNames: [],
+      subcase: { applyCaseId: 'sub-492', caseVolume: 'PA26000492CN', customerVolume: 'JL267492' },
+      fileNames: [],
+    }
+
+    // 1. Same id_number -> auto deduplicate
+    const boundInvIds: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { inventor_id: 'inv-b', inventor_name_cn: '程磊磊', id_number: '610502199407172010', code: '', email: '', mobile: '', sn: 2 },
+            { inventor_id: 'inv-a', inventor_name_cn: '程磊磊', id_number: '610502199407172010', code: '0304600', email: 'leilei@geely.com', mobile: '18532244948', sn: 1 },
+          ],
+        })
+      }
+      if (params.Call === 'AddInventor') {
+        boundInvIds.push(params.inventor_id)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundInvIds.map(id => ({ inventor_id: id, inventor_name_cn: '程磊磊' })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const dedupRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267492'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: ['程磊磊'],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(dedupRes.ok).toBe(true)
+    expect(boundInvIds).toEqual(['inv-a'])
+    expect(dedupRes.receipt?.steps.find(s => s.name === '绑定发明人')?.detail).toContain('2 条已去重')
+
+    // 2. Different id_number -> fail closed
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { inventor_id: 'inv-1', inventor_name_cn: '张伟', id_number: '110101199001010001', sn: 1 },
+            { inventor_id: 'inv-2', inventor_name_cn: '张伟', id_number: '110101199001010002', sn: 2 },
+          ],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const conflictRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267492'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: ['张伟'],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(conflictRes.ok).toBe(false)
+    expect(conflictRes.receipt?.error).toContain('多个不同身份记录')
+
+    // 3. All empty anchors -> fail closed
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { inventor_id: 'inv-e1', inventor_name_cn: '李明', id_number: '', code: '', email: '', mobile: '', sn: 1 },
+            { inventor_id: 'inv-e2', inventor_name_cn: '李明', id_number: '', code: '', email: '', mobile: '', sn: 2 },
+          ],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const emptyAnchorRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267492'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: ['李明'],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(emptyAnchorRes.ok).toBe(false)
+    expect(emptyAnchorRes.receipt?.error).toContain('多个不同身份记录')
+  })
+
+  it('deduplicates exact-clone applicants and fails closed with accurate message for distinct applicant_codes', async () => {
+    const basePreflight = {
+      applyId: 'apply-app',
+      patentCaseTypeId: 'p-1',
+      customerId: 'c-1',
+      businessTypeId: 'b-1',
+      resolvedApplyTypeId: 'at-1',
+      ctrlProcId: 'cp-1',
+      jdsFileTypeId: '',
+      agentId: 'ag-1',
+      agentDeptId: 'd-1',
+    }
+    const baseState = {
+      applyId: 'apply-app',
+      proposalExists: true,
+      patentName: samplePayload('JL267493').patentName,
+      contactNames: [],
+      inventorNames: [],
+      applicantNames: [],
+      subcase: { applyCaseId: 'sub-493', caseVolume: 'PA26000493CN', customerVolume: 'JL267493' },
+      fileNames: [],
+    }
+
+    // 1. Exact clone applicants -> auto deduplicate
+    const boundAppIds: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'Selectapplicant') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { applicant_id: 'app-2', applicant_name_cn: '吉利长兴自动变速器有限公司', applicant_code: 'A1001', country_zh_cn: '中国', contact_address_cn: '长兴', remark: '', sn: 2 },
+            { applicant_id: 'app-1', applicant_name_cn: '吉利长兴自动变速器有限公司', applicant_code: 'A1001', country_zh_cn: '中国', contact_address_cn: '长兴', remark: '', sn: 1 },
+          ],
+        })
+      }
+      if (params.Call === 'AddApplicant') {
+        boundAppIds.push(params.applicantid)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseApplicant') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundAppIds.map(id => ({ applicant_id: id, applicant_name_cn: '吉利长兴自动变速器有限公司' })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const cloneRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267493'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: [],
+        applicantName: '吉利长兴自动变速器有限公司',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(cloneRes.ok).toBe(true)
+    expect(boundAppIds).toEqual(['app-1'])
+    expect(cloneRes.receipt?.steps.find(s => s.name === '绑定申请人')?.detail).toContain('原站 2 条重复记录已自动去重')
+
+    // 2. Distinct applicant_code (e.g. A6857 vs A14900（预审专用）) -> fail closed with accurate error
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'Selectapplicant') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { applicant_id: '04df7b89', applicant_name_cn: '吉利汽车研究院（宁波）有限公司', applicant_code: 'A6857', country_zh_cn: '中国', contact_address_cn: '杭州湾新区滨海二路818号', remark: '', sn: 1 },
+            { applicant_id: '16258a0e', applicant_name_cn: '吉利汽车研究院（宁波）有限公司', applicant_code: 'A14900（预审专用）', country_zh_cn: '中国', contact_address_cn: '杭州湾新区滨海二路818号', remark: '预审专用', sn: 2 },
+          ],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const distinctRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL267493'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: [],
+        applicantName: '吉利汽车研究院（宁波）有限公司',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(distinctRes.ok).toBe(false)
+    expect(distinctRes.receipt?.error).toContain('多个不同档案')
+    expect(distinctRes.receipt?.error).toContain('A6857')
+    expect(distinctRes.receipt?.error).toContain('A14900（预审专用）')
+    expect(distinctRes.receipt?.error).not.toContain('未在 EASY 查询到申请人')
+  })
 })
