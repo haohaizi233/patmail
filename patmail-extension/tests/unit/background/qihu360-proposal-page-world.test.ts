@@ -104,6 +104,17 @@ describe('qihu360-proposal-page-world', () => {
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, ContactInfo: [{ contact_id: 'ct-1' }] })
         case 'Selectapplicant':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '北京奇虎科技有限公司' }] })
+        case 'GetApplyCaseApplicant':
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            TableRows: [{
+              applicant_id: 'app-1',
+              applicant_name_cn: '北京奇虎科技有限公司',
+              is_fee_reduce_record: true,
+              record_start_date: '2026-01-01',
+              record_end_date: '2099-12-31',
+            }],
+          })
         case 'SaveInventorInfo':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, InventorInfo: [{ inventor_id: 'inv-1' }] })
         case 'GetCaseList':
@@ -133,9 +144,83 @@ describe('qihu360-proposal-page-world', () => {
     expect(savedCaseParams.agency_fee_rule).toBe('AX')
     expect(savedCaseElement).toContain('<is_allocate>true</is_allocate>')
     expect(savedCaseElement).toContain('<is_fee_reduce>true</is_fee_reduce>')
+    expect(savedCaseElement).toContain('<fee_reduce_stage>a</fee_reduce_stage>')
     expect(savedCaseElement).toContain('<customer_volume>P20260411</customer_volume>')
     expect(calls).toContain('MUpload')
     expect(calls).toContain('UpdatePatentInfo')
+  })
+
+  it('disables fee reduction when any bound applicant lacks an active fee-reduce record', async () => {
+    let savedCaseElement = ''
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      switch (params.Call) {
+        case 'GetSearchFiles':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRowsCount: 0, TableRows: [] })
+        case 'GetGUID':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' })
+        case 'LoadCustomer':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, customer: [{ id: 'cust-360', name: '360-奇虎' }] })
+        case 'IPGetBasicData':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, case_type: [{ id: '31D1A147-2931-43B5-94AE-B72B1525BA8A', text: '专利' }] })
+        case 'Initalization':
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            CtrlProc: [{ value: '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A', text_zh_cn: '新申请' }],
+            ApplyType: [{ value: '6A637B44-8DBC-462B-9B6A-09B19B94BC42', text_zh_cn: '发明' }],
+          })
+        case 'LoadBusinessType':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, BusinessType: [{ value: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', text_zh_cn: '普通新申请' }] })
+        case 'GetUserInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserInfo: [] })
+        case 'SaveApplyInfo':
+        case 'AddContact':
+        case 'AddApplicant':
+        case 'AddInventor':
+        case 'SaveAgent':
+        case 'SaveRelation':
+        case 'UpdatePatentInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        case 'GetCaseContact':
+        case 'GetCaseApplicant':
+        case 'GetCaseInventor':
+        case 'SearchContact':
+        case 'SearchInevntor':
+        case 'GetFileList':
+        case 'GetCaseList':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        case 'SaveContactInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, ContactInfo: [{ contact_id: 'ct-1' }] })
+        case 'Selectapplicant':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '北京奇虎科技有限公司' }] })
+        case 'GetApplyCaseApplicant':
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            TableRows: [{
+              applicant_id: 'app-1',
+              applicant_name_cn: '北京奇虎科技有限公司',
+              is_fee_reduce_record: true,
+              record_start_date: '2020-01-01',
+              record_end_date: '2021-12-31',
+            }],
+          })
+        case 'SaveInventorInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, InventorInfo: [{ inventor_id: 'inv-1' }] })
+        case 'InitNewApplyCase':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: 'ac-1', GUIDTWO: 'c-1' })
+        case 'SaveApplyCase':
+          savedCaseElement = params.Element || ''
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        default:
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+      }
+    })
+
+    const receipt = await runQihu360EasyCreateProposalPageWorld(samplePayload, null)
+    expect(receipt.status).toBe('created')
+    expect(savedCaseElement).toContain('<is_fee_reduce>false</is_fee_reduce>')
+    expect(savedCaseElement).toContain('<fee_reduce_stage></fee_reduce_stage>')
   })
 
   it('enforces exact duplicate check, write switch gate, and WAL idempotency', async () => {

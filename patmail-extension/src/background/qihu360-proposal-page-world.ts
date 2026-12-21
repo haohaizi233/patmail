@@ -558,6 +558,25 @@ export async function runQihu360EasyCreateProposalPageWorld(
       }
 
       const flowDirection = payload.countryCode.toUpperCase() === 'CN' ? 'II' : 'OI'
+      const today = todayYmd()
+      const isCn = (payload.countryCode.toUpperCase() || 'CN') === 'CN'
+      let isFeeReduce = false
+      if (isCn) {
+        const feeAppRes = await postForm('PatentAction.ashx', {
+          Call: 'GetApplyCaseApplicant',
+          id: applyId,
+          log_pagename: 'UncoilPatent.aspx',
+        }, true)
+        const feeAppRows = asArr(feeAppRes.TableRows)
+        isFeeReduce = feeAppRows.length > 0 && feeAppRows.every(row => {
+          const rec = row.is_fee_reduce_record
+          const recorded = rec === true || rec === 1 || rec === '1' || String(rec).toLowerCase() === 'true'
+          if (!recorded) return false
+          const start = asText(row.record_start_date_dd || row.record_start_date)
+          const end = asText(row.record_end_date_dd || row.record_end_date)
+          return Boolean(start && end && today >= start && today <= end)
+        })
+      }
       const subXml =
         `<a_apply_case_list>` +
         `<apply_case_id>${xmlEsc(applyCaseId)}</apply_case_id>` +
@@ -573,7 +592,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
         `<flow_direction>${flowDirection}</flow_direction>` +
         `<filing_type>e</filing_type>` +
         `<charge_dept_id>${xmlEsc(chargeDeptId)}</charge_dept_id>` +
-        `<charge_date>${todayYmd()}</charge_date>` +
+        `<charge_date>${today}</charge_date>` +
         `<ctrl_proc_id>${xmlEsc(ctrlProcId)}</ctrl_proc_id>` +
         `<int_due_date>${xmlEsc(payload.dueDate)}</int_due_date>` +
         `<cus_due_date>${xmlEsc(payload.dueDate)}</cus_due_date>` +
@@ -582,8 +601,8 @@ export async function runQihu360EasyCreateProposalPageWorld(
         `<case_id>${xmlEsc(caseId)}</case_id>` +
         `<is_allocate>true</is_allocate>` +
         `<is_first_apply>true</is_first_apply>` +
-        `<is_fee_reduce>true</is_fee_reduce>` +
-        `<fee_reduce_stage>a</fee_reduce_stage>` +
+        `<is_fee_reduce>${isFeeReduce ? 'true' : 'false'}</is_fee_reduce>` +
+        `<fee_reduce_stage>${isFeeReduce ? 'a' : ''}</fee_reduce_stage>` +
         `</a_apply_case_list>`
 
       const saveCaseRes = await postForm('PatentAction.ashx', {
@@ -628,7 +647,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
       if (createdSub) {
         caseVolume = asText(createdSub.case_volume)
       }
-      steps.push({ name: '创建并保存子案', ok: true, detail: caseVolume || applyCaseId })
+      steps.push({ name: '创建并保存子案', ok: true, detail: `${caseVolume || applyCaseId} · 费减：${isFeeReduce ? '是（申请人备案有效）' : '否'}` })
     }
 
     // 7. Upload disclosure file if provided and not yet uploaded

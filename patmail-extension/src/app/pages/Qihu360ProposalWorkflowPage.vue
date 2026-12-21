@@ -977,7 +977,7 @@ onBeforeUnmount(() => {
           <span>客户：{{ QIHU360_DEFAULT_CUSTOMER_NAME }}</span>
           <span>流程：新申请</span>
           <span>费用规则：AX</span>
-          <span>请求费减：是</span>
+          <span>请求费减：按申请人自动带出</span>
           <span>保护：WorkflowWal 双层幂等</span>
         </div>
         <div class="q360p-action-right">

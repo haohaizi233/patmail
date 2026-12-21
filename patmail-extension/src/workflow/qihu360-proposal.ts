@@ -57,17 +57,6 @@ function addDays(date: Date, days: number): Date {
   return next
 }
 
-function parseYmd(raw: string): Date | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim())
-  if (!m) return null
-  const y = Number(m[1])
-  const mo = Number(m[2])
-  const d = Number(m[3])
-  const dt = new Date(y, mo - 1, d)
-  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
-  return dt
-}
-
 /**
  * Parses ASP.NET JSON date `/Date(1801152000000)/` or plain `YYYY-MM-DD` strings
  * into `YYYY-MM-DD` in Asia/Shanghai calendar (UTC+8).
@@ -129,15 +118,13 @@ export function splitPeopleNames(raw: unknown): string[] {
 
 /**
  * Computes default internal/customer due date for 360 new-application proposals:
- * `deliverDate - 21 days` (clamped to at least `now + 5 days`), or `now + 18 days`
- * when `deliverDate` is absent. Weekends roll forward to Monday.
+ * invention / utility model -> `now + 20 days`, design -> `now + 7 days`.
+ * Weekends roll forward to Monday.
  */
-export function compute360DueDate(deliverDate: string, now = new Date()): string {
+export function compute360DueDate(patentType: string, now = new Date()): string {
   const baseToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const minDue = addDays(baseToday, 5)
-  const parsedDeliver = parseYmd(deliverDate)
-  let target = parsedDeliver ? addDays(parsedDeliver, -21) : addDays(baseToday, 18)
-  if (target < minDue) target = minDue
+  const offsetDays = patentType.includes('外观') ? 7 : 20
+  const target = addDays(baseToday, offsetDays)
   return formatYmd(rollWeekendToMonday(target))
 }
 
@@ -202,7 +189,7 @@ export function normalizeOaDelegation(
     parseDotNetDate(data.DELIVERDATE) ||
     parseDotNetDate(taskRow['DATAID.DELIVERDATE']) ||
     parseDotNetDate(data.FIRSTDRAFTLIMIT)
-  const dueDate = compute360DueDate(deliverDate, now)
+  const dueDate = compute360DueDate(patentType, now)
   const explainToOffice = asText(data.EXPLAINTOOFFICE)
   const remark = build360Remark(attorneyName, deliverDate, explainToOffice)
 

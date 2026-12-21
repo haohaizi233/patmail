@@ -22,12 +22,11 @@ describe('qihu360-proposal workflow helpers', () => {
       phone: '13810880521',
     })
 
-    // 2027-01-29 - 21 days = 2027-01-08 (Friday)
-    expect(compute360DueDate('2027-01-29', new Date(2026, 11, 21))).toBe('2027-01-08')
-    // Fallback without deliverDate: 2026-12-21 + 18 days = 2027-01-08
-    expect(compute360DueDate('', new Date(2026, 11, 21))).toBe('2027-01-08')
-    // Weekend roll-forward: 2027-01-30 - 21 = 2027-01-09 (Saturday) -> 2027-01-11 (Monday)
-    expect(compute360DueDate('2027-01-30', new Date(2026, 11, 21))).toBe('2027-01-11')
+    // 发明 / 实用新型: now + 20 days (2026-12-21 + 20 = 2027-01-10 Sunday -> 2027-01-11 Monday)
+    expect(compute360DueDate('发明', new Date(2026, 11, 21))).toBe('2027-01-11')
+    expect(compute360DueDate('实用新型', new Date(2026, 11, 22))).toBe('2027-01-11')
+    // 外观设计: now + 7 days (2026-12-21 + 7 = 2026-12-28 Monday)
+    expect(compute360DueDate('外观设计', new Date(2026, 11, 21))).toBe('2026-12-28')
 
     expect(build360Remark('王艳飞', '2027-01-29', '')).toBe('指定代理人：王艳飞\n要求递交期限：2027-01-29')
     expect(build360Remark('王艳飞', '2027-01-29', '请加急')).toBe('指定代理人：王艳飞\n要求递交期限：2027-01-29\n委托说明：请加急')
@@ -72,7 +71,7 @@ describe('qihu360-proposal workflow helpers', () => {
     expect(item.transactorName).toBe('张行素')
     expect(item.inventorNames).toEqual(['童嘉', '潘剑锋', '杨玉奇'])
     expect(item.deliverDate).toBe('2027-01-29')
-    expect(item.dueDate).toBe('2027-01-08')
+    expect(item.dueDate).toBe('2027-01-11')
     expect(item.selectedAttachmentId).toBe('att-1')
     expect(item.warnings).toEqual([])
 
