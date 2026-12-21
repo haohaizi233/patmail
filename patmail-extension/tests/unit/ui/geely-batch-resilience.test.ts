@@ -252,7 +252,8 @@ describe('Geely batch creation UI resilience', () => {
       expect(findButton('打开 EASY')).toBeTruthy()
       const actions = findButton('查看回执')?.closest('.geely-receipt-actions')
       expect(actions?.contains(findButton('打开 EASY') ?? null)).toBe(true)
-      expect(actions?.querySelector('.geely-pill')?.textContent).toContain('已建案未提审')
+      expect(findButton('查看回执')?.closest('.geely-receipt-cell')?.querySelector('.geely-pill')?.textContent)
+        .toContain('已建案未提审')
 
       findButton('查看回执')?.click()
       await settle()
@@ -281,13 +282,14 @@ describe('Geely batch creation UI resilience', () => {
     mockPreflightReply({ type: MessageType.SearchFilesResult, payload: { ok: true, data: { total: 0 } } })
     const receipts = { JL264960: { caseNumber: 'JL264960', status: 'created' as const, applyId: 'old-apply', steps: [], finishedAt: '2026-12-11T06:00:00.000Z' } }
     vi.mocked(syncGeelyWalStates).mockImplementation(async () => ({ ok: true, receipts }))
-    vi.mocked(verifyGeelyProposal).mockResolvedValueOnce({ ok: false, error: '核验查询失败' }).mockImplementationOnce(async () => {
+    vi.mocked(verifyGeelyProposal).mockImplementation(async () => ({ ok: false, error: '核验查询失败' }))
+    const confirmAbsent = async () => {
       vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       return {
         ok: false, error: '原站已无记录',
         receipt: { caseNumber: 'JL264960', status: 'failed', steps: [], finishedAt: '2026-12-11T06:01:00.000Z', retryable: true, confirmedAbsent: true },
       }
-    })
+    }
     const root = document.createElement('div')
     const app = createApp(GeelyProposalWorkflowPage)
     app.directive('hint', {})
@@ -304,6 +306,7 @@ describe('Geely batch creation UI resilience', () => {
       expect(checkbox()?.disabled).toBe(true)
       await vi.waitFor(() => expect(root.textContent).toContain('原站核验失败'))
       await vi.waitFor(() => expect(findButton('字典预检')?.disabled).toBe(false))
+      vi.mocked(verifyGeelyProposal).mockImplementationOnce(confirmAbsent)
       findButton('字典预检')?.click()
       await vi.waitFor(() => expect(root.textContent).toContain('原站已无记录，可重新建案'))
       expect(checkbox()?.disabled).toBe(false)
