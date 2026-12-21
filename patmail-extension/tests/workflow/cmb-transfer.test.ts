@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { workflowWriteStep } from '../../src/background/workflow-write'
+import { MessageType } from '../../src/shared/message'
 import {
   buildCmbPlanSheets,
   buildCmbRecipients,
@@ -239,5 +241,34 @@ describe('cmb-transfer pure logic', () => {
       { value: OFFICIAL_ID, label: '其他子节点', parent: ROOT_ID },
     ]
     expect(resolveCmbBuiltinDescriptionLeaf({ fileDescriptionText: '专利证书', preferredLeafLabel: '专利证书(CERT)' }, parentOnly)).toBeNull()
+  })
+
+  it('treats ReadCustomerDirectory as read-only under workflow WAL', () => {
+    expect(
+      workflowWriteStep(
+        { type: MessageType.ReadCustomerDirectory, payload: { customerId: '00000000-0000-0000-0000-000000000001' } },
+        false,
+        'cmb-transfer'
+      )
+    ).toBeNull()
+  })
+
+  it('prunes columns like 贵方案号 when data rows are empty even if header has text, and keeps them when populated', () => {
+    const emptyColHtml =
+      '<table><colgroup><col style="width:10%"><col style="width:20%"><col style="width:70%"></colgroup>' +
+      '<tr><th>序号</th><th>贵方案号</th><th>我方案号</th></tr>' +
+      '<tr><td>1</td><td>&nbsp;</td><td>PA26111250CND</td></tr></table>'
+    const pruned = transformCmbMailBody(emptyColHtml)
+    expect(pruned).not.toContain('贵方案号')
+    expect(pruned).not.toContain('width:20%')
+    expect(pruned).toContain('我方案号')
+    expect(pruned).toContain('PA26111250CND')
+
+    const populatedColHtml =
+      '<table><tr><th>序号</th><th>贵方案号</th><th>我方案号</th></tr>' +
+      '<tr><td>1</td><td>CMB-001</td><td>PA26111250CND</td></tr></table>'
+    const kept = transformCmbMailBody(populatedColHtml)
+    expect(kept).toContain('贵方案号')
+    expect(kept).toContain('CMB-001')
   })
 })

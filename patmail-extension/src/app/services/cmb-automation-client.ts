@@ -1,5 +1,6 @@
 import {
   CMB_AUTOMATION_CHANNEL,
+  type CmbCrossVerifyTaskInput,
   type CmbExecuteSendReply,
   type CmbMarkFnReply,
   type CmbOpenEasyMailReply,
@@ -60,7 +61,13 @@ export function verifyCmbSendTask(params: { taskKey: string; mailId?: string }):
   return sendCmbReadChannel<CmbExecuteSendReply>({ action: 'verifySendTask', ...params })
 }
 
-export function syncCmbWalStates(params: { taskKeys: string[]; fnFileIds: string[] }): Promise<CmbSyncWalStatesReply> {
+export function syncCmbWalStates(params: {
+  taskKeys: string[]
+  fnFileIds: string[]
+  customerName?: string
+  createStartDate?: string
+  sendTasks?: CmbCrossVerifyTaskInput[]
+}): Promise<CmbSyncWalStatesReply> {
   return sendCmbReadChannel<CmbSyncWalStatesReply>({ action: 'syncWalStates', ...params })
 }
 

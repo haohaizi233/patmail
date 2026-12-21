@@ -25,7 +25,8 @@ const READ_ONLY_WORKFLOW_REQUESTS = new Set<ContentRequest['type']>([
   MessageType.LoadNoticeInit, MessageType.SearchNotice, MessageType.ExportNotice, MessageType.SearchPatent,
   MessageType.LoadPatentInit, MessageType.LoadPatentCtrlProc,
   MessageType.ReadPatentExportQueue, MessageType.DownloadPatentExport,
-  MessageType.InspectFeeReduceCases, MessageType.ReadFeeReduceReviewers, MessageType.ReadLawRemark
+  MessageType.InspectFeeReduceCases, MessageType.ReadFeeReduceReviewers, MessageType.ReadLawRemark,
+  MessageType.ReadCustomerDirectory
 ])
 
 export function workflowWriteStep(message: ContentRequest, targeted: boolean, workflowId?: string) {

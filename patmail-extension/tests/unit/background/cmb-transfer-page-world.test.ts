@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildCmbCaseSearchParams,
   createCmbAutomationHandler,
+  runCmbEasyCheckMailIdsExistPageWorld,
+  runCmbEasyCrossVerifyMailsPageWorld,
   runCmbEasyMarkFnPageWorld,
   runCmbEasyOpenMailTabPageWorld,
   runCmbEasySendTaskPageWorld,
@@ -301,7 +303,8 @@ describe('cmb-transfer-page-world', () => {
 
     const resumed = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'resumeSendTask', task: sampleTask() }, sender)
     expect(resumed).toMatchObject({ ok: true, receipt: { status: 'draft_saved', mailId: MAIL_ID } })
-    expect(executeScript.mock.calls[1]?.[0].args[1]).toBe(MAIL_ID)
+    const sendCalls = executeScript.mock.calls.filter(([inj]) => inj.func === runCmbEasySendTaskPageWorld)
+    expect(sendCalls[1]?.[0].args[1]).toBe(MAIL_ID)
 
     const opened = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'openEasyMail', mailId: MAIL_ID, title: 'PA260001CN' }, sender)
     expect(opened).toEqual({ ok: true })
@@ -799,5 +802,264 @@ describe('cmb-transfer-page-world', () => {
     expect(savedBody).toContain('张志梅（流程管理中心）')
     expect(savedBody).toContain('patmail-cmb-sig')
     expect(res.receipt?.steps.some(s => s.detail?.includes('签名：张志梅（内置兜底）'))).toBe(true)
+  })
+
+  it('prunes empty data column 贵方案号 (ignoring header text) during page-world send transform', async () => {
+    let savedBody = ''
+    const originalHtml =
+      '<p>敬启者：</p><table><colgroup><col class="a"><col class="b"><col class="c"></colgroup>' +
+      '<tr><th>序号</th><th>贵方案号</th><th>我方案号</th></tr>' +
+      '<tr><td>1</td><td>&#160;</td><td>PA26111250CND</td></tr></table>'
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      const params = Object.fromEntries(new URLSearchParams(body))
+      if (params.Call === 'MailCustomer') return Response.json({ ClientInfo: { IsLogin: true, Status: true }, objid: MAIL_ID })
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{ mailset_id: MAILSET_ID, SMTPFromEmail: 'sjhcip23@centips.com', Signature: '', is_default: true }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          MailInfo: [{ mail_id: MAIL_ID, customer_id: CUST_ID, mail_type_id: MAIL_TYPE_1, mailset_id: MAILSET_ID, mail_subject: '测试主题', mail_body: originalHtml, is_zip: '0' }],
+        })
+      }
+      if (params.Call === 'GetMailFile') return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, TableRows: [{ file_id: FILE_1, file_name: 'a.pdf' }] })
+      if (params.Call === 'GetCaseContact') return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, CaseContact: [] })
+      if (params.Call === 'GetSignature') return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, Signature: [] })
+      if (params.Call === 'GetMailSignatureSettingList') return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, TableRows: [] })
+      if (params.Call === 'SaveMailInfo') {
+        savedBody = params.mail_body ?? ''
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+    const res = await runCmbEasySendTaskPageWorld(sampleTask({ needAttachments: false, submitFlow: false }), '', { Call: 'GetSearchFiles' })
+    fetchMock.mockRestore()
+    expect(res.ok).toBe(true)
+    expect(savedBody).not.toContain('贵方案号')
+    expect(savedBody).not.toContain('class="b"')
+    expect(savedBody).toContain('我方案号')
+    expect(savedBody).toContain('PA26111250CND')
+  })
+
+  it('resets WAL when draft is explicitly deleted on EASY across executeSendTask, verifySendTask, and syncWalStates', async () => {
+    const journal = createMemoryJournal()
+    const task = sampleTask({ submitFlow: false, needAttachments: false })
+    const scope = JSON.stringify(['cmb-transfer-send', 'http://183.36.43.66:88', 'op-cmb', task.taskKey])
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html' } as chrome.runtime.MessageSender
+    const mailIdNew = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+    await journal({
+      slot: 'workflow-write',
+      scope,
+      op: 'put',
+      expectedRevision: 0,
+      payload: {
+        step: 'send-mail',
+        at: Date.now(),
+        state: 'completed',
+        progress: { phase: 'completed', writeStarted: true, mailId: MAIL_ID, submitFlow: false, resultStatus: 'draft_saved', lastStep: '保存发文草稿' },
+      },
+    })
+
+    const existStatus = { value: 'deleted' as 'exists' | 'deleted' | 'unknown' }
+    const executeScript = vi.fn(async (inj: { func: (...args: never[]) => unknown }) => {
+      if (inj.func === runCmbEasyCheckMailIdsExistPageWorld) {
+        return [{ result: { [MAIL_ID]: existStatus.value } }]
+      }
+      if (inj.func === runCmbEasyVerifySendPageWorld) {
+        return [{
+          result: {
+            ok: false,
+            error: '原站未查到该发文草稿，可能已删除。',
+            receipt: { taskKey: task.taskKey, caseVolume: '', status: 'failed', mailId: MAIL_ID, steps: [], finishedAt: new Date().toISOString(), writeStarted: false, retryable: true },
+          },
+        }]
+      }
+      return [{
+        result: {
+          ok: true,
+          receipt: { taskKey: task.taskKey, caseVolume: task.caseVolume, status: 'draft_saved', mailId: mailIdNew, steps: [{ name: '创建发文草稿', ok: true }], finishedAt: new Date().toISOString(), writeStarted: true, retryable: false },
+        },
+      }]
+    })
+
+    const handler = createCmbAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript,
+    })
+
+    // 1. Unknown status must NOT reset WAL (preserve duplicate-write protection)
+    existStatus.value = 'unknown'
+    const blocked = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task }, sender) as { ok: boolean; error?: string }
+    expect(blocked.ok).toBe(false)
+    expect(blocked.error).toContain('已完成')
+
+    // 2. Confirmed deleted in syncWalStates clears WAL and returns clearedSendTaskKeys
+    existStatus.value = 'deleted'
+    const synced = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'syncWalStates', taskKeys: [task.taskKey], fnFileIds: [] }, sender) as {
+      ok: boolean; sendReceipts: Record<string, unknown>; clearedSendTaskKeys?: string[]
+    }
+    expect(synced.ok).toBe(true)
+    expect(synced.sendReceipts[task.taskKey]).toBeUndefined()
+    expect(synced.clearedSendTaskKeys).toEqual([task.taskKey])
+
+    // 3. Re-executing now succeeds and writes a fresh draft
+    const rerun = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task }, sender) as { ok: boolean; receipt?: { mailId?: string } }
+    expect(rerun.ok).toBe(true)
+    expect(rerun.receipt?.mailId).toBe(mailIdNew)
+
+    // 4. verifySendTask resets WAL when draft is explicitly deleted
+    const verified = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'verifySendTask', taskKey: task.taskKey, mailId: mailIdNew }, sender) as { ok: boolean; receipt?: { writeStarted?: boolean } }
+    expect(verified.ok).toBe(false)
+    expect(verified.receipt?.writeStarted).toBe(false)
+    const afterVerify = await journal({ slot: 'workflow-write', scope, op: 'get' })
+    expect((afterVerify.payload as { state?: string })?.state).toBe('not-sent')
+
+    // 5. Submitted record must NEVER be reset even if check says deleted
+    await journal({
+      slot: 'workflow-write',
+      scope,
+      op: 'put',
+      expectedRevision: afterVerify.revision ?? 0,
+      payload: {
+        step: 'send-mail',
+        at: Date.now(),
+        state: 'completed',
+        progress: { phase: 'completed', writeStarted: true, mailId: MAIL_ID, submitFlow: true, resultStatus: 'submitted', lastStep: '免审发文已提交至 END' },
+      },
+    })
+    const syncedSubmitted = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'syncWalStates', taskKeys: [task.taskKey], fnFileIds: [] }, sender) as {
+      ok: boolean; sendReceipts: Record<string, { status?: string }>; clearedSendTaskKeys?: string[]
+    }
+    expect(syncedSubmitted.sendReceipts[task.taskKey]?.status).toBe('submitted')
+    expect(syncedSubmitted.clearedSendTaskKeys).toBeUndefined()
+  })
+
+  it('cross-verifies drafts and submitted mails on EASY and backfills empty local WAL', async () => {
+    const draftMailId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const sentMailId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      const params = Object.fromEntries(new URLSearchParams(body))
+      if (params.Call === 'Getmaildraft') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRowsCount: '2',
+          TableRows: [
+            {
+              mail_id: draftMailId,
+              mail_subject: '关于转达--PA26111250CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              create_time: '2026-12-21 09:00:00',
+            },
+            {
+              mail_id: MAIL_ID,
+              mail_subject: '关于转达--PA26112259CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              create_time: '2026-12-21 09:01:00',
+            },
+          ],
+        })
+      }
+      if (params.Call === 'Getmaillist') {
+        const element = params.Element ?? ''
+        if (element.includes('招商银行') && element.includes('2026-12-01')) {
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            TableRowsCount: '1',
+            TableRows: [
+              {
+                mail_id: sentMailId,
+                case_volume: 'PA26112259CND',
+                mail_subject: '关于转达--PA26112259CND-发明专利申请初步审查合格通知书',
+                mail_type: '发明专利申请初步审查合格通知书转达',
+                node_name: '结束',
+                send_time: '2026-12-21 09:10:00',
+              },
+            ],
+          })
+        }
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRowsCount: '0', TableRows: [] })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+    })
+
+    const hits = await runCmbEasyCrossVerifyMailsPageWorld({
+      customerName: '招商银行',
+      createStartDate: '2026-12-01',
+      tasks: [
+        {
+          taskKey: 'b2:1',
+          caseVolume: 'PA26111250CND',
+          mailTypeName: '发明专利申请初步审查合格通知书转达',
+          fileDescriptions: ['发明专利申请初步审查合格通知书'],
+        },
+        {
+          taskKey: 'b2:2',
+          caseVolume: 'PA26112259CND',
+          mailTypeName: '发明专利申请初步审查合格通知书转达',
+          fileDescriptions: ['发明专利申请初步审查合格通知书'],
+        },
+        {
+          taskKey: 'b2:3',
+          caseVolume: 'PA26999999CND',
+          mailTypeName: '发明专利申请初步审查合格通知书转达',
+          fileDescriptions: ['发明专利申请初步审查合格通知书'],
+        },
+      ],
+    })
+    fetchMock.mockRestore()
+
+    expect(hits['b2:1']?.status).toBe('draft_saved')
+    expect(hits['b2:1']?.mailId).toBe(draftMailId)
+    // Submitted in Getmaillist takes precedence over draft in Getmaildraft
+    expect(hits['b2:2']?.status).toBe('submitted')
+    expect(hits['b2:2']?.mailId).toBe(sentMailId)
+    expect(hits['b2:3']).toBeUndefined()
+
+    const journal = createMemoryJournal()
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html' } as chrome.runtime.MessageSender
+    const handler = createCmbAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async () => [{ result: hits }]),
+    })
+    const synced = await handler(
+      {
+        channel: CMB_AUTOMATION_CHANNEL,
+        action: 'syncWalStates',
+        taskKeys: ['b2:1', 'b2:2', 'b2:3'],
+        fnFileIds: [],
+        customerName: '招商银行',
+        createStartDate: '2026-12-01',
+        sendTasks: [
+          { taskKey: 'b2:1', caseVolume: 'PA26111250CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+          { taskKey: 'b2:2', caseVolume: 'PA26112259CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+        ],
+      },
+      sender
+    ) as { ok: boolean; crossVerifiedCount?: number; sendReceipts: Record<string, { status: string; mailId?: string }> }
+    expect(synced.ok).toBe(true)
+    expect(synced.crossVerifiedCount).toBe(2)
+    expect(synced.sendReceipts['b2:1']).toMatchObject({ status: 'draft_saved', mailId: draftMailId })
+    expect(synced.sendReceipts['b2:2']).toMatchObject({ status: 'submitted', mailId: sentMailId })
+
+    const walScope = JSON.stringify(['cmb-transfer-send', 'http://183.36.43.66:88', 'op-cmb', 'b2:2'])
+    const backfilled = await journal({ slot: 'workflow-write', scope: walScope, op: 'get' })
+    expect(backfilled.payload).toMatchObject({
+      state: 'completed',
+      progress: { mailId: sentMailId, resultStatus: 'submitted' },
+    })
   })
 })

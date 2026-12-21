@@ -685,7 +685,8 @@ export function buildCmbRecipients(
 function stripHtmlCellText(cellHtml: string): string {
   return cellHtml
     .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
+    .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+    .replace(/[\u00a0\u200b\ufeff]/g, ' ')
     .trim()
 }
 
@@ -704,13 +705,19 @@ function pruneEmptyTableColumns(html: string): string {
       return fullTable
     }
 
+    const dataRows = parsedRows.length > 1 ? parsedRows.slice(1) : parsedRows
     const keepCol = new Array<boolean>(colCount).fill(false)
     for (let c = 0; c < colCount; c += 1) {
-      keepCol[c] = parsedRows.some(r => stripHtmlCellText(r.cells[c]) !== '')
+      keepCol[c] = dataRows.some(r => stripHtmlCellText(r.cells[c]) !== '')
     }
-    if (keepCol.every(Boolean)) return fullTable
+    if (keepCol.every(Boolean) || keepCol.every(k => !k)) return fullTable
 
-    let rebuilt = inner
+    let rebuilt = inner.replace(/<colgroup\b([^>]*)>([\s\S]*?)<\/colgroup>/gi, (fullCg, cgAttrs: string, cgInner: string) => {
+      const cols = [...cgInner.matchAll(/<col\b[^>]*\/?>/gi)].map(c => c[0])
+      if (cols.length !== colCount) return fullCg
+      const keptCols = cols.filter((_, idx) => keepCol[idx]).join('')
+      return `<colgroup${cgAttrs}>${keptCols}</colgroup>`
+    })
     for (const row of parsedRows) {
       const keptCells = row.cells.filter((_, idx) => keepCol[idx]).join('')
       const openTag = row.raw.match(/^<tr\b[^>]*>/i)?.[0] ?? '<tr>'

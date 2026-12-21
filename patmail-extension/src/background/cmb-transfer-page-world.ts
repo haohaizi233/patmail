@@ -3,6 +3,7 @@ import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import {
   CMB_AUTOMATION_CHANNEL,
+  type CmbCrossVerifyTaskInput,
   type CmbExecuteSendReply,
   type CmbExecutionStep,
   type CmbFnReceipt,
@@ -582,7 +583,13 @@ export async function runCmbEasySendTaskPageWorld(
     if (cfg.salutationFrom && cfg.salutationTo) {
       next = next.split(cfg.salutationFrom).join(cfg.salutationTo)
     }
-    // Prune completely empty HTML table columns
+    // Prune HTML table columns whose data rows are completely empty (ignoring the header row).
+    const stripCell = (cellHtml: string): string =>
+      cellHtml
+        .replace(/<[^>]+>/g, '')
+        .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+        .replace(/[\u00a0\u200b\ufeff]/g, ' ')
+        .trim()
     next = next.replace(/<table\b([^>]*)>([\s\S]*?)<\/table>/gi, (fullTable, attrs: string, inner: string) => {
       const rowMatches = [...inner.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)]
       if (rowMatches.length === 0) return fullTable
@@ -592,12 +599,18 @@ export async function runCmbEasySendTaskPageWorld(
       }))
       const colCount = parsedRows[0]?.cells.length ?? 0
       if (colCount <= 1 || parsedRows.some(r => r.cells.length !== colCount)) return fullTable
+      const dataRows = parsedRows.length > 1 ? parsedRows.slice(1) : parsedRows
       const keepCol = new Array<boolean>(colCount).fill(false)
       for (let c = 0; c < colCount; c += 1) {
-        keepCol[c] = parsedRows.some(r => r.cells[c].replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim() !== '')
+        keepCol[c] = dataRows.some(r => stripCell(r.cells[c]) !== '')
       }
-      if (keepCol.every(Boolean)) return fullTable
-      let rebuilt = inner
+      if (keepCol.every(Boolean) || keepCol.every(k => !k)) return fullTable
+      let rebuilt = inner.replace(/<colgroup\b([^>]*)>([\s\S]*?)<\/colgroup>/gi, (fullCg, cgAttrs: string, cgInner: string) => {
+        const cols = [...cgInner.matchAll(/<col\b[^>]*\/?>/gi)].map(c => c[0])
+        if (cols.length !== colCount) return fullCg
+        const keptCols = cols.filter((_, idx) => keepCol[idx]).join('')
+        return `<colgroup${cgAttrs}>${keptCols}</colgroup>`
+      })
       for (const row of parsedRows) {
         const keptCells = row.cells.filter((_, idx) => keepCol[idx]).join('')
         const openTag = /^<tr\b[^>]*>/i.exec(row.raw)?.[0] ?? '<tr>'
@@ -1363,6 +1376,289 @@ export async function runCmbEasyVerifySendPageWorld(
 }
 
 /**
+ * Injected into EASY tab MAIN world: read-only check whether mail_id drafts still exist.
+ * Returns 'deleted' ONLY on explicit HTTP 200 + IsLogin!==false + Status!==false + empty MailInfo.
+ * Any network/timeout/login/server error safely returns 'unknown'. Must stay self-contained.
+ */
+export async function runCmbEasyCheckMailIdsExistPageWorld(
+  mailIds: string[]
+): Promise<Record<string, 'exists' | 'deleted' | 'unknown'>> {
+  const TIMEOUT_MS = 15_000
+  const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const uniqueIds = Array.from(new Set(mailIds.map(id => id.trim()).filter(id => GUID_RE_LOCAL.test(id))))
+  const results: Record<string, 'exists' | 'deleted' | 'unknown'> = {}
+  const checkOne = async (mailId: string): Promise<'exists' | 'deleted' | 'unknown'> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const resp = await fetch('/AjaxServers/Mail.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({ Call: 'GetMailInfo', mail_id: mailId, log_pagename: 'mail.aspx' }).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) return 'unknown'
+      const text = await resp.text()
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        return 'unknown'
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false || ci.Status === false) return 'unknown'
+      const rows = Array.isArray(json.MailInfo) ? json.MailInfo : null
+      if (rows && rows.length > 0) return 'exists'
+      return 'deleted'
+    } catch {
+      return 'unknown'
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  await Promise.all(
+    uniqueIds.map(async mailId => {
+      results[mailId] = await checkOne(mailId)
+    })
+  )
+  return results
+}
+
+/**
+ * Injected into EASY tab MAIN world: read-only cross-verification against EASY `Getmaildraft`
+ * and `Getmaillist` so a new machine/operator never duplicates an existing draft or submitted mail.
+ * Must stay completely self-contained.
+ */
+export async function runCmbEasyCrossVerifyMailsPageWorld(input: {
+  customerName: string
+  createStartDate: string
+  tasks: CmbCrossVerifyTaskInput[]
+}): Promise<Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }>> {
+  const TIMEOUT_MS = 20_000
+  const CONCURRENCY = 6
+  const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+  const norm = (s: string): string => s.trim().toLowerCase()
+  const escXml = (s: string): string =>
+    s.replace(/&/g, '&amp;amp;').replace(/</g, '').replace(/>/g, '')
+
+  const postMailList = async (params: Record<string, string>): Promise<Record<string, unknown> | null> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const resp = await fetch('/AjaxServers/Mail.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) return null
+      const json = asRec(JSON.parse(await resp.text()))
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false || ci.Status === false) return null
+      return json
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const buildMailListElement = (fields: { customerName?: string; caseVolume?: string; createStart?: string }): string => {
+    const tags: Array<[string, string]> = [
+      ['customer_name', escXml(fields.customerName ?? '')],
+      ['case_volume', escXml(fields.caseVolume ?? '')],
+      ['mail_type', ''],
+      ['mail_type_text', ''],
+      ['mail_subject', ''],
+      ['mail_to', ''],
+      ['subject_desc', ''],
+      ['mail_cc', ''],
+      ['mail_bcc', ''],
+      ['audit_user_id', ''],
+      ['audit_user_id_text', ''],
+      ['txtstartday', ''],
+      ['txtendday', ''],
+      ['activity', ''],
+      ['auditstartday', ''],
+      ['auditendday', ''],
+      ['create_starttime', escXml(fields.createStart ?? '')],
+      ['create_endtime', ''],
+      ['is_conclude', ''],
+      ['create_user', ''],
+      ['send_mail', ''],
+    ]
+    return tags.map(([k, v]) => `&lt;${k}&gt;${v}&lt;/${k}&gt;`).join('')
+  }
+
+  const tasks = Array.isArray(input.tasks) ? input.tasks : []
+  if (!tasks.length) return {}
+
+  const fetchDrafts = async (): Promise<Record<string, unknown>[]> => {
+    const rows: Record<string, unknown>[] = []
+    for (let page = 1; page <= 3; page += 1) {
+      const json = await postMailList({
+        Call: 'Getmaildraft',
+        searchKey: '',
+        pageIndex: String(page),
+        pageSize: '200',
+        _PK: 'mail_id',
+        colsel: ';mail_id;mail_subject;mail_type;customer_name;create_time;',
+        log_pagename: 'maildraft.aspx',
+      })
+      const batch = asArr(json?.TableRows)
+      if (!batch.length) break
+      rows.push(...batch)
+      const total = Number(json?.TableRowsCount ?? 0)
+      if ((Number.isFinite(total) && total > 0 && rows.length >= total) || batch.length < 200) break
+    }
+    return rows
+  }
+
+  const fetchMailListRows = async (): Promise<Record<string, unknown>[]> => {
+    const customer = input.customerName.trim()
+    if (customer) {
+      const fallbackStart = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10)
+      const startDate = input.createStartDate.trim() || fallbackStart
+      const pageSize = 200
+      const first = await postMailList({
+        Call: 'Getmaillist',
+        Element: buildMailListElement({ customerName: customer, createStart: startDate }),
+        pageIndex: '1',
+        pageSize: String(pageSize),
+        _PK: 'mail_id',
+        colsel: ';mail_id;case_volume;mail_subject;mail_type;customer_name;node_name;create_time;send_time;',
+        log_pagename: 'maillist.aspx',
+      })
+      const collected = asArr(first?.TableRows)
+      const total = Number(first?.TableRowsCount ?? 0)
+      const totalPages = Number.isFinite(total) && total > 0 ? Math.min(5, Math.ceil(total / pageSize)) : 1
+      if (totalPages > 1) {
+        const extra = await Promise.all(
+          Array.from({ length: totalPages - 1 }, (_, i) =>
+            postMailList({
+              Call: 'Getmaillist',
+              Element: buildMailListElement({ customerName: customer, createStart: startDate }),
+              pageIndex: String(i + 2),
+              pageSize: String(pageSize),
+              _PK: 'mail_id',
+              colsel: ';mail_id;case_volume;mail_subject;mail_type;customer_name;node_name;create_time;send_time;',
+              log_pagename: 'maillist.aspx',
+            })
+          )
+        )
+        for (const res of extra) {
+          const batch = asArr(res?.TableRows)
+          if (batch.length) collected.push(...batch)
+        }
+      }
+      return collected
+    }
+    const uniqueVolumes = Array.from(new Set(tasks.map(t => t.caseVolume.trim()).filter(Boolean)))
+    const collected: Record<string, unknown>[] = []
+    let idx = 0
+    const workers = new Array(Math.min(CONCURRENCY, uniqueVolumes.length)).fill(0).map(async () => {
+      while (idx < uniqueVolumes.length) {
+        const cur = uniqueVolumes[idx++]
+        const json = await postMailList({
+          Call: 'Getmaillist',
+          Element: buildMailListElement({ caseVolume: cur }),
+          pageIndex: '1',
+          pageSize: '50',
+          _PK: 'mail_id',
+          colsel: ';mail_id;case_volume;mail_subject;mail_type;customer_name;node_name;create_time;send_time;',
+          log_pagename: 'maillist.aspx',
+        })
+        const batch = asArr(json?.TableRows)
+        if (batch.length) collected.push(...batch)
+      }
+    })
+    await Promise.all(workers)
+    return collected
+  }
+
+  const [draftRows, listRows] = await Promise.all([fetchDrafts(), fetchMailListRows()])
+
+  const escapedRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const matchesTask = (row: Record<string, unknown>, task: CmbCrossVerifyTaskInput): boolean => {
+    const vol = norm(task.caseVolume)
+    if (!vol) return false
+    const rowVol = norm(asText(row.case_volume))
+    const subject = norm(asText(row.mail_subject))
+    const volMatched =
+      rowVol === vol ||
+      rowVol.includes(vol) ||
+      new RegExp(`(^|[^a-z0-9])${escapedRe(vol)}([^a-z0-9]|$)`, 'i').test(subject)
+    if (!volMatched) return false
+    const rowType = norm(asText(row.mail_type))
+    const taskType = norm(task.mailTypeName)
+    if (taskType && rowType && (rowType === taskType || rowType.includes(taskType) || taskType.includes(rowType))) {
+      return true
+    }
+    const descs = Array.isArray(task.fileDescriptions) ? task.fileDescriptions.map(norm).filter(d => d.length >= 4) : []
+    if (descs.length > 0 && descs.some(d => subject.includes(d))) {
+      return true
+    }
+    return false
+  }
+
+  const matches: Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }> = {}
+  const recordHit = (
+    taskKey: string,
+    status: 'submitted' | 'draft_saved',
+    mailId: string,
+    detail: string,
+    rawTime: string
+  ) => {
+    if (!GUID_RE_LOCAL.test(mailId)) return
+    const prev = matches[taskKey]
+    if (prev?.status === 'submitted' && status !== 'submitted') return
+    if (prev && prev.status === status) return
+    const finishedAt = rawTime ? rawTime : new Date().toISOString()
+    matches[taskKey] = { status, mailId, detail, finishedAt }
+  }
+
+  for (const row of listRows) {
+    const mailId = asText(row.mail_id).trim()
+    if (!GUID_RE_LOCAL.test(mailId)) continue
+    const nodeName = asText(row.node_name).trim()
+    const status: 'submitted' | 'draft_saved' = /草稿|拟稿/i.test(nodeName) ? 'draft_saved' : 'submitted'
+    const rawTime = asText(row.send_time).trim() || asText(row.create_time).trim()
+    const detail = `原站发文列表命中（${nodeName || (status === 'submitted' ? '已提审' : '草稿')}）`
+    for (const task of tasks) {
+      if (matchesTask(row, task)) recordHit(task.taskKey, status, mailId, detail, rawTime)
+    }
+  }
+
+  for (const row of draftRows) {
+    const mailId = asText(row.mail_id).trim()
+    if (!GUID_RE_LOCAL.test(mailId)) continue
+    const rawTime = asText(row.create_time).trim()
+    const detail = '原站发文草稿箱命中'
+    for (const task of tasks) {
+      if (matchesTask(row, task)) recordHit(task.taskKey, 'draft_saved', mailId, detail, rawTime)
+    }
+  }
+
+  return matches
+}
+
+/**
  * Injected into EASY shell tab MAIN world to open a mail draft inside `AddBusinessTab`.
  * Must stay self-contained.
  */
@@ -1403,6 +1699,57 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
       return host.getConnectionContext()
     }
     return cur
+  }
+
+  const resetDeletedDraftWal = async (scope: string, revision: number, submitFlow?: boolean): Promise<boolean> => {
+    try {
+      const putRes = await host.journal({
+        slot: 'workflow-write',
+        scope,
+        op: 'put',
+        expectedRevision: revision,
+        payload: {
+          step: 'send-mail',
+          at: Date.now(),
+          state: 'not-sent',
+          progress: {
+            phase: 'init',
+            writeStarted: false,
+            ...(submitFlow === undefined ? {} : { submitFlow }),
+            lastStep: '原站草稿已删除，已重置 WAL',
+          } satisfies CmbSendWalProgress,
+        },
+      })
+      return putRes.revision !== undefined
+    } catch {
+      return false
+    }
+  }
+
+  const checkMailIdsExist = async (
+    tabId: number,
+    mailIds: string[]
+  ): Promise<Record<string, 'exists' | 'deleted' | 'unknown'>> => {
+    const clean = Array.from(new Set(mailIds.map(id => id.trim()).filter(id => GUID_RE.test(id))))
+    if (!clean.length) return {}
+    try {
+      const res = await host.executeScript({
+        target: { tabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runCmbEasyCheckMailIdsExistPageWorld,
+        args: [clean],
+      })
+      const raw = res[0]?.result
+      return isRecord(raw) ? (raw as Record<string, 'exists' | 'deleted' | 'unknown'>) : {}
+    } catch {
+      return {}
+    }
+  }
+
+  const isSubmittedRecord = (rec: Record<string, unknown> | null): boolean => {
+    if (!rec || rec.state !== 'completed') return false
+    const progress = isRecord(rec.progress) ? rec.progress : null
+    return progress?.resultStatus === 'submitted' || progress?.lastStep === '免审发文已提交至 END'
   }
 
   return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
@@ -1617,11 +1964,18 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         const walMailId = typeof prevProgress?.mailId === 'string' ? prevProgress.mailId.trim() : ''
         const reqMailId = typeof message.mailId === 'string' ? message.mailId.trim() : ''
         const mailId = walMailId || reqMailId
+        let effectiveMailId = mailId
+        if (mailId && GUID_RE.test(mailId) && !isSubmittedRecord(rec)) {
+          const existsMap = await checkMailIdsExist(easyTabId, [mailId])
+          if (existsMap[mailId] === 'deleted') {
+            effectiveMailId = ''
+          }
+        }
         const res = await host.executeScript({
           target: { tabId: easyTabId, frameIds: [0] },
           world: 'MAIN',
           func: runCmbEasySendTaskPageWorld,
-          args: [task, mailId, caseSearchParams],
+          args: [task, effectiveMailId, caseSearchParams],
         })
         const raw = res[0]?.result as CmbExecuteSendReply | undefined
         const receipt = raw?.receipt
@@ -1639,7 +1993,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
               progress: {
                 phase: completed ? 'completed' : 'writing',
                 writeStarted: true,
-                mailId: receipt.mailId ?? (mailId || undefined),
+                mailId: receipt.mailId ?? (effectiveMailId || undefined),
                 submitFlow: task.submitFlow,
                 resultStatus: receipt.status === 'submitted' ? 'submitted' : receipt.status === 'draft_saved' ? 'draft_saved' : undefined,
                 lastStep: receipt.failedStep ?? receipt.steps.at(-1)?.name,
@@ -1656,6 +2010,27 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
           error: (raw && !raw.ok ? raw.error : '') || receipt?.error || '续传发文未完成。',
           receipt: receipt ? { ...receipt, easyOrigin: expectedOrigin } : undefined,
         } satisfies CmbExecuteSendReply
+      }
+
+      // If a draft/pending WAL record points to a mail_id that was explicitly deleted on EASY, reset WAL so a fresh draft can be created.
+      try {
+        const preHead = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+        const preRec = isRecord(preHead.payload) ? preHead.payload : null
+        const preProgress = preRec && isRecord(preRec.progress) ? preRec.progress : null
+        const preState = typeof preRec?.state === 'string' ? preRec.state : ''
+        const walMailId = typeof preProgress?.mailId === 'string' ? preProgress.mailId.trim() : ''
+        if (
+          preHead.revision !== undefined &&
+          (preState === 'pending' || (preState === 'completed' && !isSubmittedRecord(preRec))) &&
+          GUID_RE.test(walMailId)
+        ) {
+          const existsMap = await checkMailIdsExist(easyTabId, [walMailId])
+          if (existsMap[walMailId] === 'deleted') {
+            await resetDeletedDraftWal(scope, preHead.revision, task.submitFlow)
+          }
+        }
+      } catch {
+        // fail safe: keep existing WAL protection
       }
 
       const canDispatch = () => {
@@ -1768,6 +2143,8 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             } satisfies CmbSendWalProgress,
           },
         }).catch(() => undefined)
+      } else if (raw && !raw.ok && raw.receipt?.writeStarted === false && head.revision !== undefined && !isSubmittedRecord(rec)) {
+        await resetDeletedDraftWal(scope, head.revision)
       }
       return raw ?? { ok: false, error: 'EASY 页面未返回核验结果。' }
     }
@@ -1783,6 +2160,9 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         ? message.taskKeys.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
         : []
       const sendReceipts: Record<string, CmbSendReceipt> = {}
+      const clearedSet = new Set<string>()
+      let crossVerifiedCount = 0
+      const candidatesToVerify: Array<{ taskKey: string; scope: string; revision: number; mailId: string }> = []
       const fnMarkedFileIds = new Set<string>()
       const fnPendingFileIds = new Set<string>()
       await Promise.all(
@@ -1794,7 +2174,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             if (!rec) return
             const state = typeof rec.state === 'string' ? rec.state : ''
             const progress = isRecord(rec.progress) ? rec.progress : null
-            const mailId = typeof progress?.mailId === 'string' ? progress.mailId : undefined
+            const mailId = typeof progress?.mailId === 'string' ? progress.mailId.trim() : undefined
             const finishedAt = new Date(typeof rec.at === 'number' ? rec.at : Date.now()).toISOString()
             const status: CmbSendReceipt['status'] | null =
               state === 'completed'
@@ -1805,6 +2185,9 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
                   ? 'pending_verification'
                   : null
             if (!status) return
+            if (status !== 'submitted' && mailId && GUID_RE.test(mailId) && head.revision !== undefined) {
+              candidatesToVerify.push({ taskKey, scope, revision: head.revision, mailId })
+            }
             sendReceipts[taskKey] = {
               taskKey,
               caseVolume: '',
@@ -1825,6 +2208,90 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
           }
         })
       )
+      if (candidatesToVerify.length > 0 && ctx.easyTabId != null && host.allowsEasyOrigin(expectedOrigin)) {
+        const existsMap = await checkMailIdsExist(
+          ctx.easyTabId,
+          candidatesToVerify.map(item => item.mailId)
+        )
+        for (const item of candidatesToVerify) {
+          if (existsMap[item.mailId] === 'deleted') {
+            await resetDeletedDraftWal(item.scope, item.revision)
+            delete sendReceipts[item.taskKey]
+            clearedSet.add(item.taskKey)
+          }
+        }
+      }
+      const sendTasks = Array.isArray(message.sendTasks)
+        ? message.sendTasks.filter(
+            (t): t is CmbCrossVerifyTaskInput =>
+              isRecord(t) && typeof t.taskKey === 'string' && t.taskKey.trim().length > 0 && typeof t.caseVolume === 'string'
+          )
+        : []
+      if (sendTasks.length > 0 && ctx.easyTabId != null && host.allowsEasyOrigin(expectedOrigin)) {
+        try {
+          const crossRes = await host.executeScript({
+            target: { tabId: ctx.easyTabId, frameIds: [0] },
+            world: 'MAIN',
+            func: runCmbEasyCrossVerifyMailsPageWorld,
+            args: [
+              {
+                customerName: typeof message.customerName === 'string' ? message.customerName.trim() : '',
+                createStartDate: typeof message.createStartDate === 'string' ? message.createStartDate.trim() : '',
+                tasks: sendTasks,
+              },
+            ],
+          })
+          const hits = isRecord(crossRes[0]?.result)
+            ? (crossRes[0].result as Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }>)
+            : {}
+          for (const [taskKey, hit] of Object.entries(hits)) {
+            if (!hit || !GUID_RE.test(hit.mailId)) continue
+            const existing = sendReceipts[taskKey]
+            if (existing && (existing.status === 'submitted' || existing.status === hit.status)) continue
+            sendReceipts[taskKey] = {
+              taskKey,
+              caseVolume: sendTasks.find(t => t.taskKey === taskKey)?.caseVolume ?? '',
+              status: hit.status,
+              mailId: hit.mailId,
+              steps: [{ name: '原站交叉核验命中', ok: true, detail: hit.detail }],
+              finishedAt: hit.finishedAt || new Date().toISOString(),
+              easyOrigin: expectedOrigin,
+              writeStarted: true,
+              retryable: false,
+              canResume: hit.status === 'draft_saved',
+            }
+            clearedSet.delete(taskKey)
+            crossVerifiedCount += 1
+            const scope = JSON.stringify(['cmb-transfer-send', expectedOrigin, expectedOperator, taskKey])
+            try {
+              const cur = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+              await host.journal({
+                slot: 'workflow-write',
+                scope,
+                op: 'put',
+                expectedRevision: cur.revision ?? 0,
+                payload: {
+                  step: 'send-mail',
+                  at: Date.now(),
+                  state: 'completed',
+                  progress: {
+                    phase: 'completed',
+                    writeStarted: true,
+                    mailId: hit.mailId,
+                    resultStatus: hit.status,
+                    lastStep: hit.detail,
+                  } satisfies CmbSendWalProgress,
+                },
+              })
+            } catch {
+              // ignore individual WAL backfill errors
+            }
+          }
+        } catch {
+          // fail safe: keep local WAL results if cross-verify script fails
+        }
+      }
+      const clearedSendTaskKeys = [...clearedSet]
       try {
         const headsRes = await host.journal({ slot: 'workflow-write', op: 'heads' })
         const heads = Array.isArray(headsRes.payload) ? headsRes.payload : []
@@ -1858,6 +2325,8 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         ok: true,
         easyOrigin: expectedOrigin,
         sendReceipts,
+        clearedSendTaskKeys: clearedSendTaskKeys.length ? clearedSendTaskKeys : undefined,
+        crossVerifiedCount: crossVerifiedCount > 0 ? crossVerifiedCount : undefined,
         fnMarkedFileIds: [...fnMarkedFileIds],
         fnPendingFileIds: [...fnPendingFileIds],
       } satisfies CmbSyncWalStatesReply

@@ -75,6 +75,13 @@ export interface CmbSendWalProgress {
   attachmentNames?: string[]
 }
 
+export interface CmbCrossVerifyTaskInput {
+  taskKey: string
+  caseVolume: string
+  mailTypeName: string
+  fileDescriptions: string[]
+}
+
 export type CmbAutomationRequest =
   | {
       channel: typeof CMB_AUTOMATION_CHANNEL
@@ -110,6 +117,9 @@ export type CmbAutomationRequest =
       action: 'syncWalStates'
       taskKeys: string[]
       fnFileIds: string[]
+      customerName?: string
+      createStartDate?: string
+      sendTasks?: CmbCrossVerifyTaskInput[]
     }
   | {
       channel: typeof CMB_AUTOMATION_CHANNEL
@@ -131,6 +141,8 @@ export type CmbSyncWalStatesReply =
       ok: true
       easyOrigin?: string
       sendReceipts: Record<string, CmbSendReceipt>
+      clearedSendTaskKeys?: string[]
+      crossVerifiedCount?: number
       fnMarkedFileIds: string[]
       fnPendingFileIds: string[]
     }

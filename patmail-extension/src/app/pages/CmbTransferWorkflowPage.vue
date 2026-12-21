@@ -14,6 +14,7 @@ import { scopeFromConnection } from '../../shared/connection'
 import type { CmbFnReceipt, CmbSendReceipt, CmbSendTaskPayload } from '../../shared/cmb-transfer-channel'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { PermitPool } from '../../utils/permit-pool'
+import { taskCheckSnapshot, type TaskCheckStatus } from '../check-progress'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
 import { confirmDialog } from '../dialog'
@@ -64,7 +65,10 @@ defineEmits<{
 
 const STORAGE_KEY = 'patmail.cmbTransferWorkflow.params.v1'
 const MAIL_CONFIG_STORAGE_KEY = 'patmail.cmbTransferWorkflow.mailConfig.v1'
+const CONTACTS_CACHE_STORAGE_KEY = 'patmail.cmbTransferWorkflow.contactsCache.v1'
+const CONTACTS_CACHE_TTL_MS = 15 * 60_000
 const CONCURRENCY = 6
+const SEND_CONCURRENCY = 6
 const PAGE_SIZE = 100
 const FN_BATCH_SIZE = 20
 const bridge: MessageBridge = createWorkflowBridge('cmb-transfer')
@@ -131,11 +135,41 @@ const customerContactItems = ref<Array<{ value: string; label: string; email: st
 const matchedCustomerNames = ref<string[]>([])
 const loadingMailDicts = ref(false)
 const loadingCustomerContacts = ref(false)
+const showContactProgress = ref(false)
+const crossVerifying = ref(false)
+const contactLoadTotal = ref(0)
+const contactLoadDone = ref(0)
+const contactLoadStage = ref('')
+const contactLoadStartedAt = ref(0)
+const fetchStartedAt = ref(0)
+const fnStartedAt = ref(0)
+const sendStartedAt = ref(0)
+const settledProgress = ref<TopProgress | null>(null)
+let settledProgressTimer: ReturnType<typeof setTimeout> | null = null
 const customToMode = ref(false)
 const customCcMode = ref(false)
 const bccPickerValue = ref('')
 const customBccInput = ref('')
 let customerContactTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSettledProgress(): void {
+  if (settledProgressTimer) {
+    clearTimeout(settledProgressTimer)
+    settledProgressTimer = null
+  }
+  settledProgress.value = null
+}
+
+function setSettledProgress(entry: Omit<TopProgress, 'visible' | 'eta' | 'onDismiss'>, autoClearMs?: number): void {
+  clearSettledProgress()
+  settledProgress.value = { ...entry, visible: true, eta: '', onDismiss: clearSettledProgress }
+  if (autoClearMs && autoClearMs > 0) {
+    settledProgressTimer = setTimeout(() => {
+      settledProgressTimer = null
+      settledProgress.value = null
+    }, autoClearMs)
+  }
+}
 
 const senderSelectOptions = computed(() => {
   const opts = senderDictItems.value.map(s => ({ value: s.label, label: s.label }))
@@ -250,7 +284,65 @@ function compactCustomerName(name: string): string {
   return name.trim().replace(/\s+/g, '')
 }
 
-async function loadCustomerContacts(force = false): Promise<void> {
+type CmbContactItem = { value: string; label: string; email: string; name: string; contactType: string }
+type CmbContactCacheEntry = {
+  updatedAt: number
+  matchedCustomers: Array<{ id: string; name: string }>
+  contacts: CmbContactItem[]
+}
+
+function contactCacheKey(): string {
+  const origin = currentAccount.value?.easyOrigin || ''
+  const key = compactCustomerName(customerName.value)
+  return origin && key ? `${origin}::${key}` : ''
+}
+
+function readContactsCacheMap(): Record<string, CmbContactCacheEntry> {
+  try {
+    const raw = localStorage.getItem(CONTACTS_CACHE_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as Record<string, CmbContactCacheEntry>
+  } catch {
+    return {}
+  }
+}
+
+function saveContactsCache(entry: CmbContactCacheEntry): void {
+  const cacheKey = contactCacheKey()
+  if (!cacheKey) return
+  try {
+    const map = readContactsCacheMap()
+    map[cacheKey] = entry
+    const keys = Object.keys(map)
+    if (keys.length > 10) {
+      keys
+        .sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0))
+        .slice(0, keys.length - 10)
+        .forEach(k => delete map[k])
+    }
+    localStorage.setItem(CONTACTS_CACHE_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function hydrateContactsFromCache(): CmbContactCacheEntry | null {
+  const cacheKey = contactCacheKey()
+  if (!cacheKey) return null
+  const entry = readContactsCacheMap()[cacheKey]
+  if (!entry || !Array.isArray(entry.contacts)) return null
+  if (entry.contacts.length > 0) {
+    customerContactItems.value = entry.contacts
+    matchedCustomerNames.value = Array.isArray(entry.matchedCustomers)
+      ? entry.matchedCustomers.map(c => c.name).filter(Boolean)
+      : []
+  }
+  return entry
+}
+
+async function loadCustomerContacts(force = false, options?: { silent?: boolean }): Promise<void> {
   if (!isConnected.value || loadingCustomerContacts.value) return
   const key = compactCustomerName(customerName.value)
   if (!key) {
@@ -258,7 +350,20 @@ async function loadCustomerContacts(force = false): Promise<void> {
     matchedCustomerNames.value = []
     return
   }
+  const cached = hydrateContactsFromCache()
+  if (!force && cached && cached.contacts.length > 0 && Date.now() - cached.updatedAt < CONTACTS_CACHE_TTL_MS) {
+    return
+  }
+  const silent = options?.silent ?? !force
   loadingCustomerContacts.value = true
+  showContactProgress.value = !silent
+  if (!silent) {
+    clearSettledProgress()
+    contactLoadStartedAt.value = Date.now()
+    contactLoadTotal.value = 2
+    contactLoadDone.value = 0
+    contactLoadStage.value = '正在拉取 EASY 客户列表...'
+  }
   try {
     const candidates: Array<{ id: string; name: string }> = []
     const seenIds = new Set<string>()
@@ -271,85 +376,155 @@ async function loadCustomerContacts(force = false): Promise<void> {
       candidates.push({ id: cleanId, name: name.trim() })
     }
 
-    const profileExact: Array<{ id: string; name: string }> = []
-    const profileLoose: Array<{ id: string; name: string }> = []
-    for (const profile of customers.value) {
-      if (!profile.easyCustomerId) continue
-      const pname = compactCustomerName(profile.name)
-      if (!pname) continue
-      if (pname === key) profileExact.push({ id: profile.easyCustomerId, name: profile.name })
-      else if (pname.includes(key) || key.includes(pname)) profileLoose.push({ id: profile.easyCustomerId, name: profile.name })
-    }
-    for (const c of (profileExact.length > 0 ? profileExact : profileLoose).slice(0, 3)) {
-      addCandidate(c.id, c.name)
-    }
-
-    const listRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'customerList', force } }).catch(() => null)
-    if (listRes && listRes.type === MessageType.DictionaryResult && listRes.payload.ok && listRes.payload.data.kind === 'customerList') {
-      const exact: Array<{ id: string; name: string }> = []
-      const loose: Array<{ id: string; name: string }> = []
-      for (const item of listRes.payload.data.customers) {
-        const cname = compactCustomerName(item.name)
-        if (!cname) continue
-        if (cname === key) exact.push(item)
-        else if (cname.length >= 2 && key.length >= 2 && (cname.includes(key) || key.includes(cname))) loose.push(item)
-      }
-      for (const c of (exact.length > 0 ? exact : loose).slice(0, 3)) {
+    if (!force && cached?.matchedCustomers?.length) {
+      for (const c of cached.matchedCustomers.slice(0, 3)) {
         addCandidate(c.id, c.name)
+      }
+    } else {
+      const profileExact: Array<{ id: string; name: string }> = []
+      const profileLoose: Array<{ id: string; name: string }> = []
+      for (const profile of customers.value) {
+        if (!profile.easyCustomerId) continue
+        const pname = compactCustomerName(profile.name)
+        if (!pname) continue
+        if (pname === key) profileExact.push({ id: profile.easyCustomerId, name: profile.name })
+        else if (pname.includes(key) || key.includes(pname)) profileLoose.push({ id: profile.easyCustomerId, name: profile.name })
+      }
+      for (const c of (profileExact.length > 0 ? profileExact : profileLoose).slice(0, 3)) {
+        addCandidate(c.id, c.name)
+      }
+
+      const listRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'customerList', force } }).catch(() => null)
+      if (listRes && listRes.type === MessageType.DictionaryResult && listRes.payload.ok && listRes.payload.data.kind === 'customerList') {
+        const exact: Array<{ id: string; name: string }> = []
+        const loose: Array<{ id: string; name: string }> = []
+        for (const item of listRes.payload.data.customers) {
+          const cname = compactCustomerName(item.name)
+          if (!cname) continue
+          if (cname === key) exact.push(item)
+          else if (cname.length >= 2 && key.length >= 2 && (cname.includes(key) || key.includes(cname))) loose.push(item)
+        }
+        for (const c of (exact.length > 0 ? exact : loose).slice(0, 3)) {
+          addCandidate(c.id, c.name)
+        }
       }
     }
 
     const targets = candidates.slice(0, 3)
+    if (!silent) {
+      contactLoadTotal.value = Math.max(1, 1 + targets.length)
+      contactLoadDone.value = 1
+      contactLoadStage.value = targets.length ? `正在读取 ${targets.length} 个匹配客户联系人...` : '未匹配到客户目录'
+    }
     if (!targets.length) {
-      customerContactItems.value = []
-      matchedCustomerNames.value = []
+      if (!cached?.contacts?.length) {
+        customerContactItems.value = []
+        matchedCustomerNames.value = []
+      }
+      if (!silent) {
+        setSettledProgress({
+          done: contactLoadTotal.value,
+          total: contactLoadTotal.value,
+          percent: 100,
+          status: 'done',
+          label: '招商联系人加载',
+          summary: cached?.contacts?.length ? `已保留缓存 ${cached.contacts.length} 位联系人` : '未匹配到客户目录',
+          detail: `客户关键词：${customerName.value.trim()}`,
+        }, 4500)
+      }
       return
     }
 
     const dirResults = await Promise.all(
       targets.map(async c => {
         const res = await bridge.request({ type: MessageType.ReadCustomerDirectory, payload: { customerId: c.id } }).catch(() => null)
+        if (!silent) {
+          contactLoadDone.value += 1
+          contactLoadStage.value = `已读取 ${c.name}（${Math.min(targets.length, contactLoadDone.value - 1)}/${targets.length}）`
+        }
         return { customer: c, res }
       })
     )
 
-    const seenEmails = new Set<string>()
-    const contacts: Array<{ value: string; label: string; email: string; name: string; contactType: string }> = []
-    const matchedNames: string[] = []
+    const mergedByEmail = new Map<string, CmbContactItem>()
+    if (!force && cached?.contacts?.length) {
+      for (const item of cached.contacts) {
+        const emailKey = extractEmailKey(item.email || item.value)
+        if (emailKey) mergedByEmail.set(emailKey, item)
+      }
+    }
+    const matchedCustomers: Array<{ id: string; name: string }> = []
+    let freshCount = 0
     for (const { customer, res } of dirResults) {
       if (!res || res.type !== MessageType.CustomerDirectoryResult || !res.payload.ok) continue
-      matchedNames.push(customer.name)
+      matchedCustomers.push(customer)
       for (const row of res.payload.data.rows) {
         const rawEmail = row.email.trim()
         if (!rawEmail) continue
         const emailKey = extractEmailKey(rawEmail)
-        if (!emailKey || seenEmails.has(emailKey)) continue
-        seenEmails.add(emailKey)
+        if (!emailKey) continue
         const name = row.name.trim()
         const contactType = row.contactType.trim()
         const value = rawEmail.includes('<') ? rawEmail : `${name || rawEmail}<${rawEmail}>`
         const label = `${name ? `${name} <${rawEmail}>` : rawEmail}${contactType ? ` · ${contactType}` : ''}`
-        contacts.push({ value, label, email: rawEmail, name, contactType })
+        mergedByEmail.set(emailKey, { value, label, email: rawEmail, name, contactType })
+        freshCount += 1
       }
     }
-    customerContactItems.value = contacts
-    matchedCustomerNames.value = matchedNames
+    if (freshCount > 0 || !cached?.contacts?.length) {
+      const contacts = [...mergedByEmail.values()]
+      customerContactItems.value = contacts
+      matchedCustomerNames.value = matchedCustomers.map(c => c.name)
+      saveContactsCache({
+        updatedAt: Date.now(),
+        matchedCustomers: matchedCustomers.length ? matchedCustomers : (cached?.matchedCustomers ?? []),
+        contacts,
+      })
+      if (!silent) {
+        setSettledProgress({
+          done: contactLoadTotal.value,
+          total: contactLoadTotal.value,
+          percent: 100,
+          status: 'done',
+          label: '招商联系人加载',
+          summary: `已加载 ${contacts.length} 位客户联系人`,
+          detail: matchedCustomerNames.value.length ? `匹配客户：${matchedCustomerNames.value.join('、')}` : '未匹配到客户联系人',
+        }, 4500)
+      }
+    } else if (!silent) {
+      setSettledProgress({
+        done: contactLoadTotal.value,
+        total: contactLoadTotal.value,
+        percent: 100,
+        status: 'hold',
+        label: '招商联系人加载',
+        summary: `原站未返回新数据，已兜底使用缓存 ${cached.contacts.length} 位联系人`,
+        detail: matchedCustomerNames.value.join('、'),
+      }, 4500)
+    }
   } catch {
-    // non-fatal contact directory load
+    // non-fatal contact directory load; keep cached contacts as fallback
   } finally {
     loadingCustomerContacts.value = false
+    showContactProgress.value = false
   }
+}
+
+function ensureCustomerContacts(): void {
+  if (customerContactItems.value.length > 0 || loadingCustomerContacts.value) return
+  void loadCustomerContacts(false, { silent: true })
 }
 
 async function loadMailDictionaries(force = false): Promise<void> {
   if (!isConnected.value || loadingMailDicts.value) return
   loadingMailDicts.value = true
+  if (force && contactLoadStartedAt.value === 0) contactLoadStartedAt.value = Date.now()
   try {
     const [senderRes, sigRes, revRes] = await Promise.all([
       fetchMailSenders(bridge, force),
       fetchMailboxSignature(bridge, force),
       bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'reviewer', force } }).catch(() => null),
-      loadCustomerContacts(force),
+      loadCustomerContacts(force, { silent: !force }),
     ])
     senderDictItems.value = senderRes.items.map(s => ({ id: s.id, label: s.label }))
     signatureDictItems.value = (sigRes.data?.items ?? []).map(s => ({ id: s.id, name: s.name }))
@@ -382,13 +557,6 @@ function syncFromGlobalRules(): void {
   }
   statusMessage.value = '已从「发文规则 / 文件管理」同步默认发件人、签名与复核人。'
 }
-
-const fixedBccText = computed({
-  get: () => mailConfig.fixedBcc.join('\n'),
-  set: (val: string) => {
-    mailConfig.fixedBcc = val.split(/[\n,;；]+/).map(s => s.trim()).filter(Boolean)
-  },
-})
 
 const running = ref(false)
 const runningFn = ref(false)
@@ -586,16 +754,41 @@ async function persistDeskSnapshot(): Promise<void> {
 
 const plan = computed(() => classifyCmbFiles(rawFiles.value, { onlyPdf: mailConfig.onlyPdf !== false }))
 
-async function syncWalReceipts(): Promise<void> {
-  if (!isConnected.value || rawFiles.value.length === 0) return
+function computeCrossVerifyStartDate(tasks: readonly CmbSendTask[], fallbackStart: string): string {
+  let minDate = ''
+  for (const task of tasks) {
+    for (const file of task.files) {
+      const m = /^(\d{4}-\d{2}-\d{2})/.exec((file.uploadTime || '').trim())
+      if (m?.[1] && (!minDate || m[1] < minDate)) minDate = m[1]
+    }
+  }
+  if (!minDate) return fallbackStart
+  const ts = Date.parse(`${minDate}T00:00:00Z`)
+  if (!Number.isFinite(ts)) return fallbackStart
+  return new Date(ts - 86_400_000).toISOString().slice(0, 10)
+}
+
+async function syncWalReceipts(): Promise<number> {
+  if (!isConnected.value || rawFiles.value.length === 0) return 0
   const scope = cmbDeskScope(currentAccount.value)
   const searchRun = runToken
   const taskKeys = plan.value.sendTasks.map(t => t.taskKey)
   const fnFileIds = plan.value.markFnRows.map(r => r.fileId)
-  if (!taskKeys.length && !fnFileIds.length) return
+  if (!taskKeys.length && !fnFileIds.length) return 0
   try {
-    const res = await syncCmbWalStates({ taskKeys, fnFileIds })
-    if (!res.ok || disposed || searchRun !== runToken || scope !== cmbDeskScope(currentAccount.value)) return
+    const res = await syncCmbWalStates({
+      taskKeys,
+      fnFileIds,
+      customerName: customerName.value.trim(),
+      createStartDate: computeCrossVerifyStartDate(plan.value.sendTasks, updateStart.value),
+      sendTasks: plan.value.sendTasks.map(t => ({
+        taskKey: t.taskKey,
+        caseVolume: t.caseVolume,
+        mailTypeName: t.mailTypeName,
+        fileDescriptions: t.files.map(f => f.fileDescription).filter(Boolean),
+      })),
+    })
+    if (!res.ok || disposed || searchRun !== runToken || scope !== cmbDeskScope(currentAccount.value)) return 0
     let changed = false
     if (Object.keys(res.sendReceipts).length > 0) {
       const nextSend = { ...sendReceiptsByTaskKey.value }
@@ -612,6 +805,23 @@ async function syncWalReceipts(): Promise<void> {
         }
         if (receipt.status === 'submitted' || receipt.status === 'draft_saved' || receipt.status === 'pending_verification') {
           if (nextSel.delete(k)) changed = true
+        }
+      }
+      sendReceiptsByTaskKey.value = nextSend
+      selectedTaskKeys.value = nextSel
+    }
+    if (res.clearedSendTaskKeys?.length) {
+      const nextSend = { ...sendReceiptsByTaskKey.value }
+      const nextSel = new Set(selectedTaskKeys.value)
+      const planKeys = new Set(plan.value.sendTasks.map(t => t.taskKey))
+      for (const k of res.clearedSendTaskKeys) {
+        if (k in nextSend) {
+          delete nextSend[k]
+          changed = true
+        }
+        if (planKeys.has(k) && !nextSel.has(k)) {
+          nextSel.add(k)
+          changed = true
         }
       }
       sendReceiptsByTaskKey.value = nextSend
@@ -639,8 +849,10 @@ async function syncWalReceipts(): Promise<void> {
       selectedFnIds.value = nextSelFn
     }
     if (changed && !running.value) void persistDeskSnapshot()
+    return res.crossVerifiedCount ?? 0
   } catch {
     // passive WAL sync should not break UI
+    return 0
   }
 }
 
@@ -719,15 +931,17 @@ async function restoreDeskSnapshot(): Promise<void> {
 }
 
 watch(customerName, () => {
+  hydrateContactsFromCache()
   if (customerContactTimer) clearTimeout(customerContactTimer)
   customerContactTimer = setTimeout(() => {
     customerContactTimer = null
-    void loadCustomerContacts(false)
+    void loadCustomerContacts(false, { silent: true })
   }, 400)
 })
 
 watch(currentAccount, next => {
   if (next) {
+    hydrateContactsFromCache()
     void loadMailDictionaries(false)
     if (rawFiles.value.length === 0) void restoreDeskSnapshot()
     else void syncWalReceipts()
@@ -744,6 +958,10 @@ onBeforeUnmount(() => {
   if (customerContactTimer) {
     clearTimeout(customerContactTimer)
     customerContactTimer = null
+  }
+  if (settledProgressTimer) {
+    clearTimeout(settledProgressTimer)
+    settledProgressTimer = null
   }
   if (deskDirty) {
     void persistDeskSnapshot()
@@ -862,53 +1080,77 @@ function toggleTaskKey(taskKey: string): void {
 }
 
 const topProgress = computed<TopProgress>(() => {
+  const runStatus: TaskCheckStatus = 'run'
   if (runningSend.value) {
     const total = Math.max(1, sendTotalCount.value)
     const done = sendDoneCount.value
+    const snapshot = taskCheckSnapshot(done, total, sendStartedAt.value || Date.now(), Date.now(), runStatus)
     return {
       visible: true,
-      done,
-      total,
-      percent: Math.min(99, Math.max(5, Math.round((done / total) * 100))),
-      eta: '',
-      status: 'running',
+      done: snapshot.done,
+      total: snapshot.total,
+      percent: Math.min(99, Math.max(5, snapshot.percent)),
+      eta: snapshot.eta,
+      status: runStatus,
       label: '招商 8 分支批量发文',
-      summary: `已完成 ${done}/${sendTotalCount.value} 封`,
+      summary: `已完成 ${snapshot.done}/${sendTotalCount.value} 封`,
       detail: submitFlow.value ? '正在创建草稿、清洗正文、保存并提交免审流程...' : '正在创建草稿、补挂附件、清洗正文并保存草稿...',
     }
   }
   if (runningFn.value) {
     const total = Math.max(1, fnTotalCount.value)
     const done = fnDoneCount.value
+    const snapshot = taskCheckSnapshot(done, total, fnStartedAt.value || Date.now(), Date.now(), runStatus)
     return {
       visible: true,
-      done,
-      total,
-      percent: Math.min(99, Math.max(5, Math.round((done / total) * 100))),
-      eta: '',
-      status: 'running',
+      done: snapshot.done,
+      total: snapshot.total,
+      percent: Math.min(99, Math.max(5, snapshot.percent)),
+      eta: snapshot.eta,
+      status: runStatus,
       label: '招商批量标记已登回执(FN)',
-      summary: `已完成 ${done}/${fnTotalCount.value} 条`,
+      summary: `已完成 ${snapshot.done}/${fnTotalCount.value} 条`,
       detail: '纯接口批量调用 SaveFileReceiveInfo...',
     }
   }
-  if (!running.value) {
-    return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
+  if (running.value) {
+    const total = Math.max(totalPages.value, 1)
+    const done = completedPages.value
+    const snapshot = taskCheckSnapshot(done, total, fetchStartedAt.value || Date.now(), Date.now(), runStatus)
+    return {
+      visible: true,
+      done: snapshot.done,
+      total: snapshot.total,
+      percent: Math.min(99, Math.max(5, snapshot.percent)),
+      eta: snapshot.eta,
+      status: runStatus,
+      label: '招商官文转文',
+      summary: `已完成 ${snapshot.done}/${snapshot.total} 页 · 已拉取 ${rawFiles.value.length} 条`,
+      detail: crossVerifying.value
+        ? '正在交叉核验原站草稿与已提审记录...'
+        : `待标FN ${plan.value.markFnRows.length} · 8分支计划 ${plan.value.sendTasks.length}`,
+    }
   }
-  const total = Math.max(totalPages.value, 1)
-  const done = completedPages.value
-  const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
-  return {
-    visible: true,
-    done,
-    total,
-    percent,
-    eta: '',
-    status: 'running',
-    label: '招商官文转文',
-    summary: `已完成 ${done}/${total} 页 · 已拉取 ${rawFiles.value.length} 条`,
-    detail: `待标FN ${plan.value.markFnRows.length} · 8分支计划 ${plan.value.sendTasks.length}`,
+  if (loadingCustomerContacts.value && showContactProgress.value) {
+    const total = Math.max(1, contactLoadTotal.value || 2)
+    const done = Math.min(total, contactLoadDone.value)
+    const snapshot = taskCheckSnapshot(done, total, contactLoadStartedAt.value || Date.now(), Date.now(), runStatus)
+    return {
+      visible: true,
+      done: snapshot.done,
+      total: snapshot.total,
+      percent: Math.min(99, Math.max(8, snapshot.percent)),
+      eta: snapshot.eta,
+      status: runStatus,
+      label: '招商字典与联系人',
+      summary: `加载字典与联系人 ${snapshot.done}/${snapshot.total}`,
+      detail: contactLoadStage.value || '正在读取发件箱、签名、复核人与客户联系人...',
+    }
   }
+  if (settledProgress.value) {
+    return settledProgress.value
+  }
+  return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
 })
 
 useTopProgress(topProgress, computed(() => props.isActive))
@@ -946,6 +1188,8 @@ async function startFetch(): Promise<void> {
   let firstPageAccepted = false
 
   cancelScheduledDeskPersist()
+  clearSettledProgress()
+  fetchStartedAt.value = Date.now()
   running.value = true
   totalCount.value = 0
   totalPages.value = 1
@@ -1063,10 +1307,27 @@ async function startFetch(): Promise<void> {
       throw new Error(`EASY 报告 ${firstData.total} 条，实际取得 ${rawFiles.value.length} 条，结果不完整。`)
     }
     syncDefaultSelections()
-    await syncWalReceipts()
+    crossVerifying.value = true
+    let crossHits = 0
+    try {
+      crossHits = await syncWalReceipts()
+    } finally {
+      crossVerifying.value = false
+    }
     if (disposed || token !== runToken) return
     controller.signal.throwIfAborted()
-    statusMessage.value = `检索完成：共 ${rawFiles.value.length} 条未处理 CPC 官文，待标 FN ${plan.value.markFnRows.length} 条，8 分支计划 ${plan.value.sendTasks.length} 封。`
+    statusMessage.value =
+      `检索完成：共 ${rawFiles.value.length} 条未处理 CPC 官文，待标 FN ${plan.value.markFnRows.length} 条，8 分支计划 ${plan.value.sendTasks.length} 封` +
+      (crossHits > 0 ? `（原站交叉核验命中 ${crossHits} 封已有草稿/已提审）。` : '。')
+    setSettledProgress({
+      done: totalPages.value,
+      total: Math.max(1, totalPages.value),
+      percent: 100,
+      status: 'done',
+      label: '招商官文检索',
+      summary: `已完成 ${rawFiles.value.length} 条未处理官文分类`,
+      detail: `待标FN ${plan.value.markFnRows.length} · 8分支计划 ${plan.value.sendTasks.length}`,
+    }, 6000)
     await persistDeskSnapshot()
   } catch (err) {
     if (disposed || token !== runToken) return
@@ -1074,6 +1335,15 @@ async function startFetch(): Promise<void> {
       statusMessage.value = firstPageAccepted
         ? `已停止检索（保留本次已拉取的 ${rawFiles.value.length} 条结果）。`
         : previousFiles.length ? `已停止检索（保留上次的 ${previousFiles.length} 条结果）。` : '已停止检索。'
+      setSettledProgress({
+        done: completedPages.value,
+        total: Math.max(1, totalPages.value),
+        percent: Math.round((completedPages.value / Math.max(1, totalPages.value)) * 100),
+        status: 'hold',
+        label: '招商官文检索',
+        summary: '已停止检索',
+        detail: statusMessage.value,
+      }, 6000)
     } else {
       statusMessage.value = ''
       if (firstPageAccepted) {
@@ -1084,6 +1354,15 @@ async function startFetch(): Promise<void> {
       const reason = err instanceof Error ? err.message : String(err)
       const retained = previousFiles.length ? `保留上次的 ${previousFiles.length} 条结果。` : ''
       errorMessage.value = `检索未完成。${reason}${retained}`
+      setSettledProgress({
+        done: completedPages.value,
+        total: Math.max(1, totalPages.value),
+        percent: Math.round((completedPages.value / Math.max(1, totalPages.value)) * 100),
+        status: 'fail',
+        label: '招商官文检索',
+        summary: '检索未完成',
+        detail: errorMessage.value,
+      }, 8000)
     }
   } finally {
     if (!disposed && token === runToken) {
@@ -1150,6 +1429,8 @@ async function runBatchMarkFn(): Promise<void> {
   })
   if (!confirmed) return
 
+  clearSettledProgress()
+  fnStartedAt.value = Date.now()
   runningFn.value = true
   fnStopRequested = false
   fnDoneCount.value = 0
@@ -1205,6 +1486,15 @@ async function runBatchMarkFn(): Promise<void> {
         ? `已停止标 FN：成功 ${marked} 条，待核验/失败 ${failed} 条。`
         : `批量标 FN 完成：成功 ${marked} 条，待核验/失败 ${failed} 条。`
     }
+    setSettledProgress({
+      done: fnDoneCount.value,
+      total: targets.length,
+      percent: Math.round((fnDoneCount.value / Math.max(1, targets.length)) * 100),
+      status: errorMessage.value ? 'fail' : (fnStopRequested || failed > 0 ? 'hold' : 'done'),
+      label: '招商批量标 FN',
+      summary: `成功 ${marked} 条 · 待核验/失败 ${failed} 条`,
+      detail: errorMessage.value || statusMessage.value,
+    }, 8000)
   } finally {
     runningFn.value = false
     await persistDeskSnapshot()
@@ -1231,11 +1521,13 @@ async function runBatchSend(): Promise<void> {
   const modeText = submitFlow.value ? '保存草稿并自动提交（仅免审 END 节点）' : '仅生成并保存草稿'
   const confirmed = await confirmDialog({
     title: `确认批量执行 ${targets.length} 封招商发文？`,
-    message: `目标站点：${connectedLabel.value}\n执行模式：${modeText}\n主送：${mailConfig.fixedTo}\n首位抄送：${mailConfig.fixedCcFirst}`,
+    message: `目标站点：${connectedLabel.value}\n执行模式：${modeText}\n并发流水线：${SEND_CONCURRENCY} 路并发（逐封独立 WAL 保护）\n主送：${mailConfig.fixedTo}\n首位抄送：${mailConfig.fixedCcFirst}`,
     confirmLabel: '开始执行发文',
   })
   if (!confirmed) return
 
+  clearSettledProgress()
+  sendStartedAt.value = Date.now()
   runningSend.value = true
   sendStopRequested = false
   sendDoneCount.value = 0
@@ -1244,85 +1536,85 @@ async function runBatchSend(): Promise<void> {
   let failed = 0
   let consecutiveFailures = 0
   let circuitReason = ''
+  const pool = new PermitPool(SEND_CONCURRENCY)
   try {
-    for (const task of targets) {
-      if (disposed || sendStopRequested) break
-      const payload = toSendTaskPayload(task)
-      let errText = ''
-      const applyReceipt = (r?: CmbSendReceipt) => {
-        if (!r) return
-        sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: r }
-        if (r.status === 'submitted' || r.status === 'draft_saved' || r.status === 'pending_verification') {
-          const nextSel = new Set(selectedTaskKeys.value)
-          nextSel.delete(task.taskKey)
-          selectedTaskKeys.value = nextSel
-        }
-      }
-      try {
-        let res = await executeCmbSendTask({ task: payload })
-        applyReceipt(res.receipt)
-        errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
-        for (let attempt = 1; attempt <= 2 && shouldAutoResumeCmbSend(res.receipt, errText); attempt += 1) {
-          if (disposed || sendStopRequested) break
-          res = await resumeCmbSendTask({ task: payload, mailId: res.receipt?.mailId })
-          applyReceipt(res.receipt)
-          errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
-        }
-        if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
-          succeeded += 1
-          consecutiveFailures = 0
-        } else {
-          failed += 1
-          consecutiveFailures += 1
-        }
-      } catch (err) {
-        errText = err instanceof Error ? err.message : String(err)
-        await syncWalReceipts()
-        let recovered = false
-        let synced: CmbSendReceipt | undefined = sendReceiptsByTaskKey.value[task.taskKey]
-        if (synced?.status === 'pending_verification' && synced.mailId && isCmbTransientFailure(errText)) {
-          for (let attempt = 1; attempt <= 2 && !disposed && !sendStopRequested; attempt += 1) {
-            try {
-              const res = await resumeCmbSendTask({ task: payload, mailId: synced?.mailId })
-              applyReceipt(res.receipt)
-              if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
-                recovered = true
-                break
-              }
-              errText = (!res.ok ? res.error : '') || res.receipt?.error || errText
-              synced = res.receipt
-              if (!shouldAutoResumeCmbSend(res.receipt, errText)) break
-            } catch (resumeErr) {
-              errText = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
-              await syncWalReceipts()
-              synced = sendReceiptsByTaskKey.value[task.taskKey]
-              if (!synced?.mailId || !isCmbTransientFailure(errText)) break
+    await Promise.all(
+      targets.map(task =>
+        pool.run(async () => {
+          if (disposed || sendStopRequested || circuitReason) return
+          const payload = toSendTaskPayload(task)
+          let errText = ''
+          const applyReceipt = (r?: CmbSendReceipt) => {
+            if (!r) return
+            sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: r }
+            if (r.status === 'submitted' || r.status === 'draft_saved' || r.status === 'pending_verification') {
+              const nextSel = new Set(selectedTaskKeys.value)
+              nextSel.delete(task.taskKey)
+              selectedTaskKeys.value = nextSel
             }
           }
-        }
-        if (recovered) {
-          succeeded += 1
-          consecutiveFailures = 0
-        } else {
-          failed += 1
-          consecutiveFailures += 1
-        }
-      }
-      sendDoneCount.value += 1
-      await persistDeskSnapshot()
-      if (/登录态已失效|未连接/.test(errText)) {
-        circuitReason = '检测到 EASY 登录态失效，已熔断停止后续发文。'
-        break
-      }
-      if (/写开关已关闭/.test(errText)) {
-        circuitReason = '检测到写开关已关闭，已熔断停止后续发文。'
-        break
-      }
-      if (consecutiveFailures >= 3) {
-        circuitReason = '连续 3 封发文失败，已触发保护性熔断停止。'
-        break
-      }
-    }
+          try {
+            let res = await executeCmbSendTask({ task: payload })
+            applyReceipt(res.receipt)
+            errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
+            for (let attempt = 1; attempt <= 2 && shouldAutoResumeCmbSend(res.receipt, errText); attempt += 1) {
+              if (disposed || sendStopRequested || circuitReason) break
+              res = await resumeCmbSendTask({ task: payload, mailId: res.receipt?.mailId })
+              applyReceipt(res.receipt)
+              errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
+            }
+            if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
+              succeeded += 1
+              consecutiveFailures = 0
+            } else {
+              failed += 1
+              consecutiveFailures += 1
+            }
+          } catch (err) {
+            errText = err instanceof Error ? err.message : String(err)
+            await syncWalReceipts()
+            let recovered = false
+            let synced: CmbSendReceipt | undefined = sendReceiptsByTaskKey.value[task.taskKey]
+            if (synced?.status === 'pending_verification' && synced.mailId && isCmbTransientFailure(errText)) {
+              for (let attempt = 1; attempt <= 2 && !disposed && !sendStopRequested && !circuitReason; attempt += 1) {
+                try {
+                  const res = await resumeCmbSendTask({ task: payload, mailId: synced?.mailId })
+                  applyReceipt(res.receipt)
+                  if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
+                    recovered = true
+                    break
+                  }
+                  errText = (!res.ok ? res.error : '') || res.receipt?.error || errText
+                  synced = res.receipt
+                  if (!shouldAutoResumeCmbSend(res.receipt, errText)) break
+                } catch (resumeErr) {
+                  errText = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+                  await syncWalReceipts()
+                  synced = sendReceiptsByTaskKey.value[task.taskKey]
+                  if (!synced?.mailId || !isCmbTransientFailure(errText)) break
+                }
+              }
+            }
+            if (recovered) {
+              succeeded += 1
+              consecutiveFailures = 0
+            } else {
+              failed += 1
+              consecutiveFailures += 1
+            }
+          }
+          sendDoneCount.value += 1
+          scheduleDeskPersist()
+          if (!circuitReason && /登录态已失效|未连接/.test(errText)) {
+            circuitReason = '检测到 EASY 登录态失效，已熔断停止后续发文。'
+          } else if (!circuitReason && /写开关已关闭/.test(errText)) {
+            circuitReason = '检测到写开关已关闭，已熔断停止后续发文。'
+          } else if (!circuitReason && consecutiveFailures >= 3) {
+            circuitReason = '连续 3 封发文失败，已触发保护性熔断停止。'
+          }
+        })
+      )
+    )
     if (circuitReason) {
       errorMessage.value = `${circuitReason}（成功 ${succeeded} 封，失败/待核验 ${failed} 封）`
     } else {
@@ -1330,6 +1622,15 @@ async function runBatchSend(): Promise<void> {
         ? `已停止发文：成功 ${succeeded} 封，失败/待核验 ${failed} 封。`
         : `批量发文完成：成功 ${succeeded} 封，失败/待核验 ${failed} 封。`
     }
+    setSettledProgress({
+      done: sendDoneCount.value,
+      total: targets.length,
+      percent: Math.round((sendDoneCount.value / Math.max(1, targets.length)) * 100),
+      status: circuitReason ? 'fail' : (sendStopRequested || failed > 0 ? 'hold' : 'done'),
+      label: '招商 8 分支批量发文',
+      summary: `成功 ${succeeded} 封 · 失败/待核验 ${failed} 封`,
+      detail: errorMessage.value || statusMessage.value,
+    }, 8000)
   } finally {
     runningSend.value = false
     await persistDeskSnapshot()
@@ -1361,11 +1662,22 @@ async function verifySingleSend(task: CmbSendTask): Promise<void> {
   try {
     const prev = sendReceiptsByTaskKey.value[task.taskKey]
     const res = await verifyCmbSendTask({ taskKey: task.taskKey, mailId: prev?.mailId })
-    if (res.receipt) {
-      sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: res.receipt }
+    if (!res.ok && res.receipt?.writeStarted === false) {
+      const nextSend = { ...sendReceiptsByTaskKey.value }
+      delete nextSend[task.taskKey]
+      sendReceiptsByTaskKey.value = nextSend
+      const nextSel = new Set(selectedTaskKeys.value)
+      nextSel.add(task.taskKey)
+      selectedTaskKeys.value = nextSel
+      errorMessage.value = ''
+      statusMessage.value = `${task.caseVolume} 原站草稿已删除，已重置 WAL 缓存，可重新执行发文。`
+    } else {
+      if (res.receipt) {
+        sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: res.receipt }
+      }
+      if (res.ok) statusMessage.value = `${task.caseVolume} 回执已核验更新。`
+      else errorMessage.value = res.error || '核验发文状态失败。'
     }
-    if (res.ok) statusMessage.value = `${task.caseVolume} 回执已核验更新。`
-    else errorMessage.value = res.error || '核验发文状态失败。'
     await persistDeskSnapshot()
   } finally {
     busyItemKey.value = null
@@ -1506,144 +1818,12 @@ function exportWorkbook(): void {
         <span>流向：内-内 (II) / 外-内 (OI)</span>
         <span>文件来源：官方来文(CPC文件)</span>
         <span>状态：未处理 (UN)</span>
-        <span>并发：6 路共享池</span>
-        <span>保护：WorkflowWal 幂等 + 写开关门禁</span>
+        <span>并发：6 路流水线并发</span>
+        <span>保护：WorkflowWal + 原站交叉核验</span>
       </div>
 
       <p v-if="statusMessage" class="cmb-msg cmb-msg-info">{{ statusMessage }}</p>
       <p v-if="errorMessage" class="cmb-msg cmb-msg-err">{{ errorMessage }}</p>
-    </div>
-
-    <div class="cmb-card">
-      <div class="cmb-card-head">
-        <div>
-          <h3>2. 发文参数（复用文件管理字典）</h3>
-          <p class="cmb-sub">
-            直接复用 EASY 发件箱、客户联系人、邮件签名与复核人字典；可在执行前按本次业务需要微调。
-            <span v-if="matchedCustomerNames.length > 0" class="cmb-pill pill-blue" style="margin-left: 6px">
-              已加载「{{ matchedCustomerNames.join('、') }}」联系人 {{ customerContactItems.length }} 位
-            </span>
-            <span v-else-if="loadingCustomerContacts" class="cmb-pill pill-muted" style="margin-left: 6px">
-              正在读取客户联系人...
-            </span>
-          </p>
-        </div>
-        <div class="cmb-actions">
-          <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" :disabled="loadingMailDicts || loadingCustomerContacts" @click="loadMailDictionaries(true)">
-            {{ loadingMailDicts || loadingCustomerContacts ? '刷新中...' : '刷新字典' }}
-          </button>
-          <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" @click="syncFromGlobalRules">
-            同步全局发文默认配置
-          </button>
-        </div>
-      </div>
-
-      <div class="cmb-mail-grid">
-        <label class="cmb-field cmb-span-2">
-          <span>发件人</span>
-          <ThemeSelect v-model="mailConfig.fixedSender" :options="senderSelectOptions" />
-        </label>
-        <label class="cmb-field cmb-span-2">
-          <span>邮件签名</span>
-          <ThemeSelect v-model="mailConfig.signatureName" :options="signatureSelectOptions" />
-        </label>
-        <label class="cmb-field cmb-span-2">
-          <span>复核提交人</span>
-          <ThemeSelect v-model="selectedReviewerId" :options="reviewerSelectOptions" />
-        </label>
-
-        <div class="cmb-field cmb-span-3">
-          <div class="cmb-field-label-row">
-            <span>主送 (To)</span>
-            <button type="button" class="cmb-link-toggle" @click="customToMode = !customToMode">
-              {{ customToMode ? '下拉' : '手填' }}
-            </button>
-          </div>
-          <ThemeSelect
-            v-if="!customToMode"
-            v-model="mailConfig.fixedTo"
-            :options="toSelectOptions"
-            placeholder="选择客户联系人"
-          />
-          <input
-            v-else
-            v-model="mailConfig.fixedTo"
-            type="text"
-            class="cmb-input"
-            placeholder="如 zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>"
-          >
-        </div>
-
-        <div class="cmb-field cmb-span-3">
-          <div class="cmb-field-label-row">
-            <span>固定抄送 (CC)</span>
-            <button type="button" class="cmb-link-toggle" @click="customCcMode = !customCcMode">
-              {{ customCcMode ? '下拉' : '手填' }}
-            </button>
-          </div>
-          <ThemeSelect
-            v-if="!customCcMode"
-            v-model="mailConfig.fixedCcFirst"
-            :options="ccSelectOptions"
-            placeholder="选择固定抄送联系人"
-          />
-          <input
-            v-else
-            v-model="mailConfig.fixedCcFirst"
-            type="text"
-            class="cmb-input"
-            placeholder="留空则仅抄送案件技术联系人"
-          >
-        </div>
-
-        <div class="cmb-field cmb-span-6">
-          <span>密送 (BCC)</span>
-          <div v-if="mailConfig.fixedBcc.length > 0" class="cmb-bcc-chips">
-            <span v-for="(addr, idx) in mailConfig.fixedBcc" :key="`${addr}-${idx}`" class="cmb-bcc-chip">
-              <span class="cmb-bcc-chip-text">{{ addr }}</span>
-              <button type="button" class="cmb-bcc-chip-remove" title="移除" @click="removeBccAddress(idx)">×</button>
-            </span>
-          </div>
-          <div class="cmb-bcc-controls">
-            <ThemeSelect
-              :model-value="bccPickerValue"
-              :options="bccAddOptions"
-              placeholder="从发件箱 / 客户联系人添加密送..."
-              @update:model-value="onPickBcc"
-            />
-            <input
-              v-model="customBccInput"
-              type="text"
-              class="cmb-input cmb-bcc-custom"
-              placeholder="或输入自定义密送邮箱后回车"
-              @keydown.enter.prevent="onAddCustomBcc"
-            >
-            <button
-              type="button"
-              class="cmb-btn cmb-btn-ghost cmb-btn-sm"
-              :disabled="!customBccInput.trim()"
-              @click="onAddCustomBcc"
-            >
-              添加
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div class="cmb-fixed-tags">
-        <label class="cmb-check-inline">
-          <input v-model="mailConfig.autoAppendCaseContact" type="checkbox">
-          <span>追加案件技术联系人</span>
-        </label>
-        <label class="cmb-check-inline">
-          <input v-model="mailConfig.fallbackFirstInventor" type="checkbox">
-          <span>无联系人时兜底第一发明人邮箱</span>
-        </label>
-        <label class="cmb-check-inline">
-          <input v-model="mailConfig.onlyPdf" type="checkbox">
-          <span>仅发 PDF（自动排除收据与非 PDF）</span>
-        </label>
-      </div>
     </div>
 
     <div class="cmb-card">
@@ -1922,24 +2102,97 @@ function exportWorkbook(): void {
 
       <div v-else class="cmb-rules-panel">
         <div class="cmb-rules-block">
-          <h4>邮件固定配置（修改后自动保存）</h4>
-          <div class="cmb-rules-grid">
-            <label class="cmb-field">
+          <div class="cmb-card-head cmb-rules-head">
+            <div>
+              <h4>发文参数与邮件规则（修改后自动保存）</h4>
+              <p class="cmb-sub">
+                复用 EASY 发件箱、客户联系人、签名与复核人字典，可在执行前调整本次参数。
+                <span v-if="matchedCustomerNames.length > 0" class="cmb-pill pill-blue" style="margin-left: 6px">
+                  已加载「{{ matchedCustomerNames.join('、') }}」联系人 {{ customerContactItems.length }} 位
+                </span>
+                <span v-else-if="loadingCustomerContacts" class="cmb-pill pill-muted" style="margin-left: 6px">
+                  正在读取客户联系人...
+                </span>
+              </p>
+            </div>
+            <div class="cmb-actions">
+              <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" :disabled="loadingMailDicts || loadingCustomerContacts" @click="loadMailDictionaries(true)">
+                {{ loadingMailDicts || loadingCustomerContacts ? '刷新中...' : '刷新字典' }}
+              </button>
+              <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" @click="syncFromGlobalRules">
+                同步全局发文默认配置
+              </button>
+            </div>
+          </div>
+
+          <div class="cmb-mail-grid">
+            <label class="cmb-field cmb-span-2">
               <span>发件人</span>
-              <input v-model="mailConfig.fixedSender" type="text" class="cmb-input">
+              <ThemeSelect v-model="mailConfig.fixedSender" :options="senderSelectOptions" />
             </label>
-            <label class="cmb-field">
-              <span>主送 (To)</span>
-              <input v-model="mailConfig.fixedTo" type="text" class="cmb-input">
+            <label class="cmb-field cmb-span-2">
+              <span>邮件签名</span>
+              <ThemeSelect v-model="mailConfig.signatureName" :options="signatureSelectOptions" />
             </label>
-            <label class="cmb-field">
-              <span>首位抄送 (CC)</span>
-              <input v-model="mailConfig.fixedCcFirst" type="text" class="cmb-input">
+            <label class="cmb-field cmb-span-2">
+              <span>复核提交人</span>
+              <ThemeSelect v-model="selectedReviewerId" :options="reviewerSelectOptions" />
             </label>
-            <label class="cmb-field">
-              <span>签名名称</span>
-              <input v-model="mailConfig.signatureName" type="text" class="cmb-input">
+
+            <div class="cmb-field cmb-span-3">
+              <div class="cmb-field-label-row">
+                <span>主送 (To)</span>
+                <button type="button" class="cmb-link-toggle" @click="customToMode = !customToMode">
+                  {{ customToMode ? '下拉' : '手填' }}
+                </button>
+              </div>
+              <ThemeSelect v-if="!customToMode" v-model="mailConfig.fixedTo" :options="toSelectOptions" placeholder="选择客户联系人" @open="ensureCustomerContacts" />
+              <input v-else v-model="mailConfig.fixedTo" type="text" class="cmb-input" placeholder="如 zhangmihao2@cmbchina.com<zhangmihao2@cmbchina.com>">
+            </div>
+
+            <div class="cmb-field cmb-span-3">
+              <div class="cmb-field-label-row">
+                <span>固定抄送 (CC)</span>
+                <button type="button" class="cmb-link-toggle" @click="customCcMode = !customCcMode">
+                  {{ customCcMode ? '下拉' : '手填' }}
+                </button>
+              </div>
+              <ThemeSelect v-if="!customCcMode" v-model="mailConfig.fixedCcFirst" :options="ccSelectOptions" placeholder="选择固定抄送联系人" @open="ensureCustomerContacts" />
+              <input v-else v-model="mailConfig.fixedCcFirst" type="text" class="cmb-input" placeholder="留空则仅抄送案件技术联系人">
+            </div>
+
+            <div class="cmb-field cmb-span-6">
+              <span>密送 (BCC)</span>
+              <div v-if="mailConfig.fixedBcc.length > 0" class="cmb-bcc-chips">
+                <span v-for="(addr, idx) in mailConfig.fixedBcc" :key="`${addr}-${idx}`" class="cmb-bcc-chip">
+                  <span class="cmb-bcc-chip-text">{{ addr }}</span>
+                  <button type="button" class="cmb-bcc-chip-remove" title="移除" @click="removeBccAddress(idx)">×</button>
+                </span>
+              </div>
+              <div class="cmb-bcc-controls">
+                <ThemeSelect :model-value="bccPickerValue" :options="bccAddOptions" placeholder="从发件箱 / 客户联系人添加密送..." @open="ensureCustomerContacts" @update:model-value="onPickBcc" />
+                <input v-model="customBccInput" type="text" class="cmb-input cmb-bcc-custom" placeholder="或输入自定义密送邮箱后回车" @keydown.enter.prevent="onAddCustomBcc">
+                <button type="button" class="cmb-btn cmb-btn-ghost cmb-btn-sm" :disabled="!customBccInput.trim()" @click="onAddCustomBcc">添加</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cmb-fixed-tags">
+            <label class="cmb-check-inline">
+              <input v-model="mailConfig.autoAppendCaseContact" type="checkbox">
+              <span>追加案件技术联系人</span>
             </label>
+            <label class="cmb-check-inline">
+              <input v-model="mailConfig.fallbackFirstInventor" type="checkbox">
+              <span>无联系人时兜底第一发明人邮箱</span>
+            </label>
+            <label class="cmb-check-inline">
+              <input v-model="mailConfig.onlyPdf" type="checkbox">
+              <span>仅发 PDF（自动排除收据与非 PDF）</span>
+            </label>
+          </div>
+
+          <div class="cmb-rules-grid">
             <label class="cmb-field">
               <span>称呼替换（原词）</span>
               <input v-model="mailConfig.salutationFrom" type="text" class="cmb-input">
@@ -1951,10 +2204,6 @@ function exportWorkbook(): void {
             <label class="cmb-field" style="grid-column: span 2">
               <span>办登回复提示语替换（分支 6）</span>
               <input v-model="mailConfig.replyReplacement" type="text" class="cmb-input">
-            </label>
-            <label class="cmb-field" style="grid-column: span 2">
-              <span>固定密送 (BCC，换行或逗号分隔)</span>
-              <textarea v-model="fixedBccText" class="cmb-input" rows="2" style="height: auto; padding: 6px 10px" />
             </label>
           </div>
           <p class="cmb-sub" style="margin-top: 8px;">
