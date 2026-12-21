@@ -137,6 +137,41 @@ export async function runQihu360EasyCreateProposalPageWorld(
   let caseVolume = (resumeState?.caseVolume || '').trim()
   const finishedNow = () => new Date().toISOString()
 
+  const getCaseListParams = (id: string): Record<string, string> => ({
+    Call: 'GetCaseList',
+    id,
+    apply_id: id,
+    pageSize: '10',
+    pageIndex: '1',
+    _PK: 'apply_case_id',
+    colsel: ';is_relate_case;case_name;case_volume;customer_volume;contract_code;apply_type;ctrl_proc;technical_field;country;charge_dept;pic;sle_agent;oper;',
+    log_pagename: 'ApplyPatent.aspx',
+  })
+  const getCaseContactParams = (id: string): Record<string, string> => ({
+    Call: 'GetCaseContact',
+    id,
+    pageSize: '20',
+    pageIndex: '1',
+    _PK: 'contact_id',
+    colsel: ';contact_name;contact_type;tel;mobile;email;contact_address_cn;contact_id;',
+    log_pagename: 'ApplyPatent.aspx',
+  })
+  const getCaseApplicantParams = (id: string): Record<string, string> => ({
+    Call: 'GetCaseApplicant',
+    id,
+    pageSize: '20',
+    pageIndex: '1',
+    _PK: 'applicant_id',
+    colsel: ';case_type;applicant_name_cn;applicant_name_en;id_number;country_zh_cn;province;city;contact_address_cn;contact_address_en;create_time;create_name;is_fee_reduce_record;proxy_no;postcode;applicant_id;',
+    log_pagename: 'ApplyPatent.aspx',
+  })
+  const getCaseInventorParams = (id: string): Record<string, string> => ({
+    Call: 'GetCaseInventor',
+    apply_id: id,
+    id,
+    log_pagename: 'ApplyPatent.aspx',
+  })
+
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asArr = (v: unknown): Record<string, unknown>[] =>
@@ -506,7 +541,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
                 return true
               },
               async () => {
-                const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseContact', id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+                const rows = asArr((await postForm('PatentAction.ashx', getCaseContactParams(applyId), true)).TableRows)
                 return rows.some(c => asText(c.contact_name) === payload.contactName.trim()) ? true : undefined
               }
             )
@@ -522,7 +557,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
 
     // 4. Applicant(s) bind
     if (payload.applicantNames.length > 0) {
-      const boundApps = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: applyId, log_pagename: 'Selectapplicant.aspx' }, true)).TableRows)
+      const boundApps = asArr((await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true)).TableRows)
       for (const appName of payload.applicantNames) {
         const clean = appName.trim()
         if (!clean) continue
@@ -558,7 +593,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
               return true
             },
             async () => {
-              const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: applyId, log_pagename: 'Selectapplicant.aspx' }, true)).TableRows)
+              const rows = asArr((await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true)).TableRows)
               return rows.some(a => asText(a.applicant_name_cn) === clean) ? true : undefined
             }
           )
@@ -571,7 +606,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
 
     // 5. Inventor(s) bind/create
     if (payload.inventorNames.length > 0) {
-      const boundInvs = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseInventor', apply_id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+      const boundInvs = asArr((await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true)).TableRows)
       for (const invName of payload.inventorNames) {
         const clean = invName.trim()
         if (!clean) continue
@@ -629,7 +664,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
               return true
             },
             async () => {
-              const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseInventor', apply_id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+              const rows = asArr((await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true)).TableRows)
               return rows.some(i => asText(i.inventor_name_cn) === clean) ? true : undefined
             }
           )
@@ -641,15 +676,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
     }
 
     // 6. Subcase create & save
-    const existingSubcases = asArr((await postForm('PatentAction.ashx', {
-      Call: 'GetCaseList',
-      apply_id: applyId,
-      pageSize: '10',
-      pageIndex: '1',
-      _PK: 'apply_case_id',
-      searchKey: '',
-      log_pagename: 'ApplyPatent.aspx',
-    }, true)).TableRows)
+    const existingSubcases = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
     const matchedSub = existingSubcases.find(s => asText(s.customer_volume) === managerNo) ?? existingSubcases[0]
     if (matchedSub) {
       applyCaseId = asText(matchedSub.apply_case_id)
@@ -766,15 +793,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
             return ''
           },
           async () => {
-            const rows = asArr((await postForm('PatentAction.ashx', {
-              Call: 'GetCaseList',
-              apply_id: applyId,
-              pageSize: '10',
-              pageIndex: '1',
-              _PK: 'apply_case_id',
-              searchKey: '',
-              log_pagename: 'ApplyPatent.aspx',
-            }, true)).TableRows)
+            const rows = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
             const hit = rows.find(s => asText(s.apply_case_id) === applyCaseId)
             return hit ? asText(hit.case_volume) : undefined
           }
@@ -792,15 +811,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
       })
 
       // Readback to confirm caseVolume
-      const readbackCases = asArr((await postForm('PatentAction.ashx', {
-        Call: 'GetCaseList',
-        apply_id: applyId,
-        pageSize: '10',
-        pageIndex: '1',
-        _PK: 'apply_case_id',
-        searchKey: '',
-        log_pagename: 'ApplyPatent.aspx',
-      }, true)).TableRows)
+      const readbackCases = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
       const createdSub = readbackCases.find(s => asText(s.apply_case_id) === applyCaseId) ?? readbackCases[0]
       if (createdSub) {
         caseVolume = asText(createdSub.case_volume)
@@ -1187,6 +1198,37 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
 
       const st = report.state
       if (st.proposalExists && st.subcase) {
+        let expectedFile = ''
+        try {
+          const curWal = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+          const walRec = isRecord(curWal.payload) ? curWal.payload : null
+          const walProg = walRec && isRecord(walRec.progress) ? walRec.progress : null
+          if (typeof walProg?.disclosureFileName === 'string') expectedFile = walProg.disclosureFileName.trim()
+        } catch {
+          // non-fatal
+        }
+        const missingDisclosure = Boolean(expectedFile) &&
+          !(st.fileNames ?? []).some(name => name.trim() === expectedFile)
+        if (missingDisclosure) {
+          return {
+            ok: false,
+            receipt: {
+              managerNo,
+              status: 'pending_verification',
+              originState: 'partial',
+              steps: [{ name: '原站核验', ok: false, detail: '主提案与子案已存在，但技术交底书尚未上传，可断点续传补传。' }],
+              finishedAt: new Date().toISOString(),
+              applyId: st.applyId,
+              applyCaseId: st.subcase.applyCaseId,
+              caseVolume: st.subcase.caseVolume,
+              easyOrigin: expectedOrigin,
+              writeStarted: true,
+              retryable: false,
+              canResume: true,
+              serverState: st,
+            },
+          } satisfies Qihu360VerifyProposalReply
+        }
         const receipt: Qihu360ProposalReceipt = {
           managerNo,
           status: 'created',

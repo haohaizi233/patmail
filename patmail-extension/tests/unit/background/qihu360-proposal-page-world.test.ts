@@ -371,6 +371,70 @@ describe('qihu360-proposal-page-world', () => {
     expect(dlCalls).toBe(2)
   })
 
+  it('reuses existing subcase via HAR-aligned GetCaseList colsel on resume without calling SaveApplyCase', async () => {
+    const calls: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('UploadFile.ashx')) {
+        calls.push('MUpload')
+        return new Response('True')
+      }
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      calls.push(params.Call || url)
+      switch (params.Call) {
+        case 'LoadCustomer':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, customer: [{ id: 'cust-360', name: '360-奇虎' }] })
+        case 'IPGetBasicData':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, case_type: [{ id: '31D1A147-2931-43B5-94AE-B72B1525BA8A', text: '专利' }] })
+        case 'Initalization':
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            CtrlProc: [{ value: '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A', text_zh_cn: '新申请' }],
+            ApplyType: [{ value: '6A637B44-8DBC-462B-9B6A-09B19B94BC42', text_zh_cn: '发明' }],
+          })
+        case 'LoadBusinessType':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, BusinessType: [{ value: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', text_zh_cn: '普通新申请' }] })
+        case 'GetUserInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserInfo: [] })
+        case 'LoadFileTypeByCaseType':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, Result: [{ id: 'ft-jds', text: '技术交底书' }] })
+        case 'GetCaseContact':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ contact_name: '张行素' }] })
+        case 'GetCaseApplicant':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ applicant_name_cn: '北京奇虎科技有限公司' }] })
+        case 'GetCaseInventor':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ inventor_name_cn: '童嘉' }] })
+        case 'GetCaseList':
+          // Simulate EASY requiring HAR colsel & no searchKey
+          if (!params.colsel || 'searchKey' in params) {
+            return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+          }
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            TableRows: [{ apply_case_id: 'ac-existing', case_volume: 'PA26117112CND', customer_volume: 'P20260411' }],
+          })
+        case 'GetFileList':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        case 'UpdatePatentInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        default:
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+      }
+    })
+
+    const receipt = await runQihu360EasyCreateProposalPageWorld(
+      samplePayload,
+      { name: '交底书.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', base64: btoa('doc-content') },
+      { applyId: 'BE94F72F-BF7E-4F60-A996-F37F9E25C977' }
+    )
+    expect(receipt.status).toBe('created')
+    expect(receipt.caseVolume).toBe('PA26117112CND')
+    expect(calls).not.toContain('InitNewApplyCase')
+    expect(calls).not.toContain('SaveApplyCase')
+    expect(calls).toContain('MUpload')
+    expect(calls).toContain('UpdatePatentInfo')
+  })
+
   it('enforces exact duplicate check, write switch gate, and WAL idempotency', async () => {
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
