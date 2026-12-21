@@ -12,8 +12,8 @@ export const QIHU360_DEFAULT_CUSTOMER_NAME = '360-奇虎'
 export const QIHU360_DEFAULT_APPLICANT_NAME = '北京奇虎科技有限公司'
 
 export const QIHU360_OA_SCOPE_OPTIONS: Array<{ value: Qihu360OaTaskScope; label: string }> = [
-  { value: 'confirm_delegate', label: '代理机构确认撰写委托' },
-  { value: 'all_new_app', label: '全部新申请委托' },
+  { value: 'confirm_delegate', label: '新申请委托（代理机构确认撰写委托）' },
+  { value: 'all_new_app', label: '全部国内新申请在办（含撰写初稿）' },
 ]
 
 export interface Qihu360ProposalDeskSnapshot {

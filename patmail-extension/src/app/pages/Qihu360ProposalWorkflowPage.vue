@@ -10,7 +10,6 @@ import { scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import type {
   Qihu360OaDelegationItem,
-  Qihu360OaTaskScope,
   Qihu360ProposalReceipt,
   Qihu360ProposalSubmitPayload,
 } from '../../shared/qihu360-proposal-channel'
@@ -19,7 +18,6 @@ import {
   build360ProposalExportSheets,
   parseQihu360ProposalDeskSnapshot,
   QIHU360_DEFAULT_CUSTOMER_NAME,
-  QIHU360_OA_SCOPE_OPTIONS,
   qihu360ProposalDeskScope,
   type Qihu360ProposalDeskSnapshot,
 } from '../../workflow/qihu360-proposal'
@@ -82,7 +80,6 @@ let oaRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let oaPollTimer: ReturnType<typeof setInterval> | null = null
 
 // State
-const taskScope = ref<Qihu360OaTaskScope>('confirm_delegate')
 const items = ref<Qihu360OaDelegationItem[]>([])
 const selectedIds = ref<Set<string>>(new Set())
 const receipts = ref<Record<string, Qihu360ProposalReceipt>>({})
@@ -267,7 +264,7 @@ async function persistDeskSnapshot(): Promise<void> {
     const snapshot: Qihu360ProposalDeskSnapshot = {
       version: 1,
       savedAt: Date.now(),
-      scope: taskScope.value,
+      scope: 'confirm_delegate',
       items: items.value,
       selectedIds: Array.from(selectedIds.value),
       receipts: receipts.value,
@@ -286,12 +283,11 @@ async function restoreDeskSnapshot(): Promise<void> {
   try {
     const raw = await recovery.get('workflow-desk', scope)
     const snap = parseQihu360ProposalDeskSnapshot(raw)
-    if (!snap) {
+    if (!snap || snap.scope !== 'confirm_delegate') {
       deskRestoredScope = scope
       return
     }
     if (isBusy.value) return
-    taskScope.value = snap.scope
     items.value = snap.items
     selectedIds.value = new Set(snap.selectedIds)
     receipts.value = snap.receipts
@@ -452,7 +448,7 @@ async function fetchOaDelegations(): Promise<void> {
   progressTotal.value = 1
   progressDetail.value = '正在查询 360 待办列表与交底书附件...'
   try {
-    const res = await list360OaDelegations(taskScope.value)
+    const res = await list360OaDelegations('confirm_delegate')
     if (!res.ok) {
       errorMessage.value = res.error
       return
@@ -938,12 +934,8 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="q360p-controls">
-        <div class="q360p-scope">
-          <span>委托范围</span>
-          <ThemeSelect v-model="taskScope" :options="QIHU360_OA_SCOPE_OPTIONS" :disabled="isBusy" />
-        </div>
         <button type="button" class="solid q360p-btn" :disabled="isBusy" @click="fetchOaDelegations">
-          {{ fetchingOa ? '拉取中...' : '拉取 360 委托' }}
+          {{ fetchingOa ? '拉取中...' : '拉取 360 新申请委托' }}
         </button>
         <button type="button" class="ghost q360p-btn" :disabled="oaChecking" @click="() => refreshOaSession(false)">
           刷新 360 登录态
@@ -1045,7 +1037,7 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-if="filteredItems.length === 0">
-              <td colspan="11" class="q360p-empty">{{ fetchingOa ? '正在从 360 OA 读取委托...' : '暂无数据，请点击「拉取 360 委托」。' }}</td>
+              <td colspan="11" class="q360p-empty">{{ fetchingOa ? '正在从 360 OA 读取委托...' : '暂无数据，请点击「拉取 360 新申请委托」。' }}</td>
             </tr>
             <tr v-for="item in filteredItems" :key="item.id">
               <td>
@@ -1244,25 +1236,6 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-.q360p-scope {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted, #7d6272);
-}
-
-.q360p-scope :deep(.theme-select) {
-  width: 190px;
-  min-width: 0;
-}
-
-.q360p-scope :deep(.theme-select-trigger) {
-  min-width: 0;
-  height: 34px;
-  font-size: 12.5px;
 }
 
 .q360p-submit-params {
