@@ -14,6 +14,7 @@ import type {
   Qihu360ProposalSubmitPayload,
 } from '../../shared/qihu360-proposal-channel'
 import { PermitPool } from '../../utils/permit-pool'
+import { runWithStatusBackoff } from '../../workflow/geely-status-resilience'
 import {
   build360ProposalExportSheets,
   parseQihu360ProposalDeskSnapshot,
@@ -515,30 +516,33 @@ async function runPreflightCheck(): Promise<void> {
           item.checkMessage = '查重中...'
           try {
             const managerNoUpper = item.managerNo.trim().toUpperCase()
-            const res = await bridge.request({
-              type: MessageType.SearchFiles,
-              payload: {
-                query: {
-                  resolvedFields: {
-                    customer_name_vague: '360',
-                    case_volume_customer: item.managerNo.trim(),
+            const data = await runWithStatusBackoff(async () => {
+              const r = await bridge.request({
+                type: MessageType.SearchFiles,
+                payload: {
+                  query: {
+                    resolvedFields: {
+                      customer_name_vague: '360',
+                      case_volume_customer: item.managerNo.trim(),
+                    },
+                    pageIndex: 1,
+                    pageSize: 50,
                   },
-                  pageIndex: 1,
-                  pageSize: 50,
+                  timeoutMs: 60_000,
+                  batch: true,
                 },
-                timeoutMs: 60_000,
-                batch: true,
-              },
-            }, controller.signal)
-            if (res.type === MessageType.Error) throw new Error(res.payload.message)
-            if (res.type !== MessageType.SearchFilesResult || !res.payload.ok) {
-              const msg = res.type === MessageType.SearchFilesResult && !res.payload.ok
-                ? res.payload.error.message
-                : '查重响应异常'
-              throw new Error(msg)
-            }
-            const total = res.payload.data.total
-            const rows = res.payload.data.items
+              }, controller.signal)
+              if (r.type === MessageType.Error) throw new Error(r.payload.message)
+              if (r.type !== MessageType.SearchFilesResult || !r.payload.ok) {
+                const msg = r.type === MessageType.SearchFilesResult && !r.payload.ok
+                  ? r.payload.error.message
+                  : '查重响应异常'
+                throw new Error(msg)
+              }
+              return r.payload.data
+            }, { maxRetries: 2, scheduleMs: [600, 1500], signal: controller.signal })
+            const total = data.total
+            const rows = data.items
             const exactCount = rows.length > 0
               ? rows.filter(f => (f.customerVolume || '').trim().toUpperCase() === managerNoUpper).length
               : total

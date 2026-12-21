@@ -3,6 +3,7 @@ import {
   list360OaNewApplicationTasks,
   read360OaProposalDetail,
 } from '../api/qihu360-proposal-oa'
+import { buildGetSearchFilesFromFields } from '../api/file-search-params'
 import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import type {
@@ -95,6 +96,24 @@ export interface Qihu360EasyCreateResume {
   disclosureFileName?: string
 }
 
+/** Build outside the injected page world so every duplicate check uses registered EASY fields. */
+export function buildQihu360EasyDuplicateSearchParams(
+  managerNo: string,
+  customerName = QIHU360_DEFAULT_CUSTOMER_NAME
+): Record<string, string> {
+  const cleanKey = (customerName || QIHU360_DEFAULT_CUSTOMER_NAME).trim()
+  const customerFilter = cleanKey.startsWith('360') ? '360' : cleanKey
+  const built = buildGetSearchFilesFromFields(
+    {
+      customer_name_vague: customerFilter,
+      case_volume_customer: managerNo.trim(),
+    },
+    { pageIndex: 1, pageSize: 50 }
+  )
+  if (!built.ok) throw new Error(built.error.message)
+  return Object.fromEntries(built.data.entries())
+}
+
 /**
  * Injected into EASY tab MAIN world to create a 360 proposal, bind contact/applicants/inventors,
  * create and save subcase, upload technical disclosure, and perform final UpdatePatentInfo.
@@ -103,11 +122,14 @@ export interface Qihu360EasyCreateResume {
 export async function runQihu360EasyCreateProposalPageWorld(
   payload: Qihu360ProposalSubmitPayload,
   uploadFile: GeelyUploadFilePayload | null,
-  resumeState?: Qihu360EasyCreateResume | null
+  resumeState?: Qihu360EasyCreateResume | null,
+  duplicateSearchParams?: Record<string, string> | null
 ): Promise<Qihu360ProposalReceipt> {
   const TIMEOUT_MS = 30_000
   const UPLOAD_TIMEOUT_MS = 60_000
-  const READ_RETRY_DELAYS = [400, 1000]
+  const READ_RETRY_DELAYS = [600, 1500, 3000]
+  const BUSY_RETRY_DELAYS_MS = [800, 1800]
+  const VERIFY_RETRY_DELAYS_MS = [600, 1500, 3000]
   const steps: GeelyExecutionStep[] = []
   let writeStarted = Boolean(resumeState?.applyId)
   let applyId = (resumeState?.applyId || '').trim()
@@ -124,6 +146,8 @@ export async function runQihu360EasyCreateProposalPageWorld(
   const xmlEsc = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
   const isBusyMsg = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isBusyErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'busy' in err)
+  const isNonRetryableErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
   const waitMs = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
   const todayYmd = (): string => {
     const d = new Date()
@@ -135,7 +159,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
     params: Record<string, string>,
     isRead = false
   ): Promise<Record<string, unknown>> => {
-    const maxAttempts = isRead ? 3 : 1
+    const maxAttempts = isRead ? READ_RETRY_DELAYS.length + 1 : 1
     let lastErr: unknown = null
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController()
@@ -156,41 +180,105 @@ export async function runQihu360EasyCreateProposalPageWorld(
           signal: controller.signal,
         })
         if (!resp.ok) {
-          lastErr = new Error(`EASY ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
-          if (isRead && (resp.status === 408 || resp.status === 429 || resp.status >= 500) && attempt < maxAttempts) {
+          const httpErr = new Error(`EASY ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+          lastErr = httpErr
+          const transient = resp.status === 408 || resp.status === 429 || resp.status >= 500
+          if (isRead && transient && attempt < maxAttempts) {
             await waitMs(READ_RETRY_DELAYS[attempt - 1])
             continue
           }
-          throw lastErr
+          if (transient) throw Object.assign(httpErr, { busy: true })
+          throw Object.assign(httpErr, { nonRetryable: true })
         }
         const text = await resp.text()
         let json: Record<string, unknown>
         try {
           json = asRec(JSON.parse(text))
         } catch {
-          throw new Error('EASY 登录态已失效，请重新登录后重试。')
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
         }
         const ci = asRec(json.ClientInfo)
-        if (ci.IsLogin === false) throw new Error('EASY 登录态已失效，请重新登录后重试。')
-        if (isRead && ci.Status === false && isBusyMsg(asText(ci.Message)) && attempt < maxAttempts) {
-          lastErr = new Error(asText(ci.Message) || 'EASY 系统繁忙')
-          await waitMs(READ_RETRY_DELAYS[attempt - 1])
-          continue
+        if (ci.IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        if (isRead && ci.Status === false && isBusyMsg(asText(ci.Message))) {
+          lastErr = Object.assign(new Error(asText(ci.Message) || 'EASY 系统繁忙'), { busy: true })
+          if (attempt < maxAttempts) {
+            await waitMs(READ_RETRY_DELAYS[attempt - 1])
+            continue
+          }
+          throw lastErr
         }
         return json
       } catch (err) {
-        if (err instanceof Error && err.message.includes('登录态已失效')) throw err
-        lastErr = timedOut ? new Error(`EASY ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        if (isNonRetryableErr(err) || (err instanceof Error && err.message.includes('登录态已失效'))) throw err
+        const wrapped = timedOut
+          ? Object.assign(new Error(`EASY ${ashx} (${params.Call ?? ''}) 请求超时`), { busy: true })
+          : err instanceof Error
+            ? err
+            : new Error(String(err))
+        lastErr = wrapped
         if (isRead && attempt < maxAttempts) {
           await waitMs(READ_RETRY_DELAYS[attempt - 1])
           continue
         }
-        throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+        throw wrapped
       } finally {
         clearTimeout(timer)
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('EASY 请求失败')
+  }
+
+  const assertWriteOk = (res: Record<string, unknown>, label: string): void => {
+    const ci = asRec(res.ClientInfo)
+    if (ci.Status === false || ci.Result === false) {
+      const msg = asText(ci.Message) || `${label} 未返回成功`
+      const err = new Error(msg)
+      if (isBusyMsg(msg)) throw Object.assign(err, { busy: true })
+      throw err
+    }
+  }
+
+  const recoverWrite = async <T>(
+    label: string,
+    writeFn: () => Promise<T>,
+    verifyFn: () => Promise<T | undefined>
+  ): Promise<T> => {
+    let lastErr: unknown = null
+    for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await writeFn()
+      } catch (err) {
+        if (isNonRetryableErr(err)) throw err
+        lastErr = err
+        if (!isBusyErr(err)) break
+        try {
+          const verifiedBeforeRetry = await verifyFn()
+          if (verifiedBeforeRetry !== undefined) {
+            steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入成功，自动继续' })
+            return verifiedBeforeRetry
+          }
+        } catch {
+          // keep retrying within budget
+        }
+        if (attempt >= BUSY_RETRY_DELAYS_MS.length) break
+        await waitMs(BUSY_RETRY_DELAYS_MS[attempt])
+      }
+    }
+    for (const delay of [0, ...VERIFY_RETRY_DELAYS_MS]) {
+      if (delay > 0) await waitMs(delay)
+      try {
+        const verified = await verifyFn()
+        if (verified !== undefined) {
+          steps.push({ name: `${label}回查`, ok: true, detail: '已确认原写入成功，自动继续' })
+          return verified
+        }
+      } catch {
+        // continue polling verifyFn
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`${label} 失败`)
   }
 
   const fail = (
@@ -246,15 +334,15 @@ export async function runQihu360EasyCreateProposalPageWorld(
 
     // 1. Dynamic dictionary lookup (+ pre-create duplicate check when not resuming)
     if (!applyId) {
-      const dupRes = await postForm('CaseInfo.ashx', {
+      const searchParams = duplicateSearchParams ?? {
         Call: 'GetSearchFiles',
         customer_name_vague: customerKey.startsWith('360') ? '360' : customerKey,
-        customer_volume: managerNo,
         case_volume_customer: managerNo,
         pageIndex: '1',
         pageSize: '50',
         log_pagename: 'FileSearch.aspx',
-      }, true)
+      }
+      const dupRes = await postForm('CaseInfo.ashx', searchParams, true)
       const dupCi = asRec(dupRes.ClientInfo)
       if (dupCi.Status === false) {
         return fail('建案前客户文号查重', asText(dupCi.Message) || 'EASY 查重接口繁忙，已拦截写入。', 'failed', true)
@@ -342,17 +430,33 @@ export async function runQihu360EasyCreateProposalPageWorld(
         `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
         `<customer_id>${xmlEsc(customerId)}</customer_id>` +
         `</a_apply_info>`
-      const saveMainRes = await postForm('PatentAction.ashx', {
-        Call: 'SaveApplyInfo',
-        KeyColumn: 'apply_id',
-        isNew: 'true',
-        case_type_id: caseTypeId,
-        Element: applyXml,
-        log_pagename: 'ApplyPatent.aspx',
-      })
-      const mainCi = asRec(saveMainRes.ClientInfo)
-      if (mainCi.Status === false || mainCi.Result === false) {
-        return fail('创建提案主表', asText(mainCi.Message) || 'SaveApplyInfo 未返回成功', 'pending_verification', false)
+      try {
+        await recoverWrite(
+          '创建提案主表',
+          async () => {
+            const saveMainRes = await postForm('PatentAction.ashx', {
+              Call: 'SaveApplyInfo',
+              KeyColumn: 'apply_id',
+              isNew: 'true',
+              case_type_id: caseTypeId,
+              Element: applyXml,
+              log_pagename: 'ApplyPatent.aspx',
+            })
+            assertWriteOk(saveMainRes, 'SaveApplyInfo')
+            return true
+          },
+          async () => {
+            const checkRes = await postForm('PatentAction.ashx', {
+              Call: 'GetApplyInfo',
+              id: applyId,
+              log_pagename: 'ApplyPatent.aspx',
+            }, true)
+            const rows = asArr(checkRes.TableRows || checkRes.ApplyInfo)
+            return rows.length > 0 || asText(asRec(checkRes.data).apply_id) === applyId ? true : undefined
+          }
+        )
+      } catch (err) {
+        return fail('创建提案主表', err instanceof Error ? err.message : 'SaveApplyInfo 未返回成功', 'pending_verification', false)
       }
       steps.push({ name: '创建提案主表', ok: true, detail: applyId })
     } else {
@@ -388,15 +492,26 @@ export async function runQihu360EasyCreateProposalPageWorld(
           contactId = asText(asArr(createContactRes.ContactInfo)[0]?.contact_id || createContactRes.contact_id)
         }
         if (contactId) {
-          const addRes = await postForm('PatentAction.ashx', {
-            Call: 'AddContact',
-            contactid: contactId,
-            applyid: applyId,
-            log_pagename: 'ApplyPatent.aspx',
-          })
-          const addCi = asRec(addRes.ClientInfo)
-          if (addCi.Status === false) {
-            return fail('绑定联系人', asText(addCi.Message) || 'AddContact 失败', 'pending_verification', false)
+          try {
+            await recoverWrite(
+              '绑定联系人',
+              async () => {
+                const addRes = await postForm('PatentAction.ashx', {
+                  Call: 'AddContact',
+                  contactid: contactId,
+                  applyid: applyId,
+                  log_pagename: 'ApplyPatent.aspx',
+                })
+                assertWriteOk(addRes, 'AddContact')
+                return true
+              },
+              async () => {
+                const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseContact', id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+                return rows.some(c => asText(c.contact_name) === payload.contactName.trim()) ? true : undefined
+              }
+            )
+          } catch (err) {
+            return fail('绑定联系人', err instanceof Error ? err.message : 'AddContact 失败', 'pending_verification', false)
           }
           steps.push({ name: '绑定联系人', ok: true, detail: payload.contactName.trim() })
         }
@@ -429,15 +544,26 @@ export async function runQihu360EasyCreateProposalPageWorld(
         if (!applicantId) {
           return fail('绑定申请人', `客户申请人库中未找到「${clean}」`, 'pending_verification', false)
         }
-        const addAppRes = await postForm('PatentAction.ashx', {
-          Call: 'AddApplicant',
-          applicantid: applicantId,
-          applyid: applyId,
-          log_pagename: 'Selectapplicant.aspx',
-        })
-        const addAppCi = asRec(addAppRes.ClientInfo)
-        if (addAppCi.Status === false) {
-          return fail('绑定申请人', asText(addAppCi.Message) || 'AddApplicant 失败', 'pending_verification', false)
+        try {
+          await recoverWrite(
+            '绑定申请人',
+            async () => {
+              const addAppRes = await postForm('PatentAction.ashx', {
+                Call: 'AddApplicant',
+                applicantid: applicantId,
+                applyid: applyId,
+                log_pagename: 'Selectapplicant.aspx',
+              })
+              assertWriteOk(addAppRes, 'AddApplicant')
+              return true
+            },
+            async () => {
+              const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: applyId, log_pagename: 'Selectapplicant.aspx' }, true)).TableRows)
+              return rows.some(a => asText(a.applicant_name_cn) === clean) ? true : undefined
+            }
+          )
+        } catch (err) {
+          return fail('绑定申请人', err instanceof Error ? err.message : 'AddApplicant 失败', 'pending_verification', false)
         }
       }
       steps.push({ name: '绑定申请人', ok: true, detail: payload.applicantNames.join('；') })
@@ -489,15 +615,26 @@ export async function runQihu360EasyCreateProposalPageWorld(
         if (!invId) {
           return fail('创建/绑定发明人', `未能获取发明人「${clean}」的 ID，请回查后继续`, 'pending_verification', false)
         }
-        const addInvRes = await postForm('PatentAction.ashx', {
-          Call: 'AddInventor',
-          inventor_id: invId,
-          apply_id: applyId,
-          log_pagename: 'SelectInventors.aspx',
-        })
-        const addInvCi = asRec(addInvRes.ClientInfo)
-        if (addInvCi.Status === false) {
-          return fail('绑定发明人', asText(addInvCi.Message) || `绑定发明人「${clean}」失败`, 'pending_verification', false)
+        try {
+          await recoverWrite(
+            '绑定发明人',
+            async () => {
+              const addInvRes = await postForm('PatentAction.ashx', {
+                Call: 'AddInventor',
+                inventor_id: invId,
+                apply_id: applyId,
+                log_pagename: 'SelectInventors.aspx',
+              })
+              assertWriteOk(addInvRes, 'AddInventor')
+              return true
+            },
+            async () => {
+              const rows = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseInventor', apply_id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+              return rows.some(i => asText(i.inventor_name_cn) === clean) ? true : undefined
+            }
+          )
+        } catch (err) {
+          return fail('绑定发明人', err instanceof Error ? err.message : `绑定发明人「${clean}」失败`, 'pending_verification', false)
         }
       }
       steps.push({ name: '绑定发明人', ok: true, detail: payload.inventorNames.join('；') })
@@ -605,25 +742,46 @@ export async function runQihu360EasyCreateProposalPageWorld(
         `<fee_reduce_stage>${isFeeReduce ? 'a' : ''}</fee_reduce_stage>` +
         `</a_apply_case_list>`
 
-      const saveCaseRes = await postForm('PatentAction.ashx', {
-        Call: 'SaveApplyCase',
-        KeyColumn: 'apply_case_id',
-        is_new: '1',
-        agency_fee_rule: 'AX',
-        third_fee_rule: '',
-        technical_field_name: '',
-        Hague_country: '',
-        is_multiples_type: 'false',
-        agency_fee_sum: '',
-        agency_currency_id: '',
-        case_id: caseId,
-        is_copy_demand: '0',
-        Element: subXml,
-        log_pagename: 'UncoilPatent.aspx',
-      })
-      const saveCaseCi = asRec(saveCaseRes.ClientInfo)
-      if (saveCaseCi.Status === false || saveCaseCi.Result === false) {
-        return fail('保存子案', asText(saveCaseCi.Message) || 'SaveApplyCase 未返回成功', 'pending_verification', false)
+      try {
+        const verifiedVolume = await recoverWrite(
+          '保存子案',
+          async () => {
+            const saveCaseRes = await postForm('PatentAction.ashx', {
+              Call: 'SaveApplyCase',
+              KeyColumn: 'apply_case_id',
+              is_new: '1',
+              agency_fee_rule: 'AX',
+              third_fee_rule: '',
+              technical_field_name: '',
+              Hague_country: '',
+              is_multiples_type: 'false',
+              agency_fee_sum: '',
+              agency_currency_id: '',
+              case_id: caseId,
+              is_copy_demand: '0',
+              Element: subXml,
+              log_pagename: 'UncoilPatent.aspx',
+            })
+            assertWriteOk(saveCaseRes, 'SaveApplyCase')
+            return ''
+          },
+          async () => {
+            const rows = asArr((await postForm('PatentAction.ashx', {
+              Call: 'GetCaseList',
+              apply_id: applyId,
+              pageSize: '10',
+              pageIndex: '1',
+              _PK: 'apply_case_id',
+              searchKey: '',
+              log_pagename: 'ApplyPatent.aspx',
+            }, true)).TableRows)
+            const hit = rows.find(s => asText(s.apply_case_id) === applyCaseId)
+            return hit ? asText(hit.case_volume) : undefined
+          }
+        )
+        if (verifiedVolume) caseVolume = verifiedVolume
+      } catch (err) {
+        return fail('保存子案', err instanceof Error ? err.message : 'SaveApplyCase 未返回成功', 'pending_verification', false)
       }
 
       await postForm('PatentAction.ashx', {
@@ -665,29 +823,61 @@ export async function runQihu360EasyCreateProposalPageWorld(
       if (hasFile) {
         steps.push({ name: '交底书附件已存在', ok: true, detail: uploadFile.name })
       } else {
-        const fd = new FormData()
-        fd.append('Files[]', base64ToBlob(uploadFile.base64, uploadFile.mimeType), uploadFile.name)
-        fd.append('Call', 'MUpload')
-        fd.append('objid', applyId)
-        fd.append(`file_type_${uploadFile.name}`, jdsFileTypeId)
-        fd.append('log_model', 'APPLY')
-        fd.append('apply_name', patentTitle)
-        const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS)
-        let uploadText = ''
         try {
-          const upResp = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
-            method: 'POST',
-            credentials: 'include',
-            body: fd,
-            signal: controller.signal,
-          })
-          uploadText = await upResp.text()
-          if (!upResp.ok || !/true/i.test(uploadText)) {
-            return fail('上传技术交底书', `UploadFile 返回异常：${uploadText.slice(0, 120)}`, 'pending_verification', false)
-          }
-        } finally {
-          clearTimeout(timer)
+          await recoverWrite(
+            '上传技术交底书',
+            async () => {
+              const fd = new FormData()
+              fd.append('Files[]', base64ToBlob(uploadFile.base64, uploadFile.mimeType), uploadFile.name)
+              fd.append('Call', 'MUpload')
+              fd.append('objid', applyId)
+              fd.append(`file_type_${uploadFile.name}`, jdsFileTypeId)
+              fd.append('log_model', 'APPLY')
+              fd.append('apply_name', patentTitle)
+              const controller = new AbortController()
+              let timedOut = false
+              const timer = setTimeout(() => {
+                timedOut = true
+                controller.abort()
+              }, UPLOAD_TIMEOUT_MS)
+              try {
+                const upResp = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
+                  method: 'POST',
+                  credentials: 'include',
+                  body: fd,
+                  signal: controller.signal,
+                })
+                const uploadText = await upResp.text()
+                if (!upResp.ok || !/true/i.test(uploadText)) {
+                  const err = new Error(`UploadFile 返回异常：${uploadText.slice(0, 120)}`)
+                  if (upResp.status === 408 || upResp.status === 429 || upResp.status >= 500 || isBusyMsg(uploadText)) {
+                    throw Object.assign(err, { busy: true })
+                  }
+                  throw err
+                }
+                return true
+              } catch (err) {
+                if (timedOut) throw Object.assign(new Error('上传技术交底书请求超时'), { busy: true })
+                throw err
+              } finally {
+                clearTimeout(timer)
+              }
+            },
+            async () => {
+              const files = asArr((await postForm('PatentAction.ashx', {
+                Call: 'GetFileList',
+                id: applyId,
+                pageSize: '20',
+                pageIndex: '1',
+                _PK: 'file_id',
+                searchKey: '',
+                log_pagename: 'ApplyPatent.aspx',
+              }, true)).TableRows)
+              return files.some(f => asText(f.file_name) === uploadFile.name) ? true : undefined
+            }
+          )
+        } catch (err) {
+          return fail('上传技术交底书', err instanceof Error ? err.message : 'UploadFile 上传失败', 'pending_verification', false)
         }
         steps.push({ name: '上传技术交底书', ok: true, detail: uploadFile.name })
       }
@@ -699,15 +889,23 @@ export async function runQihu360EasyCreateProposalPageWorld(
       `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
       `<customer_id>${xmlEsc(customerId)}</customer_id>` +
       `</a_apply_info>`
-    const finalRes = await postForm('PatentAction.ashx', {
-      Call: 'UpdatePatentInfo',
-      KeyColumn: 'apply_id',
-      Element: finalXml,
-      log_pagename: 'ApplyPatent.aspx',
-    })
-    const finalCi = asRec(finalRes.ClientInfo)
-    if (finalCi.Status === false || finalCi.Result === false) {
-      return fail('最终保存主提案', asText(finalCi.Message) || 'UpdatePatentInfo 失败', 'pending_verification', false)
+    try {
+      await recoverWrite(
+        '最终保存主提案',
+        async () => {
+          const finalRes = await postForm('PatentAction.ashx', {
+            Call: 'UpdatePatentInfo',
+            KeyColumn: 'apply_id',
+            Element: finalXml,
+            log_pagename: 'ApplyPatent.aspx',
+          })
+          assertWriteOk(finalRes, 'UpdatePatentInfo')
+          return true
+        },
+        () => Promise.resolve(undefined)
+      )
+    } catch (err) {
+      return fail('最终保存主提案', err instanceof Error ? err.message : 'UpdatePatentInfo 失败', 'pending_verification', false)
     }
     steps.push({ name: '最终保存主提案', ok: true, detail: caseVolume || applyId })
 
@@ -770,14 +968,23 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
               let detailRow: Record<string, unknown> | null = null
               let attachments: Array<Record<string, unknown>> = []
               if (dataId) {
-                try {
-                  const detail = await readDetailFn(dataId)
-                  detailRow = detail.detailRow
-                  attachments = detail.attachments
-                } catch (err) {
+                let lastErr: unknown = null
+                for (let attempt = 0; attempt <= 1; attempt += 1) {
+                  try {
+                    const detail = await readDetailFn(dataId)
+                    detailRow = detail.detailRow
+                    attachments = detail.attachments
+                    lastErr = null
+                    break
+                  } catch (err) {
+                    lastErr = err
+                    if (attempt === 0) await new Promise(r => setTimeout(r, 600))
+                  }
+                }
+                if (lastErr) {
                   const rawLabel = taskRow['DATAID.MANAGERNO']
                   const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : dataId
-                  warnings.push(`${label}: ${err instanceof Error ? err.message : String(err)}`)
+                  warnings.push(`${label}: ${lastErr instanceof Error ? lastErr.message : '详情读取失败'}`)
                 }
               }
               return normalizeOaDelegation(taskRow, detailRow, attachments)
@@ -840,8 +1047,38 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
             const effectiveApplyId = resumeApplyId || prevProgress?.applyId || ''
             let uploadFile: GeelyUploadFilePayload | null = null
             if (payload.disclosureFile?.fileId && payload.disclosureFile?.fileName) {
-              uploadFile = await downloadFn(payload.disclosureFile.fileId, payload.disclosureFile.fileName)
+              const dlDelays = [800, 1800]
+              let dlErr: unknown = null
+              for (let attempt = 0; attempt <= dlDelays.length; attempt += 1) {
+                try {
+                  uploadFile = await downloadFn(payload.disclosureFile.fileId, payload.disclosureFile.fileName)
+                  dlErr = null
+                  break
+                } catch (err) {
+                  dlErr = err
+                  const msg = err instanceof Error ? err.message : String(err)
+                  if (/登录态|已过期|未登录/.test(msg) || attempt >= dlDelays.length) break
+                  await new Promise(r => setTimeout(r, dlDelays[attempt]))
+                }
+              }
+              if (dlErr) {
+                const msg = dlErr instanceof Error ? dlErr.message : '下载 360 技术交底书失败'
+                return {
+                  receipt: {
+                    managerNo,
+                    status: 'failed',
+                    steps: [{ name: '下载360技术交底书', ok: false, detail: msg }],
+                    finishedAt: new Date().toISOString(),
+                    error: msg,
+                    easyOrigin: expectedOrigin,
+                    writeStarted: false,
+                    retryable: true,
+                    failedStep: '下载360技术交底书',
+                  },
+                }
+              }
             }
+            const dupSearchParams = buildQihu360EasyDuplicateSearchParams(managerNo, payload.customerName)
             await checkpoint({
               phase: 'writing',
               writeStarted: true,
@@ -856,6 +1093,7 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
                 payload,
                 uploadFile,
                 effectiveApplyId ? { applyId: effectiveApplyId, applyCaseId: prevProgress?.applyCaseId, caseVolume: prevProgress?.caseVolume } : null,
+                dupSearchParams,
               ],
             })
             const rawReceipt = execRes[0]?.result as Qihu360ProposalReceipt | undefined
