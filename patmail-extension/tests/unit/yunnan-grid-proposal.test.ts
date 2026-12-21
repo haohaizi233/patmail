@@ -12,7 +12,10 @@ import {
   buildYunnanGridCaseRemark,
   computeYunnanGridDueDate,
   matchYunnanGridFilesToItems,
+  buildYunnanGridBusinessKey,
+  normalizeYunnanGridPatentType,
   parseYunnanGridWechatBatch,
+  splitApplicantNames,
   YUNNAN_GRID_DEFAULT_AGENT_NAME,
   YUNNAN_GRID_DEFAULT_PROC_NAME,
   YUNNAN_GRID_FIXED_SEARCH_REPORT_INSTRUCTION,
@@ -76,6 +79,18 @@ describe('yunnan-grid-proposal', () => {
     expect(computeYunnanGridDueDate(new Date(2026, 11, 24), 3)).toBe('2026-12-28')
     // Friday 2026-12-25 + 3 = Monday 2026-12-28
     expect(computeYunnanGridDueDate(new Date(2026, 11, 25), 3)).toBe('2026-12-28')
+  })
+
+  it('normalizes patent and applicant values used by proposal matching', () => {
+    expect(normalizeYunnanGridPatentType('实用新型专利')).toBe('实用新型')
+    expect(normalizeYunnanGridPatentType('外观设计专利')).toBe('外观设计')
+    expect(normalizeYunnanGridPatentType('未知类型')).toBe('发明')
+    expect(splitApplicantNames('云南电网有限责任公司； 云南电网有限责任公司, 电科院。')).toEqual([
+      '云南电网有限责任公司',
+      '电科院',
+    ])
+    expect(buildYunnanGridBusinessKey('云南电网', ' 一种-方法 ')).toBe('云南电网::一种方法')
+    expect(buildYunnanGridBusinessKey('云南电网', '   ')).toBe('')
   })
 
   it('builds case remark omitting empty phone or email gracefully', () => {
