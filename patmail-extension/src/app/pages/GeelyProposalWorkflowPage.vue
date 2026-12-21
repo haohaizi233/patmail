@@ -4448,11 +4448,26 @@ function stopBatchCreate(): void {
         <span class="geely-select-meta">已选 {{ selectedTargets.length }} 条（当前筛选 {{ filteredItems.length }} 条）</span>
       </div>
 
-      <div class="geely-table-wrap">
-        <table class="geely-table">
+      <div class="geely-table-wrap geely-proposal-table-wrap">
+        <table class="geely-table geely-proposal-table">
+          <colgroup>
+            <col style="width: 3.4%">
+            <col style="width: 6.8%">
+            <col style="width: 12.4%">
+            <col style="width: 5.6%">
+            <col style="width: 6.4%">
+            <col style="width: 6.4%">
+            <col style="width: 8.2%">
+            <col style="width: 6.4%">
+            <col style="width: 7.2%">
+            <col style="width: 7.2%">
+            <col style="width: 9.0%">
+            <col style="width: 12.5%">
+            <col style="width: 8.5%">
+          </colgroup>
           <thead>
             <tr>
-              <th style="width: 44px">建案</th>
+              <th>建案</th>
               <th>客户文号</th>
               <th>专利名称</th>
               <th>专利类型</th>
@@ -4497,20 +4512,24 @@ function stopBatchCreate(): void {
                 <span
                   class="geely-pill"
                   :class="item.checkStatus === 'available' ? 'tone-mint' : item.checkStatus === 'exists' || item.checkStatus === 'error' ? 'tone-rose' : 'tone-lavender'"
+                  :title="item.checkMessage"
                 >
                   {{ item.checkMessage }}
                 </span>
               </td>
               <td>
                 <div class="geely-receipt-cell">
-                  <span class="geely-receipt-actions">
-                    <span
-                      class="geely-pill"
-                      :class="receipts[item.id]?.status === 'created' && receipts[item.id]?.flowSubmitted ? 'tone-mint' : 'tone-lavender'"
-                      :title="receipts[item.id] ? formatReceiptTooltip(receipts[item.id]) : undefined"
-                    >
-                      {{ receiptLabel(receipts[item.id]) }}
-                    </span>
+                  <span
+                    class="geely-pill"
+                    :class="receipts[item.id]?.status === 'created' && receipts[item.id]?.flowSubmitted ? 'tone-mint' : 'tone-lavender'"
+                    :title="receipts[item.id] ? formatReceiptTooltip(receipts[item.id]) : undefined"
+                  >
+                    {{ receiptLabel(receipts[item.id]) }}
+                  </span>
+                  <div
+                    v-if="isFinalizedReceiptStatus(receipts[item.id]?.status) || receipts[item.id]?.status === 'pending_verification'"
+                    class="geely-receipt-actions"
+                  >
                     <template v-if="isFinalizedReceiptStatus(receipts[item.id]?.status)">
                       <button
                         type="button"
@@ -4537,26 +4556,26 @@ function stopBatchCreate(): void {
                         {{ submittingItemId === item.id ? '提审中…' : '提审' }}
                       </button>
                     </template>
-                  </span>
-                  <template v-if="receipts[item.id]?.status === 'pending_verification'">
-                    <button
-                      type="button"
-                      class="ghost geely-mini-btn"
-                      :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
-                      @click="verifyPendingItem(item)"
-                    >
-                      {{ verifyingItemId === item.id ? '核验中…' : '核验回执' }}
-                    </button>
-                    <button
-                      type="button"
-                      class="ghost geely-mini-btn"
-                      :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
-                      v-if="receipts[item.id].canResume !== false"
-                      @click="resumePendingItem(item)"
-                    >
-                      断点续传
-                    </button>
-                  </template>
+                    <template v-if="receipts[item.id]?.status === 'pending_verification'">
+                      <button
+                        type="button"
+                        class="ghost geely-mini-btn"
+                        :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
+                        @click="verifyPendingItem(item)"
+                      >
+                        {{ verifyingItemId === item.id ? '核验中…' : '核验回执' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="ghost geely-mini-btn"
+                        :disabled="verifyingItemId === item.id || batchVerifying || runningCreate"
+                        v-if="receipts[item.id].canResume !== false"
+                        @click="resumePendingItem(item)"
+                      >
+                        断点续传
+                      </button>
+                    </template>
+                  </div>
                 </div>
               </td>
               <td class="col-wide" :title="item.remark || item.warnings.join('；')">
@@ -5354,6 +5373,58 @@ function stopBatchCreate(): void {
   overflow-x: auto;
   border: 1px solid rgba(235, 207, 221, 0.75);
   border-radius: 12px;
+}
+
+.geely-proposal-table-wrap {
+  overflow-x: hidden;
+}
+
+.geely-proposal-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.geely-proposal-table th {
+  padding: 8px 6px;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.geely-proposal-table td {
+  padding: 7px 6px;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.geely-proposal-table .col-wide,
+.geely-proposal-table .col-mid {
+  max-width: none;
+}
+
+.geely-proposal-table .geely-pill {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.geely-proposal-table .geely-receipt-cell {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.geely-proposal-table .geely-receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: 100%;
+  white-space: normal;
 }
 
 .geely-table {
