@@ -1,6 +1,6 @@
 # 文档审计清单
 
-扫描 599 份 Markdown；完全重复 0 组；高相似度候选 1 组。
+扫描 610 份 Markdown；完全重复 0 组；高相似度候选 1 组。
 
 | 路径 | 分类 | 时效提示 | 建议 | 最后提交 |
 |---|---|---|---|---|
@@ -61,13 +61,16 @@
 | API/53-招商官文转文.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | API/54-360转文自动化.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | API/55-历史页面接口.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
-| API/README.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 48c7a84 |
-| API/external-platforms/360-ipms.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 48c7a84 |
+| API/56-引用法条备注.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| API/57-大客户月度报表与统计接口.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| API/58-360立案.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| API/README.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 6298a75 |
+| API/external-platforms/360-ipms.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 5138bdd |
 | API/external-platforms/exmail-geely.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 48c7a84 |
 | API/external-platforms/hague.md | API_CONTRACT | REVIEW_REQUIRED | KEEP | 4bbc1a7 |
 | API/external-platforms/jihualab-attachments.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | afaa402 |
 | API/external-platforms/jihualab.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | afaa402 |
-| API/external-platforms/midea-ipms.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 48c7a84 |
+| API/external-platforms/midea-ipms.md | API_CONTRACT | REVIEW_REQUIRED | UPDATE | 1a954c1 |
 | PatMail_技术栈选型与技术可行性实现方案.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 18bbb99 |
 | docs/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 9309853 |
@@ -288,15 +291,16 @@
 | docs/research/agent/08-观测与接入/遥测.md | LEARNING_NOTES | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | docs/research/agent/README.md | LEARNING_NOTES | REVIEW_REQUIRED | UPDATE | 834fc8e |
 | docs/security/README.md | SECURITY | REVIEW_REQUIRED | UPDATE | 834fc8e |
-| patmail-desktop-manager/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | eb00b39 |
+| patmail-desktop-manager/README.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | 3c18776 |
 | patmail-desktop-manager/docs/architecture.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 9cae2a3 |
-| patmail-desktop-manager/docs/bridge.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 49d63bd |
+| patmail-desktop-manager/docs/bridge.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | e250d67 |
 | patmail-desktop-manager/docs/implementation.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 9cae2a3 |
-| patmail-desktop-manager/docs/release.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | eb00b39 |
-| patmail-desktop-manager/docs/user-guide.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | eb00b39 |
+| patmail-desktop-manager/docs/phase3-audit.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 3c18776 |
+| patmail-desktop-manager/docs/release.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 3c18776 |
+| patmail-desktop-manager/docs/user-guide.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | 3c18776 |
 | patmail-desktop-manager/docs/v0.2-architecture.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 461a592 |
 | patmail-desktop-manager/docs/v0.2-validation.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | 71b1563 |
-| patmail-desktop-manager/docs/verification.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | c3ade00 |
+| patmail-desktop-manager/docs/verification.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | 6b6a1a0 |
 | patmail-desktop-manager/extension_bridge/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | eb00b39 |
 | patmail-extension/README.md | ALGORITHM | REVIEW_REQUIRED | UPDATE | 0a85844 |
 | patmail-extension/docs/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | afaa402 |
@@ -531,28 +535,29 @@
 | patmail-extension/docs/ci/python-quality-acceptance-report.md | ACCEPTANCE | REVIEW_REQUIRED | UPDATE | 9d66322 |
 | patmail-extension/docs/ci/python-quality-gate.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 2baa35e |
 | patmail-extension/docs/ci/quality-gates.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | f3ac0ed |
-| patmail-extension/docs/ci/security-policy.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 3a744c9 |
+| patmail-extension/docs/ci/security-policy.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | d8eec0f |
 | patmail-extension/docs/ci/troubleshooting.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | UPDATE | 3a744c9 |
-| patmail-extension/docs/engineering/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
+| patmail-extension/docs/engineering/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
 | patmail-extension/docs/engineering/agent/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
-| patmail-extension/docs/engineering/automation/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
+| patmail-extension/docs/engineering/automation/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
 | patmail-extension/docs/engineering/download/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
 | patmail-extension/docs/engineering/download/architecture.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
 | patmail-extension/docs/engineering/download/lifecycle-and-recovery.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
-| patmail-extension/docs/engineering/download/naming-and-deduplication.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
+| patmail-extension/docs/engineering/download/naming-and-deduplication.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
 | patmail-extension/docs/engineering/hague/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
 | patmail-extension/docs/engineering/hague/architecture.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | 3a744c9 |
 | patmail-extension/docs/engineering/hague/cdp-research.md | REVERSE_ENGINEERING | REVIEW_REQUIRED | KEEP | 3a744c9 |
 | patmail-extension/docs/engineering/hague/concurrency-and-recovery.md | ALGORITHM | REVIEW_REQUIRED | KEEP | afaa402 |
-| patmail-extension/docs/engineering/hague/correlation-evidence.md | TECHNICAL_REFERENCE | CURRENT | KEEP | 4bbc1a7 |
+| patmail-extension/docs/engineering/hague/correlation-evidence.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | 4bbc1a7 |
 | patmail-extension/docs/engineering/hague/diagnostics-and-maintenance.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
 | patmail-extension/docs/engineering/hague/javascript-ast.md | REVERSE_ENGINEERING | REVIEW_REQUIRED | KEEP | 4bbc1a7 |
 | patmail-extension/docs/engineering/hague/jsf-protocol.md | TECHNICAL_REFERENCE | CURRENT | KEEP | 4bbc1a7 |
 | patmail-extension/docs/engineering/hague/protocol-fingerprint.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | 3a744c9 |
 | patmail-extension/docs/engineering/hague/viewstate-state-machine.md | ALGORITHM | REVIEW_REQUIRED | KEEP | 3a744c9 |
-| patmail-extension/docs/engineering/session/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
-| patmail-extension/docs/engineering/workflow/README.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
-| patmail-extension/docs/engineering/workflow/architecture.md | TECHNICAL_REFERENCE | CURRENT | KEEP | afaa402 |
+| patmail-extension/docs/engineering/session/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | afaa402 |
+| patmail-extension/docs/engineering/workflow/README.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | a0367a1 |
+| patmail-extension/docs/engineering/workflow/architecture.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | 7c1e4d8 |
+| patmail-extension/docs/engineering/workflow/workspace-template-engine-v2.md | TECHNICAL_REFERENCE | REVIEW_REQUIRED | KEEP | a0367a1 |
 | patmail-extension/docs/governance/README.md | GOVERNANCE | REVIEW_REQUIRED | UPDATE | 4bbc1a7 |
 | patmail-extension/docs/governance/authoring-guide.md | GOVERNANCE | REVIEW_REQUIRED | UPDATE | afaa402 |
 | patmail-extension/docs/mechanisms/README.md | ALGORITHM | REVIEW_REQUIRED | UPDATE | e2c4f41 |
@@ -578,13 +583,19 @@
 | patmail-extension/docs/usage/15-系统设置.md | USER_GUIDE | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/usage/workflow-center-v3-verification.md | USER_GUIDE | REVIEW_REQUIRED | UPDATE | af2e1a0 |
 | patmail-extension/docs/usage/workflow-center-v3.md | USER_GUIDE | REVIEW_REQUIRED | UPDATE | af2e1a0 |
+| patmail-extension/docs/workflows/360立案.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/360转文自动化.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/PCT官文下载上传.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/PCT提醒.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/PCT鹏城专案.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
-| patmail-extension/docs/workflows/README.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 3974e96 |
+| patmail-extension/docs/workflows/README.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | e8600db |
+| patmail-extension/docs/workflows/TCL官文上传IPMS.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| patmail-extension/docs/workflows/云南电网立案.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| patmail-extension/docs/workflows/代理人数据统计.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/吉利新建提案.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| patmail-extension/docs/workflows/大客户月度报表.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/季华实验室-文件导入.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
+| patmail-extension/docs/workflows/引用法条自动备注.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/招商官文转文.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/文件管理.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |
 | patmail-extension/docs/workflows/海牙新申请.md | WORKFLOW | REVIEW_REQUIRED | UPDATE | 未提交新文件 |

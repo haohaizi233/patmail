@@ -1,5 +1,5 @@
 {
-  "baseline": "bd5290a8fa88534a31e7858b3bee0255c0c84ebb",
+  "baseline": "cf84d03fa8035749fcd5eb181236f07ab30c231e",
   "documents": [
     {
       "path": "AGENTS.md",
@@ -68,6 +68,7 @@
         "API/48-费用减缓递交.md",
         "API/49-PCT官文下载与导入.md",
         "API/50-专利查询与导出.md",
+        "API/57-大客户月度报表与统计接口.md",
         "API/README.md",
         "API/external-platforms/hague.md"
       ],
@@ -207,7 +208,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "69a97838a80ba00675167773d0702aa5e9c753227cc60b6a86982b362f3a0bd6",
+      "sha256": "12f4d42af7e48d6da41c2d74ce6449364f66a995d6a98c631123f1cc13ea1aad",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/00-通用约定.md",
@@ -254,7 +255,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "8c2069e8fc2d85f3737d5c16cd0865a3172729068d8f4a855345670fedd111a0",
+      "sha256": "d4f30945204ac426644ce5ed6e4f6c3018cc31b32bb2b463d44e56859ea621a3",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/09-期限监控.md",
@@ -362,6 +363,7 @@
         "API/13-案件查询.md",
         "API/14-案件信息-基础与详情.md",
         "API/41-发文页读取.md",
+        "API/56-引用法条备注.md",
         "API/README.md"
       ],
       "displaySuitable": false,
@@ -384,6 +386,7 @@
         "API/16-案件查询与基础枚举.md",
         "API/48-费用减缓递交.md",
         "API/50-专利查询与导出.md",
+        "API/56-引用法条备注.md",
         "API/README.md"
       ],
       "displaySuitable": false,
@@ -399,7 +402,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "093b9a14cc2f56a8c3bb09ed5f1947a7da67f9a91d0415927dab3068c6fcb285",
+      "sha256": "ef9c2dd7ccaa10f85888377053b7c96ccc96aa9fef1f98ae9633df72956da307",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/10-邮件签名.md",
@@ -420,7 +423,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "4f80cf6f17e98cfd1860ff6199a8c769e350d6ebd4a37ca4167553f42ffa598d",
+      "sha256": "eb0c895a57931ffeec8fb588eb43704dc39f9f86467a175dd2958d1bdcfbd0b7",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/44-费用查询.md",
@@ -439,9 +442,11 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "5814c7dfd8e2e795dd65a36020c565d9806ccf39a621e698ab42354502dcef08",
+      "sha256": "965e99c90f03b34d659c555b8f1087e010586720a60bf1b9691e0bf7e6ce2174",
       "duplicatePaths": [],
       "inboundReferences": [
+        "API/52-吉利新建提案.md",
+        "API/57-大客户月度报表与统计接口.md",
         "API/README.md"
       ],
       "displaySuitable": false,
@@ -457,7 +462,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "09a0a490a623f2419bccf473c63b6f14625329f70771334b4e00f8741263d6ee",
+      "sha256": "d49ba264df6c38ee7640737c847f1d5df10948ed8109bb2b13a1d7edba9dd8fa",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/33-账单请款.md",
@@ -478,7 +483,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "25d717708516f94e7d5cdf8df0a461b63d0a23f58ea6f49f961778612255ff47",
+      "sha256": "4adf3d3aa3c1e332a34047bd60a4600dd830e1b52fd97f67a96913597178dc59",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/36-公共补充.md",
@@ -497,7 +502,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "5b6bdf604a692ac5183d776e365a5491711e0df8bf9b65eb1ec03e1eb98e6f43",
+      "sha256": "2afb9107e45adaa73b2a5032b8c841496e0961c4d2c44045b20978274b6b4414",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/20-客户-跟进.md",
@@ -517,7 +522,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "90555b16e961634fbca7220b7321a992861dd77f9a03b2cd2dbb73c46f88aeb3",
+      "sha256": "c48fca24df809734cd486b4f33f3cdf20f758ae5fdef12d8b9af0275462d05b0",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -535,7 +540,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "1f44b20e2a7fe285cee7d31d05869e43a0165269a710219a87dc76be75184017",
+      "sha256": "5ee56e0d57be02905dfa294c78f813f26cc9bfe3028c0a738c2bf7ae01738e65",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -553,7 +558,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "c315e8abcaf0c9605c28a096f1823377a97f8843e4fb0536bdb0f8e23f1c510a",
+      "sha256": "21b4346e983aea726e88a2141e16cabba7ae3e752f0e95194e7839683e547ce3",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/31-基础信息补充.md",
@@ -573,7 +578,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "92ab4a116c52e76dc1fdd58dd48dda1cb05d2f001c3f6afc67ed1649afd9354d",
+      "sha256": "b03acf77a2f393a8f922fce468d94aefec238e4bf5df5bcc8af3c2269c6ee888",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/21-专利动作.md",
@@ -593,7 +598,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "d8241651adef905224900a2098ed620681c400d00854cb4d9db288ea49a1397d",
+      "sha256": "e970946ec94494245a0c5968694ea92619e1fc897e30f762bb859884c2e24671",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -611,7 +616,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "a7376a32932316f97890449b3dd05d1ab7d0616eaaba5754b099237cca5f477b",
+      "sha256": "8d92acee97aa187ae7e4ed59669993e3ca4f493a5482c7da2c0c71874c4df343",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/37-登录邮箱与官文通知.md",
@@ -631,7 +636,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "fb6f36bc9d0a2bee1383de477041ad218a03610e74f04932471e68d2fc260048",
+      "sha256": "42fcabeb94a107f07cae68ae2cfae9a983604a4fbcd55d548053b45b82bf162c",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -649,7 +654,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "c3665006d65d960df7ae5106fa2c9819e01290255d80a6ff8bcbc0fd9a44b57d",
+      "sha256": "b872940e3cc6caab09af11a33dbf6fc8ae9d9cad4f8c3b73f50e57baa77eecbc",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/40-报表.md",
@@ -669,7 +674,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "302aee97fd70f9da846e1d22a05a762101132a572103decce717cb42e1c77caa",
+      "sha256": "51d4edca88ffe51f73783d4bc011254db444d33c1d0283f40c54199ac16d23c7",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/33-账单请款.md",
@@ -690,7 +695,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "6cc8a7954eef7edb3350563240318d403e47af115e51c1b28d77597eb7ddbb47",
+      "sha256": "edbe8c3f36672cdf055cbf4dbd1d054ca95a60ce4fead248d550ad320a1a2e04",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -708,7 +713,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "b83bf05e279cdb41e7d6977985cf577d431d4647394b8347a4e2da3b3ed95690",
+      "sha256": "f451b1a63938ca1c328f11a3c55643d35a67c2b952d8099bf5e4ae2f0136dcea",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -726,7 +731,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "ec6045a97357b364db00f4a09209bcfccb37e41b44192b13ba60c817ac1f55e5",
+      "sha256": "7e33423d4dff078fdad28ace288e66c5650a325fa65294bba15203fa250793c3",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -744,7 +749,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "adcb9b30ffdeebb596c46ab586b0989f67f529ea4cbb772820b272076b950ae8",
+      "sha256": "95dc815316a1421da82fa998d65fee70c85d0e1958b8d765eca2ce8cf9ddb557",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -762,7 +767,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "354a3c98912375a825a032937b66d42b66197a333cba986af5faaa972ea15fe5",
+      "sha256": "15bdeb16a6cfda8a40f87cd3792c5c5d9492abfb4ef8da83f6b86f3d7ba832a7",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/34-账单官费到款.md",
@@ -782,7 +787,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "a9e8eedee919345d93c0f68d09d4fe075f949f75347ffb1e9354e294de22b7b5",
+      "sha256": "250e879b9404f80a962fe9c265cc657b0b52470653c7bc5d89edb293a7de1bc8",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -800,7 +805,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "5e9e74b4e2879104eaca8c66d721044b00ade3487416bb2af4ed0f636ba38922",
+      "sha256": "cef7199daa10e313f87d243e001f2b9bfc1d1fe11f88bf206d2f76d4c9185ead",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -818,7 +823,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "6845a0c6d27fd69ec30314c55b06144333e5faacbba4cec27ae3779a57b36826",
+      "sha256": "036d09ca852348655efa71effdc363101807c0d604fe21ed70ecf6ce6e8bc58d",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -836,7 +841,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "5ba0592b8d6f72f2b458cea91493ca6552973b555ebab4208393c2a6d4c29473",
+      "sha256": "b35c3ffba0b65674f0edee627181abbf2e1aa498e94f30702f5e02e84bd1e57e",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -854,7 +859,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "34e60fef5413f027264d468abfe1698dba3a2c7d080f367f38badd55b72a8210",
+      "sha256": "acf711977a665c8faa8af2a62601e7e665bce445d9436420cf019a8a62d9ca75",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/39-外部邮件.md",
@@ -873,7 +878,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "da8b073ef11d6514de4e2daaf2931fcc7a930a6a22ddb789af8ff2a90199cba2",
+      "sha256": "224296877bdb00b5ded0939b37a48ae20312b2a5bc188b369460a3cc97ed7a97",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -891,9 +896,10 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "657e11f8e5ba71b0a80e75f681e9b9e6c632f66eb164f03213198743f314effb",
+      "sha256": "a6f1984404948ae4740a56abc9a08e31540e92b1617f1fa6ab12b76f33b02c30",
       "duplicatePaths": [],
       "inboundReferences": [
+        "API/57-大客户月度报表与统计接口.md",
         "API/README.md"
       ],
       "displaySuitable": false,
@@ -909,7 +915,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "d218e49c7ef542c5c25771abc74f34d8b11d35d1f02b9715fb44a28a1d89cf7d",
+      "sha256": "7ba583f6f1c5b92634bd8d3f78fc8cf42328cc3a11e81c813ff298b38ee0a766",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -927,7 +933,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "823a81876bb87bc34849ac540eebab8fcb4d4d12f5d6f216340f33c423537808",
+      "sha256": "956709c4e8030f18749303b5ac6385d336dc9e89e84b5a415e3c02cd5093ff92",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/08-流程审批.md",
@@ -946,7 +952,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "4e2c7ebac238829bc71b3a0722b93ff72564b4f8db8d007a75393c2c238c6177",
+      "sha256": "e7d0d64eb4062407453f641d6223d58fbe8738903583daa79ebecaf1f3c78090",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md"
@@ -1044,6 +1050,7 @@
         "API/25-官文.md",
         "API/45-清单导出与模板.md",
         "API/49-PCT官文下载与导入.md",
+        "API/57-大客户月度报表与统计接口.md",
         "API/README.md"
       ],
       "displaySuitable": false,
@@ -1130,6 +1137,7 @@
       "inboundReferences": [
         "API/03-历史查询条件.md",
         "API/45-清单导出与模板.md",
+        "API/57-大客户月度报表与统计接口.md",
         "API/README.md",
         "patmail-extension/src/api/README.md"
       ],
@@ -1165,9 +1173,11 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "e8063590ebd3a34655262c4093029718cb75ecbf026a106c071cffba69cec13b",
+      "sha256": "c232a8b24628cc1ff515c4923304c5af42d75de8ae775f38744d6978bda71970",
       "duplicatePaths": [],
       "inboundReferences": [
+        "API/08-流程审批.md",
+        "API/58-360立案.md",
         "API/README.md",
         "API/external-platforms/exmail-geely.md",
         "patmail-extension/docs/workflows/吉利新建提案.md"
@@ -1185,7 +1195,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "a125f34a651d690631672aedc820270685ca6b857ff2ae1801d83d19fd07a879",
+      "sha256": "592b70af2d58dab9a3a645185ec72aec193da4c5a7b7ef63c5ae047a26cb09b8",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md",
@@ -1204,7 +1214,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "59bfd6a0c65f96566941628e4c3e5f7142e8a385370dc7b8951fee61601effc5",
+      "sha256": "5d6969d3a0bc98e95d823a11b14c2f71892638d384093c1da51b93a2680d6ff0",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md",
@@ -1239,15 +1249,71 @@
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
     },
     {
+      "path": "API/56-引用法条备注.md",
+      "title": "引用法条备注",
+      "category": "API_CONTRACT",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "2830e12b2892e15bd9ac2227724a8334fc2b205983fad08bc8caa6adea2c233e",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "API/README.md",
+        "patmail-extension/docs/workflows/引用法条自动备注.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "API/57-大客户月度报表与统计接口.md",
+      "title": "大客户月度报表与统计接口",
+      "category": "API_CONTRACT",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "b93f5efcfeed7b7f4fef0a78aa75bbe8d263e7b292adfe0e5c55089a2865598e",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "API/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "API/58-360立案.md",
+      "title": "360立案（360 OA 新申请委托 → EASY 提案建案与提审）",
+      "category": "API_CONTRACT",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "af27e7aca60c04b3d2157930631e8f99ff8459f1cade6b86f413a3a8c8f13360",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "API/README.md",
+        "patmail-extension/docs/workflows/360立案.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
       "path": "API/README.md",
       "title": "专利案件管理系统接口文档",
       "category": "API_CONTRACT",
       "sourceRefs": [],
-      "gitLastCommit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
-      "gitLastDate": "2026-12-10T23:39:58+08:00",
+      "gitLastCommit": "6298a75f04d0ff085ff6a8603410fab50c998f40",
+      "gitLastDate": "2026-12-17T18:00:49+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "196658e902b504b08f1d02456ba0af3197248da09a2a55fd9c69768f8dfbf0a0",
+      "sha256": "e070688b66cc016cddfce1486ef3b2dd0e2999ce894500b1f971434c9897d992",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/14-案件信息-基础与详情.md",
@@ -1286,11 +1352,11 @@
         "patmail-extension/src/api/qihu360-ipms-executor.ts",
         "patmail-extension/tests/unit/api/qihu360-ipms-executor.test.ts"
       ],
-      "gitLastCommit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
-      "gitLastDate": "2026-12-10T23:39:58+08:00",
+      "gitLastCommit": "5138bdd3eb0c0e3b5854821d6241e0edc145e34d",
+      "gitLastDate": "2026-12-14T10:54:42+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "501644496e1ae73692b836ace4cd15cee48a07c234e7192d0e7511ccefa63e3e",
+      "sha256": "de14f14e162f4580556e068efabff95a8ac84f53bc0d13b8040ea9558168121e",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/54-360转文自动化.md",
@@ -1405,11 +1471,11 @@
       "title": "美的 IPMS：OA 反馈接口契约",
       "category": "API_CONTRACT",
       "sourceRefs": [],
-      "gitLastCommit": "48c7a8447ee3d6df59e0c286d01ec650fec946c4",
-      "gitLastDate": "2026-12-10T23:39:58+08:00",
+      "gitLastCommit": "1a954c1e6a0b821e0b826318527f52930c57a652",
+      "gitLastDate": "2026-12-14T10:56:35+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "c107969e259039c57e04999f39aafec295ed7d93c286e7eb144b64ad17f6eb55",
+      "sha256": "023d1763b8d0ccb7b66221b857c27168dd357554a5d7c5b98c72e6a1c9168b31",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md",
@@ -1446,7 +1512,7 @@
       "gitLastDate": "2026-11-24T12:07:10+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "620d308dc7f336c729ec80b91d8afbf8ca127b9a78eb13ed46f22111215488d5",
+      "sha256": "09ed22fd70fc8c5c4a14783b146dff9315322c5f0ffa3f75fff0152ad8ad6038",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/05-文件查询字段映射.md",
@@ -5693,15 +5759,17 @@
     {
       "path": "patmail-desktop-manager/README.md",
       "title": "Patmail 桌面管理中心",
-      "category": "TECHNICAL_REFERENCE",
+      "category": "ACCEPTANCE",
       "sourceRefs": [],
-      "gitLastCommit": "eb00b396736e6b0c9da51aaf7929070976b8bae1",
-      "gitLastDate": "2026-12-07T23:54:42+08:00",
+      "gitLastCommit": "3c1877611cb0384f467307e0781939768ba4c4f0",
+      "gitLastDate": "2026-12-19T23:02:26+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "5035cf86563940f100235d896d5ca9c7880d9dd497af200fef165e27f1932a57",
+      "sha256": "02f4a4a95ea27cfe20ae74a69b375426f846b71497daa6b9fd976078055e27bc",
       "duplicatePaths": [],
-      "inboundReferences": [],
+      "inboundReferences": [
+        "README.md"
+      ],
       "displaySuitable": false,
       "operation": "UPDATE",
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
@@ -5733,11 +5801,11 @@
       "sourceRefs": [
         "patmail-desktop-manager/extension_bridge/native-bridge.js"
       ],
-      "gitLastCommit": "49d63bdab9041c3726bb00bb8e0e09a549cd8b83",
-      "gitLastDate": "2026-12-10T23:36:15+08:00",
+      "gitLastCommit": "e250d6710d6e845552b3b657f10b624078259a76",
+      "gitLastDate": "2026-12-20T04:39:24+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "b233551023949dfff33cb5ef241f87a433487033ded537ec0fb8182b03923a87",
+      "sha256": "c1111651c8cea1cb3203d827e7521e18f5957cde84c1d0a1f8733f17d2e22dd4",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/README.md",
@@ -5765,15 +5833,31 @@
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
     },
     {
+      "path": "patmail-desktop-manager/docs/phase3-audit.md",
+      "title": "Phase 3 资产审计与复用矩阵",
+      "category": "TECHNICAL_REFERENCE",
+      "sourceRefs": [],
+      "gitLastCommit": "3c1877611cb0384f467307e0781939768ba4c4f0",
+      "gitLastDate": "2026-12-19T23:02:26+08:00",
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "1995ff568cf92a82283bb71a6024acb149d4fc767c110d2edb6fdb9719a301d9",
+      "duplicatePaths": [],
+      "inboundReferences": [],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
       "path": "patmail-desktop-manager/docs/release.md",
       "title": "开发与发布维护",
       "category": "TECHNICAL_REFERENCE",
       "sourceRefs": [],
-      "gitLastCommit": "eb00b396736e6b0c9da51aaf7929070976b8bae1",
-      "gitLastDate": "2026-12-07T23:54:42+08:00",
+      "gitLastCommit": "3c1877611cb0384f467307e0781939768ba4c4f0",
+      "gitLastDate": "2026-12-19T23:02:26+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "760fa315d19ed540ed12451e69a8c0e690e70cae3345c8f577b173c808ca9f98",
+      "sha256": "cf07e9db638cba12ee28290e6d1332a1f96c8f20a5486296fab5486e1c305f1f",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-desktop-manager/README.md"
@@ -5784,14 +5868,14 @@
     },
     {
       "path": "patmail-desktop-manager/docs/user-guide.md",
-      "title": "Windows 使用手册",
-      "category": "TECHNICAL_REFERENCE",
+      "title": "Windows 使用手册（Phase 3 验收版）",
+      "category": "ACCEPTANCE",
       "sourceRefs": [],
-      "gitLastCommit": "eb00b396736e6b0c9da51aaf7929070976b8bae1",
-      "gitLastDate": "2026-12-07T23:54:42+08:00",
+      "gitLastCommit": "3c1877611cb0384f467307e0781939768ba4c4f0",
+      "gitLastDate": "2026-12-19T23:02:26+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "8cf6f715e8bda8097afe5a4ab78071e9dc42f80868a211862f5364e57c6e4963",
+      "sha256": "3348718357911d157e54ac1b62157af0fad6deac1a6cfb4b2f11405af530327d",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-desktop-manager/README.md"
@@ -5839,11 +5923,11 @@
       "title": "Windows 验收记录",
       "category": "ACCEPTANCE",
       "sourceRefs": [],
-      "gitLastCommit": "c3ade0008ecc14fa848fcd24dcd323b06a2988b6",
-      "gitLastDate": "2026-12-07T23:54:43+08:00",
+      "gitLastCommit": "6b6a1a087a7da1a84b1edf21450da4ff80246734",
+      "gitLastDate": "2026-12-20T01:29:00+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "a906ddbb4119cff5fa0ef23b97f6fed5bcd64887fa313f36ca3a6bf765312e57",
+      "sha256": "38780f7a751ae19f9d9af717a18be547a30d22bc0e9d72129fbf7e5eed405c27",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-desktop-manager/README.md"
@@ -5877,7 +5961,7 @@
       "gitLastDate": "2026-12-11T15:42:41+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "8aae3c070319a8d01deb8ab2374a4ec74cd339e9d527708222642ed21c94202d",
+      "sha256": "b651494f6ac5f1e5c52d2a057c9d0dfc92f2ee3ccf1263b5a263f0ada41d40f6",
       "duplicatePaths": [],
       "inboundReferences": [
         "README.md",
@@ -9914,11 +9998,11 @@
       "title": "安全策略（供应链 · 密钥扫描 · 业务数据防泄漏）",
       "category": "TECHNICAL_REFERENCE",
       "sourceRefs": [],
-      "gitLastCommit": "3a744c91ca8e02e9add094e43bb60028f40560b9",
-      "gitLastDate": "2026-11-28T11:57:01+08:00",
+      "gitLastCommit": "d8eec0f365430c8dee117aa73e30d35a47da9974",
+      "gitLastDate": "2026-12-19T23:10:29+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "19413ad78fc8fd42dae997a67d5ce5f2cb84182f929884744335eaca9107f57e",
+      "sha256": "472c9cfdcc76209a2a186ce4ad604b4e4d19147b98c66ed386fa76063a543a8d",
       "duplicatePaths": [],
       "inboundReferences": [
         "docs/security/README.md"
@@ -9954,7 +10038,7 @@
       "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
       "gitLastDate": "2026-12-11T14:19:55+08:00",
       "status": "current",
-      "validity": "CURRENT",
+      "validity": "REVIEW_REQUIRED",
       "sha256": "a4eee890292626ed0f3e3bbe274abf27c8aa9c0d38c7b3902421608ea2ba0992",
       "duplicatePaths": [],
       "inboundReferences": [
@@ -10013,7 +10097,7 @@
       "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
       "gitLastDate": "2026-12-11T14:19:55+08:00",
       "status": "current",
-      "validity": "CURRENT",
+      "validity": "REVIEW_REQUIRED",
       "sha256": "063e6a939c6532c61226fb0f15311e9a84786b9dba8a06b5511a991b3c983d94",
       "duplicatePaths": [],
       "inboundReferences": [
@@ -10102,7 +10186,7 @@
       "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
       "gitLastDate": "2026-12-11T14:19:55+08:00",
       "status": "current",
-      "validity": "CURRENT",
+      "validity": "REVIEW_REQUIRED",
       "sha256": "bfd86d7bd5e403a0554f356d746b73f3627e388da8dd80872602d091cdd89210",
       "duplicatePaths": [],
       "inboundReferences": [
@@ -10253,7 +10337,7 @@
       "gitLastCommit": "4bbc1a7cc9db07e54d2111299b2f4edfbd7b4ace",
       "gitLastDate": "2026-11-16T21:26:31+08:00",
       "status": "current",
-      "validity": "CURRENT",
+      "validity": "REVIEW_REQUIRED",
       "sha256": "ef319d96daab279c59ee35a7abf5a0e4fafcf6165389d905a4bb163868f5ad40",
       "duplicatePaths": [],
       "inboundReferences": [
@@ -10418,7 +10502,7 @@
       "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
       "gitLastDate": "2026-12-11T14:19:55+08:00",
       "status": "current",
-      "validity": "CURRENT",
+      "validity": "REVIEW_REQUIRED",
       "sha256": "7031ae326efb3a918107d8b3da9943b6f9ff21d0ee876936f30e306f4fd00da5",
       "duplicatePaths": [],
       "inboundReferences": [
@@ -10437,11 +10521,11 @@
         "patmail-extension/src/workflow/registry/registry.ts",
         "patmail-extension/src/workflow/capabilities/runtime.ts"
       ],
-      "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
-      "gitLastDate": "2026-12-11T14:19:55+08:00",
+      "gitLastCommit": "a0367a1649514743c96d17de0ec74e56ea568e2e",
+      "gitLastDate": "2026-12-14T12:17:33+08:00",
       "status": "current",
-      "validity": "CURRENT",
-      "sha256": "bd9d18d77b4917b62e6104142c6627779728f2c5323590dfae79eca59f6edc45",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "cd3770dd0f6ef5364edd148835e73d4577b6f9b90af03ec2880cd9e0d4decdf1",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-extension/docs/engineering/README.md"
@@ -10456,13 +10540,40 @@
       "category": "TECHNICAL_REFERENCE",
       "sourceRefs": [
         "patmail-extension/src/workflow/registry/registry.ts",
-        "patmail-extension/src/workflow/preferences/store.ts"
+        "patmail-extension/src/workflow/preferences/store.ts",
+        "patmail-extension/src/workflow/capabilities/resolver.ts",
+        "patmail-extension/src/workflow/capabilities/runtime.ts",
+        "patmail-extension/src/app/components/workflow-center/WorkflowCapabilityEditor.vue"
       ],
-      "gitLastCommit": "afaa4025b85f2ff2f7477b80a206c196f5a5b656",
-      "gitLastDate": "2026-12-11T14:19:55+08:00",
+      "gitLastCommit": "7c1e4d8f019886d171038b51b0ef431a0ec636bd",
+      "gitLastDate": "2026-12-14T11:09:57+08:00",
       "status": "current",
-      "validity": "CURRENT",
-      "sha256": "99f2d9b5957d5cf5cdd2c44e4f58d08616a1c645a7a03b9936a21299a2342568",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "0d0c9d4a3149679998ec0e5262c6ea9c31c70ba792adf23ef6ddf7670d9d554e",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/engineering/workflow/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "KEEP",
+      "reason": "参见结构化状态与迁移记录"
+    },
+    {
+      "path": "patmail-extension/docs/engineering/workflow/workspace-template-engine-v2.md",
+      "title": "Workspace Template Engine V2 架构规范",
+      "category": "TECHNICAL_REFERENCE",
+      "sourceRefs": [
+        "patmail-extension/src/workflow/registry/taxonomy.ts",
+        "patmail-extension/src/workflow/templates/matcher.ts",
+        "patmail-extension/src/workflow/templates/customer-factory.ts",
+        "patmail-extension/src/workflow/workspace/resolver.ts",
+        "patmail-extension/src/workflow/preferences/migration.ts"
+      ],
+      "gitLastCommit": "a0367a1649514743c96d17de0ec74e56ea568e2e",
+      "gitLastDate": "2026-12-14T12:17:33+08:00",
+      "status": "current",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "7828feae53535481652ce1e2f94a70845d5432ba583f201d6339c53c98e21416",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-extension/docs/engineering/workflow/README.md"
@@ -10656,7 +10767,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "abca2552bdc831a5f1bd9e626f545c929de9a8f8954dddad33c886a72fe91890",
+      "sha256": "41bbc6e4a424369f49bcc56ee11f69118a7dc8236073e7293d2c8819e4724f08",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-extension/docs/README.md"
@@ -10674,7 +10785,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "a356455fff0b23ea750d8f5eef23577a39dd3af02cdc3c62089589f15178537a",
+      "sha256": "6e6bea999a955ef8e1fbf1712c823ec4f404669b9f3aafe467ab56371da54de1",
       "duplicatePaths": [],
       "inboundReferences": [],
       "displaySuitable": false,
@@ -10770,7 +10881,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "18ba18efceed127588d15ed80527df232d5ed417af3991748d7b8f9c03b17427",
+      "sha256": "023f2965fe6e7fdd22be78196937f5c78af4bd56de4a90743a1fc6095868ce89",
       "duplicatePaths": [],
       "inboundReferences": [],
       "displaySuitable": false,
@@ -10921,7 +11032,28 @@
       "validity": "REVIEW_REQUIRED",
       "sha256": "7386c1b35fdc8fa52064fb65a4c74f23e27c557465ff4c74d503d447411f3df3",
       "duplicatePaths": [],
-      "inboundReferences": [],
+      "inboundReferences": [
+        "patmail-extension/README.md",
+        "patmail-extension/docs/usage/08-工作流配置.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "patmail-extension/docs/workflows/360立案.md",
+      "title": "360立案",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "34367149ae5a704199943b1e480fc8a06bb8a1c61c73733d7529ebd5510bc1f3",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
       "displaySuitable": false,
       "operation": "UPDATE",
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
@@ -10935,7 +11067,7 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "9683c23ade1053415434b7200a46d8a4f3d8f04d7608a404db477a368add97d9",
+      "sha256": "5204c150f3efab8c3cabecfe3b3916b1c470a78bcad7a76c8334ad088a41bc45",
       "duplicatePaths": [],
       "inboundReferences": [
         "patmail-extension/docs/workflows/README.md"
@@ -11005,20 +11137,77 @@
       "title": "工作流索引",
       "category": "WORKFLOW",
       "sourceRefs": [],
-      "gitLastCommit": "3974e968047187f02b3771053a1f09a624c08d4c",
-      "gitLastDate": "2026-12-10T22:23:04+08:00",
+      "gitLastCommit": "e8600db653f992318029297478a72877860b1ce4",
+      "gitLastDate": "2026-12-14T11:01:47+08:00",
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "ba472271e4a301c000e26e369d83c6b0eb97a4d7559048dcf5d7be69781102f7",
+      "sha256": "52ddfbb006dcb23c876ce40648ae2d819c2bcba46e8a5a9eccd0ff6175183c29",
       "duplicatePaths": [],
       "inboundReferences": [
+        "README.md",
         "patmail-extension/README.md",
         "patmail-extension/docs/README.md",
         "patmail-extension/docs/engineering/workflow/README.md",
+        "patmail-extension/docs/usage/01-快速上手.md",
+        "patmail-extension/docs/usage/08-工作流配置.md",
         "patmail-extension/docs/workflows/PCT提醒.md",
         "patmail-extension/docs/workflows/PCT鹏城专案.md",
         "patmail-extension/docs/workflows/文件管理.md",
         "patmail-extension/docs/workflows/海牙新申请.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "patmail-extension/docs/workflows/TCL官文上传IPMS.md",
+      "title": "TCL 官文上传 IPMS 工作流",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "6c8241913062eb41d829d33877f8fde44a28c13ce0332388c52454007aa39286",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "patmail-extension/docs/workflows/云南电网立案.md",
+      "title": "云南电网立案",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "a2a5ff9bd387820416e4d785717522c529f33b52c599ee9ef6c519b6571a98d3",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "patmail-extension/docs/workflows/代理人数据统计.md",
+      "title": "代理人数据统计",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "c8d5f17870d0d54e67b14fd2b199e7a4e15c1fb20e75e276970784bd164da0ef",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
       ],
       "displaySuitable": false,
       "operation": "UPDATE",
@@ -11033,10 +11222,28 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "10c65dd4d11e97b94e5f07e321c8d82f7127bb4dc1d53975a8874e54ef319604",
+      "sha256": "31d4a20d9cf412437013887b646b9062c6c60e89b4d332d41e1d5b4327cb26f9",
       "duplicatePaths": [],
       "inboundReferences": [
         "API/external-platforms/exmail-geely.md",
+        "patmail-extension/docs/workflows/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
+      "path": "patmail-extension/docs/workflows/大客户月度报表.md",
+      "title": "大客户月度报表",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "ac614aa921c65cc480c9c8521834fdaf672c6c8146f60849509397c9bd6c496e",
+      "duplicatePaths": [],
+      "inboundReferences": [
         "patmail-extension/docs/workflows/README.md"
       ],
       "displaySuitable": false,
@@ -11062,6 +11269,24 @@
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
     },
     {
+      "path": "patmail-extension/docs/workflows/引用法条自动备注.md",
+      "title": "引用法条自动备注",
+      "category": "WORKFLOW",
+      "sourceRefs": [],
+      "gitLastCommit": null,
+      "gitLastDate": null,
+      "status": "unverified",
+      "validity": "REVIEW_REQUIRED",
+      "sha256": "edfe4c8edcb7d4ee8e2e8a803b815fcf4cce6bcaa0422f276f7f6ef8afd00411",
+      "duplicatePaths": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
+      "displaySuitable": false,
+      "operation": "UPDATE",
+      "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
+    },
+    {
       "path": "patmail-extension/docs/workflows/招商官文转文.md",
       "title": "招商官文转文工作流",
       "category": "WORKFLOW",
@@ -11070,9 +11295,11 @@
       "gitLastDate": null,
       "status": "unverified",
       "validity": "REVIEW_REQUIRED",
-      "sha256": "7c53a496ef221be1d75f8bcca0c37c031f68ac8fa6770b3a095d0d4d558c29de",
+      "sha256": "88a087029002958988cb1834cbc696cfee5fdf60b41f0f464d2da0cf954ce709",
       "duplicatePaths": [],
-      "inboundReferences": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
       "displaySuitable": false,
       "operation": "UPDATE",
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"
@@ -11185,7 +11412,9 @@
       "validity": "REVIEW_REQUIRED",
       "sha256": "3d63c879a1cce6fbd2d4ccf56b0f918ea302872f435f625dbaa80d599b99222e",
       "duplicatePaths": [],
-      "inboundReferences": [],
+      "inboundReferences": [
+        "patmail-extension/docs/workflows/README.md"
+      ],
       "displaySuitable": false,
       "operation": "UPDATE",
       "reason": "未逐条核验；保留原文，按调用链复核后再升为 current"

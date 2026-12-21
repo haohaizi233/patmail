@@ -31,3 +31,12 @@
    - `src/app/docs/index.ts` 同步适配 `docs/research/agent/` 与新增工程专题树，并支持通过 `catalog.migrations` 解析已移除旧路径。
    - `docs-check.mjs` 新增 `old_path_removed` 支持、迁移循环检测（`MIGRATION_CYCLE`）与 HTML 显式锚点校验；`docs-audit.mjs` 适配新目录分类规则。
    - 新增 [文档新增与维护规范](authoring-guide.md) 固化长期维护制度。
+
+## 3. 2026-12-21 文档复审（CR）记录
+
+- **复审基线**：`v2.0.0`（`cf84d03f`）
+- **主要更新**：
+  1. **接口文档 CDP 实测补全**：对 `API/14`–`API/43` 共 30 份文档、317 个 Call 执行原生 CDP（`http://183.36.43.66:88`）只读实测与前端 `.aspx`/`.js` 源码交叉核验（314 个安全只读实打中 HTTP 200 达 310 个；`AddUserReadLog` 禁打写操作及两处 `undefined` 404 路径完成源码定位），同步消除 `API/README.md` 全部 `[骨架]` 占位并补入遗漏的 `58-360立案.md`。
+  2. **主文档与使用手册同步至 v2.0.0**：更新根目录 `README.md`、`patmail-extension/README.md`（版本、权限、站点、6 个综合查询页、20 条工作流与 `src/` 目录树）及 `usage/01`、`usage/02`、`usage/08`。
+  3. **工作流总索引补齐**：在 `patmail-extension/docs/workflows/README.md` 中补入缺失的 6 条工作流（360 立案、云南电网立案、TCL 官文上传 IPMS、招商官文转文、货不对板筛查、大客户月度报表），从 14 条补齐至全部 20 条。
+  4. **门禁验证**：`pnpm --dir patmail-extension docs:check` 返回 `errors: []`、`legacyIssues: 0`、`grandfathered: 0`；`docs:audit` 已重新生成 `inventory.json` 与 `inventory.md`。
