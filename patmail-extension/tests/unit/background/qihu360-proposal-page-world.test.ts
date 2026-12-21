@@ -1,0 +1,200 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  createQihu360ProposalAutomationHandler,
+  runQihu360EasyCreateProposalPageWorld,
+} from '../../../src/background/qihu360-proposal-page-world'
+import type { RecoveryReply, RecoveryRequest } from '../../../src/recovery/client'
+import { QIHU360_PROPOSAL_CHANNEL } from '../../../src/shared/qihu360-proposal-channel'
+
+function createMemoryJournal() {
+  const store = new Map<string, { revision: number; payload: unknown }>()
+  return async (req: RecoveryRequest): Promise<RecoveryReply> => {
+    if (req.op === 'get') {
+      const hit = store.get(`${req.slot}::${req.scope ?? ''}`)
+      return { revision: hit?.revision ?? 0, payload: hit?.payload ?? null }
+    }
+    if (req.op === 'put') {
+      const key = `${req.slot}::${req.scope ?? ''}`
+      const cur = store.get(key)
+      const nextRev = (cur?.revision ?? 0) + 1
+      store.set(key, { revision: nextRev, payload: req.payload })
+      return { revision: nextRev, payload: req.payload }
+    }
+    return { revision: 0, payload: [] }
+  }
+}
+
+const samplePayload = {
+  managerNo: 'P20260411',
+  patentTitle: '一种大模型强化学习训练方法',
+  patentType: '发明',
+  applyTypeId: '',
+  countryCode: 'CN',
+  customerName: '360-奇虎',
+  contactName: '张行素',
+  contactEmail: 'zhangxingsu@360.cn',
+  contactPhone: '13810880521',
+  applicantNames: ['北京奇虎科技有限公司'],
+  inventorNames: ['童嘉'],
+  attorneyName: '王艳飞',
+  dueDate: '2027-01-08',
+  remark: '指定代理人：王艳飞\n要求递交期限：2027-01-29',
+  disclosureFile: { fileId: 'att-1', fileName: '交底书.docx' },
+}
+
+describe('qihu360-proposal-page-world', () => {
+  const origFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = origFetch
+    vi.restoreAllMocks()
+  })
+
+  it('creates a 360 proposal with dynamic dicts, subcase, upload, and final UpdatePatentInfo', async () => {
+    const calls: string[] = []
+    let savedCaseElement = ''
+    let savedCaseParams: Record<string, string> = {}
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('UploadFile.ashx')) {
+        calls.push('MUpload')
+        return new Response('True')
+      }
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      calls.push(params.Call || url)
+      switch (params.Call) {
+        case 'GetSearchFiles':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRowsCount: 0, TableRows: [] })
+        case 'GetGUID':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' })
+        case 'LoadCustomer':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, customer: [{ id: 'cust-360', name: '360-奇虎' }] })
+        case 'IPGetBasicData':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, case_type: [{ id: '31D1A147-2931-43B5-94AE-B72B1525BA8A', text: '专利' }] })
+        case 'Initalization':
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            CtrlProc: [{ value: '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A', text_zh_cn: '新申请' }],
+            ApplyType: [{ value: '6A637B44-8DBC-462B-9B6A-09B19B94BC42', text_zh_cn: '发明' }],
+          })
+        case 'LoadBusinessType':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, BusinessType: [{ value: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', text_zh_cn: '普通新申请' }] })
+        case 'GetUserInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserInfo: [{ user_id: 'u-wyf', cn_name: '王艳飞' }] })
+        case 'LoadFileTypeByCaseType':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, Result: [{ id: 'ft-jds', text: '技术交底书' }] })
+        case 'SaveApplyInfo':
+        case 'AddContact':
+        case 'AddApplicant':
+        case 'AddInventor':
+        case 'SaveAgent':
+        case 'SaveUndertaker':
+        case 'SaveRelation':
+        case 'UpdatePatentInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        case 'GetCaseContact':
+        case 'GetCaseApplicant':
+        case 'GetCaseInventor':
+        case 'SearchContact':
+        case 'SearchInevntor':
+        case 'GetFileList':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        case 'SaveContactInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, ContactInfo: [{ contact_id: 'ct-1' }] })
+        case 'Selectapplicant':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ applicant_id: 'app-1', applicant_name_cn: '北京奇虎科技有限公司' }] })
+        case 'SaveInventorInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, InventorInfo: [{ inventor_id: 'inv-1' }] })
+        case 'GetCaseList':
+          return calls.filter(c => c === 'SaveApplyCase').length > 0
+            ? Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [{ apply_case_id: 'ac-1', case_volume: 'PA26319999CN', customer_volume: 'P20260411' }] })
+            : Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        case 'InitNewApplyCase':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: 'ac-1', GUIDTWO: 'c-1' })
+        case 'GetUserDeptInfo':
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, dept_id: 'dept-1' })
+        case 'SaveApplyCase':
+          savedCaseElement = params.Element || ''
+          savedCaseParams = params
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        default:
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+      }
+    })
+
+    const receipt = await runQihu360EasyCreateProposalPageWorld(
+      samplePayload,
+      { name: '交底书.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', base64: btoa('doc-content') }
+    )
+    expect(receipt.status).toBe('created')
+    expect(receipt.applyId).toBe('74D91DCB-0D37-46F6-A5A0-9B826C5D9A55')
+    expect(receipt.caseVolume).toBe('PA26319999CN')
+    expect(savedCaseParams.agency_fee_rule).toBe('AX')
+    expect(savedCaseElement).toContain('<is_allocate>true</is_allocate>')
+    expect(savedCaseElement).toContain('<is_fee_reduce>true</is_fee_reduce>')
+    expect(savedCaseElement).toContain('<customer_volume>P20260411</customer_volume>')
+    expect(calls).toContain('MUpload')
+    expect(calls).toContain('UpdatePatentInfo')
+  })
+
+  it('enforces duplicate check, write switch gate, and WAL idempotency', async () => {
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetSearchFiles') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRowsCount: 1, TableRows: [{}] })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+    const dup = await runQihu360EasyCreateProposalPageWorld(samplePayload, null)
+    expect(dup.status).toBe('already_submitted')
+
+    let writeOpen = false
+    const executeScript = vi.fn(async () => [{
+      result: {
+        managerNo: 'P20260411',
+        status: 'created',
+        steps: [],
+        finishedAt: new Date().toISOString(),
+        applyId: '11111111-1111-4111-8111-111111111111',
+        caseVolume: 'PA26319999CN',
+        writeStarted: true,
+        retryable: false,
+      },
+    }])
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 10,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => writeOpen,
+      allowsEasyOrigin: () => true,
+      executeScript,
+      downloadAttachment: async (_id, name) => ({ name, mimeType: 'application/octet-stream', base64: btoa('x') }),
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+
+    const blocked = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'executeProposal', payload: samplePayload }, sender)
+    expect(blocked).toMatchObject({ ok: false })
+    expect(executeScript).not.toHaveBeenCalled()
+
+    writeOpen = true
+    const first = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'executeProposal', payload: samplePayload }, sender)
+    expect(first).toMatchObject({ ok: true })
+    const second = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'executeProposal', payload: samplePayload }, sender)
+    expect(second).toMatchObject({ ok: false })
+    expect(executeScript).toHaveBeenCalledTimes(1)
+  })
+})

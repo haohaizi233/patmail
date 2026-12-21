@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'qihu360Proposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -16,6 +16,7 @@ export interface WorkflowDeskState<T> {
   cmbTransferView?: 'guide' | 'use'
   tclTransferView?: 'guide' | 'use'
   qihu360TransferView?: 'guide' | 'use'
+  qihu360ProposalView?: 'guide' | 'use'
   mideaOaFeedbackView?: 'guide' | 'use'
   lawArticleRemarksView?: 'guide' | 'use'
   agentQuotaView?: 'guide' | 'use'

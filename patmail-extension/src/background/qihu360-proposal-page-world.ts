@@ -1,0 +1,1248 @@
+import {
+  download360OaAttachmentBase64,
+  list360OaNewApplicationTasks,
+  read360OaProposalDetail,
+} from '../api/qihu360-proposal-oa'
+import type { RecoveryTransport } from '../recovery/client'
+import type { EasyConnectionContext } from '../shared/connection'
+import type {
+  GeelyExecutionStep,
+  GeelyProposalFlowSubmitOptions,
+  GeelyProposalFlowSubmitReply,
+  GeelyUploadFilePayload,
+} from '../shared/geely-proposal-channel'
+import { isRecord } from '../shared/guards'
+import {
+  QIHU360_PROPOSAL_CHANNEL,
+  type Qihu360ExecuteProposalReply,
+  type Qihu360ListOaDelegationsReply,
+  type Qihu360OaTaskScope,
+  type Qihu360OpenEasyProposalReply,
+  type Qihu360ProposalReceipt,
+  type Qihu360ProposalSubmitPayload,
+  type Qihu360ProposalWalProgress,
+  type Qihu360SyncWalStatesReply,
+  type Qihu360VerifyProposalReply,
+} from '../shared/qihu360-proposal-channel'
+import { PermitPool } from '../utils/permit-pool'
+import { normalizeOaDelegation, QIHU360_DEFAULT_CUSTOMER_NAME } from '../workflow/qihu360-proposal'
+import { WorkflowWal } from '../workflow/wal'
+import {
+  runGeelyEasyCheckFlowStatesPageWorld,
+  runGeelyEasyInspectProposalPageWorld,
+  runGeelyEasyOpenProposalTabPageWorld,
+  runGeelyEasySubmitProposalFlowPageWorld,
+} from './geely-proposal-page-world'
+
+const APP_PATH = '/app.html'
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+class Qihu360ProposalWal extends WorkflowWal<{ receipt: Qihu360ProposalReceipt }, Qihu360ProposalWalProgress> {
+  protected completed({ receipt }: { receipt: Qihu360ProposalReceipt }): boolean {
+    return receipt.status === 'created' || receipt.status === 'already_submitted'
+  }
+  protected notSent({ receipt }: { receipt: Qihu360ProposalReceipt }): boolean {
+    return receipt.status === 'failed' && receipt.writeStarted === false
+  }
+}
+
+class Qihu360SubmitFlowWal extends WorkflowWal<
+  { reply: GeelyProposalFlowSubmitReply },
+  { phase: 'init' | 'submitting' | 'completed'; writeStarted: boolean; applyId: string; managerNo: string }
+> {
+  protected completed({ reply }: { reply: GeelyProposalFlowSubmitReply }): boolean {
+    return reply.ok === true && reply.submitted === true
+  }
+  protected notSent({ reply }: { reply: GeelyProposalFlowSubmitReply }): boolean {
+    return !reply.ok && reply.pendingVerification === false
+  }
+}
+
+export interface Qihu360ProposalHost {
+  extensionId: string
+  journal: RecoveryTransport
+  getConnectionContext(): EasyConnectionContext
+  isWriteSwitchOpen(): boolean
+  allowsEasyOrigin(origin: string): boolean
+  warmEasySession?(): Promise<void>
+  focusTab?(tabId: number): Promise<void>
+  executeScript(injection: {
+    target: chrome.scripting.InjectionTarget
+    world: 'MAIN'
+    func: (...args: never[]) => unknown
+    args: unknown[]
+  }): Promise<Array<{ result?: unknown }>>
+  /** Optional dependency injection overrides for unit tests. */
+  listOaTasks?: typeof list360OaNewApplicationTasks
+  readOaDetail?: typeof read360OaProposalDetail
+  downloadAttachment?: typeof download360OaAttachmentBase64
+}
+
+function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
+  if (sender.id !== extensionId || typeof sender.url !== 'string') return false
+  try {
+    const url = new URL(sender.url)
+    return url.protocol === 'chrome-extension:' && url.hostname === extensionId && url.pathname === APP_PATH
+  } catch {
+    return false
+  }
+}
+
+export interface Qihu360EasyCreateResume {
+  applyId?: string
+  applyCaseId?: string
+  caseVolume?: string
+  disclosureFileName?: string
+}
+
+/**
+ * Injected into EASY tab MAIN world to create a 360 proposal, bind contact/applicants/inventors,
+ * create and save subcase, upload technical disclosure, and perform final UpdatePatentInfo.
+ * Aligned with 2026-12-21 EASY `.66` HAR. Must stay completely self-contained.
+ */
+export async function runQihu360EasyCreateProposalPageWorld(
+  payload: Qihu360ProposalSubmitPayload,
+  uploadFile: GeelyUploadFilePayload | null,
+  resumeState?: Qihu360EasyCreateResume | null
+): Promise<Qihu360ProposalReceipt> {
+  const TIMEOUT_MS = 30_000
+  const UPLOAD_TIMEOUT_MS = 60_000
+  const READ_RETRY_DELAYS = [400, 1000]
+  const steps: GeelyExecutionStep[] = []
+  let writeStarted = Boolean(resumeState?.applyId)
+  let applyId = (resumeState?.applyId || '').trim()
+  let applyCaseId = (resumeState?.applyCaseId || '').trim()
+  let caseVolume = (resumeState?.caseVolume || '').trim()
+  const finishedNow = () => new Date().toISOString()
+
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+  const xmlEsc = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+  const isBusyMsg = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const waitMs = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+  const todayYmd = (): string => {
+    const d = new Date()
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+
+  const postForm = async (
+    ashx: string,
+    params: Record<string, string>,
+    isRead = false
+  ): Promise<Record<string, unknown>> => {
+    const maxAttempts = isRead ? 3 : 1
+    let lastErr: unknown = null
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        if (!resp.ok) {
+          lastErr = new Error(`EASY ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+          if (isRead && (resp.status === 408 || resp.status === 429 || resp.status >= 500) && attempt < maxAttempts) {
+            await waitMs(READ_RETRY_DELAYS[attempt - 1])
+            continue
+          }
+          throw lastErr
+        }
+        const text = await resp.text()
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw new Error('EASY 登录态已失效，请重新登录后重试。')
+        }
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false) throw new Error('EASY 登录态已失效，请重新登录后重试。')
+        if (isRead && ci.Status === false && isBusyMsg(asText(ci.Message)) && attempt < maxAttempts) {
+          lastErr = new Error(asText(ci.Message) || 'EASY 系统繁忙')
+          await waitMs(READ_RETRY_DELAYS[attempt - 1])
+          continue
+        }
+        return json
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('登录态已失效')) throw err
+        lastErr = timedOut ? new Error(`EASY ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        if (isRead && attempt < maxAttempts) {
+          await waitMs(READ_RETRY_DELAYS[attempt - 1])
+          continue
+        }
+        throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 请求失败')
+  }
+
+  const fail = (
+    stepName: string,
+    error: string,
+    status: 'failed' | 'pending_verification',
+    retryable: boolean
+  ): Qihu360ProposalReceipt => {
+    steps.push({ name: stepName, ok: false, detail: error })
+    return {
+      managerNo: payload.managerNo,
+      status,
+      steps,
+      finishedAt: finishedNow(),
+      error,
+      ...(applyId ? { applyId } : {}),
+      ...(applyCaseId ? { applyCaseId } : {}),
+      ...(caseVolume ? { caseVolume } : {}),
+      writeStarted,
+      retryable,
+      failedStep: stepName,
+      canResume: writeStarted && Boolean(applyId),
+    }
+  }
+
+  const base64ToBlob = (b64: string, mime: string): Blob => {
+    const binary = atob(b64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    return new Blob([bytes], { type: mime || 'application/octet-stream' })
+  }
+
+  const findFileTypeId = (raw: unknown, targetName: string): string => {
+    const stack: unknown[] = Array.isArray(raw) ? [...raw] : [raw]
+    while (stack.length > 0) {
+      const node = asRec(stack.pop())
+      const id = asText(node.id || node.file_type_id || node.value)
+      const text = asText(node.text || node.name || node.file_type_name || node.label)
+      if (id && text && text.includes(targetName)) return id
+      const children = node.children || node.nodes || node.items
+      if (Array.isArray(children)) stack.push(...children)
+    }
+    return ''
+  }
+
+  try {
+    const managerNo = payload.managerNo.trim()
+    const patentTitle = payload.patentTitle.trim()
+    const customerKey = (payload.customerName || '360-奇虎').trim()
+    if (!managerNo || !patentTitle) {
+      return fail('参数校验', '缺少客户文号或专利名称', 'failed', true)
+    }
+
+    // 1. Dynamic dictionary lookup (+ pre-create duplicate check when not resuming)
+    if (!applyId) {
+      const dupRes = await postForm('CaseInfo.ashx', {
+        Call: 'GetSearchFiles',
+        customer_volume: managerNo,
+        case_volume_customer: managerNo,
+        pageIndex: '1',
+        pageSize: '10',
+        log_pagename: 'FileSearch.aspx',
+      }, true)
+      const dupCi = asRec(dupRes.ClientInfo)
+      if (dupCi.Status === false) {
+        return fail('建案前客户文号查重', asText(dupCi.Message) || 'EASY 查重接口繁忙，已拦截写入。', 'failed', true)
+      }
+      const dupTotal = Number(dupRes.TableRowsCount ?? dupRes.Total ?? asArr(dupRes.TableRows).length ?? 0)
+      if (dupTotal > 0) {
+        steps.push({ name: '建案前客户文号查重', ok: true, detail: `库中已存在 ${dupTotal} 条匹配记录，跳过新建。` })
+        return {
+          managerNo,
+          status: 'already_submitted',
+          steps,
+          finishedAt: finishedNow(),
+          writeStarted: false,
+          retryable: false,
+        }
+      }
+      steps.push({ name: '建案前客户文号查重', ok: true, detail: '未发现重复文号' })
+    }
+
+    const [guidRes, custRes, bizRes, userRes, caseTypeRes] = await Promise.all([
+      applyId ? Promise.resolve({} as Record<string, unknown>) : postForm('PatentAction.ashx', { Call: 'GetGUID', log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('PatentAction.ashx', { Call: 'LoadCustomer', Key: customerKey, en_name: '1', case_type_id: '', log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'LoadBusinessType', log_pagename: 'UncoilPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }, true),
+      postForm('CaseInfo.ashx', { Call: 'IPGetBasicData', log_pagename: 'ApplyPatent.aspx' }, true),
+    ])
+
+    if (!applyId) {
+      applyId = asText(guidRes.NEWGUID || guidRes.Result || guidRes.guid)
+      if (!applyId) return fail('生成提案GUID', 'GetGUID 未返回有效的 apply_id', 'failed', true)
+    }
+
+    const customers = asArr(custRes.customer)
+    const customer = customers.find(c => asText(c.name) === customerKey) ?? customers[0]
+    const customerId = asText(customer?.id)
+    if (!customerId) return fail('加载客户字典', `未在 EASY 找到客户「${customerKey}」`, 'failed', true)
+
+    const caseTypes = asArr(caseTypeRes.case_type || caseTypeRes.CaseType)
+    const patentCaseType = caseTypes.find(c => asText(c.text || c.name || c.case_type_name).includes('专利'))
+    const caseTypeId = asText(patentCaseType?.id || patentCaseType?.value || patentCaseType?.case_type_id) || '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+
+    const initRes = await postForm('PatentAction.ashx', { Call: 'Initalization', type_id: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true)
+    const ctrlProcs = asArr(initRes.CtrlProc || initRes.ctrl_proc)
+    const newAppProc = ctrlProcs.find(p => asText(p.text_zh_cn || p.text || p.name).trim() === '新申请')
+      ?? ctrlProcs.find(p => asText(p.text_zh_cn || p.text || p.name).includes('新申请'))
+    const ctrlProcId = asText(newAppProc?.value || newAppProc?.id) || '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A'
+
+    const applyTypes = asArr(initRes.ApplyType || caseTypeRes.apply_type || caseTypeRes.ApplyType)
+    let applyTypeId = payload.applyTypeId.trim()
+    if (!applyTypeId) {
+      const hitType = applyTypes.find(t => asText(t.text_zh_cn || t.text || t.name || t.apply_type_name).includes(payload.patentType))
+      applyTypeId = asText(hitType?.value || hitType?.id || hitType?.apply_type_id)
+    }
+    if (!applyTypeId) return fail('加载申请类型字典', `未匹配到申请类型「${payload.patentType}」`, 'failed', true)
+
+    const bizTypes = asArr(bizRes.BusinessType || bizRes.business_type || bizRes.Result)
+    const normalBiz = bizTypes.find(b => asText(b.text_zh_cn || b.text || b.name).includes('普通新申请'))
+    const businessTypeId = asText(normalBiz?.value || normalBiz?.id) || '05E75F37-60F5-44E1-8B57-456AC8B4CFF7'
+
+    const users = asArr(userRes.UserInfo || userRes.Result || userRes.users)
+    const cleanAgent = payload.attorneyName.replace(/[（(][^）)]*[）)]\s*$/, '').trim()
+    const matchedAgent = cleanAgent
+      ? users.find(u => asText(u.cn_name || u.name || u.Name || u.text) === cleanAgent)
+      : undefined
+    const undertakerId = asText(matchedAgent?.user_id || matchedAgent?.id || matchedAgent?.value)
+
+    let jdsFileTypeId = ''
+    if (uploadFile) {
+      const ftRes = await postForm('Common.ashx', { Call: 'LoadFileTypeByCaseType', case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' }, true)
+      jdsFileTypeId = findFileTypeId(ftRes.Result || ftRes.FileType || ftRes.nodes || ftRes, '技术交底书') || 'f0ba0138-610b-4c2b-9380-2b629fd3e8b4'
+    }
+    steps.push({ name: '读取动态字典与客户', ok: true, detail: `${customerKey} · ${payload.patentType}` })
+
+    // 2. Create/save proposal main table
+    const proposalExists = Boolean(resumeState?.applyId)
+    if (!proposalExists) {
+      writeStarted = true
+      const applyXml =
+        `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
+        `<case_type_id>${xmlEsc(caseTypeId)}</case_type_id>` +
+        `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
+        `<customer_id>${xmlEsc(customerId)}</customer_id>` +
+        `</a_apply_info>`
+      const saveMainRes = await postForm('PatentAction.ashx', {
+        Call: 'SaveApplyInfo',
+        KeyColumn: 'apply_id',
+        isNew: 'true',
+        case_type_id: caseTypeId,
+        Element: applyXml,
+        log_pagename: 'ApplyPatent.aspx',
+      })
+      const mainCi = asRec(saveMainRes.ClientInfo)
+      if (mainCi.Status === false || mainCi.Result === false) {
+        return fail('创建提案主表', asText(mainCi.Message) || 'SaveApplyInfo 未返回成功', 'pending_verification', false)
+      }
+      steps.push({ name: '创建提案主表', ok: true, detail: applyId })
+    } else {
+      steps.push({ name: '复用已有提案主表', ok: true, detail: applyId })
+    }
+
+    // 3. Contact bind/create
+    if (payload.contactName.trim()) {
+      const boundContacts = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseContact', id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+      const alreadyBound = boundContacts.some(c => asText(c.contact_name) === payload.contactName.trim())
+      if (!alreadyBound) {
+        const searchContactRes = await postForm('PatentAction.ashx', {
+          Call: 'SearchContact',
+          customer_id: customerId,
+          searchKey: payload.contactName.trim(),
+          pageIndex: '1',
+          pageSize: '20',
+          log_pagename: 'ApplyPatent.aspx',
+        }, true)
+        const hit = asArr(searchContactRes.TableRows).find(c => asText(c.contact_name) === payload.contactName.trim())
+        let contactId = asText(hit?.contact_id)
+        if (!contactId) {
+          const createContactRes = await postForm('Customer.ashx', {
+            Call: 'SaveContactInfo',
+            customer_id: customerId,
+            contact_id: '',
+            contact_name: payload.contactName.trim(),
+            contact_type: 'IPR经办人',
+            mobile: payload.contactPhone.trim(),
+            email: payload.contactEmail.trim(),
+            log_pagename: 'Contact.aspx',
+          })
+          contactId = asText(asArr(createContactRes.ContactInfo)[0]?.contact_id || createContactRes.contact_id)
+        }
+        if (contactId) {
+          const addRes = await postForm('PatentAction.ashx', {
+            Call: 'AddContact',
+            contactid: contactId,
+            applyid: applyId,
+            log_pagename: 'ApplyPatent.aspx',
+          })
+          const addCi = asRec(addRes.ClientInfo)
+          if (addCi.Status === false) {
+            return fail('绑定联系人', asText(addCi.Message) || 'AddContact 失败', 'pending_verification', false)
+          }
+          steps.push({ name: '绑定联系人', ok: true, detail: payload.contactName.trim() })
+        }
+      } else {
+        steps.push({ name: '联系人已存在', ok: true, detail: payload.contactName.trim() })
+      }
+    }
+
+    // 4. Applicant(s) bind
+    if (payload.applicantNames.length > 0) {
+      const boundApps = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseApplicant', id: applyId, log_pagename: 'Selectapplicant.aspx' }, true)).TableRows)
+      for (const appName of payload.applicantNames) {
+        const clean = appName.trim()
+        if (!clean) continue
+        if (boundApps.some(a => asText(a.applicant_name_cn) === clean)) continue
+        const selRes = await postForm('PatentAction.ashx', {
+          Call: 'Selectapplicant',
+          cust_id: customerId,
+          case_type_id: caseTypeId,
+          pageSize: '20',
+          pageIndex: '1',
+          _PK: 'applicant_id',
+          searchKey: clean,
+          colsel: ';button;applicant_name_cn;applicant_name_en;applicant_code;country_zh_cn;tel;email;contact;',
+          log_pagename: 'Selectapplicant.aspx',
+        }, true)
+        const appRows = asArr(selRes.TableRows)
+        const matched = appRows.find(a => asText(a.applicant_name_cn) === clean) ?? appRows[0]
+        const applicantId = asText(matched?.applicant_id)
+        if (!applicantId) {
+          return fail('绑定申请人', `客户申请人库中未找到「${clean}」`, 'pending_verification', false)
+        }
+        const addAppRes = await postForm('PatentAction.ashx', {
+          Call: 'AddApplicant',
+          applicantid: applicantId,
+          applyid: applyId,
+          log_pagename: 'Selectapplicant.aspx',
+        })
+        const addAppCi = asRec(addAppRes.ClientInfo)
+        if (addAppCi.Status === false) {
+          return fail('绑定申请人', asText(addAppCi.Message) || 'AddApplicant 失败', 'pending_verification', false)
+        }
+      }
+      steps.push({ name: '绑定申请人', ok: true, detail: payload.applicantNames.join('；') })
+    }
+
+    // 5. Inventor(s) bind/create
+    if (payload.inventorNames.length > 0) {
+      const boundInvs = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseInventor', apply_id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
+      for (const invName of payload.inventorNames) {
+        const clean = invName.trim()
+        if (!clean) continue
+        if (boundInvs.some(i => asText(i.inventor_name_cn) === clean)) continue
+        const searchInvRes = await postForm('PatentAction.ashx', {
+          Call: 'SearchInevntor',
+          customer_id: customerId,
+          searchKey: clean,
+          pageIndex: '1',
+          pageSize: '20',
+          log_pagename: 'SelectInventors.aspx',
+        }, true)
+        const hitInv = asArr(searchInvRes.TableRows).find(i => asText(i.inventor_name_cn) === clean)
+        let invId = asText(hitInv?.inventor_id)
+        if (!invId) {
+          const saveInvRes = await postForm('Customer.ashx', {
+            Call: 'SaveInventorInfo',
+            customer_id: customerId,
+            inventor_id: '',
+            inventor_name_cn: clean,
+            inventor_name_en: '',
+            contact_address_cn: '',
+            contact_address_en: '',
+            country_id: 'CN',
+            country_district: 'CN',
+            id_number: '',
+            id_type: '',
+            tel: '',
+            mobile: '',
+            email: '',
+            qq: '',
+            inventor_employer: '',
+            remark: '',
+            code: '',
+            postcode: '',
+            is_techContact: '0',
+            log_pagename: 'Inventor.aspx',
+          })
+          invId = asText(asArr(saveInvRes.InventorInfo)[0]?.inventor_id)
+        }
+        if (!invId) {
+          return fail('创建/绑定发明人', `未能获取发明人「${clean}」的 ID，请回查后继续`, 'pending_verification', false)
+        }
+        const addInvRes = await postForm('PatentAction.ashx', {
+          Call: 'AddInventor',
+          inventor_id: invId,
+          apply_id: applyId,
+          log_pagename: 'SelectInventors.aspx',
+        })
+        const addInvCi = asRec(addInvRes.ClientInfo)
+        if (addInvCi.Status === false) {
+          return fail('绑定发明人', asText(addInvCi.Message) || `绑定发明人「${clean}」失败`, 'pending_verification', false)
+        }
+      }
+      steps.push({ name: '绑定发明人', ok: true, detail: payload.inventorNames.join('；') })
+    }
+
+    // 6. Subcase create & save
+    const existingSubcases = asArr((await postForm('PatentAction.ashx', {
+      Call: 'GetCaseList',
+      apply_id: applyId,
+      pageSize: '10',
+      pageIndex: '1',
+      _PK: 'apply_case_id',
+      searchKey: '',
+      log_pagename: 'ApplyPatent.aspx',
+    }, true)).TableRows)
+    const matchedSub = existingSubcases.find(s => asText(s.customer_volume) === managerNo) ?? existingSubcases[0]
+    if (matchedSub) {
+      applyCaseId = asText(matchedSub.apply_case_id)
+      caseVolume = asText(matchedSub.case_volume)
+      steps.push({ name: '复用已有子案', ok: true, detail: caseVolume || applyCaseId })
+    } else {
+      const initCaseRes = await postForm('PatentAction.ashx', {
+        Call: 'InitNewApplyCase',
+        apply_id: applyId,
+        log_pagename: 'UncoilPatent.aspx',
+      })
+      const initCaseCi = asRec(initCaseRes.ClientInfo)
+      if (initCaseCi.Status === false) {
+        return fail('初始化子案', asText(initCaseCi.Message) || 'InitNewApplyCase 失败', 'pending_verification', false)
+      }
+      applyCaseId = asText(initCaseRes.NEWGUID)
+      const caseId = asText(initCaseRes.GUIDTWO)
+      if (!applyCaseId || !caseId) {
+        return fail('初始化子案', 'InitNewApplyCase 未返回子案 ID', 'pending_verification', false)
+      }
+
+      await postForm('PatentAction.ashx', {
+        Call: 'SaveAgent',
+        objid: applyCaseId,
+        AgentList: '',
+        log_pagename: 'UncoilPatent.aspx',
+      })
+
+      let chargeDeptId = ''
+      if (undertakerId) {
+        await postForm('PatentAction.ashx', {
+          Call: 'SaveUndertaker',
+          objid: applyCaseId,
+          Undertaker: undertakerId,
+          log_pagename: 'UncoilPatent.aspx',
+        })
+        const deptRes = await postForm('PatentAction.ashx', {
+          Call: 'GetUserDeptInfo',
+          user_id: undertakerId,
+          log_pagename: 'UncoilPatent.aspx',
+        }, true)
+        chargeDeptId = asText(deptRes.dept_id || asArr(deptRes.UserDeptInfo)[0]?.dept_id)
+      }
+
+      const flowDirection = payload.countryCode.toUpperCase() === 'CN' ? 'II' : 'OI'
+      const subXml =
+        `<a_apply_case_list>` +
+        `<apply_case_id>${xmlEsc(applyCaseId)}</apply_case_id>` +
+        `<apply_id>${xmlEsc(applyId)}</apply_id>` +
+        `<case_volume></case_volume>` +
+        `<customer_volume>${xmlEsc(managerNo)}</customer_volume>` +
+        `<case_name>${xmlEsc(patentTitle)}</case_name>` +
+        `<country_id>${xmlEsc(payload.countryCode.toUpperCase() || 'CN')}</country_id>` +
+        `<from_country_id>CN</from_country_id>` +
+        `<business_type_id>${xmlEsc(businessTypeId)}</business_type_id>` +
+        `<apply_type_id>${xmlEsc(applyTypeId)}</apply_type_id>` +
+        `<from_stage>AP</from_stage>` +
+        `<flow_direction>${flowDirection}</flow_direction>` +
+        `<filing_type>e</filing_type>` +
+        `<charge_dept_id>${xmlEsc(chargeDeptId)}</charge_dept_id>` +
+        `<charge_date>${todayYmd()}</charge_date>` +
+        `<ctrl_proc_id>${xmlEsc(ctrlProcId)}</ctrl_proc_id>` +
+        `<int_due_date>${xmlEsc(payload.dueDate)}</int_due_date>` +
+        `<cus_due_date>${xmlEsc(payload.dueDate)}</cus_due_date>` +
+        `<legal_due_date>_date_null</legal_due_date>` +
+        `<remark>${xmlEsc(payload.remark)}</remark>` +
+        `<case_id>${xmlEsc(caseId)}</case_id>` +
+        `<is_allocate>true</is_allocate>` +
+        `<is_first_apply>true</is_first_apply>` +
+        `<is_fee_reduce>true</is_fee_reduce>` +
+        `<fee_reduce_stage>a</fee_reduce_stage>` +
+        `</a_apply_case_list>`
+
+      const saveCaseRes = await postForm('PatentAction.ashx', {
+        Call: 'SaveApplyCase',
+        KeyColumn: 'apply_case_id',
+        is_new: '1',
+        agency_fee_rule: 'AX',
+        third_fee_rule: '',
+        technical_field_name: '',
+        Hague_country: '',
+        is_multiples_type: 'false',
+        agency_fee_sum: '',
+        agency_currency_id: '',
+        case_id: caseId,
+        is_copy_demand: '0',
+        Element: subXml,
+        log_pagename: 'UncoilPatent.aspx',
+      })
+      const saveCaseCi = asRec(saveCaseRes.ClientInfo)
+      if (saveCaseCi.Status === false || saveCaseCi.Result === false) {
+        return fail('保存子案', asText(saveCaseCi.Message) || 'SaveApplyCase 未返回成功', 'pending_verification', false)
+      }
+
+      await postForm('PatentAction.ashx', {
+        Call: 'SaveRelation',
+        apply_case_id: applyCaseId,
+        relation_agent: caseId,
+        log_pagename: 'UncoilPatent.aspx',
+      })
+
+      // Readback to confirm caseVolume
+      const readbackCases = asArr((await postForm('PatentAction.ashx', {
+        Call: 'GetCaseList',
+        apply_id: applyId,
+        pageSize: '10',
+        pageIndex: '1',
+        _PK: 'apply_case_id',
+        searchKey: '',
+        log_pagename: 'ApplyPatent.aspx',
+      }, true)).TableRows)
+      const createdSub = readbackCases.find(s => asText(s.apply_case_id) === applyCaseId) ?? readbackCases[0]
+      if (createdSub) {
+        caseVolume = asText(createdSub.case_volume)
+      }
+      steps.push({ name: '创建并保存子案', ok: true, detail: caseVolume || applyCaseId })
+    }
+
+    // 7. Upload disclosure file if provided and not yet uploaded
+    if (uploadFile && jdsFileTypeId) {
+      const existingFiles = asArr((await postForm('PatentAction.ashx', {
+        Call: 'GetFileList',
+        id: applyId,
+        pageSize: '20',
+        pageIndex: '1',
+        _PK: 'file_id',
+        searchKey: '',
+        log_pagename: 'ApplyPatent.aspx',
+      }, true)).TableRows)
+      const hasFile = existingFiles.some(f => asText(f.file_name) === uploadFile.name)
+      if (hasFile) {
+        steps.push({ name: '交底书附件已存在', ok: true, detail: uploadFile.name })
+      } else {
+        const fd = new FormData()
+        fd.append('Files[]', base64ToBlob(uploadFile.base64, uploadFile.mimeType), uploadFile.name)
+        fd.append('Call', 'MUpload')
+        fd.append('objid', applyId)
+        fd.append(`file_type_${uploadFile.name}`, jdsFileTypeId)
+        fd.append('log_model', 'APPLY')
+        fd.append('apply_name', patentTitle)
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS)
+        let uploadText = ''
+        try {
+          const upResp = await fetch('/AjaxServers/UploadFile.ashx?Call=MUpload', {
+            method: 'POST',
+            credentials: 'include',
+            body: fd,
+            signal: controller.signal,
+          })
+          uploadText = await upResp.text()
+          if (!upResp.ok || !/true/i.test(uploadText)) {
+            return fail('上传技术交底书', `UploadFile 返回异常：${uploadText.slice(0, 120)}`, 'pending_verification', false)
+          }
+        } finally {
+          clearTimeout(timer)
+        }
+        steps.push({ name: '上传技术交底书', ok: true, detail: uploadFile.name })
+      }
+    }
+
+    // 8. Final save UpdatePatentInfo
+    const finalXml =
+      `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
+      `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
+      `<customer_id>${xmlEsc(customerId)}</customer_id>` +
+      `</a_apply_info>`
+    const finalRes = await postForm('PatentAction.ashx', {
+      Call: 'UpdatePatentInfo',
+      KeyColumn: 'apply_id',
+      Element: finalXml,
+      log_pagename: 'ApplyPatent.aspx',
+    })
+    const finalCi = asRec(finalRes.ClientInfo)
+    if (finalCi.Status === false || finalCi.Result === false) {
+      return fail('最终保存主提案', asText(finalCi.Message) || 'UpdatePatentInfo 失败', 'pending_verification', false)
+    }
+    steps.push({ name: '最终保存主提案', ok: true, detail: caseVolume || applyId })
+
+    return {
+      managerNo,
+      status: 'created',
+      steps,
+      finishedAt: finishedNow(),
+      applyId,
+      ...(applyCaseId ? { applyCaseId } : {}),
+      ...(caseVolume ? { caseVolume } : {}),
+      writeStarted: true,
+      retryable: false,
+      originState: 'present',
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return fail('执行立案', msg, writeStarted ? 'pending_verification' : 'failed', !writeStarted)
+  }
+}
+
+export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost) {
+  const proposalWal = new Qihu360ProposalWal(host.journal)
+  const submitFlowWal = new Qihu360SubmitFlowWal(host.journal)
+  const listTasksFn = host.listOaTasks ?? list360OaNewApplicationTasks
+  const readDetailFn = host.readOaDetail ?? read360OaProposalDetail
+  const downloadFn = host.downloadAttachment ?? download360OaAttachmentBase64
+
+  const getFreshContext = async (): Promise<EasyConnectionContext> => {
+    const ctx = host.getConnectionContext()
+    if (ctx.sessionStatus === 'authenticated' && ctx.easyTabId != null && ctx.operatorId) return ctx
+    if (host.warmEasySession) {
+      await host.warmEasySession().catch(() => undefined)
+      return host.getConnectionContext()
+    }
+    return ctx
+  }
+
+  return async function handleQihu360ProposalAutomation(
+    message: Record<string, unknown>,
+    sender: chrome.runtime.MessageSender
+  ): Promise<unknown> {
+    if (!isAppSender(sender, host.extensionId)) {
+      return { ok: false, error: '未授权的扩展页面请求。' }
+    }
+    if (message.channel !== QIHU360_PROPOSAL_CHANNEL) {
+      return { ok: false, error: '不支持的 360 立案消息通道。' }
+    }
+
+    if (message.action === 'listOaDelegations') {
+      const scope: Qihu360OaTaskScope = message.scope === 'all_new_app' ? 'all_new_app' : 'confirm_delegate'
+      try {
+        const taskRows = await listTasksFn(scope, 100)
+        const pool = new PermitPool(6)
+        const warnings: string[] = []
+        const items = await Promise.all(
+          taskRows.map(taskRow =>
+            pool.run(async () => {
+              const dataId = typeof taskRow.DATAID === 'string' ? taskRow.DATAID.trim() : ''
+              let detailRow: Record<string, unknown> | null = null
+              let attachments: Array<Record<string, unknown>> = []
+              if (dataId) {
+                try {
+                  const detail = await readDetailFn(dataId)
+                  detailRow = detail.detailRow
+                  attachments = detail.attachments
+                } catch (err) {
+                  warnings.push(`${String(taskRow['DATAID.MANAGERNO'] || dataId)}: ${err instanceof Error ? err.message : String(err)}`)
+                }
+              }
+              return normalizeOaDelegation(taskRow, detailRow, attachments)
+            })
+          )
+        )
+        return { ok: true, items, totalTasks: taskRows.length, warnings } satisfies Qihu360ListOaDelegationsReply
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '读取 360 OA 新申请委托失败。',
+        } satisfies Qihu360ListOaDelegationsReply
+      }
+    }
+
+    if (message.action === 'executeProposal') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截 360 自动立案。' } satisfies Qihu360ExecuteProposalReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法立案。' } satisfies Qihu360ExecuteProposalReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies Qihu360ExecuteProposalReply
+      }
+      const rawPayload = isRecord(message.payload) ? message.payload : null
+      if (!rawPayload || typeof rawPayload.managerNo !== 'string' || !rawPayload.managerNo.trim()) {
+        return { ok: false, error: '缺少客户文号(MANAGERNO)，已拦截写入。' } satisfies Qihu360ExecuteProposalReply
+      }
+      const payload = {
+        ...(rawPayload as unknown as Qihu360ProposalSubmitPayload),
+        customerName: (typeof rawPayload.customerName === 'string' && rawPayload.customerName.trim()) || QIHU360_DEFAULT_CUSTOMER_NAME,
+      }
+      const managerNo = payload.managerNo.trim().toUpperCase()
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const resumeApplyId = typeof message.resumeApplyId === 'string' ? message.resumeApplyId.trim() : ''
+      const scope = JSON.stringify(['qihu360-proposal', expectedOrigin, expectedOperator, managerNo])
+
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+
+      try {
+        const { receipt } = await proposalWal.run(
+          scope,
+          true,
+          'create-360-proposal',
+          canDispatch,
+          async (checkpoint, prevProgress) => {
+            const effectiveApplyId = resumeApplyId || prevProgress?.applyId || ''
+            let uploadFile: GeelyUploadFilePayload | null = null
+            if (payload.disclosureFile?.fileId && payload.disclosureFile?.fileName) {
+              uploadFile = await downloadFn(payload.disclosureFile.fileId, payload.disclosureFile.fileName)
+            }
+            await checkpoint({
+              phase: 'writing',
+              writeStarted: true,
+              ...(effectiveApplyId ? { applyId: effectiveApplyId } : {}),
+              ...(payload.disclosureFile?.fileName ? { disclosureFileName: payload.disclosureFile.fileName } : {}),
+            })
+            const execRes = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runQihu360EasyCreateProposalPageWorld,
+              args: [
+                payload,
+                uploadFile,
+                effectiveApplyId ? { applyId: effectiveApplyId, applyCaseId: prevProgress?.applyCaseId, caseVolume: prevProgress?.caseVolume } : null,
+              ],
+            })
+            const rawReceipt = execRes[0]?.result as Qihu360ProposalReceipt | undefined
+            if (!rawReceipt) {
+              return {
+                receipt: {
+                  managerNo,
+                  status: 'pending_verification',
+                  steps: [{ name: '执行立案', ok: false, detail: 'EASY 页面未返回回执' }],
+                  finishedAt: new Date().toISOString(),
+                  error: 'EASY 页面未返回回执，请点击「核验」确认。',
+                  easyOrigin: expectedOrigin,
+                  writeStarted: true,
+                  retryable: false,
+                  canResume: Boolean(effectiveApplyId),
+                },
+              }
+            }
+            await checkpoint({
+              phase: rawReceipt.status === 'created' || rawReceipt.status === 'already_submitted' ? 'completed' : 'writing',
+              writeStarted: rawReceipt.writeStarted !== false,
+              applyId: rawReceipt.applyId || effectiveApplyId || undefined,
+              applyCaseId: rawReceipt.applyCaseId,
+              caseVolume: rawReceipt.caseVolume,
+              disclosureFileName: payload.disclosureFile?.fileName,
+              lastStep: rawReceipt.failedStep ?? rawReceipt.steps.at(-1)?.name,
+            })
+            return { receipt: { ...rawReceipt, easyOrigin: expectedOrigin } }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, disclosureFileName: payload.disclosureFile?.fileName },
+            canResume: (v): v is Qihu360ProposalWalProgress =>
+              isRecord(v) && (v.writeStarted === false || Boolean(resumeApplyId && v.applyId === resumeApplyId)),
+          }
+        )
+        return {
+          ok: receipt.status === 'created' || receipt.status === 'already_submitted',
+          error: receipt.error,
+          receipt,
+        } satisfies Qihu360ExecuteProposalReply
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '执行 360 立案异常。',
+        } satisfies Qihu360ExecuteProposalReply
+      }
+    }
+
+    if (message.action === 'verifyProposal') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法核验。' } satisfies Qihu360VerifyProposalReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies Qihu360VerifyProposalReply
+      }
+      const managerNo = typeof message.managerNo === 'string' ? message.managerNo.trim().toUpperCase() : ''
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      if (!managerNo) return { ok: false, error: '缺少客户文号。' } satisfies Qihu360VerifyProposalReply
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const scope = JSON.stringify(['qihu360-proposal', expectedOrigin, expectedOperator, managerNo])
+
+      const inspectRes = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyInspectProposalPageWorld,
+        args: [applyId, managerNo],
+      })
+      const report = inspectRes[0]?.result as Awaited<ReturnType<typeof runGeelyEasyInspectProposalPageWorld>> | undefined
+      if (!report?.ok) {
+        return { ok: false, error: report?.error || '核验 EASY 提案失败。' } satisfies Qihu360VerifyProposalReply
+      }
+
+      const st = report.state
+      if (st.proposalExists && st.subcase) {
+        const receipt: Qihu360ProposalReceipt = {
+          managerNo,
+          status: 'created',
+          originState: 'present',
+          steps: [{ name: '原站核验', ok: true, detail: st.subcase.caseVolume || st.applyId }],
+          finishedAt: new Date().toISOString(),
+          applyId: st.applyId,
+          applyCaseId: st.subcase.applyCaseId,
+          caseVolume: st.subcase.caseVolume,
+          easyOrigin: expectedOrigin,
+          writeStarted: true,
+          retryable: false,
+          serverState: st,
+        }
+        return { ok: true, receipt } satisfies Qihu360VerifyProposalReply
+      }
+      if (st.proposalExists && !st.subcase) {
+        return {
+          ok: false,
+          receipt: {
+            managerNo,
+            status: 'pending_verification',
+            originState: 'partial',
+            steps: [{ name: '原站核验', ok: false, detail: '主提案存在但缺少子案，可断点续传。' }],
+            finishedAt: new Date().toISOString(),
+            applyId: st.applyId,
+            easyOrigin: expectedOrigin,
+            writeStarted: true,
+            retryable: false,
+            canResume: true,
+            serverState: st,
+          },
+        } satisfies Qihu360VerifyProposalReply
+      }
+
+      // Proposal absent: unlock WAL only when confirmed removed.
+      try {
+        const cur = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+        await host.journal({
+          slot: 'workflow-write',
+          scope,
+          op: 'put',
+          expectedRevision: cur.revision ?? 0,
+          payload: {
+            step: 'create-360-proposal',
+            at: Date.now(),
+            state: 'not-sent',
+            progress: { phase: 'init', originState: 'removed', writeStarted: false } satisfies Qihu360ProposalWalProgress,
+          },
+        })
+      } catch {
+        // ignore revision race
+      }
+      return {
+        ok: true,
+        receipt: {
+          managerNo,
+          status: 'failed',
+          originState: 'removed',
+          confirmedAbsent: true,
+          steps: [{ name: '原站核验', ok: true, detail: '原站已无该提案，已解除 WAL 锁允许重建。' }],
+          finishedAt: new Date().toISOString(),
+          easyOrigin: expectedOrigin,
+          writeStarted: false,
+          retryable: true,
+        },
+      } satisfies Qihu360VerifyProposalReply
+    }
+
+    if (message.action === 'syncWalStates') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || !ctx.operatorId || !ctx.easyOrigin) {
+        return { ok: true, receipts: {} } satisfies Qihu360SyncWalStatesReply
+      }
+      const rawNos = Array.isArray(message.managerNos) ? message.managerNos : []
+      const managerNos = Array.from(new Set(rawNos.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim().toUpperCase())))
+      if (!managerNos.length) return { ok: true, receipts: {} } satisfies Qihu360SyncWalStatesReply
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const receipts: Record<string, Qihu360ProposalReceipt> = {}
+
+      await Promise.all(
+        managerNos.map(async managerNo => {
+          const scope = JSON.stringify(['qihu360-proposal', expectedOrigin, expectedOperator, managerNo])
+          try {
+            const head = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+            const rec = isRecord(head.payload) ? head.payload : null
+            if (!rec) return
+            const state = typeof rec.state === 'string' ? rec.state : ''
+            const progress = isRecord(rec.progress) ? rec.progress : null
+            const applyId = typeof progress?.applyId === 'string' ? progress.applyId : undefined
+            const applyCaseId = typeof progress?.applyCaseId === 'string' ? progress.applyCaseId : undefined
+            const caseVolume = typeof progress?.caseVolume === 'string' ? progress.caseVolume : undefined
+            const finishedAt = new Date(typeof rec.at === 'number' ? rec.at : Date.now()).toISOString()
+
+            if (state === 'completed') {
+              receipts[managerNo] = {
+                managerNo,
+                status: 'created',
+                originState: 'unverified',
+                steps: [{ name: 'WAL 状态同步', ok: true, detail: caseVolume || applyId || '已完成' }],
+                finishedAt,
+                applyId,
+                applyCaseId,
+                caseVolume,
+                easyOrigin: expectedOrigin,
+                writeStarted: true,
+                retryable: false,
+              }
+            } else if (state === 'not-sent' && progress?.originState === 'removed') {
+              receipts[managerNo] = {
+                managerNo,
+                status: 'failed',
+                originState: 'removed',
+                confirmedAbsent: true,
+                steps: [],
+                finishedAt,
+                easyOrigin: expectedOrigin,
+                writeStarted: false,
+                retryable: true,
+              }
+            } else if (state === 'pending' && progress?.writeStarted !== false) {
+              receipts[managerNo] = {
+                managerNo,
+                status: 'pending_verification',
+                originState: 'unverified',
+                steps: [],
+                finishedAt,
+                error: '上次立案写入未确认，请点击「核验」或「续传」。',
+                applyId,
+                applyCaseId,
+                caseVolume,
+                easyOrigin: expectedOrigin,
+                writeStarted: true,
+                retryable: false,
+                canResume: Boolean(applyId),
+              }
+            }
+          } catch {
+            // ignore single read failure
+          }
+        })
+      )
+
+      const createdList: Array<{ managerNo: string; applyId: string; wasCompleted: boolean; hadWal: boolean; rev: number }> = []
+      await Promise.all(
+        Object.entries(receipts).map(async ([mn, r]) => {
+          if (r.status !== 'created' || !r.applyId || !GUID_RE.test(r.applyId.trim())) return
+          const aid = r.applyId.trim()
+          let wasCompleted = false
+          let hadWal = false
+          let rev = 0
+          try {
+            const subScope = JSON.stringify(['qihu360-proposal-submit', expectedOrigin, expectedOperator, aid.toLowerCase()])
+            const subHead = await host.journal({ slot: 'workflow-write', scope: subScope, op: 'get' })
+            const subRec = isRecord(subHead.payload) ? subHead.payload : null
+            rev = subHead.revision ?? 0
+            if (subRec) {
+              hadWal = true
+              wasCompleted = subRec.state === 'completed'
+            }
+          } catch {
+            // ignore
+          }
+          createdList.push({ managerNo: mn, applyId: aid, wasCompleted, hadWal, rev })
+        })
+      )
+
+      const flowMap: Record<string, { submitted: boolean; nodeLabel: string }> = {}
+      if (createdList.length > 0 && ctx.easyTabId != null && host.allowsEasyOrigin(expectedOrigin)) {
+        try {
+          const checkRes = await host.executeScript({
+            target: { tabId: ctx.easyTabId, frameIds: [0] },
+            world: 'MAIN',
+            func: runGeelyEasyCheckFlowStatesPageWorld,
+            args: [createdList.map(x => x.applyId)],
+          })
+          if (isRecord(checkRes[0]?.result)) {
+            Object.assign(flowMap, checkRes[0].result as Record<string, { submitted: boolean; nodeLabel: string }>)
+          }
+        } catch {
+          // fall back to local submit WAL
+        }
+      }
+      for (const entry of createdList) {
+        const receipt = receipts[entry.managerNo]
+        if (!receipt) continue
+        const hit = flowMap[entry.applyId]
+        const subScope = JSON.stringify(['qihu360-proposal-submit', expectedOrigin, expectedOperator, entry.applyId.toLowerCase()])
+        if (hit) {
+          receipt.flowSubmitted = hit.submitted
+          receipt.flowSubmitLabel = hit.nodeLabel
+          if (hit.submitted && !entry.wasCompleted) {
+            await host.journal({
+              slot: 'workflow-write',
+              scope: subScope,
+              op: 'put',
+              expectedRevision: entry.rev,
+              payload: {
+                step: 'submit-flow',
+                at: Date.now(),
+                state: 'completed',
+                progress: { phase: 'completed', writeStarted: true, applyId: entry.applyId, managerNo: entry.managerNo },
+              },
+            }).catch(() => undefined)
+          } else if (!hit.submitted && entry.hadWal) {
+            await host.journal({
+              slot: 'workflow-write',
+              scope: subScope,
+              op: 'put',
+              expectedRevision: entry.rev,
+              payload: {
+                step: 'submit-flow',
+                at: Date.now(),
+                state: 'not-sent',
+                progress: { phase: 'init', writeStarted: false, applyId: entry.applyId, managerNo: entry.managerNo },
+              },
+            }).catch(() => undefined)
+          }
+        } else if (entry.wasCompleted) {
+          receipt.flowSubmitted = true
+          receipt.flowSubmitLabel = receipt.flowSubmitLabel || '已提审'
+        }
+      }
+
+      return { ok: true, easyOrigin: expectedOrigin, receipts } satisfies Qihu360SyncWalStatesReply
+    }
+
+    if (message.action === 'submitProposalFlow') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截 360 提案提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      const managerNo = typeof message.managerNo === 'string' ? message.managerNo.trim().toUpperCase() : ''
+      if (!GUID_RE.test(applyId)) {
+        return { ok: false, error: 'apply_id 无效，无法提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const rawOpts = isRecord(message.options) ? message.options : {}
+      const options: GeelyProposalFlowSubmitOptions = {
+        reviewerId: typeof rawOpts.reviewerId === 'string' ? rawOpts.reviewerId.trim() : '',
+        reviewerName: typeof rawOpts.reviewerName === 'string' ? rawOpts.reviewerName.trim() : '',
+        urgencyId: typeof rawOpts.urgencyId === 'string' ? rawOpts.urgencyId.trim() : '',
+        remark: typeof rawOpts.remark === 'string' ? rawOpts.remark.trim() : '',
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const scope = JSON.stringify(['qihu360-proposal-submit', expectedOrigin, expectedOperator, applyId.toLowerCase()])
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+      try {
+        const { reply } = await submitFlowWal.run(
+          scope,
+          true,
+          'submit-flow',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({ phase: 'submitting', writeStarted: true, applyId, managerNo })
+            const res = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runGeelyEasySubmitProposalFlowPageWorld,
+              args: [applyId, options],
+            })
+            const raw = res[0]?.result as GeelyProposalFlowSubmitReply | undefined
+            if (raw) {
+              if (raw.ok && raw.submitted) {
+                await checkpoint({ phase: 'completed', writeStarted: true, applyId, managerNo })
+              }
+              return { reply: raw }
+            }
+            return {
+              reply: {
+                ok: false,
+                applyId,
+                submitted: false,
+                pendingVerification: true,
+                error: 'EASY 页面未返回提审结果，请到 EASY 核对流程状态。',
+              },
+            }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, applyId, managerNo },
+            canResume: (v): v is { phase: 'init' | 'submitting' | 'completed'; writeStarted: boolean; applyId: string; managerNo: string } =>
+              isRecord(v) && v.writeStarted === false,
+          }
+        )
+        return reply
+      } catch (err) {
+        return {
+          ok: false,
+          applyId,
+          submitted: false,
+          pendingVerification: true,
+          error: err instanceof Error ? err.message : '提审异常。',
+        } satisfies GeelyProposalFlowSubmitReply
+      }
+    }
+
+    if (message.action === 'openEasyProposal') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法打开 EASY 提案页。' } satisfies Qihu360OpenEasyProposalReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies Qihu360OpenEasyProposalReply
+      }
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      const title = typeof message.title === 'string' ? message.title.trim() : ''
+      const caseTypeId = typeof message.caseTypeId === 'string' ? message.caseTypeId.trim() : ''
+      const res = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyOpenProposalTabPageWorld,
+        args: [applyId, title, caseTypeId],
+      })
+      const reply = res[0]?.result as { ok: true } | { ok: false; error: string } | undefined
+      if (!reply?.ok) return { ok: false, error: reply?.error || '打开 EASY 提案页失败。' } satisfies Qihu360OpenEasyProposalReply
+      await host.focusTab?.(ctx.easyTabId)
+      return { ok: true } satisfies Qihu360OpenEasyProposalReply
+    }
+
+    return { ok: false, error: '不支持的 360 立案操作。' }
+  }
+}

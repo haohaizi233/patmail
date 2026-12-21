@@ -73,6 +73,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'cmbTransfer',
   'tclTransfer',
   'qihu360Transfer',
+  'qihu360Proposal',
   'mideaOaFeedback',
   'lawArticleRemarks',
   'agentQuota',

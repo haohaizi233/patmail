@@ -194,6 +194,18 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     outputs: ['转文计划', '提交回执'],
     recommendation: { priority: 82, defaultPinForCustomerIds: ['qihu360'], lifecycle: 'active' },
   },
+  qihu360Proposal: {
+    categoryId: 'proposal-management',
+    operationType: 'hybrid',
+    customerIds: ['qihu360'],
+    platforms: ['EASY', 'IPMS'],
+    aliases: ['360', '奇虎', '360立案', '360新建提案'],
+    tags: ['跨平台协同'],
+    roleIds: ['customer-specialist', 'domestic-process'],
+    inputs: ['360 OA 新申请委托', '技术交底书'],
+    outputs: ['建案核对清单', '提案建案回执'],
+    recommendation: { priority: 86, defaultPinForCustomerIds: ['qihu360'], lifecycle: 'active' },
+  },
   lawArticleRemarks: {
     categoryId: 'official-sync',
     operationType: 'hybrid',

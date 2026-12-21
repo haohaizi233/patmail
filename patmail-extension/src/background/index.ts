@@ -35,6 +35,7 @@ import { createTclAutomationHandler } from './tcl-transfer-page-world'
 import { createEasyFileStatusHandler } from './easy-file-status-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
+import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -153,6 +154,21 @@ const handleQihu360Automation = createQihu360AutomationHandler({
   journal: dispatchRecoveryRequest,
   getOperatorId: () => connection.context.operatorId,
   isWriteSwitchOpen,
+})
+const handleQihu360ProposalAutomation = createQihu360ProposalAutomationHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  getConnectionContext: () => connection.context,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
+  warmEasySession,
+  focusTab: async tabId => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (tab?.windowId != null) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
+  executeScript: injection => chrome.scripting.executeScript(injection),
 })
 const CONNECTION_SNAPSHOT = 'patmail.connection.snapshot.v1'
 let persistedSnapshot: ConnectionSnapshot | null = null
@@ -433,6 +449,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleEasyFileStatus,
   handleMideaAutomation,
   handleQihu360Automation,
+  handleQihu360ProposalAutomation,
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),

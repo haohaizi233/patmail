@@ -19,6 +19,7 @@ import { CMB_AUTOMATION_CHANNEL } from '../shared/cmb-transfer-channel'
 import { TCL_AUTOMATION_CHANNEL } from '../shared/tcl-transfer-channel'
 import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
 import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
+import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 
 export const CALL_CHANNEL = 'patmail-call'
 export const RESULT_CHANNEL = 'patmail-result'
@@ -122,6 +123,7 @@ export interface BackgroundRegistryDeps {
   handleTclAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleMideaAutomation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleQihu360Automation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleQihu360ProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
@@ -457,6 +459,25 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
             error: error instanceof Error ? error.message.slice(0, 500) : '360 IPMS 自动化没有完成操作。',
           })
         })
+        return true
+      },
+    },
+    {
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleQihu360ProposalAutomation) {
+          sendResponse({ ok: false, error: '360 立案服务未初始化。' })
+          return false
+        }
+        const handler = deps.handleQihu360ProposalAutomation.bind(deps)
+        void deps.connectionReady
+          .then(() => handler(message, sender))
+          .then(sendResponse, (error: unknown) => {
+            sendResponse({
+              ok: false,
+              error: error instanceof Error ? error.message.slice(0, 500) : '360 立案没有完成操作。',
+            })
+          })
         return true
       },
     },
