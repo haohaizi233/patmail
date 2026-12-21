@@ -11,6 +11,7 @@ const report = createReporter()
 assert.deepEqual(
   (await readdir(sources)).sort(),
   [
+    '360立案.md',
     'PCT提醒.md',
     'PCT鹏城专案.md',
     'README.md',
