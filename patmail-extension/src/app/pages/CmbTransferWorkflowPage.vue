@@ -68,7 +68,7 @@ const MAIL_CONFIG_STORAGE_KEY = 'patmail.cmbTransferWorkflow.mailConfig.v1'
 const CONTACTS_CACHE_STORAGE_KEY = 'patmail.cmbTransferWorkflow.contactsCache.v1'
 const CONTACTS_CACHE_TTL_MS = 15 * 60_000
 const CONCURRENCY = 6
-const SEND_CONCURRENCY = 6
+const SEND_CONCURRENCY = 3
 const PAGE_SIZE = 100
 const FN_BATCH_SIZE = 20
 const bridge: MessageBridge = createWorkflowBridge('cmb-transfer')
@@ -1566,9 +1566,25 @@ async function runBatchSend(): Promise<void> {
             if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
               succeeded += 1
               consecutiveFailures = 0
+            } else if (res.receipt?.status === 'pending_verification' && res.receipt.mailId) {
+              try {
+                const verified = await verifyCmbSendTask({ taskKey: task.taskKey, mailId: res.receipt.mailId })
+                applyReceipt(verified.receipt)
+                if (verified.ok && verified.receipt && (verified.receipt.status === 'submitted' || verified.receipt.status === 'draft_saved')) {
+                  succeeded += 1
+                  consecutiveFailures = 0
+                  errText = ''
+                } else {
+                  failed += 1
+                  if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+                }
+              } catch {
+                failed += 1
+                if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+              }
             } else {
               failed += 1
-              consecutiveFailures += 1
+              if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
             }
           } catch (err) {
             errText = err instanceof Error ? err.message : String(err)
@@ -1600,7 +1616,7 @@ async function runBatchSend(): Promise<void> {
               consecutiveFailures = 0
             } else {
               failed += 1
-              consecutiveFailures += 1
+              if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
             }
           }
           sendDoneCount.value += 1
@@ -1609,8 +1625,8 @@ async function runBatchSend(): Promise<void> {
             circuitReason = '检测到 EASY 登录态失效，已熔断停止后续发文。'
           } else if (!circuitReason && /写开关已关闭/.test(errText)) {
             circuitReason = '检测到写开关已关闭，已熔断停止后续发文。'
-          } else if (!circuitReason && consecutiveFailures >= 3) {
-            circuitReason = '连续 3 封发文失败，已触发保护性熔断停止。'
+          } else if (!circuitReason && consecutiveFailures >= 5) {
+            circuitReason = '连续 5 封发文非瞬态失败，已触发保护性熔断停止。'
           }
         })
       )
@@ -1818,7 +1834,7 @@ function exportWorkbook(): void {
         <span>流向：内-内 (II) / 外-内 (OI)</span>
         <span>文件来源：官方来文(CPC文件)</span>
         <span>状态：未处理 (UN)</span>
-        <span>并发：6 路流水线并发</span>
+        <span>并发：查询 6 路 / 发文 {{ SEND_CONCURRENCY }} 路流水线</span>
         <span>保护：WorkflowWal + 原站交叉核验</span>
       </div>
 

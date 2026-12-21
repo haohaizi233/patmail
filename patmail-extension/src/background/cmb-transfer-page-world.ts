@@ -96,7 +96,8 @@ export async function runCmbEasyMarkFnPageWorld(
   batchKey: string,
   fileIds: string[]
 ): Promise<CmbMarkFnReply> {
-  const TIMEOUT_MS = 25_000
+  const WRITE_TIMEOUT_MS = 90_000
+  const READ_TIMEOUT_MS = 60_000
   const steps: CmbExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
   const asRec = (v: unknown): Record<string, unknown> =>
@@ -110,13 +111,17 @@ export async function runCmbEasyMarkFnPageWorld(
   const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
   const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-  const postFormOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+  const postFormOnce = async (
+    ashx: string,
+    params: Record<string, string>,
+    timeoutMs = WRITE_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> => {
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, TIMEOUT_MS)
+    }, timeoutMs)
     try {
       const resp = await fetch(`/AjaxServers/${ashx}`, {
         method: 'POST',
@@ -161,7 +166,7 @@ export async function runCmbEasyMarkFnPageWorld(
     let lastErr: unknown
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const json = await postFormOnce(ashx, params)
+        const json = await postFormOnce(ashx, params, READ_TIMEOUT_MS)
         const ci = asRec(json.ClientInfo)
         if (ci.Status === false) {
           const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
@@ -418,7 +423,8 @@ export async function runCmbEasySendTaskPageWorld(
   existingMailId: string,
   caseSearchParams: Record<string, string>
 ): Promise<CmbExecuteSendReply> {
-  const TIMEOUT_MS = 25_000
+  const WRITE_TIMEOUT_MS = 90_000
+  const READ_TIMEOUT_MS = 60_000
   const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const steps: CmbExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
@@ -457,13 +463,17 @@ export async function runCmbEasySendTaskPageWorld(
   const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
   const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-  const postFormOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+  const postFormOnce = async (
+    ashx: string,
+    params: Record<string, string>,
+    timeoutMs = WRITE_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> => {
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, TIMEOUT_MS)
+    }, timeoutMs)
     try {
       const resp = await fetch(`/AjaxServers/${ashx}`, {
         method: 'POST',
@@ -508,7 +518,7 @@ export async function runCmbEasySendTaskPageWorld(
     let lastErr: unknown
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const json = await postFormOnce(ashx, params)
+        const json = await postFormOnce(ashx, params, READ_TIMEOUT_MS)
         const ci = asRec(json.ClientInfo)
         // Read endpoints legitimately return ClientInfo.Result=false with Status=true on .66.
         if (ci.Status === false) {
@@ -579,6 +589,9 @@ export async function runCmbEasySendTaskPageWorld(
 
   const transformBody = (html: string): string => {
     let next = html
+    if (!/<table\b/i.test(next) && /&lt;table\b/i.test(next)) {
+      next = decodeHtmlEntities(next)
+    }
     const cfg = task.mailConfig
     if (cfg.salutationFrom && cfg.salutationTo) {
       next = next.split(cfg.salutationFrom).join(cfg.salutationTo)
@@ -611,11 +624,14 @@ export async function runCmbEasySendTaskPageWorld(
         const keptCols = cols.filter((_, idx) => keepCol[idx]).join('')
         return `<colgroup${cgAttrs}>${keptCols}</colgroup>`
       })
-      for (const row of parsedRows) {
+      let rowIdx = 0
+      rebuilt = rebuilt.replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi, fullRow => {
+        const row = parsedRows[rowIdx++]
+        if (!row) return fullRow
         const keptCells = row.cells.filter((_, idx) => keepCol[idx]).join('')
-        const openTag = /^<tr\b[^>]*>/i.exec(row.raw)?.[0] ?? '<tr>'
-        rebuilt = rebuilt.replace(row.raw, `${openTag}${keptCells}</tr>`)
-      }
+        const openTag = /^<tr\b[^>]*>/i.exec(fullRow)?.[0] ?? '<tr>'
+        return `${openTag}${keptCells}</tr>`
+      })
       return `<table${attrs}>${rebuilt}</table>`
     })
     if (task.replaceReplyText && cfg.replyReplacement) {
@@ -1158,8 +1174,8 @@ export async function runCmbEasySendTaskPageWorld(
           f_ep_proc: '',
           f_obj_id: mailId,
           f_cur_status: asText(f.status) || '-1',
-          f_status: isDirectEnd ? '5000' : asText(next.status) || '5000',
-          f_allow_edit: '0',
+          f_status: isDirectEnd ? '5000' : asText(next.status) || '1000',
+          f_allow_edit: next.allow_edit ? '1' : '0',
           f_flow_id: asText(f.flow_id),
           f_flow_type: asText(f.flow_type) || 'CO',
           f_flow_sub_type: asText(f.flow_sub_type),
@@ -1246,7 +1262,7 @@ export async function runCmbEasyVerifySendPageWorld(
   taskKey: string,
   mailId: string
 ): Promise<CmbExecuteSendReply> {
-  const TIMEOUT_MS = 25_000
+  const TIMEOUT_MS = 60_000
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asArr = (v: unknown): Record<string, unknown>[] =>
@@ -1352,6 +1368,60 @@ export async function runCmbEasyVerifySendPageWorld(
     const nodeCode = asText(flow.node_code).trim().toUpperCase()
     const files = asArr(filesRes.TableRows).map(f => asText(f.file_name).trim()).filter(Boolean)
     const isEnded = nodeCode === 'END'
+    const hasEmptyTableColumn = (rawHtml: string): boolean => {
+      let html = rawHtml
+      if (!/<table\b/i.test(html) && /&lt;table\b/i.test(html)) {
+        const txt = document.createElement('textarea')
+        txt.innerHTML = html
+        html = txt.value
+      }
+      const stripCell = (cellHtml: string): string =>
+        cellHtml
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+          .replace(/[\u00a0\u200b\ufeff]/g, ' ')
+          .trim()
+      const tables = [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)]
+      for (const tbl of tables) {
+        const rowMatches = [...tbl[1].matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)]
+        if (rowMatches.length === 0) continue
+        const parsedRows = rowMatches.map(m =>
+          [...m[0].matchAll(/<(td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>/gi)].map(c => c[0])
+        )
+        const colCount = parsedRows[0]?.length ?? 0
+        if (colCount <= 1 || parsedRows.some(r => r.length !== colCount)) continue
+        const dataRows = parsedRows.length > 1 ? parsedRows.slice(1) : parsedRows
+        let anyFilled = false
+        let anyEmpty = false
+        for (let c = 0; c < colCount; c += 1) {
+          if (dataRows.some(r => stripCell(r[c]) !== '')) anyFilled = true
+          else anyEmpty = true
+        }
+        if (anyFilled && anyEmpty) return true
+      }
+      return false
+    }
+    if (!isEnded && hasEmptyTableColumn(asText(row.mail_body))) {
+      return {
+        ok: false,
+        error: '草稿已创建但尚未应用招商正文/收件人规则（仍含空列），请点击「续传」补全。',
+        receipt: {
+          taskKey,
+          caseVolume: '',
+          status: 'pending_verification',
+          mailId,
+          steps: [
+            { name: '核验草稿', ok: false, detail: '检测到未删空的表格列（草稿尚未完成招商模板保存）' },
+            { name: '核验流程节点', ok: true, detail: `当前节点：${nodeCode || '草稿'}` },
+          ],
+          finishedAt: new Date().toISOString(),
+          writeStarted: true,
+          retryable: false,
+          canResume: true,
+          attachmentNames: files.length ? files : undefined,
+        },
+      }
+    }
     return {
       ok: true,
       receipt: {

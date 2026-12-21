@@ -1062,4 +1062,45 @@ describe('cmb-transfer-page-world', () => {
       progress: { mailId: sentMailId, resultStatus: 'submitted' },
     })
   })
+
+  it('flags unformatted drafts with empty 贵方案号 column as pending_verification on verify', async () => {
+    const rawTableHtml =
+      '<table><tr><td>序号</td><td>贵方案号</td><td>我方案号</td></tr><tr><td>1</td><td></td><td>PA26111250CND</td></tr></table>'
+    const prunedTableHtml =
+      '<table><tr><td>序号</td><td>我方案号</td></tr><tr><td>1</td><td>PA26111250CND</td></tr></table>'
+
+    let currentBody = rawTableHtml
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          MailInfo: [{ mail_id: MAIL_ID, mail_body: currentBody }],
+        })
+      }
+      if (params.Call === 'GetFlowInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          Result: { node_code: 'FIRST' },
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          TableRows: [{ file_name: '受理通知书.pdf' }],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    const rawVerify = await runCmbEasyVerifySendPageWorld('b1:1', MAIL_ID)
+    expect(rawVerify.ok).toBe(false)
+    expect(rawVerify.receipt?.status).toBe('pending_verification')
+    expect(rawVerify.receipt?.canResume).toBe(true)
+
+    currentBody = prunedTableHtml
+    const prunedVerify = await runCmbEasyVerifySendPageWorld('b1:1', MAIL_ID)
+    expect(prunedVerify.ok).toBe(true)
+    expect(prunedVerify.receipt?.status).toBe('draft_saved')
+  })
 })
