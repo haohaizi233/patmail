@@ -286,8 +286,8 @@ describe('Geely batch creation UI resilience', () => {
     const confirmAbsent = async () => {
       vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       return {
-        ok: false, error: '原站已无记录',
-        receipt: { caseNumber: 'JL264960', status: 'failed', steps: [], finishedAt: '2026-12-11T06:01:00.000Z', retryable: true, confirmedAbsent: true },
+        ok: false as const, error: '原站已无记录',
+        receipt: { caseNumber: 'JL264960', status: 'failed' as const, steps: [], finishedAt: '2026-12-11T06:01:00.000Z', retryable: true, confirmedAbsent: true },
       }
     }
     const root = document.createElement('div')
