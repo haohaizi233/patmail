@@ -40,6 +40,7 @@ import {
   formatTclIpmsBatchSummary,
   formatTclIpmsDocBadge,
   inspectTclZipContent,
+  isTclParserBusy,
   matchTclFileToIpmsDoc,
 } from '../../workflow/tcl-status-resilience'
 import {
@@ -107,6 +108,8 @@ const ipmsChecking = ref(false)
 const ipmsStatusText = ref('待检测 TCL IPMS 连接')
 const ipmsArchiveStatus = ref<TclIpmsArchiveStatus | null>(null)
 const verifyingArchive = ref(false)
+const archivePolling = ref(false)
+const archivePollTimedOut = ref(false)
 
 const timeoutOptions = FILE_SEARCH_TIMEOUT_MS.map(ms => ({
   value: ms,
@@ -141,6 +144,19 @@ let deskRestoredScope: string | null = null
 let isRestoringDesk = false
 let deskPersistTimer: ReturnType<typeof setTimeout> | null = null
 let deskDirty = false
+let ipmsRefreshInFlight = false
+let ipmsRefreshQueued = false
+let ipmsRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let ipmsPollTimer: ReturnType<typeof setInterval> | null = null
+let archivePollTimer: ReturnType<typeof setTimeout> | null = null
+let archivePollTargetName = ''
+let archivePollAttempts = 0
+let archivePollExpectedCount = 0
+let archivePollStableCount = 0
+let archivePollLastTotal = -1
+const ARCHIVE_POLL_MAX_ATTEMPTS = 40
+const ARCHIVE_POLL_INTERVAL_MS = 3000
+const IPMS_AUTO_POLL_MS = 4000
 const seenFileIds = new Set<string>()
 
 const ipmsConnected = computed(() => Boolean(ipmsSession.value?.authenticated))
@@ -371,8 +387,77 @@ async function loadTemplates(): Promise<void> {
   }
 }
 
-async function refreshIpmsStatus(): Promise<void> {
-  ipmsChecking.value = true
+function stopArchivePolling(): void {
+  if (archivePollTimer) {
+    clearTimeout(archivePollTimer)
+    archivePollTimer = null
+  }
+  archivePolling.value = false
+}
+
+function scheduleNextArchivePoll(): void {
+  if (archivePollTimer) {
+    clearTimeout(archivePollTimer)
+    archivePollTimer = null
+  }
+  if (disposed) return
+  if (!props.isActive || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
+    archivePolling.value = true
+    return
+  }
+  archivePolling.value = true
+  archivePollTimer = setTimeout(() => {
+    archivePollTimer = null
+    if (disposed || !archivePolling.value) return
+    if (!props.isActive || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return
+    void verifyArchiveStatus(archivePollTargetName || undefined, false, true)
+  }, ARCHIVE_POLL_INTERVAL_MS)
+}
+
+function resolveExpectedCountForArchive(archiveName: string): number {
+  if (!archiveName) return 0
+  const hit = Object.values(receiptsByFileId.value).find(r => r.archiveName === archiveName && r.fileIds.length > 0)
+  return hit ? hit.fileIds.length : 0
+}
+
+function syncIpmsAutoPoll(): void {
+  const shouldPoll = !disposed && !ipmsConnected.value && props.isActive &&
+    (typeof document === 'undefined' || document.visibilityState === 'visible')
+  if (shouldPoll) {
+    if (!ipmsPollTimer) {
+      ipmsPollTimer = setInterval(() => {
+        if (disposed || ipmsConnected.value || !props.isActive) {
+          syncIpmsAutoPoll()
+          return
+        }
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+        void refreshIpmsStatus(true)
+      }, IPMS_AUTO_POLL_MS)
+    }
+  } else if (ipmsPollTimer) {
+    clearInterval(ipmsPollTimer)
+    ipmsPollTimer = null
+  }
+}
+
+function scheduleIpmsRefresh(silent = true): void {
+  if (disposed) return
+  if (ipmsRefreshTimer) clearTimeout(ipmsRefreshTimer)
+  ipmsRefreshTimer = setTimeout(() => {
+    ipmsRefreshTimer = null
+    if (!disposed) void refreshIpmsStatus(silent)
+  }, 250)
+}
+
+async function refreshIpmsStatus(silent = false): Promise<void> {
+  if (disposed) return
+  if (ipmsRefreshInFlight) {
+    ipmsRefreshQueued = true
+    return
+  }
+  ipmsRefreshInFlight = true
+  const wasConnected = ipmsConnected.value
+  if (!silent || !ipmsSession.value) ipmsChecking.value = true
   try {
     const tabsRes = await listTclIpmsTabs()
     if (!tabsRes.ok || tabsRes.tabs.length === 0) {
@@ -380,21 +465,50 @@ async function refreshIpmsStatus(): Promise<void> {
       ipmsStatusText.value = '未打开 TCL IPMS 标签页（需免 VPN 直连）'
       return
     }
-    const checkRes = await checkTclIpmsSession(tabsRes.tabs[0].tabId)
-    if (checkRes.ok && checkRes.session) {
-      ipmsSession.value = checkRes.session
-      ipmsStatusText.value = checkRes.session.authenticated
-        ? '已登录'
-        : checkRes.session.error || '未登录 TCL IPMS'
-    } else {
-      ipmsSession.value = null
-      ipmsStatusText.value = !checkRes.ok ? checkRes.error : '检测失败'
+    let firstFailure: { session: TclIpmsSessionInfo | null; text: string } | null = null
+    let authenticatedSession: TclIpmsSessionInfo | null = null
+    for (const tab of tabsRes.tabs) {
+      const checkRes = await checkTclIpmsSession(tab.tabId)
+      if (checkRes.ok && checkRes.session) {
+        if (checkRes.session.authenticated) {
+          authenticatedSession = checkRes.session
+          break
+        }
+        if (!firstFailure) {
+          firstFailure = {
+            session: checkRes.session,
+            text: checkRes.session.error || '未登录 TCL IPMS',
+          }
+        }
+      } else if (!firstFailure) {
+        firstFailure = {
+          session: null,
+          text: !checkRes.ok ? checkRes.error : '检测失败',
+        }
+      }
+    }
+    if (authenticatedSession) {
+      ipmsSession.value = authenticatedSession
+      ipmsStatusText.value = '已登录'
+      if (!wasConnected && latestUploadedArchiveName.value &&
+        (!ipmsArchiveStatus.value || isTclParserBusy(ipmsArchiveStatus.value.status) || isTclParserBusy(ipmsArchiveStatus.value.batch?.parserStatus))) {
+        void verifyArchiveStatus(latestUploadedArchiveName.value, false, true)
+      }
+    } else if (firstFailure) {
+      ipmsSession.value = firstFailure.session
+      ipmsStatusText.value = firstFailure.text
     }
   } catch (err) {
     ipmsSession.value = null
     ipmsStatusText.value = err instanceof Error ? err.message : '检测 TCL IPMS 失败'
   } finally {
     ipmsChecking.value = false
+    ipmsRefreshInFlight = false
+    syncIpmsAutoPoll()
+    if (ipmsRefreshQueued && !disposed) {
+      ipmsRefreshQueued = false
+      scheduleIpmsRefresh(true)
+    }
   }
 }
 
@@ -406,32 +520,96 @@ async function openIpms(view: 'upload' | 'loop' = 'upload'): Promise<void> {
   }
   statusMessage.value = view === 'loop'
     ? '已切换到 TCL IPMS 归档进度页。'
-    : '已打开 TCL IPMS 页面，登录后点击「刷新连接」。'
+    : '已打开 TCL IPMS 页面，登录完成后将自动检测连接状态。'
+  scheduleIpmsRefresh(true)
 }
 
-async function verifyArchiveStatus(archiveName?: string, waitForIdle = false): Promise<void> {
-  if (verifyingArchive.value) return
+async function verifyArchiveStatus(archiveName?: string, waitForIdle = false, silent = false): Promise<void> {
+  if (verifyingArchive.value || disposed) return
+  if (!silent) {
+    archivePollAttempts = 0
+    archivePollTimedOut.value = false
+    archivePollStableCount = 0
+    archivePollLastTotal = -1
+  }
+  const targetName = typeof archiveName === 'string' && archiveName.trim()
+    ? archiveName.trim()
+    : latestUploadedArchiveName.value
+  if (targetName && targetName !== archivePollTargetName) {
+    archivePollAttempts = 0
+    archivePollStableCount = 0
+    archivePollLastTotal = -1
+  }
+  archivePollTargetName = targetName
+  archivePollExpectedCount = resolveExpectedCountForArchive(targetName)
+
   verifyingArchive.value = true
-  errorMessage.value = ''
+  if (!silent) errorMessage.value = ''
   try {
-    const targetName = typeof archiveName === 'string' && archiveName.trim()
-      ? archiveName.trim()
-      : latestUploadedArchiveName.value
     const res = await verifyTclIpmsArchive(ipmsSession.value?.tabId, targetName || undefined, waitForIdle)
+    if (disposed) return
     if (!res.ok) {
-      errorMessage.value = res.error
+      stopArchivePolling()
+      if (!silent) errorMessage.value = res.error
       return
     }
-    ipmsArchiveStatus.value = res.archive
-    if (res.archive.batch) {
-      const summary = formatTclIpmsBatchSummary(res.archive.batch)
-      statusMessage.value = summary
-      const st = (res.archive.batch.parserStatus || '').toUpperCase()
-      if (res.archive.batch.totalCount === 0 && st !== 'RUNNING' && st !== 'INIT') {
-        errorMessage.value = summary
+    const busy = isTclParserBusy(res.archive.status) || isTclParserBusy(res.archive.batch?.parserStatus)
+    if (!busy) {
+      stopArchivePolling()
+      archivePollTimedOut.value = false
+      archivePollStableCount = 0
+      archivePollLastTotal = -1
+      ipmsArchiveStatus.value = res.archive
+      if (res.archive.batch) {
+        const summary = formatTclIpmsBatchSummary(res.archive.batch)
+        statusMessage.value = summary
+        if (res.archive.batch.totalCount === 0) {
+          errorMessage.value = summary
+        }
+      } else {
+        statusMessage.value = formatTclIpmsArchiveSummary(res.archive)
+      }
+      return
+    }
+
+    const batchTotal = res.archive.batch?.totalCount ?? 0
+    if (batchTotal > 0 && archivePollExpectedCount > 0 && batchTotal >= archivePollExpectedCount) {
+      if (batchTotal === archivePollLastTotal) archivePollStableCount += 1
+      else archivePollStableCount = 1
+      archivePollLastTotal = batchTotal
+      if (archivePollStableCount >= 3) {
+        stopArchivePolling()
+        archivePollTimedOut.value = false
+        const converged: TclIpmsArchiveStatus = {
+          ...res.archive,
+          status: 'MATCHED',
+          ...(res.archive.batch ? { batch: { ...res.archive.batch, parserStatus: 'MATCHED' } } : {}),
+        }
+        ipmsArchiveStatus.value = converged
+        statusMessage.value = converged.batch
+          ? formatTclIpmsBatchSummary(converged.batch)
+          : formatTclIpmsArchiveSummary(converged)
+        return
       }
     } else {
+      archivePollStableCount = 0
+      archivePollLastTotal = batchTotal
+    }
+
+    ipmsArchiveStatus.value = res.archive
+    if (res.archive.batch) {
+      statusMessage.value = formatTclIpmsBatchSummary(res.archive.batch)
+    } else {
       statusMessage.value = formatTclIpmsArchiveSummary(res.archive)
+    }
+
+    archivePollAttempts += 1
+    if (archivePollAttempts < ARCHIVE_POLL_MAX_ATTEMPTS && !disposed) {
+      scheduleNextArchivePoll()
+    } else {
+      stopArchivePolling()
+      archivePollTimedOut.value = true
+      statusMessage.value = `IPMS 队列仍在解析中（${res.archive.status}），已停止自动轮询，可点击「核验 IPMS 解析状态」手动刷新或前往 IPMS 归档进度页查看。`
     }
   } finally {
     verifyingArchive.value = false
@@ -455,13 +633,88 @@ watch(currentAccount, next => {
   }
 })
 
+const onWindowFocus = () => {
+  scheduleIpmsRefresh(true)
+  if (archivePolling.value && !archivePollTimer && !verifyingArchive.value) {
+    scheduleNextArchivePoll()
+  }
+}
+const onVisibilityChange = () => {
+  syncIpmsAutoPoll()
+  if (document.visibilityState === 'visible') {
+    scheduleIpmsRefresh(true)
+    if (archivePolling.value && !archivePollTimer && !verifyingArchive.value) {
+      scheduleNextArchivePoll()
+    }
+  }
+}
+const onTabUpdated = (_tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => {
+  if (
+    (changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) &&
+    (tab.url?.includes('ipms.tcl.com') || tab.url?.includes('.tcl.com') || tab.id === ipmsSession.value?.tabId)
+  ) {
+    scheduleIpmsRefresh(true)
+  }
+}
+const onTabCreated = (tab: chrome.tabs.Tab) => {
+  if (tab.url?.includes('ipms.tcl.com')) scheduleIpmsRefresh(true)
+}
+const onTabRemoved = (tabId: number) => {
+  if (tabId === ipmsSession.value?.tabId || !ipmsConnected.value) scheduleIpmsRefresh(true)
+}
+
+watch(
+  () => props.isActive,
+  active => {
+    syncIpmsAutoPoll()
+    if (active) {
+      scheduleIpmsRefresh(true)
+      if (archivePolling.value && !archivePollTimer && !verifyingArchive.value) {
+        scheduleNextArchivePoll()
+      }
+    }
+  }
+)
+
+watch(ipmsConnected, () => {
+  syncIpmsAutoPoll()
+})
+
 onMounted(() => {
   void restoreDeskSnapshot()
   void loadTemplates()
   void refreshIpmsStatus()
+  syncIpmsAutoPoll()
+  window.addEventListener('focus', onWindowFocus)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  try {
+    chrome.tabs?.onUpdated?.addListener(onTabUpdated)
+    chrome.tabs?.onCreated?.addListener(onTabCreated)
+    chrome.tabs?.onRemoved?.addListener(onTabRemoved)
+  } catch {
+    // ignore outside extension runtime
+  }
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('focus', onWindowFocus)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  try {
+    chrome.tabs?.onUpdated?.removeListener(onTabUpdated)
+    chrome.tabs?.onCreated?.removeListener(onTabCreated)
+    chrome.tabs?.onRemoved?.removeListener(onTabRemoved)
+  } catch {
+    // ignore outside extension runtime
+  }
+  if (ipmsRefreshTimer) {
+    clearTimeout(ipmsRefreshTimer)
+    ipmsRefreshTimer = null
+  }
+  if (ipmsPollTimer) {
+    clearInterval(ipmsPollTimer)
+    ipmsPollTimer = null
+  }
+  stopArchivePolling()
   if (deskDirty) void persistDeskSnapshot()
   else if (deskPersistTimer) {
     clearTimeout(deskPersistTimer)
@@ -929,7 +1182,7 @@ async function markUploadedAsCompleted(): Promise<void> {
         <button v-else type="button" class="tcl-btn tcl-btn-danger" @click="stopSearch">
           停止检索
         </button>
-        <button type="button" class="tcl-btn tcl-btn-ghost" :disabled="ipmsChecking" @click="refreshIpmsStatus">
+        <button type="button" class="tcl-btn tcl-btn-ghost" :disabled="ipmsChecking" @click="() => refreshIpmsStatus(false)">
           刷新 IPMS 连接
         </button>
         <button type="button" class="tcl-btn tcl-btn-ghost" @click="openIpms('upload')">
@@ -1007,10 +1260,14 @@ async function markUploadedAsCompleted(): Promise<void> {
           <span
             v-if="ipmsArchiveStatus"
             class="tcl-pill"
-            :class="ipmsArchiveStatus.status === 'RUNNING' || ipmsArchiveStatus.status === 'INIT' || (ipmsArchiveStatus.unmatchedCount || 0) > 0 || (ipmsArchiveStatus.backedApproveCount || 0) > 0 ? 'pill-amber' : 'pill-green'"
+            :class="isTclParserBusy(ipmsArchiveStatus.status) || (ipmsArchiveStatus.unmatchedCount || 0) > 0 || (ipmsArchiveStatus.backedApproveCount || 0) > 0 ? 'pill-amber' : 'pill-green'"
           >
-            {{ ipmsArchiveStatus.status === 'RUNNING' || ipmsArchiveStatus.status === 'INIT'
-              ? `IPMS 解析中（${ipmsArchiveStatus.status}）`
+            {{ isTclParserBusy(ipmsArchiveStatus.status)
+              ? ((ipmsArchiveStatus.batch?.totalCount ?? 0) > 0
+                ? `IPMS 解析中（${ipmsArchiveStatus.status} · 已落库 ${ipmsArchiveStatus.batch!.totalCount} 条）`
+                : archivePolling
+                  ? `IPMS 解析中（${ipmsArchiveStatus.status} · 自动轮询中）`
+                  : `IPMS 解析中（${ipmsArchiveStatus.status}）`)
               : `IPMS：已上传 ${ipmsArchiveStatus.uploadedTotal ?? 0} · 待审核 ${ipmsArchiveStatus.approveTotal ?? 0} · 已归档 ${ipmsArchiveStatus.archivedTotal ?? 0}` }}
           </span>
           <input ref="localFileInput" type="file" accept=".zip" class="tcl-hidden-input" @change="onLocalZipSelected">

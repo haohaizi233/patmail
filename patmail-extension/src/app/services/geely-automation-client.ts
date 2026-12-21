@@ -11,6 +11,8 @@ import {
   type GeelyListExmailTabsReply,
   type GeelyListWalHistoryReply,
   type GeelyOpenEasyProposalReply,
+  type GeelyProposalFlowSubmitOptions,
+  type GeelyProposalFlowSubmitReply,
   type GeelyProposalSubmitPayload,
   type GeelyReadExmailBodiesReply,
   type GeelyScanExmailMailsReply,
@@ -153,4 +155,12 @@ export function inspectGeelyGrantCase(caseNumber: string): Promise<GeelyInspectG
 
 export function syncGeelyFilingWalStates(caseNumbers: string[]): Promise<GeelySyncFilingWalStatesReply> {
   return sendGeelyReadChannel<GeelySyncFilingWalStatesReply>({ action: 'syncGeelyFilingWalStates', caseNumbers })
+}
+
+export function submitGeelyProposalFlow(params: {
+  caseNumber: string
+  applyId: string
+  options: GeelyProposalFlowSubmitOptions
+}): Promise<GeelyProposalFlowSubmitReply> {
+  return sendGeelyChannelOnce<GeelyProposalFlowSubmitReply>({ action: 'submitProposalFlow', ...params })
 }

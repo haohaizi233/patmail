@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  formatTclIpmsArchiveSummary,
+  formatTclIpmsBatchSummary,
+  isTclParserBusy,
+} from '../../src/workflow/tcl-status-resilience'
+import {
   buildTclArchiveName,
   buildTclExportSheets,
   parseTclDeskSnapshot,
@@ -88,5 +93,51 @@ describe('tcl-transfer workflow helpers', () => {
       files: [row],
     })
     expect(parsedPdf?.fileClass).toBe('cpc')
+  })
+
+  it('detects busy IPMS parser states and surfaces partial landed counts', () => {
+    expect(isTclParserBusy('RUNNING')).toBe(true)
+    expect(isTclParserBusy('init')).toBe(true)
+    expect(isTclParserBusy('MATCHED')).toBe(false)
+    expect(isTclParserBusy('')).toBe(false)
+
+    expect(
+      formatTclIpmsBatchSummary({
+        archiveName: 'TCL_batch.zip',
+        parserStatus: 'RUNNING',
+        uploadedCount: 2,
+        unmatchedCount: 0,
+        repeatedCount: 0,
+        approveCount: 1,
+        archivedCount: 0,
+        totalCount: 3,
+        items: [],
+        checkedAt: '2026-12-21T04:30:00Z',
+      })
+    ).toBe('本批「TCL_batch.zip」正在 IPMS 解析中（RUNNING · 已落库 3 条：已上传 2 / 待审核 1 / 已归档 0）...')
+
+    expect(
+      formatTclIpmsBatchSummary({
+        archiveName: 'TCL_empty.zip',
+        parserStatus: 'INIT',
+        uploadedCount: 0,
+        unmatchedCount: 0,
+        repeatedCount: 0,
+        approveCount: 0,
+        archivedCount: 0,
+        totalCount: 0,
+        items: [],
+        checkedAt: '2026-12-21T04:30:00Z',
+      })
+    ).toBe('本批「TCL_empty.zip」正在 IPMS 解析队列中（INIT）...')
+
+    expect(
+      formatTclIpmsArchiveSummary({
+        status: 'RUNNING',
+        resultCount: 5,
+        matchedArchiveCount: 3,
+        checkedAt: '2026-12-21T04:30:00Z',
+      })
+    ).toBe('IPMS 正在解析中（RUNNING · 已落库 3 条）')
   })
 })

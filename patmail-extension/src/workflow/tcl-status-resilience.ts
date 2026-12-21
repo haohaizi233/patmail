@@ -194,13 +194,21 @@ export function classifyTclUploadRecovery(
   return { recovered: false, reason: '' }
 }
 
+export function isTclParserBusy(status?: string): boolean {
+  const st = (status || '').trim().toUpperCase()
+  return st === 'RUNNING' || st === 'INIT'
+}
+
 /**
  * Formats live IPMS archive verification status into a concise Chinese summary.
  */
 export function formatTclIpmsArchiveSummary(archive: TclIpmsArchiveStatus): string {
   const st = (archive.status || '').trim().toUpperCase()
-  if (st === 'RUNNING' || st === 'INIT') {
-    return `IPMS 正在解析中（${st}）`
+  if (isTclParserBusy(st)) {
+    const landed = archive.matchedArchiveCount ?? archive.batch?.totalCount ?? 0
+    return landed > 0
+      ? `IPMS 正在解析中（${st} · 已落库 ${landed} 条）`
+      : `IPMS 正在解析中（${st}）`
   }
   const uploaded = archive.uploadedTotal ?? 0
   const unmatched = archive.unmatchedCount ?? 0
@@ -255,7 +263,10 @@ export function matchTclFileToIpmsDoc(
 
 export function formatTclIpmsBatchSummary(batch: TclIpmsBatchVerification): string {
   const st = (batch.parserStatus || '').trim().toUpperCase()
-  if (st === 'RUNNING' || st === 'INIT') {
+  if (isTclParserBusy(st)) {
+    if (batch.totalCount > 0) {
+      return `本批「${batch.archiveName}」正在 IPMS 解析中（${st} · 已落库 ${batch.totalCount} 条：已上传 ${batch.uploadedCount} / 待审核 ${batch.approveCount} / 已归档 ${batch.archivedCount}）...`
+    }
     return `本批「${batch.archiveName}」正在 IPMS 解析队列中（${st}）...`
   }
   if (batch.totalCount > 0) {

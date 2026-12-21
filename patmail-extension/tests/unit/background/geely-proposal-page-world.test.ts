@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildGeelyEasyDuplicateSearchParams,
   createGeelyAutomationHandler,
+  runGeelyEasyCheckFlowStatesPageWorld,
   runGeelyEasyDuplicateProbePageWorld,
   runGeelyEasyInspectProposalPageWorld,
   runGeelyEasyOpenProposalTabPageWorld,
   runGeelyEasyPreflightPageWorld,
   runGeelyEasyProposalPageWorld,
+  runGeelyEasySubmitProposalFlowPageWorld,
   runGeelyExmailAutoScanPageWorld,
   runGeelyExmailListBatchPageWorld,
   runGeelyExmailPageWorld,
@@ -2521,5 +2523,237 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     expect(distinctRes.receipt?.error).toContain('A6857')
     expect(distinctRes.receipt?.error).toContain('A14900（预审专用）')
     expect(distinctRes.receipt?.error).not.toContain('未在 EASY 查询到申请人')
+  })
+
+  it('submits proposal flow via ApplySubmit with selectable reviewer/urgency/remark, handles idempotency, and gates WAL', async () => {
+    const applyId = '11111111-2222-4333-8444-555555555555'
+    let submittedParams: Record<string, string> | null = null
+    let currentNode = 'FIRST'
+    let currentStatus = 0
+    let nextNodeCode = ''
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetFlowInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: {
+            flow_id: 'flow-ap-1',
+            flow_type: 'AP',
+            flow_sub_type: 'P',
+            is_enabled: true,
+            status: currentStatus,
+            node_code: currentNode,
+            node_name_zh_cn: currentNode === 'FIRST' ? '启动流程' : currentNode === '' ? '程序审核' : '审核',
+          },
+        })
+      }
+      if (params.Call === 'GetFlowSubmit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: [
+            { node_id: 'n-first', node_code: 'FIRST', node_name_zh_cn: '启动流程', seq: 1, next: 2 },
+            { node_id: 'n-next', node_code: nextNodeCode, node_name_zh_cn: nextNodeCode === 'END' ? '结束' : '程序审核', seq: 2, allow_edit: true, is_parallel: 0, list_id: 'l-next' },
+          ],
+        })
+      }
+      if (params.Call === 'GetUrgencyList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          UrgencyList: [{ urgency_id: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', urgency_name: '一般', seq: 1 }],
+        })
+      }
+      if (params.Call === 'GetFlowLastStatus') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, last_status: { status: String(currentStatus) } })
+      }
+      if (params.Call === 'ApplySubmit') {
+        submittedParams = params
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    // 1. Missing reviewer when next node is not END fails pre-submit (pendingVerification: false)
+    const missingRev = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: '',
+      reviewerName: '',
+      urgencyId: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD',
+      remark: '加急提审',
+    })
+    expect(missingRev.ok).toBe(false)
+    expect(missingRev.pendingVerification).toBe(false)
+    expect(submittedParams).toBeNull()
+
+    // 2. Submitting with reviewer sends exact HAR-aligned ApplySubmit payload
+    const okRes = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: 'rev-1',
+      reviewerName: '张志梅',
+      urgencyId: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD',
+      remark: '',
+    })
+    expect(okRes).toMatchObject({ ok: true, submitted: true, nodeLabel: '已提审至「张志梅」' })
+    expect(submittedParams).toMatchObject({
+      Call: 'ApplySubmit',
+      case_type_code: 'P',
+      f_audit_type_id: 'submit',
+      f_obj_id: applyId,
+      f_cur_status: '0',
+      f_status: '1000',
+      f_allow_edit: '1',
+      f_next_node_code: '',
+      f_next_user_id: 'rev-1',
+      f_next_user_name: '张志梅',
+      f_urgency_id: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD',
+      f_remark: '同意',
+      f_flow_type: 'AP',
+      f_flow_sub_type: 'P',
+    })
+
+    // 3. Idempotent when already in review (status: 1000, node_code: '') or past FIRST
+    currentNode = ''
+    currentStatus = 1000
+    const alreadyReviewing = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: 'rev-1',
+      reviewerName: '张志梅',
+      urgencyId: '',
+      remark: '',
+    })
+    expect(alreadyReviewing).toMatchObject({ ok: true, submitted: true, nodeLabel: '已提审(程序审核)' })
+
+    currentNode = 'END'
+    currentStatus = 5000
+    const alreadyDone = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: 'rev-1',
+      reviewerName: '张志梅',
+      urgencyId: '',
+      remark: '',
+    })
+    expect(alreadyDone).toMatchObject({ ok: true, submitted: true, nodeLabel: '已办结(END)' })
+
+    // 4. Handler enforces write switch and WAL idempotency
+    let writeOpen = false
+    const executeScript = vi.fn(async () => [{ result: { ok: true, applyId, submitted: true, nodeLabel: '已提审至「张志梅」' } }])
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 88,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => writeOpen,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript,
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const blocked = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'submitProposalFlow', caseNumber: 'JL267493', applyId, options: { reviewerId: 'rev-1', reviewerName: '张志梅', urgencyId: '', remark: '' } },
+      sender
+    )
+    expect(blocked).toMatchObject({ ok: false, pendingVerification: false })
+    expect(executeScript).not.toHaveBeenCalled()
+
+    writeOpen = true
+    const firstRun = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'submitProposalFlow', caseNumber: 'JL267493', applyId, options: { reviewerId: 'rev-1', reviewerName: '张志梅', urgencyId: '', remark: '' } },
+      sender
+    )
+    expect(firstRun).toMatchObject({ ok: true, submitted: true })
+    const dupRun = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'submitProposalFlow', caseNumber: 'JL267493', applyId, options: { reviewerId: 'rev-1', reviewerName: '张志梅', urgencyId: '', remark: '' } },
+      sender
+    )
+    expect(dupRun).toMatchObject({ ok: false, error: expect.stringContaining('已完成') })
+    expect(executeScript).toHaveBeenCalledTimes(1)
+  })
+
+  it('distinguishes submitted vs unsubmitted created proposals in syncWalStates via GetFlowInfo', async () => {
+    const applyDraft = '22222222-2222-4222-8222-222222222222'
+    const applyReview = '44444444-4444-4444-8444-444444444444'
+    const applySent = '33333333-3333-4333-8333-333333333333'
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetFlowInfo' && params.obj_id === applyDraft) {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, Result: { is_enabled: true, status: 0, node_code: 'FIRST', node_name_zh_cn: '启动流程' } })
+      }
+      if (params.Call === 'GetFlowInfo' && params.obj_id === applyReview) {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, Result: { is_enabled: true, status: 1000, node_code: '', node_name_zh_cn: '程序审核' } })
+      }
+      if (params.Call === 'GetFlowInfo' && params.obj_id === applySent) {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, Result: { is_enabled: true, status: 5000, node_code: 'END', node_name_zh_cn: '结束' } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    const flowStates = await runGeelyEasyCheckFlowStatesPageWorld([applyDraft, applyReview, applySent])
+    expect(flowStates[applyDraft]).toEqual({ submitted: false, nodeLabel: '待提审' })
+    expect(flowStates[applyReview]).toEqual({ submitted: true, nodeLabel: '已提审(程序审核)' })
+    expect(flowStates[applySent]).toEqual({ submitted: true, nodeLabel: '已办结(END)' })
+
+    const journal = createMemoryJournal()
+    for (const [cn, aid] of [['JL267501', applyDraft], ['JL267502', applySent]] as const) {
+      await journal({
+        slot: 'workflow-write',
+        scope: JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'op1', cn]),
+        op: 'put',
+        expectedRevision: 0,
+        payload: {
+          step: 'create-proposal',
+          at: Date.now(),
+          state: 'completed',
+          progress: { phase: 'completed', writeStarted: true, applyId: aid, caseVolume: `PA-${cn}` },
+        },
+      })
+    }
+
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 88,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({}),
+      executeScript: vi.fn(async () => [{ result: flowStates }]),
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const synced = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'syncWalStates', caseNumbers: ['JL267501', 'JL267502'] },
+      sender
+    ) as { ok: boolean; receipts: Record<string, { flowSubmitted?: boolean; flowSubmitLabel?: string }> }
+    expect(synced.ok).toBe(true)
+    expect(synced.receipts['JL267501']).toMatchObject({ flowSubmitted: false, flowSubmitLabel: '待提审' })
+    expect(synced.receipts['JL267502']).toMatchObject({ flowSubmitted: true, flowSubmitLabel: '已办结(END)' })
+
+    const backfilled = await journal({
+      slot: 'workflow-write',
+      scope: JSON.stringify(['geely-proposal-submit', 'http://183.36.43.66:88', 'op1', applySent.toLowerCase()]),
+      op: 'get',
+    })
+    expect((backfilled.payload as { state?: string })?.state).toBe('completed')
   })
 })

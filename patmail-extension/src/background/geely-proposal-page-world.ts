@@ -15,6 +15,8 @@ import {
   type GeelyListWalHistoryReply,
   type GeelyOpenEasyProposalReply,
   type GeelyProposalExecutionReceipt,
+  type GeelyProposalFlowSubmitOptions,
+  type GeelyProposalFlowSubmitReply,
   type GeelyProposalServerState,
   type GeelyProposalSubmitPayload,
   type GeelyProposalWalProgress,
@@ -34,6 +36,18 @@ const EXMAIL_ORIGIN = 'https://exmail.qq.com'
 class GeelyProposalWal extends WorkflowWal<{ receipt: GeelyProposalExecutionReceipt }, GeelyProposalWalProgress> {
   protected completed({ receipt }: { receipt: GeelyProposalExecutionReceipt }): boolean {
     return receipt.status === 'created'
+  }
+}
+
+class GeelySubmitFlowWal extends WorkflowWal<
+  { reply: GeelyProposalFlowSubmitReply },
+  { phase: 'init' | 'submitting' | 'completed'; writeStarted: boolean; applyId: string; caseNumber: string }
+> {
+  protected completed({ reply }: { reply: GeelyProposalFlowSubmitReply }): boolean {
+    return reply.ok === true && reply.submitted === true
+  }
+  protected notSent({ reply }: { reply: GeelyProposalFlowSubmitReply }): boolean {
+    return reply.ok === false && reply.pendingVerification !== true
   }
 }
 
@@ -1487,6 +1501,314 @@ export async function runGeelyEasyInspectProposalPageWorld(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'EASY 状态核验失败' }
   }
+}
+
+/**
+ * Injected into EASY tab MAIN world: submits a created patent proposal (`flow_type='AP'`, `case_type_code='P'`)
+ * via `PatentAction.ashx?Call=ApplySubmit` using user-selected reviewer/urgency/remark.
+ * Single-attempt write with `GetFlowInfo` readback verification on ambiguous failure. Must stay self-contained.
+ */
+export async function runGeelyEasySubmitProposalFlowPageWorld(
+  applyId: string,
+  options: GeelyProposalFlowSubmitOptions
+): Promise<GeelyProposalFlowSubmitReply> {
+  const TIMEOUT_MS = 25_000
+  const steps: GeelyExecutionStep[] = []
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const postForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) throw new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+      const text = await resp.text()
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw new Error('EASY 登录态已失效，请重新登录后重试。')
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) throw new Error('EASY 登录态已失效，请重新登录后重试。')
+      return json
+    } catch (err) {
+      if (timedOut) throw new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`)
+      throw err instanceof Error ? err : new Error(String(err))
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  try {
+    const flowRes = await postForm('Common.ashx', {
+      Call: 'GetFlowInfo',
+      obj_id: applyId,
+      flow_type: 'AP',
+      flow_sub_type: 'P',
+      log_pagename: 'IhgFlow.aspx',
+    })
+    const f = asRec(flowRes.Result)
+    if (f.is_enabled === false || f.is_enabled === 'false' || f.is_enabled === 0) {
+      steps.push({ name: '提案提审', ok: true, detail: '无审核流程（免审）' })
+      return { ok: true, applyId, submitted: true, nodeLabel: '无审核流程（免审）', steps }
+    }
+    const curStatusNum = Number(f.status)
+    const curCode = asText(f.node_code).trim().toUpperCase()
+    const curNodeName = asText(f.node_name_zh_cn).trim()
+    if (curStatusNum === 5000 || curCode === 'END' || (Number.isFinite(curStatusNum) && curStatusNum > 0) || (curCode !== '' && curCode !== 'FIRST')) {
+      const nodeLabel = curCode === 'END' || curStatusNum === 5000
+        ? '已办结(END)'
+        : `已提审(${curNodeName || curCode || '审核中'})`
+      steps.push({ name: '提案提审', ok: true, detail: nodeLabel })
+      return { ok: true, applyId, submitted: true, nodeLabel, steps }
+    }
+
+    const flowType = asText(f.flow_type).trim() || 'AP'
+    const flowSubType = asText(f.flow_sub_type).trim() || 'P'
+    const [submitNodesRes, urgencyRes, lastRes] = await Promise.all([
+      postForm('Common.ashx', {
+        Call: 'GetFlowSubmit',
+        obj_id: applyId,
+        flow_id: asText(f.flow_id),
+        flow_type: flowType,
+        flow_sub_type: flowSubType,
+        dept_id: asText(f.dept_id),
+        dept_full_name: asText(f.dept_full_name),
+        status: asText(f.status),
+        cur_node_id: asText(f.cur_node_id),
+        cur_user_id: asText(f.cur_user_id),
+        node_code: asText(f.node_code),
+        cn_name: asText(f.cn_name),
+        is_skip: asText(f.is_skip),
+        is_enabled: asText(f.is_enabled),
+        urgency_id: asText(f.urgency_id),
+        update_time: asText(f.update_time),
+        update_time_dd: asText(f.update_time_dd),
+        update_time_mm: asText(f.update_time_mm),
+        update_time_ss: asText(f.update_time_ss),
+        log_pagename: 'IhgFlow.aspx',
+      }),
+      postForm('Common.ashx', { Call: 'GetUrgencyList', log_pagename: 'IhgFlow.aspx' }),
+      postForm('Common.ashx', {
+        Call: 'GetFlowLastStatus',
+        obj_id: applyId,
+        flow_type: flowType,
+        log_pagename: 'IhgFlow.aspx',
+      }),
+    ])
+
+    const nodes = asArr(submitNodesRes.Result)
+    const current = nodes.find(n => asText(n.node_code).trim().toUpperCase() === 'FIRST')
+    const next = current ? nodes.find(n => asText(n.seq).trim() === asText(current.next).trim()) : undefined
+    const nextNodeCode = asText(next?.node_code).trim().toUpperCase()
+    const isDirectEnd = nextNodeCode === 'END'
+    const reviewerId = (options.reviewerId || '').trim()
+    const reviewerName = (options.reviewerName || '').trim()
+
+    if (!current || !next) {
+      const error = '未解析到提案审批流程下一节点，请到 EASY 提案页确认流程配置。'
+      steps.push({ name: '提案提审', ok: false, detail: error })
+      return { ok: false, applyId, error, pendingVerification: false, steps }
+    }
+    if (!isDirectEnd && (!reviewerId || !reviewerName)) {
+      const error = `下一节点「${asText(next.node_name_zh_cn).trim() || nextNodeCode}」非免审(END)，请先选择提审审核人。`
+      steps.push({ name: '提案提审', ok: false, detail: error })
+      return { ok: false, applyId, error, pendingVerification: false, steps }
+    }
+
+    const lastStatus = asRec(lastRes.last_status)
+    if (asText(lastStatus.status).trim() && asText(f.status).trim() && asText(lastStatus.status).trim() !== asText(f.status).trim()) {
+      const error = '提案流程状态已变化，请刷新后再提审。'
+      steps.push({ name: '提案提审', ok: false, detail: error })
+      return { ok: false, applyId, error, pendingVerification: false, steps }
+    }
+
+    const urgencies = asArr(urgencyRes.UrgencyList).sort((a, b) => (Number(a.seq) || 99) - (Number(b.seq) || 99))
+    const wantedUrgency = (options.urgencyId || '').trim()
+    const urgencyId = wantedUrgency || asText(urgencies[0]?.urgency_id).trim()
+
+    const nodeLabel = isDirectEnd
+      ? '免审提审(END)'
+      : `已提审至「${reviewerName}」`
+
+    const verifyFlowAdvanced = async (): Promise<boolean> => {
+      try {
+        const check = await postForm('Common.ashx', {
+          Call: 'GetFlowInfo',
+          obj_id: applyId,
+          flow_type: flowType,
+          flow_sub_type: flowSubType,
+          log_pagename: 'IhgFlow.aspx',
+        })
+        const resNode = asRec(check.Result)
+        const statusNum = Number(resNode.status)
+        const code = asText(resNode.node_code).trim().toUpperCase()
+        if (isDirectEnd) return code === 'END' || statusNum === 5000
+        return (Number.isFinite(statusNum) && statusNum > 0) || (code !== '' && code !== 'FIRST')
+      } catch {
+        return false
+      }
+    }
+
+    let submitOk = false
+    let submitErr = ''
+    try {
+      const submitRes = await postForm('PatentAction.ashx', {
+        handler: 'PatentAction.ashx',
+        Call: 'ApplySubmit',
+        case_type_code: 'P',
+        f_audit_type_id: 'submit',
+        f_next_user_id: isDirectEnd ? '' : reviewerId,
+        f_next_user_name: isDirectEnd ? '' : reviewerName,
+        f_remark: (options.remark || '').trim() || '同意',
+        f_ep_proc: '',
+        f_obj_id: applyId,
+        f_cur_status: asText(f.status) !== '' ? asText(f.status) : '0',
+        f_status: isDirectEnd ? '5000' : (asText(next.status).trim() || '1000'),
+        f_allow_edit: next.allow_edit === false || next.allow_edit === 0 || next.allow_edit === '0' ? '0' : '1',
+        f_flow_id: asText(f.flow_id),
+        f_flow_type: flowType,
+        f_flow_sub_type: flowSubType,
+        f_cur_node_id: asText(current.node_id),
+        f_cur_node_code: 'FIRST',
+        f_next_node_id: asText(next.node_id),
+        f_next_node_code: isDirectEnd ? 'END' : nextNodeCode,
+        f_list_id: asText(next.list_id),
+        f_cur_node: asText(current.node_name_zh_cn),
+        pic_user: '',
+        int_due_date: '',
+        cus_due_date: '',
+        leg_due_date: '',
+        f_score: '',
+        f_is_parallel: asText(next.is_parallel).trim() || '0',
+        f_urgency_id: urgencyId,
+        finishdate: 'false',
+        f_cur_proc_status_fd: '',
+        f_cur_remark_fd: '',
+        f_cur_proc_note_fd: '',
+        log_pagename: 'IhgFlow.aspx',
+      })
+      const subCi = asRec(submitRes.ClientInfo)
+      if (subCi.Status === true && subCi.Result === true) {
+        submitOk = true
+      } else {
+        submitErr = asText(subCi.Message).trim() || 'ApplySubmit 未返回明确成功回执'
+      }
+    } catch (err) {
+      submitErr = err instanceof Error ? err.message : 'ApplySubmit 异常'
+    }
+
+    if (!submitOk && (await verifyFlowAdvanced())) {
+      steps.push({ name: '提案提审', ok: true, detail: `回查确认${nodeLabel}` })
+      return { ok: true, applyId, submitted: true, nodeLabel, steps }
+    }
+    if (submitOk) {
+      steps.push({ name: '提案提审', ok: true, detail: nodeLabel })
+      return { ok: true, applyId, submitted: true, nodeLabel, steps }
+    }
+    steps.push({ name: '提案提审', ok: false, detail: submitErr })
+    return { ok: false, applyId, submitted: false, error: submitErr, pendingVerification: true, steps }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '提案提审失败。'
+    steps.push({ name: '提案提审', ok: false, detail: msg })
+    return { ok: false, applyId, submitted: false, error: msg, pendingVerification: false, steps }
+  }
+}
+
+/**
+ * Injected into EASY tab MAIN world: read-only batch check of proposal flow state (`GetFlowInfo`,
+ * `flow_type='AP'`, `flow_sub_type='P'`) to distinguish 已提审 vs 已建案未提审.
+ * Must stay completely self-contained.
+ */
+export async function runGeelyEasyCheckFlowStatesPageWorld(
+  applyIds: string[]
+): Promise<Record<string, { submitted: boolean; nodeLabel: string }>> {
+  const TIMEOUT_MS = 15_000
+  const CONCURRENCY = 6
+  const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const uniqueIds = Array.from(new Set(applyIds.map(id => id.trim()).filter(id => GUID_RE_LOCAL.test(id))))
+  const out: Record<string, { submitted: boolean; nodeLabel: string }> = {}
+  let idx = 0
+  const checkOne = async (applyId: string): Promise<void> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const resp = await fetch('/AjaxServers/Common.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({
+          Call: 'GetFlowInfo',
+          obj_id: applyId,
+          flow_type: 'AP',
+          flow_sub_type: 'P',
+          log_pagename: 'IhgFlow.aspx',
+        }).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) return
+      const json = asRec(JSON.parse(await resp.text()))
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false || ci.Status === false) return
+      const f = asRec(json.Result)
+      if (f.is_enabled === false || f.is_enabled === 'false' || f.is_enabled === 0) {
+        out[applyId] = { submitted: true, nodeLabel: '无审核流程（免审）' }
+        return
+      }
+      const curStatusNum = Number(f.status)
+      const curCode = asText(f.node_code).trim().toUpperCase()
+      const curNodeName = asText(f.node_name_zh_cn).trim()
+      if (curStatusNum === 5000 || curCode === 'END' || (Number.isFinite(curStatusNum) && curStatusNum > 0) || (curCode !== '' && curCode !== 'FIRST')) {
+        out[applyId] = {
+          submitted: true,
+          nodeLabel: curCode === 'END' || curStatusNum === 5000
+            ? '已办结(END)'
+            : `已提审(${curNodeName || curCode || '审核中'})`,
+        }
+        return
+      }
+      out[applyId] = { submitted: false, nodeLabel: '待提审' }
+    } catch {
+      // fail safe: omit entry on network/timeout/parse errors
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const workers = new Array(Math.min(CONCURRENCY, uniqueIds.length)).fill(0).map(async () => {
+    while (idx < uniqueIds.length) {
+      const id = uniqueIds[idx++]
+      await checkOne(id)
+    }
+  })
+  await Promise.all(workers)
+  return out
 }
 
 /**
@@ -2947,6 +3269,7 @@ export async function runGeelyExmailAuthProbePageWorld(): Promise<{ authenticate
 
 export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
   const wal = new GeelyProposalWal(host.journal)
+  const submitFlowWal = new GeelySubmitFlowWal(host.journal)
   const business = createGeelyBusinessActions({
     journal: host.journal,
     getConnectionContext: () => getFreshConnectionContext(),
@@ -3941,6 +4264,102 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           }
         })
       )
+      const createdWithApplyId: Array<{
+        caseNumber: string
+        applyId: string
+        wasCompletedInWal: boolean
+        hadSubmitWal: boolean
+        submitWalRevision: number
+      }> = []
+      await Promise.all(
+        Object.entries(receipts).map(async ([cn, receipt]) => {
+          if (receipt.status !== 'created' || !receipt.applyId) return
+          const applyId = receipt.applyId.trim()
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(applyId)) return
+          let wasCompletedInWal = false
+          let hadSubmitWal = false
+          let submitWalRevision = 0
+          try {
+            const subScope = JSON.stringify(['geely-proposal-submit', expectedOrigin, expectedOperator, applyId.toLowerCase()])
+            const subHead = await host.journal({ slot: 'workflow-write', scope: subScope, op: 'get' })
+            const subRec = isRecord(subHead.payload) ? subHead.payload : null
+            submitWalRevision = subHead.revision ?? 0
+            if (subRec) {
+              hadSubmitWal = true
+              if (subRec.state === 'completed') {
+                wasCompletedInWal = true
+              }
+            }
+          } catch {
+            // ignore individual submit-WAL read error
+          }
+          createdWithApplyId.push({ caseNumber: cn, applyId, wasCompletedInWal, hadSubmitWal, submitWalRevision })
+        })
+      )
+      const flowMap: Record<string, { submitted: boolean; nodeLabel: string }> = {}
+      if (createdWithApplyId.length > 0 && ctx.easyTabId != null && host.allowsEasyOrigin(expectedOrigin)) {
+        try {
+          const checkRes = await host.executeScript({
+            target: { tabId: ctx.easyTabId, frameIds: [0] },
+            world: 'MAIN',
+            func: runGeelyEasyCheckFlowStatesPageWorld,
+            args: [createdWithApplyId.map(x => x.applyId)],
+          })
+          if (isRecord(checkRes[0]?.result)) {
+            Object.assign(flowMap, checkRes[0].result as Record<string, { submitted: boolean; nodeLabel: string }>)
+          }
+        } catch {
+          // fail safe: fall back to local submit WAL state below
+        }
+      }
+      for (const entry of createdWithApplyId) {
+        const receipt = receipts[entry.caseNumber]
+        if (!receipt) continue
+        const hit = flowMap[entry.applyId]
+        if (hit) {
+          receipt.flowSubmitted = hit.submitted
+          receipt.flowSubmitLabel = hit.nodeLabel
+          const subScope = JSON.stringify(['geely-proposal-submit', expectedOrigin, expectedOperator, entry.applyId.toLowerCase()])
+          if (hit.submitted && !entry.wasCompletedInWal) {
+            try {
+              await host.journal({
+                slot: 'workflow-write',
+                scope: subScope,
+                op: 'put',
+                expectedRevision: entry.submitWalRevision,
+                payload: {
+                  step: 'submit-flow',
+                  at: Date.now(),
+                  state: 'completed',
+                  progress: { phase: 'completed', writeStarted: true, applyId: entry.applyId, caseNumber: entry.caseNumber },
+                },
+              })
+            } catch {
+              // ignore backfill error
+            }
+          } else if (!hit.submitted && entry.hadSubmitWal) {
+            try {
+              await host.journal({
+                slot: 'workflow-write',
+                scope: subScope,
+                op: 'put',
+                expectedRevision: entry.submitWalRevision,
+                payload: {
+                  step: 'submit-flow',
+                  at: Date.now(),
+                  state: 'not-sent',
+                  progress: { phase: 'init', writeStarted: false, applyId: entry.applyId, caseNumber: entry.caseNumber },
+                },
+              })
+            } catch {
+              // ignore reset error
+            }
+          }
+        } else if (entry.wasCompletedInWal) {
+          receipt.flowSubmitted = true
+          receipt.flowSubmitLabel = receipt.flowSubmitLabel || '已提审'
+        }
+      }
       return { ok: true, easyOrigin: expectedOrigin, receipts } satisfies GeelySyncWalStatesReply
     }
 
@@ -4078,6 +4497,92 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         ? message.caseNumbers.filter((x): x is string => typeof x === 'string')
         : []
       return business.syncFilingWalStates(list)
+    }
+
+    if (message.action === 'submitProposalFlow') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截吉利提案提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const ctx = await getFreshConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      const caseNumber = typeof message.caseNumber === 'string' ? message.caseNumber.trim() : ''
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(applyId)) {
+        return { ok: false, error: 'apply_id 无效，无法提审。', pendingVerification: false } satisfies GeelyProposalFlowSubmitReply
+      }
+      const rawOpts = isRecord(message.options) ? message.options : {}
+      const options: GeelyProposalFlowSubmitOptions = {
+        reviewerId: typeof rawOpts.reviewerId === 'string' ? rawOpts.reviewerId.trim() : '',
+        reviewerName: typeof rawOpts.reviewerName === 'string' ? rawOpts.reviewerName.trim() : '',
+        urgencyId: typeof rawOpts.urgencyId === 'string' ? rawOpts.urgencyId.trim() : '',
+        remark: typeof rawOpts.remark === 'string' ? rawOpts.remark.trim() : '',
+      }
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const scope = JSON.stringify(['geely-proposal-submit', expectedOrigin, expectedOperator, applyId.toLowerCase()])
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+      try {
+        const { reply } = await submitFlowWal.run(
+          scope,
+          true,
+          'submit-flow',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({ phase: 'submitting', writeStarted: true, applyId, caseNumber })
+            const results = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runGeelyEasySubmitProposalFlowPageWorld,
+              args: [applyId, options],
+            })
+            const raw = results[0]?.result as GeelyProposalFlowSubmitReply | undefined
+            if (raw) {
+              if (raw.ok && raw.submitted) {
+                await checkpoint({ phase: 'completed', writeStarted: true, applyId, caseNumber })
+              }
+              return { reply: raw }
+            }
+            return {
+              reply: {
+                ok: false,
+                applyId,
+                submitted: false,
+                pendingVerification: true,
+                error: 'EASY 页面未返回提审结果，请到 EASY 核对流程状态。',
+              },
+            }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, applyId, caseNumber },
+            canResume: (v): v is { phase: 'init' | 'submitting' | 'completed'; writeStarted: boolean; applyId: string; caseNumber: string } =>
+              isRecord(v) && v.writeStarted === false,
+          }
+        )
+        return reply
+      } catch (err) {
+        return {
+          ok: false,
+          applyId,
+          submitted: false,
+          pendingVerification: true,
+          error: err instanceof Error ? err.message : '提审异常。',
+        } satisfies GeelyProposalFlowSubmitReply
+      }
     }
 
     return { ok: false, error: '不支持的吉利自动化操作。' }

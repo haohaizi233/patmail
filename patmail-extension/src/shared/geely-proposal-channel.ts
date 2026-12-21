@@ -93,6 +93,25 @@ export interface GeelyProposalExecutionReceipt {
   missingSteps?: string[]
   canResume?: boolean
   serverState?: GeelyProposalServerState
+  flowSubmitted?: boolean
+  flowSubmitLabel?: string
+}
+
+export interface GeelyProposalFlowSubmitOptions {
+  reviewerId: string
+  reviewerName: string
+  urgencyId: string
+  remark: string
+}
+
+export interface GeelyProposalFlowSubmitReply {
+  ok: boolean
+  applyId?: string
+  submitted?: boolean
+  nodeLabel?: string
+  pendingVerification?: boolean
+  steps?: GeelyExecutionStep[]
+  error?: string
 }
 
 export interface GeelyProposalWalProgress {
@@ -326,6 +345,13 @@ export type GeelyAutomationRequest =
       channel: typeof GEELY_AUTOMATION_CHANNEL
       action: 'syncGeelyFilingWalStates'
       caseNumbers: string[]
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'submitProposalFlow'
+      caseNumber: string
+      applyId: string
+      options: GeelyProposalFlowSubmitOptions
     }
 
 export type GeelyListExmailTabsReply =

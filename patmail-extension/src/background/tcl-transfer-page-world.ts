@@ -713,8 +713,8 @@ export async function runTclIpmsVerifyArchivePageWorld(
     if (!statusOk) return { ok: false, error: lastErr }
 
     if (waitForIdle && (status === 'RUNNING' || status === 'INIT')) {
-      for (let poll = 0; poll < 5; poll += 1) {
-        await waitMs(1500)
+      for (let poll = 0; poll < 2; poll += 1) {
+        await waitMs(1200)
         const next = await readStatusOnce()
         if (!next.ok) continue
         status = next.status

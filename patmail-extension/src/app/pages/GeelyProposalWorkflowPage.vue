@@ -36,6 +36,7 @@ import {
   openGeelyEasyProposal,
   readGeelyExmailBodies,
   resumeGeelyProposal,
+  submitGeelyProposalFlow,
   syncGeelyFilingWalStates,
   syncGeelyWalStates,
   verifyGeelyProposal,
@@ -1686,7 +1687,99 @@ const receipts = ref<Record<string, GeelyProposalExecutionReceipt>>({})
 const runningCreate = ref(false)
 const createDoneCount = ref(0)
 const createTotalCount = ref(0)
-const activeTab = ref<'all' | 'ready' | 'exists' | 'warn'>('all')
+const runningSubmitFlow = ref(false)
+const submitFlowDone = ref(0)
+const submitFlowTotal = ref(0)
+const submittingItemId = ref<string | null>(null)
+let submitFlowStopRequested = false
+const SUBMIT_FLOW_STORAGE_KEY = 'patmail.geelyProposal.submitConfig.v1'
+const GEELY_URGENCY_OPTIONS = [
+  { value: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', label: '一般' },
+  { value: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD', label: '加急' },
+  { value: '714244BB-2694-4D69-851B-9F819E4B7369', label: '特急' },
+]
+const submitFlowConfig = ref({
+  autoSubmitAfterCreate: false,
+  reviewerId: '',
+  reviewerName: '',
+  urgencyId: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F',
+  remark: '',
+})
+const reviewerDictItems = ref<Array<{ id: string; name: string }>>([])
+const reviewerSelectOptions = computed(() => {
+  const opts = [
+    { value: '', label: '（免审自动 END / 不指定审核人）' },
+    ...reviewerDictItems.value.map(r => ({ value: r.id, label: r.name })),
+  ]
+  if (submitFlowConfig.value.reviewerId && !opts.some(o => o.value === submitFlowConfig.value.reviewerId)) {
+    opts.push({ value: submitFlowConfig.value.reviewerId, label: submitFlowConfig.value.reviewerName || submitFlowConfig.value.reviewerId })
+  }
+  return opts
+})
+let hasSavedSubmitReviewer = false
+const selectedSubmitReviewerId = computed({
+  get: () => submitFlowConfig.value.reviewerId,
+  set: (val: string) => {
+    hasSavedSubmitReviewer = true
+    submitFlowConfig.value.reviewerId = val
+    const hit = reviewerDictItems.value.find(r => r.id === val)
+    submitFlowConfig.value.reviewerName = hit ? hit.name : ''
+  },
+})
+const submittableItems = computed(() =>
+  items.value.filter(item => {
+    const r = receipts.value[item.id]
+    return r?.status === 'created' && Boolean(r.applyId) && !r.flowSubmitted && r.originState !== 'removed'
+  })
+)
+
+function applyDefaultSubmitReviewer(): void {
+  if (hasSavedSubmitReviewer || submitFlowConfig.value.reviewerId || !currentAccount.value) return
+  const operatorId = currentAccount.value.operatorId.trim()
+  const displayName = (connection.value.displayName || '').trim()
+  const hit =
+    reviewerDictItems.value.find(r => r.id.toLowerCase() === operatorId.toLowerCase()) ??
+    (displayName ? reviewerDictItems.value.find(r => r.name.trim() === displayName) : undefined)
+  if (hit) {
+    submitFlowConfig.value.reviewerId = hit.id
+    submitFlowConfig.value.reviewerName = hit.name
+    return
+  }
+  if (operatorId) {
+    submitFlowConfig.value.reviewerId = operatorId
+    submitFlowConfig.value.reviewerName = displayName || operatorId
+  }
+}
+
+async function loadSubmitReviewers(): Promise<void> {
+  if (!isConnected.value || reviewerDictItems.value.length > 0) {
+    applyDefaultSubmitReviewer()
+    return
+  }
+  try {
+    const res = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'reviewer', force: false } }).catch(() => null)
+    if (res && res.type === MessageType.DictionaryResult && res.payload.ok && res.payload.data.kind === 'reviewer') {
+      reviewerDictItems.value = res.payload.data.reviewers.map(r => ({ id: r.id, name: r.name }))
+      if (submitFlowConfig.value.reviewerId && !submitFlowConfig.value.reviewerName) {
+        const hit = reviewerDictItems.value.find(r => r.id === submitFlowConfig.value.reviewerId)
+        if (hit) submitFlowConfig.value.reviewerName = hit.name
+      }
+      applyDefaultSubmitReviewer()
+    }
+  } catch {
+    // non-fatal reviewer dict load
+  }
+}
+
+watch(submitFlowConfig, val => {
+  try {
+    localStorage.setItem(SUBMIT_FLOW_STORAGE_KEY, JSON.stringify(val))
+  } catch {
+    // ignore storage errors
+  }
+}, { deep: true })
+
+const activeTab = ref<'all' | 'ready' | 'pending_submit' | 'exists' | 'warn'>('all')
 const tableKeyword = ref('')
 let createStopRequested = false
 
@@ -2057,15 +2150,29 @@ async function syncWalReceipts(): Promise<void> {
       const passive = walReceipt.originState === 'unverified' || (!walReceipt.originState && walReceipt.status === 'created')
       const keepVerified = passive && existing?.applyId === walReceipt.applyId &&
         existing?.originState && existing.originState !== 'unverified' && existing.originState !== 'removed'
-      if (!keepVerified && (!existing || existing.status !== walReceipt.status ||
+      const flowChanged = walReceipt.flowSubmitted !== undefined &&
+        (existing?.flowSubmitted !== walReceipt.flowSubmitted || existing?.flowSubmitLabel !== walReceipt.flowSubmitLabel)
+      if (keepVerified) {
+        if (flowChanged && existing) {
+          nextReceipts[item.id] = {
+            ...existing,
+            flowSubmitted: walReceipt.flowSubmitted,
+            flowSubmitLabel: walReceipt.flowSubmitLabel,
+          }
+          changed = true
+        }
+      } else if (!existing || existing.status !== walReceipt.status ||
         existing.originState !== walReceipt.originState || existing.applyId !== walReceipt.applyId ||
-        (walReceipt.caseVolume && !existing.caseVolume) || (walReceipt.easyOrigin && !existing.easyOrigin))) {
+        (walReceipt.caseVolume && !existing.caseVolume) || (walReceipt.easyOrigin && !existing.easyOrigin) ||
+        flowChanged) {
         nextReceipts[item.id] = walReceipt.originState === 'removed' ? walReceipt : {
           ...walReceipt,
           steps: existing?.steps?.length ? existing.steps : walReceipt.steps,
           caseVolume: walReceipt.caseVolume || existing?.caseVolume,
           applyCaseId: walReceipt.applyCaseId || existing?.applyCaseId,
           easyOrigin: walReceipt.easyOrigin || existing?.easyOrigin,
+          flowSubmitted: walReceipt.flowSubmitted ?? existing?.flowSubmitted,
+          flowSubmitLabel: walReceipt.flowSubmitLabel || existing?.flowSubmitLabel,
         }
         changed = true
       }
@@ -2198,6 +2305,10 @@ async function restoreDeskSnapshot(): Promise<boolean> {
 }
 
 watch(currentAccount, next => {
+  if (next) {
+    applyDefaultSubmitReviewer()
+    void loadSubmitReviewers()
+  }
   if (
     next &&
     (items.value.length === 0 || loadedFromLegacyStorage) &&
@@ -2285,6 +2396,26 @@ watch(
 
 onMounted(() => {
   try {
+    const rawSubmit = localStorage.getItem(SUBMIT_FLOW_STORAGE_KEY)
+    if (rawSubmit) {
+      const parsed = JSON.parse(rawSubmit) as Record<string, unknown>
+      if (typeof parsed.autoSubmitAfterCreate === 'boolean') submitFlowConfig.value.autoSubmitAfterCreate = parsed.autoSubmitAfterCreate
+      if (typeof parsed.reviewerId === 'string' && parsed.reviewerId) {
+        hasSavedSubmitReviewer = true
+        submitFlowConfig.value.reviewerId = parsed.reviewerId
+      }
+      if (typeof parsed.reviewerName === 'string') submitFlowConfig.value.reviewerName = parsed.reviewerName
+      if (typeof parsed.urgencyId === 'string' && parsed.urgencyId) submitFlowConfig.value.urgencyId = parsed.urgencyId
+      if (typeof parsed.remark === 'string') submitFlowConfig.value.remark = parsed.remark
+    }
+  } catch {
+    // ignore storage parse error
+  }
+  if (isConnected.value) {
+    applyDefaultSubmitReviewer()
+    void loadSubmitReviewers()
+  }
+  try {
     const rawParams = localStorage.getItem(PARAMS_STORAGE_KEY)
     if (rawParams) {
       const parsed = JSON.parse(rawParams) as Record<string, unknown>
@@ -2362,6 +2493,22 @@ const topProgress = computed<TopProgress>(() => {
       label: businessProgress.value.stage || activeBusinessPreset.value.label,
       summary: `已完成 ${done}/${businessProgress.value.total}`,
       detail: businessProgress.value.detail,
+    }
+  }
+  if (runningSubmitFlow.value) {
+    const total = Math.max(1, submitFlowTotal.value)
+    const done = submitFlowDone.value
+    const percent = Math.min(99, Math.max(5, Math.round((done / total) * 100)))
+    return {
+      visible: true,
+      done,
+      total,
+      percent,
+      eta: '',
+      status: 'run',
+      label: '吉利提案批量提审',
+      summary: `已完成 ${done}/${submitFlowTotal.value} 件`,
+      detail: submitFlowConfig.value.reviewerName ? `审核人：${submitFlowConfig.value.reviewerName}` : '按原站流程自动流转（免审直达 END）...',
     }
   }
   if (runningCreate.value) {
@@ -2631,7 +2778,15 @@ async function runPreflightCheck(): Promise<void> {
           )
           if (disposed || token !== runToken || controller.signal.aborted) return
           if (verified.receipt && receipts.value[target.id] === existingReceipt) {
-            receipts.value = { ...receipts.value, [target.id]: verified.receipt }
+            const sameApply = existingReceipt?.applyId && existingReceipt.applyId === verified.receipt.applyId
+            receipts.value = {
+              ...receipts.value,
+              [target.id]: {
+                ...verified.receipt,
+                flowSubmitted: verified.receipt.flowSubmitted ?? (sameApply ? existingReceipt.flowSubmitted : undefined),
+                flowSubmitLabel: verified.receipt.flowSubmitLabel || (sameApply ? existingReceipt.flowSubmitLabel : undefined),
+              },
+            }
           }
           const reconciled = reconcileItemStatus({ item: target, walReceipt: receipts.value[target.id] })
           target.checkStatus = reconciled.checkStatus
@@ -2780,6 +2935,10 @@ const filteredItems = computed(() => {
   const kw = tableKeyword.value.trim().toLowerCase()
   return items.value.filter(item => {
     if (activeTab.value === 'ready' && (item.skip || item.checkStatus === 'exists')) return false
+    if (activeTab.value === 'pending_submit') {
+      const r = receipts.value[item.id]
+      if (!(r?.status === 'created' && Boolean(r.applyId) && !r.flowSubmitted && r.originState !== 'removed')) return false
+    }
     if (activeTab.value === 'exists' && item.checkStatus !== 'exists') return false
     if (activeTab.value === 'warn' && item.warnings.length === 0 && !item.skip) return false
     if (!kw) return true
@@ -2928,7 +3087,12 @@ function receiptLabel(receipt?: GeelyProposalExecutionReceipt): string {
     case 'conflict': return '同文号仍存在'
     case 'unavailable': return '原站核验失败'
   }
-  if (receipt.status === 'created') return receipt.caseVolume ? '建案成功 · ' + receipt.caseVolume : '建案成功'
+  if (receipt.status === 'created') {
+    if (receipt.flowSubmitted) {
+      return '已提审 · ' + (receipt.caseVolume || receipt.flowSubmitLabel || '完成')
+    }
+    return '已建案未提审' + (receipt.caseVolume ? ' · ' + receipt.caseVolume : '')
+  }
   if (receipt.status === 'already_submitted') return '已存在/已提交'
   if (receipt.status === 'pending_verification') return '待核验'
   return receipt.confirmedAbsent ? '原站已删除' : '上次建案失败'
@@ -3322,6 +3486,118 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
   }
 }
 
+async function submitSingleProposalFlow(
+  item: GeelyProposalItem,
+  opts: { silent?: boolean } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const prev = receipts.value[item.id]
+  if (!prev?.applyId) {
+    const error = '缺少 apply_id，无法提审。'
+    if (!opts.silent) errorMessage.value = error
+    return { ok: false, error }
+  }
+  if (!writeSwitchOpen.value) {
+    const error = '写开关已关闭，请先开启写开关后再提审。'
+    if (!opts.silent) errorMessage.value = error
+    return { ok: false, error }
+  }
+  submittingItemId.value = item.id
+  try {
+    const res = await submitGeelyProposalFlow({
+      caseNumber: item.caseNumber,
+      applyId: prev.applyId,
+      options: {
+        reviewerId: submitFlowConfig.value.reviewerId,
+        reviewerName: submitFlowConfig.value.reviewerName,
+        urgencyId: submitFlowConfig.value.urgencyId,
+        remark: submitFlowConfig.value.remark,
+      },
+    })
+    if (res.ok && res.submitted) {
+      receipts.value = {
+        ...receipts.value,
+        [item.id]: {
+          ...prev,
+          flowSubmitted: true,
+          flowSubmitLabel: res.nodeLabel || '已提审',
+          steps: [...(prev.steps ?? []), ...(res.steps ?? [])],
+        },
+      }
+      await persistDeskSnapshot()
+      if (!opts.silent) {
+        errorMessage.value = ''
+        statusMessage.value = `${item.caseNumber} 提审完成：${res.nodeLabel || '已提审'}`
+      }
+      return { ok: true }
+    }
+    const err = res.error || '提审未完成。'
+    if (!opts.silent) errorMessage.value = `${item.caseNumber} 提审失败：${err}`
+    return { ok: false, error: err }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (!opts.silent) errorMessage.value = `${item.caseNumber} 提审异常：${msg}`
+    return { ok: false, error: msg }
+  } finally {
+    submittingItemId.value = null
+  }
+}
+
+function stopBatchSubmitProposals(): void {
+  submitFlowStopRequested = true
+}
+
+async function runBatchSubmitProposals(): Promise<void> {
+  if (runningSubmitFlow.value || runningCreate.value || runningPreflight.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先在系统设置打开「写开关」后再执行提审。'
+    return
+  }
+  const targets = submittableItems.value
+  if (!targets.length) {
+    errorMessage.value = '当前没有可提审的已建案提案。'
+    return
+  }
+  const urgencyLabel = GEELY_URGENCY_OPTIONS.find(o => o.value === submitFlowConfig.value.urgencyId)?.label ?? '一般'
+  const confirmed = await confirmDialog({
+    title: `确认一键提审所有 ${targets.length} 件已建案吉利提案？`,
+    message: `审核人：${submitFlowConfig.value.reviewerName || '免审自动 END / 不指定'}\n紧急程度：${urgencyLabel}\n提审备注：${submitFlowConfig.value.remark || '（无）'}`,
+    confirmLabel: '一键提审所有',
+  })
+  if (!confirmed) return
+
+  runningSubmitFlow.value = true
+  submitFlowStopRequested = false
+  submitFlowDone.value = 0
+  submitFlowTotal.value = targets.length
+  let okCount = 0
+  let failCount = 0
+  let lastError = ''
+  try {
+    for (const item of targets) {
+      if (disposed || submitFlowStopRequested) break
+      const res = await submitSingleProposalFlow(item, { silent: true })
+      if (res.ok) okCount += 1
+      else {
+        failCount += 1
+        lastError = res.error || lastError
+        if (/登录态已失效|未连接|写开关已关闭/.test(res.error || '')) break
+      }
+      submitFlowDone.value += 1
+    }
+    if (failCount > 0 && lastError) {
+      errorMessage.value = `批量提审完成：成功 ${okCount} 件，失败 ${failCount} 件（${lastError}）`
+    } else {
+      statusMessage.value = submitFlowStopRequested
+        ? `已停止提审：成功 ${okCount} 件，失败 ${failCount} 件。`
+        : `吉利提案批量提审完成：成功 ${okCount} 件，失败 ${failCount} 件。`
+    }
+  } finally {
+    runningSubmitFlow.value = false
+  }
+}
+
 async function runBatchCreateProposals(): Promise<void> {
   if (runningCreate.value || runningPreflight.value) return
   errorMessage.value = ''
@@ -3442,6 +3718,12 @@ async function runBatchCreateProposals(): Promise<void> {
         if (res.ok && res.receipt?.status === 'created') {
           success += 1
           consecutiveFailures = 0
+          if (submitFlowConfig.value.autoSubmitAfterCreate && res.receipt.applyId && !createStopRequested && !disposed) {
+            const subRes = await submitSingleProposalFlow(item, { silent: true })
+            if (!subRes.ok && subRes.error) {
+              statusMessage.value = `${item.caseNumber} 建案成功，但自动提审失败：${subRes.error}`
+            }
+          }
         } else {
           failed += 1
           consecutiveFailures += 1
@@ -4019,6 +4301,28 @@ function stopBatchCreate(): void {
         </div>
       </div>
 
+      <div v-if="activeBusinessMode === 'proposal-create'" class="geely-submit-params">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;white-space:nowrap;cursor:pointer;">
+          <input v-model="submitFlowConfig.autoSubmitAfterCreate" type="checkbox">
+          <span>建案后自动提审</span>
+        </label>
+        <div class="geely-submit-field geely-submit-reviewer">
+          <span style="font-size:12px;color:var(--muted,#6b7280);white-space:nowrap;">提审审核人</span>
+          <ThemeSelect v-model="selectedSubmitReviewerId" :options="reviewerSelectOptions" placeholder="选择审核人" @open="loadSubmitReviewers" />
+        </div>
+        <div class="geely-submit-field geely-submit-urgency">
+          <span style="font-size:12px;color:var(--muted,#6b7280);white-space:nowrap;">紧急程度</span>
+          <ThemeSelect v-model="submitFlowConfig.urgencyId" :options="GEELY_URGENCY_OPTIONS" />
+        </div>
+        <input
+          v-model="submitFlowConfig.remark"
+          type="text"
+          class="geely-input"
+          style="flex:1 1 200px;min-width:160px;height:32px;padding:0 10px;border:1px solid var(--border,#ebd5df);border-radius:8px;font-size:12.5px;"
+          placeholder="提审备注（选填）"
+        >
+      </div>
+
       <div v-if="activeBusinessMode === 'proposal-create'" class="geely-bottom-actions">
         <div class="geely-actions">
           <button
@@ -4070,6 +4374,19 @@ function stopBatchCreate(): void {
             {{ batchVerifying ? '正在核验回执…' : `核验待核项 (${pendingVerificationItems.length})` }}
           </button>
           <button
+            v-if="submittableItems.length > 0 && !runningSubmitFlow && !runningCreate"
+            type="button"
+            class="ghost geely-btn"
+            :disabled="Boolean(submittingItemId) || runningPreflight"
+            v-hint="'对已建案的吉利提案执行 ApplySubmit 提审（受 WAL 幂等与写开关保护）'"
+            @click="runBatchSubmitProposals"
+          >
+            一键提审所有 ({{ submittableItems.length }})
+          </button>
+          <button v-else-if="runningSubmitFlow" type="button" class="geely-btn-danger" @click="stopBatchSubmitProposals">
+            停止提审
+          </button>
+          <button
             v-if="!runningCreate"
             type="button"
             class="solid geely-btn"
@@ -4093,29 +4410,6 @@ function stopBatchCreate(): void {
 
     <!-- 数据看板与建案清单 -->
     <section v-if="activeBusinessMode === 'proposal-create' && items.length > 0" class="card geely-card">
-      <div class="geely-stats-bar">
-        <div class="geely-stat">
-          <span class="geely-stat-label">解析总数</span>
-          <strong class="geely-stat-val">{{ summary.total }}</strong>
-        </div>
-        <div class="geely-stat">
-          <span class="geely-stat-label">可建案</span>
-          <strong class="geely-stat-val mint">{{ summary.ready }}</strong>
-        </div>
-        <div class="geely-stat">
-          <span class="geely-stat-label">特殊后缀跳过</span>
-          <strong class="geely-stat-val">{{ summary.skipped }}</strong>
-        </div>
-        <div class="geely-stat">
-          <span class="geely-stat-label">库中已存在</span>
-          <strong class="geely-stat-val rose">{{ summary.exists }}</strong>
-        </div>
-        <div class="geely-stat">
-          <span class="geely-stat-label">缺项 / 异常提醒</span>
-          <strong class="geely-stat-val accent">{{ summary.warn }}</strong>
-        </div>
-      </div>
-
       <div class="geely-toolbar">
         <div class="geely-tabs">
           <button type="button" class="geely-tab" :class="{ active: activeTab === 'all' }" @click="activeTab = 'all'">
@@ -4123,6 +4417,9 @@ function stopBatchCreate(): void {
           </button>
           <button type="button" class="geely-tab" :class="{ active: activeTab === 'ready' }" @click="activeTab = 'ready'">
             可建案 ({{ summary.ready }})
+          </button>
+          <button type="button" class="geely-tab" :class="{ active: activeTab === 'pending_submit' }" @click="activeTab = 'pending_submit'">
+            待提审 ({{ submittableItems.length }})
           </button>
           <button type="button" class="geely-tab" :class="{ active: activeTab === 'exists' }" @click="activeTab = 'exists'">
             已存在 ({{ summary.exists }})
@@ -4209,7 +4506,7 @@ function stopBatchCreate(): void {
                   <span class="geely-receipt-actions">
                     <span
                       class="geely-pill"
-                      :class="receipts[item.id]?.status === 'created' && (!receipts[item.id].originState || receipts[item.id].originState === 'present') ? 'tone-mint' : 'tone-lavender'"
+                      :class="receipts[item.id]?.status === 'created' && receipts[item.id]?.flowSubmitted ? 'tone-mint' : 'tone-lavender'"
                       :title="receipts[item.id] ? formatReceiptTooltip(receipts[item.id]) : undefined"
                     >
                       {{ receiptLabel(receipts[item.id]) }}
@@ -4229,6 +4526,15 @@ function stopBatchCreate(): void {
                         @click="openEasyProposal(receipts[item.id].applyId, item.caseNumber)"
                       >
                         打开 EASY
+                      </button>
+                      <button
+                        v-if="receipts[item.id]?.status === 'created' && receipts[item.id]?.applyId && !receipts[item.id]?.flowSubmitted && receipts[item.id]?.originState !== 'removed'"
+                        type="button"
+                        class="ghost geely-mini-btn"
+                        :disabled="submittingItemId === item.id || runningSubmitFlow || runningCreate"
+                        @click="submitSingleProposalFlow(item)"
+                      >
+                        {{ submittingItemId === item.id ? '提审中…' : '提审' }}
                       </button>
                     </template>
                   </span>
@@ -5359,5 +5665,50 @@ function stopBatchCreate(): void {
 .geely-step-detail {
   color: var(--muted, #7d6272);
   font-size: 12px;
+}
+
+.geely-submit-params {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--border, #f2dce6);
+  border-radius: 10px;
+  background: #fff9fc;
+}
+
+.geely-submit-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.geely-submit-reviewer {
+  flex: 0 1 220px;
+  min-width: 180px;
+}
+
+.geely-submit-urgency {
+  flex: 0 0 auto;
+}
+
+.geely-submit-urgency :deep(.theme-select) {
+  width: 96px;
+  min-width: 0;
+}
+
+.geely-submit-reviewer :deep(.theme-select) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.geely-submit-params :deep(.theme-select-trigger) {
+  min-width: 0;
+  height: 32px;
+  padding: 0 28px 0 10px;
+  font-size: 12.5px;
 }
 </style>
