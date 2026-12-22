@@ -1,6 +1,7 @@
 import { createApp, nextTick, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import GeelyProposalWorkflowPage from '../../../src/app/pages/GeelyProposalWorkflowPage.vue'
+import { confirmDialog } from '../../../src/app/dialog'
 import {
   executeGeelyProposal,
   listGeelyWalHistory,
@@ -521,6 +522,145 @@ describe('Geely batch creation UI resilience', () => {
       expect(resumeGeelyProposal).toHaveBeenCalledTimes(2)
       expect(root.textContent).toContain('PA26000415CN')
       expect(root.textContent).toContain('已建案未提审')
+    } finally {
+      vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
+      app.unmount()
+    }
+  })
+
+  it('shows warning modal after batch create when receipt has multipleInventorNotices', async () => {
+    vi.mocked(confirmDialog).mockClear()
+    vi.mocked(executeGeelyProposal).mockResolvedValueOnce({
+      ok: true,
+      receipt: {
+        caseNumber: 'JL264960',
+        status: 'created',
+        originState: 'present',
+        applyId: 'apply-multi-inv',
+        caseVolume: 'PA26000500CN',
+        steps: [{ name: '绑定发明人', ok: true, detail: '张明 (原站重复记录：张明 共 2 条，已默认选第 1 条（需核对）)' }],
+        finishedAt: '2026-12-22T09:00:00.000Z',
+        writeStarted: true,
+        multipleInventorNotices: [
+          {
+            inventorName: '张明',
+            matchCount: 2,
+            selectedId: 'inv-1',
+            selectedSummary: '证件:130525199106232710 / 邮箱:Ming.Zhang34@aerofugia.com',
+            reason: 'ambiguous',
+          },
+        ],
+      },
+    })
+
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) =>
+      Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await settle()
+      const checkboxes = Array.from(root.querySelectorAll<HTMLInputElement>('tbody input[type=checkbox]'))
+      if (checkboxes[1]?.checked) {
+        checkboxes[1].checked = false
+        checkboxes[1].dispatchEvent(new Event('change'))
+      }
+      await settle()
+      findButton('开始批量自动建案')?.click()
+      await vi.waitFor(
+        () => {
+          expect(root.textContent).toContain('成功 1 件，失败 0 件')
+        },
+        { timeout: 10_000 },
+      )
+      await settle()
+      const warnCall = vi.mocked(confirmDialog).mock.calls.find(call => call[0]?.warn === true)
+      expect(warnCall).toBeTruthy()
+      expect(warnCall?.[0]?.cancelLabel).toBe('')
+      expect(warnCall?.[0]?.table?.rows).toEqual([
+        [
+          'JL264960',
+          '张明',
+          '2 条',
+          '已默认选第 1 条（证件:130525199106232710 / 邮箱:Ming.Zhang34@aerofugia.com），请到 EASY 核对',
+        ],
+      ])
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('shows warning modal after manual resume when receipt has multipleInventorNotices', async () => {
+    vi.mocked(confirmDialog).mockClear()
+    vi.mocked(syncGeelyWalStates).mockResolvedValue({
+      ok: true,
+      receipts: {
+        JL264960: {
+          caseNumber: 'JL264960',
+          status: 'pending_verification',
+          applyId: 'apply-manual-multi-inv',
+          steps: [{ name: '绑定发明人', ok: false, detail: '发明人「张明」存在多个不同身份记录' }],
+          finishedAt: '2026-12-22T09:00:00.000Z',
+          writeStarted: true,
+          canResume: true,
+        },
+      },
+    })
+
+    vi.mocked(resumeGeelyProposal).mockResolvedValueOnce({
+      ok: true,
+      receipt: {
+        caseNumber: 'JL264960',
+        status: 'created',
+        originState: 'present',
+        applyId: 'apply-manual-multi-inv',
+        caseVolume: 'PA26000501CN',
+        steps: [{ name: '绑定发明人', ok: true, detail: '张明 (原站重复记录：张明 共 2 条，已默认选第 1 条（需核对）)' }],
+        finishedAt: '2026-12-22T09:01:00.000Z',
+        writeStarted: true,
+        multipleInventorNotices: [
+          {
+            inventorName: '张明',
+            matchCount: 2,
+            selectedId: 'inv-1',
+            reason: 'ambiguous',
+          },
+        ],
+      },
+    })
+
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) =>
+      Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await vi.waitFor(() => expect(root.textContent).toContain('查看回执'))
+      findButton('查看回执')?.click()
+      await settle()
+      const allResumeBtns = Array.from(root.querySelectorAll('button')).filter(b => b.textContent?.trim() === '断点续传')
+      allResumeBtns[allResumeBtns.length - 1]?.click()
+      await vi.waitFor(
+        () => {
+          expect(root.textContent).toContain('断点续传完成')
+        },
+        { timeout: 10_000 },
+      )
+      await settle()
+      const warnCall = vi.mocked(confirmDialog).mock.calls.find(call => call[0]?.warn === true)
+      expect(warnCall).toBeTruthy()
+      expect(warnCall?.[0]?.cancelLabel).toBe('')
+      expect(warnCall?.[0]?.table?.rows).toEqual([
+        ['JL264960', '张明', '2 条', '已默认选第 1 条，请到 EASY 核对'],
+      ])
     } finally {
       vi.mocked(syncGeelyWalStates).mockResolvedValue({ ok: true, receipts: {} })
       app.unmount()

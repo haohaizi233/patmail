@@ -2368,8 +2368,17 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     expect(dedupRes.ok).toBe(true)
     expect(boundInvIds).toEqual(['inv-a'])
     expect(dedupRes.receipt?.steps.find(s => s.name === '绑定发明人')?.detail).toContain('2 条已去重')
+    expect(dedupRes.receipt?.multipleInventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: '程磊磊',
+        matchCount: 2,
+        selectedId: 'inv-a',
+        reason: 'deduplicated',
+      }),
+    ])
 
-    // 2. Different id_number -> fail closed
+    // 2. Different id_number -> pick first row and emit ambiguous notice
+    const boundConflictIds: string[] = []
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
       if (params.Call === 'SearchInevntor') {
@@ -2379,6 +2388,16 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
             { inventor_id: 'inv-1', inventor_name_cn: '张伟', id_number: '110101199001010001', sn: 1 },
             { inventor_id: 'inv-2', inventor_name_cn: '张伟', id_number: '110101199001010002', sn: 2 },
           ],
+        })
+      }
+      if (params.Call === 'AddInventor') {
+        boundConflictIds.push(params.inventor_id)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundConflictIds.map(id => ({ inventor_id: id, inventor_name_cn: '张伟' })),
         })
       }
       return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
@@ -2395,10 +2414,20 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       basePreflight,
       baseState,
     )
-    expect(conflictRes.ok).toBe(false)
-    expect(conflictRes.receipt?.error).toContain('多个不同身份记录')
+    expect(conflictRes.ok).toBe(true)
+    expect(boundConflictIds).toEqual(['inv-1'])
+    expect(conflictRes.receipt?.steps.find(s => s.name === '绑定发明人')?.detail).toContain('已默认选第 1 条')
+    expect(conflictRes.receipt?.multipleInventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: '张伟',
+        matchCount: 2,
+        selectedId: 'inv-1',
+        reason: 'ambiguous',
+      }),
+    ])
 
-    // 3. All empty anchors -> fail closed
+    // 3. All empty anchors -> pick first row and emit ambiguous notice
+    const boundEmptyAnchorIds: string[] = []
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
       if (params.Call === 'SearchInevntor') {
@@ -2408,6 +2437,16 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
             { inventor_id: 'inv-e1', inventor_name_cn: '李明', id_number: '', code: '', email: '', mobile: '', sn: 1 },
             { inventor_id: 'inv-e2', inventor_name_cn: '李明', id_number: '', code: '', email: '', mobile: '', sn: 2 },
           ],
+        })
+      }
+      if (params.Call === 'AddInventor') {
+        boundEmptyAnchorIds.push(params.inventor_id)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundEmptyAnchorIds.map(id => ({ inventor_id: id, inventor_name_cn: '李明' })),
         })
       }
       return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
@@ -2424,8 +2463,16 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       basePreflight,
       baseState,
     )
-    expect(emptyAnchorRes.ok).toBe(false)
-    expect(emptyAnchorRes.receipt?.error).toContain('多个不同身份记录')
+    expect(emptyAnchorRes.ok).toBe(true)
+    expect(boundEmptyAnchorIds).toEqual(['inv-e1'])
+    expect(emptyAnchorRes.receipt?.multipleInventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: '李明',
+        matchCount: 2,
+        selectedId: 'inv-e1',
+        reason: 'ambiguous',
+      }),
+    ])
   })
 
   it('deduplicates exact-clone applicants and fails closed with accurate message for distinct applicant_codes', async () => {
