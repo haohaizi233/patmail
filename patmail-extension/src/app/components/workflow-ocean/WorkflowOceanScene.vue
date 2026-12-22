@@ -31,7 +31,13 @@ const {
   resetForRetry
 } = useOceanQuality()
 
-const { renderingActive, reducedMotion } = useOceanLifecycle({
+const {
+  routeIsWorkflow,
+  documentIsVisible,
+  sceneIsVisible,
+  renderingActive,
+  reducedMotion
+} = useOceanLifecycle({
   sceneEl: sceneRef,
   screenActive: computed(() => props.active),
   quality,
@@ -100,6 +106,11 @@ function handleRetry3D(): void {
     :data-ocean-wallpaper="showWallpaper ? 'true' : 'false'"
     :data-ocean-rendering="renderingActive ? 'true' : 'false'"
     :data-ocean-reduced-motion="reducedMotion ? 'true' : 'false'"
+    :data-ocean-route-active="routeIsWorkflow ? 'true' : 'false'"
+    :data-ocean-screen-active="active ? 'true' : 'false'"
+    :data-ocean-document-visible="documentIsVisible ? 'true' : 'false'"
+    :data-ocean-scene-visible="sceneIsVisible ? 'true' : 'false'"
+    :data-ocean-webgl-unavailable="webglUnavailable ? 'true' : 'false'"
   >
     <WorkflowOceanCanvas
       v-if="quality !== 'static' && !webglUnavailable"

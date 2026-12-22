@@ -424,7 +424,33 @@ try {
     null,
     { timeout: 15000 }
   )
-  await scene.scrollIntoViewIfNeeded()
+  await scene.evaluate(el => el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }))
+  try {
+    await page.waitForFunction(
+      () => {
+        const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
+        return scene?.dataset.oceanRouteActive === 'true' &&
+          scene.dataset.oceanScreenActive === 'true' &&
+          scene.dataset.oceanDocumentVisible === 'true' &&
+          scene.dataset.oceanSceneVisible === 'true'
+      },
+      null,
+      { timeout: 15000 }
+    )
+  } catch (error) {
+    console.error('Ocean lifecycle diagnostics:', await page.evaluate(() => {
+      const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
+      const rect = scene?.getBoundingClientRect()
+      return {
+        viewport: { width: innerWidth, height: innerHeight },
+        documentVisible: document.visibilityState,
+        sceneRect: rect ? { top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height } : null,
+        scroll: { windowY: scrollY, top: document.documentElement.scrollTop },
+        scene: scene ? Object.fromEntries([...scene.attributes].map(attr => [attr.name, attr.value])) : null
+      }
+    }))
+    throw error
+  }
   assert.equal(await scene.getAttribute('data-ocean-reduced-motion'), 'true')
   assert.equal(await scene.getAttribute('data-ocean-rendering'), 'false')
   assert.match(await backgroundImage(), /workflow-bg\.jpg/)
@@ -434,6 +460,7 @@ try {
       () => {
         const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
         return scene?.dataset.oceanReducedMotion === 'false' &&
+          scene.dataset.oceanSceneVisible === 'true' &&
           scene.dataset.oceanRendering === 'true' &&
           scene.getAttribute('data-ocean-3d') === 'true'
       },
