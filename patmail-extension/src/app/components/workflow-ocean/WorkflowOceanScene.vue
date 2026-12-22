@@ -99,6 +99,7 @@ function handleRetry3D(): void {
     :data-ocean-3d="canShowCanvas ? 'true' : 'false'"
     :data-ocean-wallpaper="showWallpaper ? 'true' : 'false'"
     :data-ocean-rendering="renderingActive ? 'true' : 'false'"
+    :data-ocean-reduced-motion="reducedMotion ? 'true' : 'false'"
   >
     <WorkflowOceanCanvas
       v-if="quality !== 'static' && !webglUnavailable"

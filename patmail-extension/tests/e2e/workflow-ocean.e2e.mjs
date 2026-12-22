@@ -419,6 +419,13 @@ try {
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.reload()
   await scene.waitFor({ state: 'visible', timeout: 15000 })
+  await page.waitForFunction(
+    () => document.querySelector('.workflow-page-root')?.getAttribute('data-ocean-mode') === 'sea',
+    null,
+    { timeout: 15000 }
+  )
+  await scene.scrollIntoViewIfNeeded()
+  assert.equal(await scene.getAttribute('data-ocean-reduced-motion'), 'true')
   assert.equal(await scene.getAttribute('data-ocean-rendering'), 'false')
   assert.match(await backgroundImage(), /workflow-bg\.jpg/)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
@@ -426,7 +433,9 @@ try {
     await page.waitForFunction(
       () => {
         const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
-        return scene?.dataset.oceanRendering === 'true' && scene.getAttribute('data-ocean-3d') === 'true'
+        return scene?.dataset.oceanReducedMotion === 'false' &&
+          scene.dataset.oceanRendering === 'true' &&
+          scene.getAttribute('data-ocean-3d') === 'true'
       },
       null,
       { timeout: 15000 }
@@ -436,6 +445,8 @@ try {
       const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
       return {
         reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+        mode: document.querySelector('.workflow-page-root')?.getAttribute('data-ocean-mode') ?? null,
+        appReducedMotion: scene?.getAttribute('data-ocean-reduced-motion') ?? null,
         scene: scene ? Object.fromEntries([...scene.attributes].map(attr => [attr.name, attr.value])) : null,
         quality: localStorage.getItem('patmail.workflow.ocean-quality.v1'),
         diagnostics: window.__patmailOceanDiagnostics?.() ?? null
