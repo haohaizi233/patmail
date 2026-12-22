@@ -916,7 +916,7 @@ class LifecycleStore(QObject):
         elif self.isInstalled:
             self._connection_status = "disconnected"
         else:
-            self._connection_status = "unknown"
+            self._connection_status = "disconnected"
 
         if "installReady" in data:
             self._update_ready = bool(data.get("installReady"))
