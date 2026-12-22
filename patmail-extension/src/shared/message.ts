@@ -824,7 +824,7 @@ function isAccountReviewerResult(value: unknown): value is ApiResult<AccountRevi
 function isLimitMailSubmitItem(value: unknown): boolean {
   if (!isRecord(value)) return false
   const keys = Object.keys(value)
-  const allowed = ['procId', 'procIds', 'caseIdsByProc', 'mailTypeId', 'mailStyle', 'mailId', 'mode', 'inventor', 'customerName', 'contactName', 'iprName', 'leadName', 'contacts', 'ccName', 'arbitrated', 'namedBusiness', 'hold', 'senderId', 'reviewerId']
+  const allowed = ['procId', 'procIds', 'caseIdsByProc', 'mailTypeId', 'mailStyle', 'mailId', 'mode', 'inventor', 'customerName', 'contactName', 'iprName', 'leadName', 'contacts', 'ccName', 'arbitrated', 'namedBusiness', 'hold', 'senderId', 'reviewerId', 'fallbackCustomerContacts']
   if (!keys.every(key => allowed.includes(key))) return false
   if (!keys.includes('mode') || !keys.includes('customerName') || !keys.includes('contactName') || !keys.includes('iprName') || !keys.includes('leadName')) return false
   if (value.mode !== 'ipr' && value.mode !== 'lead') return false
@@ -833,6 +833,7 @@ function isLimitMailSubmitItem(value: unknown): boolean {
   if (value.namedBusiness !== undefined && (value.namedBusiness !== true || value.arbitrated !== true || value.contacts === 'all')) return false
   if (value.arbitrated !== undefined && value.arbitrated !== true) return false
   if (value.hold !== undefined && value.hold !== 'skip') return false
+  if (value.fallbackCustomerContacts !== undefined && value.fallbackCustomerContacts !== true) return false
   if (!isShortText(value.customerName, 120) || !isShortText(value.contactName, 80) || !isShortText(value.iprName, 200) || !isShortText(value.leadName, 80)) return false
   if (value.ccName !== undefined && !isShortText(value.ccName, 200)) return false
   if (value.contacts !== 'all' && !value.iprName.trim()) return false

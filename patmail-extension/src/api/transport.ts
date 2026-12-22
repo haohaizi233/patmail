@@ -9,7 +9,7 @@ export type EasyOperation =
   | 'basicData' | 'zlLanguage' | 'flowDirection' | 'fileTypeTree' | 'fieldColumn' | 'listColumn' | 'mailType'
   | 'deptTree' | 'treeUser' | 'treeAgent' | 'fileTempList' | 'fileTempSave' | 'fileTempDelete' | 'deptBranch' | 'applyTags' | 'limitInit' | 'limitCtrlProc'
   | 'mailCustomer' | 'mailInfoInit' | 'getMailInfo' | 'getMailFile' | 'getMailCase'
-  | 'getMailRule' | 'getCustomerContact' | 'getRecentContact' | 'getCaseContact' | 'getSalesContact' | 'getPicsContact' | 'getCaseAgentContact' | 'getSignature' | 'getMailSet' | 'mailSignatureList' | 'signatureSet' | 'caseDemand' | 'customerPageDemand' | 'customerPageContact' | 'saveMailInfo' | 'saveMailRelatedFiles'
+  | 'getMailRule' | 'getCustomerContact' | 'getRecentContact' | 'getCaseContact' | 'getSalesContact' | 'getPicsContact' | 'getCaseAgentContact' | 'getSignature' | 'getMailSet' | 'mailSignatureList' | 'signatureSet' | 'caseDemand' | 'customerPageDemand' | 'customerPageContact' | 'addCaseContact' | 'saveMailInfo' | 'saveMailRelatedFiles'
   | 'getFlowInfo' | 'getFlowHistory' | 'getUrgencyList' | 'getFlowSubmit' | 'getFlowLastStatus' | 'caseBusFlow' | 'showUserInfo'
   | 'limitMonitor' | 'limitMailCustomer' | 'mailSubmit' | 'mailProcess' | 'processAP' | 'processEF' | 'getIsNewCpc'
   | 'agencySearchCase' | 'agencyCaseInfo' | 'patentCaseData' | 'icSearch' | 'customerList'
@@ -85,6 +85,7 @@ const ROUTES: Record<EasyOperation, { path: string; call: string }> = {
   caseDemand: { path: '/AjaxServers/PatentAction.ashx', call: 'GetDemandBuCaseid' },
   customerPageDemand: { path: '/AjaxServers/Customer.ashx', call: 'GetCustomerDemand' },
   customerPageContact: { path: '/AjaxServers/Customer.ashx', call: 'GetCustomerContact' },
+  addCaseContact: { path: '/AjaxServers/PatentAction.ashx', call: 'AddContact' },
   getSignature: { path: '/AjaxServers/Mail.ashx', call: 'GetSignature' },
   getMailSet: { path: '/AjaxServers/Login.ashx', call: 'Getmailset' },
   mailSignatureList: { path: '/AjaxServers/Login.ashx', call: 'GetMailSignatureSettingList' },
@@ -249,7 +250,7 @@ export function transientEasyFailure(message: string): boolean {
 /** 发文提交这一串在原站高峰期常要 20 到 30 秒，先建单、后读联系人和流程、再保存和提交。下载打包一次上百个 PDF 也要等服务端压包；GetFileName 一批 100 个文件名在慢站实测单批要几分钟，15 秒会把它掐成「下载停了」。 */
 const SLOW_OPERATIONS = new Set<EasyOperation>([
   'limitMailCustomer', 'mailProcess', 'processAP', 'processEF', 'agencySearchCase', 'icSearch', 'caseBusFlow', 'casePageDemand', 'caseInventor', 'caseRecordContact', 'customerList',
-  'getMailInfo', 'getMailCase', 'getMailRule', 'getCustomerContact', 'getRecentContact', 'getCaseContact', 'getSalesContact', 'getPicsContact', 'getCaseAgentContact',
+  'getMailInfo', 'getMailCase', 'getMailRule', 'getCustomerContact', 'getRecentContact', 'getCaseContact', 'getSalesContact', 'getPicsContact', 'getCaseAgentContact', 'customerPageContact', 'addCaseContact',
   'getFlowInfo', 'getFlowSubmit', 'getUrgencyList', 'getFlowLastStatus', 'saveMailInfo', 'mailSubmit', 'fileDownload', 'getFileName',
   'treeUser', 'noticeApplyType', 'noticeAgency', 'noticeDirectionType', 'noticeCountry', 'noticeCpcAccount', 'noticeCpcTzsDate', 'noticeNolaiutoCount',
   'noticeDetailFee', 'noticeDetailHebo', 'noticeDetailDuibi', 'noticeCaseChargeDept', 'noticeCaseType', 'noticeSearchCase', 'noticeAppNoFiles',
@@ -264,7 +265,7 @@ const SLOW_OPERATIONS = new Set<EasyOperation>([
 ])
 
 const NON_RETRYABLE_OPERATIONS = new Set<EasyOperation>([
-  'mailCustomer', 'saveMailInfo', 'saveMailRelatedFiles', 'historySave', 'historyDelete',
+  'mailCustomer', 'saveMailInfo', 'saveMailRelatedFiles', 'addCaseContact', 'historySave', 'historyDelete',
   'fileTempSave', 'fileTempDelete', 'limitMailCustomer', 'mailSubmit', 'fileDownload',
   'feeExportConfigSave', 'feeExportConfigUpdate', 'feeExportByCond', 'feeExportByChecked', 'feeExportCountByCond', 'patentExport',
   'noticeExportReport', 'noticeExportTzs', 'noticeExportCert', 'noticeExportReplay',
@@ -368,8 +369,14 @@ export class EasyTransport {
     if (operation === 'getFileName') return 0
     // 会话检测在命名、批量拉页打满连接时也要排队；15 秒掐断会把“检测慢”报成“掉登录”，给 30 秒余量。
     if (operation === 'session') return 30_000
-    if (SLOW_OPERATIONS.has(operation)) return 60_000
-    return this.timeoutMs
+    if (SLOW_OPERATIONS.has(operation)) {
+      return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.min(60_000, timeoutMs)
+        : 60_000
+    }
+    return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(this.timeoutMs, timeoutMs)
+      : this.timeoutMs
   }
 
   /** Handler、Call、方法和目标 Origin 由内部白名单固定，页面消息不能提供 URL。 */

@@ -99,6 +99,8 @@ import { buildDownloadParams, downloadArchiveName, readDownloadHandle, DOWNLOAD_
 import type { FileDownloadProgress } from '../shared/download-progress'
 import { streamDownloadFiles } from './stream-download'
 import { submitLimitMailBatch, type LimitMailSubmitItem, type LimitMailSubmitResult } from '../customer/limit-mail-submit'
+import { FallbackContactCoordinator } from '../customer/limit-mail-contact-fallback'
+import { PermitPool } from '../utils/permit-pool'
 import { loadCaseContacts } from '../case-contact/load'
 import type { CaseContactExport } from '../case-contact/query'
 import { EasyTransport, type EasyOperation, type TransportOptions } from './transport'
@@ -782,8 +784,18 @@ export class EasyRuntime {
     })()
   }
 
-  submitLimitMails(userId: string, items: LimitMailSubmitItem[]): Promise<{ stopped: boolean; results: LimitMailSubmitResult[] }> {
-    return submitLimitMailBatch(this.transport, userId, items)
+  private readonly mailNetworkPool = new PermitPool(5)
+  private readonly fallbackContacts = new FallbackContactCoordinator()
+
+  async submitLimitMails(userId: string, items: LimitMailSubmitItem[]): Promise<{ stopped: boolean; results: LimitMailSubmitResult[] }> {
+    const outcome = await submitLimitMailBatch(this.transport, userId, items, {
+      networkPool: this.mailNetworkPool,
+      fallbackCoordinator: this.fallbackContacts
+    })
+    if (outcome.results.some(item => /登录已失效/.test(item.message))) {
+      this.fallbackContacts.clear()
+    }
+    return outcome
   }
 
   submitFileManageMails(items: FileManageSubmitItem[]): Promise<{ stopped: boolean; results: FileManageSubmitResult[] }> {

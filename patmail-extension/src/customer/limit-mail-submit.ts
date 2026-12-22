@@ -1,9 +1,17 @@
 import { buildLimitMailCustomerParams } from '../api/limit-monitor-params'
 import { isRecord, readClientInfo } from '../api/response-guards'
 import { retryCreatedDraft, type EasyTransport } from '../api/transport'
-import { loadFinishCtrlProc, readMailInfo, readRuleMailPeople, readSaveMailInfo, ruleParams, SAVE_KEYS, saveParams } from '../mail/easy/contracts'
+import { loadMailCaseSummary, readMailInfo, readRuleMailPeople, readSaveMailInfo, ruleParams, SAVE_KEYS, saveParams } from '../mail/easy/contracts'
 import { loadMailContactText } from '../mail/easy/mail-contacts'
 import { normalizeCustomerName } from './skills'
+import {
+  type FallbackBudgets,
+  FallbackContactCoordinator,
+  isMissingContactFailure,
+  LETTER_DEADLINE_MS,
+  recoverMissingMailContacts
+} from './limit-mail-contact-fallback'
+import type { PermitPool } from '../utils/permit-pool'
 import { planCheckedRecipients, planPctRecipients, sheetDisplayName, usesInventorSheet, type PctRecipientPlan } from './pct-recipients'
 import { mailBccToSave } from '../mail/easy/bcc'
 import type { PctTaskRow } from './types'
@@ -55,6 +63,8 @@ export interface LimitMailSubmitItem {
   hold?: 'skip'
   /** 发文映射里的默认发件人。草稿没有发件邮箱时写入这一条。 */
   senderId?: string
+  /** 发文页找不到导表联系人时，允许从客户全部联系人兜底补全邮箱并补录到案件。 */
+  fallbackCustomerContacts?: true
 }
 
 export interface LimitMailSubmitResult {
@@ -220,6 +230,8 @@ export function limitMailItems(input: {
   senderId?: string
   /** 发文映射中的默认审核人。 */
   reviewerId?: string
+  /** 发文页找不到导表联系人时，是否从客户全部联系人兜底并补录到案件。 */
+  fallbackCustomerContacts?: boolean
 }): { ok: true; items: LimitMailSubmitItem[] } | { ok: false; message: string } {
   if (!input.procIds.length) return { ok: false, message: '还没有勾选。先勾选还没提交审核的事项。' }
   const specials = input.specials ?? new Set<string>()
@@ -283,7 +295,8 @@ export function limitMailItems(input: {
       ...(!bare && source?.namedBusiness ? { namedBusiness: true as const } : {}),
       ...(!bare && iprName === '不用发' ? { hold: 'skip' as const } : {}),
       ...(senderId ? { senderId } : {}),
-      ...(input.reviewerId && isQueryGuid(input.reviewerId) ? { reviewerId: input.reviewerId } : {})
+      ...(input.reviewerId && isQueryGuid(input.reviewerId) ? { reviewerId: input.reviewerId } : {}),
+      ...(input.fallbackCustomerContacts ? { fallbackCustomerContacts: true as const } : {})
     }
     flat.push(item)
   }
@@ -626,15 +639,46 @@ export function dropPrefilledNoticeRecipient(value: string): string {
   return kept.length ? `${kept.join(';')};` : ''
 }
 
+export interface LimitMailSubmitOptions {
+  /** 同源并发信号量（例如 PermitPool(5)），避免多封并发突破浏览器 HTTP/1.1 的 6 连接上限。 */
+  networkPool?: PermitPool
+  /** 跨封/跨批共享的兜底协调器（Singleflight + TTL 缓存 + 案件联系人去重）。 */
+  fallbackCoordinator?: FallbackContactCoordinator
+  /** 单封处理时间预算（毫秒），默认 155s（较 bridge 180s 预留 25s 安全余量）。 */
+  letterDeadlineMs?: number
+  /** 可选：覆盖兜底各阶段超时预算（用于压测或自定义调优）。 */
+  fallbackBudgets?: FallbackBudgets
+}
+
+function withNetworkPool(transport: EasyTransport, pool?: PermitPool): EasyTransport {
+  if (!pool) return transport
+  return {
+    post(operation, params, signal, timeoutMs, onBytes, overridePool) {
+      return transport.post(operation, params, signal, timeoutMs, onBytes, overridePool ?? pool)
+    }
+  } as EasyTransport
+}
+
 /** 用发文页联系人对上表格人名，把收件人和抄送写进这封草稿。对不上就不保存。成功时带回实际写入的地址载荷。 */
-async function writeRecipients(transport: EasyTransport, mailId: string, item: LimitMailSubmitItem): Promise<{ ok: true; note: string; to: string; cc: string } | { ok: false; message: string }> {
-  const loaded = await transport.post('getMailInfo', mailInfoParams(mailId))
+async function writeRecipients(
+  transport: EasyTransport,
+  mailId: string,
+  item: LimitMailSubmitItem,
+  context?: { userId: string; coordinator: FallbackContactCoordinator; deadlineAt: number; fallbackBudgets?: FallbackBudgets }
+): Promise<{ ok: true; note: string; to: string; cc: string } | { ok: false; message: string }> {
+  const readSignal = (): AbortSignal | undefined => {
+    if (!context) return undefined
+    const remaining = context.deadlineAt - Date.now()
+    if (remaining <= 0) return AbortSignal.abort()
+    return AbortSignal.timeout(remaining)
+  }
+  const loaded = await transport.post('getMailInfo', mailInfoParams(mailId), readSignal())
   if (!loaded.ok) return { ok: false, message: '发文草稿没有读到，没有写入收件人，也没有提交。' }
   const info = readMailInfo(loaded.data, mailId)
   if (!info.ok) return { ok: false, message: info.message }
   const customerId = cellText(info.row, 'customer_id', true)
   if (!customerId || !isQueryGuid(customerId)) return { ok: false, message: '这封发文没有客户编号，没有写入收件人。' }
-  const contacts = await loadMailContactText({ mailId, customerId }, (operation, params) => transport.post(operation, params))
+  const contacts = await loadMailContactText({ mailId, customerId }, (operation, params, signal) => transport.post(operation, params, signal), readSignal())
   if (!contacts.ok) return { ok: false, message: '发文联系人没有读到，没有写入收件人，也没有提交。' }
   if (!contacts.data.complete) return { ok: false, message: retryCreatedDraft(contacts.data.message || '发文联系人没有读全，没有写入收件人，也没有提交。') }
   const sales = contacts.data.rows.filter(row => row.group === 'sales' && row.email.includes('@') && !/[();；]/.test(row.email))
@@ -653,6 +697,8 @@ async function writeRecipients(transport: EasyTransport, mailId: string, item: L
   }
   let plan: PctRecipientPlan
   let skippedRule = ''
+  let fallbackNote = ''
+  let cachedCaseSummary: { ok: true; finishCtrlProc: string; caseIds: string[] } | null = null
   if (item.contacts === 'all') {
     const mailTypeId = cellText(info.row, 'mail_type_id', true)
     const mailTypeName = cellText(info.row, 'mail_type', true)
@@ -672,6 +718,39 @@ async function writeRecipients(transport: EasyTransport, mailId: string, item: L
   }
   plan.to = dropPrefilledNoticeRecipient(plan.to)
   plan.cc = dropPrefilledNoticeRecipient(plan.cc)
+  if (
+    item.contacts !== 'all' &&
+    !item.namedBusiness &&
+    item.fallbackCustomerContacts === true &&
+    isMissingContactFailure(plan)
+  ) {
+    // 并发启动 GetMailCase 与 GetCustomerContact 目录拉取，消除 1 个串行 RTT。
+    const summaryPromise = loadMailCaseSummary(mailId, params => transport.post('getMailCase', params, readSignal())).then(summary => {
+      if (summary.ok) cachedCaseSummary = summary
+      return summary
+    })
+    const fromProc = Object.values(item.caseIdsByProc ?? {})
+    const caseIdsPromise = summaryPromise.then(summary => [...fromProc, ...(summary.ok ? summary.caseIds : [])])
+    const recovered = await recoverMissingMailContacts({
+      transport,
+      userId: context?.userId ?? '',
+      coordinator: context?.coordinator,
+      deadlineAt: context?.deadlineAt,
+      budgets: context?.fallbackBudgets,
+      customerId,
+      caseIds: fromProc,
+      caseIdsPromise,
+      hintRow: hintRow(item),
+      mailContacts: contacts.data.rows,
+      sales,
+      specials,
+      mode: item.mode,
+      sanitizeField: dropPrefilledNoticeRecipient
+    })
+    if (!recovered.ok) return { ok: false, message: recovered.message }
+    plan = recovered.plan
+    fallbackNote = recovered.note
+  }
   const caution = plan.notes.find(note => /请认真核对/.test(note)) ?? ''
   const blocking = plan.notes.find(note => note !== caution)
   const missing = blocking || (!plan.to.includes('@') ? '收件人没有对上邮箱，没有提交。' : '')
@@ -679,10 +758,15 @@ async function writeRecipients(transport: EasyTransport, mailId: string, item: L
   if (missing || !plan.to.includes('@') || !salesInCc) {
     return { ok: false, message: missing || '商务没有写进抄送，没有提交。' }
   }
-  const bcc = await mailBccToSave(info.row, mailId, customerId, (operation, params) => transport.post(operation, params))
+  const [bcc, finishSummary] = await Promise.all([
+    mailBccToSave(info.row, mailId, customerId, (operation, params) => transport.post(operation, params, readSignal())),
+    cachedCaseSummary
+      ? Promise.resolve(cachedCaseSummary)
+      : loadMailCaseSummary(mailId, params => transport.post('getMailCase', params, readSignal()))
+  ])
   if (bcc === null) return { ok: false, message: '发文草稿的密送读不全，没有改地址。' }
-  const finish = await loadFinishCtrlProc(mailId, params => transport.post('getMailCase', params))
-  if (!finish.ok) return finish
+  if (!finishSummary.ok) return finishSummary
+  const finish = { ok: true as const, value: finishSummary.finishCtrlProc }
   const draftedFinish = cellText(info.row, 'finish_ctrl_proc', false)
   if (draftedFinish === null) return { ok: false, message: '发文草稿的完成事项读不全，没有改地址。' }
   const draftedSet = cellText(info.row, 'mailset_id', true)
@@ -706,20 +790,25 @@ async function writeRecipients(transport: EasyTransport, mailId: string, item: L
   }
   if (item.namedBusiness) return { ok: true, note: `仅写入指定业务人员：${item.iprName}。${finished}${senderNote}`, to: plan.to, cc: plan.cc }
   if (item.arbitrated && sheetDisplayName(item.iprName) === '只发业务') return { ok: true, note: `收件人和抄送只写了发文页上的业务人员。${finished}${senderNote}`, to: plan.to, cc: plan.cc }
-  return { ok: true, note: `${item.mode === 'lead' ? '收件人已写入技术负责人，抄送已含 IPR 和商务。' : '收件人已写入 IPR，抄送已含商务。'}${finished}${senderNote}`, to: plan.to, cc: plan.cc }
+  return { ok: true, note: `${item.mode === 'lead' ? '收件人已写入技术负责人，抄送已含 IPR 和商务。' : '收件人已写入 IPR，抄送已含商务。'}${fallbackNote}${finished}${senderNote}`, to: plan.to, cc: plan.cc }
 }
 
 function spread(item: LimitMailSubmitItem, result: LimitMailSubmitResult): LimitMailSubmitResult[] {
   return limitMailProcIds(item).map(procId => ({ ...result, procId }))
 }
 
-async function submitOne(transport: EasyTransport, item: LimitMailSubmitItem): Promise<LimitMailSubmitResult[]> {
+async function submitOne(
+  transport: EasyTransport,
+  item: LimitMailSubmitItem,
+  context: { userId: string; coordinator: FallbackContactCoordinator; letterDeadlineMs: number; fallbackBudgets?: FallbackBudgets }
+): Promise<LimitMailSubmitResult[]> {
   if (item.hold === 'skip') {
     return spread(item, { procId: item.procId, mailId: '', state: 'failed', message: '客户要求这封提醒不用发，没有创建发文。' })
   }
   if (!isQueryGuid(item.reviewerId ?? '')) {
     return spread(item, failed(item.procId, '还没有默认审核人。请到发文映射里设置，没有创建或提交。'))
   }
+  const deadlineAt = Date.now() + context.letterDeadlineMs
   let mailId = item.mailId ?? ''
   if (!mailId) {
     const params = buildLimitMailCustomerParams({ procIds: limitMailProcIds(item), mailTypeId: item.mailTypeId, mailStyle: item.mailStyle })
@@ -738,7 +827,12 @@ async function submitOne(transport: EasyTransport, item: LimitMailSubmitItem): P
     mailId = read.mailId
   }
 
-  const addressed = await writeRecipients(transport, mailId, item)
+  const addressed = await writeRecipients(transport, mailId, item, {
+    userId: context.userId,
+    coordinator: context.coordinator,
+    deadlineAt,
+    fallbackBudgets: context.fallbackBudgets
+  })
   if (!addressed.ok) return spread(item, { procId: item.procId, mailId, state: 'created', message: addressed.message })
 
   // 地址已经写进草稿。后面这一封信无论提交成败，都带上实际载荷，给提交总结弹窗核对。
@@ -756,9 +850,20 @@ async function submitOne(transport: EasyTransport, item: LimitMailSubmitItem): P
   if (!infoResult.ok) return held(infoResult.error.message)
   const info = readFlowInfo(infoResult.data, mailId)
   if (!info.ok) return held(info.message)
+  const readSignal = () => {
+    const remaining = deadlineAt - Date.now()
+    return remaining <= 0 ? AbortSignal.abort() : AbortSignal.timeout(remaining)
+  }
   const nodeParams = flowSubmitQuery(info.info)
   if (!nodeParams) return held('当前流程字段不足以读取下一节点。')
-  const nodeResult = await transport.post('getFlowSubmit', nodeParams)
+  const lastParams = lastStatusParams(mailId, info.info.flowType)
+  if (!lastParams) return held('流程版本查询参数无效。')
+  // 三个只读流程前置查询彼此独立，受 PermitPool(5) 与整封截止时间约束并行拉取，每封稳定节省 2 个 RTT。
+  const [nodeResult, urgencyResult, lastResult] = await Promise.all([
+    transport.post('getFlowSubmit', nodeParams, readSignal()),
+    transport.post('getUrgencyList', urgencyParams(), readSignal()),
+    transport.post('getFlowLastStatus', lastParams, readSignal())
+  ])
   if (!nodeResult.ok) return held(nodeResult.error.message)
   const nodes = readFlowSubmit(nodeResult.data)
   if (!nodes.ok) return held(nodes.message)
@@ -767,16 +872,12 @@ async function submitOne(transport: EasyTransport, item: LimitMailSubmitItem): P
   const reviewer = resolveConfiguredReviewer(item.reviewerId, picked.next)
   if (reviewer.status === 'blocked') return held(`发文已创建。${reviewer.reason}`)
 
-  const urgencyResult = await transport.post('getUrgencyList', urgencyParams())
   if (!urgencyResult.ok) return held(urgencyResult.error.message)
   const urgency = readUrgency(urgencyResult.data)
   if (!urgency.ok) return held(urgency.message)
   const urgencyId = defaultUrgencyId(urgency.items)
   if (!urgencyId) return held('缓急没有唯一的默认项，没有提交。')
 
-  const lastParams = lastStatusParams(mailId, info.info.flowType)
-  if (!lastParams) return held('流程版本查询参数无效。')
-  const lastResult = await transport.post('getFlowLastStatus', lastParams)
   if (!lastResult.ok) return held(lastResult.error.message)
   const last = readLastStatus(lastResult.data)
   if (!last.ok) return held(last.message)
@@ -794,11 +895,20 @@ async function submitOne(transport: EasyTransport, item: LimitMailSubmitItem): P
   return held(`${head}${addressed.note}`, 'submitted')
 }
 
-export async function submitLimitMailBatch(transport: EasyTransport, userId: string, items: LimitMailSubmitItem[]): Promise<{ stopped: boolean; results: LimitMailSubmitResult[] }> {
+export async function submitLimitMailBatch(
+  transport: EasyTransport,
+  userId: string,
+  items: LimitMailSubmitItem[],
+  options?: LimitMailSubmitOptions
+): Promise<{ stopped: boolean; results: LimitMailSubmitResult[] }> {
   const skipped = (pending: LimitMailSubmitItem[], message: string) =>
     pending.flatMap(item => limitMailProcIds(item).map(procId => failed(procId, message)))
   if (!isWriteSwitchOpen()) return { stopped: true, results: skipped(items, '写开关已关闭，没有提交到 EASY。') }
   if (!isQueryGuid(userId)) return { stopped: true, results: skipped(items, '当前登录人编号还没确认，没有提交。') }
+  const pooledTransport = withNetworkPool(transport, options?.networkPool)
+  const coordinator = options?.fallbackCoordinator ?? new FallbackContactCoordinator()
+  const letterDeadlineMs = options?.letterDeadlineMs ?? LETTER_DEADLINE_MS
+  const fallbackBudgets = options?.fallbackBudgets
   const results: LimitMailSubmitResult[] = []
   const finish = async (stopped: boolean): Promise<{ stopped: boolean; results: LimitMailSubmitResult[] }> => {
     for (const result of results) {
@@ -811,11 +921,12 @@ export async function submitLimitMailBatch(transport: EasyTransport, userId: str
     return { stopped, results }
   }
   for (const [index, item] of items.entries()) {
-    const letter = await submitOne(transport, item)
+    const letter = await submitOne(pooledTransport, item, { userId, coordinator, letterDeadlineMs, fallbackBudgets })
     results.push(...letter.map(result => result.message.length > 8000 ? { ...result, message: result.message.slice(0, 8000) } : result))
     /** 一件失败只算这一件，后面的件继续。不用发是明确结论；登录失效、写开关是会话级故障，停批。 */
     const trouble = letter.find(result => result.state !== 'submitted')
     if (trouble && item.hold !== 'skip' && /登录已失效|写开关/.test(trouble.message)) {
+      if (/登录已失效/.test(trouble.message)) coordinator.clear()
       results.push(...skipped(items.slice(index + 1), '因登录或写开关变化，本事项没有派发。'))
       return finish(true)
     }

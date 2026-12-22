@@ -389,12 +389,14 @@ export function finishCtrlProcIds(rows: readonly unknown[]): string {
   return ids.join(',')
 }
 
-/** 读本封 GetMailCase，取出要写入 finish_ctrl_proc 的处理事项。没有案件时是空字符串。 */
-export async function loadFinishCtrlProc(
+/** 读本封 GetMailCase，取出要写入 finish_ctrl_proc 的处理事项与关联 case_id。没有案件时为空。 */
+export async function loadMailCaseSummary(
   mailId: string,
   post: (params: URLSearchParams) => Promise<{ ok: boolean; data?: unknown }>
-): Promise<{ ok: true; value: string } | { ok: false; message: string }> {
+): Promise<{ ok: true; finishCtrlProc: string; caseIds: string[] } | { ok: false; message: string }> {
   const rows: unknown[] = []
+  const caseIds: string[] = []
+  const seenCases = new Set<string>()
   let seen = 0
   for (let page = 1; page <= 5; page += 1) {
     const loaded = await post(listParams('GetMailCase', mailId, page))
@@ -404,11 +406,29 @@ export async function loadFinishCtrlProc(
     if (parsed.state !== 'known') break
     // eslint-disable-next-line @typescript-eslint/no-unsafe-argument -- 存量豁免：外部 XML/JSON any 数据流，类型收口待后续
     if (isRecord(loaded.data) && Array.isArray(loaded.data.TableRows)) rows.push(...loaded.data.TableRows)
+    for (const item of parsed.rows) {
+      const id = item.id.trim()
+      if (!isQueryGuid(id)) continue
+      const key = id.toLowerCase()
+      if (seenCases.has(key)) continue
+      seenCases.add(key)
+      caseIds.push(id)
+    }
     seen += parsed.rows.length
     const reached = parsed.total !== null && seen >= parsed.total
     if (reached || parsed.rows.length < 100) break
   }
-  return { ok: true, value: finishCtrlProcIds(rows) }
+  return { ok: true, finishCtrlProc: finishCtrlProcIds(rows), caseIds }
+}
+
+/** 读本封 GetMailCase，取出要写入 finish_ctrl_proc 的处理事项。没有案件时是空字符串。 */
+export async function loadFinishCtrlProc(
+  mailId: string,
+  post: (params: URLSearchParams) => Promise<{ ok: boolean; data?: unknown }>
+): Promise<{ ok: true; value: string } | { ok: false; message: string }> {
+  const summary = await loadMailCaseSummary(mailId, post)
+  if (!summary.ok) return summary
+  return { ok: true, value: summary.finishCtrlProc }
 }
 
 export function initParams(mailId: string): URLSearchParams {

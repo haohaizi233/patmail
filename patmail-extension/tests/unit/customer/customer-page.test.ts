@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { customerDemandParams, customerDirectoryParams, fillSheetEmails, formatCustomerDemandText, loadCustomerDemands, readCustomerDemandPage, readCustomerDirectoryPage } from '../../../src/customer/customer-page'
+import { customerDemandParams, customerDirectoryParams, fillSheetEmails, formatCustomerDemandText, loadCustomerDemands, loadCustomerDirectory, readCustomerDemandPage, readCustomerDirectoryPage } from '../../../src/customer/customer-page'
 import { inventorCustomers } from '../../../src/customer/pct-recipients'
 import type { PctTaskRow } from '../../../src/customer/types'
 import type { ApiResult } from '../../../src/api/types'
@@ -91,5 +91,59 @@ describe('客户资料页', () => {
     expect(partial.data.complete).toBe(false)
     expect(partial.data.rows).toHaveLength(10)
     expect(partial.data.text).toContain('原文。')
+  })
+
+  it('客户联系人支持停用标记、数字总数、自定义 pageSize 和按总数分页', async () => {
+    const parsed = readCustomerDirectoryPage({
+      ClientInfo: { IsLogin: true, Status: true, Result: true },
+      TableRows: [
+        { contact_id: customerId, contact_name: '停用甲', email: 'disabled@example.com', contact_type: 'IPR', is_enabled: '否' },
+        { contact_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', contact_name: '启用乙', email: 'active@example.com', contact_type: '技术联系人', is_enabled: '是' }
+      ],
+      TableRowsCount: 2
+    })
+    expect(parsed.state).toBe('known')
+    if (parsed.state !== 'known') return
+    expect(parsed.total).toBe(2)
+    expect(parsed.rows[0]?.disabled).toBe(true)
+    expect(parsed.rows[1]?.disabled).toBeUndefined()
+
+    const pageSizes: string[] = []
+    const loaded = await loadCustomerDirectory(
+      customerId,
+      async (params): Promise<ApiResult<unknown>> => {
+        pageSizes.push(params.get('pageSize') ?? '')
+        const page = Number(params.get('pageIndex'))
+        if (page === 1) {
+          return {
+            ok: true,
+            data: {
+              ClientInfo: { IsLogin: true, Status: true, Result: true },
+              TableRows: [
+                { contact_id: customerId, contact_name: '甲', email: 'a@example.com', contact_type: 'IPR', is_enabled: '是' }
+              ],
+              TableRowsCount: '2'
+            }
+          }
+        }
+        return {
+          ok: true,
+          data: {
+            ClientInfo: { IsLogin: true, Status: true, Result: true },
+            TableRows: [
+              { contact_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', contact_name: '乙', email: 'b@example.com', contact_type: 'IPR', is_enabled: '是' }
+            ],
+            TableRowsCount: '2'
+          }
+        }
+      },
+      undefined,
+      { pageSize: 100, maxPages: 5 }
+    )
+    expect(pageSizes).toEqual(['100', '100'])
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+    expect(loaded.data.complete).toBe(true)
+    expect(loaded.data.rows).toHaveLength(2)
   })
 })

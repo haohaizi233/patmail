@@ -90,6 +90,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [56-引用法条备注.md](56-引用法条备注.md) | 处理事项引用法条、版本核验、备注保存和回读 |
 | [57-大客户月度报表与统计接口.md](57-大客户月度报表与统计接口.md) | 大客户月度报表双库取数、统计图表、业务查询与官文口径映射 |
 | [58-360立案.md](58-360立案.md) | 360 OA 新申请委托读取、附件下载与 EASY 提案/子案创建契约 |
+| [59-PCT提醒联系人兜底与案件补录.md](59-PCT提醒联系人兜底与案件补录.md) | PCT 提醒创建邮件阶段的客户联系人兜底分页查询与案件 `AddContact` 补录契约 |
 
 14–30 是第一段抓包的 210 个 Call。31–40 是第二段抓包里索引原先没有的 68 个，其中 67 个是业务 Call，1 个是编辑器 `controller.ashx?action=config`。01–13 是页面专题，和抓包文档有重叠，不另加个数。41–43 是第三段抓包里索引原先没有的 39 个。44–50 涵盖费用查询、高级导出、运行期补充、来文管理、费减、PCT 官文和专利查询。48–49 的流程步骤与原站接口均可从下表定位。专利查询权限页面、下载清单页面及扩展消息在专题内记录，入口表继续按业务 Handler 与 Call 去重。
 
@@ -423,7 +424,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetCusContractlistAll` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
 | `GetCustomerBackInfo` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
 | `GetCustomerBlackList` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
-| `GetCustomerContact` | [11](11-客户要求.md#getcustomercontact)。与邮件页 Mail.ashx 的同名 Call 不是一个接口 |
+| `GetCustomerContact` | [11](11-客户要求.md#getcustomercontact)、[59](59-PCT提醒联系人兜底与案件补录.md#21-查询客户全部联系人前半部分)。与邮件页 Mail.ashx 的同名 Call 不是一个接口 |
 | `GetCustomerDemand` | [11](11-客户要求.md#getcustomerdemand)。客户级要求，不发文。响应正文未保存 |
 | `GetCustomerInfo` | [11](11-客户要求.md#getcustomerinfo)。响应正文未保存 |
 | `GetCustomerInit` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
@@ -541,7 +542,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `Initalization` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取提案初始化信息 |
 | `SaveApplyInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存提案信息 |
 | `SearchContact` | [52](52-吉利新建提案.md#geely-easy-current-calls)。查询联系人 |
-| `AddContact` | [52](52-吉利新建提案.md#geely-easy-current-calls)。绑定提案联系人 |
+| `AddContact` | [52](52-吉利新建提案.md#geely-easy-current-calls)、[59](59-PCT提醒联系人兜底与案件补录.md#23-补录案件联系人后半部分写接口)。绑定提案/案件联系人 |
 | `SearchInevntor` | [52](52-吉利新建提案.md#geely-easy-current-calls)。查询发明人 |
 | `AddInventor` | [52](52-吉利新建提案.md#geely-easy-current-calls)。绑定提案发明人 |
 | `Selectapplicant` | [52](52-吉利新建提案.md#geely-easy-current-calls)。读取可选申请人 |
@@ -555,7 +556,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetApplyFlowNode` | [21](21-专利动作.md#21-专利动作.md) |
 | `GetApplyTags` | [21](21-专利动作.md#21-专利动作.md) |
 | `GetCaseApplicant` | [41](41-发文页读取.md#41-发文页读取.md) |
-| `GetCaseContact` | [21](21-专利动作.md#21-专利动作.md) |
+| `GetCaseContact` | [21](21-专利动作.md#21-专利动作.md)、[59](59-PCT提醒联系人兜底与案件补录.md#22-读取案件现有联系人去重) |
 | `GetCaseInventor` | [21](21-专利动作.md#21-专利动作.md) |
 | `GetCasePriority` | [21](21-专利动作.md#21-专利动作.md) |
 | `GetCustomerCaseAgency` | [21](21-专利动作.md#21-专利动作.md) |
