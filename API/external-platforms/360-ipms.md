@@ -105,6 +105,8 @@ Content-Type: multipart/form-data
 | `010501:000005K17DGJR0000A00` | 读取 `0603` 待办流程办理元数据 | `[JSON.stringify({ wfOInsId, mode: 3 })]` |
 | `010501:000005OWWN1ID0000A00` | 提交 `0603` 流程审批 | `[dataJson, wfOInsId, cmdDataJson, null]` |
 
+> 说明：`010501:000005K17DGJR0000A00` 与 `010501:000005OWWN1ID0000A00` 同样用于 360 立案「代理机构确认撰写委托」节点写回 `PMPATENTMAIN.OFFICEMNGNO`，完整契约见 [58-360立案.md](../58-360立案.md)。
+
 ## 6. 扩展执行器补充契约
 
 以下条目来自当前代码。接口成功响应的完整字段和服务端重复处理语义尚无现场证据。
