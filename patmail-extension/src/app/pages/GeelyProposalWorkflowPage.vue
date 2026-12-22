@@ -4,6 +4,12 @@ import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { useFitColumns, type FitColumnDefinition } from '../../shell/use-fit-columns'
 import ColumnExportModal from '../components/ColumnExportModal.vue'
+import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
+import {
+  DEFAULT_EASY_FLOW_URGENCY_ID,
+  EASY_FLOW_URGENCY_OPTIONS,
+  formatEasyFlowUrgencyLabel,
+} from '../../workflow/submit-flow'
 import { loadSavedExportColumns } from '../export-columns-store'
 import type { BasicDataSnapshot, FileTypeTreeSnapshot } from '../../api/dictionaries/types'
 import { downloadXlsxRows, downloadXlsxSheets } from '../../customer/xlsx-table'
@@ -1693,16 +1699,11 @@ const submitFlowTotal = ref(0)
 const submittingItemId = ref<string | null>(null)
 let submitFlowStopRequested = false
 const SUBMIT_FLOW_STORAGE_KEY = 'patmail.geelyProposal.submitConfig.v1'
-const GEELY_URGENCY_OPTIONS = [
-  { value: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', label: '一般' },
-  { value: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD', label: '加急' },
-  { value: '714244BB-2694-4D69-851B-9F819E4B7369', label: '特急' },
-]
 const submitFlowConfig = ref({
   autoSubmitAfterCreate: false,
   reviewerId: '',
   reviewerName: '',
-  urgencyId: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F',
+  urgencyId: DEFAULT_EASY_FLOW_URGENCY_ID,
   remark: '',
 })
 const reviewerDictItems = ref<Array<{ id: string; name: string }>>([])
@@ -3559,7 +3560,7 @@ async function runBatchSubmitProposals(): Promise<void> {
     errorMessage.value = '当前没有可提审的已建案提案。'
     return
   }
-  const urgencyLabel = GEELY_URGENCY_OPTIONS.find(o => o.value === submitFlowConfig.value.urgencyId)?.label ?? '一般'
+  const urgencyLabel = formatEasyFlowUrgencyLabel(submitFlowConfig.value.urgencyId)
   const confirmed = await confirmDialog({
     title: `确认一键提审所有 ${targets.length} 件已建案吉利提案？`,
     message: `审核人：${submitFlowConfig.value.reviewerName || '免审自动 END / 不指定'}\n紧急程度：${urgencyLabel}\n提审备注：${submitFlowConfig.value.remark || '（无）'}`,
@@ -4301,27 +4302,20 @@ function stopBatchCreate(): void {
         </div>
       </div>
 
-      <div v-if="activeBusinessMode === 'proposal-create'" class="geely-submit-params">
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;white-space:nowrap;cursor:pointer;">
-          <input v-model="submitFlowConfig.autoSubmitAfterCreate" type="checkbox">
-          <span>建案后自动提审</span>
-        </label>
-        <div class="geely-submit-field geely-submit-reviewer">
-          <span style="font-size:12px;color:var(--muted,#6b7280);white-space:nowrap;">提审审核人</span>
-          <ThemeSelect v-model="selectedSubmitReviewerId" :options="reviewerSelectOptions" placeholder="选择审核人" @open="loadSubmitReviewers" />
-        </div>
-        <div class="geely-submit-field geely-submit-urgency">
-          <span style="font-size:12px;color:var(--muted,#6b7280);white-space:nowrap;">紧急程度</span>
-          <ThemeSelect v-model="submitFlowConfig.urgencyId" :options="GEELY_URGENCY_OPTIONS" />
-        </div>
-        <input
-          v-model="submitFlowConfig.remark"
-          type="text"
-          class="geely-input"
-          style="flex:1 1 200px;min-width:160px;height:32px;padding:0 10px;border:1px solid var(--border,#ebd5df);border-radius:8px;font-size:12.5px;"
-          placeholder="提审备注（选填）"
-        >
-      </div>
+      <WorkflowSubmitBar
+        v-if="activeBusinessMode === 'proposal-create'"
+        v-model:auto-submit="submitFlowConfig.autoSubmitAfterCreate"
+        auto-submit-label="建案后自动提审"
+        v-model:reviewer-id="selectedSubmitReviewerId"
+        reviewer-label="提审审核人"
+        :reviewer-options="reviewerSelectOptions"
+        reviewer-placeholder="选择审核人"
+        v-model:urgency-id="submitFlowConfig.urgencyId"
+        :urgency-options="EASY_FLOW_URGENCY_OPTIONS"
+        v-model:remark="submitFlowConfig.remark"
+        style="margin-top: 8px"
+        @open-reviewers="loadSubmitReviewers"
+      />
 
       <div v-if="activeBusinessMode === 'proposal-create'" class="geely-bottom-actions">
         <div class="geely-actions">
@@ -5738,48 +5732,4 @@ function stopBatchCreate(): void {
   font-size: 12px;
 }
 
-.geely-submit-params {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 12px;
-  padding: 10px 12px;
-  margin-top: 8px;
-  border: 1px solid var(--border, #f2dce6);
-  border-radius: 10px;
-  background: #fff9fc;
-}
-
-.geely-submit-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.geely-submit-reviewer {
-  flex: 0 1 220px;
-  min-width: 180px;
-}
-
-.geely-submit-urgency {
-  flex: 0 0 auto;
-}
-
-.geely-submit-urgency :deep(.theme-select) {
-  width: 96px;
-  min-width: 0;
-}
-
-.geely-submit-reviewer :deep(.theme-select) {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.geely-submit-params :deep(.theme-select-trigger) {
-  min-width: 0;
-  height: 32px;
-  padding: 0 28px 0 10px;
-  font-size: 12.5px;
-}
 </style>

@@ -1383,7 +1383,7 @@ export async function runGeelyEasyInspectProposalPageWorld(
   }
 
   try {
-    const cleanApplyId = applyId.trim()
+    const cleanApplyId = asText(applyId).trim()
     if (!cleanApplyId) {
       return { ok: false, error: '缺少 apply_id，无法核验服务端提案状态。' }
     }
@@ -1418,7 +1418,7 @@ export async function runGeelyEasyInspectProposalPageWorld(
       return { ok: false, error: 'EASY 未返回可核验的子案查询结果。' }
     }
     const caseRows = asArr(rawCases)
-    const normalizedCase = caseNumber.trim().toUpperCase()
+    const normalizedCase = asText(caseNumber).trim().toUpperCase()
     const matchingCases = caseRows.filter(r => asText(r.customer_volume).trim().toUpperCase() === normalizedCase)
     if (matchingCases.length > 1 || matchingCases.some(row => !asText(row.apply_case_id).trim())) {
       return { ok: false, error: 'EASY 子案未返回唯一可核验的 ID，请先核对。' }
@@ -1823,7 +1823,7 @@ export async function runGeelyEasyOpenProposalTabPageWorld(
   caseTypeId: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
-    const cleanApplyId = applyId.trim()
+    const cleanApplyId = (typeof applyId === 'string' ? applyId : '').trim()
     if (!cleanApplyId) {
       return { ok: false, error: '缺少 apply_id，无法打开 EASY 提案页。' }
     }
