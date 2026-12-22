@@ -34,7 +34,7 @@ import {
   uploadTclLocalZip,
   verifyTclIpmsArchive,
 } from '../services/tcl-automation-client'
-import { batchMarkEasyFilesCompleted } from '../services/easy-file-status-client'
+import { batchMarkEasyFilesReceiptRegistered } from '../services/easy-file-status-client'
 import {
   formatTclIpmsArchiveSummary,
   formatTclIpmsBatchSummary,
@@ -1087,22 +1087,22 @@ async function markUploadedAsCompleted(): Promise<void> {
     return
   }
   const confirmed = await confirmDialog({
-    title: `确认将 ${ids.length} 份官文标为「已完成 (SN)」？`,
-    message: '直接复用本次查询结果中的 file_id，通过 SaveFileReceiveInfo (isbatch=true) 批量改为「已完成」，不重新检索 EASY。',
-    confirmLabel: '确认标为已完成',
+    title: `确认将 ${ids.length} 份官文标为「已登回执 (FN)」？`,
+    message: '直接复用本次查询结果中的 file_id，通过 SaveFileReceiveInfo (isbatch=true) 批量改为「已登回执」，不重新检索 EASY。',
+    confirmLabel: '确认标为已登回执',
   })
   if (!confirmed) return
   markingCompleted.value = true
   try {
-    const res = await batchMarkEasyFilesCompleted('tcl-ipms-transfer', ids)
+    const res = await batchMarkEasyFilesReceiptRegistered('tcl-ipms-transfer', ids)
     if (res.ok) {
       const idSet = new Set(ids)
       const next = new Set(markedCompletedIds.value)
       for (const id of ids) next.add(id)
       markedCompletedIds.value = next
-      rawFiles.value = rawFiles.value.map(r => (idSet.has(r.fileId) ? { ...r, fileStatus: '已完成' } : r))
+      rawFiles.value = rawFiles.value.map(r => (idSet.has(r.fileId) ? { ...r, fileStatus: '已登回执' } : r))
       await persistDeskSnapshot()
-      statusMessage.value = `已在 EASY 批量标为「已完成」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已完成 ${res.skippedCount} 条）` : ''}。`
+      statusMessage.value = `已在 EASY 批量标为「已登回执」：成功 ${res.updatedCount} 条${res.skippedCount > 0 ? `（跳过已登回执 ${res.skippedCount} 条）` : ''}。`
     } else {
       errorMessage.value = res.error
     }
@@ -1252,7 +1252,7 @@ async function markUploadedAsCompleted(): Promise<void> {
             :disabled="markingCompleted || uploading || running || markCompletedFileIds.length === 0"
             @click="markUploadedAsCompleted"
           >
-            {{ markingCompleted ? '标记中...' : `一键标为已完成 (${markCompletedFileIds.length})` }}
+            {{ markingCompleted ? '标记中...' : `一键标为已登回执 (${markCompletedFileIds.length})` }}
           </button>
           <button type="button" class="tcl-btn tcl-btn-ghost tcl-btn-sm" @click="openIpms('loop')">
             查看 IPMS 归档进度

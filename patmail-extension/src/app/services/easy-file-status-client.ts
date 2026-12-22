@@ -29,6 +29,19 @@ export async function batchUpdateEasyFileStatus(params: {
   return reply
 }
 
+export async function batchMarkEasyFilesReceiptRegistered(
+  workflowId: string,
+  fileIds: string[],
+  remark = ''
+): Promise<EasyBatchUpdateFileStatusReply> {
+  return batchUpdateEasyFileStatus({
+    workflowId,
+    fileIds,
+    statusCode: 'FN',
+    remark,
+  })
+}
+
 export async function batchMarkEasyFilesCompleted(
   workflowId: string,
   fileIds: string[],

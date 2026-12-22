@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { batchMarkEasyFilesReceiptRegistered } from '../../src/app/services/easy-file-status-client'
 import {
   formatTclIpmsArchiveSummary,
   formatTclIpmsBatchSummary,
@@ -139,5 +142,38 @@ describe('tcl-transfer workflow helpers', () => {
         checkedAt: '2026-12-21T04:30:00Z',
       })
     ).toBe('IPMS 正在解析中（RUNNING · 已落库 3 条）')
+  })
+
+  it('marks TCL uploaded files as FN (已登回执) rather than SN (已完成)', async () => {
+    const sendMessage = vi.fn().mockResolvedValue({
+      ok: true,
+      statusCode: 'FN',
+      statusLabel: '已登回执',
+      updatedCount: 1,
+      skippedCount: 0,
+      batchCount: 1,
+    })
+    vi.stubGlobal('chrome', { runtime: { sendMessage } })
+    try {
+      const reply = await batchMarkEasyFilesReceiptRegistered('tcl-ipms-transfer', ['11111111-1111-4111-8111-111111111111'])
+      expect(reply.ok).toBe(true)
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'batchUpdateStatus',
+          workflowId: 'tcl-ipms-transfer',
+          statusCode: 'FN',
+        })
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    const pageSource = readFileSync(
+      resolve(__dirname, '../../src/app/pages/TclTransferWorkflowPage.vue'),
+      'utf8'
+    )
+    expect(pageSource).toContain('batchMarkEasyFilesReceiptRegistered')
+    expect(pageSource).toContain('已登回执 (FN)')
+    expect(pageSource).not.toContain('batchMarkEasyFilesCompleted')
   })
 })
