@@ -3,6 +3,7 @@ import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import {
   CMB_AUTOMATION_CHANNEL,
+  type CmbActiveMailSummary,
   type CmbCrossVerifyTaskInput,
   type CmbExecuteSendReply,
   type CmbExecutionStep,
@@ -13,6 +14,7 @@ import {
   type CmbSendReceipt,
   type CmbSendTaskPayload,
   type CmbSendWalProgress,
+  type CmbSubmitFlowWalProgress,
   type CmbSyncWalStatesReply,
 } from '../shared/cmb-transfer-channel'
 import { isRecord } from '../shared/guards'
@@ -33,6 +35,15 @@ class CmbFnWal extends WorkflowWal<{ receipt: CmbFnReceipt }, CmbFnWalProgress> 
 class CmbSendWal extends WorkflowWal<{ receipt: CmbSendReceipt }, CmbSendWalProgress> {
   protected completed({ receipt }: { receipt: CmbSendReceipt }): boolean {
     return receipt.status === 'submitted' || receipt.status === 'draft_saved'
+  }
+  protected notSent({ receipt }: { receipt: CmbSendReceipt }): boolean {
+    return receipt.status === 'failed' && receipt.writeStarted === false
+  }
+}
+
+class CmbSubmitFlowWal extends WorkflowWal<{ receipt: CmbSendReceipt }, CmbSubmitFlowWalProgress> {
+  protected completed({ receipt }: { receipt: CmbSendReceipt }): boolean {
+    return receipt.status === 'submitted' || receipt.status === 'in_review'
   }
   protected notSent({ receipt }: { receipt: CmbSendReceipt }): boolean {
     return receipt.status === 'failed' && receipt.writeStarted === false
@@ -1137,6 +1148,8 @@ export async function runCmbEasySendTaskPageWorld(
       }
       const urgencies = asArr(urgencyRes.UrgencyList)
       const defaultUrgency = urgencies.sort((a, b) => (Number(a.seq) || 99) - (Number(b.seq) || 99))[0]
+      const effectiveUrgencyId = asText(task.submitUrgencyId).trim() || asText(defaultUrgency?.urgency_id)
+      const effectiveRemark = asText(task.submitRemark).trim()
       const lastStatus = asRec(lastRes.last_status)
       if (asText(lastStatus.status).trim() && asText(f.status).trim() && asText(lastStatus.status).trim() !== asText(f.status).trim()) {
         steps.push({ name: currentStep, ok: false, detail: '流程状态已变化，已保留草稿' })
@@ -1170,7 +1183,7 @@ export async function runCmbEasySendTaskPageWorld(
           f_audit_type_id: 'submit',
           f_next_user_id: isDirectEnd ? '' : reviewerId,
           f_next_user_name: isDirectEnd ? '' : reviewerName,
-          f_remark: '',
+          f_remark: effectiveRemark,
           f_ep_proc: '',
           f_obj_id: mailId,
           f_cur_status: asText(f.status) || '-1',
@@ -1191,7 +1204,7 @@ export async function runCmbEasySendTaskPageWorld(
           leg_due_date: '',
           f_score: '',
           f_is_parallel: '0',
-          f_urgency_id: asText(defaultUrgency?.urgency_id),
+          f_urgency_id: effectiveUrgencyId,
           finishdate: 'false',
           f_cur_proc_status_fd: '',
           f_cur_remark_fd: '',
@@ -1217,13 +1230,15 @@ export async function runCmbEasySendTaskPageWorld(
         steps.push({ name: currentStep, ok: false, detail: submitErr })
         return fail(submitErr, 'pending_verification')
       }
+      const reviewNodeName = asText(next.node_name_zh_cn).trim() || '流程复核'
       return {
         ok: true,
         receipt: {
           taskKey: task.taskKey,
           caseVolume: task.caseVolume,
-          status: 'submitted',
+          status: isDirectEnd ? 'submitted' : 'in_review',
           mailId,
+          flowNodeName: isDirectEnd ? '结束' : reviewNodeName,
           steps,
           finishedAt: nowIso(),
           writeStarted: true,
@@ -1366,8 +1381,18 @@ export async function runCmbEasyVerifySendPageWorld(
     }
     const flow = asRec(flowRes.Result)
     const nodeCode = asText(flow.node_code).trim().toUpperCase()
+    const flowNodeName = asText(flow.node_name_zh_cn).trim()
+    const flowStatus = Number(flow.status)
+    const sendTime = asText(row.send_time).trim()
     const files = asArr(filesRes.TableRows).map(f => asText(f.file_name).trim()).filter(Boolean)
-    const isEnded = nodeCode === 'END'
+    const isEnded =
+      nodeCode === 'END' || flowStatus === 5000 || flowStatus === 99999 || flowNodeName === '结束' || Boolean(sendTime)
+    const isInReview =
+      !isEnded &&
+      ((Number.isFinite(flowStatus) && flowStatus > 0) ||
+        (Boolean(asText(flow.cur_node_id).trim()) &&
+          nodeCode !== 'FIRST' &&
+          !/^(启动流程|拟稿|草稿)$/.test(flowNodeName)))
     const hasEmptyTableColumn = (rawHtml: string): boolean => {
       let html = rawHtml
       if (!/<table\b/i.test(html) && /&lt;table\b/i.test(html)) {
@@ -1401,7 +1426,7 @@ export async function runCmbEasyVerifySendPageWorld(
       }
       return false
     }
-    if (!isEnded && hasEmptyTableColumn(asText(row.mail_body))) {
+    if (!isEnded && !isInReview && hasEmptyTableColumn(asText(row.mail_body))) {
       return {
         ok: false,
         error: '草稿已创建但尚未应用招商正文/收件人规则（仍含空列），请点击「续传」补全。',
@@ -1410,9 +1435,10 @@ export async function runCmbEasyVerifySendPageWorld(
           caseVolume: '',
           status: 'pending_verification',
           mailId,
+          flowNodeName: flowNodeName || '草稿',
           steps: [
             { name: '核验草稿', ok: false, detail: '检测到未删空的表格列（草稿尚未完成招商模板保存）' },
-            { name: '核验流程节点', ok: true, detail: `当前节点：${nodeCode || '草稿'}` },
+            { name: '核验流程节点', ok: true, detail: `当前节点：${flowNodeName || nodeCode || '草稿'}` },
           ],
           finishedAt: new Date().toISOString(),
           writeStarted: true,
@@ -1422,21 +1448,33 @@ export async function runCmbEasyVerifySendPageWorld(
         },
       }
     }
+    const verifiedStatus: CmbSendReceipt['status'] = isEnded ? 'submitted' : isInReview ? 'in_review' : 'draft_saved'
+    const resolvedNodeName = isEnded ? '结束' : isInReview ? flowNodeName || '流程复核' : flowNodeName || '草稿'
     return {
       ok: true,
       receipt: {
         taskKey,
         caseVolume: '',
-        status: isEnded ? 'submitted' : 'draft_saved',
+        status: verifiedStatus,
         mailId,
+        flowNodeName: resolvedNodeName,
+        ...(sendTime ? { sendTime } : {}),
         steps: [
           { name: '核验草稿', ok: true, detail: `附件 ${files.length} 个` },
-          { name: '核验流程节点', ok: true, detail: isEnded ? '已办结(END)' : `当前节点：${nodeCode || '草稿'}` },
+          {
+            name: '核验流程节点',
+            ok: true,
+            detail: isEnded
+              ? `已办结(${resolvedNodeName})${sendTime ? ` · ${sendTime}` : ''}`
+              : isInReview
+                ? `审核中(${resolvedNodeName})`
+                : `当前节点：${resolvedNodeName}`,
+          },
         ],
         finishedAt: new Date().toISOString(),
         writeStarted: true,
         retryable: false,
-        canResume: !isEnded,
+        canResume: !isEnded && !isInReview,
         attachmentNames: files.length ? files : undefined,
       },
     }
@@ -1509,7 +1547,19 @@ export async function runCmbEasyCrossVerifyMailsPageWorld(input: {
   customerName: string
   createStartDate: string
   tasks: CmbCrossVerifyTaskInput[]
-}): Promise<Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }>> {
+}): Promise<
+  Record<
+    string,
+    {
+      status: 'submitted' | 'in_review' | 'draft_saved'
+      mailId: string
+      flowNodeName?: string
+      sendTime?: string
+      detail: string
+      finishedAt: string
+    }
+  >
+> {
   const TIMEOUT_MS = 20_000
   const CONCURRENCY = 6
   const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -1588,7 +1638,7 @@ export async function runCmbEasyCrossVerifyMailsPageWorld(input: {
         pageIndex: String(page),
         pageSize: '200',
         _PK: 'mail_id',
-        colsel: ';mail_id;mail_subject;mail_type;customer_name;create_time;',
+        colsel: ';mail_id;case_volume;mail_subject;mail_type;customer_name;create_time;',
         log_pagename: 'maildraft.aspx',
       })
       const batch = asArr(json?.TableRows)
@@ -1687,41 +1737,212 @@ export async function runCmbEasyCrossVerifyMailsPageWorld(input: {
     return false
   }
 
-  const matches: Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }> = {}
+  const statusRank = (s: 'submitted' | 'in_review' | 'draft_saved'): number =>
+    s === 'submitted' ? 3 : s === 'in_review' ? 2 : 1
+  const draftIdSet = new Set(draftRows.map(r => norm(asText(r.mail_id))).filter(Boolean))
+
+  type CandidateHit = {
+    status: 'submitted' | 'in_review' | 'draft_saved'
+    mailId: string
+    flowNodeName?: string
+    sendTime?: string
+    createTime?: string
+    detail: string
+    finishedAt: string
+  }
+  type ResolvedHit = CandidateHit & {
+    activeMail?: CmbActiveMailSummary
+  }
+
+  const candidatesByTask = new Map<string, Map<string, CandidateHit>>()
   const recordHit = (
     taskKey: string,
-    status: 'submitted' | 'draft_saved',
+    status: 'submitted' | 'in_review' | 'draft_saved',
     mailId: string,
     detail: string,
-    rawTime: string
+    rawTime: string,
+    flowNodeName?: string,
+    sendTime?: string,
+    createTime?: string
   ) => {
     if (!GUID_RE_LOCAL.test(mailId)) return
-    const prev = matches[taskKey]
-    if (prev?.status === 'submitted' && status !== 'submitted') return
-    if (prev && prev.status === status) return
+    const normId = norm(mailId)
+    let taskMap = candidatesByTask.get(taskKey)
+    if (!taskMap) {
+      taskMap = new Map<string, CandidateHit>()
+      candidatesByTask.set(taskKey, taskMap)
+    }
+    const prev = taskMap.get(normId)
     const finishedAt = rawTime ? rawTime : new Date().toISOString()
-    matches[taskKey] = { status, mailId, detail, finishedAt }
+    if (prev && statusRank(prev.status) > statusRank(status)) return
+    if (prev && statusRank(prev.status) === statusRank(status) && prev.finishedAt.localeCompare(finishedAt) >= 0) return
+    taskMap.set(normId, {
+      status,
+      mailId,
+      ...(flowNodeName ? { flowNodeName } : {}),
+      ...(sendTime ? { sendTime } : {}),
+      ...(createTime ? { createTime } : {}),
+      detail,
+      finishedAt,
+    })
   }
 
   for (const row of listRows) {
     const mailId = asText(row.mail_id).trim()
     if (!GUID_RE_LOCAL.test(mailId)) continue
+    const isInDraftBox = draftIdSet.has(norm(mailId))
     const nodeName = asText(row.node_name).trim()
-    const status: 'submitted' | 'draft_saved' = /草稿|拟稿/i.test(nodeName) ? 'draft_saved' : 'submitted'
-    const rawTime = asText(row.send_time).trim() || asText(row.create_time).trim()
-    const detail = `原站发文列表命中（${nodeName || (status === 'submitted' ? '已提审' : '草稿')}）`
+    const sendTime = asText(row.send_time).trim()
+    const createTime = asText(row.create_time).trim()
+    let status: 'submitted' | 'in_review' | 'draft_saved'
+    let flowNodeName: string
+    let detail: string
+    if (isInDraftBox || !nodeName || /^(启动流程|拟稿|草稿)$|草稿|拟稿/i.test(nodeName)) {
+      status = 'draft_saved'
+      flowNodeName = nodeName || '草稿'
+      detail = isInDraftBox ? '原站发文草稿箱命中' : `原站发文列表命中（${flowNodeName}）`
+    } else if (nodeName === '结束' || /^end$/i.test(nodeName) || Boolean(sendTime)) {
+      status = 'submitted'
+      flowNodeName = nodeName || '结束'
+      detail = `原站发文列表命中（${flowNodeName}${sendTime ? ` · ${sendTime}` : ''}）`
+    } else {
+      status = 'in_review'
+      flowNodeName = nodeName
+      detail = `原站发文列表命中（审核中：${flowNodeName}）`
+    }
+    const rawTime = sendTime || createTime
     for (const task of tasks) {
-      if (matchesTask(row, task)) recordHit(task.taskKey, status, mailId, detail, rawTime)
+      if (matchesTask(row, task)) {
+        recordHit(task.taskKey, status, mailId, detail, rawTime, flowNodeName, sendTime || undefined, createTime || undefined)
+      }
     }
   }
 
   for (const row of draftRows) {
     const mailId = asText(row.mail_id).trim()
     if (!GUID_RE_LOCAL.test(mailId)) continue
-    const rawTime = asText(row.create_time).trim()
+    const createTime = asText(row.create_time).trim()
     const detail = '原站发文草稿箱命中'
     for (const task of tasks) {
-      if (matchesTask(row, task)) recordHit(task.taskKey, 'draft_saved', mailId, detail, rawTime)
+      if (matchesTask(row, task)) {
+        recordHit(task.taskKey, 'draft_saved', mailId, detail, createTime, '草稿', undefined, createTime || undefined)
+      }
+    }
+  }
+
+  // Secondary check: EASY Getmaillist may show node_name="流程复核" with send_time=""
+  // even when GetFlowInfo.status === 5000 (flow already ended per mail.js / IhgFlow.js).
+  const reviewMailIdSet = new Set<string>()
+  for (const taskMap of candidatesByTask.values()) {
+    for (const hit of taskMap.values()) {
+      if (hit.status === 'in_review') reviewMailIdSet.add(hit.mailId)
+    }
+  }
+  const reviewMailIds = Array.from(reviewMailIdSet)
+  if (reviewMailIds.length > 0) {
+    const postFlowInfo = async (mailId: string): Promise<Record<string, unknown> | null> => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+      try {
+        const resp = await fetch('/AjaxServers/Common.ashx', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams({
+            Call: 'GetFlowInfo',
+            obj_id: mailId,
+            flow_type: 'CO',
+            flow_sub_type: '',
+            log_pagename: 'IhgFlow.aspx',
+          }).toString(),
+          signal: controller.signal,
+        })
+        if (!resp.ok) return null
+        const json = asRec(JSON.parse(await resp.text()))
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false || ci.Status === false) return null
+        return asRec(json.Result)
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const flowByMailId = new Map<string, Record<string, unknown>>()
+    let fIdx = 0
+    const flowWorkers = new Array(Math.min(CONCURRENCY, reviewMailIds.length)).fill(0).map(async () => {
+      while (fIdx < reviewMailIds.length) {
+        const mid = reviewMailIds[fIdx++]
+        const res = await postFlowInfo(mid)
+        if (res) flowByMailId.set(mid, res)
+      }
+    })
+    await Promise.all(flowWorkers)
+
+    for (const taskMap of candidatesByTask.values()) {
+      for (const [normId, hit] of taskMap.entries()) {
+        if (hit.status !== 'in_review') continue
+        const f = flowByMailId.get(hit.mailId)
+        if (!f) continue
+        const fStatus = Number(f.status)
+        const fCode = asText(f.node_code).trim().toUpperCase()
+        const fName = asText(f.node_name_zh_cn).trim()
+        if (fCode === 'END' || fStatus === 5000 || fStatus === 99999 || fName === '结束') {
+          taskMap.set(normId, {
+            ...hit,
+            status: 'submitted',
+            flowNodeName: '结束',
+            detail: '原站核验命中（流程已完成）',
+          })
+        } else if ((Number.isFinite(fStatus) && fStatus <= 0) || fCode === 'FIRST') {
+          taskMap.set(normId, {
+            ...hit,
+            status: 'draft_saved',
+            flowNodeName: fName || '草稿',
+            detail: `原站核验命中（${fName || '草稿'}）`,
+          })
+        }
+      }
+    }
+  }
+
+  const matches: Record<string, ResolvedHit> = {}
+  for (const [taskKey, taskMap] of candidatesByTask.entries()) {
+    const unique = [...taskMap.values()]
+    if (!unique.length) continue
+    const primary = unique
+      .slice()
+      .sort((a, b) => statusRank(b.status) - statusRank(a.status) || b.finishedAt.localeCompare(a.finishedAt))[0]
+    if (primary.status !== 'submitted') {
+      matches[taskKey] = { ...primary }
+      continue
+    }
+    const primaryId = norm(primary.mailId)
+    const unended = unique
+      .filter(c => norm(c.mailId) !== primaryId && c.status !== 'submitted')
+      .sort((a, b) => {
+        const aTime = a.createTime || a.finishedAt || ''
+        const bTime = b.createTime || b.finishedAt || ''
+        return bTime.localeCompare(aTime) || statusRank(b.status) - statusRank(a.status)
+      })
+    const latest = unended[0]
+    if (latest) {
+      matches[taskKey] = {
+        ...primary,
+        activeMail: {
+          mailId: latest.mailId,
+          status: latest.status === 'draft_saved' ? 'draft_saved' : 'in_review',
+          ...(latest.flowNodeName ? { flowNodeName: latest.flowNodeName } : {}),
+          ...(latest.createTime ? { createTime: latest.createTime } : {}),
+          ...(latest.detail ? { detail: latest.detail } : {}),
+        },
+      }
+    } else {
+      matches[taskKey] = { ...primary }
     }
   }
 
@@ -1754,9 +1975,370 @@ export function runCmbEasyOpenMailTabPageWorld(
   }
 }
 
+/**
+ * Injected into EASY tab MAIN world: submits an already-saved mail draft's flow.
+ * Pure API, zero sleep, single-attempt MailSubmit with readback verification. Must stay self-contained.
+ */
+export async function runCmbEasySubmitFlowPageWorld(params: {
+  taskKey: string
+  mailId: string
+  caseVolume: string
+  reviewerId: string
+  reviewerName: string
+  urgencyId: string
+  remark: string
+}): Promise<CmbExecuteSendReply> {
+  const WRITE_TIMEOUT_MS = 90_000
+  const READ_TIMEOUT_MS = 60_000
+  const steps: CmbExecutionStep[] = []
+  const nowIso = () => new Date().toISOString()
+  const mailId = (params.mailId || '').trim()
+  const reviewerId = (params.reviewerId || '').trim()
+  const reviewerName = (params.reviewerName || '').trim()
+  const requestedUrgencyId = (params.urgencyId || '').trim()
+  const remark = (params.remark || '').trim()
+  let writeStarted = false
+
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+
+  const isBusyText = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
+  const isRetryableHttp = (status: number): boolean => status === 408 || status === 429 || status >= 500
+  const waitMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+  const fail = (error: string, status: CmbSendReceipt['status'] = writeStarted ? 'pending_verification' : 'failed'): CmbExecuteSendReply => ({
+    ok: false,
+    error,
+    receipt: {
+      taskKey: params.taskKey,
+      caseVolume: params.caseVolume,
+      status,
+      mailId: mailId || undefined,
+      steps,
+      finishedAt: nowIso(),
+      error,
+      writeStarted,
+      retryable: !writeStarted,
+      canResume: Boolean(mailId),
+      failedStep: '提交发文流程',
+    },
+  })
+
+  const postFormOnce = async (
+    ashx: string,
+    bodyParams: Record<string, string>,
+    timeoutMs = WRITE_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(bodyParams).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        throw Object.assign(
+          new Error(`EASY 接口 ${ashx} (${bodyParams.Call ?? ''}) HTTP ${resp.status}`),
+          { retryable: isRetryableHttp(resp.status) }
+        )
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) {
+        throw Object.assign(new Error(`EASY 接口 ${ashx} (${bodyParams.Call ?? ''}) 请求超时`), { retryable: true })
+      }
+      if (err && typeof err === 'object' && ('nonRetryable' in err || 'retryable' in err)) throw err
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), { retryable: true })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const postReadForm = async (ashx: string, bodyParams: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const json = await postFormOnce(ashx, bodyParams, READ_TIMEOUT_MS)
+        const ci = asRec(json.ClientInfo)
+        if (ci.Status === false) {
+          const msg = asText(ci.Message).trim() || `EASY 读取失败 (${bodyParams.Call ?? ''})`
+          if (isBusyText(msg) && attempt < 3) {
+            lastErr = new Error(msg)
+            await waitMs(250 * attempt)
+            continue
+          }
+          throw Object.assign(new Error(msg), { retryable: isBusyText(msg) })
+        }
+        return json
+      } catch (err) {
+        lastErr = err
+        const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        await waitMs(250 * attempt)
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`EASY 读取失败 (${bodyParams.Call ?? ''})`)
+  }
+
+  try {
+    const flowRes = await postReadForm('Common.ashx', {
+      Call: 'GetFlowInfo',
+      obj_id: mailId,
+      flow_type: 'CO',
+      flow_sub_type: '',
+      log_pagename: 'IhgFlow.aspx',
+    })
+    const f = asRec(flowRes.Result)
+    if (!asText(f.flow_id).trim()) {
+      steps.push({ name: '提交发文流程', ok: true, detail: '未返回流程信息，已保留草稿待人工确认' })
+      return {
+        ok: true,
+        receipt: {
+          taskKey: params.taskKey,
+          caseVolume: params.caseVolume,
+          status: 'draft_saved',
+          mailId,
+          steps,
+          finishedAt: nowIso(),
+          writeStarted: false,
+          retryable: false,
+        },
+      }
+    }
+
+    const curNodeCode = asText(f.node_code).trim().toUpperCase()
+    const curNodeName = asText(f.node_name_zh_cn).trim()
+    const curStatusNum = Number(f.status)
+    if (curNodeCode === 'END' || curStatusNum === 5000 || curStatusNum === 99999 || curNodeName === '结束') {
+      steps.push({ name: '提交发文流程', ok: true, detail: '原站已处于结束节点' })
+      return {
+        ok: true,
+        receipt: {
+          taskKey: params.taskKey,
+          caseVolume: params.caseVolume,
+          status: 'submitted',
+          mailId,
+          flowNodeName: '结束',
+          steps,
+          finishedAt: nowIso(),
+          writeStarted: true,
+          retryable: false,
+        },
+      }
+    }
+    if (
+      (Number.isFinite(curStatusNum) && curStatusNum > 0) ||
+      (Boolean(asText(f.cur_node_id).trim()) && curNodeCode !== 'FIRST' && !/^(启动流程|拟稿|草稿)$/.test(curNodeName))
+    ) {
+      steps.push({ name: '提交发文流程', ok: true, detail: `原站已在审核节点（${curNodeName || curNodeCode || '审核中'}）` })
+      return {
+        ok: true,
+        receipt: {
+          taskKey: params.taskKey,
+          caseVolume: params.caseVolume,
+          status: 'in_review',
+          mailId,
+          flowNodeName: curNodeName || '流程复核',
+          steps,
+          finishedAt: nowIso(),
+          writeStarted: true,
+          retryable: false,
+        },
+      }
+    }
+
+    const [submitNodesRes, urgencyRes, lastRes] = await Promise.all([
+      postReadForm('Common.ashx', {
+        Call: 'GetFlowSubmit',
+        obj_id: mailId,
+        flow_id: asText(f.flow_id),
+        flow_type: asText(f.flow_type) || 'CO',
+        flow_sub_type: asText(f.flow_sub_type),
+        dept_id: asText(f.dept_id),
+        dept_full_name: asText(f.dept_full_name),
+        status: asText(f.status),
+        cur_node_id: asText(f.cur_node_id),
+        cur_user_id: asText(f.cur_user_id),
+        node_code: asText(f.node_code),
+        cn_name: asText(f.cn_name),
+        is_skip: asText(f.is_skip),
+        is_enabled: asText(f.is_enabled),
+        urgency_id: asText(f.urgency_id),
+        update_time: asText(f.update_time),
+        update_time_dd: asText(f.update_time_dd),
+        update_time_mm: asText(f.update_time_mm),
+        update_time_ss: asText(f.update_time_ss),
+        log_pagename: 'IhgFlow.aspx',
+      }),
+      postReadForm('Common.ashx', { Call: 'GetUrgencyList', log_pagename: 'IhgFlow.aspx' }),
+      postReadForm('Common.ashx', {
+        Call: 'GetFlowLastStatus',
+        obj_id: mailId,
+        flow_type: asText(f.flow_type) || 'CO',
+        log_pagename: 'IhgFlow.aspx',
+      }),
+    ])
+    const nodes = asArr(submitNodesRes.Result)
+    const current = nodes.find(n => asText(n.node_code).trim().toUpperCase() === 'FIRST')
+    const next = current ? nodes.find(n => asText(n.seq).trim() === asText(current.next).trim()) : undefined
+    const nextNodeCode = asText(next?.node_code).trim().toUpperCase()
+    const isDirectEnd = nextNodeCode === 'END'
+    const canSubmitToReviewer = Boolean(!isDirectEnd && next && reviewerId && reviewerName)
+
+    if (!current || !next || (!isDirectEnd && !canSubmitToReviewer)) {
+      steps.push({ name: '提交发文流程', ok: true, detail: '下一节点非免审(END)且未指定审核人，未提交' })
+      return {
+        ok: true,
+        receipt: {
+          taskKey: params.taskKey,
+          caseVolume: params.caseVolume,
+          status: 'draft_saved',
+          mailId,
+          steps,
+          finishedAt: nowIso(),
+          writeStarted: false,
+          retryable: false,
+        },
+      }
+    }
+
+    const urgencies = asArr(urgencyRes.UrgencyList)
+    const defaultUrgency = urgencies.sort((a, b) => (Number(a.seq) || 99) - (Number(b.seq) || 99))[0]
+    const effectiveUrgencyId = requestedUrgencyId || asText(defaultUrgency?.urgency_id)
+    const lastStatus = asRec(lastRes.last_status)
+    if (asText(lastStatus.status).trim() && asText(f.status).trim() && asText(lastStatus.status).trim() !== asText(f.status).trim()) {
+      steps.push({ name: '提交发文流程', ok: false, detail: '流程状态已变化，已保留草稿' })
+      return fail('流程状态已变化，请打开 EASY 核对后再提交。', 'pending_verification')
+    }
+
+    const verifyFlowAdvanced = async (): Promise<boolean> => {
+      try {
+        const check = await postReadForm('Common.ashx', {
+          Call: 'GetFlowInfo',
+          obj_id: mailId,
+          flow_type: asText(f.flow_type) || 'CO',
+          flow_sub_type: '',
+          log_pagename: 'IhgFlow.aspx',
+        })
+        const resNode = asRec(check.Result)
+        const code = asText(resNode.node_code).trim().toUpperCase()
+        if (isDirectEnd) return code === 'END'
+        return (code !== '' && code !== 'FIRST') || asText(resNode.cur_user_id).trim().toLowerCase() === reviewerId.toLowerCase()
+      } catch {
+        return false
+      }
+    }
+
+    const submitLabel = isDirectEnd ? '免审发文已提交至 END' : `已提交至复核人「${reviewerName}」`
+    writeStarted = true
+    let submitOk = false
+    let submitErr = ''
+    try {
+      const submitRes = await postFormOnce('Mail.ashx', {
+        handler: 'Mail.ashx',
+        Call: 'MailSubmit',
+        f_audit_type_id: 'submit',
+        f_next_user_id: isDirectEnd ? '' : reviewerId,
+        f_next_user_name: isDirectEnd ? '' : reviewerName,
+        f_remark: remark,
+        f_ep_proc: '',
+        f_obj_id: mailId,
+        f_cur_status: asText(f.status) || '-1',
+        f_status: isDirectEnd ? '5000' : asText(next.status) || '1000',
+        f_allow_edit: next.allow_edit ? '1' : '0',
+        f_flow_id: asText(f.flow_id),
+        f_flow_type: asText(f.flow_type) || 'CO',
+        f_flow_sub_type: asText(f.flow_sub_type),
+        f_cur_node_id: asText(current.node_id),
+        f_cur_node_code: 'FIRST',
+        f_next_node_id: asText(next.node_id),
+        f_next_node_code: isDirectEnd ? 'END' : nextNodeCode,
+        f_list_id: asText(next.list_id),
+        f_cur_node: asText(current.node_name_zh_cn),
+        pic_user: '',
+        int_due_date: '',
+        cus_due_date: '',
+        leg_due_date: '',
+        f_score: '',
+        f_is_parallel: '0',
+        f_urgency_id: effectiveUrgencyId,
+        finishdate: 'false',
+        f_cur_proc_status_fd: '',
+        f_cur_remark_fd: '',
+        f_cur_proc_note_fd: '',
+        log_pagename: 'IhgFlow.aspx',
+      })
+      const subCi = asRec(submitRes.ClientInfo)
+      if (subCi.Status === true && subCi.Result === true) {
+        submitOk = true
+      } else {
+        submitErr = asText(subCi.Message).trim() || 'MailSubmit 未返回明确成功回执'
+      }
+    } catch (err) {
+      submitErr = err instanceof Error ? err.message : 'MailSubmit 异常'
+    }
+
+    if (!submitOk && (await verifyFlowAdvanced())) {
+      steps.push({ name: '提交发文流程', ok: true, detail: `回查确认${submitLabel}` })
+      submitOk = true
+    } else if (submitOk) {
+      steps.push({ name: '提交发文流程', ok: true, detail: submitLabel })
+    }
+    if (!submitOk) {
+      steps.push({ name: '提交发文流程', ok: false, detail: submitErr })
+      return fail(submitErr, 'pending_verification')
+    }
+    const reviewNodeName = asText(next.node_name_zh_cn).trim() || '流程复核'
+    return {
+      ok: true,
+      receipt: {
+        taskKey: params.taskKey,
+        caseVolume: params.caseVolume,
+        status: isDirectEnd ? 'submitted' : 'in_review',
+        mailId,
+        flowNodeName: isDirectEnd ? '结束' : reviewNodeName,
+        steps,
+        finishedAt: nowIso(),
+        writeStarted: true,
+        retryable: false,
+      },
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '提交发文流程失败。'
+    steps.push({ name: '提交发文流程', ok: false, detail: msg })
+    return fail(msg)
+  }
+}
+
 export function createCmbAutomationHandler(host: CmbAutomationHost) {
   const fnWal = new CmbFnWal(host.journal)
   const sendWal = new CmbSendWal(host.journal)
+  const submitFlowWal = new CmbSubmitFlowWal(host.journal)
 
   const getFreshContext = async (): Promise<EasyConnectionContext> => {
     const cur = host.getConnectionContext()
@@ -1819,7 +2401,11 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
   const isSubmittedRecord = (rec: Record<string, unknown> | null): boolean => {
     if (!rec || rec.state !== 'completed') return false
     const progress = isRecord(rec.progress) ? rec.progress : null
-    return progress?.resultStatus === 'submitted' || progress?.lastStep === '免审发文已提交至 END'
+    return (
+      progress?.resultStatus === 'submitted' ||
+      progress?.resultStatus === 'in_review' ||
+      progress?.lastStep === '免审发文已提交至 END'
+    )
   }
 
   return async (message: unknown, sender: chrome.runtime.MessageSender): Promise<unknown> => {
@@ -2050,7 +2636,8 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         const raw = res[0]?.result as CmbExecuteSendReply | undefined
         const receipt = raw?.receipt
         if (receipt && head.revision !== undefined) {
-          const completed = receipt.status === 'submitted' || receipt.status === 'draft_saved'
+          const completed =
+            receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
           await host.journal({
             slot: 'workflow-write',
             scope,
@@ -2065,7 +2652,12 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
                 writeStarted: true,
                 mailId: receipt.mailId ?? (effectiveMailId || undefined),
                 submitFlow: task.submitFlow,
-                resultStatus: receipt.status === 'submitted' ? 'submitted' : receipt.status === 'draft_saved' ? 'draft_saved' : undefined,
+                resultStatus:
+                  receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
+                    ? receipt.status
+                    : undefined,
+                ...(receipt.flowNodeName ? { flowNodeName: receipt.flowNodeName } : {}),
+                ...(receipt.sendTime ? { sendTime: receipt.sendTime } : {}),
                 lastStep: receipt.failedStep ?? receipt.steps.at(-1)?.name,
                 attachmentNames: receipt.attachmentNames,
               } satisfies CmbSendWalProgress,
@@ -2129,13 +2721,23 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             })
             const raw = res[0]?.result as CmbExecuteSendReply | undefined
             if (raw?.receipt) {
-              const completed = raw.receipt.status === 'submitted' || raw.receipt.status === 'draft_saved'
+              const completed =
+                raw.receipt.status === 'submitted' ||
+                raw.receipt.status === 'in_review' ||
+                raw.receipt.status === 'draft_saved'
               await checkpoint({
                 phase: completed ? 'completed' : 'writing',
                 writeStarted: true,
                 mailId: raw.receipt.mailId,
                 submitFlow: task.submitFlow,
-                resultStatus: raw.receipt.status === 'submitted' ? 'submitted' : raw.receipt.status === 'draft_saved' ? 'draft_saved' : undefined,
+                resultStatus:
+                  raw.receipt.status === 'submitted' ||
+                  raw.receipt.status === 'in_review' ||
+                  raw.receipt.status === 'draft_saved'
+                    ? raw.receipt.status
+                    : undefined,
+                ...(raw.receipt.flowNodeName ? { flowNodeName: raw.receipt.flowNodeName } : {}),
+                ...(raw.receipt.sendTime ? { sendTime: raw.receipt.sendTime } : {}),
                 lastStep: raw.receipt.failedStep ?? raw.receipt.steps.at(-1)?.name,
                 attachmentNames: raw.receipt.attachmentNames,
               })
@@ -2160,7 +2762,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             canResume: (v): v is CmbSendWalProgress => isRecord(v) && v.writeStarted === false,
           }
         )
-        const ok = receipt.status === 'submitted' || receipt.status === 'draft_saved'
+        const ok = receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
         const enriched = { ...receipt, easyOrigin: expectedOrigin }
         return ok
           ? ({ ok: true, receipt: enriched } satisfies CmbExecuteSendReply)
@@ -2207,7 +2809,12 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
               phase: 'completed',
               writeStarted: true,
               mailId,
-              resultStatus: raw.receipt.status === 'submitted' ? 'submitted' : 'draft_saved',
+              resultStatus:
+                raw.receipt.status === 'submitted' || raw.receipt.status === 'in_review'
+                  ? raw.receipt.status
+                  : 'draft_saved',
+              ...(raw.receipt.flowNodeName ? { flowNodeName: raw.receipt.flowNodeName } : {}),
+              ...(raw.receipt.sendTime ? { sendTime: raw.receipt.sendTime } : {}),
               lastStep: raw.receipt.steps.at(-1)?.name,
               attachmentNames: raw.receipt.attachmentNames,
             } satisfies CmbSendWalProgress,
@@ -2217,6 +2824,145 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         await resetDeletedDraftWal(scope, head.revision)
       }
       return raw ?? { ok: false, error: 'EASY 页面未返回核验结果。' }
+    }
+
+    if (message.action === 'submitMailFlow') {
+      if (!host.isWriteSwitchOpen()) {
+        return { ok: false, error: '写开关已关闭，已拦截招商发文提审。' } satisfies CmbExecuteSendReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法执行提审。' } satisfies CmbExecuteSendReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies CmbExecuteSendReply
+      }
+      const taskKey = typeof message.taskKey === 'string' ? message.taskKey.trim() : ''
+      const linkedTaskKeys = Array.from(
+        new Set([
+          taskKey,
+          ...(Array.isArray(message.linkedTaskKeys)
+            ? message.linkedTaskKeys.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
+            : []),
+        ].filter(Boolean))
+      )
+      const mailId = typeof message.mailId === 'string' ? message.mailId.trim() : ''
+      if (!taskKey || !GUID_RE.test(mailId)) {
+        return { ok: false, error: '提审参数不完整或 mail_id 无效。' } satisfies CmbExecuteSendReply
+      }
+      const caseVolume = typeof message.caseVolume === 'string' ? message.caseVolume.trim() : ''
+      const reviewerId = typeof message.reviewerId === 'string' ? message.reviewerId.trim() : ''
+      const reviewerName = typeof message.reviewerName === 'string' ? message.reviewerName.trim() : ''
+      const urgencyId = typeof message.urgencyId === 'string' ? message.urgencyId.trim() : ''
+      const remark = typeof message.remark === 'string' ? message.remark.trim() : ''
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      const scope = JSON.stringify(['cmb-transfer-submit-flow', expectedOrigin, expectedOperator, mailId])
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+      try {
+        const { receipt } = await submitFlowWal.run(
+          scope,
+          true,
+          'submit-mail-flow',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({ phase: 'writing', writeStarted: true, mailId, lastStep: '提交发文流程' })
+            const res = await host.executeScript({
+              target: { tabId: easyTabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runCmbEasySubmitFlowPageWorld,
+              args: [{ taskKey, mailId, caseVolume, reviewerId, reviewerName, urgencyId, remark }],
+            })
+            const raw = res[0]?.result as CmbExecuteSendReply | undefined
+            if (raw?.receipt) {
+              const completed = raw.receipt.status === 'submitted' || raw.receipt.status === 'in_review'
+              await checkpoint({
+                phase: completed ? 'completed' : 'writing',
+                writeStarted: raw.receipt.writeStarted !== false,
+                mailId,
+                resultStatus:
+                  raw.receipt.status === 'submitted' ||
+                  raw.receipt.status === 'in_review' ||
+                  raw.receipt.status === 'draft_saved'
+                    ? raw.receipt.status
+                    : undefined,
+                ...(raw.receipt.flowNodeName ? { flowNodeName: raw.receipt.flowNodeName } : {}),
+                lastStep: raw.receipt.steps.at(-1)?.detail || raw.receipt.steps.at(-1)?.name,
+              })
+              return { receipt: raw.receipt }
+            }
+            return {
+              receipt: {
+                taskKey,
+                caseVolume,
+                status: 'pending_verification',
+                mailId,
+                steps: [],
+                finishedAt: new Date().toISOString(),
+                error: raw && !raw.ok ? raw.error : 'EASY 页面未返回提审回执，请先核验。',
+                writeStarted: true,
+                retryable: false,
+                canResume: true,
+              },
+            }
+          },
+          {
+            initial: { phase: 'init', writeStarted: false, mailId },
+            canResume: (v): v is CmbSubmitFlowWalProgress => isRecord(v) && v.writeStarted === false,
+          }
+        )
+        if (receipt.status === 'submitted' || receipt.status === 'in_review') {
+          for (const targetTaskKey of linkedTaskKeys) {
+            const sendScope = JSON.stringify(['cmb-transfer-send', expectedOrigin, expectedOperator, targetTaskKey])
+            try {
+              const sendHead = await host.journal({ slot: 'workflow-write', scope: sendScope, op: 'get' })
+              const prevRec = isRecord(sendHead.payload) ? sendHead.payload : null
+              const prevProgress = prevRec && isRecord(prevRec.progress) ? prevRec.progress : null
+              await host.journal({
+                slot: 'workflow-write',
+                scope: sendScope,
+                op: 'put',
+                expectedRevision: sendHead.revision ?? 0,
+                payload: {
+                  step: 'send-mail',
+                  at: Date.now(),
+                  state: 'completed',
+                  progress: {
+                    phase: 'completed',
+                    writeStarted: true,
+                    mailId,
+                    submitFlow: true,
+                    resultStatus: receipt.status,
+                    ...(receipt.flowNodeName ? { flowNodeName: receipt.flowNodeName } : {}),
+                    ...(Array.isArray(prevProgress?.attachmentNames) ? { attachmentNames: prevProgress.attachmentNames } : {}),
+                    lastStep: receipt.steps.at(-1)?.detail || (receipt.status === 'submitted' ? '免审发文已提交至 END' : '已提交审核'),
+                  } satisfies CmbSendWalProgress,
+                },
+              })
+            } catch {
+              // non-fatal send WAL sync error
+            }
+          }
+        }
+        const enriched = { ...receipt, easyOrigin: expectedOrigin }
+        const ok = receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
+        return ok
+          ? ({ ok: true, receipt: enriched } satisfies CmbExecuteSendReply)
+          : ({ ok: false, error: receipt.error || '提审未完成。', receipt: enriched } satisfies CmbExecuteSendReply)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '执行招商发文提审异常。'
+        return { ok: false, error: msg } satisfies CmbExecuteSendReply
+      }
     }
 
     if (message.action === 'syncWalStates') {
@@ -2250,19 +2996,50 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
               state === 'completed'
                 ? progress?.resultStatus === 'submitted' || progress?.lastStep === '免审发文已提交至 END'
                   ? 'submitted'
-                  : 'draft_saved'
+                  : progress?.resultStatus === 'in_review'
+                    ? 'in_review'
+                    : 'draft_saved'
                 : state === 'pending' && progress?.writeStarted !== false
                   ? 'pending_verification'
                   : null
             if (!status) return
-            if (status !== 'submitted' && mailId && GUID_RE.test(mailId) && head.revision !== undefined) {
+            if (status !== 'submitted' && status !== 'in_review' && mailId && GUID_RE.test(mailId) && head.revision !== undefined) {
               candidatesToVerify.push({ taskKey, scope, revision: head.revision, mailId })
             }
+            const flowNodeName = typeof progress?.flowNodeName === 'string' && progress.flowNodeName.trim()
+              ? progress.flowNodeName.trim()
+              : undefined
+            const sendTime = typeof progress?.sendTime === 'string' && progress.sendTime.trim()
+              ? progress.sendTime.trim()
+              : undefined
+            const rawActive = progress && isRecord(progress.activeMail) ? progress.activeMail : null
+            const activeMail: CmbActiveMailSummary | undefined =
+              rawActive &&
+              typeof rawActive.mailId === 'string' &&
+              GUID_RE.test(rawActive.mailId.trim()) &&
+              (rawActive.status === 'in_review' || rawActive.status === 'draft_saved')
+                ? {
+                    mailId: rawActive.mailId.trim(),
+                    status: rawActive.status,
+                    ...(typeof rawActive.flowNodeName === 'string' && rawActive.flowNodeName.trim()
+                      ? { flowNodeName: rawActive.flowNodeName.trim() }
+                      : {}),
+                    ...(typeof rawActive.createTime === 'string' && rawActive.createTime.trim()
+                      ? { createTime: rawActive.createTime.trim() }
+                      : {}),
+                    ...(typeof rawActive.detail === 'string' && rawActive.detail.trim()
+                      ? { detail: rawActive.detail.trim() }
+                      : {}),
+                  }
+                : undefined
             sendReceipts[taskKey] = {
               taskKey,
               caseVolume: '',
               status,
               mailId,
+              ...(flowNodeName ? { flowNodeName } : {}),
+              ...(sendTime ? { sendTime } : {}),
+              ...(activeMail ? { activeMail } : {}),
               steps: typeof progress?.lastStep === 'string' && progress.lastStep
                 ? [{ name: progress.lastStep, ok: status !== 'pending_verification' }]
                 : [],
@@ -2270,7 +3047,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
               easyOrigin: expectedOrigin,
               writeStarted: true,
               retryable: false,
-              canResume: Boolean(mailId),
+              canResume: Boolean(mailId) && status !== 'submitted' && status !== 'in_review',
               attachmentNames: Array.isArray(progress?.attachmentNames) ? progress.attachmentNames.map(String) : undefined,
             }
           } catch {
@@ -2312,17 +3089,48 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             ],
           })
           const hits = isRecord(crossRes[0]?.result)
-            ? (crossRes[0].result as Record<string, { status: 'submitted' | 'draft_saved'; mailId: string; detail: string; finishedAt: string }>)
+            ? (crossRes[0].result as Record<
+                string,
+                {
+                  status: 'submitted' | 'in_review' | 'draft_saved'
+                  mailId: string
+                  flowNodeName?: string
+                  sendTime?: string
+                  detail: string
+                  finishedAt: string
+                  activeMail?: CmbActiveMailSummary
+                }
+              >)
             : {}
           for (const [taskKey, hit] of Object.entries(hits)) {
             if (!hit || !GUID_RE.test(hit.mailId)) continue
             const existing = sendReceipts[taskKey]
-            if (existing && (existing.status === 'submitted' || existing.status === hit.status)) continue
+            const existingFlowNode = existing?.flowNodeName ?? ''
+            const existingSendTime = existing?.sendTime ?? ''
+            const existingActive = existing?.activeMail
+            const nextActive = hit.activeMail
+            const activeSame =
+              (existingActive?.mailId ?? '') === (nextActive?.mailId ?? '') &&
+              (existingActive?.status ?? '') === (nextActive?.status ?? '') &&
+              (existingActive?.flowNodeName ?? '') === (nextActive?.flowNodeName ?? '')
+            if (
+              existing &&
+              existing.status === hit.status &&
+              existing.mailId === hit.mailId &&
+              existingFlowNode === (hit.flowNodeName ?? '') &&
+              existingSendTime === (hit.sendTime ?? '') &&
+              activeSame
+            ) {
+              continue
+            }
             sendReceipts[taskKey] = {
               taskKey,
               caseVolume: sendTasks.find(t => t.taskKey === taskKey)?.caseVolume ?? '',
               status: hit.status,
               mailId: hit.mailId,
+              ...(hit.flowNodeName ? { flowNodeName: hit.flowNodeName } : {}),
+              ...(hit.sendTime ? { sendTime: hit.sendTime } : {}),
+              ...(nextActive ? { activeMail: nextActive } : {}),
               steps: [{ name: '原站交叉核验命中', ok: true, detail: hit.detail }],
               finishedAt: hit.finishedAt || new Date().toISOString(),
               easyOrigin: expectedOrigin,
@@ -2349,6 +3157,9 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
                     writeStarted: true,
                     mailId: hit.mailId,
                     resultStatus: hit.status,
+                    ...(hit.flowNodeName ? { flowNodeName: hit.flowNodeName } : {}),
+                    ...(hit.sendTime ? { sendTime: hit.sendTime } : {}),
+                    ...(nextActive ? { activeMail: nextActive } : {}),
                     lastStep: hit.detail,
                   } satisfies CmbSendWalProgress,
                 },

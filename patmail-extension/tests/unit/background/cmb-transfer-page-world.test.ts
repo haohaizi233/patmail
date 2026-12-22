@@ -724,7 +724,7 @@ describe('cmb-transfer-page-world', () => {
     })
 
     const res = await runCmbEasySendTaskPageWorld(task, '', { Call: 'GetSearchFiles' })
-    expect(res).toMatchObject({ ok: true, receipt: { status: 'submitted' } })
+    expect(res).toMatchObject({ ok: true, receipt: { status: 'in_review' } })
     expect(createdNames).toBe('PA260001CN-办理登记手续通知书.pdf')
     expect(savedCc).toContain('李发明(li.inv@cmbchina.com);')
     expect(submittedNextCode).toBe('AUDIT')
@@ -1102,5 +1102,246 @@ describe('cmb-transfer-page-world', () => {
     const prunedVerify = await runCmbEasyVerifySendPageWorld('b1:1', MAIL_ID)
     expect(prunedVerify.ok).toBe(true)
     expect(prunedVerify.receipt?.status).toBe('draft_saved')
+  })
+
+  it('distinguishes draft (empty node_name / 启动流程), in_review (流程复核 status=1000), and ended (流程复核 status=5000 / 结束) in cross-verify and heals polluted WAL', async () => {
+    const emptyNodeDraftId = '11111111-1111-4111-8111-111111111111'
+    const firstNodeDraftId = '22222222-2222-4222-8222-222222222222'
+    const reviewMailId = '33333333-3333-4333-8333-333333333333'
+    const reviewEndedMailId = '55555555-5555-4555-8555-555555555555'
+    const endedMailId = '44444444-4444-4444-8444-444444444444'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'Getmaildraft') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRowsCount: '1',
+          TableRows: [
+            {
+              mail_id: emptyNodeDraftId,
+              mail_subject: '关于转达--PA26111250CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              create_time: '2026-12-21',
+            },
+          ],
+        })
+      }
+      if (params.Call === 'Getmaillist') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRowsCount: '5',
+          TableRows: [
+            {
+              mail_id: emptyNodeDraftId,
+              case_volume: 'PA26111250CND',
+              mail_subject: '关于转达--PA26111250CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              node_name: '',
+              send_time: '',
+              create_time: '2026-12-21',
+            },
+            {
+              mail_id: firstNodeDraftId,
+              case_volume: 'PA26115969CND',
+              mail_subject: '关于转达--PA26115969CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              node_name: '启动流程',
+              send_time: '',
+              create_time: '2026-12-21',
+            },
+            {
+              mail_id: reviewMailId,
+              case_volume: 'PA2313814CND',
+              mail_subject: '关于转达--PA2313814CND-发明专利证书(签章)',
+              mail_type: '专利电子证书',
+              node_name: '流程复核',
+              send_time: '',
+              create_time: '2026-12-21',
+            },
+            {
+              mail_id: reviewEndedMailId,
+              case_volume: 'PA26112299CND',
+              mail_subject: '关于转达--PA26112299CND-发明专利申请初步审查合格通知书',
+              mail_type: '发明专利申请初步审查合格通知书转达',
+              node_name: '流程复核',
+              send_time: '',
+              create_time: '2026-12-21',
+            },
+            {
+              mail_id: endedMailId,
+              case_volume: 'PA2310427CND',
+              mail_subject: '关于转达--PA2310427CND-专利证书',
+              mail_type: '专利电子证书',
+              node_name: '结束',
+              send_time: '2026-12-22',
+              create_time: '2026-12-21',
+            },
+          ],
+        })
+      }
+      if (params.Call === 'GetFlowInfo') {
+        if (params.obj_id === reviewEndedMailId) {
+          return Response.json({
+            ClientInfo: { IsLogin: true, Status: true },
+            Result: { status: 5000, node_code: '', node_name_zh_cn: '流程复核' },
+          })
+        }
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: { status: 1000, node_code: '', node_name_zh_cn: '流程复核' },
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+    })
+
+    const hits = await runCmbEasyCrossVerifyMailsPageWorld({
+      customerName: '招商银行',
+      createStartDate: '2026-12-17',
+      tasks: [
+        { taskKey: 't:empty', caseVolume: 'PA26111250CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+        { taskKey: 't:first', caseVolume: 'PA26115969CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+        { taskKey: 't:review', caseVolume: 'PA2313814CND', mailTypeName: '专利电子证书', fileDescriptions: [] },
+        { taskKey: 't:reviewEnded', caseVolume: 'PA26112299CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+        { taskKey: 't:ended', caseVolume: 'PA2310427CND', mailTypeName: '专利电子证书', fileDescriptions: [] },
+      ],
+    })
+    fetchMock.mockRestore()
+
+    expect(hits['t:empty']).toMatchObject({ status: 'draft_saved', mailId: emptyNodeDraftId })
+    expect(hits['t:first']).toMatchObject({ status: 'draft_saved', mailId: firstNodeDraftId, flowNodeName: '启动流程' })
+    expect(hits['t:review']).toMatchObject({ status: 'in_review', mailId: reviewMailId, flowNodeName: '流程复核' })
+    expect(hits['t:reviewEnded']).toMatchObject({ status: 'submitted', mailId: reviewEndedMailId, flowNodeName: '结束' })
+    expect(hits['t:ended']).toMatchObject({ status: 'submitted', mailId: endedMailId, flowNodeName: '结束', sendTime: '2026-12-22' })
+
+    // Verify syncWalStates heals historically polluted WAL records marked as 'submitted'
+    const journal = createMemoryJournal()
+    const origin = 'http://183.36.43.66:88'
+    const operator = 'op-cmb'
+    for (const [tk, mid] of [['t:empty', emptyNodeDraftId], ['t:review', reviewMailId]] as const) {
+      const scope = JSON.stringify(['cmb-transfer-send', origin, operator, tk])
+      await journal({
+        slot: 'workflow-write',
+        scope,
+        op: 'put',
+        expectedRevision: 0,
+        payload: {
+          step: 'send-mail',
+          at: Date.now(),
+          state: 'completed',
+          progress: { phase: 'completed', writeStarted: true, mailId: mid, resultStatus: 'submitted', lastStep: '旧误判记录' },
+        },
+      })
+    }
+
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html' } as chrome.runtime.MessageSender
+    const handler = createCmbAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async () => [{ result: hits }]),
+    })
+    const synced = await handler(
+      {
+        channel: CMB_AUTOMATION_CHANNEL,
+        action: 'syncWalStates',
+        taskKeys: ['t:empty', 't:review', 't:reviewEnded', 't:ended'],
+        fnFileIds: [],
+        customerName: '招商银行',
+        createStartDate: '2026-12-17',
+        sendTasks: [
+          { taskKey: 't:empty', caseVolume: 'PA26111250CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+          { taskKey: 't:review', caseVolume: 'PA2313814CND', mailTypeName: '专利电子证书', fileDescriptions: [] },
+          { taskKey: 't:reviewEnded', caseVolume: 'PA26112299CND', mailTypeName: '发明专利申请初步审查合格通知书转达', fileDescriptions: [] },
+          { taskKey: 't:ended', caseVolume: 'PA2310427CND', mailTypeName: '专利电子证书', fileDescriptions: [] },
+        ],
+      },
+      sender
+    ) as { ok: boolean; crossVerifiedCount?: number; sendReceipts: Record<string, { status: string; flowNodeName?: string; sendTime?: string }> }
+
+    expect(synced.ok).toBe(true)
+    expect(synced.crossVerifiedCount).toBe(5)
+    expect(synced.sendReceipts['t:empty']?.status).toBe('draft_saved')
+    expect(synced.sendReceipts['t:review']).toMatchObject({ status: 'in_review', flowNodeName: '流程复核' })
+    expect(synced.sendReceipts['t:reviewEnded']).toMatchObject({ status: 'submitted', flowNodeName: '结束' })
+    expect(synced.sendReceipts['t:ended']).toMatchObject({ status: 'submitted', flowNodeName: '结束', sendTime: '2026-12-22' })
+
+    const healedEmpty = await journal({
+      slot: 'workflow-write',
+      scope: JSON.stringify(['cmb-transfer-send', origin, operator, 't:empty']),
+      op: 'get',
+    })
+    expect(healedEmpty.payload).toMatchObject({ state: 'completed', progress: { resultStatus: 'draft_saved' } })
+
+    const healedReview = await journal({
+      slot: 'workflow-write',
+      scope: JSON.stringify(['cmb-transfer-send', origin, operator, 't:review']),
+      op: 'get',
+    })
+    expect(healedReview.payload).toMatchObject({ state: 'completed', progress: { resultStatus: 'in_review', flowNodeName: '流程复核' } })
+  })
+
+  it('classifies 流程复核 (status=1000) as in_review, status=5000 as ended (submitted), and status=99999 as submitted', async () => {
+    const rawTableHtml =
+      '<table><tr><td>序号</td><td>贵方案号</td><td>我方案号</td></tr><tr><td>1</td><td></td><td>PA2313814CND</td></tr></table>'
+    let flowPayload: Record<string, unknown> = {
+      status: 1000,
+      node_code: '',
+      node_name_zh_cn: '流程复核',
+      cur_node_id: '77bc608b-d83f-4fd5-a7bd-b3cd345d3ea6',
+    }
+    let sendTime = ''
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          MailInfo: [{ mail_id: MAIL_ID, mail_body: rawTableHtml, send_time: sendTime }],
+        })
+      }
+      if (params.Call === 'GetFlowInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          Result: flowPayload,
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: false },
+          TableRows: [{ file_name: '发明专利证书.pdf' }],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    const inReviewRes = await runCmbEasyVerifySendPageWorld('b4:1', MAIL_ID)
+    expect(inReviewRes.ok).toBe(true)
+    expect(inReviewRes.receipt).toMatchObject({ status: 'in_review', flowNodeName: '流程复核', canResume: false })
+
+    // Per EASY mail.js: rowflow.node_code == "END" || rowflow.status == "5000" => isFlowEnded = true
+    flowPayload = {
+      status: 5000,
+      node_code: '',
+      node_name_zh_cn: '流程复核',
+      cur_node_id: '77bc608b-d83f-4fd5-a7bd-b3cd345d3ea6',
+    }
+    const flowDone5000Res = await runCmbEasyVerifySendPageWorld('b4:1', MAIL_ID)
+    expect(flowDone5000Res.ok).toBe(true)
+    expect(flowDone5000Res.receipt).toMatchObject({ status: 'submitted', flowNodeName: '结束', canResume: false })
+
+    flowPayload = {
+      status: 99999,
+      node_code: 'END',
+      node_name_zh_cn: '结束',
+      cur_node_id: '5A0F9ABF-0816-4FBB-A682-212FDDBE5224',
+    }
+    sendTime = '2026-12-22'
+    const endedRes = await runCmbEasyVerifySendPageWorld('b4:1', MAIL_ID)
+    fetchMock.mockRestore()
+    expect(endedRes.ok).toBe(true)
+    expect(endedRes.receipt).toMatchObject({ status: 'submitted', flowNodeName: '结束', sendTime: '2026-12-22', canResume: false })
   })
 })

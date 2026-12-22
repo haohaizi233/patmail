@@ -19,11 +19,22 @@ export interface CmbFnReceipt {
   retryable?: boolean
 }
 
+export interface CmbActiveMailSummary {
+  mailId: string
+  status: 'in_review' | 'draft_saved'
+  flowNodeName?: string
+  createTime?: string
+  detail?: string
+}
+
 export interface CmbSendReceipt {
   taskKey: string
   caseVolume: string
-  status: 'submitted' | 'draft_saved' | 'pending_verification' | 'failed'
+  status: 'submitted' | 'in_review' | 'draft_saved' | 'pending_verification' | 'failed'
   mailId?: string
+  flowNodeName?: string
+  sendTime?: string
+  activeMail?: CmbActiveMailSummary
   steps: CmbExecutionStep[]
   finishedAt: string
   error?: string
@@ -56,6 +67,17 @@ export interface CmbSendTaskPayload {
   files: CmbSendTaskFilePayload[]
   mailConfig: CmbMailConfig
   submitFlow: boolean
+  submitUrgencyId?: string
+  submitRemark?: string
+}
+
+export interface CmbSubmitFlowWalProgress {
+  phase: 'init' | 'writing' | 'completed'
+  writeStarted: boolean
+  mailId: string
+  resultStatus?: 'submitted' | 'in_review' | 'draft_saved'
+  flowNodeName?: string
+  lastStep?: string
 }
 
 export interface CmbFnWalProgress {
@@ -70,7 +92,10 @@ export interface CmbSendWalProgress {
   writeStarted: boolean
   mailId?: string
   submitFlow?: boolean
-  resultStatus?: 'submitted' | 'draft_saved'
+  resultStatus?: 'submitted' | 'in_review' | 'draft_saved'
+  flowNodeName?: string
+  sendTime?: string
+  activeMail?: CmbActiveMailSummary
   lastStep?: string
   attachmentNames?: string[]
 }
@@ -111,6 +136,18 @@ export type CmbAutomationRequest =
       action: 'verifySendTask'
       taskKey: string
       mailId?: string
+    }
+  | {
+      channel: typeof CMB_AUTOMATION_CHANNEL
+      action: 'submitMailFlow'
+      taskKey: string
+      linkedTaskKeys?: string[]
+      mailId: string
+      caseVolume?: string
+      reviewerId?: string
+      reviewerName?: string
+      urgencyId?: string
+      remark?: string
     }
   | {
       channel: typeof CMB_AUTOMATION_CHANNEL

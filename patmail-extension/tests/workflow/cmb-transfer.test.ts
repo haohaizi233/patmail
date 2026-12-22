@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { workflowWriteStep } from '../../src/background/workflow-write'
 import { MessageType } from '../../src/shared/message'
 import {
+  buildCmbLinkedMailGroups,
   buildCmbPlanSheets,
   buildCmbRecipients,
   classifyCmbFiles,
@@ -14,9 +15,15 @@ import {
   formatCmbEasyRecipients,
   parseCmbDeskSnapshot,
   resolveCmbBuiltinDescriptionLeaf,
+  resolveCmbCrossVerifyTaskHit,
   transformCmbMailBody,
   type CmbFileRecord,
 } from '../../src/workflow/cmb-transfer'
+import {
+  DEFAULT_EASY_FLOW_URGENCY_ID,
+  EASY_FLOW_URGENCY_OPTIONS,
+  formatEasyFlowUrgencyLabel,
+} from '../../src/workflow/submit-flow'
 
 function makeFile(overrides: Partial<CmbFileRecord> & { fileId: string; fileDescription: string }): CmbFileRecord {
   return {
@@ -270,5 +277,161 @@ describe('cmb-transfer pure logic', () => {
     const kept = transformCmbMailBody(populatedColHtml)
     expect(kept).toContain('贵方案号')
     expect(kept).toContain('CMB-001')
+  })
+
+  it('preserves submit urgency, remark, and reviewer in parseCmbDeskSnapshot', () => {
+    const snap = parseCmbDeskSnapshot({
+      version: 1,
+      savedAt: 123456,
+      customerName: '招商银行',
+      updateStart: '2026-01-01',
+      updateEnd: '2026-12-22',
+      submitFlow: true,
+      submitUrgencyId: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD',
+      submitRemark: '加急核对',
+      mailConfig: {
+        ...CMB_MAIL_DEFAULTS,
+        reviewerId: '11111111-2222-3333-4444-555555555555',
+        reviewerName: '李复核',
+      },
+      files: [],
+      selectedFnIds: [],
+      selectedTaskKeys: [],
+      fnReceiptsByFileId: {},
+      sendReceiptsByTaskKey: {},
+      statusMessage: '',
+    })
+    expect(snap).not.toBeNull()
+    expect(snap?.submitUrgencyId).toBe('20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD')
+    expect(snap?.submitRemark).toBe('加急核对')
+    expect(snap?.mailConfig?.reviewerId).toBe('11111111-2222-3333-4444-555555555555')
+    expect(snap?.mailConfig?.reviewerName).toBe('李复核')
+  })
+
+  it('exposes shared EASY flow urgency options and formats labels', () => {
+    expect(EASY_FLOW_URGENCY_OPTIONS).toHaveLength(3)
+    expect(formatEasyFlowUrgencyLabel(DEFAULT_EASY_FLOW_URGENCY_ID)).toBe('一般')
+    expect(formatEasyFlowUrgencyLabel('20c0abe7-ee1d-4679-ba7e-6ec5fbaa45bd')).toBe('加急')
+    expect(formatEasyFlowUrgencyLabel('714244BB-2694-4D69-851B-9F819E4B7369')).toBe('特急')
+    expect(formatEasyFlowUrgencyLabel('')).toBe('一般')
+    expect(formatEasyFlowUrgencyLabel('CUSTOM-ID')).toBe('CUSTOM-ID')
+  })
+
+  it('groups only multi-task shared mailIds in buildCmbLinkedMailGroups with partner volumes', () => {
+    const groups = buildCmbLinkedMailGroups(
+      [
+        { taskKey: 't1', caseVolume: 'PA01' },
+        { taskKey: 't2', caseVolume: 'PA02' },
+        { taskKey: 't3', caseVolume: 'PA03' },
+        { taskKey: 't4', caseVolume: 'PA04' },
+        { taskKey: 't5', caseVolume: 'PA05' },
+        { taskKey: 't6', caseVolume: '' },
+      ],
+      {
+        t1: { mailId: 'AAAA-1111' },
+        t2: { mailId: 'aaaa-1111' },
+        t3: { mailId: 'BBBB-2222' },
+        t4: { mailId: '' },
+        t5: { mailId: 'CCCC-3333' },
+        t6: { mailId: 'cccc-3333' },
+      }
+    )
+
+    expect(Object.keys(groups).sort()).toEqual(['t1', 't2', 't5', 't6'])
+    expect(groups.t1).toEqual({
+      groupIndex: 1,
+      paletteIndex: 0,
+      mailId: 'aaaa-1111',
+      taskKeys: ['t1', 't2'],
+      partnerCaseVolumes: ['PA02'],
+    })
+    expect(groups.t2).toEqual({
+      groupIndex: 1,
+      paletteIndex: 0,
+      mailId: 'aaaa-1111',
+      taskKeys: ['t1', 't2'],
+      partnerCaseVolumes: ['PA01'],
+    })
+    expect(groups.t5).toEqual({
+      groupIndex: 2,
+      paletteIndex: 1,
+      mailId: 'cccc-3333',
+      taskKeys: ['t5', 't6'],
+      partnerCaseVolumes: ['t6'],
+    })
+    expect(groups.t6.partnerCaseVolumes).toEqual(['PA05'])
+    expect(groups.t3).toBeUndefined()
+    expect(groups.t4).toBeUndefined()
+  })
+
+  it('surfaces latest unended duplicate mail as activeMail when primary hit is submitted', () => {
+    const resolved = resolveCmbCrossVerifyTaskHit([
+      {
+        status: 'submitted',
+        mailId: 'bf2ca7c1-e566-46e6-8d0d-c7826b55fb0d',
+        flowNodeName: '结束',
+        sendTime: '2026-12-22',
+        createTime: '2026-12-21',
+        detail: '原站发文列表命中（结束 · 2026-12-22）',
+        finishedAt: '2026-12-22',
+      },
+      {
+        status: 'draft_saved',
+        mailId: '11111111-1111-1111-1111-111111111111',
+        flowNodeName: '草稿',
+        createTime: '2026-12-20',
+        detail: '原站发文草稿箱命中',
+        finishedAt: '2026-12-20',
+      },
+      {
+        status: 'in_review',
+        mailId: '06f097b7-5044-4afe-a722-6f801868ee11',
+        flowNodeName: '流程复核',
+        createTime: '2026-12-22',
+        detail: '原站发文列表命中（审核中：流程复核）',
+        finishedAt: '2026-12-22',
+      },
+    ])
+
+    expect(resolved?.mailId).toBe('bf2ca7c1-e566-46e6-8d0d-c7826b55fb0d')
+    expect(resolved?.status).toBe('submitted')
+    expect(resolved?.activeMail).toEqual({
+      mailId: '06f097b7-5044-4afe-a722-6f801868ee11',
+      status: 'in_review',
+      flowNodeName: '流程复核',
+      createTime: '2026-12-22',
+      detail: '原站发文列表命中（审核中：流程复核）',
+    })
+
+    const allEnded = resolveCmbCrossVerifyTaskHit([
+      {
+        status: 'submitted',
+        mailId: 'bf2ca7c1-e566-46e6-8d0d-c7826b55fb0d',
+        flowNodeName: '结束',
+        detail: 'done 1',
+        finishedAt: '2026-12-21',
+      },
+      {
+        status: 'submitted',
+        mailId: '06f097b7-5044-4afe-a722-6f801868ee11',
+        flowNodeName: '结束',
+        detail: 'done 2',
+        finishedAt: '2026-12-22',
+      },
+    ])
+    expect(allEnded?.mailId).toBe('06f097b7-5044-4afe-a722-6f801868ee11')
+    expect(allEnded?.activeMail).toBeUndefined()
+
+    const onlyReview = resolveCmbCrossVerifyTaskHit([
+      {
+        status: 'in_review',
+        mailId: '06f097b7-5044-4afe-a722-6f801868ee11',
+        flowNodeName: '流程复核',
+        detail: 'reviewing',
+        finishedAt: '2026-12-22',
+      },
+    ])
+    expect(onlyReview?.status).toBe('in_review')
+    expect(onlyReview?.activeMail).toBeUndefined()
   })
 })

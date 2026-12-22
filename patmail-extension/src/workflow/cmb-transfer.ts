@@ -1,7 +1,7 @@
 import type { PatentFile } from '../api/file-search-types'
 import { systemScope } from '../recovery/wal-ledger'
 import { isRecord } from '../shared/guards'
-import type { CmbFnReceipt, CmbSendReceipt } from '../shared/cmb-transfer-channel'
+import type { CmbActiveMailSummary, CmbFnReceipt, CmbSendReceipt } from '../shared/cmb-transfer-channel'
 
 export interface CmbFileRecord {
   fileId: string
@@ -877,6 +877,132 @@ export function formatCmbEasyRecipients(entries: readonly string[]): string {
   return parts.join('')
 }
 
+export interface CmbLinkedMailGroupInfo {
+  groupIndex: number
+  paletteIndex: number
+  mailId: string
+  taskKeys: string[]
+  partnerCaseVolumes: string[]
+}
+
+/**
+ * Dynamically groups current-plan tasks that share the same `mailId` (from WAL or live cross-verify).
+ * Never persists linkage into history so stale records cannot pollute current runs.
+ */
+export function buildCmbLinkedMailGroups(
+  tasks: readonly Pick<CmbSendTask, 'taskKey' | 'caseVolume'>[],
+  receiptsByTaskKey: Readonly<Record<string, Pick<CmbSendReceipt, 'mailId'>>>
+): Record<string, CmbLinkedMailGroupInfo> {
+  const byMailId = new Map<string, Array<Pick<CmbSendTask, 'taskKey' | 'caseVolume'>>>()
+  for (const task of tasks) {
+    const mailId = (receiptsByTaskKey[task.taskKey]?.mailId ?? '').trim().toLowerCase()
+    if (!mailId) continue
+    const list = byMailId.get(mailId) ?? []
+    list.push(task)
+    byMailId.set(mailId, list)
+  }
+
+  const out: Record<string, CmbLinkedMailGroupInfo> = {}
+  let groupIndex = 0
+  for (const [mailId, members] of byMailId.entries()) {
+    if (members.length < 2) continue
+    groupIndex += 1
+    const paletteIndex = (groupIndex - 1) % 4
+    const taskKeys = members.map(m => m.taskKey)
+    for (const member of members) {
+      const partnerCaseVolumes: string[] = []
+      const seen = new Set<string>()
+      for (const other of members) {
+        if (other.taskKey === member.taskKey) continue
+        const label = other.caseVolume.trim() || other.taskKey
+        if (seen.has(label)) continue
+        seen.add(label)
+        partnerCaseVolumes.push(label)
+      }
+      out[member.taskKey] = {
+        groupIndex,
+        paletteIndex,
+        mailId,
+        taskKeys,
+        partnerCaseVolumes,
+      }
+    }
+  }
+  return out
+}
+
+export interface CmbCrossVerifyCandidate {
+  status: 'submitted' | 'in_review' | 'draft_saved'
+  mailId: string
+  flowNodeName?: string
+  sendTime?: string
+  createTime?: string
+  detail: string
+  finishedAt: string
+}
+
+export interface CmbCrossVerifyResolvedHit extends CmbCrossVerifyCandidate {
+  activeMail?: CmbActiveMailSummary
+}
+
+/**
+ * Selects the primary hit for a task (highest status rank, tie-break latest finishedAt).
+ * When the primary hit is already `submitted`, surfaces the latest non-submitted sibling mail
+ * as `activeMail` so newer unended duplicate mails are never hidden behind older ended ones.
+ */
+export function resolveCmbCrossVerifyTaskHit(
+  candidates: readonly CmbCrossVerifyCandidate[]
+): CmbCrossVerifyResolvedHit | null {
+  if (!candidates.length) return null
+  const rank = (s: CmbCrossVerifyCandidate['status']): number =>
+    s === 'submitted' ? 3 : s === 'in_review' ? 2 : 1
+
+  const byMailId = new Map<string, CmbCrossVerifyCandidate>()
+  for (const c of candidates) {
+    const id = c.mailId.trim().toLowerCase()
+    if (!id) continue
+    const prev = byMailId.get(id)
+    if (
+      !prev ||
+      rank(c.status) > rank(prev.status) ||
+      (rank(c.status) === rank(prev.status) && c.finishedAt.localeCompare(prev.finishedAt) > 0)
+    ) {
+      byMailId.set(id, c)
+    }
+  }
+  const unique = [...byMailId.values()]
+  if (!unique.length) return null
+
+  const primary = unique
+    .slice()
+    .sort((a, b) => rank(b.status) - rank(a.status) || b.finishedAt.localeCompare(a.finishedAt))[0]
+
+  if (primary.status !== 'submitted') {
+    return { ...primary }
+  }
+
+  const primaryId = primary.mailId.trim().toLowerCase()
+  const unended = unique
+    .filter(c => c.mailId.trim().toLowerCase() !== primaryId && c.status !== 'submitted')
+    .sort((a, b) => {
+      const aTime = a.createTime || a.finishedAt || ''
+      const bTime = b.createTime || b.finishedAt || ''
+      return bTime.localeCompare(aTime) || rank(b.status) - rank(a.status)
+    })
+
+  const latest = unended[0]
+  if (!latest) return { ...primary }
+
+  const activeMail: CmbActiveMailSummary = {
+    mailId: latest.mailId,
+    status: latest.status === 'draft_saved' ? 'draft_saved' : 'in_review',
+    ...(latest.flowNodeName ? { flowNodeName: latest.flowNodeName } : {}),
+    ...(latest.createTime ? { createTime: latest.createTime } : {}),
+    ...(latest.detail ? { detail: latest.detail } : {}),
+  }
+  return { ...primary, activeMail }
+}
+
 export interface CmbDeskSnapshot {
   version: 1
   savedAt: number
@@ -884,6 +1010,8 @@ export interface CmbDeskSnapshot {
   updateStart: string
   updateEnd: string
   submitFlow: boolean
+  submitUrgencyId?: string
+  submitRemark?: string
   activeTab?: 'send' | 'fn' | 'rest' | 'rules'
   branchFilter?: string
   keyword?: string
@@ -915,6 +1043,8 @@ function parseCmbMailConfig(raw: unknown): CmbMailConfig | undefined {
     fixedCcFirst: str('fixedCcFirst'),
     fixedBcc: bcc,
     signatureName: str('signatureName'),
+    reviewerId: str('reviewerId'),
+    reviewerName: str('reviewerName'),
     postFileTempText: str('postFileTempText'),
     targetFileDesc: str('targetFileDesc'),
     salutationFrom: str('salutationFrom'),
@@ -972,6 +1102,8 @@ export function parseCmbDeskSnapshot(raw: unknown): CmbDeskSnapshot | null {
     updateStart: typeof raw.updateStart === 'string' ? raw.updateStart : CMB_DEFAULT_QUERY.updateStart,
     updateEnd: typeof raw.updateEnd === 'string' ? raw.updateEnd : '',
     submitFlow: Boolean(raw.submitFlow),
+    submitUrgencyId: typeof raw.submitUrgencyId === 'string' ? raw.submitUrgencyId : undefined,
+    submitRemark: typeof raw.submitRemark === 'string' ? raw.submitRemark : undefined,
     activeTab,
     branchFilter: typeof raw.branchFilter === 'string' ? raw.branchFilter : undefined,
     keyword: typeof raw.keyword === 'string' ? raw.keyword : undefined,

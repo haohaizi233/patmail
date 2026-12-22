@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
 import { FILE_SEARCH_TIMEOUT_MS, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import { fileSearchPageCountMatches } from '../../api/file-search-normalizer'
 import type { PatentFile } from '../../api/file-search-types'
@@ -24,16 +25,23 @@ import {
   markCmbFnBatch,
   openCmbEasyMail,
   resumeCmbSendTask,
+  submitCmbMailFlow,
   syncCmbWalStates,
   verifyCmbFnBatch,
   verifyCmbSendTask,
 } from '../services/cmb-automation-client'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
+  DEFAULT_EASY_FLOW_URGENCY_ID,
+  EASY_FLOW_URGENCY_OPTIONS,
+  formatEasyFlowUrgencyLabel,
+} from '../../workflow/submit-flow'
+import {
   isCmbTransientFailure,
   shouldAutoResumeCmbSend,
 } from '../../workflow/cmb-status-resilience'
 import {
+  buildCmbLinkedMailGroups,
   buildCmbPlanSheets,
   classifyCmbFiles,
   CMB_BUILTIN_SIGNATURES,
@@ -99,6 +107,8 @@ const updateStart = ref<string>(CMB_DEFAULT_QUERY.updateStart)
 const updateEnd = ref<string>(todayDate())
 const timeoutMs = ref<FileSearchTimeoutMs>(300_000)
 const submitFlow = ref(false)
+const submitUrgencyId = ref<string>(DEFAULT_EASY_FLOW_URGENCY_ID)
+const submitRemark = ref('')
 
 const timeoutOptions = FILE_SEARCH_TIMEOUT_MS.map(ms => ({
   value: ms,
@@ -191,9 +201,12 @@ const signatureSelectOptions = computed(() => {
   return opts
 })
 const reviewerSelectOptions = computed(() => {
-  const opts = reviewerDictItems.value.map(r => ({ value: r.id, label: r.name }))
+  const opts = [
+    { value: '', label: '（仅免审自动 END / 不指定审核人）' },
+    ...reviewerDictItems.value.map(r => ({ value: r.id, label: r.name })),
+  ]
   if (mailConfig.reviewerId && !opts.some(o => o.value === mailConfig.reviewerId)) {
-    opts.unshift({ value: mailConfig.reviewerId, label: mailConfig.reviewerName || mailConfig.reviewerId })
+    opts.splice(1, 0, { value: mailConfig.reviewerId, label: mailConfig.reviewerName || mailConfig.reviewerId })
   }
   return opts
 })
@@ -515,6 +528,18 @@ function ensureCustomerContacts(): void {
   void loadCustomerContacts(false, { silent: true })
 }
 
+async function ensureSubmitReviewers(): Promise<void> {
+  if (reviewerDictItems.value.length > 0 || !isConnected.value) return
+  try {
+    const revRes = await bridge.request({ type: MessageType.LoadDictionary, payload: { kind: 'reviewer', force: false } })
+    if (revRes && revRes.type === MessageType.DictionaryResult && revRes.payload.ok && revRes.payload.data.kind === 'reviewer') {
+      reviewerDictItems.value = revRes.payload.data.reviewers.map(r => ({ id: r.id, name: r.name }))
+    }
+  } catch {
+    // non-fatal reviewer dict load
+  }
+}
+
 async function loadMailDictionaries(force = false): Promise<void> {
   if (!isConnected.value || loadingMailDicts.value) return
   loadingMailDicts.value = true
@@ -561,6 +586,7 @@ function syncFromGlobalRules(): void {
 const running = ref(false)
 const runningFn = ref(false)
 const runningSend = ref(false)
+const runningSubmitFlow = ref(false)
 const cancelled = ref(false)
 const errorMessage = ref('')
 const statusMessage = ref('')
@@ -582,10 +608,14 @@ const fnDoneCount = ref(0)
 const fnTotalCount = ref(0)
 const sendDoneCount = ref(0)
 const sendTotalCount = ref(0)
+const submitFlowDone = ref(0)
+const submitFlowTotal = ref(0)
+const submitFlowStartedAt = ref(0)
 const busyItemKey = ref<string | null>(null)
 const detailTaskKey = ref<string | null>(null)
 let fnStopRequested = false
 let sendStopRequested = false
+let submitFlowStopRequested = false
 let deskRestoredScope: string | null = null
 let deskRestoreRun = 0
 let isRestoringDesk = false
@@ -642,6 +672,12 @@ function loadSavedParams(): void {
       if (typeof parsed.submitFlow === 'boolean') {
         submitFlow.value = parsed.submitFlow
       }
+      if (typeof parsed.submitUrgencyId === 'string' && parsed.submitUrgencyId.trim()) {
+        submitUrgencyId.value = parsed.submitUrgencyId.trim()
+      }
+      if (typeof parsed.submitRemark === 'string') {
+        submitRemark.value = parsed.submitRemark
+      }
     }
     const rawMail = localStorage.getItem(MAIL_CONFIG_STORAGE_KEY)
     if (rawMail) {
@@ -667,7 +703,7 @@ function loadSavedParams(): void {
 
 watch([customerName, updateStart, updateEnd], () => { queryEditVersion += 1 }, { flush: 'sync' })
 
-watch([customerName, updateStart, updateEnd, timeoutMs, submitFlow], () => {
+watch([customerName, updateStart, updateEnd, timeoutMs, submitFlow, submitUrgencyId, submitRemark], () => {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       customerName: customerName.value,
@@ -675,6 +711,8 @@ watch([customerName, updateStart, updateEnd, timeoutMs, submitFlow], () => {
       updateEnd: updateEnd.value,
       timeoutMs: timeoutMs.value,
       submitFlow: submitFlow.value,
+      submitUrgencyId: submitUrgencyId.value,
+      submitRemark: submitRemark.value,
     }))
   } catch {
     // ignore storage errors
@@ -730,6 +768,8 @@ async function persistDeskSnapshot(): Promise<void> {
       updateStart: updateStart.value,
       updateEnd: updateEnd.value,
       submitFlow: submitFlow.value,
+      submitUrgencyId: submitUrgencyId.value,
+      submitRemark: submitRemark.value,
       activeTab: activeTab.value,
       branchFilter: branchFilter.value,
       keyword: keyword.value,
@@ -795,7 +835,16 @@ async function syncWalReceipts(): Promise<number> {
       const nextSel = new Set(selectedTaskKeys.value)
       for (const [k, receipt] of Object.entries(res.sendReceipts)) {
         const prev = nextSend[k]
-        if (!prev || prev.status !== receipt.status || (receipt.mailId && !prev.mailId)) {
+        if (
+          !prev ||
+          prev.status !== receipt.status ||
+          (prev.flowNodeName ?? '') !== (receipt.flowNodeName ?? '') ||
+          (prev.sendTime ?? '') !== (receipt.sendTime ?? '') ||
+          (prev.activeMail?.mailId ?? '') !== (receipt.activeMail?.mailId ?? '') ||
+          (prev.activeMail?.status ?? '') !== (receipt.activeMail?.status ?? '') ||
+          (prev.activeMail?.flowNodeName ?? '') !== (receipt.activeMail?.flowNodeName ?? '') ||
+          (receipt.mailId && prev.mailId !== receipt.mailId)
+        ) {
           nextSend[k] = {
             ...receipt,
             mailId: receipt.mailId || prev?.mailId,
@@ -803,7 +852,7 @@ async function syncWalReceipts(): Promise<number> {
           }
           changed = true
         }
-        if (receipt.status === 'submitted' || receipt.status === 'draft_saved' || receipt.status === 'pending_verification') {
+        if (isSettledSendStatus(receipt.status)) {
           if (nextSel.delete(k)) changed = true
         }
       }
@@ -867,7 +916,7 @@ function syncDefaultSelections(): void {
   const nextSend = new Set<string>()
   for (const t of plan.value.sendTasks) {
     const st = sendReceiptsByTaskKey.value[t.taskKey]?.status
-    if (st !== 'submitted' && st !== 'draft_saved' && st !== 'pending_verification') nextSend.add(t.taskKey)
+    if (!isSettledSendStatus(st)) nextSend.add(t.taskKey)
   }
   selectedTaskKeys.value = nextSend
 }
@@ -894,6 +943,8 @@ async function restoreDeskSnapshot(): Promise<void> {
       if (snap.updateEnd) updateEnd.value = snap.updateEnd
     }
     submitFlow.value = snap.submitFlow
+    if (snap.submitUrgencyId) submitUrgencyId.value = snap.submitUrgencyId
+    if (typeof snap.submitRemark === 'string') submitRemark.value = snap.submitRemark
     if (snap.activeTab) activeTab.value = snap.activeTab
     if (typeof snap.branchFilter === 'string') branchFilter.value = snap.branchFilter
     if (typeof snap.keyword === 'string') keyword.value = snap.keyword
@@ -903,6 +954,8 @@ async function restoreDeskSnapshot(): Promise<void> {
       mailConfig.fixedCcFirst = snap.mailConfig.fixedCcFirst
       mailConfig.fixedBcc = [...snap.mailConfig.fixedBcc]
       mailConfig.signatureName = snap.mailConfig.signatureName
+      if (snap.mailConfig.reviewerId !== undefined) mailConfig.reviewerId = snap.mailConfig.reviewerId
+      if (snap.mailConfig.reviewerName !== undefined) mailConfig.reviewerName = snap.mailConfig.reviewerName
       mailConfig.salutationFrom = snap.mailConfig.salutationFrom
       mailConfig.salutationTo = snap.mailConfig.salutationTo
       mailConfig.replyReplacement = snap.mailConfig.replyReplacement
@@ -1008,7 +1061,7 @@ const filteredRestRows = computed(() => {
 })
 
 const canStart = computed(() => {
-  if (running.value || runningFn.value || runningSend.value) return false
+  if (running.value || runningFn.value || runningSend.value || runningSubmitFlow.value) return false
   if (!customerName.value.trim()) return false
   if (!updateStart.value || !updateEnd.value) return false
   return updateStart.value <= updateEnd.value
@@ -1024,9 +1077,60 @@ const selectableFnRows = computed(() =>
 const selectableSendTasks = computed(() =>
   plan.value.sendTasks.filter(t => {
     const st = sendReceiptsByTaskKey.value[t.taskKey]?.status
-    return st !== 'submitted' && st !== 'draft_saved' && st !== 'pending_verification' && selectedTaskKeys.value.has(t.taskKey)
+    return !isSettledSendStatus(st) && selectedTaskKeys.value.has(t.taskKey)
   })
 )
+
+const submittableDraftTasks = computed(() =>
+  plan.value.sendTasks.filter(t => {
+    const r = sendReceiptsByTaskKey.value[t.taskKey]
+    return r?.status === 'draft_saved' && Boolean(r.mailId)
+  })
+)
+
+const linkedMailGroupByTaskKey = computed(() =>
+  buildCmbLinkedMailGroups(plan.value.sendTasks, sendReceiptsByTaskKey.value)
+)
+
+const hoveredLinkedMailId = ref<string | null>(null)
+
+function tasksSharingMailId(mailId?: string): CmbSendTask[] {
+  const clean = (mailId ?? '').trim().toLowerCase()
+  if (!clean) return []
+  return plan.value.sendTasks.filter(t => (sendReceiptsByTaskKey.value[t.taskKey]?.mailId ?? '').trim().toLowerCase() === clean)
+}
+
+function applyReceiptToTaskGroup(tasks: readonly CmbSendTask[], receipt: CmbSendReceipt): void {
+  const next = { ...sendReceiptsByTaskKey.value }
+  for (const t of tasks) {
+    next[t.taskKey] = {
+      ...receipt,
+      taskKey: t.taskKey,
+      caseVolume: t.caseVolume || receipt.caseVolume,
+    }
+  }
+  sendReceiptsByTaskKey.value = next
+}
+
+const submittableDraftGroups = computed(() => {
+  const groups = new Map<string, { mailId: string; primaryTask: CmbSendTask; linkedTasks: CmbSendTask[] }>()
+  for (const task of submittableDraftTasks.value) {
+    const mailId = (sendReceiptsByTaskKey.value[task.taskKey]?.mailId ?? '').trim()
+    if (!mailId) continue
+    const key = mailId.toLowerCase()
+    const existing = groups.get(key)
+    if (existing) {
+      existing.linkedTasks.push(task)
+    } else {
+      groups.set(key, {
+        mailId,
+        primaryTask: task,
+        linkedTasks: [task],
+      })
+    }
+  }
+  return [...groups.values()]
+})
 
 const allFilteredFnSelected = computed(() =>
   filteredFnRows.value.length > 0 && filteredFnRows.value.every(r => selectedFnIds.value.has(r.fileId))
@@ -1056,7 +1160,7 @@ function toggleSelectAllSend(): void {
   } else {
     for (const t of filteredSendTasks.value) {
       const st = sendReceiptsByTaskKey.value[t.taskKey]?.status
-      if (st !== 'submitted' && st !== 'draft_saved' && st !== 'pending_verification') next.add(t.taskKey)
+      if (!isSettledSendStatus(st)) next.add(t.taskKey)
     }
   }
   selectedTaskKeys.value = next
@@ -1094,7 +1198,27 @@ const topProgress = computed<TopProgress>(() => {
       status: runStatus,
       label: '招商 8 分支批量发文',
       summary: `已完成 ${snapshot.done}/${sendTotalCount.value} 封`,
-      detail: submitFlow.value ? '正在创建草稿、清洗正文、保存并提交免审流程...' : '正在创建草稿、补挂附件、清洗正文并保存草稿...',
+      detail: submitFlow.value
+        ? `正在保存草稿并提审给「${mailConfig.reviewerName || '免审自动 END'}」...`
+        : '正在创建草稿、补挂附件、清洗正文并保存草稿...',
+    }
+  }
+  if (runningSubmitFlow.value) {
+    const total = Math.max(1, submitFlowTotal.value)
+    const done = submitFlowDone.value
+    const snapshot = taskCheckSnapshot(done, total, submitFlowStartedAt.value || Date.now(), Date.now(), runStatus)
+    return {
+      visible: true,
+      done: snapshot.done,
+      total: snapshot.total,
+      percent: Math.min(99, Math.max(5, snapshot.percent)),
+      eta: snapshot.eta,
+      status: runStatus,
+      label: '招商发文批量提审',
+      summary: `已完成 ${snapshot.done}/${submitFlowTotal.value} 封`,
+      detail: mailConfig.reviewerName
+        ? `提审审核人：${mailConfig.reviewerName} · ${formatEasyFlowUrgencyLabel(submitUrgencyId.value)}`
+        : '按原站流程自动流转（免审直达 END）...',
     }
   }
   if (runningFn.value) {
@@ -1402,11 +1526,13 @@ function toSendTaskPayload(task: CmbSendTask): CmbSendTaskPayload {
       signatureFallbackHtml: resolveCmbBuiltinSignature(mailConfig.signatureName) || undefined,
     },
     submitFlow: submitFlow.value,
+    submitUrgencyId: submitUrgencyId.value,
+    submitRemark: submitRemark.value.trim(),
   }
 }
 
 async function runBatchMarkFn(): Promise<void> {
-  if (runningFn.value || runningSend.value || running.value) return
+  if (runningFn.value || runningSend.value || running.value || runningSubmitFlow.value) return
   errorMessage.value = ''
   statusMessage.value = ''
   if (!writeSwitchOpen.value) {
@@ -1502,7 +1628,7 @@ async function runBatchMarkFn(): Promise<void> {
 }
 
 async function runBatchSend(): Promise<void> {
-  if (runningSend.value || runningFn.value || running.value) return
+  if (runningSend.value || runningFn.value || running.value || runningSubmitFlow.value) return
   errorMessage.value = ''
   statusMessage.value = ''
   if (!writeSwitchOpen.value) {
@@ -1518,7 +1644,11 @@ async function runBatchSend(): Promise<void> {
     errorMessage.value = '请先勾选待执行的发文任务。'
     return
   }
-  const modeText = submitFlow.value ? '保存草稿并自动提交（仅免审 END 节点）' : '仅生成并保存草稿'
+  const reviewerText = mailConfig.reviewerName || '仅免审自动 END / 不指定审核人'
+  const urgencyText = formatEasyFlowUrgencyLabel(submitUrgencyId.value)
+  const modeText = submitFlow.value
+    ? `保存草稿并自动提审（审核人：${reviewerText} · 紧急程度：${urgencyText}${submitRemark.value.trim() ? ` · 备注：${submitRemark.value.trim()}` : ''}）`
+    : '仅生成并保存草稿'
   const confirmed = await confirmDialog({
     title: `确认批量执行 ${targets.length} 封招商发文？`,
     message: `目标站点：${connectedLabel.value}\n执行模式：${modeText}\n并发流水线：${SEND_CONCURRENCY} 路并发（逐封独立 WAL 保护）\n主送：${mailConfig.fixedTo}\n首位抄送：${mailConfig.fixedCcFirst}`,
@@ -1547,7 +1677,7 @@ async function runBatchSend(): Promise<void> {
           const applyReceipt = (r?: CmbSendReceipt) => {
             if (!r) return
             sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: r }
-            if (r.status === 'submitted' || r.status === 'draft_saved' || r.status === 'pending_verification') {
+            if (isSettledSendStatus(r.status)) {
               const nextSel = new Set(selectedTaskKeys.value)
               nextSel.delete(task.taskKey)
               selectedTaskKeys.value = nextSel
@@ -1563,14 +1693,14 @@ async function runBatchSend(): Promise<void> {
               applyReceipt(res.receipt)
               errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
             }
-            if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
+            if (res.ok && res.receipt && isCompletedSendStatus(res.receipt.status)) {
               succeeded += 1
               consecutiveFailures = 0
             } else if (res.receipt?.status === 'pending_verification' && res.receipt.mailId) {
               try {
                 const verified = await verifyCmbSendTask({ taskKey: task.taskKey, mailId: res.receipt.mailId })
                 applyReceipt(verified.receipt)
-                if (verified.ok && verified.receipt && (verified.receipt.status === 'submitted' || verified.receipt.status === 'draft_saved')) {
+                if (verified.ok && verified.receipt && isCompletedSendStatus(verified.receipt.status)) {
                   succeeded += 1
                   consecutiveFailures = 0
                   errText = ''
@@ -1596,7 +1726,7 @@ async function runBatchSend(): Promise<void> {
                 try {
                   const res = await resumeCmbSendTask({ task: payload, mailId: synced?.mailId })
                   applyReceipt(res.receipt)
-                  if (res.ok && res.receipt && (res.receipt.status === 'submitted' || res.receipt.status === 'draft_saved')) {
+                  if (res.ok && res.receipt && isCompletedSendStatus(res.receipt.status)) {
                     recovered = true
                     break
                   }
@@ -1673,26 +1803,37 @@ async function verifySingleFn(row: CmbFileRecord): Promise<void> {
 }
 
 async function verifySingleSend(task: CmbSendTask): Promise<void> {
-  if (busyItemKey.value || runningFn.value || runningSend.value) return
+  if (busyItemKey.value || runningFn.value || runningSend.value || runningSubmitFlow.value) return
   busyItemKey.value = task.taskKey
   try {
     const prev = sendReceiptsByTaskKey.value[task.taskKey]
+    const linkedTasks = prev?.mailId ? tasksSharingMailId(prev.mailId) : []
+    const targets = linkedTasks.length > 0 ? linkedTasks : [task]
     const res = await verifyCmbSendTask({ taskKey: task.taskKey, mailId: prev?.mailId })
     if (!res.ok && res.receipt?.writeStarted === false) {
       const nextSend = { ...sendReceiptsByTaskKey.value }
-      delete nextSend[task.taskKey]
-      sendReceiptsByTaskKey.value = nextSend
       const nextSel = new Set(selectedTaskKeys.value)
-      nextSel.add(task.taskKey)
+      for (const t of targets) {
+        delete nextSend[t.taskKey]
+        nextSel.add(t.taskKey)
+      }
+      sendReceiptsByTaskKey.value = nextSend
       selectedTaskKeys.value = nextSel
       errorMessage.value = ''
-      statusMessage.value = `${task.caseVolume} 原站草稿已删除，已重置 WAL 缓存，可重新执行发文。`
+      statusMessage.value = targets.length > 1
+        ? `原站草稿已删除，已联动重置 ${targets.length} 条记录（${targets.map(t => t.caseVolume || t.taskKey).join('、')}），可重新执行发文。`
+        : `${task.caseVolume} 原站草稿已删除，已重置 WAL 缓存，可重新执行发文。`
     } else {
       if (res.receipt) {
-        sendReceiptsByTaskKey.value = { ...sendReceiptsByTaskKey.value, [task.taskKey]: res.receipt }
+        applyReceiptToTaskGroup(targets, res.receipt)
       }
-      if (res.ok) statusMessage.value = `${task.caseVolume} 回执已核验更新。`
-      else errorMessage.value = res.error || '核验发文状态失败。'
+      if (res.ok) {
+        statusMessage.value = targets.length > 1
+          ? `已联动核验更新 ${targets.length} 条记录（${targets.map(t => t.caseVolume || t.taskKey).join('、')}）。`
+          : `${task.caseVolume} 回执已核验更新。`
+      } else {
+        errorMessage.value = res.error || '核验发文状态失败。'
+      }
     }
     await persistDeskSnapshot()
   } finally {
@@ -1732,15 +1873,182 @@ async function resumeSingleSend(task: CmbSendTask): Promise<void> {
   }
 }
 
+async function submitSingleDraft(task: CmbSendTask): Promise<void> {
+  if (busyItemKey.value || runningFn.value || runningSend.value || runningSubmitFlow.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先开启写开关后再提审。'
+    return
+  }
+  if (!isConnected.value) {
+    errorMessage.value = '请先连接已登录的大客户 EASY 账号。'
+    return
+  }
+  const prev = sendReceiptsByTaskKey.value[task.taskKey]
+  if (!prev?.mailId) {
+    errorMessage.value = '缺少 mail_id，无法提审。'
+    return
+  }
+  const linkedTasks = tasksSharingMailId(prev.mailId)
+  const targets = linkedTasks.length > 0 ? linkedTasks : [task]
+  const targetLabel = targets.length > 1
+    ? `${targets.map(t => t.caseVolume || t.taskKey).join('、')}（联动 ${targets.length} 条）`
+    : (task.caseVolume || task.taskKey)
+  busyItemKey.value = task.taskKey
+  try {
+    const res = await submitCmbMailFlow({
+      taskKey: task.taskKey,
+      linkedTaskKeys: targets.map(t => t.taskKey),
+      mailId: prev.mailId,
+      caseVolume: task.caseVolume,
+      reviewerId: mailConfig.reviewerId || '',
+      reviewerName: mailConfig.reviewerName || '',
+      urgencyId: submitUrgencyId.value,
+      remark: submitRemark.value.trim(),
+    })
+    if (res.receipt) {
+      applyReceiptToTaskGroup(targets, res.receipt)
+    }
+    if (res.ok && res.receipt?.status === 'submitted') {
+      statusMessage.value = `${targetLabel} 免审发文已提交至 END。`
+    } else if (res.ok && res.receipt?.status === 'in_review') {
+      statusMessage.value = `${targetLabel} 已提交至审核人「${mailConfig.reviewerName || '流程复核'}」。`
+    } else if (res.ok && res.receipt?.status === 'draft_saved') {
+      statusMessage.value = res.receipt.steps.at(-1)?.detail || `${targetLabel} 仍保留为草稿，请指定审核人后再提审。`
+    } else {
+      errorMessage.value = (!res.ok ? res.error : res.receipt?.error) || '提审未完成。'
+    }
+    await persistDeskSnapshot()
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '提审异常。'
+  } finally {
+    busyItemKey.value = null
+  }
+}
+
+async function runBatchSubmitDrafts(): Promise<void> {
+  if (runningSubmitFlow.value || runningSend.value || runningFn.value || running.value) return
+  errorMessage.value = ''
+  statusMessage.value = ''
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先在系统设置开启「写开关」。'
+    return
+  }
+  if (!isConnected.value) {
+    errorMessage.value = '请先连接已登录的大客户 EASY 账号。'
+    return
+  }
+  const groups = submittableDraftGroups.value
+  const totalRows = groups.reduce((acc, g) => acc + g.linkedTasks.length, 0)
+  if (!groups.length) {
+    errorMessage.value = '当前没有可提审的已存草稿。'
+    return
+  }
+  const reviewerText = mailConfig.reviewerName || '仅免审自动 END / 不指定审核人'
+  const urgencyText = formatEasyFlowUrgencyLabel(submitUrgencyId.value)
+  const mergeHint = totalRows > groups.length ? `（合并为 ${groups.length} 封邮件联动提审）` : ''
+  const confirmed = await confirmDialog({
+    title: `确认一键提审全部 ${totalRows} 条已存草稿？`,
+    message: `目标站点：${connectedLabel.value}\n提审范围：共 ${totalRows} 条草稿${mergeHint}\n提审审核人：${reviewerText}\n紧急程度：${urgencyText}${submitRemark.value.trim() ? `\n提审备注：${submitRemark.value.trim()}` : ''}\n并发流水线：${SEND_CONCURRENCY} 路并发（受 WorkflowWal 幂等保护）`,
+    confirmLabel: '一键提审所有',
+  })
+  if (!confirmed) return
+
+  clearSettledProgress()
+  submitFlowStartedAt.value = Date.now()
+  runningSubmitFlow.value = true
+  submitFlowStopRequested = false
+  submitFlowDone.value = 0
+  submitFlowTotal.value = totalRows
+  let submitted = 0
+  let keptDraft = 0
+  let failed = 0
+  const pool = new PermitPool(SEND_CONCURRENCY)
+  try {
+    await Promise.all(
+      groups.map(group =>
+        pool.run(async () => {
+          if (disposed || submitFlowStopRequested) return
+          const task = group.primaryTask
+          try {
+            const res = await submitCmbMailFlow({
+              taskKey: task.taskKey,
+              linkedTaskKeys: group.linkedTasks.map(t => t.taskKey),
+              mailId: group.mailId,
+              caseVolume: task.caseVolume,
+              reviewerId: mailConfig.reviewerId || '',
+              reviewerName: mailConfig.reviewerName || '',
+              urgencyId: submitUrgencyId.value,
+              remark: submitRemark.value.trim(),
+            })
+            if (res.receipt) {
+              applyReceiptToTaskGroup(group.linkedTasks, res.receipt)
+            }
+            if (res.ok && (res.receipt?.status === 'submitted' || res.receipt?.status === 'in_review')) {
+              submitted += group.linkedTasks.length
+            } else if (res.ok && res.receipt?.status === 'draft_saved') {
+              keptDraft += group.linkedTasks.length
+            } else {
+              failed += group.linkedTasks.length
+            }
+          } catch {
+            failed += group.linkedTasks.length
+          } finally {
+            submitFlowDone.value += group.linkedTasks.length
+          }
+        })
+      )
+    )
+    statusMessage.value = submitFlowStopRequested
+      ? `已停止提审：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
+      : `一键提审完成：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
+    setSettledProgress({
+      done: submitFlowDone.value,
+      total: totalRows,
+      percent: Math.round((submitFlowDone.value / Math.max(1, totalRows)) * 100),
+      status: submitFlowStopRequested || failed > 0 ? 'hold' : 'done',
+      label: '招商发文批量提审',
+      summary: `已提交 ${submitted} · 保留草稿 ${keptDraft} · 失败/待核验 ${failed}`,
+      detail: statusMessage.value,
+    }, 8000)
+  } finally {
+    runningSubmitFlow.value = false
+    await persistDeskSnapshot()
+  }
+}
+
 async function openMailInEasy(task: CmbSendTask, mailId?: string): Promise<void> {
   if (!mailId) return
   const res = await openCmbEasyMail({ mailId, title: task.caseVolume })
   if (!res.ok) errorMessage.value = res.error
 }
 
+function isCompletedSendStatus(status?: CmbSendReceipt['status']): boolean {
+  return status === 'submitted' || status === 'in_review' || status === 'draft_saved'
+}
+
+function isSettledSendStatus(status?: CmbSendReceipt['status']): boolean {
+  return isCompletedSendStatus(status) || status === 'pending_verification'
+}
+
+function sendReceiptPillClass(r?: CmbSendReceipt): string {
+  if (!r) return 'pill-muted'
+  if (r.status === 'submitted') return 'pill-green'
+  if (r.status === 'in_review') return 'pill-blue'
+  if (r.status === 'draft_saved' || r.status === 'pending_verification') return 'pill-amber'
+  return 'pill-rose'
+}
+
 function sendReceiptLabel(r?: CmbSendReceipt): string {
   if (!r) return '待执行'
-  if (r.status === 'submitted') return '已提交(免审)'
+  if (r.status === 'submitted') {
+    if (r.sendTime || r.flowNodeName === '结束' || r.steps.some(s => /已办结|结束/.test(s.detail || s.name))) {
+      return '已结束'
+    }
+    return '已提交(免审)'
+  }
+  if (r.status === 'in_review') return r.flowNodeName ? `审核中(${r.flowNodeName})` : '审核中'
   if (r.status === 'draft_saved') return '已存草稿'
   if (r.status === 'pending_verification') return '待核验'
   return '失败'
@@ -1891,15 +2199,11 @@ function exportWorkbook(): void {
         </div>
         <div v-if="activeTab !== 'rules'" class="cmb-filter-box">
           <template v-if="activeTab === 'send'">
-            <label class="cmb-check-inline">
-              <input v-model="submitFlow" type="checkbox" :disabled="runningSend">
-              <span>保存后自动提交免审流程</span>
-            </label>
             <button
               v-if="!runningSend"
               type="button"
               class="cmb-btn cmb-btn-primary cmb-btn-sm"
-              :disabled="selectableSendTasks.length === 0 || runningFn || running"
+              :disabled="selectableSendTasks.length === 0 || runningFn || running || runningSubmitFlow"
               @click="runBatchSend"
             >
               批量执行发文 ({{ selectableSendTasks.length }})
@@ -1916,7 +2220,7 @@ function exportWorkbook(): void {
               v-if="!runningFn"
               type="button"
               class="cmb-btn cmb-btn-primary cmb-btn-sm"
-              :disabled="selectableFnRows.length === 0 || runningSend || running"
+              :disabled="selectableFnRows.length === 0 || runningSend || running || runningSubmitFlow"
               @click="runBatchMarkFn"
             >
               批量标为 FN ({{ selectableFnRows.length }})
@@ -1933,6 +2237,42 @@ function exportWorkbook(): void {
           >
         </div>
       </div>
+
+      <WorkflowSubmitBar
+        v-if="activeTab === 'send'"
+        v-model:auto-submit="submitFlow"
+        auto-submit-label="保存后自动提审"
+        v-model:reviewer-id="selectedReviewerId"
+        reviewer-label="提审审核人"
+        :reviewer-options="reviewerSelectOptions"
+        reviewer-placeholder="选择审核人"
+        v-model:urgency-id="submitUrgencyId"
+        :urgency-options="EASY_FLOW_URGENCY_OPTIONS"
+        v-model:remark="submitRemark"
+        :disabled="runningSend || runningSubmitFlow"
+        style="margin-bottom: 10px"
+        @open-reviewers="ensureSubmitReviewers"
+      >
+        <template #actions>
+          <button
+            v-if="!runningSubmitFlow"
+            type="button"
+            class="cmb-btn cmb-btn-ghost cmb-btn-sm"
+            :disabled="submittableDraftTasks.length === 0 || runningSend || runningFn || running"
+            @click="runBatchSubmitDrafts"
+          >
+            一键提审所有 ({{ submittableDraftTasks.length }})
+          </button>
+          <button
+            v-else
+            type="button"
+            class="cmb-btn cmb-btn-danger cmb-btn-sm"
+            @click="submitFlowStopRequested = true"
+          >
+            停止提审
+          </button>
+        </template>
+      </WorkflowSubmitBar>
 
       <div v-if="activeTab === 'send'" class="cmb-table-wrap">
         <table class="cmb-table">
@@ -1955,36 +2295,93 @@ function exportWorkbook(): void {
             <tr v-if="filteredSendTasks.length === 0">
               <td colspan="9" class="cmb-empty">{{ running ? '正在流式拉取...' : '暂无匹配的 8 分支发文计划' }}</td>
             </tr>
-            <tr v-for="task in filteredSendTasks" :key="task.taskKey">
+            <tr
+              v-for="task in filteredSendTasks"
+              :key="task.taskKey"
+              :class="[
+                linkedMailGroupByTaskKey[task.taskKey]
+                  ? ['cmb-row-linked', `cmb-pair-palette-${linkedMailGroupByTaskKey[task.taskKey].paletteIndex}`]
+                  : null,
+                {
+                  'cmb-row-linked-hover': Boolean(
+                    hoveredLinkedMailId && linkedMailGroupByTaskKey[task.taskKey]?.mailId === hoveredLinkedMailId
+                  ),
+                },
+              ]"
+              @mouseenter="hoveredLinkedMailId = linkedMailGroupByTaskKey[task.taskKey]?.mailId ?? null"
+              @mouseleave="hoveredLinkedMailId = null"
+            >
               <td>
                 <input
                   type="checkbox"
                   :checked="selectedTaskKeys.has(task.taskKey)"
-                  :disabled="runningSend || ['submitted', 'draft_saved', 'pending_verification'].includes(sendReceiptsByTaskKey[task.taskKey]?.status || '')"
+                  :disabled="runningSend || isSettledSendStatus(sendReceiptsByTaskKey[task.taskKey]?.status)"
                   @change="toggleTaskKey(task.taskKey)"
                 >
               </td>
               <td><span class="cmb-tag">{{ task.branchIndex }}</span></td>
               <td class="mono">{{ task.caseVolume || '-' }}</td>
               <td class="mono">{{ task.applicationNo || '-' }}</td>
-              <td>{{ task.fileDescriptions }}</td>
+              <td>
+                <div v-if="task.paired && task.files.length >= 2" class="cmb-paired-files">
+                  <template v-for="(file, fIdx) in task.files" :key="file.fileId">
+                    <span
+                      class="cmb-paired-file-chip"
+                      :title="`${file.fileDescription || file.fileName} · ${file.fileName}${file.uploadTime ? ` (${file.uploadTime})` : ''}`"
+                    >
+                      <span class="cmb-paired-file-idx">{{ fIdx + 1 }}</span>
+                      <span>{{ file.fileDescription || file.fileName }}</span>
+                    </span>
+                    <span v-if="fIdx < task.files.length - 1" class="cmb-paired-plus">+</span>
+                  </template>
+                </div>
+                <template v-else>{{ task.fileDescriptions }}</template>
+              </td>
               <td>{{ task.mailTypeName }}</td>
               <td>
-                <span v-if="task.paired" class="cmb-pill pill-blue">两两配对 (2份)</span>
-                <span v-if="task.needAttachments" class="cmb-pill pill-amber">补挂: {{ task.attachmentKeyword }}</span>
-                <span v-if="task.replaceReplyText" class="cmb-pill pill-rose">办登正文替换</span>
-                <span v-if="!task.paired && !task.needAttachments && !task.replaceReplyText">-</span>
+                <div class="cmb-tag-group">
+                  <span
+                    v-if="linkedMailGroupByTaskKey[task.taskKey]"
+                    class="cmb-pill cmb-pair-pill"
+                    :class="`cmb-pair-pill-${linkedMailGroupByTaskKey[task.taskKey].paletteIndex}`"
+                    :title="`同封草稿/邮件联动（提审、核验自动同步）：${linkedMailGroupByTaskKey[task.taskKey].partnerCaseVolumes.join('、')}`"
+                  >
+                    联动 #{{ linkedMailGroupByTaskKey[task.taskKey].groupIndex }} ↔ {{ linkedMailGroupByTaskKey[task.taskKey].partnerCaseVolumes.join('、') }}
+                  </span>
+                  <span
+                    v-if="task.paired"
+                    class="cmb-pill pill-blue"
+                    :title="`同案两份官文合并发文：\n${task.files.map((f, i) => `${i + 1}. ${f.fileDescription}（${f.fileName}）`).join('\n')}`"
+                  >
+                    同案配对 (2份)
+                  </span>
+                  <span v-if="task.needAttachments" class="cmb-pill pill-amber">补挂: {{ task.attachmentKeyword }}</span>
+                  <span v-if="task.replaceReplyText" class="cmb-pill pill-rose">办登正文替换</span>
+                  <span v-if="!linkedMailGroupByTaskKey[task.taskKey] && !task.paired && !task.needAttachments && !task.replaceReplyText">-</span>
+                </div>
               </td>
               <td>
                 <div class="cmb-receipt-cell">
                   <span
                     class="cmb-pill"
-                    :class="sendReceiptsByTaskKey[task.taskKey]?.status === 'submitted' || sendReceiptsByTaskKey[task.taskKey]?.status === 'draft_saved' ? 'pill-green' : sendReceiptsByTaskKey[task.taskKey]?.status === 'pending_verification' ? 'pill-amber' : sendReceiptsByTaskKey[task.taskKey]?.status === 'failed' ? 'pill-rose' : 'pill-muted'"
+                    :class="sendReceiptPillClass(sendReceiptsByTaskKey[task.taskKey])"
                     :style="sendReceiptsByTaskKey[task.taskKey] ? 'cursor: pointer' : undefined"
                     :title="sendReceiptsByTaskKey[task.taskKey]?.error || sendReceiptsByTaskKey[task.taskKey]?.attachmentNames?.join('、')"
                     @click="sendReceiptsByTaskKey[task.taskKey] && openReceiptDetail(task.taskKey)"
                   >
                     {{ sendReceiptLabel(sendReceiptsByTaskKey[task.taskKey]) }}
+                  </span>
+                  <span
+                    v-if="sendReceiptsByTaskKey[task.taskKey]?.activeMail"
+                    class="cmb-pill pill-amber cmb-active-mail-pill"
+                    :title="`原站同案同类型还有更新的未办结邮件${sendReceiptsByTaskKey[task.taskKey]?.activeMail?.createTime ? `（${sendReceiptsByTaskKey[task.taskKey]?.activeMail?.createTime}）` : ''}，点击在 EASY 中打开`"
+                    @click="openMailInEasy(task, sendReceiptsByTaskKey[task.taskKey]?.activeMail?.mailId)"
+                  >
+                    另有未办结({{
+                      sendReceiptsByTaskKey[task.taskKey]?.activeMail?.status === 'draft_saved'
+                        ? '草稿'
+                        : (sendReceiptsByTaskKey[task.taskKey]?.activeMail?.flowNodeName || '审核中')
+                    }})
                   </span>
                   <button
                     v-if="sendReceiptsByTaskKey[task.taskKey]"
@@ -2003,10 +2400,19 @@ function exportWorkbook(): void {
                     打开 EASY
                   </button>
                   <button
-                    v-if="sendReceiptsByTaskKey[task.taskKey]?.status === 'pending_verification'"
+                    v-if="sendReceiptsByTaskKey[task.taskKey]?.status === 'draft_saved' && sendReceiptsByTaskKey[task.taskKey]?.mailId"
                     type="button"
                     class="cmb-mini-btn"
-                    :disabled="busyItemKey === task.taskKey || runningSend"
+                    :disabled="busyItemKey === task.taskKey || runningSend || runningSubmitFlow"
+                    @click="submitSingleDraft(task)"
+                  >
+                    提审
+                  </button>
+                  <button
+                    v-if="['pending_verification', 'draft_saved', 'in_review'].includes(sendReceiptsByTaskKey[task.taskKey]?.status || '') && sendReceiptsByTaskKey[task.taskKey]?.mailId"
+                    type="button"
+                    class="cmb-mini-btn"
+                    :disabled="busyItemKey === task.taskKey || runningSend || runningSubmitFlow"
                     @click="verifySingleSend(task)"
                   >
                     核验
@@ -2264,7 +2670,7 @@ function exportWorkbook(): void {
           </div>
           <span
             class="cmb-pill"
-            :class="detailReceipt.status === 'submitted' || detailReceipt.status === 'draft_saved' ? 'pill-green' : detailReceipt.status === 'pending_verification' ? 'pill-amber' : 'pill-rose'"
+            :class="sendReceiptPillClass(detailReceipt)"
           >
             {{ sendReceiptLabel(detailReceipt) }}
           </span>
@@ -2294,6 +2700,25 @@ function exportWorkbook(): void {
         <div v-if="detailReceipt.attachmentNames?.length" class="cmb-modal-section">
           <div class="cmb-stat-label">已挂载附件</div>
           <p class="cmb-sub">{{ detailReceipt.attachmentNames.join('、') }}</p>
+        </div>
+
+        <div v-if="detailReceipt.activeMail" class="cmb-modal-section cmb-active-mail-box">
+          <div class="cmb-stat-label">检测到更新的未办结邮件</div>
+          <div class="cmb-meta-line" style="flex-wrap: wrap">
+            <span class="cmb-pill pill-amber">
+              {{ detailReceipt.activeMail.status === 'draft_saved' ? '草稿' : (detailReceipt.activeMail.flowNodeName || '审核中') }}
+            </span>
+            <span v-if="detailReceipt.activeMail.createTime" class="mono">{{ detailReceipt.activeMail.createTime }}</span>
+            <span class="mono">{{ detailReceipt.activeMail.mailId }}</span>
+            <button
+              type="button"
+              class="cmb-mini-btn"
+              @click="openMailInEasy(detailTask, detailReceipt.activeMail.mailId)"
+            >
+              打开该未办结邮件
+            </button>
+          </div>
+          <p v-if="detailReceipt.activeMail.detail" class="cmb-sub">{{ detailReceipt.activeMail.detail }}</p>
         </div>
 
         <p v-if="detailReceipt.error" class="cmb-msg cmb-msg-err">{{ detailReceipt.error }}</p>
@@ -2951,5 +3376,129 @@ function exportWorkbook(): void {
   gap: 8px;
   justify-content: flex-end;
   padding-top: 6px;
+}
+
+.cmb-tag-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cmb-paired-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cmb-paired-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #f5f9ff;
+  border: 1px solid #d7e6fb;
+  color: #24579b;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.cmb-paired-file-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #24579b;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.cmb-paired-plus {
+  color: var(--muted, #7d6272);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cmb-row-linked td:first-child {
+  border-left: 3px solid transparent;
+}
+
+.cmb-pair-palette-0 td:first-child {
+  border-left-color: #e45b86;
+}
+
+.cmb-pair-palette-1 td:first-child {
+  border-left-color: #9b5de5;
+}
+
+.cmb-pair-palette-2 td:first-child {
+  border-left-color: #e76f51;
+}
+
+.cmb-pair-palette-3 td:first-child {
+  border-left-color: #3b82f6;
+}
+
+.cmb-row-linked-hover td {
+  background: #fff2f7;
+}
+
+.cmb-pair-palette-1.cmb-row-linked-hover td {
+  background: #f7f2ff;
+}
+
+.cmb-pair-palette-2.cmb-row-linked-hover td {
+  background: #fff4ef;
+}
+
+.cmb-pair-palette-3.cmb-row-linked-hover td {
+  background: #f0f6ff;
+}
+
+.cmb-pair-pill {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cmb-pair-pill-0 {
+  background: #ffeaf1;
+  color: #c23363;
+  border: 1px solid #f7c5d6;
+}
+
+.cmb-pair-pill-1 {
+  background: #f3ebff;
+  color: #6d34b8;
+  border: 1px solid #dcc7fa;
+}
+
+.cmb-pair-pill-2 {
+  background: #ffefe8;
+  color: #c0492b;
+  border: 1px solid #f7cbb8;
+}
+
+.cmb-pair-pill-3 {
+  background: #ebf3ff;
+  color: #24579b;
+  border: 1px solid #c7ddfb;
+}
+
+.cmb-active-mail-pill {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cmb-active-mail-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff8eb;
+  border: 1px solid #f4d8a3;
 }
 </style>

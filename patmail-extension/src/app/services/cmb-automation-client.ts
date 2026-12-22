@@ -61,6 +61,19 @@ export function verifyCmbSendTask(params: { taskKey: string; mailId?: string }):
   return sendCmbReadChannel<CmbExecuteSendReply>({ action: 'verifySendTask', ...params })
 }
 
+export function submitCmbMailFlow(params: {
+  taskKey: string
+  linkedTaskKeys?: string[]
+  mailId: string
+  caseVolume?: string
+  reviewerId?: string
+  reviewerName?: string
+  urgencyId?: string
+  remark?: string
+}): Promise<CmbExecuteSendReply> {
+  return sendCmbChannelOnce<CmbExecuteSendReply>({ action: 'submitMailFlow', ...params })
+}
+
 export function syncCmbWalStates(params: {
   taskKeys: string[]
   fnFileIds: string[]
