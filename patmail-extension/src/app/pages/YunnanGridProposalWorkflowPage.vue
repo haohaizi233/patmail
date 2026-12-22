@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
+import { DEFAULT_EASY_FLOW_URGENCY_ID, EASY_FLOW_URGENCY_OPTIONS } from '../../workflow/submit-flow'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
 import { createRecoveryClient } from '../../recovery/client'
 import { useWriteSwitch } from '../../settings/use-write-switch'
@@ -49,6 +51,8 @@ import {
   yunnanGridProposalDeskScope,
   type YunnanGridProposalDeskSnapshot,
 } from '../../workflow/yunnan-grid-proposal'
+import { taskCheckSnapshot } from '../check-progress'
+import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { useWorkspace } from '../composables/useWorkspace'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
@@ -76,11 +80,6 @@ defineEmits<{
 
 const CONCURRENCY = 6
 const SUBMIT_FLOW_STORAGE_KEY = 'patmail.yunnanGridProposal.submitFlow.v1'
-const URGENCY_OPTIONS = [
-  { value: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', label: '一般' },
-  { value: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD', label: '加急' },
-  { value: '714244BB-2694-4D69-851B-9F819E4B7369', label: '特急' },
-]
 
 const MATCH_CONFIDENCE_LABELS: Record<YunnanGridFileMatchConfidence, string> = {
   exact_docx: '交底书精确匹配',
@@ -115,7 +114,7 @@ const defaultProcName = ref(YUNNAN_GRID_DEFAULT_PROC_NAME)
 const defaultDueDays = ref(YUNNAN_GRID_DEFAULT_DUE_DAYS)
 const fixedInstruction = ref(YUNNAN_GRID_FIXED_SEARCH_REPORT_INSTRUCTION)
 const includeSearchReport = ref(true)
-const bindContact = ref(false)
+const bindContact = ref(true)
 
 // Intake state
 const rawText = ref('')
@@ -142,15 +141,21 @@ const runningSubmitAll = ref(false)
 const progressDone = ref(0)
 const progressTotal = ref(0)
 const progressLabel = ref('')
+const progressDetail = ref('')
+const progressStartedAt = ref(0)
 const statusMessage = ref('')
 const errorMessage = ref('')
+
+function safeTrim(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
+}
 
 // Submit flow config (defaults reviewer to current logged-in EASY user)
 const submitFlowConfig = ref({
   autoSubmitAfterCreate: false,
   reviewerId: '',
   reviewerName: '',
-  urgencyId: URGENCY_OPTIONS[0].value,
+  urgencyId: DEFAULT_EASY_FLOW_URGENCY_ID,
   remark: '',
 })
 let hasSavedSubmitReviewer = false
@@ -227,6 +232,29 @@ const isBusy = computed(
   () => parsingFiles.value || runningPreflight.value || runningCreate.value || runningSubmitAll.value
 )
 
+const topProgress = computed<TopProgress>(() => {
+  if (!isBusy.value) {
+    return { visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' }
+  }
+  const total = Math.max(1, progressTotal.value)
+  const done = progressDone.value
+  const label = progressLabel.value || '云南电网立案'
+  const snap = taskCheckSnapshot(done, total, progressStartedAt.value || Date.now(), Date.now(), 'run')
+  return {
+    visible: true,
+    done: snap.done,
+    total: snap.total,
+    percent: Math.max(snap.percent, 5),
+    eta: snap.eta,
+    status: 'run',
+    label,
+    summary: `${label} ${done}/${total}`,
+    detail: progressDetail.value,
+  }
+})
+
+useTopProgress(topProgress, computed(() => props.isActive))
+
 function applyDefaultSubmitReviewer(): void {
   if (hasSavedSubmitReviewer && submitFlowConfig.value.reviewerId) return
   const acct = currentAccount.value
@@ -273,7 +301,7 @@ function resetDefaultsToFixed(): void {
   defaultDueDays.value = YUNNAN_GRID_DEFAULT_DUE_DAYS
   fixedInstruction.value = YUNNAN_GRID_FIXED_SEARCH_REPORT_INSTRUCTION
   includeSearchReport.value = true
-  bindContact.value = false
+  bindContact.value = true
   statusMessage.value = '已恢复云南电网默认固定规则（未覆盖已解析行，如需同步请点击「应用到当前全部案件行」）。'
   scheduleDeskPersist()
 }
@@ -340,6 +368,7 @@ async function persistDeskSnapshot(): Promise<void> {
     fixedInstruction: fixedInstruction.value,
     includeSearchReport: includeSearchReport.value,
     bindContact: bindContact.value,
+    bindContactExplicit: true,
     items: items.value,
     selectedIds: [...selectedIds.value],
     receipts: receipts.value,
@@ -488,7 +517,7 @@ function canSelectForCreate(item: YunnanGridProposalItem): boolean {
   const r = receipts.value[item.businessKey]
   if (r?.status === 'created' || r?.status === 'already_submitted') return false
   if (item.checkStatus === 'exists') return false
-  return Boolean(item.patentTitle.trim())
+  return Boolean(safeTrim(item.patentTitle))
 }
 
 function toggleItemSelect(id: string): void {
@@ -582,16 +611,27 @@ async function handleFilesSelected(files: FileList | File[]): Promise<void> {
   if (list.length === 0) return
   parsingFiles.value = true
   errorMessage.value = ''
+  progressStartedAt.value = Date.now()
+  progressDone.value = 0
+  progressTotal.value = list.length
+  progressLabel.value = '解析技术交底书'
+  progressDetail.value = `共 ${list.length} 个文件…`
   try {
     const expanded = await expandUploadedFiles(list)
     if (expanded.length === 0) {
       errorMessage.value = '未在所选文件/压缩包中找到可上传的 .docx / .doc / .pdf 文件。'
       return
     }
+    progressTotal.value = expanded.length
+    progressDone.value = 0
     const existingNames = new Set(uploadedFiles.value.map(f => f.name))
     const newMetas: YunnanGridParsedFileMeta[] = []
     for (const file of expanded) {
-      if (existingNames.has(file.name)) continue
+      progressDetail.value = file.name
+      if (existingNames.has(file.name)) {
+        progressDone.value += 1
+        continue
+      }
       const meta = await extractDisclosureDocxMeta(file.bytes, file.name)
       const id = `ygf-${fileSeq++}`
       fileBytesMap.set(id, file.bytes)
@@ -603,6 +643,7 @@ async function handleFilesSelected(files: FileList | File[]): Promise<void> {
         ...meta,
       })
       existingNames.add(file.name)
+      progressDone.value += 1
     }
     uploadedFiles.value = [...uploadedFiles.value, ...newMetas]
     if (items.value.length > 0) {
@@ -622,6 +663,8 @@ async function handleFilesSelected(files: FileList | File[]): Promise<void> {
     errorMessage.value = err instanceof Error ? err.message : '读取交底书文件失败。'
   } finally {
     parsingFiles.value = false
+    progressLabel.value = ''
+    progressDetail.value = ''
     if (fileInputRef.value) fileInputRef.value.value = ''
   }
 }
@@ -740,11 +783,21 @@ function onApplicantsChange(item: YunnanGridProposalItem, raw: string): void {
 }
 
 function rebuildItemRemark(item: YunnanGridProposalItem): void {
+  if (Array.isArray(item.contacts) && item.contacts.length > 0) {
+    item.contacts[0] = {
+      ...item.contacts[0],
+      name: item.contactName,
+      phone: item.contactPhone,
+      email: item.contactEmail,
+    }
+  }
   item.remark = buildYunnanGridCaseRemark({
     contactLabel: item.contactLabel,
     contactName: item.contactName,
     contactPhone: item.contactPhone,
     contactEmail: item.contactEmail,
+    contacts: item.contacts,
+    extraTechPhone: item.extraContactPhone,
     fixedInstruction: fixedInstruction.value,
   })
   scheduleDeskPersist()
@@ -753,9 +806,9 @@ function rebuildItemRemark(item: YunnanGridProposalItem): void {
 function applyDefaultsToAllRows(): void {
   const due = computeYunnanGridDueDate(new Date(), defaultDueDays.value)
   for (const item of items.value) {
-    item.customerName = customerName.value.trim() || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
-    item.agentName = defaultAgentName.value.trim() || YUNNAN_GRID_DEFAULT_AGENT_NAME
-    item.procName = defaultProcName.value.trim() || YUNNAN_GRID_DEFAULT_PROC_NAME
+    item.customerName = safeTrim(customerName.value) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
+    item.agentName = safeTrim(defaultAgentName.value) || YUNNAN_GRID_DEFAULT_AGENT_NAME
+    item.procName = safeTrim(defaultProcName.value) || YUNNAN_GRID_DEFAULT_PROC_NAME
     item.dueDate = due
     item.includeSearchReport = includeSearchReport.value
     item.businessKey = buildYunnanGridBusinessKey(item.customerName, item.patentTitle) || item.id
@@ -795,16 +848,18 @@ async function runDuplicateCheck(): Promise<void> {
     errorMessage.value = '请先在浏览器中登录并连接 EASY 系统。'
     return
   }
-  const targets = items.value.filter(i => i.patentTitle.trim())
+  const targets = items.value.filter(i => safeTrim(i.patentTitle))
   if (targets.length === 0) {
     errorMessage.value = '请先解析文案或导入交底书。'
     return
   }
   runningPreflight.value = true
   errorMessage.value = ''
+  progressStartedAt.value = Date.now()
   progressDone.value = 0
   progressTotal.value = targets.length
-  progressLabel.value = '正在 6 路并发查重（客户 + 案件名称）'
+  progressLabel.value = '6 路查重'
+  progressDetail.value = '正在并发查重（客户 + 案件名称）…'
 
   const pool = new PermitPool(CONCURRENCY)
   try {
@@ -813,7 +868,9 @@ async function runDuplicateCheck(): Promise<void> {
         pool.run(async () => {
           item.checkStatus = 'checking'
           item.checkMessage = '查重中…'
-          const custKey = item.customerName.includes('云南电网') ? '云南电网' : item.customerName
+          progressDetail.value = safeTrim(item.patentTitle)
+          const custName = safeTrim(item.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
+          const custKey = custName.includes('云南电网') ? '云南电网' : custName
           try {
             const res = await bridge.request({
               type: MessageType.SearchFiles,
@@ -821,7 +878,7 @@ async function runDuplicateCheck(): Promise<void> {
                 query: {
                   resolvedFields: {
                     customer_name_vague: custKey,
-                    case_name: item.patentTitle.trim(),
+                    case_name: safeTrim(item.patentTitle),
                   },
                   pageIndex: 1,
                   pageSize: 50,
@@ -831,7 +888,7 @@ async function runDuplicateCheck(): Promise<void> {
               },
             })
             if (res.type === MessageType.SearchFilesResult && res.payload.ok) {
-              const targetNorm = normalizeCompareText(item.patentTitle)
+              const targetNorm = normalizeCompareText(safeTrim(item.patentTitle))
               const hits = (res.payload.data.items ?? []).filter(r => {
                 const name = String(r.caseName ?? '')
                 return normalizeCompareText(name) === targetNorm
@@ -870,28 +927,32 @@ async function runDuplicateCheck(): Promise<void> {
   } finally {
     runningPreflight.value = false
     progressLabel.value = ''
+    progressDetail.value = ''
   }
 }
 
 function buildSubmitPayload(item: YunnanGridProposalItem): YunnanGridProposalSubmitPayload {
+  const safeCustomer = safeTrim(item.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
   return {
-    businessKey: item.businessKey,
-    patentTitle: item.patentTitle.trim(),
-    patentType: item.patentType,
+    businessKey: safeTrim(item.businessKey) || buildYunnanGridBusinessKey(safeCustomer, safeTrim(item.patentTitle)) || item.id,
+    patentTitle: safeTrim(item.patentTitle),
+    patentType: safeTrim(item.patentType) || '发明',
     applyTypeId: '',
-    customerName: item.customerName.trim() || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME,
-    applicantNames: item.applicantNames.length ? [...item.applicantNames] : [item.customerName.trim() || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME],
-    contactName: item.contactName.trim(),
-    contactPhone: item.contactPhone.trim(),
-    contactEmail: item.contactEmail.trim(),
+    customerName: safeCustomer,
+    applicantNames: Array.isArray(item.applicantNames) && item.applicantNames.length ? [...item.applicantNames] : [safeCustomer],
+    contactName: safeTrim(item.contactName),
+    contactPhone: safeTrim(item.contactPhone),
+    contactEmail: safeTrim(item.contactEmail),
+    contacts: Array.isArray(item.contacts) ? item.contacts.map(c => ({ ...c })) : undefined,
     bindContact: bindContact.value,
-    agentName: item.agentName.trim() || YUNNAN_GRID_DEFAULT_AGENT_NAME,
-    procName: item.procName.trim() || YUNNAN_GRID_DEFAULT_PROC_NAME,
-    dueDate: item.dueDate.trim() || computeYunnanGridDueDate(new Date(), defaultDueDays.value),
-    isEssenceExam: item.isEssenceExam,
-    isAheadPub: item.isAheadPub,
-    isFeeReduce: item.isFeeReduce,
-    remark: item.remark.trim(),
+    agentName: safeTrim(item.agentName) || YUNNAN_GRID_DEFAULT_AGENT_NAME,
+    procName: safeTrim(item.procName) || YUNNAN_GRID_DEFAULT_PROC_NAME,
+    dueDate: safeTrim(item.dueDate) || computeYunnanGridDueDate(new Date(), defaultDueDays.value),
+    isEssenceExam: Boolean(item.isEssenceExam),
+    isAheadPub: Boolean(item.isAheadPub),
+    isFeeReduce: Boolean(item.isFeeReduce),
+    isFeeMonitor: item.isFeeMonitor !== false,
+    remark: safeTrim(item.remark),
   }
 }
 
@@ -950,37 +1011,59 @@ async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<
 
   runningCreate.value = true
   errorMessage.value = ''
+  progressStartedAt.value = Date.now()
   progressDone.value = 0
   progressTotal.value = targets.length
+  progressLabel.value = '云南电网立案'
   let okCount = 0
   let failCount = 0
 
   try {
     for (const item of targets) {
       if (disposed) break
-      progressLabel.value = `正在立案 (${progressDone.value + 1}/${targets.length})：${item.patentTitle}`
-      const payload = buildSubmitPayload(item)
-      const uploadFiles = await buildUploadPayloads(item)
-      const prevReceipt = receipts.value[item.businessKey]
-      const res = await executeYunnanGridProposal(payload, uploadFiles, prevReceipt?.canResume ? prevReceipt.applyId : undefined)
-      if (res.receipt) {
-        receipts.value = { ...receipts.value, [item.businessKey]: res.receipt }
-      }
-      if (res.ok && res.receipt?.status === 'created') {
-        okCount += 1
-        const nextSel = new Set(selectedIds.value)
-        nextSel.delete(item.id)
-        selectedIds.value = nextSel
-        if (submitFlowConfig.value.autoSubmitAfterCreate && res.receipt.applyId && !res.receipt.flowSubmitted) {
-          await submitSingleFlow(item, res.receipt)
+      progressDetail.value = `(${progressDone.value + 1}/${targets.length}) ${safeTrim(item.patentTitle)}`
+      try {
+        const payload = buildSubmitPayload(item)
+        const uploadFiles = await buildUploadPayloads(item)
+        const prevReceipt = receipts.value[item.businessKey]
+        const res = await executeYunnanGridProposal(payload, uploadFiles, prevReceipt?.canResume ? prevReceipt.applyId : undefined)
+        if (res.receipt) {
+          receipts.value = { ...receipts.value, [item.businessKey]: res.receipt }
         }
-      } else if (res.receipt?.status === 'already_submitted') {
-        item.checkStatus = 'exists'
-        if (res.receipt.existingCaseId) item.existingCaseId = res.receipt.existingCaseId
-        if (res.receipt.caseVolume) item.existingCaseVolume = res.receipt.caseVolume
-        item.checkMessage = `已存在${res.receipt.caseVolume ? `（${res.receipt.caseVolume}）` : '（跳过新建）'}`
-      } else {
+        if (res.ok && res.receipt?.status === 'created') {
+          okCount += 1
+          const nextSel = new Set(selectedIds.value)
+          nextSel.delete(item.id)
+          selectedIds.value = nextSel
+          if (submitFlowConfig.value.autoSubmitAfterCreate && res.receipt.applyId && !res.receipt.flowSubmitted) {
+            await submitSingleFlow(item, res.receipt)
+          }
+        } else if (res.receipt?.status === 'already_submitted') {
+          item.checkStatus = 'exists'
+          if (res.receipt.existingCaseId) item.existingCaseId = res.receipt.existingCaseId
+          if (res.receipt.caseVolume) item.existingCaseVolume = res.receipt.caseVolume
+          item.checkMessage = `已存在${res.receipt.caseVolume ? `（${res.receipt.caseVolume}）` : '（跳过新建）'}`
+        } else {
+          failCount += 1
+          if (res.error) errorMessage.value = res.error
+        }
+      } catch (err) {
         failCount += 1
+        const msg = err instanceof Error ? err.message : '建案执行异常'
+        errorMessage.value = msg
+        receipts.value = {
+          ...receipts.value,
+          [item.businessKey]: {
+            businessKey: item.businessKey,
+            patentTitle: safeTrim(item.patentTitle),
+            status: 'failed',
+            steps: [{ name: '执行立案', ok: false, detail: msg }],
+            finishedAt: new Date().toISOString(),
+            error: msg,
+            writeStarted: false,
+            retryable: true,
+          },
+        }
       }
       progressDone.value += 1
       scheduleDeskPersist()
@@ -989,6 +1072,7 @@ async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<
   } finally {
     runningCreate.value = false
     progressLabel.value = ''
+    progressDetail.value = ''
   }
 }
 
@@ -998,26 +1082,31 @@ async function submitSingleFlow(item: YunnanGridProposalItem, receipt: YunnanGri
     errorMessage.value = '请先开启「写开关」后再执行提审。'
     return false
   }
-  const res = await submitYunnanGridProposalFlow(receipt.applyId, item.businessKey, {
-    reviewerId: submitFlowConfig.value.reviewerId || currentAccount.value?.operatorId || '',
-    reviewerName: submitFlowConfig.value.reviewerName || connection.value.displayName || '',
-    urgencyId: submitFlowConfig.value.urgencyId,
-    remark: submitFlowConfig.value.remark,
-  })
-  if (res.ok && res.submitted) {
-    receipts.value = {
-      ...receipts.value,
-      [item.businessKey]: {
-        ...receipt,
-        flowSubmitted: true,
-        flowSubmitLabel: res.nodeLabel || '已提审',
-      },
+  try {
+    const res = await submitYunnanGridProposalFlow(receipt.applyId, item.businessKey, {
+      reviewerId: submitFlowConfig.value.reviewerId || currentAccount.value?.operatorId || '',
+      reviewerName: submitFlowConfig.value.reviewerName || connection.value.displayName || '',
+      urgencyId: submitFlowConfig.value.urgencyId,
+      remark: submitFlowConfig.value.remark,
+    })
+    if (res.ok && res.submitted) {
+      receipts.value = {
+        ...receipts.value,
+        [item.businessKey]: {
+          ...receipt,
+          flowSubmitted: true,
+          flowSubmitLabel: res.nodeLabel || '已提审',
+        },
+      }
+      scheduleDeskPersist()
+      return true
     }
-    scheduleDeskPersist()
-    return true
+    errorMessage.value = res.error || `「${item.patentTitle}」提审未成功`
+    return false
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : `「${item.patentTitle}」提审异常`
+    return false
   }
-  errorMessage.value = res.error || `「${item.patentTitle}」提审未成功`
-  return false
 }
 
 async function submitAllPendingFlows(): Promise<void> {
@@ -1038,12 +1127,14 @@ async function submitAllPendingFlows(): Promise<void> {
   if (!ok) return
 
   runningSubmitAll.value = true
+  progressStartedAt.value = Date.now()
   progressDone.value = 0
   progressTotal.value = targets.length
+  progressLabel.value = '批量提审'
   let passed = 0
   try {
     for (const { item, receipt } of targets) {
-      progressLabel.value = `正在提审 (${progressDone.value + 1}/${targets.length})：${item.patentTitle}`
+      progressDetail.value = `(${progressDone.value + 1}/${targets.length}) ${safeTrim(item.patentTitle)}`
       if (receipt && (await submitSingleFlow(item, receipt))) passed += 1
       progressDone.value += 1
     }
@@ -1051,6 +1142,7 @@ async function submitAllPendingFlows(): Promise<void> {
   } finally {
     runningSubmitAll.value = false
     progressLabel.value = ''
+    progressDetail.value = ''
   }
 }
 
@@ -1060,36 +1152,50 @@ async function verifySingleItem(item: YunnanGridProposalItem): Promise<void> {
   if (item.matchedFileName) expectedFileNames.push(item.matchedFileName)
   if (item.includeSearchReport) expectedFileNames.push(buildSearchReportFileName(item.patentTitle))
 
-  const res = await verifyYunnanGridProposal({
-    businessKey: item.businessKey,
-    patentTitle: item.patentTitle,
-    customerName: item.customerName,
-    applyId: r?.applyId,
-    expectedFileNames,
-  })
-  if (res.receipt) {
-    receipts.value = { ...receipts.value, [item.businessKey]: res.receipt }
-    scheduleDeskPersist()
-    statusMessage.value = `核验「${item.patentTitle}」：${res.receipt.steps.at(-1)?.detail || res.receipt.status}`
-  } else {
-    errorMessage.value = res.error || '核验失败'
+  try {
+    const res = await verifyYunnanGridProposal({
+      businessKey: item.businessKey,
+      patentTitle: safeTrim(item.patentTitle),
+      customerName: safeTrim(item.customerName),
+      applyId: r?.applyId,
+      expectedFileNames,
+    })
+    if (res.receipt) {
+      receipts.value = {
+        ...receipts.value,
+        [item.businessKey]: {
+          ...res.receipt,
+          patentTitle: res.receipt.patentTitle || safeTrim(item.patentTitle),
+        },
+      }
+      scheduleDeskPersist()
+      statusMessage.value = `核验「${item.patentTitle}」：${res.receipt.steps.at(-1)?.detail || res.receipt.status}`
+    } else {
+      errorMessage.value = res.error || '核验失败'
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '核验异常'
   }
 }
 
 async function openInEasy(item: YunnanGridProposalItem): Promise<void> {
   const r = receipts.value[item.businessKey]
-  if (r?.applyId) {
-    const res = await openYunnanGridEasyProposal(r.applyId, item.patentTitle)
-    if (!res.ok) errorMessage.value = res.error || '打开 EASY 提案页失败'
-    return
+  try {
+    if (r?.applyId) {
+      const res = await openYunnanGridEasyProposal(r.applyId, safeTrim(item.patentTitle))
+      if (!res.ok) errorMessage.value = res.error || '打开 EASY 提案页失败'
+      return
+    }
+    const res = await openYunnanGridEasyCase({
+      caseId: r?.existingCaseId || item.existingCaseId,
+      caseVolume: r?.caseVolume || item.existingCaseVolume,
+      patentTitle: safeTrim(item.patentTitle),
+      customerName: safeTrim(item.customerName),
+    })
+    if (!res.ok) errorMessage.value = res.error || '打开 EASY 案件页失败'
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '打开 EASY 页面失败'
   }
-  const res = await openYunnanGridEasyCase({
-    caseId: r?.existingCaseId || item.existingCaseId,
-    caseVolume: r?.caseVolume || item.existingCaseVolume,
-    patentTitle: item.patentTitle,
-    customerName: item.customerName,
-  })
-  if (!res.ok) errorMessage.value = res.error || '打开 EASY 案件页失败'
 }
 
 function exportChecklistExcel(): void {
@@ -1192,7 +1298,8 @@ onBeforeUnmount(() => {
         <span class="yg-rule-chip">承办：{{ defaultProcName }}</span>
         <span class="yg-rule-chip">配案：{{ defaultAgentName }}</span>
         <span class="yg-rule-chip">绝限：今天+{{ defaultDueDays }}天（周末顺延）</span>
-        <span class="yg-rule-chip">发明默认：实审 + 公布 · 不费减</span>
+        <span class="yg-rule-chip">发明默认：实审 + 公布 · 不费减 · 监控年费：是</span>
+        <span class="yg-rule-chip">客户联系人：默认绑定（发明人/技术联系人）</span>
         <span class="yg-rule-chip">发明人：不填写</span>
         <span class="yg-rule-chip">附件描述：均为「技术交底书」</span>
       </div>
@@ -1257,7 +1364,7 @@ onBeforeUnmount(() => {
       <div class="yg-config-footer">
         <label class="yg-config-check">
           <input v-model="bindContact" type="checkbox" @change="scheduleDeskPersist" />
-          <span>同时将联系人绑定至 EASY 客户联系人库（默认仅写入案件备注）</span>
+          <span>自动将联系人绑定至 EASY 客户联系人库（默认开启，有发明人填发明人，发明人与技术联系人都有时均绑定）</span>
         </label>
         <div class="yg-config-footer-actions">
           <button type="button" class="yg-btn yg-btn-sm yg-btn-ghost" @click="resetDefaultsToFixed">
@@ -1352,16 +1459,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Status / Error / Progress -->
-    <div v-if="progressLabel" class="yg-progress-bar">
-      <div class="yg-progress-text">{{ progressLabel }}（{{ progressDone }}/{{ progressTotal }}）</div>
-      <div class="yg-progress-track">
-        <div
-          class="yg-progress-fill"
-          :style="{ width: progressTotal > 0 ? `${Math.round((progressDone / progressTotal) * 100)}%` : '0%' }"
-        />
-      </div>
-    </div>
+    <!-- Status / Error -->
     <p v-if="errorMessage" class="yg-msg yg-msg-err">{{ errorMessage }}</p>
     <p v-else-if="statusMessage" class="yg-msg yg-msg-info">{{ statusMessage }}</p>
 
@@ -1404,28 +1502,29 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Flow Submission Bar -->
-    <div class="yg-submit-bar">
-      <label class="yg-inline-check">
-        <input v-model="submitFlowConfig.autoSubmitAfterCreate" type="checkbox" />
-        建案后自动提审
-      </label>
-      <div class="yg-submit-field">
-        <span>审核人</span>
-        <ThemeSelect v-model="selectedSubmitReviewerId" :options="reviewerSelectOptions" />
-      </div>
-      <div class="yg-submit-field">
-        <span>紧急度</span>
-        <ThemeSelect v-model="submitFlowConfig.urgencyId" :options="URGENCY_OPTIONS" />
-      </div>
-      <button
-        type="button"
-        class="yg-btn yg-btn-sm"
-        :disabled="isBusy || pendingSubmitCount === 0"
-        @click="submitAllPendingFlows"
-      >
-        一键提审所有 ({{ pendingSubmitCount }})
-      </button>
-    </div>
+    <WorkflowSubmitBar
+      v-model:auto-submit="submitFlowConfig.autoSubmitAfterCreate"
+      auto-submit-label="建案后自动提审"
+      v-model:reviewer-id="selectedSubmitReviewerId"
+      reviewer-label="审核人"
+      :reviewer-options="reviewerSelectOptions"
+      v-model:urgency-id="submitFlowConfig.urgencyId"
+      urgency-label="紧急度"
+      :urgency-options="EASY_FLOW_URGENCY_OPTIONS"
+      :show-remark="false"
+      @open-reviewers="loadSubmitReviewers"
+    >
+      <template #actions>
+        <button
+          type="button"
+          class="yg-btn yg-btn-sm"
+          :disabled="isBusy || pendingSubmitCount === 0"
+          @click="submitAllPendingFlows"
+        >
+          一键提审所有 ({{ pendingSubmitCount }})
+        </button>
+      </template>
+    </WorkflowSubmitBar>
 
     <!-- Summary Table with Inline Expandable Detail Row -->
     <div class="yg-table-wrap">
@@ -1478,9 +1577,15 @@ onBeforeUnmount(() => {
               <td>
                 <div
                   class="yg-single-line yg-col-contact"
-                  :title="[item.contactName, item.contactPhone, item.contactEmail].filter(Boolean).join(' · ')"
+                  :title="item.contacts?.length
+                    ? item.contacts.map(c => `${c.role}：${[c.name, c.phone, c.email].filter(Boolean).join(' ')}`).join('\n')
+                    : [item.contactName, item.contactPhone, item.contactEmail].filter(Boolean).join(' · ')"
                 >
-                  {{ [item.contactName, item.contactPhone || item.contactEmail].filter(Boolean).join(' ') || '—' }}
+                  {{
+                    item.contacts && item.contacts.length > 1
+                      ? item.contacts.map(c => c.name).filter(Boolean).join('、')
+                      : [item.contactName, item.contactPhone || item.contactEmail].filter(Boolean).join(' ') || '—'
+                  }}
                 </div>
               </td>
               <td>
@@ -1527,7 +1632,7 @@ onBeforeUnmount(() => {
                     {{ expandedIds.has(item.id) ? '收起' : '详情' }}
                   </button>
                   <button
-                    v-if="receipts[item.businessKey]?.applyId"
+                    v-if="receipts[item.businessKey]?.applyId || receipts[item.businessKey]?.status === 'failed' || receipts[item.businessKey]?.status === 'pending_verification'"
                     type="button"
                     class="yg-btn yg-btn-xs"
                     @click="verifySingleItem(item)"
@@ -1694,6 +1799,14 @@ onBeforeUnmount(() => {
                         <label class="yg-flag-pill" :class="{ active: item.isFeeReduce }">
                           <input v-model="item.isFeeReduce" type="checkbox" @change="scheduleDeskPersist" />
                           费减
+                        </label>
+                        <label class="yg-flag-pill" :class="{ active: item.isFeeMonitor !== false }">
+                          <input
+                            :checked="item.isFeeMonitor !== false"
+                            type="checkbox"
+                            @change="e => { item.isFeeMonitor = (e.target as HTMLInputElement).checked; scheduleDeskPersist() }"
+                          />
+                          监控年费
                         </label>
                       </div>
                     </div>
@@ -2047,15 +2160,6 @@ onBeforeUnmount(() => {
 }
 .yg-file-del:hover { color: #be123c; }
 
-.yg-progress-bar {
-  background: #fff5f9;
-  border: 1px solid #f2dce6;
-  border-radius: 10px;
-  padding: 8px 12px;
-}
-.yg-progress-text { font-size: 12px; color: #9e3953; margin-bottom: 5px; font-weight: 500; }
-.yg-progress-track { height: 6px; background: #f8e3ec; border-radius: 999px; overflow: hidden; }
-.yg-progress-fill { height: 100%; background: var(--accent, #e45b86); transition: width 0.2s; }
 .yg-msg { margin: 0; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; }
 .yg-msg-err { background: #fff2f4; color: #b42341; border: 1px solid #f8cdd5; }
 .yg-msg-info { background: #eefaf2; color: #1f7a44; border: 1px solid rgba(44, 165, 93, 0.28); }
@@ -2086,21 +2190,6 @@ onBeforeUnmount(() => {
   .yg-toolbar-actions { flex-wrap: wrap; }
 }
 .yg-search { width: 220px; }
-
-.yg-submit-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 9px 14px;
-  border-radius: 12px;
-  background: #fff9fc;
-  border: 1px solid #f2dce6;
-  font-size: 12.5px;
-}
-.yg-submit-field { display: flex; align-items: center; gap: 6px; min-width: 165px; color: var(--muted, #7d6272); }
-.yg-submit-field :deep(.theme-select) { flex: 1 1 auto; min-width: 104px; }
-.yg-submit-bar :deep(.theme-select-trigger) { height: 30px; min-width: 0; font-size: 12px; padding: 0 26px 0 10px; }
 
 .yg-input, .yg-cell-input {
   border: 1px solid #e7cfd9;

@@ -24,7 +24,6 @@ import { YUNNAN_GRID_DEFAULT_CUSTOMER_NAME } from '../workflow/yunnan-grid-propo
 import { WorkflowWal } from '../workflow/wal'
 import {
   runGeelyEasyCheckFlowStatesPageWorld,
-  runGeelyEasyInspectProposalPageWorld,
   runGeelyEasyOpenProposalTabPageWorld,
   runGeelyEasySubmitProposalFlowPageWorld,
 } from './geely-proposal-page-world'
@@ -196,6 +195,18 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
     typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
   const xmlEsc = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+  const buildElementXml = (
+    table: string,
+    keyCol: string,
+    keyVal: string,
+    fields: Record<string, string>
+  ): string => {
+    let inner = `&lt;${keyCol}&gt;${xmlEsc(keyVal)}&lt;/${keyCol}&gt;`
+    for (const [k, v] of Object.entries(fields)) {
+      inner += `&lt;${k}&gt;${xmlEsc(v)}&lt;/${k}&gt;`
+    }
+    return `&lt;${table}&gt;${inner}&lt;/${table}&gt;`
+  }
   const isBusyMsg = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
   const isBusyErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'busy' in err)
   const isNonRetryableErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
@@ -347,25 +358,50 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
   ): YunnanGridProposalReceipt => {
     steps.push({ name: stepName, ok: false, detail: error })
     return {
-      businessKey: payload.businessKey,
-      patentTitle: payload.patentTitle,
+      businessKey: asText(payload?.businessKey),
+      patentTitle: asText(payload?.patentTitle),
       status,
       steps,
       finishedAt: finishedNow(),
       error,
-      ...(applyId ? { applyId } : {}),
-      ...(applyCaseId ? { applyCaseId } : {}),
-      ...(caseVolume ? { caseVolume } : {}),
+      ...(writeStarted && applyId ? { applyId } : {}),
+      ...(writeStarted && applyCaseId ? { applyCaseId } : {}),
+      ...(writeStarted && caseVolume ? { caseVolume } : {}),
       writeStarted,
       retryable,
       failedStep: stepName,
-      canResume: Boolean(applyId),
+      canResume: Boolean(applyId && writeStarted),
     }
   }
 
+  const verifyMainProposal = async (id: string): Promise<boolean> => {
+    const checkRes = await postForm('PatentAction.ashx', {
+      Call: 'GetPatentData',
+      TableList: 'a_apply_info;',
+      KeyColumn: 'apply_id',
+      Element: buildElementXml('a_apply_info', 'apply_id', id, {
+        apply_name: '',
+        customer_id: '',
+      }),
+      log_pagename: 'ApplyPatent.aspx',
+    }, true)
+    const rows = asArr(checkRes.a_apply_info)
+    return rows.some(r => asText(r.apply_id) === id)
+  }
+
   try {
-    const patentTitle = payload.patentTitle.trim()
-    const customerKey = (payload.customerName || '云南电网有限责任公司').trim()
+    const patentTitle = asText(payload?.patentTitle)
+    const customerKey = asText(payload?.customerName) || '云南电网'
+    const patentType = asText(payload?.patentType) || '发明'
+    const contactName = asText(payload?.contactName)
+    const contactPhone = asText(payload?.contactPhone)
+    const contactEmail = asText(payload?.contactEmail)
+    const dueDate = asText(payload?.dueDate)
+    const remark = asText(payload?.remark)
+    const applicantNames = Array.isArray(payload?.applicantNames)
+      ? payload.applicantNames.map(n => asText(n)).filter(Boolean)
+      : []
+
     if (!patentTitle) {
       return fail('参数校验', '缺少案件名称', 'failed', true)
     }
@@ -396,7 +432,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
         const hitVolume = asText(firstHit.case_volume)
         steps.push({ name: '建案前查重', ok: true, detail: `库中已存在 ${exactMatches.length} 条同名记录${hitVolume ? `（${hitVolume}）` : ''}，跳过新建。` })
         return {
-          businessKey: payload.businessKey,
+          businessKey: asText(payload?.businessKey),
           patentTitle,
           status: 'already_submitted',
           steps,
@@ -407,16 +443,37 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
           retryable: false,
         }
       }
+      const draftRes = await postForm('Common.ashx', {
+        Call: 'GetProcessByTypeAP',
+        pageIndex: '1',
+        pageSize: '50',
+      }, true).catch((): Record<string, unknown> => ({}))
+      const draftHit = asArr(draftRes.TableRows).find(
+        r => normText(asText(r.apply_name || r.case_name)) === targetNorm
+      )
+      const draftApplyId = asText(draftHit?.obj_id || draftHit?.objid || draftHit?.apply_id)
+      if (draftApplyId) {
+        return {
+          businessKey: asText(payload?.businessKey),
+          patentTitle,
+          status: 'pending_verification',
+          steps: [{ name: '建案前查重', ok: false, detail: `草稿箱已存在同名提案（${draftApplyId}），已拦截重复新建，请点击「核验」确认状态。` }],
+          finishedAt: finishedNow(),
+          error: '草稿箱已存在同名提案，已拦截重复新建，请点击「核验」确认状态。',
+          applyId: draftApplyId,
+          writeStarted: true,
+          retryable: false,
+          canResume: true,
+        }
+      }
       steps.push({ name: '建案前查重', ok: true, detail: '未发现同名案件' })
     }
 
-    // 2. Dynamic dictionary lookup
-    const [guidRes, custRes, bizRes, userRes, caseTypeRes] = await Promise.all([
+    // 2a. Phase 1 dynamic dictionary lookup (GUID, basic case types, users)
+    const [guidRes, caseTypeRes, userRes] = await Promise.all([
       applyId ? Promise.resolve({} as Record<string, unknown>) : postForm('PatentAction.ashx', { Call: 'GetGUID', log_pagename: 'ApplyPatent.aspx' }, true),
-      postForm('PatentAction.ashx', { Call: 'LoadCustomer', Key: customerKey, en_name: '1', case_type_id: '', log_pagename: 'ApplyPatent.aspx' }, true),
-      postForm('Common.ashx', { Call: 'LoadBusinessType', log_pagename: 'UncoilPatent.aspx' }, true),
-      postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }, true),
       postForm('CaseInfo.ashx', { Call: 'IPGetBasicData', log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }, true),
     ])
 
     if (!applyId) {
@@ -424,42 +481,74 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
       if (!applyId) return fail('生成提案GUID', 'GetGUID 未返回有效的 apply_id', 'failed', true)
     }
 
-    const customers = asArr(custRes.customer)
-    const customer = customers.find(c => asText(c.name) === customerKey) ?? customers[0]
+    const caseTypes = asArr(caseTypeRes.CaseType ?? caseTypeRes.caseType ?? caseTypeRes.case_type)
+    const patentCaseType =
+      caseTypes.find(c => asText(c.case_type_code ?? c.code) === 'P') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name) === '专利') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name ?? c.case_type_name).includes('专利'))
+    const caseTypeId = asText(patentCaseType?.case_type_id || patentCaseType?.id || patentCaseType?.value) || '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+
+    // 2b. Phase 2 case-type-scoped lookup (customer, init dict, business types, file types)
+    const [custRes, initRes, bizRes, ftRes] = await Promise.all([
+      postForm('PatentAction.ashx', { Call: 'LoadCustomer', Key: customerKey, case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('PatentAction.ashx', { Call: 'Initalization', case_type_id: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'LoadBusinessType', Key: '', Case_type: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true),
+      uploadFiles.length > 0
+        ? postForm('Common.ashx', { Call: 'LoadFileTypeByCaseType', official: '1', case_type: caseTypeId, file_type: '', log_pagename: 'ApplyPatent.aspx' }, true)
+        : Promise.resolve({} as Record<string, unknown>),
+    ])
+
+    let customers = asArr(custRes.customer)
+    if (customers.length === 0 && customerKey !== '云南电网' && customerKey.includes('云南电网')) {
+      const fallbackCustRes = await postForm(
+        'PatentAction.ashx',
+        { Call: 'LoadCustomer', Key: '云南电网', case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' },
+        true
+      )
+      customers = asArr(fallbackCustRes.customer)
+    }
+    const customer =
+      customers.find(c => asText(c.name ?? c.cn_name) === customerKey) ??
+      customers.find(c => asText(c.name ?? c.cn_name).includes(customerKey)) ??
+      customers.find(c => asText(c.name ?? c.cn_name).includes('云南电网')) ??
+      customers[0]
     const customerId = asText(customer?.id)
     if (!customerId) return fail('加载客户字典', `未在 EASY 找到客户「${customerKey}」`, 'failed', true)
 
-    const caseTypes = asArr(caseTypeRes.case_type || caseTypeRes.CaseType)
-    const patentCaseType = caseTypes.find(c => asText(c.text || c.name || c.case_type_name).includes('专利'))
-    const caseTypeId = asText(patentCaseType?.id || patentCaseType?.value || patentCaseType?.case_type_id) || '31D1A147-2931-43B5-94AE-B72B1525BA8A'
-
-    const initRes = await postForm('PatentAction.ashx', { Call: 'Initalization', type_id: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true)
-    const ctrlProcs = asArr(initRes.CtrlProc || initRes.ctrl_proc)
-    const targetProcName = (payload.procName || '案前检索').trim()
+    const ctrlProcs = [...asArr(initRes.CtrlProc), ...asArr(caseTypeRes.CtrlProc)].filter(
+      p => !p.case_type_id || asText(p.case_type_id) === caseTypeId
+    )
+    const targetProcName = asText(payload?.procName) || '案前检索'
     const matchedProc =
-      ctrlProcs.find(p => asText(p.ctrl_proc || p.text_zh_cn || p.text || p.name).trim() === targetProcName) ??
-      ctrlProcs.find(p => asText(p.ctrl_proc || p.text_zh_cn || p.text || p.name).includes(targetProcName)) ??
-      ctrlProcs.find(p => asText(p.ctrl_proc || p.text_zh_cn || p.text || p.name).includes('案前检索')) ??
-      ctrlProcs.find(p => asText(p.ctrl_proc || p.text_zh_cn || p.text || p.name).includes('新申请'))
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name) === targetProcName) ??
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name).includes(targetProcName)) ??
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name).includes('案前检索')) ??
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name).includes('新申请'))
     const ctrlProcId = asText(matchedProc?.ctrl_proc_id || matchedProc?.value || matchedProc?.id)
     if (!ctrlProcId) return fail('加载承办事项字典', `未匹配到承办事项「${targetProcName}」`, 'failed', true)
 
-    const applyTypes = asArr(initRes.ApplyType || caseTypeRes.apply_type || caseTypeRes.ApplyType)
-    let applyTypeId = (payload.applyTypeId || '').trim()
+    const applyTypes = [...asArr(caseTypeRes.ApplyType), ...asArr(initRes.ApplyType)].filter(
+      a => !a.case_type_id || asText(a.case_type_id) === caseTypeId
+    )
+    let applyTypeId = asText(payload?.applyTypeId)
     if (!applyTypeId) {
-      const hitType = applyTypes.find(t => asText(t.text_zh_cn || t.text || t.name || t.apply_type_name).includes(payload.patentType))
-      applyTypeId = asText(hitType?.value || hitType?.id || hitType?.apply_type_id)
+      const hitType =
+        applyTypes.find(t => asText(t.apply_type ?? t.text_zh_cn ?? t.text ?? t.name ?? t.apply_type_name) === patentType) ??
+        applyTypes.find(t => asText(t.apply_type ?? t.text_zh_cn ?? t.text ?? t.name ?? t.apply_type_name).includes(patentType))
+      applyTypeId = asText(hitType?.apply_type_id || hitType?.value || hitType?.id)
     }
-    if (!applyTypeId) return fail('加载申请类型字典', `未匹配到申请类型「${payload.patentType}」`, 'failed', true)
+    if (!applyTypeId) return fail('加载申请类型字典', `未匹配到申请类型「${patentType}」`, 'failed', true)
 
-    const bizTypes = asArr(bizRes.BusinessType || bizRes.business_type || bizRes.Result)
+    const bizTypes = asArr(bizRes.businesstype ?? bizRes.BusinessType ?? bizRes.business_type ?? bizRes.Result)
     const normalBiz =
-      bizTypes.find(b => asText(b.text_zh_cn || b.text || b.name).includes('普通新申请')) ??
-      bizTypes.find(b => asText(b.text_zh_cn || b.text || b.name).includes('新申请'))
+      bizTypes.find(b => asText(b.code) === 'CP' || asText(b.text_zh_cn ?? b.text ?? b.name) === '普通新申请') ??
+      bizTypes.find(b => asText(b.text_zh_cn ?? b.text ?? b.name).includes('普通新申请')) ??
+      bizTypes.find(b => asText(b.text_zh_cn ?? b.text ?? b.name).includes('新申请')) ??
+      bizTypes[0]
     const businessTypeId = asText(normalBiz?.value || normalBiz?.id) || '05E75F37-60F5-44E1-8B57-456AC8B4CFF7'
 
     const users = asArr(userRes.UserList || userRes.UserInfo || userRes.Result || userRes.users)
-    const cleanAgent = (payload.agentName || '晏波').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
+    const cleanAgent = (asText(payload?.agentName) || '晏波').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
     const matchedAgent = cleanAgent
       ? users.find(u => asText(u.name || u.cn_name || u.Name || u.text) === cleanAgent)
         ?? users.find(u => asText(u.name || u.cn_name || u.Name || u.text).includes(cleanAgent))
@@ -468,25 +557,38 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
 
     let jdsFileTypeId = ''
     if (uploadFiles.length > 0) {
-      const ftRes = await postForm('Common.ashx', { Call: 'LoadFileTypeByCaseType', case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' }, true)
-      jdsFileTypeId = findFileTypeId(ftRes.Result || ftRes.FileType || ftRes.nodes || ftRes, '技术交底书') || 'f0ba0138-610b-4c2b-9380-2b629fd3e8b4'
+      const types = asArr(ftRes.FileType ?? ftRes.Types ?? ftRes.TableRows)
+      const jds =
+        types.find(t => asText(t.name ?? t.default_name ?? t.text_zh_cn) === '技术交底书') ??
+        types.find(t => asText(t.name ?? t.default_name ?? t.text_zh_cn).includes('技术交底书'))
+      jdsFileTypeId =
+        asText(jds?.id ?? jds?.value) ||
+        findFileTypeId(ftRes.Result || ftRes.FileType || ftRes.nodes || ftRes, '技术交底书') ||
+        'f0ba0138-610b-4c2b-9380-2b629fd3e8b4'
     }
     steps.push({
       name: '读取动态字典与客户',
       ok: true,
-      detail: `${customerKey} · ${payload.patentType} · 承办：${targetProcName} · 配案：${cleanAgent || '未指定'}${cleanAgent && !undertakerId ? '（未匹配到用户ID）' : ''}`,
+      detail: `${customerKey} · ${patentType} · 承办：${targetProcName} · 配案：${cleanAgent || '未指定'}${cleanAgent && !undertakerId ? '（未匹配到用户ID）' : ''}`,
     })
 
     // 3. Create/save proposal main table
-    const proposalExists = Boolean(resumeState?.applyId)
+    let proposalExists = false
+    if (resumeState?.applyId) {
+      try {
+        proposalExists = await verifyMainProposal(applyId)
+      } catch {
+        proposalExists = false
+      }
+    }
     if (!proposalExists) {
       writeStarted = true
-      const applyXml =
-        `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
-        `<case_type_id>${xmlEsc(caseTypeId)}</case_type_id>` +
-        `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
-        `<customer_id>${xmlEsc(customerId)}</customer_id>` +
-        `</a_apply_info>`
+      const applyXml = buildElementXml('a_apply_info', 'apply_id', applyId, {
+        case_type_id: caseTypeId,
+        apply_name: patentTitle,
+        customer_id: customerId,
+        exist_technical_submission: 'true',
+      })
       try {
         await recoverWrite(
           '创建提案主表',
@@ -502,15 +604,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
             assertWriteOk(saveMainRes, 'SaveApplyInfo')
             return true
           },
-          async () => {
-            const checkRes = await postForm('PatentAction.ashx', {
-              Call: 'GetApplyInfo',
-              id: applyId,
-              log_pagename: 'ApplyPatent.aspx',
-            }, true)
-            const rows = asArr(checkRes.TableRows || checkRes.ApplyInfo)
-            return rows.length > 0 || asText(asRec(checkRes.data).apply_id) === applyId ? true : undefined
-          }
+          async () => ((await verifyMainProposal(applyId)) ? true : undefined)
         )
       } catch (err) {
         return fail('创建提案主表', err instanceof Error ? err.message : 'SaveApplyInfo 未返回成功', 'pending_verification', false)
@@ -520,33 +614,107 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
       steps.push({ name: '复用已有提案主表', ok: true, detail: applyId })
     }
 
-    // 4. Optional contact bind/create (only when bindContact is enabled)
-    if (payload.bindContact && payload.contactName.trim()) {
+    // 4. Customer contact(s) bind/create (default enabled; inventor + tech contact all bound)
+    const rawEntries = Array.isArray(payload?.contacts) ? payload.contacts : []
+    const contactEntries: Array<{ role: string; name: string; phone: string; email: string }> = []
+    const seenContactNames = new Set<string>()
+    for (const c of rawEntries) {
+      const n = asText(c?.name)
+      if (!n || seenContactNames.has(n)) continue
+      seenContactNames.add(n)
+      contactEntries.push({
+        role: asText(c?.role) || '技术联系人',
+        name: n,
+        phone: asText(c?.phone),
+        email: asText(c?.email),
+      })
+    }
+    if (contactEntries.length === 0 && contactName) {
+      contactEntries.push({
+        role: '技术联系人',
+        name: contactName,
+        phone: contactPhone,
+        email: contactEmail,
+      })
+    }
+
+    if (payload?.bindContact !== false && contactEntries.length > 0) {
+      let cachedContactTypes: Array<Record<string, unknown>> | null = null
+      const resolveContactTypeId = async (role: string): Promise<string> => {
+        try {
+          if (!cachedContactTypes) {
+            const initRes = await postForm('Customer.ashx', { Call: 'ContactInit' }, true)
+            cachedContactTypes = asArr(initRes.contacttype ?? initRes.ContactType)
+          }
+          const wantLabels = role === '发明人'
+            ? ['发明人', '技术联系人']
+            : role === '发明人及技术联系人'
+              ? ['发明人及技术联系人', '技术联系人', '发明人']
+              : ['技术联系人', '发明人']
+          for (const target of wantLabels) {
+            const exact = cachedContactTypes.find(t => asText(t.text_zh_cn ?? t.name) === target)
+            if (exact) return asText(exact.value ?? exact.id) || target
+            const partial = cachedContactTypes.find(t => asText(t.text_zh_cn ?? t.name).includes(target))
+            if (partial) return asText(partial.value ?? partial.id) || target
+          }
+        } catch {
+          // fallback to label string below
+        }
+        return '技术联系人'
+      }
+
       const boundContacts = asArr((await postForm('PatentAction.ashx', getCaseContactParams(applyId), true)).TableRows)
-      const alreadyBound = boundContacts.some(c => asText(c.contact_name) === payload.contactName.trim())
-      if (!alreadyBound) {
+      const boundNames = new Set(boundContacts.map(c => asText(c.contact_name)).filter(Boolean))
+      const boundList: string[] = []
+      const existedList: string[] = []
+
+      for (const entry of contactEntries) {
+        if (boundNames.has(entry.name)) {
+          existedList.push(entry.name)
+          continue
+        }
         const searchContactRes = await postForm('PatentAction.ashx', {
           Call: 'SearchContact',
-          customer_id: customerId,
-          searchKey: payload.contactName.trim(),
-          pageIndex: '1',
-          pageSize: '20',
+          cust_id: customerId,
+          SearchKey: entry.name,
+          PageIndex: '1',
+          PageSize: '50',
           log_pagename: 'ApplyPatent.aspx',
         }, true)
-        const hit = asArr(searchContactRes.TableRows).find(c => asText(c.contact_name) === payload.contactName.trim())
+        const hit = asArr(searchContactRes.TableRows).find(c => asText(c.contact_name) === entry.name)
         let contactId = asText(hit?.contact_id)
         if (!contactId) {
+          const contactTypeId = await resolveContactTypeId(entry.role)
           const createContactRes = await postForm('Customer.ashx', {
             Call: 'SaveContactInfo',
             customer_id: customerId,
             contact_id: '',
-            contact_name: payload.contactName.trim(),
-            contact_type: '技术联系人',
-            mobile: payload.contactPhone.trim(),
-            email: payload.contactEmail.trim(),
+            contact_name: entry.name,
+            contact_type: contactTypeId,
+            mobile: entry.phone || '/',
+            email: entry.email || '/',
+            contact_address_cn: '/',
+            is_enabled: '1',
+            is_filecontact: '0',
+            is_feecontact: '0',
             log_pagename: 'Contact.aspx',
           })
-          contactId = asText(asArr(createContactRes.ContactInfo)[0]?.contact_id || createContactRes.contact_id)
+          contactId = asText(
+            asArr(createContactRes.ContactInfo)[0]?.contact_id ||
+            createContactRes.contact_id ||
+            createContactRes.NEWGUID
+          )
+          if (!contactId) {
+            const retrySearch = await postForm('PatentAction.ashx', {
+              Call: 'SearchContact',
+              cust_id: customerId,
+              SearchKey: entry.name,
+              PageIndex: '1',
+              PageSize: '50',
+              log_pagename: 'ApplyPatent.aspx',
+            }, true)
+            contactId = asText(asArr(retrySearch.TableRows).find(c => asText(c.contact_name) === entry.name)?.contact_id)
+          }
         }
         if (contactId) {
           try {
@@ -564,25 +732,32 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
               },
               async () => {
                 const rows = asArr((await postForm('PatentAction.ashx', getCaseContactParams(applyId), true)).TableRows)
-                return rows.some(c => asText(c.contact_name) === payload.contactName.trim()) ? true : undefined
+                return rows.some(c => asText(c.contact_name) === entry.name) ? true : undefined
               }
             )
           } catch (err) {
             return fail('绑定联系人', err instanceof Error ? err.message : 'AddContact 失败', 'pending_verification', false)
           }
-          steps.push({ name: '绑定联系人', ok: true, detail: payload.contactName.trim() })
+          boundNames.add(entry.name)
+          boundList.push(entry.name)
         }
+      }
+
+      if (boundList.length > 0) {
+        steps.push({ name: '绑定联系人', ok: true, detail: boundList.join('、') })
+      } else if (existedList.length > 0) {
+        steps.push({ name: '联系人已存在', ok: true, detail: existedList.join('、') })
       } else {
-        steps.push({ name: '联系人已存在', ok: true, detail: payload.contactName.trim() })
+        steps.push({ name: '跳过绑定联系人', ok: true, detail: '未获取到有效联系人 ID' })
       }
     } else {
-      steps.push({ name: '跳过绑定联系人', ok: true, detail: '按配置仅写入案件备注' })
+      steps.push({ name: '跳过绑定联系人', ok: true, detail: payload?.bindContact === false ? '按配置跳过' : '未解析到联系人姓名' })
     }
 
     // 5. Applicant(s) bind
-    if (payload.applicantNames.length > 0) {
+    if (applicantNames.length > 0) {
       const boundApps = asArr((await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true)).TableRows)
-      for (const appName of payload.applicantNames) {
+      for (const appName of applicantNames) {
         const clean = appName.trim()
         if (!clean) continue
         if (boundApps.some(a => asText(a.applicant_name_cn) === clean)) continue
@@ -590,11 +765,9 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
           Call: 'Selectapplicant',
           cust_id: customerId,
           case_type_id: caseTypeId,
-          pageSize: '20',
-          pageIndex: '1',
-          _PK: 'applicant_id',
-          searchKey: clean,
-          colsel: ';button;applicant_name_cn;applicant_name_en;applicant_code;country_zh_cn;tel;email;contact;',
+          PageSize: '50',
+          PageIndex: '1',
+          SearchKey: clean,
           log_pagename: 'Selectapplicant.aspx',
         }, true)
         const appRows = asArr(selRes.TableRows)
@@ -625,7 +798,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
           return fail('绑定申请人', err instanceof Error ? err.message : 'AddApplicant 失败', 'pending_verification', false)
         }
       }
-      steps.push({ name: '绑定申请人', ok: true, detail: payload.applicantNames.join('；') })
+      steps.push({ name: '绑定申请人', ok: true, detail: applicantNames.join('；') })
     }
 
     // 6. Inventors intentionally NOT filled per user requirement
@@ -654,21 +827,45 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
         return fail('初始化子案', 'InitNewApplyCase 未返回子案 ID', 'pending_verification', false)
       }
 
-      await postForm('PatentAction.ashx', {
-        Call: 'SaveAgent',
-        objid: applyCaseId,
-        AgentList: '',
-        log_pagename: 'UncoilPatent.aspx',
-      })
+      const runBusyRetry = async (label: string, fn: () => Promise<Record<string, unknown>>): Promise<void> => {
+        let lastErr: unknown = null
+        for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+          try {
+            const res = await fn()
+            assertWriteOk(res, label)
+            return
+          } catch (err) {
+            lastErr = err
+            if (isNonRetryableErr(err) && !isBusyErr(err)) throw err
+            if (isBusyErr(err) && attempt < BUSY_RETRY_DELAYS_MS.length) {
+              await waitMs(BUSY_RETRY_DELAYS_MS[attempt])
+              continue
+            }
+            throw err
+          }
+        }
+        throw lastErr instanceof Error ? lastErr : new Error(`${label} 失败`)
+      }
+
+      await runBusyRetry('SaveAgent', () =>
+        postForm('PatentAction.ashx', {
+          Call: 'SaveAgent',
+          objid: applyCaseId,
+          AgentList: '',
+          log_pagename: 'UncoilPatent.aspx',
+        })
+      )
 
       let chargeDeptId = asText(initCaseRes.dept_id)
       if (undertakerId) {
-        await postForm('PatentAction.ashx', {
-          Call: 'SaveUndertaker',
-          objid: applyCaseId,
-          Undertaker: undertakerId,
-          log_pagename: 'UncoilPatent.aspx',
-        })
+        await runBusyRetry('SaveUndertaker', () =>
+          postForm('PatentAction.ashx', {
+            Call: 'SaveUndertaker',
+            objid: applyCaseId,
+            Undertaker: undertakerId,
+            log_pagename: 'UncoilPatent.aspx',
+          })
+        )
         const deptRes = await postForm('PatentAction.ashx', {
           Call: 'GetUserDeptInfo',
           user_id: undertakerId,
@@ -680,35 +877,34 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
 
       const today = todayYmd()
       const isAllocate = targetProcName !== '不分配'
-      const subXml =
-        `<a_apply_case_list>` +
-        `<apply_case_id>${xmlEsc(applyCaseId)}</apply_case_id>` +
-        `<apply_id>${xmlEsc(applyId)}</apply_id>` +
-        `<case_volume></case_volume>` +
-        `<customer_volume></customer_volume>` +
-        `<case_name>${xmlEsc(patentTitle)}</case_name>` +
-        `<country_id>CN</country_id>` +
-        `<from_country_id>CN</from_country_id>` +
-        `<business_type_id>${xmlEsc(businessTypeId)}</business_type_id>` +
-        `<apply_type_id>${xmlEsc(applyTypeId)}</apply_type_id>` +
-        `<from_stage>AP</from_stage>` +
-        `<flow_direction>II</flow_direction>` +
-        `<filing_type>e</filing_type>` +
-        `<charge_dept_id>${xmlEsc(chargeDeptId)}</charge_dept_id>` +
-        `<charge_date>${today}</charge_date>` +
-        `<ctrl_proc_id>${xmlEsc(ctrlProcId)}</ctrl_proc_id>` +
-        `<int_due_date>${xmlEsc(payload.dueDate)}</int_due_date>` +
-        `<cus_due_date>${xmlEsc(payload.dueDate)}</cus_due_date>` +
-        `<legal_due_date>_date_null</legal_due_date>` +
-        `<remark>${xmlEsc(payload.remark)}</remark>` +
-        `<case_id>${xmlEsc(caseId)}</case_id>` +
-        `<is_allocate>${isAllocate ? 'true' : 'false'}</is_allocate>` +
-        `<is_first_apply>true</is_first_apply>` +
-        `<is_fee_reduce>${payload.isFeeReduce ? 'true' : 'false'}</is_fee_reduce>` +
-        `<fee_reduce_stage>${payload.isFeeReduce ? 'a' : ''}</fee_reduce_stage>` +
-        `<is_essence_exam>${payload.isEssenceExam ? 'true' : 'false'}</is_essence_exam>` +
-        `<is_ahead_pub>${payload.isAheadPub ? 'true' : 'false'}</is_ahead_pub>` +
-        `</a_apply_case_list>`
+      const subXml = buildElementXml('a_apply_case_list', 'apply_case_id', applyCaseId, {
+        apply_id: applyId,
+        case_volume: '',
+        customer_volume: '',
+        case_name: patentTitle,
+        country_id: 'CN',
+        from_country_id: 'CN',
+        business_type_id: businessTypeId,
+        apply_type_id: applyTypeId,
+        from_stage: 'AP',
+        flow_direction: 'II',
+        filing_type: 'e',
+        charge_dept_id: chargeDeptId,
+        charge_date: today,
+        ctrl_proc_id: ctrlProcId,
+        int_due_date: dueDate,
+        cus_due_date: dueDate,
+        legal_due_date: '_date_null',
+        remark,
+        case_id: caseId,
+        is_allocate: isAllocate ? 'true' : 'false',
+        is_first_apply: 'true',
+        is_fee_reduce: payload?.isFeeReduce ? 'true' : 'false',
+        fee_reduce_stage: payload?.isFeeReduce ? 'a' : '',
+        is_feemonitor: payload?.isFeeMonitor === false ? '0' : '1',
+        is_essence_exam: payload?.isEssenceExam ? 'true' : 'false',
+        is_ahead_pub: payload?.isAheadPub ? 'true' : 'false',
+      })
 
       try {
         const verifiedVolume = await recoverWrite(
@@ -725,6 +921,14 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
               is_multiples_type: 'false',
               agency_fee_sum: '',
               agency_currency_id: '',
+              flow_user: '',
+              mentor: '',
+              fa_user_id: '',
+              quality_user_id: '',
+              annual_user_id: '',
+              agency_dept_head_id: '',
+              ids_admin_id: '',
+              ep_admin_id: '',
               case_id: caseId,
               is_copy_demand: '0',
               Element: subXml,
@@ -744,12 +948,14 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
         return fail('保存子案', err instanceof Error ? err.message : 'SaveApplyCase 未返回成功', 'pending_verification', false)
       }
 
-      await postForm('PatentAction.ashx', {
-        Call: 'SaveRelation',
-        apply_case_id: applyCaseId,
-        relation_agent: caseId,
-        log_pagename: 'UncoilPatent.aspx',
-      })
+      await runBusyRetry('SaveRelation', () =>
+        postForm('PatentAction.ashx', {
+          Call: 'SaveRelation',
+          apply_case_id: applyCaseId,
+          relation_agent: caseId,
+          log_pagename: 'UncoilPatent.aspx',
+        })
+      )
 
       const readbackCases = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
       const createdSub = readbackCases.find(s => asText(s.apply_case_id) === applyCaseId) ?? readbackCases[0]
@@ -757,7 +963,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
       steps.push({
         name: '创建并保存子案',
         ok: true,
-        detail: `${caseVolume || applyCaseId} · 实审：${payload.isEssenceExam ? '是' : '否'} · 公布：${payload.isAheadPub ? '是' : '否'} · 费减：${payload.isFeeReduce ? '是' : '否'}`,
+        detail: `${caseVolume || applyCaseId} · 实审：${payload?.isEssenceExam ? '是' : '否'} · 公布：${payload?.isAheadPub ? '是' : '否'} · 费减：${payload?.isFeeReduce ? '是' : '否'}`,
       })
     }
 
@@ -766,25 +972,28 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
       const existingFiles = asArr((await postForm('PatentAction.ashx', {
         Call: 'GetFileList',
         id: applyId,
+        objid: applyId,
         pageSize: '50',
         pageIndex: '1',
         _PK: 'file_id',
         colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
         log_pagename: 'ApplyPatent.aspx',
       }, true)).TableRows)
-      const existingNameSet = new Set(existingFiles.map(f => asText(f.file_name).trim()))
+      const existingNameSet = new Set(existingFiles.map(f => asText(f.file_name ?? f.name ?? f.doc_name)))
 
       for (const uploadFile of uploadFiles) {
-        if (existingNameSet.has(uploadFile.name.trim())) {
-          steps.push({ name: '附件已存在', ok: true, detail: `${uploadFile.name}（技术交底书）` })
+        const targetFileName = asText(uploadFile?.name)
+        if (!targetFileName) continue
+        if (existingNameSet.has(targetFileName)) {
+          steps.push({ name: '附件已存在', ok: true, detail: `${targetFileName}（技术交底书）` })
           continue
         }
-        const cleanFileName = uploadFile.name.replaceAll('&amp;', '')
+        const cleanFileName = targetFileName.replaceAll('&amp;', '')
         const blob = base64ToBlob(uploadFile.base64, uploadFile.mimeType)
-        const fileObj = new File([blob], uploadFile.name, { type: uploadFile.mimeType || 'application/octet-stream' })
+        const fileObj = new File([blob], targetFileName, { type: uploadFile.mimeType || 'application/octet-stream' })
         try {
           await recoverWrite(
-            `上传附件 ${uploadFile.name}`,
+            `上传附件 ${targetFileName}`,
             async () => {
               const fd = new FormData()
               fd.append('Files[]', fileObj)
@@ -830,7 +1039,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
                 }
                 return true
               } catch (err) {
-                if (timedOut) throw Object.assign(new Error(`上传附件 ${uploadFile.name} 超时`), { busy: true })
+                if (timedOut) throw Object.assign(new Error(`上传附件 ${targetFileName} 超时`), { busy: true })
                 throw err
               } finally {
                 clearTimeout(timer)
@@ -840,51 +1049,53 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
               const files = asArr((await postForm('PatentAction.ashx', {
                 Call: 'GetFileList',
                 id: applyId,
+                objid: applyId,
                 pageSize: '50',
                 pageIndex: '1',
                 _PK: 'file_id',
                 colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
                 log_pagename: 'ApplyPatent.aspx',
               }, true)).TableRows)
-              return files.some(f => asText(f.file_name).trim() === uploadFile.name.trim()) ? true : undefined
+              return files.some(f => asText(f.file_name ?? f.name ?? f.doc_name) === targetFileName) ? true : undefined
             }
           )
         } catch (err) {
-          return fail(`上传附件 ${uploadFile.name}`, err instanceof Error ? err.message : 'UploadFile 上传失败', 'pending_verification', false)
+          return fail(`上传附件 ${targetFileName}`, err instanceof Error ? err.message : 'UploadFile 上传失败', 'pending_verification', false)
         }
-        existingNameSet.add(uploadFile.name.trim())
-        steps.push({ name: '上传技术交底书', ok: true, detail: `${uploadFile.name}（技术交底书）` })
+        existingNameSet.add(targetFileName)
+        steps.push({ name: '上传技术交底书', ok: true, detail: `${targetFileName}（技术交底书）` })
       }
     }
 
-    // 9. Final save UpdatePatentInfo
-    const finalXml =
-      `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
-      `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
-      `<customer_id>${xmlEsc(customerId)}</customer_id>` +
-      `</a_apply_info>`
+    // 9. Final save SaveApplyInfo (matching Geely proven flow)
+    const finalXml = buildElementXml('a_apply_info', 'apply_id', applyId, {
+      apply_name: patentTitle,
+      customer_id: customerId,
+      exist_technical_submission: 'true',
+    })
     try {
       await recoverWrite(
         '最终保存主提案',
         async () => {
           const finalRes = await postForm('PatentAction.ashx', {
-            Call: 'UpdatePatentInfo',
+            Call: 'SaveApplyInfo',
             KeyColumn: 'apply_id',
+            case_type_id: caseTypeId,
             Element: finalXml,
             log_pagename: 'ApplyPatent.aspx',
           })
-          assertWriteOk(finalRes, 'UpdatePatentInfo')
+          assertWriteOk(finalRes, 'SaveApplyInfo')
           return true
         },
-        () => Promise.resolve(undefined)
+        async () => ((await verifyMainProposal(applyId)) ? true : undefined)
       )
     } catch (err) {
-      return fail('最终保存主提案', err instanceof Error ? err.message : 'UpdatePatentInfo 失败', 'pending_verification', false)
+      return fail('最终保存主提案', err instanceof Error ? err.message : 'SaveApplyInfo 失败', 'pending_verification', false)
     }
     steps.push({ name: '最终保存主提案', ok: true, detail: caseVolume || applyId })
 
     return {
-      businessKey: payload.businessKey,
+      businessKey: asText(payload?.businessKey),
       patentTitle,
       status: 'created',
       steps,
@@ -899,6 +1110,303 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return fail('执行立案', msg, writeStarted ? 'pending_verification' : 'failed', !writeStarted)
+  }
+}
+
+/**
+ * Injected into EASY tab MAIN world to inspect a Yunnan Power Grid proposal.
+ * Matches subcases by case_name (customer_volume is intentionally empty).
+ * Read-only; must stay completely self-contained.
+ */
+export async function runYunnanGridEasyInspectProposalPageWorld(
+  applyId: string,
+  patentTitle: string
+): Promise<
+  | {
+      ok: true
+      state: {
+        applyId: string
+        proposalExists: boolean
+        patentName: string
+        contactNames: string[]
+        inventorNames: string[]
+        applicantNames: string[]
+        subcase: { applyCaseId: string; caseVolume: string; customerVolume: string } | null
+        fileNames: string[]
+        flowSubmitted?: boolean
+        flowSubmitLabel?: string
+      }
+    }
+  | { ok: false; error: string }
+> {
+  const TIMEOUT_MS = 25_000
+  const RETRY_DELAYS_MS = [600, 1500, 3000]
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+  const normText = (s: string): string =>
+    s.normalize('NFKC').toLowerCase().replace(/[\s\-_—·.,，。；;、：:()（）【】[\]「」『』《》"'“”‘’]+/g, '').trim()
+
+  const postReadForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, TIMEOUT_MS)
+      try {
+        const resp = await fetch(`/AjaxServers/${ashx}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: controller.signal,
+        })
+        const text = await resp.text()
+        if (!resp.ok) {
+          const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+          if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+            throw Object.assign(httpErr, { nonRetryable: true })
+          }
+          throw httpErr
+        }
+        let json: Record<string, unknown>
+        try {
+          json = asRec(JSON.parse(text))
+        } catch {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const ci = asRec(json.ClientInfo)
+        if (ci.IsLogin === false) {
+          throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+        }
+        const ciMessage = asText(ci.Message)
+        if (ci.Status === false && /系统繁忙|稍后重试|请稍候|busy/i.test(ciMessage)) {
+          throw Object.assign(new Error(`EASY 接口 ${params.Call ?? ''}：${ciMessage}`), { busy: true })
+        }
+        return json
+      } catch (err) {
+        lastErr = timedOut ? new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`) : err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) throw lastErr
+      } finally {
+        clearTimeout(timer)
+      }
+      await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 状态核验失败')
+  }
+
+  try {
+    const cleanApplyId = asText(applyId)
+    const targetNorm = normText(asText(patentTitle))
+    if (!cleanApplyId && !targetNorm) {
+      return { ok: false, error: '缺少 apply_id 与案件名称，无法核验服务端提案状态。' }
+    }
+
+    const isEmptyResult = (info: Record<string, unknown>) =>
+      info.IsLogin === true && info.Status === true && !asText(info.Message)
+
+    const fetchByApplyId = async (id: string) => {
+      const element = `&lt;a_apply_info&gt;&lt;apply_id&gt;${id}&lt;/apply_id&gt;&lt;apply_name&gt;&lt;/apply_name&gt;&lt;customer_id&gt;&lt;/customer_id&gt;&lt;/a_apply_info&gt;`
+      const [patentRes, caseRes] = await Promise.all([
+        postReadForm('PatentAction.ashx', {
+          Call: 'GetPatentData',
+          TableList: 'a_apply_info;',
+          KeyColumn: 'apply_id',
+          Element: element,
+          log_pagename: 'ApplyPatent.aspx',
+        }),
+        postReadForm('PatentAction.ashx', {
+          Call: 'GetCaseList',
+          id,
+          apply_id: id,
+          pageSize: '20',
+          pageIndex: '1',
+          _PK: 'apply_case_id',
+          colsel: ';is_relate_case;case_name;case_volume;customer_volume;contract_code;apply_type;ctrl_proc;technical_field;country;charge_dept;pic;sle_agent;oper;',
+          log_pagename: 'ApplyPatent.aspx',
+        }),
+      ])
+      const rawProposal = patentRes.a_apply_info
+      const proposalInfo = asRec(patentRes.ClientInfo)
+      const emptyProposal = rawProposal === null && isEmptyResult(proposalInfo)
+      if (
+        (!Array.isArray(rawProposal) && !emptyProposal) ||
+        proposalInfo.Status === false ||
+        (proposalInfo.Result === false && !isEmptyResult(proposalInfo))
+      ) {
+        return { error: 'EASY 未返回可核验的提案查询结果。' as const }
+      }
+      const applyRows = asArr(rawProposal)
+      const mainRow = applyRows.find(row => asText(row.apply_id).toLowerCase() === id.toLowerCase())
+      const rawCases = 'TableRows' in caseRes ? caseRes.TableRows : caseRes.rows
+      const caseInfo = asRec(caseRes.ClientInfo)
+      const childCount = asText(caseRes.CaseListCount ?? caseRes.TableRowsCount)
+      const emptyCases = rawCases === null && (!childCount || childCount === '0') && isEmptyResult(caseInfo)
+      if (
+        (!Array.isArray(rawCases) && !emptyCases) ||
+        caseInfo.Status === false ||
+        (caseInfo.Result === false && !isEmptyResult(caseInfo))
+      ) {
+        return { error: 'EASY 未返回可核验的子案查询结果。' as const }
+      }
+      const caseRows = asArr(rawCases)
+      const matchedCase =
+        (targetNorm ? caseRows.find(r => normText(asText(r.case_name)) === targetNorm) : undefined) ??
+        (caseRows.length === 1 ? caseRows[0] : undefined)
+      const subcase =
+        matchedCase && asText(matchedCase.apply_case_id)
+          ? {
+              applyCaseId: asText(matchedCase.apply_case_id),
+              caseVolume: asText(matchedCase.case_volume),
+              customerVolume: asText(matchedCase.customer_volume),
+            }
+          : null
+      return { applyRows, mainRow, caseRows, subcase }
+    }
+
+    const findDraftApplyIdByTitle = async (normTitle: string): Promise<string> => {
+      if (!normTitle) return ''
+      const draftRes = await postReadForm('Common.ashx', {
+        Call: 'GetProcessByTypeAP',
+        pageIndex: '1',
+        pageSize: '50',
+      }).catch((): Record<string, unknown> => ({}))
+      const hit = asArr(draftRes.TableRows).find(
+        r => normText(asText(r.apply_name || r.case_name)) === normTitle
+      )
+      return asText(hit?.obj_id || hit?.objid || hit?.apply_id)
+    }
+
+    let resolvedApplyId = cleanApplyId
+    let fetched = resolvedApplyId ? await fetchByApplyId(resolvedApplyId) : null
+    if (fetched?.error) {
+      return { ok: false, error: fetched.error }
+    }
+
+    if ((!fetched || !fetched.mainRow) && targetNorm) {
+      const recoveredId = await findDraftApplyIdByTitle(targetNorm)
+      if (recoveredId && recoveredId.toLowerCase() !== resolvedApplyId.toLowerCase()) {
+        resolvedApplyId = recoveredId
+        fetched = await fetchByApplyId(resolvedApplyId)
+        if (fetched.error) {
+          return { ok: false, error: fetched.error }
+        }
+      }
+    }
+
+    if (!fetched || !fetched.mainRow) {
+      if (fetched && (fetched.applyRows.length > 0 || (fetched.caseRows.length > 0 && !fetched.subcase))) {
+        return { ok: false, error: 'EASY 返回的提案或子案不匹配，无法确认原记录已删除。' }
+      }
+      return {
+        ok: true,
+        state: {
+          applyId: resolvedApplyId,
+          proposalExists: false,
+          patentName: '',
+          contactNames: [],
+          inventorNames: [],
+          applicantNames: [],
+          subcase: fetched?.subcase ?? null,
+          fileNames: [],
+        },
+      }
+    }
+
+    const { mainRow, subcase } = fetched
+    const [contactRes, applicantRes, fileRes, flowRes] = await Promise.all([
+      postReadForm('PatentAction.ashx', {
+        Call: 'GetCaseContact',
+        id: resolvedApplyId,
+        pageSize: '20',
+        pageIndex: '1',
+        _PK: 'contact_id',
+        colsel: ';contact_name;contact_type;tel;mobile;email;contact_address_cn;contact_id;',
+        log_pagename: 'ApplyPatent.aspx',
+      }).catch((): Record<string, unknown> => ({})),
+      postReadForm('PatentAction.ashx', {
+        Call: 'GetCaseApplicant',
+        id: resolvedApplyId,
+        pageSize: '20',
+        pageIndex: '1',
+        _PK: 'applicant_id',
+        colsel: ';case_type;applicant_name_cn;applicant_name_en;id_number;country_zh_cn;province;city;contact_address_cn;contact_address_en;create_time;create_name;is_fee_reduce_record;proxy_no;postcode;applicant_id;',
+        log_pagename: 'ApplyPatent.aspx',
+      }).catch((): Record<string, unknown> => ({})),
+      postReadForm('PatentAction.ashx', {
+        Call: 'GetFileList',
+        id: resolvedApplyId,
+        objid: resolvedApplyId,
+        pageSize: '50',
+        pageIndex: '1',
+        _PK: 'file_id',
+        colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
+        log_pagename: 'ApplyPatent.aspx',
+      }).catch((): Record<string, unknown> => ({})),
+      postReadForm('Common.ashx', {
+        Call: 'GetFlowInfo',
+        obj_id: resolvedApplyId,
+        flow_type: 'AP',
+        flow_sub_type: 'P',
+        log_pagename: 'IhgFlow.aspx',
+      }).catch((): Record<string, unknown> => ({})),
+    ])
+
+    const contactNames = asArr(contactRes.TableRows).map(r => asText(r.contact_name)).filter(Boolean)
+    const applicantNames = asArr(applicantRes.TableRows).map(r => asText(r.applicant_name_cn)).filter(Boolean)
+    const fileNames = asArr(fileRes.TableRows).map(r => asText(r.file_name ?? r.name ?? r.doc_name)).filter(Boolean)
+
+    let flowSubmitted: boolean | undefined
+    let flowSubmitLabel: string | undefined
+    const flowCi = asRec(flowRes.ClientInfo)
+    if (flowCi.IsLogin !== false && flowCi.Status !== false && flowRes.Result && typeof flowRes.Result === 'object') {
+      const f = asRec(flowRes.Result)
+      if (f.is_enabled === false || f.is_enabled === 'false' || f.is_enabled === 0) {
+        flowSubmitted = true
+        flowSubmitLabel = '无审核流程（免审）'
+      } else {
+        const curStatusNum = Number(f.status)
+        const curCode = asText(f.node_code).toUpperCase()
+        const curNodeName = asText(f.node_name_zh_cn)
+        if (curStatusNum === 5000 || curCode === 'END' || (Number.isFinite(curStatusNum) && curStatusNum > 0) || (curCode !== '' && curCode !== 'FIRST')) {
+          flowSubmitted = true
+          flowSubmitLabel =
+            curCode === 'END' || curStatusNum === 5000
+              ? '已办结(END)'
+              : `已提审(${curNodeName || curCode || '审核中'})`
+        } else {
+          flowSubmitted = false
+          flowSubmitLabel = '待提审'
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      state: {
+        applyId: resolvedApplyId,
+        proposalExists: true,
+        patentName: asText(mainRow.apply_name),
+        contactNames,
+        inventorNames: [],
+        applicantNames,
+        subcase,
+        fileNames,
+        ...(flowSubmitted !== undefined ? { flowSubmitted, flowSubmitLabel } : {}),
+      },
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'EASY 核验异常' }
   }
 }
 
@@ -1267,18 +1775,18 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
       const expectedOperator = ctx.operatorId.toLowerCase()
       const scope = JSON.stringify(['yunnan-grid-proposal', expectedOrigin, expectedOperator, businessKey])
 
-      if (!GUID_RE.test(applyId)) {
+      if (!GUID_RE.test(applyId) && !patentTitle) {
         return {
           ok: false,
-          error: '暂无可核验的 apply_id，请先在 EASY 按案件名称搜索确认。',
+          error: '暂无可核验的 apply_id 或案件名称，请先在 EASY 按案件名称搜索确认。',
         } satisfies YunnanGridVerifyProposalReply
       }
 
       const inspectRes = await host.executeScript({
         target: { tabId: ctx.easyTabId, frameIds: [0] },
         world: 'MAIN',
-        func: runGeelyEasyInspectProposalPageWorld,
-        args: [applyId],
+        func: runYunnanGridEasyInspectProposalPageWorld,
+        args: [GUID_RE.test(applyId) ? applyId : '', patentTitle],
       })
       const inspected = inspectRes[0]?.result as {
         ok?: boolean
@@ -1291,6 +1799,8 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
           applicantNames: string[]
           subcase: { applyCaseId: string; caseVolume: string; customerVolume: string } | null
           fileNames: string[]
+          flowSubmitted?: boolean
+          flowSubmitLabel?: string
         }
         error?: string
       } | undefined
@@ -1365,14 +1875,16 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
         originState: isComplete ? 'present' : 'partial',
         ...(missingSteps.length ? { missingSteps } : {}),
         canResume: !isComplete,
+        ...(state.flowSubmitted !== undefined ? { flowSubmitted: state.flowSubmitted } : {}),
+        ...(state.flowSubmitLabel ? { flowSubmitLabel: state.flowSubmitLabel } : {}),
         serverState: state,
       }
-      if (isComplete && rev != null) {
+      if (isComplete) {
         await host.journal({
           slot: 'workflow-write',
           scope,
           op: 'put',
-          expectedRevision: rev,
+          ...(rev != null ? { expectedRevision: rev } : {}),
           payload: {
             step: 'execute-proposal',
             at: Date.now(),
@@ -1386,6 +1898,26 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
             },
           },
         }).catch(() => undefined)
+      }
+      if (state.proposalExists && state.flowSubmitted === false && GUID_RE.test(state.applyId)) {
+        const subScope = JSON.stringify(['yunnan-grid-proposal-submit', expectedOrigin, expectedOperator, state.applyId.toLowerCase()])
+        const subRec = await host.journal({ slot: 'workflow-write', scope: subScope, op: 'get' }).catch(() => null)
+        const subPayload = subRec && isRecord(subRec) && isRecord(subRec.payload) ? subRec.payload : null
+        const subRev = subRec && isRecord(subRec) && typeof subRec.revision === 'number' ? subRec.revision : undefined
+        if (subPayload?.state === 'completed' && subRev != null) {
+          await host.journal({
+            slot: 'workflow-write',
+            scope: subScope,
+            op: 'put',
+            expectedRevision: subRev,
+            payload: {
+              step: 'submit-flow',
+              at: Date.now(),
+              state: 'not-sent',
+              progress: { phase: 'init', writeStarted: false, applyId: state.applyId, businessKey },
+            },
+          }).catch(() => undefined)
+        }
       }
       return { ok: true, receipt } satisfies YunnanGridVerifyProposalReply
     }
@@ -1479,6 +2011,19 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
                 progress: { phase: 'completed', writeStarted: true, applyId: entry.applyId, businessKey: entry.businessKey },
               },
             }).catch(() => undefined)
+          } else if (!hit.submitted && entry.wasCompleted && entry.rev != null) {
+            await host.journal({
+              slot: 'workflow-write',
+              scope: subScope,
+              op: 'put',
+              expectedRevision: entry.rev,
+              payload: {
+                step: 'submit-flow',
+                at: Date.now(),
+                state: 'not-sent',
+                progress: { phase: 'init', writeStarted: false, applyId: entry.applyId, businessKey: entry.businessKey },
+              },
+            }).catch(() => undefined)
           }
         } else if (entry.wasCompleted) {
           receipt.flowSubmitted = true
@@ -1527,6 +2072,44 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
         )
       }
       try {
+        const existingSub = await host.journal({ slot: 'workflow-write', scope, op: 'get' }).catch(() => null)
+        const existingPayload = existingSub && isRecord(existingSub) && isRecord(existingSub.payload) ? existingSub.payload : null
+        const existingRev = existingSub && isRecord(existingSub) && typeof existingSub.revision === 'number' ? existingSub.revision : undefined
+        if (existingPayload?.state === 'completed' && existingRev != null) {
+          const checkRes = await host.executeScript({
+            target: { tabId: easyTabId, frameIds: [0] },
+            world: 'MAIN',
+            func: runGeelyEasyCheckFlowStatesPageWorld,
+            args: [[applyId]],
+          })
+          const flowMap = isRecord(checkRes[0]?.result)
+            ? (checkRes[0].result as Record<string, { submitted: boolean; nodeLabel: string }>)
+            : {}
+          const hit = flowMap[applyId]
+          if (hit && hit.submitted === false) {
+            await host.journal({
+              slot: 'workflow-write',
+              scope,
+              op: 'put',
+              expectedRevision: existingRev,
+              payload: {
+                step: 'submit-flow',
+                at: Date.now(),
+                state: 'not-sent',
+                progress: { phase: 'init', writeStarted: false, applyId, businessKey },
+              },
+            }).catch(() => undefined)
+          } else if (hit && hit.submitted === true) {
+            return {
+              ok: true,
+              applyId,
+              submitted: true,
+              nodeLabel: hit.nodeLabel,
+              pendingVerification: false,
+            } satisfies GeelyProposalFlowSubmitReply
+          }
+        }
+
         const { reply } = await submitFlowWal.run(
           scope,
           true,

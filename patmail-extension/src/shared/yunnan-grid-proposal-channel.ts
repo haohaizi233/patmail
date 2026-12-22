@@ -26,6 +26,13 @@ export interface YunnanGridParsedContact {
   email: string
 }
 
+export interface YunnanGridContactEntry {
+  role: '发明人' | '技术联系人' | '发明人及技术联系人'
+  name: string
+  phone: string
+  email: string
+}
+
 export interface YunnanGridParsedFileMeta {
   id: string
   name: string
@@ -50,12 +57,15 @@ export interface YunnanGridProposalItem {
   contactName: string
   contactPhone: string
   contactEmail: string
+  contacts?: YunnanGridContactEntry[]
+  extraContactPhone?: string
   agentName: string
   procName: string
   dueDate: string
   isEssenceExam: boolean
   isAheadPub: boolean
   isFeeReduce: boolean
+  isFeeMonitor?: boolean
   remark: string
   extraNote: string
   includeSearchReport: boolean
@@ -81,6 +91,7 @@ export interface YunnanGridProposalSubmitPayload {
   contactName: string
   contactPhone: string
   contactEmail: string
+  contacts?: YunnanGridContactEntry[]
   bindContact: boolean
   agentName: string
   procName: string
@@ -88,6 +99,7 @@ export interface YunnanGridProposalSubmitPayload {
   isEssenceExam: boolean
   isAheadPub: boolean
   isFeeReduce: boolean
+  isFeeMonitor?: boolean
   remark: string
 }
 

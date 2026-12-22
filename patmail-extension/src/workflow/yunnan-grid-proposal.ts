@@ -2,13 +2,14 @@ import type { XlsxSheet } from '../customer/xlsx-table'
 import { systemScope } from '../recovery/wal-ledger'
 import type { ExpectedAccountScope } from '../shared/connection'
 import type {
+  YunnanGridContactEntry,
   YunnanGridFileMatchConfidence,
   YunnanGridParsedFileMeta,
   YunnanGridProposalItem,
   YunnanGridProposalReceipt,
 } from '../shared/yunnan-grid-proposal-channel'
 
-export const YUNNAN_GRID_DEFAULT_CUSTOMER_NAME = '云南电网有限责任公司'
+export const YUNNAN_GRID_DEFAULT_CUSTOMER_NAME = '云南电网'
 export const YUNNAN_GRID_DEFAULT_AGENT_NAME = '晏波'
 export const YUNNAN_GRID_DEFAULT_PROC_NAME = '案前检索'
 export const YUNNAN_GRID_DEFAULT_DUE_DAYS = 3
@@ -45,6 +46,7 @@ export interface YunnanGridProposalDeskSnapshot {
   fixedInstruction: string
   includeSearchReport: boolean
   bindContact: boolean
+  bindContactExplicit?: boolean
   items: YunnanGridProposalItem[]
   selectedIds: string[]
   receipts: Record<string, YunnanGridProposalReceipt>
@@ -130,9 +132,33 @@ export function buildYunnanGridCaseRemark(input: {
   contactName: string
   contactPhone: string
   contactEmail: string
+  contacts?: YunnanGridContactEntry[]
+  extraTechPhone?: string
   fixedInstruction?: string
 }): string {
   const instruction = (input.fixedInstruction ?? YUNNAN_GRID_FIXED_SEARCH_REPORT_INSTRUCTION).trim()
+  const extraTechPhone = (input.extraTechPhone ?? '').trim()
+  const list = Array.isArray(input.contacts)
+    ? input.contacts.filter(c => c && (c.name.trim() || c.phone.trim() || c.email.trim()))
+    : []
+
+  if (list.length > 0) {
+    const contactParts: string[] = []
+    let hasTechPhone = false
+    for (const c of list) {
+      const label = (c.role || '发明人及技术联系人').replace(/[：:]\s*$/, '').trim()
+      const namePhone = `${c.name.trim()}${c.phone.trim()}`.trim()
+      if (extraTechPhone && c.phone.trim() === extraTechPhone) hasTechPhone = true
+      if (namePhone) contactParts.push(`${label}：${namePhone}`)
+      if (c.email.trim()) contactParts.push(`邮箱：${c.email.trim()}`)
+    }
+    if (extraTechPhone && !hasTechPhone) {
+      contactParts.push(`技术联系人电话：${extraTechPhone}`)
+    }
+    const prefix = contactParts.length > 0 ? `${contactParts.join('，')}。` : ''
+    return `${prefix}${instruction}`
+  }
+
   const label = (input.contactLabel || '发明人及技术联系人').replace(/[：:]\s*$/, '').trim()
   const name = input.contactName.trim()
   const phone = input.contactPhone.trim()
@@ -142,6 +168,9 @@ export function buildYunnanGridCaseRemark(input: {
   const namePhone = `${name}${phone}`.trim()
   if (namePhone) contactParts.push(`${label}：${namePhone}`)
   if (email) contactParts.push(`邮箱：${email}`)
+  if (extraTechPhone && extraTechPhone !== phone) {
+    contactParts.push(`技术联系人电话：${extraTechPhone}`)
+  }
 
   const prefix = contactParts.length > 0 ? `${contactParts.join('，')}。` : ''
   return `${prefix}${instruction}`
@@ -179,73 +208,257 @@ function detectPatentTypeFromText(text: string): string {
   return ''
 }
 
-function extractContactFromText(text: string): {
-  label: string
-  name: string
-  phone: string
-  email: string
-} {
-  const contactLineRe =
-    /(发明人及技术联系人|技术联系人|院内联系人|联系人|发明人(?:及联系人)?)[：:]\s*([^\n。；;]+)/
-  const match = contactLineRe.exec(text)
-  let label = match ? match[1].trim() : '发明人及技术联系人'
-  const segment = match ? match[2].trim() : text
+const TITLE_LABEL_RE = /(?:案件名称|专利名称|发明创造名称|发明名称)[：:]/
+const HEADER_FIELD_RE = /(?:(?:第一)?申请人(?:名称)?|发明人(?:及技术联系人|及联系人)?|技术联系人(?:电话|手机)?|院内联系人|联系人(?:电话|手机)?|专利类型|申请类型)[：:]/
+const INLINE_AFTER_TITLE_FIELD_RE = /(?:[，,；;。]\s*)?(?:(?:第一)?申请人(?:名称)?|发明人(?:及技术联系人|及联系人)?|技术联系人(?:电话|手机)?|院内联系人|联系人(?:电话|手机)?|电子邮箱|邮箱|联系电话|电话|手机|专利类型|申请类型)[：:]/
+const LIST_MARKER_RE = /^\s*(?:\d+[.、)）]\s*|[（(]\d+[)）]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*|[-•·]\s*)/
 
+function isNonTitleStopLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed) return true
+  if (/^(?:要求|备注|说明|注意|时间要求|受理要求|申请要求|申请人|第一申请人|发明人(?:及技术联系人|及联系人)?|技术联系人(?:电话|手机)?|院内联系人|联系人(?:电话|手机)?|电子邮箱|邮箱|联系电话|电话|手机|专利类型|申请类型|客户|配案|承办|绝限|交底书|附件|项目名称|项目|单位)[：:]/.test(trimmed)) {
+    return true
+  }
+  if (/^(?:您好|你好|先返检索报告|本来要求|请优先|麻烦|谢谢|感谢|辛苦|收到|请查收|请尽快|尽快|以上|附件|注[：:\s]|PS[：:\s])/i.test(trimmed)) {
+    return true
+  }
+  if (/先返检索报告|请优先|请尽快|非正风险/.test(trimmed)) {
+    return true
+  }
+  if (/^(?:1[3-9]\d{9}|\d{3,4}-\d{7,8}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})$/.test(trimmed)) {
+    return true
+  }
+  if (!LIST_MARKER_RE.test(trimmed) && /，.*[。！!？?]$/.test(trimmed)) {
+    return true
+  }
+  return false
+}
+
+function cleanTitleLine(raw: string): string {
+  return raw
+    .replace(LIST_MARKER_RE, '')
+    .replace(/[。；;，,\s]+$/, '')
+    .trim()
+}
+
+function mergeContactEntries(entries: YunnanGridContactEntry[]): YunnanGridContactEntry[] {
+  const out: YunnanGridContactEntry[] = []
+  const byName = new Map<string, YunnanGridContactEntry>()
+  for (const raw of entries) {
+    const name = raw.name.trim()
+    const phone = raw.phone.trim()
+    const email = raw.email.trim()
+    if (!name) continue
+    const existing = byName.get(name)
+    if (existing) {
+      if (!existing.phone && phone) existing.phone = phone
+      if (!existing.email && email) existing.email = email
+      if (existing.role !== raw.role) existing.role = '发明人及技术联系人'
+      continue
+    }
+    const next: YunnanGridContactEntry = { role: raw.role, name, phone, email }
+    byName.set(name, next)
+    out.push(next)
+  }
+  return out
+}
+
+function parseContactSegment(segment: string): { name: string; phone: string; email: string } {
   const emailMatch = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(segment)
-    ?? /邮箱[：:]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(text)
   const email = emailMatch ? emailMatch[1].trim() : ''
 
   const phoneMatch = /(?<!\d)(1[3-9]\d{9})(?!\d)/.exec(segment)
     ?? /(?<!\d)(\d{3,4}-\d{7,8})(?!\d)/.exec(segment)
   const phone = phoneMatch ? phoneMatch[1].trim() : ''
 
-  let name = ''
-  if (match) {
-    let cleaned = segment
-    if (email) cleaned = cleaned.replace(email, '')
-    cleaned = cleaned.replace(/[,，、\s]*(?:电子)?邮箱[：:]?\s*/g, '')
-    if (phone) cleaned = cleaned.replace(phone, '')
-    cleaned = cleaned.replace(/[,，、\s]*(?:电话|手机|联系电话)[：:]?\s*/g, '')
-    cleaned = cleaned.replace(/[()（）【】[\]]+/g, ' ').replace(/[,，、。；;\s]+/g, ' ').trim()
-    const token = cleaned.split(/\s+/)[0] ?? ''
-    if (token && !/^(?:无|待定|暂无)$/.test(token)) {
-      name = token
+  let cleaned = segment
+  if (email) cleaned = cleaned.replace(email, '')
+  cleaned = cleaned.replace(/[,，、\s]*(?:电子)?邮箱[：:]?\s*/g, '')
+  if (phone) cleaned = cleaned.replace(phone, '')
+  cleaned = cleaned.replace(/[,，、\s]*(?:电话|手机|联系电话)[：:]?\s*/g, '')
+  cleaned = cleaned.replace(/[()（）【】[\]]+/g, ' ').replace(/[,，、。；;\s]+/g, ' ').trim()
+  const token = cleaned.split(/\s+/)[0] ?? ''
+  const name = token && !/^(?:无|待定|暂无)$/.test(token) ? token : ''
+  return { name, phone, email }
+}
+
+function extractContactsFromText(text: string): {
+  contacts: YunnanGridContactEntry[]
+  extraTechPhone: string
+  primaryLabel: string
+  primaryName: string
+  primaryPhone: string
+  primaryEmail: string
+} {
+  const entries: YunnanGridContactEntry[] = []
+  const labelStop = '(?=(?:[，,；;。\\n]\\s*)?(?:发明人(?:及技术联系人|及联系人)?|技术联系人(?:电话|手机)?|院内联系人|联系人(?:电话|手机)?|(?:第一)?申请人(?:名称)?|案件名称|专利名称|发明创造名称|发明名称|要求|备注|说明|专利类型|申请类型)[：:]|\\n[ \\t]*\\n|[。；;]|$)'
+  const fieldRe = new RegExp(
+    `(发明人及技术联系人|发明人及联系人|技术联系人|院内联系人|联系人|发明人)[：:]\\s*([\\s\\S]*?)${labelStop}`,
+    'g'
+  )
+
+  let m: RegExpExecArray | null
+  while ((m = fieldRe.exec(text)) !== null) {
+    const rawLabel = m[1].trim()
+    const rawSeg = m[2].replace(/\n/g, ' ').trim()
+    if (!rawSeg) continue
+    // Skip standalone "技术联系人电话：" handled below
+    const nextChar = text.slice(m.index + rawLabel.length, m.index + rawLabel.length + 2)
+    if (nextChar === '电话' || nextChar === '手机') continue
+
+    const parsed = parseContactSegment(rawSeg)
+    if (!parsed.name) continue
+    const role: YunnanGridContactEntry['role'] =
+      rawLabel === '发明人及技术联系人' || rawLabel === '发明人及联系人'
+        ? '发明人及技术联系人'
+        : rawLabel === '发明人'
+          ? '发明人'
+          : '技术联系人'
+    entries.push({
+      role,
+      name: parsed.name,
+      phone: parsed.phone,
+      email: parsed.email,
+    })
+  }
+
+  const techPhoneMatch = /(?:技术联系人(?:电话|手机)|院内联系人(?:电话|手机))[：:]\s*(1[3-9]\d{9}|\d{3,4}-\d{7,8})/.exec(text)
+  const extraTechPhone = techPhoneMatch ? techPhoneMatch[1].trim() : ''
+
+  const merged = mergeContactEntries(entries)
+  if (merged.length > 0) {
+    const first = merged[0]
+    return {
+      contacts: merged,
+      extraTechPhone,
+      primaryLabel: first.role,
+      primaryName: first.name,
+      primaryPhone: first.phone,
+      primaryEmail: first.email,
     }
   }
 
-  if (label === '发明人') label = '发明人及技术联系人'
-  return { label, name, phone, email }
+  // Fallback for texts with phone/email only (no name label match)
+  const emailMatch = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(text)
+  const phoneMatch = /(?<!\d)(1[3-9]\d{9})(?!\d)/.exec(text)
+    ?? /(?<!\d)(\d{3,4}-\d{7,8})(?!\d)/.exec(text)
+  const primaryPhone = extraTechPhone || (phoneMatch ? phoneMatch[1].trim() : '')
+  const primaryEmail = emailMatch ? emailMatch[1].trim() : ''
+  return {
+    contacts: [],
+    extraTechPhone,
+    primaryLabel: '发明人及技术联系人',
+    primaryName: '',
+    primaryPhone,
+    primaryEmail,
+  }
 }
 
-function splitWechatBlocks(rawText: string): string[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+function hasTitleHint(s: string): boolean {
+  return TITLE_LABEL_RE.test(s) || /[《「“][^》」”\n]{4,80}[》」”]/.test(s)
+}
+
+function hasHeaderHint(s: string): boolean {
+  return HEADER_FIELD_RE.test(s)
+}
+
+function splitEntrustmentGroups(rawText: string): string[] {
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\u00a0/g, ' ').trim()
   if (!normalized) return []
 
-  // 1. Explicit horizontal separators
-  const bySep = normalized
+  const sections = normalized
     .split(/\n\s*[-=_]{3,}\s*\n/)
     .map(s => s.trim())
     .filter(Boolean)
-  if (bySep.length > 1) return bySep
 
-  // 2. Repeated greeting "您好，请查收"
-  const byGreeting = normalized
-    .split(/(?=(?:^|\n)\s*您好[，,\s]*请查收)/)
-    .map(s => s.trim())
-    .filter(Boolean)
-  if (byGreeting.length > 1) return byGreeting
-
-  // 3. Multiple explicit case/patent titles inside one message
-  const titleMatches = [...normalized.matchAll(/(?:^|[\n，,；;。、\s])(?:案件名称|专利名称|发明创造名称|名称)[：:]/g)]
-  if (titleMatches.length > 1) {
-    const lineSplit = normalized
-      .split(/\n(?=\s*(?:\d+[.、）)]\s*|[（(]\d+[)）]\s*|案件\s*\d+[：:\s]|(?:案件名称|专利名称|发明创造名称)[：:]))/)
+  const rawParagraphs: string[] = []
+  for (const section of sections) {
+    const byBlankLine = section
+      .split(/\n[ \t]*\n+/)
       .map(s => s.trim())
       .filter(Boolean)
-    if (lineSplit.length > 1) return lineSplit
+    for (const para of byBlankLine) {
+      const byGreeting = para
+        .split(/(?=(?:^|\n)\s*您好[，,\s]*请查收)/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      rawParagraphs.push(...byGreeting)
+    }
   }
 
-  return [normalized]
+  const groups: string[] = []
+  for (const p of rawParagraphs) {
+    if (groups.length > 0 && !hasTitleHint(p) && !hasHeaderHint(p)) {
+      groups[groups.length - 1] = `${groups[groups.length - 1]}\n${p}`
+    } else if (
+      groups.length > 0 &&
+      !hasTitleHint(groups[groups.length - 1]) &&
+      hasHeaderHint(groups[groups.length - 1]) &&
+      hasTitleHint(p) &&
+      !hasHeaderHint(p)
+    ) {
+      groups[groups.length - 1] = `${groups[groups.length - 1]}\n${p}`
+    } else {
+      groups.push(p)
+    }
+  }
+
+  return groups
+}
+
+function extractMultiLineTitles(text: string): { titles: string[]; metaText: string } | null {
+  const lines = text.split('\n')
+  const lineRe = /^(.*?)(?:案件名称|专利名称|发明创造名称|发明名称)[：:](.*)$/
+  let labelIdx = -1
+  let match: RegExpExecArray | null = null
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lineRe.exec(lines[i])
+    if (m) {
+      labelIdx = i
+      match = m
+      break
+    }
+  }
+  if (labelIdx === -1 || !match) return null
+
+  const prefix = match[1].trim()
+  const rest = match[2].trim()
+  if (INLINE_AFTER_TITLE_FIELD_RE.test(rest)) return null
+
+  const titles: string[] = []
+  const consumed = new Set<number>([labelIdx])
+  if (rest) {
+    const first = cleanTitleLine(rest)
+    if (first) titles.push(first)
+  }
+
+  for (let j = labelIdx + 1; j < lines.length; j += 1) {
+    const trimmed = lines[j].trim()
+    if (!trimmed) break
+    if (TITLE_LABEL_RE.test(trimmed) || isNonTitleStopLine(trimmed)) break
+    const cleaned = cleanTitleLine(trimmed)
+    if (!cleaned) break
+    titles.push(cleaned)
+    consumed.add(j)
+  }
+
+  if (titles.length === 0) return null
+
+  const metaLines: string[] = []
+  for (let k = 0; k < lines.length; k += 1) {
+    if (k === labelIdx) {
+      if (prefix) metaLines.push(prefix)
+      continue
+    }
+    if (!consumed.has(k)) {
+      metaLines.push(lines[k])
+    }
+  }
+
+  return {
+    titles,
+    metaText: metaLines.join('\n').trim(),
+  }
 }
 
 interface SharedHeaderDefaults {
@@ -255,19 +468,25 @@ interface SharedHeaderDefaults {
   contactName: string
   contactPhone: string
   contactEmail: string
+  contacts: YunnanGridContactEntry[]
+  extraTechPhone: string
 }
 
 function parseSingleWechatBlock(
   block: string,
   index: number,
   options: Required<Pick<YunnanGridParseOptions, 'baseDate' | 'defaultCustomerName' | 'defaultAgentName' | 'defaultProcName' | 'defaultDueDays' | 'fixedInstruction' | 'includeSearchReport'>>,
-  shared?: SharedHeaderDefaults
+  shared?: SharedHeaderDefaults,
+  titleOverride?: string
 ): YunnanGridProposalItem {
   const text = block.replace(/\u00a0/g, ' ').trim()
 
-  const patentTitle =
-    extractFieldUntilDelimiter(text, /(?:案件名称|专利名称|发明创造名称|发明名称)[：:]\s*([^\n，,；;。]+)/)
-    || extractFieldUntilDelimiter(text, /[《「“]([^》」”\n]{4,80})[》」”]/)
+  const patentTitle = titleOverride !== undefined
+    ? titleOverride.trim()
+    : (
+        extractFieldUntilDelimiter(text, /(?:案件名称|专利名称|发明创造名称|发明名称)[：:]\s*([^\n，,；;。]+)/)
+        || extractFieldUntilDelimiter(text, /[《「“]([^》」”\n]{4,80})[》」”]/)
+      )
 
   const detectedType = detectPatentTypeFromText(text)
   const patentType = detectedType || shared?.patentType || '发明'
@@ -278,13 +497,17 @@ function parseSingleWechatBlock(
     ? parsedApplicants
     : (shared?.applicantNames.length ? [...shared.applicantNames] : [options.defaultCustomerName])
 
-  const contact = extractContactFromText(text)
-  const contactLabel = contact.name || contact.phone || contact.email
-    ? contact.label
+  const extracted = extractContactsFromText(text)
+  const contacts = extracted.contacts.length > 0
+    ? extracted.contacts
+    : (shared?.contacts.length ? shared.contacts.map(c => ({ ...c })) : [])
+  const extraTechPhone = extracted.extraTechPhone || shared?.extraTechPhone || ''
+  const contactLabel = extracted.primaryName || extracted.primaryPhone || extracted.primaryEmail
+    ? extracted.primaryLabel
     : (shared?.contactLabel || '发明人及技术联系人')
-  const contactName = contact.name || shared?.contactName || ''
-  const contactPhone = contact.phone || shared?.contactPhone || ''
-  const contactEmail = contact.email || shared?.contactEmail || ''
+  const contactName = extracted.primaryName || shared?.contactName || ''
+  const contactPhone = extracted.primaryPhone || shared?.contactPhone || ''
+  const contactEmail = extracted.primaryEmail || shared?.contactEmail || ''
 
   const extraLines: string[] = []
   for (const line of text.split('\n')) {
@@ -292,7 +515,7 @@ function parseSingleWechatBlock(
     if (!trimmed) continue
     if (/先返检索报告/.test(trimmed)) continue
     if (/^您好[，,\s]*请查收/.test(trimmed)) continue
-    if (/(?:案件名称|专利名称|发明创造名称)[：:]/.test(trimmed)) continue
+    if (/(?:案件名称|专利名称|发明创造名称|发明名称)[：:]/.test(trimmed)) continue
     extraLines.push(trimmed)
   }
   const extraNote = extraLines.join(' ')
@@ -305,6 +528,8 @@ function parseSingleWechatBlock(
     contactName,
     contactPhone,
     contactEmail,
+    contacts,
+    extraTechPhone,
     fixedInstruction: options.fixedInstruction,
   })
   const businessKey = buildYunnanGridBusinessKey(customerName, patentTitle) || `yn-${index + 1}`
@@ -329,12 +554,15 @@ function parseSingleWechatBlock(
     contactName,
     contactPhone,
     contactEmail,
+    contacts,
+    ...(extraTechPhone ? { extraContactPhone: extraTechPhone } : {}),
     agentName: options.defaultAgentName,
     procName: options.defaultProcName,
     dueDate,
     isEssenceExam: isInvention,
     isAheadPub: isInvention,
     isFeeReduce: false,
+    isFeeMonitor: true,
     remark,
     extraNote,
     includeSearchReport: options.includeSearchReport,
@@ -363,46 +591,70 @@ export function parseYunnanGridWechatBatch(
     includeSearchReport: options.includeSearchReport ?? true,
   }
 
-  const blocks = splitWechatBlocks(rawText)
-  if (blocks.length === 0) return []
+  const groups = splitEntrustmentGroups(rawText)
+  if (groups.length === 0) return []
 
-  // Detect shared header block (no patent title, only applicant/contact/type)
-  let shared: SharedHeaderDefaults | undefined
-  const caseBlocks: string[] = []
-  for (const block of blocks) {
-    const hasTitle = /(?:案件名称|专利名称|发明创造名称|发明名称)[：:]/.test(block)
-    if (!hasTitle && blocks.length > 1 && /(?:申请人|联系人|发明人|专利类型)[：:]/.test(block)) {
-      const c = extractContactFromText(block)
-      const appRaw = extractFieldUntilDelimiter(block, /(?:第一)?申请人(?:名称)?[：:]\s*([^\n，,；;。]+)/)
-      shared = {
-        patentType: detectPatentTypeFromText(block) || shared?.patentType || '',
-        applicantNames: splitApplicantNames(appRaw).length ? splitApplicantNames(appRaw) : (shared?.applicantNames ?? []),
-        contactLabel: c.label || shared?.contactLabel || '发明人及技术联系人',
-        contactName: c.name || shared?.contactName || '',
-        contactPhone: c.phone || shared?.contactPhone || '',
-        contactEmail: c.email || shared?.contactEmail || '',
+  const items: YunnanGridProposalItem[] = []
+  for (const group of groups) {
+    const titleMatches = [...group.matchAll(/(?:^|[\n，,；;。、\s])(?:案件名称|专利名称|发明创造名称|发明名称)[：:]/g)]
+    if (titleMatches.length > 1) {
+      const subBlocks = group
+        .split(/\n(?=\s*(?:\d+[.、）)]\s*|[（(]\d+[)）]\s*|案件\s*\d+[：:\s]|(?:案件名称|专利名称|发明创造名称|发明名称)[：:]))/)
+        .map(s => s.trim())
+        .filter(Boolean)
+
+      let shared: SharedHeaderDefaults | undefined
+      const caseBlocks: string[] = []
+      for (const block of subBlocks) {
+        const hasTitle = TITLE_LABEL_RE.test(block)
+        if (!hasTitle && subBlocks.length > 1 && HEADER_FIELD_RE.test(block)) {
+          const c = extractContactsFromText(block)
+          const appRaw = extractFieldUntilDelimiter(block, /(?:第一)?申请人(?:名称)?[：:]\s*([^\n，,；;。]+)/)
+          shared = {
+            patentType: detectPatentTypeFromText(block) || shared?.patentType || '',
+            applicantNames: splitApplicantNames(appRaw).length ? splitApplicantNames(appRaw) : (shared?.applicantNames ?? []),
+            contactLabel: c.primaryLabel || shared?.contactLabel || '发明人及技术联系人',
+            contactName: c.primaryName || shared?.contactName || '',
+            contactPhone: c.primaryPhone || shared?.contactPhone || '',
+            contactEmail: c.primaryEmail || shared?.contactEmail || '',
+            contacts: c.contacts.length > 0 ? c.contacts : (shared?.contacts ?? []),
+            extraTechPhone: c.extraTechPhone || shared?.extraTechPhone || '',
+          }
+          continue
+        }
+        caseBlocks.push(block)
+      }
+
+      for (let i = 0; i < caseBlocks.length; i += 1) {
+        const item = parseSingleWechatBlock(caseBlocks[i], items.length, resolved, shared)
+        if (i === 0 && !shared) {
+          shared = {
+            patentType: item.patentType,
+            applicantNames: [...item.applicantNames],
+            contactLabel: item.contactLabel,
+            contactName: item.contactName,
+            contactPhone: item.contactPhone,
+            contactEmail: item.contactEmail,
+            contacts: item.contacts ? item.contacts.map(c => ({ ...c })) : [],
+            extraTechPhone: item.extraContactPhone || '',
+          }
+        }
+        items.push(item)
       }
       continue
     }
-    caseBlocks.push(block)
+
+    const multi = extractMultiLineTitles(group)
+    if (multi && multi.titles.length >= 1) {
+      for (const title of multi.titles) {
+        items.push(parseSingleWechatBlock(multi.metaText, items.length, resolved, undefined, title))
+      }
+      continue
+    }
+
+    items.push(parseSingleWechatBlock(group, items.length, resolved))
   }
 
-  // Fallback: propagate first block's contact/applicant if subsequent items omit them
-  const items: YunnanGridProposalItem[] = []
-  for (let i = 0; i < caseBlocks.length; i += 1) {
-    const item = parseSingleWechatBlock(caseBlocks[i], i, resolved, shared)
-    if (i === 0 && !shared) {
-      shared = {
-        patentType: item.patentType,
-        applicantNames: [...item.applicantNames],
-        contactLabel: item.contactLabel,
-        contactName: item.contactName,
-        contactPhone: item.contactPhone,
-        contactEmail: item.contactEmail,
-      }
-    }
-    items.push(item)
-  }
   return items
 }
 
@@ -437,12 +689,16 @@ export function createItemFromDisclosureMeta(
     contactName,
     contactPhone,
     contactEmail,
+    contacts: contactName
+      ? [{ role: '发明人及技术联系人', name: contactName, phone: contactPhone, email: contactEmail }]
+      : [],
     agentName: defaultAgentName,
     procName: defaultProcName,
     dueDate: computeYunnanGridDueDate(options.baseDate ?? new Date(), defaultDueDays),
     isEssenceExam: isInvention,
     isAheadPub: isInvention,
     isFeeReduce: false,
+    isFeeMonitor: true,
     remark: buildYunnanGridCaseRemark({
       contactLabel: '发明人及技术联系人',
       contactName,
@@ -696,22 +952,52 @@ export function yunnanGridProposalDeskScope(account: ExpectedAccountScope | null
 export function parseYunnanGridProposalDeskSnapshot(raw: unknown): YunnanGridProposalDeskSnapshot | null {
   if (!isRec(raw)) return null
   if (raw.version !== 1) return null
-  const items = Array.isArray(raw.items) ? (raw.items as YunnanGridProposalItem[]) : []
+  const migrateCustomerName = (name: string): string => {
+    const clean = name.trim()
+    if (!clean || clean === '云南电网有限责任公司') return YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
+    return clean
+  }
+  const legacyKeyPrefix = '云南电网有限责任公司::'
+  const newKeyPrefix = `${YUNNAN_GRID_DEFAULT_CUSTOMER_NAME}::`
+  const migrateBusinessKey = (key: string): string =>
+    key.startsWith(legacyKeyPrefix) ? `${newKeyPrefix}${key.slice(legacyKeyPrefix.length)}` : key
+
+  const rawItems = Array.isArray(raw.items) ? (raw.items as YunnanGridProposalItem[]) : []
+  const items = rawItems.map(item =>
+    item && typeof item === 'object'
+      ? {
+          ...item,
+          customerName: migrateCustomerName(asText(item.customerName)),
+          businessKey: migrateBusinessKey(asText(item.businessKey)),
+          isFeeMonitor: typeof item.isFeeMonitor === 'boolean' ? item.isFeeMonitor : true,
+        }
+      : item
+  )
   const selectedIds = Array.isArray(raw.selectedIds)
     ? raw.selectedIds.filter((x): x is string => typeof x === 'string')
     : []
-  const receipts = isRec(raw.receipts) ? (raw.receipts as Record<string, YunnanGridProposalReceipt>) : {}
+  const rawReceipts = isRec(raw.receipts) ? (raw.receipts as Record<string, YunnanGridProposalReceipt>) : {}
+  const receipts: Record<string, YunnanGridProposalReceipt> = {}
+  for (const [k, v] of Object.entries(rawReceipts)) {
+    const nextKey = migrateBusinessKey(k)
+    if (nextKey === k) {
+      receipts[k] = v
+    } else if (!(nextKey in rawReceipts)) {
+      receipts[nextKey] = v && typeof v === 'object' ? { ...v, businessKey: nextKey } : v
+    }
+  }
   return {
     version: 1,
     savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : Date.now(),
     rawText: asText(raw.rawText),
-    customerName: asText(raw.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME,
+    customerName: migrateCustomerName(asText(raw.customerName)),
     defaultAgentName: asText(raw.defaultAgentName) || YUNNAN_GRID_DEFAULT_AGENT_NAME,
     defaultProcName: asText(raw.defaultProcName) || YUNNAN_GRID_DEFAULT_PROC_NAME,
     defaultDueDays: typeof raw.defaultDueDays === 'number' && Number.isFinite(raw.defaultDueDays) ? raw.defaultDueDays : YUNNAN_GRID_DEFAULT_DUE_DAYS,
     fixedInstruction: asText(raw.fixedInstruction) || YUNNAN_GRID_FIXED_SEARCH_REPORT_INSTRUCTION,
     includeSearchReport: raw.includeSearchReport !== false,
-    bindContact: raw.bindContact === true,
+    bindContact: raw.bindContactExplicit === true ? raw.bindContact === true : true,
+    bindContactExplicit: raw.bindContactExplicit === true,
     items,
     selectedIds,
     receipts,
