@@ -25,6 +25,7 @@ import {
   type GeelyGrantCaseSnapshot,
   type GeelyInspectFilingCaseReply,
   type GeelyInspectGrantCaseReply,
+  type GeelyMultipleInventorNotice,
   type GeelyProposalExecutionReceipt,
   type GeelyProposalSubmitPayload,
   type GeelyUploadFilePayload,
@@ -39,6 +40,7 @@ import {
   listGeelyExmailDomesticBatch,
   listGeelyExmailTabs,
   listGeelyWalHistory,
+  openGeelyEasyCase,
   openGeelyEasyProposal,
   readGeelyExmailBodies,
   resumeGeelyProposal,
@@ -1333,6 +1335,7 @@ const { colWidths: filingColWidths, tableStyle: filingTableStyle } = useFitColum
       { title: '申请人/发明人', values: filingRows.value.map(filingPartiesText) },
       { title: '原站差异', values: filingRows.value.map(filingDiffText), mode: 'grow' },
       { title: '状态回执', values: filingRows.value.map(filingReceiptText) },
+      { title: '操作', values: ['打开 EASY'], mode: 'lock', fixedWidth: 88 },
     ]
   },
 })
@@ -3079,6 +3082,22 @@ async function openEasyProposal(applyId?: string, title?: string): Promise<void>
   }
 }
 
+async function openEasyCase(caseId?: string, caseVolume?: string, caseNumber?: string, patentTitle?: string): Promise<void> {
+  const id = (caseId || '').trim()
+  if (!id) return
+  if (!isConnected.value) {
+    errorMessage.value = '请先在浏览器中登录并连接当前 EASY 账号。'
+    return
+  }
+  errorMessage.value = ''
+  try {
+    const res = await openGeelyEasyCase({ caseId: id, caseVolume, caseNumber, patentTitle })
+    if (!res.ok) errorMessage.value = res.error || '打开 EASY 案件页失败。'
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '打开 EASY 案件页失败。'
+  }
+}
+
 function receiptLabel(receipt?: GeelyProposalExecutionReceipt): string {
   if (!receipt) return '待执行'
   switch (receipt.originState) {
@@ -3413,6 +3432,34 @@ async function verifyAllPendingItems(): Promise<void> {
   }
 }
 
+async function warnMultipleInventors(
+  entries: Array<{ caseNumber: string; notices: GeelyMultipleInventorNotice[] }>
+): Promise<void> {
+  const rows: string[][] = []
+  for (const entry of entries) {
+    for (const notice of entry.notices) {
+      const detailText =
+        notice.reason === 'ambiguous'
+          ? `已默认选第 1 条${notice.selectedSummary ? `（${notice.selectedSummary}）` : ''}，请到 EASY 核对`
+          : `原站重复记录已优先选第 1 条${notice.selectedSummary ? `（${notice.selectedSummary}）` : ''}，建议核对`
+      rows.push([entry.caseNumber, notice.inventorName, `${notice.matchCount} 条`, detailText])
+    }
+  }
+  if (rows.length === 0) return
+  await confirmDialog({
+    title: `提醒：${rows.length} 处发明人存在多条同名记录，已默认选第 1 条`,
+    message:
+      '以下提案在 EASY 查询发明人时遇到多条同名记录，系统已先默认选择第 1 条继续完成建案。请务必前往 EASY 核对是否为正确发明人，如有误请手动调整。',
+    table: {
+      headers: ['客户文号', '发明人', '同名条数', '处理说明'],
+      rows,
+    },
+    confirmLabel: '知道了',
+    cancelLabel: '',
+    warn: true,
+  })
+}
+
 async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
   if (verifyingItemId.value || runningCreate.value || batchVerifying.value) return
   errorMessage.value = ''
@@ -3439,6 +3486,7 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
   if (!confirmed) return
 
   verifyingItemId.value = item.id
+  let resumedNotices: GeelyMultipleInventorNotice[] = []
   try {
     const submitPayload = toGeelySubmitPayload(item, dictInfo.value)
     let res = await resumeGeelyProposal({
@@ -3458,6 +3506,7 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
       })
     }
     if (res.receipt) {
+      resumedNotices = res.receipt.multipleInventorNotices ?? []
       receipts.value = { ...receipts.value, [item.id]: res.receipt }
       const reconciled = reconcileItemStatus({ item, walReceipt: res.receipt })
       item.checkStatus = reconciled.checkStatus
@@ -3484,6 +3533,9 @@ async function resumePendingItem(item: GeelyProposalItem): Promise<void> {
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
     verifyingItemId.value = null
+  }
+  if (resumedNotices.length > 0 && !disposed) {
+    await warnMultipleInventors([{ caseNumber: item.caseNumber, notices: resumedNotices }])
   }
 }
 
@@ -3640,6 +3692,7 @@ async function runBatchCreateProposals(): Promise<void> {
   let failed = 0
   let consecutiveFailures = 0
   let circuitBreakReason = ''
+  const multiInventorEntries: Array<{ caseNumber: string; notices: GeelyMultipleInventorNotice[] }> = []
   try {
     for (const item of targets) {
       if (disposed || createStopRequested) break
@@ -3674,6 +3727,12 @@ async function runBatchCreateProposals(): Promise<void> {
       }
 
       const applyItemReceipt = (receipt: GeelyProposalExecutionReceipt): void => {
+        if (receipt.multipleInventorNotices?.length) {
+          const existingIdx = multiInventorEntries.findIndex(e => e.caseNumber === item.caseNumber)
+          const entry = { caseNumber: item.caseNumber, notices: receipt.multipleInventorNotices }
+          if (existingIdx >= 0) multiInventorEntries[existingIdx] = entry
+          else multiInventorEntries.push(entry)
+        }
         receipts.value = { ...receipts.value, [item.id]: receipt }
         const reconciled = reconcileItemStatus({ item, walReceipt: receipt })
         item.checkStatus = reconciled.checkStatus
@@ -3799,6 +3858,9 @@ async function runBatchCreateProposals(): Promise<void> {
       await persistDeskSnapshot()
     }
     runningCreate.value = false
+  }
+  if (multiInventorEntries.length > 0 && !disposed) {
+    await warnMultipleInventors(multiInventorEntries)
   }
 }
 
@@ -4067,6 +4129,7 @@ function stopBatchCreate(): void {
                 <th>申请人/发明人</th>
                 <th>原站差异</th>
                 <th>状态回执</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -4096,6 +4159,18 @@ function stopBatchCreate(): void {
                   <span v-else class="geely-pill" :class="row.receipt.status === 'synced' || row.receipt.status === 'no_changes' ? 'tone-mint' : 'tone-pink'">
                     {{ filingReceiptText(row) }}
                   </span>
+                </td>
+                <td class="col-no-clip">
+                  <button
+                    v-if="row.easy?.caseId || row.receipt?.caseId"
+                    type="button"
+                    class="ghost geely-mini-btn"
+                    style="white-space: nowrap"
+                    @click="openEasyCase(row.easy?.caseId || row.receipt?.caseId, row.easy?.caseVolume, row.mail.caseNumber, row.mail.patentName)"
+                  >
+                    打开 EASY
+                  </button>
+                  <span v-else class="geely-muted">-</span>
                 </td>
               </tr>
             </tbody>
@@ -4827,6 +4902,9 @@ function stopBatchCreate(): void {
           </div>
         </div>
 
+        <div v-if="receiptDetail.receipt.multipleInventorNotices?.length" class="geely-msg geely-msg-warn">
+          同名发明人提醒：{{ receiptDetail.receipt.multipleInventorNotices.map(n => `${n.inventorName}（共 ${n.matchCount} 条，已默认选第 1 条）`).join('；') }}，请到 EASY 核对。
+        </div>
         <div v-if="receiptDetail.receipt.missingSteps?.length" class="geely-msg geely-msg-err">
           待补全步骤：{{ receiptDetail.receipt.missingSteps.join('、') }}
         </div>
@@ -5288,6 +5366,12 @@ function stopBatchCreate(): void {
   background: #fdf2f4;
   color: #a9324d;
   border: 1px solid rgba(224, 120, 148, 0.4);
+}
+
+.geely-msg-warn {
+  background: #fff7ed;
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.45);
 }
 
 .geely-stats-bar {

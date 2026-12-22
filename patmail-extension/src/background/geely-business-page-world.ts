@@ -536,7 +536,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
   const planRoster = (party: Party, rows: RosterRow[], desired: Array<{ name: string; idNumber?: string }>, approved: string[]) => {
     const ordered = desired.map(person => {
       const matches = rows.filter(row => partyMatches(person, row))
-      if (party === 'inventor' && matches.length > 1) throw new Error('知易通有多条匹配的发明人关联，请人工核对。')
+      if (party === 'inventor' && matches.length > 1) throw new Error(`知易通有多条匹配的发明人关联（${person.name}，共 ${matches.length} 条），请人工核对。`)
       return matches[0]?.id
     })
     if (ordered.some(id => !id) || new Set(ordered).size !== ordered.length) {
@@ -1137,7 +1137,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         const targetId = inv.idNumber.trim().toUpperCase()
         const targetName = norm(inv.name)
         const possibleLinks = exactCaseInventors?.filter(row => nameMatches(inv.name, row) && !row.idNumber) ?? []
-        if (possibleLinks.length > 1) throw new Error('待补证件的发明人匹配多条记录，请人工核对。')
+        if (possibleLinks.length > 1) throw new Error(`待补证件的发明人匹配多条记录（${inv.name}，共 ${possibleLinks.length} 条），请人工核对。`)
         const exactMatch = possibleLinks[0]
         const alreadyOnCase = exactCaseInventors
           ? (exactMatch ? { inventorId: exactMatch.id, idNumber: exactMatch.idNumber } : undefined)
@@ -1158,11 +1158,14 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         const withDocument = targetId ? poolRows.filter(row => inventorDocument(row) === targetId) : []
         const fullMatches = withDocument.filter(row => !exactInventors || matchesPoolName(row))
         if (exactInventors && withDocument.length > fullMatches.length) {
-          throw new Error('发明人邮件姓名与客户资料中的同证件人不一致，请人工核对。')
+          throw new Error(`发明人「${inv.name}」邮件姓名与客户资料中的同证件人不一致，请人工核对。`)
         }
         const matches = fullMatches.length ? fullMatches : poolRows.filter(row =>
           matchesPoolName(row) && (!targetId || !inventorDocument(row)))
-        if (exactInventors && matches.length > 1) throw new Error('客户资料匹配多条发明人记录，请人工核对。')
+        const exactSameDocMatches = Boolean(targetId && fullMatches.length > 1)
+        if (exactInventors && matches.length > 1 && !exactSameDocMatches) {
+          throw new Error(`客户资料匹配多条发明人记录（${inv.name}，共 ${matches.length} 条），请人工核对。`)
+        }
         const hit = matches[0]
         const hitId = hit ? asText(hit.inventor_id) : ''
         if (hitId) {

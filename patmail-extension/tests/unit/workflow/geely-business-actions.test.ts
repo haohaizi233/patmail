@@ -252,3 +252,115 @@ it('stops on a newly added case association and resumes a separately confirmed s
     vi.unstubAllGlobals()
   }
 })
+
+it('binds first matching pool record when exact name and non-empty idNumber have duplicate rows', async () => {
+  let caseInventors: Array<Record<string, unknown>> = []
+  const poolRows = [
+    { inventor_id: 'dup-1', inventor_name_cn: '陈勇', id_number: '110101199001014997' },
+    { inventor_id: 'dup-2', inventor_name_cn: '陈勇', id_number: '110101199001014997' },
+    { inventor_id: 'other-1', inventor_name_cn: '陈勇', id_number: '110101199001016890' },
+  ]
+  const boundIds: string[] = []
+  const inserted: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call')
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: caseInventors })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: poolRows })
+    if (call === 'AddInventor') {
+      const iid = form.get('inventor_id') ?? ''
+      boundIds.push(iid)
+      const hit = poolRows.find(r => r.inventor_id === iid)
+      if (hit) caseInventors = [...caseInventors, hit]
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    if (call === 'InsertInventorNew') {
+      inserted.push(form.get('inventors'))
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: '陈勇', idNumber: '110101199001014997', country: '中国', idType: '身份证' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [desired],
+    })
+    expect(res).toMatchObject({ ok: true, verifiedByReadback: true })
+    expect(boundIds).toEqual(['dup-1'])
+    expect(inserted).toEqual([])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('inserts a new inventor via InsertInventorNew when not present in the customer pool', async () => {
+  let caseInventors: Array<Record<string, unknown>> = []
+  const poolRows = [
+    { inventor_id: 'other-1', inventor_name_cn: '陈勇', id_number: '110101199001016890' },
+  ]
+  const inserted: Array<Array<{ name: string; idNumber: string }>> = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call')
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: caseInventors })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: poolRows })
+    if (call === 'InsertInventorNew') {
+      const parsed = JSON.parse(form.get('inventors') ?? '[]') as Array<{ name: string; idNumber: string }>
+      inserted.push(parsed)
+      caseInventors = parsed.map((p, i) => ({ inventor_id: `new-${i}`, inventor_name_cn: p.name, id_number: p.idNumber }))
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: '陈勇', idNumber: '110101199001019999', country: '中国', idType: '身份证' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [desired],
+    })
+    expect(res).toMatchObject({ ok: true, verifiedByReadback: true })
+    expect(inserted).toHaveLength(1)
+    expect(inserted[0][0]).toMatchObject({ name: '陈勇', idNumber: '110101199001019999' })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('still blocks ambiguous same-name pool duplicates without exact same non-empty idNumber and names the inventor', async () => {
+  const poolRows = [
+    { inventor_id: 'empty-1', inventor_name_cn: '陈勇', id_number: '' },
+    { inventor_id: 'empty-2', inventor_name_cn: '陈勇', id_number: '' },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call')
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: [] })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: poolRows })
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: '陈勇', idNumber: '110101199001019999', country: '中国', idType: '身份证' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [desired],
+    })
+    expect(res.ok).toBe(false)
+    expect(res.error).toContain('陈勇')
+    expect(res.error).toContain('2 条')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

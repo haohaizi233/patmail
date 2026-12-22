@@ -10,6 +10,7 @@ import {
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
   type GeelyListWalHistoryReply,
+  type GeelyOpenEasyCaseReply,
   type GeelyOpenEasyProposalReply,
   type GeelyProposalFlowSubmitOptions,
   type GeelyProposalFlowSubmitReply,
@@ -139,6 +140,15 @@ export function openGeelyEasyProposal(params: {
   caseTypeId?: string
 }): Promise<GeelyOpenEasyProposalReply> {
   return sendGeelyReadChannel<GeelyOpenEasyProposalReply>({ action: 'openEasyProposal', ...params })
+}
+
+export function openGeelyEasyCase(params: {
+  caseId: string
+  caseVolume?: string
+  caseNumber?: string
+  patentTitle?: string
+}): Promise<GeelyOpenEasyCaseReply> {
+  return sendGeelyReadChannel<GeelyOpenEasyCaseReply>({ action: 'openEasyCase', ...params })
 }
 
 export function inspectGeelyFilingCase(caseNumber: string): Promise<GeelyInspectFilingCaseReply> {

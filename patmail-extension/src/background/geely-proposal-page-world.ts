@@ -13,6 +13,8 @@ import {
   type GeelyListExmailBatchReply,
   type GeelyListExmailTabsReply,
   type GeelyListWalHistoryReply,
+  type GeelyMultipleInventorNotice,
+  type GeelyOpenEasyCaseReply,
   type GeelyOpenEasyProposalReply,
   type GeelyProposalExecutionReceipt,
   type GeelyProposalFlowSubmitOptions,
@@ -1885,6 +1887,87 @@ export async function runGeelyEasyOpenProposalTabPageWorld(
 }
 
 /**
+ * Injected into EASY tab MAIN world to open an existing patent case inside `AddBusinessTab`.
+ * Must stay completely self-contained.
+ */
+export async function runGeelyEasyOpenCaseTabPageWorld(params: {
+  caseId: string
+  caseVolume?: string
+  caseNumber?: string
+  patentTitle?: string
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+
+  try {
+    const topRec = (window.top ?? window) as unknown as Record<string, unknown>
+    const curRec = window as unknown as Record<string, unknown>
+    const win = typeof topRec.AddBusinessTab === 'function' ? topRec : curRec
+    if (typeof win.AddBusinessTab !== 'function') {
+      return { ok: false, error: '当前 EASY 页面不是主工作台框架，无法打开内部案件标签页。' }
+    }
+
+    const caseId = asText(params.caseId)
+    if (!caseId) {
+      return { ok: false, error: '缺少 case_id，无法打开 EASY 案件页。' }
+    }
+
+    let caseTypeId = ''
+    try {
+      const basicResp = await fetch('/AjaxServers/CaseInfo.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({ Call: 'IPGetBasicData' }).toString(),
+      })
+      if (basicResp.ok) {
+        const basic = asRec(await basicResp.json())
+        const types = asArr(basic.CaseType || basic.caseType || basic.case_type)
+        const patent = types.find(t => asText(t.text || t.name || t.case_type_name).includes('专利'))
+        caseTypeId = asText(patent?.id || patent?.value || patent?.case_type_id)
+      }
+    } catch {
+      // fallback below
+    }
+    if (!caseTypeId) caseTypeId = '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+
+    const userModel = asRec(topRec._UserModel || curRec._UserModel)
+    const roleCode = asText(userModel.RoleCode).toUpperCase()
+    const isIcOrAdmin = roleCode.includes('IC') || roleCode.includes('ADMIN')
+    const caseTypeUrlMap = asRec(topRec.CaseTypeURL || curRec.CaseTypeURL)
+    const typeEntry = asRec(caseTypeUrlMap[caseTypeId])
+
+    const displayLabel = asText(params.caseVolume) || asText(params.caseNumber) || asText(params.patentTitle).slice(0, 20) || caseId
+    let tabId = ''
+    let tabTitle = ''
+    let url = ''
+    if (isIcOrAdmin) {
+      const icPage = asText(typeEntry.ICURL) || 'CaseInfo.aspx'
+      tabId = `IC${caseId}`
+      tabTitle = `案件-${displayLabel}`
+      url = `Forms/Patent/${icPage}?Type=IC&objid=${encodeURIComponent(caseId)}&caseType_id=${encodeURIComponent(caseTypeId)}`
+    } else {
+      const ipPage = asText(typeEntry.IPURL) || 'IPPatent.aspx'
+      tabId = `IP${caseId}`
+      tabTitle = `${asText(typeEntry.Default) || '专利'}-${displayLabel}`
+      url = `Forms/Patent/${ipPage}?Type=IP&objid=${encodeURIComponent(caseId)}&proc_id=&caseType_id=${encodeURIComponent(caseTypeId)}`
+    }
+
+    ;(win.AddBusinessTab as (id: string, tabTitle: string, targetUrl: string) => void)(tabId, tabTitle, url)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '打开 EASY 案件页失败。' }
+  }
+}
+
+/**
  * Stage A (read-only): preflight dictionaries, GUID, customer, agent, and live TOCTOU duplicate check.
  * Must stay completely self-contained (zero module-scope closures).
  */
@@ -2171,6 +2254,7 @@ export async function runGeelyEasyProposalPageWorld(
   const BUSY_MSG_RE = /系统繁忙|稍后重试|请稍候|busy/i
   const isBusyError = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'busy' in err)
   const steps: GeelyExecutionStep[] = []
+  const multipleInventorNotices: GeelyMultipleInventorNotice[] = []
   const nowIso = () => new Date().toISOString()
   let writeStarted = Boolean(existingState?.proposalExists)
   let applyId = existingState?.applyId || preflight?.applyId || ''
@@ -2193,6 +2277,7 @@ export async function runGeelyEasyProposalPageWorld(
       writeStarted,
       retryable: !writeStarted,
       failedStep: currentStep,
+      multipleInventorNotices: multipleInventorNotices.length ? multipleInventorNotices : undefined,
     },
   })
 
@@ -2787,9 +2872,28 @@ export async function runGeelyEasyProposalPageWorld(
       if (missingInventors.length === 0) {
         steps.push({ name: '绑定发明人', ok: true, detail: `${cleanInventors.join('、')} (已绑定)` })
       } else {
+        const summarizeInventorRow = (row: Record<string, unknown>): string | undefined => {
+          const parts: string[] = []
+          const idNumber = asText(row.id_number).trim()
+          const email = asText(row.email).trim()
+          const mobile = asText(row.mobile).trim()
+          const code = asText(row.code).trim()
+          if (idNumber) parts.push(`证件:${idNumber}`)
+          if (email) parts.push(`邮箱:${email}`)
+          if (mobile) parts.push(`手机:${mobile}`)
+          if (!parts.length && code) parts.push(`编号:${code}`)
+          return parts.length ? parts.join(' / ') : undefined
+        }
+
         const searchInventorExact = async (
           invName: string
-        ): Promise<{ id: string; deduplicated: boolean; duplicateCount: number } | undefined> => {
+        ): Promise<{
+          id: string
+          deduplicated: boolean
+          ambiguous: boolean
+          duplicateCount: number
+          selectedSummary?: string
+        } | undefined> => {
           const byId = new Map<string, Record<string, unknown>>()
           for (let page = 1; page <= 5; page += 1) {
             const res = await postReadForm('PatentAction.ashx', {
@@ -2813,7 +2917,7 @@ export async function runGeelyEasyProposalPageWorld(
               const dedupRows = [...byId.entries()].map(([id, row]) => ({ id, row }))
               if (dedupRows.length === 0) return undefined
               if (dedupRows.length === 1) {
-                return { id: dedupRows[0].id, deduplicated: false, duplicateCount: 1 }
+                return { id: dedupRows[0].id, deduplicated: false, ambiguous: false, duplicateCount: 1 }
               }
               const idNumbers = new Set(dedupRows.map(item => normEntityVal(item.row.id_number)).filter(Boolean))
               const codes = new Set(dedupRows.map(item => normEntityVal(item.row.code)).filter(Boolean))
@@ -2824,9 +2928,14 @@ export async function runGeelyEasyProposalPageWorld(
               const hasAnchor =
                 idNumbers.size === 1 || codes.size === 1 || emails.size === 1 || mobiles.size === 1
               if (!noConflict || !hasAnchor) {
-                throw new Error(
-                  `发明人「${invName}」在 EASY 存在多个不同身份记录（${dedupRows.length} 条），请先核对 EASY。`
-                )
+                const first = dedupRows[0]
+                return {
+                  id: first.id,
+                  deduplicated: false,
+                  ambiguous: true,
+                  duplicateCount: dedupRows.length,
+                  selectedSummary: summarizeInventorRow(first.row),
+                }
               }
               const invCompleteness = (row: Record<string, unknown>): number => {
                 let score = 0
@@ -2843,7 +2952,23 @@ export async function runGeelyEasyProposalPageWorld(
                 if (snDiff !== 0) return snDiff
                 return a.id.localeCompare(b.id)
               })
-              return { id: sorted[0].id, deduplicated: true, duplicateCount: dedupRows.length }
+              return {
+                id: sorted[0].id,
+                deduplicated: true,
+                ambiguous: false,
+                duplicateCount: dedupRows.length,
+                selectedSummary: summarizeInventorRow(sorted[0].row),
+              }
+            }
+          }
+          if (byId.size > 0) {
+            const [firstId, firstRow] = [...byId.entries()][0]
+            return {
+              id: firstId,
+              deduplicated: false,
+              ambiguous: true,
+              duplicateCount: byId.size,
+              selectedSummary: summarizeInventorRow(firstRow),
             }
           }
           throw new Error(`发明人「${invName}」查询超过分页上限，无法确认唯一匹配。`)
@@ -2877,8 +3002,19 @@ export async function runGeelyEasyProposalPageWorld(
             })
             continue
           }
-          if (match.deduplicated) {
-            dedupNotes.push(`${invName} ${match.duplicateCount} 条已去重`)
+          if (match.duplicateCount > 1) {
+            multipleInventorNotices.push({
+              inventorName: invName,
+              matchCount: match.duplicateCount,
+              selectedId: match.id,
+              selectedSummary: match.selectedSummary,
+              reason: match.ambiguous ? 'ambiguous' : 'deduplicated',
+            })
+            if (match.ambiguous) {
+              dedupNotes.push(`${invName} 共 ${match.duplicateCount} 条，已默认选第 1 条（需核对）`)
+            } else if (match.deduplicated) {
+              dedupNotes.push(`${invName} ${match.duplicateCount} 条已去重`)
+            }
           }
           const idToBind = match.id
           await saveWithReadback('PatentAction.ashx', {
@@ -3203,6 +3339,7 @@ export async function runGeelyEasyProposalPageWorld(
         caseVolume: caseVolume || undefined,
         writeStarted: true,
         retryable: false,
+        multipleInventorNotices: multipleInventorNotices.length ? multipleInventorNotices : undefined,
       },
     }
   } catch (error: unknown) {
@@ -4472,6 +4609,35 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
       }
       await host.focusTab?.(ctx.easyTabId)
       return { ok: true } satisfies GeelyOpenEasyProposalReply
+    }
+
+    if (message.action === 'openEasyCase') {
+      const ctx = await getFreshConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法打开 EASY 案件页。' } satisfies GeelyOpenEasyCaseReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在当前客户模式允许范围内。' } satisfies GeelyOpenEasyCaseReply
+      }
+      const caseId = typeof message.caseId === 'string' ? message.caseId.trim() : ''
+      if (!caseId) {
+        return { ok: false, error: '缺少 case_id，无法打开 EASY 案件页。' } satisfies GeelyOpenEasyCaseReply
+      }
+      const caseVolume = typeof message.caseVolume === 'string' ? message.caseVolume.trim() : ''
+      const caseNumber = typeof message.caseNumber === 'string' ? message.caseNumber.trim() : ''
+      const patentTitle = typeof message.patentTitle === 'string' ? message.patentTitle.trim() : ''
+      const execResults = await host.executeScript({
+        target: { tabId: ctx.easyTabId, frameIds: [0] },
+        world: 'MAIN',
+        func: runGeelyEasyOpenCaseTabPageWorld,
+        args: [{ caseId, caseVolume, caseNumber, patentTitle }],
+      })
+      const reply = execResults[0]?.result as { ok: true } | { ok: false; error: string } | undefined
+      if (!reply?.ok) {
+        return { ok: false, error: reply?.error || '打开 EASY 案件页失败。' } satisfies GeelyOpenEasyCaseReply
+      }
+      await host.focusTab?.(ctx.easyTabId)
+      return { ok: true } satisfies GeelyOpenEasyCaseReply
     }
 
     if (message.action === 'inspectGeelyFilingCase') {

@@ -75,6 +75,14 @@ export interface GeelyProposalServerState {
 
 export type GeelyOriginState = 'unverified' | 'present' | 'partial' | 'removed' | 'conflict' | 'unavailable'
 
+export interface GeelyMultipleInventorNotice {
+  inventorName: string
+  matchCount: number
+  selectedId: string
+  selectedSummary?: string
+  reason: 'ambiguous' | 'deduplicated'
+}
+
 export interface GeelyProposalExecutionReceipt {
   caseNumber: string
   status: 'created' | 'already_submitted' | 'pending_verification' | 'failed'
@@ -95,6 +103,7 @@ export interface GeelyProposalExecutionReceipt {
   serverState?: GeelyProposalServerState
   flowSubmitted?: boolean
   flowSubmitLabel?: string
+  multipleInventorNotices?: GeelyMultipleInventorNotice[]
 }
 
 export interface GeelyProposalFlowSubmitOptions {
@@ -328,6 +337,14 @@ export type GeelyAutomationRequest =
     }
   | {
       channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'openEasyCase'
+      caseId: string
+      caseVolume?: string
+      caseNumber?: string
+      patentTitle?: string
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
       action: 'inspectGeelyFilingCase'
       caseNumber: string
     }
@@ -405,6 +422,10 @@ export type GeelyListWalHistoryReply =
 export type GeelyOpenEasyProposalReply =
   | { ok: true }
   | { ok: false; error: string; needsVerification?: boolean }
+
+export type GeelyOpenEasyCaseReply =
+  | { ok: true }
+  | { ok: false; error: string }
 
 export type GeelyInspectFilingCaseReply =
   | { ok: true; snapshot: GeelyEasyCaseSnapshot }
