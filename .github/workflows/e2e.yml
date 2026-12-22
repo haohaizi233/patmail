@@ -26,11 +26,16 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
       - name: 构建
         run: node scripts/ci/ci-check.mjs --steps build,manifest,dist
+      - name: Chrome 108 / 360 兼容构建校验
+        run: |
+          pnpm build:chrome108
+          node -e "const fs=require('node:fs'); const m=JSON.parse(fs.readFileSync('dist-chrome108/manifest.json','utf8')); if(m.minimum_chrome_version!=='108') throw new Error('minimum_chrome_version='+m.minimum_chrome_version); for(const f of ['background.js','content.js','app.html','popup.js']) if(!fs.existsSync('dist-chrome108/'+f)) throw new Error('missing '+f); console.log('dist-chrome108 ok, min_chrome='+m.minimum_chrome_version)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
@@ -52,6 +57,7 @@ jobs:
   checks:
     name: Full Checks (${{ matrix.group }})
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -86,12 +92,19 @@ jobs:
     name: E2E Full (${{ matrix.group }})
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        group: [full-functional, full-lifetime]
+        group:
+          [
+            full-functional-1,
+            full-functional-2,
+            full-functional-3,
+            full-lifetime,
+          ]
     env:
-      # matrix 实例显式命名：e2e-full-functional / e2e-full-lifetime（证据身份要求）。
+      # matrix 实例显式命名：e2e-full-functional-1..3 / e2e-full-lifetime（证据身份要求）。
       EVIDENCE_JOB_INSTANCE: e2e-full-${{ matrix.group }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,6 +146,7 @@ jobs:
     name: Legacy Compatibility（旧桥接下载协议）
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -176,6 +190,7 @@ jobs:
   python-windows:
     name: Python Windows Compatibility（桥接单测 + 中文/空格路径）
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       # Windows runner 默认 cp1252；桥接单测的中文 print 需要 UTF-8 才能通过。
       PYTHONIOENCODING: "utf-8"
@@ -201,6 +216,7 @@ jobs:
   python-full:
     name: Python Full Quality Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-quality
@@ -219,6 +235,7 @@ jobs:
   coverage-shard:
     name: Vitest (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -261,6 +278,7 @@ jobs:
     needs: [coverage-shard]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -302,6 +320,7 @@ jobs:
   reproducible-build:
     name: Reproducible Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -334,6 +353,7 @@ jobs:
       ]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

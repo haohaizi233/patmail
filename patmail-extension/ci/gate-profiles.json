@@ -108,7 +108,7 @@
         "dist": ["build"],
         "secrets": ["checks-security"],
         "licenses": ["checks-security"],
-        "e2e": ["e2e-full-functional"],
+        "e2e": ["e2e-full-functional-1", "e2e-full-functional-2", "e2e-full-functional-3", "e2e-full-lifetime"],
         "python:lint": ["python-full", "python-windows"],
         "python:format:check": ["python-full", "python-windows"],
         "python:typecheck": ["python-full", "python-windows"],

@@ -1,9 +1,10 @@
 # PR 质量门禁主流水线（Fast Gate）。
 # 结构见 docs/ci/architecture.md：
-#   Static Checks ─┐
-#   Unit/Integration ┼─→ Build & Artifact Verification ─→ E2E Smoke ─→ CI Gate
-#   Regression ─────┤
-#   Security ───────┘
+#   Static Checks ───────┐
+#   Unit/Integration ────┤
+#   Regression ──────────┼─→ CI Gate
+#   Security ────────────┤
+#   Build → E2E Smoke ───┘
 # 权限最小化：只读 contents；不接触任何 Secret；并发取消只作用于同分支/同 PR。
 name: CI
 
@@ -32,6 +33,7 @@ jobs:
   static:
     name: Static Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -53,6 +55,7 @@ jobs:
   unit-integration:
     name: Unit & Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -73,6 +76,7 @@ jobs:
   regression:
     name: Regression Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -93,6 +97,7 @@ jobs:
   security:
     name: Security (Secrets / Licenses)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -112,6 +117,7 @@ jobs:
   python-quality:
     name: Python Quality (Fast)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-quality
@@ -130,6 +136,7 @@ jobs:
   desktop-python-quality:
     name: Desktop Python Quality
     runs-on: windows-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: patmail-desktop-manager
@@ -153,8 +160,8 @@ jobs:
 
   build:
     name: Build & Artifact Verification
-    needs: [static, unit-integration, regression]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -184,6 +191,7 @@ jobs:
     name: E2E Smoke
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
@@ -235,6 +243,7 @@ jobs:
       ]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

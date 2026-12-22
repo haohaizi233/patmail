@@ -35,7 +35,9 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
       'download-editor', 'prewarm-pagination', 'jihua-upload', 'billing', 'browser-download-store',
       'native-stream-lifetime', 'native-pipeline-fault', 'resume-protocol', 'docs', 'workflow-ocean',
       'workflow-scroll', 'workflow-center-v3', 'workflow-drag-realtime', 'workflow-nav-flicker',
-      'workflow-custom-capabilities', 'law-remarks', 'qihu360-pdf-compat', 'workspace-template-v21'
+      'workflow-custom-capabilities', 'law-remarks', 'qihu360-pdf-compat', 'workspace-template-v21',
+      'dedupe-selection', 'diy-dedupe', 'document-export', 'hague-draft-ui', 'hague-diagnostics-ui',
+      'limit-mail-fallback'
     ]
     for (const file of files) writeFileSync(join(root, `tests/e2e/${file}.e2e.mjs`), '')
     const run = (group: string) => {
@@ -45,13 +47,28 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
     }
     const full = run('full')
     const functional = run('full-functional')
+    const functional1 = run('full-functional-1')
+    const functional2 = run('full-functional-2')
+    const functional3 = run('full-functional-3')
     const lifetime = run('full-lifetime')
     expect(functional.result.status, functional.result.stderr).toBe(0)
+    expect(functional1.result.status, functional1.result.stderr).toBe(0)
+    expect(functional2.result.status, functional2.result.stderr).toBe(0)
+    expect(functional3.result.status, functional3.result.stderr).toBe(0)
     expect(lifetime.result.status, lifetime.result.stderr).toBe(0)
     // 每份组报告携带证据身份（P0-01）
-    expect(functional.report.identity?.commitSha).toBeTruthy()
+    expect(functional1.report.identity?.commitSha).toBeTruthy()
+    expect(functional2.report.identity?.commitSha).toBeTruthy()
+    expect(functional3.report.identity?.commitSha).toBeTruthy()
     const names = (report: E2eReport) => report.suites.map(suite => suite.name)
-    const combined = [...names(functional.report), ...names(lifetime.report)]
+    const functionalCombined = [
+      ...names(functional1.report),
+      ...names(functional2.report),
+      ...names(functional3.report),
+    ]
+    expect(functionalCombined.sort()).toEqual(names(functional.report).sort())
+    expect(new Set(functionalCombined).size).toBe(functionalCombined.length)
+    const combined = [...functionalCombined, ...names(lifetime.report)]
     expect(combined.sort()).toEqual(names(full.report).sort())
     expect(new Set(combined).size).toBe(combined.length)
     expect(names(lifetime.report)).toEqual(['native-stream-lifetime'])
@@ -70,11 +87,18 @@ it('aggregates both shard reports and rejects failed or blocked shards', () => {
   const root = mkdtempSync(join(tmpdir(), 'patmail-shard-report-'))
   try {
     copyCiReportRuntime(projectRoot, root)
-    const context = contextFor(root, { jobInstanceId: 'e2e-full-functional' })
     const lifetimeContext = contextFor(root, { jobInstanceId: 'e2e-full-lifetime' })
     const reports = join(root, 'test-results/ci')
     mkdirSync(reports, { recursive: true })
-    writeE2EReport({ root, relPath: 'test-results/ci/e2e-full-functional.json', group: 'full-functional', context })
+    for (const shard of [1, 2, 3]) {
+      const group = `full-functional-${shard}`
+      writeE2EReport({
+        root,
+        relPath: `test-results/ci/e2e-${group}.json`,
+        group,
+        context: contextFor(root, { jobInstanceId: `e2e-${group}` }),
+      })
+    }
     for (const status of ['pass', 'fail', 'blocked']) {
       writeE2EReport({
         root,
@@ -90,8 +114,8 @@ it('aggregates both shard reports and rejects failed or blocked shards', () => {
       const summary = JSON.parse(readFileSync(join(reports, 'summary.json'), 'utf8')) as { rows: { e2e: { status: string; detail: string; suites: number } } }
       expect(result.status).toBe(status === 'pass' ? 0 : 1)
       expect(summary.rows.e2e.status).toBe(status === 'pass' ? 'PASS' : status === 'blocked' ? 'BLOCKED' : 'FAIL')
-      expect(summary.rows.e2e.detail).toContain('full-functional+full-lifetime')
-      expect(summary.rows.e2e.suites).toBe(status === 'blocked' ? 1 : 2)
+      expect(summary.rows.e2e.detail).toContain('full-functional-1+full-functional-2+full-functional-3+full-lifetime')
+      expect(summary.rows.e2e.suites).toBe(status === 'blocked' ? 3 : 4)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -132,8 +156,16 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
     for (const name of ['build', 'manifest', 'dist'])
       writePassEvidence({ root, relPath: `${ns('full-build')}/steps/${name}.json`, checkId: name, context: buildCtx })
     writeFileSync(join(root, ns('full-build'), 'dist-report.json'), JSON.stringify({ fileCount: 1, problems: [], combinedDigest: 'abcd' }))
-    // ---- E2E 三组（身份块 + 授权实例名）----
-    writeE2EReport({ root, relPath: `${ns('e2e-full-functional')}/e2e-full-functional.json`, group: 'full-functional', context: contextFor(root, { jobInstanceId: 'e2e-full-functional' }) })
+    // ---- E2E 五组（身份块 + 授权实例名）----
+    for (const shard of [1, 2, 3]) {
+      const group = `full-functional-${shard}`
+      writeE2EReport({
+        root,
+        relPath: `${ns(`e2e-${group}`)}/e2e-${group}.json`,
+        group,
+        context: contextFor(root, { jobInstanceId: `e2e-${group}` }),
+      })
+    }
     writeE2EReport({ root, relPath: `${ns('e2e-full-lifetime')}/e2e-full-lifetime.json`, group: 'full-lifetime', context: contextFor(root, { jobInstanceId: 'e2e-full-lifetime' }) })
     writeE2EReport({ root, relPath: `${ns('e2e-legacy')}/e2e-legacy.json`, group: 'legacy', context: contextFor(root, { jobInstanceId: 'e2e-legacy' }) })
     // ---- python-full：Python 全质量 ----

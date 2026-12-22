@@ -267,8 +267,8 @@ const testRow = level => {
 }
 
 const e2eReport = () => {
-  const requiredGroups = ['full-functional', 'full-lifetime', 'legacy']
-  const groups = (requireComplete ? requiredGroups : ['smoke', 'full', ...requiredGroups, 'all'])
+  const requiredGroups = ['full-functional-1', 'full-functional-2', 'full-functional-3', 'full-lifetime', 'legacy']
+  const groups = (requireComplete ? requiredGroups : ['smoke', 'full', 'full-functional', ...requiredGroups, 'all'])
     .map(group => {
       const record = ciRead(`e2e-${group}.json`)
       return record ? { group, record } : null

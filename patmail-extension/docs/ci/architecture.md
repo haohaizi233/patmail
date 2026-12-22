@@ -22,15 +22,14 @@ flowchart TD
     TRIG --> R[Regression]
     TRIG --> SEC[Security Secrets/Licenses]
     TRIG --> PY[Python Quality Fast]
-    S --> B[Build & Artifact]
-    U --> B
-    R --> B
+    TRIG --> B[Build & Artifact]
     B --> E2E[E2E Smoke]
     S --> G[CI Gate FAST]
     U --> G
     R --> G
     SEC --> G
     PY --> G
+    B --> G
     E2E --> G
 ```
 
@@ -46,7 +45,7 @@ flowchart TD
     T --> PY[Python Full Quality]
     T --> PW[Python Windows Compat]
     T --> REP[Reproducible Build]
-    B --> EF[E2E Full functional/lifetime]
+    B --> EF[E2E Full functional-1..3/lifetime]
     B --> EL[E2E Legacy]
     CS --> COV[Coverage Merge & Gate]
     B --> FG[Full Gate FULL]

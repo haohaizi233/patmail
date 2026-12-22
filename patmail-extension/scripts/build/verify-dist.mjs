@@ -219,6 +219,35 @@ const artifacts = files.map(file => {
   }
 })
 
+// ---- 产物体积预算（fail-closed，防止重型依赖误入关键入口）----
+const ENTRY_SIZE_BUDGETS = [
+  { path: 'background.js', maxBytes: 1.5 * 1024 * 1024 },
+  { path: 'content.js', maxBytes: 4.0 * 1024 * 1024 },
+  { path: 'app.js', maxBytes: 3.5 * 1024 * 1024 },
+  { path: 'popup.js', maxBytes: 256 * 1024 },
+]
+const MAX_DIST_TOTAL_BYTES = 120 * 1024 * 1024
+const sizeMap = new Map(artifacts.map(item => [item.path, item.size]))
+const totalDistBytes = artifacts.reduce((sum, item) => sum + item.size, 0)
+const formatSize = bytes =>
+  bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MB` : `${(bytes / 1024).toFixed(1)} KB`
+const sizeBudgetEntries = []
+for (const budget of ENTRY_SIZE_BUDGETS) {
+  const bytes = sizeMap.get(budget.path)
+  if (bytes === undefined) continue
+  const ok = bytes <= budget.maxBytes
+  sizeBudgetEntries.push({ path: budget.path, bytes, maxBytes: budget.maxBytes, ok })
+  if (!ok) fail(`产物体积超出预算：${budget.path} = ${formatSize(bytes)}（上限 ${formatSize(budget.maxBytes)}）`)
+}
+const totalBudgetOk = totalDistBytes <= MAX_DIST_TOTAL_BYTES
+if (!totalBudgetOk) {
+  fail(`dist 总体积超出预算：${formatSize(totalDistBytes)}（上限 ${formatSize(MAX_DIST_TOTAL_BYTES)}）`)
+}
+note(
+  `体积预算：总计 ${formatSize(totalDistBytes)} / ${formatSize(MAX_DIST_TOTAL_BYTES)}；` +
+    sizeBudgetEntries.map(item => `${item.path} ${formatSize(item.bytes)}/${formatSize(item.maxBytes)}`).join('，'),
+)
+
 // ---- 留档比对（--against <artifact-manifest.json>）：先于自产清单执行 ----
 // 自产清单只保证本次构建内部一致，「篡改任一字节」要靠与上一次留档清单比对发现。
 const againstIndex = process.argv.indexOf('--against')
@@ -258,6 +287,12 @@ const report = {
   generatedAt: new Date().toISOString(),
   fileCount: artifacts.length,
   combinedDigest: artifactManifest.combinedDigest,
+  sizeBudgets: {
+    entries: sizeBudgetEntries,
+    totalBytes: totalDistBytes,
+    maxTotalBytes: MAX_DIST_TOTAL_BYTES,
+    ok: totalBudgetOk && sizeBudgetEntries.every(item => item.ok),
+  },
   problems,
   records,
 }
