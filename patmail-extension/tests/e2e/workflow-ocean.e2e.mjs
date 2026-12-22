@@ -422,14 +422,27 @@ try {
   assert.equal(await scene.getAttribute('data-ocean-rendering'), 'false')
   assert.match(await backgroundImage(), /workflow-bg\.jpg/)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.waitForFunction(
-    () => {
+  try {
+    await page.waitForFunction(
+      () => {
+        const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
+        return scene?.dataset.oceanRendering === 'true' && scene.getAttribute('data-ocean-3d') === 'true'
+      },
+      null,
+      { timeout: 15000 }
+    )
+  } catch (error) {
+    console.error('Ocean resume diagnostics:', await page.evaluate(() => {
       const scene = document.querySelector('[data-testid="workflow-ocean-scene"]')
-      return scene?.dataset.oceanRendering === 'true' && scene.getAttribute('data-ocean-3d') === 'true'
-    },
-    null,
-    { timeout: 15000 }
-  )
+      return {
+        reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+        scene: scene ? Object.fromEntries([...scene.attributes].map(attr => [attr.name, attr.value])) : null,
+        quality: localStorage.getItem('patmail.workflow.ocean-quality.v1'),
+        diagnostics: window.__patmailOceanDiagnostics?.() ?? null
+      }
+    }))
+    throw error
+  }
 
   // 10. Business workflow enter/exit & 20x route switches stability
   await allTools.click()
