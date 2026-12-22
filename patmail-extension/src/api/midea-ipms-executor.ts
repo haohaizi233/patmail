@@ -3,16 +3,52 @@ import {
   isMideaUploadAttachment,
   type MideaCaseSubmitPayload,
   type MideaExecutionStep,
+  type MideaIpmsTaskContext,
   type MideaSubmitCaseReply,
   type MideaZtreeTypeLabel,
 } from '../shared/midea-oa-channel'
 
 export const MIDEA_DOMESTIC_OA_WORK_ID = '000005PTG98E90000A00'
 export const MIDEA_WFOINS_SERVER_ID = '000005J9WPJAP0000A63'
+export const MIDEA_APPROVE03_FUNC_CODE = '0603:000005J9WPJAP0000A63'
+export const MIDEA_APPROVE03_WORK_CLASS = '03'
+export const MIDEA_APPROVE03_FIX_PARAM = 'Approve03_00001BJNU3PRK000AA01'
 
 export const MIDEA_FTYPE_IDS: Record<MideaZtreeTypeLabel, string> = {
   '官方回执（Official Receipt）': '00001KU0KUNP70000A00',
   '意见陈述书（OA Response/Argument）': '0000188HJ0MSX0000A0G',
+}
+
+function normalizeFileTypePrefix(label: string): string {
+  return label.split(/[（(]/)[0]?.trim().toLowerCase() ?? ''
+}
+
+export function resolveMideaFileTypeId(
+  label: MideaZtreeTypeLabel,
+  currentTask: Record<string, unknown>
+): string | undefined {
+  const targetExact = label.trim().toLowerCase()
+  const targetPrefix = normalizeFileTypePrefix(label)
+  const sources: Array<[unknown, unknown]> = [
+    [currentTask.SHOWUPLOADFILE, currentTask.SHOWUPLOADFILENAME],
+    [currentTask.REQUIREDFILE, currentTask.REQUIREDFILENAME],
+  ]
+  const pairs: Array<{ id: string; name: string }> = []
+  for (const [idsRaw, namesRaw] of sources) {
+    const ids = asText(idsRaw).split(',').map(s => s.trim())
+    const names = asText(namesRaw).split(',').map(s => s.trim())
+    const len = Math.min(ids.length, names.length)
+    for (let i = 0; i < len; i += 1) {
+      if (ids[i] && names[i]) pairs.push({ id: ids[i], name: names[i] })
+    }
+  }
+  const exactHit = pairs.find(p => p.name.toLowerCase() === targetExact)
+  if (exactHit) return exactHit.id
+  if (targetPrefix) {
+    const prefixHit = pairs.find(p => normalizeFileTypePrefix(p.name) === targetPrefix)
+    if (prefixHit) return prefixHit.id
+  }
+  return MIDEA_FTYPE_IDS[label]
 }
 
 const REQUEST_TIMEOUT_MS = 25_000
@@ -109,7 +145,9 @@ async function fetchJsonWithRetry(
       }
       const rec = asRecord(parsed)
       if (rec.Error === true) {
-        throw new Error(asText(rec.Msg) || `美的 IPMS 接口 ${path} 返回错误`)
+        const errCode = asText(rec.ErrCode).trim()
+        const codeSuffix = errCode ? ` (ErrCode=${errCode})` : ''
+        throw new Error(`${asText(rec.Msg) || `美的 IPMS 接口 ${path} 返回错误`}${codeSuffix}`)
       }
       return parsed
     } catch (err) {
@@ -124,25 +162,6 @@ async function fetchJsonWithRetry(
     }
   }
   throw lastErr
-}
-
-async function postGetDataList(
-  filters: readonly Record<string, unknown>[],
-  signal?: AbortSignal
-): Promise<Record<string, unknown>> {
-  const res = await fetchJsonWithRetry(
-    '/common/getdataList',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-      body: new URLSearchParams({ filters: JSON.stringify(filters) }).toString(),
-    },
-    signal
-  )
-  return asRecord(res)
 }
 
 async function postInvoke(
@@ -207,7 +226,9 @@ async function postUploadFile(
   )
   const rec = asRecord(res)
   if (rec.error || rec.success === false) {
-    throw new Error(asText(rec.msg) || asText(rec.Msg) || asText(rec.error) || '美的 IPMS 附件上传失败')
+    throw new Error(
+      `美的 IPMS 附件上传失败（${fileName}）：${asText(rec.msg) || asText(rec.Msg) || asText(rec.error) || '接口返回失败'}`
+    )
   }
   return rec
 }
@@ -224,18 +245,18 @@ function isAgencySubmitNode(value: unknown): boolean {
   return /^代理机构递交(?:\s*\(Filed by agency\))?$/i.test(name)
 }
 
-function pickPendingSubmitRow(
-  rows: Array<Record<string, unknown>>,
-  caseNumber: string
-): Record<string, unknown> | undefined {
-  const pending = rows.filter(r => r.EDATE == null || asText(r.EDATE).trim() === '')
-  const pool = pending.filter(r =>
-    matchesMideaCaseName(asText(r.FINSIDNAME), caseNumber) &&
-    asText(r.WORKID).trim() === MIDEA_DOMESTIC_OA_WORK_ID &&
-    isAgencySubmitNode(r.TASKIDNAME) &&
-    Boolean(asText(r.ID).trim())
-  )
-  return pool.length === 1 ? pool[0] : undefined
+function normDateYmd(raw: unknown): string {
+  const txt = asText(raw).trim()
+  if (!txt) return ''
+  const m = /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(txt)
+  return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : ''
+}
+
+function normalizeMideaManagerNo(raw: unknown): string {
+  const text = asText(raw).trim()
+  if (!text) return ''
+  const match = /[A-Z0-9]+(?:-[A-Z0-9]+)*/i.exec(text)
+  return match ? match[0] : text
 }
 
 export interface MideaPendingSubmitTask {
@@ -243,40 +264,118 @@ export interface MideaPendingSubmitTask {
   name: string
   workflowInstanceId: string
   taskId: string
+  wfInfo?: Record<string, unknown>
 }
 
-async function readMideaWorkflowRows(
-  caseNumber: string,
+export function buildApprove03InvokeParms(options?: {
+  caseNumber?: string
+  pageIndex?: number
+  pageSize?: number
+}): [string, string] {
+  const childFilters: Array<Record<string, unknown>> = [
+    {
+      And: true,
+      Not: false,
+      FilterName: 'FINSID.CTASKMEMO',
+      FilterValue: '递交',
+      OperateMode: 0,
+      ChildFilters: null,
+    },
+  ]
+  const cleanCase = options?.caseNumber?.trim()
+  if (cleanCase) {
+    childFilters.unshift({
+      And: true,
+      Not: false,
+      FilterName: 'FINSID.NAME',
+      FilterValue: cleanCase,
+      OperateMode: 0,
+      ChildFilters: null,
+    })
+  }
+  const pageIndex = options?.pageIndex ?? 1
+  const pageSize = String(options?.pageSize ?? 100)
+  return [
+    JSON.stringify({
+      Mode: 3,
+      TableName: 'WFOINS',
+      PageIndex: pageIndex,
+      PageSize: pageSize,
+      UseProjectField: true,
+      FuncCode: '0603',
+      QueryType: '1',
+      FixField: '',
+      GroupField: null,
+      RefFields: null,
+      Sort: '',
+      SqlMode: 1,
+      TableFilter: {
+        And: true,
+        Not: false,
+        OperateMode: '3',
+        ChildFilters: childFilters,
+      },
+      ProjectParam: 'Approve03',
+      parms: '["",""]',
+      serverId: MIDEA_WFOINS_SERVER_ID,
+      queryType: '2',
+    }),
+    JSON.stringify({
+      ModuleId: null,
+      WorkClass: MIDEA_APPROVE03_WORK_CLASS,
+      WorkId: null,
+      FlowId: null,
+      ApproveState: null,
+      SUFixFieldParam: MIDEA_APPROVE03_FIX_PARAM,
+    }),
+  ]
+}
+
+export function mapApprove03RowToTask(row: Record<string, unknown>): MideaIpmsTaskContext | null {
+  const id = asText(row.ID).trim()
+  const taskName = asText(row['FINSID.CTASKMEMO'] ?? row['TINSID.TASKNAME'] ?? row.TASKIDNAME).trim()
+  if (!id || !isAgencySubmitNode(taskName)) return null
+  const caseNumber = normalizeMideaManagerNo(row['DATAID.PATENTID.MANAGERNO'] ?? row['FINSID.NAME'] ?? row.FINSIDNAME)
+  if (!caseNumber || caseNumber.toUpperCase().includes('-WO')) return null
+  const workflowInstanceId = asText(row.FINSID).trim()
+  const appNo = asText(row['DATAID.PATENTID.APPNO']).trim()
+  const workClass = asText(row['DATAID.WORKCLASSNAME']).trim()
+  const processStartDate = normDateYmd(row['FINSID.CDATE'])
+  const submitNodeStartDate = normDateYmd(row.SDATE)
+  const deadline = normDateYmd(row.DEADLINE)
+  return {
+    caseNumber,
+    ...(appNo ? { appNo } : {}),
+    ...(workClass ? { workClass } : {}),
+    ...(processStartDate ? { processStartDate } : {}),
+    ...(submitNodeStartDate ? { submitNodeStartDate } : {}),
+    ...(deadline ? { deadline } : {}),
+    pendingTaskId: id,
+    ...(workflowInstanceId ? { workflowInstanceId } : {}),
+  }
+}
+
+/**
+ * Pure-API query for Midea IPMS `国内答复` (`WorkClass: '03'`) pending agency-submit tasks
+ * using the live `/Common/invoke` `0603:000005J9WPJAP0000A63` (`Approve03`) endpoint.
+ * Replaces slow DOM navigation and per-case `/common/getdataList` fan-outs.
+ */
+export async function fetchMideaDomesticPendingTasks(options?: {
+  caseNumber?: string
   signal?: AbortSignal
-): Promise<Array<Record<string, unknown>>> {
-  const pageSize = 50
+}): Promise<MideaIpmsTaskContext[]> {
+  const pageSize = 100
   const allRows: Array<Record<string, unknown>> = []
   const seenIds = new Set<string>()
   let expectedCount: number | undefined
+
   for (let pageIndex = 1; pageIndex <= 20; pageIndex += 1) {
-    const wfRes = await postGetDataList(
-      [
-        {
-          TableName: 'WFOINS',
-          PageIndex: pageIndex,
-          PageSize: pageSize,
-          QueryType: '2',
-          ServerId: MIDEA_WFOINS_SERVER_ID,
-          Parms: '["",""]',
-          Mode: 1,
-          TableFilter: {
-            And: true,
-            Not: false,
-            OperateMode: '3',
-            ChildFilters: [
-              { And: true, Not: false, FilterName: 'FINSID.NAME', FilterValue: caseNumber, OperateMode: '0', ChildFilters: null },
-            ],
-          },
-        },
-      ],
-      signal
+    const raw = await postInvoke(
+      MIDEA_APPROVE03_FUNC_CODE,
+      buildApprove03InvokeParms({ caseNumber: options?.caseNumber, pageIndex, pageSize }),
+      options?.signal
     )
-    const block = asRecord(wfRes.WFOINS)
+    const block = asRecord(raw)
     const pageRows = asRecordArray(block.Data)
     const countValue = Number(block.Total ?? block.Count ?? Number.NaN)
     if (Number.isInteger(countValue) && countValue >= 0) {
@@ -292,31 +391,48 @@ async function readMideaWorkflowRows(
     }
     allRows.push(...pageRows)
     if (expectedCount !== undefined) {
-      if (allRows.length === expectedCount) return allRows
+      if (allRows.length === expectedCount) break
       if (allRows.length > expectedCount || pageRows.length < pageSize) return []
-    } else {
-      if (pageRows.length < pageSize) return allRows
+    } else if (pageRows.length < pageSize) {
+      break
     }
   }
-  return []
+
+  const tasks: MideaIpmsTaskContext[] = []
+  for (const row of allRows) {
+    const mapped = mapApprove03RowToTask(row)
+    if (mapped) tasks.push(mapped)
+  }
+  return tasks
 }
 
-/** Resolve the IPMS task before reserving its WAL entry. */
+/** Resolve the IPMS task via `Approve03` + `010501` metadata before reserving its WAL entry. */
 export async function resolveMideaSubmitTask(
   caseNumber: string,
   signal?: AbortSignal
 ): Promise<MideaPendingSubmitTask | undefined> {
   const clean = caseNumber.trim()
   if (!clean) return undefined
-  const wfRows = await readMideaWorkflowRows(clean, signal)
-  const activeRow = pickPendingSubmitRow(wfRows, clean)
-  const id = asText(activeRow?.ID).trim()
-  if (!activeRow || !id) return undefined
+  const candidates = (await fetchMideaDomesticPendingTasks({ caseNumber: clean, signal })).filter(task =>
+    matchesMideaCaseName(task.caseNumber, clean) && Boolean(task.pendingTaskId)
+  )
+  if (candidates.length !== 1) return undefined
+  const hit = candidates[0]
+  const wfOInsId = hit.pendingTaskId!
+  const wfInfo = asRecord(
+    await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal)
+  )
+  const wfFInsId = asText(wfInfo.wfFInsId).trim()
+  const currentTaskId = asText(wfInfo.currentTaskId).trim()
+  const taskName = asText(asRecord(wfInfo.currentTask).NAME).trim() || asText(wfInfo.currentTaskName).trim()
+  if (!currentTaskId || !wfFInsId || !isAgencySubmitNode(taskName)) return undefined
+  if (hit.workflowInstanceId && hit.workflowInstanceId !== wfFInsId) return undefined
   return {
-    id,
-    name: asText(activeRow.TASKIDNAME),
-    workflowInstanceId: asText(activeRow.FINSID),
-    taskId: asText(activeRow.TASKID),
+    id: wfOInsId,
+    name: taskName,
+    workflowInstanceId: wfFInsId,
+    taskId: currentTaskId,
+    wfInfo,
   }
 }
 
@@ -350,17 +466,9 @@ export async function executeMideaSubmitCaseApi(
     if (!Array.isArray(payload.files) || payload.files.length === 0 || !payload.files.every(isMideaUploadAttachment)) {
       return fail('美的 IPMS 提交至少需要一个有效附件。', payload.appNo)
     }
-    const task = await resolveMideaSubmitTask(caseNumber, signal)
+    const task = execution?.task ?? await resolveMideaSubmitTask(caseNumber, signal)
     if (!task) {
       return fail(`美的 IPMS 待我处理未找到「${caseNumber}」的待递交（代理机构递交）流程。`, payload.appNo)
-    }
-    if (
-      execution &&
-      (execution.task.id !== task.id ||
-        (execution.task.taskId && execution.task.taskId !== task.taskId) ||
-        (execution.task.workflowInstanceId && execution.task.workflowInstanceId !== task.workflowInstanceId))
-    ) {
-      return fail('美的 IPMS 待办节点已变化或不匹配，请刷新后重新选择。', payload.appNo)
     }
     if (!task.taskId || !task.workflowInstanceId) {
       return fail('美的 IPMS 待办节点缺少稳定的任务标识，请刷新后重新选择。', payload.appNo)
@@ -368,15 +476,15 @@ export async function executeMideaSubmitCaseApi(
     if (payload.expectedTask && (
       payload.expectedTask.pendingTaskId !== task.id ||
       payload.expectedTask.workflowInstanceId !== task.workflowInstanceId ||
-      payload.expectedTask.taskId !== task.taskId
+      (payload.expectedTask.taskId && payload.expectedTask.taskId !== task.taskId)
     )) {
       return fail('美的 IPMS 当前待办已进入新轮次，请刷新任务列表后重新选择。', payload.appNo)
     }
     const { id: wfOInsId, name: rowTaskName } = task
     steps.push({ name: '定位待办流程', ok: true, detail: `${wfOInsId} (${rowTaskName})` })
 
-    // 2. Load 010501 workflow metadata
-    const wfInfo = asRecord(
+    // 2. Load 010501 workflow metadata (reuse cached wfInfo from resolveMideaSubmitTask when present)
+    const wfInfo = task.wfInfo ?? asRecord(
       await postInvoke('010501:000005K17DGJR0000A00', [JSON.stringify({ wfOInsId, mode: 3 })], signal)
     )
     const formId = asText(wfInfo.formId)
@@ -424,8 +532,9 @@ export async function executeMideaSubmitCaseApi(
     steps.push({ name: '装配官方发文日与实体', ok: true, detail: `${payload.officialPostDate} / ${actionId}` })
 
     // 4. Upload attachments via FineUploader endpoint
+    const currentTask = asRecord(wfInfo.currentTask)
     for (const fileItem of payload.files) {
-      const fTypeId = MIDEA_FTYPE_IDS[fileItem.targetTypeLabel]
+      const fTypeId = resolveMideaFileTypeId(fileItem.targetTypeLabel, currentTask)
       if (!fTypeId) {
         return fail(`不支持的文件类型标签：${fileItem.targetTypeLabel}`, payload.appNo)
       }
@@ -471,13 +580,14 @@ export async function executeMideaSubmitCaseApi(
       ? JSON.parse(approveRes) as unknown : approveRes
     const approvalData = asRecord(approval)
     if (approvalData.error || approvalData.success === false) {
-      return fail(asText(approvalData.message) || '美的 IPMS 流程提交校验未通过', payload.appNo)
+      const errDetail = asText(approvalData.message) || asText(approvalData.msg) || asText(approvalData.Msg) || asText(approvalData.error)
+      return fail(errDetail || '美的 IPMS 流程提交校验未通过', payload.appNo)
     }
     if (approval !== true && approvalData.success !== true && asText(approval).trim() !== '流程已提交') {
-      // Some approvals return the next node's name. Only close the WAL if this exact task is now finished.
-      const rows = await readMideaWorkflowRows(caseNumber, signal)
-      const finished = rows.some(row => asText(row.ID).trim() === wfOInsId && asText(row.EDATE).trim() !== '')
-      if (!finished) return fail('美的 IPMS 未返回可确认的审批回执。', payload.appNo)
+      // Some approvals return the next node's name. Only close the WAL if this exact task is no longer pending.
+      const remaining = await fetchMideaDomesticPendingTasks({ caseNumber, signal })
+      const stillPending = remaining.some(row => row.pendingTaskId === wfOInsId)
+      if (stillPending) return fail('美的 IPMS 未返回可确认的审批回执。', payload.appNo)
     }
     steps.push({ name: '纯接口提交流程审批', ok: true, detail: cmdId })
 

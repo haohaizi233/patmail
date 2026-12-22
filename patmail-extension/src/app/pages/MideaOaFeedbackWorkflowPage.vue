@@ -884,7 +884,7 @@ async function runBatchSubmit(): Promise<void> {
 
   const ok = await confirmDialog({
     title: '确认批量反馈美的 IPMS',
-    message: `即将直连 https://ipms.midea.com 并对 ${targets.length} 件案件执行发文日填写、文件上传与提交操作；受 WorkflowWal 幂等防重保护。确认继续？`,
+    message: `即将以 6 路并发直连 https://ipms.midea.com 并对 ${targets.length} 件案件执行发文日填写、文件上传与提交操作；受 WorkflowWal 幂等防重保护。确认继续？`,
     confirmLabel: '确认提交',
     cancelLabel: '取消',
     warn: true,
@@ -898,109 +898,141 @@ async function runBatchSubmit(): Promise<void> {
   currentCaseLabel.value = ''
   lastDoneSummary.value = ''
 
+  const MIDEA_SUBMIT_CONCURRENCY = 6
   let success = 0
   let failed = 0
-  try {
-    for (const item of targets) {
-      if (disposed || stopRequested) break
-      currentCaseLabel.value = item.caseNumber
-      const matched = matchedFor(item)
-      const files: MideaUploadAttachment[] = []
-      if (matched.length > 0) {
-        for (const m of matched) {
-          files.push({
-            name: m.file.name,
-            mimeType: m.file.file.type || 'application/pdf',
-            base64: await fileToBase64(m.file.file),
-            targetTypeLabel: m.targetTypeLabel,
-          })
-        }
-      } else if (item.easyAttachments && item.easyAttachments.length > 0) {
-        const fetched = await fetchMideaEasyAttachments(item.easyAttachments)
-        if (!fetched.ok) {
-          failed += 1
-          const progressKey = taskProgressKey(item)
-          if (progressKey) receipts.value = {
-            ...receipts.value,
-            [progressKey]: {
-              caseNumber: item.caseNumber,
-              status: 'failed',
-              appNo: item.appNo,
-              steps: [{ name: '从 EASY 自动拉取附件', ok: false, detail: fetched.error }],
-              finishedAt: new Date().toISOString(),
-              error: fetched.error,
-            },
-          }
-          submitDoneCount.value += 1
-          continue
-        }
-        files.push(...fetched.files)
-      }
-
-      if (files.length === 0 || !files.every(isMideaUploadAttachment)) {
-        failed += 1
-        const progressKey = taskProgressKey(item)
-        if (progressKey) receipts.value = {
-          ...receipts.value,
-          [progressKey]: {
-            caseNumber: item.caseNumber,
-            status: 'failed',
-            appNo: item.appNo,
-            steps: [{ name: '校验附件', ok: false, detail: '至少需要一个非空、格式有效的附件。' }],
-            finishedAt: new Date().toISOString(),
-            error: '至少需要一个有效附件。',
-          },
-        }
-        submitDoneCount.value += 1
-        continue
-      }
-
-      const expectedTask: MideaIpmsTaskIdentity | undefined = item.taskIdentity
-
-      const res = await submitMideaIpmsCase({
-        tabId: selectedIpmsTab.value,
-        item: {
-          caseNumber: item.caseNumber,
-          officialPostDate: item.officialPostDate,
-          appNo: item.appNo,
-          dateRange: dateRangeLabel.value,
-          files,
-          ...(expectedTask ? { expectedTask } : {}),
-        },
-      })
-      if (disposed) return
-
-      if (res.receipt) {
-        const caseKey = item.caseNumber.trim().toUpperCase()
-        const receiptTaskIdentity = res.receipt.taskIdentity
-        if (receiptTaskIdentity) {
-          item.taskIdentity = receiptTaskIdentity
-          pendingCases.value = pendingCases.value.map(pending => pending.caseNumber.trim().toUpperCase() === caseKey
-            ? { ...pending, taskIdentity: receiptTaskIdentity }
-            : pending)
-          ipmsTaskMap.value = {
-            ...ipmsTaskMap.value,
-            [caseKey]: { ...(ipmsTaskMap.value[caseKey] ?? { caseNumber: item.caseNumber }), ...receiptTaskIdentity },
-          }
-        }
-        const progressKey = taskProgressKey(item)
-        if (progressKey) receipts.value = { ...receipts.value, [progressKey]: res.receipt }
-      }
-      if (res.ok) {
-        success += 1
-        const progressKey = taskProgressKey(item)
-        if (progressKey) {
-          doneSet.value = new Set([...doneSet.value, progressKey])
-          saveProgress()
-        }
-      } else {
-        failed += 1
-      }
-      submitDoneCount.value += 1
-      if (submitDoneCount.value % 5 === 0) {
-        await persistDeskSnapshot()
-      }
+  let snapshotInFlight = false
+  const activeCases = new Set<string>()
+  const syncActiveCaseLabel = (): void => {
+    if (activeCases.size === 0) {
+      currentCaseLabel.value = ''
+      return
     }
+    const first = activeCases.values().next().value ?? ''
+    currentCaseLabel.value = activeCases.size === 1 ? first : `${first} 等 ${activeCases.size} 件`
+  }
+  const maybePersistSnapshot = (): void => {
+    if (submitDoneCount.value % 5 !== 0 || snapshotInFlight || disposed) return
+    snapshotInFlight = true
+    void persistDeskSnapshot().finally(() => {
+      snapshotInFlight = false
+    })
+  }
+  try {
+    const pool = new PermitPool(MIDEA_SUBMIT_CONCURRENCY)
+    await Promise.all(
+      targets.map(item =>
+        pool.run(async () => {
+          if (disposed || stopRequested) return
+          activeCases.add(item.caseNumber)
+          syncActiveCaseLabel()
+          try {
+            const matched = matchedFor(item)
+            const files: MideaUploadAttachment[] = []
+            if (matched.length > 0) {
+              for (const m of matched) {
+                files.push({
+                  name: m.file.name,
+                  mimeType: m.file.file.type || 'application/pdf',
+                  base64: await fileToBase64(m.file.file),
+                  targetTypeLabel: m.targetTypeLabel,
+                })
+              }
+            } else if (item.easyAttachments && item.easyAttachments.length > 0) {
+              const fetched = await fetchMideaEasyAttachments(item.easyAttachments)
+              if (disposed) return
+              if (!fetched.ok) {
+                failed += 1
+                const progressKey = taskProgressKey(item)
+                if (progressKey) receipts.value = {
+                  ...receipts.value,
+                  [progressKey]: {
+                    caseNumber: item.caseNumber,
+                    status: 'failed',
+                    appNo: item.appNo,
+                    steps: [{ name: '从 EASY 自动拉取附件', ok: false, detail: fetched.error }],
+                    finishedAt: new Date().toISOString(),
+                    error: fetched.error,
+                  },
+                }
+                submitDoneCount.value += 1
+                maybePersistSnapshot()
+                return
+              }
+              files.push(...fetched.files)
+            }
+
+            if (disposed || stopRequested) return
+
+            if (files.length === 0 || !files.every(isMideaUploadAttachment)) {
+              failed += 1
+              const progressKey = taskProgressKey(item)
+              if (progressKey) receipts.value = {
+                ...receipts.value,
+                [progressKey]: {
+                  caseNumber: item.caseNumber,
+                  status: 'failed',
+                  appNo: item.appNo,
+                  steps: [{ name: '校验附件', ok: false, detail: '至少需要一个非空、格式有效的附件。' }],
+                  finishedAt: new Date().toISOString(),
+                  error: '至少需要一个有效附件。',
+                },
+              }
+              submitDoneCount.value += 1
+              maybePersistSnapshot()
+              return
+            }
+
+            const expectedTask: MideaIpmsTaskIdentity | undefined = item.taskIdentity
+
+            const res = await submitMideaIpmsCase({
+              tabId: selectedIpmsTab.value,
+              item: {
+                caseNumber: item.caseNumber,
+                officialPostDate: item.officialPostDate,
+                appNo: item.appNo,
+                dateRange: dateRangeLabel.value,
+                files,
+                ...(expectedTask ? { expectedTask } : {}),
+              },
+            })
+            if (disposed) return
+
+            if (res.receipt) {
+              const caseKey = item.caseNumber.trim().toUpperCase()
+              const receiptTaskIdentity = res.receipt.taskIdentity
+              if (receiptTaskIdentity) {
+                item.taskIdentity = receiptTaskIdentity
+                pendingCases.value = pendingCases.value.map(pending => pending.caseNumber.trim().toUpperCase() === caseKey
+                  ? { ...pending, taskIdentity: receiptTaskIdentity }
+                  : pending)
+                ipmsTaskMap.value = {
+                  ...ipmsTaskMap.value,
+                  [caseKey]: { ...(ipmsTaskMap.value[caseKey] ?? { caseNumber: item.caseNumber }), ...receiptTaskIdentity },
+                }
+              }
+              const progressKey = taskProgressKey(item)
+              if (progressKey) receipts.value = { ...receipts.value, [progressKey]: res.receipt }
+            }
+            if (res.ok) {
+              success += 1
+              const progressKey = taskProgressKey(item)
+              if (progressKey) {
+                doneSet.value = new Set([...doneSet.value, progressKey])
+                saveProgress()
+              }
+            } else {
+              failed += 1
+            }
+            submitDoneCount.value += 1
+            maybePersistSnapshot()
+          } finally {
+            activeCases.delete(item.caseNumber)
+            syncActiveCaseLabel()
+          }
+        })
+      )
+    )
     const summaryMsg = stopRequested
       ? `已停止美的反馈：成功 ${success} 件，失败 ${failed} 件。`
       : `美的 OA 反馈完成：成功 ${success} 件，失败 ${failed} 件。`

@@ -26,10 +26,13 @@ import {
   type MideaUploadAttachment,
   type MideaVerifyCodeReply,
 } from '../shared/midea-oa-channel'
-import { executeMideaSubmitCaseApi, resolveMideaSubmitTask } from '../api/midea-ipms-executor'
+import {
+  executeMideaSubmitCaseApi,
+  fetchMideaDomesticPendingTasks,
+  resolveMideaSubmitTask,
+} from '../api/midea-ipms-executor'
 import { resolveMideaFileTypeLabel } from '../workflow/midea-oa-feedback'
 import { WorkflowWal } from '../workflow/wal'
-import { PermitPool } from '../utils/permit-pool'
 
 const APP_PATH = '/app.html'
 const EXMAIL_ORIGIN = 'https://exmail.qq.com'
@@ -59,6 +62,7 @@ export interface MideaAutomationHost {
   checkSession?: () => Promise<MideaSessionInfo>
   submitCaseApi?: typeof executeMideaSubmitCaseApi
   resolveSubmitTask?: typeof resolveMideaSubmitTask
+  fetchPendingTasks?: typeof fetchMideaDomesticPendingTasks
   getEasyOrigin?: () => string | null
   fetchEasyFile?: (url: string, init?: RequestInit) => Promise<Response>
   queryTabs(): Promise<Array<{ id?: number; title?: string; url?: string }>>
@@ -73,6 +77,30 @@ export interface MideaAutomationHost {
   }): Promise<Array<{ result?: unknown }>>
 }
 
+function extractMideaSessionUser(user: Record<string, unknown>): { userName?: string; userCode?: string } {
+  const entries = Object.entries(user)
+  const pick = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const exact = user[key]
+      if (typeof exact === 'string' && exact.trim()) return exact.trim()
+      const lower = key.toLowerCase()
+      const match = entries.find(([k, v]) => k.toLowerCase() === lower && typeof v === 'string' && v.trim())
+      if (match && typeof match[1] === 'string') return match[1].trim()
+    }
+    return undefined
+  }
+  return {
+    userName: pick('RealName', 'NAME', 'UserName', 'USERNAME', 'FULLNAME', 'UserNo', 'USERCODE', 'UserId'),
+    userCode: pick('USERCODE', 'UserNo', 'UserName', 'UserId', 'ID'),
+  }
+}
+
+export function parseMideaInitUserData(data: unknown): MideaSessionInfo {
+  if (!isRecord(data) || !isRecord(data.CurrentUser)) return { loggedIn: false }
+  const { userName, userCode } = extractMideaSessionUser(data.CurrentUser)
+  return { loggedIn: true, userName, userCode }
+}
+
 async function defaultCheckSession(): Promise<MideaSessionInfo> {
   try {
     const res = await fetch(`${MIDEA_IPMS_ORIGIN}/common/InitUserData`, {
@@ -84,13 +112,8 @@ async function defaultCheckSession(): Promise<MideaSessionInfo> {
     })
     if (!res.ok) return { loggedIn: false, message: `HTTP ${res.status}` }
     if (res.redirected) return { loggedIn: false, message: '请求被重定向至登录页' }
-    const data = (await res.json()) as Record<string, unknown> | null
-    if (!isRecord(data) || !isRecord(data.CurrentUser)) return { loggedIn: false }
-    const user = data.CurrentUser
-    const pick = (key: string) => (typeof user[key] === 'string' && user[key].trim() ? user[key].trim() : undefined)
-    const userName = pick('NAME') ?? pick('USERNAME') ?? pick('FULLNAME') ?? pick('USERCODE')
-    const userCode = pick('USERCODE')
-    return { loggedIn: true, userName, userCode }
+    const data = (await res.json()) as unknown
+    return parseMideaInitUserData(data)
   } catch (err: unknown) {
     return {
       loggedIn: false,
@@ -116,11 +139,21 @@ export async function runMideaTabSessionCheckPageWorld(): Promise<MideaSessionIn
       return { loggedIn: false }
     }
     const user = data.CurrentUser as Record<string, unknown>
-    const pick = (key: string) => (typeof user[key] === 'string' && user[key].trim() ? user[key].trim() : undefined)
+    const entries = Object.entries(user)
+    const pick = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const exact = user[key]
+        if (typeof exact === 'string' && exact.trim()) return exact.trim()
+        const lower = key.toLowerCase()
+        const match = entries.find(([k, v]) => k.toLowerCase() === lower && typeof v === 'string' && v.trim())
+        if (match && typeof match[1] === 'string') return match[1].trim()
+      }
+      return undefined
+    }
     return {
       loggedIn: true,
-      userName: pick('NAME') ?? pick('USERNAME') ?? pick('FULLNAME') ?? pick('USERCODE'),
-      userCode: pick('USERCODE'),
+      userName: pick('RealName', 'NAME', 'UserName', 'USERNAME', 'FULLNAME', 'UserNo', 'USERCODE', 'UserId'),
+      userCode: pick('USERCODE', 'UserNo', 'UserName', 'UserId', 'ID'),
     }
   } catch {
     return { loggedIn: false }
@@ -810,6 +843,156 @@ export async function runMideaIpmsFinishLoginPageWorld(code: string): Promise<{ 
   }
 }
 
+/**
+ * Injected into an open `https://ipms.midea.com` tab MAIN world as a same-origin
+ * fallback for `fetchMideaDomesticPendingTasks` when background SW cookies are blocked.
+ * Self-contained, zero closures.
+ */
+export async function runMideaTabFetchPendingTasksPageWorld(): Promise<MideaIpmsExportReply> {
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+  const normDate = (raw: unknown): string => {
+    const txt = asText(raw)
+    if (!txt) return ''
+    const m = /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(txt)
+    return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : ''
+  }
+  const normId = (raw: unknown): string => {
+    const text = asText(raw)
+    if (!text) return ''
+    const m = /[A-Z0-9]+(?:-[A-Z0-9]+)*/i.exec(text)
+    return m ? m[0] : text
+  }
+  const isSubmitNode = (value: unknown): boolean =>
+    /^代理机构递交(?:\s*\(Filed by agency\))?$/i.test(asText(value))
+
+  try {
+    const pageSize = 100
+    const allRows: Record<string, unknown>[] = []
+    const seenIds = new Set<string>()
+    let expectedCount: number | undefined
+    for (let pageIndex = 1; pageIndex <= 20; pageIndex += 1) {
+      const parms = [
+        JSON.stringify({
+          Mode: 3,
+          TableName: 'WFOINS',
+          PageIndex: pageIndex,
+          PageSize: String(pageSize),
+          UseProjectField: true,
+          FuncCode: '0603',
+          QueryType: '1',
+          FixField: '',
+          GroupField: null,
+          RefFields: null,
+          Sort: '',
+          SqlMode: 1,
+          TableFilter: {
+            And: true,
+            Not: false,
+            OperateMode: '3',
+            ChildFilters: [
+              {
+                And: true,
+                Not: false,
+                FilterName: 'FINSID.CTASKMEMO',
+                FilterValue: '递交',
+                OperateMode: 0,
+                ChildFilters: null,
+              },
+            ],
+          },
+          ProjectParam: 'Approve03',
+          parms: '["",""]',
+          serverId: '000005J9WPJAP0000A63',
+          queryType: '2',
+        }),
+        JSON.stringify({
+          ModuleId: null,
+          WorkClass: '03',
+          WorkId: null,
+          FlowId: null,
+          ApproveState: null,
+          SUFixFieldParam: 'Approve03_00001BJNU3PRK000AA01',
+        }),
+      ]
+      const resp = await fetch('/Common/invoke', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({
+          funcCode: '0603:000005J9WPJAP0000A63',
+          parms: JSON.stringify(parms),
+        }).toString(),
+      })
+      if (!resp.ok) return { ok: false, error: `美的 IPMS 接口 /Common/invoke 失败 (HTTP ${resp.status})` }
+      const block = asRec(await resp.json())
+      const pageRows = asArr(block.Data)
+      const countValue = Number(block.Total ?? block.Count ?? Number.NaN)
+      if (Number.isInteger(countValue) && countValue >= 0) {
+        if (expectedCount !== undefined && expectedCount !== countValue) {
+          return { ok: false, error: '美的 IPMS 待办分页总数变化，请重试。' }
+        }
+        expectedCount = countValue
+      }
+      for (const row of pageRows) {
+        const id = asText(row.ID)
+        if (!id || seenIds.has(id)) continue
+        seenIds.add(id)
+        allRows.push(row)
+      }
+      if (expectedCount !== undefined) {
+        if (allRows.length >= expectedCount || pageRows.length < pageSize) break
+      } else if (pageRows.length < pageSize) {
+        break
+      }
+    }
+
+    const tasks: MideaIpmsTaskContext[] = []
+    const managementIds: string[] = []
+    const seenCase = new Set<string>()
+    for (const row of allRows) {
+      const id = asText(row.ID)
+      if (!id || !isSubmitNode(row['FINSID.CTASKMEMO'] ?? row['TINSID.TASKNAME'])) continue
+      const caseNumber = normId(row['DATAID.PATENTID.MANAGERNO'] ?? row['FINSID.NAME'])
+      if (!caseNumber || caseNumber.toUpperCase().includes('-WO') || seenCase.has(caseNumber)) continue
+      seenCase.add(caseNumber)
+      managementIds.push(caseNumber)
+      const appNo = asText(row['DATAID.PATENTID.APPNO'])
+      const workClass = asText(row['DATAID.WORKCLASSNAME'])
+      const processStartDate = normDate(row['FINSID.CDATE'])
+      const submitNodeStartDate = normDate(row.SDATE)
+      const deadline = normDate(row.DEADLINE)
+      const workflowInstanceId = asText(row.FINSID)
+      tasks.push({
+        caseNumber,
+        ...(appNo ? { appNo } : {}),
+        ...(workClass ? { workClass } : {}),
+        ...(processStartDate ? { processStartDate } : {}),
+        ...(submitNodeStartDate ? { submitNodeStartDate } : {}),
+        ...(deadline ? { deadline } : {}),
+        pendingTaskId: id,
+        ...(workflowInstanceId ? { workflowInstanceId } : {}),
+      })
+    }
+    return {
+      ok: true,
+      managementIds,
+      tasks,
+      exportTriggered: false,
+      message: `已通过纯接口直取国内答复待递交列表（共 ${managementIds.length} 条）。`,
+    }
+  } catch (error: unknown) {
+    return { ok: false, error: error instanceof Error ? error.message : '读取美的 IPMS 待办列表失败。' }
+  }
+}
+
 export function createMideaAutomationHandler(host: MideaAutomationHost) {
   const wal = new MideaOaFeedbackWal(host.journal)
   const checkSession = host.checkSession ?? defaultCheckSession
@@ -1091,10 +1274,11 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04
 
       try {
-        const attachments: MideaUploadAttachment[] = []
-        for (const ref of refs) {
+        const fetchOneRef = async (
+          ref: MideaEasyFileRef
+        ): Promise<{ ok: true; files: MideaUploadAttachment[] } | { ok: false; error: string }> => {
           const params = buildDownloadParams([ref.fileNo.trim()], [ref.fileName.trim()])
-          if (!params) continue
+          if (!params) return { ok: true, files: [] }
           const prepRes = await fetcher(`${easyOrigin}/AjaxServers/BaseInfo.ashx`, {
             method: 'POST',
             credentials: 'include',
@@ -1102,12 +1286,12 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
             body: params.toString(),
           })
           if (!prepRes.ok) {
-            return { ok: false, error: `EASY 打包接口返回 HTTP ${prepRes.status}（${ref.fileName}）。` } satisfies MideaFetchEasyFileReply
+            return { ok: false, error: `EASY 打包接口返回 HTTP ${prepRes.status}（${ref.fileName}）。` }
           }
           const prepJson = (await prepRes.json()) as unknown
           const handle = readDownloadHandle(prepJson)
           if (!handle.ok) {
-            return { ok: false, error: handle.error.message } satisfies MideaFetchEasyFileReply
+            return { ok: false, error: handle.error.message }
           }
           const query = new URLSearchParams({ guid: handle.data.fileGuid })
           if (handle.data.fileSize !== null) query.set('file_size', String(handle.data.fileSize))
@@ -1116,15 +1300,15 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
             credentials: 'include',
           })
           if (!fileRes.ok) {
-            return { ok: false, error: `下载 EASY 附件失败（HTTP ${fileRes.status}：${ref.fileName}）。` } satisfies MideaFetchEasyFileReply
+            return { ok: false, error: `下载 EASY 附件失败（HTTP ${fileRes.status}：${ref.fileName}）。` }
           }
           const buf = new Uint8Array(await fileRes.arrayBuffer())
           if (buf.length === 0) {
-            return { ok: false, error: `EASY 返回了空文件（${ref.fileName}）。` } satisfies MideaFetchEasyFileReply
+            return { ok: false, error: `EASY 返回了空文件（${ref.fileName}）。` }
           }
           const contentType = fileRes.headers.get('content-type') ?? ''
           if (/text\/html/i.test(contentType)) {
-            return { ok: false, error: 'EASY 登录态已失效，请重新连接 EASY 账号后再拉取附件。' } satisfies MideaFetchEasyFileReply
+            return { ok: false, error: 'EASY 登录态已失效，请重新连接 EASY 账号后再拉取附件。' }
           }
 
           const contentDisposition = fileRes.headers.get('content-disposition') ?? ''
@@ -1137,45 +1321,58 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
                 e => /^\[Content_Types\]\.xml$/i.test(e.filename) || /^word\//i.test(e.filename)
               )
               if (isOpenXmlDoc) {
-                attachments.push({
-                  name: ref.fileName,
-                  mimeType: guessMime(ref.fileName),
-                  base64: bytesToBase64(buf),
-                  targetTypeLabel: ref.targetTypeLabel,
-                })
-              } else {
-                const validEntries = entries.filter(e => !e.directory && /\.(pdf|doc|docx)$/i.test(e.filename))
-                if (validEntries.length === 0) {
-                  return {
-                    ok: false,
-                    error: `EASY 压缩包中未找到可上传的 PDF/DOC/DOCX 文件（${ref.fileName}）。`,
-                  } satisfies MideaFetchEasyFileReply
-                }
-                for (const entry of validEntries) {
-                  if (entry.directory) continue
-                  const entryBytes = await entry.getData(new Uint8ArrayWriter())
-                  const baseName = entry.filename.split(/[/\\]/).pop() || ref.fileName
-                  attachments.push({
-                    name: baseName,
-                    mimeType: guessMime(baseName),
-                    base64: bytesToBase64(entryBytes),
-                    targetTypeLabel:
-                      validEntries.length === 1 ? ref.targetTypeLabel : resolveMideaFileTypeLabel(baseName),
-                  })
+                return {
+                  ok: true,
+                  files: [{
+                    name: ref.fileName,
+                    mimeType: guessMime(ref.fileName),
+                    base64: bytesToBase64(buf),
+                    targetTypeLabel: ref.targetTypeLabel,
+                  }],
                 }
               }
+              const validEntries = entries.filter(e => !e.directory && /\.(pdf|doc|docx)$/i.test(e.filename))
+              if (validEntries.length === 0) {
+                return {
+                  ok: false,
+                  error: `EASY 压缩包中未找到可上传的 PDF/DOC/DOCX 文件（${ref.fileName}）。`,
+                }
+              }
+              const extracted: MideaUploadAttachment[] = []
+              for (const entry of validEntries) {
+                if (entry.directory) continue
+                const entryBytes = await entry.getData(new Uint8ArrayWriter())
+                const baseName = entry.filename.split(/[/\\]/).pop() || ref.fileName
+                extracted.push({
+                  name: baseName,
+                  mimeType: guessMime(baseName),
+                  base64: bytesToBase64(entryBytes),
+                  targetTypeLabel:
+                    validEntries.length === 1 ? ref.targetTypeLabel : resolveMideaFileTypeLabel(baseName),
+                })
+              }
+              return { ok: true, files: extracted }
             } finally {
               await reader.close()
             }
-          } else {
-            attachments.push({
+          }
+          return {
+            ok: true,
+            files: [{
               name: ref.fileName,
               mimeType: guessMime(ref.fileName),
               base64: bytesToBase64(buf),
               targetTypeLabel: ref.targetTypeLabel,
-            })
+            }],
           }
         }
+
+        const results = await Promise.all(refs.map(fetchOneRef))
+        const firstFail = results.find(r => !r.ok)
+        if (firstFail && !firstFail.ok) {
+          return { ok: false, error: firstFail.error } satisfies MideaFetchEasyFileReply
+        }
+        const attachments = results.flatMap(r => (r.ok ? r.files : []))
         return { ok: true, files: attachments } satisfies MideaFetchEasyFileReply
       } catch (error: unknown) {
         return {
@@ -1265,7 +1462,7 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
         if (item.expectedTask && (
           item.expectedTask.pendingTaskId !== taskIdentity.pendingTaskId ||
           item.expectedTask.workflowInstanceId !== taskIdentity.workflowInstanceId ||
-          item.expectedTask.taskId !== taskIdentity.taskId
+          (item.expectedTask.taskId && item.expectedTask.taskId !== taskIdentity.taskId)
         )) throw new Error('美的 IPMS 当前待办已进入新轮次，请刷新任务列表后重新选择。')
         const scope = JSON.stringify(['midea-oa-feedback-v2', MIDEA_IPMS_ORIGIN, operator, task.id])
         const submitCase = host.submitCaseApi ?? executeMideaSubmitCaseApi
@@ -1346,27 +1543,75 @@ export function createMideaAutomationHandler(host: MideaAutomationHost) {
 
     if (message.action === 'navigateAndExportIpms') {
       const triggerExcelExport = message.triggerExcelExport === true
+      const fetchPending = host.fetchPendingTasks ?? fetchMideaDomesticPendingTasks
+      const buildFastReply = (rawTasks: MideaIpmsTaskContext[]): Extract<MideaIpmsExportReply, { ok: true }> => {
+        const seen = new Set<string>()
+        const managementIds: string[] = []
+        const tasks: MideaIpmsTaskContext[] = []
+        for (const task of rawTasks) {
+          const id = task.caseNumber.trim()
+          if (!id || id.toUpperCase().includes('-WO') || seen.has(id)) continue
+          seen.add(id)
+          managementIds.push(id)
+          tasks.push(task)
+        }
+        return {
+          ok: true,
+          managementIds,
+          tasks,
+          exportTriggered: false,
+          message: `已通过纯接口直取国内答复待递交列表（共 ${managementIds.length} 条）。`,
+        }
+      }
+
+      if (!triggerExcelExport) {
+        try {
+          const rawTasks = await fetchPending()
+          return buildFastReply(rawTasks)
+        } catch {
+          try {
+            const tabRes = await host.executeScript({
+              target: { tabId, frameIds: [0] },
+              world: 'MAIN',
+              func: runMideaTabFetchPendingTasksPageWorld,
+              args: [],
+            })
+            const fallback = tabRes[0]?.result
+            if (isRecord(fallback) && typeof fallback.ok === 'boolean') return fallback
+          } catch {
+            /* fall through to error */
+          }
+          return { ok: false, error: '纯接口直取美的 IPMS 待办列表失败，请确认已登录并刷新 IPMS 页面。' } satisfies MideaIpmsExportReply
+        }
+      }
+
       try {
         const results = await host.executeScript({
           target: { tabId, frameIds: [0] },
           world: 'MAIN',
           func: runMideaIpmsExportPageWorld,
-          args: [triggerExcelExport],
+          args: [true],
         })
         const reply = results[0]?.result
         if (isRecord(reply) && reply.ok === true && Array.isArray(reply.tasks)) {
           const exportReply = reply as unknown as Extract<MideaIpmsExportReply, { ok: true }>
-          const pool = new PermitPool(6)
-          const tasks = await Promise.all((exportReply.tasks ?? []).map(rawTask => pool.run(async () => {
-              if (!isRecord(rawTask) || typeof rawTask.caseNumber !== 'string') return rawTask
-              try {
-                const task = await (host.resolveSubmitTask ?? resolveMideaSubmitTask)(rawTask.caseNumber)
-                if (!task) return rawTask
-                return { ...rawTask, pendingTaskId: task.id, workflowInstanceId: task.workflowInstanceId, taskId: task.taskId }
-              } catch {
-                return rawTask
-              }
-            })))
+          let pendingByCase = new Map<string, MideaIpmsTaskContext>()
+          try {
+            const liveTasks = await fetchPending()
+            pendingByCase = new Map(liveTasks.map(t => [t.caseNumber.trim().toUpperCase(), t]))
+          } catch {
+            /* keep DOM-extracted rows without enrichment if Approve03 fetch fails */
+          }
+          const tasks = (exportReply.tasks ?? []).map(rawTask => {
+            if (!isRecord(rawTask) || typeof rawTask.caseNumber !== 'string') return rawTask
+            const hit = pendingByCase.get(rawTask.caseNumber.trim().toUpperCase())
+            if (!hit) return rawTask
+            return {
+              ...rawTask,
+              ...(hit.pendingTaskId ? { pendingTaskId: hit.pendingTaskId } : {}),
+              ...(hit.workflowInstanceId ? { workflowInstanceId: hit.workflowInstanceId } : {}),
+            }
+          })
           return { ...exportReply, tasks } satisfies MideaIpmsExportReply
         }
         if (isRecord(reply) && typeof reply.ok === 'boolean') return reply

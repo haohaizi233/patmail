@@ -1,6 +1,10 @@
 import { BlobWriter, Uint8ArrayReader, ZipWriter } from '@zip.js/zip.js'
 import { describe, expect, it, vi } from 'vitest'
-import { createMideaAutomationHandler, type MideaAutomationHost } from '../../../src/background/midea-oa-page-world'
+import {
+  createMideaAutomationHandler,
+  runMideaTabSessionCheckPageWorld,
+  type MideaAutomationHost,
+} from '../../../src/background/midea-oa-page-world'
 import type { RecoveryTransport } from '../../../src/recovery/client'
 import {
   MIDEA_AUTOMATION_CHANNEL,
@@ -144,25 +148,47 @@ describe('midea-oa-page-world handler', () => {
     expect((await journal({ op: 'heads', slot: 'workflow-write' })).payload).toEqual([])
   })
 
-  it('attaches stable IPMS task identity to extracted round context', async () => {
-    const resolveSubmitTask = vi.fn(async () => ({
-      id: 'ROW-2', name: '代理机构递交', workflowInstanceId: 'WF-2', taskId: 'NODE-2',
-    }))
+  it('fetches pending tasks via fast pure-API Approve03 path without DOM navigation', async () => {
+    const fetchPendingTasks = vi.fn(async () => [
+      { caseNumber: 'CASE-1', appNo: 'APP-1', workClass: '驳回', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2' },
+    ])
+    const executeScript = vi.fn()
+    const host = makeHost({ fetchPendingTasks, executeScript })
+
+    const result = await createMideaAutomationHandler(host)(
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'navigateAndExportIpms', tabId: 12 },
+      appSender
+    ) as { ok: boolean; managementIds?: string[]; tasks?: Array<Record<string, unknown>> }
+
+    expect(result.ok).toBe(true)
+    expect(fetchPendingTasks).toHaveBeenCalledTimes(1)
+    expect(executeScript).not.toHaveBeenCalled()
+    expect(result.managementIds).toEqual(['CASE-1'])
+    expect(result.tasks?.[0]).toMatchObject({
+      caseNumber: 'CASE-1', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2',
+    })
+  })
+
+  it('enriches DOM-exported rows from a single Approve03 fetch when triggerExcelExport is true', async () => {
+    const fetchPendingTasks = vi.fn(async () => [
+      { caseNumber: 'CASE-1', appNo: 'APP-1', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2' },
+    ])
     const host = makeHost({
-      resolveSubmitTask,
+      fetchPendingTasks,
       executeScript: vi.fn(async () => [{ result: {
-        ok: true, managementIds: ['CASE-1'], exportTriggered: false, message: 'ok',
+        ok: true, managementIds: ['CASE-1'], exportTriggered: true, message: 'ok',
         tasks: [{ caseNumber: 'CASE-1', appNo: 'APP-1' }],
       } }]),
     })
 
     const result = await createMideaAutomationHandler(host)(
-      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'navigateAndExportIpms', tabId: 12 },
+      { channel: MIDEA_AUTOMATION_CHANNEL, action: 'navigateAndExportIpms', tabId: 12, triggerExcelExport: true },
       appSender
     ) as { ok: boolean; tasks?: Array<Record<string, unknown>> }
 
+    expect(fetchPendingTasks).toHaveBeenCalledTimes(1)
     expect(result.tasks?.[0]).toMatchObject({
-      caseNumber: 'CASE-1', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2', taskId: 'NODE-2',
+      caseNumber: 'CASE-1', pendingTaskId: 'ROW-2', workflowInstanceId: 'WF-2',
     })
   })
 
@@ -298,6 +324,148 @@ describe('midea-oa-page-world handler', () => {
         targetTypeLabel: '意见陈述书（OA Response/Argument）',
       })
       expect(res.files[0].base64.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('parses PascalCase InitUserData.CurrentUser in default background checkSession and allows submitIpmsCase WAL scoping', async () => {
+    const pascalUserPayload = {
+      FuncList: [],
+      CurrentUser: {
+        UserId: '0000AGH4',
+        UserName: 'shijihengcheng',
+        UserNo: 'AGH4',
+        RealName: '深圳世纪恒程CENT',
+      },
+    }
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('/common/InitUserData')) {
+        return new Response(JSON.stringify(pascalUserPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      const journal = memoryJournal()
+      const submitCaseApi = vi.fn<NonNullable<MideaAutomationHost['submitCaseApi']>>(async (_item, _signal, execution) => {
+        await execution?.beforeWrite()
+        return {
+          ok: true,
+          receipt: {
+            caseNumber: 'P202510630',
+            status: 'submitted',
+            steps: [],
+            finishedAt: new Date().toISOString(),
+          },
+        }
+      })
+      const host = makeHost({
+        journal,
+        checkSession: undefined,
+        resolveSubmitTask: async () => ({
+          id: '00002BS6ZZOCY0AN4A3U',
+          name: '代理机构递交(Filed by agency)',
+          workflowInstanceId: '00002BA5W2DCDAGH4AA0',
+          taskId: '00002BA5W2DEXAGH4AA3',
+        }),
+        submitCaseApi,
+      })
+      const handler = createMideaAutomationHandler(host)
+      const sessionRes = (await handler(
+        { channel: MIDEA_AUTOMATION_CHANNEL, action: 'checkIpmsSession' },
+        appSender
+      )) as MideaSessionReply
+      expect(sessionRes.ok).toBe(true)
+      if (sessionRes.ok) {
+        expect(sessionRes.loggedIn).toBe(true)
+        expect(sessionRes.userName).toBe('深圳世纪恒程CENT')
+        expect(sessionRes.userCode).toBe('AGH4')
+      }
+
+      const submitRes = (await handler(submitMessage(), appSender)) as MideaSubmitCaseReply
+      expect(submitRes.ok).toBe(true)
+      const heads = await journal({ op: 'heads', slot: 'workflow-write' })
+      expect(JSON.stringify(heads.payload)).toContain('AGH4')
+
+      const tabSession = await runMideaTabSessionCheckPageWorld()
+      expect(tabSession).toEqual({
+        loggedIn: true,
+        userName: '深圳世纪恒程CENT',
+        userCode: 'AGH4',
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('fetches multiple EASY attachments concurrently and preserves ref order', async () => {
+    let inFlightPrep = 0
+    let maxInFlightPrep = 0
+    const releasePrep: Array<() => void> = []
+    const fetchEasyFile = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('BaseInfo.ashx')) {
+        inFlightPrep += 1
+        maxInFlightPrep = Math.max(maxInFlightPrep, inFlightPrep)
+        const body = typeof init?.body === 'string' ? init.body : ''
+        const guid = body.includes('FN-1') ? 'GUID-1' : 'GUID-2'
+        if (inFlightPrep < 2) {
+          await new Promise<void>(resolve => {
+            releasePrep.push(resolve)
+          })
+        } else {
+          for (const done of releasePrep.splice(0)) done()
+        }
+        inFlightPrep -= 1
+        return new Response(
+          JSON.stringify({ ClientInfo: { IsLogin: true, Status: true, Result: true }, file_guid: guid, file_size: 4 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      const bytes = url.includes('GUID-1')
+        ? new TextEncoder().encode('one1')
+        : new TextEncoder().encode('two2')
+      return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/pdf' } })
+    })
+
+    const handler = createMideaAutomationHandler(
+      makeHost({
+        getEasyOrigin: () => 'http://183.36.43.66:88',
+        fetchEasyFile,
+      })
+    )
+
+    const res = (await handler(
+      {
+        channel: MIDEA_AUTOMATION_CHANNEL,
+        action: 'fetchEasyAttachments',
+        files: [
+          {
+            fileId: '1',
+            fileNo: 'FN-1',
+            fileName: 'receipt.pdf',
+            fileDescription: '电子申请回执',
+            targetTypeLabel: '官方回执（Official Receipt）',
+          },
+          {
+            fileId: '2',
+            fileNo: 'FN-2',
+            fileName: 'argument.pdf',
+            fileDescription: '意见陈述书',
+            targetTypeLabel: '意见陈述书（OA Response/Argument）',
+          },
+        ],
+      },
+      appSender
+    )) as MideaFetchEasyFileReply
+
+    expect(maxInFlightPrep).toBe(2)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.files.map(f => f.name)).toEqual(['receipt.pdf', 'argument.pdf'])
+      expect(res.files.map(f => atob(f.base64))).toEqual(['one1', 'two2'])
     }
   })
 })
