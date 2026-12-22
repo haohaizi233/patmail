@@ -44,10 +44,12 @@ const props = withDefaults(defineProps<{
   flowChecking?: boolean
   /** 「已发文，事项未管制完成日」的行是否允许勾选提交。默认允许，提交前会弹警示框。 */
   allowMailedUnfinished?: boolean
+  /** 创建邮件阶段找不到导表联系人时，是否从客户联系人兜底补全邮箱并补录到案件。 */
+  fallbackCustomerContacts?: boolean
   /** 发文映射或这一页选中的默认发件人。草稿没有发件邮箱时写入。 */
   // eslint-disable-next-line vue/require-default-prop -- 存量豁免：optional prop 由父组件保证传入
   senderId?: string
-}>(), { flowChecking: false, allowMailedUnfinished: true })
+}>(), { flowChecking: false, allowMailedUnfinished: true, fallbackCustomerContacts: false })
 
 const { open: writesOpen, ready: writesReady } = useWriteSwitch()
 const { concurrency } = useMailConcurrency()
@@ -604,6 +606,7 @@ async function onSubmitAsk(address?: string): Promise<void> {
     mode: props.recipientMode ?? (task?.recipientMode === 'lead' || task?.recipientMode === 'ipr' ? task.recipientMode : 'ipr'),
     specials: new Set(props.inventorCustomers ?? []),
     address: address === 'auto' || address === 'trust' ? 'auto' : address === 'all' ? 'all' : address === 'checked' ? 'checked' : 'named',
+    fallbackCustomerContacts: props.fallbackCustomerContacts,
     ...(props.senderId && isQueryGuid(props.senderId) ? { senderId: props.senderId } : {})
   })
   if (!planned.ok) {

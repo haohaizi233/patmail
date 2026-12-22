@@ -88,6 +88,7 @@ const AUTO_ARBITRATE_KEY = 'patmail.autoArbitrate.v1'
 const ALLOW_MAILED_UNFINISHED_KEY = 'patmail.allowMailedUnfinished.v1'
 const ARBITRATE_IPR_ONLY_KEY = 'patmail.arbitrateIprOnly.v1'
 const CARRY_ACROSS_BREAKS_KEY = 'patmail.carryAcrossBreaks.v1'
+const FALLBACK_CUSTOMER_CONTACTS_KEY = 'patmail.fallbackCustomerContacts.v1'
 const askingGap = ref(false)
 const autoArbitrate = ref(true)
 /** 「已发文，事项未管制完成日」的行默认允许提交，提交前会弹警示框列出这些行。 */
@@ -96,6 +97,8 @@ const allowMailedUnfinished = ref(true)
 const arbitrateIprOnly = ref(false)
 /** 空着的联系人是否跨行顺延。默认只在同一客户连成整块时补；勾上后中间隔了别的客户也照补。 */
 const carryAcrossBreaks = ref(false)
+/** 创建邮件阶段找不到导表联系人时，是否从客户联系人兜底补全邮箱并补录到案件。 */
+const fallbackCustomerContacts = ref(true)
 const arbitrationReady = computed(() => arbitrationAllowed(icPhase.value))
 const arbitrationHint = computed(() => arbitrationReady.value
   ? '用核对时暂存的客户要求和著录项目仲裁。已经提交、审核通过的行不交；未管制完成日的行跟着「已发文未管制的行允许发文」开关。若还有没查成的，先把这些行重新查一遍，查完再交给仲裁。已经查成的行不再查。'
@@ -1442,6 +1445,12 @@ function setCarryAcrossBreaks(event: Event): void {
   void chrome.storage.local.set({ [CARRY_ACROSS_BREAKS_KEY]: carryAcrossBreaks.value })
 }
 
+function setFallbackCustomerContacts(event: Event): void {
+  fallbackCustomerContacts.value = (event.target as HTMLInputElement).checked
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return
+  void chrome.storage.local.set({ [FALLBACK_CUSTOMER_CONTACTS_KEY]: fallbackCustomerContacts.value })
+}
+
 function hideDesk(): void {
   void flushRecovery('workflow-desk', deskScope(), readDesk)
 }
@@ -1458,7 +1467,7 @@ onMounted(() => {
     : recallRecovery('workflow-desk', scope).then(payload => payload ?? recallRecovery('workflow-desk', legacyScope))
   void saved.then(payload => { if (!rows.value.length) applyDesk(payload) }).catch(() => { /* 没有账本就从空表开始 */ })
   if (typeof chrome === 'undefined' || !chrome.storage?.local) return
-  void chrome.storage.local.get([AUTO_ARBITRATE_KEY, ALLOW_MAILED_UNFINISHED_KEY, ARBITRATE_IPR_ONLY_KEY, CARRY_ACROSS_BREAKS_KEY]).then(stored => {
+  void chrome.storage.local.get([AUTO_ARBITRATE_KEY, ALLOW_MAILED_UNFINISHED_KEY, ARBITRATE_IPR_ONLY_KEY, CARRY_ACROSS_BREAKS_KEY, FALLBACK_CUSTOMER_CONTACTS_KEY]).then(stored => {
     if (stored[AUTO_ARBITRATE_KEY] === false) autoArbitrate.value = false
     if (stored[ALLOW_MAILED_UNFINISHED_KEY] === false) {
       allowMailedUnfinished.value = false
@@ -1469,6 +1478,7 @@ onMounted(() => {
       carryAcrossBreaks.value = true
       applyCarryMode()
     }
+    if (stored[FALLBACK_CUSTOMER_CONTACTS_KEY] === false) fallbackCustomerContacts.value = false
   }).catch(() => { /* 读不到就保持默认 */ })
 })
 onUnmounted(() => {
@@ -1609,6 +1619,10 @@ function definitionHint(item: WorkflowDefinition | null): string {
           <input type="checkbox" :checked="carryAcrossBreaks" :disabled="optionLocked" @change="setCarryAcrossBreaks" />
           同客户隔行也顺延补上
         </label>
+        <label class="arbitrate-auto" v-hint="'创建邮件时，如果发文页联系人里找不到导表中的联系人邮箱：勾上（默认）会拉取该客户全部联系人补全邮箱，并自动把缺失联系人补录到对应案件；去掉勾选则只查发文页联系人，找不到直接报错停止提交。'">
+          <input type="checkbox" :checked="fallbackCustomerContacts" @change="setFallbackCustomerContacts" />
+          缺失联系人时从客户联系人兜底并补录案件
+        </label>
       </div>
       <p v-for="note in styleNotes" :key="note" class="hint">{{ note }}</p>
       <p v-if="mailTypes.length === 0" class="hint">发文类型还没读到。确认已经连上后，重新打开这一页。</p>
@@ -1628,6 +1642,7 @@ function definitionHint(item: WorkflowDefinition | null): string {
         :flow-by-key="flowByKey"
         :flow-checking="icPhase === 'run'"
         :allow-mailed-unfinished="allowMailedUnfinished"
+        :fallback-customer-contacts="fallbackCustomerContacts"
         :sender-id="resolvedSender?.mailsetId ?? ''"
         @result="onLimitResult"
         @confirm="onSheetConfirm"
