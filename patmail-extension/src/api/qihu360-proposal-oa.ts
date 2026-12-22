@@ -1,12 +1,43 @@
 import { QIHU360_IPMS_ORIGIN } from './qihu360-ipms-client'
 import { createQihu360Requester } from './qihu360-ipms-transport'
-import type { Qihu360OaTaskScope } from '../shared/qihu360-proposal-channel'
+import type { Qihu360ConfirmDelegateReply, Qihu360OaTaskScope } from '../shared/qihu360-proposal-channel'
 
 const TASK_LIST_FUNC = '0603:000005J9WPJAP0000A63'
 const FORM_READ_FUNC = '010501:000005OMRX5WV0000A00'
 const ATTACHMENT_LIST_FUNC = '010501:000005PL6C70I0000A00'
+const WORKFLOW_INFO_FUNC = '010501:000005K17DGJR0000A00'
+const WORKFLOW_SUBMIT_FUNC = '010501:000005OWWN1ID0000A00'
 const PATENT_FORM_ID = '000005OYKNNA50000A00'
 const CONFIRM_DELEGATE_WORK_ID = '000019QAMOL3H0000A00'
+
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).trim()
+  return ''
+}
+
+export function normalize360PersonName(raw: unknown): string {
+  return asText(raw)
+    .replace(/[（(][^）)]*[）)]\s*$/, '')
+    .replace(/\s+/g, '')
+}
+
+export function formatDotNetDateTimeShanghai(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  const m = /^\/Date\((-?\d+)(?:[+-]\d+)?\)\/$/.exec(raw.trim())
+  if (!m) return raw
+  const ms = Number(m[1])
+  if (!Number.isFinite(ms)) return raw
+  const shanghai = new Date(ms + 8 * 3600_000)
+  const y = shanghai.getUTCFullYear()
+  const mo = String(shanghai.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(shanghai.getUTCDate()).padStart(2, '0')
+  const hh = String(shanghai.getUTCHours()).padStart(2, '0')
+  const mm = String(shanghai.getUTCMinutes()).padStart(2, '0')
+  const ss = String(shanghai.getUTCSeconds()).padStart(2, '0')
+  const sss = String(shanghai.getUTCMilliseconds()).padStart(3, '0')
+  return `${y}-${mo}-${d} ${hh}:${mm}:${ss}.${sss}`
+}
 
 function isRec(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -225,5 +256,252 @@ export async function download360OaAttachmentBase64(
     name: fileName,
     mimeType: guessMimeType(fileName, res.contentType),
     base64: res.base64,
+  }
+}
+
+export async function read360OaWorkflowInfo(
+  wfOInsId: string,
+  signal?: AbortSignal
+): Promise<Record<string, unknown>> {
+  const cleanId = wfOInsId.trim()
+  if (!cleanId) return {}
+  const request = createQihu360Requester(() => undefined)
+  const body = new URLSearchParams({
+    funcCode: WORKFLOW_INFO_FUNC,
+    parms: JSON.stringify([JSON.stringify({ mode: 3, wfOInsId: cleanId })]),
+  }).toString()
+  const json = await request('/Common/invoke', body, signal, true)
+  return isRec(json) ? json : {}
+}
+
+export async function confirm360OaDelegation(params: {
+  dataId: string
+  wfOInsId: string
+  managerNo: string
+  caseVolume: string
+  easyHandler: string
+  fallbackAttorneyName?: string
+  signal?: AbortSignal
+}): Promise<Qihu360ConfirmDelegateReply> {
+  const dataId = params.dataId.trim()
+  const wfOInsId = params.wfOInsId.trim()
+  const managerNo = params.managerNo.trim()
+  const caseVolume = params.caseVolume.trim()
+  const easyHandler = params.easyHandler.trim()
+
+  if (!dataId || !wfOInsId || !managerNo) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      error: '缺少 360 流程参数（dataId / wfOInsId / managerNo），无法确认委托。',
+    }
+  }
+  if (!caseVolume) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      easyHandler,
+      error: '未获取到知易通我方文号，无法填写 360 代理机构文号。',
+    }
+  }
+  if (!easyHandler) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      error: '未获取到知易通处理人，已拦截确认委托。',
+    }
+  }
+
+  let wfInfo: Record<string, unknown>
+  let detailRow: Record<string, unknown> | null
+  try {
+    const [wfRes, detailRes] = await Promise.all([
+      read360OaWorkflowInfo(wfOInsId, params.signal),
+      read360OaProposalDetail(dataId, params.signal),
+    ])
+    wfInfo = wfRes
+    detailRow = detailRes.detailRow
+  } catch (err) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      error: err instanceof Error ? err.message : '读取 360 委托单或流程节点失败。',
+    }
+  }
+
+  const attorneyName = asText(detailRow?.ATTORNEYNAME) || asText(params.fallbackAttorneyName)
+  if (!attorneyName) {
+    return {
+      ok: false,
+      mismatch: true,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName: '',
+      error: '360 委托单未填写代理人，已拦截确认委托。',
+    }
+  }
+  if (normalize360PersonName(easyHandler) !== normalize360PersonName(attorneyName)) {
+    return {
+      ok: false,
+      mismatch: true,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName,
+      error: `知易通处理人「${easyHandler}」与 360 代理人「${attorneyName}」不一致，已拦截确认委托。`,
+    }
+  }
+
+  const currentTask = isRec(wfInfo.currentTask) ? wfInfo.currentTask : {}
+  const currentTaskName = asText(currentTask.NAME)
+  if (currentTaskName !== '代理机构确认撰写委托') {
+    if (detailRow && asText(detailRow.OFFICEMNGNO) === caseVolume) {
+      return {
+        ok: true,
+        confirmed: true,
+        alreadyConfirmed: true,
+        managerNo,
+        caseVolume,
+        easyHandler,
+        attorneyName,
+        nextNode: currentTaskName,
+      }
+    }
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName,
+      error: `360 当前节点为「${currentTaskName || '未知'}」，不是「代理机构确认撰写委托」，无法确认委托。`,
+    }
+  }
+
+  const currentCmds = asArray(wfInfo.currentCmds)
+  const confirmCmd =
+    currentCmds.find(c => asText(c.CMDDIS) === '确认委托') ??
+    currentCmds.find(c => asText(c.CMDTYPE) === '2' && asText(c.CMDDIS).includes('确认委托'))
+  const cmdId = asText(confirmCmd?.ID)
+  if (!cmdId) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName,
+      error: '360 当前节点未找到「确认委托」提交指令。',
+    }
+  }
+
+  if (!detailRow) {
+    return {
+      ok: false,
+      pendingVerification: false,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName,
+      error: '未读取到 360 委托单表单数据，已拦截确认委托。',
+    }
+  }
+
+  const convertedRow: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(detailRow)) {
+    convertedRow[k] = formatDotNetDateTimeShanghai(v)
+  }
+  const workflowName = asText(detailRow.WORKFLOWNAME) || '发明/实用新型申请流程'
+  convertedRow.State = 2
+  convertedRow.InputModule = 'WkflowTrigger'
+  convertedRow.ModifyMemo = `流程当前流程：【${workflowName}】当前节点：【${currentTaskName}】   处理人：世纪恒程(shijihengcheng)`
+  convertedRow.TableTrigger = true
+  convertedRow.OFFICEMNGNO = caseVolume
+
+  const request = createQihu360Requester(() => undefined)
+  const body = new URLSearchParams({
+    funcCode: WORKFLOW_SUBMIT_FUNC,
+    parms: JSON.stringify([
+      JSON.stringify({ TableName: 'PMPATENTMAIN', Data: [convertedRow] }),
+      wfOInsId,
+      JSON.stringify({ ApprovalState: 2, ApprovalComments: '', CmdId: cmdId, InputTime: '' }),
+      null,
+    ]),
+  }).toString()
+
+  let nextNode = ''
+  try {
+    const resp = await request('/Common/invoke', body, params.signal, false)
+    if (typeof resp === 'string') {
+      nextNode = resp.trim()
+    } else if (isRec(resp)) {
+      const hasError =
+        (resp.Error != null && resp.Error !== false && resp.Error !== 0 && resp.Error !== '') ||
+        (resp.error != null && resp.error !== false && resp.error !== 0 && resp.error !== '') ||
+        resp.success === false ||
+        resp.Success === false ||
+        resp.isSuccess === false
+      if (hasError) {
+        return {
+          ok: false,
+          pendingVerification: true,
+          managerNo,
+          caseVolume,
+          easyHandler,
+          attorneyName,
+          error: asText(resp.Error || resp.error || resp.Message || resp.msg) || '360 确认委托返回异常。',
+        }
+      }
+      if (typeof resp.data === 'string') nextNode = resp.data.trim()
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      pendingVerification: true,
+      managerNo,
+      caseVolume,
+      easyHandler,
+      attorneyName,
+      error: err instanceof Error ? err.message : '360 确认委托请求异常，请先核验。',
+    }
+  }
+
+  try {
+    const afterDetail = await read360OaProposalDetail(dataId, params.signal)
+    if (afterDetail.detailRow && asText(afterDetail.detailRow.OFFICEMNGNO) !== caseVolume) {
+      return {
+        ok: false,
+        pendingVerification: true,
+        managerNo,
+        caseVolume,
+        easyHandler,
+        attorneyName,
+        error: `确认委托后回读 360 代理机构文号不一致（当前：${asText(afterDetail.detailRow.OFFICEMNGNO) || '空'}，预期：${caseVolume}）。`,
+      }
+    }
+  } catch {
+    // Best-effort readback; primary submit returned successfully.
+  }
+
+  return {
+    ok: true,
+    confirmed: true,
+    managerNo,
+    caseVolume,
+    easyHandler,
+    attorneyName,
+    nextNode: nextNode || '代理人撰写初稿',
   }
 }

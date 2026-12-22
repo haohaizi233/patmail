@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
+import { DEFAULT_EASY_FLOW_URGENCY_ID, EASY_FLOW_URGENCY_OPTIONS } from '../../workflow/submit-flow'
 import { check360IpmsSession, QIHU360_IPMS_ORIGIN } from '../../api/qihu360-ipms-client'
 import { downloadXlsxSheets } from '../../customer/xlsx-table'
 import { createRecoveryClient } from '../../recovery/client'
@@ -27,6 +28,7 @@ import { useWorkspace } from '../composables/useWorkspace'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
+  confirm360ProposalDelegate,
   execute360Proposal,
   list360OaDelegations,
   open360EasyProposal,
@@ -50,11 +52,6 @@ defineEmits<{
 const CONCURRENCY = 6
 const SUBMIT_FLOW_STORAGE_KEY = 'patmail.qihu360Proposal.submitFlow.v1'
 const OA_POLL_MS = 4000
-const URGENCY_OPTIONS = [
-  { value: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', label: '一般' },
-  { value: '20C0ABE7-EE1D-4679-BA7E-6EC5FBAA45BD', label: '加急' },
-  { value: '714244BB-2694-4D69-851B-9F819E4B7369', label: '特急' },
-]
 
 const bridge: MessageBridge = createWorkflowBridge('qihu360-proposal')
 const recovery = createRecoveryClient()
@@ -93,6 +90,7 @@ const fetchingOa = ref(false)
 const runningPreflight = ref(false)
 const runningCreate = ref(false)
 const runningSubmitAll = ref(false)
+const runningConfirmAll = ref(false)
 const progressDone = ref(0)
 const progressTotal = ref(0)
 const progressLabel = ref('')
@@ -103,9 +101,10 @@ const errorMessage = ref('')
 // Submit flow config (defaults reviewer to current logged-in EASY user)
 const submitFlowConfig = ref({
   autoSubmitAfterCreate: false,
+  autoConfirmDelegateAfterCreate: false,
   reviewerId: '',
   reviewerName: '',
-  urgencyId: URGENCY_OPTIONS[0].value,
+  urgencyId: DEFAULT_EASY_FLOW_URGENCY_ID,
   remark: '',
 })
 let hasSavedSubmitReviewer = false
@@ -143,7 +142,7 @@ let deskRestoredScope = ''
 let deskPersistTimer: ReturnType<typeof setTimeout> | null = null
 let deskDirty = false
 
-const isBusy = computed(() => fetchingOa.value || runningPreflight.value || runningCreate.value || runningSubmitAll.value)
+const isBusy = computed(() => fetchingOa.value || runningPreflight.value || runningCreate.value || runningSubmitAll.value || runningConfirmAll.value)
 
 function applyDefaultSubmitReviewer(): void {
   if (hasSavedSubmitReviewer && submitFlowConfig.value.reviewerId) return
@@ -190,8 +189,16 @@ function isPendingSubmit(item: Qihu360OaDelegationItem): boolean {
   return r?.status === 'created' && Boolean(r.applyId) && !r.flowSubmitted && r.originState !== 'removed'
 }
 
+function canConfirmDelegate(item: Qihu360OaDelegationItem): boolean {
+  if (!item.wfOInsId || !item.id || !item.managerNo) return false
+  const r = receipts.value[item.id]
+  if (r?.delegateConfirmed) return false
+  return r?.status === 'created' || r?.status === 'already_submitted' || item.checkStatus === 'exists'
+}
+
 const availableItems = computed(() => items.value.filter(canSelectForCreate))
 const pendingSubmitItems = computed(() => items.value.filter(isPendingSubmit))
+const pendingConfirmItems = computed(() => items.value.filter(canConfirmDelegate))
 const existsItems = computed(() => items.value.filter(i => i.checkStatus === 'exists' || receipts.value[i.id]?.status === 'already_submitted'))
 const issueItems = computed(() => items.value.filter(i => {
   const r = receipts.value[i.id]
@@ -392,20 +399,27 @@ async function syncWalReceipts(): Promise<void> {
       const existing = nextReceipts[item.id]
       const flowChanged = walReceipt.flowSubmitted !== undefined &&
         (existing?.flowSubmitted !== walReceipt.flowSubmitted || existing?.flowSubmitLabel !== walReceipt.flowSubmitLabel)
+      const delegateChanged = Boolean(walReceipt.delegateConfirmed) &&
+        (!existing?.delegateConfirmed || existing.delegateConfirmedLabel !== walReceipt.delegateConfirmedLabel)
       const passive = walReceipt.originState === 'unverified'
       const keepVerified = passive && existing?.applyId === walReceipt.applyId &&
         existing?.originState && existing.originState !== 'unverified' && existing.originState !== 'removed'
       if (keepVerified) {
-        if (flowChanged && existing) {
+        if ((flowChanged || delegateChanged) && existing) {
           nextReceipts[item.id] = {
             ...existing,
-            flowSubmitted: walReceipt.flowSubmitted,
-            flowSubmitLabel: walReceipt.flowSubmitLabel,
+            flowSubmitted: walReceipt.flowSubmitted ?? existing.flowSubmitted,
+            flowSubmitLabel: walReceipt.flowSubmitLabel || existing.flowSubmitLabel,
+            delegateConfirmed: walReceipt.delegateConfirmed ?? existing.delegateConfirmed,
+            delegateConfirmedLabel: walReceipt.delegateConfirmedLabel || existing.delegateConfirmedLabel,
+            delegateEasyHandler: walReceipt.delegateEasyHandler || existing.delegateEasyHandler,
+            delegateAttorneyName: walReceipt.delegateAttorneyName || existing.delegateAttorneyName,
+            ...(walReceipt.delegateConfirmed ? { delegateError: '' } : {}),
           }
           changed = true
         }
       } else if (!existing || existing.status !== walReceipt.status || existing.originState !== walReceipt.originState ||
-        existing.applyId !== walReceipt.applyId || flowChanged || (walReceipt.caseVolume && !existing.caseVolume)) {
+        existing.applyId !== walReceipt.applyId || flowChanged || delegateChanged || (walReceipt.caseVolume && !existing.caseVolume)) {
         nextReceipts[item.id] = walReceipt.originState === 'removed' ? walReceipt : {
           ...walReceipt,
           steps: existing?.steps?.length ? existing.steps : walReceipt.steps,
@@ -413,6 +427,11 @@ async function syncWalReceipts(): Promise<void> {
           applyCaseId: walReceipt.applyCaseId || existing?.applyCaseId,
           flowSubmitted: walReceipt.flowSubmitted ?? existing?.flowSubmitted,
           flowSubmitLabel: walReceipt.flowSubmitLabel || existing?.flowSubmitLabel,
+          delegateConfirmed: walReceipt.delegateConfirmed ?? existing?.delegateConfirmed,
+          delegateConfirmedLabel: walReceipt.delegateConfirmedLabel || existing?.delegateConfirmedLabel,
+          delegateEasyHandler: walReceipt.delegateEasyHandler || existing?.delegateEasyHandler,
+          delegateAttorneyName: walReceipt.delegateAttorneyName || existing?.delegateAttorneyName,
+          delegateError: walReceipt.delegateConfirmed ? '' : existing?.delegateError,
         }
         changed = true
       }
@@ -549,7 +568,26 @@ async function runPreflightCheck(): Promise<void> {
             item.existingCount = exactCount
             if (exactCount > 0) {
               item.checkStatus = 'exists'
-              item.checkMessage = `库中已存在 (${exactCount})`
+              const hitVolume = rows.find(f => (f.customerVolume || '').trim().toUpperCase() === managerNoUpper)?.caseVolume
+              item.checkMessage = hitVolume ? `库中已存在 · ${hitVolume}` : `库中已存在 (${exactCount})`
+              if (hitVolume && !receipts.value[item.id]) {
+                receipts.value = {
+                  ...receipts.value,
+                  [item.id]: {
+                    managerNo: item.managerNo,
+                    status: 'already_submitted',
+                    steps: [],
+                    finishedAt: new Date().toISOString(),
+                    caseVolume: hitVolume,
+                    writeStarted: false,
+                  },
+                }
+              } else if (hitVolume && receipts.value[item.id] && !receipts.value[item.id].caseVolume) {
+                receipts.value = {
+                  ...receipts.value,
+                  [item.id]: { ...receipts.value[item.id], caseVolume: hitVolume },
+                }
+              }
             } else {
               item.checkStatus = 'available'
               item.checkMessage = '未建案，可新建'
@@ -654,8 +692,14 @@ async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise
         if (submitFlowConfig.value.autoSubmitAfterCreate && res.receipt.applyId) {
           await submitSingleFlow(item, true)
         }
+        if (submitFlowConfig.value.autoConfirmDelegateAfterCreate) {
+          await confirmSingleDelegate(item, true)
+        }
       } else if (res.ok) {
         okCount += 1
+        if (submitFlowConfig.value.autoConfirmDelegateAfterCreate && res.receipt?.status === 'already_submitted') {
+          await confirmSingleDelegate(item, true)
+        }
       } else {
         failCount += 1
       }
@@ -697,6 +741,108 @@ async function submitSingleFlow(item: Qihu360OaDelegationItem, silent = false): 
   }
   if (!silent) errorMessage.value = res.error || `${item.managerNo} 提审未完成`
   return false
+}
+
+async function confirmSingleDelegate(item: Qihu360OaDelegationItem, silent = false): Promise<boolean> {
+  if (!writeSwitchOpen.value) {
+    if (!silent) errorMessage.value = '写开关已关闭，已拦截 360 确认委托。'
+    return false
+  }
+  if (!isEasyConnected.value) {
+    if (!silent) errorMessage.value = '请先连接已登录的 EASY 系统。'
+    return false
+  }
+  if (!item.wfOInsId) {
+    if (!silent) errorMessage.value = `${item.managerNo} 缺少 360 流程实例 ID，无法确认委托。`
+    return false
+  }
+  const r = receipts.value[item.id]
+  try {
+    const res = await confirm360ProposalDelegate({
+      dataId: item.id,
+      wfOInsId: item.wfOInsId,
+      managerNo: item.managerNo,
+      applyId: r?.applyId,
+      caseVolume: r?.caseVolume,
+      attorneyName: item.attorneyName,
+    })
+    const baseReceipt: Qihu360ProposalReceipt = r ?? {
+      managerNo: item.managerNo,
+      status: 'already_submitted',
+      steps: [],
+      finishedAt: new Date().toISOString(),
+      writeStarted: false,
+    }
+    if (res.ok && res.confirmed) {
+      receipts.value = {
+        ...receipts.value,
+        [item.id]: {
+          ...baseReceipt,
+          caseVolume: res.caseVolume || baseReceipt.caseVolume,
+          delegateConfirmed: true,
+          delegateConfirmedLabel: res.nextNode || '已确认委托',
+          delegateEasyHandler: res.easyHandler,
+          delegateAttorneyName: res.attorneyName,
+          delegateError: '',
+        },
+      }
+      if (!silent) {
+        statusMessage.value = `${item.managerNo} 已确认委托（我方文号：${res.caseVolume || baseReceipt.caseVolume || '-'}，处理人：${res.easyHandler || '-'} → ${res.nextNode || '代理人撰写初稿'}）`
+      }
+      scheduleDeskPersist()
+      return true
+    }
+    receipts.value = {
+      ...receipts.value,
+      [item.id]: {
+        ...baseReceipt,
+        ...(res.caseVolume ? { caseVolume: res.caseVolume } : {}),
+        ...(res.easyHandler ? { delegateEasyHandler: res.easyHandler } : {}),
+        ...(res.attorneyName ? { delegateAttorneyName: res.attorneyName } : {}),
+        delegateError: res.error || '确认委托失败',
+      },
+    }
+    if (!silent) errorMessage.value = res.error || `${item.managerNo} 确认委托未完成`
+    scheduleDeskPersist()
+    return false
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `${item.managerNo} 确认委托异常`
+    if (!silent) errorMessage.value = msg
+    return false
+  }
+}
+
+async function confirmAllPendingDelegates(): Promise<void> {
+  if (isBusy.value || pendingConfirmItems.value.length === 0) return
+  if (!writeSwitchOpen.value) {
+    errorMessage.value = '写开关已关闭，请先开启写开关。'
+    return
+  }
+  const targets = [...pendingConfirmItems.value]
+  const confirmed = await confirmDialog({
+    title: `确认一键执行 ${targets.length} 件 360 确认委托？`,
+    message: '将逐件比对知易通处理人与 360 代理人是否一致，一致后将我方文号填入 360 代理机构文号并提交确认委托；不一致将自动拦截。',
+    confirmLabel: '开始确认委托',
+  })
+  if (!confirmed) return
+  runningConfirmAll.value = true
+  progressLabel.value = '一键确认委托'
+  progressDone.value = 0
+  progressTotal.value = targets.length
+  let ok = 0
+  let fail = 0
+  try {
+    for (const item of targets) {
+      progressDetail.value = `正在确认：${item.managerNo}`
+      if (await confirmSingleDelegate(item, true)) ok += 1
+      else fail += 1
+      progressDone.value += 1
+    }
+    statusMessage.value = `一键确认委托完成：成功 ${ok} 件，拦截/失败 ${fail} 件。`
+    await persistDeskSnapshot()
+  } finally {
+    runningConfirmAll.value = false
+  }
 }
 
 async function submitAllPendingFlows(): Promise<void> {
@@ -742,12 +888,20 @@ async function verifySingleItem(item: Qihu360OaDelegationItem): Promise<void> {
   })
   if (res.receipt) {
     const sameApply = existing?.applyId && existing.applyId === res.receipt.applyId
+    const keepDelegate = res.receipt.originState !== 'removed' && Boolean(existing)
     receipts.value = {
       ...receipts.value,
       [item.id]: {
         ...res.receipt,
         flowSubmitted: res.receipt.flowSubmitted ?? (sameApply ? existing.flowSubmitted : undefined),
         flowSubmitLabel: res.receipt.flowSubmitLabel || (sameApply ? existing.flowSubmitLabel : undefined),
+        ...(keepDelegate ? {
+          delegateConfirmed: res.receipt.delegateConfirmed ?? existing?.delegateConfirmed,
+          delegateConfirmedLabel: res.receipt.delegateConfirmedLabel || existing?.delegateConfirmedLabel,
+          delegateEasyHandler: res.receipt.delegateEasyHandler || existing?.delegateEasyHandler,
+          delegateAttorneyName: res.receipt.delegateAttorneyName || existing?.delegateAttorneyName,
+          delegateError: existing?.delegateError,
+        } : {}),
       },
     }
     if (res.receipt.originState === 'removed') {
@@ -799,11 +953,17 @@ function receiptBadgeText(r?: Qihu360ProposalReceipt, item?: Qihu360OaDelegation
     if (item?.checkStatus === 'exists') return '无需重复立案'
     return '待立案'
   }
+  if (r.delegateConfirmed) {
+    return `已确认委托${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
+  }
+  if (r.delegateError) {
+    return `确认委托异常${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
+  }
   if (r.status === 'created') {
     if (r.flowSubmitted) return `${r.flowSubmitLabel || '已提审'}${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
     return `已建案未提审${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
   }
-  if (r.status === 'already_submitted') return '库中已存在'
+  if (r.status === 'already_submitted') return `库中已存在${r.caseVolume ? ` · ${r.caseVolume}` : ''}`
   if (r.status === 'pending_verification') return '待核验'
   if (r.originState === 'removed') return '已删可重建'
   return '失败'
@@ -811,6 +971,8 @@ function receiptBadgeText(r?: Qihu360ProposalReceipt, item?: Qihu360OaDelegation
 
 function receiptBadgeClass(r?: Qihu360ProposalReceipt): string {
   if (!r) return 'pill-muted'
+  if (r.delegateConfirmed) return 'pill-green'
+  if (r.delegateError) return 'pill-amber'
   if (r.status === 'created') return r.flowSubmitted ? 'pill-green' : 'pill-blue'
   if (r.status === 'already_submitted') return 'pill-muted'
   if (r.status === 'pending_verification') return 'pill-amber'
@@ -856,6 +1018,7 @@ onMounted(() => {
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, unknown>
       if (typeof parsed.autoSubmitAfterCreate === 'boolean') submitFlowConfig.value.autoSubmitAfterCreate = parsed.autoSubmitAfterCreate
+      if (typeof parsed.autoConfirmDelegateAfterCreate === 'boolean') submitFlowConfig.value.autoConfirmDelegateAfterCreate = parsed.autoConfirmDelegateAfterCreate
       if (typeof parsed.reviewerId === 'string' && parsed.reviewerId) {
         hasSavedSubmitReviewer = true
         submitFlowConfig.value.reviewerId = parsed.reviewerId
@@ -955,26 +1118,27 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="q360p-submit-params">
-        <label class="q360p-check">
-          <input v-model="submitFlowConfig.autoSubmitAfterCreate" type="checkbox">
-          <span>建案后自动提审</span>
-        </label>
-        <div class="q360p-submit-field q360p-submit-reviewer">
-          <span>提审审核人</span>
-          <ThemeSelect v-model="selectedSubmitReviewerId" :options="reviewerSelectOptions" placeholder="选择审核人" @open="loadSubmitReviewers" />
-        </div>
-        <div class="q360p-submit-field q360p-submit-urgency">
-          <span>紧急程度</span>
-          <ThemeSelect v-model="submitFlowConfig.urgencyId" :options="URGENCY_OPTIONS" />
-        </div>
-        <input
-          v-model="submitFlowConfig.remark"
-          type="text"
-          class="q360p-remark-input"
-          placeholder="提审备注（选填，留空默认「同意」）"
-        >
-      </div>
+      <WorkflowSubmitBar
+        v-model:auto-submit="submitFlowConfig.autoSubmitAfterCreate"
+        auto-submit-label="建案后自动提审"
+        v-model:reviewer-id="selectedSubmitReviewerId"
+        reviewer-label="提审审核人"
+        :reviewer-options="reviewerSelectOptions"
+        reviewer-placeholder="选择审核人"
+        v-model:urgency-id="submitFlowConfig.urgencyId"
+        :urgency-options="EASY_FLOW_URGENCY_OPTIONS"
+        v-model:remark="submitFlowConfig.remark"
+        remark-placeholder="提审备注（选填，留空默认「同意」）"
+        style="margin-top: 10px"
+        @open-reviewers="loadSubmitReviewers"
+      >
+        <template #extra-checks>
+          <label class="q360p-check">
+            <input v-model="submitFlowConfig.autoConfirmDelegateAfterCreate" type="checkbox">
+            <span>建案后自动确认委托</span>
+          </label>
+        </template>
+      </WorkflowSubmitBar>
 
       <div class="q360p-bottom-actions">
         <div class="q360p-tags">
@@ -985,6 +1149,14 @@ onBeforeUnmount(() => {
           <span>保护：WorkflowWal 双层幂等</span>
         </div>
         <div class="q360p-action-right">
+          <button
+            type="button"
+            class="ghost q360p-btn"
+            :disabled="isBusy || pendingConfirmItems.length === 0"
+            @click="confirmAllPendingDelegates"
+          >
+            {{ runningConfirmAll ? '确认中...' : `一键确认委托 (${pendingConfirmItems.length})` }}
+          </button>
           <button
             type="button"
             class="ghost q360p-btn"
@@ -1126,6 +1298,15 @@ onBeforeUnmount(() => {
                   >
                     提审
                   </button>
+                  <button
+                    v-if="canConfirmDelegate(item)"
+                    type="button"
+                    class="q360p-mini-btn accent"
+                    :disabled="isBusy"
+                    @click="confirmSingleDelegate(item)"
+                  >
+                    确认委托
+                  </button>
                 </div>
               </td>
             </tr>
@@ -1148,7 +1329,11 @@ onBeforeUnmount(() => {
           <div><span>我方文号</span><strong class="mono">{{ detailReceipt.caseVolume || '-' }}</strong></div>
           <div><span>原站状态</span><strong>{{ detailReceipt.originState || '-' }}</strong></div>
           <div><span>更新时间</span><strong class="mono">{{ detailReceipt.finishedAt }}</strong></div>
+          <div><span>确认委托</span><strong>{{ detailReceipt.delegateConfirmed ? (detailReceipt.delegateConfirmedLabel || '已确认') : (detailReceipt.delegateError ? '异常' : '未确认') }}</strong></div>
+          <div><span>知易通处理人</span><strong>{{ detailReceipt.delegateEasyHandler || '-' }}</strong></div>
+          <div><span>360 代理人</span><strong>{{ detailReceipt.delegateAttorneyName || detailItem.attorneyName || '-' }}</strong></div>
         </div>
+        <p v-if="detailReceipt.delegateError" class="q360p-msg err">确认委托：{{ detailReceipt.delegateError }}</p>
         <p v-if="detailReceipt.error" class="q360p-msg err">{{ detailReceipt.error }}</p>
         <ul v-if="detailReceipt.steps.length" class="q360p-steps">
           <li v-for="(s, idx) in detailReceipt.steps" :key="`${idx}-${s.name}`">
@@ -1242,18 +1427,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.q360p-submit-params {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 12px;
-  padding: 10px 12px;
-  margin-top: 10px;
-  border: 1px solid var(--border, #f2dce6);
-  border-radius: 10px;
-  background: #fff9fc;
-}
-
 .q360p-check {
   display: inline-flex;
   align-items: center;
@@ -1262,53 +1435,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-}
-
-.q360p-submit-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12px;
-  color: var(--muted, #6b7280);
-  white-space: nowrap;
-}
-
-.q360p-submit-reviewer {
-  flex: 0 1 220px;
-  min-width: 180px;
-}
-
-.q360p-submit-reviewer :deep(.theme-select) {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.q360p-submit-urgency {
-  flex: 0 0 auto;
-}
-
-.q360p-submit-urgency :deep(.theme-select) {
-  width: 96px;
-  min-width: 0;
-}
-
-.q360p-submit-params :deep(.theme-select-trigger) {
-  min-width: 0;
-  height: 32px;
-  padding: 0 28px 0 10px;
-  font-size: 12.5px;
-}
-
-.q360p-remark-input {
-  flex: 1 1 200px;
-  min-width: 160px;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--border, #ebd5df);
-  border-radius: 8px;
-  font-size: 12.5px;
-  background: #fff;
 }
 
 .q360p-bottom-actions {

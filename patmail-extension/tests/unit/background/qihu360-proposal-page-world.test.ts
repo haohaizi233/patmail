@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  confirm360OaDelegation,
+  formatDotNetDateTimeShanghai,
+  normalize360PersonName,
+} from '../../../src/api/qihu360-proposal-oa'
+import {
   buildQihu360EasyDuplicateSearchParams,
   createQihu360ProposalAutomationHandler,
   runQihu360EasyCreateProposalPageWorld,
+  runQihu360EasyLookupHandlerPageWorld,
 } from '../../../src/background/qihu360-proposal-page-world'
 import type { RecoveryReply, RecoveryRequest } from '../../../src/recovery/client'
 import { QIHU360_PROPOSAL_CHANNEL } from '../../../src/shared/qihu360-proposal-channel'
@@ -519,5 +525,365 @@ describe('qihu360-proposal-page-world', () => {
     const second = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'executeProposal', payload: samplePayload }, sender)
     expect(second).toMatchObject({ ok: false })
     expect(executeScript).toHaveBeenCalledTimes(1)
+  })
+
+  it('normalizes 360 person names and converts /Date(...)/ to UTC+8 datetime string', () => {
+    expect(normalize360PersonName('王艳飞(wangyanfei)')).toBe('王艳飞')
+    expect(normalize360PersonName(' 王 艳飞 （wyf） ')).toBe('王艳飞')
+    // 1801152000000 ms = 2027-01-28T16:00:00.000Z = 2027-01-29 00:00:00.000 in UTC+8
+    expect(formatDotNetDateTimeShanghai('/Date(1801152000000)/')).toBe('2027-01-29 00:00:00.000')
+    expect(formatDotNetDateTimeShanghai('plain')).toBe('plain')
+  })
+
+  it('confirms 360 delegation when handler matches attorney and blocks on mismatch', async () => {
+    let submittedOfficeNo = ''
+    let submittedDate = ''
+    let submittedCmdId = ''
+    let submitCount = 0
+    let currentOfficeNo: string | null = null
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const p = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const funcCode = p.get('funcCode')
+      const parms = JSON.parse(p.get('parms') || '[]') as string[]
+      if (funcCode === '010501:000005K17DGJR0000A00') {
+        return Response.json({
+          currentTask: { NAME: '代理机构确认撰写委托' },
+          currentCmds: [{ ID: 'CMD-OK', CMDTYPE: '2', CMDDIS: '确认委托' }],
+        })
+      }
+      if (funcCode === '010501:000005OMRX5WV0000A00') {
+        return Response.json({
+          data: {
+            Data: [{
+              State: 0,
+              ID: 'DATA-1',
+              MANAGERNO: 'P20260412',
+              ATTORNEYNAME: '王艳飞',
+              OFFICEMNGNO: currentOfficeNo,
+              DELIVERDATE: '/Date(1801152000000)/',
+            }],
+          },
+        })
+      }
+      if (funcCode === '010501:000005PL6C70I0000A00') {
+        return Response.json({ Data: [] })
+      }
+      if (funcCode === '010501:000005OWWN1ID0000A00') {
+        submitCount += 1
+        const tableObj = JSON.parse(parms[0]) as { TableName: string; Data: Array<Record<string, unknown>> }
+        const row = tableObj.Data[0]
+        submittedOfficeNo = typeof row.OFFICEMNGNO === 'string' ? row.OFFICEMNGNO : ''
+        submittedDate = typeof row.DELIVERDATE === 'string' ? row.DELIVERDATE : ''
+        const cmdObj = JSON.parse(parms[2]) as { CmdId?: unknown }
+        submittedCmdId = typeof cmdObj.CmdId === 'string' ? cmdObj.CmdId : ''
+        currentOfficeNo = submittedOfficeNo
+        return Response.json('代理人撰写初稿')
+      }
+      return Response.json({})
+    })
+
+    const mismatch = await confirm360OaDelegation({
+      dataId: 'DATA-1',
+      wfOInsId: 'WF-1',
+      managerNo: 'P20260412',
+      caseVolume: 'PA26117111CND',
+      easyHandler: '张三',
+    })
+    expect(mismatch.ok).toBe(false)
+    expect(mismatch.mismatch).toBe(true)
+    expect(submitCount).toBe(0)
+
+    const okRes = await confirm360OaDelegation({
+      dataId: 'DATA-1',
+      wfOInsId: 'WF-1',
+      managerNo: 'P20260412',
+      caseVolume: 'PA26117111CND',
+      easyHandler: '王艳飞',
+    })
+    expect(okRes.ok).toBe(true)
+    expect(okRes.confirmed).toBe(true)
+    expect(okRes.nextNode).toBe('代理人撰写初稿')
+    expect(submitCount).toBe(1)
+    expect(submittedOfficeNo).toBe('PA26117111CND')
+    expect(submittedDate).toBe('2027-01-29 00:00:00.000')
+    expect(submittedCmdId).toBe('CMD-OK')
+  })
+
+  it('looks up EASY handler from GetProcList (skipping 开卷) and falls back to GetCaseList', async () => {
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const p = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (p.Call === 'GetSearchFiles') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [{ case_id: 'CID-1', case_volume: 'PA26117111CND', case_volume_customer: 'P20260412' }],
+        })
+      }
+      if (p.Call === 'GetProcList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [
+            { ctrl_proc: '开卷', proc_type: '', pics: '陶玲' },
+            { ctrl_proc: '新申请', proc_type: 'OM', pics: '王艳飞', market_case_volume: 'PA26117111CND' },
+          ],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+    })
+
+    const res1 = await runQihu360EasyLookupHandlerPageWorld('P20260412', '')
+    expect(res1).toEqual({
+      ok: true,
+      caseVolume: 'PA26117111CND',
+      easyHandler: '王艳飞',
+      source: 'case_proc',
+    })
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const p = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (p.Call === 'GetSearchFiles') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      }
+      if (p.Call === 'GetCaseList') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [{ case_volume: 'PA26117111CND', customer_volume: 'P20260412', pic: '王艳飞' }],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+    })
+
+    const res2 = await runQihu360EasyLookupHandlerPageWorld('P20260412', 'APPLY-1')
+    expect(res2).toEqual({
+      ok: true,
+      caseVolume: 'PA26117111CND',
+      easyHandler: '王艳飞',
+      source: 'proposal_case',
+    })
+  })
+
+  it('protects confirmDelegate with write switch and WAL, releasing lock on mismatch', async () => {
+    let writeOpen = false
+    let easyHandler = '张三'
+    const confirmOaDelegation = vi.fn(async (params: { managerNo: string; caseVolume: string; easyHandler: string }) => {
+      if (params.easyHandler !== '王艳飞') {
+        return {
+          ok: false,
+          mismatch: true,
+          pendingVerification: false,
+          managerNo: params.managerNo,
+          caseVolume: params.caseVolume,
+          easyHandler: params.easyHandler,
+          attorneyName: '王艳飞',
+          error: '处理人不一致',
+        }
+      }
+      return {
+        ok: true,
+        confirmed: true,
+        managerNo: params.managerNo,
+        caseVolume: params.caseVolume,
+        easyHandler: params.easyHandler,
+        attorneyName: '王艳飞',
+        nextNode: '代理人撰写初稿',
+      }
+    })
+
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 10,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => writeOpen,
+      allowsEasyOrigin: () => true,
+      executeScript: async () => [{ result: { ok: true, caseVolume: 'PA26117111CND', easyHandler, source: 'case_proc' } }],
+      confirmOaDelegation,
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const msg = {
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      action: 'confirmDelegate',
+      dataId: 'DATA-1',
+      wfOInsId: 'WF-1',
+      managerNo: 'P20260412',
+      attorneyName: '王艳飞',
+    }
+
+    // Blocked when write switch is closed
+    const closedRes = await handler(msg, sender)
+    expect(closedRes).toMatchObject({ ok: false })
+    expect(confirmOaDelegation).not.toHaveBeenCalled()
+
+    // Mismatch releases WAL (not-sent) so retry is allowed after correction
+    writeOpen = true
+    const mismatchRes = await handler(msg, sender)
+    expect(mismatchRes).toMatchObject({ ok: false, mismatch: true })
+
+    // Retry after handler matches completes WAL and syncWalStates exposes delegateConfirmed
+    easyHandler = '王艳飞'
+    const okRes = await handler(msg, sender)
+    expect(okRes).toMatchObject({ ok: true, confirmed: true, nextNode: '代理人撰写初稿' })
+
+    const synced = await handler({
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      action: 'syncWalStates',
+      managerNos: ['P20260412'],
+    }, sender) as { ok: boolean; receipts: Record<string, { delegateConfirmed?: boolean; caseVolume?: string }> }
+    expect(synced.ok).toBe(true)
+    expect(synced.receipts.P20260412?.delegateConfirmed).toBe(true)
+    expect(synced.receipts.P20260412?.caseVolume).toBe('PA26117111CND')
+  })
+
+  it('recovers pending confirmDelegate WAL when remote is still unwritten at confirm node', async () => {
+    let attempts = 0
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 10,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: async () => [{ result: { ok: true, caseVolume: 'PA26117111CND', easyHandler: '王艳飞', source: 'case_proc' } }],
+      readOaDetail: async () => ({ detailRow: { OFFICEMNGNO: '' }, attachments: [] }),
+      readOaWorkflowInfo: async () => ({ currentTask: { NAME: '代理机构确认撰写委托' } }),
+      confirmOaDelegation: async params => {
+        attempts += 1
+        if (attempts === 1) {
+          return {
+            ok: false,
+            pendingVerification: true,
+            managerNo: params.managerNo,
+            caseVolume: params.caseVolume,
+            easyHandler: params.easyHandler,
+            attorneyName: '王艳飞',
+            error: '网络超时',
+          }
+        }
+        return {
+          ok: true,
+          confirmed: true,
+          managerNo: params.managerNo,
+          caseVolume: params.caseVolume,
+          easyHandler: params.easyHandler,
+          attorneyName: '王艳飞',
+          nextNode: '代理人撰写初稿',
+        }
+      },
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const msg = {
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      action: 'confirmDelegate',
+      dataId: 'DATA-2',
+      wfOInsId: 'WF-2',
+      managerNo: 'P20260413',
+      attorneyName: '王艳飞',
+    }
+
+    const first = await handler(msg, sender)
+    expect(first).toMatchObject({ ok: false, pendingVerification: true })
+
+    const second = await handler(msg, sender)
+    expect(second).toMatchObject({ ok: true, confirmed: true, nextNode: '代理人撰写初稿' })
+    expect(attempts).toBe(2)
+  })
+
+  it('settles pending confirmDelegate WAL idempotently when remote OFFICEMNGNO already matches', async () => {
+    let attempts = 0
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 10,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: async () => [{ result: { ok: true, caseVolume: 'PA26117119CND', easyHandler: '王艳飞', source: 'case_proc' } }],
+      readOaDetail: async () => ({ detailRow: { OFFICEMNGNO: 'PA26117119CND' }, attachments: [] }),
+      readOaWorkflowInfo: async () => ({ currentTask: { NAME: '代理人撰写初稿' } }),
+      confirmOaDelegation: async params => {
+        attempts += 1
+        if (attempts === 1) {
+          return {
+            ok: false,
+            pendingVerification: true,
+            managerNo: params.managerNo,
+            caseVolume: params.caseVolume,
+            easyHandler: params.easyHandler,
+            attorneyName: '王艳飞',
+            error: '响应中断',
+          }
+        }
+        return {
+          ok: true,
+          confirmed: true,
+          alreadyConfirmed: true,
+          managerNo: params.managerNo,
+          caseVolume: params.caseVolume,
+          easyHandler: params.easyHandler,
+          attorneyName: '王艳飞',
+          nextNode: '代理人撰写初稿',
+        }
+      },
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const msg = {
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      action: 'confirmDelegate',
+      dataId: 'DATA-3',
+      wfOInsId: 'WF-3',
+      managerNo: 'P20260414',
+      attorneyName: '王艳飞',
+    }
+
+    const first = await handler(msg, sender)
+    expect(first).toMatchObject({ ok: false, pendingVerification: true })
+
+    const second = await handler(msg, sender)
+    expect(second).toMatchObject({ ok: true, confirmed: true, alreadyConfirmed: true, nextNode: '代理人撰写初稿' })
+
+    const synced = await handler({
+      channel: QIHU360_PROPOSAL_CHANNEL,
+      action: 'syncWalStates',
+      managerNos: ['P20260414'],
+    }, sender) as { ok: boolean; receipts: Record<string, { delegateConfirmed?: boolean; caseVolume?: string }> }
+    expect(synced.ok).toBe(true)
+    expect(synced.receipts.P20260414?.delegateConfirmed).toBe(true)
+    expect(synced.receipts.P20260414?.caseVolume).toBe('PA26117119CND')
   })
 })

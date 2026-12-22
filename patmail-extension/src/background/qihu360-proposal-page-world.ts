@@ -1,7 +1,9 @@
 import {
+  confirm360OaDelegation,
   download360OaAttachmentBase64,
   list360OaNewApplicationTasks,
   read360OaProposalDetail,
+  read360OaWorkflowInfo,
 } from '../api/qihu360-proposal-oa'
 import { buildGetSearchFilesFromFields } from '../api/file-search-params'
 import type { RecoveryTransport } from '../recovery/client'
@@ -15,6 +17,7 @@ import type {
 import { isRecord } from '../shared/guards'
 import {
   QIHU360_PROPOSAL_CHANNEL,
+  type Qihu360ConfirmDelegateReply,
   type Qihu360ExecuteProposalReply,
   type Qihu360ListOaDelegationsReply,
   type Qihu360OaTaskScope,
@@ -59,6 +62,18 @@ class Qihu360SubmitFlowWal extends WorkflowWal<
   }
 }
 
+class Qihu360ConfirmDelegateWal extends WorkflowWal<
+  { reply: Qihu360ConfirmDelegateReply },
+  { phase: 'init' | 'confirming' | 'completed'; writeStarted: boolean; managerNo: string; caseVolume: string; easyHandler: string; attorneyName: string; nextNode?: string }
+> {
+  protected completed({ reply }: { reply: Qihu360ConfirmDelegateReply }): boolean {
+    return reply.ok === true && reply.confirmed === true
+  }
+  protected notSent({ reply }: { reply: Qihu360ConfirmDelegateReply }): boolean {
+    return !reply.ok && reply.pendingVerification !== true
+  }
+}
+
 export interface Qihu360ProposalHost {
   extensionId: string
   journal: RecoveryTransport
@@ -76,7 +91,9 @@ export interface Qihu360ProposalHost {
   /** Optional dependency injection overrides for unit tests. */
   listOaTasks?: typeof list360OaNewApplicationTasks
   readOaDetail?: typeof read360OaProposalDetail
+  readOaWorkflowInfo?: typeof read360OaWorkflowInfo
   downloadAttachment?: typeof download360OaAttachmentBase64
+  confirmOaDelegation?: typeof confirm360OaDelegation
 }
 
 function isAppSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
@@ -955,12 +972,140 @@ export async function runQihu360EasyCreateProposalPageWorld(
   }
 }
 
+export async function runQihu360EasyLookupHandlerPageWorld(
+  managerNo: string,
+  applyId: string,
+  duplicateSearchParams?: Record<string, string> | null
+): Promise<
+  | { ok: true; caseVolume: string; easyHandler: string; source: 'case_proc' | 'proposal_case' | 'none' }
+  | { ok: false; error: string }
+> {
+  const TIMEOUT_MS = 20_000
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+
+  const postForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) throw new Error(`EASY ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+      const json = asRec(JSON.parse(await resp.text()))
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) throw new Error('EASY 登录态已失效，请重新登录。')
+      return json
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  try {
+    const cleanManagerNo = asText(managerNo).toUpperCase()
+    const cleanApplyId = asText(applyId)
+    let caseVolume = ''
+    let easyHandler = ''
+    let source: 'case_proc' | 'proposal_case' | 'none' = 'none'
+
+    if (cleanManagerNo) {
+      const searchParams = duplicateSearchParams ?? {
+        Call: 'GetSearchFiles',
+        customer_name_vague: '360',
+        case_volume_customer: asText(managerNo),
+        pageIndex: '1',
+        pageSize: '50',
+        log_pagename: 'FileSearch.aspx',
+      }
+      const searchRes = await postForm('CaseInfo.ashx', searchParams)
+      const rows = asArr(searchRes.TableRows)
+      const hit =
+        rows.find(r => asText(r.case_volume_customer).toUpperCase() === cleanManagerNo) ??
+        rows[0]
+      if (hit) {
+        caseVolume = asText(hit.case_volume)
+        const caseId = asText(hit.case_id)
+        if (caseId) {
+          const procRes = await postForm('CaseInfo.ashx', {
+            Call: 'GetProcList',
+            case_id: caseId,
+            Recent: 'true',
+            tag: 'true',
+            nofinish: 'false',
+            proc_stage_pat: '',
+            ctrlproc_class: '',
+            search_no_key_fd: '',
+            create_date_start: '',
+            create_date_end: '',
+            pageSize: '50',
+            pageIndex: '1',
+            _PK: 'proc_id',
+            searchKey: '',
+            colsel: ';ctrl_proc;review_stage;proc_status;int_due_date;cus_due_date;legal_due_date;finish_date;pics;foreign_pics;revise_user;proc_note;contact_id;market_pk_id;pics_id;',
+            log_pagename: 'CaseManage.aspx',
+          })
+          const procs = asArr(procRes.TableRows)
+          const targetProc =
+            procs.find(p => asText(p.ctrl_proc) === '新申请' && asText(p.pics)) ??
+            procs.find(p => asText(p.proc_type) === 'OM' && asText(p.pics)) ??
+            procs.find(p => asText(p.ctrl_proc) !== '开卷' && asText(p.pics))
+          if (targetProc) {
+            easyHandler = asText(targetProc.pics)
+            if (!caseVolume) caseVolume = asText(targetProc.market_case_volume)
+            source = 'case_proc'
+          }
+        }
+      }
+    }
+
+    if ((!caseVolume || !easyHandler) && cleanApplyId) {
+      const caseListRes = await postForm('PatentAction.ashx', {
+        Call: 'GetCaseList',
+        id: cleanApplyId,
+        apply_id: cleanApplyId,
+        pageSize: '10',
+        pageIndex: '1',
+        _PK: 'apply_case_id',
+        colsel: ';is_relate_case;case_name;case_volume;customer_volume;contract_code;apply_type;ctrl_proc;technical_field;country;charge_dept;pic;sle_agent;oper;',
+        log_pagename: 'ApplyPatent.aspx',
+      })
+      const subcases = asArr(caseListRes.TableRows)
+      const sub =
+        (cleanManagerNo ? subcases.find(s => asText(s.customer_volume).toUpperCase() === cleanManagerNo) : undefined) ??
+        subcases[0]
+      if (sub) {
+        if (!caseVolume) caseVolume = asText(sub.case_volume)
+        if (!easyHandler) easyHandler = asText(sub.pic || sub.pics)
+        if (source === 'none' && (caseVolume || easyHandler)) source = 'proposal_case'
+      }
+    }
+
+    return { ok: true, caseVolume, easyHandler, source }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '查询知易通处理人失败。' }
+  }
+}
+
 export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost) {
   const proposalWal = new Qihu360ProposalWal(host.journal)
   const submitFlowWal = new Qihu360SubmitFlowWal(host.journal)
+  const confirmDelegateWal = new Qihu360ConfirmDelegateWal(host.journal)
   const listTasksFn = host.listOaTasks ?? list360OaNewApplicationTasks
   const readDetailFn = host.readOaDetail ?? read360OaProposalDetail
+  const readWfInfoFn = host.readOaWorkflowInfo ?? read360OaWorkflowInfo
   const downloadFn = host.downloadAttachment ?? download360OaAttachmentBase64
+  const confirmFn = host.confirmOaDelegation ?? confirm360OaDelegation
 
   const getFreshContext = async (): Promise<EasyConnectionContext> => {
     const ctx = host.getConnectionContext()
@@ -1454,6 +1599,46 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
         }
       }
 
+      // Sync 360 confirm-delegate WAL states (also covers pre-existing cases without proposal WAL)
+      await Promise.all(
+        managerNos.map(async managerNo => {
+          try {
+            const cScope = JSON.stringify(['qihu360-confirm-delegate', expectedOrigin, expectedOperator, managerNo])
+            const cHead = await host.journal({ slot: 'workflow-write', scope: cScope, op: 'get' })
+            const cRec = isRecord(cHead.payload) ? cHead.payload : null
+            if (!cRec || cRec.state !== 'completed') return
+            const prog = isRecord(cRec.progress) ? cRec.progress : {}
+            const nextNode = typeof prog.nextNode === 'string' && prog.nextNode ? prog.nextNode : '已确认委托'
+            const cv = typeof prog.caseVolume === 'string' ? prog.caseVolume : undefined
+            const eh = typeof prog.easyHandler === 'string' ? prog.easyHandler : undefined
+            const an = typeof prog.attorneyName === 'string' ? prog.attorneyName : undefined
+            if (receipts[managerNo]) {
+              receipts[managerNo].delegateConfirmed = true
+              receipts[managerNo].delegateConfirmedLabel = nextNode
+              if (cv && !receipts[managerNo].caseVolume) receipts[managerNo].caseVolume = cv
+              if (eh) receipts[managerNo].delegateEasyHandler = eh
+              if (an) receipts[managerNo].delegateAttorneyName = an
+            } else {
+              receipts[managerNo] = {
+                managerNo,
+                status: 'already_submitted',
+                steps: [],
+                finishedAt: new Date(typeof cRec.at === 'number' ? cRec.at : Date.now()).toISOString(),
+                ...(cv ? { caseVolume: cv } : {}),
+                easyOrigin: expectedOrigin,
+                writeStarted: false,
+                delegateConfirmed: true,
+                delegateConfirmedLabel: nextNode,
+                ...(eh ? { delegateEasyHandler: eh } : {}),
+                ...(an ? { delegateAttorneyName: an } : {}),
+              }
+            }
+          } catch {
+            // ignore single read failure
+          }
+        })
+      )
+
       return { ok: true, easyOrigin: expectedOrigin, receipts } satisfies Qihu360SyncWalStatesReply
     }
 
@@ -1540,6 +1725,215 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
           pendingVerification: true,
           error: err instanceof Error ? err.message : '提审异常。',
         } satisfies GeelyProposalFlowSubmitReply
+      }
+    }
+
+    if (message.action === 'confirmDelegate') {
+      const managerNo = typeof message.managerNo === 'string' ? message.managerNo.trim().toUpperCase() : ''
+      const dataId = typeof message.dataId === 'string' ? message.dataId.trim() : ''
+      const wfOInsId = typeof message.wfOInsId === 'string' ? message.wfOInsId.trim() : ''
+      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      const msgCaseVolume = typeof message.caseVolume === 'string' ? message.caseVolume.trim() : ''
+      const fallbackAttorneyName = typeof message.attorneyName === 'string' ? message.attorneyName.trim() : ''
+
+      if (!host.isWriteSwitchOpen()) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: '写开关已关闭，已拦截 360 确认委托。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+      if (!dataId || !wfOInsId || !managerNo) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: '缺少 360 确认委托必要参数（dataId / wfOInsId / managerNo）。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: '未连接已登录的 EASY 账号，无法比对处理人。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: '当前 EASY 站点不在允许范围内。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+
+      const expectedOrigin = ctx.easyOrigin
+      const expectedOperator = ctx.operatorId.toLowerCase()
+      const easyTabId = ctx.easyTabId
+      let dupParams: Record<string, string> | null = null
+      try {
+        dupParams = buildQihu360EasyDuplicateSearchParams(managerNo)
+      } catch {
+        dupParams = null
+      }
+
+      let lookup: { ok: true; caseVolume: string; easyHandler: string; source: string } | { ok: false; error: string } | undefined
+      try {
+        const lookupRes = await host.executeScript({
+          target: { tabId: easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runQihu360EasyLookupHandlerPageWorld,
+          args: [managerNo, applyId, dupParams],
+        })
+        lookup = lookupRes[0]?.result as typeof lookup
+      } catch (err) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: err instanceof Error ? err.message : '读取知易通处理人失败。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+
+      if (!lookup?.ok) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          error: lookup?.error || '未能从知易通获取案件处理人。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+
+      const effectiveCaseVolume = lookup.caseVolume || msgCaseVolume
+      const easyHandler = lookup.easyHandler
+      if (!effectiveCaseVolume) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          easyHandler,
+          error: '未获取到知易通我方文号，无法填写 360 代理机构文号。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+      if (!easyHandler) {
+        return {
+          ok: false,
+          pendingVerification: false,
+          managerNo,
+          caseVolume: effectiveCaseVolume,
+          error: '未获取到知易通处理人，请确认案件是否已分配代理人。',
+        } satisfies Qihu360ConfirmDelegateReply
+      }
+
+      const scope = JSON.stringify(['qihu360-confirm-delegate', expectedOrigin, expectedOperator, managerNo])
+      const canDispatch = () => {
+        const latest = host.getConnectionContext()
+        return (
+          host.isWriteSwitchOpen() &&
+          latest.sessionStatus === 'authenticated' &&
+          latest.easyOrigin === expectedOrigin &&
+          latest.operatorId.toLowerCase() === expectedOperator &&
+          latest.easyTabId === easyTabId
+        )
+      }
+
+      try {
+        const { reply } = await confirmDelegateWal.run(
+          scope,
+          true,
+          'confirm-delegate',
+          canDispatch,
+          async checkpoint => {
+            await checkpoint({
+              phase: 'confirming',
+              writeStarted: true,
+              managerNo,
+              caseVolume: effectiveCaseVolume,
+              easyHandler,
+              attorneyName: fallbackAttorneyName,
+            })
+            const res = await confirmFn({
+              dataId,
+              wfOInsId,
+              managerNo,
+              caseVolume: effectiveCaseVolume,
+              easyHandler,
+              fallbackAttorneyName,
+            })
+            if (res.ok && res.confirmed) {
+              await checkpoint({
+                phase: 'completed',
+                writeStarted: true,
+                managerNo,
+                caseVolume: res.caseVolume || effectiveCaseVolume,
+                easyHandler: res.easyHandler || easyHandler,
+                attorneyName: res.attorneyName || fallbackAttorneyName,
+                ...(res.nextNode ? { nextNode: res.nextNode } : {}),
+              })
+            }
+            return { reply: res }
+          },
+          {
+            initial: {
+              phase: 'init',
+              writeStarted: false,
+              managerNo,
+              caseVolume: effectiveCaseVolume,
+              easyHandler,
+              attorneyName: fallbackAttorneyName,
+            },
+            canResume: (v): v is { phase: 'init' | 'confirming' | 'completed'; writeStarted: boolean; managerNo: string; caseVolume: string; easyHandler: string; attorneyName: string; nextNode?: string } =>
+              isRecord(v) && v.writeStarted === false,
+            verifyPending: async () => {
+              try {
+                const [detailRes, wfRes] = await Promise.all([
+                  readDetailFn(dataId),
+                  readWfInfoFn(wfOInsId),
+                ])
+                const row = detailRes.detailRow
+                const remoteOfficeNo = typeof row?.OFFICEMNGNO === 'string' ? row.OFFICEMNGNO.trim() : ''
+                if (row && remoteOfficeNo === effectiveCaseVolume) {
+                  return {
+                    phase: 'init' as const,
+                    writeStarted: false,
+                    managerNo,
+                    caseVolume: effectiveCaseVolume,
+                    easyHandler,
+                    attorneyName: fallbackAttorneyName,
+                  }
+                }
+                const currentTask = isRecord(wfRes.currentTask) ? wfRes.currentTask : {}
+                const currentTaskName = typeof currentTask.NAME === 'string' ? currentTask.NAME.trim() : ''
+                if (currentTaskName === '代理机构确认撰写委托' && !remoteOfficeNo) {
+                  return {
+                    phase: 'init' as const,
+                    writeStarted: false,
+                    managerNo,
+                    caseVolume: effectiveCaseVolume,
+                    easyHandler,
+                    attorneyName: fallbackAttorneyName,
+                  }
+                }
+              } catch {
+                // Keep pending lock when remote verification fails.
+              }
+              return undefined
+            },
+          }
+        )
+        return reply
+      } catch (err) {
+        return {
+          ok: false,
+          pendingVerification: true,
+          managerNo,
+          caseVolume: effectiveCaseVolume,
+          easyHandler,
+          error: err instanceof Error ? err.message : '确认委托执行异常。',
+        } satisfies Qihu360ConfirmDelegateReply
       }
     }
 

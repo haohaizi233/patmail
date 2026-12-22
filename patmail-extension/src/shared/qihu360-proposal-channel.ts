@@ -89,6 +89,11 @@ export interface Qihu360ProposalReceipt {
   serverState?: GeelyProposalServerState
   flowSubmitted?: boolean
   flowSubmitLabel?: string
+  delegateConfirmed?: boolean
+  delegateConfirmedLabel?: string
+  delegateEasyHandler?: string
+  delegateAttorneyName?: string
+  delegateError?: string
 }
 
 export interface Qihu360ProposalWalProgress {
@@ -145,6 +150,20 @@ export interface Qihu360OpenEasyProposalReply {
 
 export type Qihu360ProposalSubmitFlowReply = GeelyProposalFlowSubmitReply
 
+export interface Qihu360ConfirmDelegateReply {
+  ok: boolean
+  confirmed?: boolean
+  alreadyConfirmed?: boolean
+  mismatch?: boolean
+  pendingVerification?: boolean
+  managerNo: string
+  caseVolume?: string
+  easyHandler?: string
+  attorneyName?: string
+  nextNode?: string
+  error?: string
+}
+
 export type Qihu360ProposalRequest =
   | {
       channel: typeof QIHU360_PROPOSAL_CHANNEL
@@ -177,6 +196,16 @@ export type Qihu360ProposalRequest =
       applyId: string
       managerNo: string
       options: GeelyProposalFlowSubmitOptions
+    }
+  | {
+      channel: typeof QIHU360_PROPOSAL_CHANNEL
+      action: 'confirmDelegate'
+      dataId: string
+      wfOInsId: string
+      managerNo: string
+      applyId?: string
+      caseVolume?: string
+      attorneyName?: string
     }
   | {
       channel: typeof QIHU360_PROPOSAL_CHANNEL

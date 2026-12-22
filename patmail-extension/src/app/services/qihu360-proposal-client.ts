@@ -1,6 +1,7 @@
 import type { GeelyProposalFlowSubmitOptions } from '../../shared/geely-proposal-channel'
 import {
   QIHU360_PROPOSAL_CHANNEL,
+  type Qihu360ConfirmDelegateReply,
   type Qihu360ExecuteProposalReply,
   type Qihu360ListOaDelegationsReply,
   type Qihu360OaTaskScope,
@@ -82,6 +83,21 @@ export function submit360ProposalFlow(
     applyId,
     managerNo,
     options,
+  })
+}
+
+export function confirm360ProposalDelegate(params: {
+  dataId: string
+  wfOInsId: string
+  managerNo: string
+  applyId?: string
+  caseVolume?: string
+  attorneyName?: string
+}): Promise<Qihu360ConfirmDelegateReply> {
+  return sendRequest<Qihu360ConfirmDelegateReply>({
+    channel: QIHU360_PROPOSAL_CHANNEL,
+    action: 'confirmDelegate',
+    ...params,
   })
 }
 
