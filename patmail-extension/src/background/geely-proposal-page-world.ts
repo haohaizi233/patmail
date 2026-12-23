@@ -4,6 +4,8 @@ import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
 import {
   GEELY_AUTOMATION_CHANNEL,
+  type GeelyActiveProposalHit,
+  type GeelyActiveProposalStage,
   type GeelyExmailCandidate,
   type GeelyExmailFetchItem,
   type GeelyExecuteProposalReply,
@@ -16,6 +18,7 @@ import {
   type GeelyMultipleInventorNotice,
   type GeelyOpenEasyCaseReply,
   type GeelyOpenEasyProposalReply,
+  type GeelyProbeActiveProposalsReply,
   type GeelyProposalExecutionReceipt,
   type GeelyProposalFlowSubmitOptions,
   type GeelyProposalFlowSubmitReply,
@@ -38,6 +41,9 @@ const EXMAIL_ORIGIN = 'https://exmail.qq.com'
 class GeelyProposalWal extends WorkflowWal<{ receipt: GeelyProposalExecutionReceipt }, GeelyProposalWalProgress> {
   protected completed({ receipt }: { receipt: GeelyProposalExecutionReceipt }): boolean {
     return receipt.status === 'created'
+  }
+  protected notSent({ receipt }: { receipt: GeelyProposalExecutionReceipt }): boolean {
+    return receipt.writeStarted === false && receipt.status !== 'created'
   }
 }
 
@@ -66,7 +72,7 @@ export interface GeelyEasyPreflightContext {
 }
 
 export type GeelyEasyPreflightResult =
-  | { ok: true; alreadyExists: true; existingCount: number }
+  | { ok: true; alreadyExists: true; existingCount: number; activeHit?: GeelyActiveProposalHit }
   | { ok: true; alreadyExists: false; context: GeelyEasyPreflightContext }
   | { ok: false; error: string; failedStep?: string }
 
@@ -1205,21 +1211,320 @@ export async function runGeelyExmailReadBodiesPageWorld(
 }
 
 /**
- * Injected into an authenticated EASY tab MAIN world to probe whether a customer case number already exists.
+ * Injected into an authenticated EASY tab MAIN world to batch-scan draft & in-review proposals
+ * (`ApplyDraftList`, `GetProcessByTypeAP`, `GetProcessByType_AP`) and confirm customer_volume via `GetCaseList`.
  * Read-only; must stay completely self-contained.
  */
-export async function runGeelyEasyDuplicateProbePageWorld(
-  caseNumber: string,
-  duplicateSearchParams: Record<string, string>
-): Promise<{ ok: true; total: number } | { ok: false; error: string }> {
+export async function runGeelyEasyProbeActiveProposalsPageWorld(
+  targets: Array<{ caseNumber: string; patentName: string }>
+): Promise<GeelyProbeActiveProposalsReply> {
   const REQUEST_TIMEOUT_MS = 25_000
-  const RETRY_DELAYS_MS = [600, 1500, 3000]
+  const RETRY_DELAYS_MS = [600, 1500]
+  const PAGE_SIZE = 100
+  const MAX_PAGES = 5
+  const SUBCASE_CONCURRENCY = 4
+  const AP_COLSEL = ';undefined;undefined;apply_name;tapp_no;tcase_volume;ctrl_proc;case_type_zh_cn;apply_type;business_type;customer_name;cn_name;create_time;node_name_zh_cn;update_time;now_remark;urgency_name;'
+
   const asRec = (v: unknown): Record<string, unknown> =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const asArr = (v: unknown): Record<string, unknown>[] =>
     Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
   const asText = (v: unknown): string =>
     typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+  const normTitle = (s: string): string => s.trim().replace(/\s+/g, '').toLowerCase()
+
+  const validTargets = targets
+    .map(t => ({
+      caseNumber: asText(t?.caseNumber).trim().toUpperCase(),
+      patentName: asText(t?.patentName).trim(),
+      norm: normTitle(asText(t?.patentName)),
+    }))
+    .filter(t => t.caseNumber && t.norm)
+
+  if (validTargets.length === 0) {
+    return { ok: true, hits: {} }
+  }
+
+  const targetByCase = new Map<string, { caseNumber: string; patentName: string; norm: string }>()
+  const targetsByTitle = new Map<string, Array<{ caseNumber: string; patentName: string; norm: string }>>()
+  for (const t of validTargets) {
+    targetByCase.set(t.caseNumber, t)
+    const bucket = targetsByTitle.get(t.norm)
+    if (bucket) bucket.push(t)
+    else targetsByTitle.set(t.norm, [t])
+  }
+
+  const sendOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, REQUEST_TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      const text = await resp.text()
+      if (!resp.ok) {
+        const httpErr = new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+          throw Object.assign(httpErr, { nonRetryable: true })
+        }
+        throw httpErr
+      }
+      let json: Record<string, unknown>
+      try {
+        json = asRec(JSON.parse(text))
+      } catch {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) {
+        throw Object.assign(new Error('EASY 登录态已失效，请重新登录后重试。'), { nonRetryable: true })
+      }
+      const ciMessage = asText(ci.Message).trim()
+      if (ci.Status === false && /系统繁忙|稍后重试|请稍候|busy/i.test(ciMessage)) {
+        throw Object.assign(new Error(`EASY 接口 ${params.Call ?? ''}：${ciMessage}`), { transient: true, busy: true })
+      }
+      return json
+    } catch (err) {
+      if (timedOut) throw new Error(`EASY 接口 ${ashx} (${params.Call ?? ''}) 请求超时`)
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const postRead = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await sendOnce(ashx, params)
+      } catch (err) {
+        lastErr = err
+        const nonRetryable = Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
+        if (nonRetryable || attempt >= RETRY_DELAYS_MS.length) throw err
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS_MS[attempt]))
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('EASY 在途提案查重失败')
+  }
+
+  interface CandidateEntry {
+    applyId: string
+    stage: GeelyActiveProposalStage
+    stageLabel: string
+    caseVolume: string
+    patentName: string
+    normName: string
+  }
+
+  const sources: Array<{
+    ashx: string
+    call: string
+    extra: Record<string, string>
+    stage: GeelyActiveProposalStage
+    optionalPermission?: boolean
+  }> = [
+    {
+      ashx: 'PatentAction.ashx',
+      call: 'ApplyDraftList',
+      extra: { colsel: '', log_pagename: 'ApplyDraft.aspx' },
+      stage: 'draft',
+    },
+    {
+      ashx: 'Common.ashx',
+      call: 'GetProcessByTypeAP',
+      extra: { colsel: AP_COLSEL, log_pagename: 'ProcessNew.aspx' },
+      stage: 'in_review',
+    },
+    {
+      ashx: 'Common.ashx',
+      call: 'GetProcessByType_AP',
+      extra: { flow_type: 'AP', search: '1', colsel: '', log_pagename: 'CaseFlow.aspx' },
+      stage: 'in_review',
+      optionalPermission: true,
+    },
+  ]
+
+  try {
+    const sourceResults = await Promise.all(
+      sources.map(async src => {
+        const firstRes = await postRead(src.ashx, {
+          Call: src.call,
+          pageIndex: '1',
+          pageSize: String(PAGE_SIZE),
+          searchKey: '吉利',
+          _t: String(Date.now()),
+          ...src.extra,
+        })
+        const firstCi = asRec(firstRes.ClientInfo)
+        const firstMsg = asText(firstCi.Message).trim()
+        if (firstCi.Status === false) {
+          if (src.optionalPermission && /无权|权限/.test(firstMsg)) {
+            return { ok: true as const, src, rows: [] as Record<string, unknown>[] }
+          }
+          return { ok: false as const, error: `EASY 在途提案查询（${src.call}）失败：${firstMsg || '服务端返回异常'}` }
+        }
+        const firstRows = asArr(firstRes.TableRows)
+        const rawTotal = asText(firstRes.TableRowsCount).trim()
+        const total = /^\d+$/.test(rawTotal) ? Number(rawTotal) : firstRows.length
+        const allRows = [...firstRows]
+        if (firstRows.length >= PAGE_SIZE && total > PAGE_SIZE) {
+          const lastPage = Math.min(MAX_PAGES, Math.ceil(total / PAGE_SIZE))
+          const pageNumbers: number[] = []
+          for (let page = 2; page <= lastPage; page += 1) pageNumbers.push(page)
+          const extraResults = await Promise.all(
+            pageNumbers.map(page =>
+              postRead(src.ashx, {
+                Call: src.call,
+                pageIndex: String(page),
+                pageSize: String(PAGE_SIZE),
+                searchKey: '吉利',
+                _t: String(Date.now()),
+                ...src.extra,
+              })
+            )
+          )
+          for (const extraRes of extraResults) {
+            const ci = asRec(extraRes.ClientInfo)
+            const msg = asText(ci.Message).trim()
+            if (ci.Status === false) {
+              if (src.optionalPermission && /无权|权限/.test(msg)) continue
+              return { ok: false as const, error: `EASY 在途提案查询（${src.call}）失败：${msg || '服务端返回异常'}` }
+            }
+            allRows.push(...asArr(extraRes.TableRows))
+          }
+        }
+        return { ok: true as const, src, rows: allRows }
+      })
+    )
+
+    const failedSource = sourceResults.find(r => !r.ok)
+    if (failedSource && !failedSource.ok) {
+      return { ok: false, error: failedSource.error }
+    }
+
+    const candidateMap = new Map<string, CandidateEntry>()
+    for (const res of sourceResults) {
+      if (!res.ok) continue
+      const { src, rows } = res
+      for (const row of rows) {
+        const applyId = asText(row.apply_id || row.obj_id || row.objid).trim()
+        if (!applyId) continue
+        const applyName = asText(row.apply_name || row.case_name).trim()
+        const normName = normTitle(applyName)
+        if (!normName || !targetsByTitle.has(normName)) continue
+        const customerName = asText(row.customer_name).trim()
+        if (customerName && !customerName.includes('吉利')) continue
+        const nodeName = asText(row.node_name_zh_cn).trim()
+        const stageLabel = src.stage === 'draft' ? '草稿箱' : `提案流程·${nodeName || '审核中'}`
+        const caseVolume = asText(row.tcase_volume || row.case_volume).trim()
+        const key = applyId.toLowerCase()
+        const prev = candidateMap.get(key)
+        if (!prev || (prev.stage === 'draft' && src.stage === 'in_review')) {
+          candidateMap.set(key, {
+            applyId,
+            stage: src.stage,
+            stageLabel,
+            caseVolume: caseVolume || prev?.caseVolume || '',
+            patentName: applyName,
+            normName,
+          })
+        }
+      }
+    }
+
+    const hits: Record<string, GeelyActiveProposalHit> = {}
+    const candidates = Array.from(candidateMap.values())
+    let cursor = 0
+    const inspectCandidate = async (cand: CandidateEntry): Promise<void> => {
+      const caseRes = await postRead('PatentAction.ashx', {
+        Call: 'GetCaseList',
+        id: cand.applyId,
+        apply_id: cand.applyId,
+      })
+      const ci = asRec(caseRes.ClientInfo)
+      if (ci.Status === false) {
+        throw new Error(`EASY 子案回查（${cand.applyId}）失败：${asText(ci.Message).trim() || '服务端返回异常'}`)
+      }
+      const subRows = asArr(caseRes.TableRows)
+      const hasAnyCustomerVolume = subRows.some(r => asText(r.customer_volume).trim().length > 0)
+      if (hasAnyCustomerVolume) {
+        for (const sub of subRows) {
+          const cv = asText(sub.customer_volume).trim().toUpperCase()
+          if (!cv || !targetByCase.has(cv)) continue
+          const hitVolume = asText(sub.case_volume).trim() || cand.caseVolume || undefined
+          const prevHit = hits[cv]
+          if (!prevHit || prevHit.matchedBy !== 'customer_volume' || (prevHit.stage === 'draft' && cand.stage === 'in_review')) {
+            hits[cv] = {
+              caseNumber: cv,
+              applyId: cand.applyId,
+              stage: cand.stage,
+              stageLabel: cand.stageLabel,
+              ...(hitVolume ? { caseVolume: hitVolume } : {}),
+              patentName: cand.patentName,
+              matchedBy: 'customer_volume',
+            }
+          }
+        }
+      } else if (subRows.length === 0) {
+        const matchedTargets = targetsByTitle.get(cand.normName) ?? []
+        for (const t of matchedTargets) {
+          if (hits[t.caseNumber]) continue
+          hits[t.caseNumber] = {
+            caseNumber: t.caseNumber,
+            applyId: cand.applyId,
+            stage: cand.stage,
+            stageLabel: cand.stageLabel,
+            ...(cand.caseVolume ? { caseVolume: cand.caseVolume } : {}),
+            patentName: cand.patentName,
+            matchedBy: 'title_without_subcase',
+          }
+        }
+      }
+    }
+
+    const workers = new Array(Math.min(SUBCASE_CONCURRENCY, candidates.length)).fill(0).map(async () => {
+      while (cursor < candidates.length) {
+        const cand = candidates[cursor++]
+        await inspectCandidate(cand)
+      }
+    })
+    await Promise.all(workers)
+    return { ok: true, hits }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'EASY 在途提案查重失败' }
+  }
+}
+
+/**
+ * Injected into an authenticated EASY tab MAIN world to probe whether a customer case number already exists.
+ * Read-only; must stay completely self-contained.
+ */
+export async function runGeelyEasyDuplicateProbePageWorld(
+  caseNumber: string,
+  duplicateSearchParams: Record<string, string>,
+  patentName?: string
+): Promise<{ ok: true; total: number; activeHit?: GeelyActiveProposalHit } | { ok: false; error: string }> {
+  const REQUEST_TIMEOUT_MS = 25_000
+  const RETRY_DELAYS_MS = [600, 1500, 3000]
+  const AP_COLSEL = ';undefined;undefined;apply_name;tapp_no;tcase_volume;ctrl_proc;case_type_zh_cn;apply_type;business_type;customer_name;cn_name;create_time;node_name_zh_cn;update_time;now_remark;urgency_name;'
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : ''
+  const normTitle = (s: string): string => s.trim().replace(/\s+/g, '').toLowerCase()
 
   const sendOnce = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
     const controller = new AbortController()
@@ -1285,7 +1590,127 @@ export async function runGeelyEasyDuplicateProbePageWorld(
     throw lastErr instanceof Error ? lastErr : new Error('EASY 核验查询失败')
   }
 
+  const queryActiveHit = async (targetCase: string, targetTitle: string): Promise<{ ok: true; hit?: GeelyActiveProposalHit } | { ok: false; error: string }> => {
+    const cleanCase = targetCase.trim().toUpperCase()
+    const cleanTitle = targetTitle.trim()
+    const targetNorm = normTitle(cleanTitle)
+    if (!cleanCase || !targetNorm) return { ok: true }
+
+    const sources: Array<{
+      ashx: string
+      call: string
+      extra: Record<string, string>
+      stage: GeelyActiveProposalStage
+      optionalPermission?: boolean
+    }> = [
+      { ashx: 'PatentAction.ashx', call: 'ApplyDraftList', extra: { colsel: '', log_pagename: 'ApplyDraft.aspx' }, stage: 'draft' },
+      { ashx: 'Common.ashx', call: 'GetProcessByTypeAP', extra: { colsel: AP_COLSEL, log_pagename: 'ProcessNew.aspx' }, stage: 'in_review' },
+      { ashx: 'Common.ashx', call: 'GetProcessByType_AP', extra: { flow_type: 'AP', search: '1', colsel: '', log_pagename: 'CaseFlow.aspx' }, stage: 'in_review', optionalPermission: true },
+    ]
+    const sourceResults = await Promise.all(
+      sources.map(async src => {
+        const res = await postRead(src.ashx, {
+          Call: src.call,
+          pageIndex: '1',
+          pageSize: '50',
+          searchKey: cleanTitle,
+          _t: String(Date.now()),
+          ...src.extra,
+        })
+        const ci = asRec(res.ClientInfo)
+        const ciMessage = asText(ci.Message).trim()
+        if (ci.Status === false) {
+          if (src.optionalPermission && /无权|权限/.test(ciMessage)) {
+            return { ok: true as const, src, rows: [] as Record<string, unknown>[] }
+          }
+          return { ok: false as const, error: `EASY 在途提案查询（${src.call}）失败：${ciMessage || '服务端返回异常'}` }
+        }
+        return { ok: true as const, src, rows: asArr(res.TableRows) }
+      })
+    )
+    const failedSrc = sourceResults.find(r => !r.ok)
+    if (failedSrc && !failedSrc.ok) return { ok: false, error: failedSrc.error }
+
+    const candidates = new Map<string, { applyId: string; stage: GeelyActiveProposalStage; stageLabel: string; caseVolume: string; patentName: string }>()
+    for (const res of sourceResults) {
+      if (!res.ok) continue
+      const { src, rows } = res
+      for (const row of rows) {
+        const applyId = asText(row.apply_id || row.obj_id || row.objid).trim()
+        if (!applyId) continue
+        const applyName = asText(row.apply_name || row.case_name).trim()
+        if (normTitle(applyName) !== targetNorm) continue
+        const customerName = asText(row.customer_name).trim()
+        if (customerName && !customerName.includes('吉利')) continue
+        const nodeName = asText(row.node_name_zh_cn).trim()
+        const stageLabel = src.stage === 'draft' ? '草稿箱' : `提案流程·${nodeName || '审核中'}`
+        const caseVolume = asText(row.tcase_volume || row.case_volume).trim()
+        const key = applyId.toLowerCase()
+        const prev = candidates.get(key)
+        if (!prev || (prev.stage === 'draft' && src.stage === 'in_review')) {
+          candidates.set(key, { applyId, stage: src.stage, stageLabel, caseVolume: caseVolume || prev?.caseVolume || '', patentName: applyName })
+        }
+      }
+    }
+
+    const candList = Array.from(candidates.values())
+    const inspectResults = await Promise.all(
+      candList.map(async cand => {
+        const caseRes = await postRead('PatentAction.ashx', { Call: 'GetCaseList', id: cand.applyId, apply_id: cand.applyId })
+        const ci = asRec(caseRes.ClientInfo)
+        if (ci.Status === false) {
+          return { ok: false as const, error: `EASY 子案回查（${cand.applyId}）失败：${asText(ci.Message).trim() || '服务端返回异常'}` }
+        }
+        const subRows = asArr(caseRes.TableRows)
+        const exactSub = subRows.find(r => asText(r.customer_volume).trim().toUpperCase() === cleanCase)
+        if (exactSub) {
+          const hitVolume = asText(exactSub.case_volume).trim() || cand.caseVolume || undefined
+          return {
+            ok: true as const,
+            hit: {
+              caseNumber: cleanCase,
+              applyId: cand.applyId,
+              stage: cand.stage,
+              stageLabel: cand.stageLabel,
+              ...(hitVolume ? { caseVolume: hitVolume } : {}),
+              patentName: cand.patentName,
+              matchedBy: 'customer_volume' as const,
+            },
+          }
+        }
+        const hasAnyCustomerVolume = subRows.some(r => asText(r.customer_volume).trim().length > 0)
+        if (!hasAnyCustomerVolume && subRows.length === 0) {
+          return {
+            ok: true as const,
+            hit: {
+              caseNumber: cleanCase,
+              applyId: cand.applyId,
+              stage: cand.stage,
+              stageLabel: cand.stageLabel,
+              ...(cand.caseVolume ? { caseVolume: cand.caseVolume } : {}),
+              patentName: cand.patentName,
+              matchedBy: 'title_without_subcase' as const,
+            },
+          }
+        }
+        return { ok: true as const, hit: undefined }
+      })
+    )
+    const failedInspect = inspectResults.find(r => !r.ok)
+    if (failedInspect && !failedInspect.ok) return { ok: false, error: failedInspect.error }
+    const exactHit = inspectResults.find(r => r.ok && r.hit?.matchedBy === 'customer_volume')
+    if (exactHit && exactHit.ok && exactHit.hit) return { ok: true, hit: exactHit.hit }
+    const fallbackHit = inspectResults.find(r => r.ok && r.hit?.matchedBy === 'title_without_subcase')
+    return { ok: true, hit: fallbackHit && fallbackHit.ok ? fallbackHit.hit : undefined }
+  }
+
   try {
+    const activePromise = typeof patentName === 'string' && patentName.trim()
+      ? queryActiveHit(caseNumber, patentName).catch((err): { ok: false; error: string } => ({
+          ok: false,
+          error: err instanceof Error ? err.message : 'EASY 在途提案查询失败',
+        }))
+      : null
     const basicRes = await postRead('CaseInfo.ashx', { Call: 'IPGetBasicData' })
     const caseTypes = asArr(basicRes.CaseType ?? basicRes.caseType)
     const patentCaseType =
@@ -1305,7 +1730,14 @@ export async function runGeelyEasyDuplicateProbePageWorld(
       ci.Status === false || (ci.Result === false && !emptyLookup)) {
       return { ok: false, error: 'EASY 查重未返回有效总数，无法确认原站是否还有该文号。' }
     }
-    return { ok: true, total: Math.max(Number(rawTotal), asArr(dupRes.rows ?? dupRes.TableRows).length) }
+    const total = Math.max(Number(rawTotal), asArr(dupRes.rows ?? dupRes.TableRows).length)
+    if (total > 0) return { ok: true, total }
+    if (activePromise) {
+      const active = await activePromise
+      if (!active.ok) return { ok: false, error: active.error }
+      if (active.hit) return { ok: true, total: 1, activeHit: active.hit }
+    }
+    return { ok: true, total: 0 }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'EASY 核验查询失败' }
   }
@@ -2067,8 +2499,129 @@ export async function runGeelyEasyPreflightPageWorld(
     return client.Result === false || (fromCaseSearch && client.Result !== true) ? undefined : observedCount
   }
 
-  const queryDuplicate = async (caseTypeId: string): Promise<{ ok: true; count: number } | { ok: false; error: string }> => {
+  const queryActiveProposal = async (): Promise<{ ok: true; hit?: GeelyActiveProposalHit } | { ok: false; error: string }> => {
+    const normTitle = (s: string): string => s.trim().replace(/\s+/g, '').toLowerCase()
+    const AP_COLSEL = ';undefined;undefined;apply_name;tapp_no;tcase_volume;ctrl_proc;case_type_zh_cn;apply_type;business_type;customer_name;cn_name;create_time;node_name_zh_cn;update_time;now_remark;urgency_name;'
+    const cleanCase = payload.caseNumber.trim().toUpperCase()
+    const cleanTitle = payload.patentName.trim()
+    const targetNorm = normTitle(cleanTitle)
+    if (!cleanCase || !targetNorm) return { ok: true }
+
+    const sources: Array<{
+      ashx: string
+      call: string
+      extra: Record<string, string>
+      stage: GeelyActiveProposalStage
+      optionalPermission?: boolean
+    }> = [
+      { ashx: 'PatentAction.ashx', call: 'ApplyDraftList', extra: { colsel: '', log_pagename: 'ApplyDraft.aspx' }, stage: 'draft' },
+      { ashx: 'Common.ashx', call: 'GetProcessByTypeAP', extra: { colsel: AP_COLSEL, log_pagename: 'ProcessNew.aspx' }, stage: 'in_review' },
+      { ashx: 'Common.ashx', call: 'GetProcessByType_AP', extra: { flow_type: 'AP', search: '1', colsel: '', log_pagename: 'CaseFlow.aspx' }, stage: 'in_review', optionalPermission: true },
+    ]
+    const sourceResults = await Promise.all(
+      sources.map(async src => {
+        const res = await postReadForm(src.ashx, {
+          Call: src.call,
+          pageIndex: '1',
+          pageSize: '50',
+          searchKey: cleanTitle,
+          _t: String(Date.now()),
+          ...src.extra,
+        })
+        const ci = asRec(res.ClientInfo)
+        const ciMessage = asText(ci.Message).trim()
+        if (ci.Status === false) {
+          if (src.optionalPermission && /无权|权限/.test(ciMessage)) {
+            return { ok: true as const, src, rows: [] as Record<string, unknown>[] }
+          }
+          return { ok: false as const, error: `EASY 在途提案查重失败（${src.call}）：${ciMessage || '服务端返回异常'}` }
+        }
+        return { ok: true as const, src, rows: asArr(res.TableRows) }
+      })
+    )
+    const failedSrc = sourceResults.find(r => !r.ok)
+    if (failedSrc && !failedSrc.ok) return { ok: false, error: failedSrc.error }
+
+    const candidates = new Map<string, { applyId: string; stage: GeelyActiveProposalStage; stageLabel: string; caseVolume: string; patentName: string }>()
+    for (const res of sourceResults) {
+      if (!res.ok) continue
+      const { src, rows } = res
+      for (const row of rows) {
+        const applyId = asText(row.apply_id || row.obj_id || row.objid).trim()
+        if (!applyId) continue
+        const applyName = asText(row.apply_name || row.case_name).trim()
+        if (normTitle(applyName) !== targetNorm) continue
+        const customerName = asText(row.customer_name).trim()
+        if (customerName && !customerName.includes('吉利')) continue
+        const nodeName = asText(row.node_name_zh_cn).trim()
+        const stageLabel = src.stage === 'draft' ? '草稿箱' : `提案流程·${nodeName || '审核中'}`
+        const caseVolume = asText(row.tcase_volume || row.case_volume).trim()
+        const key = applyId.toLowerCase()
+        const prev = candidates.get(key)
+        if (!prev || (prev.stage === 'draft' && src.stage === 'in_review')) {
+          candidates.set(key, { applyId, stage: src.stage, stageLabel, caseVolume: caseVolume || prev?.caseVolume || '', patentName: applyName })
+        }
+      }
+    }
+
+    const candList = Array.from(candidates.values())
+    const inspectResults = await Promise.all(
+      candList.map(async cand => {
+        const caseRes = await postReadForm('PatentAction.ashx', { Call: 'GetCaseList', id: cand.applyId, apply_id: cand.applyId })
+        const ci = asRec(caseRes.ClientInfo)
+        if (ci.Status === false) {
+          return { ok: false as const, error: `EASY 在途提案查重失败（GetCaseList ${cand.applyId}）：${asText(ci.Message).trim() || '服务端返回异常'}` }
+        }
+        const subRows = asArr(caseRes.TableRows)
+        const exactSub = subRows.find(r => asText(r.customer_volume).trim().toUpperCase() === cleanCase)
+        if (exactSub) {
+          const hitVolume = asText(exactSub.case_volume).trim() || cand.caseVolume || undefined
+          return {
+            ok: true as const,
+            hit: {
+              caseNumber: cleanCase,
+              applyId: cand.applyId,
+              stage: cand.stage,
+              stageLabel: cand.stageLabel,
+              ...(hitVolume ? { caseVolume: hitVolume } : {}),
+              patentName: cand.patentName,
+              matchedBy: 'customer_volume' as const,
+            },
+          }
+        }
+        const hasAnyCustomerVolume = subRows.some(r => asText(r.customer_volume).trim().length > 0)
+        if (!hasAnyCustomerVolume && subRows.length === 0) {
+          return {
+            ok: true as const,
+            hit: {
+              caseNumber: cleanCase,
+              applyId: cand.applyId,
+              stage: cand.stage,
+              stageLabel: cand.stageLabel,
+              ...(cand.caseVolume ? { caseVolume: cand.caseVolume } : {}),
+              patentName: cand.patentName,
+              matchedBy: 'title_without_subcase' as const,
+            },
+          }
+        }
+        return { ok: true as const, hit: undefined }
+      })
+    )
+    const failedInspect = inspectResults.find(r => !r.ok)
+    if (failedInspect && !failedInspect.ok) return { ok: false, error: failedInspect.error }
+    const exactHit = inspectResults.find(r => r.ok && r.hit?.matchedBy === 'customer_volume')
+    if (exactHit && exactHit.ok && exactHit.hit) return { ok: true, hit: exactHit.hit }
+    const fallbackHit = inspectResults.find(r => r.ok && r.hit?.matchedBy === 'title_without_subcase')
+    return { ok: true, hit: fallbackHit && fallbackHit.ok ? fallbackHit.hit : undefined }
+  }
+
+  const queryDuplicate = async (caseTypeId: string): Promise<{ ok: true; count: number; activeHit?: GeelyActiveProposalHit } | { ok: false; error: string }> => {
+    const activePromise = queryActiveProposal().catch((err): { ok: false; error: string } => ({
+      ok: false,
+      error: `EASY 在途提案查重失败：${err instanceof Error ? err.message : '查询异常'}`,
+    }))
     let primaryError = '文件查询未返回有效查重结果'
+    let formalCount: number | undefined
     try {
       const result = await postReadForm('CaseInfo.ashx', {
         ...duplicateSearchParams,
@@ -2076,30 +2629,42 @@ export async function runGeelyEasyPreflightPageWorld(
         case_volume_customer: payload.caseNumber,
       })
       const count = duplicateCount(result, false)
-      if (count !== undefined) return { ok: true, count }
-      const client = asRec(result.ClientInfo)
-      const message = asText(client.Message).trim()
-      if (message && (client.Status === false || client.Result === false)) return { ok: false, error: `EASY 文件查重失败：${message}` }
+      if (count !== undefined) formalCount = count
+      else {
+        const client = asRec(result.ClientInfo)
+        const message = asText(client.Message).trim()
+        if (message && (client.Status === false || client.Result === false)) return { ok: false, error: `EASY 文件查重失败：${message}` }
+      }
     } catch (error) {
       primaryError = error instanceof Error ? error.message : primaryError
       if (error && typeof error === 'object' && 'nonRetryable' in error) return { ok: false, error: primaryError }
     }
 
-    if (!caseSearchParams?.Element) return { ok: false, error: `EASY 建案查重失败：${primaryError}。` }
-    try {
-      const result = await postReadForm('CaseInfo.ashx', {
-        ...caseSearchParams,
-        Element: caseSearchParams.Element.replace(/(&lt;case_type&gt;)[^&]*(&lt;\/case_type&gt;)/,
-          (_match, start: string, end: string) => `${start}${caseTypeId}${end}`),
-      })
-      const count = duplicateCount(result, true)
-      if (count !== undefined) return { ok: true, count }
-      const reason = asText(asRec(result.ClientInfo).Message).trim() || '回执不完整'
-      return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : '查询异常'
-      return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
+    if (formalCount === undefined) {
+      if (!caseSearchParams?.Element) return { ok: false, error: `EASY 建案查重失败：${primaryError}。` }
+      try {
+        const result = await postReadForm('CaseInfo.ashx', {
+          ...caseSearchParams,
+          Element: caseSearchParams.Element.replace(/(&lt;case_type&gt;)[^&]*(&lt;\/case_type&gt;)/,
+            (_match, start: string, end: string) => `${start}${caseTypeId}${end}`),
+        })
+        const count = duplicateCount(result, true)
+        if (count !== undefined) formalCount = count
+        else {
+          const reason = asText(asRec(result.ClientInfo).Message).trim() || '回执不完整'
+          return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : '查询异常'
+        return { ok: false, error: `EASY 建案查重失败：${primaryError}；案件查询：${reason}。` }
+      }
     }
+
+    if (formalCount > 0) return { ok: true, count: formalCount }
+    const active = await activePromise
+    if (!active.ok) return { ok: false, error: active.error }
+    if (active.hit) return { ok: true, count: 1, activeHit: active.hit }
+    return { ok: true, count: 0 }
   }
 
   try {
@@ -2142,7 +2707,14 @@ export async function runGeelyEasyPreflightPageWorld(
     ])
 
     if (duplicate && !duplicate.ok) return { ...duplicate, failedStep: '建案前客户文号查重' }
-    if (duplicate && duplicate.count > 0) return { ok: true, alreadyExists: true, existingCount: duplicate.count }
+    if (duplicate && duplicate.count > 0) {
+      return {
+        ok: true,
+        alreadyExists: true,
+        existingCount: duplicate.count,
+        ...(duplicate.activeHit ? { activeHit: duplicate.activeHit } : {}),
+      }
+    }
 
     const customers = asArr(custRes.customer)
     const geelyCustomer =
@@ -3790,6 +4362,10 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
               }
             }
             if (preflight.alreadyExists) {
+              const hit = preflight.activeHit
+              const stageDesc = hit
+                ? `${hit.stageLabel}${hit.caseVolume ? ` · ${hit.caseVolume}` : ''}`
+                : ''
               return {
                 receipt: {
                   caseNumber: item.caseNumber,
@@ -3798,11 +4374,25 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
                     {
                       name: '实时查重拦截',
                       ok: false,
-                      detail: `EASY 中已存在 ${preflight.existingCount} 条记录`,
+                      detail: hit
+                        ? `EASY 已存在在途提案（${stageDesc}，apply_id=${hit.applyId}）`
+                        : `EASY 中已存在 ${preflight.existingCount} 条记录`,
                     },
                   ],
                   finishedAt: new Date().toISOString(),
-                  error: `客户文号 ${item.caseNumber} 在 EASY 中已存在（${preflight.existingCount} 条），已拦截重复建案。`,
+                  error: hit
+                    ? `客户文号 ${item.caseNumber} 在 EASY 中已存在（${stageDesc}），已拦截重复建案。`
+                    : `客户文号 ${item.caseNumber} 在 EASY 中已存在（${preflight.existingCount} 条），已拦截重复建案。`,
+                  ...(hit
+                    ? {
+                        applyId: hit.applyId,
+                        ...(hit.caseVolume ? { caseVolume: hit.caseVolume } : {}),
+                        activeStage: hit.stage,
+                        activeStageLabel: hit.stageLabel,
+                        flowSubmitted: hit.stage === 'in_review',
+                        ...(hit.stage === 'in_review' ? { flowSubmitLabel: hit.stageLabel } : {}),
+                      }
+                    : {}),
                   writeStarted: false,
                   retryable: false,
                 },
@@ -3903,7 +4493,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
                     target: { tabId: easyTabId, frameIds: [0] },
                     world: 'MAIN',
                     func: runGeelyEasyDuplicateProbePageWorld,
-                    args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
+                    args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber), item.patentName],
                   })
                   const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
                   if (probe?.ok) {
@@ -4076,7 +4666,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           target: { tabId: easyTabId, frameIds: [0] },
           world: 'MAIN',
           func: runGeelyEasyDuplicateProbePageWorld,
-          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
+          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber), item.patentName],
         })
         const probe = probeRes[0]?.result as { ok: boolean; total?: number; error?: string } | undefined
         if (!probe?.ok) {
@@ -4159,7 +4749,7 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
           target: { tabId: easyTabId, frameIds: [0] },
           world: 'MAIN',
           func: runGeelyEasyDuplicateProbePageWorld,
-          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber)],
+          args: [item.caseNumber, buildGeelyEasyDuplicateSearchParams(item.caseNumber), item.patentName],
         })
         const probe = probeRes[0]?.result as { ok: boolean; total?: number } | undefined
         if (!probe?.ok || probe.total === undefined) {
@@ -4719,6 +5309,44 @@ export function createGeelyAutomationHandler(host: GeelyAutomationHost) {
         ? message.caseNumbers.filter((x): x is string => typeof x === 'string')
         : []
       return business.syncFilingWalStates(list)
+    }
+
+    if (message.action === 'probeActiveProposals') {
+      const ctx = await getFreshConnectionContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null || !ctx.operatorId) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法查询在途提案。' } satisfies GeelyProbeActiveProposalsReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在当前客户模式允许范围内。' } satisfies GeelyProbeActiveProposalsReply
+      }
+      const rawItems = Array.isArray(message.items) ? message.items : []
+      const cleanItems = rawItems
+        .filter((x): x is { caseNumber: string; patentName: string } =>
+          isRecord(x) && typeof x.caseNumber === 'string' && typeof x.patentName === 'string'
+        )
+        .map(x => ({ caseNumber: x.caseNumber.trim(), patentName: x.patentName.trim() }))
+        .filter(x => x.caseNumber && x.patentName)
+      if (cleanItems.length === 0) {
+        return { ok: true, hits: {} } satisfies GeelyProbeActiveProposalsReply
+      }
+      try {
+        const scriptResults = await host.executeScript({
+          target: { tabId: ctx.easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runGeelyEasyProbeActiveProposalsPageWorld,
+          args: [cleanItems],
+        })
+        const reply = scriptResults[0]?.result as GeelyProbeActiveProposalsReply | undefined
+        if (!reply) {
+          return { ok: false, error: 'EASY 页面未返回在途提案查重结果。' } satisfies GeelyProbeActiveProposalsReply
+        }
+        return reply
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : '查询在途提案失败。',
+        } satisfies GeelyProbeActiveProposalsReply
+      }
     }
 
     if (message.action === 'submitProposalFlow') {

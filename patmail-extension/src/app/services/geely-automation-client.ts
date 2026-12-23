@@ -12,6 +12,7 @@ import {
   type GeelyListWalHistoryReply,
   type GeelyOpenEasyCaseReply,
   type GeelyOpenEasyProposalReply,
+  type GeelyProbeActiveProposalsReply,
   type GeelyProposalFlowSubmitOptions,
   type GeelyProposalFlowSubmitReply,
   type GeelyProposalSubmitPayload,
@@ -173,4 +174,10 @@ export function submitGeelyProposalFlow(params: {
   options: GeelyProposalFlowSubmitOptions
 }): Promise<GeelyProposalFlowSubmitReply> {
   return sendGeelyChannelOnce<GeelyProposalFlowSubmitReply>({ action: 'submitProposalFlow', ...params })
+}
+
+export function probeGeelyActiveProposals(
+  items: Array<{ caseNumber: string; patentName: string }>
+): Promise<GeelyProbeActiveProposalsReply> {
+  return sendGeelyReadChannel<GeelyProbeActiveProposalsReply>({ action: 'probeActiveProposals', items })
 }

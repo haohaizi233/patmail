@@ -156,4 +156,65 @@ describe('geely-status-resilience', () => {
     expect(errored.degraded).toBe(true)
     expect(errored.checkMessage).toContain('检测降级：请求超时')
   })
+
+  it('reconciles already_submitted receipts and activeHit draft/in_review probes as exists', () => {
+    expect(
+      reconcileItemStatus({
+        item: { checkStatus: 'available', checkMessage: '未建案，可新建', existingCount: 0 },
+        walReceipt: {
+          caseNumber: 'JL267542',
+          status: 'already_submitted',
+          steps: [],
+          finishedAt: '2026-12-23T00:00:00Z',
+          activeStage: 'in_review',
+          activeStageLabel: '提案流程·程序审核',
+          caseVolume: 'PA26217388',
+        },
+      })
+    ).toEqual({
+      checkStatus: 'exists',
+      checkMessage: '已存在（提案流程·程序审核 · PA26217388）',
+      existingCount: 1,
+      degraded: false,
+    })
+
+    expect(
+      reconcileItemStatus({
+        item: { checkStatus: 'available', checkMessage: '未建案，可新建', existingCount: 0 },
+        walReceipt: {
+          caseNumber: 'JL267542',
+          status: 'already_submitted',
+          steps: [],
+          finishedAt: '2026-12-23T00:00:00Z',
+        },
+      })
+    ).toEqual({
+      checkStatus: 'exists',
+      checkMessage: '已存在/已提交',
+      existingCount: 1,
+      degraded: false,
+    })
+
+    expect(
+      reconcileItemStatus({
+        item: { checkStatus: 'unchecked', checkMessage: '待查重', existingCount: 0 },
+        liveProbe: {
+          ok: true,
+          total: 1,
+          activeHit: {
+            caseNumber: 'JL267542',
+            applyId: 'apply-draft-1',
+            stage: 'draft',
+            stageLabel: '草稿箱',
+            matchedBy: 'title_without_subcase',
+          },
+        },
+      })
+    ).toEqual({
+      checkStatus: 'exists',
+      checkMessage: '已存在（草稿箱）',
+      existingCount: 1,
+      degraded: false,
+    })
+  })
 })

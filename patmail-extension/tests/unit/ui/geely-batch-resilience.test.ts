@@ -52,6 +52,7 @@ vi.mock('../../../src/app/services/geely-automation-client', () => ({
   syncGeelyWalStates: vi.fn(async () => ({ ok: true, receipts: {} })),
   listGeelyWalHistory: vi.fn(async () => ({ ok: true, easyOrigin: 'http://183.36.43.44:88', items: [] })),
   openGeelyEasyProposal: vi.fn(async () => ({ ok: true })),
+  probeGeelyActiveProposals: vi.fn(async () => ({ ok: true, hits: {} })),
   verifyGeelyProposal: vi.fn(),
   resumeGeelyProposal: vi.fn(),
 }))

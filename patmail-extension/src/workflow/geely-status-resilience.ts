@@ -1,4 +1,4 @@
-import type { GeelyProposalExecutionReceipt } from '../shared/geely-proposal-channel'
+import type { GeelyActiveProposalHit, GeelyProposalExecutionReceipt } from '../shared/geely-proposal-channel'
 import type { GeelyCheckStatus, GeelyProposalItem } from './geely-proposal'
 
 export type GeelyStatusErrorKind = 'auth' | 'transient' | 'fatal'
@@ -28,7 +28,7 @@ export interface GeelyStatusCircuitBreaker {
 }
 
 export type GeelyLiveProbeResult =
-  | { ok: true; total: number }
+  | { ok: true; total: number; activeHit?: GeelyActiveProposalHit }
   | { ok: false; error: string }
 
 export interface GeelyReconciledStatus {
@@ -173,6 +173,10 @@ export function createStatusCircuitBreaker(
   }
 }
 
+function formatActiveHitMessage(hit: GeelyActiveProposalHit): string {
+  return `已存在（${hit.stageLabel}${hit.caseVolume ? ` · ${hit.caseVolume}` : ''}）`
+}
+
 export function reconcileItemStatus(params: {
   item: Pick<GeelyProposalItem, 'checkStatus' | 'checkMessage' | 'existingCount'>
   walReceipt?: GeelyProposalExecutionReceipt
@@ -205,6 +209,19 @@ export function reconcileItemStatus(params: {
     }
   }
 
+  if (walReceipt?.status === 'already_submitted') {
+    return {
+      checkStatus: 'exists',
+      checkMessage: walReceipt.activeStageLabel
+        ? `已存在（${walReceipt.activeStageLabel}${walReceipt.caseVolume ? ` · ${walReceipt.caseVolume}` : ''}）`
+        : walReceipt.caseVolume
+          ? `已存在 · ${walReceipt.caseVolume}`
+          : '已存在/已提交',
+      existingCount: Math.max(1, item.existingCount || 0),
+      degraded: false,
+    }
+  }
+
   // Tier 2: WAL pending_verification — preserve pending lock; degrade cleanly on probe error.
   if (walReceipt?.status === 'pending_verification') {
     if (liveProbe && !liveProbe.ok) {
@@ -213,6 +230,14 @@ export function reconcileItemStatus(params: {
         checkMessage: '待核验（EASY 状态查询降级）',
         existingCount: item.existingCount,
         degraded: true,
+      }
+    }
+    if (liveProbe?.ok && liveProbe.activeHit) {
+      return {
+        checkStatus: 'exists',
+        checkMessage: formatActiveHitMessage(liveProbe.activeHit),
+        existingCount: Math.max(1, liveProbe.total),
+        degraded: false,
       }
     }
     if (liveProbe?.ok && liveProbe.total > 0) {
@@ -233,6 +258,14 @@ export function reconcileItemStatus(params: {
 
   // Tier 3: Authoritative live probe succeeded.
   if (liveProbe?.ok) {
+    if (liveProbe.activeHit) {
+      return {
+        checkStatus: 'exists',
+        checkMessage: formatActiveHitMessage(liveProbe.activeHit),
+        existingCount: Math.max(1, liveProbe.total),
+        degraded: false,
+      }
+    }
     if (liveProbe.total > 0) {
       return {
         checkStatus: 'exists',

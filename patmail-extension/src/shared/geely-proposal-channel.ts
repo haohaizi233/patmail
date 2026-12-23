@@ -75,6 +75,24 @@ export interface GeelyProposalServerState {
 
 export type GeelyOriginState = 'unverified' | 'present' | 'partial' | 'removed' | 'conflict' | 'unavailable'
 
+export type GeelyActiveProposalStage = 'draft' | 'in_review'
+
+export interface GeelyActiveProposalHit {
+  caseNumber: string
+  applyId: string
+  stage: GeelyActiveProposalStage
+  stageLabel: string
+  caseVolume?: string
+  patentName?: string
+  matchedBy: 'customer_volume' | 'title_without_subcase'
+}
+
+export interface GeelyProbeActiveProposalsReply {
+  ok: boolean
+  hits?: Record<string, GeelyActiveProposalHit>
+  error?: string
+}
+
 export interface GeelyMultipleInventorNotice {
   inventorName: string
   matchCount: number
@@ -105,6 +123,8 @@ export interface GeelyProposalExecutionReceipt {
   serverState?: GeelyProposalServerState
   flowSubmitted?: boolean
   flowSubmitLabel?: string
+  activeStage?: GeelyActiveProposalStage
+  activeStageLabel?: string
   multipleInventorNotices?: GeelyMultipleInventorNotice[]
 }
 
@@ -365,6 +385,11 @@ export type GeelyAutomationRequest =
       channel: typeof GEELY_AUTOMATION_CHANNEL
       action: 'syncGeelyFilingWalStates'
       caseNumbers: string[]
+    }
+  | {
+      channel: typeof GEELY_AUTOMATION_CHANNEL
+      action: 'probeActiveProposals'
+      items: Array<{ caseNumber: string; patentName: string }>
     }
   | {
       channel: typeof GEELY_AUTOMATION_CHANNEL

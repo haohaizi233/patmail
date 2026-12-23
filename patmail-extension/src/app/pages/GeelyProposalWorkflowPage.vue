@@ -29,6 +29,7 @@ import {
   type GeelyProposalExecutionReceipt,
   type GeelyProposalSubmitPayload,
   type GeelyUploadFilePayload,
+  type GeelyActiveProposalHit,
   type GeelyWalHistoryItem,
 } from '../../shared/geely-proposal-channel'
 import {
@@ -42,6 +43,7 @@ import {
   listGeelyWalHistory,
   openGeelyEasyCase,
   openGeelyEasyProposal,
+  probeGeelyActiveProposals,
   readGeelyExmailBodies,
   resumeGeelyProposal,
   submitGeelyProposalFlow,
@@ -2745,20 +2747,58 @@ async function runPreflightCheck(): Promise<void> {
   totalCount.value = targets.length
 
   try {
-    await syncWalReceipts()
-    const resolved = await loadLargeDictionaries()
-    if (disposed || token !== runToken || controller.signal.aborted) return
-    dictInfo.value = resolved
-
     const breaker = createStatusCircuitBreaker({ maxConsecutiveFailures: 3 })
     const pool = new PermitPool(CONCURRENCY)
     let degradedCount = 0
+
+    let activeHits: Record<string, GeelyActiveProposalHit> = {}
+    let activeProbeError = ''
+    const [, resolved] = await Promise.all([
+      syncWalReceipts(),
+      loadLargeDictionaries(),
+      runWithStatusBackoff(
+        async () => {
+          const reply = await probeGeelyActiveProposals(
+            targets.map(t => ({ caseNumber: t.caseNumber, patentName: t.patentName }))
+          )
+          if (!reply.ok) throw new Error(reply.error || '在途提案查重失败')
+          return reply
+        },
+        { maxRetries: 1, scheduleMs: [600], signal: controller.signal }
+      )
+        .then(probeRes => {
+          if (!disposed && token === runToken && !controller.signal.aborted) {
+            activeHits = probeRes.hits ?? {}
+          }
+        })
+        .catch(err => {
+          if (!disposed && token === runToken && !controller.signal.aborted) {
+            activeProbeError = err instanceof Error ? err.message : String(err)
+            breaker.recordFailure(err)
+          }
+        }),
+    ])
+    if (disposed || token !== runToken || controller.signal.aborted) return
+    dictInfo.value = resolved
 
     await Promise.all(targets.map(async target => {
       const existingReceipt = receipts.value[target.id]
       const needsOriginCheck = existingReceipt?.status === 'created' ||
         (existingReceipt?.status === 'pending_verification' &&
           (Boolean(existingReceipt.applyId) || existingReceipt.originState === 'conflict'))
+      if (activeProbeError && !needsOriginCheck) {
+        const reconciled = reconcileItemStatus({
+          item: target,
+          walReceipt: existingReceipt,
+          liveProbe: { ok: false, error: activeProbeError },
+        })
+        target.checkStatus = reconciled.checkStatus
+        target.checkMessage = reconciled.checkMessage
+        target.existingCount = reconciled.existingCount
+        if (reconciled.degraded) degradedCount += 1
+        if (!disposed && token === runToken) doneCount.value += 1
+        return
+      }
       if (breaker.isTripped() || controller.signal.aborted) {
         const reconciled = reconcileItemStatus({
           item: target,
@@ -2771,6 +2811,48 @@ async function runPreflightCheck(): Promise<void> {
         if (reconciled.degraded) degradedCount += 1
         if (!disposed && token === runToken) doneCount.value += 1
         return
+      }
+
+      if (!needsOriginCheck) {
+        const activeHit = activeHits[target.caseNumber.trim().toUpperCase()]
+        if (activeHit) {
+          if (!receipts.value[target.id]) {
+            receipts.value = {
+              ...receipts.value,
+              [target.id]: {
+                caseNumber: target.caseNumber,
+                status: 'already_submitted',
+                steps: [
+                  {
+                    name: '在途提案查重',
+                    ok: true,
+                    detail: `EASY 已存在（${activeHit.stageLabel}${activeHit.caseVolume ? ` · ${activeHit.caseVolume}` : ''}，apply_id=${activeHit.applyId}）`,
+                  },
+                ],
+                finishedAt: new Date().toISOString(),
+                applyId: activeHit.applyId,
+                ...(activeHit.caseVolume ? { caseVolume: activeHit.caseVolume } : {}),
+                activeStage: activeHit.stage,
+                activeStageLabel: activeHit.stageLabel,
+                flowSubmitted: activeHit.stage === 'in_review',
+                ...(activeHit.stage === 'in_review' ? { flowSubmitLabel: activeHit.stageLabel } : {}),
+                writeStarted: false,
+                retryable: false,
+              },
+            }
+          }
+          const reconciled = reconcileItemStatus({
+            item: target,
+            walReceipt: receipts.value[target.id],
+            liveProbe: { ok: true, total: 1, activeHit },
+          })
+          target.checkStatus = reconciled.checkStatus
+          target.checkMessage = reconciled.checkMessage
+          target.existingCount = reconciled.existingCount
+          breaker.recordSuccess()
+          if (!disposed && token === runToken) doneCount.value += 1
+          return
+        }
       }
 
       target.checkStatus = 'checking'

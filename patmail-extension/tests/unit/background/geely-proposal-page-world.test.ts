@@ -7,6 +7,7 @@ import {
   runGeelyEasyInspectProposalPageWorld,
   runGeelyEasyOpenProposalTabPageWorld,
   runGeelyEasyPreflightPageWorld,
+  runGeelyEasyProbeActiveProposalsPageWorld,
   runGeelyEasyProposalPageWorld,
   runGeelyEasySubmitProposalFlowPageWorld,
   runGeelyExmailAutoScanPageWorld,
@@ -1298,6 +1299,13 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       if (call === 'Initalization') return Response.json({ CtrlProc: [], ApplyType: [] })
       if (call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP', name: '普通新申请' }] })
       if (call === 'LoadFileTypeByCaseType') return Response.json({ FileType: [{ id: 'jds-id', name: '技术交底书' }] })
+      if (call === 'ApplyDraftList' || call === 'GetProcessByTypeAP' || call === 'GetProcessByType_AP') {
+        return Response.json({
+          TableRows: null,
+          TableRowsCount: '0',
+          ClientInfo: { IsLogin: true, Status: true, Result: false, Message: null },
+        })
+      }
       if (call === 'GetSearchFiles') {
         duplicateAttempts += 1
         if (duplicateAttempts === 1) return Response.json({
@@ -1370,6 +1378,13 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
       })
       if (params.Call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely', name: '浙江吉利控股集团' }] })
       if (params.Call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP' }] })
+      if (params.Call === 'ApplyDraftList' || params.Call === 'GetProcessByTypeAP' || params.Call === 'GetProcessByType_AP') {
+        return Response.json({
+          TableRows: null,
+          TableRowsCount: '0',
+          ClientInfo: { IsLogin: true, Status: true, Result: false, Message: null },
+        })
+      }
       if (params.Call === 'GetSearchFiles') return Response.json({ ClientInfo: { IsLogin: true } })
       if (params.Call === 'ICSearchList') {
         expect(params.Element).toContain('&lt;case_type&gt;patent-live&lt;/case_type&gt;')
@@ -2946,5 +2961,256 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
         reason: 'created_new',
       }),
     ])
+  })
+
+  it('blocks preflight and executeProposal when an in-review proposal matches customer_volume and marks WAL not-sent', async () => {
+    const calls: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      calls.push(params.Call)
+      if (params.Call === 'GetGUID') return Response.json({ NEWGUID: 'apply-new' })
+      if (params.Call === 'IPGetBasicData') {
+        return Response.json({
+          CaseType: [{ case_type_code: 'P', case_type_id: 'patent-live' }],
+          CtrlProc: [{ ctrl_proc: '案前检索', ctrl_proc_id: 'proc-live' }],
+        })
+      }
+      if (params.Call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely', name: '浙江吉利控股集团' }] })
+      if (params.Call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP' }] })
+      if (params.Call === 'GetSearchFiles') {
+        return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetProcessByTypeAP') {
+        return Response.json({
+          TableRowsCount: '1',
+          TableRows: [{
+            obj_id: 'apply-in-review-1',
+            apply_name: '一种拖车专属的自动泊车功能、系统及车辆',
+            customer_name: '浙江吉利控股集团',
+            node_name_zh_cn: '程序审核',
+            tcase_volume: 'PA26217388',
+          }],
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+      }
+      if (params.Call === 'ApplyDraftList' || params.Call === 'GetProcessByType_AP') {
+        return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: false } })
+      }
+      if (params.Call === 'GetCaseList') {
+        return Response.json({
+          TableRows: [{ apply_case_id: 'sub-1', case_volume: 'PA26217388', customer_volume: 'JL267542' }],
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const payload: GeelyProposalSubmitPayload = {
+      ...samplePayload('JL267542'),
+      patentName: '一种拖车专属的自动泊车功能、系统及车辆',
+    }
+    const pre = await runGeelyEasyPreflightPageWorld(
+      payload,
+      false,
+      buildGeelyEasyDuplicateSearchParams(payload.caseNumber),
+    )
+    expect(calls).not.toContain('SaveApplyInfo')
+    expect(pre).toEqual({
+      ok: true,
+      alreadyExists: true,
+      existingCount: 1,
+      activeHit: {
+        caseNumber: 'JL267542',
+        applyId: 'apply-in-review-1',
+        stage: 'in_review',
+        stageLabel: '提案流程·程序审核',
+        caseVolume: 'PA26217388',
+        patentName: '一种拖车专属的自动泊车功能、系统及车辆',
+        matchedBy: 'customer_volume',
+      },
+    })
+
+    const journal = createMemoryJournal()
+    const handler = createGeelyAutomationHandler({
+      extensionId: 'ext-1',
+      journal,
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyOrigin: 'http://183.36.43.66:88',
+        easyTabId: 11,
+        operatorId: 'user-1',
+      } as EasyConnectionContext),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      queryTabs: async () => [],
+      getTab: async () => ({ id: 11 }),
+      executeScript: async injection => {
+        if (injection.func === runGeelyEasyPreflightPageWorld) return [{ result: pre }]
+        throw new Error('Stage B must not run when activeHit blocks creation')
+      },
+    })
+    const execReply = await handler(
+      { channel: GEELY_AUTOMATION_CHANNEL, action: 'executeProposal', item: payload },
+      { id: 'ext-1', url: 'chrome-extension://ext-1/app.html' },
+    )
+    expect(execReply).toMatchObject({
+      ok: false,
+      receipt: {
+        status: 'already_submitted',
+        applyId: 'apply-in-review-1',
+        caseVolume: 'PA26217388',
+        activeStage: 'in_review',
+        activeStageLabel: '提案流程·程序审核',
+        flowSubmitted: true,
+        flowSubmitLabel: '提案流程·程序审核',
+        writeStarted: false,
+      },
+    })
+    const scope = JSON.stringify(['geely-proposal', 'http://183.36.43.66:88', 'user-1', 'JL267542'])
+    const walHead = await journal({ slot: 'workflow-write', scope, op: 'get' })
+    expect(walHead.payload).toMatchObject({ state: 'not-sent' })
+  })
+
+  it('blocks orphan draft without subcase, avoids false positive on same title with different JL, and fails closed on query error', async () => {
+    const payload: GeelyProposalSubmitPayload = {
+      ...samplePayload('JL267542'),
+      patentName: '一种拖车专属的自动泊车功能、系统及车辆',
+    }
+    const baseHandler = (mode: 'orphan-draft' | 'different-jl' | 'api-error') =>
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+        if (params.Call === 'GetGUID') return Response.json({ NEWGUID: 'apply-new' })
+        if (params.Call === 'IPGetBasicData') {
+          return Response.json({
+            CaseType: [{ case_type_code: 'P', case_type_id: 'patent-live' }],
+            CtrlProc: [{ ctrl_proc: '案前检索', ctrl_proc_id: 'proc-live' }],
+          })
+        }
+        if (params.Call === 'LoadCustomer') return Response.json({ customer: [{ id: 'cust-geely', name: '浙江吉利控股集团' }] })
+        if (params.Call === 'LoadBusinessType') return Response.json({ businesstype: [{ id: 'buss-cp', code: 'CP' }] })
+        if (params.Call === 'GetSearchFiles') {
+          return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        }
+        if (params.Call === 'ApplyDraftList') {
+          if (mode === 'api-error') {
+            return Response.json({ ClientInfo: { IsLogin: true, Status: false, Result: false, Message: '查询异常' } })
+          }
+          return Response.json({
+            TableRowsCount: '1',
+            TableRows: [{ apply_id: 'draft-1', apply_name: payload.patentName, customer_name: '浙江吉利控股集团' }],
+            ClientInfo: { IsLogin: true, Status: true, Result: true },
+          })
+        }
+        if (params.Call === 'GetProcessByTypeAP' || params.Call === 'GetProcessByType_AP') {
+          return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: false } })
+        }
+        if (params.Call === 'GetCaseList') {
+          return Response.json({
+            TableRows: mode === 'orphan-draft' ? null : [{ apply_case_id: 'sub-other', customer_volume: 'JL999999' }],
+            ClientInfo: { IsLogin: true, Status: true, Result: true },
+          })
+        }
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      })
+
+    globalThis.fetch = baseHandler('orphan-draft')
+    const orphanRes = await runGeelyEasyPreflightPageWorld(payload, false, buildGeelyEasyDuplicateSearchParams(payload.caseNumber))
+    expect(orphanRes).toMatchObject({
+      ok: true,
+      alreadyExists: true,
+      activeHit: { applyId: 'draft-1', stage: 'draft', stageLabel: '草稿箱', matchedBy: 'title_without_subcase' },
+    })
+
+    globalThis.fetch = baseHandler('different-jl')
+    const diffRes = await runGeelyEasyPreflightPageWorld(payload, false, buildGeelyEasyDuplicateSearchParams(payload.caseNumber))
+    expect(diffRes).toMatchObject({ ok: true, alreadyExists: false })
+
+    globalThis.fetch = baseHandler('api-error')
+    const errRes = await runGeelyEasyPreflightPageWorld(payload, false, buildGeelyEasyDuplicateSearchParams(payload.caseNumber))
+    expect(errRes).toMatchObject({ ok: false, failedStep: '建案前客户文号查重' })
+  })
+
+  it('batch probes active proposals across draft and in-review sources and blocks duplicate unlock probe', async () => {
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'IPGetBasicData') {
+        return Response.json({ CaseType: [{ case_type_code: 'P', case_type_id: 'patent-live' }] })
+      }
+      if (params.Call === 'GetSearchFiles') {
+        return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'ApplyDraftList') {
+        return Response.json({
+          TableRowsCount: '1',
+          TableRows: [{ apply_id: 'draft-2', apply_name: '一种多功能方向盘', customer_name: '浙江吉利控股集团' }],
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+      }
+      if (params.Call === 'GetProcessByTypeAP') {
+        return Response.json({
+          TableRowsCount: '1',
+          TableRows: [{ obj_id: 'rev-2', apply_name: '一种疲劳检测装置', customer_name: '浙江吉利控股集团', node_name_zh_cn: '程序审核', tcase_volume: 'PA26217389' }],
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+      }
+      if (params.Call === 'GetProcessByType_AP') {
+        return Response.json({ TableRows: null, TableRowsCount: '0', ClientInfo: { IsLogin: true, Status: true, Result: false } })
+      }
+      if (params.Call === 'GetCaseList') {
+        if (params.apply_id === 'draft-2') {
+          return Response.json({ TableRows: [], ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        }
+        return Response.json({
+          TableRows: [{ apply_case_id: 'sub-2', case_volume: 'PA26217389', customer_volume: 'JL267543' }],
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const batch = await runGeelyEasyProbeActiveProposalsPageWorld([
+      { caseNumber: 'JL267542', patentName: '一种多功能方向盘' },
+      { caseNumber: 'JL267543', patentName: '一种疲劳检测装置' },
+      { caseNumber: 'JL267544', patentName: '不存在的提案' },
+    ])
+    expect(batch.ok).toBe(true)
+    expect(batch.hits).toEqual({
+      JL267542: {
+        caseNumber: 'JL267542',
+        applyId: 'draft-2',
+        stage: 'draft',
+        stageLabel: '草稿箱',
+        patentName: '一种多功能方向盘',
+        matchedBy: 'title_without_subcase',
+      },
+      JL267543: {
+        caseNumber: 'JL267543',
+        applyId: 'rev-2',
+        stage: 'in_review',
+        stageLabel: '提案流程·程序审核',
+        caseVolume: 'PA26217389',
+        patentName: '一种疲劳检测装置',
+        matchedBy: 'customer_volume',
+      },
+    })
+
+    const unlockProbe = await runGeelyEasyDuplicateProbePageWorld(
+      'JL267543',
+      buildGeelyEasyDuplicateSearchParams('JL267543'),
+      '一种疲劳检测装置',
+    )
+    expect(unlockProbe).toEqual({
+      ok: true,
+      total: 1,
+      activeHit: {
+        caseNumber: 'JL267543',
+        applyId: 'rev-2',
+        stage: 'in_review',
+        stageLabel: '提案流程·程序审核',
+        caseVolume: 'PA26217389',
+        patentName: '一种疲劳检测装置',
+        matchedBy: 'customer_volume',
+      },
+    })
   })
 })
