@@ -110,6 +110,7 @@ import {
   reconcileItemStatus,
   runWithStatusBackoff,
 } from '../../workflow/geely-status-resilience'
+import { buildInventorAlertDialogPayload } from '../../workflow/geely-inventor-matching'
 
 const props = withDefaults(
   defineProps<{
@@ -1130,6 +1131,7 @@ async function syncSelectedFilingRows(): Promise<void> {
   let skipCount = 0
   let doneCountLocal = 0
   let abortReason = ''
+  const filingInventorNotices: Array<{ caseNumber: string; notices: GeelyMultipleInventorNotice[] }> = []
   const writePool = new PermitPool(FILING_WRITE_CONCURRENCY)
   const caseLocks = new Map<string, Promise<void>>()
   const latestSnapshots = new Map<string, GeelyEasyCaseSnapshot>()
@@ -1210,7 +1212,15 @@ async function syncSelectedFilingRows(): Promise<void> {
               if (accountScope !== currentBusinessAccountScope()) throw new Error('EASY 登录人已变更，请重新查案后回填。')
               const payload = { ...buildGeelyFilingSyncPayload(row.mail, row.easy, row.diff), filingMailId: currentMail.mailId }
               const res = await executeGeelyFilingSync(payload)
-              if (res.receipt) row.receipt = res.receipt
+              if (res.receipt) {
+                row.receipt = res.receipt
+                if (res.receipt.inventorNotices?.length) {
+                  const existingIdx = filingInventorNotices.findIndex(e => e.caseNumber === row.mail.caseNumber)
+                  const entry = { caseNumber: row.mail.caseNumber, notices: res.receipt.inventorNotices }
+                  if (existingIdx >= 0) filingInventorNotices[existingIdx] = entry
+                  else filingInventorNotices.push(entry)
+                }
+              }
               if (res.ok) {
                 okCount += 1
                 row.selected = false
@@ -1272,6 +1282,9 @@ async function syncSelectedFilingRows(): Promise<void> {
     await persistBusinessDeskSnapshot(runPresetId)
   } finally {
     businessSyncing.value = false
+  }
+  if (filingInventorNotices.length > 0 && !disposed) {
+    await warnMultipleInventors(filingInventorNotices)
   }
 }
 
@@ -3435,24 +3448,14 @@ async function verifyAllPendingItems(): Promise<void> {
 async function warnMultipleInventors(
   entries: Array<{ caseNumber: string; notices: GeelyMultipleInventorNotice[] }>
 ): Promise<void> {
-  const rows: string[][] = []
-  for (const entry of entries) {
-    for (const notice of entry.notices) {
-      const detailText =
-        notice.reason === 'ambiguous'
-          ? `已默认选第 1 条${notice.selectedSummary ? `（${notice.selectedSummary}）` : ''}，请到 EASY 核对`
-          : `原站重复记录已优先选第 1 条${notice.selectedSummary ? `（${notice.selectedSummary}）` : ''}，建议核对`
-      rows.push([entry.caseNumber, notice.inventorName, `${notice.matchCount} 条`, detailText])
-    }
-  }
-  if (rows.length === 0) return
+  const payload = buildInventorAlertDialogPayload(entries)
+  if (!payload) return
   await confirmDialog({
-    title: `提醒：${rows.length} 处发明人存在多条同名记录，已默认选第 1 条`,
-    message:
-      '以下提案在 EASY 查询发明人时遇到多条同名记录，系统已先默认选择第 1 条继续完成建案。请务必前往 EASY 核对是否为正确发明人，如有误请手动调整。',
+    title: payload.title,
+    message: payload.message,
     table: {
-      headers: ['客户文号', '发明人', '同名条数', '处理说明'],
-      rows,
+      headers: payload.headers,
+      rows: payload.rows,
     },
     confirmLabel: '知道了',
     cancelLabel: '',
@@ -4903,7 +4906,15 @@ function stopBatchCreate(): void {
         </div>
 
         <div v-if="receiptDetail.receipt.multipleInventorNotices?.length" class="geely-msg geely-msg-warn">
-          同名发明人提醒：{{ receiptDetail.receipt.multipleInventorNotices.map(n => `${n.inventorName}（共 ${n.matchCount} 条，已默认选第 1 条）`).join('；') }}，请到 EASY 核对。
+          发明人核对提醒：{{
+            receiptDetail.receipt.multipleInventorNotices.map(n =>
+              n.reason === 'created_new'
+                ? `${n.inventorName}（库中无记录，已新建，请核对是否已有中文名档案）`
+                : n.reason === 'replaced_with_bilingual'
+                  ? `${n.inventorName}（已替换为带中文名档案${n.selectedNameCn ? `「${n.selectedNameCn}」` : ''}）`
+                  : `${n.inventorName}（共 ${n.matchCount} 条${n.selectedNameCn && n.isEnglish ? `，已优先选「${n.selectedNameCn}」` : '，已默认选第 1 条'}）`
+            ).join('；')
+          }}，请到 EASY 核对。
         </div>
         <div v-if="receiptDetail.receipt.missingSteps?.length" class="geely-msg geely-msg-err">
           待补全步骤：{{ receiptDetail.receipt.missingSteps.join('、') }}

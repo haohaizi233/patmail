@@ -1476,9 +1476,14 @@ export async function runGeelyEasyInspectProposalPageWorld(
     const contactNames = asArr(contactRes.TableRows ?? contactRes.rows)
       .map(r => asText(r.contact_name ?? r.name).trim())
       .filter(Boolean)
-    const inventorNames = asArr(inventorRes.TableRows ?? inventorRes.rows)
-      .map(r => asText(r.inventor_name_cn ?? r.inventor_name ?? r.name).trim())
-      .filter(Boolean)
+    const inventorNameSet = new Set<string>()
+    for (const r of asArr(inventorRes.TableRows ?? inventorRes.rows)) {
+      const cn = asText(r.inventor_name_cn ?? r.inventor_name ?? r.name).trim()
+      const en = asText(r.inventor_name_en ?? r.name_en).trim()
+      if (cn) inventorNameSet.add(cn)
+      if (en) inventorNameSet.add(en)
+    }
+    const inventorNames = [...inventorNameSet]
     const applicantNames = asArr(applicantRes.TableRows ?? applicantRes.rows)
       .map(r => asText(r.applicant_name_cn ?? r.applicant_name ?? r.name).trim())
       .filter(Boolean)
@@ -2867,8 +2872,18 @@ export async function runGeelyEasyProposalPageWorld(
     const cleanInventors = [...new Set(payload.inventorNames.map(n => n.trim()).filter(Boolean))]
     if (cleanInventors.length > 0) {
       currentStep = '绑定发明人'
-      const existingInventors = new Set((existingState?.inventorNames ?? []).map(n => n.trim()).filter(Boolean))
-      const missingInventors = cleanInventors.filter(invName => !existingInventors.has(invName))
+      const normInvName = (v: unknown): string => asText(v).trim().replace(/\s+/g, ' ').toUpperCase()
+      const hasChinese = (v: string): boolean => /[\u4e00-\u9fff]/.test(v)
+      const isEnglishName = (v: string): boolean => /[A-Za-z]/.test(v) && !hasChinese(v)
+      const bilingualTier = (row: Record<string, unknown>): number => {
+        const cn = asText(row.inventor_name_cn).trim()
+        const en = asText(row.inventor_name_en ?? row.name_en).trim()
+        if (hasChinese(cn) && Boolean(en)) return 2
+        if (hasChinese(cn)) return 1
+        return 0
+      }
+      const existingInventors = new Set((existingState?.inventorNames ?? []).map(n => normInvName(n)).filter(Boolean))
+      const missingInventors = cleanInventors.filter(invName => !existingInventors.has(normInvName(invName)))
       if (missingInventors.length === 0) {
         steps.push({ name: '绑定发明人', ok: true, detail: `${cleanInventors.join('、')} (已绑定)` })
       } else {
@@ -2892,8 +2907,11 @@ export async function runGeelyEasyProposalPageWorld(
           deduplicated: boolean
           ambiguous: boolean
           duplicateCount: number
+          selectedNameCn?: string
           selectedSummary?: string
         } | undefined> => {
+          const targetKey = normInvName(invName)
+          const invIsEnglish = isEnglishName(invName)
           const byId = new Map<string, Record<string, unknown>>()
           for (let page = 1; page <= 5; page += 1) {
             const res = await postReadForm('PatentAction.ashx', {
@@ -2908,33 +2926,24 @@ export async function runGeelyEasyProposalPageWorld(
               throw new Error('查询发明人未返回可核验的列表。')
             }
             const rows = asArr(res.TableRows)
-            for (const row of rows.filter(row => asText(row.inventor_name_cn).trim() === invName)) {
+            for (const row of rows.filter(row =>
+              normInvName(row.inventor_name_cn) === targetKey ||
+              normInvName(row.inventor_name_en ?? row.name_en) === targetKey
+            )) {
               const id = asText(row.inventor_id).trim()
               if (!id) throw new Error(`发明人「${invName}」缺少 ID，请先核对 EASY。`)
               if (!byId.has(id)) byId.set(id, row)
             }
             if (rows.length < 50) {
-              const dedupRows = [...byId.entries()].map(([id, row]) => ({ id, row }))
+              const dedupRows = [...byId.entries()].map(([id, row], index) => ({ id, row, index }))
               if (dedupRows.length === 0) return undefined
               if (dedupRows.length === 1) {
-                return { id: dedupRows[0].id, deduplicated: false, ambiguous: false, duplicateCount: 1 }
-              }
-              const idNumbers = new Set(dedupRows.map(item => normEntityVal(item.row.id_number)).filter(Boolean))
-              const codes = new Set(dedupRows.map(item => normEntityVal(item.row.code)).filter(Boolean))
-              const emails = new Set(dedupRows.map(item => normEmail(item.row.email)).filter(Boolean))
-              const mobiles = new Set(dedupRows.map(item => normPhone(item.row.mobile)).filter(Boolean))
-              const noConflict =
-                idNumbers.size <= 1 && codes.size <= 1 && emails.size <= 1 && mobiles.size <= 1
-              const hasAnchor =
-                idNumbers.size === 1 || codes.size === 1 || emails.size === 1 || mobiles.size === 1
-              if (!noConflict || !hasAnchor) {
-                const first = dedupRows[0]
                 return {
-                  id: first.id,
+                  id: dedupRows[0].id,
                   deduplicated: false,
-                  ambiguous: true,
-                  duplicateCount: dedupRows.length,
-                  selectedSummary: summarizeInventorRow(first.row),
+                  ambiguous: false,
+                  duplicateCount: 1,
+                  selectedNameCn: asText(dedupRows[0].row.inventor_name_cn).trim() || undefined,
                 }
               }
               const invCompleteness = (row: Record<string, unknown>): number => {
@@ -2946,29 +2955,55 @@ export async function runGeelyEasyProposalPageWorld(
                 return score
               }
               const sorted = [...dedupRows].sort((a, b) => {
+                const tierDiff = bilingualTier(b.row) - bilingualTier(a.row)
+                if (tierDiff !== 0) return tierDiff
                 const scoreDiff = invCompleteness(b.row) - invCompleteness(a.row)
                 if (scoreDiff !== 0) return scoreDiff
                 const snDiff = normOrderNum(a.row.sn) - normOrderNum(b.row.sn)
                 if (snDiff !== 0) return snDiff
-                return a.id.localeCompare(b.id)
+                return a.index - b.index
               })
+              const idNumbers = new Set(dedupRows.map(item => normEntityVal(item.row.id_number)).filter(Boolean))
+              const codes = new Set(dedupRows.map(item => normEntityVal(item.row.code)).filter(Boolean))
+              const emails = new Set(dedupRows.map(item => normEmail(item.row.email)).filter(Boolean))
+              const mobiles = new Set(dedupRows.map(item => normPhone(item.row.mobile)).filter(Boolean))
+              const noConflict =
+                idNumbers.size <= 1 && codes.size <= 1 && emails.size <= 1 && mobiles.size <= 1
+              const hasAnchor =
+                idNumbers.size === 1 || codes.size === 1 || emails.size === 1 || mobiles.size === 1
+              if (!noConflict || !hasAnchor) {
+                const picked = invIsEnglish && bilingualTier(sorted[0].row) > 0 ? sorted[0] : dedupRows[0]
+                return {
+                  id: picked.id,
+                  deduplicated: false,
+                  ambiguous: true,
+                  duplicateCount: dedupRows.length,
+                  selectedNameCn: asText(picked.row.inventor_name_cn).trim() || undefined,
+                  selectedSummary: summarizeInventorRow(picked.row),
+                }
+              }
               return {
                 id: sorted[0].id,
                 deduplicated: true,
                 ambiguous: false,
                 duplicateCount: dedupRows.length,
+                selectedNameCn: asText(sorted[0].row.inventor_name_cn).trim() || undefined,
                 selectedSummary: summarizeInventorRow(sorted[0].row),
               }
             }
           }
           if (byId.size > 0) {
-            const [firstId, firstRow] = [...byId.entries()][0]
+            const entries = [...byId.entries()].map(([id, row], index) => ({ id, row, index }))
+            const picked = invIsEnglish
+              ? [...entries].sort((a, b) => bilingualTier(b.row) - bilingualTier(a.row) || a.index - b.index)[0]
+              : entries[0]
             return {
-              id: firstId,
+              id: picked.id,
               deduplicated: false,
               ambiguous: true,
               duplicateCount: byId.size,
-              selectedSummary: summarizeInventorRow(firstRow),
+              selectedNameCn: asText(picked.row.inventor_name_cn).trim() || undefined,
+              selectedSummary: summarizeInventorRow(picked.row),
             }
           }
           throw new Error(`发明人「${invName}」查询超过分页上限，无法确认唯一匹配。`)
@@ -2977,7 +3012,9 @@ export async function runGeelyEasyProposalPageWorld(
         const dedupNotes: string[] = []
         for (const invName of missingInventors) {
           const match = await searchInventorExact(invName)
+          const invIsEnglish = isEnglishName(invName)
           if (!match) {
+            const targetKey = normInvName(invName)
             // EASY's own "新增发明人" dialog calls PatentAction.InsertInventor: it creates the inventor
             // under the customer AND binds it to this proposal in one server call (all keys required).
             await recoverWrite(`新建并绑定发明人(${invName})`, async () => {
@@ -2986,7 +3023,7 @@ export async function runGeelyEasyProposalPageWorld(
                 customer_id: customerId,
                 apply_id: applyId,
                 inventor_name: invName,
-                inventor_name_en: '',
+                inventor_name_en: invIsEnglish ? invName : '',
                 country_id: 'CN',
                 first_country_id: 'CN',
                 id_number: '',
@@ -2997,9 +3034,22 @@ export async function runGeelyEasyProposalPageWorld(
               return asRec(insRes.ClientInfo).Result === true ? true as const : undefined
             }, async () => {
               const rows = await readProposalRows('GetCaseInventor')
-              return rows.some(row => asText(row.inventor_name_cn).trim() === invName && asText(row.inventor_id).trim())
+              return rows.some(row =>
+                (normInvName(row.inventor_name_cn) === targetKey || normInvName(row.inventor_name_en ?? row.name_en) === targetKey) &&
+                asText(row.inventor_id).trim()
+              )
                 ? true as const : undefined
             })
+            if (invIsEnglish) {
+              multipleInventorNotices.push({
+                inventorName: invName,
+                matchCount: 0,
+                selectedId: '',
+                isEnglish: true,
+                reason: 'created_new',
+              })
+              dedupNotes.push(`${invName} 库中无记录，已按英文名新建（需核对）`)
+            }
             continue
           }
           if (match.duplicateCount > 1) {
@@ -3007,11 +3057,17 @@ export async function runGeelyEasyProposalPageWorld(
               inventorName: invName,
               matchCount: match.duplicateCount,
               selectedId: match.id,
+              selectedNameCn: match.selectedNameCn,
               selectedSummary: match.selectedSummary,
+              isEnglish: invIsEnglish,
               reason: match.ambiguous ? 'ambiguous' : 'deduplicated',
             })
             if (match.ambiguous) {
-              dedupNotes.push(`${invName} 共 ${match.duplicateCount} 条，已默认选第 1 条（需核对）`)
+              const pickedLabel =
+                invIsEnglish && match.selectedNameCn && hasChinese(match.selectedNameCn)
+                  ? `已优先选中英文档案「${match.selectedNameCn}」`
+                  : '已默认选第 1 条'
+              dedupNotes.push(`${invName} 共 ${match.duplicateCount} 条，${pickedLabel}（需核对）`)
             } else if (match.deduplicated) {
               dedupNotes.push(`${invName} ${match.duplicateCount} 条已去重`)
             }

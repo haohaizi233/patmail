@@ -666,4 +666,70 @@ describe('Geely batch creation UI resilience', () => {
       app.unmount()
     }
   })
+
+  it('shows warning modal for newly created English inventor notice', async () => {
+    vi.mocked(confirmDialog).mockClear()
+    vi.mocked(executeGeelyProposal).mockResolvedValueOnce({
+      ok: true,
+      receipt: {
+        caseNumber: 'JL264960',
+        status: 'created',
+        originState: 'present',
+        applyId: 'apply-new-en-inv',
+        caseVolume: 'PA26000502CN',
+        steps: [{ name: '绑定发明人', ok: true, detail: 'LU JIANBO (库中无记录，已按英文名新建（需核对）)' }],
+        finishedAt: '2026-12-23T09:00:00.000Z',
+        writeStarted: true,
+        multipleInventorNotices: [
+          {
+            inventorName: 'LU JIANBO',
+            matchCount: 0,
+            selectedId: '',
+            isEnglish: true,
+            reason: 'created_new',
+          },
+        ],
+      },
+    })
+
+    const root = document.createElement('div')
+    const app = createApp(GeelyProposalWorkflowPage)
+    app.directive('hint', {})
+    app.mount(root)
+    const findButton = (name: string) =>
+      Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes(name))
+
+    try {
+      await settle()
+      findButton('填入示例')?.click()
+      await settle()
+      const checkboxes = Array.from(root.querySelectorAll<HTMLInputElement>('tbody input[type=checkbox]'))
+      if (checkboxes[1]?.checked) {
+        checkboxes[1].checked = false
+        checkboxes[1].dispatchEvent(new Event('change'))
+      }
+      await settle()
+      findButton('开始批量自动建案')?.click()
+      await vi.waitFor(
+        () => {
+          expect(root.textContent).toContain('成功 1 件，失败 0 件')
+        },
+        { timeout: 10_000 },
+      )
+      await settle()
+      const warnCall = vi.mocked(confirmDialog).mock.calls.find(call => call[0]?.warn === true)
+      expect(warnCall).toBeTruthy()
+      expect(warnCall?.[0]?.cancelLabel).toBe('')
+      expect(warnCall?.[0]?.table?.rows).toEqual([
+        [
+          'JL264960',
+          'LU JIANBO',
+          '新建发明人',
+          'EASY 客户库未查到，已用已知信息新建；英文名请核对库中是否已有中文名档案',
+        ],
+      ])
+    } finally {
+      app.unmount()
+    }
+  })
 })

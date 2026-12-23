@@ -11,6 +11,7 @@ import type {
   GeelyGrantCaseSnapshot,
   GeelyInspectFilingCaseReply,
   GeelyInspectGrantCaseReply,
+  GeelyMultipleInventorNotice,
   GeelySyncFilingWalStatesReply,
 } from '../shared/geely-proposal-channel'
 import { isRecord } from '../shared/guards'
@@ -31,7 +32,14 @@ export interface GeelyBusinessHost {
 }
 
 class GeelyFilingSyncWal extends WorkflowWal<
-  { ok: boolean; error?: string; writeStarted?: boolean; verifiedByReadback?: boolean; steps: GeelyExecutionStep[] },
+  {
+    ok: boolean
+    error?: string
+    writeStarted?: boolean
+    verifiedByReadback?: boolean
+    steps: GeelyExecutionStep[]
+    inventorNotices?: GeelyMultipleInventorNotice[]
+  },
   { phase: 'init' | 'writing' | 'completed'; writeStarted: boolean; lastStep?: string }
 > {
   protected completed(res: { ok: boolean; verifiedByReadback?: boolean }): boolean {
@@ -365,6 +373,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
   verifiedByReadback: boolean
   writeStarted: boolean
   error?: string
+  inventorNotices?: GeelyMultipleInventorNotice[]
 }> {
   const TIMEOUT_MS = 25_000
   const asRec = (v: unknown): Record<string, unknown> =>
@@ -490,6 +499,8 @@ export async function runGeelyExecuteFilingSyncPageWorld(
   }
 
   const steps: GeelyExecutionStep[] = []
+  const inventorNotices: GeelyMultipleInventorNotice[] = []
+  const replacedInventorIds = new Set<string>()
   let writeStarted = false
   const patentEndpoint = '/AjaxServers/PatentAction.ashx'
   const caseEndpoint = '/AjaxServers/CaseInfo.ashx'
@@ -544,7 +555,8 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     }
     const ids = ordered
     const removals = rows.filter(row => !ids.includes(row.id))
-    if (removals.some(row => !approved.includes(row.id))) {
+    const isAllowedRemoval = (id: string) => approved.includes(id) || (party === 'inventor' && replacedInventorIds.has(id))
+    if (removals.some(row => !isAllowedRemoval(row.id))) {
       throw new Error('知易通名单在核对后有变动，请重新比对并确认。')
     }
     return { ids, removals }
@@ -1076,15 +1088,113 @@ export async function runGeelyExecuteFilingSyncPageWorld(
     // Step 3: Patch missing inventor IDs + add missing inventors (patch pool entry ID before AddInventor if needed)
     const idUpdates = payload.inventorsToUpdateId ?? []
     if (payload.inventorsToAdd.length > 0 || idUpdates.length > 0) {
+      const hasChinese = (v: string): boolean => /[\u4e00-\u9fff]/.test(v)
+      const isEnglishName = (v: string): boolean => /[A-Za-z]/.test(v) && !hasChinese(v)
+      const rowBilingualTier = (row: Record<string, unknown>): number => {
+        const cn = asText(row.inventor_name_cn) || asText(row.name_cn) || asText(row.inventor_name)
+        const en = inventorNameEn(row)
+        if (hasChinese(cn) && Boolean(en)) return 2
+        if (hasChinese(cn)) return 1
+        return 0
+      }
+      const rowCompleteness = (row: Record<string, unknown>): number => {
+        let score = 0
+        if (inventorDocument(row)) score += 8
+        if (asText(row.code)) score += 4
+        if (asText(row.email)) score += 2
+        if (asText(row.mobile)) score += 1
+        return score
+      }
+      const rankPoolRows = (rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> =>
+        rows
+          .map((row, index) => ({ row, index }))
+          .sort((a, b) => {
+            const tierDiff = rowBilingualTier(b.row) - rowBilingualTier(a.row)
+            if (tierDiff !== 0) return tierDiff
+            const scoreDiff = rowCompleteness(b.row) - rowCompleteness(a.row)
+            if (scoreDiff !== 0) return scoreDiff
+            return a.index - b.index
+          })
+          .map(entry => entry.row)
+      const summarizePoolRow = (row: Record<string, unknown>): string | undefined => {
+        const parts: string[] = []
+        const doc = inventorDocument(row)
+        const email = asText(row.email)
+        const mobile = asText(row.mobile)
+        if (doc) parts.push(`证件:${doc}`)
+        if (email) parts.push(`邮箱:${email}`)
+        if (mobile) parts.push(`手机:${mobile}`)
+        return parts.length ? parts.join(' / ') : undefined
+      }
+
       let patchedIdCount = 0
+      const toBind: Array<{ inventorId: string; inv: { name: string; country: string; idType: string; idNumber: string }; poolHasId: boolean }> = []
+      const toInsert: Array<{ name: string; country: string; idType: string; idNumber: string }> = []
       const exactBeforeUpdates = exactInventors && idUpdates.length ? await readRoster('inventor') : undefined
+      const needsPoolForUpdates = idUpdates.some(u => isEnglishName(u.name) && Boolean(u.idNumber.trim()))
+      let poolRows: Array<Record<string, unknown>> = []
+      let poolLoaded = false
+      const ensurePoolRows = async (): Promise<Array<Record<string, unknown>>> => {
+        if (poolLoaded) return poolRows
+        poolLoaded = true
+        if (!payload.customerId) return poolRows
+        const poolRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
+          Call: 'GetCustomerInventors',
+          customer_id: payload.customerId,
+          log_pagename: 'AddInventorNew.aspx',
+        }).catch(() => ({ TableRows: [] }))
+        poolRows = Array.isArray(poolRes.TableRows) ? poolRes.TableRows.map(asRec) : []
+        return poolRows
+      }
+      if (needsPoolForUpdates) await ensurePoolRows()
+
       for (const u of idUpdates) {
-        if (exactBeforeUpdates && !exactBeforeUpdates.some(row => row.id === u.inventorId && nameMatches(u.name, row) &&
-          (!row.idNumber || partyMatches(u, row)))) throw new Error('待补证件的案件发明人已变化，请重新比对。')
+        const liveRow = exactBeforeUpdates?.find(row => row.id === u.inventorId)
+        if (exactBeforeUpdates && (!liveRow || !nameMatches(u.name, liveRow) ||
+          (liveRow.idNumber && !partyMatches(u, liveRow)))) throw new Error('待补证件的案件发明人已变化，请重新比对。')
+        const targetDoc = u.idNumber.trim().toUpperCase()
+        if (isEnglishName(u.name) && targetDoc && liveRow && !hasChinese(liveRow.name)) {
+          const bilingualCandidates = rankPoolRows(
+            poolRows.filter(r => {
+              const rid = asText(r.inventor_id)
+              return Boolean(
+                rid &&
+                rid !== u.inventorId &&
+                hasChinese(asText(r.inventor_name_cn) || asText(r.name_cn) || asText(r.inventor_name)) &&
+                inventorDocument(r) === targetDoc &&
+                nameMatches(u.name, { name: inventorName(r), nameEn: inventorNameEn(r) })
+              )
+            })
+          )
+          const bilingualHit = bilingualCandidates[0]
+          if (bilingualHit) {
+            const hitId = asText(bilingualHit.inventor_id)
+            const hitCn = asText(bilingualHit.inventor_name_cn) || asText(bilingualHit.name_cn) || asText(bilingualHit.inventor_name)
+            toBind.push({ inventorId: hitId, inv: u, poolHasId: true })
+            replacedInventorIds.add(u.inventorId)
+            inventorNotices.push({
+              inventorName: u.name,
+              matchCount: 1,
+              selectedId: hitId,
+              selectedNameCn: hitCn || undefined,
+              selectedSummary: summarizePoolRow(bilingualHit),
+              isEnglish: true,
+              reason: 'replaced_with_bilingual',
+            })
+            continue
+          }
+        }
         const patchRes = await patchInventorIdNumber(u.inventorId, u)
         if (!patchRes.ok) {
           steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
-          return { ok: false, steps, verifiedByReadback: false, writeStarted, error: patchRes.error }
+          return {
+            ok: false,
+            steps,
+            verifiedByReadback: false,
+            writeStarted,
+            error: patchRes.error,
+            inventorNotices: inventorNotices.length ? inventorNotices : undefined,
+          }
         }
         if (patchRes.patched) patchedIdCount += 1
       }
@@ -1120,22 +1230,15 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         return wanted.every(person => live.some(row => partyMatches(person, row)))
       }
 
-      let poolRows: Array<Record<string, unknown>> = []
       const missingFromCase = payload.inventorsToAdd.filter(person =>
         !exactCaseInventors?.some(row => partyMatches(person, row)))
       if (missingFromCase.length > 0 && payload.customerId) {
-        const poolRes = await postReadForm('/AjaxServers/PatentAction.ashx', {
-          Call: 'GetCustomerInventors',
-          customer_id: payload.customerId,
-          log_pagename: 'AddInventorNew.aspx',
-        }).catch(() => ({ TableRows: [] }))
-        poolRows = Array.isArray(poolRes.TableRows) ? poolRes.TableRows.map(asRec) : []
+        await ensurePoolRows()
       }
-      const toBind: Array<{ inventorId: string; inv: { name: string; country: string; idType: string; idNumber: string }; poolHasId: boolean }> = []
-      const toInsert: Array<{ name: string; country: string; idType: string; idNumber: string }> = []
       for (const inv of missingFromCase) {
         const targetId = inv.idNumber.trim().toUpperCase()
         const targetName = norm(inv.name)
+        const invIsEnglish = isEnglishName(inv.name)
         const possibleLinks = exactCaseInventors?.filter(row => nameMatches(inv.name, row) && !row.idNumber) ?? []
         if (possibleLinks.length > 1) throw new Error(`待补证件的发明人匹配多条记录（${inv.name}，共 ${possibleLinks.length} 条），请人工核对。`)
         const exactMatch = possibleLinks[0]
@@ -1147,7 +1250,14 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             const patchRes = await patchInventorIdNumber(alreadyOnCase.inventorId, inv)
             if (!patchRes.ok) {
               steps.push({ name: '补充发明人', ok: false, detail: patchRes.error })
-              return { ok: false, steps, verifiedByReadback: false, writeStarted, error: patchRes.error }
+              return {
+                ok: false,
+                steps,
+                verifiedByReadback: false,
+                writeStarted,
+                error: patchRes.error,
+                inventorNotices: inventorNotices.length ? inventorNotices : undefined,
+              }
             }
             if (patchRes.patched) patchedIdCount += 1
           }
@@ -1160,14 +1270,27 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         if (exactInventors && withDocument.length > fullMatches.length) {
           throw new Error(`发明人「${inv.name}」邮件姓名与客户资料中的同证件人不一致，请人工核对。`)
         }
-        const matches = fullMatches.length ? fullMatches : poolRows.filter(row =>
+        const rawMatches = fullMatches.length ? fullMatches : poolRows.filter(row =>
           matchesPoolName(row) && (!targetId || !inventorDocument(row)))
+        const matches = rankPoolRows(rawMatches)
         const exactSameDocMatches = Boolean(targetId && fullMatches.length > 1)
-        if (exactInventors && matches.length > 1 && !exactSameDocMatches) {
+        if (exactInventors && matches.length > 1 && !exactSameDocMatches && !invIsEnglish) {
           throw new Error(`客户资料匹配多条发明人记录（${inv.name}，共 ${matches.length} 条），请人工核对。`)
         }
         const hit = matches[0]
         const hitId = hit ? asText(hit.inventor_id) : ''
+        if (hit && matches.length > 1 && (invIsEnglish || !exactSameDocMatches)) {
+          const hitCn = asText(hit.inventor_name_cn) || asText(hit.name_cn) || asText(hit.inventor_name)
+          inventorNotices.push({
+            inventorName: inv.name,
+            matchCount: matches.length,
+            selectedId: hitId,
+            selectedNameCn: hitCn || undefined,
+            selectedSummary: summarizePoolRow(hit),
+            isEnglish: invIsEnglish,
+            reason: exactSameDocMatches ? 'deduplicated' : 'ambiguous',
+          })
+        }
         if (hitId) {
           const rId = (asText(hit?.id_number) || asText(hit?.identity_card) || asText(hit?.id_no) || asText(hit?.card_no)).trim()
           toBind.push({ inventorId: hitId, inv, poolHasId: Boolean(rId) })
@@ -1233,6 +1356,18 @@ export async function runGeelyExecuteFilingSyncPageWorld(
             return { ok: false, steps, verifiedByReadback: false, writeStarted, error: msg }
           }
         }
+        for (const inv of toInsert) {
+          if (isEnglishName(inv.name)) {
+            inventorNotices.push({
+              inventorName: inv.name,
+              matchCount: 0,
+              selectedId: '',
+              isEnglish: true,
+              selectedSummary: [inv.country, inv.idType, inv.idNumber].filter(Boolean).join(' / ') || undefined,
+              reason: 'created_new',
+            })
+          }
+        }
       }
       const exactLive = exactInventors ? await readRoster('inventor') : undefined
       const curByNameMap = exactLive ? undefined : await readCaseInventors()
@@ -1244,7 +1379,11 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         return Boolean(wantId) && got.idNumber !== wantId
       })
       const missingUpdatedIds = idUpdates.filter(u => {
-        if (exactLive) return !exactLive.some(row => row.id === u.inventorId && partyMatches(u, row))
+        if (exactLive) {
+          return replacedInventorIds.has(u.inventorId)
+            ? !exactLive.some(row => partyMatches(u, row))
+            : !exactLive.some(row => row.id === u.inventorId && partyMatches(u, row))
+        }
         const got = curByNameMap?.get(norm(u.name))
         return !got || got.idNumber !== u.idNumber.trim().toUpperCase()
       })
@@ -1308,7 +1447,13 @@ export async function runGeelyExecuteFilingSyncPageWorld(
         throw new Error('最终人员名单或顺序回查不一致，回填待核验。')
       }
     }
-    return { ok: true, steps, verifiedByReadback: true, writeStarted }
+    return {
+      ok: true,
+      steps,
+      verifiedByReadback: true,
+      writeStarted,
+      inventorNotices: inventorNotices.length ? inventorNotices : undefined,
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return {
@@ -1317,6 +1462,7 @@ export async function runGeelyExecuteFilingSyncPageWorld(
       verifiedByReadback: false,
       writeStarted,
       error: msg,
+      inventorNotices: inventorNotices.length ? inventorNotices : undefined,
     }
   }
 }
@@ -1627,6 +1773,7 @@ export function createGeelyBusinessActions(host: GeelyBusinessHost) {
           steps: reply.steps, finishedAt: new Date().toISOString(),
           verifiedByReadback: reply.verifiedByReadback, writeStarted: reply.writeStarted,
           ...(reply.error ? { error: reply.error } : {}),
+          ...(reply.inventorNotices?.length ? { inventorNotices: reply.inventorNotices } : {}),
         }
         return ok ? { ok: true, receipt } : { ok: false, error: reply.error || '回填未完成', receipt }
       }

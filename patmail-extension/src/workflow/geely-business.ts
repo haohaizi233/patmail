@@ -1154,7 +1154,7 @@ export function isGeelyFilingPayloadSatisfied(
   if (payload.exactInventors) {
     return (payload.inventorsToAdd ?? []).every(inv => live.inventors.some(row => filingInventorMatches(inv, row))) &&
       (payload.inventorsToUpdateId ?? []).every(inv => live.inventors.some(row =>
-        row.inventorId === inv.inventorId && filingInventorMatches(inv, row)))
+        filingInventorMatches(inv, row)))
   }
   const liveByName = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()
   const liveById = new Map<string, GeelyEasyCaseSnapshot['inventors'][number]>()

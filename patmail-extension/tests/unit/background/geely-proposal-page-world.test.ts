@@ -2804,4 +2804,147 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     })
     expect((backfilled.payload as { state?: string })?.state).toBe('completed')
   })
+
+  it('prefers bilingual inventor (cn + en) over bare English record, inspects inventor_name_en, and notifies on new English inventor', async () => {
+    const basePreflight = {
+      applyId: 'apply-en-inv',
+      patentCaseTypeId: 'p-1',
+      customerId: 'c-1',
+      businessTypeId: 'b-1',
+      resolvedApplyTypeId: 'at-1',
+      ctrlProcId: 'cp-1',
+      jdsFileTypeId: '',
+      agentId: 'ag-1',
+      agentDeptId: 'd-1',
+    }
+    const baseState = {
+      applyId: 'apply-en-inv',
+      proposalExists: true,
+      patentName: samplePayload('JL266606').patentName,
+      contactNames: [],
+      inventorNames: [],
+      applicantNames: [],
+      subcase: { applyCaseId: 'sub-606', caseVolume: 'PA26113481CN', customerVolume: 'JL266606' },
+      fileNames: [],
+    }
+
+    // 1. Bare English row first, bilingual row second -> picks bilingual row
+    const boundIds: string[] = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [
+            { inventor_id: 'en-only', inventor_name_cn: 'LU JIANBO', inventor_name_en: '', id_number: '', sn: 1 },
+            { inventor_id: 'bilingual', inventor_name_cn: '吕健波', inventor_name_en: 'LU JIANBO', id_number: 'A23337679', sn: 2 },
+          ],
+        })
+      }
+      if (params.Call === 'AddInventor') {
+        boundIds.push(params.inventor_id)
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: boundIds.map(id => ({
+            inventor_id: id,
+            inventor_name_cn: id === 'bilingual' ? '吕健波' : 'LU JIANBO',
+            inventor_name_en: 'LU JIANBO',
+          })),
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const pickRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL266606'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: ['LU JIANBO'],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(pickRes.ok).toBe(true)
+    expect(boundIds).toEqual(['bilingual'])
+    expect(pickRes.receipt?.multipleInventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: 'LU JIANBO',
+        matchCount: 2,
+        selectedId: 'bilingual',
+        selectedNameCn: '吕健波',
+        isEnglish: true,
+        reason: 'deduplicated',
+      }),
+    ])
+
+    // 2. Inspect includes inventor_name_en
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetPatentData') {
+        return Response.json({
+          a_apply_info: [{ apply_id: 'apply-en-inv', apply_name: '一种拖车专属的自动泊车功能、系统及车辆' }],
+        })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: [{ inventor_id: 'bilingual', inventor_name_cn: '吕健波', inventor_name_en: 'LU JIANBO' }],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const inspected = await runGeelyEasyInspectProposalPageWorld('apply-en-inv', 'JL266606')
+    expect(inspected.ok).toBe(true)
+    if (inspected.ok) {
+      expect(inspected.state.inventorNames).toContain('吕健波')
+      expect(inspected.state.inventorNames).toContain('LU JIANBO')
+    }
+
+    // 3. Unknown English inventor -> InsertInventor fills inventor_name_en and emits created_new notice
+    let insertBody: Record<string, string> | null = null
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'SearchInevntor') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+      }
+      if (params.Call === 'InsertInventor') {
+        insertBody = params
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseInventor') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true, Result: true },
+          TableRows: insertBody ? [{ inventor_id: 'new-en', inventor_name_cn: 'LU JIANBO', inventor_name_en: 'LU JIANBO' }] : [],
+        })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true }, TableRows: [] })
+    })
+    const createRes = await runGeelyEasyProposalPageWorld(
+      {
+        ...samplePayload('JL266606'),
+        engineer: { name: '', phone: '', email: '' },
+        technical: { name: '', phone: '', email: '' },
+        inventorNames: ['LU JIANBO'],
+        applicantName: '',
+      },
+      null,
+      basePreflight,
+      baseState,
+    )
+    expect(createRes.ok).toBe(true)
+    expect(insertBody).toMatchObject({ inventor_name: 'LU JIANBO', inventor_name_en: 'LU JIANBO' })
+    expect(createRes.receipt?.multipleInventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: 'LU JIANBO',
+        matchCount: 0,
+        isEnglish: true,
+        reason: 'created_new',
+      }),
+    ])
+  })
 })

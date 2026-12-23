@@ -79,8 +79,10 @@ export interface GeelyMultipleInventorNotice {
   inventorName: string
   matchCount: number
   selectedId: string
+  selectedNameCn?: string
   selectedSummary?: string
-  reason: 'ambiguous' | 'deduplicated'
+  isEnglish?: boolean
+  reason: 'ambiguous' | 'deduplicated' | 'created_new' | 'replaced_with_bilingual'
 }
 
 export interface GeelyProposalExecutionReceipt {
@@ -256,6 +258,7 @@ export interface GeelyFilingSyncReceipt {
   verifiedByReadback?: boolean
   error?: string
   writeStarted?: boolean
+  inventorNotices?: GeelyMultipleInventorNotice[]
 }
 
 export type GeelyAutomationRequest =

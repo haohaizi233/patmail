@@ -364,3 +364,147 @@ it('still blocks ambiguous same-name pool duplicates without exact same non-empt
     vi.unstubAllGlobals()
   }
 })
+
+it('prefers bilingual pool record over bare English record in filing sync', async () => {
+  let caseInventors: Array<Record<string, unknown>> = []
+  const poolRows = [
+    { inventor_id: 'en-only', inventor_name_cn: 'LU JIANBO', inventor_name_en: '', id_number: 'A23337679' },
+    { inventor_id: 'bilingual', inventor_name_cn: '吕健波', inventor_name_en: 'LU JIANBO', id_number: 'A23337679' },
+  ]
+  const boundIds: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call')
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: caseInventors })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: poolRows })
+    if (call === 'AddInventor') {
+      const iid = form.get('inventor_id') ?? ''
+      boundIds.push(iid)
+      const hit = poolRows.find(r => r.inventor_id === iid)
+      if (hit) caseInventors = [...caseInventors, hit]
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: 'LU JIANBO', idNumber: 'A23337679', country: '美国', idType: '护照' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [desired],
+    })
+    expect(res).toMatchObject({ ok: true, verifiedByReadback: true })
+    expect(boundIds).toEqual(['bilingual'])
+    expect(res.inventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: 'LU JIANBO',
+        selectedId: 'bilingual',
+        selectedNameCn: '吕健波',
+        isEnglish: true,
+        reason: 'deduplicated',
+      }),
+    ])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('replaces bare empty-ID English case inventor with bilingual pool record instead of patching bare record', async () => {
+  let caseInventors: Array<Record<string, unknown>> = [
+    { inventor_id: 'bare-en', inventor_name_cn: 'LU JIANBO', inventor_name_en: '', id_number: '' },
+  ]
+  const poolRows = [
+    { inventor_id: 'bare-en', inventor_name_cn: 'LU JIANBO', inventor_name_en: '', id_number: '' },
+    { inventor_id: 'bilingual', inventor_name_cn: '吕健波', inventor_name_en: 'LU JIANBO', id_number: 'A23337679' },
+  ]
+  const calls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call') ?? ''
+    calls.push(call)
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: caseInventors })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: poolRows })
+    if (call === 'SaveInventorInfo') throw new Error('Should not patch bare English record when bilingual pool record exists')
+    if (call === 'AddInventor') {
+      const iid = form.get('inventor_id') ?? ''
+      const hit = poolRows.find(r => r.inventor_id === iid)
+      if (hit) caseInventors = [...caseInventors, hit]
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    if (call === 'DelCaseInventor') {
+      const iid = form.get('inventor_id') ?? ''
+      caseInventors = caseInventors.filter(r => r.inventor_id !== iid)
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: 'LU JIANBO', idNumber: 'A23337679', country: '美国', idType: '护照' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [],
+      inventorsToUpdateId: [{ inventorId: 'bare-en', ...desired }],
+    })
+    expect(res).toMatchObject({ ok: true, verifiedByReadback: true })
+    expect(calls).not.toContain('SaveInventorInfo')
+    expect(calls).toContain('AddInventor')
+    expect(calls).toContain('DelCaseInventor')
+    expect(caseInventors.map(r => r.inventor_id)).toEqual(['bilingual'])
+    expect(res.inventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: 'LU JIANBO',
+        selectedId: 'bilingual',
+        selectedNameCn: '吕健波',
+        isEnglish: true,
+        reason: 'replaced_with_bilingual',
+      }),
+    ])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('emits created_new notice when filing sync inserts an unknown English inventor', async () => {
+  let caseInventors: Array<Record<string, unknown>> = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    const form = new URLSearchParams(typeof init.body === 'string' ? init.body : '')
+    const call = form.get('Call')
+    if (call === 'GetCaseInventor') return Response.json({ ClientInfo: { Status: true }, TableRows: caseInventors })
+    if (call === 'GetCustomerInventors') return Response.json({ ClientInfo: { Status: true }, TableRows: [] })
+    if (call === 'InsertInventorNew') {
+      const parsed = JSON.parse(form.get('inventors') ?? '[]') as Array<{ name: string; idNumber: string }>
+      caseInventors = parsed.map((p, i) => ({ inventor_id: `new-${i}`, inventor_name_cn: p.name, id_number: p.idNumber }))
+      return Response.json({ ClientInfo: { Status: true, Result: true } })
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }))
+  try {
+    const desired = { name: 'LU JIANBO', idNumber: 'A23337679', country: '美国', idType: '护照' }
+    const res = await runGeelyExecuteFilingSyncPageWorld({
+      ...exactPayload,
+      exactApplicants: undefined,
+      approvedApplicantRemovals: [],
+      approvedInventorRemovals: [],
+      exactInventors: [desired],
+      inventorsToAdd: [desired],
+    })
+    expect(res).toMatchObject({ ok: true, verifiedByReadback: true })
+    expect(res.inventorNotices).toEqual([
+      expect.objectContaining({
+        inventorName: 'LU JIANBO',
+        matchCount: 0,
+        isEnglish: true,
+        reason: 'created_new',
+      }),
+    ])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
