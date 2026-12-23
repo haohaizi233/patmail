@@ -32,8 +32,11 @@ for (const name of ['.env', '.env.local', '.env.production', '.env.production.lo
   const path = join(root, name)
   if (existsSync(path)) modelEnvironments.push(parseEnv(readFileSync(path, 'utf8')))
 }
+// 只有 VITE_AGENT_FALLBACK_KEY 是退役凭据（源码已无引用）。VITE_AGENT_DEFAULT_KEY（内置
+// 文本模型 Qwen）与 VITE_VISION_DEFAULT_KEY（内置视觉模型小米 MiMo）按设计随产物交付：
+// agent/config.ts 的 effectiveAgentApiKey 依赖它们实现内置模型开箱即用，不属于泄露。
 const retiredModelKeys = modelEnvironments
-  .flatMap(env => ['VITE_AGENT_DEFAULT_KEY', 'VITE_AGENT_FALLBACK_KEY'].map(name => env[name]?.trim()))
+  .flatMap(env => ['VITE_AGENT_FALLBACK_KEY'].map(name => env[name]?.trim()))
   .filter(Boolean)
   .flatMap(key => {
     const quoted = JSON.stringify(key)
