@@ -35,7 +35,8 @@ it('requires explicit stub permission and never permits stubs for delivery', () 
     writeFileSync(join(root, 'dist/assets/sme-customers.json'), JSON.stringify({ takenAt: '2026-11-05', customers: [['aaaaaaaa-1111-4111-8111-111111111111', '测试客户']] }))
     expect(check('0', true).status).toBe(0)
     const marker = 'fixture-retired-model-marker'
-    writeFileSync(join(root, '.env.production.local'), `VITE_AGENT_DEFAULT_KEY=${marker}\n`)
+    // 退役凭据只剩 VITE_AGENT_FALLBACK_KEY；DEFAULT/VISION 按设计随产物交付，不再拦截。
+    writeFileSync(join(root, '.env.production.local'), `VITE_AGENT_FALLBACK_KEY=${marker}\n`)
     writeFileSync(join(root, 'dist/background.js'), JSON.stringify(marker))
     const rejected = check('0', true)
     expect(rejected.status).toBe(1)
