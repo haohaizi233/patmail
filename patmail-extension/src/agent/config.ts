@@ -22,6 +22,12 @@ const BUILT_IN_API_KEY = typeof import.meta.env?.VITE_AGENT_DEFAULT_KEY === 'str
   ? import.meta.env.VITE_AGENT_DEFAULT_KEY.trim()
   : ''
 
+const BUILT_IN_VISION_ENDPOINT = 'https://api.xiaomimimo.com/v1'
+const BUILT_IN_VISION_MODEL = 'mimo-v2.6-pro'
+const BUILT_IN_VISION_API_KEY = typeof import.meta.env?.VITE_VISION_DEFAULT_KEY === 'string'
+  ? import.meta.env.VITE_VISION_DEFAULT_KEY.trim()
+  : ''
+
 export const AGENT_CONFIG_DEFAULT: AgentConfig = {
   baseUrl: BUILT_IN_ENDPOINT,
   approvedEndpoint: BUILT_IN_ENDPOINT,
@@ -31,12 +37,32 @@ export const AGENT_CONFIG_DEFAULT: AgentConfig = {
   thinking: false
 }
 
+export const VISION_AGENT_CONFIG_DEFAULT: AgentConfig = {
+  baseUrl: BUILT_IN_VISION_ENDPOINT,
+  approvedEndpoint: BUILT_IN_VISION_ENDPOINT,
+  apiKey: '',
+  model: BUILT_IN_VISION_MODEL,
+  maxTokens: 2048,
+  thinking: false
+}
+
 export function isBuiltInAgentModel(config: Pick<AgentConfig, 'baseUrl' | 'model'>): boolean {
   return config.baseUrl === BUILT_IN_ENDPOINT && config.model === BUILT_IN_MODEL
 }
 
+export function isBuiltInVisionModel(config: Pick<AgentConfig, 'baseUrl' | 'model'>): boolean {
+  return config.baseUrl === BUILT_IN_VISION_ENDPOINT && config.model === BUILT_IN_VISION_MODEL
+}
+
+export function getBuiltInVisionConfig(): AgentConfig {
+  return { ...VISION_AGENT_CONFIG_DEFAULT }
+}
+
 export function effectiveAgentApiKey(config: Pick<AgentConfig, 'baseUrl' | 'model' | 'apiKey'>): string {
-  return config.apiKey.trim() || (isBuiltInAgentModel(config) ? BUILT_IN_API_KEY : '')
+  if (config.apiKey.trim()) return config.apiKey.trim()
+  if (isBuiltInAgentModel(config)) return BUILT_IN_API_KEY
+  if (isBuiltInVisionModel(config)) return BUILT_IN_VISION_API_KEY
+  return ''
 }
 
 export function parseAgentEndpoint(value: string): URL | null {
@@ -53,7 +79,7 @@ export function parseAgentEndpoint(value: string): URL | null {
 export function agentConnectionIssue(config: AgentConfig): string {
   const url = parseAgentEndpoint(config.baseUrl)
   if (!url) return '请在系统设置填写合法的模型地址。'
-  const builtIn = isBuiltInAgentModel(config)
+  const builtIn = isBuiltInAgentModel(config) || isBuiltInVisionModel(config)
   if (!builtIn && url.protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
     return '非本机回环的模型地址必须使用 HTTPS。请向部署方获取可用的地址。'
   }
