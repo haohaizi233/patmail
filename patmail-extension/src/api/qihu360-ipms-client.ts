@@ -1,7 +1,8 @@
 import type { Qihu360IpmsMatch } from '../workflow/qihu360-transfer'
-import { createQihu360Requester } from './qihu360-ipms-transport'
+import { createQihu360Requester, QIHU360_IPMS_ORIGIN } from './qihu360-ipms-transport'
 
-export const QIHU360_IPMS_ORIGIN = 'https://11.139.66.114:8080'
+// 常量定义已移至传输层（避免 client ⇄ transport 运行时循环依赖），此处保持既有导入路径。
+export { QIHU360_IPMS_ORIGIN }
 
 export interface Qihu360SessionCheckResult {
   ok: boolean

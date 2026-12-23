@@ -1,4 +1,6 @@
-import { QIHU360_IPMS_ORIGIN } from './qihu360-ipms-client'
+// 定义在传输层：transport 不得反向依赖 client（架构门禁禁止运行时循环依赖），
+// client 侧 re-export 该常量保持既有导入路径不变。
+export const QIHU360_IPMS_ORIGIN = 'https://11.139.66.114:8080'
 
 export type Qihu360RequestPath = '/common/getdataList' | '/Common/invoke' | '/Common/SaveData' | '/uploadHandler.ashx?flag=file'
 export type Qihu360RequestBody = string | {
