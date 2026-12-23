@@ -105,7 +105,7 @@ try {
   assert.equal((await measureWorkspace()).width, initialWorkspace.width)
   assert.deepEqual(await page.getByRole('search', { name: '工作流' }).boundingBox(), searchBox)
   await search.fill('  官文同步  ')
-  assert.deepEqual((await cardTitles.allTextContents()).sort(), ['PCT官文下载上传', '引用法条自动备注'].sort())
+  assert.deepEqual((await cardTitles.allTextContents()).sort(), ['PCT官文下载上传', '收文公布', '引用法条自动备注'].sort())
   await search.fill('没有这样的工作流 139782')
   assert.equal(await cardTitles.count(), 0)
   assert.equal(await page.getByTestId('workflow-ocean-add-card').count(), 0)
@@ -119,7 +119,7 @@ try {
   await page.setViewportSize(originalViewport)
 
   // 1. Default quality is 'static' (0 WebGL init)
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 20)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 21)
   await workbench.click()
   assert.equal(await page.locator('.workflow-page-root').getAttribute('data-ocean-mode'), 'sea')
   assert.equal(await page.locator('[data-testid="workflow-ocean-scene"]').getAttribute('data-ocean-quality'), 'static')
