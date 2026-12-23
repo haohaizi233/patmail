@@ -681,6 +681,7 @@ const READ_ONLY_FORWARD_TYPES = new Set<string>([
   MessageType.ReadCaseBusFlow,
   MessageType.InspectFeeReduceCases,
   MessageType.ReadFeeReduceReviewers,
+  MessageType.VerifyFileManage,
 ])
 
 function canRecoverTransientSessionDip(

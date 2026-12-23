@@ -93,7 +93,14 @@ import { loadMailContactText, type MailContactAsset } from '../mail/easy/mail-co
 import { isQueryGuid } from '../query/query-validator'
 import { EasyMailReadService } from '../mail/easy/read-service'
 import type { ExistingMailDiagnostic } from '../shared/message'
-import { submitFileManageBatch, type FileManageSubmitItem, type FileManageSubmitResult } from '../customer/file-manage-submit'
+import {
+  submitFileManageBatch,
+  verifyFileManageMail,
+  type FileManageSubmitItem,
+  type FileManageSubmitResult,
+  type FileManageVerifyRequest,
+  type FileManageVerifyResult,
+} from '../customer/file-manage-submit'
 import { resolveDownloadFileNames, stripApplicationNoDot, type FileDownloadSelection } from '../mail/download-name'
 import { buildDownloadParams, downloadArchiveName, readDownloadHandle, DOWNLOAD_MAX_ITEMS, type DownloadFileItem, type DownloadedArchive } from './file-download'
 import type { FileDownloadProgress } from '../shared/download-progress'
@@ -800,6 +807,10 @@ export class EasyRuntime {
 
   submitFileManageMails(items: FileManageSubmitItem[]): Promise<{ stopped: boolean; results: FileManageSubmitResult[] }> {
     return submitFileManageBatch(this.transport, items)
+  }
+
+  verifyFileManageMail(request: FileManageVerifyRequest): Promise<FileManageVerifyResult> {
+    return verifyFileManageMail(this.transport, request)
   }
 
   /** 用文件查询里选中的下载名称生成发文文件名。不下载文件。 */

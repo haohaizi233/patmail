@@ -542,6 +542,9 @@ const bridge: MessageBridge = {
       case MessageType.SubmitFileManage:
         return { type: MessageType.SubmitFileManageResult,
           payload: await easyRuntime.submitFileManageMails(message.payload.items) }
+      case MessageType.VerifyFileManage:
+        return { type: MessageType.VerifyFileManageResult,
+          payload: await easyRuntime.verifyFileManageMail(message.payload) }
       case MessageType.ResolveDownloadNames: {
         const named = await easyRuntime.resolveDownloadNames(message.payload.fileIds, message.payload.selection)
         return {

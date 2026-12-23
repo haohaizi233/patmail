@@ -8,7 +8,7 @@ export type EasyOperation =
   | 'session' | 'fileSearch' | 'historyQuery' | 'historySave' | 'historyDelete'
   | 'basicData' | 'zlLanguage' | 'flowDirection' | 'fileTypeTree' | 'fieldColumn' | 'listColumn' | 'mailType'
   | 'deptTree' | 'treeUser' | 'treeAgent' | 'fileTempList' | 'fileTempSave' | 'fileTempDelete' | 'deptBranch' | 'applyTags' | 'limitInit' | 'limitCtrlProc'
-  | 'mailCustomer' | 'mailInfoInit' | 'getMailInfo' | 'getMailFile' | 'getMailCase'
+  | 'mailCustomer' | 'mailInfoInit' | 'getMailInfo' | 'getMailDraft' | 'getMailFile' | 'getMailCase'
   | 'getMailRule' | 'getCustomerContact' | 'getRecentContact' | 'getCaseContact' | 'getSalesContact' | 'getPicsContact' | 'getCaseAgentContact' | 'getSignature' | 'getMailSet' | 'mailSignatureList' | 'signatureSet' | 'caseDemand' | 'customerPageDemand' | 'customerPageContact' | 'addCaseContact' | 'saveMailInfo' | 'saveMailRelatedFiles'
   | 'getFlowInfo' | 'getFlowHistory' | 'getUrgencyList' | 'getFlowSubmit' | 'getFlowLastStatus' | 'caseBusFlow' | 'showUserInfo'
   | 'limitMonitor' | 'limitMailCustomer' | 'mailSubmit' | 'mailProcess' | 'processAP' | 'processEF' | 'getIsNewCpc'
@@ -73,6 +73,7 @@ const ROUTES: Record<EasyOperation, { path: string; call: string }> = {
   mailCustomer: { path: '/AjaxServers/Notice.ashx', call: 'MailCustomer' },
   mailInfoInit: { path: '/AjaxServers/Mail.ashx', call: 'MailinfoInit' },
   getMailInfo: { path: '/AjaxServers/Mail.ashx', call: 'GetMailInfo' },
+  getMailDraft: { path: '/AjaxServers/Mail.ashx', call: 'Getmaildraft' },
   getMailFile: { path: '/AjaxServers/Mail.ashx', call: 'GetMailFile' },
   getMailCase: { path: '/AjaxServers/Mail.ashx', call: 'GetMailCase' },
   getMailRule: { path: '/AjaxServers/Mail.ashx', call: 'GetMailRule' },
@@ -249,7 +250,7 @@ export function transientEasyFailure(message: string): boolean {
 
 /** 发文提交这一串在原站高峰期常要 20 到 30 秒，先建单、后读联系人和流程、再保存和提交。下载打包一次上百个 PDF 也要等服务端压包；GetFileName 一批 100 个文件名在慢站实测单批要几分钟，15 秒会把它掐成「下载停了」。 */
 const SLOW_OPERATIONS = new Set<EasyOperation>([
-  'limitMailCustomer', 'mailProcess', 'processAP', 'processEF', 'agencySearchCase', 'icSearch', 'caseBusFlow', 'casePageDemand', 'caseInventor', 'caseRecordContact', 'customerList',
+  'limitMailCustomer', 'mailProcess', 'getMailDraft', 'processAP', 'processEF', 'agencySearchCase', 'icSearch', 'caseBusFlow', 'casePageDemand', 'caseInventor', 'caseRecordContact', 'customerList',
   'getMailInfo', 'getMailCase', 'getMailRule', 'getCustomerContact', 'getRecentContact', 'getCaseContact', 'getSalesContact', 'getPicsContact', 'getCaseAgentContact', 'customerPageContact', 'addCaseContact',
   'getFlowInfo', 'getFlowSubmit', 'getUrgencyList', 'getFlowLastStatus', 'saveMailInfo', 'mailSubmit', 'fileDownload', 'getFileName',
   'treeUser', 'noticeApplyType', 'noticeAgency', 'noticeDirectionType', 'noticeCountry', 'noticeCpcAccount', 'noticeCpcTzsDate', 'noticeNolaiutoCount',

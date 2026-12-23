@@ -8,8 +8,8 @@ describe('MailLetterUseCases', () => {
   it('keeps the twenty-letter file batch cap and halts unstarted work on unknown result', async () => {
     const items = Array.from({ length: 22 }, (_, index) => ({ fileId: `file-${index}` }) as FileManageSubmitItem)
     const { batch, overflow } = splitFileMailBatch(items)
-    const submitFile = vi.fn<MailLetterGateway['submitFile']>(() => Promise.resolve('创建结果无法确认，没有再次创建。'))
-    const service = new MailLetterUseCases({ submitFile, submitDeadline: vi.fn() })
+    const submitFile = vi.fn<MailLetterGateway['submitFile']>(() => Promise.resolve({ text: '创建结果无法确认，没有再次创建。', results: [] }))
+    const service = new MailLetterUseCases({ submitFile, resumeFile: vi.fn(), verifyFile: vi.fn(), submitDeadline: vi.fn() })
     const receipt = vi.fn(() => Promise.resolve())
     const result = await service.submitFiles('operator', batch, 1, { start: vi.fn(), receipt })
     expect(batch).toHaveLength(20)
@@ -29,7 +29,7 @@ describe('MailLetterUseCases', () => {
         results: [{ procId: item.procId, mailId: '', state: 'unknown', message: '暂待核对' }],
       })
     })
-    const service = new MailLetterUseCases({ submitFile: vi.fn(), submitDeadline })
+    const service = new MailLetterUseCases({ submitFile: vi.fn(), resumeFile: vi.fn(), verifyFile: vi.fn(), submitDeadline })
     const receipt = vi.fn()
     await service.submitDeadlines('operator', [item], 1, {
       gates: () => {

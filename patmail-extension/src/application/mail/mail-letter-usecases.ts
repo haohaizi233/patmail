@@ -4,7 +4,39 @@ import {
   senderAddress,
   type FileManageLetterPlan,
 } from '../../customer/file-manage-plan'
-import { fileIdsOf, fileManageSubmitShouldHalt, type FileManageSubmitItem } from '../../customer/file-manage-submit'
+import {
+  fileIdsOf,
+  fileManageSubmitShouldHalt,
+  loadFileManageLedger as domainLoadFileManageLedger,
+  readFileManageLedger as domainReadFileManageLedger,
+  type FileManageExecutionStep,
+  type FileManageLetterReceipt,
+  type FileManageMark,
+  type FileManageSubmitItem,
+  type FileManageSubmitResult,
+  type FileManageVerifyRequest,
+  type FileManageVerifyResult,
+} from '../../customer/file-manage-submit'
+
+// 受治发文 UI 经应用层门面读发文账本，不得直接耦合 customer 领域模块（架构规则 G）。
+// 这里是包装函数而非 `export … from` 再导出——再导出会把 UI 的依赖穿透到领域模块。
+export async function loadFileManageLedger(): Promise<FileManageMark[]> {
+  return domainLoadFileManageLedger()
+}
+
+export function readFileManageLedger(): FileManageMark[] {
+  return domainReadFileManageLedger()
+}
+
+export type {
+  FileManageExecutionStep,
+  FileManageLetterReceipt,
+  FileManageMark,
+  FileManageSubmitItem,
+  FileManageSubmitResult,
+  FileManageVerifyRequest,
+  FileManageVerifyResult,
+}
 import {
   limitMailItems,
   limitMailLetterLabel,
@@ -71,15 +103,23 @@ export class MailLetterUseCases {
     concurrency: number,
     events: {
       start(item: FileManageSubmitItem): void
-      receipt(item: FileManageSubmitItem, text: string): Promise<void>
+      receipt(item: FileManageSubmitItem, text: string, results?: FileManageSubmitResult[]): Promise<void>
     },
   ) {
     return runMailLetterPool(items, concurrency, async item => {
       events.start(item)
-      const text = await this.gateway.submitFile(operatorId, item)
-      await events.receipt(item, text)
+      const { text, results } = await this.gateway.submitFile(operatorId, item)
+      await events.receipt(item, text, results)
       return fileManageSubmitShouldHalt(text)
     })
+  }
+
+  verifyFile(request: FileManageVerifyRequest): Promise<FileManageVerifyResult> {
+    return this.gateway.verifyFile(request)
+  }
+
+  resumeFile(operatorId: string, item: FileManageSubmitItem): Promise<{ text: string; results: FileManageSubmitResult[] }> {
+    return this.gateway.resumeFile(operatorId, item)
   }
 
   submitDeadlines(

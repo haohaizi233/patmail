@@ -1,4 +1,5 @@
 import { isFileMailConfig, type FileMailConfig } from '../customer/file-mail-config'
+import type { FileManageExecutionStep, FileManageVerifyRequest, FileManageVerifyResult } from '../customer/file-manage-submit'
 import type { PageInfo, PageSnapshot } from './types'
 import { isPctReplayHold, isPctReplayRetryLimit, type PctNoticeWriteTag } from './pct-notice-run'
 import { isPageInfo, isPageSnapshot, isRecord } from './guards'
@@ -141,6 +142,8 @@ export const MessageType = {
   SubmitLimitMailResult: 'SUBMIT_LIMIT_MAIL_RESULT',
   SubmitFileManage: 'SUBMIT_FILE_MANAGE',
   SubmitFileManageResult: 'SUBMIT_FILE_MANAGE_RESULT',
+  VerifyFileManage: 'VERIFY_FILE_MANAGE',
+  VerifyFileManageResult: 'VERIFY_FILE_MANAGE_RESULT',
   ResolveDownloadNames: 'RESOLVE_DOWNLOAD_NAMES',
   ResolveDownloadNamesResult: 'RESOLVE_DOWNLOAD_NAMES_RESULT',
   DownloadFiles: 'DOWNLOAD_FILES',
@@ -293,6 +296,7 @@ export type ContentRequest =
   | Response<'EXECUTE_FEE_REDUCE_FILING', FeeReduceSubmitRequest & { walToken: string }>
   | Response<'SUBMIT_LIMIT_MAIL', { userId: string; items: Array<{ procId: string; procIds?: string[]; mailTypeId: string; mailStyle: '1' | '2'; mailId?: string; mode: 'ipr' | 'lead'; inventor?: boolean; customerName: string; contactName: string; iprName: string; leadName: string; contacts?: 'all'; ccName?: string; arbitrated?: true; namedBusiness?: true; hold?: 'skip'; senderId?: string; reviewerId?: string }> }>
   | Response<'SUBMIT_FILE_MANAGE', { userId: string; items: Array<{ fileId: string; fileIds: string[]; fileNames: string[]; mailTypeId: string; mailStyle: '1' | '2'; mailId?: string; recall?: boolean; subject: string; senderId: string; senderName: string; senderEmail: string; reviewerId: string; reviewerName: string; signature: string; addresses?: Pick<FileMailConfig, 'to' | 'cc'> }> }>
+  | Response<'VERIFY_FILE_MANAGE', FileManageVerifyRequest>
   | Response<'RESOLVE_DOWNLOAD_NAMES', { fileIds: string[]; selection: FileDownloadSelection }>
   | Response<'DOWNLOAD_FILES', { items: Array<{ fileId: string; fileNo: string; fileName: string }>; selection: FileDownloadSelection | null; stripAppNoDot: boolean; progressId?: string; detached?: true; archiveName?: string; stream?: true; taskId?: string; saveAsNew?: true; browserTarget?: string; deduplicate?: true; resolvedNames?: Record<string, string>; caseScopes?: Record<string, string> }>
   | Response<'EXPORT_CASE_CONTACTS', { volumes: string[] }>
@@ -566,7 +570,8 @@ export type ContentResponse =
   | Response<'READ_FEE_REDUCE_REVIEWERS_RESULT', ApiResult<FeeReduceReviewersResult>>
   | Response<'SUBMIT_FEE_REDUCE_FILING_RESULT', ApiResult<FeeReduceSubmitResult>>
   | Response<'SUBMIT_LIMIT_MAIL_RESULT', { stopped: boolean; results: Array<{ procId: string; mailId: string; state: 'submitted' | 'created' | 'unknown' | 'failed'; message: string; to?: string; cc?: string }> }>
-  | Response<'SUBMIT_FILE_MANAGE_RESULT', { stopped: boolean; results: Array<{ fileId: string; mailId: string; state: 'submitted' | 'created' | 'unknown' | 'failed'; message: string }> }>
+  | Response<'SUBMIT_FILE_MANAGE_RESULT', { stopped: boolean; results: Array<{ fileId: string; mailId: string; state: 'submitted' | 'created' | 'unknown' | 'failed'; message: string; steps?: FileManageExecutionStep[] }> }>
+  | Response<'VERIFY_FILE_MANAGE_RESULT', FileManageVerifyResult>
   | Response<'RESOLVE_DOWNLOAD_NAMES_RESULT', ApiResult<{ names: string[] }>>
   | Response<'DOWNLOAD_FILES_RESULT', ApiResult<{ fileName: string; fileCount: number; notice: string }>>
   | Response<'DOWNLOAD_FILES_ACCEPTED', { progressId: string }>
@@ -888,12 +893,47 @@ function isFileManageSubmitRequest(value: unknown): boolean {
   return value.items.length > 0 && value.items.length <= 20 && value.items.every(isFileManageSubmitItem) && Object.keys(value).length === 2
 }
 
+function isFileManageExecutionStep(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value)
+  if (!keys.every(k => k === 'name' || k === 'ok' || k === 'detail')) return false
+  if (typeof value.name !== 'string' || !value.name.trim() || value.name.length > 120) return false
+  if (typeof value.ok !== 'boolean') return false
+  if (value.detail !== undefined && (typeof value.detail !== 'string' || value.detail.length > 1000)) return false
+  return true
+}
+
+function isFileManageVerifyRequest(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value)
+  if (!keys.every(k => k === 'fileIds' || k === 'mailId' || k === 'subject')) return false
+  if (!Array.isArray(value.fileIds) || value.fileIds.length === 0 || value.fileIds.length > 100) return false
+  if (!value.fileIds.every(id => isQueryGuid(String(id)))) return false
+  if (value.mailId !== undefined && value.mailId !== '' && (typeof value.mailId !== 'string' || !isQueryGuid(value.mailId))) return false
+  if (value.subject !== undefined && (typeof value.subject !== 'string' || value.subject.length > 500)) return false
+  return true
+}
+
+function isFileManageVerifyResult(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value)
+  if (!keys.every(k => k === 'ok' || k === 'resolution' || k === 'mailId' || k === 'message' || k === 'steps' || k === 'unlocked')) return false
+  if (typeof value.ok !== 'boolean') return false
+  if (value.resolution !== 'submitted' && value.resolution !== 'created' && value.resolution !== 'absent' && value.resolution !== 'unresolved') return false
+  if (typeof value.mailId !== 'string' || (value.mailId !== '' && !isQueryGuid(value.mailId))) return false
+  if (typeof value.message !== 'string' || value.message.length > 2000) return false
+  if (!Array.isArray(value.steps) || value.steps.length > 30 || !value.steps.every(isFileManageExecutionStep)) return false
+  if (value.unlocked !== undefined && typeof value.unlocked !== 'boolean') return false
+  return true
+}
+
 function isFileManageSubmitResponse(value: unknown): boolean {
   if (!isRecord(value) || typeof value.stopped !== 'boolean' || !Array.isArray(value.results) || Object.keys(value).length !== 2) return false
   return value.results.every(item => isRecord(item) &&
     typeof item.fileId === 'string' && typeof item.mailId === 'string' && typeof item.message === 'string' && item.message.length <= 8000 &&
     (item.state === 'submitted' || item.state === 'created' || item.state === 'unknown' || item.state === 'failed') &&
-    Object.keys(item).length === 4)
+    (item.steps === undefined || (Array.isArray(item.steps) && item.steps.length <= 30 && item.steps.every(isFileManageExecutionStep))) &&
+    Object.keys(item).every(k => k === 'fileId' || k === 'mailId' || k === 'message' || k === 'state' || k === 'steps'))
 }
 
 function isLimitMailSubmitRequest(value: unknown): boolean {
@@ -1208,6 +1248,10 @@ export function isMessage(value: unknown): value is AppMessage {
       return isFileManageSubmitRequest(value.payload)
     case MessageType.SubmitFileManageResult:
       return isFileManageSubmitResponse(value.payload)
+    case MessageType.VerifyFileManage:
+      return isFileManageVerifyRequest(value.payload)
+    case MessageType.VerifyFileManageResult:
+      return isFileManageVerifyResult(value.payload)
     case MessageType.ResolveDownloadNames:
       return isDownloadNameRequest(value.payload)
     case MessageType.ResolveDownloadNamesResult:
@@ -1496,6 +1540,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
     value.type === MessageType.LoadNoticeInit || value.type === MessageType.SearchNotice || value.type === MessageType.NoticeAction || value.type === MessageType.ExportNotice || value.type === MessageType.UploadNoticeExcel || value.type === MessageType.InspectFeeReduceCases || value.type === MessageType.ReadFeeReduceReviewers || value.type === MessageType.SubmitFeeReduceFiling || value.type === MessageType.ListMailProcesses ||
     value.type === MessageType.ExecuteFeeReduceFiling || value.type === MessageType.SubmitLimitMail ||
     value.type === MessageType.SubmitFileManage ||
+    value.type === MessageType.VerifyFileManage ||
     value.type === MessageType.ResolveDownloadNames ||
     value.type === MessageType.DownloadFiles ||
     value.type === MessageType.ExportCaseContacts ||
@@ -1529,7 +1574,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
   )
 }
 
-const PAGE_FORWARD = new Set(['READ_LAW_REMARK', 'CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS'])
+const PAGE_FORWARD = new Set(['READ_LAW_REMARK', 'CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS', 'VERIFY_FILE_MANAGE'])
 const WRITE_FORWARD = new Set(['WRITE_LAW_REMARK', 'CREATE_EASY_MAIL', 'SAVE_EASY_MAIL', 'SAVE_HISTORY_QUERY', 'DELETE_HISTORY_QUERY', 'SAVE_FILE_TEMP_NAME', 'DELETE_FILE_TEMP_NAME', 'SUBMIT_LIMIT_MAIL', 'SUBMIT_FILE_MANAGE', 'UPLOAD_NOTICE_EXCEL', 'SUBMIT_FEE_REDUCE_FILING'])
 
 /** 不允许转发时给出原因。写开关关掉时，创建、保存和查询模板写回都停在这里。 */

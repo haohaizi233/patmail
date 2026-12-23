@@ -14,7 +14,17 @@ import { downloadNameText, type FileDownloadSelection } from '../../mail/downloa
 import { type FileManageFile, type FileManageLetterPlan } from '../../customer/file-manage-plan'
 import { fileManageRunStatus } from '../../customer/file-manage-runs'
 import type { FileManageSubmitItem } from '../../customer/file-manage-submit'
-import { fileMailIds, fileMailSenderAddress, planFileMail, prepareFileMail, splitFileMailBatch } from '../../application/mail/mail-letter-usecases'
+import {
+  fileMailIds,
+  fileMailSenderAddress,
+  loadFileManageLedger,
+  planFileMail,
+  prepareFileMail,
+  readFileManageLedger,
+  splitFileMailBatch,
+  type FileManageLetterReceipt,
+  type FileManageMark,
+} from '../../application/mail/mail-letter-usecases'
 import { fileDescriptionBase, fileDescriptionSuffix } from '../../mail/rules/file-description-leaf'
 import { useMailSubmission } from '../composables/useMailSubmission'
 import type { CustomerQueryProfile } from '../../customer/types'
@@ -49,6 +59,12 @@ const notice = ref('')
 const letters = ref<FileManageLetterPlan[]>([])
 const notes = ref<string[]>([])
 const outcomes = ref<Record<string, string>>({})
+const ledgerMarks = ref<FileManageMark[]>([])
+const receipts = ref<Record<string, FileManageLetterReceipt>>({})
+const verifyingKey = ref<string | null>(null)
+const resumingKey = ref<string | null>(null)
+const receiptModalKey = ref<string | null>(null)
+const copiedMailId = ref(false)
 const siteSignatures = ref<MailSignatureItem[]>([])
 const reservedSignatureId = ref('')
 const foundFiles = ref<FileManageFile[]>([])
@@ -373,6 +389,7 @@ async function search(): Promise<void> {
       notice.value = named.message
       return
     }
+    ledgerMarks.value = await loadFileManageLedger()
     rebuild(named.files)
     if (profile.fileDownloadName) notes.value = [`文件名已按「${downloadNameText(profile.fileDownloadName)}」生成。`, ...notes.value]
     if (total > files.length) notes.value = [`查询共 ${total} 个文件，这次先取前 ${files.length} 个。`, ...notes.value]
@@ -463,7 +480,7 @@ async function submit(): Promise<void> {
         const letter = letters.value.find(entry => entry.files.some(file => file.fileId.toLowerCase() === item.fileId.toLowerCase()))
         logProgress(`正在处理 ${letter ? letterLabel(letter) : '这一封'}。`)
       },
-      async receipt(item, text) {
+      async receipt(item, text, results) {
         const letter = letters.value.find(entry => entry.files.some(file => file.fileId.toLowerCase() === item.fileId.toLowerCase()))
         const label = letter ? letterLabel(letter) : '这一封'
         const kind = classifySubmitText(text)
@@ -471,9 +488,30 @@ async function submit(): Promise<void> {
         if (kind !== 'success') noteProgress(kind, label, text)
         finished += 1
         text.split('\n').forEach((line, lineIndex) => logProgress(lineIndex === 0 ? `${label}：${line}` : line, finished))
+        const firstResult = results?.[0]
+        if (firstResult?.steps?.length && firstResult.state !== 'submitted') {
+          const failedStep = [...firstResult.steps].reverse().find(step => !step.ok)
+          if (failedStep) {
+            logProgress(`  ↳ 失败步骤【${failedStep.name}】${failedStep.detail ? `：${failedStep.detail}` : ''}`, finished)
+          }
+        }
+        if (letter) {
+          const state = firstResult?.state ?? (kind === 'success' ? 'submitted' : kind === 'abnormal' ? 'unknown' : 'failed')
+          receipts.value = {
+            ...receipts.value,
+            [letter.key]: {
+              state,
+              mailId: firstResult?.mailId ?? '',
+              message: firstResult?.message || text,
+              steps: firstResult?.steps ?? [],
+              updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+            },
+          }
+        }
         const next = { ...outcomes.value }
         for (const fileId of fileMailIds(item)) next[fileId.toLowerCase()] = text
         outcomes.value = next
+        ledgerMarks.value = readFileManageLedger()
         await rememberRun(item, letter, text, scope, customerName)
       }
     })
@@ -516,6 +554,10 @@ watch(customerId, (next, previous) => {
   foundFiles.value = []
   picked.value = []
   outcomes.value = {}
+  receipts.value = {}
+  verifyingKey.value = null
+  resumingKey.value = null
+  receiptModalKey.value = null
   notes.value = []
   notice.value = ''
 }, { flush: 'sync' })
@@ -535,9 +577,179 @@ async function loadSignatures(): Promise<void> {
   reservedSignatureId.value = loaded.data?.reserved?.id ?? ''
 }
 
+function markForLetter(letter: FileManageLetterPlan): FileManageMark | undefined {
+  const ids = new Set(letter.files.map(file => file.fileId.toLowerCase()))
+  const matches = ledgerMarks.value.filter(mark => ids.has(mark.fileId.toLowerCase()))
+  return matches.find(m => m.state === 'unknown')
+    ?? matches.find(m => m.state === 'created')
+    ?? matches.find(m => m.state === 'submitted')
+}
+
+function receiptForLetter(letter: FileManageLetterPlan): FileManageLetterReceipt | undefined {
+  return receipts.value[letter.key]
+}
+
+function canVerifyLetter(letter: FileManageLetterPlan): boolean {
+  const receipt = receiptForLetter(letter)
+  const mark = markForLetter(letter)
+  return receipt?.state === 'unknown' || receipt?.state === 'created' || receipt?.state === 'failed' ||
+    mark?.state === 'unknown' || mark?.state === 'created'
+}
+
+function canResumeLetter(letter: FileManageLetterPlan): boolean {
+  return canVerifyLetter(letter) && Boolean(itemOf(letter))
+}
+
+function canViewReceipt(letter: FileManageLetterPlan): boolean {
+  return Boolean(receiptForLetter(letter) || markForLetter(letter))
+}
+
+function openReceiptModal(letter: FileManageLetterPlan): void {
+  copiedMailId.value = false
+  receiptModalKey.value = letter.key
+}
+
+const activeReceiptLetter = computed(() =>
+  receiptModalKey.value ? letters.value.find(item => item.key === receiptModalKey.value) ?? null : null
+)
+
+const activeReceipt = computed<FileManageLetterReceipt | null>(() => {
+  const letter = activeReceiptLetter.value
+  if (!letter) return null
+  const existing = receiptForLetter(letter)
+  if (existing) return existing
+  const mark = markForLetter(letter)
+  if (!mark) return null
+  return {
+    state: mark.state,
+    mailId: mark.mailId,
+    message: mark.state === 'unknown'
+      ? '上次创建或提交结果尚未确认，已锁定防止重复操作，请点击「刷新服务端核验」。'
+      : mark.state === 'created'
+        ? '本地记录存在未提交草稿，再次提交会沿用此草稿。'
+        : '本地记录已提交审核。',
+    steps: [],
+    updatedAt: '',
+  }
+})
+
+function receiptStateLabel(state: FileManageLetterReceipt['state']): string {
+  if (state === 'submitted') return '已提交审核'
+  if (state === 'created') return '已有草稿'
+  if (state === 'unknown') return '待核验'
+  return '失败'
+}
+
+async function copyMailId(mailId: string): Promise<void> {
+  if (!mailId) return
+  try {
+    await navigator.clipboard.writeText(mailId)
+    copiedMailId.value = true
+    setTimeout(() => { copiedMailId.value = false }, 1500)
+  } catch {
+    // ignore clipboard errors
+  }
+}
+
+async function verifyLetter(letter: FileManageLetterPlan): Promise<void> {
+  if (!bridge || verifyingKey.value) return
+  const expectedCustomerId = customerId.value
+  const fileIds = letter.files.map(file => file.fileId)
+  const existingMailId = receiptForLetter(letter)?.mailId || markForLetter(letter)?.mailId || ''
+  verifyingKey.value = letter.key
+  try {
+    const res = await useMailSubmission(bridge).verifyFile({
+      fileIds,
+      ...(existingMailId ? { mailId: existingMailId } : {}),
+      subject: letter.subject || undefined,
+    })
+    if (customerId.value !== expectedCustomerId) return
+    const mappedState: FileManageLetterReceipt['state'] =
+      res.resolution === 'submitted'
+        ? 'submitted'
+        : res.resolution === 'created'
+          ? 'created'
+          : res.resolution === 'absent'
+            ? 'failed'
+            : 'unknown'
+    receipts.value = {
+      ...receipts.value,
+      [letter.key]: {
+        state: mappedState,
+        mailId: res.mailId,
+        message: res.message,
+        steps: res.steps,
+        updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+      },
+    }
+    const nextOutcomes = { ...outcomes.value }
+    if (res.resolution === 'absent') {
+      for (const id of fileIds) delete nextOutcomes[id.toLowerCase()]
+    } else {
+      for (const id of fileIds) nextOutcomes[id.toLowerCase()] = res.message
+    }
+    outcomes.value = nextOutcomes
+    ledgerMarks.value = await loadFileManageLedger()
+    notice.value = `${letterLabel(letter)}：${res.message}`
+  } catch (error) {
+    notice.value = error instanceof Error ? error.message : '核验原站状态失败。'
+  } finally {
+    if (verifyingKey.value === letter.key) verifyingKey.value = null
+  }
+}
+
+async function resumeLetter(letter: FileManageLetterPlan): Promise<void> {
+  if (!bridge || sending.value || verifyingKey.value || resumingKey.value) return
+  const expectedCustomerId = customerId.value
+  const item = itemOf(letter)
+  if (!item) {
+    notice.value = '当前发件人、审核人、签名或标题配置不完整，无法断点续传。'
+    return
+  }
+  const scope = scopeFromConnection(connection.value)
+  const customerName = customer.value?.name.trim()
+  resumingKey.value = letter.key
+  try {
+    const { text, results } = await useMailSubmission(bridge).resumeFile(connection.value.operatorId, item)
+    if (customerId.value !== expectedCustomerId) return
+    const firstResult = results[0]
+    const state: FileManageLetterReceipt['state'] =
+      firstResult?.state ?? (classifySubmitText(text) === 'success' ? 'submitted' : 'failed')
+    receipts.value = {
+      ...receipts.value,
+      [letter.key]: {
+        state,
+        mailId: firstResult?.mailId ?? '',
+        message: firstResult?.message || text,
+        steps: firstResult?.steps ?? [],
+        updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+      },
+    }
+    const nextOutcomes = { ...outcomes.value }
+    for (const fileId of fileMailIds(item)) nextOutcomes[fileId.toLowerCase()] = text
+    outcomes.value = nextOutcomes
+    if (state === 'submitted') {
+      picked.value = picked.value.filter(key => key !== letter.key)
+    }
+    ledgerMarks.value = await loadFileManageLedger()
+    notice.value = `${letterLabel(letter)}：${text}`
+    await rememberRun(item, letter, text, scope, customerName)
+  } catch (error) {
+    notice.value = error instanceof Error ? error.message : '断点续传失败。'
+  } finally {
+    if (resumingKey.value === letter.key) resumingKey.value = null
+  }
+}
+
 function statusOf(letter: FileManageLetterPlan): string {
   const hit = letter.files.map(file => outcomes.value[file.fileId.toLowerCase()]).find(Boolean)
-  return hit || letter.blocked || '可以创建'
+  if (hit) return hit
+  if (letter.blocked) return letter.blocked
+  const mark = markForLetter(letter)
+  if (mark?.state === 'unknown') return '待核验（上次结果未确认，请先核验回执）'
+  if (mark?.state === 'created') return '已有草稿（可续传提交）'
+  if (mark?.state === 'submitted') return '已提交审核'
+  return '可以创建'
 }
 
 function fileNames(letter: FileManageLetterPlan): string {
@@ -659,11 +871,57 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
               <span v-if="letter.descriptionConflict" class="description-match-conflict">{{ letter.descriptionConflict }}</span>
               <small v-if="letter.descriptionConflict && !letter.mappingChoices?.length" class="hint">候选叶子尚未配置发文映射。</small>
               <span v-if="statusOf(letter) !== letter.descriptionConflict" class="clip wrap" v-hint.clip="statusOf(letter)">{{ statusOf(letter) }}</span>
+              <div v-if="canVerifyLetter(letter) || canViewReceipt(letter)" class="receipt-actions">
+                <button v-if="canViewReceipt(letter)" type="button" class="text-button" :disabled="sending || Boolean(resumingKey)" @click="openReceiptModal(letter)">查看回执</button>
+                <button v-if="canVerifyLetter(letter)" type="button" class="text-button" :disabled="sending || Boolean(resumingKey) || verifyingKey === letter.key" @click="verifyLetter(letter)">{{ verifyingKey === letter.key ? '核验中…' : '核验回执' }}</button>
+                <button v-if="canResumeLetter(letter)" type="button" class="text-button" :disabled="sending || Boolean(verifyingKey) || Boolean(resumingKey)" @click="resumeLetter(letter)">{{ resumingKey === letter.key ? '续传中…' : '断点续传' }}</button>
+              </div>
             </td>
           </tr>
         </tbody>
       </table>
-      <button v-if="letters.length" type="button" class="solid" :disabled="sending || pickedLetters.length === 0" @click="submit">{{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}</button>
+      <button v-if="letters.length" type="button" class="solid" :disabled="sending || Boolean(resumingKey) || pickedLetters.length === 0" @click="submit">{{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}</button>
+      <div v-if="activeReceiptLetter && activeReceipt" class="fm-modal-backdrop" @click.self="receiptModalKey = null">
+        <div class="fm-modal" role="dialog" aria-modal="true" :aria-label="`发文回执详情 · ${letterLabel(activeReceiptLetter)}`">
+          <div class="fm-modal-header">
+            <div>
+              <h4>发文回执详情 · {{ letterLabel(activeReceiptLetter) }}</h4>
+              <p class="fm-modal-sub">{{ activeReceiptLetter.subject || fileNames(activeReceiptLetter) }}</p>
+            </div>
+            <span class="fm-pill" :class="`tone-${activeReceipt.state}`">{{ receiptStateLabel(activeReceipt.state) }}</span>
+          </div>
+          <div class="fm-meta-card">
+            <div class="fm-meta-row">
+              <div>
+                <div class="fm-meta-label">发文 ID (mail_id)</div>
+                <div class="fm-meta-value">
+                  <code>{{ activeReceipt.mailId || '—' }}</code>
+                  <button v-if="activeReceipt.mailId" type="button" class="fm-mini-btn" @click="copyMailId(activeReceipt.mailId)">{{ copiedMailId ? '已复制' : '复制' }}</button>
+                </div>
+              </div>
+              <div>
+                <div class="fm-meta-label">更新时间</div>
+                <div class="fm-meta-value">{{ activeReceipt.updatedAt || '本地账本记录' }}</div>
+              </div>
+            </div>
+          </div>
+          <div class="fm-message-box" :class="`tone-${activeReceipt.state}`">{{ activeReceipt.message }}</div>
+          <div class="fm-steps-title">执行与核验步骤</div>
+          <ul v-if="activeReceipt.steps.length" class="fm-steps-list">
+            <li v-for="(step, idx) in activeReceipt.steps" :key="`${step.name}-${idx}`" class="fm-step-item">
+              <span class="fm-step-badge" :class="step.ok ? 'is-ok' : 'is-fail'">{{ step.ok ? '成功' : '失败' }}</span>
+              <strong class="fm-step-name">{{ step.name }}</strong>
+              <span v-if="step.detail" class="fm-step-detail">{{ step.detail }}</span>
+            </li>
+          </ul>
+          <p v-else class="hint">暂无步骤日志，点击「刷新服务端核验」可重新读取原站状态并生成核验日志。</p>
+          <div class="fm-modal-footer">
+            <button v-if="canResumeLetter(activeReceiptLetter)" type="button" class="solid" :disabled="sending || Boolean(verifyingKey) || Boolean(resumingKey)" @click="resumeLetter(activeReceiptLetter)">{{ resumingKey === activeReceiptLetter.key ? '正在续传…' : '断点续传' }}</button>
+            <button type="button" class="ghost" :disabled="sending || Boolean(resumingKey) || verifyingKey === activeReceiptLetter.key" @click="verifyLetter(activeReceiptLetter)">{{ verifyingKey === activeReceiptLetter.key ? '正在核验…' : '刷新服务端核验' }}</button>
+            <button type="button" class="ghost" @click="receiptModalKey = null">关闭</button>
+          </div>
+        </div>
+      </div>
     </template>
   </div>
 </template>
@@ -716,5 +974,149 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
 .description-match-conflict {
   display: block;
   white-space: normal;
+}
+.receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.fm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(34, 18, 28, 0.38);
+}
+.fm-modal {
+  width: min(640px, 96vw);
+  max-height: 86vh;
+  overflow: auto;
+  padding: 20px 22px;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 20px 60px rgba(45, 19, 36, 0.22);
+}
+.fm-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.fm-modal-header h4 {
+  margin: 0;
+  font-size: 16px;
+  color: #2b1824;
+}
+.fm-modal-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #6b5362;
+  overflow-wrap: anywhere;
+}
+.fm-pill {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.fm-pill.tone-submitted { background: #e8f8f0; color: #167a4c; }
+.fm-pill.tone-created { background: #f2edff; color: #5b3da6; }
+.fm-pill.tone-unknown, .fm-pill.tone-failed { background: #fff0f4; color: #b52450; }
+.fm-meta-card {
+  padding: 12px 14px;
+  border: 1px solid #f0dbe5;
+  border-radius: 12px;
+  background: #fff9fc;
+  margin-bottom: 12px;
+}
+.fm-meta-row {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr;
+  gap: 12px;
+}
+.fm-meta-label {
+  font-size: 12px;
+  color: #7c6071;
+  margin-bottom: 4px;
+}
+.fm-meta-value {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #2b1824;
+  overflow-wrap: anywhere;
+}
+.fm-mini-btn {
+  padding: 2px 8px;
+  border: 1px solid #e6c6d6;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.fm-message-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  margin-bottom: 14px;
+  border: 1px solid #f2cad8;
+  background: #fff4f8;
+  color: #8f2247;
+}
+.fm-message-box.tone-submitted {
+  border-color: #bfe6d2;
+  background: #f2fbf6;
+  color: #166a42;
+}
+.fm-message-box.tone-created {
+  border-color: #d7c9fb;
+  background: #f7f4ff;
+  color: #4f3591;
+}
+.fm-steps-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #4e3545;
+  margin-bottom: 8px;
+}
+.fm-steps-list {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.fm-step-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #f1e3ea;
+  border-radius: 10px;
+  background: #fff;
+  font-size: 13px;
+}
+.fm-step-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.fm-step-badge.is-ok { background: #e8f8f0; color: #167a4c; }
+.fm-step-badge.is-fail { background: #fff0f4; color: #b52450; }
+.fm-step-name { color: #2b1824; }
+.fm-step-detail { color: #6c5563; overflow-wrap: anywhere; }
+.fm-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
 }
 </style>

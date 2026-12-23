@@ -1,5 +1,5 @@
 import { fileMailAddresses, type FileMailConfig } from './file-mail-config'
-import { retryCreatedDraft, transientEasyFailure, type EasyTransport } from '../api/transport'
+import { retryCreatedDraft, transientEasyFailure, type EasyOperation, type EasyTransport } from '../api/transport'
 import { isRecord } from '../api/response-guards'
 import { buildMailCustomerParams, listParams, readTableRows, readMailCustomer, readMailInfo, readSaveMailInfo, SAVE_KEYS, saveParams, signatureParams } from '../mail/easy/contracts'
 import { mailBccToSave } from '../mail/easy/bcc'
@@ -49,11 +49,47 @@ export interface FileManageSubmitItem {
   addresses?: Pick<FileMailConfig, 'to' | 'cc'>
 }
 
+export interface FileManageExecutionStep {
+  name: string
+  ok: boolean
+  detail?: string
+}
+
 export interface FileManageSubmitResult {
   fileId: string
   mailId: string
   state: 'submitted' | 'created' | 'unknown' | 'failed'
   message: string
+  steps?: FileManageExecutionStep[]
+}
+
+export interface FileManageVerifyRequest {
+  fileIds: string[]
+  mailId?: string
+  subject?: string
+}
+
+export interface FileManageVerifyResult {
+  ok: boolean
+  resolution: 'submitted' | 'created' | 'absent' | 'unresolved'
+  mailId: string
+  message: string
+  steps: FileManageExecutionStep[]
+  unlocked?: boolean
+}
+
+export interface FileManageLetterReceipt {
+  state: 'submitted' | 'created' | 'unknown' | 'failed'
+  mailId: string
+  message: string
+  steps: FileManageExecutionStep[]
+  updatedAt: string
+}
+
+export interface FileManageRecoveryOptions {
+  maxAutoResume?: number
+  resumeDelaysMs?: readonly number[]
+  autoVerifyUnknown?: boolean
 }
 
 export interface FileManageMark {
@@ -61,6 +97,15 @@ export interface FileManageMark {
   mailId: string
   state: 'created' | 'submitted' | 'unknown'
 }
+
+const PRE_EXISTING_UNKNOWN_MSG = '有一封发文的创建或提交结果还没确认，没有再次创建，也没有再次提交。'
+const READ_RETRY_DELAYS_MS = [500, 1200] as const
+const DEFAULT_SUBMIT_READBACK_DELAY_MS = 800
+const VERIFY_FILE_CONCURRENCY = 4
+const VERIFY_PAGE_SIZE = 50
+const VERIFY_RECENT_LIMIT = 15
+
+const MAIL_PROCESS_COLSEL = ';undefined;undefined;mail_subject;mailtoname;mail_type_zh_cn;customer_name;cn_name;node_name_zh_cn;update_time;now_remark;urgency_name;'
 
 export function fileIdsOf(item: { fileId: string; fileIds?: string[] }): string[] {
   const ids = item.fileIds?.length ? item.fileIds : [item.fileId]
@@ -148,7 +193,7 @@ export function readFileManageLedger(): FileManageMark[] {
 export async function loadFileManageLedger(): Promise<FileManageMark[]> {
   const area = sessionLedgerArea()
   if (!area) {
-    memoryMarks = await absorbFileRecovery(readSessionLedger())
+    memoryMarks = await absorbFileRecovery(memoryMarks ?? readSessionLedger())
     return memoryMarks
   }
   try {
@@ -201,6 +246,14 @@ export function writeFileManageMark(mark: FileManageMark): void {
   void flushLedger()
 }
 
+export async function clearFileManageMarks(fileIds: string[]): Promise<void> {
+  const normalized = new Set(fileIds.map(id => id.trim().toLowerCase()).filter(Boolean))
+  if (normalized.size === 0) return
+  for (const id of normalized) droppedMarks.add(id)
+  memoryMarks = readFileManageLedger().filter(item => !normalized.has(item.fileId.toLowerCase()))
+  await flushLedger()
+}
+
 /** 本地记过已提交时，带上那封邮件去读现在的流程。结果没确认的停住。创建过但没提交的沿用那封。 */
 export function nextFileManageAttempt(
   item: FileManageSubmitItem,
@@ -208,7 +261,7 @@ export function nextFileManageAttempt(
 ): { action: 'send'; item: FileManageSubmitItem } | { action: 'skip' } | { action: 'stop'; message: string } {
   if (mark?.state === 'submitted' && mark.mailId) return { action: 'send', item: { ...item, mailId: mark.mailId, recall: true } }
   if (mark?.state === 'unknown') {
-    return { action: 'stop', message: '有一封发文的创建或提交结果还没确认，没有再次创建，也没有再次提交。' }
+    return { action: 'stop', message: PRE_EXISTING_UNKNOWN_MSG }
   }
   if (mark?.state === 'created' && mark.mailId) return { action: 'send', item: { ...item, mailId: mark.mailId } }
   return { action: 'send', item }
@@ -340,12 +393,39 @@ function previewOf(item: FileManageSubmitItem): MailDraftPreview {
   }
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return ms <= 0 ? Promise.resolve() : new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function postReadWithRetry(
+  transport: EasyTransport,
+  op: EasyOperation,
+  params: URLSearchParams
+): ReturnType<EasyTransport['post']> {
+  let result = await transport.post(op, params)
+  for (let i = 0; i < READ_RETRY_DELAYS_MS.length; i += 1) {
+    if (result.ok || !transientEasyFailure(result.error.message)) return result
+    await sleepMs(READ_RETRY_DELAYS_MS[i])
+    result = await transport.post(op, params)
+  }
+  return result
+}
+
+function pushStep(steps: FileManageExecutionStep[], name: string, ok: boolean, detail?: string): void {
+  const cleanDetail = detail?.replace(/\s+/g, ' ').trim().slice(0, 900)
+  steps.push({
+    name,
+    ok,
+    ...(cleanDetail ? { detail: cleanDetail } : {}),
+  })
+}
+
 function spread(item: FileManageSubmitItem, result: FileManageSubmitResult): FileManageSubmitResult[] {
   return fileIdsOf(item).map(fileId => ({ ...result, fileId }))
 }
 
-function failed(item: FileManageSubmitItem, message: string, mailId = ''): FileManageSubmitResult[] {
-  return spread(item, { fileId: item.fileId, mailId, state: 'failed', message })
+function failed(item: FileManageSubmitItem, message: string, mailId = '', steps?: FileManageExecutionStep[]): FileManageSubmitResult[] {
+  return spread(item, { fileId: item.fileId, mailId, state: 'failed', message, ...(steps ? { steps } : {}) })
 }
 
 async function signatureHtmlOf(transport: EasyTransport, item: FileManageSubmitItem): Promise<{ ok: true; html: string } | { ok: false; message: string }> {
@@ -357,7 +437,7 @@ async function signatureHtmlOf(transport: EasyTransport, item: FileManageSubmitI
   }
   const params = signatureParams(item.senderId)
   if (!params) return { ok: false, message: '发件邮箱编号无效，邮件签名没有读到，没有提交。' }
-  const loaded = await transport.post('getSignature', params)
+  const loaded = await postReadWithRetry(transport, 'getSignature', params)
   if (!loaded.ok) return { ok: false, message: '邮件签名没有读到，没有提交。' }
   const html = readSignatureHtml(loaded.data, raw)
   if (!html) return { ok: false, message: '发文页的邮件签名下拉里没有这条默认签名，没有提交。' }
@@ -367,53 +447,98 @@ async function signatureHtmlOf(transport: EasyTransport, item: FileManageSubmitI
 async function mailFlowGate(transport: EasyTransport, mailId: string): Promise<'pending' | 'done' | 'open' | 'unread'> {
   const params = flowInfoParams(mailId, 'CO')
   if (!params) return 'unread'
-  const result = await transport.post('getFlowInfo', params)
+  const result = await postReadWithRetry(transport, 'getFlowInfo', params)
   if (!result.ok) return 'unread'
   const info = readFlowInfo(result.data, mailId)
   if (!info.ok) return 'unread'
   return classifyMailFlow(info.info.nodeCode, info.info.curNodeId)
 }
 
-async function writeLetter(transport: EasyTransport, mailId: string, item: FileManageSubmitItem): Promise<{ ok: true; note: string } | { ok: false; message: string }> {
-  const loaded = await transport.post('getMailInfo', mailInfoParams(mailId))
-  if (!loaded.ok) return { ok: false, message: '发文草稿没有读到，没有写入收件人，也没有提交。' }
+async function writeLetter(
+  transport: EasyTransport,
+  mailId: string,
+  item: FileManageSubmitItem,
+  steps: FileManageExecutionStep[]
+): Promise<{ ok: true; note: string } | { ok: false; message: string }> {
+  const loaded = await postReadWithRetry(transport, 'getMailInfo', mailInfoParams(mailId))
+  if (!loaded.ok) {
+    pushStep(steps, '读取草稿与联系人', false, '发文草稿没有读到')
+    return { ok: false, message: '发文草稿没有读到，没有写入收件人，也没有提交。' }
+  }
   const info = readMailInfo(loaded.data, mailId)
-  if (!info.ok) return { ok: false, message: info.message }
+  if (!info.ok) {
+    pushStep(steps, '读取草稿与联系人', false, info.message)
+    return { ok: false, message: info.message }
+  }
   const customerId = cellText(info.row, 'customer_id', true)
-  if (!customerId || !isQueryGuid(customerId)) return { ok: false, message: '这封发文没有客户编号，没有写入收件人。' }
-  const contacts = await loadMailContactText({ mailId, customerId }, (operation, params) => transport.post(operation, params))
-  if (!contacts.ok) return { ok: false, message: '发文联系人没有读到，没有写入收件人，也没有提交。' }
-  if (!contacts.data.complete) return { ok: false, message: retryCreatedDraft(contacts.data.message || '发文联系人没有读全，没有写入收件人，也没有提交。') }
+  if (!customerId || !isQueryGuid(customerId)) {
+    pushStep(steps, '读取草稿与联系人', false, '这封发文没有客户编号')
+    return { ok: false, message: '这封发文没有客户编号，没有写入收件人。' }
+  }
+  const contacts = await loadMailContactText({ mailId, customerId }, (operation, params) => postReadWithRetry(transport, operation, params))
+  if (!contacts.ok) {
+    pushStep(steps, '读取草稿与联系人', false, '发文联系人没有读到')
+    return { ok: false, message: '发文联系人没有读到，没有写入收件人，也没有提交。' }
+  }
+  if (!contacts.data.complete) {
+    const msg = retryCreatedDraft(contacts.data.message || '发文联系人没有读全，没有写入收件人，也没有提交。')
+    pushStep(steps, '读取草稿与联系人', false, msg)
+    return { ok: false, message: msg }
+  }
   const cases = contacts.data.rows.filter(row => row.group === 'case')
   const sales = contacts.data.rows.filter(row => row.group === 'sales')
   const to = formatPeople(cases)
   if (!to.value) {
     const who = to.skipped[0]
-    return { ok: false, message: who ? `案件联系人「${who}」的姓名或邮箱不能写成「名称(邮箱);」，没有可以写入的收件人，没有提交。` : '发文页没有案件联系人邮箱，没有提交。' }
+    const msg = who ? `案件联系人「${who}」的姓名或邮箱不能写成「名称(邮箱);」，没有可以写入的收件人，没有提交。` : '发文页没有案件联系人邮箱，没有提交。'
+    pushStep(steps, '读取草稿与联系人', false, msg)
+    return { ok: false, message: msg }
   }
   const business = formatPeople(sales)
   const sender = formatPeople([{ name: item.senderName, email: item.senderEmail }])
   const addresses = fileMailAddresses(item.addresses, to.value, business.value, { name: item.senderName, email: item.senderEmail })
   const cc = addresses.cc
+  pushStep(steps, '读取草稿与联系人', true, `案件联系人 ${cases.length} 位，商务 ${sales.length} 位`)
+
   const signature = await signatureHtmlOf(transport, item)
-  if (!signature.ok) return signature
+  if (!signature.ok) {
+    pushStep(steps, '读取签名与正文', false, signature.message)
+    return signature
+  }
   const rawBody = typeof info.row.mail_body === 'string' ? info.row.mail_body : ''
   const withInventors = await bodyWithRndInventors(transport, mailId, rawBody)
-  if (!withInventors.ok) return withInventors
+  if (!withInventors.ok) {
+    pushStep(steps, '读取签名与正文', false, withInventors.message)
+    return withInventors
+  }
   const row = withInventors.html === rawBody ? info.row : { ...info.row, mail_body: withInventors.html }
-  const bcc = await mailBccToSave(info.row, mailId, customerId, (operation, params) => transport.post(operation, params))
-  if (bcc === null) return { ok: false, message: '发文草稿的密送读不全，没有改地址。' }
+  const bcc = await mailBccToSave(info.row, mailId, customerId, (operation, params) => postReadWithRetry(transport, operation, params))
+  if (bcc === null) {
+    pushStep(steps, '读取签名与正文', false, '发文草稿的密送读不全')
+    return { ok: false, message: '发文草稿的密送读不全，没有改地址。' }
+  }
   const fields = saveFields(row, item, mailId, addresses.to, cc, signature.html, bcc)
-  if (!fields) return { ok: false, message: '发文草稿的主题、正文或发件邮箱读不全，没有改地址。' }
+  if (!fields) {
+    pushStep(steps, '读取签名与正文', false, '主题、正文或发件邮箱读不全')
+    return { ok: false, message: '发文草稿的主题、正文或发件邮箱读不全，没有改地址。' }
+  }
+  pushStep(steps, '读取签名与正文', true, '已就绪')
+
   const saved = await transport.post('saveMailInfo', saveParams(fields))
-  if (!saved.ok) return { ok: false, message: '保存收件人的响应无法确认，没有提交。再点一次会沿用这封发文，不会重新创建。' }
+  if (!saved.ok) {
+    pushStep(steps, '保存收件人、抄送与正文', false, '保存响应无法确认')
+    return { ok: false, message: '保存收件人的响应无法确认，没有提交。再点一次会沿用这封发文，不会重新创建。' }
+  }
   const status = readSaveMailInfo(saved.data)
   if (status.status !== 'ok') {
-    return { ok: false, message: status.status === 'failed' ? 'EASY 拒绝了这次保存。发文已创建，没有提交。' : '保存收件人的响应无法确认，没有提交。再点一次会沿用这封发文，不会重新创建。' }
+    const msg = status.status === 'failed' ? 'EASY 拒绝了这次保存。发文已创建，没有提交。' : '保存收件人的响应无法确认，没有提交。再点一次会沿用这封发文，不会重新创建。'
+    pushStep(steps, '保存收件人、抄送与正文', false, msg)
+    return { ok: false, message: msg }
   }
   const skipped = [...to.skipped, ...business.skipped, ...sender.skipped]
   const left = skipped.length ? `写不成的没有写入：${skipped.join('、')}。` : ''
   const inventors = withInventors.note ? `${withInventors.note}` : ''
+  pushStep(steps, '保存收件人、抄送与正文', true, left || '保存成功')
   return { ok: true, note: `收件人保留案件联系人并按客户配置追加，抄送按客户配置（未设置时为发件人和商务），正文写入所选签名格式。${inventors}${left}` }
 }
 
@@ -429,7 +554,7 @@ function mailInfoParams(mailId: string): URLSearchParams {
 async function reusedFilesMatch(transport: EasyTransport, mailId: string, expected: string[]): Promise<boolean> {
   const actual: string[] = []
   for (let page = 1; page <= 21; page += 1) {
-    const loaded = await transport.post('getMailFile', listParams('GetMailFile', mailId, page))
+    const loaded = await postReadWithRetry(transport, 'getMailFile', listParams('GetMailFile', mailId, page))
     if (!loaded.ok) return false
     const parsed = readTableRows(loaded.data, 'file_id', 'file_name')
     if (parsed.state !== 'known') return false
@@ -445,66 +570,139 @@ async function reusedFilesMatch(transport: EasyTransport, mailId: string, expect
   return false
 }
 
-async function submitOne(transport: EasyTransport, item: FileManageSubmitItem): Promise<FileManageSubmitResult[]> {
+async function submitOne(
+  transport: EasyTransport,
+  item: FileManageSubmitItem,
+  readbackDelayMs = DEFAULT_SUBMIT_READBACK_DELAY_MS
+): Promise<FileManageSubmitResult[]> {
+  const steps: FileManageExecutionStep[] = []
   let mailId = item.mailId ?? ''
   if (item.recall && mailId) {
     const gate = await mailFlowGate(transport, mailId)
-    if (gate === 'unread') return spread(item, { fileId: item.fileId, mailId, state: 'unknown', message: '发文状态没有读到，没有再创建。' })
-    if (gate === 'pending') return spread(item, { fileId: item.fileId, mailId, state: 'failed', message: '这封还在审核里，没有再创建。' })
+    if (gate === 'unread') {
+      pushStep(steps, '核对旧发文流程', false, `未能读取 ${mailId} 当前流程状态`)
+      return spread(item, { fileId: item.fileId, mailId, state: 'unknown', message: '发文状态没有读到，没有再创建。', steps })
+    }
+    if (gate === 'pending') {
+      pushStep(steps, '核对旧发文流程', true, `原发文 ${mailId} 仍在审核中，跳过重复创建`)
+      return spread(item, { fileId: item.fileId, mailId, state: 'failed', message: '这封还在审核里，没有再创建。', steps })
+    }
+    pushStep(steps, '核对旧发文流程', true, gate === 'done' ? '旧发文已办结，重新创建' : '旧流程已不在，重新创建')
     mailId = ''
   }
-  if (mailId && !await reusedFilesMatch(transport, mailId, fileIdsOf(item))) {
-    return spread(item, { fileId: item.fileId, mailId, state: 'created', message: '已有草稿的附件与本次选择不一致或未能完整核对，没有写入或提交。请先到 EASY 核对原草稿。' })
+  if (mailId) {
+    const matched = await reusedFilesMatch(transport, mailId, fileIdsOf(item))
+    if (!matched) {
+      pushStep(steps, '核对已有草稿附件', false, `草稿 ${mailId} 附件与本次选择不一致或未能完整核对`)
+      return spread(item, { fileId: item.fileId, mailId, state: 'created', message: '已有草稿的附件与本次选择不一致或未能完整核对，没有写入或提交。请先到 EASY 核对原草稿。', steps })
+    }
+    pushStep(steps, '核对已有草稿附件', true, `复用草稿 ${mailId}`)
   }
   if (!mailId) {
     const params = buildMailCustomerParams(previewOf(item))
-    if (!params.ok) return failed(item, params.message)
+    if (!params.ok) {
+      pushStep(steps, '创建发文草稿', false, params.message)
+      return failed(item, params.message, '', steps)
+    }
     const created = await transport.post('mailCustomer', params.params)
-    if (!created.ok) return spread(item, { fileId: item.fileId, mailId: '', state: 'unknown', message: '创建发文的响应无法确认，没有再次创建。' })
+    if (!created.ok) {
+      pushStep(steps, '创建发文草稿', false, created.error.message || '创建发文的响应无法确认')
+      return spread(item, { fileId: item.fileId, mailId: '', state: 'unknown', message: '创建发文的响应无法确认，没有再次创建。', steps })
+    }
     const read = readMailCustomer(created.data)
     if (read.status !== 'ok') {
-      return spread(item, { fileId: item.fileId, mailId: '', state: 'unknown', message: read.message })
+      pushStep(steps, '创建发文草稿', false, read.message)
+      return spread(item, { fileId: item.fileId, mailId: '', state: 'unknown', message: read.message, steps })
     }
     mailId = read.data.mailId
+    pushStep(steps, '创建发文草稿', true, `mail_id=${mailId}`)
   }
-  const addressed = await writeLetter(transport, mailId, item)
-  if (!addressed.ok) return spread(item, { fileId: item.fileId, mailId, state: 'created', message: addressed.message })
+  const addressed = await writeLetter(transport, mailId, item, steps)
+  if (!addressed.ok) return spread(item, { fileId: item.fileId, mailId, state: 'created', message: addressed.message, steps })
   const held = (message: string, state: FileManageSubmitResult['state'] = 'created'): FileManageSubmitResult[] => spread(item, {
     fileId: item.fileId,
     mailId,
     state,
-    message: state === 'created' ? retryCreatedDraft(message) : message
+    message: state === 'created' ? retryCreatedDraft(message) : message,
+    steps,
   })
   const infoParams = flowInfoParams(mailId, 'CO')
-  if (!infoParams) return held('流程查询参数无效。')
-  const infoResult = await transport.post('getFlowInfo', infoParams)
-  if (!infoResult.ok) return held(infoResult.error.message)
+  if (!infoParams) {
+    pushStep(steps, '读取审批流程与审核人', false, '流程查询参数无效')
+    return held('流程查询参数无效。')
+  }
+  const infoResult = await postReadWithRetry(transport, 'getFlowInfo', infoParams)
+  if (!infoResult.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, infoResult.error.message)
+    return held(infoResult.error.message)
+  }
   const info = readFlowInfo(infoResult.data, mailId)
-  if (!info.ok) return held(info.message)
+  if (!info.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, info.message)
+    return held(info.message)
+  }
   const nodeParams = flowSubmitQuery(info.info)
-  if (!nodeParams) return held('当前流程字段不足以读取下一节点。')
-  const nodeResult = await transport.post('getFlowSubmit', nodeParams)
-  if (!nodeResult.ok) return held(nodeResult.error.message)
+  if (!nodeParams) {
+    pushStep(steps, '读取审批流程与审核人', false, '当前流程字段不足以读取下一节点')
+    return held('当前流程字段不足以读取下一节点。')
+  }
+  const nodeResult = await postReadWithRetry(transport, 'getFlowSubmit', nodeParams)
+  if (!nodeResult.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, nodeResult.error.message)
+    return held(nodeResult.error.message)
+  }
   const nodes = readFlowSubmit(nodeResult.data)
-  if (!nodes.ok) return held(nodes.message)
+  if (!nodes.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, nodes.message)
+    return held(nodes.message)
+  }
   const picked = pickMailSubmitNodes(nodes.nodes)
-  if (!picked.ok) return held(picked.message)
+  if (!picked.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, picked.message)
+    return held(picked.message)
+  }
   const reviewer = matchConfiguredReviewer(item.reviewerId, picked.next)
-  if (!reviewer.ok) return held(`发文已创建。${reviewer.message}`)
-  const urgencyResult = await transport.post('getUrgencyList', urgencyParams())
-  if (!urgencyResult.ok) return held(urgencyResult.error.message)
+  if (!reviewer.ok) {
+    pushStep(steps, '读取审批流程与审核人', false, reviewer.message)
+    return held(`发文已创建。${reviewer.message}`)
+  }
+  pushStep(steps, '读取审批流程与审核人', true, `下一审核人：${reviewer.name}`)
+
+  const urgencyResult = await postReadWithRetry(transport, 'getUrgencyList', urgencyParams())
+  if (!urgencyResult.ok) {
+    pushStep(steps, '校验缓急与流程版本', false, urgencyResult.error.message)
+    return held(urgencyResult.error.message)
+  }
   const urgency = readUrgency(urgencyResult.data)
-  if (!urgency.ok) return held(urgency.message)
+  if (!urgency.ok) {
+    pushStep(steps, '校验缓急与流程版本', false, urgency.message)
+    return held(urgency.message)
+  }
   const urgencyId = defaultUrgencyId(urgency.items)
-  if (!urgencyId) return held('缓急没有唯一的默认项，没有提交。')
+  if (!urgencyId) {
+    pushStep(steps, '校验缓急与流程版本', false, '缓急没有唯一的默认项')
+    return held('缓急没有唯一的默认项，没有提交。')
+  }
   const lastParams = lastStatusParams(mailId, info.info.flowType)
-  if (!lastParams) return held('流程版本查询参数无效。')
-  const lastResult = await transport.post('getFlowLastStatus', lastParams)
-  if (!lastResult.ok) return held(lastResult.error.message)
+  if (!lastParams) {
+    pushStep(steps, '校验缓急与流程版本', false, '流程版本查询参数无效')
+    return held('流程版本查询参数无效。')
+  }
+  const lastResult = await postReadWithRetry(transport, 'getFlowLastStatus', lastParams)
+  if (!lastResult.ok) {
+    pushStep(steps, '校验缓急与流程版本', false, lastResult.error.message)
+    return held(lastResult.error.message)
+  }
   const last = readLastStatus(lastResult.data)
-  if (!last.ok) return held(last.message)
+  if (!last.ok) {
+    pushStep(steps, '校验缓急与流程版本', false, last.message)
+    return held(last.message)
+  }
   const version = versionAgrees(info.info.status, info.info.updateTimeSs, last.present, last.token)
-  if (version !== 'match') return held('流程版本对不上，没有提交。')
+  if (version !== 'match') {
+    pushStep(steps, '校验缓急与流程版本', false, '流程版本对不上')
+    return held('流程版本对不上，没有提交。')
+  }
   const built = buildMailSubmit({
     info: info.info,
     current: picked.current,
@@ -512,18 +710,311 @@ async function submitOne(transport: EasyTransport, item: FileManageSubmitItem): 
     reviewer: { id: reviewer.id, name: reviewer.name },
     urgencyId
   })
-  if (!built.params) return held(built.blockers[0] || '提交参数不完整。')
+  if (!built.params) {
+    const msg = built.blockers[0] || '提交参数不完整。'
+    pushStep(steps, '校验缓急与流程版本', false, msg)
+    return held(msg)
+  }
+  pushStep(steps, '校验缓急与流程版本', true, '校验通过')
+
   const submitted = await transport.post('mailSubmit', built.params)
-  if (!submitted.ok) return held('提交响应无法确认，没有再次提交。', 'unknown')
-  const outcome = readMailSubmit(submitted.data)
-  if (!outcome.ok) return held(outcome.message, outcome.kind === 'unknown' ? 'unknown' : 'created')
+  const outcome = submitted.ok ? readMailSubmit(submitted.data) : null
+  const isAmbiguous = !submitted.ok || (outcome !== null && !outcome.ok && outcome.kind === 'unknown')
+  if (isAmbiguous) {
+    await sleepMs(readbackDelayMs)
+    const gate = await mailFlowGate(transport, mailId)
+    if (gate === 'pending' || gate === 'done') {
+      pushStep(steps, '提交审核', true, '提交响应异常，回查原站确认已提交审核')
+      const count = fileIdsOf(item).length
+      const head = count > 1 ? `已把 ${count} 个文件合成一封，提交给默认审核人（经回查确认）。` : '已提交给默认审核人（经回查确认）。'
+      return held(`${head}${addressed.note}`, 'submitted')
+    }
+    if (gate === 'open') {
+      pushStep(steps, '提交审核', false, '提交响应异常，回查原站确认仍在草稿状态，可直接续传')
+      return held('提交响应异常，但回查原站确认仍在草稿状态，没有重复提交，再点一次可直接续传。', 'created')
+    }
+    pushStep(steps, '提交审核', false, '提交响应异常且原站回查失败，已锁定待核验')
+    return held('提交响应无法确认，没有再次提交。', 'unknown')
+  }
+  if (outcome && !outcome.ok) {
+    pushStep(steps, '提交审核', false, outcome.message)
+    return held(outcome.message, 'created')
+  }
+  pushStep(steps, '提交审核', true, `已提交给 ${reviewer.name}`)
   const count = fileIdsOf(item).length
   const head = count > 1 ? `已把 ${count} 个文件合成一封，提交给默认审核人。` : '已提交给默认审核人。'
   return held(`${head}${addressed.note}`, 'submitted')
 }
 
-export async function submitFileManageBatch(transport: EasyTransport, items: FileManageSubmitItem[]): Promise<{ stopped: boolean; results: FileManageSubmitResult[] }> {
-  if (!isWriteSwitchOpen()) return { stopped: true, results: [{ fileId: '', mailId: '', state: 'failed', message: '写开关已关闭，没有提交到 EASY。' }] }
+function mailListParams(call: 'Getmaildraft' | 'GetProcessByTypeCO', pageSize = VERIFY_PAGE_SIZE): URLSearchParams {
+  const params = new URLSearchParams()
+  params.set('Call', call)
+  params.set('pageIndex', '1')
+  params.set('pageSize', String(pageSize))
+  params.set('searchKey', '')
+  params.set('colsel', call === 'GetProcessByTypeCO' ? MAIL_PROCESS_COLSEL : '')
+  params.set('_t', String(Date.now()))
+  params.set('log_pagename', call === 'Getmaildraft' ? 'maildraft.aspx' : 'ProcessNew.aspx')
+  return params
+}
+
+function parseEasyListResponse(
+  data: unknown
+): { ok: true; rows: Array<Record<string, unknown>>; total: number } | { ok: false; error: string } {
+  if (!isRecord(data)) return { ok: false, error: 'EASY 列表响应格式无效。' }
+  const ci = isRecord(data.ClientInfo) ? data.ClientInfo : {}
+  if (ci.IsLogin === false) return { ok: false, error: 'EASY 登录已失效，请重新登录后再核验。' }
+  if (ci.Status === false) {
+    const msg = typeof ci.Message === 'string' && ci.Message.trim() ? ci.Message.trim() : '服务端返回异常'
+    return { ok: false, error: msg }
+  }
+  const rows = Array.isArray(data.TableRows)
+    ? data.TableRows.filter((row): row is Record<string, unknown> => isRecord(row))
+    : data.TableRows === null || data.TableRows === undefined
+      ? []
+      : null
+  if (rows === null) return { ok: false, error: 'EASY 列表未返回有效的 TableRows。' }
+  const rawTotal = data.TableRowsCount
+  const total = typeof rawTotal === 'string' && /^\d+$/.test(rawTotal.trim())
+    ? Number(rawTotal.trim())
+    : typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
+      ? rawTotal
+      : rows.length
+  return { ok: true, rows, total: Math.max(total, rows.length) }
+}
+
+/** 纯只读核验原站发文状态：有 mailId 直查流程与草稿；无 mailId 并发扫描草稿箱与发文流程并按附件 file_id 匹配。 */
+export async function verifyFileManageMail(
+  transport: EasyTransport,
+  req: FileManageVerifyRequest
+): Promise<FileManageVerifyResult> {
+  const steps: FileManageExecutionStep[] = []
+  const cleanFileIds = Array.from(new Set(req.fileIds.map(id => id.trim().toLowerCase()).filter(Boolean)))
+  const expectedFileSet = new Set(cleanFileIds)
+  const mailId = (req.mailId ?? '').trim()
+
+  if (mailId && isQueryGuid(mailId)) {
+    const infoParams = flowInfoParams(mailId, 'CO')
+    if (!infoParams) {
+      pushStep(steps, '核验参数校验', false, '流程查询参数无效')
+      return { ok: false, resolution: 'unresolved', mailId, message: '流程查询参数无效。', steps }
+    }
+    const [flowRes, mailRes] = await Promise.all([
+      postReadWithRetry(transport, 'getFlowInfo', infoParams),
+      postReadWithRetry(transport, 'getMailInfo', mailInfoParams(mailId)),
+    ])
+    const flowInfo = flowRes.ok ? readFlowInfo(flowRes.data, mailId) : null
+    const flowState = flowInfo?.ok ? classifyMailFlow(flowInfo.info.nodeCode, flowInfo.info.curNodeId) : 'unread'
+
+    if (flowState === 'pending' || flowState === 'done') {
+      pushStep(steps, '核验发文流程', true, flowState === 'done' ? `原站流程已办结（${mailId}）` : `原站已在审核中（${mailId}）`)
+      return {
+        ok: true,
+        resolution: 'submitted',
+        mailId,
+        message: flowState === 'done' ? '已核验：原站发文流程已办结。' : '已核验：原站发文已在审核流程中。',
+        steps,
+      }
+    }
+
+    const mailInfo = mailRes.ok ? readMailInfo(mailRes.data, mailId) : null
+    if (mailInfo?.ok) {
+      pushStep(steps, '核验发文草稿', true, `原站存在草稿（${mailId}），可继续完善并提交`)
+      return {
+        ok: true,
+        resolution: 'created',
+        mailId,
+        message: '已核验：原站存在未提交草稿，可直接续传提交。',
+        steps,
+      }
+    }
+
+    const mailRec = mailRes.ok && isRecord(mailRes.data) ? mailRes.data : null
+    const mailCi = mailRec && isRecord(mailRec.ClientInfo) ? mailRec.ClientInfo : null
+    const rawMailRow = mailRec ? mailRec.mail_info ?? mailRec.MailInfo ?? mailRec.TableRows ?? null : undefined
+    const isMailEmpty = rawMailRow === null || (Array.isArray(rawMailRow) && rawMailRow.length === 0)
+    const confirmedAbsent =
+      mailRes.ok &&
+      mailCi?.IsLogin === true &&
+      mailCi?.Status === true &&
+      isMailEmpty &&
+      flowState === 'open'
+
+    if (confirmedAbsent) {
+      pushStep(steps, '核验原站存在性', true, '原站未查到该草稿，已确认不存在，可解除锁定')
+      return {
+        ok: true,
+        resolution: 'absent',
+        mailId: '',
+        message: '已核验：原站未查到该草稿，已解除锁定，可重新创建并提交。',
+        steps,
+      }
+    }
+
+    const reason = !flowRes.ok
+      ? flowRes.error.message
+      : !mailRes.ok
+        ? mailRes.error.message
+        : '原站回执不足以确认该发文是否存在'
+    pushStep(steps, '核验原站存在性', false, reason)
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId,
+      message: `暂无法确认原站状态：${reason}。已保留防重锁定。`,
+      steps,
+    }
+  }
+
+  const [draftRes, processRes] = await Promise.all([
+    postReadWithRetry(transport, 'getMailDraft', mailListParams('Getmaildraft')),
+    postReadWithRetry(transport, 'mailProcess', mailListParams('GetProcessByTypeCO')),
+  ])
+  if (!draftRes.ok) {
+    pushStep(steps, '扫描发文草稿箱', false, draftRes.error.message)
+    return { ok: false, resolution: 'unresolved', mailId: '', message: `扫描草稿箱失败：${draftRes.error.message}`, steps }
+  }
+  if (!processRes.ok) {
+    pushStep(steps, '扫描发文待办流程', false, processRes.error.message)
+    return { ok: false, resolution: 'unresolved', mailId: '', message: `扫描待办流程失败：${processRes.error.message}`, steps }
+  }
+
+  const draftParsed = parseEasyListResponse(draftRes.data)
+  if (!draftParsed.ok) {
+    pushStep(steps, '扫描发文草稿箱', false, draftParsed.error)
+    return { ok: false, resolution: 'unresolved', mailId: '', message: `扫描草稿箱失败：${draftParsed.error}`, steps }
+  }
+  const procParsed = parseEasyListResponse(processRes.data)
+  if (!procParsed.ok) {
+    pushStep(steps, '扫描发文待办流程', false, procParsed.error)
+    return { ok: false, resolution: 'unresolved', mailId: '', message: `扫描待办流程失败：${procParsed.error}`, steps }
+  }
+  pushStep(steps, '扫描发文草稿箱', true, `共 ${draftParsed.total} 条（本页 ${draftParsed.rows.length} 条）`)
+  pushStep(steps, '扫描发文待办流程', true, `共 ${procParsed.total} 条（本页 ${procParsed.rows.length} 条）`)
+
+  const normSubj = (req.subject ?? '').trim().replace(/\s+/g, '').toLowerCase()
+  type Candidate = { mailId: string; kind: 'submitted' | 'created'; priority: number; subject: string }
+  const seen = new Set<string>()
+  const subjectHits: Candidate[] = []
+  const recentRows: Candidate[] = []
+
+  const addCandidate = (row: Record<string, unknown>, kind: 'submitted' | 'created'): void => {
+    const id = typeof row.mail_id === 'string' ? row.mail_id.trim() : ''
+    if (!id || !isQueryGuid(id)) return
+    const key = id.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    const subject = typeof row.mail_subject === 'string' ? row.mail_subject.trim() : ''
+    const isMatch = normSubj.length > 0 && subject.replace(/\s+/g, '').toLowerCase().includes(normSubj)
+    const entry: Candidate = { mailId: id, kind, priority: isMatch ? 0 : 1, subject }
+    if (isMatch) subjectHits.push(entry)
+    else if (recentRows.length < VERIFY_RECENT_LIMIT) recentRows.push(entry)
+  }
+
+  for (const row of procParsed.rows) addCandidate(row, 'submitted')
+  for (const row of draftParsed.rows) addCandidate(row, 'created')
+  const candidates = [...subjectHits, ...recentRows]
+
+  let cursor = 0
+  let inspectError = ''
+  const matched: Candidate[] = []
+  const inspectOne = async (cand: Candidate): Promise<void> => {
+    const loaded = await postReadWithRetry(transport, 'getMailFile', listParams('GetMailFile', cand.mailId, 1))
+    if (!loaded.ok) {
+      inspectError = inspectError || loaded.error.message
+      return
+    }
+    const parsed = readTableRows(loaded.data, 'file_id', 'file_name')
+    if (parsed.state !== 'known') {
+      inspectError = inspectError || `无法解析候选发文 ${cand.mailId} 的附件列表`
+      return
+    }
+    if (parsed.rows.some(row => expectedFileSet.has(row.id.toLowerCase()))) {
+      matched.push(cand)
+    }
+  }
+
+  await Promise.all(
+    new Array(Math.min(VERIFY_FILE_CONCURRENCY, candidates.length)).fill(0).map(async () => {
+      while (cursor < candidates.length) {
+        const cand = candidates[cursor++]
+        if (!cand) return
+        await inspectOne(cand)
+      }
+    })
+  )
+
+  if (inspectError) {
+    pushStep(steps, '核对候选发文附件', false, inspectError)
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId: '',
+      message: `核对候选发文附件失败：${inspectError}。已保留防重锁定。`,
+      steps,
+    }
+  }
+
+  const submittedMatch = matched.find(c => c.kind === 'submitted')
+  const draftMatch = matched.find(c => c.kind === 'created')
+  const hit = submittedMatch ?? draftMatch
+  if (hit) {
+    pushStep(
+      steps,
+      '核对候选发文附件',
+      true,
+      hit.kind === 'submitted' ? `命中已提审发文 ${hit.mailId}` : `命中草稿 ${hit.mailId}`
+    )
+    return {
+      ok: true,
+      resolution: hit.kind,
+      mailId: hit.mailId,
+      message: hit.kind === 'submitted'
+        ? `已核验：原站已存在该文件的待办发文（${hit.mailId}）。`
+        : `已核验：原站草稿箱已存在该文件草稿（${hit.mailId}），可直接续传提交。`,
+      steps,
+    }
+  }
+
+  const truncated = draftParsed.total > VERIFY_PAGE_SIZE || procParsed.total > VERIFY_PAGE_SIZE
+  if (truncated) {
+    pushStep(steps, '核对候选发文附件', false, `已检查 ${candidates.length} 封候选，但原站列表超过 ${VERIFY_PAGE_SIZE} 条，无法排除未扫描页`)
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId: '',
+      message: `原站草稿或待办超过 ${VERIFY_PAGE_SIZE} 条且前 ${VERIFY_PAGE_SIZE} 条未匹配到该文件，已保留锁定，请到 EASY 人工核对。`,
+      steps,
+    }
+  }
+
+  pushStep(steps, '核对候选发文附件', true, `已检查 ${candidates.length} 封候选，未发现包含该文件的草稿或待办`)
+  return {
+    ok: true,
+    resolution: 'absent',
+    mailId: '',
+    message: '已核验：原站草稿箱和待办流程中均未查到该文件，已解除锁定，可重新创建并提交。',
+    steps,
+  }
+}
+
+export async function submitFileManageBatch(
+  transport: EasyTransport,
+  items: FileManageSubmitItem[],
+  options?: { readbackDelayMs?: number }
+): Promise<{ stopped: boolean; results: FileManageSubmitResult[] }> {
+  if (!isWriteSwitchOpen()) {
+    return {
+      stopped: true,
+      results: [{
+        fileId: '',
+        mailId: '',
+        state: 'failed',
+        message: '写开关已关闭，没有提交到 EASY。',
+        steps: [{ name: '写开关校验', ok: false, detail: '写开关已关闭，已拦截发送' }],
+      }],
+    }
+  }
   const results: FileManageSubmitResult[] = []
   const finish = async (stopped: boolean): Promise<{ stopped: boolean; results: FileManageSubmitResult[] }> => {
     for (const result of results) {
@@ -535,8 +1026,9 @@ export async function submitFileManageBatch(transport: EasyTransport, items: Fil
     await ledgerQueue
     return { stopped, results }
   }
+  const readbackDelayMs = options?.readbackDelayMs ?? DEFAULT_SUBMIT_READBACK_DELAY_MS
   for (const item of items) {
-    const letter = await submitOne(transport, item)
+    const letter = await submitOne(transport, item, readbackDelayMs)
     results.push(...letter.map(result => result.message.length > 8000 ? { ...result, message: result.message.slice(0, 8000) } : result))
     const reviewing = letter.length > 0 && letter.every(result => result.message.includes('还在审核里'))
     if (!reviewing && letter.some(result => result.state !== 'submitted')) return finish(true)
@@ -557,6 +1049,7 @@ export function summarizeFileManageSubmit(results: FileManageSubmitResult[], sto
 
 export function fileManageSubmitShouldHalt(text: string): boolean {
   if (text.startsWith('已提交')) return false
+  if (text === PRE_EXISTING_UNKNOWN_MSG) return false
   if (text.includes('不能写成') || text.includes('还在审核里')) return false
   if (/无法确认|没有再次|写开关|登录已失效/.test(text)) return true
   if (transientEasyFailure(text)) return false
@@ -572,8 +1065,12 @@ function remember(results: FileManageSubmitResult[]): void {
   }
 }
 
-/** 按文件编号沿用上次没完成的发文。记过已提交的先拿邮件编号去读现在的流程。 */
-export async function runFileManageSubmit(bridge: MessageBridge, userId: string, items: FileManageSubmitItem[]): Promise<string> {
+/** 按文件编号沿用上次没完成的发文，并返回每一步回执明细。 */
+export async function runFileManageSubmitDetailed(
+  bridge: MessageBridge,
+  userId: string,
+  items: FileManageSubmitItem[]
+): Promise<{ text: string; results: FileManageSubmitResult[] }> {
   await loadFileManageLedger()
   const ledger = readFileManageLedger()
   const pending: FileManageSubmitItem[] = []
@@ -591,7 +1088,23 @@ export async function runFileManageSubmit(bridge: MessageBridge, userId: string,
       delete single.recall
       const mark = ledger.find(entry => entry.fileId.toLowerCase() === fileId.toLowerCase())
       const next = nextFileManageAttempt(single, mark)
-      if (next.action === 'stop') return next.message
+      if (next.action === 'stop') {
+        const stopStep: FileManageExecutionStep = {
+          name: '核对本地账本',
+          ok: false,
+          detail: '上次写入或提审结果未确认，已拦截重复操作，请点击「核验回执」核对原站。',
+        }
+        return {
+          text: next.message,
+          results: [{
+            fileId,
+            mailId: mark?.mailId ?? '',
+            state: 'unknown',
+            message: next.message,
+            steps: [stopStep],
+          }],
+        }
+      }
       if (next.action === 'skip') {
         skipped = true
         blocked = true
@@ -622,11 +1135,286 @@ export async function runFileManageSubmit(bridge: MessageBridge, userId: string,
     }
     if (!fresh.length && reused.size === 0 && !blocked && !ids.length) skipped = true
   }
-  if (!pending.length) return skipped ? '这些文件已经提交过，没有再创建。' : '没有要提交的文件。'
+  if (!pending.length) {
+    return { text: skipped ? '这些文件已经提交过，没有再创建。' : '没有要提交的文件。', results: [] }
+  }
   const response = await bridge.request({ type: MessageType.SubmitFileManage, payload: { userId, items: pending } })
-  if (response.type === MessageType.Error) return response.payload.message
-  if (response.type !== MessageType.SubmitFileManageResult) return '提交返回了意外结果，没有继续。'
+  if (response.type === MessageType.Error) {
+    return {
+      text: response.payload.message,
+      results: [{
+        fileId: pending[0]?.fileId ?? '',
+        mailId: pending[0]?.mailId ?? '',
+        state: 'failed',
+        message: response.payload.message,
+        steps: [{ name: '调用后台发文通道', ok: false, detail: response.payload.message }],
+      }],
+    }
+  }
+  if (response.type !== MessageType.SubmitFileManageResult) {
+    return {
+      text: '提交返回了意外结果，没有继续。',
+      results: [{
+        fileId: pending[0]?.fileId ?? '',
+        mailId: pending[0]?.mailId ?? '',
+        state: 'failed',
+        message: '提交返回了意外结果，没有继续。',
+        steps: [{ name: '调用后台发文通道', ok: false, detail: '返回了意外消息类型' }],
+      }],
+    }
+  }
   remember(response.payload.results)
   await ledgerQueue
-  return summarizeFileManageSubmit(response.payload.results, response.payload.stopped)
+  return {
+    text: summarizeFileManageSubmit(response.payload.results, response.payload.stopped),
+    results: response.payload.results,
+  }
+}
+
+export async function runFileManageSubmit(bridge: MessageBridge, userId: string, items: FileManageSubmitItem[]): Promise<string> {
+  return (await runFileManageSubmitDetailed(bridge, userId, items)).text
+}
+
+/** 核验原站发文状态并同步本地防重账本；原站确认不存在时自动解锁。 */
+export async function runFileManageVerify(
+  bridge: MessageBridge,
+  req: FileManageVerifyRequest
+): Promise<FileManageVerifyResult> {
+  const response = await bridge.request({ type: MessageType.VerifyFileManage, payload: req })
+  if (response.type === MessageType.Error) {
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId: req.mailId ?? '',
+      message: response.payload.message,
+      steps: [{ name: '调用核验通道', ok: false, detail: response.payload.message }],
+    }
+  }
+  if (response.type !== MessageType.VerifyFileManageResult) {
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId: req.mailId ?? '',
+      message: '核验返回了意外结果。',
+      steps: [{ name: '调用核验通道', ok: false, detail: '返回了意外消息类型' }],
+    }
+  }
+  const result = response.payload
+  if (result.resolution === 'submitted' && result.mailId) {
+    for (const fileId of req.fileIds) {
+      if (isQueryGuid(fileId)) writeFileManageMark({ fileId, mailId: result.mailId, state: 'submitted' })
+    }
+    await ledgerQueue
+  } else if (result.resolution === 'created' && result.mailId) {
+    for (const fileId of req.fileIds) {
+      if (isQueryGuid(fileId)) writeFileManageMark({ fileId, mailId: result.mailId, state: 'created' })
+    }
+    await ledgerQueue
+  } else if (result.resolution === 'absent') {
+    await clearFileManageMarks(req.fileIds)
+    return { ...result, unlocked: true }
+  }
+  return result
+}
+
+const MAX_AUDIT_STEPS = 30
+const DEFAULT_RESUME_DELAYS_MS = [1200, 2500] as const
+
+export function isTransientFileManageFailure(message: string): boolean {
+  if (/写开关|登录已失效|拒绝了这次保存|不在下一节点|没有默认审核人|不能写成|附件与本次选择不一致|还在审核里|没有案件联系人/.test(message)) {
+    return false
+  }
+  if (transientEasyFailure(message)) return true
+  return /系统繁忙|稍后重试|请稍候|timeout|HTTP 5\d\d|HTTP 408|HTTP 429|message port closed|Receiving end does not exist|网络|连接中断|保存收件人的响应无法确认|仍在草稿状态/i.test(message)
+}
+
+function mergeSteps(base: FileManageExecutionStep[], extra: readonly FileManageExecutionStep[] | undefined): FileManageExecutionStep[] {
+  if (!extra?.length) return base
+  const next = [...base, ...extra]
+  return next.length > MAX_AUDIT_STEPS ? next.slice(-MAX_AUDIT_STEPS) : next
+}
+
+async function safeVerify(
+  bridge: MessageBridge,
+  req: FileManageVerifyRequest
+): Promise<FileManageVerifyResult> {
+  try {
+    return await runFileManageVerify(bridge, req)
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '核验通道异常'
+    return {
+      ok: false,
+      resolution: 'unresolved',
+      mailId: req.mailId ?? '',
+      message: msg,
+      steps: [{ name: '调用核验通道', ok: false, detail: msg }],
+    }
+  }
+}
+
+async function safeSubmitOne(
+  bridge: MessageBridge,
+  userId: string,
+  item: FileManageSubmitItem
+): Promise<{ text: string; results: FileManageSubmitResult[] }> {
+  try {
+    return await runFileManageSubmitDetailed(bridge, userId, [item])
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '发文通道异常'
+    return {
+      text: msg,
+      results: [{
+        fileId: item.fileId,
+        mailId: item.mailId ?? '',
+        state: 'failed',
+        message: msg,
+        steps: [{ name: '调用后台发文通道', ok: false, detail: msg }],
+      }],
+    }
+  }
+}
+
+/** 批量或单封发送时自动执行「待核验先自愈 → 瞬时异常有界退避续传」，并完整保留逐步审计日志。 */
+export async function runFileManageSubmitWithRecovery(
+  bridge: MessageBridge,
+  userId: string,
+  item: FileManageSubmitItem,
+  options: FileManageRecoveryOptions = {}
+): Promise<{ text: string; results: FileManageSubmitResult[] }> {
+  const maxAutoResume = Math.max(0, options.maxAutoResume ?? 2)
+  const resumeDelaysMs = options.resumeDelaysMs?.length ? options.resumeDelaysMs : DEFAULT_RESUME_DELAYS_MS
+  const autoVerifyUnknown = options.autoVerifyUnknown !== false
+  const fileIds = fileIdsOf(item)
+  let auditSteps: FileManageExecutionStep[] = []
+
+  const attachAudit = (out: { text: string; results: FileManageSubmitResult[] }): { text: string; results: FileManageSubmitResult[] } => {
+    if (!out.results.length) return out
+    return {
+      text: out.text,
+      results: out.results.map((result, idx) => (idx === 0 ? { ...result, steps: auditSteps } : result)),
+    }
+  }
+
+  // 1. Pre-flight self-heal for pre-existing unknown ledger marks
+  if (autoVerifyUnknown && fileIds.length > 0) {
+    await loadFileManageLedger()
+    const ledger = readFileManageLedger()
+    const idSet = new Set(fileIds.map(id => id.toLowerCase()))
+    const unknownMark = ledger.find(entry => idSet.has(entry.fileId.toLowerCase()) && entry.state === 'unknown')
+    if (unknownMark) {
+      pushStep(auditSteps, '启动自动核验', true, unknownMark.mailId ? `检测到未确认记录（mail_id=${unknownMark.mailId}），先核验原站` : '检测到未确认记录，先扫描原站草稿箱与待办')
+      const verified = await safeVerify(bridge, {
+        fileIds,
+        ...(unknownMark.mailId ? { mailId: unknownMark.mailId } : {}),
+        subject: item.subject,
+      })
+      auditSteps = mergeSteps(auditSteps, verified.steps)
+      if (verified.resolution === 'submitted') {
+        pushStep(auditSteps, '自动自愈结果', true, '原站已提审，直接标记完成，未重复写入')
+        return attachAudit({
+          text: `已提交 1 封给默认审核人。（经自动核验确认：${verified.message}）`,
+          results: fileIds.map(fileId => ({
+            fileId,
+            mailId: verified.mailId,
+            state: 'submitted' as const,
+            message: verified.message,
+          })),
+        })
+      }
+      if (verified.resolution === 'unresolved') {
+        pushStep(auditSteps, '自动自愈结果', false, '原站状态仍无法确认，保留防重锁定')
+        return attachAudit({
+          text: PRE_EXISTING_UNKNOWN_MSG,
+          results: [{
+            fileId: unknownMark.fileId,
+            mailId: unknownMark.mailId,
+            state: 'unknown',
+            message: `${PRE_EXISTING_UNKNOWN_MSG} ${verified.message}`,
+          }],
+        })
+      }
+      pushStep(
+        auditSteps,
+        '自动自愈结果',
+        true,
+        verified.resolution === 'created'
+          ? `已恢复草稿 ${verified.mailId}，准备自动续传`
+          : '已确认原站无记录并解锁，准备重新创建'
+      )
+    }
+  }
+
+  // 2. Primary submission attempt
+  let current = await safeSubmitOne(bridge, userId, item)
+  auditSteps = mergeSteps(auditSteps, current.results[0]?.steps)
+
+  // 3. Bounded auto-resume loop
+  for (let attempt = 0; attempt < maxAutoResume; attempt += 1) {
+    const first = current.results[0]
+    if (!first || first.state === 'submitted') break
+    const msg = first.message || current.text
+    if (/写开关|登录已失效/.test(msg)) break
+    const delayMs = resumeDelaysMs[Math.min(attempt, resumeDelaysMs.length - 1)] ?? 0
+
+    if (first.state === 'unknown' || (first.state === 'failed' && !first.mailId && isTransientFileManageFailure(msg))) {
+      await sleepMs(delayMs)
+      pushStep(auditSteps, `自动核验第 ${attempt + 1} 次`, true, first.mailId ? `回查 mail_id=${first.mailId}` : '扫描原站草稿箱与待办')
+      const verified = await safeVerify(bridge, {
+        fileIds,
+        ...(first.mailId ? { mailId: first.mailId } : {}),
+        subject: item.subject,
+      })
+      auditSteps = mergeSteps(auditSteps, verified.steps)
+      if (verified.resolution === 'submitted') {
+        pushStep(auditSteps, '自动自愈结果', true, '回查确认已提交审核，结束续传')
+        return attachAudit({
+          text: `已提交 1 封给默认审核人。（经自动核验确认：${verified.message}）`,
+          results: fileIds.map(fileId => ({
+            fileId,
+            mailId: verified.mailId,
+            state: 'submitted' as const,
+            message: verified.message,
+          })),
+        })
+      }
+      if (verified.resolution === 'unresolved') {
+        pushStep(auditSteps, '自动自愈结果', false, '回查未能确认原站状态，停止续传并保留锁定')
+        return attachAudit({
+          text: current.text,
+          results: current.results.map(r => ({ ...r, state: 'unknown' as const, message: `${r.message} ${verified.message}` })),
+        })
+      }
+      pushStep(auditSteps, `自动续传第 ${attempt + 1} 次`, true, verified.resolution === 'created' ? `沿用草稿 ${verified.mailId} 续传` : '原站无记录，重新创建')
+      current = await safeSubmitOne(bridge, userId, item)
+      auditSteps = mergeSteps(auditSteps, current.results[0]?.steps)
+      continue
+    }
+
+    if (first.state === 'created' && first.mailId && isTransientFileManageFailure(msg)) {
+      await sleepMs(delayMs)
+      pushStep(auditSteps, `自动续传第 ${attempt + 1} 次`, true, `沿用草稿 ${first.mailId} 重试未完成步骤`)
+      current = await safeSubmitOne(bridge, userId, item)
+      auditSteps = mergeSteps(auditSteps, current.results[0]?.steps)
+      continue
+    }
+
+    break
+  }
+
+  return attachAudit(current)
+}
+
+/** 一键手动断点续传：自动先核验原站（若存在未确认锁），再沿用草稿或解锁后重新提交。 */
+export function runFileManageResume(
+  bridge: MessageBridge,
+  userId: string,
+  item: FileManageSubmitItem,
+  options: FileManageRecoveryOptions = {}
+): Promise<{ text: string; results: FileManageSubmitResult[] }> {
+  return runFileManageSubmitWithRecovery(bridge, userId, item, {
+    maxAutoResume: 1,
+    resumeDelaysMs: [1000],
+    autoVerifyUnknown: true,
+    ...options,
+  })
 }
