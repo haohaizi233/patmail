@@ -263,4 +263,14 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     outputs: ['月报核对表 (.xlsx)', '保真成品报表 (.zip)'],
     recommendation: { priority: 82, lifecycle: 'active' },
   },
+  publicationIntake: {
+    categoryId: 'official-sync',
+    operationType: 'readonly',
+    platforms: ['腾讯企业邮'],
+    aliases: ['收文公布', '美国公开', 'Publication Notice', '涉外公开', '公开通知'],
+    roleIds: ['international-process'],
+    inputs: ['企微邮件', '官文 PDF'],
+    outputs: ['公开著录表', 'CSV / TSV / JSON'],
+    recommendation: { priority: 92, defaultPinForRoleIds: ['international-process'], lifecycle: 'active' },
+  },
 }

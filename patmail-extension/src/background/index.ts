@@ -37,6 +37,7 @@ import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
 import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
+import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 
@@ -467,6 +468,12 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleQihu360Automation,
   handleQihu360ProposalAutomation,
   handleYunnanGridProposalAutomation,
+  handlePublicationIntakeAutomation: createPublicationIntakeHandler({
+    extensionId: chrome.runtime.id,
+    queryTabs: () => chrome.tabs.query({}),
+    getTab: tabId => chrome.tabs.get(tabId),
+    executeScript: injection => chrome.scripting.executeScript(injection),
+  }),
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),

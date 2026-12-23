@@ -39,6 +39,7 @@ import yunnanGridProposalGuide from '../../../docs/workflows/云南电网立案.
 import lawArticleRemarksGuide from '../../../docs/workflows/引用法条自动备注.md?raw'
 import agentQuotaGuide from '../../../docs/workflows/代理人数据统计.md?raw'
 import monthlyReportGuide from '../../../docs/workflows/大客户月度报表.md?raw'
+import publicationIntakeGuide from '../../../docs/workflows/收文公布.md?raw'
 import mideaOaFeedbackGuide from '../../../docs/workflows/美的OA复审补正反馈.md?raw'
 import pctGuide from '../../../docs/workflows/PCT提醒.md?raw'
 import pengchengGuide from '../../../docs/workflows/PCT鹏城专案.md?raw'
@@ -111,6 +112,7 @@ const YunnanGridProposalWorkflowPage = defineAsyncComponent(() => import('./Yunn
 const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
 const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
 const MonthlyReportWorkflowPage = defineAsyncComponent(() => import('./MonthlyReportWorkflowPage.vue'))
+const PublicationIntakeWorkflowPage = defineAsyncComponent(() => import('./PublicationIntakeWorkflowPage.vue'))
 const MideaOaFeedbackWorkflowPage = defineAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
 
 type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
@@ -139,6 +141,7 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   lawArticleRemarks: 'use',
   agentQuota: 'use',
   monthlyReport: 'use',
+  publicationIntake: 'use',
 }
 
 const {
@@ -168,12 +171,14 @@ const yunnanGridProposalView = ref<WorkflowViewTab>('use')
 const lawArticleRemarksView = ref<WorkflowViewTab>('use')
 const agentQuotaView = ref<WorkflowViewTab>('use')
 const monthlyReportView = ref<WorkflowViewTab>('use')
+const publicationIntakeView = ref<WorkflowViewTab>('use')
 const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
   cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Transfer: qihu360TransferView, qihu360Proposal: qihu360ProposalView, yunnanGridProposal: yunnanGridProposalView, mideaOaFeedback: mideaOaFeedbackView,
-  lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView, monthlyReport: monthlyReportView
+  lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView, monthlyReport: monthlyReportView,
+  publicationIntake: publicationIntakeView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
 const flowView = ref<WorkflowViewTab>('steps')
 const hagueMounted = ref(false)
@@ -191,6 +196,7 @@ const yunnanGridProposalMounted = ref(false)
 const lawArticleRemarksMounted = ref(false)
 const agentQuotaMounted = ref(false)
 const monthlyReportMounted = ref(false)
+const publicationIntakeMounted = ref(false)
 const mideaOaFeedbackMounted = ref(false)
 watch(screen, next => {
   if (next === 'hague') hagueMounted.value = true
@@ -208,6 +214,7 @@ watch(screen, next => {
   if (next === 'lawArticleRemarks') lawArticleRemarksMounted.value = true
   if (next === 'agentQuota') agentQuotaMounted.value = true
   if (next === 'monthlyReport') monthlyReportMounted.value = true
+  if (next === 'publicationIntake') publicationIntakeMounted.value = true
   if (next === 'mideaOaFeedback') mideaOaFeedbackMounted.value = true
 }, { immediate: true })
 const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
@@ -483,6 +490,7 @@ function deskState() {
     lawArticleRemarksView: lawArticleRemarksView.value === 'guide' ? 'guide' as const : 'use' as const,
     agentQuotaView: agentQuotaView.value === 'guide' ? 'guide' as const : 'use' as const,
     monthlyReportView: monthlyReportView.value === 'guide' ? 'guide' as const : 'use' as const,
+    publicationIntakeView: publicationIntakeView.value === 'guide' ? 'guide' as const : 'use' as const,
     mideaOaFeedbackView: mideaOaFeedbackView.value === 'guide' ? 'guide' as const : 'use' as const,
     flowView: flowView.value,
     workflowViews: { ...rememberedViews.value },
@@ -512,7 +520,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, qihu360ProposalView, yunnanGridProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, qihu360ProposalView, yunnanGridProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, publicationIntakeView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -574,6 +582,7 @@ onMounted(async () => {
       lawArticleRemarksView.value = restored.lawArticleRemarksView ?? 'use'
       agentQuotaView.value = restored.agentQuotaView ?? 'use'
       monthlyReportView.value = restored.monthlyReportView ?? 'use'
+      publicationIntakeView.value = restored.publicationIntakeView ?? 'use'
       mideaOaFeedbackView.value = restored.mideaOaFeedbackView ?? 'use'
       replaceDraft(restored.draft, restored.dirty)
       flowView.value = restored.draft
@@ -1502,6 +1511,24 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :guide="monthlyReportGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
       <MonthlyReportWorkflowPage embedded :is-active="screen === 'monthlyReport' && monthlyReportView === 'use'" @back="screen = 'sea'" />
+    </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="publicationIntakeMounted"
+    class="workflow-publication-intake"
+    :class="{ 'is-hidden-pane': screen !== 'publicationIntake' }"
+    :inert="screen !== 'publicationIntake'"
+    :aria-hidden="screen !== 'publicationIntake' ? 'true' : undefined"
+  >
+    <WorkflowWorkspace
+      workflow-id="publicationIntake"
+      :active="screen === 'publicationIntake'"
+      v-model:view="publicationIntakeView"
+      :title="registry.get('publicationIntake')?.metadata.title ?? ''"
+      :description="registry.get('publicationIntake')?.metadata.description"
+      :guide="publicationIntakeGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+    >
+      <PublicationIntakeWorkflowPage embedded :is-active="screen === 'publicationIntake' && publicationIntakeView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
   </div>
   <div

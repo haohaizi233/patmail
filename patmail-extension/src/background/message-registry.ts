@@ -21,6 +21,7 @@ import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
 import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
 import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
+import { PUBLICATION_INTAKE_CHANNEL } from '../shared/publication-intake-channel'
 
 export const CALL_CHANNEL = 'patmail-call'
 export const RESULT_CHANNEL = 'patmail-result'
@@ -126,6 +127,7 @@ export interface BackgroundRegistryDeps {
   handleQihu360Automation(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleQihu360ProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleYunnanGridProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handlePublicationIntakeAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
@@ -497,6 +499,25 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
             sendResponse({
               ok: false,
               error: error instanceof Error ? error.message.slice(0, 500) : '云南电网立案没有完成操作。',
+            })
+          })
+        return true
+      },
+    },
+    {
+      channel: PUBLICATION_INTAKE_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handlePublicationIntakeAutomation) {
+          sendResponse({ ok: false, error: '收文公布服务未初始化。' })
+          return false
+        }
+        const handler = deps.handlePublicationIntakeAutomation.bind(deps)
+        void deps.connectionReady
+          .then(() => handler(message, sender))
+          .then(sendResponse, (error: unknown) => {
+            sendResponse({
+              ok: false,
+              error: error instanceof Error ? error.message.slice(0, 500) : '收文公布没有完成操作。',
             })
           })
         return true

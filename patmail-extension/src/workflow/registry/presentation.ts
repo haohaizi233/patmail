@@ -27,6 +27,7 @@ type WorkflowScreen =
   | 'lawArticleRemarks'
   | 'agentQuota'
   | 'monthlyReport'
+  | 'publicationIntake'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -313,6 +314,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '月度报表',
     icon: 'filing-export',
     tone: 'sakura',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'publicationIntake',
+    kind: 'tool',
+    toolTarget: 'publicationIntake',
+    cardClass: 'publication-intake-workflow-card',
+    title: '收文公布',
+    summary: '扫描腾讯企业邮外所来信，按官文 PDF 第 1 页内容识别公布业务（文字型规则提取 + 图片型视觉 AI 兜底），导出公开号、公开日等著录表。',
+    meta: '国际部 · 文字+视觉AI · 交叉校验',
+    badge: '涉外收文',
+    icon: 'hague-globe',
+    tone: 'starlight',
     canUse: true,
     canGuide: true,
     canCopy: false,
