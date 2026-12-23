@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -134,3 +135,36 @@ class ReportOutputTest(unittest.TestCase):
         self.assertEqual(classify_test_suite("patmail-extension/tests/architecture/deps.test.ts", is_test=True), "architecture")
         self.assertEqual(classify_test_suite("patmail-extension/tests/workflow/drag.ts", is_test=True), "workflow")
         self.assertEqual(classify_test_suite("patmail-extension/tests/windows/smoke.ps1", is_test=True), "windows")
+
+    def test_excludes_venv_variants_and_pyvenv_cfg_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for ignored in (
+                root / "patmail-desktop-manager" / ".venv-ci" / "Lib" / "site-packages" / "pkg.py",
+                root / "venv-dev" / "lib.py",
+                root / "custom_env" / "site.py",
+            ):
+                ignored.parent.mkdir(parents=True, exist_ok=True)
+                ignored.write_text("x = 1\n", encoding="utf-8")
+            (root / "custom_env" / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+
+            kept = root / "patmail-desktop-manager" / "src" / "app.py"
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text("def main():\n    return 1\n", encoding="utf-8")
+
+            result = scan_project(root, analyze_complexity=False)
+            self.assertEqual(result["code_files"], 1)
+
+    def test_python_ast_parsing_suppresses_syntax_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            test_file = root / "test_escape.py"
+            test_file.write_text('def test_escape():\n    return "\\;"\n', encoding="utf-8")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = scan_project(root, analyze_complexity=True)
+
+            syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
+            self.assertEqual(syntax_warnings, [])
+            self.assertEqual(result["test_cases"], 1)

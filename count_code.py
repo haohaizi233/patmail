@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import warnings
 import webbrowser
 from collections import defaultdict
 from collections.abc import Sequence
@@ -536,6 +537,13 @@ def should_skip_dir(path: Path, root: Path | None = None) -> bool:
     name = path.name
     if name in EXCLUDE_DIRS:
         return True
+    if name.startswith(".venv") or name.startswith(("venv-", "venv_")):
+        return True
+    try:
+        if (path / "pyvenv.cfg").is_file():
+            return True
+    except OSError:
+        pass
     # docs/js 为原站参考脚本归档，docs/governance 为生成的文档治理清单，不计入业务源码
     if name in {"js", "governance"} and path.parent.name == "docs":
         return True
@@ -734,6 +742,15 @@ def _strip_js_comments(text: str) -> str:
     return re.sub(r"/\*[\s\S]*?\*/", "", cleaned)
 
 
+def _parse_python_ast(text: str, path: Path) -> ast.AST | None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            return ast.parse(text, filename=str(path))
+    except (SyntaxError, ValueError, TypeError, MemoryError):
+        return None
+
+
 def count_test_cases(path: Path) -> int:
     """静态统计 Vitest / Playwright E2E / Python 测试用例定义数。"""
     ext = path.suffix.lower()
@@ -742,9 +759,8 @@ def count_test_cases(path: Path) -> int:
         return 0
 
     if ext == ".py":
-        try:
-            module = ast.parse(text, filename=str(path))
-        except (SyntaxError, ValueError, TypeError, MemoryError):
+        module = _parse_python_ast(text, path)
+        if module is None:
             return 0
 
         function_nodes = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -883,9 +899,8 @@ def analyze_python_complexity(path: Path) -> list[dict]:
     text = read_text_safely(path)
     if not text:
         return []
-    try:
-        module = ast.parse(text, filename=str(path))
-    except (SyntaxError, ValueError, TypeError, MemoryError):
+    module = _parse_python_ast(text, path)
+    if module is None:
         return []
 
     hotspots: list[dict] = []
