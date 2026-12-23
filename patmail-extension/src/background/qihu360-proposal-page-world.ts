@@ -5,6 +5,7 @@ import {
   read360OaProposalDetail,
   read360OaWorkflowInfo,
 } from '../api/qihu360-proposal-oa'
+import { createQihu360Requester } from '../api/qihu360-ipms-transport'
 import { buildGetSearchFilesFromFields } from '../api/file-search-params'
 import type { RecoveryTransport } from '../recovery/client'
 import type { EasyConnectionContext } from '../shared/connection'
@@ -1106,6 +1107,24 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
   const readWfInfoFn = host.readOaWorkflowInfo ?? read360OaWorkflowInfo
   const downloadFn = host.downloadAttachment ?? download360OaAttachmentBase64
   const confirmFn = host.confirmOaDelegation ?? confirm360OaDelegation
+  let activeListController: AbortController | null = null
+
+  const abortAwareSleep = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise(resolve => {
+      if (signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
 
   const getFreshContext = async (): Promise<EasyConnectionContext> => {
     const ctx = host.getConnectionContext()
@@ -1128,33 +1147,68 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
       return { ok: false, error: '不支持的 360 立案消息通道。' }
     }
 
+    if (message.action === 'cancelListOaDelegations') {
+      if (activeListController) {
+        activeListController.abort()
+        activeListController = null
+      }
+      return { ok: true }
+    }
+
     if (message.action === 'listOaDelegations') {
       const scope: Qihu360OaTaskScope = message.scope === 'all_new_app' ? 'all_new_app' : 'confirm_delegate'
+      if (activeListController) {
+        activeListController.abort()
+      }
+      const controller = new AbortController()
+      activeListController = controller
+      let timedOut = false
+      const deadlineTimer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, 120_000)
+      const sharedRequester = createQihu360Requester(() => undefined)
       try {
-        const taskRows = await listTasksFn(scope, 100)
-        const pool = new PermitPool(6)
+        const taskRows = host.listOaTasks
+          ? await listTasksFn(scope, 100, controller.signal)
+          : await list360OaNewApplicationTasks(scope, 100, controller.signal, sharedRequester)
+        if (controller.signal.aborted) {
+          return {
+            ok: false,
+            error: timedOut
+              ? '拉取 360 OA 委托超时，请检查 360 OA 登录态或网络后重试。'
+              : '已取消拉取 360 OA 委托。',
+          } satisfies Qihu360ListOaDelegationsReply
+        }
+        const pool = new PermitPool(2)
         const warnings: string[] = []
         const items = await Promise.all(
           taskRows.map(taskRow =>
             pool.run(async () => {
+              if (controller.signal.aborted) return null
               const dataId = typeof taskRow.DATAID === 'string' ? taskRow.DATAID.trim() : ''
               let detailRow: Record<string, unknown> | null = null
               let attachments: Array<Record<string, unknown>> = []
               if (dataId) {
                 let lastErr: unknown = null
                 for (let attempt = 0; attempt <= 1; attempt += 1) {
+                  if (controller.signal.aborted) break
                   try {
-                    const detail = await readDetailFn(dataId)
+                    const detail = host.readOaDetail
+                      ? await readDetailFn(dataId, controller.signal)
+                      : await read360OaProposalDetail(dataId, controller.signal, sharedRequester)
                     detailRow = detail.detailRow
                     attachments = detail.attachments
                     lastErr = null
                     break
                   } catch (err) {
                     lastErr = err
-                    if (attempt === 0) await new Promise(r => setTimeout(r, 600))
+                    const errMsg = err instanceof Error ? err.message : String(err)
+                    if (controller.signal.aborted || /登录|会话|已停止/.test(errMsg)) break
+                    if (attempt === 0) await abortAwareSleep(600, controller.signal)
                   }
                 }
-                if (lastErr) {
+                if (lastErr && !controller.signal.aborted) {
                   const rawLabel = taskRow['DATAID.MANAGERNO']
                   const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : dataId
                   warnings.push(`${label}: ${lastErr instanceof Error ? lastErr.message : '详情读取失败'}`)
@@ -1164,12 +1218,38 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
             })
           )
         )
-        return { ok: true, items, totalTasks: taskRows.length, warnings } satisfies Qihu360ListOaDelegationsReply
+        if (controller.signal.aborted) {
+          return {
+            ok: false,
+            error: timedOut
+              ? '拉取 360 OA 委托超时，请检查 360 OA 登录态或网络后重试。'
+              : '已取消拉取 360 OA 委托。',
+          } satisfies Qihu360ListOaDelegationsReply
+        }
+        return {
+          ok: true,
+          items: items.filter((item): item is NonNullable<typeof item> => item !== null),
+          totalTasks: taskRows.length,
+          warnings,
+        } satisfies Qihu360ListOaDelegationsReply
       } catch (err) {
+        if (controller.signal.aborted) {
+          return {
+            ok: false,
+            error: timedOut
+              ? '拉取 360 OA 委托超时，请检查 360 OA 登录态或网络后重试。'
+              : '已取消拉取 360 OA 委托。',
+          } satisfies Qihu360ListOaDelegationsReply
+        }
         return {
           ok: false,
           error: err instanceof Error ? err.message : '读取 360 OA 新申请委托失败。',
         } satisfies Qihu360ListOaDelegationsReply
+      } finally {
+        clearTimeout(deadlineTimer)
+        if (activeListController === controller) {
+          activeListController = null
+        }
       }
     }
 

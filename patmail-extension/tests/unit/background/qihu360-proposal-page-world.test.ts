@@ -886,4 +886,130 @@ describe('qihu360-proposal-page-world', () => {
     expect(synced.receipts.P20260414?.delegateConfirmed).toBe(true)
     expect(synced.receipts.P20260414?.caseVolume).toBe('PA26117119CND')
   })
+
+  it('cancels an in-flight listOaDelegations request via cancelListOaDelegations', async () => {
+    let listSignal: AbortSignal | undefined
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 1,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async () => []),
+      listOaTasks: async (_scope, _pageSize, signal) => {
+        listSignal = signal
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('已停止执行')), { once: true })
+        })
+      },
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const pending = handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'listOaDelegations', scope: 'confirm_delegate' }, sender)
+    await Promise.resolve()
+    const cancelRes = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'cancelListOaDelegations' }, sender)
+    expect(cancelRes).toEqual({ ok: true })
+    expect(listSignal?.aborted).toBe(true)
+    const res = await pending
+    expect(res).toMatchObject({ ok: false, error: '已取消拉取 360 OA 委托。' })
+  })
+
+  it('supersedes an earlier listOaDelegations call when a new one starts', async () => {
+    let callCount = 0
+    let firstSignal: AbortSignal | undefined
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 1,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async () => []),
+      listOaTasks: async (_scope, _pageSize, signal) => {
+        callCount += 1
+        if (callCount === 1) {
+          firstSignal = signal
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('已停止执行')), { once: true })
+          })
+        }
+        return []
+      },
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const first = handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'listOaDelegations', scope: 'confirm_delegate' }, sender)
+    await Promise.resolve()
+    const second = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'listOaDelegations', scope: 'confirm_delegate' }, sender)
+    expect(firstSignal?.aborted).toBe(true)
+    expect(second).toMatchObject({ ok: true, items: [] })
+    expect(await first).toMatchObject({ ok: false, error: '已取消拉取 360 OA 委托。' })
+  })
+
+  it('caps listOaDelegations detail reads at concurrency 2', async () => {
+    let active = 0
+    let peak = 0
+    const handler = createQihu360ProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: createMemoryJournal(),
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 1,
+        easyOrigin: 'http://183.36.43.66:88',
+        operatorId: 'op1',
+        displayName: '测试员',
+        lastOperatorId: 'op1',
+        lastCheckedAt: '',
+        lastDisplayName: '测试员',
+        accountOffer: null,
+        connectionVersion: 1,
+        lastVerifiedAt: '',
+        message: '',
+      }),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async () => []),
+      listOaTasks: async () => [
+        { DATAID: 'd1', 'DATAID.MANAGERNO': 'P1' },
+        { DATAID: 'd2', 'DATAID.MANAGERNO': 'P2' },
+        { DATAID: 'd3', 'DATAID.MANAGERNO': 'P3' },
+        { DATAID: 'd4', 'DATAID.MANAGERNO': 'P4' },
+        { DATAID: 'd5', 'DATAID.MANAGERNO': 'P5' },
+      ],
+      readOaDetail: async () => {
+        active += 1
+        peak = Math.max(peak, active)
+        await new Promise(r => setTimeout(r, 20))
+        active -= 1
+        return { detailRow: null, attachments: [] }
+      },
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const res = await handler({ channel: QIHU360_PROPOSAL_CHANNEL, action: 'listOaDelegations', scope: 'confirm_delegate' }, sender)
+    expect(res).toMatchObject({ ok: true, totalTasks: 5 })
+    expect(peak).toBeLessThanOrEqual(2)
+  })
 })

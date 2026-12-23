@@ -28,6 +28,7 @@ import { useWorkspace } from '../composables/useWorkspace'
 import { confirmDialog } from '../dialog'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 import {
+  cancel360OaDelegations,
   confirm360ProposalDelegate,
   execute360Proposal,
   list360OaDelegations,
@@ -76,6 +77,8 @@ let oaRefreshInFlight = false
 let oaRefreshQueued = false
 let oaRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let oaPollTimer: ReturnType<typeof setInterval> | null = null
+let oaSessionController: AbortController | null = null
+let fetchOaToken = 0
 
 // State
 const items = ref<Qihu360OaDelegationItem[]>([])
@@ -321,7 +324,7 @@ function syncOaAutoPoll(): void {
           return
         }
         if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-        void refreshOaSession(true)
+        void refreshOaSession(true, true)
       }, OA_POLL_MS)
     }
   } else if (oaPollTimer) {
@@ -339,22 +342,28 @@ function scheduleOaRefresh(silent = true): void {
   }, 250)
 }
 
-async function refreshOaSession(silent = false): Promise<void> {
+async function refreshOaSession(silent = false, fromPoll = false): Promise<void> {
   if (disposed) return
   if (oaRefreshInFlight) {
-    oaRefreshQueued = true
+    if (!fromPoll) oaRefreshQueued = true
     return
   }
   oaRefreshInFlight = true
+  oaSessionController?.abort()
+  const controller = new AbortController()
+  oaSessionController = controller
   if (!silent || !oaConnected.value) oaChecking.value = true
   try {
-    const res = await check360IpmsSession()
+    const res = await check360IpmsSession(controller.signal)
+    if (disposed || controller.signal.aborted) return
     oaConnected.value = res.ok
     oaStatusText.value = res.ok ? '360 OA 已登录' : (res.message || '360 OA 未登录')
   } catch (err) {
+    if (disposed || controller.signal.aborted) return
     oaConnected.value = false
     oaStatusText.value = err instanceof Error ? err.message : '360 OA 检测失败'
   } finally {
+    if (oaSessionController === controller) oaSessionController = null
     oaChecking.value = false
     oaRefreshInFlight = false
     syncOaAutoPoll()
@@ -457,9 +466,18 @@ function syncDefaultSelection(): void {
   selectedIds.value = next
 }
 
+function stopFetchOaDelegations(): void {
+  if (!fetchingOa.value) return
+  fetchOaToken += 1
+  fetchingOa.value = false
+  statusMessage.value = '已停止拉取 360 OA 委托。'
+  void cancel360OaDelegations().catch(() => undefined)
+}
+
 // Fetch delegations from 360 OA
 async function fetchOaDelegations(): Promise<void> {
   if (isBusy.value) return
+  const token = ++fetchOaToken
   errorMessage.value = ''
   statusMessage.value = ''
   fetchingOa.value = true
@@ -469,6 +487,7 @@ async function fetchOaDelegations(): Promise<void> {
   progressDetail.value = '正在查询 360 待办列表与交底书附件...'
   try {
     const res = await list360OaDelegations('confirm_delegate')
+    if (disposed || token !== fetchOaToken) return
     if (!res.ok) {
       errorMessage.value = res.error
       return
@@ -478,17 +497,19 @@ async function fetchOaDelegations(): Promise<void> {
     oaConnected.value = true
     oaStatusText.value = '360 OA 已登录'
     await syncWalReceipts()
+    if (disposed || token !== fetchOaToken) return
     syncDefaultSelection()
     const warnSuffix = res.warnings.length > 0 ? `（${res.warnings.length} 条详情读取提示）` : ''
     statusMessage.value = `已从 360 OA 拉取 ${res.items.length} 条新申请委托${warnSuffix}。`
     await persistDeskSnapshot()
-    if (isEasyConnected.value && res.items.length > 0) {
+    if (isEasyConnected.value && res.items.length > 0 && !disposed && token === fetchOaToken) {
       void runPreflightCheck()
     }
   } catch (err) {
+    if (disposed || token !== fetchOaToken) return
     errorMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
-    fetchingOa.value = false
+    if (token === fetchOaToken) fetchingOa.value = false
   }
 }
 
@@ -1012,6 +1033,12 @@ watch(() => props.isActive, active => {
 
 watch(oaConnected, () => syncOaAutoPoll())
 
+const onBeforeUnload = () => {
+  if (fetchingOa.value) {
+    void cancel360OaDelegations().catch(() => undefined)
+  }
+}
+
 onMounted(() => {
   try {
     const raw = localStorage.getItem(SUBMIT_FLOW_STORAGE_KEY)
@@ -1033,8 +1060,13 @@ onMounted(() => {
   applyDefaultSubmitReviewer()
   void loadSubmitReviewers()
   void restoreDeskSnapshot()
-  void refreshOaSession()
+  void cancel360OaDelegations()
+    .catch(() => undefined)
+    .finally(() => {
+      if (!disposed) void refreshOaSession()
+    })
   syncOaAutoPoll()
+  window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('focus', onWindowFocus)
   document.addEventListener('visibilitychange', onVisibilityChange)
   try {
@@ -1047,8 +1079,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (fetchingOa.value) {
+    void cancel360OaDelegations().catch(() => undefined)
+  }
+  oaSessionController?.abort()
+  oaSessionController = null
   try {
     chrome.tabs?.onUpdated?.removeListener(onTabUpdated)
     chrome.tabs?.onCreated?.removeListener(onTabCreated)
@@ -1103,6 +1141,9 @@ onBeforeUnmount(() => {
       <div class="q360p-controls">
         <button type="button" class="solid q360p-btn" :disabled="isBusy" @click="fetchOaDelegations">
           {{ fetchingOa ? '拉取中...' : '拉取 360 新申请委托' }}
+        </button>
+        <button v-if="fetchingOa" type="button" class="ghost q360p-btn" @click="stopFetchOaDelegations">
+          停止拉取
         </button>
         <button type="button" class="ghost q360p-btn" :disabled="oaChecking" @click="() => refreshOaSession(false)">
           刷新 360 登录态

@@ -1,4 +1,5 @@
 import type { Qihu360IpmsMatch } from '../workflow/qihu360-transfer'
+import { createQihu360Requester } from './qihu360-ipms-transport'
 
 export const QIHU360_IPMS_ORIGIN = 'https://11.139.66.114:8080'
 
@@ -92,40 +93,57 @@ async function postGetDataList(
 
 /** Verify whether the current browser profile has an authenticated 360 IPMS session. */
 export async function check360IpmsSession(signal?: AbortSignal): Promise<Qihu360SessionCheckResult> {
-  try {
-    const json = await postGetDataList(
-      [
-        {
-          TableName: 'PMPATENTMAIN',
-          PageIndex: 1,
-          PageSize: 1,
-          QueryType: '1',
-          FixField: 'ID,MANAGERNO',
-          Mode: 1,
-          TableFilter: {
-            And: true,
-            Not: false,
-            OperateMode: '3',
-            ChildFilters: [
-              { And: true, Not: false, FilterName: 'IDEASTATUS', FilterValue: '2', OperateMode: '3', ChildFilters: null },
-              { And: true, Not: false, FilterName: 'COUNTRYCODE', FilterValue: 'CN', OperateMode: '3', ChildFilters: null },
-            ],
-          },
-        },
-      ],
-      signal
-    )
+  const filters = [
+    {
+      TableName: 'PMPATENTMAIN',
+      PageIndex: 1,
+      PageSize: 1,
+      QueryType: '1',
+      FixField: 'ID,MANAGERNO',
+      Mode: 1,
+      TableFilter: {
+        And: true,
+        Not: false,
+        OperateMode: '3',
+        ChildFilters: [
+          { And: true, Not: false, FilterName: 'IDEASTATUS', FilterValue: '2', OperateMode: '3', ChildFilters: null },
+          { And: true, Not: false, FilterName: 'COUNTRYCODE', FilterValue: 'CN', OperateMode: '3', ChildFilters: null },
+        ],
+      },
+    },
+  ]
+  const toResult = (json: GetDataListEnvelope): Qihu360SessionCheckResult => {
     const totalCases = Number(json.PMPATENTMAIN?.Total ?? json.PMPATENTMAIN?.Count ?? 0)
     return {
       ok: true,
       totalCases,
       message: `360 IPMS 会话已就绪（国内专利库共 ${totalCases} 条）`,
     }
+  }
+  try {
+    const json = await postGetDataList(filters, signal, 10_000)
+    return toResult(json)
   } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : String(err),
+    if (signal?.aborted) {
+      return { ok: false, message: '已取消 360 IPMS 登录态检测' }
     }
+    const msg = err instanceof Error ? err.message : String(err)
+    const canTabFallback = !/会话未登录|已过期|HTTP 4\d\d|已停止/.test(msg) &&
+      typeof chrome !== 'undefined' && typeof chrome.tabs?.query === 'function' && typeof chrome.scripting?.executeScript === 'function'
+    if (canTabFallback) {
+      try {
+        const request = createQihu360Requester(() => undefined)
+        const body = new URLSearchParams({ filters: JSON.stringify(filters) }).toString()
+        const json = await request('/common/getdataList', body, signal, false)
+        return toResult(json && typeof json === 'object' ? json : {})
+      } catch (fallbackErr) {
+        return {
+          ok: false,
+          message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+        }
+      }
+    }
+    return { ok: false, message: msg }
   }
 }
 

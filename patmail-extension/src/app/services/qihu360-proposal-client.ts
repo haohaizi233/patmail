@@ -13,19 +13,37 @@ import {
   type Qihu360VerifyProposalReply,
 } from '../../shared/qihu360-proposal-channel'
 
-function sendRequest<T>(payload: Qihu360ProposalRequest): Promise<T> {
+function sendRequest<T>(payload: Qihu360ProposalRequest, timeoutMs = 60_000): Promise<T> {
   return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error('360 立案后台请求超时，请重试。'))
+    }, timeoutMs)
+    const settleResolve = (value: T) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const settleReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    }
     try {
       chrome.runtime.sendMessage(payload, (response: T) => {
         const err = chrome.runtime.lastError?.message
         if (err) {
-          reject(new Error(err))
+          settleReject(new Error(err))
           return
         }
-        resolve(response)
+        settleResolve(response)
       })
     } catch (error) {
-      reject(error instanceof Error ? error : new Error(String(error)))
+      settleReject(error instanceof Error ? error : new Error(String(error)))
     }
   })
 }
@@ -35,7 +53,14 @@ export function list360OaDelegations(scope: Qihu360OaTaskScope): Promise<Qihu360
     channel: QIHU360_PROPOSAL_CHANNEL,
     action: 'listOaDelegations',
     scope,
-  })
+  }, 130_000)
+}
+
+export function cancel360OaDelegations(): Promise<{ ok: boolean }> {
+  return sendRequest<{ ok: boolean }>({
+    channel: QIHU360_PROPOSAL_CHANNEL,
+    action: 'cancelListOaDelegations',
+  }, 5_000)
 }
 
 export function execute360Proposal(
@@ -47,7 +72,7 @@ export function execute360Proposal(
     action: 'executeProposal',
     payload,
     ...(resumeApplyId ? { resumeApplyId } : {}),
-  })
+  }, 180_000)
 }
 
 export function verify360Proposal(params: {

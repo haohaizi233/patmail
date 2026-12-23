@@ -1,5 +1,5 @@
 import { QIHU360_IPMS_ORIGIN } from './qihu360-ipms-client'
-import { createQihu360Requester } from './qihu360-ipms-transport'
+import { createQihu360Requester, type Qihu360Requester } from './qihu360-ipms-transport'
 import type { Qihu360ConfirmDelegateReply, Qihu360OaTaskScope } from '../shared/qihu360-proposal-channel'
 
 const TASK_LIST_FUNC = '0603:000005J9WPJAP0000A63'
@@ -80,9 +80,10 @@ function looksLikeHtmlLogin(bytes: Uint8Array, contentType: string): boolean {
 export async function list360OaNewApplicationTasks(
   scope: Qihu360OaTaskScope,
   pageSize = 100,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  requester?: Qihu360Requester
 ): Promise<Array<Record<string, unknown>>> {
-  const request = createQihu360Requester(() => undefined)
+  const request = requester ?? createQihu360Requester(() => undefined)
   const queryOpt = {
     Mode: 3,
     TableName: '',
@@ -134,11 +135,12 @@ export async function list360OaNewApplicationTasks(
 
 export async function read360OaProposalDetail(
   dataId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  requester?: Qihu360Requester
 ): Promise<{ detailRow: Record<string, unknown> | null; attachments: Array<Record<string, unknown>> }> {
   const cleanId = dataId.trim()
   if (!cleanId) return { detailRow: null, attachments: [] }
-  const request = createQihu360Requester(() => undefined)
+  const request = requester ?? createQihu360Requester(() => undefined)
   const formBody = new URLSearchParams({
     funcCode: FORM_READ_FUNC,
     parms: JSON.stringify([PATENT_FORM_ID, cleanId, '', 'WKFLOW']),

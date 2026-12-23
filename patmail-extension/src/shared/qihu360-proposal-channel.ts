@@ -172,6 +172,10 @@ export type Qihu360ProposalRequest =
     }
   | {
       channel: typeof QIHU360_PROPOSAL_CHANNEL
+      action: 'cancelListOaDelegations'
+    }
+  | {
+      channel: typeof QIHU360_PROPOSAL_CHANNEL
       action: 'executeProposal'
       payload: Qihu360ProposalSubmitPayload
       resumeApplyId?: string

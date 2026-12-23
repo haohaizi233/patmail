@@ -58,15 +58,27 @@ function isIpmsTab(tab: chrome.tabs.Tab): tab is chrome.tabs.Tab & { id: number 
   return tab.id !== undefined && tab.url?.startsWith(`${QIHU360_IPMS_ORIGIN}/`) === true
 }
 
-async function postFromTab(tabId: number, request: IpmsPost): Promise<IpmsReply> {
+async function postFromTab(tabId: number, request: IpmsPost, callerSignal?: AbortSignal): Promise<IpmsReply> {
+  if (callerSignal?.aborted) return { failure: 'aborted' }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   try {
-    const [injection] = await chrome.scripting.executeScript({
+    const execPromise = chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] }, world: 'ISOLATED', func: postIpms,
       args: [request, QIHU360_IPMS_ORIGIN, REQUEST_TIMEOUT_MS, true],
+    }).then(
+      ([injection]) => injection?.result ?? ({ failure: 'tab-changed' } as const),
+      () => ({ failure: 'network' } as const),
+    )
+    const guardPromise = new Promise<IpmsReply>(resolve => {
+      timer = setTimeout(() => resolve({ failure: 'timeout' }), REQUEST_TIMEOUT_MS + 3_000)
+      onAbort = () => resolve({ failure: 'aborted' })
+      callerSignal?.addEventListener('abort', onAbort, { once: true })
     })
-    return injection?.result ?? { failure: 'tab-changed' }
-  } catch {
-    return { failure: 'network' }
+    return await Promise.race([execPromise, guardPromise])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onAbort) callerSignal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -114,7 +126,7 @@ export function createQihu360Requester(onTabFallback: () => void) {
       if (signal?.aborted) throw new Error('已停止执行')
       try {
         if (tabId !== undefined) {
-          const reply = await postFromTab(tabId, request)
+          const reply = await postFromTab(tabId, request, signal)
           if (signal?.aborted) throw new Error('已停止执行')
           if (retrySafe && 'failure' in reply && (reply.failure === 'tab-changed' || reply.failure === 'network' || reply.failure === 'timeout')) {
             tabId = undefined
@@ -130,7 +142,7 @@ export function createQihu360Requester(onTabFallback: () => void) {
             const tab = tabs.find(item => item.active) ?? tabs[0]
             if (tab) {
               if (signal?.aborted) throw new Error('已停止执行')
-              const fallback = await postFromTab(tab.id, request)
+              const fallback = await postFromTab(tab.id, request, signal)
               if (signal?.aborted) throw new Error('已停止执行')
               const value = readReply(fallback, label, '站内')
               tabId = tab.id
@@ -152,3 +164,5 @@ export function createQihu360Requester(onTabFallback: () => void) {
     }
   }
 }
+
+export type Qihu360Requester = ReturnType<typeof createQihu360Requester>
