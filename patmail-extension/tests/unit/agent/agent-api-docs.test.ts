@@ -26,7 +26,7 @@ describe('api docs', () => {
 
   it('counts interfaces from the index instead of counting markdown files', () => {
     const brief = apiCatalogBrief()
-    expect(brief).toContain('一共 586 个接口')
+    expect(brief).toContain('一共 596 个接口')
     expect(brief).toContain('CaseInfo.ashx 100')
     expect(brief).toContain('三个数一致')
     expect(brief).toContain('不是文档篇数')
