@@ -18,3 +18,8 @@
 
 - 新建工作流的 EASY 请求统一使用 `createWorkflowBridge` 并提供稳定的工作流标识。后台默认由 `WorkflowWal` 保护，只有确认无副作用的请求才可在后台声明为只读。写操作无需逐个登记才能获得保护。
 - WAL 范围包含站点和登录人。一次性操作还需使用稳定的业务标识，确保刷新和重启后仍可识别同一次写入。只有确认成功的回执才能结束待核验状态。
+
+## 360 浏览器（Chrome 108）构建
+
+- 360 相关功能（360 立案、360 转发/OA、IPMS 传输与会话检测等）运行在 Chrome 108 兼容版本。
+- 以后只要修改任何 360 相关代码，必须执行 `pnpm --dir patmail-extension build:chrome108`（或 `pnpm --dir patmail-extension build:360` / `pnpm --dir patmail-extension build:all`）编译 108 版本产物，不能只运行普通 `pnpm build`。
