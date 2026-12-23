@@ -63,6 +63,7 @@ describe('agent llm multimodal image_url support', () => {
     expect(visionCfg.baseUrl).toBe('https://api.xiaomimimo.com/v1')
     expect(visionCfg.model).toBe('mimo-v2.6-pro')
     expect(visionCfg.thinking).toBe(false)
+    expect(visionCfg.maxTokens).toBe(4096)
     expect(modelDialect(visionCfg)).toBe('mimo')
 
     let capturedHeaders: Record<string, string> = {}
@@ -84,12 +85,14 @@ describe('agent llm multimodal image_url support', () => {
       { ...visionCfg, apiKey: 'sk-mock-mimo-key' },
       {
         messages: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }],
+        responseFormat: { type: 'json_object' },
         fetcher,
       }
     )
 
     expect(capturedHeaders['api-key']).toBe('sk-mock-mimo-key')
     expect(capturedBody.thinking).toEqual({ type: 'disabled' })
-    expect(capturedBody.max_completion_tokens).toBe(visionCfg.maxTokens)
+    expect(capturedBody.max_completion_tokens).toBe(4096)
+    expect(capturedBody.response_format).toEqual({ type: 'json_object' })
   })
 })

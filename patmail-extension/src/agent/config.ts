@@ -42,7 +42,7 @@ export const VISION_AGENT_CONFIG_DEFAULT: AgentConfig = {
   approvedEndpoint: BUILT_IN_VISION_ENDPOINT,
   apiKey: '',
   model: BUILT_IN_VISION_MODEL,
-  maxTokens: 2048,
+  maxTokens: 4096,
   thinking: false
 }
 

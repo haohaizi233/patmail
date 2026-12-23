@@ -17,10 +17,12 @@ vi.mock('node:fs', async importOriginal => {
 
 const root = resolve(import.meta.dirname, '../../..')
 const manifest = resolve(root, 'dist/manifest.json')
+const pdfWasmFiles = ['jbig2.wasm', 'jbig2_nowasm_fallback.js', 'openjpeg.wasm', 'openjpeg_nowasm_fallback.js', 'qcms_bg.wasm']
 const sources = [
   ['manifest.json', 'dist/manifest.json'],
   ['delivery/使用说明.txt', 'dist/使用说明.txt'],
-  ['node_modules/@zip.js/zip.js/LICENSE', 'dist/licenses/zip.js.txt']
+  ['node_modules/@zip.js/zip.js/LICENSE', 'dist/licenses/zip.js.txt'],
+  ...pdfWasmFiles.map(file => [`node_modules/pdfjs-dist/wasm/${file}`, `dist/pdfjs-wasm/${file}`])
 ]
 
 function fsError(code: string): NodeJS.ErrnoException {

@@ -103,6 +103,7 @@ export interface ChatOptions {
   messages: ChatMessage[]
   tools?: ToolSchema[]
   temperature?: number
+  responseFormat?: { type: 'json_object' }
   timeoutMs?: number
   fetcher?: typeof fetch
   signal?: AbortSignal
@@ -348,6 +349,7 @@ async function runChatCompletion(
         })),
         ...(options.tools === undefined || options.tools.length === 0 ? {} : { tools: options.tools }),
         ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+        ...(options.responseFormat ? { response_format: options.responseFormat } : {}),
         ...completionLimit(config),
         ...thinkingBody(config),
         ...(options.onDelta ? { stream: true } : {})

@@ -145,6 +145,11 @@ export function copyManifestPlugin(options?: { outDir?: string; minChromeVersion
       await copyBuildFile(resolve(root, 'delivery/使用说明.txt'), resolve(root, outDir, '使用说明.txt'), deadline)
       const licenseDir = resolve(root, outDir, 'licenses')
       await copyBuildFile(resolve(root, 'node_modules/@zip.js/zip.js/LICENSE'), resolve(licenseDir, 'zip.js.txt'), deadline)
+      const pdfWasmSrcDir = resolve(root, 'node_modules/pdfjs-dist/wasm')
+      const pdfWasmOutDir = resolve(root, outDir, 'pdfjs-wasm')
+      for (const file of ['jbig2.wasm', 'jbig2_nowasm_fallback.js', 'openjpeg.wasm', 'openjpeg_nowasm_fallback.js', 'qcms_bg.wasm']) {
+        await copyBuildFile(resolve(pdfWasmSrcDir, file), resolve(pdfWasmOutDir, file), deadline)
+      }
     }
   }
 }
