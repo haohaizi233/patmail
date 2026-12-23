@@ -64,6 +64,7 @@ export type PublicationIntakeRequest =
       keyword?: string
       maxPages?: number
       excludeDomains?: string[]
+      senderDomains?: string[]
     }
   | { action: 'read-exmail-detail'; tabId: number; mailid: string }
   | { action: 'fetch-exmail-attachment'; tabId: number; href: string; fileName: string }

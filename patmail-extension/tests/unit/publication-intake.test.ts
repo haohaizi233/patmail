@@ -2,17 +2,21 @@ import { describe, expect, it } from 'vitest'
 import {
   buildPublicationCsv,
   buildPublicationTsv,
+  classifyEmailBeforePdfDownload,
+  extractPubNoFromFileName,
   extractSenderDomain,
   extractTopReplyText,
   mergeAttachmentPublicationResults,
   normalizePublicationDate,
   normalizePublicationNo,
+  parsePublicationFromEmailBody,
   parsePublicationFromText,
   parsePublicationLlmJson,
   preFilterExmailListRow,
   scorePublicationEmailCandidate,
   shouldInspectPdfAttachment,
   shouldInvokeTextLlmFallback,
+  sortPublicationPdfAttachments,
   type PublicationAttachmentAnalysis,
 } from '../../src/workflow/publication-intake'
 
@@ -348,5 +352,189 @@ describe('publication-intake prefilter and normalization branches', () => {
     expect(bare.applicationNo).toBe('19/082,464')
     const none = parsePublicationFromText('UNITED STATES PATENT AND TRADEMARK OFFICE\nPUBLICATION NOTICE without numbers', 'n.pdf')
     expect(none.applicationNo).toBe('')
+  })
+
+  it('recognizes all 3 US law firm patterns (Westbridge, Fideli Law, Hauptman Ham)', () => {
+    // 1. Westbridge: generic thread subject, publication cue ONLY in top reply + Notice filename
+    const wbPub = classifyEmailBeforePdfDownload({
+      subject: 'RE: RE: U.S. Utility Application 19/082,464 | Your Ref.: P-25HC1727US | CENFO Ref: PA2510188CN-US',
+      sender: 'Docket-WB <docket@westbridgeip.com>',
+      topReplyText: 'Dear Sally, 关于题述申请，我们收到了官方的公开通知，另外我们同时从网上下载了公开文本。',
+      attachmentNames: ['P-25HC1727US-Patent Application Publication.pdf', 'P-25HC1727US-Notice of Publication.PDF'],
+    })
+    expect(wbPub.shouldInspectPdf).toBe(true)
+    expect(wbPub.hasStrongPubCue).toBe(true)
+
+    // Westbridge eGrant / Issue Notification on the EXACT same thread MUST be skipped
+    const wbEgrant = classifyEmailBeforePdfDownload({
+      subject: '回复: RE: U.S. Utility Application 19/082,464 | Your Ref.: P-25HC1727US | CENFO Ref: PA2510188CN-US',
+      sender: 'Docket-WB <docket@westbridgeip.com>',
+      topReplyText: '关于题述申请，我们收到了USPTO下发的eGrant Notification并下载了电子证书。',
+      attachmentNames: ['P-25HC1727US-Egrant Notification.PDF', 'P-25HC1727US-Patent Certificate.pdf'],
+    })
+    expect(wbEgrant.shouldInspectPdf).toBe(false)
+
+    // 2. Fideli Law: body fast-path extracts pubNo & pubDate with zero PDF download
+    const fideliParsed = parsePublicationFromEmailBody({
+      subject: '[Report of Publication] Your Ref.:PA2610533PCT-US Our Ref.:CNF075WOUS10',
+      topReplyText: [
+        '题述美国专利申请已收到美国专利商标局（USPTO）下发的公开通知书，敬请查收。',
+        'Publication No.【公开号】：US-2026-0384769-A1',
+        'Publication Date【公开日】：2026-12-03',
+      ].join('\n'),
+      attachmentNames: ['PA2610533PCT-US CNF075WOUS10-Notice of Publication US-2026-0384769-A1.PDF'],
+    })
+    expect(fideliParsed).not.toBeNull()
+    expect(fideliParsed?.publicationNo).toBe('US-2026-0384769-A1')
+    expect(fideliParsed?.publicationDate).toBe('2026-12-03')
+    expect(fideliParsed?.docketNo).toBe('PA2610533PCT-US')
+
+    // 3. Hauptman Ham, LLP: sort puts small NTC.PUB first, extracts pubNo from filename & PA ref from subject
+    const hhSorted = sortPublicationPdfAttachments([
+      { name: 'US20260390568A1.pdf' },
+      { name: '19752957 20261203 NTC.PUB67368981.pdf' },
+    ])
+    expect(hhSorted[0].name).toBe('19752957 20261203 NTC.PUB67368981.pdf')
+    expect(extractPubNoFromFileName('US20260390568A1.pdf')).toBe('US-2026-0390568-A1')
+
+    const hhMerged = mergeAttachmentPublicationResults(
+      {
+        mailid: 'hh-1',
+        subject: '(RTC) Your Ref: PA2610571PCT-US - Our Ref: C6143-280 - Notice of Publication and Published Application',
+        sender: 'tstepney@ipfirm.com',
+        senderDomain: 'ipfirm.com',
+        sentAt: Date.UTC(2026, 11, 7),
+        sentTimeText: '2026-12-07 08:39',
+        topReplyText: 'Attached are the Notice of Publication and Published Application for the referenced application.',
+      },
+      [
+        {
+          fileName: '19752957 20261203 NTC.PUB67368981.pdf',
+          href: 'https://exmail.qq.com/hh1',
+          pdfKind: 'image',
+          meaningfulChars: 0,
+          detectMethod: 'llm-vision',
+          parsed: {
+            isPublication: true,
+            country: 'US',
+            docKind: 'publication_notice',
+            publicationNo: 'US-2026-0390568-A1',
+            publicationDate: '2026-12-03',
+            applicationNo: '19/752,957',
+            docketNo: 'C6143-280',
+            title: 'Test',
+            confidence: 0.95,
+            missingFields: [],
+            reason: 'USPTO Publication Notice',
+          },
+        },
+      ]
+    )
+    expect(hhMerged.docketNo).toBe('PA2610571PCT-US')
+    expect(hhMerged.reviewStatus).toBe('confirmed')
+  })
+
+  it('eliminates 3-year historical false positives discovered via live CDP audit', () => {
+    // Fideli Law: Request for Early Publication, Trademark, Statement of Grant of Protection, PCT/RO/132
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '【美国专利请求提前公开汇报】贵方卷号：PA2511362CN-US 我方卷号：CNF056CNUS10',
+        sender: 'us-ip@fidelilaw.com',
+        topReplyText: '请求提前公开文件已递交。',
+        attachmentNames: ['CNF056CNUS10 REQUEST FOR EARLY PUBLICATION.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '【证据获准汇报】FORLIFA - TA250056CN-US - CNF231US50',
+        sender: 'us-tm@fidelilaw.com',
+        topReplyText: '题述美国证据现已获准。',
+        attachmentNames: ['FORLIFA美国商标新申请证据核准通知.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '【Statement of Grant of Protection授予保护声明报告汇报】Your Ref.:PA2530816CN-HAGUE',
+        sender: 'us-ip@fidelilaw.com',
+        topReplyText: '授予保护声明报告。',
+        attachmentNames: ['PA2530816CN-HAGUE-Statement of Grant of Protection.PDF'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '【PCT/RO/132 communication答复提交汇报】贵方卷号：PA2601252PCT',
+        sender: 'us-ip@fidelilaw.com',
+        topReplyText: 'PCT/RO/132 response filed.',
+        attachmentNames: ['Notice Response.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    // Westbridge: US Design Applications, Abandonment, Notice Regarding POA ("已经公开")
+    expect(
+      preFilterExmailListRow({
+        subject: '回复: U.S. Design Application 30/064,108 | Your Ref.: D-26HC2849US',
+        sender: 'docket@westbridgeip.com',
+        senderDomain: 'westbridgeip.com',
+        hasAttachment: true,
+      }).keep
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: 'U.S. Utility Application 19/193,562 | Your Ref.: P-26HC1877US',
+        sender: 'docket@westbridgeip.com',
+        topReplyText: '关于题述申请，我们收到了USPTO对新的POA的确认。由于这件申请已经公开，我们就不再发送之前的官方来往文件了。',
+        attachmentNames: ['P-26HC1877US-Notice Regarding POA.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: 'U.S. Utility Application 18/447,571 | Your Ref.: P-23HC1436US',
+        sender: 'docket@westbridgeip.com',
+        topReplyText: '关于题述申请，我们收到了视撤通知书。',
+        attachmentNames: ['P-23HC1436US-Notice of Abandonment.PDF'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    // Hauptman Ham: Post Allowance Review, Notice of Recordation, Expiration, Statement, Filing Receipt
+    const hhNoise = [
+      {
+        subject: '(RTC) Our Ref: C6143-180 - Your Ref: PA2410356PCT-US - Post Allowance Review - Issue Fee due February 04, 2027',
+        topReplyText: 'We have completed our post-allowance review.',
+        attachmentNames: ['C6143-180_Post Allowance Review Letter.pdf'],
+      },
+      {
+        subject: '(RTC) Our Ref: C6143-236 - Your Ref: PA2510422PCT-US - Notice of Recordation',
+        topReplyText: 'Notice of Recordation received from USPTO.',
+        attachmentNames: ['Notice.pdf'],
+      },
+      {
+        subject: '(RTC); Your Ref. PA2110637PCT-US; Our Ref. C6143-068; Filing Receipt',
+        topReplyText: 'Attached is the Official Filing Receipt. The projected publication date is January 6, 2022.',
+        attachmentNames: ['Filing Receipt.pdf'],
+      },
+      {
+        subject: 'Statement of Account - Hauptman Ham',
+        topReplyText: 'Our records indicate an outstanding balance.',
+        attachmentNames: ['Statement of Account.PDF'],
+      },
+    ]
+    for (const item of hhNoise) {
+      expect(
+        classifyEmailBeforePdfDownload({
+          ...item,
+          sender: 'tstepney@ipfirm.com',
+        }).shouldInspectPdf,
+        item.subject
+      ).toBe(false)
+    }
+
+    // Hauptman Ham 2025 bare 11-digit filename
+    expect(extractPubNoFromFileName('20250196715.pdf')).toBe('US-2025-0196715-A1')
+    expect(extractPubNoFromFileName('20250199338.pdf')).toBe('US-2025-0199338-A1')
   })
 })

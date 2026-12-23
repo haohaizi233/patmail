@@ -78,11 +78,38 @@ export interface PublicationLlmMessage {
   content: string | PublicationLlmContentPart[]
 }
 
+const KNOWN_US_FIRM_DOMAINS = new Set(['westbridgeip.com', 'fidelilaw.com', 'ipfirm.com'])
+
+const FALSE_PUBLICATION_PHRASE_RE =
+  /request\s+for\s+early\s+publication|请求提前公开|non-?publication\s+request|不公开请求|projected\s+publication\s+date|已经公开/gi
+
+const TRADEMARK_MAIL_RE =
+  /\bus-tm@|\btm@|trademark|美国商标|注册商标|商标审查|商标转让|商标续展/i
+
+const US_DESIGN_MAIL_RE =
+  /U\.?S\.?\s+Design\s+Application|\b(?:29|30)\/\d{3},\d{3}\b/i
+
 const POSITIVE_PUBLICATION_CUE_RE =
-  /\b(publication|published|pgpub|pub\.?\s*no\.?|notice\s+of\s+publication)\b|公开通知|公布通知|收文公布|公开文本/i
+  /\b(publication|published|pgpub|pub\.?\s*no\.?|notice\s+of\s+publication|report\s+of\s+publication|published\s+application|patent\s+application\s+publication)\b|NTC\.PUB|官方的?公开通知|公开通知|公布通知|收文公布|公开文本/i
+
+const STRONG_NON_PUBLICATION_BODY_RE =
+  /\b(eGrant|Issue\s+Notification|Patent\s+Certificate|Web85B|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|OA\d|EPQ_Response|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|Filing\s+Receipt|New\s+Application\s+Letter|Request\s+for\s+Early\s+Publication|INVOICE|Power\s+of\s+Attorney|Assignment|RCE|Amendment|Restriction|Reminder|IDS)\b|缴纳了授权费|授权通知|视撤通知书|授予保护声明|请求提前公开|转让获准|证据获准|账单|请款|办登/i
 
 const STRONG_NON_PUBLICATION_SUBJECT_RE =
-  /OA答复|审查意见|Office\s+Action|Restriction|SE\s+CLEAR\s+REPORT|Examination\s+Report|Response\s+filed|一撰|二撰|对比文件|复审补正|Notice\s+of\s+Grant|Intention\s+to\s+Grant|Notice\s+of\s+Allowance|eGrant|Issue\s+Notification|授权通知|办登|电子证书|Filing\s+report|Filing\s+receipt|Pre\s*filing|New\s+application|新申请|递交汇报|递交报告|\binvoice\b|OVERDUE|Debit\s+Note|账单|请款|催款|付款|Trademark|商标|转让报告|\bAssignment\b|签字文件|Power\s+of\s+Attorney|Renewal|年费|Annuity/i
+  /OA答复|审查意见|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|\bOA\d\b|EPQ_Response|Restriction|SE\s+CLEAR\s+REPORT|Examination\s+Report|Response\s+filed|一撰|二撰|对比文件|复审补正|Notice\s+of\s+Grant|Intention\s+to\s+Grant|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|视撤通知书|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|授予保护声明|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|eGrant|Issue\s+Notification|授权通知|办登|电子证书|Filing\s+report|Filing\s+receipt|Pre\s*filing|New\s+application|新申请|递交汇报|递交报告|请求提前公开|Request\s+for\s+Early\s+Publication|转让获准|证据获准|\binvoice\b|OVERDUE|Debit\s+Note|账单|请款|催款|付款|Trademark|商标|转让报告|\bAssignment\b|签字文件|Power\s+of\s+Attorney|Renewal|年费|Annuity/i
+
+function stripFalsePublicationPhrases(text: string): string {
+  return text.replace(FALSE_PUBLICATION_PHRASE_RE, ' ')
+}
+
+function isKnownUsFirmDomain(domain: string): boolean {
+  const lower = domain.trim().toLowerCase()
+  if (!lower) return false
+  for (const known of KNOWN_US_FIRM_DOMAINS) {
+    if (lower === known || lower.endsWith(`.${known}`)) return true
+  }
+  return false
+}
 
 const NON_PUBLICATION_ATTACHMENT_RE =
   /invoice|debit|bill|账单|请款|receipt|poa|power[_\s-]?of[_\s-]?attorney|assignment|draft[_\s-]?response|oa\d|对比文件|prior[_\s-]?art/i
@@ -205,7 +232,14 @@ export function preFilterExmailListRow(
     return { keep: false, skipReason: '内部域名' }
   }
   const subject = row.subject.trim()
-  if (POSITIVE_PUBLICATION_CUE_RE.test(subject)) {
+  if (TRADEMARK_MAIL_RE.test(`${row.sender} ${subject}`)) {
+    return { keep: false, skipReason: '商标业务（预筛跳过）' }
+  }
+  if (US_DESIGN_MAIL_RE.test(subject)) {
+    return { keep: false, skipReason: '美国外观无早期公开（预筛跳过）' }
+  }
+  const cleanedSubject = stripFalsePublicationPhrases(subject)
+  if (POSITIVE_PUBLICATION_CUE_RE.test(cleanedSubject)) {
     return { keep: true, skipReason: '' }
   }
   if (STRONG_NON_PUBLICATION_SUBJECT_RE.test(subject)) {
@@ -230,6 +264,125 @@ export function shouldInspectPdfAttachment(fileName: string): boolean {
  */
 export function shouldInvokeTextLlmFallback(page1Text: string, fileName = ''): boolean {
   return TEXT_LLM_PUBLICATION_CUE_RE.test(`${fileName}\n${page1Text}`)
+}
+
+/**
+ * Extract normalized US publication number from attachment filename if present
+ * (e.g. "US20260390568A1.pdf" or "PA2610533PCT-US CNF075WOUS10-Notice of Publication US-2026-0384769-A1.PDF").
+ */
+export function extractPubNoFromFileName(fileName: string): string {
+  const m = /\b(US[-\s]?(?:20\d{2}|19\d{2})[-/\s]?\d{7}[-\s]?[A-Z]\d?)\b/i.exec(fileName)
+  if (m) return normalizePublicationNo(m[1])
+  // Hauptman Ham 2025 format: bare 11-digit "20250196715.pdf"
+  const baseName = fileName.trim().split(/[/\\]/).pop() ?? fileName.trim()
+  const bare = /^(20\d{2})(\d{7})\.pdf$/i.exec(baseName)
+  return bare ? `US-${bare[1]}-${bare[2]}-A1` : ''
+}
+
+/**
+ * Sort PDF attachments so small 1-page Publication Notices ("Notice of Publication" / "NTC.PUB")
+ * are inspected first before large multi-page Published Application PDFs.
+ */
+export function sortPublicationPdfAttachments<T extends { name: string }>(atts: readonly T[]): T[] {
+  const priority = (name: string): number => {
+    if (/notice\s*of\s*publication|publication\s*notice|ntc\.pub/i.test(name)) return 0
+    if (/patent\s*application\s*publication|\bUS[-\s]?20\d{2}[-/\s]?\d{7}[-\s]?[A-Z]\d?\b/i.test(name)) return 1
+    return 2
+  }
+  return [...atts].sort((a, b) => priority(a.name) - priority(b.name))
+}
+
+/**
+ * Decide whether an email needs PDF download after readmail returns its top reply & attachment names.
+ * Handles Westbridge's generic thread subjects (where only the top reply / filename reveals publication)
+ * while skipping eGrant / Issue Notification / Web85B / OA / Invoice / Filing / IDS mails with 0 PDF downloads.
+ */
+export function classifyEmailBeforePdfDownload(input: {
+  subject: string
+  sender: string
+  topReplyText: string
+  attachmentNames: string[]
+  excludeDomains?: string[]
+  knownUsFirm?: boolean
+}): { shouldInspectPdf: boolean; hasStrongPubCue: boolean; reason: string } {
+  const pdfNames = input.attachmentNames.filter(name => /\.pdf\b/i.test(name))
+  if (pdfNames.length === 0) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '无 PDF 附件' }
+  }
+  const domain = extractSenderDomain(input.sender)
+  if (isInternalDomain(domain, input.excludeDomains)) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '内部域名' }
+  }
+  if (TRADEMARK_MAIL_RE.test(`${input.sender} ${input.subject} ${pdfNames.join(' ')}`)) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '商标业务（跳过）' }
+  }
+  if (US_DESIGN_MAIL_RE.test(input.subject)) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '美国外观无早期公开（跳过）' }
+  }
+  const combined = `${input.subject}\n${input.topReplyText}\n${pdfNames.join('\n')}`
+  const cleanedCombined = stripFalsePublicationPhrases(combined)
+  if (POSITIVE_PUBLICATION_CUE_RE.test(cleanedCombined)) {
+    return { shouldInspectPdf: true, hasStrongPubCue: true, reason: '命中公布业务特征' }
+  }
+  const knownFirm = input.knownUsFirm ?? isKnownUsFirmDomain(domain)
+  if (knownFirm) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '常用所来信未含公布特征（跳过）' }
+  }
+  const replyAndFiles = `${input.topReplyText}\n${pdfNames.join('\n')}`
+  if (STRONG_NON_PUBLICATION_BODY_RE.test(replyAndFiles) || STRONG_NON_PUBLICATION_SUBJECT_RE.test(input.subject)) {
+    return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '非公布阶段来信（跳过 PDF 下载）' }
+  }
+  const scored = scorePublicationEmailCandidate(input)
+  return {
+    shouldInspectPdf: scored.shouldInspectPdf,
+    hasStrongPubCue: scored.priority === 'high',
+    reason: scored.signals.join('、') || '常规筛选',
+  }
+}
+
+/**
+ * Fast-path extractor for firms (like Fideli Law) that put Publication No. and Publication Date
+ * directly in the email body. Returns null when either field is missing so PDF Vision runs as fallback.
+ */
+export function parsePublicationFromEmailBody(input: {
+  subject: string
+  topReplyText: string
+  attachmentNames: string[]
+}): PublicationParseResult | null {
+  const combined = `${input.subject}\n${input.topReplyText}\n${input.attachmentNames.join('\n')}`
+  if (!POSITIVE_PUBLICATION_CUE_RE.test(combined)) return null
+
+  const body = input.topReplyText.replace(/\u00a0/g, ' ')
+  const pubNoMatch =
+    /Publication\s*No\.?(?:\s*【[^】]*】)?\s*[:：]\s*(US[-\s]?\d{4}[-/\s]?\d{7}[-\s]?[A-Z]\d?)/i.exec(body)
+  const pubDateMatch =
+    /Publication\s*Date(?:\s*【[^】]*】)?\s*[:：]\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}\/\d{1,2}\/\d{4}|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4})/i.exec(body)
+
+  if (!pubNoMatch || !pubDateMatch) return null
+  const publicationNo = normalizePublicationNo(pubNoMatch[1])
+  const publicationDate = normalizePublicationDate(pubDateMatch[1])
+  if (!publicationNo || !publicationDate) return null
+
+  const refSource = `${input.subject}\n${input.topReplyText}`
+  const paMatch = /\b(PA\d{6,}[A-Z0-9-]*)\b/i.exec(refSource)
+  const pMatch = /\b(P-\d{2}[A-Z0-9-]{4,})\b/i.exec(refSource)
+  const ourRefMatch = /Our\s*Ref\.?\s*[:：]\s*([A-Z0-9._-]{4,32})/i.exec(refSource)
+  const docketNo = (paMatch?.[1] || pMatch?.[1] || ourRefMatch?.[1] || '').toUpperCase()
+  const appNo = extractUsAppNos(refSource)[0] || ''
+
+  return {
+    isPublication: true,
+    country: 'US',
+    docKind: 'publication_notice',
+    publicationNo,
+    publicationDate,
+    applicationNo: appNo,
+    docketNo,
+    title: '',
+    confidence: 0.96,
+    missingFields: [],
+    reason: '邮件正文已直接包含公开号与公开日（免下载 PDF）',
+  }
 }
 
 export function scorePublicationEmailCandidate(input: {
@@ -686,10 +839,22 @@ export function mergeAttachmentPublicationResults(
   const distinctPubNos = Array.from(new Set(pubHits.map(a => a.parsed.publicationNo).filter(Boolean)))
   const distinctPubDates = Array.from(new Set(pubHits.map(a => a.parsed.publicationDate).filter(Boolean)))
 
+  const refSource = `${mail.subject}\n${mail.topReplyText}`
+  const mailPaMatch = /\b(PA\d{6,}[A-Z0-9-]*)\b/i.exec(refSource)
+  const mailPMatch = /\b(P-\d{2}[A-Z0-9-]{4,})\b/i.exec(refSource)
   const mergedNo = primary.parsed.publicationNo || distinctPubNos[0] || ''
   const mergedDate = primary.parsed.publicationDate || distinctPubDates[0] || ''
-  const mergedAppNo = primary.parsed.applicationNo || pubHits.find(a => a.parsed.applicationNo)?.parsed.applicationNo || ''
-  const mergedDocketNo = primary.parsed.docketNo || pubHits.find(a => a.parsed.docketNo)?.parsed.docketNo || ''
+  const mergedAppNo =
+    primary.parsed.applicationNo ||
+    pubHits.find(a => a.parsed.applicationNo)?.parsed.applicationNo ||
+    mailAppNos[0] ||
+    ''
+  const mergedDocketNo =
+    mailPaMatch?.[1]?.toUpperCase() ||
+    primary.parsed.docketNo ||
+    pubHits.find(a => a.parsed.docketNo)?.parsed.docketNo ||
+    mailPMatch?.[1]?.toUpperCase() ||
+    ''
   const mergedTitle = primary.parsed.title || pubHits.find(a => a.parsed.title)?.parsed.title || ''
   const mergedCountry = primary.parsed.country || (mergedNo.startsWith('US-') ? 'US' : '')
 

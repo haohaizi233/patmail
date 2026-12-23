@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import {
   sendPublicationIntakeMessage,
   type PublicationAnalyzeLlmReply,
@@ -10,24 +11,36 @@ import {
   type PublicationReadMailReply,
   type PublicationScanListReply,
 } from '../../shared/publication-intake-channel'
+import { downloadNamedBlob } from '../../utils/download-blob'
+import { PermitPool } from '../../utils/permit-pool'
 import {
   buildPublicationCsv,
   buildPublicationTsv,
+  classifyEmailBeforePdfDownload,
   docKindLabel,
+  extractPubNoFromFileName,
   extractTopReplyText,
   mergeAttachmentPublicationResults,
+  parsePublicationFromEmailBody,
   parsePublicationFromText,
+  preFilterExmailListRow,
   reviewStatusLabel,
-  scorePublicationEmailCandidate,
+  shouldInspectPdfAttachment,
+  shouldInvokeTextLlmFallback,
+  sortPublicationPdfAttachments,
   type PublicationAttachmentAnalysis,
   type PublicationIntakeRow,
   type PublicationParseResult,
   type PublicationReviewStatus,
 } from '../../workflow/publication-intake'
 import { base64ToUint8Array, inspectPublicationPdfFirstPage } from '../../workflow/publication-intake-pdf'
+import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { createWorkflowBridge } from '../services/full-page-bridge'
 
-const props = defineProps<{ embedded?: boolean; isActive?: boolean }>()
+const props = withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean }>(), {
+  embedded: false,
+  isActive: true,
+})
 const emit = defineEmits<{ (e: 'back'): void }>()
 
 // Keep bridge registration aligned with workflow WAL architecture policy.
@@ -35,27 +48,62 @@ const _bridge = createWorkflowBridge('publication-intake')
 void _bridge
 
 const tabs = ref<PublicationExmailTab[]>([])
-const selectedTabId = ref<number | null>(null)
+const selectedTabId = ref<number>(-1)
 const loadingTabs = ref(false)
 
+const scanMode = ref<'firms' | 'all'>('firms')
+const targetDomainsText = ref('westbridgeip.com, fidelilaw.com, ipfirm.com')
 const folderId = ref('1')
-const daysBack = ref(14)
+const daysBack = ref(30)
 const keyword = ref('')
-const maxInspectCount = ref(30)
+const maxInspectCount = ref(450)
 const excludeDomainsText = ref('centips.com')
 
 const isRunning = ref(false)
-const stopRequested = ref(false)
+const scanPhase = ref<'idle' | 'list' | 'running' | 'done' | 'stopped' | 'error'>('idle')
+const stageLabel = ref('')
 const statusMessage = ref('')
 const errorMessage = ref('')
-const progressText = ref('')
 const progressCurrent = ref(0)
 const progressTotal = ref(0)
+const elapsedSeconds = ref(0)
+const skippedByPreFilter = ref(0)
+const llmCallCount = ref(0)
+const visionUnsupportedCount = ref(0)
 
 const rows = ref<PublicationIntakeRow[]>([])
 const activeFilter = ref<'all' | 'publication' | 'needs-review' | 'not-publication'>('all')
 const expandedId = ref<string | null>(null)
 const copySuccess = ref(false)
+
+let activeAbort: AbortController | null = null
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
+let settledTimer: ReturnType<typeof setTimeout> | null = null
+
+const tabOptions = computed(() =>
+  tabs.value.length > 0
+    ? tabs.value.map(t => ({ value: t.tabId, label: `${t.title} (#${t.tabId})` }))
+    : [{ value: -1, label: '未检测到已打开的腾讯企业邮标签页' }]
+)
+
+const scanModeOptions = [
+  { value: 'firms', label: '美国常用所（Westbridge / Fideli / Hauptman）' },
+  { value: 'all', label: '全部外部邮件（按文件夹）' },
+]
+
+const folderOptions = [
+  { value: '1', label: '收件箱' },
+  { value: 'all', label: '全部邮件' },
+]
+
+const daysBackOptions = [
+  { value: 7, label: '近 7 天' },
+  { value: 14, label: '近 14 天' },
+  { value: 30, label: '近 30 天' },
+  { value: 90, label: '近 90 天' },
+]
+
+const hasValidTab = computed(() => selectedTabId.value >= 0 && tabs.value.some(t => t.tabId === selectedTabId.value))
 
 const filteredRows = computed(() => {
   if (activeFilter.value === 'all') return rows.value
@@ -73,13 +121,106 @@ const stats = computed(() => {
   const confirmed = rows.value.filter(r => r.reviewStatus === 'confirmed').length
   const review = rows.value.filter(r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict').length
   const nonPub = rows.value.filter(r => r.reviewStatus === 'not-publication').length
-  return { total, confirmed, review, nonPub }
+  return { total, confirmed, review, nonPub, pubTotal: total - nonPub }
 })
 
-const progressPercent = computed(() => {
-  if (progressTotal.value <= 0) return 0
-  return Math.min(100, Math.round((progressCurrent.value / progressTotal.value) * 100))
+const formattedElapsed = computed(() => {
+  const sec = elapsedSeconds.value
+  const mm = String(Math.floor(sec / 60)).padStart(2, '0')
+  const ss = String(sec % 60).padStart(2, '0')
+  return `${mm}:${ss}`
 })
+
+function dismissTopProgress(): void {
+  if (settledTimer) {
+    clearTimeout(settledTimer)
+    settledTimer = null
+  }
+  if (!isRunning.value) {
+    scanPhase.value = 'idle'
+  }
+}
+
+const topProgress = computed<TopProgress>(() => {
+  if (scanPhase.value === 'idle') {
+    return {
+      visible: false,
+      done: 0,
+      total: 0,
+      percent: 0,
+      eta: '',
+      status: 'idle',
+      label: '',
+      summary: '',
+      detail: '',
+    }
+  }
+  const total = Math.max(1, progressTotal.value)
+  const pct =
+    scanPhase.value === 'done'
+      ? 100
+      : scanPhase.value === 'list'
+        ? 8
+        : Math.max(5, Math.min(99, Math.round((progressCurrent.value / total) * 100)))
+
+  const status =
+    scanPhase.value === 'done'
+      ? 'done'
+      : scanPhase.value === 'stopped'
+        ? 'hold'
+        : scanPhase.value === 'error'
+          ? 'fail'
+          : 'running'
+
+  const stageMap: Record<typeof scanPhase.value, string> = {
+    list: '扫描列表',
+    running: stageLabel.value || '并发解析中',
+    done: '已完成',
+    stopped: '已停止',
+    error: '失败',
+  }
+
+  return {
+    visible: true,
+    mode: 'state',
+    done: progressCurrent.value,
+    total: progressTotal.value,
+    percent: pct,
+    eta: '',
+    status,
+    label: '收文公布',
+    stage: stageMap[scanPhase.value],
+    elapsed: formattedElapsed.value,
+    summary: errorMessage.value || statusMessage.value || '正在处理企微邮件…',
+    detail: `命中 ${stats.value.pubTotal} 条 · 预筛跳过 ${skippedByPreFilter.value} 封 · AI 调用 ${llmCallCount.value} 次`,
+    onDismiss: dismissTopProgress,
+  }
+})
+
+useTopProgress(topProgress, computed(() => props.isActive))
+
+function startClock(): void {
+  stopClock()
+  elapsedSeconds.value = 0
+  elapsedTimer = setInterval(() => {
+    elapsedSeconds.value += 1
+  }, 1000)
+}
+
+function stopClock(): void {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+function scheduleSettledHide(): void {
+  if (settledTimer) clearTimeout(settledTimer)
+  settledTimer = setTimeout(() => {
+    settledTimer = null
+    if (!isRunning.value) scanPhase.value = 'idle'
+  }, 8000)
+}
 
 function upsertRow(next: PublicationIntakeRow): void {
   const idx = rows.value.findIndex(r => r.mailid === next.mailid)
@@ -91,12 +232,12 @@ function upsertRow(next: PublicationIntakeRow): void {
 }
 
 function formatSentTime(sentAt: number, fallbackText: string): string {
-  if (fallbackText && fallbackText.length <= 40) return fallbackText
   if (sentAt > 0) {
     const d = new Date(sentAt)
     const pad = (n: number) => String(n).padStart(2, '0')
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
   }
+  if (fallbackText && !fallbackText.includes('@') && fallbackText.length <= 40) return fallbackText
   return ''
 }
 
@@ -111,6 +252,10 @@ function statusBadgeClass(status: PublicationReviewStatus): string {
     default:
       return 'badge-muted'
   }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.message === '已停止' || err.name === 'AbortError')
 }
 
 async function refreshTabs(): Promise<void> {
@@ -128,7 +273,7 @@ async function refreshTabs(): Promise<void> {
     if (res.tabs.length > 0 && !res.tabs.some(t => t.tabId === selectedTabId.value)) {
       selectedTabId.value = res.tabs[0].tabId
     } else if (res.tabs.length === 0) {
-      selectedTabId.value = null
+      selectedTabId.value = -1
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '读取企业邮标签页失败。'
@@ -140,10 +285,61 @@ async function refreshTabs(): Promise<void> {
 async function analyzeOneMail(
   tabId: number,
   mail: PublicationExmailDetail,
+  pools: { pdfPool: PermitPool; llmPool: PermitPool },
+  signal: AbortSignal,
   forceVision = false
 ): Promise<PublicationIntakeRow> {
   const topReplyText = extractTopReplyText(mail.bodyText)
-  const pdfAtts = mail.attachments.filter(a => a.isPdf)
+  const rawPdfAtts = mail.attachments.filter(a => a.isPdf && (forceVision || shouldInspectPdfAttachment(a.name)))
+  const pdfAtts = sortPublicationPdfAttachments(rawPdfAtts)
+
+  // Fast-path 1: Email body already carries both Publication No. & Publication Date (e.g., Fideli Law).
+  if (!forceVision) {
+    const bodyParsed = parsePublicationFromEmailBody({
+      subject: mail.subject,
+      topReplyText,
+      attachmentNames: mail.attachments.map(a => a.name),
+    })
+    if (bodyParsed) {
+      const fnPubNo = pdfAtts.map(a => extractPubNoFromFileName(a.name)).find(Boolean) || ''
+      const results: PublicationAttachmentAnalysis[] = [
+        {
+          fileName: pdfAtts[0]?.name || '邮件正文',
+          href: pdfAtts[0]?.href || '',
+          pdfKind: 'unknown',
+          meaningfulChars: topReplyText.length,
+          detectMethod: 'rule',
+          parsed: bodyParsed,
+        },
+      ]
+      if (fnPubNo && fnPubNo !== bodyParsed.publicationNo) {
+        results.push({
+          fileName: pdfAtts.find(a => extractPubNoFromFileName(a.name) === fnPubNo)?.name || '附件文件名',
+          href: '',
+          pdfKind: 'unknown',
+          meaningfulChars: 0,
+          detectMethod: 'rule',
+          parsed: {
+            ...bodyParsed,
+            publicationNo: fnPubNo,
+            reason: `附件文件名含公开号 ${fnPubNo}`,
+          },
+        })
+      }
+      return mergeAttachmentPublicationResults(
+        {
+          mailid: mail.mailid,
+          subject: mail.subject,
+          sender: mail.sender,
+          senderDomain: mail.senderDomain,
+          sentAt: mail.sentAt,
+          sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
+          topReplyText,
+        },
+        results
+      )
+    }
+  }
 
   if (pdfAtts.length === 0) {
     return mergeAttachmentPublicationResults(
@@ -160,21 +356,22 @@ async function analyzeOneMail(
     )
   }
 
-  const results: PublicationAttachmentAnalysis[] = []
-
-  for (const att of pdfAtts) {
-    if (stopRequested.value) break
-
-    progressText.value = `读取附件：${att.name}`
-    const fetched = await sendPublicationIntakeMessage<PublicationFetchAttachmentReply>({
-      action: 'fetch-exmail-attachment',
-      tabId,
-      href: att.href,
-      fileName: att.name,
-    })
+  // Fast-path 2: Inspect Priority-0 (Notice of Publication / NTC.PUB) PDF first.
+  // If it returns complete high-confidence fields, skip downloading the large multi-page second PDF.
+  const inspectOneAttachment = async (att: (typeof pdfAtts)[number]): Promise<PublicationAttachmentAnalysis> => {
+    const fetched = await pools.pdfPool.run(
+      () =>
+        sendPublicationIntakeMessage<PublicationFetchAttachmentReply>({
+          action: 'fetch-exmail-attachment',
+          tabId,
+          href: att.href,
+          fileName: att.name,
+        }),
+      signal
+    )
 
     if (!fetched.ok) {
-      results.push({
+      return {
         fileName: att.name,
         href: att.href,
         pdfKind: 'unknown',
@@ -194,157 +391,223 @@ async function analyzeOneMail(
           reason: fetched.error,
         },
         error: fetched.error,
-      })
-      continue
+      }
     }
 
-    try {
-      const bytes = base64ToUint8Array(fetched.base64)
-      const inspect = await inspectPublicationPdfFirstPage(bytes, { forceRenderImage: forceVision })
+    const bytes = base64ToUint8Array(fetched.base64)
+    const inspect = await inspectPublicationPdfFirstPage(bytes, { forceRenderImage: forceVision })
 
-      if (!forceVision && inspect.pdfKind === 'text') {
-        const ruleParsed = parsePublicationFromText(inspect.page1Text, att.name)
-        if (ruleParsed.isPublication && ruleParsed.missingFields.length === 0) {
-          results.push({
-            fileName: att.name,
-            href: att.href,
-            pdfKind: 'text',
-            meaningfulChars: inspect.meaningfulChars,
-            detectMethod: 'rule',
-            parsed: ruleParsed,
-            rawTextPreview: inspect.page1Text.slice(0, 600),
-          })
-          continue
+    if (!forceVision && inspect.pdfKind === 'text') {
+      const ruleParsed = parsePublicationFromText(inspect.page1Text, att.name)
+      if (ruleParsed.isPublication && ruleParsed.missingFields.length === 0) {
+        return {
+          fileName: att.name,
+          href: att.href,
+          pdfKind: 'text',
+          meaningfulChars: inspect.meaningfulChars,
+          detectMethod: 'rule',
+          parsed: ruleParsed,
+          rawTextPreview: inspect.page1Text.slice(0, 600),
         }
+      }
 
-        // Fall back to AI text extraction when rule didn't fully match
-        progressText.value = `AI 文本分析：${att.name}`
-        const llmRes = await sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
+      if (!shouldInvokeTextLlmFallback(inspect.page1Text, att.name)) {
+        return {
+          fileName: att.name,
+          href: att.href,
+          pdfKind: 'text',
+          meaningfulChars: inspect.meaningfulChars,
+          detectMethod: 'rule',
+          parsed: {
+            ...ruleParsed,
+            isPublication: false,
+            docKind: 'not_publication',
+            reason: '文字型 PDF 未含公布关键词，已跳过 AI 调用',
+          },
+          rawTextPreview: inspect.page1Text.slice(0, 400),
+        }
+      }
+
+      llmCallCount.value += 1
+      const llmRes = await pools.llmPool.run(
+        () =>
+          sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
+            action: 'analyze-publication-with-llm',
+            mode: 'text',
+            fileName: att.name,
+            emailSubject: mail.subject,
+            emailSender: mail.sender,
+            topReplyText,
+            pdfPageText: inspect.page1Text,
+          }),
+        signal
+      )
+
+      if (llmRes.ok) {
+        const parsed: PublicationParseResult = {
+          ...llmRes.result,
+          missingFields: [
+            ...(llmRes.result.publicationNo ? [] : ['publicationNo']),
+            ...(llmRes.result.publicationDate ? [] : ['publicationDate']),
+          ],
+        }
+        return {
+          fileName: att.name,
+          href: att.href,
+          pdfKind: 'text',
+          meaningfulChars: inspect.meaningfulChars,
+          detectMethod: 'llm-text',
+          parsed,
+          model: llmRes.model,
+          rawTextPreview: inspect.page1Text.slice(0, 600),
+        }
+      }
+
+      return {
+        fileName: att.name,
+        href: att.href,
+        pdfKind: 'text',
+        meaningfulChars: inspect.meaningfulChars,
+        detectMethod: 'rule',
+        parsed: ruleParsed,
+        error: llmRes.error,
+        rawTextPreview: inspect.page1Text.slice(0, 600),
+      }
+    }
+
+    if (!inspect.imageDataUrl) {
+      return {
+        fileName: att.name,
+        href: att.href,
+        pdfKind: inspect.pdfKind,
+        meaningfulChars: inspect.meaningfulChars,
+        detectMethod: 'llm-vision',
+        parsed: {
+          isPublication: false,
+          country: '',
+          docKind: 'unknown',
+          publicationNo: '',
+          publicationDate: '',
+          applicationNo: '',
+          docketNo: '',
+          title: '',
+          confidence: 0,
+          missingFields: ['publicationNo', 'publicationDate'],
+          reason: '未能渲染 PDF 第 1 页图片',
+        },
+        error: '未能渲染 PDF 第 1 页图片',
+      }
+    }
+
+    llmCallCount.value += 1
+    const visionRes = await pools.llmPool.run(
+      () =>
+        sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
           action: 'analyze-publication-with-llm',
-          mode: 'text',
+          mode: 'vision',
           fileName: att.name,
           emailSubject: mail.subject,
           emailSender: mail.sender,
           topReplyText,
-          pdfPageText: inspect.page1Text,
-        })
+          imageDataUrl: inspect.imageDataUrl,
+        }),
+      signal
+    )
 
-        if (llmRes.ok) {
-          const parsed: PublicationParseResult = {
-            ...llmRes.result,
-            missingFields: [
-              ...(llmRes.result.publicationNo ? [] : ['publicationNo']),
-              ...(llmRes.result.publicationDate ? [] : ['publicationDate']),
-            ],
-          }
-          results.push({
-            fileName: att.name,
-            href: att.href,
-            pdfKind: 'text',
-            meaningfulChars: inspect.meaningfulChars,
-            detectMethod: 'llm-text',
-            parsed,
-            model: llmRes.model,
-            rawTextPreview: inspect.page1Text.slice(0, 600),
-          })
-        } else {
-          results.push({
-            fileName: att.name,
-            href: att.href,
-            pdfKind: 'text',
-            meaningfulChars: inspect.meaningfulChars,
-            detectMethod: 'rule',
-            parsed: ruleParsed,
-            error: llmRes.error,
-            rawTextPreview: inspect.page1Text.slice(0, 600),
-          })
-        }
-        continue
+    if (visionRes.ok) {
+      const parsed: PublicationParseResult = {
+        ...visionRes.result,
+        missingFields: [
+          ...(visionRes.result.publicationNo ? [] : ['publicationNo']),
+          ...(visionRes.result.publicationDate ? [] : ['publicationDate']),
+        ],
       }
-
-      // Image-based PDF or forced Vision re-analysis
-      if (!inspect.imageDataUrl) {
-        results.push({
-          fileName: att.name,
-          href: att.href,
-          pdfKind: inspect.pdfKind,
-          meaningfulChars: inspect.meaningfulChars,
-          detectMethod: 'llm-vision',
-          parsed: {
-            isPublication: false,
-            country: '',
-            docKind: 'unknown',
-            publicationNo: '',
-            publicationDate: '',
-            applicationNo: '',
-            docketNo: '',
-            title: '',
-            confidence: 0,
-            missingFields: ['publicationNo', 'publicationDate'],
-            reason: '未能渲染 PDF 第 1 页图片',
-          },
-          error: '未能渲染 PDF 第 1 页图片',
-        })
-        continue
-      }
-
-      progressText.value = `视觉 AI 识别：${att.name}`
-      const visionRes = await sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
-        action: 'analyze-publication-with-llm',
-        mode: 'vision',
-        fileName: att.name,
-        emailSubject: mail.subject,
-        emailSender: mail.sender,
-        topReplyText,
-        imageDataUrl: inspect.imageDataUrl,
-      })
-
-      if (visionRes.ok) {
-        const parsed: PublicationParseResult = {
-          ...visionRes.result,
-          missingFields: [
-            ...(visionRes.result.publicationNo ? [] : ['publicationNo']),
-            ...(visionRes.result.publicationDate ? [] : ['publicationDate']),
-          ],
-        }
-        results.push({
-          fileName: att.name,
-          href: att.href,
-          pdfKind: inspect.pdfKind,
-          meaningfulChars: inspect.meaningfulChars,
-          detectMethod: 'llm-vision',
-          parsed,
-          model: visionRes.model,
-        })
-      } else {
-        results.push({
-          fileName: att.name,
-          href: att.href,
-          pdfKind: inspect.pdfKind,
-          meaningfulChars: inspect.meaningfulChars,
-          detectMethod: 'llm-vision',
-          parsed: {
-            isPublication: false,
-            country: '',
-            docKind: 'unknown',
-            publicationNo: '',
-            publicationDate: '',
-            applicationNo: '',
-            docketNo: '',
-            title: '',
-            confidence: 0,
-            missingFields: ['publicationNo', 'publicationDate'],
-            reason: visionRes.error,
-          },
-          error: visionRes.error,
-          visionUnsupported: visionRes.visionUnsupported,
-        })
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'PDF 解析失败'
-      results.push({
+      return {
         fileName: att.name,
         href: att.href,
+        pdfKind: inspect.pdfKind,
+        meaningfulChars: inspect.meaningfulChars,
+        detectMethod: 'llm-vision',
+        parsed,
+        model: visionRes.model,
+      }
+    }
+
+    if (visionRes.visionUnsupported) visionUnsupportedCount.value += 1
+    return {
+      fileName: att.name,
+      href: att.href,
+      pdfKind: inspect.pdfKind,
+      meaningfulChars: inspect.meaningfulChars,
+      detectMethod: 'llm-vision',
+      parsed: {
+        isPublication: false,
+        country: '',
+        docKind: 'unknown',
+        publicationNo: '',
+        publicationDate: '',
+        applicationNo: '',
+        docketNo: '',
+        title: '',
+        confidence: 0,
+        missingFields: ['publicationNo', 'publicationDate'],
+        reason: visionRes.error,
+      },
+      error: visionRes.error,
+      visionUnsupported: visionRes.visionUnsupported,
+    }
+  }
+
+  const results: PublicationAttachmentAnalysis[] = []
+  const firstAtt = pdfAtts[0]
+  try {
+    const firstResult = await inspectOneAttachment(firstAtt)
+    results.push(firstResult)
+
+    const firstComplete =
+      !forceVision &&
+      firstResult.parsed.isPublication &&
+      firstResult.parsed.missingFields.length === 0 &&
+      firstResult.parsed.confidence >= 0.85
+
+    if (firstComplete && pdfAtts.length > 1) {
+      // Cross-check remaining PDFs via filename pubNo without downloading multi-MB files.
+      for (const restAtt of pdfAtts.slice(1)) {
+        const fnPubNo = extractPubNoFromFileName(restAtt.name)
+        if (fnPubNo && fnPubNo !== firstResult.parsed.publicationNo) {
+          results.push({
+            fileName: restAtt.name,
+            href: restAtt.href,
+            pdfKind: 'unknown',
+            meaningfulChars: 0,
+            detectMethod: 'rule',
+            parsed: {
+              ...firstResult.parsed,
+              publicationNo: fnPubNo,
+              reason: `附件文件名含公开号 ${fnPubNo}`,
+            },
+          })
+        }
+      }
+      return mergeAttachmentPublicationResults(
+        {
+          mailid: mail.mailid,
+          subject: mail.subject,
+          sender: mail.sender,
+          senderDomain: mail.senderDomain,
+          sentAt: mail.sentAt,
+          sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
+          topReplyText,
+        },
+        results
+      )
+    }
+  } catch (err) {
+    if (!isAbortError(err)) {
+      const msg = err instanceof Error ? err.message : 'PDF 解析失败'
+      results.push({
+        fileName: firstAtt.name,
+        href: firstAtt.href,
         pdfKind: 'unknown',
         meaningfulChars: 0,
         detectMethod: 'rule',
@@ -366,6 +629,40 @@ async function analyzeOneMail(
     }
   }
 
+  const remaining = pdfAtts.slice(1)
+  if (remaining.length > 0 && !signal.aborted) {
+    const settled = await Promise.allSettled(remaining.map(att => inspectOneAttachment(att)))
+    for (let i = 0; i < settled.length; i += 1) {
+      const item = settled[i]
+      if (item.status === 'fulfilled') {
+        results.push(item.value)
+      } else if (!isAbortError(item.reason)) {
+        const msg = item.reason instanceof Error ? item.reason.message : 'PDF 解析失败'
+        results.push({
+          fileName: remaining[i].name,
+          href: remaining[i].href,
+          pdfKind: 'unknown',
+          meaningfulChars: 0,
+          detectMethod: 'rule',
+          parsed: {
+            isPublication: false,
+            country: '',
+            docKind: 'unknown',
+            publicationNo: '',
+            publicationDate: '',
+            applicationNo: '',
+            docketNo: '',
+            title: '',
+            confidence: 0,
+            missingFields: ['publicationNo', 'publicationDate'],
+            reason: msg,
+          },
+          error: msg,
+        })
+      }
+    }
+  }
+
   return mergeAttachmentPublicationResults(
     {
       mailid: mail.mailid,
@@ -381,16 +678,20 @@ async function analyzeOneMail(
 }
 
 async function parseCurrentMail(): Promise<void> {
-  if (!selectedTabId.value) {
+  if (!hasValidTab.value) {
     errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
     return
   }
+  const abort = new AbortController()
+  activeAbort = abort
   isRunning.value = true
-  stopRequested.value = false
+  scanPhase.value = 'running'
+  stageLabel.value = '单封解析'
   errorMessage.value = ''
   statusMessage.value = '正在读取当前打开的邮件…'
   progressCurrent.value = 0
   progressTotal.value = 1
+  startClock()
 
   try {
     const res = await sendPublicationIntakeMessage<PublicationReadMailReply>({
@@ -399,39 +700,62 @@ async function parseCurrentMail(): Promise<void> {
     })
     if (!res.ok) {
       errorMessage.value = res.error
-      statusMessage.value = ''
+      scanPhase.value = 'error'
       return
     }
-    const row = await analyzeOneMail(selectedTabId.value, res.mail, false)
+    const pools = { pdfPool: new PermitPool(4), llmPool: new PermitPool(3) }
+    const row = await analyzeOneMail(selectedTabId.value, res.mail, pools, abort.signal, false)
     upsertRow(row)
     expandedId.value = row.id
     progressCurrent.value = 1
     statusMessage.value = `解析完成：${row.primaryFileName || row.subject}（${reviewStatusLabel(row.reviewStatus)}）`
+    scanPhase.value = 'done'
+    scheduleSettledHide()
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '解析当前邮件失败。'
-    statusMessage.value = ''
+    if (isAbortError(err)) {
+      scanPhase.value = 'stopped'
+      statusMessage.value = '已停止当前解析。'
+    } else {
+      errorMessage.value = err instanceof Error ? err.message : '解析当前邮件失败。'
+      scanPhase.value = 'error'
+    }
   } finally {
     isRunning.value = false
-    progressText.value = ''
+    activeAbort = null
+    stopClock()
   }
 }
 
 async function runBatchScan(): Promise<void> {
-  if (!selectedTabId.value) {
+  if (!hasValidTab.value) {
     errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
     return
   }
+  const abort = new AbortController()
+  activeAbort = abort
   isRunning.value = true
-  stopRequested.value = false
+  scanPhase.value = 'list'
+  stageLabel.value = '扫描列表'
   errorMessage.value = ''
   statusMessage.value = '正在扫描企业邮列表…'
   progressCurrent.value = 0
   progressTotal.value = 0
+  skippedByPreFilter.value = 0
+  llmCallCount.value = 0
+  visionUnsupportedCount.value = 0
+  startClock()
 
   const excludeDomains = excludeDomainsText.value
     .split(/[,，\s]+/)
     .map(d => d.trim().toLowerCase())
     .filter(Boolean)
+  const senderDomains =
+    scanMode.value === 'firms'
+      ? targetDomainsText.value
+          .split(/[,，\s]+/)
+          .map(d => d.trim().toLowerCase())
+          .filter(Boolean)
+      : []
 
   try {
     const listRes = await sendPublicationIntakeMessage<PublicationScanListReply>({
@@ -440,79 +764,136 @@ async function runBatchScan(): Promise<void> {
       folderId: folderId.value,
       daysBack: daysBack.value,
       keyword: keyword.value.trim(),
-      maxPages: 8,
+      maxPages: scanMode.value === 'firms' ? 15 : 20,
       excludeDomains,
+      senderDomains,
     })
     if (!listRes.ok) {
       errorMessage.value = listRes.error
-      statusMessage.value = ''
+      scanPhase.value = 'error'
       return
     }
 
-    const candidates = listRes.rows
-      .filter(r => r.hasAttachment)
-      .slice(0, Math.max(1, maxInspectCount.value))
-
-    progressTotal.value = candidates.length
-    statusMessage.value = `列表共扫描 ${listRes.totalScanned} 封，筛选出 ${candidates.length} 封含附件的外部邮件进行检测…`
-
-    let hitCount = 0
-    for (let i = 0; i < candidates.length; i += 1) {
-      if (stopRequested.value) {
-        statusMessage.value = `已手动停止（已检查 ${i} / ${candidates.length} 封，识别公布 ${hitCount} 条）`
-        break
+    const keptRows = listRes.rows.filter(row => {
+      const verdict = preFilterExmailListRow(row, excludeDomains)
+      if (!verdict.keep) {
+        skippedByPreFilter.value += 1
+        return false
       }
-      const item = candidates[i]
-      progressCurrent.value = i + 1
-      progressText.value = `读取邮件 ${i + 1}/${candidates.length}：${item.subject.slice(0, 42)}`
+      return true
+    })
 
-      const detailRes = await sendPublicationIntakeMessage<PublicationReadMailReply>({
-        action: 'read-exmail-detail',
-        tabId: selectedTabId.value,
-        mailid: item.mailid,
-      })
-      if (!detailRes.ok) continue
+    const candidates = keptRows.slice(0, Math.max(1, maxInspectCount.value))
+    progressTotal.value = candidates.length
+    scanPhase.value = 'running'
+    stageLabel.value = '并发解析中'
+    statusMessage.value = `列表扫描 ${listRes.totalScanned} 封，主题预筛跳过 ${skippedByPreFilter.value} 封，并发检测 ${candidates.length} 封…`
 
-      const mail = detailRes.mail
-      if (!mail.sentAt && item.sentAt) mail.sentAt = item.sentAt
-      if (!mail.sender && item.sender) mail.sender = item.sender
-      if (!mail.senderDomain && item.senderDomain) mail.senderDomain = item.senderDomain
-
-      const topReply = extractTopReplyText(mail.bodyText)
-      const score = scorePublicationEmailCandidate({
-        subject: mail.subject,
-        sender: mail.sender,
-        topReplyText: topReply,
-        attachmentNames: mail.attachments.map(a => a.name),
-        excludeDomains,
-      })
-      if (!score.shouldInspectPdf) continue
-
-      const analyzed = await analyzeOneMail(selectedTabId.value, mail, false)
-      upsertRow(analyzed)
-      if (analyzed.reviewStatus !== 'not-publication') hitCount += 1
+    if (candidates.length === 0) {
+      scanPhase.value = 'done'
+      statusMessage.value = `扫描完成：列表共 ${listRes.totalScanned} 封，预筛跳过 ${skippedByPreFilter.value} 封，无可检候选。`
+      scheduleSettledHide()
+      return
     }
 
-    if (!stopRequested.value) {
-      statusMessage.value = `批量扫描完成：共检查 ${candidates.length} 封含附件邮件，识别公布 ${hitCount} 条。`
+    const mailPool = new PermitPool(8)
+    const pdfPool = new PermitPool(4)
+    const llmPool = new PermitPool(4)
+    let hitCount = 0
+
+    await Promise.allSettled(
+      candidates.map(async item => {
+        try {
+          const detailRes = await mailPool.run(
+            () =>
+              sendPublicationIntakeMessage<PublicationReadMailReply>({
+                action: 'read-exmail-detail',
+                tabId: selectedTabId.value,
+                mailid: item.mailid,
+              }),
+            abort.signal
+          )
+          if (!detailRes.ok) return
+
+          const mail = detailRes.mail
+          if (item.sentAt > 0) mail.sentAt = item.sentAt
+          if (!mail.sender && item.sender) mail.sender = item.sender
+          if (!mail.senderDomain && item.senderDomain) mail.senderDomain = item.senderDomain
+
+          const topReply = extractTopReplyText(mail.bodyText)
+          const gate = classifyEmailBeforePdfDownload({
+            subject: mail.subject,
+            sender: mail.sender,
+            topReplyText: topReply,
+            attachmentNames: mail.attachments.map(a => a.name),
+            excludeDomains,
+          })
+          if (!gate.shouldInspectPdf) {
+            skippedByPreFilter.value += 1
+            return
+          }
+
+          const analyzed = await analyzeOneMail(
+            selectedTabId.value,
+            mail,
+            { pdfPool, llmPool },
+            abort.signal,
+            false
+          )
+          upsertRow(analyzed)
+          if (analyzed.reviewStatus !== 'not-publication') hitCount += 1
+        } catch (err) {
+          if (!isAbortError(err)) {
+            console.warn('[publicationIntake] candidate failed:', err)
+          }
+        } finally {
+          progressCurrent.value += 1
+          statusMessage.value = `并发检测 ${progressCurrent.value}/${candidates.length} · 命中 ${hitCount} 条 · 跳过 ${skippedByPreFilter.value} 封 · AI ${llmCallCount.value} 次`
+        }
+      })
+    )
+
+    if (abort.signal.aborted) {
+      scanPhase.value = 'stopped'
+      statusMessage.value = `已停止（已完成 ${progressCurrent.value}/${candidates.length} 封，命中 ${hitCount} 条，跳过 ${skippedByPreFilter.value} 封，用时 ${formattedElapsed.value}）`
+    } else {
+      scanPhase.value = 'done'
+      statusMessage.value = `批量扫描完成：检测 ${candidates.length} 封（预筛跳过 ${skippedByPreFilter.value} 封），命中公布 ${hitCount} 条，AI 调用 ${llmCallCount.value} 次，用时 ${formattedElapsed.value}。`
+      if (hitCount > 0) {
+        activeFilter.value = 'publication'
+      }
+      scheduleSettledHide()
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '批量扫描失败。'
+    if (isAbortError(err)) {
+      scanPhase.value = 'stopped'
+      statusMessage.value = '已手动停止扫描。'
+    } else {
+      errorMessage.value = err instanceof Error ? err.message : '批量扫描失败。'
+      scanPhase.value = 'error'
+    }
   } finally {
     isRunning.value = false
-    progressText.value = ''
+    activeAbort = null
+    stopClock()
   }
 }
 
 async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
-  if (!selectedTabId.value) {
+  if (!hasValidTab.value) {
     errorMessage.value = '请先选择腾讯企业邮标签页。'
     return
   }
+  const abort = new AbortController()
+  activeAbort = abort
   isRunning.value = true
-  stopRequested.value = false
+  scanPhase.value = 'running'
+  stageLabel.value = '视觉AI重扫'
   errorMessage.value = ''
+  progressCurrent.value = 0
+  progressTotal.value = 1
   statusMessage.value = `正在使用视觉 AI 重新识别：${row.subject.slice(0, 36)}…`
+  startClock()
   try {
     const detailRes = await sendPublicationIntakeMessage<PublicationReadMailReply>({
       action: 'read-exmail-detail',
@@ -521,21 +902,34 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
     })
     if (!detailRes.ok) {
       errorMessage.value = detailRes.error
+      scanPhase.value = 'error'
       return
     }
-    const updated = await analyzeOneMail(selectedTabId.value, detailRes.mail, true)
+    if (row.sentAt > 0) detailRes.mail.sentAt = row.sentAt
+    const pools = { pdfPool: new PermitPool(4), llmPool: new PermitPool(3) }
+    const updated = await analyzeOneMail(selectedTabId.value, detailRes.mail, pools, abort.signal, true)
     upsertRow(updated)
+    progressCurrent.value = 1
     statusMessage.value = `视觉 AI 重扫完成：${reviewStatusLabel(updated.reviewStatus)}`
+    scanPhase.value = 'done'
+    scheduleSettledHide()
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '视觉 AI 重扫失败。'
+    if (isAbortError(err)) {
+      scanPhase.value = 'stopped'
+      statusMessage.value = '已停止重扫。'
+    } else {
+      errorMessage.value = err instanceof Error ? err.message : '视觉 AI 重扫失败。'
+      scanPhase.value = 'error'
+    }
   } finally {
     isRunning.value = false
-    progressText.value = ''
+    activeAbort = null
+    stopClock()
   }
 }
 
 function stopScan(): void {
-  stopRequested.value = true
+  activeAbort?.abort()
 }
 
 function markManualEdit(row: PublicationIntakeRow): void {
@@ -547,24 +941,12 @@ function markManualEdit(row: PublicationIntakeRow): void {
 
 function exportCsv(): void {
   const csv = buildPublicationCsv(filteredRows.value)
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `收文公布_${new Date().toISOString().slice(0, 10)}.csv`
-  a.click()
-  URL.revokeObjectURL(url)
+  downloadNamedBlob(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), `收文公布_${new Date().toISOString().slice(0, 10)}.csv`)
 }
 
 function exportJson(): void {
   const json = JSON.stringify(filteredRows.value, null, 2)
-  const blob = new Blob([json], { type: 'application/json;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `收文公布_${new Date().toISOString().slice(0, 10)}.json`
-  a.click()
-  URL.revokeObjectURL(url)
+  downloadNamedBlob(new Blob([json], { type: 'application/json;charset=utf-8;' }), `收文公布_${new Date().toISOString().slice(0, 10)}.json`)
 }
 
 async function copyTsv(): Promise<void> {
@@ -583,40 +965,51 @@ function toggleExpand(id: string): void {
 function clearRows(): void {
   rows.value = []
   expandedId.value = null
+  skippedByPreFilter.value = 0
+  llmCallCount.value = 0
+  visionUnsupportedCount.value = 0
   statusMessage.value = ''
+  errorMessage.value = ''
+  activeFilter.value = 'all'
 }
 
 onMounted(() => {
   void refreshTabs()
+})
+
+onBeforeUnmount(() => {
+  activeAbort?.abort()
+  stopClock()
+  if (settledTimer) clearTimeout(settledTimer)
 })
 </script>
 
 <template>
   <div class="pub-intake-page">
     <div v-if="!props.embedded" class="page-header">
-      <button type="button" class="btn-secondary" @click="emit('back')">← 返回</button>
+      <button type="button" class="pub-btn-soft" @click="emit('back')">← 返回</button>
       <h2>收文公布（国际部）</h2>
     </div>
 
-    <!-- Top connection & scan controls -->
-    <section class="panel-card">
+    <!-- Top connection & concurrent scan controls -->
+    <section class="card pub-card">
       <div class="connection-row">
-        <label class="field-label">
-          <span>企业邮标签页</span>
-          <select v-model="selectedTabId" class="input-ctrl" :disabled="isRunning || loadingTabs">
-            <option v-if="tabs.length === 0" :value="null">未检测到已打开的腾讯企业邮标签页</option>
-            <option v-for="t in tabs" :key="t.tabId" :value="t.tabId">
-              {{ t.title }} (#{{ t.tabId }})
-            </option>
-          </select>
-        </label>
-        <button type="button" class="btn-secondary" :disabled="loadingTabs || isRunning" @click="refreshTabs">
+        <div class="field-group field-grow">
+          <span class="field-caption">企业邮标签页</span>
+          <ThemeSelect
+            v-model="selectedTabId"
+            :options="tabOptions"
+            :disabled="isRunning || loadingTabs"
+            aria-label="企业邮标签页"
+          />
+        </div>
+        <button type="button" class="pub-btn-soft" :disabled="loadingTabs || isRunning" @click="refreshTabs">
           {{ loadingTabs ? '检测中…' : '刷新标签页' }}
         </button>
         <button
           type="button"
-          class="btn-primary"
-          :disabled="isRunning || !selectedTabId"
+          class="pub-btn-outline"
+          :disabled="isRunning || !hasValidTab"
           @click="parseCurrentMail"
         >
           解析当前打开邮件
@@ -624,72 +1017,97 @@ onMounted(() => {
       </div>
 
       <div class="scan-grid">
-        <label class="field-label">
-          <span>扫描范围</span>
-          <select v-model="folderId" class="input-ctrl" :disabled="isRunning">
-            <option value="1">收件箱</option>
-            <option value="all">全部邮件</option>
-          </select>
+        <div class="field-group">
+          <span class="field-caption">扫描模式</span>
+          <ThemeSelect v-model="scanMode" :options="scanModeOptions" :disabled="isRunning" aria-label="扫描模式" />
+        </div>
+        <label v-if="scanMode === 'firms'" class="field-group">
+          <span class="field-caption">目标外所域名</span>
+          <input v-model="targetDomainsText" type="text" class="pub-input" placeholder="westbridgeip.com, fidelilaw.com, ipfirm.com" :disabled="isRunning" />
         </label>
-        <label class="field-label">
-          <span>时间窗口</span>
-          <select v-model.number="daysBack" class="input-ctrl" :disabled="isRunning">
-            <option :value="7">近 7 天</option>
-            <option :value="14">近 14 天</option>
-            <option :value="30">近 30 天</option>
-            <option :value="90">近 90 天</option>
-          </select>
+        <div v-else class="field-group">
+          <span class="field-caption">扫描范围</span>
+          <ThemeSelect v-model="folderId" :options="folderOptions" :disabled="isRunning" aria-label="扫描范围" />
+        </div>
+        <div class="field-group">
+          <span class="field-caption">时间窗口</span>
+          <ThemeSelect v-model="daysBack" :options="daysBackOptions" :disabled="isRunning" aria-label="时间窗口" />
+        </div>
+        <label class="field-group">
+          <span class="field-caption">关键词（可选）</span>
+          <input v-model="keyword" type="text" class="pub-input" placeholder="留空则按附件粗筛" :disabled="isRunning" />
         </label>
-        <label class="field-label">
-          <span>关键词（可选）</span>
-          <input v-model="keyword" type="text" class="input-ctrl" placeholder="留空则按附件粗筛" :disabled="isRunning" />
-        </label>
-        <label class="field-label">
-          <span>最多检测封数</span>
-          <input v-model.number="maxInspectCount" type="number" min="1" max="150" class="input-ctrl" :disabled="isRunning" />
-        </label>
-        <label class="field-label">
-          <span>排除内部域名</span>
-          <input v-model="excludeDomainsText" type="text" class="input-ctrl" placeholder="centips.com" :disabled="isRunning" />
+        <label class="field-group">
+          <span class="field-caption">最多检测封数</span>
+          <input v-model.number="maxInspectCount" type="number" min="1" max="1000" class="pub-input" :disabled="isRunning" />
         </label>
         <div class="scan-actions">
           <button
             v-if="!isRunning"
             type="button"
-            class="btn-accent"
-            :disabled="!selectedTabId"
+            class="pub-btn-primary"
+            :disabled="!hasValidTab"
             @click="runBatchScan"
           >
-            开始批量扫描
+            开始并发扫描
           </button>
-          <button v-else type="button" class="btn-danger" @click="stopScan">
+          <button v-else type="button" class="pub-btn-danger" @click="stopScan">
             停止扫描
           </button>
         </div>
       </div>
 
-      <div v-if="isRunning || progressTotal > 0" class="progress-wrap">
-        <div class="progress-bar">
-          <div class="progress-fill" :style="{ width: `${progressPercent}%` }" />
-        </div>
-        <div class="progress-meta">
-          <span>{{ progressText || statusMessage }}</span>
-          <span>{{ progressCurrent }} / {{ progressTotal }}</span>
+      <p class="pub-hint">
+        并发管线：邮件详情 8 路 · PDF 下载/渲染 4 路 · 视觉 AI（mimo-v2.6-pro）4 路；正文直出公开号/公开日（如 Fideli Law）免下载 PDF，双附件优先读小体积通知书并跳过大体积第二份。
+      </p>
+
+      <p v-if="errorMessage" class="pub-alert is-error">{{ errorMessage }}</p>
+      <p v-else-if="statusMessage" class="pub-alert is-info">
+        {{ statusMessage }}
+        <span v-if="visionUnsupportedCount > 0">（有 {{ visionUnsupportedCount }} 份图片型 PDF 调用内置视觉模型 mimo-v2.6-pro 失败，请检查本地 .env 中的 VITE_VISION_DEFAULT_KEY）</span>
+      </p>
+    </section>
+
+    <!-- Native KPI metric row -->
+    <section class="metric-row pub-metrics">
+      <div class="metric tone-pink" :class="{ 'is-zero': stats.pubTotal === 0 }">
+        <div class="metric-body">
+          <b>公布业务命中</b>
+          <strong>{{ stats.pubTotal }}</strong>
+          <small>已确认 {{ stats.confirmed }} 条</small>
         </div>
       </div>
-
-      <p v-if="errorMessage" class="alert-error">{{ errorMessage }}</p>
-      <p v-else-if="statusMessage && !isRunning" class="alert-info">{{ statusMessage }}</p>
+      <div class="metric tone-orange" :class="{ 'is-zero': stats.review === 0 }">
+        <div class="metric-body">
+          <b>需复核 / 冲突</b>
+          <strong>{{ stats.review }}</strong>
+          <small>多附件交叉校验保护</small>
+        </div>
+      </div>
+      <div class="metric tone-purple" :class="{ 'is-zero': skippedByPreFilter === 0 }">
+        <div class="metric-body">
+          <b>预筛已跳过</b>
+          <strong>{{ skippedByPreFilter }}</strong>
+          <small>省去无效下载与 AI 耗时</small>
+        </div>
+      </div>
+      <div class="metric tone-blue" :class="{ 'is-zero': llmCallCount === 0 }">
+        <div class="metric-body">
+          <b>AI 调用次数</b>
+          <strong>{{ llmCallCount }}</strong>
+          <small>累计用时 {{ formattedElapsed }}</small>
+        </div>
+      </div>
     </section>
 
     <!-- Summary & export bar -->
-    <section class="panel-card toolbar-row">
+    <section class="card pub-card pub-toolbar">
       <div class="filter-tabs">
         <button type="button" :class="{ active: activeFilter === 'all' }" @click="activeFilter = 'all'">
           全部 ({{ stats.total }})
         </button>
         <button type="button" :class="{ active: activeFilter === 'publication' }" @click="activeFilter = 'publication'">
-          公布业务 ({{ stats.total - stats.nonPub }})
+          公布业务 ({{ stats.pubTotal }})
         </button>
         <button type="button" :class="{ active: activeFilter === 'needs-review' }" @click="activeFilter = 'needs-review'">
           需复核/冲突 ({{ stats.review }})
@@ -700,28 +1118,32 @@ onMounted(() => {
       </div>
 
       <div class="export-actions">
-        <button type="button" class="btn-secondary" :disabled="filteredRows.length === 0" @click="copyTsv">
+        <button type="button" class="pub-btn-soft" :disabled="filteredRows.length === 0" @click="copyTsv">
           {{ copySuccess ? '已复制 ✓' : '复制表格 (TSV)' }}
         </button>
-        <button type="button" class="btn-secondary" :disabled="filteredRows.length === 0" @click="exportCsv">
+        <button type="button" class="pub-btn-soft" :disabled="filteredRows.length === 0" @click="exportCsv">
           导出 CSV
         </button>
-        <button type="button" class="btn-secondary" :disabled="filteredRows.length === 0" @click="exportJson">
+        <button type="button" class="pub-btn-soft" :disabled="filteredRows.length === 0" @click="exportJson">
           导出 JSON
         </button>
-        <button type="button" class="btn-ghost" :disabled="rows.length === 0 || isRunning" @click="clearRows">
+        <button type="button" class="pub-btn-ghost" :disabled="rows.length === 0 || isRunning" @click="clearRows">
           清空
         </button>
       </div>
     </section>
 
     <!-- Results table -->
-    <section class="panel-card table-card">
+    <section class="card pub-card pub-table-card">
       <div v-if="filteredRows.length === 0" class="empty-state">
-        暂无记录。请在企微中打开一封邮件后点击「解析当前打开邮件」，或使用「开始批量扫描」。
+        {{
+          activeFilter === 'publication' && stats.total > 0
+            ? '当前扫描结果中暂未命中公布业务，可切换到「全部」或扩大时间窗口重试。'
+            : '暂无记录。请在企微中打开一封邮件后点击「解析当前打开邮件」，或点击「开始并发扫描」。'
+        }}
       </div>
       <div v-else class="table-scroll">
-        <table class="data-table">
+        <table class="grid pub-table">
           <thead>
             <tr>
               <th>邮件时间</th>
@@ -794,13 +1216,13 @@ onMounted(() => {
                 <td class="cell-nowrap action-cell">
                   <button
                     type="button"
-                    class="btn-mini"
-                    :disabled="isRunning || !selectedTabId"
+                    class="pub-btn-mini"
+                    :disabled="isRunning || !hasValidTab"
                     @click="reanalyzeWithVision(row)"
                   >
                     视觉AI重扫
                   </button>
-                  <button type="button" class="btn-mini" @click="toggleExpand(row.id)">
+                  <button type="button" class="pub-btn-mini" @click="toggleExpand(row.id)">
                     {{ expandedId === row.id ? '收起' : '详情' }}
                   </button>
                 </td>
@@ -825,6 +1247,7 @@ onMounted(() => {
                           <span v-if="att.parsed.publicationNo"> · {{ att.parsed.publicationNo }}</span>
                           <span v-if="att.parsed.publicationDate"> · {{ att.parsed.publicationDate }}</span>
                           <span v-if="att.model" class="sub-muted"> [{{ att.model }}]</span>
+                          <div v-if="att.parsed.reason" class="sub-muted">{{ att.parsed.reason }}</div>
                           <div v-if="att.error" class="att-err">{{ att.error }}</div>
                         </li>
                       </ul>
@@ -845,7 +1268,8 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 4px 2px 24px;
+  padding: 2px 0 24px;
+  color: var(--text, #243056);
 }
 
 .page-header {
@@ -854,11 +1278,12 @@ onMounted(() => {
   gap: 12px;
 }
 
-.panel-card {
-  background: var(--surface, #ffffff);
-  border: 1px solid var(--border, #e2e8f0);
-  border-radius: 12px;
+.pub-card {
+  background: var(--card, #fff);
+  border: 1px solid #f4e4ec;
+  border-radius: 16px;
   padding: 14px 16px;
+  box-shadow: 0 6px 18px #f6d7e526;
 }
 
 .connection-row {
@@ -869,8 +1294,9 @@ onMounted(() => {
   margin-bottom: 12px;
 }
 
-.connection-row .field-label {
+.field-grow {
   flex: 1 1 320px;
+  min-width: 0;
 }
 
 .scan-grid {
@@ -880,22 +1306,37 @@ onMounted(() => {
   align-items: flex-end;
 }
 
-.field-label {
+.field-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--text-muted, #475569);
+  gap: 5px;
+  min-width: 0;
 }
 
-.input-ctrl {
-  height: 34px;
-  border: 1px solid var(--border, #cbd5e1);
-  border-radius: 8px;
-  padding: 0 10px;
+.field-caption {
+  font-size: 12px;
+  font-weight: 600;
+  color: #5b6782;
+}
+
+.pub-input {
+  height: 36px;
+  border: 1px solid #eadff0;
+  border-radius: 10px;
+  padding: 0 11px;
   font-size: 13px;
   background: #fff;
-  color: #0f172a;
+  color: var(--text, #243056);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.pub-input:hover:not(:disabled) {
+  border-color: #e2c5d8;
+}
+
+.pub-input:focus {
+  border-color: #ff7aaa;
+  box-shadow: 0 0 0 3px #ff4f931f;
 }
 
 .scan-actions {
@@ -903,113 +1344,134 @@ onMounted(() => {
   align-items: flex-end;
 }
 
-.btn-primary,
-.btn-accent,
-.btn-secondary,
-.btn-danger,
-.btn-ghost,
-.btn-mini {
-  border-radius: 8px;
-  cursor: pointer;
+.pub-btn-primary,
+.pub-btn-outline,
+.pub-btn-soft,
+.pub-btn-danger,
+.pub-btn-ghost,
+.pub-btn-mini {
+  border-radius: 10px;
   font-size: 13px;
-  font-weight: 500;
-  transition: opacity 0.15s ease;
+  font-weight: 600;
+  transition: filter 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
-.btn-primary,
-.btn-accent,
-.btn-secondary,
-.btn-danger,
-.btn-ghost {
-  height: 34px;
-  padding: 0 14px;
+.pub-btn-primary,
+.pub-btn-outline,
+.pub-btn-soft,
+.pub-btn-danger,
+.pub-btn-ghost {
+  height: 36px;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+
+.pub-btn-primary {
+  border: 0;
+  background: linear-gradient(180deg, #ff78ae, #ff4f93);
+  color: #fff;
+  box-shadow: 0 4px 12px #ff4f9333;
+}
+
+.pub-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.pub-btn-outline {
+  border: 1px solid #f3c4d9;
+  background: #fff;
+  color: #c44b7e;
+}
+
+.pub-btn-outline:hover:not(:disabled) {
+  background: #fff4f8;
+  border-color: #f0a8c8;
+}
+
+.pub-btn-soft {
+  border: 1px solid #eadff0;
+  background: #fdf9fb;
+  color: #4d5975;
+}
+
+.pub-btn-soft:hover:not(:disabled) {
+  background: #fff0f6;
+  border-color: #f3c4d9;
+  color: #c44b7e;
+}
+
+.pub-btn-danger {
+  border: 1px solid #f6bcca;
+  background: #fff0f4;
+  color: #c4234e;
+}
+
+.pub-btn-danger:hover:not(:disabled) {
+  background: #ffe3ea;
+}
+
+.pub-btn-ghost {
   border: 1px solid transparent;
-}
-
-.btn-primary {
-  background: #2563eb;
-  color: #fff;
-}
-
-.btn-accent {
-  background: #0f766e;
-  color: #fff;
-}
-
-.btn-danger {
-  background: #dc2626;
-  color: #fff;
-}
-
-.btn-secondary {
-  background: #f1f5f9;
-  color: #0f172a;
-  border-color: #cbd5e1;
-}
-
-.btn-ghost {
   background: transparent;
-  color: #64748b;
+  color: var(--sub, #8d97b0);
 }
 
-.btn-mini {
-  padding: 4px 8px;
+.pub-btn-ghost:hover:not(:disabled) {
+  color: #c44b7e;
+}
+
+.pub-btn-mini {
+  padding: 4px 10px;
   font-size: 12px;
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  color: #1e293b;
+  border: 1px solid #f0cde0;
+  background: #fff;
+  color: #c44b7e;
+  border-radius: 999px;
   margin-right: 4px;
 }
 
+.pub-btn-mini:hover:not(:disabled) {
+  background: #fff0f6;
+  border-color: #f3a6c7;
+}
+
 button:disabled {
-  opacity: 0.55;
+  opacity: 0.45;
   cursor: not-allowed;
+  box-shadow: none;
 }
 
-.progress-wrap {
-  margin-top: 12px;
-}
-
-.progress-bar {
-  height: 6px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-
-.progress-fill {
-  height: 100%;
-  background: linear-gradient(90deg, #0f766e, #2563eb);
-  transition: width 0.2s ease;
-}
-
-.progress-meta {
-  display: flex;
-  justify-content: space-between;
+.pub-hint {
+  margin: 10px 0 0;
   font-size: 12px;
-  color: #475569;
-  margin-top: 4px;
+  color: var(--sub, #8d97b0);
 }
 
-.alert-error {
+.pub-alert {
   margin: 10px 0 0;
   padding: 8px 12px;
-  border-radius: 8px;
-  background: #fef2f2;
-  color: #b91c1c;
-  font-size: 13px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
-.alert-info {
-  margin: 10px 0 0;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #eff6ff;
-  color: #1d4ed8;
-  font-size: 13px;
+.pub-alert.is-error {
+  background: #fff4f4;
+  border: 1px solid #f7d0d0;
+  color: #b53a3a;
 }
 
-.toolbar-row {
+.pub-alert.is-info {
+  background: #fff7fb;
+  border: 1px solid #f6c5d8;
+  color: #7a3e86;
+}
+
+.pub-metrics {
+  margin: 0;
+}
+
+.pub-toolbar {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -1024,19 +1486,24 @@ button:disabled {
 }
 
 .filter-tabs button {
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-  color: #334155;
+  border: 1px solid #eadff0;
+  background: #fdf9fb;
+  color: #5b6782;
   border-radius: 999px;
   padding: 5px 12px;
   font-size: 12px;
-  cursor: pointer;
+  font-weight: 600;
+}
+
+.filter-tabs button:hover {
+  border-color: #f3c4d9;
+  color: #c44b7e;
 }
 
 .filter-tabs button.active {
-  background: #1e293b;
-  color: #fff;
-  border-color: #1e293b;
+  background: #ffe4ef;
+  border-color: #f6b3cf;
+  color: #b82964;
 }
 
 .export-actions {
@@ -1045,7 +1512,7 @@ button:disabled {
   gap: 6px;
 }
 
-.table-card {
+.pub-table-card {
   padding: 0;
   overflow: hidden;
 }
@@ -1053,7 +1520,7 @@ button:disabled {
 .empty-state {
   padding: 36px 20px;
   text-align: center;
-  color: #64748b;
+  color: var(--sub, #8d97b0);
   font-size: 13px;
 }
 
@@ -1061,39 +1528,42 @@ button:disabled {
   overflow-x: auto;
 }
 
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
+.pub-table {
   font-size: 12.5px;
 }
 
-.data-table th,
-.data-table td {
+.pub-table th,
+.pub-table td {
   padding: 10px 10px;
-  border-bottom: 1px solid #e2e8f0;
-  text-align: left;
+  height: auto;
   vertical-align: top;
 }
 
-.data-table th {
-  background: #f8fafc;
-  font-weight: 600;
-  color: #334155;
+.pub-table th {
+  background: #fff7fb;
+  color: #c13c78;
+  border-bottom: 1px solid #f4e4ec;
   white-space: nowrap;
+}
+
+.pub-table td {
+  border-top: 1px solid #f6ebf0;
+  white-space: normal;
 }
 
 .cell-nowrap {
-  white-space: nowrap;
+  white-space: nowrap !important;
 }
 
 .cell-subject {
-  max-width: 260px;
+  max-width: 280px;
+  min-width: 200px;
 }
 
 .domain-tag {
   font-size: 11px;
-  color: #0f766e;
-  font-weight: 600;
+  color: #c44b7e;
+  font-weight: 700;
 }
 
 .subject-text {
@@ -1102,44 +1572,51 @@ button:disabled {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  color: #0f172a;
+  line-height: 1.45;
+  color: var(--text, #243056);
 }
 
 .country-pill {
   display: inline-block;
   margin-right: 4px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #e0f2fe;
-  color: #0369a1;
-  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #f4f1fc;
+  color: #6a5fd0;
+  border: 1px solid #dcd6f5;
+  font-weight: 700;
   font-size: 11px;
 }
 
 .inline-edit {
-  width: 162px;
-  height: 28px;
-  padding: 0 6px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
+  width: 164px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #eadff0;
+  border-radius: 8px;
   font-size: 12px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.inline-edit:focus {
+  border-color: #ff7aaa;
+  box-shadow: 0 0 0 3px #ff4f931f;
+}
+
 .inline-date {
-  width: 106px;
+  width: 108px;
 }
 
 .sub-muted {
   font-size: 11px;
-  color: #64748b;
+  color: var(--sub, #8d97b0);
   margin-top: 2px;
 }
 
 .sub-note {
   font-size: 11px;
-  color: #64748b;
-  max-width: 160px;
+  color: #7e7388;
+  max-width: 170px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1148,34 +1625,38 @@ button:disabled {
 
 .status-badge {
   display: inline-block;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .badge-confirmed {
-  background: #dcfce7;
-  color: #166534;
+  background: #edfaf3;
+  border: 1px solid #bcebd3;
+  color: #157a45;
 }
 
 .badge-conflict {
-  background: #fee2e2;
-  color: #991b1b;
+  background: #fff0f4;
+  border: 1px solid #f6bcca;
+  color: #c4234e;
 }
 
 .badge-review {
-  background: #fef3c7;
-  color: #92400e;
+  background: #fff7e6;
+  border: 1px solid #f3d49b;
+  color: #9a6700;
 }
 
 .badge-muted {
-  background: #f1f5f9;
-  color: #475569;
+  background: #f8f5fa;
+  border: 1px solid #efe7f3;
+  color: #7e7388;
 }
 
 .detail-row td {
-  background: #f8fafc;
+  background: #fdf9fb;
 }
 
 .detail-grid {
@@ -1190,11 +1671,11 @@ button:disabled {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 12px;
-  color: #334155;
+  color: #4d5975;
   background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
-  padding: 8px;
+  border: 1px solid #f0dfe8;
+  border-radius: 10px;
+  padding: 8px 10px;
 }
 
 .att-list {
@@ -1203,12 +1684,12 @@ button:disabled {
 }
 
 .att-name {
-  font-weight: 600;
-  color: #0f172a;
+  font-weight: 700;
+  color: var(--text, #243056);
 }
 
 .att-err {
-  color: #b91c1c;
+  color: #b53a3a;
   font-size: 11.5px;
   margin-top: 2px;
 }

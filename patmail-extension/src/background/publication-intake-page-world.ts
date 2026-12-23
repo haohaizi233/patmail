@@ -1,4 +1,4 @@
-import { loadAgentConfig } from '../agent/config'
+import { getBuiltInVisionConfig, loadAgentConfig } from '../agent/config'
 import { LlmError, chatCompletionMultimodal, servedModel } from '../agent/llm'
 import {
   PUBLICATION_INTAKE_CHANNEL,
@@ -164,7 +164,8 @@ export async function runScanExmailListPageWorld(
   daysBack: number,
   keyword: string,
   maxPages: number,
-  excludeDomains: string[]
+  excludeDomains: string[],
+  senderDomains: string[] = []
 ): Promise<PublicationScanListReply> {
   const resolveSid = (): string => {
     try {
@@ -226,10 +227,15 @@ export async function runScanExmailListPageWorld(
 
   const cutoffMs = daysBack > 0 ? Date.now() - daysBack * 86_400_000 : 0
   const excluded = excludeDomains.map(d => d.trim().toLowerCase()).filter(Boolean)
+  const targetSenders = Array.from(
+    new Set(senderDomains.map(d => d.trim().toLowerCase()).filter(Boolean))
+  )
   const parser = new DOMParser()
   const safeFolder = folderId.trim() || '1'
   const safeKeyword = keyword.trim()
-  const limitPages = Math.min(Math.max(1, maxPages || 5), 20)
+  const limitPages = targetSenders.length > 0
+    ? Math.min(Math.max(1, maxPages || 15), 30)
+    : Math.min(Math.max(1, maxPages || 10), 30)
 
   const seen = new Set<string>()
   const rows: PublicationExmailListRow[] = []
@@ -237,64 +243,78 @@ export async function runScanExmailListPageWorld(
   let truncated = false
 
   try {
-    for (let page = 0; page < limitPages; page += 1) {
-      const base =
-        `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&folderid=${encodeURIComponent(safeFolder)}&page=${page}`
-      const url = safeKeyword
-        ? `${base}&s=search&subject=${encodeURIComponent(safeKeyword)}&sender=${encodeURIComponent(safeKeyword)}&receiver=${encodeURIComponent(safeKeyword)}&searchmode=&topmails=0&advancesearch=0`
-        : `${base}&s=inbox&topmails=0`
+    const scanLoop = async (senderQuery: string): Promise<void> => {
+      for (let page = 0; page < limitPages; page += 1) {
+        const url = senderQuery
+          ? `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&s=search&folderid=all&page=${page}&sender=${encodeURIComponent(senderQuery)}&subject=${encodeURIComponent(safeKeyword)}&receiver=&searchmode=&topmails=0&advancesearch=0`
+          : safeKeyword
+            ? `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&folderid=${encodeURIComponent(safeFolder)}&page=${page}&s=search&subject=${encodeURIComponent(safeKeyword)}&sender=${encodeURIComponent(safeKeyword)}&receiver=${encodeURIComponent(safeKeyword)}&searchmode=&topmails=0&advancesearch=0`
+            : `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&folderid=${encodeURIComponent(safeFolder)}&page=${page}&s=inbox&topmails=0`
 
-      const res = await fetchDecodedHtml(url)
-      if (!res.ok) {
-        if (page === 0) return { ok: false, error: `企业邮列表接口 HTTP ${res.status}` }
-        break
-      }
-
-      const doc = parser.parseFromString(res.html, 'text/html')
-      const inputs = Array.from(doc.querySelectorAll<HTMLInputElement>("input[name='mailid']"))
-      if (inputs.length === 0) break
-
-      let reachedOlder = false
-      let newCount = 0
-
-      for (const inp of inputs) {
-        const mailid = (inp.value || inp.getAttribute('value') || '').trim()
-        if (!mailid || seen.has(mailid)) continue
-        seen.add(mailid)
-        newCount += 1
-        totalScanned += 1
-
-        const rawTime = Number(inp.getAttribute('totime') || '0')
-        const sentAt = rawTime > 0 && rawTime < 1e12 ? rawTime * 1000 : rawTime
-        if (cutoffMs > 0 && sentAt > 0 && sentAt < cutoffMs) {
-          reachedOlder = true
-          continue
+        const res = await fetchDecodedHtml(url)
+        if (!res.ok) {
+          if (page === 0 && !senderQuery) throw new Error(`企业邮列表接口 HTTP ${res.status}`)
+          break
         }
 
-        const fa = (inp.getAttribute('fa') || '').trim()
-        const domainMatch = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(fa)
-        const senderDomain = domainMatch ? domainMatch[1].toLowerCase() : (fa.includes('.') ? fa.toLowerCase() : '')
-        if (senderDomain && excluded.some(d => senderDomain === d || senderDomain.endsWith(`.${d}`))) {
-          continue
+        const doc = parser.parseFromString(res.html, 'text/html')
+        const inputs = Array.from(doc.querySelectorAll<HTMLInputElement>("input[name='mailid']"))
+        if (inputs.length === 0) break
+
+        let pageValidRows = 0
+        let pageOlderRows = 0
+        let newCount = 0
+
+        for (const inp of inputs) {
+          const mailid = (inp.value || inp.getAttribute('value') || '').trim()
+          if (!mailid || seen.has(mailid)) continue
+          seen.add(mailid)
+          newCount += 1
+          totalScanned += 1
+
+          const rawTime = Number(inp.getAttribute('totime') || '0')
+          const sentAt = rawTime > 0 && rawTime < 1e12 ? rawTime * 1000 : rawTime
+          pageValidRows += 1
+          if (cutoffMs > 0 && sentAt > 0 && sentAt < cutoffMs) {
+            pageOlderRows += 1
+            continue
+          }
+
+          const fa = (inp.getAttribute('fa') || '').trim()
+          const domainMatch = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(fa)
+          const senderDomain = domainMatch ? domainMatch[1].toLowerCase() : (fa.includes('.') ? fa.toLowerCase() : '')
+          if (senderDomain && excluded.some(d => senderDomain === d || senderDomain.endsWith(`.${d}`))) {
+            continue
+          }
+
+          const tr = inp.closest('tr')
+          // Prefer .tt over td.gt u because td.gt u truncates prefixes like [Report of Publication] / (RTC) Your Ref:
+          const subjectEl = tr?.querySelector<HTMLElement>('.tt') ?? tr?.querySelector<HTMLElement>('td.gt')
+          const subject = (subjectEl?.textContent || tr?.textContent || '').replace(/\s+/g, ' ').trim()
+          const hasAttachment = Boolean(tr?.querySelector('.cij.Ju, .ico_att, [title*="附件"]'))
+
+          rows.push({
+            mailid,
+            sender: fa,
+            senderDomain,
+            subject,
+            sentAt,
+            hasAttachment,
+          })
         }
 
-        const tr = inp.closest('tr')
-        const subjectEl = tr?.querySelector<HTMLElement>('td.gt u, .tt')
-        const subject = (subjectEl?.textContent || tr?.textContent || '').replace(/\s+/g, ' ').trim()
-        const hasAttachment = Boolean(tr?.querySelector('.cij.Ju, .ico_att, [title*="附件"]'))
-
-        rows.push({
-          mailid,
-          sender: fa,
-          senderDomain,
-          subject,
-          sentAt,
-          hasAttachment,
-        })
+        if (newCount === 0) break
+        if (cutoffMs > 0 && pageValidRows > 0 && pageOlderRows === pageValidRows && !safeKeyword) break
+        if (page === limitPages - 1) truncated = true
       }
+    }
 
-      if (newCount === 0 || (reachedOlder && !safeKeyword)) break
-      if (page === limitPages - 1) truncated = true
+    if (targetSenders.length > 0) {
+      for (const dom of targetSenders) {
+        await scanLoop(dom)
+      }
+    } else {
+      await scanLoop('')
     }
 
     return { ok: true, rows, totalScanned, truncated }
@@ -519,7 +539,9 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
       }
 
       try {
-        const config = await loadAgentConfig(chrome.storage.local)
+        const config = mode === 'vision'
+          ? getBuiltInVisionConfig()
+          : await loadAgentConfig(chrome.storage.local)
         const messages = buildPublicationLlmMessages({
           mode,
           fileName,
@@ -543,11 +565,11 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
         }
         return reply
       } catch (err) {
-        if (err instanceof LlmError && mode === 'vision' && (err.status === 400 || err.status === 422)) {
+        if (err instanceof LlmError && mode === 'vision' && (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 422)) {
           return {
             ok: false,
             visionUnsupported: true,
-            error: '当前配置的 AI 模型不支持图片视觉输入，请在「系统设置」切换支持视觉（VL/多模态）的模型。',
+            error: '内置视觉模型（mimo-v2.6-pro）未配置密钥或调用失败，请检查本地 .env 中的 VITE_VISION_DEFAULT_KEY。',
           } satisfies PublicationAnalyzeLlmReply
         }
         return {
@@ -580,12 +602,15 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
       const excludeDomains = Array.isArray(message.excludeDomains)
         ? message.excludeDomains.filter((d): d is string => typeof d === 'string')
         : ['centips.com']
+      const senderDomains = Array.isArray(message.senderDomains)
+        ? message.senderDomains.filter((d): d is string => typeof d === 'string')
+        : []
 
       const injected = await host.executeScript({
         target: { tabId },
         world: 'MAIN',
         func: runScanExmailListPageWorld,
-        args: [folderId, daysBack, keyword, maxPages, excludeDomains],
+        args: [folderId, daysBack, keyword, maxPages, excludeDomains, senderDomains],
       })
       return (injected[0]?.result) ?? { ok: false, error: '扫描企业邮列表无返回。' }
     }
