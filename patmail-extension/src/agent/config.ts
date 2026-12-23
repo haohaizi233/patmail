@@ -18,6 +18,9 @@ export interface AgentConfig {
 const BUILT_IN_ENDPOINT = 'http://43.138.138.200:8588/v1'
 const BUILT_IN_MODEL = 'Qwen4-35B-A3B-oQ4e-mtp'
 const LEGACY_BUILT_IN_MODELS = new Set(['Qwen3.6-35B-A3B-oQ4-fp16-mtp'])
+const BUILT_IN_API_KEY = typeof import.meta.env?.VITE_AGENT_DEFAULT_KEY === 'string'
+  ? import.meta.env.VITE_AGENT_DEFAULT_KEY.trim()
+  : ''
 
 export const AGENT_CONFIG_DEFAULT: AgentConfig = {
   baseUrl: BUILT_IN_ENDPOINT,
@@ -33,7 +36,7 @@ export function isBuiltInAgentModel(config: Pick<AgentConfig, 'baseUrl' | 'model
 }
 
 export function effectiveAgentApiKey(config: Pick<AgentConfig, 'baseUrl' | 'model' | 'apiKey'>): string {
-  return config.apiKey.trim()
+  return config.apiKey.trim() || (isBuiltInAgentModel(config) ? BUILT_IN_API_KEY : '')
 }
 
 export function parseAgentEndpoint(value: string): URL | null {

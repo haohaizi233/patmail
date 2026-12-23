@@ -1,9 +1,21 @@
 import { agentConnectionIssue, effectiveAgentApiKey, type AgentConfig } from './config'
 
-/** OpenAI 兼容的对话消息。tool 相关字段供后续 agent 循环使用，本次接入先走纯文本。 */
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } }
+
+/** OpenAI 兼容的对话消息。tool 相关字段供后续 agent 循环使用。 */
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
+  toolCallId?: string
+  toolCalls?: AssistantToolCall[]
+}
+
+/** 支持图文多模态 content 数组的对话消息。 */
+export interface MultimodalChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | ChatContentPart[]
   toolCallId?: string
   toolCalls?: AssistantToolCall[]
 }
@@ -103,6 +115,25 @@ export function redactModelCredentials(text: string, apiKey: string): string {
   return scrubbed
     .replace(/(^|[\r\n])(\s*(?:authorization|cookie|set-cookie|x-api-key|api-key)\s*:)\s*[^\r\n]*/gi, '$1$2 [已隐藏]')
     .replace(/("(?:authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|password)"\s*:\s*")((?:\\.|[^"\\])*)"/gi, '$1[已隐藏]"')
+}
+
+function redactMessageContent(content: string | ChatContentPart[], apiKey: string): string | ChatContentPart[] {
+  if (typeof content === 'string') return redactModelCredentials(content, apiKey)
+  return content.map((part): ChatContentPart => {
+    if (part.type === 'text') {
+      return { type: 'text', text: redactModelCredentials(part.text, apiKey) }
+    }
+    const url = part.image_url.url
+    if (url.startsWith('data:image/')) {
+      return part.image_url.detail
+        ? { type: 'image_url', image_url: { url, detail: part.image_url.detail } }
+        : { type: 'image_url', image_url: { url } }
+    }
+    const redactedUrl = redactModelCredentials(url, apiKey)
+    return part.image_url.detail
+      ? { type: 'image_url', image_url: { url: redactedUrl, detail: part.image_url.detail } }
+      : { type: 'image_url', image_url: { url: redactedUrl } }
+  })
 }
 
 function redactChoice(choice: ChatDelta, apiKey: string): ChatDelta {
@@ -267,6 +298,21 @@ function parseToolCalls(raw: unknown): AssistantToolCall[] {
 
 /** 单次（非流式）chat/completions 调用。地址与密钥只来自后台读取的配置。 */
 export async function chatCompletion(config: AgentConfig, options: ChatOptions): Promise<ChatOutcome> {
+  return runChatCompletion(config, options)
+}
+
+/** 支持图文多模态 content 数组（text + image_url）的 chat/completions 调用。 */
+export async function chatCompletionMultimodal(
+  config: AgentConfig,
+  options: Omit<ChatOptions, 'messages'> & { messages: MultimodalChatMessage[] }
+): Promise<ChatOutcome> {
+  return runChatCompletion(config, options)
+}
+
+async function runChatCompletion(
+  config: AgentConfig,
+  options: Omit<ChatOptions, 'messages'> & { messages: Array<ChatMessage | MultimodalChatMessage> }
+): Promise<ChatOutcome> {
   if (options.signal?.aborted) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
   const issue = agentConnectionIssue(config)
   if (issue) throw new LlmError('HTTP_ERROR', issue, 403)
@@ -291,7 +337,7 @@ export async function chatCompletion(config: AgentConfig, options: ChatOptions):
         model: redactModelCredentials(config.model, apiKey),
         messages: options.messages.map(message => ({
           role: message.role,
-          content: redactModelCredentials(message.content, apiKey),
+          content: redactMessageContent(message.content, apiKey),
           ...(message.toolCallId === undefined ? {} : { tool_call_id: message.toolCallId }),
           ...(message.toolCalls === undefined || message.toolCalls.length === 0 ? {} : {
             tool_calls: redactToolCalls(message.toolCalls, apiKey).map(call => ({
