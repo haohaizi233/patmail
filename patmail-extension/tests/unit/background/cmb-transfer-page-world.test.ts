@@ -1344,4 +1344,121 @@ describe('cmb-transfer-page-world', () => {
     expect(endedRes.ok).toBe(true)
     expect(endedRes.receipt).toMatchObject({ status: 'submitted', flowNodeName: '结束', sendTime: '2026-12-22', canResume: false })
   })
+
+  it('marks WAL as completed when executeSendTask returns in_review and syncWalStates preserves in_review', async () => {
+    const journal = createMemoryJournal()
+    const task = sampleTask()
+    const handler = createCmbAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async (injection: { func: unknown }) => {
+        if (injection.func === runCmbEasyCheckMailIdsExistPageWorld) {
+          return [{ result: { [MAIL_ID]: 'exists' } }]
+        }
+        return [
+          {
+            result: {
+              ok: true,
+              receipt: {
+                taskKey: task.taskKey,
+                caseVolume: task.caseVolume,
+                status: 'in_review',
+                mailId: MAIL_ID,
+                flowNodeName: '流程复核',
+                steps: [{ name: '提交发文流程', ok: true, detail: '已提交至复核人「张志梅」' }],
+                finishedAt: new Date().toISOString(),
+                writeStarted: true,
+                retryable: false,
+              },
+            },
+          },
+        ]
+      }),
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+
+    const execRes = await handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task }, sender)
+    expect(execRes).toMatchObject({ ok: true, receipt: { status: 'in_review', mailId: MAIL_ID } })
+
+    const scope = JSON.stringify(['cmb-transfer-send', 'http://183.36.43.66:88', 'op-cmb', task.taskKey])
+    const walHead = await journal({ slot: 'workflow-write', scope, op: 'get' })
+    expect((walHead.payload as { state?: string })?.state).toBe('completed')
+
+    const syncRes = (await handler(
+      { channel: CMB_AUTOMATION_CHANNEL, action: 'syncWalStates', taskKeys: [task.taskKey], fnFileIds: [] },
+      sender,
+    )) as { ok: boolean; sendReceipts: Record<string, { status: string }> }
+    expect(syncRes.ok).toBe(true)
+    expect(syncRes.sendReceipts[task.taskKey]?.status).toBe('in_review')
+  })
+
+  it('rejects 4th concurrent executeSendTask (concurrency cap 3) and duplicate taskKey re-entry', async () => {
+    const journal = createMemoryJournal()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    let active = 0
+    let peak = 0
+    const handler = createCmbAutomationHandler({
+      extensionId: 'ext-id',
+      journal,
+      getConnectionContext: () => makeConnection(),
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: vi.fn(async (injection: { func: unknown; args: unknown[] }) => {
+        if (injection.func === runCmbEasyCheckMailIdsExistPageWorld) return [{ result: {} }]
+        active += 1
+        peak = Math.max(peak, active)
+        await gate
+        active -= 1
+        const t = injection.args[0] as CmbSendTaskPayload
+        return [
+          {
+            result: {
+              ok: true,
+              receipt: {
+                taskKey: t.taskKey,
+                caseVolume: t.caseVolume,
+                status: 'draft_saved',
+                mailId: MAIL_ID,
+                steps: [],
+                finishedAt: new Date().toISOString(),
+                writeStarted: true,
+                retryable: false,
+              },
+            },
+          },
+        ]
+      }),
+    })
+    const sender = { id: 'ext-id', url: 'chrome-extension://ext-id/app.html#/workflow' } as chrome.runtime.MessageSender
+    const makeTask = (n: number) =>
+      sampleTask({
+        taskKey: `branch-2-preliminary:0000000${n}-1111-4111-8111-00000000000${n}`,
+        files: [{ fileId: `0000000${n}-1111-4111-8111-00000000000${n}`, fileName: `f${n}.pdf`, fileDescription: '初审' }],
+      })
+
+    const t1 = makeTask(1)
+    const p1 = handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task: t1 }, sender)
+    const p2 = handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task: makeTask(2) }, sender)
+    const p3 = handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task: makeTask(3) }, sender)
+    const pDup = handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task: t1 }, sender)
+    const p4 = handler({ channel: CMB_AUTOMATION_CHANNEL, action: 'executeSendTask', task: makeTask(4) }, sender)
+
+    const dupRes = (await pDup) as { ok: boolean; error?: string }
+    const overRes = (await p4) as { ok: boolean; error?: string }
+    expect(dupRes.ok).toBe(false)
+    expect(dupRes.error).toContain('正在后台执行中')
+    expect(overRes.ok).toBe(false)
+    expect(overRes.error).toContain('并发槽位已满')
+
+    release()
+    const [r1, r2, r3] = (await Promise.all([p1, p2, p3])) as Array<{ ok: boolean }>
+    expect(r1.ok && r2.ok && r3.ok).toBe(true)
+    expect(peak).toBe(3)
+  })
 })

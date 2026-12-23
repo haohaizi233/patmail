@@ -808,8 +808,12 @@ function computeCrossVerifyStartDate(tasks: readonly CmbSendTask[], fallbackStar
   return new Date(ts - 86_400_000).toISOString().slice(0, 10)
 }
 
+let syncWalInFlight: Promise<number> | null = null
+
 async function syncWalReceipts(): Promise<number> {
   if (!isConnected.value || rawFiles.value.length === 0) return 0
+  if (syncWalInFlight) return syncWalInFlight
+  const taskPromise = (async (): Promise<number> => {
   const scope = cmbDeskScope(currentAccount.value)
   const searchRun = runToken
   const taskKeys = plan.value.sendTasks.map(t => t.taskKey)
@@ -902,6 +906,13 @@ async function syncWalReceipts(): Promise<number> {
   } catch {
     // passive WAL sync should not break UI
     return 0
+  }
+  })()
+  syncWalInFlight = taskPromise
+  try {
+    return await taskPromise
+  } finally {
+    if (syncWalInFlight === taskPromise) syncWalInFlight = null
   }
 }
 
@@ -1665,6 +1676,7 @@ async function runBatchSend(): Promise<void> {
   let succeeded = 0
   let failed = 0
   let consecutiveFailures = 0
+  let consecutiveTransientFailures = 0
   let circuitReason = ''
   const pool = new PermitPool(SEND_CONCURRENCY)
   try {
@@ -1696,6 +1708,7 @@ async function runBatchSend(): Promise<void> {
             if (res.ok && res.receipt && isCompletedSendStatus(res.receipt.status)) {
               succeeded += 1
               consecutiveFailures = 0
+              consecutiveTransientFailures = 0
             } else if (res.receipt?.status === 'pending_verification' && res.receipt.mailId) {
               try {
                 const verified = await verifyCmbSendTask({ taskKey: task.taskKey, mailId: res.receipt.mailId })
@@ -1703,18 +1716,31 @@ async function runBatchSend(): Promise<void> {
                 if (verified.ok && verified.receipt && isCompletedSendStatus(verified.receipt.status)) {
                   succeeded += 1
                   consecutiveFailures = 0
+                  consecutiveTransientFailures = 0
                   errText = ''
                 } else {
                   failed += 1
-                  if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+                  if (isCmbTransientFailure(errText)) consecutiveTransientFailures += 1
+                  else {
+                    consecutiveFailures += 1
+                    consecutiveTransientFailures = 0
+                  }
                 }
               } catch {
                 failed += 1
-                if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+                if (isCmbTransientFailure(errText)) consecutiveTransientFailures += 1
+                else {
+                  consecutiveFailures += 1
+                  consecutiveTransientFailures = 0
+                }
               }
             } else {
               failed += 1
-              if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+              if (isCmbTransientFailure(errText)) consecutiveTransientFailures += 1
+              else {
+                consecutiveFailures += 1
+                consecutiveTransientFailures = 0
+              }
             }
           } catch (err) {
             errText = err instanceof Error ? err.message : String(err)
@@ -1744,9 +1770,14 @@ async function runBatchSend(): Promise<void> {
             if (recovered) {
               succeeded += 1
               consecutiveFailures = 0
+              consecutiveTransientFailures = 0
             } else {
               failed += 1
-              if (!isCmbTransientFailure(errText)) consecutiveFailures += 1
+              if (isCmbTransientFailure(errText)) consecutiveTransientFailures += 1
+              else {
+                consecutiveFailures += 1
+                consecutiveTransientFailures = 0
+              }
             }
           }
           sendDoneCount.value += 1
@@ -1755,6 +1786,8 @@ async function runBatchSend(): Promise<void> {
             circuitReason = '检测到 EASY 登录态失效，已熔断停止后续发文。'
           } else if (!circuitReason && /写开关已关闭/.test(errText)) {
             circuitReason = '检测到写开关已关闭，已熔断停止后续发文。'
+          } else if (!circuitReason && consecutiveTransientFailures >= 6) {
+            circuitReason = '连续 6 封发文超时或接口异常，已触发防雪崩熔断停止后续发文，请检查 EASY 状态后重试。'
           } else if (!circuitReason && consecutiveFailures >= 5) {
             circuitReason = '连续 5 封发文非瞬态失败，已触发保护性熔断停止。'
           }
@@ -1964,13 +1997,16 @@ async function runBatchSubmitDrafts(): Promise<void> {
   let submitted = 0
   let keptDraft = 0
   let failed = 0
+  let consecutiveSubmitFailures = 0
+  let submitCircuitReason = ''
   const pool = new PermitPool(SEND_CONCURRENCY)
   try {
     await Promise.all(
       groups.map(group =>
         pool.run(async () => {
-          if (disposed || submitFlowStopRequested) return
+          if (disposed || submitFlowStopRequested || submitCircuitReason) return
           const task = group.primaryTask
+          let errText = ''
           try {
             const res = await submitCmbMailFlow({
               taskKey: task.taskKey,
@@ -1987,22 +2023,39 @@ async function runBatchSubmitDrafts(): Promise<void> {
             }
             if (res.ok && (res.receipt?.status === 'submitted' || res.receipt?.status === 'in_review')) {
               submitted += group.linkedTasks.length
+              consecutiveSubmitFailures = 0
             } else if (res.ok && res.receipt?.status === 'draft_saved') {
               keptDraft += group.linkedTasks.length
+              consecutiveSubmitFailures = 0
             } else {
               failed += group.linkedTasks.length
+              consecutiveSubmitFailures += 1
+              errText = (!res.ok ? res.error : '') || res.receipt?.error || ''
             }
-          } catch {
+          } catch (err) {
             failed += group.linkedTasks.length
+            consecutiveSubmitFailures += 1
+            errText = err instanceof Error ? err.message : String(err)
           } finally {
             submitFlowDone.value += group.linkedTasks.length
+          }
+          if (!submitCircuitReason && /登录态已失效|未连接/.test(errText)) {
+            submitCircuitReason = '检测到 EASY 登录态失效，已熔断停止后续提审。'
+          } else if (!submitCircuitReason && /写开关已关闭/.test(errText)) {
+            submitCircuitReason = '检测到写开关已关闭，已熔断停止后续提审。'
+          } else if (!submitCircuitReason && consecutiveSubmitFailures >= 5) {
+            submitCircuitReason = '连续 5 封提审失败，已触发保护性熔断停止后续提审。'
           }
         })
       )
     )
-    statusMessage.value = submitFlowStopRequested
-      ? `已停止提审：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
-      : `一键提审完成：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
+    if (submitCircuitReason) {
+      errorMessage.value = `${submitCircuitReason}（已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条）`
+    } else {
+      statusMessage.value = submitFlowStopRequested
+        ? `已停止提审：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
+        : `一键提审完成：已提交 ${submitted} 条，保留草稿 ${keptDraft} 条，失败/待核验 ${failed} 条。`
+    }
     setSettledProgress({
       done: submitFlowDone.value,
       total: totalRows,

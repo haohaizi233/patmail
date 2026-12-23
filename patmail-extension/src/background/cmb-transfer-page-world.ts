@@ -32,9 +32,13 @@ class CmbFnWal extends WorkflowWal<{ receipt: CmbFnReceipt }, CmbFnWalProgress> 
   }
 }
 
+function isCompletedCmbSendStatus(status: CmbSendReceipt['status']): boolean {
+  return status === 'submitted' || status === 'in_review' || status === 'draft_saved'
+}
+
 class CmbSendWal extends WorkflowWal<{ receipt: CmbSendReceipt }, CmbSendWalProgress> {
   protected completed({ receipt }: { receipt: CmbSendReceipt }): boolean {
-    return receipt.status === 'submitted' || receipt.status === 'draft_saved'
+    return isCompletedCmbSendStatus(receipt.status)
   }
   protected notSent({ receipt }: { receipt: CmbSendReceipt }): boolean {
     return receipt.status === 'failed' && receipt.writeStarted === false
@@ -109,6 +113,11 @@ export async function runCmbEasyMarkFnPageWorld(
 ): Promise<CmbMarkFnReply> {
   const WRITE_TIMEOUT_MS = 90_000
   const READ_TIMEOUT_MS = 60_000
+  const TOTAL_DEADLINE_MS = 95_000
+  const deadlineAt = Date.now() + TOTAL_DEADLINE_MS
+  const remainingMs = () => deadlineAt - Date.now()
+  const deadlineError = () =>
+    Object.assign(new Error('单封招商提审超过 95 秒总时限，已主动中止以防雪崩。'), { nonRetryable: true })
   const steps: CmbExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
   const asRec = (v: unknown): Record<string, unknown> =>
@@ -127,12 +136,14 @@ export async function runCmbEasyMarkFnPageWorld(
     params: Record<string, string>,
     timeoutMs = WRITE_TIMEOUT_MS
   ): Promise<Record<string, unknown>> => {
+    const effectiveTimeout = Math.min(timeoutMs, remainingMs())
+    if (effectiveTimeout <= 0) throw deadlineError()
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, timeoutMs)
+    }, effectiveTimeout)
     try {
       const resp = await fetch(`/AjaxServers/${ashx}`, {
         method: 'POST',
@@ -181,7 +192,7 @@ export async function runCmbEasyMarkFnPageWorld(
         const ci = asRec(json.ClientInfo)
         if (ci.Status === false) {
           const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
-          if (isBusyText(msg) && attempt < 3) {
+          if (isBusyText(msg) && attempt < 3 && remainingMs() > 500) {
             lastErr = new Error(msg)
             await waitMs(250 * attempt)
             continue
@@ -192,7 +203,7 @@ export async function runCmbEasyMarkFnPageWorld(
       } catch (err) {
         lastErr = err
         const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
-        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        if (e.nonRetryable || !e.retryable || attempt >= 3 || remainingMs() <= 500) throw err
         await waitMs(250 * attempt)
       }
     }
@@ -436,6 +447,11 @@ export async function runCmbEasySendTaskPageWorld(
 ): Promise<CmbExecuteSendReply> {
   const WRITE_TIMEOUT_MS = 90_000
   const READ_TIMEOUT_MS = 60_000
+  const TOTAL_DEADLINE_MS = 150_000
+  const deadlineAt = Date.now() + TOTAL_DEADLINE_MS
+  const remainingMs = () => deadlineAt - Date.now()
+  const deadlineError = () =>
+    Object.assign(new Error('单封招商发文超过 150 秒总时限，已主动中止以防雪崩。'), { nonRetryable: true })
   const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const steps: CmbExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
@@ -479,12 +495,14 @@ export async function runCmbEasySendTaskPageWorld(
     params: Record<string, string>,
     timeoutMs = WRITE_TIMEOUT_MS
   ): Promise<Record<string, unknown>> => {
+    const effectiveTimeout = Math.min(timeoutMs, remainingMs())
+    if (effectiveTimeout <= 0) throw deadlineError()
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, timeoutMs)
+    }, effectiveTimeout)
     try {
       const resp = await fetch(`/AjaxServers/${ashx}`, {
         method: 'POST',
@@ -534,7 +552,7 @@ export async function runCmbEasySendTaskPageWorld(
         // Read endpoints legitimately return ClientInfo.Result=false with Status=true on .66.
         if (ci.Status === false) {
           const msg = asText(ci.Message).trim() || `EASY 读取失败 (${params.Call ?? ''})`
-          if (isBusyText(msg) && attempt < 3) {
+          if (isBusyText(msg) && attempt < 3 && remainingMs() > 500) {
             lastErr = new Error(msg)
             await waitMs(250 * attempt)
             continue
@@ -545,7 +563,7 @@ export async function runCmbEasySendTaskPageWorld(
       } catch (err) {
         lastErr = err
         const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
-        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        if (e.nonRetryable || !e.retryable || attempt >= 3 || remainingMs() <= 500) throw err
         await waitMs(250 * attempt)
       }
     }
@@ -753,16 +771,18 @@ export async function runCmbEasySendTaskPageWorld(
 
     let mailSubject = asText(infoRow.mail_subject).trim()
     const emptyResponse = (): Record<string, unknown> => ({})
-    const subjectFallbackPromise = !mailSubject
-      ? postReadForm('Mail.ashx', { Call: 'GetMailRule', mail_id: mailId, log_pagename: 'mail.aspx' }).catch(emptyResponse)
-      : Promise.resolve(emptyResponse())
-
-    const [caseContactRes, sigRes, sigListRes, ruleRes] = await Promise.all([
+    // Cap intra-task fan-out to 2 concurrent reads to avoid saturating Chrome's 6-connection origin limit.
+    const [caseContactRes, ruleRes] = await Promise.all([
       postReadForm('Mail.ashx', {
         Call: 'GetCaseContact',
         mail_id: mailId,
         log_pagename: 'mail.aspx',
       }),
+      !mailSubject
+        ? postReadForm('Mail.ashx', { Call: 'GetMailRule', mail_id: mailId, log_pagename: 'mail.aspx' }).catch(emptyResponse)
+        : Promise.resolve(emptyResponse()),
+    ])
+    const [sigRes, sigListRes] = await Promise.all([
       mailsetId
         ? postReadForm('Mail.ashx', { Call: 'GetSignature', mailset_id: mailsetId, log_pagename: 'mail.aspx' }).catch(emptyResponse)
         : Promise.resolve(emptyResponse()),
@@ -777,7 +797,6 @@ export async function runCmbEasySendTaskPageWorld(
             log_pagename: 'SignatureInfo.aspx',
           }).catch(emptyResponse)
         : Promise.resolve(emptyResponse()),
-      subjectFallbackPromise,
     ])
     if (!mailSubject) {
       const ruleSubj = asRec(ruleRes.subject)
@@ -1990,6 +2009,11 @@ export async function runCmbEasySubmitFlowPageWorld(params: {
 }): Promise<CmbExecuteSendReply> {
   const WRITE_TIMEOUT_MS = 90_000
   const READ_TIMEOUT_MS = 60_000
+  const TOTAL_DEADLINE_MS = 95_000
+  const deadlineAt = Date.now() + TOTAL_DEADLINE_MS
+  const remainingMs = () => deadlineAt - Date.now()
+  const deadlineError = () =>
+    Object.assign(new Error('单封招商提审超过 95 秒总时限，已主动中止以防雪崩。'), { nonRetryable: true })
   const steps: CmbExecutionStep[] = []
   const nowIso = () => new Date().toISOString()
   const mailId = (params.mailId || '').trim()
@@ -2033,12 +2057,14 @@ export async function runCmbEasySubmitFlowPageWorld(params: {
     bodyParams: Record<string, string>,
     timeoutMs = WRITE_TIMEOUT_MS
   ): Promise<Record<string, unknown>> => {
+    const effectiveTimeout = Math.min(timeoutMs, remainingMs())
+    if (effectiveTimeout <= 0) throw deadlineError()
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, timeoutMs)
+    }, effectiveTimeout)
     try {
       const resp = await fetch(`/AjaxServers/${ashx}`, {
         method: 'POST',
@@ -2087,7 +2113,7 @@ export async function runCmbEasySubmitFlowPageWorld(params: {
         const ci = asRec(json.ClientInfo)
         if (ci.Status === false) {
           const msg = asText(ci.Message).trim() || `EASY 读取失败 (${bodyParams.Call ?? ''})`
-          if (isBusyText(msg) && attempt < 3) {
+          if (isBusyText(msg) && attempt < 3 && remainingMs() > 500) {
             lastErr = new Error(msg)
             await waitMs(250 * attempt)
             continue
@@ -2098,7 +2124,7 @@ export async function runCmbEasySubmitFlowPageWorld(params: {
       } catch (err) {
         lastErr = err
         const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
-        if (e.nonRetryable || !e.retryable || attempt >= 3) throw err
+        if (e.nonRetryable || !e.retryable || attempt >= 3 || remainingMs() <= 500) throw err
         await waitMs(250 * attempt)
       }
     }
@@ -2339,6 +2365,12 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
   const fnWal = new CmbFnWal(host.journal)
   const sendWal = new CmbSendWal(host.journal)
   const submitFlowWal = new CmbSubmitFlowWal(host.journal)
+  const MAX_ACTIVE_SEND_EXECUTIONS = 3
+  const MAX_ACTIVE_SUBMIT_EXECUTIONS = 3
+  const inflightSendTasks = new Set<string>()
+  const inflightSubmitMails = new Set<string>()
+  let activeSendExecutions = 0
+  let activeSubmitExecutions = 0
 
   const getFreshContext = async (): Promise<EasyConnectionContext> => {
     const cur = host.getConnectionContext()
@@ -2607,6 +2639,15 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         return { ok: false, error: '发文任务参数不完整或 GUID 无效。' } satisfies CmbExecuteSendReply
       }
       const task = message.task
+      if (inflightSendTasks.has(task.taskKey)) {
+        return { ok: false, error: '该发文任务正在后台执行中，已拦截并发重入。' } satisfies CmbExecuteSendReply
+      }
+      if (activeSendExecutions >= MAX_ACTIVE_SEND_EXECUTIONS) {
+        return { ok: false, error: '后台发文并发槽位已满（3/3），已拒绝过载请求以防连接雪崩。' } satisfies CmbExecuteSendReply
+      }
+      inflightSendTasks.add(task.taskKey)
+      activeSendExecutions += 1
+      try {
       const expectedOrigin = ctx.easyOrigin
       const expectedOperator = ctx.operatorId.toLowerCase()
       const easyTabId = ctx.easyTabId
@@ -2636,8 +2677,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
         const raw = res[0]?.result as CmbExecuteSendReply | undefined
         const receipt = raw?.receipt
         if (receipt && head.revision !== undefined) {
-          const completed =
-            receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
+          const completed = isCompletedCmbSendStatus(receipt.status)
           await host.journal({
             slot: 'workflow-write',
             scope,
@@ -2721,10 +2761,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             })
             const raw = res[0]?.result as CmbExecuteSendReply | undefined
             if (raw?.receipt) {
-              const completed =
-                raw.receipt.status === 'submitted' ||
-                raw.receipt.status === 'in_review' ||
-                raw.receipt.status === 'draft_saved'
+              const completed = isCompletedCmbSendStatus(raw.receipt.status)
               await checkpoint({
                 phase: completed ? 'completed' : 'writing',
                 writeStarted: true,
@@ -2762,7 +2799,7 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
             canResume: (v): v is CmbSendWalProgress => isRecord(v) && v.writeStarted === false,
           }
         )
-        const ok = receipt.status === 'submitted' || receipt.status === 'in_review' || receipt.status === 'draft_saved'
+        const ok = isCompletedCmbSendStatus(receipt.status)
         const enriched = { ...receipt, easyOrigin: expectedOrigin }
         return ok
           ? ({ ok: true, receipt: enriched } satisfies CmbExecuteSendReply)
@@ -2770,6 +2807,10 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
       } catch (err) {
         const msg = err instanceof Error ? err.message : '执行招商发文异常。'
         return { ok: false, error: msg } satisfies CmbExecuteSendReply
+      }
+      } finally {
+        inflightSendTasks.delete(task.taskKey)
+        activeSendExecutions = Math.max(0, activeSendExecutions - 1)
       }
     }
 
@@ -2850,6 +2891,14 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
       if (!taskKey || !GUID_RE.test(mailId)) {
         return { ok: false, error: '提审参数不完整或 mail_id 无效。' } satisfies CmbExecuteSendReply
       }
+      if (inflightSubmitMails.has(mailId)) {
+        return { ok: false, error: '该邮件提审正在后台执行中，已拦截并发重入。' } satisfies CmbExecuteSendReply
+      }
+      if (activeSubmitExecutions >= MAX_ACTIVE_SUBMIT_EXECUTIONS) {
+        return { ok: false, error: '后台提审并发槽位已满（3/3），已拒绝过载请求以防连接雪崩。' } satisfies CmbExecuteSendReply
+      }
+      inflightSubmitMails.add(mailId)
+      activeSubmitExecutions += 1
       const caseVolume = typeof message.caseVolume === 'string' ? message.caseVolume.trim() : ''
       const reviewerId = typeof message.reviewerId === 'string' ? message.reviewerId.trim() : ''
       const reviewerName = typeof message.reviewerName === 'string' ? message.reviewerName.trim() : ''
@@ -2962,6 +3011,9 @@ export function createCmbAutomationHandler(host: CmbAutomationHost) {
       } catch (err) {
         const msg = err instanceof Error ? err.message : '执行招商发文提审异常。'
         return { ok: false, error: msg } satisfies CmbExecuteSendReply
+      } finally {
+        inflightSubmitMails.delete(mailId)
+        activeSubmitExecutions = Math.max(0, activeSubmitExecutions - 1)
       }
     }
 
