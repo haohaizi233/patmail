@@ -81,7 +81,7 @@ export interface PublicationLlmMessage {
 const KNOWN_US_FIRM_DOMAINS = new Set(['westbridgeip.com', 'fidelilaw.com', 'ipfirm.com'])
 
 const FALSE_PUBLICATION_PHRASE_RE =
-  /request\s+for\s+early\s+publication|请求提前公开|non-?publication\s+request|不公开请求|projected\s+publication\s+date|已经公开/gi
+  /Notice\s+of\s+(?:New\s+or\s+)?Revised\s+(?:Projected\s+)?Publication(?:\s+Date)?|NTC\.PUB\.DATE|预计公布日期|预计公开日期|公开日更新|公开日修订|WO\s+publication|PCT[_\s-]?Publication|request\s+for\s+early\s+publication|请求提前公开|non-?publication\s+request|不公开请求|projected\s+publication\s+date|已经公开/gi
 
 const TRADEMARK_MAIL_RE =
   /\bus-tm@|\btm@|trademark|美国商标|注册商标|商标审查|商标转让|商标续展/i
@@ -90,13 +90,13 @@ const US_DESIGN_MAIL_RE =
   /U\.?S\.?\s+Design\s+Application|\b(?:29|30)\/\d{3},\d{3}\b/i
 
 const POSITIVE_PUBLICATION_CUE_RE =
-  /\b(publication|published|pgpub|pub\.?\s*no\.?|notice\s+of\s+publication|report\s+of\s+publication|published\s+application|patent\s+application\s+publication)\b|NTC\.PUB|官方的?公开通知|公开通知|公布通知|收文公布|公开文本/i
+  /\b(publication|published|pgpub|pub\.?\s*no\.?|notice\s+of\s+publication|report\s+of\s+publication|published\s+application|patent\s+application\s+publication)\b|NTC\.PUB(?!\.DATE)|官方的?公开通知|公开通知|公布通知|收文公布|公开文本/i
 
 const STRONG_NON_PUBLICATION_BODY_RE =
-  /\b(eGrant|Issue\s+Notification|Patent\s+Certificate|Web85B|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|OA\d|EPQ_Response|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|Filing\s+Receipt|New\s+Application\s+Letter|Request\s+for\s+Early\s+Publication|INVOICE|Power\s+of\s+Attorney|Assignment|RCE|Amendment|Restriction|Reminder|IDS)\b|缴纳了授权费|授权通知|视撤通知书|授予保护声明|请求提前公开|转让获准|证据获准|账单|请款|办登/i
+  /\b(eGrant|Issue\s+Notification|Patent\s+Certificate|Web85B|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|OA\d|EPQ_Response|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|Filing\s+Receipt|New\s+Application\s+Letter|Request\s+for\s+Early\s+Publication|Notice\s+of\s+(?:New\s+or\s+)?Revised\s+(?:Projected\s+)?Publication(?:\s+Date)?|NTC\.PUB\.DATE|Potential\s+new\s+case\s+to\s+file\s+in\s+CN|English\s+translation\s+of\s+the\s+attached\s+WO\s+publication|INVOICE|Power\s+of\s+Attorney|Assignment|RCE|Amendment|Restriction|Reminder|IDS)\b|缴纳了授权费|授权通知|视撤通知书|授予保护声明|预计公布日期|预计公开日期|公开日更新|请求提前公开|转让获准|证据获准|账单|请款|办登/i
 
 const STRONG_NON_PUBLICATION_SUBJECT_RE =
-  /OA答复|审查意见|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|\bOA\d\b|EPQ_Response|Restriction|SE\s+CLEAR\s+REPORT|Examination\s+Report|Response\s+filed|一撰|二撰|对比文件|复审补正|Notice\s+of\s+Grant|Intention\s+to\s+Grant|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|视撤通知书|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|授予保护声明|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|eGrant|Issue\s+Notification|授权通知|办登|电子证书|Filing\s+report|Filing\s+receipt|Pre\s*filing|New\s+application|新申请|递交汇报|递交报告|请求提前公开|Request\s+for\s+Early\s+Publication|转让获准|证据获准|\binvoice\b|OVERDUE|Debit\s+Note|账单|请款|催款|付款|Trademark|商标|转让报告|\bAssignment\b|签字文件|Power\s+of\s+Attorney|Renewal|年费|Annuity/i
+  /OA答复|审查意见|Office\s+Action|Ex\s+Parte\s+Quayle|Non-Final\s+OA|Final\s+OA|\bOA\d\b|EPQ_Response|Restriction|SE\s+CLEAR\s+REPORT|Examination\s+Report|Response\s+filed|一撰|二撰|对比文件|复审补正|Notice\s+of\s+Grant|Intention\s+to\s+Grant|Notice\s+of\s+Allowance|Notice\s+of\s+Abandonment|视撤通知书|Notice\s+Regarding\s+POA|Post\s+Allowance\s+Review|Issue\s+Fee|Notice\s+of\s+Recordation|Notice\s+of\s+Patent\s+Expiration|Statement\s+of\s+Account|Statement\s+of\s+Grant\s+of\s+Protection|授予保护声明|PCT\/RO\/\d+|Invitation\s+to\s+Correct\s+Defects|Notification\s+of\s+Prescribed\s+Fees|Notice\s+of\s+(?:New\s+or\s+)?Revised\s+(?:Projected\s+)?Publication(?:\s+Date)?|NTC\.PUB\.DATE|预计公布日期|预计公开日期|公开日更新|Potential\s+new\s+case\s+to\s+file\s+in\s+CN|eGrant|Issue\s+Notification|授权通知|办登|电子证书|Filing\s+report|Filing\s+receipt|Pre\s*filing|New\s+application|新申请|递交汇报|递交报告|请求提前公开|Request\s+for\s+Early\s+Publication|转让获准|证据获准|\binvoice\b|OVERDUE|Debit\s+Note|账单|请款|催款|付款|Trademark|商标|转让报告|\bAssignment\b|签字文件|Power\s+of\s+Attorney|Renewal|年费|Annuity/i
 
 function stripFalsePublicationPhrases(text: string): string {
   return text.replace(FALSE_PUBLICATION_PHRASE_RE, ' ')
@@ -254,6 +254,9 @@ export function preFilterExmailListRow(
 export function shouldInspectPdfAttachment(fileName: string): boolean {
   const name = fileName.trim()
   if (!/\.pdf\b/i.test(name)) return false
+  if (/NTC\.PUB\.DATE|Notice\s+of\s+(?:New\s+or\s+)?Revised\s+(?:Projected\s+)?Publication(?:\s+Date)?|\bF_IDS\b|_EAR\.pdf$/i.test(name)) {
+    return false
+  }
   if (ATTACHMENT_PUBLICATION_OVERRIDE_RE.test(name)) return true
   if (NON_PUBLICATION_ATTACHMENT_RE.test(name)) return false
   return true
@@ -271,10 +274,14 @@ export function shouldInvokeTextLlmFallback(page1Text: string, fileName = ''): b
  * (e.g. "US20260390568A1.pdf" or "PA2610533PCT-US CNF075WOUS10-Notice of Publication US-2026-0384769-A1.PDF").
  */
 export function extractPubNoFromFileName(fileName: string): string {
-  const m = /\b(US[-\s]?(?:20\d{2}|19\d{2})[-/\s]?\d{7}[-\s]?[A-Z]\d?)\b/i.exec(fileName)
+  const cleaned = fileName.trim().replace(/\s*\([^)]+\)\s*$/, '').trim()
+  const m = /\b(US[-\s]?(?:20\d{2}|19\d{2})[-/\s]?\d{7}[-\s]?[A-Z]\d?)\b/i.exec(cleaned)
   if (m) return normalizePublicationNo(m[1])
+  // Ladas & Parry etc.: "PUBLICATION 20260407810.pdf" / "PUB_20260407810_A1.pdf"
+  const labeled = /\b(?:PUBLICATION|PUB)[\s_-]*(20\d{2})(\d{7})(?:[\s_-]*([A-Z]\d?))?\b/i.exec(cleaned)
+  if (labeled) return `US-${labeled[1]}-${labeled[2]}-${(labeled[3] || 'A1').toUpperCase()}`
   // Hauptman Ham 2025 format: bare 11-digit "20250196715.pdf"
-  const baseName = fileName.trim().split(/[/\\]/).pop() ?? fileName.trim()
+  const baseName = cleaned.split(/[/\\]/).pop() ?? cleaned
   const bare = /^(20\d{2})(\d{7})\.pdf$/i.exec(baseName)
   return bare ? `US-${bare[1]}-${bare[2]}-A1` : ''
 }
@@ -285,8 +292,15 @@ export function extractPubNoFromFileName(fileName: string): string {
  */
 export function sortPublicationPdfAttachments<T extends { name: string }>(atts: readonly T[]): T[] {
   const priority = (name: string): number => {
-    if (/notice\s*of\s*publication|publication\s*notice|ntc\.pub/i.test(name)) return 0
-    if (/patent\s*application\s*publication|\bUS[-\s]?20\d{2}[-/\s]?\d{7}[-\s]?[A-Z]\d?\b/i.test(name)) return 1
+    if (/notice\s+of\s+(?:new\s+or\s+)?revised\s+(?:projected\s+)?publication/i.test(name)) return 2
+    if (/notice\s*of\s*publication|publication\s*notice|ntc\.pub(?!\.date)|_np\.pdf$/i.test(name)) return 0
+    if (
+      /patent\s*application\s*publication|\bUS[-\s]?20\d{2}[-/\s]?\d{7}[-\s]?[A-Z]\d?\b|\b(?:PUBLICATION|PUB)[\s_-]*20\d{2}\d{7}\b/i.test(
+        name
+      )
+    ) {
+      return 1
+    }
     return 2
   }
   return [...atts].sort((a, b) => priority(a.name) - priority(b.name))
@@ -319,16 +333,26 @@ export function classifyEmailBeforePdfDownload(input: {
   if (US_DESIGN_MAIL_RE.test(input.subject)) {
     return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '美国外观无早期公开（跳过）' }
   }
-  const combined = `${input.subject}\n${input.topReplyText}\n${pdfNames.join('\n')}`
-  const cleanedCombined = stripFalsePublicationPhrases(combined)
-  if (POSITIVE_PUBLICATION_CUE_RE.test(cleanedCombined)) {
+  const replyAndFiles = `${input.topReplyText}\n${pdfNames.join('\n')}`
+  const cleanedReplyAndFiles = stripFalsePublicationPhrases(replyAndFiles)
+  const cleanedSubject = stripFalsePublicationPhrases(input.subject)
+
+  if (POSITIVE_PUBLICATION_CUE_RE.test(cleanedReplyAndFiles)) {
+    return { shouldInspectPdf: true, hasStrongPubCue: true, reason: '命中公布业务特征' }
+  }
+  if (POSITIVE_PUBLICATION_CUE_RE.test(cleanedSubject)) {
+    if (
+      STRONG_NON_PUBLICATION_BODY_RE.test(replyAndFiles) ||
+      /\bF_IDS\b|copy\s+of\s+the\s+IDS\s+filed/i.test(replyAndFiles)
+    ) {
+      return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '旧公布主题续发非公布业务（跳过）' }
+    }
     return { shouldInspectPdf: true, hasStrongPubCue: true, reason: '命中公布业务特征' }
   }
   const knownFirm = input.knownUsFirm ?? isKnownUsFirmDomain(domain)
   if (knownFirm) {
     return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '常用所来信未含公布特征（跳过）' }
   }
-  const replyAndFiles = `${input.topReplyText}\n${pdfNames.join('\n')}`
   if (STRONG_NON_PUBLICATION_BODY_RE.test(replyAndFiles) || STRONG_NON_PUBLICATION_SUBJECT_RE.test(input.subject)) {
     return { shouldInspectPdf: false, hasStrongPubCue: false, reason: '非公布阶段来信（跳过 PDF 下载）' }
   }
@@ -634,9 +658,12 @@ export function parsePublicationFromText(page1Text: string, fileName = ''): Publ
 const PUBLICATION_LLM_SYSTEM_PROMPT = `你是专利国际部官文识别专家。请判断提供的专利官文 PDF 第 1 页内容（以及附带的邮件线索）是否属于「收文公布 / 公开通知 / 专利申请公开文本」业务，并提取关键著录项目。
 注意：
 1. 不要依赖某家律所的邮件格式，重点以官文 PDF 第 1 页本体内容为准。
-2. 严防误判 OA 对比文件：如果该 PDF 是审查意见引用的对比文件/现有技术（例如申请号与邮件主题/正文提到的当前案件不符，或公开年份明显早于当前邮件超过 2 年），必须返回 "isPublication": false。
-3. 当前重点支持美国 USPTO（PUBLICATION NOTICE / NOTICE OF PUBLICATION OF APPLICATION / Patent Application Publication），同时兼容 EP/WO/JP/KR/CN 等国公布官文。
-4. 严格只输出一个 JSON 对象，不要输出任何额外解释或 Markdown。字段如下：
+2. 严防误判 OA 对比文件：如果该 PDF 是审查意见引用的对比文件/现有技术（例如申请号与邮件主题/正文提到的当前案件不符，或公开年份明显早于当前邮件超过 2 年），必须返回 "isPublication": false, "docKind": "not_publication"。
+3. 严防误判非正式公布通知：遇到 NEW OR REVISED PPD NOTICE / NOTICE OF NEW OR REVISED PROJECTED PUBLICATION DATE（预计公开日期变更通知）、Request for Early Publication（请求提前公开）、Filing Receipt（受理通知）等尚未正式公开的通知书，必须返回 "isPublication": false, "docKind": "not_publication"。
+4. 如果图片为空白、模糊或页面未清晰展示公开号/公开日，严禁依据邮件线索猜测或杜撰；图片空白时必须返回 "isPublication": false, "docKind": "not_publication", "confidence": 0。
+5. 当前重点支持美国 USPTO（PUBLICATION NOTICE / NOTICE OF PUBLICATION OF APPLICATION / Patent Application Publication），同时兼容 EP/WO/JP/KR/CN 等国公布官文。
+6. docKind 严格只允许以下枚举值之一："publication_notice" | "patent_publication" | "other_publication" | "not_publication"。
+7. 严格只输出一个 JSON 对象，不要输出任何额外解释或 Markdown。字段如下：
 {
   "isPublication": true 或 false,
   "country": "US" / "EP" / "WO" / "JP" / "KR" / "CN" / "",
@@ -692,6 +719,9 @@ export function buildPublicationLlmMessages(input: {
 
 export function parsePublicationLlmJson(rawContent: string): PublicationLlmResult {
   const trimmed = rawContent.trim()
+  if (!trimmed) {
+    throw new SyntaxError('AI 返回内容为空，请重试')
+  }
   const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
   const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed
   const firstBrace = candidate.indexOf('{')
@@ -707,9 +737,16 @@ export function parsePublicationLlmJson(rawContent: string): PublicationLlmResul
     'unknown',
   ])
   const rawKind = typeof parsed.docKind === 'string' ? parsed.docKind.trim() : 'unknown'
+  const lowerKind = rawKind.toLowerCase()
   const docKind: PublicationDocKind = validKinds.has(rawKind as PublicationDocKind)
     ? (rawKind as PublicationDocKind)
-    : (parsed.isPublication === true ? 'other_publication' : 'not_publication')
+    : lowerKind.includes('notice')
+      ? 'publication_notice'
+      : (lowerKind.includes('patent') || lowerKind.includes('application')) && lowerKind.includes('pub')
+        ? 'patent_publication'
+        : parsed.isPublication === true
+          ? 'other_publication'
+          : 'not_publication'
 
   const isPublication = Boolean(parsed.isPublication)
   const publicationNo = typeof parsed.publicationNo === 'string' ? normalizePublicationNo(parsed.publicationNo) : ''

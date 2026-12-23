@@ -106,14 +106,18 @@ const daysBackOptions = [
 const hasValidTab = computed(() => selectedTabId.value >= 0 && tabs.value.some(t => t.tabId === selectedTabId.value))
 
 const filteredRows = computed(() => {
-  if (activeFilter.value === 'all') return rows.value
-  if (activeFilter.value === 'publication') {
-    return rows.value.filter(r => r.reviewStatus !== 'not-publication')
-  }
-  if (activeFilter.value === 'needs-review') {
-    return rows.value.filter(r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict')
-  }
-  return rows.value.filter(r => r.reviewStatus === 'not-publication')
+  const list =
+    activeFilter.value === 'all'
+      ? rows.value
+      : activeFilter.value === 'publication'
+        ? rows.value.filter(r => r.reviewStatus !== 'not-publication')
+        : activeFilter.value === 'needs-review'
+          ? rows.value.filter(r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict')
+          : rows.value.filter(r => r.reviewStatus === 'not-publication')
+  return list
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => (b.row.sentAt - a.row.sentAt) || (a.index - b.index))
+    .map(item => item.row)
 })
 
 const stats = computed(() => {
@@ -475,6 +479,30 @@ async function analyzeOneMail(
       }
     }
 
+    if (inspect.blankRender) {
+      return {
+        fileName: att.name,
+        href: att.href,
+        pdfKind: inspect.pdfKind,
+        meaningfulChars: inspect.meaningfulChars,
+        detectMethod: 'llm-vision',
+        parsed: {
+          isPublication: false,
+          country: '',
+          docKind: 'unknown',
+          publicationNo: '',
+          publicationDate: '',
+          applicationNo: '',
+          docketNo: '',
+          title: '',
+          confidence: 0,
+          missingFields: ['publicationNo', 'publicationDate'],
+          reason: 'PDF 第 1 页渲染结果为空白，未发送视觉 AI',
+        },
+        error: 'PDF 第 1 页渲染结果为空白，图像解码失败',
+      }
+    }
+
     if (!inspect.imageDataUrl) {
       return {
         fileName: att.name,
@@ -572,6 +600,7 @@ async function analyzeOneMail(
 
     if (firstComplete && pdfAtts.length > 1) {
       // Cross-check remaining PDFs via filename pubNo without downloading multi-MB files.
+      let matchedFileName = ''
       for (const restAtt of pdfAtts.slice(1)) {
         const fnPubNo = extractPubNoFromFileName(restAtt.name)
         if (fnPubNo && fnPubNo !== firstResult.parsed.publicationNo) {
@@ -587,6 +616,14 @@ async function analyzeOneMail(
               reason: `附件文件名含公开号 ${fnPubNo}`,
             },
           })
+        } else if (fnPubNo && fnPubNo === firstResult.parsed.publicationNo) {
+          matchedFileName = restAtt.name
+        }
+      }
+      if (matchedFileName && results.length === 1) {
+        firstResult.parsed = {
+          ...firstResult.parsed,
+          reason: `${firstResult.parsed.reason}；已与第二份附件文件名核对一致（免下载大文件）`,
         }
       }
       return mergeAttachmentPublicationResults(
@@ -906,6 +943,9 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
       return
     }
     if (row.sentAt > 0) detailRes.mail.sentAt = row.sentAt
+    if (!detailRes.mail.sender && row.sender) detailRes.mail.sender = row.sender
+    if (!detailRes.mail.senderDomain && row.senderDomain) detailRes.mail.senderDomain = row.senderDomain
+    if (!detailRes.mail.sentTimeText && row.sentTimeText) detailRes.mail.sentTimeText = row.sentTimeText
     const pools = { pdfPool: new PermitPool(4), llmPool: new PermitPool(3) }
     const updated = await analyzeOneMail(selectedTabId.value, detailRes.mail, pools, abort.signal, true)
     upsertRow(updated)

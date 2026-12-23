@@ -300,6 +300,21 @@ describe('publication-intake domain logic', () => {
   })
 })
 
+describe('publication-intake live-audit regressions', () => {
+  it('extracts pub no from labeled filenames and tolerates size suffix', () => {
+    expect(extractPubNoFromFileName('PUBLICATION 20260407810.pdf')).toBe('US-2026-0407810-A1')
+    expect(extractPubNoFromFileName('US20260332956A1.pdf (2.29M)')).toBe('US-2026-0332956-A1')
+  })
+
+  it('normalizes natural-language docKind and rejects empty LLM output', () => {
+    const parsed = parsePublicationLlmJson(
+      '{"isPublication":true,"docKind":"Notice of Publication of Application","publicationNo":"US-2026-0332956-A1","publicationDate":"2026-10-22","confidence":0.99}'
+    )
+    expect(parsed.docKind).toBe('publication_notice')
+    expect(() => parsePublicationLlmJson('  ')).toThrow(SyntaxError)
+  })
+})
+
 describe('publication-intake prefilter and normalization branches', () => {
   it('skips rows without attachments and internal domains', () => {
     expect(
@@ -536,5 +551,85 @@ describe('publication-intake prefilter and normalization branches', () => {
     // Hauptman Ham 2025 bare 11-digit filename
     expect(extractPubNoFromFileName('20250196715.pdf')).toBe('US-2025-0196715-A1')
     expect(extractPubNoFromFileName('20250199338.pdf')).toBe('US-2025-0199338-A1')
+  })
+
+  it('eliminates all 4 remaining edge cases from the 21,320-email full-history audit', () => {
+    // 1. Notice of New or Revised [Projected] Publication Date (all 3 firms: 33 WB + 6 Fideli + 1 HH)
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '回复: U.S. Utility Application 19/843,872 | Your Ref.: P-26HC5029US; CENFO Ref: PA2611359PCT-US',
+        sender: 'docket@westbridgeip.com',
+        topReplyText: '关于题述申请，我们收到了来自USPTO的Notice of New or Revised Publication Date，其中更新了本申请的预计公开日期。',
+        attachmentNames: ['P-26HC5029US-Notice of New or Revised Publication Date.PDF'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '【Notice of New or Revised Projected Publication Date(预计公布日期通知书)】贵方卷号：PA2611147PCT-US',
+        sender: 'us-patent@fidelilaw.com',
+        topReplyText: '随函附上本案有关预计公布日期（2026-11-05）的官文供您查阅。',
+        attachmentNames: ['PA2611147PCT-US CNF077WOUS10-Notice of New or Revised Publication Date.PDF'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '(RTC) Your Ref: PA2610572PCT-US - Our Ref: C6143-281 - Notice of Recordation and Notice of Revised Publication',
+        sender: 'tstepney@ipfirm.com',
+        topReplyText: 'You will find attached a Notice of Recordation. Also attached is a Notice of Revised Publication Date.',
+        attachmentNames: ['19727518 20260911 NTC.PUB.DATE51192232.pdf', 'Notice.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+    expect(shouldInspectPdfAttachment('19727518 20260911 NTC.PUB.DATE51192232.pdf')).toBe(false)
+    expect(shouldInspectPdfAttachment('P-26HC5029US-Notice of New or Revised Publication Date.PDF')).toBe(false)
+
+    // 2. Old Notice of Publication subject reused for IDS filing
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '(RTC) Your Ref: PA2410287PCT-US - Our Ref: C6143-182 - Notice of Publication and Published Application',
+        sender: 'tstepney@ipfirm.com',
+        topReplyText: 'In accordance with your instructions, attached please find a copy of the IDS filed with the USPTO.',
+        attachmentNames: ['2025-04-23_EAR.pdf', 'F_IDS.pdf', 'INVOICE NO. 281511.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+    expect(shouldInspectPdfAttachment('F_IDS.pdf')).toBe(false)
+    expect(shouldInspectPdfAttachment('2025-04-23_EAR.pdf')).toBe(false)
+
+    // 3. WO translation / inbound CN filing inquiries
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: 'RE: RE: 【Public Comment】 | Your Ref: C6143-M1588 | CENFO Ref: PY2610475CN-US',
+        sender: 'akendall@ipfirm.com',
+        topReplyText: 'Please provide us with an English translation of the attached WO publication to proceed with the submission.',
+        attachmentNames: ['5-WO2019016419A1.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: 'Potential new case to file in CN',
+        sender: 'ysuo@ipfirm.com',
+        topReplyText: 'We received an inquiry from a prospective client in Japan for filing applications in China.',
+        attachmentNames: ['WO_2017_169826 A1.pdf'],
+      }).shouldInspectPdf
+    ).toBe(false)
+
+    // 4. Real Corrected Published Application (A9) & historical 2019-2020 _NP.pdf MUST still be kept & prioritized!
+    expect(
+      classifyEmailBeforePdfDownload({
+        subject: '(RTC) Your Ref: PA2311399PCT-US - Our Ref: C6143-158 - Notice of Publication and Corrected Published Application',
+        sender: 'tstepney@ipfirm.com',
+        topReplyText: 'Attached is the Notice of Publication and Corrected Published Application for the referenced application.',
+        attachmentNames: ['18403981 20240715 NTC.PUB85262897.pdf', 'US20240235013A9.pdf'],
+      }).shouldInspectPdf
+    ).toBe(true)
+
+    expect(
+      sortPublicationPdfAttachments([
+        { name: 'Other.pdf' },
+        { name: '2020-08-27_NP.pdf' },
+      ])[0].name
+    ).toBe('2020-08-27_NP.pdf')
   })
 })

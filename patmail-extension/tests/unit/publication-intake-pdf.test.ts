@@ -52,6 +52,8 @@ describe('publication-intake pdf helpers', () => {
     expect(result.meaningfulChars).toBeGreaterThanOrEqual(40)
     expect(result.page1Text).not.toMatch(/\s{2,}/)
     expect(result.imageDataUrl).toBeUndefined()
+    const firstDocArgs = getDocumentMock.mock.calls[0]?.[0] as { wasmUrl?: string } | undefined
+    expect(firstDocArgs?.wasmUrl).toMatch(/pdfjs-wasm\/$/)
     expect(task.destroy).toHaveBeenCalledOnce()
   })
 
@@ -100,6 +102,51 @@ describe('publication-intake pdf helpers', () => {
       const result = await inspectPublicationPdfFirstPage(new Uint8Array([1]), { forceRenderImage: true })
       expect(result.pdfKind).toBe('text')
       expect(result.imageDataUrl).toBe('data:image/jpeg;base64,force')
+    } finally {
+      createElement.mockRestore()
+    }
+  })
+
+  it('detects a blank rendered canvas and omits imageDataUrl', async () => {
+    pdfTaskWithText('扫描件')
+    const whitePixels = new Uint8ClampedArray(200 * 200 * 4).fill(255)
+    const ctx = {
+      fillStyle: '',
+      fillRect: vi.fn(),
+      getImageData: vi.fn(() => ({ data: whitePixels })),
+    }
+    const toDataURL = vi.fn(() => 'data:image/png;base64,should-not-be-used')
+    const canvas = { width: 0, height: 0, getContext: () => ctx, toDataURL }
+    const createElement = vi.spyOn(document, 'createElement').mockReturnValue(canvas as unknown as HTMLElement)
+    try {
+      const result = await inspectPublicationPdfFirstPage(new Uint8Array([1]))
+      expect(result.blankRender).toBe(true)
+      expect(result.imageDataUrl).toBeUndefined()
+      expect(toDataURL).not.toHaveBeenCalled()
+    } finally {
+      createElement.mockRestore()
+    }
+  })
+
+  it('returns PNG imageDataUrl when rendered canvas contains non-white pixels', async () => {
+    pdfTaskWithText('扫描件')
+    const pixels = new Uint8ClampedArray(200 * 200 * 4).fill(255)
+    pixels[0] = 20
+    pixels[1] = 20
+    pixels[2] = 20
+    const ctx = {
+      fillStyle: '',
+      fillRect: vi.fn(),
+      getImageData: vi.fn(() => ({ data: pixels })),
+    }
+    const toDataURL = vi.fn((type?: string) => (type === 'image/png' ? 'data:image/png;base64,ink' : 'data:image/jpeg;base64,fallback'))
+    const canvas = { width: 0, height: 0, getContext: () => ctx, toDataURL }
+    const createElement = vi.spyOn(document, 'createElement').mockReturnValue(canvas as unknown as HTMLElement)
+    try {
+      const result = await inspectPublicationPdfFirstPage(new Uint8Array([1]))
+      expect(result.blankRender).toBeUndefined()
+      expect(result.imageDataUrl).toBe('data:image/png;base64,ink')
+      expect(toDataURL).toHaveBeenCalledWith('image/png')
     } finally {
       createElement.mockRestore()
     }

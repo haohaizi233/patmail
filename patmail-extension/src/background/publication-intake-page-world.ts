@@ -1,5 +1,5 @@
 import { getBuiltInVisionConfig, loadAgentConfig } from '../agent/config'
-import { LlmError, chatCompletionMultimodal, servedModel } from '../agent/llm'
+import { LlmError, chatCompletionMultimodal, llmFailureKind, modelDialect, servedModel } from '../agent/llm'
 import {
   PUBLICATION_INTAKE_CHANNEL,
   type PublicationAnalyzeLlmReply,
@@ -87,10 +87,42 @@ export function runReadCurrentExmailPageWorld(): PublicationReadMailReply {
     }
     if (!mailid) mailid = `current-${Date.now()}`
 
-    const senderEl = doc.querySelector('#from, .addr_basic, [t="addr"]')
-    const senderRaw = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim()
-    const domainMatch = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(senderRaw)
-    const senderDomain = domainMatch ? domainMatch[1].toLowerCase() : ''
+    const extractSender = (root: Document): { sender: string; senderDomain: string } => {
+      const toDomain = (raw: string): string => {
+        const m = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(raw)
+        return m ? m[1].toLowerCase() : ''
+      }
+      const fromTitle = Array.from(root.querySelectorAll('.addrtitle')).find(el =>
+        /发件人|From/i.test(el.textContent || '')
+      )
+      const spanFromTitle = fromTitle?.parentElement?.querySelector<HTMLElement>('span[e]')
+      const addrSpan = spanFromTitle ?? root.querySelector<HTMLElement>('span[t="1"][e]')
+      if (addrSpan) {
+        const email = (addrSpan.getAttribute('e') || '').trim()
+        const name = (addrSpan.getAttribute('n') || '').replace(/[\s\u00a0]+/g, ' ').trim()
+        if (email) {
+          const sender = name && !name.includes(email) ? `${name} <${email}>` : email
+          return { sender, senderDomain: toDomain(email) }
+        }
+      }
+      const attrEl = root.querySelector<HTMLElement>('[mimefrom], [fromaddr]')
+      const attrEmail = (attrEl?.getAttribute('mimefrom') || attrEl?.getAttribute('fromaddr') || '').trim()
+      if (attrEmail) {
+        return { sender: attrEmail, senderDomain: toDomain(attrEmail) }
+      }
+      const senderEl = root.querySelector('#from, .addr_basic, [t="addr"]')
+      const senderRaw = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim()
+      if (senderRaw) {
+        return { sender: senderRaw, senderDomain: toDomain(senderRaw) }
+      }
+      const headerText = (root.querySelector('#mailinfo, .readmailinfo')?.textContent || '')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+      const headerMatch = /发件人\s*[:：]\s*([^\n]+?)(?=\s*(?:拒收|时\s*间|收件人|$))/.exec(headerText)
+      const fallback = (headerMatch?.[1] || '').trim()
+      return { sender: fallback, senderDomain: toDomain(fallback) }
+    }
+    const { sender: senderRaw, senderDomain } = extractSender(doc)
 
     const extractSentTimeText = (root: Document): string => {
       const direct = (root.querySelector('#time')?.textContent || '').replace(/\s+/g, ' ').trim()
@@ -118,16 +150,23 @@ export function runReadCurrentExmailPageWorld(): PublicationReadMailReply {
     for (const a of attLinks) {
       const parent = a.closest('.att_bt')
       const nameNode = parent?.querySelector('.name_big')
-      const rawLine = (nameNode?.textContent || parent?.textContent || a.textContent || '')
+      const cleanNameSpan = nameNode?.querySelector('span:not(.graytext)')
+      const sizeSpan = nameNode?.querySelector('span.graytext')
+      let cleanName = (cleanNameSpan?.textContent || '').replace(/\u00a0/g, ' ').trim()
+      let sizeText = (sizeSpan?.textContent || '')
         .replace(/\u00a0/g, ' ')
-        .split(/\r?\n/)[0]
+        .replace(/^\s*\(([^)]+)\)\s*$/, '$1')
         .trim()
-      const sizeMatch = /\(([^)]+)\)\s*(?:下载|打开|预览.*)?$/.exec(rawLine)
-      const sizeText = sizeMatch ? sizeMatch[1].trim() : ''
-      const cleanName = rawLine
-        .replace(/\s*\([^)]+\)\s*(?:下载|打开|预览.*)?$/, '')
-        .replace(/\s*(?:下载|打开|预览).*$/, '')
-        .trim()
+      if (!cleanName) {
+        const rawLine = (nameNode?.textContent || parent?.textContent || a.textContent || '')
+          .replace(/\u00a0/g, ' ')
+          .split(/\r?\n/)[0]
+          .trim()
+        const withoutActions = rawLine.replace(/\s*(?:下载|打开|预览).*$/, '').trim()
+        const sizeMatch = /\s*\(([^)]+)\)\s*$/.exec(withoutActions)
+        if (sizeMatch && !sizeText) sizeText = sizeMatch[1].trim()
+        cleanName = withoutActions.replace(/\s*\(([^)]+)\)\s*$/, '').trim()
+      }
       const rawHref = a.getAttribute('href') || ''
       const href = rawHref ? new URL(rawHref, doc.location.href).href : ''
       if (!href || !cleanName) continue
@@ -289,8 +328,21 @@ export async function runScanExmailListPageWorld(
 
           const tr = inp.closest('tr')
           // Prefer .tt over td.gt u because td.gt u truncates prefixes like [Report of Publication] / (RTC) Your Ref:
-          const subjectEl = tr?.querySelector<HTMLElement>('.tt') ?? tr?.querySelector<HTMLElement>('td.gt')
-          const subject = (subjectEl?.textContent || tr?.textContent || '').replace(/\s+/g, ' ').trim()
+          // When falling back to td.gt, clone and strip b.no/.no preview snippets so body previews never pollute subject pre-filtering.
+          const ttEl = tr?.querySelector<HTMLElement>('.tt')
+          let subject = ''
+          if (ttEl) {
+            subject = (ttEl.textContent || '').replace(/\s+/g, ' ').trim()
+          } else {
+            const gtEl = tr?.querySelector<HTMLElement>('td.gt')
+            if (gtEl) {
+              const gtClone = gtEl.cloneNode(true) as HTMLElement
+              gtClone.querySelectorAll('b.no, .no').forEach(node => node.remove())
+              subject = (gtClone.textContent || '').replace(/\s+/g, ' ').trim()
+            } else {
+              subject = (tr?.textContent || '').replace(/\s+/g, ' ').trim()
+            }
+          }
           const hasAttachment = Boolean(tr?.querySelector('.cij.Ju, .ico_att, [title*="附件"]'))
 
           rows.push({
@@ -374,10 +426,42 @@ export async function runReadExmailDetailPageWorld(mailid: string): Promise<Publ
     const subjectEl = doc.querySelector('#subject, .sub_title')
     const subject = (subjectEl?.textContent || '').replace(/\s+/g, ' ').trim()
 
-    const senderEl = doc.querySelector('#from, .addr_basic, [t="addr"]')
-    const senderRaw = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim()
-    const domainMatch = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(senderRaw)
-    const senderDomain = domainMatch ? domainMatch[1].toLowerCase() : ''
+    const extractSender = (root: Document): { sender: string; senderDomain: string } => {
+      const toDomain = (raw: string): string => {
+        const m = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(raw)
+        return m ? m[1].toLowerCase() : ''
+      }
+      const fromTitle = Array.from(root.querySelectorAll('.addrtitle')).find(el =>
+        /发件人|From/i.test(el.textContent || '')
+      )
+      const spanFromTitle = fromTitle?.parentElement?.querySelector<HTMLElement>('span[e]')
+      const addrSpan = spanFromTitle ?? root.querySelector<HTMLElement>('span[t="1"][e]')
+      if (addrSpan) {
+        const email = (addrSpan.getAttribute('e') || '').trim()
+        const name = (addrSpan.getAttribute('n') || '').replace(/[\s\u00a0]+/g, ' ').trim()
+        if (email) {
+          const sender = name && !name.includes(email) ? `${name} <${email}>` : email
+          return { sender, senderDomain: toDomain(email) }
+        }
+      }
+      const attrEl = root.querySelector<HTMLElement>('[mimefrom], [fromaddr]')
+      const attrEmail = (attrEl?.getAttribute('mimefrom') || attrEl?.getAttribute('fromaddr') || '').trim()
+      if (attrEmail) {
+        return { sender: attrEmail, senderDomain: toDomain(attrEmail) }
+      }
+      const senderEl = root.querySelector('#from, .addr_basic, [t="addr"]')
+      const senderRaw = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim()
+      if (senderRaw) {
+        return { sender: senderRaw, senderDomain: toDomain(senderRaw) }
+      }
+      const headerText = (root.querySelector('#mailinfo, .readmailinfo')?.textContent || '')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+      const headerMatch = /发件人\s*[:：]\s*([^\n]+?)(?=\s*(?:拒收|时\s*间|收件人|$))/.exec(headerText)
+      const fallback = (headerMatch?.[1] || '').trim()
+      return { sender: fallback, senderDomain: toDomain(fallback) }
+    }
+    const { sender: senderRaw, senderDomain } = extractSender(doc)
 
     const extractSentTimeText = (root: Document): string => {
       const direct = (root.querySelector('#time')?.textContent || '').replace(/\s+/g, ' ').trim()
@@ -415,16 +499,23 @@ export async function runReadExmailDetailPageWorld(mailid: string): Promise<Publ
     for (const a of attLinks) {
       const parent = a.closest('.att_bt')
       const nameNode = parent?.querySelector('.name_big')
-      const rawLine = (nameNode?.textContent || parent?.textContent || a.textContent || '')
+      const cleanNameSpan = nameNode?.querySelector('span:not(.graytext)')
+      const sizeSpan = nameNode?.querySelector('span.graytext')
+      let cleanName = (cleanNameSpan?.textContent || '').replace(/\u00a0/g, ' ').trim()
+      let sizeText = (sizeSpan?.textContent || '')
         .replace(/\u00a0/g, ' ')
-        .split(/\r?\n/)[0]
+        .replace(/^\s*\(([^)]+)\)\s*$/, '$1')
         .trim()
-      const sizeMatch = /\(([^)]+)\)\s*(?:下载|打开|预览.*)?$/.exec(rawLine)
-      const sizeText = sizeMatch ? sizeMatch[1].trim() : ''
-      const cleanName = rawLine
-        .replace(/\s*\([^)]+\)\s*(?:下载|打开|预览.*)?$/, '')
-        .replace(/\s*(?:下载|打开|预览).*$/, '')
-        .trim()
+      if (!cleanName) {
+        const rawLine = (nameNode?.textContent || parent?.textContent || a.textContent || '')
+          .replace(/\u00a0/g, ' ')
+          .split(/\r?\n/)[0]
+          .trim()
+        const withoutActions = rawLine.replace(/\s*(?:下载|打开|预览).*$/, '').trim()
+        const sizeMatch = /\s*\(([^)]+)\)\s*$/.exec(withoutActions)
+        if (sizeMatch && !sizeText) sizeText = sizeMatch[1].trim()
+        cleanName = withoutActions.replace(/\s*\(([^)]+)\)\s*$/, '').trim()
+      }
       const rawHref = a.getAttribute('href') || ''
       const href = rawHref ? new URL(rawHref, location.origin).href : ''
       if (!href || !cleanName) continue
@@ -551,19 +642,75 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
           pdfPageText,
           imageDataUrl,
         })
-        const outcome = await chatCompletionMultimodal(config, {
-          messages,
-          temperature: 0,
-          timeoutMs: 90_000,
-        })
-        const rawText = outcome.choices[0]?.content ?? ''
-        const result = parsePublicationLlmJson(rawText)
-        const reply: PublicationAnalyzeLlmReply = {
-          ok: true,
-          result,
-          model: servedModel(outcome, config.model),
+        let useResponseFormat = modelDialect(config) === 'mimo'
+        const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+        const invokeOnce = async (maxTokensOverride?: number) => {
+          const effectiveConfig =
+            maxTokensOverride !== undefined ? { ...config, maxTokens: maxTokensOverride } : config
+          return chatCompletionMultimodal(effectiveConfig, {
+            messages,
+            temperature: 0,
+            ...(useResponseFormat ? { responseFormat: { type: 'json_object' } } : {}),
+            timeoutMs: 90_000,
+          })
         }
-        return reply
+
+        let outcome
+        let lastError: unknown
+        let retriedFormat = false
+        let retriedTransient = false
+        let retriedJson = false
+        let boostedTokens: number | undefined
+
+        while (true) {
+          try {
+            outcome = await invokeOnce(boostedTokens)
+          } catch (err) {
+            if (err instanceof LlmError && err.status === 400 && useResponseFormat && !retriedFormat) {
+              retriedFormat = true
+              useResponseFormat = false
+              continue
+            }
+            if (
+              err instanceof LlmError &&
+              !retriedTransient &&
+              ['rate_limit', 'upstream', 'transient', 'timeout'].includes(llmFailureKind(err))
+            ) {
+              retriedTransient = true
+              await sleep(600)
+              continue
+            }
+            throw err
+          }
+
+          const choice = outcome.choices[0]
+          const rawText = choice?.content ?? ''
+          try {
+            if ((choice?.finishReason === 'length' || !rawText.trim()) && !retriedJson) {
+              retriedJson = true
+              boostedTokens = Math.max(config.maxTokens, 8192)
+              await sleep(600)
+              continue
+            }
+            const result = parsePublicationLlmJson(rawText)
+            const reply: PublicationAnalyzeLlmReply = {
+              ok: true,
+              result,
+              model: servedModel(outcome, config.model),
+            }
+            return reply
+          } catch (parseErr) {
+            lastError = parseErr
+            if (parseErr instanceof SyntaxError && !retriedJson) {
+              retriedJson = true
+              boostedTokens = Math.max(config.maxTokens, 8192)
+              await sleep(600)
+              continue
+            }
+            throw lastError
+          }
+        }
       } catch (err) {
         if (err instanceof LlmError && mode === 'vision' && (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 422)) {
           return {
