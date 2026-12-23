@@ -18,10 +18,13 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 - [360 知识产权管理系统（IPMS）：页面路由、答复与附件上传](external-platforms/360-ipms.md)
 - [美的 IPMS：OA 待办、附件上传、审批与回执](external-platforms/midea-ipms.md)
 - [腾讯企业邮：吉利委案列表与正文读取](external-platforms/exmail-geely.md)
+- [TCL IPMS：官文预签名直传与归档状态回查](external-platforms/tcl-ipms.md)
+- [中国人民银行：人民币汇率中间价抓取](external-platforms/pbc-rates.md)
+- [本机流式下载桥接服务（patmail-stream-v1）](external-platforms/local-stream-download-bridge.md)
 
 扩展与客户端协议见[桌面 Native Messaging 桥接](../patmail-desktop-manager/docs/bridge.md)。
 
-按「入口 + Call」去重后，本索引共 **586** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
+按「入口 + Call」去重后，本索引共 **596** 个接口。同名但入口不同的分开计算，例如三个 `GetCaseInfo`。`GetPublishConfig` 有三个入口：`Common.ashx`、`BaseInfo.ashx` 与 `Bill.ashx`。
 
 表里的数字指向对应专题。14–43 已于 2026-12-21 完成 EASY 原站原生 CDP 只读实测与前端 `.aspx`/`.js` 源码交叉核验（保留原 HAR 抓包结构并脱敏）；44–50 按 Handler 和 Call 提供请求、参数及回执，工作流时序仍可在各专题中查阅。
 
@@ -118,10 +121,10 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 |---|---:|
 | [CaseInfo.ashx](#caseinfoashx) | 100 |
 | [Common.ashx](#commonashx) | 113 |
-| [Customer.ashx](#customerashx) | 52 |
+| [Customer.ashx](#customerashx) | 54 |
 | [Mail.ashx](#mailashx) | 28 |
 | [Bill.ashx](#billashx) | 23 |
-| [PatentAction.ashx](#patentactionashx) | 52 |
+| [PatentAction.ashx](#patentactionashx) | 60 |
 | [Report.ashx](#reportashx) | 29 |
 | [BaseInfo.ashx](#baseinfoashx) | 28 |
 | [Notice.ashx](#noticeashx) | 34 |
@@ -150,7 +153,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | [FileHandler.ashx](#filehandlerashx) | 1 |
 | [UploadFile.ashx](#uploadfileashx) | 5 |
 | [Forms/MultiUPload/UploadMethod.ashx](#formsmultiuploaduploadmethodashx) | 1 |
-| 合计 | 586 |
+| 合计 | 596 |
 
 ## 全部接口
 
@@ -158,7 +161,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### CaseInfo.ashx
 
-99 个。
+100 个。
 
 | Call | 文档 |
 |---|---|
@@ -389,7 +392,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### Customer.ashx
 
-52 个。
+54 个。
 
 | Call | 文档 |
 |---|---|
@@ -401,6 +404,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetCustCredit` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
 | `GetCustCreditById` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
 | `GetCustomerById` | [52](52-吉利新建提案.md#geely-easy-page-customer)。提案原页面接口 |
+| `SaveApplicantInfo` | [52](52-吉利新建提案.md)。新建客户申请人 |
 | `SaveContactInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存联系人 |
 | `SaveInventorInfo` | [52](52-吉利新建提案.md#geely-easy-current-calls)。保存发明人 |
 | `AllowShowCustomer` | [11](11-客户要求.md#allowshowcustomer)。响应正文未保存 |
@@ -431,6 +435,7 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 | `GetCustomerlist` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) · [11](11-客户要求.md#getcustomerlist) |
 | `GetCustomerVisit` | [19](19-客户-资料与合同.md#19-客户-资料与合同.md) |
 | `GetDemandInfo` | [11](11-客户要求.md#getdemandinfo)。这次抓包没有这条请求 |
+| `GetInventorInfo` | [52](52-吉利新建提案.md)。读取客户发明人全量栏位 |
 | `GetInventorList` | [20](20-客户-跟进.md#20-客户-跟进.md) |
 | `GetLocalAgency` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
 | `GetOfficeClassification` | [35](35-案件客户与专利费用.md#35-案件客户与专利费用.md) |
@@ -519,10 +524,18 @@ Content-Type：`application/x-www-form-urlencoded; charset=UTF-8`
 
 ### PatentAction.ashx
 
-49 个。
+60 个。
 
 | Call | 文档 |
 |---|---|
+| `ApplySubmit` | [52](52-吉利新建提案.md#geely-proposal-apply-submit) · [58](58-360立案.md)。提案提审写入 |
+| `GetApplyCaseApplicant` | [58](58-360立案.md)。读取提案子案已绑定申请人（含费减备案信息） |
+| `GetApplyInfo` | [58](58-360立案.md)。按 apply_id 回查提案主表 |
+| `GetCaseList` | [52](52-吉利新建提案.md) · [58](58-360立案.md)。查询提案下子案列表 |
+| `GetCustomerInventors` | [52](52-吉利新建提案.md)。读取客户发明人池 |
+| `InsertInventor` | [52](52-吉利新建提案.md)。提案页新建并绑定单条发明人 |
+| `InsertInventorNew` | [52](52-吉利新建提案.md)。正式案件批量新建并绑定发明人 |
+| `SaveAgent` | [58](58-360立案.md)。保存提案子案代理机构/代理人 |
 | `LoadAllCustomer` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
 | `LoadCustomerAgency` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
 | `LoadFromStage` | [55](55-历史页面接口.md#archived-patentactionashx)。历史页面脚本 |
