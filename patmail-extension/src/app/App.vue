@@ -161,18 +161,34 @@ watch(() => workspace.connection.value.accountOffer?.operatorId ?? '', async (op
   askingOperator = ''
 })
 
+let initialLoadRetryTimer: ReturnType<typeof setTimeout> | undefined
+
 onMounted(() => {
   window.addEventListener('hashchange', onHash)
   // 开恢复账本要编译 WASM、抄执行记录，都不挡首屏：排到空闲里干。
   runWhenIdle(() => {
     void restoreLocalExecutions().finally(() => { void mirrorLocalExecutions() })
   })
-  void hydrateCustomerMode().then(() => {
+  void hydrateCustomerMode().then(async () => {
     mode.value = customerMode()
-    void workspace.call({ action: 'load' })
+    const res = await workspace.call({ action: 'load' })
+    if (!res && workspace.connection.value.sessionStatus !== 'authenticated') {
+      initialLoadRetryTimer = setTimeout(() => {
+        initialLoadRetryTimer = undefined
+        if (workspace.connection.value.sessionStatus !== 'authenticated') {
+          void workspace.call({ action: 'load' })
+        }
+      }, 1500)
+    }
   })
 })
-onUnmounted(() => window.removeEventListener('hashchange', onHash))
+onUnmounted(() => {
+  window.removeEventListener('hashchange', onHash)
+  if (initialLoadRetryTimer !== undefined) {
+    clearTimeout(initialLoadRetryTimer)
+    initialLoadRetryTimer = undefined
+  }
+})
 </script>
 
 <template>
