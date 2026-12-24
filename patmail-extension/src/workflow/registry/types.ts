@@ -26,6 +26,29 @@ export interface WorkflowCategory {
   builtIn: boolean
 }
 
+export type MeasurementAggregation = 'sum' | 'distinct' | 'count'
+export type MeasurementConfirmation =
+  | 'immediate'
+  | 'receipt_required'
+  | 'external_confirmation'
+  | 'not_applicable'
+
+export interface MeasurementDefinition {
+  /** Stable metric identifier scoped to the workflow (e.g. 'workbook_export'). */
+  readonly metricId: string
+  /** Canonical business unit identifier (e.g. 'billing_workbook'). */
+  readonly unit: string
+  /** Human-readable label for the business unit. */
+  readonly unitLabel: string
+  /** Version of this metric's semantics (never mix incompatible versions). */
+  readonly measurementVersion: number
+  /** How observations should be aggregated. */
+  readonly aggregation: MeasurementAggregation
+  /** Confirmation level required before counting as verified. */
+  readonly confirmation: MeasurementConfirmation
+  readonly description?: string
+}
+
 export interface WorkflowMeasurementDescriptor {
   /** Logical measurement profile ID (e.g. 'document-recognition', 'mail-draft', 'transfer'). */
   profile?: string
@@ -37,6 +60,10 @@ export interface WorkflowMeasurementDescriptor {
   resultContract?: string
   /** Schema version for the unit's semantics (never mix incompatible versions). */
   measurementVersion?: number
+  /** Primary metric identifier when multiple metrics are declared. */
+  primaryMetric?: string
+  /** All registered measurement definitions for this workflow. */
+  metrics?: readonly MeasurementDefinition[]
   /** Supported outcome kinds emitted by this workflow's domain result contract. */
   supportedOutcomes?: readonly string[]
   /** Execution container type. */

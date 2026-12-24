@@ -16,14 +16,35 @@ export type WorkflowTerminalStatus =
   | 'unknown'
 
 export type WorkflowBusinessOutcome = 'detected' | 'processed' | 'verified' | 'failed' | 'skipped' | 'unknown'
+export type WorkflowBusinessResultStatus =
+  | 'detected'
+  | 'processed'
+  | 'verified'
+  | 'failed'
+  | 'skipped'
+  | 'pending'
+  | 'unknown'
 
 export interface WorkflowBusinessResult {
+  /** Registered metric ID from the workflow's measurement contract. */
+  readonly metricId?: string
+  /** Typed business result status ('pending' maps to unconfirmed unknown, never verified). */
+  readonly status?: WorkflowBusinessResultStatus
   readonly resultStatus?: string
   readonly outcome?: WorkflowBusinessOutcome
   readonly count: number
+  /** Legacy unit field; validated against the workflow's registered metrics. */
   readonly unit?: string
   readonly operationId?: string
   readonly businessItemId?: string
+  readonly confirmationId?: string
+  readonly reasonCode?: string
+}
+
+export interface WorkflowExecutionResult<T> {
+  readonly value: T
+  readonly outcome: WorkflowTerminalStatus
+  readonly measurements: readonly WorkflowBusinessResult[]
   readonly reasonCode?: string
 }
 

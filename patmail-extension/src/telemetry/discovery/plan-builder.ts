@@ -1,5 +1,10 @@
 import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
-import type { WorkflowMeasurementDescriptor, WorkflowRecord, WorkflowRegistry } from '../../workflow/registry/types'
+import type {
+  MeasurementDefinition,
+  WorkflowMeasurementDescriptor,
+  WorkflowRecord,
+  WorkflowRegistry,
+} from '../../workflow/registry/types'
 import { getMeasurementProfile, hasMeasurementProfile } from '../profiles/registry'
 
 export type ResolutionSource = 'workflow' | 'capability' | 'category' | 'default'
@@ -27,6 +32,8 @@ export interface ResolvedTelemetryPlan {
   readonly businessMeasurementEnabled: boolean
   readonly businessUnit: string
   readonly businessUnitLabel: string
+  readonly primaryMetric: string
+  readonly metrics: readonly MeasurementDefinition[]
   readonly supportedEvents: readonly string[]
   readonly resolutionSource: ResolutionSource
   readonly warnings: readonly string[]
@@ -165,6 +172,23 @@ export function resolveTelemetryPlan(input: TelemetryDiscoveryInput): ResolvedTe
   const businessUnit = measurement?.unit || profile.defaultUnit
   const businessUnitLabel = measurement?.unitLabel || profile.defaultUnitLabel
   const measurementVersion = measurement?.measurementVersion ?? profile.version
+  const synthesizedDefault: MeasurementDefinition = Object.freeze({
+    metricId: measurement?.primaryMetric || 'default',
+    unit: businessUnit,
+    unitLabel: businessUnitLabel,
+    measurementVersion,
+    aggregation: 'sum',
+    confirmation: 'not_applicable',
+  })
+  const metrics: readonly MeasurementDefinition[] = Object.freeze(
+    measurement?.metrics && measurement.metrics.length > 0
+      ? measurement.metrics.map(m => Object.freeze({ ...m }))
+      : [synthesizedDefault],
+  )
+  const primaryMetric =
+    measurement?.primaryMetric && metrics.some(m => m.metricId === measurement.primaryMetric)
+      ? measurement.primaryMetric
+      : metrics[0].metricId
 
   return Object.freeze({
     workflowId: input.workflowId,
@@ -180,6 +204,8 @@ export function resolveTelemetryPlan(input: TelemetryDiscoveryInput): ResolvedTe
     businessMeasurementEnabled,
     businessUnit,
     businessUnitLabel,
+    primaryMetric,
+    metrics,
     supportedEvents: businessMeasurementEnabled
       ? Object.freeze([...DEFAULT_SUPPORTED_EVENTS, ...BUSINESS_ITEM_EVENTS])
       : DEFAULT_SUPPORTED_EVENTS,

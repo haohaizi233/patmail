@@ -31,6 +31,11 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
   'provider',
   'failoverReason',
   'businessUnit',
+  'unitLabel',
+  'metricId',
+  'measurementAggregation',
+  'measurementConfirmation',
+  'confirmationId',
   'runtimeType',
   'operationType',
   'walSlot',
@@ -81,6 +86,8 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /[A-Za-z]:\\(?:[^\s\\/:*?"<>|\r\n]+\\)*[^\s\\/:*?"<>|\r\n]*/g,
   /(?:\/(?:Users|home|var|etc|tmp|opt|srv|root)\/[^\s"'<>]+)/g,
   /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+  /(?<!\d)1[3-9]\d{9}(?!\d)/g,
+  /\b(?:CN|PCT\/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b/gi,
 ]
 
 const ALLOWED_SEVERITIES = new Set<TelemetrySeverity>(['debug', 'info', 'warning', 'error', 'critical'])

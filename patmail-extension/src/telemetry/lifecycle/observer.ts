@@ -1,6 +1,7 @@
 import { getDiscoverySnapshot } from '../discovery/plan-builder'
 import { classifyTelemetryError } from '../core/sdk'
 import type { TelemetryEventInput } from '../contracts/events'
+import { MeasurementSnapshotStore, resolveMeasurementForResult } from '../measurement/contract-resolver'
 import { getMeasurementProfile } from '../profiles/registry'
 import type { WorkflowDomainEvent, WorkflowObserver } from '../../workflow/runtime/lifecycle-events'
 import { buildErrorFingerprint } from '../redaction/sanitizer'
@@ -16,8 +17,10 @@ export function createTelemetryWorkflowObserver(options: {
   emit: (event: TelemetryEventInput) => void
   getPolicyRevision?: () => number
   isWorkflowEnabled?: (workflowId: string) => boolean
+  snapshotStore?: MeasurementSnapshotStore
 }): WorkflowObserver {
   const emitTelemetryEvent = options.emit
+  const snapshots = options.snapshotStore ?? new MeasurementSnapshotStore()
   return {
     onWorkflowEvent(event: Readonly<WorkflowDomainEvent>): void {
       if (event.type === 'workflow.opened') {
@@ -52,10 +55,23 @@ export function createTelemetryWorkflowObserver(options: {
 
       const ctx = event.context
       if (options?.isWorkflowEnabled && !options.isWorkflowEnabled(ctx.workflowId)) return
-      const plan = getDiscoverySnapshot().plans.get(ctx.workflowId)
-      const policyRevision = ctx.policyRevision ?? options?.getPolicyRevision?.()
+      const snapshot = snapshots.get(ctx.runId)
+      const discoverySnap = snapshot ? undefined : getDiscoverySnapshot()
+      const plan = snapshot?.plan ?? discoverySnap?.plans.get(ctx.workflowId)
+      const policyRevision = ctx.policyRevision ?? snapshot?.policyRevision ?? options?.getPolicyRevision?.()
 
       if (event.type === 'workflow.started') {
+        if (plan) {
+          snapshots.bind(ctx.runId, {
+            workflowId: ctx.workflowId,
+            measurementVersion: plan.measurementVersion,
+            profileId: plan.profileId,
+            profileVersion: plan.profileVersion,
+            policyRevision,
+            registryRevision: ctx.registryRevision ?? discoverySnap?.revision,
+            plan,
+          })
+        }
         emitTelemetryEvent({
           eventType: 'workflow.started',
           eventClass: 'audit',
@@ -140,6 +156,7 @@ export function createTelemetryWorkflowObserver(options: {
             ...(event.attributes ?? {}),
           },
         })
+        snapshots.release(ctx.runId)
         return
       }
 
@@ -239,16 +256,26 @@ export function createTelemetryWorkflowObserver(options: {
       }
 
       if (event.type === 'business.item.result') {
+        const legacyUnitAttr = event.attributes?.unit
+        const resolved = resolveMeasurementForResult(plan, event.result, legacyUnitAttr)
+        if (!resolved.ok) {
+          snapshots.recordRejection(resolved.errorCode)
+          return
+        }
+        const safeExtraAttrs = event.attributes
+          ? Object.fromEntries(Object.entries(event.attributes).filter(([k]) => k !== 'unit'))
+          : undefined
+        const def = resolved.definition
         const profile = getMeasurementProfile(plan?.profileId)
         const facts = profile.normalize(
           {
-            resultStatus: event.result.resultStatus,
-            outcome: event.result.outcome,
-            count: event.result.count,
+            resultStatus: resolved.effectiveResultStatus,
+            outcome: resolved.effectiveOutcome,
+            count: resolved.count,
             operationId: event.result.operationId ?? ctx.operationId,
             businessItemId: event.result.businessItemId,
           },
-          event.result.unit ?? plan?.businessUnit
+          def.unit
         )
         for (const fact of facts) {
           emitTelemetryEvent({
@@ -273,19 +300,24 @@ export function createTelemetryWorkflowObserver(options: {
                     : fact.outcome === 'unknown'
                       ? 'unknown'
                       : 'success',
-              certainty: fact.certainty,
+              certainty: resolved.isPending ? 'unconfirmed' : fact.certainty,
             },
             metrics: { itemCount: fact.count },
             attributes: {
-              businessUnit: fact.unit,
+              ...(safeExtraAttrs ?? {}),
+              businessUnit: def.unit,
+              unitLabel: def.unitLabel,
+              metricId: def.metricId,
+              measurementAggregation: def.aggregation,
+              measurementConfirmation: def.confirmation,
               ...(fact.operationId ? { operationId: fact.operationId } : {}),
               ...(fact.businessItemId ? { businessItemId: fact.businessItemId } : {}),
+              ...(event.result.confirmationId ? { confirmationId: event.result.confirmationId } : {}),
               ...(event.result.reasonCode ? { reason: event.result.reasonCode } : {}),
               ...(policyRevision !== undefined ? { policyRevision } : {}),
               profileId: profile.id,
               profileVersion: profile.version,
-              measurementVersion: plan?.measurementVersion ?? profile.version,
-              ...(event.attributes ?? {}),
+              measurementVersion: def.measurementVersion,
             },
           })
         }

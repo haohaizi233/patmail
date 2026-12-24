@@ -297,6 +297,16 @@ class DiagnosticSessionCreate(BaseModel):
     retries: bool = True
 
 
+class SupportedMetricPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    metricId: str = Field(min_length=1, max_length=64)
+    unit: str = Field(min_length=1, max_length=64)
+    unitLabel: str = Field(min_length=1, max_length=80)
+    measurementVersion: int = Field(default=1, ge=1, le=100)
+    aggregation: Literal["sum", "distinct", "count"] = "sum"
+    confirmation: Literal["immediate", "receipt_required", "external_confirmation", "not_applicable"] = "not_applicable"
+
+
 class WorkflowCatalogEntryPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     workflowId: str = Field(min_length=1, max_length=80)
@@ -309,6 +319,7 @@ class WorkflowCatalogEntryPayload(BaseModel):
     measurementVersion: int = Field(default=1, ge=1, le=100)
     source: Literal["system", "custom"] = "system"
     status: Literal["active", "deprecated", "disabled"] = "active"
+    supportedMetrics: list[SupportedMetricPayload] | None = None
 
 
 class WorkflowCatalogReportRequest(BaseModel):

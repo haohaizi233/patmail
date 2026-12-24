@@ -21,6 +21,11 @@ SENSITIVE_VALUE_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?:cookie|authorization|x-api-key|password|secret)\s*[:=]\s*[^\s;,]+", re.IGNORECASE),
+    re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
+    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    re.compile(r"\b(?:CN|PCT/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:\\(?:[^\s\\/:*?\"<>|\r\n]+\\)*[^\s\\/:*?\"<>|\r\n]*"),
+    re.compile(r"https?://[^\s\"'<>?]+\?[^\s\"'<>]+", re.IGNORECASE),
 ]
 
 ALLOWED_EVENT_TYPES = {
@@ -96,6 +101,11 @@ ALLOWED_ATTRIBUTE_KEYS = {
     "provider",
     "failoverReason",
     "businessUnit",
+    "unitLabel",
+    "metricId",
+    "measurementAggregation",
+    "measurementConfirmation",
+    "confirmationId",
     "runtimeType",
     "operationType",
     "walSlot",
