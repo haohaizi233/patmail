@@ -33,9 +33,23 @@ export const TELEMETRY_CONFIG_STORAGE_KEY = 'patmail_telemetry_config_v1'
 export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
 /**
  * Never hardcode a public plaintext HTTP telemetry server URL in production builds (R03).
- * Configure an HTTPS endpoint via deployment policy or extension settings.
+ * Configure an HTTPS endpoint via build-time VITE_TELEMETRY_SERVER_URL, deployment policy, or extension settings.
  */
-export const DEFAULT_TELEMETRY_SERVER_URL = ''
+export function resolveDefaultTelemetryServerUrl(rawEnv?: string): string {
+  const candidate = typeof rawEnv === 'string' ? rawEnv : ''
+  return normalizeServerBaseUrl(candidate)
+}
+
+function readBuildTimeTelemetryServerUrl(): string {
+  try {
+    if (import.meta.env.MODE === 'test') return ''
+    return resolveDefaultTelemetryServerUrl(import.meta.env.VITE_TELEMETRY_SERVER_URL as string | undefined)
+  } catch {
+    return ''
+  }
+}
+
+export const DEFAULT_TELEMETRY_SERVER_URL = readBuildTimeTelemetryServerUrl()
 
 let memoryConfig: TelemetryInstallationConfig | null = null
 let memoryCredential: string | null = null
@@ -167,7 +181,9 @@ export async function resolveTelemetryConfig(fallbackInstallationId = ''): Promi
     const effectiveControlPlaneEnabled = raw.controlPlaneEnabled !== undefined ? (raw.controlPlaneEnabled as boolean) : true
     const effectiveNativeMirrorEnabled = raw.nativeMirrorEnabled !== undefined ? (raw.nativeMirrorEnabled as boolean) : true
 
-    const normalizedUrl = normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : '')
+    const rawUrl = typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''
+    const normalizedUrl =
+      normalizeServerBaseUrl(rawUrl) || (effectiveEnabled && DEFAULT_TELEMETRY_SERVER_URL ? DEFAULT_TELEMETRY_SERVER_URL : '')
     const typedRaw = raw as Partial<TelemetryInstallationConfig>
     const merged: TelemetryInstallationConfig = {
       ...createDefaultConfig(fallbackInstallationId),

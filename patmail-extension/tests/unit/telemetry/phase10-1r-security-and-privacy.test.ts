@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_TELEMETRY_SERVER_URL, normalizeServerBaseUrl } from '../../../src/telemetry/configuration/config-store'
+import {
+  DEFAULT_TELEMETRY_SERVER_URL,
+  normalizeServerBaseUrl,
+  resolveDefaultTelemetryServerUrl,
+} from '../../../src/telemetry/configuration/config-store'
 import { sanitizeAttributes, sanitizeTelemetryString } from '../../../src/telemetry/redaction/sanitizer'
 import { validateTelemetryPolicy } from '../../../src/telemetry/policy/validator'
 import { DEFAULT_RUNTIME_POLICY } from '../../../src/telemetry/policy/contracts'
@@ -16,6 +20,8 @@ describe('Phase 10.1-R transport security & privacy hardening (R03 + R12)', () =
     expect(normalizeServerBaseUrl('http://43.138.138.200:8099')).toBe('')
     expect(normalizeServerBaseUrl('http://telemetry.example.internal')).toBe('')
     expect(normalizeServerBaseUrl('javascript:alert(1)')).toBe('')
+    expect(resolveDefaultTelemetryServerUrl('https://inanshan.sjhcip.com:8443/')).toBe('https://inanshan.sjhcip.com:8443')
+    expect(resolveDefaultTelemetryServerUrl('http://inanshan.sjhcip.com:8099')).toBe('')
   })
 
   it('R12: redacts custom workflow titles in catalog summary by default', () => {

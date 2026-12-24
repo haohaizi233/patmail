@@ -55,9 +55,11 @@ import {
   getTelemetryScheduler,
   getTelemetryStore,
   loadTelemetryConfig,
+  loadTelemetryCredential,
   refreshTelemetrySchedulerConfig,
   reportWorkflowCatalogIfChanged,
   saveTelemetryConfig,
+  saveTelemetryCredential,
   scheduleTelemetryRetryAlarm,
   testTelemetryConnection,
   type TelemetryEventInput,
@@ -555,7 +557,11 @@ const messageRegistry = createBackgroundMessageRegistry({
       const health = await client.getHealth()
       const cfg = await loadTelemetryConfig(health.installationId)
       const perms = await getEffectiveTelemetryPermissions()
-      if (cfg.enrollmentStatus === 'unenrolled' && perms.canAutoEnroll && cfg.serverBaseUrl) {
+      if (
+        cfg.serverBaseUrl &&
+        perms.canAutoEnroll &&
+        (cfg.enrollmentStatus === 'unenrolled' || cfg.enrollmentStatus === 'expired' || !(await loadTelemetryCredential()))
+      ) {
         await autoEnrollInstallation({
           serverBaseUrl: cfg.serverBaseUrl,
           installationId: health.installationId,
@@ -564,7 +570,20 @@ const messageRegistry = createBackgroundMessageRegistry({
         })
       }
       await refreshTelemetrySchedulerConfig()
-      const result = await scheduler.runSync('manual')
+      let result = await scheduler.runSync('manual')
+      if (result.status === 'paused_auth' && cfg.serverBaseUrl && perms.canAutoEnroll) {
+        await saveTelemetryCredential(null)
+        const reEnrolled = await autoEnrollInstallation({
+          serverBaseUrl: cfg.serverBaseUrl,
+          installationId: health.installationId,
+          extensionVersion: client.getRelease().extensionVersion,
+          compatibilityTarget: client.getRelease().compatibilityTarget,
+        })
+        if (reEnrolled.ok) {
+          await refreshTelemetrySchedulerConfig()
+          result = await scheduler.runSync('manual')
+        }
+      }
       return { ok: true, ...result }
     }
     if (action === 'refreshPolicy') {
@@ -625,7 +644,11 @@ if (chrome.alarms) {
         const cfg = await loadTelemetryConfig(health.installationId)
         const perms = await getEffectiveTelemetryPermissions()
         if (!perms.canUpload && !perms.canAutoEnroll && !perms.canRefreshPolicy) return
-        if (cfg.enrollmentStatus === 'unenrolled' && perms.canAutoEnroll && cfg.serverBaseUrl) {
+        if (
+          cfg.serverBaseUrl &&
+          perms.canAutoEnroll &&
+          (cfg.enrollmentStatus === 'unenrolled' || cfg.enrollmentStatus === 'expired' || !(await loadTelemetryCredential()))
+        ) {
           await autoEnrollInstallation({
             serverBaseUrl: cfg.serverBaseUrl,
             installationId: health.installationId,
@@ -641,7 +664,20 @@ if (chrome.alarms) {
           await reportWorkflowCatalogIfChanged()
         }
         await refreshTelemetrySchedulerConfig()
-        await getTelemetryScheduler().runCoordinatedSync(trigger)
+        const syncResult = await getTelemetryScheduler().runCoordinatedSync(trigger)
+        if (syncResult.status === 'paused_auth' && cfg.serverBaseUrl && refreshedPerms.canAutoEnroll) {
+          await saveTelemetryCredential(null)
+          const reEnrolled = await autoEnrollInstallation({
+            serverBaseUrl: cfg.serverBaseUrl,
+            installationId: health.installationId,
+            extensionVersion: client.getRelease().extensionVersion,
+            compatibilityTarget: client.getRelease().compatibilityTarget,
+          })
+          if (reEnrolled.ok) {
+            await refreshTelemetrySchedulerConfig()
+            await getTelemetryScheduler().runCoordinatedSync(trigger)
+          }
+        }
       } finally {
         telemetrySyncBusy = false
       }
