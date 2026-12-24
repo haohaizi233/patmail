@@ -27,7 +27,7 @@ def percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
     s = sorted(values)
-    idx = min(len(s) - 1, max(0, int(round((p / 100.0) * (len(s) - 1)))))
+    idx = min(len(s) - 1, max(0, round((p / 100.0) * (len(s) - 1))))
     return round(s[idx], 3)
 
 
@@ -125,7 +125,8 @@ def main() -> None:
                 bt0 = time.perf_counter()
                 resp = client.post("/api/v1/telemetry/events/batch", json=payload, headers=headers)
                 latencies_ms.append((time.perf_counter() - bt0) * 1000.0)
-                assert resp.status_code == 200, resp.text
+                if resp.status_code != 200:
+                    raise RuntimeError(f"batch failed ({resp.status_code}): {resp.text}")
                 body = resp.json()
                 total_accepted += len(body["acceptedEventIds"])
                 total_duplicates += len(body["duplicateEventIds"])

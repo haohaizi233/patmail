@@ -41,13 +41,17 @@ def main() -> int:
         else:
             add("transport_security", "FAIL", f"Non-loopback plaintext HTTP rejected for extension ({host})")
 
-        for ep in ("/healthz", "/readyz"):
-            try:
-                with urllib.request.urlopen(args.server_url.rstrip("/") + ep, timeout=5) as resp:
-                    status = "PASS" if resp.status == 200 else "FAIL"
-                    add(f"endpoint_{ep.strip('/')}", status, f"HTTP {resp.status}")
-            except Exception as exc:
-                add(f"endpoint_{ep.strip('/')}", "FAIL", type(exc).__name__)
+        if parsed.scheme not in {"http", "https"}:
+            add("transport_security", "FAIL", f"Unsupported URL scheme: {parsed.scheme}")
+        else:
+            for ep in ("/healthz", "/readyz"):
+                try:
+                    req = urllib.request.Request(args.server_url.rstrip("/") + ep, method="GET")  # noqa: S310  # nosec B310
+                    with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310  # nosec B310
+                        status = "PASS" if resp.status == 200 else "FAIL"
+                        add(f"endpoint_{ep.strip('/')}", status, f"HTTP {resp.status}")
+                except Exception as exc:
+                    add(f"endpoint_{ep.strip('/')}", "FAIL", type(exc).__name__)
 
     has_fail = any(c["status"] == "FAIL" for c in checks)
     if args.json:
