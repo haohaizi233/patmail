@@ -8,7 +8,19 @@ from typing import Any
 
 PIPE_NAME = r"\\.\pipe\PatMailDesktopManager-v1"
 MAX_MESSAGE = 64 * 1024
-COMMANDS = {"hello", "heartbeat", "status", "prepare", "reload", "restore", "poll_commands", "ack_command"}
+COMMANDS = {
+    "hello",
+    "heartbeat",
+    "status",
+    "prepare",
+    "reload",
+    "restore",
+    "poll_commands",
+    "ack_command",
+    "telemetry_append_batch",
+    "telemetry_query_status",
+    "telemetry_sync_request",
+}
 
 
 def _encode(value: dict) -> bytes:

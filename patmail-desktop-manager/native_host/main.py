@@ -6,7 +6,19 @@ from datetime import UTC, datetime
 from typing import Any, BinaryIO
 
 MAX_MESSAGE = 64 * 1024
-ALLOWED = {"hello", "heartbeat", "status", "prepare", "reload", "restore", "poll_commands", "ack_command"}
+ALLOWED = {
+    "hello",
+    "heartbeat",
+    "status",
+    "prepare",
+    "reload",
+    "restore",
+    "poll_commands",
+    "ack_command",
+    "telemetry_append_batch",
+    "telemetry_query_status",
+    "telemetry_sync_request",
+}
 
 
 def read_message(stream: BinaryIO) -> dict[str, Any] | None:
