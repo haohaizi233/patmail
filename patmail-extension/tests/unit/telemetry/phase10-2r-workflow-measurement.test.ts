@@ -73,11 +73,21 @@ describe('Phase 10.2-R completionMode migration & verified outcomes (R206–R207
       'src/app/pages/TclTransferWorkflowPage.vue',
       'src/app/pages/YunnanGridProposalWorkflowPage.vue',
     ]
+    const adaptersSrc = readFileSync(resolve(extRoot, 'src/workflow/runtime/result-adapters.ts'), 'utf8')
+    expect(adaptersSrc, 'result-adapters.ts must emit recordResult()').toContain('recordResult(')
+    expect(adaptersSrc, 'result-adapters.ts must declare .complete() terminal').toContain('.complete(')
     for (const rel of files) {
       const src = readFileSync(resolve(extRoot, rel), 'utf8')
       expect(src, `${rel} must explicitly specify completionMode`).toContain("completionMode: 'explicit'")
-      expect(src, `${rel} must wire honest recordResult() business fact reporting`).toContain('recordResult(')
-      expect(src, `${rel} must explicitly declare .complete() terminal`).toContain('.complete(')
+      const usesResultAdapter = src.includes('applyExportResults(') || src.includes('applyDraftResults(')
+      expect(
+        src.includes('recordResult(') || usesResultAdapter,
+        `${rel} must wire honest recordResult() business fact reporting or a typed result adapter`,
+      ).toBe(true)
+      expect(
+        src.includes('.complete(') || usesResultAdapter,
+        `${rel} must explicitly declare .complete() terminal or delegate to a typed result adapter`,
+      ).toBe(true)
     }
   })
 })

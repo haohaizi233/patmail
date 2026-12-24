@@ -154,7 +154,7 @@
         "bandit": false,
         "dependencyAudit": true
       },
-      "reason": "可观测性只读预检脚本（标准库-only），开发环境与运维前检查运行，不入生产扩展产物；ruff/format/依赖审计强制。"
+      "reason": "可观测性只读预检脚本（标准库优先，可选 psycopg2 仅用于 PostgreSQL schema 只读核验），开发环境与运维前检查运行，不入生产扩展产物；ruff/format/依赖审计强制。"
     }
   ],
   "categoryDependencies": {
@@ -184,7 +184,8 @@
       "allowedThirdParty": {
         "rich": "count_code.py 本地统计输出美化；仅开发环境使用。",
         "tomli": "count_code.py 解析 pyproject.toml（Python<3.11 兼容）；仅开发环境使用。",
-        "pymssql": "pull-sme-customers.py 授权本地快照工具与 tmp-db-probe.py 一次性诊断的数据库驱动；仅开发环境使用，绝不入生产扩展。"
+        "pymssql": "pull-sme-customers.py 授权本地快照工具与 tmp-db-probe.py 一次性诊断的数据库驱动；仅开发环境使用，绝不入生产扩展。",
+        "psycopg2": "deploy/observability/preflight-observability.py 可选 PostgreSQL schema 只读预检依赖；仅运维预检使用，绝不入生产扩展。"
       }
     },
     "telemetry-project": {

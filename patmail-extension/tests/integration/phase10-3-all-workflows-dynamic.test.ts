@@ -75,11 +75,14 @@ describe('Phase 10.3 dynamic verification of every registered workflow + 22nd vi
     let existing: EvidenceEntry[] = []
     if (existsSync(outPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(outPath, 'utf8'))
+        const parsed = JSON.parse(readFileSync(outPath, 'utf8')) as {
+          gitSha?: string
+          results?: EvidenceEntry[]
+        }
         if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
           const newKeys = new Set(collectedEvidence.map(e => `${e.workflowId}:${e.layer}:${e.testId}`))
           existing = parsed.results.filter(
-            (e: EvidenceEntry) => !newKeys.has(`${e.workflowId}:${e.layer}:${e.testId}`),
+            e => !newKeys.has(`${e.workflowId}:${e.layer}:${e.testId}`),
           )
         }
       } catch {

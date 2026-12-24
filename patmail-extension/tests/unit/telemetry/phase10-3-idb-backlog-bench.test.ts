@@ -35,7 +35,9 @@ describe('Phase 10.3 P2-412: IndexedDB cursor backlog benchmark (bounded memory)
     expect(batch).not.toBeNull()
     expect(batch!.events).toHaveLength(250)
 
-    // eslint-disable-next-line no-console
-    console.log(`[idb-bench-1k] write=${writeMs}ms list100=${listMs}ms claim250=${claimMs}ms`)
+    expect(writeMs).toBeGreaterThanOrEqual(0)
+    expect(listMs).toBeGreaterThanOrEqual(0)
+    expect(claimMs).toBeGreaterThanOrEqual(0)
+    expect(writeMs).toBeLessThan(20_000)
   }, 30_000)
 })
