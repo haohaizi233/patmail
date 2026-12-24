@@ -5,10 +5,14 @@ export * from './core/sdk'
 export * from './sync/scheduler'
 export * from './health/native-mirror'
 export * from './adapters/workflow-coverage'
+export * from './adapters/workflow-session'
+export * from './configuration/config-store'
+export * from './enrollment/enrollment-client'
 
 import { TelemetryClient } from './core/sdk'
 import { TelemetryOutboxStore } from './persistence/indexed-db'
 import { TelemetrySyncScheduler } from './sync/scheduler'
+import { loadTelemetryConfig, loadTelemetryCredential } from './configuration/config-store'
 import type { TelemetrySource } from './contracts/events'
 
 export const TELEMETRY_CHANNEL = 'patmail-telemetry'
@@ -58,9 +62,19 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
   if (!sharedScheduler) {
     sharedScheduler = new TelemetrySyncScheduler({
       store: getTelemetryStore(),
+      getAuthToken: () => loadTelemetryCredential(),
     })
+    void loadTelemetryConfig().then(cfg => {
+      sharedScheduler?.updatePolicy(cfg.syncPolicy)
+    }).catch(() => undefined)
   }
   return sharedScheduler
+}
+
+export async function refreshTelemetrySchedulerConfig(): Promise<void> {
+  const scheduler = getTelemetryScheduler()
+  const cfg = await loadTelemetryConfig()
+  scheduler.updatePolicy(cfg.syncPolicy)
 }
 
 /**

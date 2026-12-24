@@ -1,0 +1,166 @@
+import {
+  DEFAULT_TELEMETRY_SYNC_POLICY,
+  type TelemetrySyncPolicy,
+} from '../contracts/events'
+
+export type EnrollmentStatus =
+  | 'unenrolled'
+  | 'enrolling'
+  | 'enrolled'
+  | 'expired'
+  | 'revoked'
+  | 'blocked'
+
+export interface TelemetryInstallationConfig {
+  schemaVersion: 1
+  enabled: boolean
+  serverBaseUrl: string
+  installationId: string
+  enrollmentStatus: EnrollmentStatus
+  organizationId?: string
+  departmentId?: string
+  credentialRef?: string
+  syncPolicy: TelemetrySyncPolicy
+  configRevision: number
+  lastUpdatedAt: string
+}
+
+export const TELEMETRY_CONFIG_STORAGE_KEY = 'patmail_telemetry_config_v1'
+export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
+
+let memoryConfig: TelemetryInstallationConfig | null = null
+let memoryCredential: string | null = null
+
+function createDefaultConfig(installationId = ''): TelemetryInstallationConfig {
+  return {
+    schemaVersion: 1,
+    enabled: true,
+    serverBaseUrl: '',
+    installationId,
+    enrollmentStatus: 'unenrolled',
+    syncPolicy: { ...DEFAULT_TELEMETRY_SYNC_POLICY },
+    configRevision: 1,
+    lastUpdatedAt: new Date().toISOString(),
+  }
+}
+
+export function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return ''
+    }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+  } catch {
+    return ''
+  }
+}
+
+export function buildBatchEndpoint(serverBaseUrl: string): string {
+  const normalized = normalizeServerBaseUrl(serverBaseUrl)
+  if (!normalized) return ''
+  return normalized.endsWith('/api/v1/telemetry/events/batch')
+    ? normalized
+    : `${normalized}/api/v1/telemetry/events/batch`
+}
+
+function hasChromeStorage(): boolean {
+  return typeof chrome !== 'undefined' && typeof chrome.storage?.local?.get === 'function'
+}
+
+export async function loadTelemetryConfig(fallbackInstallationId = ''): Promise<TelemetryInstallationConfig> {
+  if (hasChromeStorage()) {
+    try {
+      const data = await chrome.storage.local.get(TELEMETRY_CONFIG_STORAGE_KEY)
+      const raw = data[TELEMETRY_CONFIG_STORAGE_KEY] as Partial<TelemetryInstallationConfig> | undefined
+      if (raw && typeof raw === 'object' && raw.schemaVersion === 1) {
+        const merged: TelemetryInstallationConfig = {
+          ...createDefaultConfig(fallbackInstallationId),
+          ...raw,
+          serverBaseUrl: normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
+          syncPolicy: {
+            ...DEFAULT_TELEMETRY_SYNC_POLICY,
+            ...(raw.syncPolicy ?? {}),
+            endpointUrl: buildBatchEndpoint(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
+          },
+        }
+        memoryConfig = merged
+        return merged
+      }
+    } catch {
+      // Fallback to memory state on storage read failure
+    }
+  }
+  if (!memoryConfig) {
+    memoryConfig = createDefaultConfig(fallbackInstallationId)
+  }
+  return { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } }
+}
+
+export async function saveTelemetryConfig(
+  patch: Partial<Omit<TelemetryInstallationConfig, 'schemaVersion' | 'configRevision' | 'lastUpdatedAt'>>
+): Promise<TelemetryInstallationConfig> {
+  const current = await loadTelemetryConfig(patch.installationId)
+  const serverBaseUrl =
+    patch.serverBaseUrl !== undefined ? normalizeServerBaseUrl(patch.serverBaseUrl) : current.serverBaseUrl
+  const next: TelemetryInstallationConfig = {
+    ...current,
+    ...patch,
+    serverBaseUrl,
+    syncPolicy: {
+      ...current.syncPolicy,
+      ...(patch.syncPolicy ?? {}),
+      endpointUrl: buildBatchEndpoint(serverBaseUrl),
+    },
+    schemaVersion: 1,
+    configRevision: current.configRevision + 1,
+    lastUpdatedAt: new Date().toISOString(),
+  }
+  memoryConfig = next
+  if (hasChromeStorage()) {
+    try {
+      await chrome.storage.local.set({ [TELEMETRY_CONFIG_STORAGE_KEY]: next })
+    } catch {
+      // Keep memory copy; never break business execution
+    }
+  }
+  return next
+}
+
+export async function loadTelemetryCredential(): Promise<string | null> {
+  if (hasChromeStorage()) {
+    try {
+      const data = await chrome.storage.local.get(TELEMETRY_CREDENTIAL_STORAGE_KEY)
+      const val = data[TELEMETRY_CREDENTIAL_STORAGE_KEY]
+      if (typeof val === 'string' && val.trim().length > 0) {
+        memoryCredential = val.trim()
+        return memoryCredential
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return memoryCredential
+}
+
+export async function saveTelemetryCredential(token: string | null): Promise<void> {
+  memoryCredential = token ? token.trim() : null
+  if (hasChromeStorage()) {
+    try {
+      if (memoryCredential) {
+        await chrome.storage.local.set({ [TELEMETRY_CREDENTIAL_STORAGE_KEY]: memoryCredential })
+      } else {
+        await chrome.storage.local.remove(TELEMETRY_CREDENTIAL_STORAGE_KEY)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function resetTelemetryConfigMemoryForTests(): void {
+  memoryConfig = null
+  memoryCredential = null
+}

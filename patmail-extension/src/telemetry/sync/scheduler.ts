@@ -75,6 +75,46 @@ export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): 
   }
 }
 
+export function computeStableJitterMinutes(installationId: string, dateKey: string, jitterMinutes: number): number {
+  if (jitterMinutes <= 0) return 0
+  const seed = `${installationId}|${dateKey}`
+  let hash = 0x811c9dc5
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0) % jitterMinutes
+}
+
+export function validateBatchResponse(
+  expectedBatchId: string,
+  expectedEventIds: readonly string[],
+  raw: unknown
+): { ok: true; body: TelemetryBatchResponse } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== 'object') return { ok: false, reason: 'response_not_object' }
+  const obj = raw as Partial<TelemetryBatchResponse>
+  if (obj.protocolVersion !== TELEMETRY_PROTOCOL_VERSION) return { ok: false, reason: 'protocol_version_mismatch' }
+  if (obj.batchId !== expectedBatchId) return { ok: false, reason: 'batch_id_mismatch' }
+  if (!Array.isArray(obj.acceptedEventIds) || !Array.isArray(obj.duplicateEventIds) || !Array.isArray(obj.rejectedEvents)) {
+    return { ok: false, reason: 'missing_receipt_arrays' }
+  }
+  const allowed = new Set(expectedEventIds)
+  const seen = new Set<string>()
+  for (const id of obj.acceptedEventIds) {
+    if (!allowed.has(id) || seen.has(id)) return { ok: false, reason: 'invalid_accepted_id' }
+    seen.add(id)
+  }
+  for (const id of obj.duplicateEventIds) {
+    if (!allowed.has(id) || seen.has(id)) return { ok: false, reason: 'invalid_duplicate_id' }
+    seen.add(id)
+  }
+  for (const item of obj.rejectedEvents) {
+    if (!item || !allowed.has(item.eventId) || seen.has(item.eventId)) return { ok: false, reason: 'invalid_rejected_id' }
+    seen.add(item.eventId)
+  }
+  return { ok: true, body: obj as TelemetryBatchResponse }
+}
+
 export function computeBackoffDelayMs(attempt: number, policy: TelemetrySyncPolicy['retryPolicy'], rand: number): number {
   const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)))
   const jitter = exp * policy.jitterRatio * (rand * 2 - 1)
@@ -297,13 +337,26 @@ export class TelemetrySyncScheduler {
           }
         }
 
-        const body = (await response.json()) as TelemetryBatchResponse
+        const rawJson: unknown = await response.json()
+        const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, rawJson)
+        if (!validated.ok) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, validated.reason, this.now())
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: validated.reason,
+          }
+        }
+        const body = validated.body
         await this.store.settleBatch(
           claimed.batch.batchId,
           {
-            acceptedEventIds: Array.isArray(body.acceptedEventIds) ? body.acceptedEventIds : [],
-            duplicateEventIds: Array.isArray(body.duplicateEventIds) ? body.duplicateEventIds : [],
-            rejectedEvents: Array.isArray(body.rejectedEvents) ? body.rejectedEvents : [],
+            acceptedEventIds: body.acceptedEventIds,
+            duplicateEventIds: body.duplicateEventIds,
+            rejectedEvents: body.rejectedEvents,
           },
           this.now()
         )

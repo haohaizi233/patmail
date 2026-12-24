@@ -1,11 +1,18 @@
 import {
   emitTelemetryEvent,
+  getTelemetryClient,
   getWorkflowTelemetrySpec,
   type ActiveSpan,
   type ActiveWorkflowRun,
   type TelemetryOutcome,
 } from '../index'
-import { getTelemetryClient } from '../index'
+
+function makeUuid(prefix: string): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`
+  }
+  return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`
+}
 
 export interface WorkflowTelemetrySession {
   readonly workflowId: string
@@ -46,6 +53,7 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
       return currentRun
     },
     opened() {
+      const openRunId = makeUuid('open')
       emitTelemetryEvent({
         eventType: 'workflow.opened',
         eventClass: 'audit',
@@ -54,8 +62,9 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
         workflow: {
           workflowId: spec.workflowId,
           categoryId: spec.categoryId,
-          runId: `open_${spec.workflowId}`,
+          runId: openRunId,
         },
+        trace: { traceId: openRunId },
         attributes: {
           businessUnit: spec.businessUnit,
           runtimeType: spec.runtimeType,
@@ -96,6 +105,7 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
     recordItems(kind, count, attributes) {
       if (!Number.isFinite(count) || count <= 0) return
       const run = currentRun
+      const fallbackId = run ? run.runId : makeUuid('run')
       emitTelemetryEvent({
         eventType: `business.item.${kind}`,
         eventClass: 'audit',
@@ -103,8 +113,8 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
         source: 'extension',
         workflow: run
           ? { workflowId: spec.workflowId, categoryId: spec.categoryId, runId: run.runId, attemptId: run.attemptId }
-          : { workflowId: spec.workflowId, categoryId: spec.categoryId, runId: `adhoc_${spec.workflowId}` },
-        trace: run ? { traceId: run.traceId } : undefined,
+          : { workflowId: spec.workflowId, categoryId: spec.categoryId, runId: fallbackId },
+        trace: { traceId: run ? run.traceId : fallbackId },
         metrics: { itemCount: Math.round(count) },
         attributes: {
           businessUnit: spec.businessUnit,

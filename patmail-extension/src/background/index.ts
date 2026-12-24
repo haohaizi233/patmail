@@ -42,9 +42,14 @@ import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
   TELEMETRY_SYNC_ALARM,
+  enrollInstallation,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
   getTelemetryScheduler,
+  loadTelemetryConfig,
+  refreshTelemetrySchedulerConfig,
+  saveTelemetryConfig,
+  testTelemetryConnection,
   type TelemetryEventInput,
 } from '../telemetry'
 
@@ -487,9 +492,57 @@ const messageRegistry = createBackgroundMessageRegistry({
     const client = getTelemetryClient('background')
     const scheduler = getTelemetryScheduler()
     if (action === 'health') {
-      return { ok: true, health: await client.getHealth() }
+      const health = await client.getHealth()
+      const config = await loadTelemetryConfig(health.installationId)
+      return {
+        ok: true,
+        health,
+        config: {
+          serverBaseUrl: config.serverBaseUrl,
+          enrollmentStatus: config.enrollmentStatus,
+          organizationId: config.organizationId,
+          departmentId: config.departmentId,
+          enabled: config.enabled,
+        },
+      }
+    }
+    if (action === 'configure') {
+      const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
+      const enabled = typeof message.enabled === 'boolean' ? message.enabled : true
+      const cfg = await saveTelemetryConfig({ serverBaseUrl, enabled })
+      await refreshTelemetrySchedulerConfig()
+      return { ok: true, config: { serverBaseUrl: cfg.serverBaseUrl, enrollmentStatus: cfg.enrollmentStatus, enabled: cfg.enabled } }
+    }
+    if (action === 'test-connection') {
+      const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
+      return testTelemetryConnection(serverBaseUrl)
+    }
+    if (action === 'enroll') {
+      const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
+      const enrollmentToken = typeof message.enrollmentToken === 'string' ? message.enrollmentToken : ''
+      const health = await client.getHealth()
+      const res = await enrollInstallation({
+        serverBaseUrl,
+        installationId: health.installationId,
+        enrollmentToken,
+        extensionVersion: client.getRelease().extensionVersion,
+        compatibilityTarget: client.getRelease().compatibilityTarget,
+      })
+      if (res.ok) await refreshTelemetrySchedulerConfig()
+      return res.ok
+        ? {
+            ok: true,
+            config: {
+              serverBaseUrl: res.config.serverBaseUrl,
+              enrollmentStatus: res.config.enrollmentStatus,
+              organizationId: res.config.organizationId,
+              departmentId: res.config.departmentId,
+            },
+          }
+        : res
     }
     if (action === 'sync') {
+      await refreshTelemetrySchedulerConfig()
       const result = await scheduler.runSync('manual')
       return { ok: true, ...result }
     }

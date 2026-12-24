@@ -182,6 +182,16 @@ export class TelemetryClient {
     return this.now() < this.debugEnabledUntilMs
   }
 
+  private isProtectedEvent(input: TelemetryEventInput): boolean {
+    if (input.severity === 'error' || input.severity === 'critical' || input.severity === 'warning') return true
+    return (
+      input.eventType.startsWith('workflow.') ||
+      input.eventType.startsWith('business.item.') ||
+      input.eventType.startsWith('wal.') ||
+      input.eventType.startsWith('recovery.')
+    )
+  }
+
   emit(input: TelemetryEventInput): void {
     if (this.internalErrorGuard) return
     if (input.severity === 'debug' && !this.isDiagnosticModeActive()) {
@@ -189,17 +199,19 @@ export class TelemetryClient {
       return
     }
     if (this.pendingQueue.length >= this.maxQueueSize) {
-      if (input.severity === 'debug' || input.severity === 'info') {
+      const protectedEv = this.isProtectedEvent(input)
+      if (!protectedEv) {
         this.droppedDebugCount += 1
         return
       }
-      this.droppedCriticalCount += 1
-      // Drop the oldest non-critical item to make room for critical errors
-      const idx = this.pendingQueue.findIndex(item => item.severity === 'debug' || item.severity === 'info')
+      // Never silently discard critical workflow/business/WAL info events (REG-027):
+      // evict an older non-protected event first.
+      const idx = this.pendingQueue.findIndex(item => !this.isProtectedEvent(item))
       if (idx >= 0) {
         this.pendingQueue.splice(idx, 1)
+        this.droppedDebugCount += 1
       } else {
-        return
+        this.droppedCriticalCount += 1
       }
     }
     this.pendingQueue.push(input)

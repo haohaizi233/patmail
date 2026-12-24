@@ -346,7 +346,8 @@ export class TelemetryOutboxStore {
   }
 
   /**
-   * Claim a bounded batch of pending events for upload with an expiring lease.
+   * Claim a bounded batch of pending events using a cursor on `by_status_sequence`.
+   * Stops immediately once maxEvents or maxBytes is reached (never loads the entire table into memory).
    */
   async claimPendingBatch(options: {
     maxEvents: number
@@ -369,19 +370,41 @@ export class TelemetryOutboxStore {
       return null
     }
 
-    const allPending = await reqPromise(
-      eventStore.index('by_status').getAll('pending') as IDBRequest<OutboxRecord[]>
-    )
-    allPending.sort((a, b) => a.sequence - b.sequence)
-
+    const index = eventStore.index('by_status_sequence')
+    const range =
+      typeof IDBKeyRange !== 'undefined'
+        ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
+        : undefined
     const chosen: OutboxRecord[] = []
     let totalBytes = 0
-    for (const rec of allPending) {
-      if (chosen.length >= options.maxEvents) break
-      if (chosen.length > 0 && totalBytes + rec.byteSize > options.maxBytes) break
-      chosen.push(rec)
-      totalBytes += rec.byteSize
-    }
+
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor(range)
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Cursor scan failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor) {
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        if (rec.status !== 'pending') {
+          cursor.continue()
+          return
+        }
+        if (chosen.length >= options.maxEvents) {
+          resolve()
+          return
+        }
+        if (chosen.length > 0 && totalBytes + rec.byteSize > options.maxBytes) {
+          resolve()
+          return
+        }
+        chosen.push(rec)
+        totalBytes += rec.byteSize
+        cursor.continue()
+      }
+    })
 
     if (chosen.length === 0) {
       await txDone(tx)
@@ -453,6 +476,8 @@ export class TelemetryOutboxStore {
     for (const eventId of batch.eventIds) {
       const rec = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
       if (!rec) continue
+      // Stale receipt guard (REG-028): never overwrite an event already reclaimed by a newer batch.
+      if (rec.status !== 'in_flight' || rec.batchId !== batchId) continue
       if (ackSet.has(eventId)) {
         rec.status = 'acknowledged'
         rec.acknowledgedAtMs = nowMs

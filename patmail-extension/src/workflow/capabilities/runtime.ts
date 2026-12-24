@@ -380,7 +380,7 @@ export async function runCompiledWorkflowPlan(
     workflow: { workflowId: plan.workflowId, runId },
     trace: { traceId: runId },
     outcome: { status: 'success', certainty: 'confirmed' },
-    metrics: { itemCount: snapshots.length },
+    metrics: { stepCount: snapshots.length },
   })
   return {
     runId,
