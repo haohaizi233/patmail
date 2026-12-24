@@ -45,6 +45,7 @@ import {
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
   enrollInstallation,
+  ensureTelemetryLifecycleObserver,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
   getTelemetryPolicyManager,
@@ -651,6 +652,7 @@ if (chrome.alarms) {
   void Promise.resolve(created).catch(() => {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
+  ensureTelemetryLifecycleObserver()
   ensureTelemetrySyncAlarm(chrome.alarms)
   void getTelemetryStore().getSyncState().then(state => {
     if (state.nextRetryAtMs && state.nextRetryAtMs > Date.now()) {

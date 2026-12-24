@@ -4,7 +4,8 @@ import { isRecord } from '../../shared/guards'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
-import { createWorkflowTelemetrySession, type RunContext } from '../../telemetry'
+import { executeWorkflowAction } from '../runtime/execution-runtime'
+import type { WorkflowExecutionContext } from '../runtime/lifecycle-events'
 import type {
   ArtifactRecord,
   CompiledWorkflowPlan,
@@ -184,218 +185,219 @@ export interface RunPlanOptions {
   onProgress?: (progress: WorkflowRunProgress) => void
   executors?: Readonly<Record<string, CapabilityExecutorFn>>
   allowWrite?: boolean
-  parentContext?: RunContext
+  parentContext?: Pick<WorkflowExecutionContext, 'runId' | 'traceId' | 'rootRunId'>
 }
 
 export async function runCompiledWorkflowPlan(
   plan: CompiledWorkflowPlan,
   options: RunPlanOptions = {}
 ): Promise<WorkflowRunResult> {
-  const telemetry = createWorkflowTelemetrySession(plan.workflowId)
-  const exec = telemetry.beginExecution({
-    parentRunId: options.parentContext?.runId,
-    traceId: options.parentContext?.traceId,
-  })
-  const runId = exec.run.runId
-  if (!plan.runnable) {
-    const msg = plan.diagnostics.map(d => d.message).join('；') || '工作流未通过编译校验'
-    exec.complete({ status: 'blocked', error: new Error(msg) })
-    return {
-      runId,
-      workflowId: plan.workflowId,
-      ok: false,
-      cancelled: false,
-      error: msg,
-      stepSnapshots: [],
-      artifacts: [],
-      finalOutput: null,
-    }
-  }
-
-  const artifacts = new ArtifactStore()
-  const stepOutputs = new Map<string, unknown>()
-  const snapshots: StepExecutionSnapshot[] = []
-  const executors = { ...DEFAULT_EXECUTORS, ...(options.executors ?? {}) }
-  let finalOutput: unknown = null
-
-  for (let i = 0; i < plan.steps.length; i += 1) {
-    const step = plan.steps[i]
-    if (options.signal?.aborted) {
-      exec.cancel('signal_aborted')
-      return {
-        runId,
-        workflowId: plan.workflowId,
-        ok: false,
-        cancelled: true,
-        error: '工作流执行已取消',
-        stepSnapshots: snapshots,
-        artifacts: artifacts.all(),
-        finalOutput,
-      }
-    }
-
-    if (step.capability.operationType === 'write' && options.allowWrite !== true) {
-      const msg = `写操作能力「${step.capability.title}」被安全边界拦截`
-      exec.complete({ status: 'blocked', error: new Error(msg) })
-      return {
-        runId,
-        workflowId: plan.workflowId,
-        ok: false,
-        cancelled: false,
-        error: msg,
-        stepSnapshots: snapshots,
-        artifacts: artifacts.all(),
-        finalOutput,
-      }
-    }
-
-    const { params, errors } = resolveStepParameters(
-      step.capability,
-      step.bindings,
-      {
-        runtimeInputs: options.runtimeInputs ?? {},
-        runtimeParameterOverrides: options.runtimeParameterOverrides?.[step.stepId],
-        workflowVariables: options.workflowVariables ?? {},
-        stepOutputs,
-        trustedContext: options.trustedContext ?? {},
-      }
-    )
-    if (errors.length) {
-      const msg = errors.map(e => e.message).join('；')
-      snapshots.push({
-        stepId: step.stepId,
-        capabilityId: step.capability.id,
-        status: 'failed',
-        resolvedParams: params,
-        output: null,
-        durationMs: 0,
-        error: msg,
-      })
-      exec.complete({ status: 'failed', error: new Error(msg) })
-      return {
-        runId,
-        workflowId: plan.workflowId,
-        ok: false,
-        cancelled: false,
-        error: msg,
-        stepSnapshots: snapshots,
-        artifacts: artifacts.all(),
-        finalOutput,
-      }
-    }
-
-    const executor = executors[step.capability.executorId]
-    if (!executor) {
-      const msg = `未找到执行器：${step.capability.executorId}`
-      exec.complete({ status: 'failed', error: new Error(msg) })
-      return {
-        runId,
-        workflowId: plan.workflowId,
-        ok: false,
-        cancelled: false,
-        error: msg,
-        stepSnapshots: snapshots,
-        artifacts: artifacts.all(),
-        finalOutput,
-      }
-    }
-
-    options.onProgress?.({
-      stepIndex: i,
-      totalSteps: plan.steps.length,
-      stepId: step.stepId,
-      title: step.title,
-      phase: 'running',
-    })
-
-    const stepSpan = exec.span(step.stepId, step.capability.id)
-    const started = performance.now()
-    let lastError: unknown = null
-    let output: unknown = null
-    const maxAttempts = Math.max(1, step.capability.retryPolicy.maxAttempts)
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        output = await executor(params, { signal: options.signal, artifacts })
-        lastError = null
-        break
-      } catch (err) {
-        lastError = err
-        if (options.signal?.aborted) break
-        if (attempt < maxAttempts && step.capability.retryPolicy.backoffMs > 0) {
-          await new Promise(resolve => setTimeout(resolve, step.capability.retryPolicy.backoffMs))
+  return executeWorkflowAction<WorkflowRunResult>({
+    workflowId: plan.workflowId,
+    parentContext: options.parentContext,
+    action: async exec => {
+      const runId = exec.context.runId
+      if (!plan.runnable) {
+        const msg = plan.diagnostics.map(d => d.message).join('；') || '工作流未通过编译校验'
+        exec.block('not_runnable', new Error(msg))
+        return {
+          runId,
+          workflowId: plan.workflowId,
+          ok: false,
+          cancelled: false,
+          error: msg,
+          stepSnapshots: [],
+          artifacts: [],
+          finalOutput: null,
         }
       }
-    }
 
-    if (lastError !== null) {
-      const msg = lastError instanceof Error ? lastError.message : asText(lastError, '执行失败')
-      const cancelled = Boolean(options.signal?.aborted)
-      const durationMs = Math.round(performance.now() - started)
-      exec.failSpan(stepSpan, lastError)
-      if (cancelled) {
-        exec.cancel('signal_aborted')
-      } else {
-        exec.complete({ status: 'failed', error: lastError })
+      const artifacts = new ArtifactStore()
+      const stepOutputs = new Map<string, unknown>()
+      const snapshots: StepExecutionSnapshot[] = []
+      const executors = { ...DEFAULT_EXECUTORS, ...(options.executors ?? {}) }
+      let finalOutput: unknown = null
+
+      for (let i = 0; i < plan.steps.length; i += 1) {
+        const step = plan.steps[i]
+        if (options.signal?.aborted) {
+          exec.cancel('signal_aborted')
+          return {
+            runId,
+            workflowId: plan.workflowId,
+            ok: false,
+            cancelled: true,
+            error: '工作流执行已取消',
+            stepSnapshots: snapshots,
+            artifacts: artifacts.all(),
+            finalOutput,
+          }
+        }
+
+        if (step.capability.operationType === 'write' && options.allowWrite !== true) {
+          const msg = `写操作能力「${step.capability.title}」被安全边界拦截`
+          exec.block('write_disabled', new Error(msg))
+          return {
+            runId,
+            workflowId: plan.workflowId,
+            ok: false,
+            cancelled: false,
+            error: msg,
+            stepSnapshots: snapshots,
+            artifacts: artifacts.all(),
+            finalOutput,
+          }
+        }
+
+        const { params, errors } = resolveStepParameters(
+          step.capability,
+          step.bindings,
+          {
+            runtimeInputs: options.runtimeInputs ?? {},
+            runtimeParameterOverrides: options.runtimeParameterOverrides?.[step.stepId],
+            workflowVariables: options.workflowVariables ?? {},
+            stepOutputs,
+            trustedContext: options.trustedContext ?? {},
+          }
+        )
+        if (errors.length) {
+          const msg = errors.map(e => e.message).join('；')
+          snapshots.push({
+            stepId: step.stepId,
+            capabilityId: step.capability.id,
+            status: 'failed',
+            resolvedParams: params,
+            output: null,
+            durationMs: 0,
+            error: msg,
+          })
+          exec.fail(new Error(msg))
+          return {
+            runId,
+            workflowId: plan.workflowId,
+            ok: false,
+            cancelled: false,
+            error: msg,
+            stepSnapshots: snapshots,
+            artifacts: artifacts.all(),
+            finalOutput,
+          }
+        }
+
+        const executor = executors[step.capability.executorId]
+        if (!executor) {
+          const msg = `未找到执行器：${step.capability.executorId}`
+          exec.fail(new Error(msg))
+          return {
+            runId,
+            workflowId: plan.workflowId,
+            ok: false,
+            cancelled: false,
+            error: msg,
+            stepSnapshots: snapshots,
+            artifacts: artifacts.all(),
+            finalOutput,
+          }
+        }
+
+        options.onProgress?.({
+          stepIndex: i,
+          totalSteps: plan.steps.length,
+          stepId: step.stepId,
+          title: step.title,
+          phase: 'running',
+        })
+
+        const stepSpan = exec.span(step.stepId, step.capability.id)
+        const started = performance.now()
+        let lastError: unknown = null
+        let output: unknown = null
+        const maxAttempts = Math.max(1, step.capability.retryPolicy.maxAttempts)
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            output = await executor(params, { signal: options.signal, artifacts })
+            lastError = null
+            break
+          } catch (err) {
+            lastError = err
+            if (options.signal?.aborted) break
+            if (attempt < maxAttempts && step.capability.retryPolicy.backoffMs > 0) {
+              await new Promise(resolve => setTimeout(resolve, step.capability.retryPolicy.backoffMs))
+            }
+          }
+        }
+
+        if (lastError !== null) {
+          const msg = lastError instanceof Error ? lastError.message : asText(lastError, '执行失败')
+          const cancelled = Boolean(options.signal?.aborted)
+          const durationMs = Math.round(performance.now() - started)
+          exec.failSpan(stepSpan, lastError)
+          if (cancelled) {
+            exec.cancel('signal_aborted')
+          } else {
+            exec.fail(lastError)
+          }
+          snapshots.push({
+            stepId: step.stepId,
+            capabilityId: step.capability.id,
+            status: cancelled ? 'cancelled' : 'failed',
+            resolvedParams: params,
+            output: null,
+            durationMs,
+            error: msg,
+          })
+          options.onProgress?.({
+            stepIndex: i,
+            totalSteps: plan.steps.length,
+            stepId: step.stepId,
+            title: step.title,
+            phase: cancelled ? 'cancelled' : 'failed',
+          })
+          return {
+            runId,
+            workflowId: plan.workflowId,
+            ok: false,
+            cancelled,
+            error: msg,
+            stepSnapshots: snapshots,
+            artifacts: artifacts.all(),
+            finalOutput,
+          }
+        }
+
+        exec.completeSpan(stepSpan)
+        stepOutputs.set(step.stepId, output)
+        finalOutput = output
+        snapshots.push({
+          stepId: step.stepId,
+          capabilityId: step.capability.id,
+          status: 'completed',
+          resolvedParams: params,
+          output,
+          durationMs: Math.round(performance.now() - started),
+        })
+        options.onProgress?.({
+          stepIndex: i,
+          totalSteps: plan.steps.length,
+          stepId: step.stepId,
+          title: step.title,
+          phase: 'completed',
+        })
       }
-      snapshots.push({
-        stepId: step.stepId,
-        capabilityId: step.capability.id,
-        status: cancelled ? 'cancelled' : 'failed',
-        resolvedParams: params,
-        output: null,
-        durationMs,
-        error: msg,
-      })
-      options.onProgress?.({
-        stepIndex: i,
-        totalSteps: plan.steps.length,
-        stepId: step.stepId,
-        title: step.title,
-        phase: cancelled ? 'cancelled' : 'failed',
+
+      exec.complete({
+        status: 'success',
+        attributes: { stepCount: snapshots.length },
       })
       return {
         runId,
         workflowId: plan.workflowId,
-        ok: false,
-        cancelled,
-        error: msg,
+        ok: true,
+        cancelled: false,
         stepSnapshots: snapshots,
         artifacts: artifacts.all(),
         finalOutput,
       }
-    }
-
-    exec.completeSpan(stepSpan)
-    stepOutputs.set(step.stepId, output)
-    finalOutput = output
-    snapshots.push({
-      stepId: step.stepId,
-      capabilityId: step.capability.id,
-      status: 'completed',
-      resolvedParams: params,
-      output,
-      durationMs: Math.round(performance.now() - started),
-    })
-    options.onProgress?.({
-      stepIndex: i,
-      totalSteps: plan.steps.length,
-      stepId: step.stepId,
-      title: step.title,
-      phase: 'completed',
-    })
-  }
-
-  exec.complete({
-    status: 'success',
-    attributes: { stepCount: snapshots.length },
+    },
   })
-  return {
-    runId,
-    workflowId: plan.workflowId,
-    ok: true,
-    cancelled: false,
-    stepSnapshots: snapshots,
-    artifacts: artifacts.all(),
-    finalOutput,
-  }
 }

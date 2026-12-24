@@ -7,6 +7,8 @@ import { TelemetryPolicyManager } from '../policy/manager'
 import { buildWorkflowCatalogSummary } from '../discovery/plan-builder'
 import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
 import { TelemetrySyncScheduler } from '../sync/scheduler'
+import { workflowLifecycleBus } from '../../workflow/runtime/lifecycle-bus'
+import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
 import { TelemetryClient } from './sdk'
 
@@ -19,6 +21,7 @@ let sharedScheduler: TelemetrySyncScheduler | null = null
 let sharedMirror: TelemetryNativeMirror | null = null
 let sharedPolicyManager: TelemetryPolicyManager | null = null
 let sharedCollectionGate: DefaultCollectionGate | null = null
+let lifecycleObserverUnsub: (() => void) | null = null
 let localTelemetryEnabled = true
 let configWatchRegistered = false
 let lastReportedCatalogRevision = ''
@@ -62,10 +65,24 @@ export function setLocalTelemetryEnabledForTests(enabled: boolean): void {
   localTelemetryEnabled = enabled
 }
 
+export function ensureTelemetryLifecycleObserver(): () => void {
+  if (lifecycleObserverUnsub) return lifecycleObserverUnsub
+  const observer = createTelemetryWorkflowObserver({
+    emit: event => emitTelemetryEvent(event),
+    getPolicyRevision: () => getTelemetryPolicyManager().current().revision,
+  })
+  lifecycleObserverUnsub = workflowLifecycleBus.subscribe(observer)
+  return lifecycleObserverUnsub
+}
+
 export function resetTelemetrySingletonsForTests(): void {
   if (mirrorTimer !== null) {
     clearTimeout(mirrorTimer)
     mirrorTimer = null
+  }
+  if (lifecycleObserverUnsub) {
+    lifecycleObserverUnsub()
+    lifecycleObserverUnsub = null
   }
   sharedStore = null
   sharedClient = null
@@ -161,6 +178,7 @@ export function getTelemetryNativeMirror(): TelemetryNativeMirror {
 
 export function getTelemetryClient(source: TelemetrySource = 'extension'): TelemetryClient {
   if (!sharedClient) {
+    ensureTelemetryLifecycleObserver()
     const mirror = getTelemetryNativeMirror()
     sharedClient = new TelemetryClient({
       store: getTelemetryStore(),
