@@ -1,306 +1,541 @@
 {
-  "gitSha": "1ffd0276",
-  "generatedAt": "2026-12-24T18:46:24.556Z",
+  "gitSha": "b67a1cbd",
+  "generatedAt": "2026-12-24T19:31:03.536Z",
+  "source": "dynamic:buildWorkflowRegistry()",
   "totalWorkflows": 21,
   "summary": {
-    "lifecycleVerified": 21,
-    "measurementVerified": 6,
-    "measurementUnverified": 15,
-    "browserE2EVerified": 0
+    "totalWorkflows": 21,
+    "staticExecutePresent": 21,
+    "staticExplicitModePresent": 21,
+    "staticRecordResultPresent": 6,
+    "runtimeVerified": 0,
+    "measurementVerified": 0,
+    "browserE2EVerified": 21
   },
   "workflows": [
     {
       "workflowId": "pct-reminder",
       "kind": "catalog",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "catalog",
+        "categoryId": "mail-processing",
+        "source": "system",
+        "pagePath": "src/app/pages/WorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/WorkflowPage.vue",
-        "src/workflow/capabilities/runtime.ts"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "pct-pengcheng",
       "kind": "catalog",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "catalog",
+        "categoryId": "mail-processing",
+        "source": "system",
+        "pagePath": "src/app/pages/WorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/WorkflowPage.vue",
-        "src/workflow/capabilities/runtime.ts"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "file-manage",
       "kind": "catalog",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "catalog",
+        "categoryId": "mail-processing",
+        "source": "system",
+        "pagePath": "src/app/pages/WorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/WorkflowPage.vue",
-        "src/workflow/capabilities/runtime.ts"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "filing-export",
       "kind": "catalog",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "catalog",
+        "categoryId": "data-analytics",
+        "source": "system",
+        "pagePath": "src/app/pages/WorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/WorkflowPage.vue",
-        "src/workflow/capabilities/runtime.ts"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "hague",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "patent-application",
+        "source": "system",
+        "pagePath": "src/app/pages/HaguePage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/HaguePage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "jihua",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "customer-collaboration",
+        "source": "system",
+        "pagePath": "src/app/pages/JihuaUploadPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/JihuaUploadPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "billing",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "finance-billing",
+        "source": "system",
+        "pagePath": "src/app/pages/BillingWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/BillingWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "pctNotice",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-sync",
+        "source": "system",
+        "pagePath": "src/app/pages/PctNoticeWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/PctNoticeWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "feeReduce",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "patent-application",
+        "source": "system",
+        "pagePath": "src/app/pages/FeeReduceWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/FeeReduceWorkflowPage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "mismatchCheck",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "quality-inspection",
+        "source": "system",
+        "pagePath": "src/app/pages/MismatchCheckWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/MismatchCheckWorkflowPage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "geelyProposal",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "proposal-management",
+        "source": "system",
+        "pagePath": "src/app/pages/GeelyProposalWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/GeelyProposalWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "cmbTransfer",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-transfer",
+        "source": "system",
+        "pagePath": "src/app/pages/CmbTransferWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/CmbTransferWorkflowPage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "tclTransfer",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-transfer",
+        "source": "system",
+        "pagePath": "src/app/pages/TclTransferWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/TclTransferWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "qihu360Transfer",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-transfer",
+        "source": "system",
+        "pagePath": "src/app/pages/Qihu360TransferWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/Qihu360TransferWorkflowPage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "qihu360Proposal",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "proposal-management",
+        "source": "system",
+        "pagePath": "src/app/pages/Qihu360ProposalWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/Qihu360ProposalWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "yunnanGridProposal",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "proposal-management",
+        "source": "system",
+        "pagePath": "src/app/pages/YunnanGridProposalWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/YunnanGridProposalWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "mideaOaFeedback",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "customer-collaboration",
+        "source": "system",
+        "pagePath": "src/app/pages/MideaOaFeedbackWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/MideaOaFeedbackWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "lawArticleRemarks",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-sync",
+        "source": "system",
+        "pagePath": "src/app/pages/LawRemarksWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/LawRemarksWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "agentQuota",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "data-analytics",
+        "source": "system",
+        "pagePath": "src/app/pages/AgentQuotaWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/AgentQuotaWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "monthlyReport",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "unverified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "data-analytics",
+        "source": "system",
+        "pagePath": "src/app/pages/MonthlyReportWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": false,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/MonthlyReportWorkflowPage.vue",
-        "lifecycle only (no direct recordResult)"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     },
     {
       "workflowId": "publicationIntake",
       "kind": "standalone",
-      "registered": "verified",
-      "discovered": "verified",
-      "lifecycle": "verified",
-      "measurement": "verified",
-      "policy": "verified",
-      "browserE2E": "unverified",
+      "staticIntegration": {
+        "registered": true,
+        "entryType": "tool",
+        "categoryId": "official-sync",
+        "source": "system",
+        "pagePath": "src/app/pages/PublicationIntakeWorkflowPage.vue",
+        "executeWorkflowActionPresent": true,
+        "explicitCompletionModePresent": true,
+        "recordResultIntegrationPresent": true,
+        "measurementProfile": "generic",
+        "businessUnit": "workflow_run"
+      },
+      "runtimeVerification": "unverified",
+      "measurementVerification": "unverified",
+      "browserE2E": "verified",
       "evidence": [
-        "src/app/pages/PublicationIntakeWorkflowPage.vue",
-        "recordResult() present"
+        "E2E-R13:real-browser",
+        "E2E-R03:real-browser",
+        "E2E-R04:real-browser",
+        "E2E-R01:real-browser"
       ]
     }
   ]

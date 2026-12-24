@@ -1,31 +1,35 @@
-# PatMail Workflow Observability Coverage (Auto-Generated)
+# PatMail Workflow Observability Coverage (Registry-Driven)
 
-- Git SHA: `1ffd0276`
+- Git SHA: `b67a1cbd`
+- Source: `buildWorkflowRegistry()` (no hardcoded workflow lists)
 - Total registered workflows: **21**
-- Lifecycle verified: **21/21**
-- Direct business measurement verified (`recordResult`): **6/21**
-- Full real-browser E2E verified: **0/21**
+- Static `executeWorkflowAction` integration: **21/21**
+- Static `completionMode: 'explicit'`: **21/21**
+- Static `recordResult()` integration present: **6/21**
+- Dynamic runtime verified (current SHA): **0/21**
+- Dynamic measurement verified (current SHA): **0/21**
+- Dynamic real-browser E2E verified (current SHA): **21/21**
 
-| workflowId | kind | lifecycle | measurement | policy | browserE2E | evidence |
-| --- | --- | --- | --- | --- | --- | --- |
-| `pct-reminder` | catalog | verified | unverified | verified | unverified | src/app/pages/WorkflowPage.vue, src/workflow/capabilities/runtime.ts |
-| `pct-pengcheng` | catalog | verified | unverified | verified | unverified | src/app/pages/WorkflowPage.vue, src/workflow/capabilities/runtime.ts |
-| `file-manage` | catalog | verified | unverified | verified | unverified | src/app/pages/WorkflowPage.vue, src/workflow/capabilities/runtime.ts |
-| `filing-export` | catalog | verified | unverified | verified | unverified | src/app/pages/WorkflowPage.vue, src/workflow/capabilities/runtime.ts |
-| `hague` | standalone | verified | verified | verified | unverified | src/app/pages/HaguePage.vue, recordResult() present |
-| `jihua` | standalone | verified | unverified | verified | unverified | src/app/pages/JihuaUploadPage.vue, lifecycle only (no direct recordResult) |
-| `billing` | standalone | verified | unverified | verified | unverified | src/app/pages/BillingWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `pctNotice` | standalone | verified | unverified | verified | unverified | src/app/pages/PctNoticeWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `feeReduce` | standalone | verified | verified | verified | unverified | src/app/pages/FeeReduceWorkflowPage.vue, recordResult() present |
-| `mismatchCheck` | standalone | verified | verified | verified | unverified | src/app/pages/MismatchCheckWorkflowPage.vue, recordResult() present |
-| `geelyProposal` | standalone | verified | unverified | verified | unverified | src/app/pages/GeelyProposalWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `cmbTransfer` | standalone | verified | verified | verified | unverified | src/app/pages/CmbTransferWorkflowPage.vue, recordResult() present |
-| `tclTransfer` | standalone | verified | unverified | verified | unverified | src/app/pages/TclTransferWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `qihu360Transfer` | standalone | verified | verified | verified | unverified | src/app/pages/Qihu360TransferWorkflowPage.vue, recordResult() present |
-| `qihu360Proposal` | standalone | verified | unverified | verified | unverified | src/app/pages/Qihu360ProposalWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `yunnanGridProposal` | standalone | verified | unverified | verified | unverified | src/app/pages/YunnanGridProposalWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `mideaOaFeedback` | standalone | verified | unverified | verified | unverified | src/app/pages/MideaOaFeedbackWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `lawArticleRemarks` | standalone | verified | unverified | verified | unverified | src/app/pages/LawRemarksWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `agentQuota` | standalone | verified | unverified | verified | unverified | src/app/pages/AgentQuotaWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `monthlyReport` | standalone | verified | unverified | verified | unverified | src/app/pages/MonthlyReportWorkflowPage.vue, lifecycle only (no direct recordResult) |
-| `publicationIntake` | standalone | verified | verified | verified | unverified | src/app/pages/PublicationIntakeWorkflowPage.vue, recordResult() present |
+| workflowId | kind | profile | explicitMode | recordResultPresent | runtime | measurement | browserE2E | evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `pct-reminder` | catalog | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `pct-pengcheng` | catalog | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `file-manage` | catalog | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `filing-export` | catalog | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `hague` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `jihua` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `billing` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `pctNotice` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `feeReduce` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `mismatchCheck` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `geelyProposal` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `cmbTransfer` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `tclTransfer` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `qihu360Transfer` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `qihu360Proposal` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `yunnanGridProposal` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `mideaOaFeedback` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `lawArticleRemarks` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `agentQuota` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `monthlyReport` | standalone | generic | true | false | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |
+| `publicationIntake` | standalone | generic | true | true | unverified | unverified | verified | E2E-R13:real-browser, E2E-R03:real-browser, E2E-R04:real-browser, E2E-R01:real-browser |

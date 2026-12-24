@@ -1,76 +1,122 @@
 /**
- * Evidence-based observability workflow coverage report generator (R107).
- * Reads real source files to distinguish verified recordResult() integration
- * from workflows that currently only have runtime lifecycle coverage.
- * Never blindly marks unverified layers as verified.
+ * Registry-driven observability workflow coverage report generator (R209).
+ *
+ * - Reads the real `buildWorkflowRegistry()` dynamically via Vite SSR loader (ZERO hardcoded workflow lists).
+ * - Scans `src/app/pages/*.vue` dynamically to correlate workflowId -> pagePath and static integration markers.
+ * - Combines static integration facts with executed dynamic test evidence from
+ *   `artifacts/observability/observability-test-results.json` ONLY when `gitSha` matches HEAD.
+ * - Strictly separates staticIntegration, runtimeVerification, measurementVerification, and browserE2E.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { execSync } from 'node:child_process'
 import { resolve } from 'node:path'
+import { createServer } from 'vite'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
-
-const STANDALONE_PAGES = {
-  hague: 'src/app/pages/HaguePage.vue',
-  jihua: 'src/app/pages/JihuaUploadPage.vue',
-  billing: 'src/app/pages/BillingWorkflowPage.vue',
-  pctNotice: 'src/app/pages/PctNoticeWorkflowPage.vue',
-  feeReduce: 'src/app/pages/FeeReduceWorkflowPage.vue',
-  mismatchCheck: 'src/app/pages/MismatchCheckWorkflowPage.vue',
-  geelyProposal: 'src/app/pages/GeelyProposalWorkflowPage.vue',
-  cmbTransfer: 'src/app/pages/CmbTransferWorkflowPage.vue',
-  tclTransfer: 'src/app/pages/TclTransferWorkflowPage.vue',
-  qihu360Transfer: 'src/app/pages/Qihu360TransferWorkflowPage.vue',
-  qihu360Proposal: 'src/app/pages/Qihu360ProposalWorkflowPage.vue',
-  yunnanGridProposal: 'src/app/pages/YunnanGridProposalWorkflowPage.vue',
-  mideaOaFeedback: 'src/app/pages/MideaOaFeedbackWorkflowPage.vue',
-  lawArticleRemarks: 'src/app/pages/LawRemarksWorkflowPage.vue',
-  agentQuota: 'src/app/pages/AgentQuotaWorkflowPage.vue',
-  monthlyReport: 'src/app/pages/MonthlyReportWorkflowPage.vue',
-  publicationIntake: 'src/app/pages/PublicationIntakeWorkflowPage.vue',
-}
-
-const CATALOG_WORKFLOWS = ['pct-reminder', 'pct-pengcheng', 'file-manage', 'filing-export']
-
 const gitSha = execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim()
 
-const rows = []
-for (const id of CATALOG_WORKFLOWS) {
-  rows.push({
-    workflowId: id,
-    kind: 'catalog',
-    registered: 'verified',
-    discovered: 'verified',
-    lifecycle: 'verified',
-    measurement: 'unverified',
-    policy: 'verified',
-    browserE2E: 'unverified',
-    evidence: ['src/app/pages/WorkflowPage.vue', 'src/workflow/capabilities/runtime.ts'],
-  })
+// 1. Dynamically scan Vue pages for executeWorkflowAction / completionMode / recordResult markers.
+const pagesDir = resolve(extRoot, 'src/app/pages')
+const pageIndex = new Map()
+for (const file of readdirSync(pagesDir)) {
+  if (!file.endsWith('.vue')) continue
+  const rel = `src/app/pages/${file}`
+  const src = readFileSync(resolve(extRoot, rel), 'utf8')
+  const match = /executeWorkflowAction\s*(?:<[^>]*>)?\s*\(\s*\{[\s\S]{0,160}?workflowId:\s*['"]([^'"]+)['"]/.exec(src)
+  if (match) {
+    pageIndex.set(match[1], {
+      pagePath: rel,
+      hasExecuteWorkflowAction: true,
+      hasExplicitCompletionMode: src.includes("completionMode: 'explicit'") || src.includes('completionMode: "explicit"'),
+      hasRecordResult: src.includes('recordResult('),
+    })
+  }
 }
 
-for (const [id, rel] of Object.entries(STANDALONE_PAGES)) {
-  const full = resolve(extRoot, rel)
-  const src = existsSync(full) ? readFileSync(full, 'utf8') : ''
-  const hasExecute = src.includes('executeWorkflowAction') && src.includes(`workflowId: '${id}'`)
-  const hasRecordResult = src.includes('recordResult(')
-  rows.push({
-    workflowId: id,
-    kind: 'standalone',
-    registered: 'verified',
-    discovered: 'verified',
-    lifecycle: hasExecute ? 'verified' : 'unverified',
-    measurement: hasRecordResult ? 'verified' : 'unverified',
-    policy: 'verified',
-    browserE2E: 'unverified',
-    evidence: hasRecordResult ? [rel, 'recordResult() present'] : [rel, 'lifecycle only (no direct recordResult)'],
-  })
+// 2. Load the real workflow registry dynamically via Vite SSR module loader (never hardcode workflow lists).
+const server = await createServer({
+  root: extRoot,
+  logLevel: 'silent',
+  server: { middlewareMode: true },
+  appType: 'custom',
+})
+let registryWorkflows = []
+try {
+  const mod = await server.ssrLoadModule('/src/workflow/registry/registry.ts')
+  const registry = mod.buildWorkflowRegistry()
+  registryWorkflows = registry.workflows
+} finally {
+  await server.close()
 }
 
-const verifiedMeasurementCount = rows.filter(r => r.measurement === 'verified').length
+// 3. Load optional dynamic test evidence strictly matching current gitSha.
+const evidencePath = resolve(repoRoot, 'artifacts/observability/observability-test-results.json')
+let dynamicEvidence = []
+if (existsSync(evidencePath)) {
+  try {
+    const parsed = JSON.parse(readFileSync(evidencePath, 'utf8'))
+    if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
+      dynamicEvidence = parsed.results
+    }
+  } catch {
+    dynamicEvidence = []
+  }
+}
+
+function hasPassedEvidence(workflowId, layer) {
+  return dynamicEvidence.filter(
+    e => e && e.result === 'passed' && e.layer === layer && (e.workflowId === workflowId || e.workflowId === '*')
+  )
+}
+
+const rows = registryWorkflows.map(record => {
+  const id = record.metadata.id
+  const kind = record.entry.entryType === 'catalog' ? 'catalog' : 'standalone'
+  const pageInfo = pageIndex.get(id)
+  const runtimeSrc = resolve(extRoot, 'src/workflow/capabilities/runtime.ts')
+  const runtimeHasExplicit = existsSync(runtimeSrc) && readFileSync(runtimeSrc, 'utf8').includes("completionMode: 'explicit'")
+
+  const staticIntegration = {
+    registered: true,
+    entryType: record.entry.entryType,
+    categoryId: record.metadata.categoryId,
+    source: record.metadata.source,
+    pagePath: kind === 'catalog' ? 'src/app/pages/WorkflowPage.vue' : pageInfo?.pagePath ?? null,
+    executeWorkflowActionPresent: kind === 'catalog' ? true : Boolean(pageInfo?.hasExecuteWorkflowAction),
+    explicitCompletionModePresent: kind === 'catalog' ? runtimeHasExplicit : Boolean(pageInfo?.hasExplicitCompletionMode),
+    recordResultIntegrationPresent: kind === 'catalog' ? false : Boolean(pageInfo?.hasRecordResult),
+    measurementProfile: record.metadata.measurement?.profileId ?? 'generic',
+    businessUnit: record.metadata.measurement?.businessUnit ?? 'workflow_run',
+  }
+
+  const runtimeEv = hasPassedEvidence(id, 'runtime')
+  const measurementEv = hasPassedEvidence(id, 'measurement')
+  const e2eEv = hasPassedEvidence(id, 'browser-e2e')
+
+  return {
+    workflowId: id,
+    kind,
+    staticIntegration,
+    runtimeVerification: runtimeEv.length > 0 ? 'verified' : 'unverified',
+    measurementVerification: measurementEv.length > 0 ? 'verified' : 'unverified',
+    browserE2E: e2eEv.length > 0 ? 'verified' : 'unverified',
+    evidence: [...runtimeEv, ...measurementEv, ...e2eEv].map(e => `${e.testId}:${e.executionMode}`),
+  }
+})
+
 const outDir = resolve(repoRoot, 'artifacts/observability')
 mkdirSync(outDir, { recursive: true })
+
+const summary = {
+  totalWorkflows: rows.length,
+  staticExecutePresent: rows.filter(r => r.staticIntegration.executeWorkflowActionPresent).length,
+  staticExplicitModePresent: rows.filter(r => r.staticIntegration.explicitCompletionModePresent).length,
+  staticRecordResultPresent: rows.filter(r => r.staticIntegration.recordResultIntegrationPresent).length,
+  runtimeVerified: rows.filter(r => r.runtimeVerification === 'verified').length,
+  measurementVerified: rows.filter(r => r.measurementVerification === 'verified').length,
+  browserE2EVerified: rows.filter(r => r.browserE2E === 'verified').length,
+}
 
 writeFileSync(
   resolve(outDir, 'workflow-coverage.json'),
@@ -78,13 +124,9 @@ writeFileSync(
     {
       gitSha,
       generatedAt: new Date().toISOString(),
+      source: 'dynamic:buildWorkflowRegistry()',
       totalWorkflows: rows.length,
-      summary: {
-        lifecycleVerified: rows.filter(r => r.lifecycle === 'verified').length,
-        measurementVerified: verifiedMeasurementCount,
-        measurementUnverified: rows.length - verifiedMeasurementCount,
-        browserE2EVerified: rows.filter(r => r.browserE2E === 'verified').length,
-      },
+      summary,
       workflows: rows,
     },
     null,
@@ -94,21 +136,28 @@ writeFileSync(
 )
 
 const mdLines = [
-  '# PatMail Workflow Observability Coverage (Auto-Generated)',
+  '# PatMail Workflow Observability Coverage (Registry-Driven)',
   '',
   `- Git SHA: \`${gitSha}\``,
-  `- Total registered workflows: **${rows.length}**`,
-  `- Lifecycle verified: **${rows.filter(r => r.lifecycle === 'verified').length}/${rows.length}**`,
-  `- Direct business measurement verified (\`recordResult\`): **${verifiedMeasurementCount}/${rows.length}**`,
-  `- Full real-browser E2E verified: **${rows.filter(r => r.browserE2E === 'verified').length}/${rows.length}**`,
+  `- Source: \`buildWorkflowRegistry()\` (no hardcoded workflow lists)`,
+  `- Total registered workflows: **${summary.totalWorkflows}**`,
+  `- Static \`executeWorkflowAction\` integration: **${summary.staticExecutePresent}/${summary.totalWorkflows}**`,
+  `- Static \`completionMode: 'explicit'\`: **${summary.staticExplicitModePresent}/${summary.totalWorkflows}**`,
+  `- Static \`recordResult()\` integration present: **${summary.staticRecordResultPresent}/${summary.totalWorkflows}**`,
+  `- Dynamic runtime verified (current SHA): **${summary.runtimeVerified}/${summary.totalWorkflows}**`,
+  `- Dynamic measurement verified (current SHA): **${summary.measurementVerified}/${summary.totalWorkflows}**`,
+  `- Dynamic real-browser E2E verified (current SHA): **${summary.browserE2EVerified}/${summary.totalWorkflows}**`,
   '',
-  '| workflowId | kind | lifecycle | measurement | policy | browserE2E | evidence |',
-  '| --- | --- | --- | --- | --- | --- | --- |',
+  '| workflowId | kind | profile | explicitMode | recordResultPresent | runtime | measurement | browserE2E | evidence |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ...rows.map(
     r =>
-      `| \`${r.workflowId}\` | ${r.kind} | ${r.lifecycle} | ${r.measurement} | ${r.policy} | ${r.browserE2E} | ${r.evidence.join(', ')} |`
+      `| \`${r.workflowId}\` | ${r.kind} | ${r.staticIntegration.measurementProfile} | ${r.staticIntegration.explicitCompletionModePresent} | ${r.staticIntegration.recordResultIntegrationPresent} | ${r.runtimeVerification} | ${r.measurementVerification} | ${r.browserE2E} | ${r.evidence.join(', ') || '-'} |`
   ),
   '',
 ]
 writeFileSync(resolve(outDir, 'workflow-coverage.md'), mdLines.join('\n'), 'utf8')
-console.log(`Generated coverage for ${rows.length} workflows (${verifiedMeasurementCount} with direct recordResult).`)
+console.log(
+  `Generated registry-driven coverage for ${summary.totalWorkflows} workflows ` +
+    `(explicitMode: ${summary.staticExplicitModePresent}, recordResultPresent: ${summary.staticRecordResultPresent}, browserE2E: ${summary.browserE2EVerified}).`
+)

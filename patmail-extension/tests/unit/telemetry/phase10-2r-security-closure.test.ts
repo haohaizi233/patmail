@@ -283,10 +283,11 @@ describe('Phase 10.2-R security closure (R201–R204)', () => {
         lastSequence: 1,
         eventIds: ['e1'],
         status: 'in_flight',
-        claimedAtMs: 1,
-        leaseExpiresAtMs: 9999999,
+        createdAtMs: 1,
+        updatedAtMs: 1,
         attemptCount: 1,
       },
+      records: [],
       events: [
         {
           eventId: 'e1',
@@ -314,7 +315,7 @@ describe('Phase 10.2-R security closure (R201–R204)', () => {
     const scheduler = new TelemetrySyncScheduler({
       store,
       policy: { enabled: true, endpointUrl: 'https://telemetry.example.internal/api/v1/telemetry/events/batch' },
-      fetchImpl: schedFetch as unknown as typeof fetch,
+      fetchImpl: schedFetch,
       canUpload: async () => {
         uploadCheck += 1
         // Allow initial check & loop check, revoke right before fetchImpl
