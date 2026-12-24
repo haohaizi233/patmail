@@ -5,6 +5,7 @@ import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { TelemetryPolicyManager } from '../policy/manager'
 import { buildWorkflowCatalogSummary } from '../discovery/plan-builder'
+import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
 import { TelemetrySyncScheduler } from '../sync/scheduler'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
 import { TelemetryClient } from './sdk'
@@ -220,7 +221,10 @@ export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {
   const cfg = await loadTelemetryConfig()
   const token = await loadTelemetryCredential()
   if (!cfg.enabled || !cfg.serverBaseUrl || !token) return false
-  const summary = buildWorkflowCatalogSummary(undefined, resolveRelease().extensionVersion)
+  const runtimeRegistry = getRuntimeWorkflowRegistry()
+  await runtimeRegistry.hydrate()
+  if (!runtimeRegistry.isHydrated()) return false
+  const summary = buildWorkflowCatalogSummary(runtimeRegistry.getSnapshot().registry, resolveRelease().extensionVersion)
   if (summary.catalogRevision === lastReportedCatalogRevision) return false
   try {
     const resp = await fetch(`${cfg.serverBaseUrl}/api/v1/telemetry/catalog`, {

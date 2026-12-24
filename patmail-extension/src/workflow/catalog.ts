@@ -537,6 +537,7 @@ function parseExtraWorkflow(raw: unknown, usedIds: ReadonlySet<string> = new Set
     } } : {}),
     ...(Array.isArray(raw.inputs) ? { inputs: cloneData(raw.inputs) as WorkflowInputSpec[] } : {}),
     ...(isRecord(raw.variables) ? { variables: cloneData(raw.variables) } : {}),
+    ...(isRecord(raw.measurement) ? { measurement: cloneData(raw.measurement) as WorkflowMeasurementDescriptor } : {}),
     label: clip(raw.label, 40) || targetId,
     summary: clip(raw.summary, 400),
     system: false,

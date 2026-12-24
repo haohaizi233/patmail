@@ -1,4 +1,4 @@
-import { buildWorkflowRegistry } from '../../workflow/registry/registry'
+import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
 import type { WorkflowMeasurementDescriptor, WorkflowRecord, WorkflowRegistry } from '../../workflow/registry/types'
 import { getMeasurementProfile, hasMeasurementProfile } from '../profiles/registry'
 
@@ -208,7 +208,23 @@ export interface DiscoverySnapshot {
 
 let cachedSnapshot: DiscoverySnapshot | null = null
 let cachedPolicyRevision = 0
+let cachedRegistryRevision = -1
 let snapshotCounter = 0
+let registrySubscriptionBound = false
+
+function ensureRegistrySubscription(): void {
+  if (registrySubscriptionBound) return
+  registrySubscriptionBound = true
+  getRuntimeWorkflowRegistry().subscribe(() => {
+    cachedSnapshot = null
+  })
+}
+
+export function resetDiscoveryRegistryBindingForTests(): void {
+  cachedSnapshot = null
+  cachedRegistryRevision = -1
+  registrySubscriptionBound = false
+}
 
 export function compileDiscoverySnapshot(
   registry: WorkflowRegistry,
@@ -233,8 +249,11 @@ export function compileDiscoverySnapshot(
 }
 
 export function getDiscoverySnapshot(forceRebuild = false): DiscoverySnapshot {
-  if (!cachedSnapshot || forceRebuild) {
-    cachedSnapshot = compileDiscoverySnapshot(buildWorkflowRegistry(), cachedPolicyRevision)
+  ensureRegistrySubscription()
+  const regSnap = getRuntimeWorkflowRegistry().getSnapshot()
+  if (!cachedSnapshot || forceRebuild || cachedRegistryRevision !== regSnap.revision) {
+    cachedRegistryRevision = regSnap.revision
+    cachedSnapshot = compileDiscoverySnapshot(regSnap.registry, cachedPolicyRevision)
   }
   return cachedSnapshot
 }
@@ -246,9 +265,18 @@ export function invalidateDiscoveryCache(policyRevision?: number): void {
   cachedSnapshot = null
 }
 
+function shortStableHash(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, '0').slice(0, 4)
+}
+
 function stableCatalogHash(entries: readonly WorkflowCatalogSummaryEntry[]): string {
   const raw = entries
-    .map(e => `${e.workflowId}:${e.categoryId}:${e.measurementProfile}:${e.businessUnit}:${e.measurementVersion}:${e.status}`)
+    .map(e => `${e.workflowId}:${e.displayName}:${e.categoryId}:${e.measurementProfile}:${e.businessUnit}:${e.measurementVersion}:${e.status}`)
     .sort()
     .join('|')
   let hash = 0x811c9dc5
@@ -261,14 +289,19 @@ function stableCatalogHash(entries: readonly WorkflowCatalogSummaryEntry[]): str
 
 export function buildWorkflowCatalogSummary(
   registry: WorkflowRegistry = getDiscoverySnapshot().registry,
-  extensionVersion = '2.0.0'
+  extensionVersion = '2.0.0',
+  options?: { allowCustomDisplayName?: boolean }
 ): WorkflowCatalogSummary {
   const workflows: WorkflowCatalogSummaryEntry[] = registry.workflows.map(record => {
     const plan = resolveTelemetryPlan(workflowRecordToDiscoveryInput(record))
     const rawName = record.metadata.title || record.metadata.id
+    const safeDisplayName =
+      record.metadata.source === 'custom' && options?.allowCustomDisplayName !== true
+        ? `自定义工作流 ${shortStableHash(record.metadata.id)}`
+        : rawName.slice(0, 80)
     return {
       workflowId: record.metadata.id,
-      displayName: record.metadata.source === 'custom' ? rawName.slice(0, 48) : rawName.slice(0, 80),
+      displayName: safeDisplayName,
       categoryId: record.metadata.categoryId,
       measurementProfile: plan.profileId,
       businessUnit: plan.businessUnit,
