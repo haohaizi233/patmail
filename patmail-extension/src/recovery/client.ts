@@ -1,6 +1,6 @@
 import type { RecoveryHead, RecoverySlot } from './wal-ledger'
 export const RECOVERY_RPC = 'PATMAIL_RECOVERY_RPC'
-export const RECOVERY_RPC_TIMEOUT_MS = 10_000
+export const RECOVERY_RPC_TIMEOUT_MS = 5_000
 export type RecoveryRequest = { op: 'get' | 'put' | 'latest' | 'heads' | 'checkpoint'; slot?: RecoverySlot; scope?: string; payload?: unknown; expectedRevision?: number }
 export interface RecoveryReply { payload?: unknown; revision?: number }
 export type RecoveryTransport = (request: RecoveryRequest) => Promise<RecoveryReply>
