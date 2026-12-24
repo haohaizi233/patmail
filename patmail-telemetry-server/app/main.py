@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             desktop_version=payload.desktopVersion,
             browser_major_version=payload.browserMajorVersion,
             compatibility_target=payload.compatibilityTarget,
-            allow_public_enroll=cfg.allow_public_enroll,
+            allow_public_enroll=(cfg.allow_public_enroll or cfg.allow_auto_enroll),
             default_org_id=cfg.default_org_id,
         )
         if org_id is None:

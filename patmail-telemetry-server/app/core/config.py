@@ -18,6 +18,7 @@ class Settings:
     allow_dev_header_auth: bool = False
     session_ttl_hours: int = 12
     allow_public_enroll: bool = False
+    allow_auto_enroll: bool = False
 
     def validate_startup(self) -> None:
         if self.environment.lower() == "production":
@@ -42,4 +43,5 @@ def load_settings() -> Settings:
         allow_dev_header_auth=os.getenv("TELEMETRY_ALLOW_DEV_HEADER_AUTH", "0") == "1",
         session_ttl_hours=int(os.getenv("TELEMETRY_SESSION_TTL_HOURS", "12")),
         allow_public_enroll=os.getenv("TELEMETRY_ALLOW_PUBLIC_ENROLL", "0") == "1",
+        allow_auto_enroll=os.getenv("TELEMETRY_ALLOW_AUTO_ENROLL", "0") == "1",
     )

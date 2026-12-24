@@ -42,6 +42,7 @@ import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
   TELEMETRY_SYNC_ALARM,
+  autoEnrollInstallation,
   enrollInstallation,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
@@ -542,6 +543,16 @@ const messageRegistry = createBackgroundMessageRegistry({
         : res
     }
     if (action === 'sync') {
+      const health = await client.getHealth()
+      const cfg = await loadTelemetryConfig(health.installationId)
+      if (cfg.enrollmentStatus === 'unenrolled' && cfg.serverBaseUrl) {
+        await autoEnrollInstallation({
+          serverBaseUrl: cfg.serverBaseUrl,
+          installationId: health.installationId,
+          extensionVersion: client.getRelease().extensionVersion,
+          compatibilityTarget: client.getRelease().compatibilityTarget,
+        })
+      }
       await refreshTelemetrySchedulerConfig()
       const result = await scheduler.runSync('manual')
       return { ok: true, ...result }
@@ -588,7 +599,21 @@ setInterval(beat, HEARTBEAT_MS)
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(alarm => {
     if (alarm.name === TELEMETRY_SYNC_ALARM) {
-      void getTelemetryScheduler().runSync('scheduled')
+      void (async () => {
+        const client = getTelemetryClient('background')
+        const health = await client.getHealth()
+        const cfg = await loadTelemetryConfig(health.installationId)
+        if (cfg.enrollmentStatus === 'unenrolled' && cfg.serverBaseUrl) {
+          await autoEnrollInstallation({
+            serverBaseUrl: cfg.serverBaseUrl,
+            installationId: health.installationId,
+            extensionVersion: client.getRelease().extensionVersion,
+            compatibilityTarget: client.getRelease().compatibilityTarget,
+          })
+        }
+        await refreshTelemetrySchedulerConfig()
+        await getTelemetryScheduler().runSync('scheduled')
+      })()
       return
     }
     if (alarm.name !== 'patmail-keepalive') return

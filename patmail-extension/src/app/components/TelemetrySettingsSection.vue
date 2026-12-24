@@ -249,8 +249,8 @@ onMounted(() => {
           <input v-model="serverUrlInput" type="url" placeholder="http://43.138.138.200:8099" />
         </label>
         <label class="tel-field">
-          <span>一次性注册凭证（在看板签发）</span>
-          <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="粘贴 pmenr_ 开头的一次性凭证" />
+          <span>一次性注册凭证（可选，仅指定部门时填写）</span>
+          <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="留空则在首次同步时自动免密绑定" />
         </label>
       </div>
       <div class="tel-config-actions">

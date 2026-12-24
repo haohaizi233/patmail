@@ -85,12 +85,26 @@ async function issueEnrollmentToken(): Promise<void> {
 }
 
 async function copyEnrollToken(): Promise<void> {
-  if (!issuedEnrollToken.value) return
+  const token = issuedEnrollToken.value
+  if (!token) return
   try {
-    await navigator.clipboard.writeText(issuedEnrollToken.value)
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(token)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = token
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (!ok) throw new Error('execCommand copy failed')
+    }
     enrollIssueMsg.value = '已复制到剪贴板，去 PatMail「系统设置 → 运行日志与诊断」粘贴并点「终端注册」即可'
   } catch {
-    enrollIssueMsg.value = '复制失败，请手动选中复制'
+    enrollIssueMsg.value = '复制失败，请手动选中凭证复制'
   }
 }
 
@@ -282,6 +296,12 @@ watch(activePage, () => {
   void loadCurrentPage()
 })
 
+function handleVisibilityRefresh(): void {
+  if (document.visibilityState === 'visible' && session.value?.token && !loading.value) {
+    void loadCurrentPage()
+  }
+}
+
 onMounted(() => {
   try {
     const raw = localStorage.getItem(SESSION_KEY)
@@ -290,9 +310,11 @@ onMounted(() => {
     /* ignore */
   }
   if (session.value?.token) void loadCurrentPage()
+  document.addEventListener('visibilitychange', handleVisibilityRefresh)
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityRefresh)
   if (activeController) activeController.abort()
 })
 </script>

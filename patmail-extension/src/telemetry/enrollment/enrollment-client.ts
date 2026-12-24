@@ -99,6 +99,50 @@ export async function enrollInstallation(options: EnrollClientOptions): Promise<
   }
 }
 
+export async function autoEnrollInstallation(
+  options: Omit<EnrollClientOptions, 'enrollmentToken'>
+): Promise<EnrollClientResult> {
+  const baseUrl = normalizeServerBaseUrl(options.serverBaseUrl)
+  if (!baseUrl) {
+    return { ok: false, error: '服务器地址无效（需为 http/https）' }
+  }
+  const fetcher = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
+  try {
+    const resp = await fetcher(`${baseUrl}/api/v1/installations/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installationId: options.installationId,
+        extensionVersion: options.extensionVersion ?? '2.0.0',
+        compatibilityTarget: options.compatibilityTarget ?? 'chrome114+',
+      }),
+    })
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, error: `自动注册未启用或被拒绝（HTTP ${resp.status}）` }
+    }
+    const body = (await resp.json()) as {
+      organizationId?: string
+      departmentId?: string | null
+      token?: string
+    }
+    if (!body.token || !body.organizationId) {
+      return { ok: false, error: '服务器返回的注册响应格式无效' }
+    }
+    await saveTelemetryCredential(body.token)
+    const config = await saveTelemetryConfig({
+      serverBaseUrl: baseUrl,
+      installationId: options.installationId,
+      enrollmentStatus: 'enrolled',
+      organizationId: body.organizationId,
+      departmentId: body.departmentId ?? undefined,
+      credentialRef: `cred_${options.installationId.slice(0, 8)}`,
+    })
+    return { ok: true, config }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '无法连接到遥测服务器' }
+  }
+}
+
 export async function testTelemetryConnection(
   serverBaseUrl: string,
   fetchImpl?: typeof fetch
