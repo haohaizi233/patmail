@@ -74,8 +74,10 @@ const rows = registryWorkflows.map(record => {
   const id = record.metadata.id
   const kind = record.entry.entryType === 'catalog' ? 'catalog' : 'standalone'
   const pageInfo = pageIndex.get(id)
-  const runtimeSrc = resolve(extRoot, 'src/workflow/capabilities/runtime.ts')
-  const runtimeHasExplicit = existsSync(runtimeSrc) && readFileSync(runtimeSrc, 'utf8').includes("completionMode: 'explicit'")
+  const runtimeSrcPath = resolve(extRoot, 'src/workflow/capabilities/runtime.ts')
+  const runtimeSrcText = existsSync(runtimeSrcPath) ? readFileSync(runtimeSrcPath, 'utf8') : ''
+  const runtimeHasExplicit = runtimeSrcText.includes("completionMode: 'explicit'")
+  const runtimeHasRecordResult = runtimeSrcText.includes('recordResult(')
 
   const staticIntegration = {
     registered: true,
@@ -85,7 +87,7 @@ const rows = registryWorkflows.map(record => {
     pagePath: kind === 'catalog' ? 'src/app/pages/WorkflowPage.vue' : pageInfo?.pagePath ?? null,
     executeWorkflowActionPresent: kind === 'catalog' ? true : Boolean(pageInfo?.hasExecuteWorkflowAction),
     explicitCompletionModePresent: kind === 'catalog' ? runtimeHasExplicit : Boolean(pageInfo?.hasExplicitCompletionMode),
-    recordResultIntegrationPresent: kind === 'catalog' ? false : Boolean(pageInfo?.hasRecordResult),
+    recordResultIntegrationPresent: kind === 'catalog' ? runtimeHasRecordResult : Boolean(pageInfo?.hasRecordResult),
     measurementProfile: record.metadata.measurement?.profileId ?? 'generic',
     businessUnit: record.metadata.measurement?.businessUnit ?? 'workflow_run',
   }

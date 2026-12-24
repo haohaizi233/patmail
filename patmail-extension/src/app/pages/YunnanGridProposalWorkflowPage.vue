@@ -1027,6 +1027,8 @@ async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<
     workflowId: 'yunnanGridProposal',
     completionMode: 'explicit',
     action: async handle => {
+      const targetCount = resumeOnlyItem ? 1 : selectedItems.value.length
+      if (targetCount > 0) handle.recordResult({ outcome: 'detected', count: targetCount })
       await runBatchCreateInner(resumeOnlyItem)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))

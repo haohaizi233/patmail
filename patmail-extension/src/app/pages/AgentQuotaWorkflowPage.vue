@@ -1065,6 +1065,9 @@ async function runOnlineFetch(): Promise<void> {
     completionMode: 'explicit',
     action: async handle => {
       await runChunkedFetch(selectedMode.value, null, false)
+      if (filteredRows.value.length > 0) {
+        handle.recordResult({ outcome: 'detected', count: filteredRows.value.length })
+      }
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
       } else {

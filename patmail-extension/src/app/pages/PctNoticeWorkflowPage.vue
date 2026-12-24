@@ -897,6 +897,7 @@ async function executeFullWorkflow(restart = false): Promise<void> {
           await infoDialog({ title: '写开关未开启', message: '全流程会执行删除待下载、二次分析与导入系统等写操作，请先在「系统设置」开启写开关。' })
           return
         }
+        exec.recordResult({ outcome: 'detected', count: 1 })
         await runFullWorkflow(restart, snap)
       },
     })

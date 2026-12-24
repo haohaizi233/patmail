@@ -606,6 +606,10 @@ async function scanAndLoadBusinessMails(): Promise<void> {
     completionMode: 'explicit',
     action: async handle => {
       await scanAndLoadBusinessMailsInner()
+      const detected = filingRows.value.length + grantRows.value.length + genericMailRows.value.length
+      if (detected > 0) {
+        handle.recordResult({ outcome: 'detected', count: detected })
+      }
       if (businessError.value) {
         handle.fail(new Error(businessError.value))
       } else {

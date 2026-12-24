@@ -862,6 +862,8 @@ async function runBatchSubmit(): Promise<void> {
     workflowId: 'mideaOaFeedback',
     completionMode: 'explicit',
     action: async handle => {
+      const targetCount = selectedTargets.value.length
+      if (targetCount > 0) handle.recordResult({ outcome: 'detected', count: targetCount })
       await runBatchSubmitInner()
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))

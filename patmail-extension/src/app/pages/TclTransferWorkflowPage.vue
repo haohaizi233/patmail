@@ -885,7 +885,12 @@ async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void
     workflowId: 'tclTransfer',
     completionMode: 'explicit',
     action: async handle => {
+      const beforeUploaded = uploadedCount.value
       await runTransferToIpmsInner(resumeReceipt)
+      const newlyUploaded = Math.max(0, uploadedCount.value - beforeUploaded)
+      if (newlyUploaded > 0) {
+        handle.recordResult({ resultStatus: 'verified', count: newlyUploaded })
+      }
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
       }

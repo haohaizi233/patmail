@@ -460,6 +460,10 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
     completionMode: 'explicit',
     action: async handle => {
       await executeEasyPipelineInner(onlyTaskKeys)
+      const doneTasks = easyTasks.value.filter(t => t.status === 'done').length
+      if (doneTasks > 0) {
+        handle.recordResult({ outcome: 'detected', count: doneTasks })
+      }
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
       }

@@ -666,6 +666,8 @@ async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise
     workflowId: 'qihu360Proposal',
     completionMode: 'explicit',
     action: async handle => {
+      const targetCount = resumeItem ? 1 : selectedCreateTargets.value.length
+      if (targetCount > 0) handle.recordResult({ outcome: 'detected', count: targetCount })
       await executeBatchCreateInner(resumeItem)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))

@@ -386,6 +386,12 @@ export async function runCompiledWorkflowPlan(
         })
       }
 
+      const producedArtifacts = artifacts.all()
+      if (producedArtifacts.length > 0) {
+        exec.recordResult({ resultStatus: 'pending', count: producedArtifacts.length })
+      } else if (isRecord(finalOutput) && Array.isArray(finalOutput.records) && finalOutput.records.length > 0) {
+        exec.recordResult({ outcome: 'detected', count: finalOutput.records.length })
+      }
       exec.complete({
         status: 'success',
         attributes: { stepCount: snapshots.length },

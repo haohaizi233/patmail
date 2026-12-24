@@ -532,6 +532,8 @@ async function runWrite(verifyOnly = false): Promise<void> {
     workflowId: 'lawArticleRemarks',
     completionMode: 'explicit',
     action: async handle => {
+      const targetCount = (verifyOnly ? pending.value : ready.value).length
+      if (targetCount > 0) handle.recordResult({ outcome: 'detected', count: targetCount })
       await runWriteInner(verifyOnly)
       if (!busy.value && notice.value && notice.value.includes('失败')) {
         handle.fail(new Error(notice.value))

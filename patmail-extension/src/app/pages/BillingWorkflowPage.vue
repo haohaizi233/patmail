@@ -226,9 +226,16 @@ async function handleExportClick(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'billing',
     completionMode: 'explicit',
-    action: async () => {
+    action: async handle => {
       await doExportExcel()
-      // Do not fabricate completed download without confirmed receipt; explicit mode leaves unconfirmed runs as unknown.
+      const items = exportBatchItems.value
+      const verified = items.filter(i => i.status === 'download_completed').length
+      const pending = items.filter(i => i.status === 'download_started' || i.status === 'generated').length
+      const failed = items.filter(i => i.status === 'download_interrupted' || i.status === 'failed').length
+      if (verified > 0) handle.recordResult({ resultStatus: 'verified', count: verified })
+      if (pending > 0) handle.recordResult({ resultStatus: 'pending', count: pending })
+      if (failed > 0) handle.recordResult({ resultStatus: 'failed', count: failed })
+      // Never equate download_started/generated with verified download_completed.
     },
   })
 }

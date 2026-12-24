@@ -1060,6 +1060,9 @@ async function startOrResume(): Promise<void> {
         }
         notice.value = prepared.status === 'completed' ? '所选行已处理结束，请查看上传成功、已经传过和没匹配到的各行结果。'
           : prepared.status === 'failed' ? '有文件上传失败，详细原因和附件回执已保留，可核对后继续。' : '任务已暂停，可以在核对会话后继续。'
+        if (prepared.rows.length > 0) {
+          exec.recordResult({ outcome: 'detected', count: prepared.rows.length })
+        }
         exec.complete({
           status: prepared.status === 'completed' ? 'success' : prepared.status === 'failed' ? 'failed' : 'cancelled',
         })

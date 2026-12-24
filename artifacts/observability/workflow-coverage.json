@@ -1,16 +1,16 @@
 {
-  "gitSha": "b67a1cbd",
-  "generatedAt": "2026-12-24T19:31:03.536Z",
+  "gitSha": "21bc639f",
+  "generatedAt": "2026-12-24T20:40:43.560Z",
   "source": "dynamic:buildWorkflowRegistry()",
   "totalWorkflows": 21,
   "summary": {
     "totalWorkflows": 21,
     "staticExecutePresent": 21,
     "staticExplicitModePresent": 21,
-    "staticRecordResultPresent": 6,
+    "staticRecordResultPresent": 21,
     "runtimeVerified": 0,
     "measurementVerified": 0,
-    "browserE2EVerified": 21
+    "browserE2EVerified": 0
   },
   "workflows": [
     {
@@ -24,19 +24,14 @@
         "pagePath": "src/app/pages/WorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "pct-pengcheng",
@@ -49,19 +44,14 @@
         "pagePath": "src/app/pages/WorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "file-manage",
@@ -74,19 +64,14 @@
         "pagePath": "src/app/pages/WorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "filing-export",
@@ -99,19 +84,14 @@
         "pagePath": "src/app/pages/WorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "hague",
@@ -130,13 +110,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "jihua",
@@ -149,19 +124,14 @@
         "pagePath": "src/app/pages/JihuaUploadPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "billing",
@@ -174,19 +144,14 @@
         "pagePath": "src/app/pages/BillingWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "pctNotice",
@@ -199,19 +164,14 @@
         "pagePath": "src/app/pages/PctNoticeWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "feeReduce",
@@ -230,13 +190,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "mismatchCheck",
@@ -255,13 +210,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "geelyProposal",
@@ -274,19 +224,14 @@
         "pagePath": "src/app/pages/GeelyProposalWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "cmbTransfer",
@@ -305,13 +250,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "tclTransfer",
@@ -324,19 +264,14 @@
         "pagePath": "src/app/pages/TclTransferWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "qihu360Transfer",
@@ -355,13 +290,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "qihu360Proposal",
@@ -374,19 +304,14 @@
         "pagePath": "src/app/pages/Qihu360ProposalWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "yunnanGridProposal",
@@ -399,19 +324,14 @@
         "pagePath": "src/app/pages/YunnanGridProposalWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "mideaOaFeedback",
@@ -424,19 +344,14 @@
         "pagePath": "src/app/pages/MideaOaFeedbackWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "lawArticleRemarks",
@@ -449,19 +364,14 @@
         "pagePath": "src/app/pages/LawRemarksWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "agentQuota",
@@ -474,19 +384,14 @@
         "pagePath": "src/app/pages/AgentQuotaWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "monthlyReport",
@@ -499,19 +404,14 @@
         "pagePath": "src/app/pages/MonthlyReportWorkflowPage.vue",
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
-        "recordResultIntegrationPresent": false,
+        "recordResultIntegrationPresent": true,
         "measurementProfile": "generic",
         "businessUnit": "workflow_run"
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     },
     {
       "workflowId": "publicationIntake",
@@ -530,13 +430,8 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "verified",
-      "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R03:real-browser",
-        "E2E-R04:real-browser",
-        "E2E-R01:real-browser"
-      ]
+      "browserE2E": "unverified",
+      "evidence": []
     }
   ]
 }
