@@ -4,19 +4,22 @@ on:
   push:
     branches: [main]
     paths:
-      - 'patmail-telemetry-server/**'
-      - 'patmail-observability-web/**'
-      - 'patmail-extension/src/telemetry/**'
-      - 'deploy/observability/**'
-      - '.github/workflows/observability-ci.yml'
+      - "patmail-telemetry-server/**"
+      - "patmail-observability-web/**"
+      - "patmail-extension/src/telemetry/**"
+      - "deploy/observability/**"
+      - ".github/workflows/observability-ci.yml"
   pull_request:
     paths:
-      - 'patmail-telemetry-server/**'
-      - 'patmail-observability-web/**'
-      - 'patmail-extension/src/telemetry/**'
-      - 'deploy/observability/**'
-      - '.github/workflows/observability-ci.yml'
+      - "patmail-telemetry-server/**"
+      - "patmail-observability-web/**"
+      - "patmail-extension/src/telemetry/**"
+      - "deploy/observability/**"
+      - ".github/workflows/observability-ci.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: observability-ci-${{ github.ref }}
@@ -34,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -57,7 +60,9 @@ jobs:
         working-directory: patmail-observability-web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          package_json_file: patmail-extension/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -70,6 +75,9 @@ jobs:
     name: Extension Telemetry & Coverage Gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: patmail-extension
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail

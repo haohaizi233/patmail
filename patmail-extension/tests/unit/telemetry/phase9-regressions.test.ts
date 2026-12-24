@@ -79,7 +79,7 @@ describe('Phase 9 telemetry regressions', () => {
     const scheduler = new TelemetrySyncScheduler({
       store,
       policy: { enabled: true, endpointUrl: 'https://obs.example.com/api/v1/telemetry/events/batch', jitterMinutes: 0 },
-      fetchImpl: fetchMock as unknown as typeof fetch,
+      fetchImpl: fetchMock,
       now: () => now,
     })
     const first = await scheduler.runSync('scheduled')
