@@ -163,13 +163,20 @@ describe('Phase 9.1-R regressions', () => {
     expect(getPending().every(r => r.desktopMirrored)).toBe(true)
   })
 
-  it('R05: config.enabled and syncPolicy.enabled stay synchronized', async () => {
+  it('R05: master enabled constrains syncPolicy.enabled and syncPolicy cannot widen master disable (Phase 10.2-R R204)', async () => {
     await saveTelemetryConfig({ enabled: false })
     const loadedOff = await loadTelemetryConfig()
     expect(loadedOff.enabled).toBe(false)
     expect(loadedOff.syncPolicy.enabled).toBe(false)
 
+    // Changing syncPolicy.enabled MUST NOT re-enable master `enabled`.
     await saveTelemetryConfig({ syncPolicy: { ...loadedOff.syncPolicy, enabled: true } })
+    const stillOff = await loadTelemetryConfig()
+    expect(stillOff.enabled).toBe(false)
+    expect(stillOff.syncEnabled).toBe(true)
+    expect(stillOff.syncPolicy.enabled).toBe(false)
+
+    await saveTelemetryConfig({ enabled: true })
     const loadedOn = await loadTelemetryConfig()
     expect(loadedOn.enabled).toBe(true)
     expect(loadedOn.syncPolicy.enabled).toBe(true)

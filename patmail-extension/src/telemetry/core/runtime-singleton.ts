@@ -1,5 +1,10 @@
 import { bridgeRequest } from '../../../../patmail-desktop-manager/extension_bridge/native-bridge.js'
-import { loadTelemetryConfig, loadTelemetryCredential, TELEMETRY_CONFIG_STORAGE_KEY } from '../configuration/config-store'
+import {
+  loadTelemetryConfig,
+  loadTelemetryCredential,
+  resolveTelemetryConfig,
+  TELEMETRY_CONFIG_STORAGE_KEY,
+} from '../configuration/config-store'
 import type { TelemetrySource } from '../contracts/events'
 import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native-mirror'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
@@ -12,7 +17,9 @@ import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
 import {
   computeEffectivePermissions,
+  type EffectiveTelemetryPermissions,
   type LocalTelemetryPermissions,
+  type TelemetryCacheLoadStatus,
   type TelemetryInitializationState,
   type TelemetryRuntimeReadiness,
 } from './effective-permissions'
@@ -36,8 +43,10 @@ let localPermissions: LocalTelemetryPermissions = {
   nativeMirrorEnabled: true,
 }
 let localConfigLoaded = false
+let localConfigStatus: TelemetryCacheLoadStatus = 'uninitialized'
 let localConfigRevision = 0
 let policyLoaded = false
+let policyCacheStatus: TelemetryCacheLoadStatus = 'uninitialized'
 let initState: TelemetryInitializationState = 'uninitialized'
 let initializedAt: number | undefined
 let lastInitErrorCode: string | undefined
@@ -51,9 +60,18 @@ function hasPersistentStorage(): boolean {
 }
 
 function isLocalConfigReady(): boolean {
-  // R101: When chrome.storage.local exists, fail closed until config is actually loaded.
+  // R101/R201: When chrome.storage.local exists, fail closed until config is actually loaded and trusted.
   // Pure Node unit tests without chrome.storage may proceed immediately.
   return localConfigLoaded || !hasPersistentStorage()
+}
+
+function isCollectionReady(): boolean {
+  // R201/R202: Require BOTH trusted local config AND restored policy cache before allowing ordinary collection.
+  if (!hasPersistentStorage()) return true
+  if (!localConfigLoaded || !policyLoaded) return false
+  if (localConfigStatus === 'invalid' || localConfigStatus === 'storage_unavailable') return false
+  if (policyCacheStatus === 'invalid' || policyCacheStatus === 'storage_unavailable') return false
+  return true
 }
 
 function applyLocalConfig(cfg: {
@@ -107,11 +125,18 @@ function ensureConfigWatch(): void {
 export function getTelemetryReadiness(): TelemetryRuntimeReadiness {
   const regSnap = getRuntimeWorkflowRegistry().getSnapshot()
   const polRev = sharedPolicyManager ? sharedPolicyManager.current().revision : 0
+  const collectionReady = isCollectionReady() && localPermissions.enabled && localPermissions.collectionEnabled
+  const networkReady = isLocalConfigReady() && localPermissions.enabled && localPermissions.syncEnabled
   return {
-    state: !localPermissions.enabled ? 'disabled' : initState,
+    state: initState === 'degraded' ? 'degraded' : !localPermissions.enabled ? 'disabled' : initState,
     localConfigLoaded: isLocalConfigReady(),
     policyLoaded,
     registryLoaded: regSnap.hydrated,
+    localConfigStatus,
+    policyCacheStatus,
+    registryStatus: regSnap.hydrated ? 'ready' : initState === 'degraded' ? 'degraded' : 'uninitialized',
+    collectionReadiness: collectionReady ? 'ready' : 'blocked',
+    networkReadiness: networkReady ? 'ready' : 'blocked',
     localConfigRevision,
     policyRevision: polRev,
     registryRevision: regSnap.revision,
@@ -121,21 +146,62 @@ export function getTelemetryReadiness(): TelemetryRuntimeReadiness {
   }
 }
 
+export async function getEffectiveTelemetryPermissions(): Promise<EffectiveTelemetryPermissions> {
+  const cfg = await loadTelemetryConfig()
+  const token = await loadTelemetryCredential()
+  if (localConfigStatus !== 'invalid' && localConfigStatus !== 'storage_unavailable') {
+    applyLocalConfig(cfg)
+  }
+  const remote = getTelemetryPolicyManager().current()
+  return computeEffectivePermissions({
+    initialized: isLocalConfigReady(),
+    local: localPermissions,
+    remote,
+    endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),
+    serverBaseUrlConfigured: Boolean(cfg.serverBaseUrl),
+    hasAuthToken: Boolean(token),
+  })
+}
+
 export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> {
   if (bootstrapPromise) return bootstrapPromise
   initState = 'initializing'
   bootstrapPromise = (async () => {
     try {
       ensureTelemetryLifecycleObserver()
-      const cfg = await loadTelemetryConfig()
-      applyLocalConfig(cfg)
+      const resolved = await resolveTelemetryConfig()
+      localConfigStatus = resolved.status
+      if (resolved.status === 'invalid' || resolved.status === 'storage_unavailable') {
+        // R201: Fail closed into degraded state; NEVER pretend ready or allow ordinary collection.
+        localPermissions = {
+          enabled: false,
+          collectionEnabled: false,
+          syncEnabled: false,
+          controlPlaneEnabled: false,
+          nativeMirrorEnabled: false,
+        }
+        localConfigLoaded = false
+        policyLoaded = false
+        initState = 'degraded'
+        lastInitErrorCode = resolved.errorCode
+        return getTelemetryReadiness()
+      }
+      applyLocalConfig(resolved.config)
       const mgr = getTelemetryPolicyManager()
       await mgr.hydrate()
+      policyCacheStatus = mgr.getCacheStatus()
+      if (policyCacheStatus === 'invalid' || policyCacheStatus === 'storage_unavailable') {
+        // R202: Corrupt or unreadable policy cache enters degraded fail-closed state.
+        policyLoaded = false
+        initState = 'degraded'
+        lastInitErrorCode = mgr.getLastError() ?? policyCacheStatus
+        return getTelemetryReadiness()
+      }
       policyLoaded = true
       await getRuntimeWorkflowRegistry().hydrate()
       initializedAt = Date.now()
       initState = localPermissions.enabled ? 'ready' : 'disabled'
-      lastInitErrorCode = undefined
+      lastInitErrorCode = resolved.status === 'last_known_good' ? resolved.errorCode : undefined
     } catch (err) {
       initState = 'degraded'
       lastInitErrorCode = err instanceof Error ? err.message.slice(0, 64) : 'bootstrap_error'
@@ -150,7 +216,7 @@ export function getTelemetryCollectionGate(): DefaultCollectionGate {
     ensureConfigWatch()
     sharedCollectionGate = new DefaultCollectionGate({
       getPolicy: () => getTelemetryPolicyManager().current(),
-      isInitialized: () => isLocalConfigReady(),
+      isInitialized: () => isCollectionReady(),
       isLocalEnabled: () => localPermissions.enabled && localPermissions.collectionEnabled,
     })
   }
@@ -164,6 +230,9 @@ export function getTelemetryCollectionStats(): CollectionGateStats {
 export function setLocalTelemetryEnabledForTests(enabled: boolean): void {
   localPermissions = { ...localPermissions, enabled }
   localConfigLoaded = true
+  localConfigStatus = 'loaded'
+  policyLoaded = true
+  policyCacheStatus = 'loaded'
 }
 
 export function ensureTelemetryLifecycleObserver(): () => void {
@@ -201,8 +270,10 @@ export function resetTelemetrySingletonsForTests(): void {
     nativeMirrorEnabled: true,
   }
   localConfigLoaded = false
+  localConfigStatus = 'uninitialized'
   localConfigRevision = 0
   policyLoaded = false
+  policyCacheStatus = 'uninitialized'
   initState = 'uninitialized'
   initializedAt = undefined
   lastInitErrorCode = undefined
@@ -385,14 +456,20 @@ export async function refreshTelemetrySchedulerConfig(): Promise<void> {
 }
 
 export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {
+  const perms = await getEffectiveTelemetryPermissions()
+  // R203: Strictly gate catalog reporting behind unified canReportCatalog permission.
+  if (!perms.canReportCatalog) return false
   const cfg = await loadTelemetryConfig()
   const token = await loadTelemetryCredential()
-  if (!cfg.enabled || !cfg.serverBaseUrl || !token) return false
+  if (!cfg.serverBaseUrl || !token) return false
   const runtimeRegistry = getRuntimeWorkflowRegistry()
   await runtimeRegistry.hydrate()
   if (!runtimeRegistry.isHydrated()) return false
   const summary = buildWorkflowCatalogSummary(runtimeRegistry.getSnapshot().registry, resolveRelease().extensionVersion)
   if (summary.catalogRevision === lastReportedCatalogRevision) return false
+  // Re-check immediately before network send in case permissions flipped while hydrating.
+  const latestPerms = await getEffectiveTelemetryPermissions()
+  if (!latestPerms.canReportCatalog) return false
   try {
     const resp = await fetch(`${cfg.serverBaseUrl}/api/v1/telemetry/catalog`, {
       method: 'POST',

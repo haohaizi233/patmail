@@ -7,11 +7,25 @@ export type TelemetryInitializationState =
   | 'degraded'
   | 'disabled'
 
+export type TelemetryCacheLoadStatus =
+  | 'uninitialized'
+  | 'loaded'
+  | 'first_install'
+  | 'last_known_good'
+  | 'empty'
+  | 'invalid'
+  | 'storage_unavailable'
+
 export interface TelemetryRuntimeReadiness {
   readonly state: TelemetryInitializationState
   readonly localConfigLoaded: boolean
   readonly policyLoaded: boolean
   readonly registryLoaded: boolean
+  readonly localConfigStatus?: TelemetryCacheLoadStatus
+  readonly policyCacheStatus?: TelemetryCacheLoadStatus
+  readonly registryStatus?: 'uninitialized' | 'ready' | 'degraded'
+  readonly collectionReadiness?: 'ready' | 'blocked'
+  readonly networkReadiness?: 'ready' | 'blocked'
   readonly localConfigRevision: number
   readonly policyRevision: number
   readonly registryRevision: number
@@ -34,6 +48,7 @@ export interface EffectiveTelemetryPermissions {
   readonly canRefreshPolicy: boolean
   readonly canReportCatalog: boolean
   readonly canSendPolicyAck: boolean
+  readonly canAutoEnroll: boolean
   readonly canMirror: boolean
   readonly reasons: readonly string[]
 }
@@ -50,7 +65,7 @@ export interface EffectivePermissionsInput {
 /**
  * Single authoritative pure function computing effective telemetry permissions.
  *
- * Invariants (R101, R102, R103):
+ * Invariants (R101, R102, R103, R201–R204):
  * - Uninitialized runtime fails closed (no ordinary collection, upload, or control plane traffic).
  * - Local master switch `local.enabled === false` overrides ALL remote settings.
  * - Remote policy can only further restrict locally granted permissions, never widen them.
@@ -65,6 +80,7 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
       canRefreshPolicy: false,
       canReportCatalog: false,
       canSendPolicyAck: false,
+      canAutoEnroll: false,
       canMirror: false,
       reasons: Object.freeze(reasons),
     })
@@ -78,6 +94,7 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
       canRefreshPolicy: false,
       canReportCatalog: false,
       canSendPolicyAck: false,
+      canAutoEnroll: false,
       canMirror: false,
       reasons: Object.freeze(reasons),
     })
@@ -92,7 +109,8 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
   if (!input.remote.sync.enabled) reasons.push('remote_sync_disabled')
   if (!input.endpointConfigured) reasons.push('endpoint_unconfigured')
 
-  const canControlPlane = input.local.controlPlaneEnabled && input.serverBaseUrlConfigured && input.hasAuthToken
+  const canAutoEnroll = input.local.controlPlaneEnabled && input.serverBaseUrlConfigured
+  const canControlPlane = canAutoEnroll && input.hasAuthToken
   if (!input.local.controlPlaneEnabled) reasons.push('local_control_plane_disabled')
   if (!input.serverBaseUrlConfigured) reasons.push('server_url_unconfigured')
   if (!input.hasAuthToken) reasons.push('missing_auth_token')
@@ -106,6 +124,7 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
     canRefreshPolicy: canControlPlane,
     canReportCatalog: canControlPlane,
     canSendPolicyAck: canControlPlane,
+    canAutoEnroll,
     canMirror,
     reasons: Object.freeze(reasons),
   })

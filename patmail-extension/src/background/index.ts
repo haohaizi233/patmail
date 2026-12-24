@@ -49,6 +49,7 @@ import {
   enrollInstallation,
   ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
+  getEffectiveTelemetryPermissions,
   getTelemetryClient,
   getTelemetryPolicyManager,
   getTelemetryScheduler,
@@ -553,7 +554,8 @@ const messageRegistry = createBackgroundMessageRegistry({
     if (action === 'sync') {
       const health = await client.getHealth()
       const cfg = await loadTelemetryConfig(health.installationId)
-      if (cfg.enrollmentStatus === 'unenrolled' && cfg.serverBaseUrl) {
+      const perms = await getEffectiveTelemetryPermissions()
+      if (cfg.enrollmentStatus === 'unenrolled' && perms.canAutoEnroll && cfg.serverBaseUrl) {
         await autoEnrollInstallation({
           serverBaseUrl: cfg.serverBaseUrl,
           installationId: health.installationId,
@@ -614,8 +616,9 @@ if (chrome.alarms) {
         const client = getTelemetryClient('background')
         const health = await client.getHealth()
         const cfg = await loadTelemetryConfig(health.installationId)
-        if (!cfg.enabled || !cfg.syncPolicy.enabled) return
-        if (cfg.enrollmentStatus === 'unenrolled' && cfg.serverBaseUrl) {
+        const perms = await getEffectiveTelemetryPermissions()
+        if (!perms.canUpload && !perms.canAutoEnroll && !perms.canRefreshPolicy) return
+        if (cfg.enrollmentStatus === 'unenrolled' && perms.canAutoEnroll && cfg.serverBaseUrl) {
           await autoEnrollInstallation({
             serverBaseUrl: cfg.serverBaseUrl,
             installationId: health.installationId,
@@ -623,8 +626,13 @@ if (chrome.alarms) {
             compatibilityTarget: client.getRelease().compatibilityTarget,
           })
         }
-        await getTelemetryPolicyManager().refresh()
-        await reportWorkflowCatalogIfChanged()
+        const refreshedPerms = await getEffectiveTelemetryPermissions()
+        if (refreshedPerms.canRefreshPolicy) {
+          await getTelemetryPolicyManager().refresh()
+        }
+        if (refreshedPerms.canReportCatalog) {
+          await reportWorkflowCatalogIfChanged()
+        }
         await refreshTelemetrySchedulerConfig()
         await getTelemetryScheduler().runCoordinatedSync(trigger)
       } finally {
@@ -635,10 +643,14 @@ if (chrome.alarms) {
   const runControlPlanePolicyRefresh = () => {
     void (async () => {
       try {
-        const cfg = await loadTelemetryConfig()
-        if (!cfg.enabled || !cfg.serverBaseUrl) return
-        await getTelemetryPolicyManager().refresh()
-        await reportWorkflowCatalogIfChanged()
+        const perms = await getEffectiveTelemetryPermissions()
+        if (!perms.canRefreshPolicy && !perms.canReportCatalog) return
+        if (perms.canRefreshPolicy) {
+          await getTelemetryPolicyManager().refresh()
+        }
+        if (perms.canReportCatalog) {
+          await reportWorkflowCatalogIfChanged()
+        }
         await refreshTelemetrySchedulerConfig()
       } catch {
         // Offline-first: control plane failure never interrupts business execution.

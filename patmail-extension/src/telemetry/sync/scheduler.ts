@@ -135,8 +135,13 @@ export function validateBatchResponse(
 }
 
 export function computeBackoffDelayMs(attempt: number, policy: TelemetrySyncPolicy['retryPolicy'], rand: number): number {
-  const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)))
-  const jitter = exp * policy.jitterRatio * (rand * 2 - 1)
+  const safeBase = Number.isFinite(policy.baseDelayMs) && policy.baseDelayMs > 0 ? policy.baseDelayMs : 30_000
+  const safeMax = Number.isFinite(policy.maxDelayMs) && policy.maxDelayMs >= safeBase ? policy.maxDelayMs : Math.max(safeBase, 3_600_000)
+  const safeAttempt = Number.isFinite(attempt) ? Math.max(0, attempt - 1) : 0
+  const safeJitter = Number.isFinite(policy.jitterRatio) ? Math.min(0.5, Math.max(0, policy.jitterRatio)) : 0
+  const safeRand = Number.isFinite(rand) ? Math.min(1, Math.max(0, rand)) : 0.5
+  const exp = Math.min(safeMax, safeBase * Math.pow(2, safeAttempt))
+  const jitter = exp * safeJitter * (safeRand * 2 - 1)
   return Math.max(1000, Math.round(exp + jitter))
 }
 
@@ -205,60 +210,7 @@ export class TelemetrySyncScheduler {
     if (this.inProgress) {
       return { status: 'skipped_busy', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
     }
-    // R102: Hard permission check BEFORE manual/scheduled/retry/catchup syncs.
-    if (this.canUpload) {
-      const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
-      if (!allowed) {
-        return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
-      }
-    }
-    if (!this.policy.enabled) {
-      return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
-    }
-    if (!this.policy.endpointUrl) {
-      return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
-    }
-
-    const nowMs = this.now()
-    const syncState = await this.store.getSyncState()
-    if (syncState.authPaused && trigger !== 'manual') {
-      return { status: 'paused_auth', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
-    }
-
-    // Respect persisted exponential backoff deadline on non-manual runs (Phase 9D).
-    if (trigger !== 'manual' && syncState.nextRetryAtMs && nowMs < syncState.nextRetryAtMs) {
-      return {
-        status: 'skipped_window',
-        uploadedBatches: 0,
-        acceptedCount: 0,
-        duplicateCount: 0,
-        rejectedCount: 0,
-        retryAfterMs: syncState.nextRetryAtMs - nowMs,
-      }
-    }
-
-    const win = isWithinSyncWindow(nowMs, this.policy)
-    if (trigger === 'scheduled') {
-      if (!win.inWindow) {
-        const missedWindow = win.afterWindow && syncState.lastSyncedWindowKey !== win.dateKey
-        if (!missedWindow || !this.policy.catchUpMissedWindow) {
-          return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
-        }
-        await this.store.updateSyncState({ missedWindowDetected: true })
-      } else {
-        const inst = await this.store.getOrCreateInstallation()
-        const windowDuration = Math.max(1, win.endMin - win.startMin)
-        const effectiveJitterCap = Math.max(1, Math.min(this.policy.jitterMinutes, Math.max(1, windowDuration - 5)))
-        const jitterOffset = computeStableJitterMinutes(inst.installationId, win.dateKey, effectiveJitterCap)
-        const targetMinute = win.startMin + jitterOffset
-        if (syncState.lastSyncedWindowKey !== win.dateKey && win.minutesOfDay < targetMinute) {
-          const waitMs = (targetMinute - win.minutesOfDay) * 60_000
-          await this.store.updateSyncState({ nextScheduledSyncAtMs: nowMs + waitMs })
-          return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, retryAfterMs: waitMs }
-        }
-      }
-    }
-
+    // R203: Acquire concurrency lock BEFORE any async permission/storage awaits.
     this.inProgress = true
     let uploadedBatches = 0
     let acceptedCount = 0
@@ -266,6 +218,60 @@ export class TelemetrySyncScheduler {
     let rejectedCount = 0
 
     try {
+      // R102: Hard permission check BEFORE manual/scheduled/retry/catchup syncs.
+      if (this.canUpload) {
+        const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
+        if (!allowed) {
+          return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+        }
+      }
+      if (!this.policy.enabled) {
+        return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+      }
+      if (!this.policy.endpointUrl) {
+        return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
+      }
+
+      const nowMs = this.now()
+      const syncState = await this.store.getSyncState()
+      if (syncState.authPaused && trigger !== 'manual') {
+        return { status: 'paused_auth', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+      }
+
+      // Respect persisted exponential backoff deadline on non-manual runs (Phase 9D).
+      if (trigger !== 'manual' && syncState.nextRetryAtMs && nowMs < syncState.nextRetryAtMs) {
+        return {
+          status: 'skipped_window',
+          uploadedBatches: 0,
+          acceptedCount: 0,
+          duplicateCount: 0,
+          rejectedCount: 0,
+          retryAfterMs: syncState.nextRetryAtMs - nowMs,
+        }
+      }
+
+      const win = isWithinSyncWindow(nowMs, this.policy)
+      if (trigger === 'scheduled') {
+        if (!win.inWindow) {
+          const missedWindow = win.afterWindow && syncState.lastSyncedWindowKey !== win.dateKey
+          if (!missedWindow || !this.policy.catchUpMissedWindow) {
+            return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+          }
+          await this.store.updateSyncState({ missedWindowDetected: true })
+        } else {
+          const inst = await this.store.getOrCreateInstallation()
+          const windowDuration = Math.max(1, win.endMin - win.startMin)
+          const effectiveJitterCap = Math.max(1, Math.min(this.policy.jitterMinutes, Math.max(1, windowDuration - 5)))
+          const jitterOffset = computeStableJitterMinutes(inst.installationId, win.dateKey, effectiveJitterCap)
+          const targetMinute = win.startMin + jitterOffset
+          if (syncState.lastSyncedWindowKey !== win.dateKey && win.minutesOfDay < targetMinute) {
+            const waitMs = (targetMinute - win.minutesOfDay) * 60_000
+            await this.store.updateSyncState({ nextScheduledSyncAtMs: nowMs + waitMs })
+            return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, retryAfterMs: waitMs }
+          }
+        }
+      }
+
       await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false })
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
 
@@ -320,6 +326,19 @@ export class TelemetrySyncScheduler {
         const token = await this.getAuthToken?.().catch(() => null)
         if (token) {
           headers.Authorization = `Bearer ${token}`
+        }
+
+        // R203: Final permission check immediately before fetch() after claim, compression & token load.
+        if (this.canUpload) {
+          const stillAllowed = await Promise.resolve(this.canUpload()).catch(() => false)
+          if (!stillAllowed) {
+            await this.store.releaseBatchToPending(claimed.batch.batchId, 'permission_revoked_before_send', this.now())
+            return { status: 'skipped_local_disabled', uploadedBatches, acceptedCount, duplicateCount, rejectedCount }
+          }
+        }
+        if (!this.policy.enabled) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'permission_revoked_before_send', this.now())
+          return { status: 'skipped_local_disabled', uploadedBatches, acceptedCount, duplicateCount, rejectedCount }
         }
 
         const controller = new AbortController()

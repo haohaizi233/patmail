@@ -63,8 +63,16 @@ export function ensureTelemetryPolicyRefreshAlarm(
   }
 }
 
+export type PolicyCacheStatus =
+  | 'uninitialized'
+  | 'loaded'
+  | 'empty'
+  | 'invalid'
+  | 'storage_unavailable'
+
 export class TelemetryPolicyManager {
   private currentPolicy: Readonly<TelemetryPolicyV1> = DEFAULT_RUNTIME_POLICY
+  private policyCacheStatus: PolicyCacheStatus = 'uninitialized'
   private lastCheckAtMs?: number
   private lastError?: string
   private readonly listeners = new Set<PolicyListener>()
@@ -123,6 +131,10 @@ export class TelemetryPolicyManager {
 
   current(): Readonly<TelemetryPolicyV1> {
     return this.currentPolicy
+  }
+
+  getCacheStatus(): PolicyCacheStatus {
+    return this.policyCacheStatus
   }
 
   getLastCheckAtMs(): number | undefined {
@@ -189,18 +201,28 @@ export class TelemetryPolicyManager {
   }
 
   async hydrate(): Promise<Readonly<TelemetryPolicyV1>> {
-    if (hasChromeStorage()) {
-      try {
-        const stored = await chrome.storage.local.get(TELEMETRY_POLICY_STORAGE_KEY)
-        const raw = stored[TELEMETRY_POLICY_STORAGE_KEY]
-        if (raw) {
-          // Read happens outside the queue so a slow storage read never blocks live updates;
-          // applying goes through the serialized monotonic guard so stale cache never overwrites newer policy (R07).
-          await this.enqueue(() => this.applyCandidateInternal(raw, false))
-        }
-      } catch {
-        // Keep built-in default on storage failure.
+    if (!hasChromeStorage()) {
+      this.policyCacheStatus = 'empty'
+      return this.currentPolicy
+    }
+    try {
+      const stored = await chrome.storage.local.get(TELEMETRY_POLICY_STORAGE_KEY)
+      const raw = stored ? stored[TELEMETRY_POLICY_STORAGE_KEY] : undefined
+      if (raw === undefined || raw === null) {
+        this.policyCacheStatus = 'empty'
+        return this.currentPolicy
       }
+      // Read happens outside the queue so a slow storage read never blocks live updates;
+      // applying goes through the serialized monotonic guard so stale cache never overwrites newer policy (R07/R202).
+      const res = await this.enqueue(() => this.applyCandidateInternal(raw, false))
+      if (res.status === 'rejected' && !res.error?.startsWith('stale_policy_revision:')) {
+        this.policyCacheStatus = 'invalid'
+      } else {
+        this.policyCacheStatus = 'loaded'
+      }
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message.slice(0, 64) : 'policy_storage_error'
+      this.policyCacheStatus = 'storage_unavailable'
     }
     return this.currentPolicy
   }
@@ -330,14 +352,19 @@ export class TelemetryPolicyManager {
       parsed = await resp.json()
     } catch {
       this.lastError = 'invalid_policy_json'
-      await this.reportAck(baseUrl, token, 'rejected', this.lastError)
+      await this.reportAck(baseUrl, token, this.currentPolicy.revision, 'rejected', this.lastError)
       return { status: 'rejected', revision: this.currentPolicy.revision, error: this.lastError }
     }
 
+    const attemptedRevision =
+      parsed && typeof parsed === 'object' && typeof (parsed as { revision?: unknown }).revision === 'number'
+        ? (parsed as { revision: number }).revision
+        : this.currentPolicy.revision
     const result = await this.applyCandidate(parsed)
     await this.reportAck(
       baseUrl,
       token,
+      attemptedRevision,
       result.status === 'updated' || result.status === 'not_modified' ? 'applied' : 'rejected',
       result.error
     )
@@ -347,9 +374,15 @@ export class TelemetryPolicyManager {
   private async reportAck(
     baseUrl: string,
     token: string,
+    attemptedRevision: number,
     state: 'applied' | 'rejected',
     error?: string
   ): Promise<void> {
+    // R203: Re-check control-plane permission immediately before sending ACK.
+    if (this.isNetworkEnabled) {
+      const allowed = await this.isNetworkEnabled().catch(() => false)
+      if (!allowed) return
+    }
     try {
       await this.fetchImpl(`${baseUrl}/api/v1/telemetry/policies/ack`, {
         method: 'POST',
@@ -358,6 +391,7 @@ export class TelemetryPolicyManager {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
+          attemptedRevision,
           appliedRevision: this.currentPolicy.revision,
           state,
           ...(error ? { error: error.slice(0, 160) } : {}),

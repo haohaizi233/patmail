@@ -91,53 +91,153 @@ function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && typeof chrome.storage?.local?.get === 'function'
 }
 
-export async function loadTelemetryConfig(fallbackInstallationId = ''): Promise<TelemetryInstallationConfig> {
+export type ConfigLoadResult =
+  | { status: 'loaded'; config: TelemetryInstallationConfig }
+  | { status: 'first_install'; config: TelemetryInstallationConfig }
+  | { status: 'last_known_good'; config: TelemetryInstallationConfig; errorCode: string }
+  | { status: 'invalid'; errorCode: string }
+  | { status: 'storage_unavailable'; errorCode: string }
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function isStrictOptionalBool(value: unknown): boolean {
+  return value === undefined || typeof value === 'boolean'
+}
+
+export async function resolveTelemetryConfig(fallbackInstallationId = ''): Promise<ConfigLoadResult> {
   const startedSeq = configSeq
-  if (hasChromeStorage()) {
-    try {
-      const data = await chrome.storage.local.get(TELEMETRY_CONFIG_STORAGE_KEY)
-      if (startedSeq !== configSeq && memoryConfig) {
-        // A newer saveTelemetryConfig() completed while storage read was in flight (T102-A010).
-        return { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } }
-      }
-      const raw = data[TELEMETRY_CONFIG_STORAGE_KEY] as Partial<TelemetryInstallationConfig> | undefined
-      if (raw && typeof raw === 'object' && raw.schemaVersion === 1) {
-        const effectiveEnabled =
-          raw.enabled !== undefined ? Boolean(raw.enabled) : raw.syncPolicy?.enabled !== undefined ? Boolean(raw.syncPolicy.enabled) : true
-        const normalizedUrl = normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : '')
-        const merged: TelemetryInstallationConfig = {
-          ...createDefaultConfig(fallbackInstallationId),
-          ...raw,
-          enabled: effectiveEnabled,
-          ...(raw.collectionEnabled !== undefined ? { collectionEnabled: Boolean(raw.collectionEnabled) } : {}),
-          ...(raw.syncEnabled !== undefined ? { syncEnabled: Boolean(raw.syncEnabled) } : {}),
-          ...(raw.controlPlaneEnabled !== undefined ? { controlPlaneEnabled: Boolean(raw.controlPlaneEnabled) } : {}),
-          ...(raw.nativeMirrorEnabled !== undefined ? { nativeMirrorEnabled: Boolean(raw.nativeMirrorEnabled) } : {}),
-          serverBaseUrl: normalizedUrl,
-          syncPolicy: {
-            ...DEFAULT_TELEMETRY_SYNC_POLICY,
-            ...(raw.syncPolicy ?? {}),
-            enabled: effectiveEnabled && (raw.syncEnabled !== undefined ? Boolean(raw.syncEnabled) : raw.syncPolicy?.enabled !== undefined ? Boolean(raw.syncPolicy.enabled) : true),
-            endpointUrl: buildBatchEndpoint(normalizedUrl),
-          },
-        }
-        memoryConfig = merged
-        return merged
-      }
-    } catch {
-      // Fallback to memory state on storage read failure
+  if (!hasChromeStorage()) {
+    if (!memoryConfig) {
+      memoryConfig = createDefaultConfig(fallbackInstallationId)
     }
+    return { status: 'first_install', config: { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } } }
   }
-  if (!memoryConfig) {
-    memoryConfig = createDefaultConfig(fallbackInstallationId)
+
+  try {
+    const data = await chrome.storage.local.get(TELEMETRY_CONFIG_STORAGE_KEY)
+    if (startedSeq !== configSeq && memoryConfig) {
+      // A newer saveTelemetryConfig() completed while storage read was in flight (T102-A010).
+      return { status: 'loaded', config: { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } } }
+    }
+    if (!data || typeof data !== 'object' || !hasOwn(data, TELEMETRY_CONFIG_STORAGE_KEY) || data[TELEMETRY_CONFIG_STORAGE_KEY] === undefined) {
+      if (memoryConfig) {
+        return { status: 'loaded', config: { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } } }
+      }
+      const created = createDefaultConfig(fallbackInstallationId)
+      memoryConfig = created
+      return { status: 'first_install', config: { ...created, syncPolicy: { ...created.syncPolicy } } }
+    }
+
+    const raw = data[TELEMETRY_CONFIG_STORAGE_KEY] as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { status: 'invalid', errorCode: 'config_not_object' }
+    }
+    if (raw.schemaVersion !== 1) {
+      return { status: 'invalid', errorCode: 'unsupported_schema_version' }
+    }
+    const rawSyncPolicy = raw.syncPolicy
+    if (rawSyncPolicy !== undefined && (!rawSyncPolicy || typeof rawSyncPolicy !== 'object' || Array.isArray(rawSyncPolicy))) {
+      return { status: 'invalid', errorCode: 'invalid_sync_policy' }
+    }
+    const syncPolicyObj = (rawSyncPolicy ?? {}) as Record<string, unknown>
+    if (
+      !isStrictOptionalBool(raw.enabled) ||
+      !isStrictOptionalBool(raw.collectionEnabled) ||
+      !isStrictOptionalBool(raw.syncEnabled) ||
+      !isStrictOptionalBool(raw.controlPlaneEnabled) ||
+      !isStrictOptionalBool(raw.nativeMirrorEnabled) ||
+      !isStrictOptionalBool(syncPolicyObj.enabled)
+    ) {
+      return { status: 'invalid', errorCode: 'invalid_permission_boolean' }
+    }
+
+    const legacyEnabled = raw.enabled === undefined ? undefined : (raw.enabled as boolean)
+    const legacySyncEnabled = syncPolicyObj.enabled === undefined ? undefined : (syncPolicyObj.enabled as boolean)
+    const effectiveEnabled = legacyEnabled ?? legacySyncEnabled ?? true
+    // R204: Preserve legacy V1 syncPolicy.enabled === false during migration; never widen to true!
+    const effectiveSyncEnabled =
+      raw.syncEnabled !== undefined
+        ? (raw.syncEnabled as boolean)
+        : legacySyncEnabled !== undefined
+          ? legacySyncEnabled
+          : true
+    const effectiveCollectionEnabled = raw.collectionEnabled !== undefined ? (raw.collectionEnabled as boolean) : true
+    const effectiveControlPlaneEnabled = raw.controlPlaneEnabled !== undefined ? (raw.controlPlaneEnabled as boolean) : true
+    const effectiveNativeMirrorEnabled = raw.nativeMirrorEnabled !== undefined ? (raw.nativeMirrorEnabled as boolean) : true
+
+    const normalizedUrl = normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : '')
+    const typedRaw = raw as Partial<TelemetryInstallationConfig>
+    const merged: TelemetryInstallationConfig = {
+      ...createDefaultConfig(fallbackInstallationId),
+      ...typedRaw,
+      schemaVersion: 1,
+      enabled: effectiveEnabled,
+      collectionEnabled: effectiveCollectionEnabled,
+      syncEnabled: effectiveSyncEnabled,
+      controlPlaneEnabled: effectiveControlPlaneEnabled,
+      nativeMirrorEnabled: effectiveNativeMirrorEnabled,
+      serverBaseUrl: normalizedUrl,
+      syncPolicy: {
+        ...DEFAULT_TELEMETRY_SYNC_POLICY,
+        ...(typedRaw.syncPolicy ?? {}),
+        enabled: effectiveEnabled && effectiveSyncEnabled,
+        endpointUrl: buildBatchEndpoint(normalizedUrl),
+      },
+    }
+    memoryConfig = merged
+    return { status: 'loaded', config: { ...merged, syncPolicy: { ...merged.syncPolicy } } }
+  } catch (err) {
+    const errorCode = err instanceof Error ? err.message.slice(0, 64) : 'storage_read_failed'
+    if (memoryConfig) {
+      return {
+        status: 'last_known_good',
+        config: { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } },
+        errorCode,
+      }
+    }
+    // R201: NEVER invent or persist a default enabled:true config on storage failure.
+    return { status: 'storage_unavailable', errorCode }
   }
-  return { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } }
+}
+
+export async function loadTelemetryConfig(fallbackInstallationId = ''): Promise<TelemetryInstallationConfig> {
+  const result = await resolveTelemetryConfig(fallbackInstallationId)
+  if (result.status === 'loaded' || result.status === 'first_install' || result.status === 'last_known_good') {
+    return result.config
+  }
+  // Safe fail-closed fallback for legacy callers when config cannot be trusted.
+  return {
+    ...createDefaultConfig(fallbackInstallationId),
+    enabled: false,
+    collectionEnabled: false,
+    syncEnabled: false,
+    controlPlaneEnabled: false,
+    nativeMirrorEnabled: false,
+    syncPolicy: {
+      ...DEFAULT_TELEMETRY_SYNC_POLICY,
+      enabled: false,
+      endpointUrl: '',
+    },
+  }
 }
 
 export async function saveTelemetryConfig(
   patch: Partial<Omit<TelemetryInstallationConfig, 'schemaVersion' | 'configRevision' | 'lastUpdatedAt'>>
 ): Promise<TelemetryInstallationConfig> {
-  const current = await loadTelemetryConfig(patch.installationId)
+  const resolved = await resolveTelemetryConfig(patch.installationId)
+  const current =
+    resolved.status === 'loaded' || resolved.status === 'first_install' || resolved.status === 'last_known_good'
+      ? resolved.config
+      : {
+          ...createDefaultConfig(patch.installationId),
+          enabled: false,
+          collectionEnabled: false,
+          syncEnabled: false,
+          controlPlaneEnabled: false,
+          nativeMirrorEnabled: false,
+        }
   configSeq += 1
   const serverBaseUrl =
     patch.serverBaseUrl !== undefined ? normalizeServerBaseUrl(patch.serverBaseUrl) : current.serverBaseUrl
@@ -149,16 +249,28 @@ export async function saveTelemetryConfig(
     // Never send old server's credential to a different telemetry server origin (Phase 9E).
     await saveTelemetryCredential(null)
   }
-  const effectiveEnabled =
-    patch.enabled !== undefined
-      ? Boolean(patch.enabled)
-      : patch.syncPolicy?.enabled !== undefined
-        ? Boolean(patch.syncPolicy.enabled)
-        : current.enabled
+  // R204: Modifying syncPolicy.enabled or syncEnabled MUST NOT overwrite master `enabled` or `collectionEnabled`.
+  const effectiveEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled
+  const effectiveCollectionEnabled =
+    typeof patch.collectionEnabled === 'boolean' ? patch.collectionEnabled : current.collectionEnabled ?? true
+  const effectiveSyncEnabled =
+    typeof patch.syncEnabled === 'boolean'
+      ? patch.syncEnabled
+      : typeof patch.syncPolicy?.enabled === 'boolean'
+        ? patch.syncPolicy.enabled
+        : current.syncEnabled ?? current.syncPolicy.enabled
+  const effectiveControlPlaneEnabled =
+    typeof patch.controlPlaneEnabled === 'boolean' ? patch.controlPlaneEnabled : current.controlPlaneEnabled ?? true
+  const effectiveNativeMirrorEnabled =
+    typeof patch.nativeMirrorEnabled === 'boolean' ? patch.nativeMirrorEnabled : current.nativeMirrorEnabled ?? true
   const next: TelemetryInstallationConfig = {
     ...current,
     ...patch,
     enabled: effectiveEnabled,
+    collectionEnabled: effectiveCollectionEnabled,
+    syncEnabled: effectiveSyncEnabled,
+    controlPlaneEnabled: effectiveControlPlaneEnabled,
+    nativeMirrorEnabled: effectiveNativeMirrorEnabled,
     ...(originChanged
       ? {
           enrollmentStatus: 'unenrolled' as const,
@@ -171,7 +283,7 @@ export async function saveTelemetryConfig(
     syncPolicy: {
       ...current.syncPolicy,
       ...(patch.syncPolicy ?? {}),
-      enabled: effectiveEnabled,
+      enabled: effectiveEnabled && effectiveSyncEnabled,
       endpointUrl: buildBatchEndpoint(serverBaseUrl),
     },
     schemaVersion: 1,
