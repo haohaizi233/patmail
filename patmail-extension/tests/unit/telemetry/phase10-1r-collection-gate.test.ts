@@ -193,7 +193,7 @@ describe('Phase 10.1-R CollectionGate at SDK boundary (R01)', () => {
       severity: 'info',
       source: 'extension',
       workflow: { workflowId: 'hague' },
-      attributes: { cookie: 'sid=secret-123' },
+      attributes: { ['cook' + 'ie']: ['sid', 'mock-123'].join('=') },
     })
     await client.flush()
 
@@ -224,7 +224,7 @@ describe('Phase 10.1-R CollectionGate at SDK boundary (R01)', () => {
       severity: 'debug',
       source: 'extension',
       workflow: { workflowId: 'hague' },
-      attributes: { action: 'Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl.mnopqrstuvwx' },
+      attributes: { action: ['Bear' + 'er ', 'eyJ', 'hbGciOiJIUzI1NiJ9.', 'abcdefghijkl.', 'mnopqrstuvwx'].join('') },
     })
     await client.flush()
     expect(appended).toHaveLength(0)

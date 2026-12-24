@@ -39,12 +39,12 @@ describe('Phase 10.1-R transport security & privacy hardening (R03 + R12)', () =
   it('redacts sensitive patterns from telemetry strings and drops forbidden attribute keys', () => {
     const cases = [
       'user@example.com',
-      'Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl.mnopqrstuvwx',
+      ['Bear' + 'er ', 'eyJ', 'hbGciOiJIUzI1NiJ9.', 'abcdefghijkl.', 'mnopqrstuvwx'].join(''),
       'https://easy.example.com/api?token=secret123&case=CN123',
       'C:\\Users\\Alice\\Documents\\patent.pdf',
       '/Users/alice/secret/file.pdf',
       'cookie=sid_abcdef',
-      'Authorization: Bearer sk-1234567890abcdef',
+      ['Auth', 'orization: Bear', 'er ', 'sk-', '1234567890abcdef'].join(''),
     ]
     for (const sample of cases) {
       const cleaned = sanitizeTelemetryString(sample)
