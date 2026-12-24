@@ -4,7 +4,7 @@ import { fileSearchTimeoutMs } from '../../api/file-search-params'
 import { sendToBackground } from '../../utils/runtime'
 import { waitForDownloadJob } from '../../utils/download-job'
 import { PCT_NOTICE_WRITE_TIMEOUT_MS } from '../../shared/pct-notice-run'
-import { emitTelemetryEvent } from '../../telemetry'
+import { emitTelemetryEvent, generateTelemetryId, getActiveRunContext } from '../../telemetry'
 
 function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number {
   if (workflowId === 'pct-notice' && message.type === MessageType.NoticeAction && message.pctRun &&
@@ -81,22 +81,20 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
         }), signal)
       }
       const reqStartMs = Date.now()
-      const requestId =
-        typeof globalThis.crypto?.randomUUID === 'function'
-          ? `req_${globalThis.crypto.randomUUID()}`
-          : `req_${reqStartMs}_${Math.random().toString(36).slice(2, 10)}`
-      const bridgeRunId =
-        typeof globalThis.crypto?.randomUUID === 'function'
-          ? `run_${globalThis.crypto.randomUUID()}`
-          : `run_${reqStartMs}_${Math.random().toString(36).slice(2, 10)}`
+      const requestId = generateTelemetryId('req')
+      const spanId = generateTelemetryId('spn')
+      const activeRun = getActiveRunContext(workflowId)
+      const bridgeRunId = activeRun?.runId ?? generateTelemetryId('run')
+      const traceId = activeRun?.traceId ?? requestId
+      const attemptId = activeRun?.attemptId
       if (workflowId) {
         emitTelemetryEvent({
           eventType: 'api.request.started',
           eventClass: 'performance',
           severity: 'debug',
           source: 'extension',
-          workflow: { workflowId, runId: bridgeRunId },
-          trace: { traceId: requestId, requestId },
+          workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+          trace: { traceId, spanId, requestId },
           attributes: { module: 'full-page-bridge', messageType: message.type, ...(targetMode ? { platform: targetMode } : {}) },
           outcome: { status: 'started' },
         })
@@ -118,8 +116,8 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
             eventClass: 'performance',
             severity: 'info',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId },
-            trace: { traceId: requestId, requestId },
+            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            trace: { traceId, spanId, requestId },
             attributes: { module: 'full-page-bridge', messageType: message.type },
             outcome: { status: 'cancelled', durationMs: Math.max(0, Date.now() - reqStartMs), errorCategory: 'USER_CANCELLED', errorCode: 'ABORTED' },
           })
@@ -136,8 +134,8 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
             eventClass: 'performance',
             severity: 'error',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId },
-            trace: { traceId: requestId, requestId },
+            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            trace: { traceId, spanId, requestId },
             attributes: { module: 'full-page-bridge', messageType: message.type },
             outcome: {
               status: 'failed',
@@ -158,8 +156,8 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
             eventClass: 'performance',
             severity: 'warning',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId },
-            trace: { traceId: requestId, requestId },
+            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            trace: { traceId, spanId, requestId },
             attributes: { module: 'full-page-bridge', messageType: message.type },
             outcome: {
               status: 'failed',
@@ -182,8 +180,8 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
           eventClass: 'performance',
           severity: 'info',
           source: 'extension',
-          workflow: { workflowId, runId: bridgeRunId },
-          trace: { traceId: requestId, requestId },
+          workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+          trace: { traceId, spanId, requestId },
           attributes: { module: 'full-page-bridge', messageType: message.type },
           outcome: { status: 'success', durationMs: Math.max(0, Date.now() - reqStartMs) },
         })

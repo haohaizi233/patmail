@@ -204,14 +204,39 @@ export class TelemetryClient {
         this.droppedDebugCount += 1
         return
       }
-      // Never silently discard critical workflow/business/WAL info events (REG-027):
-      // evict an older non-protected event first.
+      // Evict the oldest non-protected event first; if full of protected events,
+      // stay strictly bounded and record an explicit data gap (Phase 9C).
       const idx = this.pendingQueue.findIndex(item => !this.isProtectedEvent(item))
       if (idx >= 0) {
         this.pendingQueue.splice(idx, 1)
         this.droppedDebugCount += 1
       } else {
-        this.droppedCriticalCount += 1
+        const isWalEvent = input.eventType.startsWith('wal.')
+        const evictIdx = isWalEvent
+          ? this.pendingQueue.findIndex(item => !item.eventType.startsWith('wal.'))
+          : -1
+        if (evictIdx >= 0) {
+          this.pendingQueue.splice(evictIdx, 1)
+          this.droppedCriticalCount += 1
+        } else {
+          this.droppedCriticalCount += 1
+          if (this.store.isAvailable) {
+            this.internalErrorGuard = true
+            void this.store
+              .updateStorageHealth({
+                dataGapDetected: true,
+                dataGapReason: 'queue_overflow',
+                droppedDebugCount: this.droppedDebugCount,
+                droppedCriticalCount: this.droppedCriticalCount,
+                lastError: 'pending_queue_overflow',
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                this.internalErrorGuard = false
+              })
+          }
+          return
+        }
       }
     }
     this.pendingQueue.push(input)

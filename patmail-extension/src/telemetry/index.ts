@@ -1,6 +1,7 @@
 export * from './contracts/events'
 export * from './redaction/sanitizer'
 export * from './persistence/indexed-db'
+export * from './core/run-context'
 export * from './core/sdk'
 export * from './core/runtime-singleton'
 export * from './sync/scheduler'

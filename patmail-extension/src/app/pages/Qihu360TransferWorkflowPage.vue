@@ -850,7 +850,27 @@ async function parseSelectedTasks(): Promise<void> {
   }
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const qihu360TransferTelemetry = createWorkflowTelemetrySession('qihu360Transfer')
+
 async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promise<void> {
+  qihu360TransferTelemetry.start()
+  qihu360TransferTelemetry.recordItems('detected', targets.length)
+  try {
+    await runSingleOrBatchInner(targets)
+    if (errorMessage.value) {
+      qihu360TransferTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      qihu360TransferTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    qihu360TransferTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): Promise<void> {
   if (executing.value || parsingPdfs.value || targets.length === 0) return
   errorMessage.value = ''
 

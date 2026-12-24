@@ -229,11 +229,31 @@ async function exportDraftZip():Promise<void>{
   notice.value=`已导出 ${total} 份 PDF，ZIP 下载已完成。`;await chrome.downloads.show(result.downloadId)
  }catch(error){if(zipProgress.value)zipProgress.value={...zipProgress.value,error:true};notice.value=error instanceof Error?error.message:'批量导出失败。'}finally{busy.value=false;stopping.value=false}
 }
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const hagueTelemetry = createWorkflowTelemetrySession('hague')
+
 async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if(busy.value||!workspaceReady.value||oa.checking.value||oa.listing.value||stopping.value)return
   if(!materialsDurable.value){notice.value='材料尚未可靠落盘，请重新导入后再运行。';return}
-  try{await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))}
-  catch(error){notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'}
+  hagueTelemetry.start()
+  hagueTelemetry.recordItems('detected', targets.length)
+  try{
+    await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
+    const savedCount = targets.filter(r => r.draft?.status === 'saved').length
+    const failedCount = targets.filter(r => r.draft?.status === 'failed').length
+    if (savedCount > 0) hagueTelemetry.recordItems('verified', savedCount)
+    if (failedCount > 0) hagueTelemetry.recordItems('failed', failedCount)
+    if (stopping.value) {
+      hagueTelemetry.cancel('user_stopped')
+    } else {
+      hagueTelemetry.complete({ status: failedCount > 0 && savedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
+    }
+  }
+  catch(error){
+    hagueTelemetry.complete({ status: 'failed', error })
+    notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'
+  }
 }
 async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if (busy.value || !targets.length) return

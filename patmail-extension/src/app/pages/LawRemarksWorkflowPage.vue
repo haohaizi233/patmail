@@ -525,7 +525,22 @@ async function submitRow(
   }
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const lawRemarksTelemetry = createWorkflowTelemetrySession('lawArticleRemarks')
+
 async function runWrite(verifyOnly = false): Promise<void> {
+  lawRemarksTelemetry.start()
+  try {
+    await runWriteInner(verifyOnly)
+    lawRemarksTelemetry.complete({ status: 'success' })
+  } catch (error) {
+    lawRemarksTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runWriteInner(verifyOnly = false): Promise<void> {
   const mode = dualEasy.selectedMode.value
   const activeBridge = bridges[mode]
   const account = scope.value

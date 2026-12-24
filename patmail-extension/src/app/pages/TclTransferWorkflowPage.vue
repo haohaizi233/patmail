@@ -878,7 +878,26 @@ function toggleRow(fileId: string): void {
   scheduleDeskPersist()
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const tclTelemetry = createWorkflowTelemetrySession('tclTransfer')
+
 async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void> {
+  tclTelemetry.start()
+  try {
+    await runTransferToIpmsInner(resumeReceipt)
+    if (errorMessage.value) {
+      tclTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      tclTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    tclTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runTransferToIpmsInner(resumeReceipt?: TclUploadReceipt): Promise<void> {
   if (running.value || uploading.value) return
   errorMessage.value = ''
   statusMessage.value = ''

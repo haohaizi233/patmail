@@ -1020,7 +1020,26 @@ async function buildUploadPayloads(item: YunnanGridProposalItem): Promise<GeelyU
   return files
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const yunnanGridTelemetry = createWorkflowTelemetrySession('yunnanGridProposal')
+
 async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<void> {
+  yunnanGridTelemetry.start()
+  try {
+    await runBatchCreateInner(resumeOnlyItem)
+    if (errorMessage.value) {
+      yunnanGridTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      yunnanGridTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    yunnanGridTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runBatchCreateInner(resumeOnlyItem?: YunnanGridProposalItem): Promise<void> {
   if (!isEasyConnected.value) {
     errorMessage.value = '请先连接并登录 EASY 系统。'
     return

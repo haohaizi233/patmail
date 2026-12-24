@@ -598,7 +598,26 @@ async function inspectSingleGrantCaseWithRetry(
   return run
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const geelyTelemetry = createWorkflowTelemetrySession('geelyProposal')
+
 async function scanAndLoadBusinessMails(): Promise<void> {
+  geelyTelemetry.start()
+  try {
+    await scanAndLoadBusinessMailsInner()
+    if (businessError.value) {
+      geelyTelemetry.complete({ status: 'failed', error: new Error(businessError.value) })
+    } else {
+      geelyTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    geelyTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function scanAndLoadBusinessMailsInner(): Promise<void> {
   if (businessBusy.value) return
   businessError.value = ''
   businessStatus.value = ''

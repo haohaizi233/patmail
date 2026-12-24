@@ -502,7 +502,29 @@ async function runSingleSystem(
   state.message = `完成：共 ${state.fetched} 条，异常 ${state.mismatchCount} 条`
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const mismatchTelemetry = createWorkflowTelemetrySession('mismatchCheck')
+
 async function startCheck(): Promise<void> {
+  mismatchTelemetry.start()
+  try {
+    await startCheckInner()
+    if (cancelled.value) {
+      mismatchTelemetry.cancel('user_cancelled')
+    } else if (errorMessage.value && results.value.length === 0) {
+      mismatchTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      mismatchTelemetry.recordItems('verified', results.value.length)
+      mismatchTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    mismatchTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function startCheckInner(): Promise<void> {
   if (!canStart.value) return
   errorMessage.value = ''
   statusMessage.value = ''

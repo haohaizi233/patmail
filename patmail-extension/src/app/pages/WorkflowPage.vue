@@ -96,6 +96,7 @@ import { createRecoveryClient } from '../../recovery/client'
 import { systemScope } from '../../recovery/wal-ledger'
 import { useWorkflowViewMemory } from '../composables/useWorkflowViewMemory'
 import { resolveWorkflowView, sanitizeWorkflowDeskState, type WorkflowViewTab } from './workflow-desk-state'
+import { createWorkflowTelemetrySession } from '../../telemetry'
 
 const JihuaUploadPage = defineAsyncComponent(() => import('./JihuaUploadPage.vue').then(module => module.default))
 const HaguePage = defineAsyncComponent(() => import('./HaguePage.vue').then(module => module.default))
@@ -688,6 +689,7 @@ function openFlow(flow: WorkflowDefinition, view?: WorkflowViewTab): void {
   flowView.value = target
   rememberView(next.id, target)
   if (selectedId.value) rememberStep(next.id, selectedId.value)
+  createWorkflowTelemetrySession(next.id).opened()
   screen.value = 'flow'
 }
 
@@ -699,6 +701,7 @@ function openToolWorkspace(target: WorkflowToolTarget, view?: 'guide' | 'use'): 
   })
   toolViews[target].value = nextView
   rememberView(target, nextView)
+  createWorkflowTelemetrySession(target).opened()
   screen.value = target
 }
 

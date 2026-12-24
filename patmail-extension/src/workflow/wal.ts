@@ -1,6 +1,6 @@
 import type { RecoveryTransport } from '../recovery/client'
 import { isRecord } from '../shared/guards'
-import { emitTelemetryEvent } from '../telemetry'
+import { emitTelemetryEvent, generateTelemetryId, getActiveRunContext, type RunContext } from '../telemetry'
 
 type WorkflowRecovery<Progress> = {
   initial: Progress
@@ -12,7 +12,26 @@ type WorkflowRecovery<Progress> = {
 export abstract class WorkflowWal<Result, Progress = never> {
   private readonly active = new Set<string>()
 
-  constructor(private readonly journal: RecoveryTransport) {}
+  constructor(
+    private readonly journal: RecoveryTransport,
+    private readonly workflowId?: string,
+  ) {}
+
+  private resolveTelemetryEnvelope(runContext?: RunContext) {
+    const active = runContext ?? getActiveRunContext(this.workflowId)
+    if (!active) return {}
+    return {
+      workflow: {
+        workflowId: active.workflowId,
+        runId: active.runId,
+        attemptId: active.attemptId,
+      },
+      trace: {
+        traceId: active.traceId,
+        spanId: generateTelemetryId('spn'),
+      },
+    }
+  }
 
   protected abstract completed(result: Result): boolean
   protected notSent(_result: Result): boolean { return false }
@@ -71,11 +90,13 @@ export abstract class WorkflowWal<Result, Progress = never> {
       progress = next
     }
     await save('pending')
+    const telemetryEnv = this.resolveTelemetryEnvelope()
     emitTelemetryEvent({
       eventType: 'wal.intent.persisted',
       eventClass: 'audit',
       severity: 'info',
       source: 'background',
+      ...telemetryEnv,
       attributes: { walSlot: 'workflow-write', walState: 'pending', walStep: step, walOnce: once },
       outcome: { status: 'waiting_for_confirmation', certainty: 'unconfirmed', sideEffectState: 'not_sent' },
     })
@@ -87,12 +108,22 @@ export abstract class WorkflowWal<Result, Progress = never> {
           eventClass: 'audit',
           severity: 'warning',
           source: 'background',
+          ...telemetryEnv,
           attributes: { walSlot: 'workflow-write', walState: 'not-sent', walStep: step, walOnce: once },
           outcome: { status: 'blocked', certainty: 'confirmed', sideEffectState: 'not_sent', errorCategory: 'SAFETY_GATE' },
         })
       }
       throw new Error('发送前会话或写开关已变化，工作流没有发送。')
     }
+    emitTelemetryEvent({
+      eventType: 'wal.request.dispatched',
+      eventClass: 'audit',
+      severity: 'info',
+      source: 'background',
+      ...telemetryEnv,
+      attributes: { walSlot: 'workflow-write', walState: 'dispatched', walStep: step, walOnce: once },
+      outcome: { status: 'running', certainty: 'unconfirmed', sideEffectState: 'sent' },
+    })
     const result = await dispatch(next => save('pending', next), progress)
     if (this.completed(result)) {
       await save('completed')
@@ -101,6 +132,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
         eventClass: 'audit',
         severity: 'info',
         source: 'background',
+        ...telemetryEnv,
         attributes: { walSlot: 'workflow-write', walState: 'completed', walStep: step, walOnce: once },
         outcome: { status: 'success', certainty: 'confirmed', sideEffectState: 'verified' },
       })
@@ -111,6 +143,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
         eventClass: 'audit',
         severity: 'info',
         source: 'background',
+        ...telemetryEnv,
         attributes: { walSlot: 'workflow-write', walState: 'not-sent', walStep: step, walOnce: once },
         outcome: { status: 'skipped', certainty: 'confirmed', sideEffectState: 'not_sent' },
       })
@@ -120,6 +153,7 @@ export abstract class WorkflowWal<Result, Progress = never> {
         eventClass: 'audit',
         severity: 'warning',
         source: 'background',
+        ...telemetryEnv,
         attributes: { walSlot: 'workflow-write', walState: 'pending', walStep: step, walOnce: once },
         outcome: { status: 'waiting_for_confirmation', certainty: 'unconfirmed', sideEffectState: 'unknown', errorCategory: 'RECEIPT_UNKNOWN' },
       })

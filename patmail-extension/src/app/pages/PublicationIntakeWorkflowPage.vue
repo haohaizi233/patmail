@@ -817,7 +817,27 @@ async function parseCurrentMail(): Promise<void> {
   }
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const publicationIntakeTelemetry = createWorkflowTelemetrySession('publicationIntake')
+
 async function runBatchScan(): Promise<void> {
+  publicationIntakeTelemetry.start()
+  try {
+    await runBatchScanInner()
+    if (errorMessage.value) {
+      publicationIntakeTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      publicationIntakeTelemetry.recordItems('verified', rows.value.length)
+      publicationIntakeTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    publicationIntakeTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runBatchScanInner(): Promise<void> {
   if (!hasValidTab.value) {
     errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
     return

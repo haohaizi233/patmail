@@ -452,7 +452,26 @@ function applyStreamUpdate(update: MonthlyEasyStreamUpdate, forceWal = false): v
   }
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const monthlyReportTelemetry = createWorkflowTelemetrySession('monthlyReport')
+
 async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
+  monthlyReportTelemetry.start()
+  try {
+    await executeEasyPipelineInner(onlyTaskKeys)
+    if (errorMessage.value) {
+      monthlyReportTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      monthlyReportTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    monthlyReportTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function executeEasyPipelineInner(onlyTaskKeys?: string[]): Promise<void> {
   if (fetchingEasy.value || loadingData.value) return
   errorMessage.value = ''
   statusMessage.value = ''

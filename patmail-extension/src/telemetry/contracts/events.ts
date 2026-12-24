@@ -267,6 +267,8 @@ export interface SyncStateRecord {
   id: 'singleton'
   lastSyncAttemptAtMs?: number
   lastSuccessfulSyncAtMs?: number
+  nextScheduledSyncAtMs?: number
+  nextRetryAtMs?: number
   lastSyncError?: string
   consecutiveFailures: number
   authPaused: boolean

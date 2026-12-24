@@ -1,22 +1,17 @@
 import type { TelemetryOutcome } from '../contracts/events'
+import { createRunContext, generateTelemetryId, popActiveRunContext, pushActiveRunContext, type RunContext } from '../core/run-context'
 import { emitTelemetryEvent, getTelemetryClient } from '../core/runtime-singleton'
 import type { ActiveSpan, ActiveWorkflowRun } from '../core/sdk'
 import { getWorkflowTelemetrySpec } from './workflow-coverage'
-
-function makeUuid(prefix: string): string {
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return `${prefix}_${globalThis.crypto.randomUUID()}`
-  }
-  return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`
-}
 
 export interface WorkflowTelemetrySession {
   readonly workflowId: string
   readonly businessUnit: string
   readonly businessUnitLabel: string
   readonly run: ActiveWorkflowRun | null
+  readonly context: RunContext | null
   opened(): void
-  start(options?: { parentRunId?: string; attemptId?: string }): ActiveWorkflowRun
+  start(options?: { parentRunId?: string; attemptId?: string; runId?: string; traceId?: string }): ActiveWorkflowRun
   span(stepId: string, capabilityId?: string): ActiveSpan | null
   completeSpan(span: ActiveSpan | null, attributes?: Record<string, string | number | boolean>): void
   failSpan(span: ActiveSpan | null, error: unknown): void
@@ -40,6 +35,7 @@ export interface WorkflowTelemetrySession {
 export function createWorkflowTelemetrySession(workflowId: string): WorkflowTelemetrySession {
   const spec = getWorkflowTelemetrySpec(workflowId)
   let currentRun: ActiveWorkflowRun | null = null
+  let currentContext: RunContext | null = null
 
   return {
     workflowId: spec.workflowId,
@@ -48,8 +44,11 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
     get run() {
       return currentRun
     },
+    get context() {
+      return currentContext
+    },
     opened() {
-      const openRunId = makeUuid('open')
+      const openRunId = generateTelemetryId('open')
       emitTelemetryEvent({
         eventType: 'workflow.opened',
         eventClass: 'audit',
@@ -69,11 +68,26 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
       })
     },
     start(options = {}) {
+      if (currentRun) {
+        popActiveRunContext(spec.workflowId, currentRun.runId)
+      }
+      const ctx = createRunContext({
+        workflowId: spec.workflowId,
+        categoryId: spec.categoryId,
+        runId: options.runId,
+        traceId: options.traceId,
+        attemptId: options.attemptId,
+        parentRunId: options.parentRunId,
+      })
+      currentContext = ctx
+      pushActiveRunContext(ctx)
       currentRun = getTelemetryClient('extension').startWorkflow({
         workflowId: spec.workflowId,
         categoryId: spec.categoryId,
+        runId: ctx.runId,
+        traceId: ctx.traceId,
         parentRunId: options.parentRunId,
-        attemptId: options.attemptId,
+        attemptId: ctx.attemptId,
         businessUnit: spec.businessUnit,
         runtimeType: spec.runtimeType,
         operationType: spec.operationType,
@@ -101,7 +115,7 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
     recordItems(kind, count, attributes) {
       if (!Number.isFinite(count) || count <= 0) return
       const run = currentRun
-      const fallbackId = run ? run.runId : makeUuid('run')
+      const fallbackId = run ? run.runId : generateTelemetryId('run')
       emitTelemetryEvent({
         eventType: `business.item.${kind}`,
         eventClass: 'audit',
@@ -120,17 +134,21 @@ export function createWorkflowTelemetrySession(workflowId: string): WorkflowTele
     },
     complete(summary = {}) {
       if (!currentRun) return
+      popActiveRunContext(spec.workflowId, currentRun.runId)
       getTelemetryClient('extension').completeWorkflow(currentRun.runId, summary)
       currentRun = null
+      currentContext = null
     },
     cancel(reason) {
       if (!currentRun) return
+      popActiveRunContext(spec.workflowId, currentRun.runId)
       getTelemetryClient('extension').completeWorkflow(currentRun.runId, {
         status: 'cancelled',
         eventType: 'workflow.cancelled',
         ...(reason ? { attributes: { cancelReason: reason } } : {}),
       })
       currentRun = null
+      currentContext = null
     },
   }
 }

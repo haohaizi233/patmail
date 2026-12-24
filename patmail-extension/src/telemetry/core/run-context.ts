@@ -1,0 +1,103 @@
+/**
+ * Unified RunContext & ExecutionContext for PatMail workflow telemetry.
+ * Strictly isolated per workflowId stack (no global mutable single-run slot)
+ * so concurrent workflows never contaminate each other's runId / traceId.
+ */
+
+export interface RunContext {
+  schemaVersion: 1
+  runId: string
+  traceId: string
+  workflowId: string
+  categoryId?: string
+  attemptId: string
+  parentRunId?: string
+  startedAt: string
+}
+
+export interface ExecutionContext {
+  run: RunContext
+  spanId: string
+  parentSpanId?: string
+  stepId?: string
+  capabilityId?: string
+  requestId?: string
+  operationId?: string
+}
+
+export function generateTelemetryId(prefix: string): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return `${prefix}_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+export function createRunContext(input: {
+  workflowId: string
+  categoryId?: string
+  runId?: string
+  traceId?: string
+  attemptId?: string
+  parentRunId?: string
+  startedAt?: string
+}): RunContext {
+  return {
+    schemaVersion: 1,
+    runId: input.runId || generateTelemetryId('run'),
+    traceId: input.traceId || generateTelemetryId('trc'),
+    workflowId: input.workflowId,
+    ...(input.categoryId ? { categoryId: input.categoryId } : {}),
+    attemptId: input.attemptId || generateTelemetryId('att'),
+    ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+    startedAt: input.startedAt || new Date().toISOString(),
+  }
+}
+
+const activeStacksByWorkflow = new Map<string, RunContext[]>()
+
+export function pushActiveRunContext(ctx: RunContext): void {
+  const stack = activeStacksByWorkflow.get(ctx.workflowId)
+  if (stack) {
+    stack.push(ctx)
+  } else {
+    activeStacksByWorkflow.set(ctx.workflowId, [ctx])
+  }
+}
+
+export function popActiveRunContext(workflowId: string, runId?: string): RunContext | undefined {
+  const stack = activeStacksByWorkflow.get(workflowId)
+  if (!stack || stack.length === 0) return undefined
+  if (!runId) {
+    const popped = stack.pop()
+    if (stack.length === 0) activeStacksByWorkflow.delete(workflowId)
+    return popped
+  }
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    if (stack[i].runId === runId) {
+      const [removed] = stack.splice(i, 1)
+      if (stack.length === 0) activeStacksByWorkflow.delete(workflowId)
+      return removed
+    }
+  }
+  return undefined
+}
+
+export function getActiveRunContext(workflowId?: string): RunContext | undefined {
+  if (!workflowId) return undefined
+  const stack = activeStacksByWorkflow.get(workflowId)
+  if (!stack || stack.length === 0) return undefined
+  return stack[stack.length - 1]
+}
+
+export function clearActiveRunContextsForTests(): void {
+  activeStacksByWorkflow.clear()
+}

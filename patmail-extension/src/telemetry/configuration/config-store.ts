@@ -105,9 +105,25 @@ export async function saveTelemetryConfig(
   const current = await loadTelemetryConfig(patch.installationId)
   const serverBaseUrl =
     patch.serverBaseUrl !== undefined ? normalizeServerBaseUrl(patch.serverBaseUrl) : current.serverBaseUrl
+  const originChanged =
+    Boolean(current.serverBaseUrl) &&
+    patch.serverBaseUrl !== undefined &&
+    serverBaseUrl !== current.serverBaseUrl
+  if (originChanged) {
+    // Never send old server's credential to a different telemetry server origin (Phase 9E).
+    await saveTelemetryCredential(null)
+  }
   const next: TelemetryInstallationConfig = {
     ...current,
     ...patch,
+    ...(originChanged
+      ? {
+          enrollmentStatus: 'unenrolled' as const,
+          organizationId: undefined,
+          departmentId: undefined,
+          credentialRef: undefined,
+        }
+      : {}),
     serverBaseUrl,
     syncPolicy: {
       ...current.syncPolicy,

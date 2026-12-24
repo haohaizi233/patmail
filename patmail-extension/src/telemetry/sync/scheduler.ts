@@ -64,13 +64,31 @@ export function getZonedClock(nowMs: number, timezone: string): { dateKey: strin
   }
 }
 
-export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): { inWindow: boolean; dateKey: string; afterWindow: boolean } {
+export function parseRetryAfterMs(headerValue: string | null, nowMs: number, maxDelayMs: number): number | null {
+  if (!headerValue) return null
+  const trimmed = headerValue.trim()
+  if (!trimmed) return null
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(maxDelayMs, Math.round(seconds * 1000))
+  }
+  const dateMs = Date.parse(trimmed)
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.min(maxDelayMs, dateMs - nowMs)
+  }
+  return null
+}
+
+export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): { inWindow: boolean; dateKey: string; minutesOfDay: number; startMin: number; endMin: number; afterWindow: boolean } {
   const { dateKey, minutesOfDay } = getZonedClock(nowMs, policy.timezone)
   const startMin = parseMinutes(policy.windowStart, 12 * 60)
   const endMin = parseMinutes(policy.windowEnd, 14 * 60)
   return {
     inWindow: minutesOfDay >= startMin && minutesOfDay < endMin,
     dateKey,
+    minutesOfDay,
+    startMin,
+    endMin,
     afterWindow: minutesOfDay >= endMin,
   }
 }
@@ -185,13 +203,38 @@ export class TelemetrySyncScheduler {
       return { status: 'paused_auth', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
     }
 
-    const win = isWithinSyncWindow(nowMs, this.policy)
-    if (trigger === 'scheduled' && !win.inWindow) {
-      const missedWindow = win.afterWindow && syncState.lastSyncedWindowKey !== win.dateKey
-      if (!missedWindow || !this.policy.catchUpMissedWindow) {
-        return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+    // Respect persisted exponential backoff deadline on non-manual runs (Phase 9D).
+    if (trigger !== 'manual' && syncState.nextRetryAtMs && nowMs < syncState.nextRetryAtMs) {
+      return {
+        status: 'skipped_window',
+        uploadedBatches: 0,
+        acceptedCount: 0,
+        duplicateCount: 0,
+        rejectedCount: 0,
+        retryAfterMs: syncState.nextRetryAtMs - nowMs,
       }
-      await this.store.updateSyncState({ missedWindowDetected: true })
+    }
+
+    const win = isWithinSyncWindow(nowMs, this.policy)
+    if (trigger === 'scheduled') {
+      if (!win.inWindow) {
+        const missedWindow = win.afterWindow && syncState.lastSyncedWindowKey !== win.dateKey
+        if (!missedWindow || !this.policy.catchUpMissedWindow) {
+          return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+        }
+        await this.store.updateSyncState({ missedWindowDetected: true })
+      } else {
+        const inst = await this.store.getOrCreateInstallation()
+        const windowDuration = Math.max(1, win.endMin - win.startMin)
+        const effectiveJitterCap = Math.max(1, Math.min(this.policy.jitterMinutes, Math.max(1, windowDuration - 5)))
+        const jitterOffset = computeStableJitterMinutes(inst.installationId, win.dateKey, effectiveJitterCap)
+        const targetMinute = win.startMin + jitterOffset
+        if (syncState.lastSyncedWindowKey !== win.dateKey && win.minutesOfDay < targetMinute) {
+          const waitMs = (targetMinute - win.minutesOfDay) * 60_000
+          await this.store.updateSyncState({ nextScheduledSyncAtMs: nowMs + waitMs })
+          return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, retryAfterMs: waitMs }
+        }
+      }
     }
 
     this.inProgress = true
@@ -260,9 +303,11 @@ export class TelemetrySyncScheduler {
           await this.store.releaseBatchToPending(claimed.batch.batchId, msg, this.now())
           const failures = syncState.consecutiveFailures + 1
           const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          const errNow = this.now()
           await this.store.updateSyncState({
             activeBatchId: undefined,
             consecutiveFailures: failures,
+            nextRetryAtMs: errNow + retryAfterMs,
             lastSyncError: msg.slice(0, 160),
           })
           return {
@@ -296,17 +341,15 @@ export class TelemetrySyncScheduler {
         }
 
         if (response.status === 429 || response.status === 503 || response.status >= 500) {
-          const retryHeader = response.headers.get('Retry-After')
-          const retrySeconds = retryHeader ? Number(retryHeader) : NaN
+          const errNow = this.now()
+          const parsedHeader = parseRetryAfterMs(response.headers.get('Retry-After'), errNow, this.policy.retryPolicy.maxDelayMs)
           const failures = syncState.consecutiveFailures + 1
-          const retryAfterMs =
-            Number.isFinite(retrySeconds) && retrySeconds > 0
-              ? Math.min(this.policy.retryPolicy.maxDelayMs, retrySeconds * 1000)
-              : computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
-          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          const retryAfterMs = parsedHeader ?? computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, errNow)
           await this.store.updateSyncState({
             activeBatchId: undefined,
             consecutiveFailures: failures,
+            nextRetryAtMs: errNow + retryAfterMs,
             lastSyncError: `HTTP ${response.status}`,
           })
           return {
@@ -320,8 +363,50 @@ export class TelemetrySyncScheduler {
           }
         }
 
+        if (response.status === 413) {
+          const errNow = this.now()
+          if (claimed.events.length === 1) {
+            await this.store.settleBatch(
+              claimed.batch.batchId,
+              { acceptedEventIds: [], duplicateEventIds: [], rejectedEvents: [{ eventId: claimed.events[0].eventId, errorCode: 'HTTP_413', reason: 'single_event_too_large', permanent: true }] },
+              errNow
+            )
+            rejectedCount += 1
+            continue
+          }
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'HTTP_413', errNow)
+          const reducedMax = Math.max(10, Math.floor(this.policy.maxBatchEvents / 2))
+          this.policy.maxBatchEvents = reducedMax
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            lastSyncError: `HTTP 413: batch reduced to ${reducedMax}`,
+          })
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: 'HTTP_413',
+          }
+        }
+
         if (!response.ok) {
-          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          const errNow = this.now()
+          if (response.status === 400) {
+            await this.store.settleBatch(
+              claimed.batch.batchId,
+              {
+                acceptedEventIds: [],
+                duplicateEventIds: [],
+                rejectedEvents: claimed.events.map(ev => ({ eventId: ev.eventId, errorCode: 'HTTP_400', reason: 'bad_request_quarantined', permanent: true })),
+              },
+              errNow
+            )
+            rejectedCount += claimed.events.length
+          } else {
+            await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, errNow)
+          }
           await this.store.updateSyncState({
             activeBatchId: undefined,
             consecutiveFailures: syncState.consecutiveFailures + 1,
@@ -378,6 +463,7 @@ export class TelemetrySyncScheduler {
       await this.store.updateSyncState({
         activeBatchId: undefined,
         consecutiveFailures: 0,
+        nextRetryAtMs: undefined,
         lastSuccessfulSyncAtMs: uploadedBatches > 0 ? endMs : syncState.lastSuccessfulSyncAtMs,
         lastSyncError: undefined,
         lastSyncedWindowKey: win.dateKey,

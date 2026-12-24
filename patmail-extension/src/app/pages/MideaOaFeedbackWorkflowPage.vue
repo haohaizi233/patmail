@@ -855,7 +855,26 @@ async function fileToBase64(file: File): Promise<string> {
   return btoa(binary)
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const mideaOaTelemetry = createWorkflowTelemetrySession('mideaOaFeedback')
+
 async function runBatchSubmit(): Promise<void> {
+  mideaOaTelemetry.start()
+  try {
+    await runBatchSubmitInner()
+    if (errorMessage.value) {
+      mideaOaTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
+    } else {
+      mideaOaTelemetry.complete({ status: 'success' })
+    }
+  } catch (error) {
+    mideaOaTelemetry.complete({ status: 'failed', error })
+    throw error
+  }
+}
+
+async function runBatchSubmitInner(): Promise<void> {
   if (busyAction.value) return
   errorMessage.value = ''
   statusMessage.value = ''

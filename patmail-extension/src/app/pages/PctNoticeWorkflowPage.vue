@@ -871,11 +871,20 @@ async function runStep1Only(): Promise<void> {
   }
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const pctNoticeTelemetry = createWorkflowTelemetrySession('pctNotice')
+
 async function executeFullWorkflow(restart = false): Promise<void> {
   if (running.value || starting.value || checkingSystems.value || disposed) return
   starting.value = true
+  pctNoticeTelemetry.start()
   try {
     await runFullWorkflow(restart)
+    pctNoticeTelemetry.complete({ status: 'success' })
+  } catch (error) {
+    pctNoticeTelemetry.complete({ status: 'failed', error })
+    throw error
   } finally {
     starting.value = false
   }

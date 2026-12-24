@@ -546,6 +546,10 @@ async function runSingleRow(row: FeeReduceRowState, payload: FeeReduceSubmitRequ
   return 'failed'
 }
 
+import { createWorkflowTelemetrySession } from '../../telemetry'
+
+const feeReduceTelemetry = createWorkflowTelemetrySession('feeReduce')
+
 async function executeSelected(): Promise<void> {
   if (disposed || selectionLocked.value) return
   if (!writeOpen.value) {
@@ -583,6 +587,8 @@ async function executeSelected(): Promise<void> {
     errorNotice.value = '案件列表或 EASY 账号已变化，请重新确认。'
     return
   }
+  feeReduceTelemetry.start()
+  feeReduceTelemetry.recordItems('detected', targets.length)
 
   const account = targets[0].row.account
   executing.value = true
@@ -654,11 +660,19 @@ async function executeSelected(): Promise<void> {
       if (unfinished.size) pausedBatch.value = { account, rows: [...unfinished], journalId: journal.id }
       statusNotice.value = `批次已暂停。已提交 ${okCount} 件，跳过 ${skippedCount} 件，失败 ${failCount} 件，待核对 ${verifyCount} 件，未派发 ${targets.length - completed - verifyCount} 件。${pauseReason}`
       updateProgress(completed, 'hold', statusNotice.value)
+      if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
+      if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
+      if (verifyCount > 0) feeReduceTelemetry.recordItems('unknown', verifyCount)
+      feeReduceTelemetry.complete({ status: okCount > 0 ? 'partial_success' : 'blocked' })
       return
     }
     statusNotice.value = `执行结束：成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}${failCount ? `，失败 ${failCount} 件，请查看各行结果` : ''}。`
     updateProgress(okCount + skippedCount + failCount, failCount ? 'fail' : 'done', statusNotice.value)
+    if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
+    if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
+    feeReduceTelemetry.complete({ status: failCount > 0 && okCount > 0 ? 'partial_success' : failCount > 0 ? 'failed' : 'success' })
   } catch (error) {
+    feeReduceTelemetry.complete({ status: 'failed', error })
     errorNotice.value = error instanceof Error ? error.message : '批次收尾记录未能保存。'
     updateProgress(okCount + skippedCount + failCount, 'hold', errorNotice.value)
   } finally {
