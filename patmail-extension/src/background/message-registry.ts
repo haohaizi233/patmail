@@ -22,6 +22,7 @@ import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
 import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
 import { PUBLICATION_INTAKE_CHANNEL } from '../shared/publication-intake-channel'
+import { TELEMETRY_CHANNEL } from '../telemetry'
 
 export const CALL_CHANNEL = 'patmail-call'
 export const RESULT_CHANNEL = 'patmail-result'
@@ -128,6 +129,7 @@ export interface BackgroundRegistryDeps {
   handleQihu360ProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleYunnanGridProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handlePublicationIntakeAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleTelemetry?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
@@ -520,6 +522,19 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
               error: error instanceof Error ? error.message.slice(0, 500) : '收文公布没有完成操作。',
             })
           })
+        return true
+      },
+    },
+    {
+      channel: TELEMETRY_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleTelemetry) {
+          sendResponse({ ok: false, error: 'telemetry_unavailable' })
+          return false
+        }
+        void deps.handleTelemetry(message, sender).then(sendResponse, () => {
+          sendResponse({ ok: false, error: 'telemetry_error' })
+        })
         return true
       },
     },

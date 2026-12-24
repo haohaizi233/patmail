@@ -4,6 +4,7 @@ import { fileSearchTimeoutMs } from '../../api/file-search-params'
 import { sendToBackground } from '../../utils/runtime'
 import { waitForDownloadJob } from '../../utils/download-job'
 import { PCT_NOTICE_WRITE_TIMEOUT_MS } from '../../shared/pct-notice-run'
+import { emitTelemetryEvent } from '../../telemetry'
 
 function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number {
   if (workflowId === 'pct-notice' && message.type === MessageType.NoticeAction && message.pctRun &&
@@ -79,6 +80,20 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
           ...message, payload: { ...message.payload, detached: true }
         }), signal)
       }
+      const reqStartMs = Date.now()
+      const requestId = `req_${reqStartMs}_${Math.random().toString(36).slice(2, 8)}`
+      if (workflowId) {
+        emitTelemetryEvent({
+          eventType: 'api.request.started',
+          eventClass: 'performance',
+          severity: 'debug',
+          source: 'extension',
+          workflow: { workflowId, runId: `bridge_${workflowId}` },
+          trace: { traceId: requestId, requestId },
+          attributes: { module: 'full-page-bridge', messageType: message.type, ...(targetMode ? { platform: targetMode } : {}) },
+          outcome: { status: 'started' },
+        })
+      }
       const raced = await raceWithSignal(
         sendToBackground(
           {
@@ -90,18 +105,81 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
         signal
       )
       if (raced === ABORTED_SENTINEL) {
+        if (workflowId) {
+          emitTelemetryEvent({
+            eventType: 'api.request.failed',
+            eventClass: 'performance',
+            severity: 'info',
+            source: 'extension',
+            workflow: { workflowId, runId: `bridge_${workflowId}` },
+            trace: { traceId: requestId, requestId },
+            attributes: { module: 'full-page-bridge', messageType: message.type },
+            outcome: { status: 'cancelled', durationMs: Math.max(0, Date.now() - reqStartMs), errorCategory: 'USER_CANCELLED', errorCode: 'ABORTED' },
+          })
+        }
         return { type: MessageType.Error, payload: { message: '请求已取消。' } }
       }
       const response = raced
       const feeSubmit = message.type === MessageType.SubmitFeeReduceFiling
-      if (response?.type === MessageType.Error) return feeSubmit
-        ? { ...response, payload: { ...response.payload, feeBatchPause: 'verify' } } : response
+      if (response?.type === MessageType.Error) {
+        if (workflowId) {
+          const isTimeout = /超时|timeout/i.test(response.payload.message || '')
+          emitTelemetryEvent({
+            eventType: isTimeout ? 'api.request.timeout' : 'api.request.failed',
+            eventClass: 'performance',
+            severity: 'error',
+            source: 'extension',
+            workflow: { workflowId, runId: `bridge_${workflowId}` },
+            trace: { traceId: requestId, requestId },
+            attributes: { module: 'full-page-bridge', messageType: message.type },
+            outcome: {
+              status: 'failed',
+              durationMs: Math.max(0, Date.now() - reqStartMs),
+              errorCategory: isTimeout ? 'TIMEOUT' : 'UPSTREAM_PLATFORM',
+              errorCode: isTimeout ? 'BRIDGE_TIMEOUT' : 'BRIDGE_ERROR',
+            },
+          })
+        }
+        return feeSubmit
+          ? { ...response, payload: { ...response.payload, feeBatchPause: 'verify' } } : response
+      }
       const forwarded = response?.type === MessageType.WorkspaceResult ? response.payload.forwarded : null
-      if (forwarded && forwarded.type === MessageType.Error) return forwarded
+      if (forwarded && forwarded.type === MessageType.Error) {
+        if (workflowId) {
+          emitTelemetryEvent({
+            eventType: 'api.request.failed',
+            eventClass: 'performance',
+            severity: 'warning',
+            source: 'extension',
+            workflow: { workflowId, runId: `bridge_${workflowId}` },
+            trace: { traceId: requestId, requestId },
+            attributes: { module: 'full-page-bridge', messageType: message.type },
+            outcome: {
+              status: 'failed',
+              durationMs: Math.max(0, Date.now() - reqStartMs),
+              errorCategory: 'UPSTREAM_PLATFORM',
+              errorCode: 'FORWARDED_ERROR',
+            },
+          })
+        }
+        return forwarded
+      }
       if (!response || response.type !== MessageType.WorkspaceResult || !forwarded || forwarded.type === MessageType.WorkspaceResult) {
         const text = response?.type === MessageType.WorkspaceResult ? response.payload.message : ''
         const feeBatchPause = feeSubmit ? response?.type === MessageType.WorkspaceResult ? response.payload.feeBatchPause : 'verify' : undefined
         return { type: MessageType.Error, payload: { message: text || 'EASY 通道没有返回结果。', ...(feeBatchPause ? { feeBatchPause } : {}) } }
+      }
+      if (workflowId) {
+        emitTelemetryEvent({
+          eventType: 'api.request.completed',
+          eventClass: 'performance',
+          severity: 'info',
+          source: 'extension',
+          workflow: { workflowId, runId: `bridge_${workflowId}` },
+          trace: { traceId: requestId, requestId },
+          attributes: { module: 'full-page-bridge', messageType: message.type },
+          outcome: { status: 'success', durationMs: Math.max(0, Date.now() - reqStartMs) },
+        })
       }
       return forwarded as ContentResponse
     }

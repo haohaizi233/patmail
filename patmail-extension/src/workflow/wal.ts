@@ -1,5 +1,6 @@
 import type { RecoveryTransport } from '../recovery/client'
 import { isRecord } from '../shared/guards'
+import { emitTelemetryEvent } from '../telemetry'
 
 type WorkflowRecovery<Progress> = {
   initial: Progress
@@ -70,15 +71,58 @@ export abstract class WorkflowWal<Result, Progress = never> {
       progress = next
     }
     await save('pending')
+    emitTelemetryEvent({
+      eventType: 'wal.intent.persisted',
+      eventClass: 'audit',
+      severity: 'info',
+      source: 'background',
+      attributes: { walSlot: 'workflow-write', walState: 'pending', walStep: step, walOnce: once },
+      outcome: { status: 'waiting_for_confirmation', certainty: 'unconfirmed', sideEffectState: 'not_sent' },
+    })
     if (!(await canDispatch())) {
-      if (!isRecord(previous) || previous.state !== 'pending') await save('not-sent')
+      if (!isRecord(previous) || previous.state !== 'pending') {
+        await save('not-sent')
+        emitTelemetryEvent({
+          eventType: 'wal.not_sent',
+          eventClass: 'audit',
+          severity: 'warning',
+          source: 'background',
+          attributes: { walSlot: 'workflow-write', walState: 'not-sent', walStep: step, walOnce: once },
+          outcome: { status: 'blocked', certainty: 'confirmed', sideEffectState: 'not_sent', errorCategory: 'SAFETY_GATE' },
+        })
+      }
       throw new Error('发送前会话或写开关已变化，工作流没有发送。')
     }
     const result = await dispatch(next => save('pending', next), progress)
     if (this.completed(result)) {
       await save('completed')
+      emitTelemetryEvent({
+        eventType: 'wal.receipt.verified',
+        eventClass: 'audit',
+        severity: 'info',
+        source: 'background',
+        attributes: { walSlot: 'workflow-write', walState: 'completed', walStep: step, walOnce: once },
+        outcome: { status: 'success', certainty: 'confirmed', sideEffectState: 'verified' },
+      })
     } else if (this.notSent(result)) {
       await save('not-sent', recovery?.initial)
+      emitTelemetryEvent({
+        eventType: 'wal.not_sent',
+        eventClass: 'audit',
+        severity: 'info',
+        source: 'background',
+        attributes: { walSlot: 'workflow-write', walState: 'not-sent', walStep: step, walOnce: once },
+        outcome: { status: 'skipped', certainty: 'confirmed', sideEffectState: 'not_sent' },
+      })
+    } else {
+      emitTelemetryEvent({
+        eventType: 'wal.pending_verification',
+        eventClass: 'audit',
+        severity: 'warning',
+        source: 'background',
+        attributes: { walSlot: 'workflow-write', walState: 'pending', walStep: step, walOnce: once },
+        outcome: { status: 'waiting_for_confirmation', certainty: 'unconfirmed', sideEffectState: 'unknown', errorCategory: 'RECEIPT_UNKNOWN' },
+      })
     }
     return result
   }

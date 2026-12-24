@@ -4,6 +4,7 @@ import { isRecord } from '../../shared/guards'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
+import { emitTelemetryEvent } from '../../telemetry'
 import type {
   ArtifactRecord,
   CompiledWorkflowPlan,
@@ -314,13 +315,23 @@ export async function runCompiledWorkflowPlan(
     if (lastError !== null) {
       const msg = lastError instanceof Error ? lastError.message : asText(lastError, '执行失败')
       const cancelled = Boolean(options.signal?.aborted)
+      const durationMs = Math.round(performance.now() - started)
+      emitTelemetryEvent({
+        eventType: cancelled ? 'workflow.cancelled' : 'step.failed',
+        eventClass: 'audit',
+        severity: cancelled ? 'info' : 'error',
+        source: 'extension',
+        workflow: { workflowId: plan.workflowId, runId },
+        trace: { traceId: runId, stepId: step.stepId, capabilityId: step.capability.id },
+        outcome: { status: cancelled ? 'cancelled' : 'failed', durationMs, errorCategory: cancelled ? 'USER_CANCELLED' : 'INTERNAL_ERROR' },
+      })
       snapshots.push({
         stepId: step.stepId,
         capabilityId: step.capability.id,
         status: cancelled ? 'cancelled' : 'failed',
         resolvedParams: params,
         output: null,
-        durationMs: Math.round(performance.now() - started),
+        durationMs,
         error: msg,
       })
       options.onProgress?.({
@@ -361,6 +372,16 @@ export async function runCompiledWorkflowPlan(
     })
   }
 
+  emitTelemetryEvent({
+    eventType: 'workflow.completed',
+    eventClass: 'audit',
+    severity: 'info',
+    source: 'extension',
+    workflow: { workflowId: plan.workflowId, runId },
+    trace: { traceId: runId },
+    outcome: { status: 'success', certainty: 'confirmed' },
+    metrics: { itemCount: snapshots.length },
+  })
   return {
     runId,
     workflowId: plan.workflowId,

@@ -24,6 +24,7 @@ import {
 import { confirmDialog } from '../dialog'
 import { useMailConcurrency } from '../../settings/use-mail-concurrency'
 import { useWriteSwitch } from '../../settings/use-write-switch'
+import TelemetrySettingsSection from '../components/TelemetrySettingsSection.vue'
 import { sendToBackground } from '../../utils/runtime'
 import { MessageType } from '../../shared/message'
 
@@ -641,4 +642,6 @@ async function run(action: () => Promise<void>): Promise<void> {
     <p v-else-if="!agentReady" class="hint">正在读取 AI 助手配置。</p>
     <p v-else class="hint">AI 助手配置没有读到。重新打开这一页再试。</p>
   </section>
+
+  <TelemetrySettingsSection />
 </template>

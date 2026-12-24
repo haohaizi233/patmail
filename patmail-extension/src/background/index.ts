@@ -40,6 +40,13 @@ import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposa
 import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
+import {
+  TELEMETRY_SYNC_ALARM,
+  ensureTelemetrySyncAlarm,
+  getTelemetryClient,
+  getTelemetryScheduler,
+  type TelemetryEventInput,
+} from '../telemetry'
 
 const streamDownloads = new LocalStreamDownloads(chrome.downloads)
 let legacyStreamsUsed = false
@@ -474,6 +481,24 @@ const messageRegistry = createBackgroundMessageRegistry({
     getTab: tabId => chrome.tabs.get(tabId),
     executeScript: injection => chrome.scripting.executeScript(injection),
   }),
+  handleTelemetry: async (message, sender) => {
+    if (sender.id !== chrome.runtime.id) return { ok: false, error: 'forbidden' }
+    const action = typeof message.action === 'string' ? message.action : ''
+    const client = getTelemetryClient('background')
+    const scheduler = getTelemetryScheduler()
+    if (action === 'health') {
+      return { ok: true, health: await client.getHealth() }
+    }
+    if (action === 'sync') {
+      const result = await scheduler.runSync('manual')
+      return { ok: true, ...result }
+    }
+    if (action === 'emit' && isRecord(message.event)) {
+      client.emit(message.event as unknown as TelemetryEventInput)
+      return { ok: true }
+    }
+    return { ok: false, error: 'unknown_telemetry_action' }
+  },
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
@@ -509,6 +534,10 @@ void keepHagueSessionAlive()
 setInterval(beat, HEARTBEAT_MS)
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === TELEMETRY_SYNC_ALARM) {
+      void getTelemetryScheduler().runSync('scheduled')
+      return
+    }
     if (alarm.name !== 'patmail-keepalive') return
     beat()
     void keepHagueSessionAlive()
@@ -522,6 +551,7 @@ if (chrome.alarms) {
   void Promise.resolve(created).catch(() => {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
+  ensureTelemetrySyncAlarm(chrome.alarms)
 }
 
 /** 工作台停靠栏连着这条端口时，服务工作线程不会在等模型的空档里被回收。 */
