@@ -18,8 +18,14 @@
 | Real HTTP API (`benchmark_telemetry_http.py`) | FastAPI HTTP + Auth + Pydantic + Dedup + PG 18.6 | 10,000 sent (9,010 unique, 990 dup) / 10 insts | 322.7 events/s (3.23 req/s) | 304.07 / 461.54 / 497.23 ms | overview 385.76 ms |
 
 ## 3. Verification Matrix & Residual Items
-- **Passed locally**: Vitest telemetry/architecture/integration suites, `patmail-telemetry-server` `ruff`/`mypy`/`pytest` (23 passed), `patmail-observability-web` `pnpm build`, live Windows Named Pipe + Native Host E2E (`test_native_host_live_windows.py`), strengthened real Chromium E2E (`observability-fullstack.e2e.mjs`), `preflight-observability.py` read-only check.
+- **Passed locally**: Vitest telemetry/architecture/integration suites, `patmail-telemetry-server` `ruff`/`mypy`/`pytest` (23 passed), `patmail-observability-web` `pnpm build`, live Windows Named Pipe + Native Host E2E (`test_native_host_live_windows.py`), strengthened real Chromium E2E (`observability-fullstack.e2e.mjs`), real `BillingWorkflowPage.vue` UI click-through E2E (`observability-ui-clickthrough.e2e.mjs`, `pageVisitCount=1`), `preflight-observability.py` read-only check.
+- **Additional fix uncovered by UI click-through E2E**:
+  - `patmail-extension/src/telemetry/redaction/sanitizer.ts`: changed `if (workflowId && runId)` to `if (workflowId)` (attaching `runId` only when present) so `workflow.opened` events no longer lose their `workflow` object during sanitization. Rebuilt both `dist/` (`build:ci`) and `dist-chrome108/` (`build:chrome108`).
+- **Remote Deployment & Caddy HTTPS (`mac@192.168.7.197`)**:
+  - Deployed Phase 10.2-R2 backend files and `patmail-observability-web/dist/` (previous backend backed up to `/Users/mac/patmail-observability/server.bak-phase10-2r2`); `uvicorn` running on `127.0.0.1:8795` (PID `98863`).
+  - Installed macOS Caddy `v2.11.9` and configured `https://43.138.138.200:8796, https://127.0.0.1:8796, https://localhost:8796` (`tls internal`) proxying to `127.0.0.1:8795`; exposed via `frpc` TCP proxy `8796 -> 43.138.138.200:8443` while keeping HTTP `8795 -> 43.138.138.200:8099`.
+  - Verified HTTP `200` on `http://43.138.138.200:8099/healthz` and `https://43.138.138.200:8443/healthz` (`curl.exe -sk`).
 - **Residual / Not Claimed Complete**:
-  - Real user click-through of Hague/Billing UI against mocked external patent systems in Chromium E2E (current E2E drives the real extension background/SDK/IndexedDB/HTTP/FastAPI pipeline).
-  - Non-loopback HTTPS reverse proxy configuration for public extension endpoint (`http://43.138.138.200:8099` is HTTP).
+  - Caddy currently uses `tls internal` (self-signed CA) because no domain points to `43.138.138.200` yet; internal pilot machines either need Caddy's `root.crt` trusted or a domain bound for automatic Let's Encrypt HTTPS before switching Chrome extensions to HTTPS by default.
+  - Real user click-through of Hague UI against mocked external patent systems (Billing UI click-through is now passing).
   - Enterprise-wide `INTERNAL_PILOT` rollout has NOT been performed.

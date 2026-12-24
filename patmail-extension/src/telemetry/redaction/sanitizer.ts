@@ -188,10 +188,10 @@ export function sanitizeTelemetryEvent(event: TelemetryEventV1): TelemetryEventV
   if (event.workflow) {
     const workflowId = sanitizeId(event.workflow.workflowId, 80)
     const runId = sanitizeId(event.workflow.runId, 96)
-    if (workflowId && runId) {
+    if (workflowId) {
       sanitized.workflow = {
         workflowId,
-        runId,
+        ...(runId ? { runId } : {}),
         ...(event.workflow.workflowVersion ? { workflowVersion: sanitizeTelemetryString(event.workflow.workflowVersion, 32) } : {}),
         ...(event.workflow.categoryId ? { categoryId: sanitizeId(event.workflow.categoryId, 64) } : {}),
         ...(event.workflow.parentRunId ? { parentRunId: sanitizeId(event.workflow.parentRunId, 96) } : {}),
