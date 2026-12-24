@@ -56,6 +56,8 @@ const server = http.createServer(async (req, res) => {
       UserModel: { user_id: '11111111-1111-1111-1111-111111111111', user_name: 'fixture', Name: 'Fixture' },
     })
   if (call === 'GetApplyTags') return json({ ApplyTags: null })
+  // 历史查询模板列表：原站无模板时返回 Options: null（新水合链路会主动拉取）。
+  if (call === 'SearchQueryHisList') return json({ Options: null })
   if (call === 'GetFileTempNameList')
     return json({
       TempNameList: [{ id: templateId, temp_name: '纯TS验收', new_filename: 'file_name', file_name_type: 'colname' }],
