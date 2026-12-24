@@ -16,7 +16,11 @@ import type { YunnanGridParsedFileMeta } from '../../src/shared/yunnan-grid-prop
 import {
   buildSearchReportDocxBytes,
   buildSearchReportFileName,
+  computeUploadFingerprint,
+  expandUploadedFiles,
   extractDisclosureDocxMeta,
+  inferCandidateTitleFromFileName,
+  inferPatentTypeFromFileName,
   isLikelyWindowsFilePathText,
 } from '../../src/workflow/yunnan-grid-docx'
 import {
@@ -990,5 +994,127 @@ describe('yunnan-grid page-world resilience', () => {
     expect(receipt.status).toBe('created')
     expect(addContactIds).toEqual(['c-inv-1', 'c-tech-2'])
     expect(savedSubcaseXml).toContain('&lt;is_feemonitor&gt;1&lt;/is_feemonitor&gt;')
+  })
+})
+
+async function makeMockZipFile(name: string, entries: Array<{ path: string; bytes: Uint8Array }>): Promise<File> {
+  const writer = new ZipWriter(new Uint8ArrayWriter())
+  for (const entry of entries) {
+    await writer.add(entry.path, new Uint8ArrayReader(entry.bytes))
+  }
+  const zipBytes = await writer.close()
+  const copy = new Uint8Array(zipBytes.byteLength)
+  copy.set(zipBytes)
+  return new File([copy], name, { type: 'application/zip' })
+}
+
+describe('yunnan-grid ZIP bundle handling', () => {
+  it('infers patent type and clean title from ZIP filenames with type prefixes', () => {
+    expect(inferPatentTypeFromFileName('（发明）一种多源异构数据融合处理方法及系统.zip')).toBe('发明')
+    expect(inferCandidateTitleFromFileName('（发明）一种多源异构数据融合处理方法及系统.zip')).toBe(
+      '一种多源异构数据融合处理方法及系统'
+    )
+    expect(inferPatentTypeFromFileName('发明-一种电力市场多维边界预测方法及系统.zip')).toBe('发明')
+    expect(inferCandidateTitleFromFileName('发明-一种电力市场多维边界预测方法及系统.zip')).toBe(
+      '一种电力市场多维边界预测方法及系统'
+    )
+    expect(inferPatentTypeFromFileName('【实用新型】一种电缆接头保护装置.zip')).toBe('实用新型')
+    expect(inferCandidateTitleFromFileName('【实用新型】一种电缆接头保护装置.zip')).toBe('一种电缆接头保护装置')
+  })
+
+  it('keeps single-case ZIP bundles intact (root or single-subfolder) and matches both WeChat items', async () => {
+    const docxA = await makeMockDisclosureDocx(
+      '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>专利名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>一种多源异构数据融合处理方法及系统</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+    )
+    const docxB = await makeMockDisclosureDocx(
+      '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>专利名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>一种电力市场多维边界预测方法及系统</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+    )
+    const zip1 = await makeMockZipFile('（发明）一种多源异构数据融合处理方法及系统.zip', [
+      { path: '一种多源异构数据融合处理方法及系统.docx', bytes: docxA },
+      { path: '交底资料.doc', bytes: new TextEncoder().encode('资料A') },
+      { path: '技术交底书.doc', bytes: new TextEncoder().encode('交底A') },
+    ])
+    const zip2 = await makeMockZipFile('发明-一种电力市场多维边界预测方法及系统.zip', [
+      { path: '一种电力市场多维边界预测方法及系统/一种电力市场多维边界预测方法及系统.docx', bytes: docxB },
+      { path: '一种电力市场多维边界预测方法及系统/交底.doc', bytes: new TextEncoder().encode('资料B') },
+      { path: '一种电力市场多维边界预测方法及系统/技术交底书.doc', bytes: new TextEncoder().encode('交底B-不同长度') },
+    ])
+
+    const items = parseYunnanGridWechatBatch(
+      [
+        '您好，请查收发明专利新申请2件，申请人：云南电网能源投资有限责任公司，发明人及技术联系人：钱凯13988269694，邮箱：280333205@qq.com，案件名称：',
+        '一种多源异构数据融合处理方法及系统',
+        '一种电力市场多维边界预测方法及系统',
+      ].join('\n')
+    )
+    expect(items).toHaveLength(2)
+
+    const expanded = await expandUploadedFiles([zip1, zip2], {
+      knownTitles: items.map(i => i.patentTitle),
+    })
+    expect(expanded).toHaveLength(2)
+    expect(expanded[0]?.isArchiveBundle).toBe(true)
+    expect(expanded[0]?.mimeType).toBe('application/zip')
+    expect(expanded[0]?.archiveEntries).toHaveLength(3)
+    expect(expanded[1]?.isArchiveBundle).toBe(true)
+    expect(expanded[1]?.mimeType).toBe('application/zip')
+    expect(expanded[1]?.archiveEntries).toHaveLength(3)
+
+    const metas: YunnanGridParsedFileMeta[] = await Promise.all(
+      expanded.map(async (f, idx) => ({
+        id: `zip-${idx + 1}`,
+        name: f.name,
+        size: f.size,
+        mimeType: f.mimeType,
+        ...(await extractDisclosureDocxMeta(f.bytes, f.name)),
+        fingerprint: computeUploadFingerprint(f.name, f.bytes, f.sourceArchive),
+        isArchiveBundle: f.isArchiveBundle,
+        archiveEntries: f.archiveEntries,
+      }))
+    )
+
+    expect(metas[0]?.extractedTitle).toBe('一种多源异构数据融合处理方法及系统')
+    expect(metas[1]?.extractedTitle).toBe('一种电力市场多维边界预测方法及系统')
+    expect(metas[0]?.parseWarning).toBeUndefined()
+    expect(metas[1]?.parseWarning).toBeUndefined()
+
+    const matched = matchYunnanGridFilesToItems(items, metas)
+    expect(matched[0]?.matchedFileName).toBe('（发明）一种多源异构数据融合处理方法及系统.zip')
+    expect(matched[0]?.matchConfidence).toBe('exact_docx')
+    expect(matched[1]?.matchedFileName).toBe('发明-一种电力市场多维边界预测方法及系统.zip')
+    expect(matched[1]?.matchConfidence).toBe('exact_docx')
+  })
+
+  it('splits multi-case batch ZIPs by subfolder into separate case bundles without dropping same-named files', async () => {
+    const batch = await makeMockZipFile('批量委案.zip', [
+      { path: '案件甲/方案甲.docx', bytes: new TextEncoder().encode('docA') },
+      { path: '案件甲/技术交底书.doc', bytes: new TextEncoder().encode('baseA') },
+      { path: '案件乙/方案乙.docx', bytes: new TextEncoder().encode('docB') },
+      { path: '案件乙/技术交底书.doc', bytes: new TextEncoder().encode('baseB-longer') },
+    ])
+
+    const expanded = await expandUploadedFiles([batch])
+    expect(expanded).toHaveLength(2)
+    expect(expanded.map(f => f.name).sort()).toEqual(['案件乙.zip', '案件甲.zip'])
+    expect(expanded.every(f => f.isArchiveBundle && f.sourceArchive === '批量委案.zip')).toBe(true)
+    expect(expanded[0]?.archiveEntries).toHaveLength(2)
+    expect(expanded[1]?.archiveEntries).toHaveLength(2)
+  })
+
+  it('unpacks flat multi-case batch ZIPs and distinguishes same-named files by fingerprint', async () => {
+    const flatBatch = await makeMockZipFile('本周交底合集.zip', [
+      { path: '一种配电网故障定位方法.docx', bytes: new TextEncoder().encode('a') },
+      { path: '一种储能调度优化系统.docx', bytes: new TextEncoder().encode('b') },
+    ])
+    const expanded = await expandUploadedFiles([flatBatch])
+    expect(expanded).toHaveLength(2)
+    expect(expanded.map(f => f.name).sort()).toEqual(['一种储能调度优化系统.docx', '一种配电网故障定位方法.docx'])
+    expect(expanded.every(f => f.sourceArchive === '本周交底合集.zip')).toBe(true)
+
+    const fp1 = computeUploadFingerprint('技术交底书.doc', new TextEncoder().encode('content-1'))
+    const fp2 = computeUploadFingerprint('技术交底书.doc', new TextEncoder().encode('content-2'))
+    const fp1Again = computeUploadFingerprint('技术交底书.doc', new TextEncoder().encode('content-1'))
+    expect(fp1).not.toBe(fp2)
+    expect(fp1).toBe(fp1Again)
   })
 })

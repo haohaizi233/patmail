@@ -44,6 +44,14 @@ export interface YunnanGridParsedFileMeta {
   extractedContact: YunnanGridParsedContact | null
   candidateTitleFromName: string
   parseWarning?: string
+  /** 基于内容字节与来源的去重指纹，避免不同案件里的同名文件（如 技术交底书.doc）被误丢。 */
+  fingerprint?: string
+  /** 单案 ZIP 整包保留标记。 */
+  isArchiveBundle?: boolean
+  /** ZIP 整包内含的文件清单，用于前端展示与悬停提示。 */
+  archiveEntries?: string[]
+  /** 从多案批量压缩包中拆分出来的来源包名。 */
+  sourceArchive?: string
 }
 
 export interface YunnanGridProposalItem {

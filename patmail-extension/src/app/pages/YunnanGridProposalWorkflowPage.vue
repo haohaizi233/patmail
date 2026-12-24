@@ -24,6 +24,7 @@ import {
   buildSearchReportFileName,
   buildSearchReportUploadPayload,
   bytesToBase64,
+  computeUploadFingerprint,
   expandUploadedFiles,
   extractDisclosureDocxMeta,
   extractFilesFromDataTransfer,
@@ -447,7 +448,7 @@ const counts = computed(() => {
     const r = receipts.value[item.businessKey]
     if (r?.status === 'created' && !r.flowSubmitted) pendingSubmit += 1
     if (item.checkStatus === 'exists' || r?.status === 'already_submitted') exists += 1
-    else if (item.checkStatus === 'available' || (!r && item.checkStatus === 'pending' && item.patentTitle)) available += 1
+    else if (item.checkStatus === 'available' && r?.status !== 'created') available += 1
     if (item.warnings.length > 0 || item.checkStatus === 'error' || r?.status === 'failed' || r?.status === 'pending_verification') {
       issues += 1
     }
@@ -459,7 +460,7 @@ const filteredItems = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase()
   return items.value.filter(item => {
     const r = receipts.value[item.businessKey]
-    if (activeTab.value === 'available' && (item.checkStatus === 'exists' || r?.status === 'created' || r?.status === 'already_submitted')) {
+    if (activeTab.value === 'available' && (item.checkStatus !== 'available' || r?.status === 'created' || r?.status === 'already_submitted')) {
       return false
     }
     if (activeTab.value === 'pending_submit' && !(r?.status === 'created' && !r.flowSubmitted)) {
@@ -492,7 +493,14 @@ const pendingSubmitCount = computed(() =>
 
 const fileSelectOptions = computed(() => [
   { value: '', label: '未匹配文件' },
-  ...uploadedFiles.value.map(f => ({ value: f.id, label: f.name })),
+  ...uploadedFiles.value.map(f => ({
+    value: f.id,
+    label: f.isArchiveBundle && f.archiveEntries?.length
+      ? `${f.name}（ZIP整包 · ${f.archiveEntries.length} 文件）`
+      : f.sourceArchive
+        ? `${f.name}（来自 ${f.sourceArchive}）`
+        : f.name,
+  })),
 ])
 
 const isAllFilteredSelected = computed(() => {
@@ -516,7 +524,7 @@ function toggleSelectAllFiltered(): void {
 function canSelectForCreate(item: YunnanGridProposalItem): boolean {
   const r = receipts.value[item.businessKey]
   if (r?.status === 'created' || r?.status === 'already_submitted') return false
-  if (item.checkStatus === 'exists') return false
+  if (item.checkStatus !== 'available') return false
   return Boolean(safeTrim(item.patentTitle))
 }
 
@@ -563,9 +571,10 @@ function parseWechatText(): void {
   items.value = matched
   selectedIds.value = new Set(matched.filter(canSelectForCreate).map(i => i.id))
   const matchedCount = matched.filter(i => i.matchedFileId).length
-  statusMessage.value = `已解析 ${matched.length} 件案件${uploadedFiles.value.length ? `，智能匹配交底书 ${matchedCount}/${matched.length} 件` : ''}。`
+  statusMessage.value = `已解析 ${matched.length} 件案件${uploadedFiles.value.length ? `，智能匹配交底书 ${matchedCount}/${matched.length} 件` : ''}${isEasyConnected.value ? '，正在前置查重…' : '（连接 EASY 后自动查重）'}。`
   scheduleDeskPersist()
   void syncWalStatesForItems()
+  if (isEasyConnected.value) void runDuplicateCheck({ onlyPending: true, auto: true })
 }
 
 function rerunSmartMatch(): void {
@@ -602,8 +611,9 @@ function createItemsFromUnmatchedFiles(): void {
     if (canSelectForCreate(a)) nextSel.add(a.id)
   }
   selectedIds.value = nextSel
-  statusMessage.value = `已从 ${added.length} 份未匹配交底书自动建立案件行。`
+  statusMessage.value = `已从 ${added.length} 份未匹配交底书自动建立案件行${isEasyConnected.value ? '，正在前置查重…' : '（连接 EASY 后自动查重）'}。`
   scheduleDeskPersist()
+  if (isEasyConnected.value) void runDuplicateCheck({ onlyPending: true, auto: true })
 }
 
 async function handleFilesSelected(files: FileList | File[]): Promise<void> {
@@ -617,18 +627,21 @@ async function handleFilesSelected(files: FileList | File[]): Promise<void> {
   progressLabel.value = '解析技术交底书'
   progressDetail.value = `共 ${list.length} 个文件…`
   try {
-    const expanded = await expandUploadedFiles(list)
+    const expanded = await expandUploadedFiles(list, {
+      knownTitles: items.value.map(i => i.patentTitle).filter(Boolean),
+    })
     if (expanded.length === 0) {
       errorMessage.value = '未在所选文件/压缩包中找到可上传的 .docx / .doc / .pdf 文件。'
       return
     }
     progressTotal.value = expanded.length
     progressDone.value = 0
-    const existingNames = new Set(uploadedFiles.value.map(f => f.name))
+    const existingFingerprints = new Set(uploadedFiles.value.map(f => f.fingerprint || f.name))
     const newMetas: YunnanGridParsedFileMeta[] = []
     for (const file of expanded) {
       progressDetail.value = file.name
-      if (existingNames.has(file.name)) {
+      const fingerprint = computeUploadFingerprint(file.name, file.bytes, file.sourceArchive)
+      if (existingFingerprints.has(fingerprint)) {
         progressDone.value += 1
         continue
       }
@@ -641,8 +654,12 @@ async function handleFilesSelected(files: FileList | File[]): Promise<void> {
         size: file.size,
         mimeType: file.mimeType,
         ...meta,
+        fingerprint,
+        ...(file.isArchiveBundle ? { isArchiveBundle: true } : {}),
+        ...(file.archiveEntries?.length ? { archiveEntries: file.archiveEntries } : {}),
+        ...(file.sourceArchive ? { sourceArchive: file.sourceArchive } : {}),
       })
-      existingNames.add(file.name)
+      existingFingerprints.add(fingerprint)
       progressDone.value += 1
     }
     uploadedFiles.value = [...uploadedFiles.value, ...newMetas]
@@ -774,6 +791,8 @@ function onTitleOrCustomerChange(item: YunnanGridProposalItem): void {
   item.businessKey = buildYunnanGridBusinessKey(item.customerName, item.patentTitle) || item.id
   item.checkStatus = 'pending'
   item.checkMessage = ''
+  const nextSel = new Set(selectedIds.value)
+  if (nextSel.delete(item.id)) selectedIds.value = nextSel
   scheduleDeskPersist()
 }
 
@@ -842,15 +861,21 @@ async function downloadSearchReportTemplate(patentTitle = ''): Promise<void> {
   }
 }
 
-// 6-way concurrent EASY duplicate check
-async function runDuplicateCheck(): Promise<void> {
+// 6-way concurrent EASY duplicate check (upfront & fail-closed before create)
+async function runDuplicateCheck(options: { onlyPending?: boolean; auto?: boolean } = {}): Promise<void> {
   if (!isEasyConnected.value) {
-    errorMessage.value = '请先在浏览器中登录并连接 EASY 系统。'
+    if (!options.auto) errorMessage.value = '请先在浏览器中登录并连接 EASY 系统。'
     return
   }
-  const targets = items.value.filter(i => safeTrim(i.patentTitle))
+  if (runningPreflight.value) return
+  const targets = items.value.filter(i => {
+    if (!safeTrim(i.patentTitle)) return false
+    const r = receipts.value[i.businessKey]
+    if (options.onlyPending && (r?.status === 'created' || r?.status === 'already_submitted')) return false
+    return !options.onlyPending || i.checkStatus === 'pending' || i.checkStatus === 'error'
+  })
   if (targets.length === 0) {
-    errorMessage.value = '请先解析文案或导入交底书。'
+    if (!options.auto) errorMessage.value = '请先解析文案或导入交底书。'
     return
   }
   runningPreflight.value = true
@@ -868,6 +893,8 @@ async function runDuplicateCheck(): Promise<void> {
         pool.run(async () => {
           item.checkStatus = 'checking'
           item.checkMessage = '查重中…'
+          const pendingSel = new Set(selectedIds.value)
+          if (pendingSel.delete(item.id)) selectedIds.value = pendingSel
           progressDetail.value = safeTrim(item.patentTitle)
           const custName = safeTrim(item.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
           const custKey = custName.includes('云南电网') ? '云南电网' : custName
@@ -905,6 +932,11 @@ async function runDuplicateCheck(): Promise<void> {
               } else {
                 item.checkStatus = 'available'
                 item.checkMessage = '未建案，可新建'
+                if (canSelectForCreate(item)) {
+                  const nextSel = new Set(selectedIds.value)
+                  nextSel.add(item.id)
+                  selectedIds.value = nextSel
+                }
               }
             } else {
               item.checkStatus = 'error'
@@ -912,17 +944,23 @@ async function runDuplicateCheck(): Promise<void> {
                 res.type === MessageType.SearchFilesResult && !res.payload.ok
                   ? res.payload.error.message
                   : '查重返回异常'
+              const nextSel = new Set(selectedIds.value)
+              nextSel.delete(item.id)
+              selectedIds.value = nextSel
             }
           } catch (err) {
             item.checkStatus = 'error'
             item.checkMessage = err instanceof Error ? err.message : '查重异常'
+            const nextSel = new Set(selectedIds.value)
+            nextSel.delete(item.id)
+            selectedIds.value = nextSel
           } finally {
             progressDone.value += 1
           }
         })
       )
     )
-    statusMessage.value = `查重完成：可新建 ${counts.value.available} 件，已存在 ${counts.value.exists} 件。`
+    statusMessage.value = `查重完成：可新建 ${counts.value.available} 件，已存在 ${counts.value.exists} 件${counts.value.issues > 0 ? `，提醒/异常 ${counts.value.issues} 件` : ''}。`
     scheduleDeskPersist()
   } finally {
     runningPreflight.value = false
@@ -930,6 +968,13 @@ async function runDuplicateCheck(): Promise<void> {
     progressDetail.value = ''
   }
 }
+
+watch(isEasyConnected, connected => {
+  if (!connected || items.value.length === 0) return
+  if (items.value.some(i => i.checkStatus === 'pending' && safeTrim(i.patentTitle))) {
+    void runDuplicateCheck({ onlyPending: true, auto: true })
+  }
+})
 
 function buildSubmitPayload(item: YunnanGridProposalItem): YunnanGridProposalSubmitPayload {
   const safeCustomer = safeTrim(item.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
@@ -1451,6 +1496,12 @@ onBeforeUnmount(() => {
         <div v-if="uploadedFiles.length > 0" class="yg-file-list">
           <div v-for="file in uploadedFiles" :key="file.id" class="yg-file-chip">
             <span class="yg-file-name" :title="file.name">{{ file.name }}</span>
+            <span
+              v-if="file.isArchiveBundle && file.archiveEntries?.length"
+              class="yg-file-bundle"
+              :title="file.archiveEntries.join('\n')"
+            >ZIP整包 · {{ file.archiveEntries.length }} 文件</span>
+            <span v-else-if="file.sourceArchive" class="yg-file-meta">来自：{{ file.sourceArchive }}</span>
             <span v-if="file.extractedTitle" class="yg-file-meta">识别名称：{{ file.extractedTitle }}</span>
             <span v-if="file.parseWarning" class="yg-file-warn">{{ file.parseWarning }}</span>
             <button type="button" class="yg-file-del" title="移除" @click.stop="removeUploadedFile(file.id)">×</button>
@@ -1484,7 +1535,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="yg-toolbar-actions">
         <input v-model="filterKeyword" type="search" class="yg-input yg-search" placeholder="筛选名称/申请人/联系人/文号" />
-        <button type="button" class="yg-btn" :disabled="isBusy || items.length === 0" @click="runDuplicateCheck">
+        <button type="button" class="yg-btn" :disabled="isBusy || items.length === 0" @click="runDuplicateCheck()">
           6 路查重
         </button>
         <button type="button" class="yg-btn" :disabled="items.length === 0" @click="exportChecklistExcel">
@@ -2147,6 +2198,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 .yg-file-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; color: var(--ink, #4a3140); }
+.yg-file-bundle { padding: 1px 6px; border-radius: 999px; background: #f3efff; border: 1px solid #d9d0f6; color: #5f54c4; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .yg-file-meta { color: #1f7a44; font-size: 11px; }
 .yg-file-warn { color: #9a6700; font-size: 11px; }
 .yg-file-del {

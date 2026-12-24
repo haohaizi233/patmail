@@ -21,6 +21,14 @@ export interface ExpandedUploadFile {
   size: number
   mimeType: string
   bytes: Uint8Array
+  isArchiveBundle?: boolean
+  archiveEntries?: string[]
+  sourceArchive?: string
+  relativePath?: string
+}
+
+export interface ExpandUploadOptions {
+  knownTitles?: readonly string[]
 }
 
 interface MinimalFileSystemEntry {
@@ -139,10 +147,57 @@ export function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|\r\n]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80)
 }
 
+const PATENT_TYPE_PREFIX_RE = /^(?:[（(【[]\s*(发明专利|实用新型专利|外观设计专利|发明|实用新型|外观设计|外观)\s*[）)】\]]\s*|(发明专利|实用新型专利|外观设计专利|发明|实用新型|外观设计|外观)\s*[-_—·:：]\s*)/
+
+const GENERIC_DISCLOSURE_NAME_RE =
+  /^(?:(?:技术)?交底(?:书|资料)?|专利(?:技术)?交底(?:书|资料)?|附图|说明书(?:附图)?|权利要求书?|查新?检索报告|检索报告|附件\s*\d*|新建\s*.*文档|doc\d*|文档\d*)(?:[（(][^）)]*[）)])?(?:v\d+(?:\.\d+)?)?$/i
+
+export function inferPatentTypeFromFileName(fileName: string): string {
+  const base = fileName.replace(/^.*[\\/]/, '').replace(/\.(docx?|pdf|zip)$/i, '').trim()
+  const match = PATENT_TYPE_PREFIX_RE.exec(base)
+  const raw = match?.[1] || match?.[2] || ''
+  if (!raw) return ''
+  if (raw.includes('实用')) return '实用新型'
+  if (raw.includes('外观')) return '外观设计'
+  if (raw.includes('发明')) return '发明'
+  return ''
+}
+
+export function isGenericDisclosureFileName(fileName: string): boolean {
+  const base = cleanSpace(fileName.replace(/^.*[\\/]/, '').replace(/\.(docx?|pdf|zip)$/i, ''))
+  if (!base) return true
+  return GENERIC_DISCLOSURE_NAME_RE.test(base)
+}
+
+function normalizeForTitleMatch(value: string): string {
+  return value
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\-_—·.,，。；;、：:()（）【】[\]「」『』《》"'“”‘’!?！？/\\]+/g, '')
+    .trim()
+}
+
+export function computeUploadFingerprint(name: string, bytes: Uint8Array, sourceArchive = ''): string {
+  // Fast 32-bit FNV-1a over file bytes + length + archive context so same-named files with different content never collide.
+  let hash = 0x811c9dc5
+  const meta = `${sourceArchive}\0${name}\0${bytes.byteLength}\0`
+  for (let i = 0; i < meta.length; i += 1) {
+    hash ^= meta.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  const stride = bytes.byteLength > 262_144 ? Math.floor(bytes.byteLength / 65_536) : 1
+  for (let i = 0; i < bytes.byteLength; i += stride) {
+    hash ^= bytes[i]
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `${name.toLowerCase()}#${bytes.byteLength}#${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
 export function inferCandidateTitleFromFileName(fileName: string): string {
-  let base = fileName.replace(/^.*[\\/]/, '').replace(/\.(docx?|pdf)$/i, '')
+  let base = fileName.replace(/^.*[\\/]/, '').replace(/\.(docx?|pdf|zip)$/i, '')
   base = base.replace(/^\s*(?:\d+[\s._-、）)]+)+/, '')
   base = base.replace(/^(?:附件\s*\d+[\s._-]*)+/i, '')
+  base = base.replace(PATENT_TYPE_PREFIX_RE, '')
   base = base.replace(/(?:[-_—·\s]*(?:技术)?交底书(?:模板|定稿|终稿|初稿)?(?:v\d+(?:\.\d+)?)?)$/i, '')
   base = base.replace(/^(?:技术)?交底书[-_—·\s]*/i, '')
   base = base.replace(/[（(]\s*(?:终稿|定稿|初稿|修改版|反馈版|v\d+(?:\.\d+)?)\s*[)）]\s*$/i, '')
@@ -267,11 +322,60 @@ export async function extractDisclosureDocxMeta(
   fileName: string
 ): Promise<ExtractedDisclosureMeta> {
   const candidateTitleFromName = inferCandidateTitleFromFileName(fileName)
+  const inferredType = inferPatentTypeFromFileName(fileName)
+  const isZip = /\.zip$/i.test(fileName)
+  if (isZip) {
+    try {
+      const reader = new ZipReader(new Uint8ArrayReader(bytes))
+      try {
+        const entries = await reader.getEntries()
+        let extractedTitle = ''
+        let extractedPatentType = inferredType
+        const extractedApplicants: string[] = []
+        let extractedContact: YunnanGridParsedContact | null = null
+        for (const entry of entries) {
+          if (entry.directory || !('getData' in entry) || typeof entry.getData !== 'function') continue
+          const normPath = entry.filename.replace(/\\/g, '/')
+          if (normPath.startsWith('__MACOSX/') || normPath.includes('/__MACOSX/')) continue
+          const baseName = normPath.replace(/^.*\//, '')
+          if (!baseName || baseName.startsWith('~$') || baseName.startsWith('._')) continue
+          if (!/\.docx$/i.test(baseName)) continue
+          const writer = new Uint8ArrayWriter()
+          const innerBytes = await entry.getData(writer)
+          const innerMeta = await extractDisclosureDocxMeta(innerBytes, baseName)
+          if (!extractedTitle && innerMeta.extractedTitle) extractedTitle = innerMeta.extractedTitle
+          if (!extractedPatentType && innerMeta.extractedPatentType) extractedPatentType = innerMeta.extractedPatentType
+          for (const app of innerMeta.extractedApplicants) {
+            if (!extractedApplicants.includes(app)) extractedApplicants.push(app)
+          }
+          if (!extractedContact && innerMeta.extractedContact) extractedContact = innerMeta.extractedContact
+        }
+        return {
+          extractedTitle,
+          extractedPatentType,
+          extractedApplicants,
+          extractedContact,
+          candidateTitleFromName,
+        }
+      } finally {
+        await reader.close()
+      }
+    } catch {
+      return {
+        extractedTitle: '',
+        extractedPatentType: inferredType,
+        extractedApplicants: [],
+        extractedContact: null,
+        candidateTitleFromName,
+        parseWarning: 'ZIP 内部元数据读取失败，已按文件名识别',
+      }
+    }
+  }
   const isDocx = /\.docx$/i.test(fileName)
   if (!isDocx) {
     return {
       extractedTitle: '',
-      extractedPatentType: '',
+      extractedPatentType: inferredType,
       extractedApplicants: [],
       extractedContact: null,
       candidateTitleFromName,
@@ -286,7 +390,7 @@ export async function extractDisclosureDocxMeta(
       if (!docEntry || docEntry.directory || !('getData' in docEntry) || typeof docEntry.getData !== 'function') {
         return {
           extractedTitle: '',
-          extractedPatentType: '',
+          extractedPatentType: inferredType,
           extractedApplicants: [],
           extractedContact: null,
           candidateTitleFromName,
@@ -299,6 +403,7 @@ export async function extractDisclosureDocxMeta(
       const parsed = parseDisclosureMetadataFromXml(xmlText)
       return {
         ...parsed,
+        extractedPatentType: parsed.extractedPatentType || inferredType,
         candidateTitleFromName,
       }
     } finally {
@@ -307,7 +412,7 @@ export async function extractDisclosureDocxMeta(
   } catch {
     return {
       extractedTitle: '',
-      extractedPatentType: '',
+      extractedPatentType: inferredType,
       extractedApplicants: [],
       extractedContact: null,
       candidateTitleFromName,
@@ -318,6 +423,7 @@ export async function extractDisclosureDocxMeta(
 
 export function guessMimeType(fileName: string): string {
   const lower = fileName.toLowerCase()
+  if (lower.endsWith('.zip')) return 'application/zip'
   if (lower.endsWith('.docx')) return DOCX_MIME
   if (lower.endsWith('.doc')) return 'application/msword'
   if (lower.endsWith('.pdf')) return 'application/pdf'
@@ -336,33 +442,209 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(chunks.join(''))
 }
 
-export async function expandUploadedFiles(files: readonly File[]): Promise<ExpandedUploadFile[]> {
+interface ZipDocEntry {
+  path: string
+  baseName: string
+  topFolder: string
+  bytes: Uint8Array
+}
+
+function archiveNameMatchesKnownTitles(archiveName: string, knownTitles: readonly string[]): boolean {
+  const normArchive = normalizeForTitleMatch(inferCandidateTitleFromFileName(archiveName))
+  if (!normArchive || normArchive.length < 4) return false
+  for (const title of knownTitles) {
+    const normTitle = normalizeForTitleMatch(title)
+    if (!normTitle || normTitle.length < 4) continue
+    if (normArchive === normTitle || normArchive.includes(normTitle) || normTitle.includes(normArchive)) {
+      return true
+    }
+  }
+  return false
+}
+
+function looksLikeSingleCaseArchiveName(archiveName: string): boolean {
+  if (inferPatentTypeFromFileName(archiveName)) return true
+  const candidate = inferCandidateTitleFromFileName(archiveName)
+  return /^(?:一种|基于)/.test(candidate) && candidate.length >= 6
+}
+
+async function packSubfolderZip(entries: readonly ZipDocEntry[]): Promise<Uint8Array> {
+  const writer = new ZipWriter(new Uint8ArrayWriter())
+  const usedPaths = new Set<string>()
+  for (const item of entries) {
+    let entryPath = item.baseName
+    let suffix = 2
+    while (usedPaths.has(entryPath)) {
+      const dot = item.baseName.lastIndexOf('.')
+      entryPath = dot > 0
+        ? `${item.baseName.slice(0, dot)}_${suffix}${item.baseName.slice(dot)}`
+        : `${item.baseName}_${suffix}`
+      suffix += 1
+    }
+    usedPaths.add(entryPath)
+    await writer.add(entryPath, new Uint8ArrayReader(item.bytes))
+  }
+  return writer.close()
+}
+
+async function expandZipBytes(
+  rawBytes: Uint8Array,
+  archiveName: string,
+  options: ExpandUploadOptions,
+  depth: number,
+  parentArchive = ''
+): Promise<ExpandedUploadFile[]> {
+  const reader = new ZipReader(new Uint8ArrayReader(rawBytes))
+  const nestedZips: ZipDocEntry[] = []
+  const docs: ZipDocEntry[] = []
+  try {
+    const entries = await reader.getEntries()
+    for (const entry of entries) {
+      if (entry.directory || !('getData' in entry) || typeof entry.getData !== 'function') continue
+      const normPath = entry.filename.replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!normPath || normPath.startsWith('__MACOSX/') || normPath.includes('/__MACOSX/')) continue
+      const segments = normPath.split('/').filter(Boolean)
+      const baseName = segments[segments.length - 1] ?? ''
+      if (!baseName || baseName.startsWith('~$') || baseName.startsWith('._')) continue
+      const topFolder = segments.length > 1 ? segments[0] : ''
+      if (/\.zip$/i.test(baseName)) {
+        const innerBytes = await entry.getData(new Uint8ArrayWriter())
+        nestedZips.push({ path: normPath, baseName, topFolder, bytes: innerBytes })
+      } else if (/\.(docx?|pdf)$/i.test(baseName)) {
+        const innerBytes = await entry.getData(new Uint8ArrayWriter())
+        docs.push({ path: normPath, baseName, topFolder, bytes: innerBytes })
+      }
+    }
+  } finally {
+    await reader.close()
+  }
+
+  // Batch ZIP wrapping per-case ZIP archives
+  if (nestedZips.length > 0 && depth < 2) {
+    const out: ExpandedUploadFile[] = []
+    for (const nz of nestedZips) {
+      const inner = await expandZipBytes(nz.bytes, nz.baseName, options, depth + 1, archiveName)
+      out.push(...inner)
+    }
+    for (const doc of docs) {
+      out.push({
+        name: doc.baseName,
+        size: doc.bytes.byteLength,
+        mimeType: guessMimeType(doc.baseName),
+        bytes: doc.bytes,
+        sourceArchive: archiveName,
+        relativePath: doc.path,
+      })
+    }
+    return out
+  }
+
+  if (docs.length === 0) return []
+
+  const knownTitles = options.knownTitles ?? []
+  const distinctNonGenericTitles = new Set<string>()
+  for (const doc of docs) {
+    if (!isGenericDisclosureFileName(doc.baseName)) {
+      const norm = normalizeForTitleMatch(inferCandidateTitleFromFileName(doc.baseName))
+      if (norm) distinctNonGenericTitles.add(norm)
+    }
+  }
+
+  const keepAsBundle =
+    docs.length === 1 ||
+    archiveNameMatchesKnownTitles(archiveName, knownTitles) ||
+    looksLikeSingleCaseArchiveName(archiveName) ||
+    distinctNonGenericTitles.size <= 1
+
+  if (keepAsBundle) {
+    return [
+      {
+        name: archiveName,
+        size: rawBytes.byteLength,
+        mimeType: 'application/zip',
+        bytes: rawBytes,
+        isArchiveBundle: true,
+        archiveEntries: docs.map(d => d.path),
+        ...(parentArchive ? { sourceArchive: parentArchive } : {}),
+      },
+    ]
+  }
+
+  // Multi-case batch ZIP: group by top-level subfolder when multiple subfolders exist
+  const folderGroups = new Map<string, ZipDocEntry[]>()
+  for (const doc of docs) {
+    if (!doc.topFolder) continue
+    const list = folderGroups.get(doc.topFolder) ?? []
+    list.push(doc)
+    folderGroups.set(doc.topFolder, list)
+  }
+
+  if (folderGroups.size >= 2) {
+    const out: ExpandedUploadFile[] = []
+    for (const [folderName, groupDocs] of folderGroups) {
+      if (groupDocs.length > 1) {
+        const bundleBytes = await packSubfolderZip(groupDocs)
+        const bundleName = `${folderName}.zip`
+        out.push({
+          name: bundleName,
+          size: bundleBytes.byteLength,
+          mimeType: 'application/zip',
+          bytes: bundleBytes,
+          isArchiveBundle: true,
+          archiveEntries: groupDocs.map(d => d.baseName),
+          sourceArchive: archiveName,
+        })
+      } else {
+        const doc = groupDocs[0]
+        out.push({
+          name: doc.baseName,
+          size: doc.bytes.byteLength,
+          mimeType: guessMimeType(doc.baseName),
+          bytes: doc.bytes,
+          sourceArchive: archiveName,
+          relativePath: doc.path,
+        })
+      }
+    }
+    for (const doc of docs) {
+      if (doc.topFolder) continue
+      out.push({
+        name: doc.baseName,
+        size: doc.bytes.byteLength,
+        mimeType: guessMimeType(doc.baseName),
+        bytes: doc.bytes,
+        sourceArchive: archiveName,
+        relativePath: doc.path,
+      })
+    }
+    return out
+  }
+
+  // Flat multi-case ZIP: unpack each document with sourceArchive context
+  return docs.map(doc => ({
+    name: doc.baseName,
+    size: doc.bytes.byteLength,
+    mimeType: guessMimeType(doc.baseName),
+    bytes: doc.bytes,
+    sourceArchive: archiveName,
+    relativePath: doc.path,
+  }))
+}
+
+export async function expandUploadedFiles(
+  files: readonly File[],
+  options: ExpandUploadOptions = {}
+): Promise<ExpandedUploadFile[]> {
   const out: ExpandedUploadFile[] = []
   for (const file of files) {
     const rawBytes = new Uint8Array(await file.arrayBuffer())
     if (/\.zip$/i.test(file.name)) {
       try {
-        const reader = new ZipReader(new Uint8ArrayReader(rawBytes))
-        try {
-          const entries = await reader.getEntries()
-          for (const entry of entries) {
-            if (entry.directory || !('getData' in entry) || typeof entry.getData !== 'function') continue
-            const baseName = entry.filename.replace(/^.*[\\/]/, '')
-            if (!baseName || baseName.startsWith('~$') || baseName.startsWith('._')) continue
-            if (!/\.(docx?|pdf)$/i.test(baseName)) continue
-            const writer = new Uint8ArrayWriter()
-            const innerBytes = await entry.getData(writer)
-            out.push({
-              name: baseName,
-              size: innerBytes.byteLength,
-              mimeType: guessMimeType(baseName),
-              bytes: innerBytes,
-            })
-          }
-        } finally {
-          await reader.close()
+        const expanded = await expandZipBytes(rawBytes, file.name, options, 0)
+        if (expanded.length > 0) {
+          out.push(...expanded)
+          continue
         }
-        continue
       } catch {
         // If zip unpacking fails, fall through and ignore invalid archive or keep as-is
       }
