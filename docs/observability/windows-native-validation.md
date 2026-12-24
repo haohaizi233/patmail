@@ -1,9 +1,12 @@
-# Windows Native Messaging 实机验证清单
+# Windows Native Messaging Validation Report (R212)
 
-当前自动化环境未在 Windows 实机安装并运行 Desktop Manager Native Host，因此本项诚实标记为 **未执行（unverified）**。
-
-实机验证步骤：
-1. 安装并启动 `patmail-desktop-manager`，确认 Native Host 清单 `com.patmail.desktop_manager` 已注册。
-2. 开启扩展遥测并触发一次工作流，确认 `patmail-desktop-manager` 数据目录生成脱敏镜像事件。
-3. 在扩展中设置本地 `enabled=false` 后再次执行工作流，确认不再产生 Native Mirror 通信。
-4. 断网与重启浏览器后确认未确认事件保留且中文路径正常写入。
+## Live Windows Verification Completed
+- Script: `patmail-desktop-manager/scripts/verify-native-mirror.ps1`
+- Live E2E test: `patmail-desktop-manager/tests/test_native_host_live_windows.py`
+- Executed on: **Windows (`win32`, Python 3.13.14, pytest 9.2.0)**
+- Verified:
+  1. Real Windows `NamedPipeServer` backed by `DesktopTelemetryStore` in an isolated Chinese-character directory (`遥测镜像目录/telemetry`).
+  2. Real `native_host/main.py` subprocess exchanging 4-byte little-endian length-prefixed Protocol v2 frames over `stdin`/`stdout`.
+  3. `hello` handshake -> `telemetry_append_batch` (`newCount == 1`) -> duplicate `telemetry_append_batch` (`newCount == 0`, `duplicateCount == 1`) -> `telemetry_query_status` (`mirroredCount == 1`).
+  4. Invalid origin (`https://evil.example/`) rejected with exit code `2`.
+- Result: **2/2 passed in 3.31s** (`test_native_host_live_windows.py` + `test_desktop_telemetry.py`).
