@@ -276,8 +276,11 @@ class PolicyRollbackRequest(BaseModel):
 
 class PolicyAckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    attemptedRevision: int | None = Field(default=None, ge=0)
     appliedRevision: int = Field(ge=0)
     state: Literal["applied", "rejected"]
+    effectivePolicyFingerprint: str | None = Field(default=None, max_length=128)
+    diagnosticRevision: str | None = Field(default=None, max_length=96)
     error: str | None = Field(default=None, max_length=160)
 
 

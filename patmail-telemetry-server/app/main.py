@@ -608,6 +608,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 payload.appliedRevision,
                 payload.state,
                 payload.error,
+                attempted_revision=payload.attemptedRevision,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

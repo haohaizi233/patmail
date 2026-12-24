@@ -400,13 +400,16 @@ class Phase10Repository:
         applied_revision: int,
         state: str,
         error: str | None = None,
+        attempted_revision: int | None = None,
     ) -> None:
         now = utc_now_iso()
+        attempted_rev = attempted_revision if attempted_revision is not None else applied_revision
+        for_update = " FOR UPDATE" if self.db.is_postgres else ""
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT credential_revoked FROM installations WHERE organization_id = ? AND installation_id = ?"
+                    "SELECT credential_revoked FROM installations WHERE organization_id = ? AND installation_id = ?" + for_update
                 ),
                 (organization_id, installation_id),
             )
@@ -419,30 +422,73 @@ class Phase10Repository:
             published_rev = self._current_published_revision(cur, organization_id)
             if applied_revision > published_rev:
                 raise ValueError(f"unpublished_policy_revision:{applied_revision}>{published_rev}")
+            if attempted_rev > published_rev:
+                raise ValueError(f"unpublished_policy_revision:{attempted_rev}>{published_rev}")
+            if attempted_rev > 0:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT 1 FROM telemetry_policy_versions "
+                        "WHERE organization_id = ? AND policy_id = 'enterprise-default' AND revision = ?"
+                    ),
+                    (organization_id, attempted_rev),
+                )
+                if not cur.fetchone():
+                    raise ValueError(f"unknown_policy_revision:{attempted_rev}")
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT applied_revision, last_applied_at FROM installation_policy_states "
-                    "WHERE organization_id = ? AND installation_id = ?"
+                    "SELECT applied_revision, target_revision, state, last_applied_at, last_error "
+                    "FROM installation_policy_states "
+                    "WHERE organization_id = ? AND installation_id = ?" + for_update
                 ),
                 (organization_id, installation_id),
             )
             existing = cur.fetchone()
-            existing_applied = int(_row_to_dict(existing).get("applied_revision", 0)) if existing else 0
-            existing_last_applied = _row_to_dict(existing).get("last_applied_at") if existing else None
+            ex = _row_to_dict(existing)
+            existing_applied = int(ex.get("applied_revision", 0) or 0)
+            existing_target = int(ex.get("target_revision", 0) or 0)
+            existing_state = str(ex.get("state", "pending") or "pending")
+            existing_last_applied = ex.get("last_applied_at")
+            existing_error = ex.get("last_error")
 
             if state == "applied":
-                # Stale ACK must never regress applied_revision (T102-E009).
+                # Stale ACK must never regress applied_revision (T205-10/T205-18).
                 new_applied = max(existing_applied, applied_revision)
-                effective_state = "applied" if new_applied >= published_rev else "pending"
-                last_applied_at = now if applied_revision >= existing_applied else existing_last_applied
-                effective_error = None
+                last_applied_at = (
+                    now if (applied_revision >= existing_applied or existing_last_applied is None) else existing_last_applied
+                )
+                if attempted_rev < published_rev:
+                    # R205: Stale applied ACK must NOT clear a rejection or alter current target state.
+                    if existing_target == published_rev and existing_state == "rejected":
+                        effective_state = "rejected"
+                        effective_error = existing_error
+                    elif new_applied >= published_rev and last_applied_at is not None:
+                        effective_state = "applied"
+                        effective_error = None
+                    else:
+                        effective_state = "pending"
+                        effective_error = existing_error if existing_target == published_rev else None
+                else:
+                    effective_state = "applied" if new_applied >= published_rev else "pending"
+                    effective_error = None
             else:
-                # Rejected ACK preserves the last known good applied_revision (T102-E008).
+                # Rejected ACK preserves the last known good applied_revision (T205-08/T205-09).
                 new_applied = existing_applied
-                effective_state = "rejected"
                 last_applied_at = existing_last_applied
-                effective_error = error
+                if attempted_rev < published_rev:
+                    # R205: Stale rejected ACK must NOT overwrite current target revision state or error.
+                    if existing_target == published_rev and existing_state in ("applied", "rejected"):
+                        effective_state = existing_state
+                        effective_error = existing_error
+                    elif existing_applied >= published_rev and existing_last_applied is not None:
+                        effective_state = "applied"
+                        effective_error = None
+                    else:
+                        effective_state = "pending"
+                        effective_error = existing_error if existing_target == published_rev else None
+                else:
+                    effective_state = "rejected"
+                    effective_error = error
 
             cur.execute(
                 self.db.adapt_sql(
@@ -450,7 +496,10 @@ class Phase10Repository:
                     "(organization_id, installation_id, applied_revision, target_revision, state, last_checked_at, last_applied_at, last_error) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (organization_id, installation_id) DO UPDATE SET "
-                    "applied_revision = excluded.applied_revision, "
+                    "applied_revision = CASE "
+                    "  WHEN excluded.applied_revision > installation_policy_states.applied_revision THEN excluded.applied_revision "
+                    "  ELSE installation_policy_states.applied_revision "
+                    "END, "
                     "target_revision = excluded.target_revision, "
                     "state = excluded.state, "
                     "last_applied_at = excluded.last_applied_at, "
@@ -500,7 +549,9 @@ class Phase10Repository:
                     policy_state = "revoked"
                     conn_state = "revoked"
                 else:
-                    if applied_rev >= published_rev:
+                    last_applied = d.get("last_applied_at")
+                    # R205: Never claim Revision 0 is "applied" without an actual ACK timestamp.
+                    if applied_rev >= published_rev and (published_rev > 0 or last_applied is not None):
                         policy_state = "applied"
                     elif stored_state == "rejected" and stored_target == published_rev:
                         policy_state = "rejected"

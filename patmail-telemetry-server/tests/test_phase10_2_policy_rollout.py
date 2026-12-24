@@ -159,3 +159,112 @@ def test_r106_rollout_reconciles_published_targeted_applied_rejected_and_stale_a
         assert r["applied_revision"] == v2
         assert r["state"] == "rejected"
         assert r["last_error"] == "schema_mismatch"
+
+
+def test_r205_stale_ack_isolation_and_unacked_rev0(tmp_path: Path) -> None:
+    with managed_database_url(tmp_path, prefix="p102r_ack") as db_url:
+        app = create_app(make_test_settings(db_url, "org-r205"))
+        client = TestClient(app)
+        app.state.repo.create_admin_user("admin", "StrongPass123!", "org-r205", [], ["system_admin"])
+        admin_tok = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "StrongPass123!"},
+        ).json()["token"]
+        auth_admin = {"Authorization": f"Bearer {admin_tok}"}
+
+        enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=auth_admin).json()
+        inst = client.post(
+            "/api/v1/installations/enroll",
+            json={"installationId": "inst-r205-1", "enrollmentToken": enr["enrollmentToken"], "extensionVersion": "2.0.0"},
+        ).json()
+        auth_inst = {"Authorization": f"Bearer {inst['token']}"}
+
+        # T205-01: un-ACKed default revision 0 MUST show pending, NOT applied.
+        r0 = client.get("/api/v1/policies/rollout", headers=auth_admin).json()["items"][0]
+        assert r0["target_revision"] == 0
+        assert r0["applied_revision"] == 0
+        assert r0["state"] == "pending"
+
+        # T205-02: explicit ACK of revision 0 transitions to applied.
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": 0, "appliedRevision": 0, "state": "applied"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        r0_acked = client.get("/api/v1/policies/rollout", headers=auth_admin).json()["items"][0]
+        assert r0_acked["state"] == "applied"
+
+        v1 = _publish(client, auth_admin, 300)
+        v2 = _publish(client, auth_admin, 400)
+
+        # T205-08: stale v1 rejected MUST NOT mark v2 as rejected.
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": v1, "appliedRevision": 0, "state": "rejected", "error": "old_v1_err"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        r_after_stale_rej = client.get("/api/v1/policies/rollout", headers=auth_admin).json()["items"][0]
+        assert r_after_stale_rej["target_revision"] == v2
+        assert r_after_stale_rej["state"] == "pending"
+        assert r_after_stale_rej["last_error"] is None
+
+        # T205-09: reject v2, then stale v1 applied MUST keep v2 rejected and preserve its error.
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": v2, "appliedRevision": 0, "state": "rejected", "error": "v2_bad"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": v1, "appliedRevision": v1, "state": "applied"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        r_keep_rej = client.get("/api/v1/policies/rollout", headers=auth_admin).json()["items"][0]
+        assert r_keep_rej["target_revision"] == v2
+        assert r_keep_rej["applied_revision"] == v1
+        assert r_keep_rej["state"] == "rejected"
+        assert r_keep_rej["last_error"] == "v2_bad"
+
+        # T205-10: apply v2, then stale v1 rejected MUST keep v2 applied.
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": v2, "appliedRevision": v2, "state": "applied"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": v1, "appliedRevision": v1, "state": "rejected", "error": "late_v1"},
+                headers=auth_inst,
+            ).status_code
+            == 200
+        )
+        r_keep_app = client.get("/api/v1/policies/rollout", headers=auth_admin).json()["items"][0]
+        assert r_keep_app["applied_revision"] == v2
+        assert r_keep_app["state"] == "applied"
+        assert r_keep_app["last_error"] is None
+
+        # T205-12: unpublished v99 ACK rejected
+        assert (
+            client.post(
+                "/api/v1/telemetry/policies/ack",
+                json={"attemptedRevision": 99, "appliedRevision": 0, "state": "rejected"},
+                headers=auth_inst,
+            ).status_code
+            == 400
+        )
