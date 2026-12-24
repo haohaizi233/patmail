@@ -7,11 +7,17 @@ on:
       - "patmail-telemetry-server/**"
       - "patmail-observability-web/**"
       - "patmail-extension/src/telemetry/**"
-      - "patmail-extension/src/app/pages/**"
-      - "patmail-extension/src/app/services/**"
+      - "patmail-extension/src/app/**"
       - "patmail-extension/src/workflow/**"
       - "patmail-extension/src/background/**"
       - "patmail-extension/src/recovery/**"
+      - "patmail-extension/src/shared/**"
+      - "patmail-extension/tests/**"
+      - "patmail-extension/scripts/ci/**"
+      - "patmail-extension/ci/**"
+      - "patmail-extension/package.json"
+      - "patmail-extension/pnpm-lock.yaml"
+      - "patmail-desktop-manager/extension_bridge/**"
       - "deploy/observability/**"
       - ".github/workflows/observability-ci.yml"
   pull_request:
@@ -19,11 +25,17 @@ on:
       - "patmail-telemetry-server/**"
       - "patmail-observability-web/**"
       - "patmail-extension/src/telemetry/**"
-      - "patmail-extension/src/app/pages/**"
-      - "patmail-extension/src/app/services/**"
+      - "patmail-extension/src/app/**"
       - "patmail-extension/src/workflow/**"
       - "patmail-extension/src/background/**"
       - "patmail-extension/src/recovery/**"
+      - "patmail-extension/src/shared/**"
+      - "patmail-extension/tests/**"
+      - "patmail-extension/scripts/ci/**"
+      - "patmail-extension/ci/**"
+      - "patmail-extension/package.json"
+      - "patmail-extension/pnpm-lock.yaml"
+      - "patmail-desktop-manager/extension_bridge/**"
       - "deploy/observability/**"
       - ".github/workflows/observability-ci.yml"
   workflow_dispatch:
@@ -97,7 +109,7 @@ jobs:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
-          pytest -v tests/test_phase10_1r_dual_backend.py
+          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
