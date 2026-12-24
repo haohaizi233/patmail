@@ -1,6 +1,6 @@
 {
-  "gitSha": "21bc639f",
-  "generatedAt": "2026-12-24T20:40:43.560Z",
+  "gitSha": "8ae81313",
+  "generatedAt": "2026-12-24T21:23:49.080Z",
   "source": "dynamic:buildWorkflowRegistry()",
   "totalWorkflows": 21,
   "summary": {
@@ -10,7 +10,7 @@
     "staticRecordResultPresent": 21,
     "runtimeVerified": 0,
     "measurementVerified": 0,
-    "browserE2EVerified": 0
+    "browserE2EVerified": 1
   },
   "workflows": [
     {
@@ -110,8 +110,11 @@
       },
       "runtimeVerification": "unverified",
       "measurementVerification": "unverified",
-      "browserE2E": "unverified",
-      "evidence": []
+      "browserE2E": "verified",
+      "evidence": [
+        "E2E-R13:real-browser",
+        "E2E-R02:real-browser"
+      ]
     },
     {
       "workflowId": "jihua",

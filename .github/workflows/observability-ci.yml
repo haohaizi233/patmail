@@ -109,7 +109,7 @@ jobs:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
-          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py
+          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke

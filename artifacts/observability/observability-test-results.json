@@ -1,55 +1,55 @@
 {
-  "gitSha": "b67a1cbd",
+  "gitSha": "8ae81313",
   "backend": "sqlite",
-  "generatedAt": "2026-12-24T19:32:54.273Z",
+  "generatedAt": "2026-12-24T21:23:46.741Z",
   "results": [
     {
       "testId": "E2E-R13",
-      "workflowId": "*",
+      "workflowId": "hague",
       "layer": "browser-e2e",
-      "gitSha": "b67a1cbd",
+      "gitSha": "8ae81313",
       "testFile": "patmail-extension/tests/e2e/observability-fullstack.e2e.mjs",
       "result": "passed",
       "executionMode": "real-browser",
       "backend": "sqlite",
-      "timestamp": "2026-12-24T19:32:53.094Z",
-      "detail": "No sensitive fixture found in real IndexedDB"
+      "timestamp": "2026-12-24T21:23:44.873Z",
+      "detail": "5 real events persisted in IndexedDB and sensitive fixture redacted"
+    },
+    {
+      "testId": "E2E-R02",
+      "workflowId": "hague",
+      "layer": "browser-e2e",
+      "gitSha": "8ae81313",
+      "testFile": "patmail-extension/tests/e2e/observability-fullstack.e2e.mjs",
+      "result": "passed",
+      "executionMode": "real-browser",
+      "backend": "sqlite",
+      "timestamp": "2026-12-24T21:23:44.976Z",
+      "detail": "Real Chromium -> IndexedDB -> HTTP -> FastAPI analytics matched (5 verified, 2 failed, partial_success)"
     },
     {
       "testId": "E2E-R03",
       "workflowId": "*",
       "layer": "browser-e2e",
-      "gitSha": "b67a1cbd",
+      "gitSha": "8ae81313",
       "testFile": "patmail-extension/tests/e2e/observability-fullstack.e2e.mjs",
       "result": "passed",
       "executionMode": "real-browser",
       "backend": "sqlite",
-      "timestamp": "2026-12-24T19:32:54.228Z",
+      "timestamp": "2026-12-24T21:23:46.692Z",
       "detail": "Local disable persisted across real Chromium restart; manual sync skipped"
     },
     {
       "testId": "E2E-R04",
       "workflowId": "*",
       "layer": "browser-e2e",
-      "gitSha": "b67a1cbd",
+      "gitSha": "8ae81313",
       "testFile": "patmail-extension/tests/e2e/observability-fullstack.e2e.mjs",
       "result": "passed",
       "executionMode": "real-browser",
       "backend": "sqlite",
-      "timestamp": "2026-12-24T19:32:54.263Z",
+      "timestamp": "2026-12-24T21:23:46.740Z",
       "detail": "Published global disable v1 visible on rollout"
-    },
-    {
-      "testId": "E2E-R01",
-      "workflowId": "*",
-      "layer": "browser-e2e",
-      "gitSha": "b67a1cbd",
-      "testFile": "patmail-extension/tests/e2e/observability-fullstack.e2e.mjs",
-      "result": "passed",
-      "executionMode": "real-browser",
-      "backend": "sqlite",
-      "timestamp": "2026-12-24T19:32:54.273Z",
-      "detail": "Real Chromium -> IndexedDB -> HTTP -> FastAPI verified"
     }
   ]
 }

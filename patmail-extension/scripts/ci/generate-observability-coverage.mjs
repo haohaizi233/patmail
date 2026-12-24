@@ -65,9 +65,8 @@ if (existsSync(evidencePath)) {
 }
 
 function hasPassedEvidence(workflowId, layer) {
-  return dynamicEvidence.filter(
-    e => e && e.result === 'passed' && e.layer === layer && (e.workflowId === workflowId || e.workflowId === '*')
-  )
+  // R311: Never expand shared wildcard '*' evidence into per-workflow verified claims.
+  return dynamicEvidence.filter(e => e && e.result === 'passed' && e.layer === layer && e.workflowId === workflowId)
 }
 
 const rows = registryWorkflows.map(record => {

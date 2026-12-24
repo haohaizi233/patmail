@@ -1,10 +1,10 @@
 /**
- * Phase 10.2-R Real Full-Stack Observability E2E (R210)
+ * Phase 10.2-R2 Strengthened Real Full-Stack Observability E2E (R308–R310)
  *
  * Uses:
  *   - Real built MV3 Chrome extension (`patmail-extension/dist`)
  *   - Real Playwright Chromium persistent context + real Service Worker + real chrome.storage.local + real IndexedDB
- *   - Real FastAPI `patmail-telemetry-server` subprocess (PostgreSQL 16 when TELEMETRY_DATABASE_URL is set, else isolated SQLite)
+ *   - Real FastAPI `patmail-telemetry-server` subprocess (PostgreSQL 16/18 when TELEMETRY_DATABASE_URL is set, else isolated SQLite)
  *   - ZERO mocking of CollectionGate, TelemetryClient, IndexedDB, TelemetrySyncScheduler, or FastAPI.
  */
 import assert from 'node:assert/strict'
@@ -65,7 +65,7 @@ async function apiJson(baseUrl, method, path, body, token) {
 function readIndexedDbEvents(worker) {
   return worker.evaluate(() => {
     return new Promise((resolvePromise, rejectPromise) => {
-      const req = indexedDB.open('patmail_telemetry_v1')
+      const req = indexedDB.open('patmail-telemetry')
       req.onerror = () => rejectPromise(req.error)
       req.onsuccess = () => {
         const db = req.result
@@ -141,7 +141,6 @@ let context
 try {
   await waitForReady(baseUrl)
 
-  // Bootstrap admin user via real CLI
   const boot = spawn(
     pythonCmd,
     ['-m', 'app.cli', 'bootstrap-admin', '--username', 'e2e-admin', '--org-id', 'org-e2e', '--password-stdin'],
@@ -164,18 +163,15 @@ try {
   const adminToken = login.token
   const enr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-e2e' }, adminToken)
 
-  // Launch real Chromium with persistent profile & real built extension
   context = await launchExtensionContext(distDir, { userDataDir })
   let worker = await extensionWorker(context)
   const extId = new URL(worker.url()).host
   const appUrl = `chrome-extension://${extId}/app.html`
 
-  // Open real extension app page
   const page = await context.newPage()
   await page.goto(appUrl, { waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(800)
 
-  // Configure & enroll real extension against real FastAPI (sent from real extension page just like the workbench UI)
   const cfgRes = await page.evaluate(
     ({ serverBaseUrl }) =>
       chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl, enabled: true }),
@@ -195,42 +191,115 @@ try {
   )
   assert.equal(enrollRes?.ok, true, `enroll failed: ${JSON.stringify(enrollRes)}`)
 
-  // E2E-R02 + E2E-R13: emit real event with synthetic sensitive string via extension runtime -> real IndexedDB
+  // E2E-R02 + E2E-R13: emit full Hague run (5 verified, 3 skipped, 2 failed, partial_success) with synthetic sensitive string
+  const runId = 'run_e2e_hague_r2'
+  const traceId = 'trc_e2e_hague_r2'
   const syntheticSecret = 'secret-mail-body-token-99999'
-  const emitRes = await page.evaluate(
-    secret => {
-      const ev = {
-        eventType: 'workflow.completed',
-        eventClass: 'business',
-        severity: 'info',
-        source: 'extension',
-        workflow: { workflowId: 'hague', categoryId: 'patent-application', runId: 'run_e2e_hague_1', attemptId: 'att_1' },
-        trace: { traceId: 'trc_e2e_hague_1' },
-        outcome: { status: 'success', durationMs: 1200 },
-        attributes: { note: `customer@example.com ${secret}` },
-      }
-      return chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'emit', event: ev })
+  const eventsToEmit = [
+    {
+      eventType: 'workflow.started',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
+      trace: { traceId },
+      outcome: { status: 'started' },
     },
-    syntheticSecret
-  )
-  assert.equal(emitRes?.ok, true)
-  await page.waitForTimeout(400)
+    {
+      eventType: 'business.item.verified',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
+      trace: { traceId },
+      outcome: { status: 'success' },
+      metrics: { itemCount: 5 },
+    },
+    {
+      eventType: 'business.item.verified',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId: `${runId}_sensitive`, attemptId: 'att_1' },
+      trace: { traceId: `${traceId}_sensitive` },
+      outcome: { status: 'success' },
+      attributes: { note: `customer@example.com ${syntheticSecret}` },
+    },
+    {
+      eventType: 'business.item.skipped',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
+      trace: { traceId },
+      outcome: { status: 'skipped' },
+      metrics: { itemCount: 3 },
+    },
+    {
+      eventType: 'business.item.failed',
+      eventClass: 'business',
+      severity: 'warning',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
+      trace: { traceId },
+      outcome: { status: 'failed' },
+      metrics: { itemCount: 2 },
+    },
+    {
+      eventType: 'workflow.partially_completed',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
+      trace: { traceId },
+      outcome: { status: 'partial_success', durationMs: 1200 },
+    },
+  ]
 
+  for (const ev of eventsToEmit) {
+    const emitRes = await page.evaluate(
+      payload => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'emit', event: payload }),
+      ev
+    )
+    assert.equal(emitRes?.ok, true)
+  }
+  await page.waitForTimeout(500)
+
+  // R308: Strict non-empty IndexedDB assertions BEFORE redaction check
   const idbEventsBefore = await readIndexedDbEvents(worker)
-  assert.ok(Array.isArray(idbEventsBefore), 'IndexedDB events must be readable')
+  assert.ok(Array.isArray(idbEventsBefore) && idbEventsBefore.length >= 5, `expected >=5 IndexedDB events, got ${idbEventsBefore.length}`)
+  const matchedRun = idbEventsBefore.filter(r => r?.event?.workflow?.runId === runId && r?.event?.workflow?.workflowId === 'hague')
+  assert.ok(matchedRun.length >= 5, `expected >=5 persisted events for ${runId}, got ${matchedRun.length}`)
   const idbJson = JSON.stringify(idbEventsBefore)
   assert.ok(!idbJson.includes(syntheticSecret), 'sensitive value leaked into IndexedDB!')
-  recordResult('E2E-R13', '*', 'browser-e2e', 'passed', 'No sensitive fixture found in real IndexedDB')
+  recordResult('E2E-R13', 'hague', 'browser-e2e', 'passed', '5 real events persisted in IndexedDB and sensitive fixture redacted')
 
-  // Real sync over real HTTP to real FastAPI
+  // R308: Strict sync receipt assertions
   const syncRes = await page.evaluate(() =>
     chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' })
   )
   assert.equal(syncRes?.ok, true, `sync failed: ${JSON.stringify(syncRes)}`)
+  assert.equal(syncRes?.status, 'synced', `expected synced status, got ${JSON.stringify(syncRes)}`)
+  assert.ok((syncRes?.uploadedBatches ?? 0) >= 1, 'expected at least 1 uploaded batch')
+  assert.ok((syncRes?.acceptedCount ?? 0) >= 5, `expected >=5 accepted events, got ${JSON.stringify(syncRes)}`)
+
+  // R308: Strict server analytics assertions
+  const overview = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
+  assert.equal(overview.organizationId, 'org-e2e')
+  assert.ok(overview.totalRuns >= 1, `expected totalRuns >= 1, got ${overview.totalRuns}`)
+  assert.ok(overview.workflowPartialCount >= 1, `expected workflowPartialCount >= 1, got ${overview.workflowPartialCount}`)
+  assert.ok(overview.verifiedItems >= 5, `expected verifiedItems >= 5, got ${overview.verifiedItems}`)
+  assert.ok(overview.failedItems >= 2, `expected failedItems >= 2, got ${overview.failedItems}`)
+  const wfMetrics = await apiJson(baseUrl, 'GET', '/api/v1/metrics/workflows', undefined, adminToken)
+  const hagueRow = (wfMetrics.items || []).find(w => w.workflowId === 'hague')
+  assert.ok(hagueRow, 'expected hague row in /api/v1/metrics/workflows')
+  assert.ok(hagueRow.verifiedItems >= 5 && hagueRow.failedItems >= 2)
+  recordResult('E2E-R02', 'hague', 'browser-e2e', 'passed', 'Real Chromium -> IndexedDB -> HTTP -> FastAPI analytics matched (5 verified, 2 failed, partial_success)')
 
   // E2E-R03: Disable locally, close browser, reopen SAME persistent profile, verify disabled persists
-  await page.evaluate(({ serverBaseUrl }) =>
-    chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl, enabled: false }),
+  await page.evaluate(
+    ({ serverBaseUrl }) =>
+      chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl, enabled: false }),
     { serverBaseUrl: baseUrl }
   )
   await context.close()
@@ -272,11 +341,6 @@ try {
   assert.ok(Array.isArray(rollout.items) && rollout.items.length >= 1, 'enrolled installation must appear in rollout')
   assert.equal(rollout.items[0].target_revision, draft.revision)
   recordResult('E2E-R04', '*', 'browser-e2e', 'passed', `Published global disable v${draft.revision} visible on rollout`)
-
-  // Verify FastAPI overview endpoint responds cleanly
-  const overview = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
-  assert.equal(overview.organizationId, 'org-e2e')
-  recordResult('E2E-R01', '*', 'browser-e2e', 'passed', 'Real Chromium -> IndexedDB -> HTTP -> FastAPI verified')
 
   const outDir = resolve(repoRoot, 'artifacts/observability')
   mkdirSync(outDir, { recursive: true })
