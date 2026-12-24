@@ -1,0 +1,403 @@
+/**
+ * Versioned Telemetry Event Protocol (TelemetryEventV1) and supporting contracts.
+ * Offline-first, strictly allow-listed, compatible with Chrome 108+.
+ */
+
+export const TELEMETRY_SCHEMA_VERSION = 1 as const
+export const TELEMETRY_PROTOCOL_VERSION = 1 as const
+export const TELEMETRY_DB_NAME = 'patmail-telemetry'
+export const TELEMETRY_DB_VERSION = 1
+
+export const TELEMETRY_MAX_STRING_LEN = 256
+export const TELEMETRY_MAX_ATTRIBUTES = 32
+export const TELEMETRY_MAX_METRICS = 24
+export const TELEMETRY_MAX_EVENT_BYTES = 8 * 1024
+export const TELEMETRY_DEFAULT_MAX_BATCH_EVENTS = 250
+export const TELEMETRY_DEFAULT_MAX_BATCH_BYTES = 256 * 1024
+export const TELEMETRY_DEFAULT_ACK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const TELEMETRY_DEFAULT_MAX_EVENTS_SOFT = 10_000
+export const TELEMETRY_DEFAULT_LEASE_MS = 5 * 60 * 1000
+
+export type TelemetrySeverity = 'debug' | 'info' | 'warning' | 'error' | 'critical'
+export type TelemetrySource = 'extension' | 'background' | 'desktop'
+export type TelemetryEventClass = 'audit' | 'performance' | 'diagnostic' | 'health'
+
+export type TelemetryOutcome =
+  | 'started'
+  | 'running'
+  | 'success'
+  | 'partial_success'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'blocked'
+  | 'unknown'
+  | 'waiting_for_confirmation'
+  | 'recovered'
+  | 'skipped'
+
+export type TelemetryCertainty = 'confirmed' | 'unconfirmed' | 'not_applicable'
+export type TelemetrySideEffectState = 'not_sent' | 'sent' | 'verified' | 'unknown'
+
+export type TelemetryErrorCategory =
+  | 'AUTHENTICATION'
+  | 'SESSION_CHANGED'
+  | 'SESSION_EXPIRED'
+  | 'NETWORK'
+  | 'HTTP_ERROR'
+  | 'TIMEOUT'
+  | 'RATE_LIMITED'
+  | 'UPSTREAM_PLATFORM'
+  | 'INPUT_VALIDATION'
+  | 'BUSINESS_VALIDATION'
+  | 'PARSER_ERROR'
+  | 'DATA_MAPPING'
+  | 'FILE_IO'
+  | 'DOWNLOAD_INTERRUPTED'
+  | 'WAL_PENDING'
+  | 'RECEIPT_UNKNOWN'
+  | 'SAFETY_GATE'
+  | 'USER_CANCELLED'
+  | 'MODEL_ERROR'
+  | 'INTERNAL_ERROR'
+  | 'UNKNOWN'
+
+export type TelemetryEventType =
+  // Workflow lifecycle
+  | 'workflow.opened'
+  | 'workflow.started'
+  | 'workflow.completed'
+  | 'workflow.failed'
+  | 'workflow.cancelled'
+  | 'workflow.interrupted'
+  | 'workflow.blocked'
+  | 'workflow.resumed'
+  | 'workflow.partially_completed'
+  // Step / Span lifecycle
+  | 'step.started'
+  | 'step.completed'
+  | 'step.failed'
+  | 'step.skipped'
+  | 'step.blocked'
+  | 'step.retried'
+  // Business unit outcomes
+  | 'business.item.detected'
+  | 'business.item.processed'
+  | 'business.item.verified'
+  | 'business.item.failed'
+  | 'business.item.skipped'
+  | 'business.item.unknown'
+  // API request lifecycle
+  | 'api.request.started'
+  | 'api.request.completed'
+  | 'api.request.failed'
+  | 'api.request.timeout'
+  // WAL & recovery
+  | 'wal.intent.persisted'
+  | 'wal.request.dispatched'
+  | 'wal.receipt.received'
+  | 'wal.receipt.verified'
+  | 'wal.pending_verification'
+  | 'wal.not_sent'
+  | 'recovery.started'
+  | 'recovery.resumed'
+  | 'recovery.completed'
+  | 'recovery.blocked'
+  // AI agent
+  | 'agent.request.started'
+  | 'agent.request.completed'
+  | 'agent.request.failed'
+  | 'agent.model.failover'
+  | 'agent.validation.failed'
+  // Download & file parsing
+  | 'download.started'
+  | 'download.completed'
+  | 'download.failed'
+  | 'download.interrupted'
+  | 'file.parse.started'
+  | 'file.parse.completed'
+  | 'file.parse.failed'
+  // Sync health (never triggers remote recursion)
+  | 'sync.started'
+  | 'sync.completed'
+  | 'sync.failed'
+  | 'sync.backlog_detected'
+  | 'sync.authentication_expired'
+
+export type OutboxStatus = 'pending' | 'in_flight' | 'acknowledged' | 'quarantined'
+
+export interface TelemetryReleaseInfo {
+  extensionVersion?: string
+  desktopVersion?: string
+  buildId?: string
+  browserMajorVersion?: number
+  compatibilityTarget?: string
+}
+
+export interface TelemetryActorInfo {
+  pseudonymousUserId?: string
+  departmentId?: string
+  roleId?: string
+}
+
+export interface TelemetryWorkflowInfo {
+  workflowId: string
+  workflowVersion?: string
+  categoryId?: string
+  runId: string
+  parentRunId?: string
+  attemptId?: string
+}
+
+export interface TelemetryTraceInfo {
+  traceId: string
+  spanId?: string
+  parentSpanId?: string
+  requestId?: string
+  executionId?: string
+  stepId?: string
+  capabilityId?: string
+}
+
+export interface TelemetryOutcomeInfo {
+  status: TelemetryOutcome
+  durationMs?: number
+  errorCode?: string
+  errorCategory?: TelemetryErrorCategory
+  certainty?: TelemetryCertainty
+  sideEffectState?: TelemetrySideEffectState
+}
+
+export interface TelemetryEventV1 {
+  schemaVersion: typeof TELEMETRY_SCHEMA_VERSION
+  eventId: string
+  installationId: string
+  sequence: number
+  occurredAt: string
+  monotonicOffsetMs?: number
+  eventType: TelemetryEventType
+  eventClass?: TelemetryEventClass
+  severity: TelemetrySeverity
+  source: TelemetrySource
+  release: TelemetryReleaseInfo
+  actor?: TelemetryActorInfo
+  workflow?: TelemetryWorkflowInfo
+  trace?: TelemetryTraceInfo
+  outcome?: TelemetryOutcomeInfo
+  metrics?: Record<string, number>
+  attributes?: Record<string, string | number | boolean>
+}
+
+export type TelemetryEventInput = Omit<
+  TelemetryEventV1,
+  'schemaVersion' | 'eventId' | 'installationId' | 'sequence' | 'occurredAt' | 'release'
+> & {
+  eventId?: string
+  occurredAt?: string
+  release?: Partial<TelemetryReleaseInfo>
+}
+
+export interface OutboxRecord {
+  eventId: string
+  sequence: number
+  installationId: string
+  status: OutboxStatus
+  event: TelemetryEventV1
+  byteSize: number
+  createdAtMs: number
+  updatedAtMs: number
+  batchId?: string
+  leaseExpiresAtMs?: number
+  acknowledgedAtMs?: number
+  retryCount: number
+  lastErrorCode?: string
+  desktopMirrored?: boolean
+}
+
+export interface SyncBatchRecord {
+  batchId: string
+  installationId: string
+  firstSequence: number
+  lastSequence: number
+  eventIds: string[]
+  status: 'in_flight' | 'completed' | 'partial' | 'failed'
+  createdAtMs: number
+  updatedAtMs: number
+  attemptCount: number
+  lastError?: string
+}
+
+export interface WorkflowRunStateRecord {
+  runId: string
+  workflowId: string
+  attemptId: string
+  traceId: string
+  status: TelemetryOutcome
+  startedAtMs: number
+  updatedAtMs: number
+  completedAtMs?: number
+  itemDetected: number
+  itemProcessed: number
+  itemVerified: number
+  itemFailed: number
+  itemSkipped: number
+  itemUnknown: number
+}
+
+export interface DeadLetterEventRecord {
+  eventId: string
+  reason: string
+  errorCode: string
+  quarantinedAtMs: number
+  event: TelemetryEventV1
+}
+
+export interface StorageHealthRecord {
+  id: 'singleton'
+  dbVersion: number
+  dataGapDetected: boolean
+  dataGapReason?: string
+  droppedDebugCount: number
+  droppedCriticalCount: number
+  lastError?: string
+  updatedAtMs: number
+}
+
+export interface SyncStateRecord {
+  id: 'singleton'
+  lastSyncAttemptAtMs?: number
+  lastSuccessfulSyncAtMs?: number
+  lastSyncError?: string
+  consecutiveFailures: number
+  authPaused: boolean
+  lastSyncedWindowKey?: string
+  missedWindowDetected: boolean
+  activeBatchId?: string
+}
+
+export interface InstallationRecord {
+  id: 'singleton'
+  installationId: string
+  createdAtMs: number
+  nextSequence: number
+  extensionVersion: string
+  compatibilityTarget: string
+  enrolled: boolean
+  credentialId?: string
+}
+
+export interface RetryPolicy {
+  baseDelayMs: number
+  maxDelayMs: number
+  maxAttempts: number
+  jitterRatio: number
+}
+
+export interface TelemetrySyncPolicy {
+  enabled: boolean
+  endpointUrl: string
+  timezone: string
+  windowStart: string
+  windowEnd: string
+  maxBatchEvents: number
+  maxBatchBytes: number
+  maxConcurrentUploads: number
+  jitterMinutes: number
+  retryPolicy: RetryPolicy
+  syncOnManualRequest: boolean
+  catchUpMissedWindow: boolean
+  enableCompression: boolean
+  ackRetentionMs: number
+  maxEventsSoftLimit: number
+}
+
+export const DEFAULT_TELEMETRY_SYNC_POLICY: TelemetrySyncPolicy = {
+  enabled: true,
+  endpointUrl: '',
+  timezone: 'Asia/Shanghai',
+  windowStart: '12:00',
+  windowEnd: '14:00',
+  maxBatchEvents: TELEMETRY_DEFAULT_MAX_BATCH_EVENTS,
+  maxBatchBytes: TELEMETRY_DEFAULT_MAX_BATCH_BYTES,
+  maxConcurrentUploads: 1,
+  jitterMinutes: 90,
+  retryPolicy: {
+    baseDelayMs: 30_000,
+    maxDelayMs: 60 * 60 * 1000,
+    maxAttempts: 6,
+    jitterRatio: 0.2,
+  },
+  syncOnManualRequest: true,
+  catchUpMissedWindow: true,
+  enableCompression: true,
+  ackRetentionMs: TELEMETRY_DEFAULT_ACK_RETENTION_MS,
+  maxEventsSoftLimit: TELEMETRY_DEFAULT_MAX_EVENTS_SOFT,
+}
+
+export interface TelemetryBatchRequest {
+  protocolVersion: typeof TELEMETRY_PROTOCOL_VERSION
+  batchId: string
+  installationId: string
+  firstSequence: number
+  lastSequence: number
+  events: TelemetryEventV1[]
+}
+
+export interface TelemetryRejectedEvent {
+  eventId: string
+  reason: string
+  errorCode: string
+  permanent: boolean
+}
+
+export interface TelemetryBatchResponse {
+  protocolVersion: number
+  batchId: string
+  acceptedEventIds: string[]
+  duplicateEventIds: string[]
+  rejectedEvents: TelemetryRejectedEvent[]
+  serverTime: string
+}
+
+export interface TelemetryHealthSnapshot {
+  installationId: string
+  dbVersion: number
+  storageStatus: 'healthy' | 'degraded' | 'unavailable'
+  syncStatus: 'idle' | 'syncing' | 'paused_auth' | 'offline' | 'error' | 'window_pending'
+  pendingCount: number
+  inFlightCount: number
+  acknowledgedCount: number
+  quarantinedCount: number
+  estimatedBytes: number
+  oldestPendingAtMs?: number
+  lastSuccessfulSyncAtMs?: number
+  lastSyncAttemptAtMs?: number
+  lastSyncError?: string
+  consecutiveFailures: number
+  dataGapDetected: boolean
+  dataGapReason?: string
+  droppedDebugCount: number
+  desktopMirrorAvailable: boolean
+  desktopMirroredCount: number
+  syncPolicy: Pick<
+    TelemetrySyncPolicy,
+    'enabled' | 'timezone' | 'windowStart' | 'windowEnd' | 'maxBatchEvents' | 'catchUpMissedWindow'
+  >
+}
+
+export interface WorkflowTelemetrySpec {
+  workflowId: string
+  categoryId: string
+  businessUnit: string
+  businessUnitLabel: string
+  runtimeType: 'capability' | 'bridge' | 'standalone'
+  operationType: 'readonly' | 'write' | 'hybrid' | 'unknown'
+}
+
+export interface TelemetryDiagnosticBundle {
+  schemaVersion: typeof TELEMETRY_SCHEMA_VERSION
+  exportedAt: string
+  health: TelemetryHealthSnapshot
+  events: TelemetryEventV1[]
+  quarantinedSummary: Array<{ eventId: string; errorCode: string; reason: string; quarantinedAtMs: number }>
+}

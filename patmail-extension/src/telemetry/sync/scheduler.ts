@@ -1,0 +1,358 @@
+import {
+  DEFAULT_TELEMETRY_SYNC_POLICY,
+  TELEMETRY_PROTOCOL_VERSION,
+  type TelemetryBatchRequest,
+  type TelemetryBatchResponse,
+  type TelemetrySyncPolicy,
+} from '../contracts/events'
+import { TelemetryOutboxStore } from '../persistence/indexed-db'
+import { sanitizeTelemetryEvent } from '../redaction/sanitizer'
+
+export interface SyncRunResult {
+  status: 'synced' | 'empty' | 'skipped_window' | 'skipped_busy' | 'paused_auth' | 'offline' | 'failed'
+  uploadedBatches: number
+  acceptedCount: number
+  duplicateCount: number
+  rejectedCount: number
+  error?: string
+  retryAfterMs?: number
+}
+
+export interface SyncSchedulerOptions {
+  store: TelemetryOutboxStore
+  policy?: Partial<TelemetrySyncPolicy>
+  fetchImpl?: typeof fetch
+  getAuthToken?: () => Promise<string | null>
+  now?: () => number
+  random?: () => number
+  onProgress?: (progress: { accepted: number; remaining: number; batchIndex: number }) => void
+}
+
+function parseMinutes(hhmm: string, fallback: number): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim())
+  if (!m) return fallback
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h < 0 || h > 23 || min < 0 || min > 59) return fallback
+  return h * 60 + min
+}
+
+export function getZonedClock(nowMs: number, timezone: string): { dateKey: string; minutesOfDay: number } {
+  try {
+    const dtf = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    const parts = dtf.formatToParts(new Date(nowMs))
+    const map = Object.fromEntries(parts.map(p => [p.type, p.value]))
+    const hour = Number(map.hour ?? '0') % 24
+    const minute = Number(map.minute ?? '0')
+    return {
+      dateKey: `${map.year ?? '1970'}-${map.month ?? '01'}-${map.day ?? '01'}`,
+      minutesOfDay: hour * 60 + minute,
+    }
+  } catch {
+    const dt = new Date(nowMs)
+    const shanghai = new Date(dt.getTime() + 8 * 60 * 60 * 1000)
+    const dateKey = shanghai.toISOString().slice(0, 10)
+    return { dateKey, minutesOfDay: shanghai.getUTCHours() * 60 + shanghai.getUTCMinutes() }
+  }
+}
+
+export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): { inWindow: boolean; dateKey: string; afterWindow: boolean } {
+  const { dateKey, minutesOfDay } = getZonedClock(nowMs, policy.timezone)
+  const startMin = parseMinutes(policy.windowStart, 12 * 60)
+  const endMin = parseMinutes(policy.windowEnd, 14 * 60)
+  return {
+    inWindow: minutesOfDay >= startMin && minutesOfDay < endMin,
+    dateKey,
+    afterWindow: minutesOfDay >= endMin,
+  }
+}
+
+export function computeBackoffDelayMs(attempt: number, policy: TelemetrySyncPolicy['retryPolicy'], rand: number): number {
+  const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)))
+  const jitter = exp * policy.jitterRatio * (rand * 2 - 1)
+  return Math.max(1000, Math.round(exp + jitter))
+}
+
+async function tryCompressGzip(jsonText: string): Promise<{ body: BodyInit; encoding?: string }> {
+  // Chrome 108 compatible: CompressionStream may be absent or fail in older builds.
+  const ctor = (globalThis as unknown as { CompressionStream?: new (format: string) => TransformStream }).CompressionStream
+  if (typeof ctor !== 'function' || typeof Response === 'undefined') {
+    return { body: jsonText }
+  }
+  try {
+    const stream = new Blob([jsonText]).stream().pipeThrough(new ctor('gzip'))
+    const buffer = await new Response(stream).arrayBuffer()
+    return { body: buffer, encoding: 'gzip' }
+  } catch {
+    return { body: jsonText }
+  }
+}
+
+/**
+ * Lunch-window incremental sync engine (default Asia/Shanghai 12:00-14:00).
+ * Guarantees offline-first isolation, idempotent batching, lease recovery, and Chrome 108 fallback.
+ */
+export class TelemetrySyncScheduler {
+  private readonly store: TelemetryOutboxStore
+  private readonly policy: TelemetrySyncPolicy
+  private readonly fetchImpl: typeof fetch
+  private readonly getAuthToken?: () => Promise<string | null>
+  private readonly now: () => number
+  private readonly random: () => number
+  private readonly onProgress?: SyncSchedulerOptions['onProgress']
+  private inProgress = false
+
+  constructor(options: SyncSchedulerOptions) {
+    this.store = options.store
+    this.policy = { ...DEFAULT_TELEMETRY_SYNC_POLICY, ...(options.policy ?? {}) }
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
+    this.getAuthToken = options.getAuthToken
+    this.now = options.now ?? (() => Date.now())
+    this.random = options.random ?? (() => Math.random())
+    this.onProgress = options.onProgress
+  }
+
+  getPolicy(): TelemetrySyncPolicy {
+    return { ...this.policy, retryPolicy: { ...this.policy.retryPolicy } }
+  }
+
+  updatePolicy(patch: Partial<TelemetrySyncPolicy>): void {
+    Object.assign(this.policy, patch)
+  }
+
+  async runSync(trigger: 'scheduled' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
+    if (this.inProgress) {
+      return { status: 'skipped_busy', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+    }
+    if (!this.policy.enabled) {
+      return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+    }
+    if (!this.policy.endpointUrl) {
+      return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
+    }
+
+    const nowMs = this.now()
+    const syncState = await this.store.getSyncState()
+    if (syncState.authPaused && trigger !== 'manual') {
+      return { status: 'paused_auth', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+    }
+
+    const win = isWithinSyncWindow(nowMs, this.policy)
+    if (trigger === 'scheduled' && !win.inWindow) {
+      const missedWindow = win.afterWindow && syncState.lastSyncedWindowKey !== win.dateKey
+      if (!missedWindow || !this.policy.catchUpMissedWindow) {
+        return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+      }
+      await this.store.updateSyncState({ missedWindowDetected: true })
+    }
+
+    this.inProgress = true
+    let uploadedBatches = 0
+    let acceptedCount = 0
+    let duplicateCount = 0
+    let rejectedCount = 0
+
+    try {
+      await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false })
+      const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
+
+      for (let i = 0; i < maxBatchesPerRun; i += 1) {
+        const claimed = await this.store.claimPendingBatch({
+          maxEvents: this.policy.maxBatchEvents,
+          maxBytes: this.policy.maxBatchBytes,
+          nowMs: this.now(),
+        })
+        if (!claimed) {
+          break
+        }
+
+        await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
+        const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+        const payload: TelemetryBatchRequest = {
+          protocolVersion: TELEMETRY_PROTOCOL_VERSION,
+          batchId: claimed.batch.batchId,
+          installationId: claimed.batch.installationId,
+          firstSequence: claimed.batch.firstSequence,
+          lastSequence: claimed.batch.lastSequence,
+          events: sanitizedEvents,
+        }
+
+        const jsonText = JSON.stringify(payload)
+        const prepared =
+          this.policy.enableCompression && jsonText.length > 2048
+            ? await tryCompressGzip(jsonText)
+            : { body: jsonText }
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-PatMail-Installation-Id': payload.installationId,
+          'X-PatMail-Batch-Id': payload.batchId,
+        }
+        if (prepared.encoding) {
+          headers['Content-Encoding'] = prepared.encoding
+        }
+        const token = await this.getAuthToken?.().catch(() => null)
+        if (token) {
+          headers.Authorization = `Bearer ${token}`
+        }
+
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 30_000)
+        let response: Response
+        try {
+          response = await this.fetchImpl(this.policy.endpointUrl, {
+            method: 'POST',
+            headers,
+            body: prepared.body,
+            signal: controller.signal,
+          })
+        } catch (err) {
+          clearTimeout(timer)
+          const msg = err instanceof Error ? err.message : 'network_error'
+          await this.store.releaseBatchToPending(claimed.batch.batchId, msg, this.now())
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            lastSyncError: msg.slice(0, 160),
+          })
+          return {
+            status: 'offline',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: msg,
+            retryAfterMs,
+          }
+        } finally {
+          clearTimeout(timer)
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            authPaused: true,
+            lastSyncError: `认证已失效 (HTTP ${response.status})`,
+          })
+          return {
+            status: 'paused_auth',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: `HTTP_${response.status}`,
+          }
+        }
+
+        if (response.status === 429 || response.status === 503 || response.status >= 500) {
+          const retryHeader = response.headers.get('Retry-After')
+          const retrySeconds = retryHeader ? Number(retryHeader) : NaN
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs =
+            Number.isFinite(retrySeconds) && retrySeconds > 0
+              ? Math.min(this.policy.retryPolicy.maxDelayMs, retrySeconds * 1000)
+              : computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            lastSyncError: `HTTP ${response.status}`,
+          })
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: `HTTP_${response.status}`,
+            retryAfterMs,
+          }
+        }
+
+        if (!response.ok) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: syncState.consecutiveFailures + 1,
+            lastSyncError: `HTTP ${response.status}`,
+          })
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: `HTTP_${response.status}`,
+          }
+        }
+
+        const body = (await response.json()) as TelemetryBatchResponse
+        await this.store.settleBatch(
+          claimed.batch.batchId,
+          {
+            acceptedEventIds: Array.isArray(body.acceptedEventIds) ? body.acceptedEventIds : [],
+            duplicateEventIds: Array.isArray(body.duplicateEventIds) ? body.duplicateEventIds : [],
+            rejectedEvents: Array.isArray(body.rejectedEvents) ? body.rejectedEvents : [],
+          },
+          this.now()
+        )
+        uploadedBatches += 1
+        acceptedCount += body.acceptedEventIds?.length ?? 0
+        duplicateCount += body.duplicateEventIds?.length ?? 0
+        rejectedCount += body.rejectedEvents?.length ?? 0
+
+        const counts = await this.store.getCounts()
+        this.onProgress?.({
+          accepted: acceptedCount + duplicateCount,
+          remaining: counts.pendingCount,
+          batchIndex: uploadedBatches,
+        })
+      }
+
+      const endMs = this.now()
+      await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
+      await this.store.updateSyncState({
+        activeBatchId: undefined,
+        consecutiveFailures: 0,
+        lastSuccessfulSyncAtMs: uploadedBatches > 0 ? endMs : syncState.lastSuccessfulSyncAtMs,
+        lastSyncError: undefined,
+        lastSyncedWindowKey: win.dateKey,
+        missedWindowDetected: false,
+      })
+
+      return {
+        status: uploadedBatches > 0 ? 'synced' : 'empty',
+        uploadedBatches,
+        acceptedCount,
+        duplicateCount,
+        rejectedCount,
+      }
+    } finally {
+      this.inProgress = false
+      await this.store.updateSyncState({ activeBatchId: undefined }).catch(() => undefined)
+    }
+  }
+}
+
+export const TELEMETRY_SYNC_ALARM = 'patmail.telemetry.sync'
+
+export function ensureTelemetrySyncAlarm(alarmsApi?: typeof chrome.alarms): void {
+  if (!alarmsApi) return
+  try {
+    const maybe = alarmsApi.create(TELEMETRY_SYNC_ALARM, { periodInMinutes: 15 })
+    void Promise.resolve(maybe).catch(() => undefined)
+  } catch {
+    // Ignore on restricted environments
+  }
+}

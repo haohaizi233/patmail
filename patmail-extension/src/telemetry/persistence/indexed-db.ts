@@ -1,0 +1,703 @@
+import {
+  TELEMETRY_DB_NAME,
+  TELEMETRY_DB_VERSION,
+  TELEMETRY_DEFAULT_LEASE_MS,
+  type DeadLetterEventRecord,
+  type InstallationRecord,
+  type OutboxRecord,
+  type StorageHealthRecord,
+  type SyncBatchRecord,
+  type SyncStateRecord,
+  type TelemetryEventInput,
+  type TelemetryEventV1,
+  type TelemetryOutcome,
+  type TelemetryReleaseInfo,
+  type WorkflowRunStateRecord,
+} from '../contracts/events'
+import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
+
+const STORE_EVENTS = 'events'
+const STORE_BATCHES = 'sync_batches'
+const STORE_SYNC_STATE = 'sync_state'
+const STORE_INSTALLATIONS = 'installations'
+const STORE_RUN_STATE = 'workflow_run_state'
+const STORE_DEAD_LETTER = 'dead_letter_events'
+const STORE_STORAGE_HEALTH = 'storage_health'
+
+function randomUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function reqPromise<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'))
+  })
+}
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'))
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'))
+  })
+}
+
+export interface TelemetryStorageCounts {
+  pendingCount: number
+  inFlightCount: number
+  acknowledgedCount: number
+  quarantinedCount: number
+  estimatedBytes: number
+  oldestPendingAtMs?: number
+  desktopMirroredCount: number
+}
+
+export interface ClaimBatchResult {
+  batch: SyncBatchRecord
+  events: TelemetryEventV1[]
+  records: OutboxRecord[]
+}
+
+export interface OutboxStoreOptions {
+  indexedDB?: IDBFactory
+  dbName?: string
+  now?: () => number
+  release?: TelemetryReleaseInfo
+}
+
+/**
+ * Versioned IndexedDB Outbox store (`patmail-telemetry`).
+ * Guarantees atomic sequence allocation + event persistence in a single readwrite transaction.
+ */
+export class TelemetryOutboxStore {
+  private readonly factory: IDBFactory | undefined
+  private readonly dbName: string
+  private readonly now: () => number
+  private readonly release: TelemetryReleaseInfo
+  private dbPromise: Promise<IDBDatabase> | null = null
+
+  constructor(options: OutboxStoreOptions = {}) {
+    this.factory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : undefined)
+    this.dbName = options.dbName ?? TELEMETRY_DB_NAME
+    this.now = options.now ?? (() => Date.now())
+    this.release = options.release ?? {}
+  }
+
+  get isAvailable(): boolean {
+    return Boolean(this.factory)
+  }
+
+  private open(): Promise<IDBDatabase> {
+    if (!this.factory) {
+      return Promise.reject(new Error('IndexedDB is unavailable'))
+    }
+    if (!this.dbPromise) {
+      this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+        const request = this.factory!.open(this.dbName, TELEMETRY_DB_VERSION)
+        request.onupgradeneeded = () => {
+          const db = request.result
+          if (!db.objectStoreNames.contains(STORE_EVENTS)) {
+            const events = db.createObjectStore(STORE_EVENTS, { keyPath: 'eventId' })
+            events.createIndex('by_status', 'status', { unique: false })
+            events.createIndex('by_sequence', 'sequence', { unique: true })
+            events.createIndex('by_status_sequence', ['status', 'sequence'], { unique: false })
+            events.createIndex('by_acknowledged_at', 'acknowledgedAtMs', { unique: false })
+          }
+          if (!db.objectStoreNames.contains(STORE_BATCHES)) {
+            db.createObjectStore(STORE_BATCHES, { keyPath: 'batchId' })
+          }
+          if (!db.objectStoreNames.contains(STORE_SYNC_STATE)) {
+            db.createObjectStore(STORE_SYNC_STATE, { keyPath: 'id' })
+          }
+          if (!db.objectStoreNames.contains(STORE_INSTALLATIONS)) {
+            db.createObjectStore(STORE_INSTALLATIONS, { keyPath: 'id' })
+          }
+          if (!db.objectStoreNames.contains(STORE_RUN_STATE)) {
+            const runs = db.createObjectStore(STORE_RUN_STATE, { keyPath: 'runId' })
+            runs.createIndex('by_workflow', 'workflowId', { unique: false })
+            runs.createIndex('by_status', 'status', { unique: false })
+          }
+          if (!db.objectStoreNames.contains(STORE_DEAD_LETTER)) {
+            db.createObjectStore(STORE_DEAD_LETTER, { keyPath: 'eventId' })
+          }
+          if (!db.objectStoreNames.contains(STORE_STORAGE_HEALTH)) {
+            db.createObjectStore(STORE_STORAGE_HEALTH, { keyPath: 'id' })
+          }
+        }
+        request.onsuccess = () => {
+          const db = request.result
+          db.onversionchange = () => {
+            db.close()
+            this.dbPromise = null
+          }
+          resolve(db)
+        }
+        request.onerror = () => {
+          this.dbPromise = null
+          reject(request.error ?? new Error('Failed to open patmail-telemetry DB'))
+        }
+      })
+    }
+    return this.dbPromise
+  }
+
+  async close(): Promise<void> {
+    if (!this.dbPromise) return
+    try {
+      const db = await this.dbPromise
+      db.close()
+    } finally {
+      this.dbPromise = null
+    }
+  }
+
+  async getOrCreateInstallation(): Promise<InstallationRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_INSTALLATIONS], 'readwrite')
+    const store = tx.objectStore(STORE_INSTALLATIONS)
+    const existing = await reqPromise(store.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (existing) {
+      await txDone(tx)
+      return existing
+    }
+    const created: InstallationRecord = {
+      id: 'singleton',
+      installationId: randomUuid(),
+      createdAtMs: this.now(),
+      nextSequence: 1,
+      extensionVersion: this.release.extensionVersion ?? 'unknown',
+      compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+      enrolled: false,
+    }
+    store.put(created)
+    await txDone(tx)
+    return created
+  }
+
+  /**
+   * Atomically allocate the next monotonic sequence number and persist the sanitized event.
+   */
+  async appendEvent(input: TelemetryEventInput): Promise<OutboxRecord | null> {
+    const db = await this.open()
+    const nowMs = this.now()
+    const tx = db.transaction(
+      [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE, STORE_DEAD_LETTER, STORE_STORAGE_HEALTH],
+      'readwrite'
+    )
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const runStore = tx.objectStore(STORE_RUN_STATE)
+    const deadStore = tx.objectStore(STORE_DEAD_LETTER)
+    const healthStore = tx.objectStore(STORE_STORAGE_HEALTH)
+
+    let inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (!inst) {
+      inst = {
+        id: 'singleton',
+        installationId: randomUuid(),
+        createdAtMs: nowMs,
+        nextSequence: 1,
+        extensionVersion: this.release.extensionVersion ?? 'unknown',
+        compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+        enrolled: false,
+      }
+    }
+    const sequence = inst.nextSequence
+    inst.nextSequence = sequence + 1
+    if (this.release.extensionVersion) inst.extensionVersion = this.release.extensionVersion
+    if (this.release.compatibilityTarget) inst.compatibilityTarget = this.release.compatibilityTarget
+    instStore.put(inst)
+
+    const rawEvent: TelemetryEventV1 = {
+      ...input,
+      schemaVersion: 1,
+      eventId: input.eventId || randomUuid(),
+      installationId: inst.installationId,
+      sequence,
+      occurredAt: input.occurredAt || new Date(nowMs).toISOString(),
+      release: {
+        ...this.release,
+        ...(input.release ?? {}),
+      },
+    }
+
+    const sanitized = sanitizeTelemetryEvent(rawEvent)
+    const sizeCheck = validateEventSize(sanitized)
+    if (!sizeCheck.ok) {
+      const dead: DeadLetterEventRecord = {
+        eventId: sanitized.eventId,
+        reason: sizeCheck.reason,
+        errorCode: 'EVENT_TOO_LARGE',
+        quarantinedAtMs: nowMs,
+        event: {
+          ...sanitized,
+          attributes: undefined,
+          metrics: undefined,
+        },
+      }
+      deadStore.put(dead)
+      const health = (await reqPromise(healthStore.get('singleton') as IDBRequest<StorageHealthRecord | undefined>)) ?? {
+        id: 'singleton',
+        dbVersion: TELEMETRY_DB_VERSION,
+        dataGapDetected: false,
+        droppedDebugCount: 0,
+        droppedCriticalCount: 0,
+        updatedAtMs: nowMs,
+      }
+      health.dataGapDetected = true
+      health.dataGapReason = sizeCheck.reason
+      health.updatedAtMs = nowMs
+      healthStore.put(health)
+      await txDone(tx)
+      return null
+    }
+
+    const record: OutboxRecord = {
+      eventId: sanitized.eventId,
+      sequence,
+      installationId: inst.installationId,
+      status: 'pending',
+      event: sanitized,
+      byteSize: sizeCheck.byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      retryCount: 0,
+    }
+    eventStore.put(record)
+
+    if (sanitized.workflow?.runId) {
+      const existingRun = await reqPromise(runStore.get(sanitized.workflow.runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
+      const nextRun: WorkflowRunStateRecord = existingRun ?? {
+        runId: sanitized.workflow.runId,
+        workflowId: sanitized.workflow.workflowId,
+        attemptId: sanitized.workflow.attemptId ?? 'attempt-1',
+        traceId: sanitized.trace?.traceId ?? sanitized.workflow.runId,
+        status: 'started',
+        startedAtMs: nowMs,
+        updatedAtMs: nowMs,
+        itemDetected: 0,
+        itemProcessed: 0,
+        itemVerified: 0,
+        itemFailed: 0,
+        itemSkipped: 0,
+        itemUnknown: 0,
+      }
+      nextRun.updatedAtMs = nowMs
+      if (sanitized.workflow.attemptId) nextRun.attemptId = sanitized.workflow.attemptId
+      if (
+        sanitized.eventType.startsWith('workflow.') &&
+        sanitized.outcome?.status
+      ) {
+        const status: TelemetryOutcome = sanitized.outcome.status
+        nextRun.status = status
+        if (['success', 'partial_success', 'failed', 'cancelled', 'interrupted', 'blocked'].includes(status)) {
+          nextRun.completedAtMs = nowMs
+        }
+      }
+      const delta = sanitized.metrics?.itemCount ?? 1
+      if (sanitized.eventType === 'business.item.detected') nextRun.itemDetected += delta
+      if (sanitized.eventType === 'business.item.processed') nextRun.itemProcessed += delta
+      if (sanitized.eventType === 'business.item.verified') nextRun.itemVerified += delta
+      if (sanitized.eventType === 'business.item.failed') nextRun.itemFailed += delta
+      if (sanitized.eventType === 'business.item.skipped') nextRun.itemSkipped += delta
+      if (sanitized.eventType === 'business.item.unknown') nextRun.itemUnknown += delta
+      runStore.put(nextRun)
+    }
+
+    await txDone(tx)
+    return record
+  }
+
+  /**
+   * Recover any in_flight records whose upload lease expired (e.g., after crash/restart).
+   */
+  async recoverExpiredLeases(nowMs = this.now()): Promise<number> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES], 'readwrite')
+    const store = tx.objectStore(STORE_EVENTS)
+    const index = store.index('by_status')
+    const inFlight = await reqPromise(index.getAll('in_flight') as IDBRequest<OutboxRecord[]>)
+    let recovered = 0
+    for (const rec of inFlight) {
+      if (!rec.leaseExpiresAtMs || rec.leaseExpiresAtMs <= nowMs) {
+        rec.status = 'pending'
+        rec.batchId = undefined
+        rec.leaseExpiresAtMs = undefined
+        rec.updatedAtMs = nowMs
+        store.put(rec)
+        recovered += 1
+      }
+    }
+    await txDone(tx)
+    return recovered
+  }
+
+  /**
+   * Claim a bounded batch of pending events for upload with an expiring lease.
+   */
+  async claimPendingBatch(options: {
+    maxEvents: number
+    maxBytes: number
+    leaseMs?: number
+    nowMs?: number
+  }): Promise<ClaimBatchResult | null> {
+    const nowMs = options.nowMs ?? this.now()
+    const leaseMs = options.leaseMs ?? TELEMETRY_DEFAULT_LEASE_MS
+    await this.recoverExpiredLeases(nowMs)
+
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES, STORE_INSTALLATIONS], 'readwrite')
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const batchStore = tx.objectStore(STORE_BATCHES)
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (!inst) {
+      await txDone(tx)
+      return null
+    }
+
+    const allPending = await reqPromise(
+      eventStore.index('by_status').getAll('pending') as IDBRequest<OutboxRecord[]>
+    )
+    allPending.sort((a, b) => a.sequence - b.sequence)
+
+    const chosen: OutboxRecord[] = []
+    let totalBytes = 0
+    for (const rec of allPending) {
+      if (chosen.length >= options.maxEvents) break
+      if (chosen.length > 0 && totalBytes + rec.byteSize > options.maxBytes) break
+      chosen.push(rec)
+      totalBytes += rec.byteSize
+    }
+
+    if (chosen.length === 0) {
+      await txDone(tx)
+      return null
+    }
+
+    const batchId = randomUuid()
+    for (const rec of chosen) {
+      rec.status = 'in_flight'
+      rec.batchId = batchId
+      rec.leaseExpiresAtMs = nowMs + leaseMs
+      rec.retryCount += 1
+      rec.updatedAtMs = nowMs
+      eventStore.put(rec)
+    }
+
+    const batch: SyncBatchRecord = {
+      batchId,
+      installationId: inst.installationId,
+      firstSequence: chosen[0].sequence,
+      lastSequence: chosen[chosen.length - 1].sequence,
+      eventIds: chosen.map(r => r.eventId),
+      status: 'in_flight',
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      attemptCount: 1,
+    }
+    batchStore.put(batch)
+    await txDone(tx)
+
+    return {
+      batch,
+      events: chosen.map(r => r.event),
+      records: chosen,
+    }
+  }
+
+  /**
+   * Apply server receipt: acknowledged + duplicate -> acknowledged, permanent rejections -> quarantined,
+   * anything else (missing/temporary rejection) -> back to pending.
+   */
+  async settleBatch(
+    batchId: string,
+    result: {
+      acceptedEventIds: readonly string[]
+      duplicateEventIds: readonly string[]
+      rejectedEvents: ReadonlyArray<{ eventId: string; reason: string; errorCode: string; permanent: boolean }>
+    },
+    nowMs = this.now()
+  ): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES, STORE_DEAD_LETTER], 'readwrite')
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const batchStore = tx.objectStore(STORE_BATCHES)
+    const deadStore = tx.objectStore(STORE_DEAD_LETTER)
+
+    const batch = await reqPromise(batchStore.get(batchId) as IDBRequest<SyncBatchRecord | undefined>)
+    if (!batch) {
+      await txDone(tx)
+      return
+    }
+
+    const ackSet = new Set<string>([...result.acceptedEventIds, ...result.duplicateEventIds])
+    const rejectedMap = new Map(result.rejectedEvents.map(item => [item.eventId, item]))
+
+    let ackedCount = 0
+    let pendingBackCount = 0
+
+    for (const eventId of batch.eventIds) {
+      const rec = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
+      if (!rec) continue
+      if (ackSet.has(eventId)) {
+        rec.status = 'acknowledged'
+        rec.acknowledgedAtMs = nowMs
+        rec.leaseExpiresAtMs = undefined
+        rec.batchId = undefined
+        rec.updatedAtMs = nowMs
+        eventStore.put(rec)
+        ackedCount += 1
+      } else if (rejectedMap.get(eventId)?.permanent) {
+        const rej = rejectedMap.get(eventId)!
+        rec.status = 'quarantined'
+        rec.leaseExpiresAtMs = undefined
+        rec.batchId = undefined
+        rec.lastErrorCode = rej.errorCode
+        rec.updatedAtMs = nowMs
+        eventStore.put(rec)
+        const dead: DeadLetterEventRecord = {
+          eventId: rec.eventId,
+          reason: rej.reason,
+          errorCode: rej.errorCode,
+          quarantinedAtMs: nowMs,
+          event: rec.event,
+        }
+        deadStore.put(dead)
+      } else {
+        rec.status = 'pending'
+        rec.leaseExpiresAtMs = undefined
+        rec.batchId = undefined
+        rec.lastErrorCode = rejectedMap.get(eventId)?.errorCode
+        rec.updatedAtMs = nowMs
+        eventStore.put(rec)
+        pendingBackCount += 1
+      }
+    }
+
+    batch.status = pendingBackCount > 0 ? (ackedCount > 0 ? 'partial' : 'failed') : 'completed'
+    batch.updatedAtMs = nowMs
+    batchStore.put(batch)
+    await txDone(tx)
+  }
+
+  /**
+   * Release a batch back to pending after network/server error or lost receipt.
+   */
+  async releaseBatchToPending(batchId: string, errorMessage: string, nowMs = this.now()): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES], 'readwrite')
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const batchStore = tx.objectStore(STORE_BATCHES)
+    const batch = await reqPromise(batchStore.get(batchId) as IDBRequest<SyncBatchRecord | undefined>)
+    if (batch) {
+      for (const eventId of batch.eventIds) {
+        const rec = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
+        if (rec && rec.status === 'in_flight' && rec.batchId === batchId) {
+          rec.status = 'pending'
+          rec.batchId = undefined
+          rec.leaseExpiresAtMs = undefined
+          rec.updatedAtMs = nowMs
+          eventStore.put(rec)
+        }
+      }
+      batch.status = 'failed'
+      batch.lastError = errorMessage.slice(0, 200)
+      batch.updatedAtMs = nowMs
+      batchStore.put(batch)
+    }
+    await txDone(tx)
+  }
+
+  async markDesktopMirrored(eventIds: readonly string[]): Promise<void> {
+    if (!eventIds.length) return
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readwrite')
+    const store = tx.objectStore(STORE_EVENTS)
+    for (const id of eventIds) {
+      const rec = await reqPromise(store.get(id) as IDBRequest<OutboxRecord | undefined>)
+      if (rec) {
+        rec.desktopMirrored = true
+        store.put(rec)
+      }
+    }
+    await txDone(tx)
+  }
+
+  async getSyncState(): Promise<SyncStateRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_SYNC_STATE], 'readonly')
+    const existing = await reqPromise(
+      tx.objectStore(STORE_SYNC_STATE).get('singleton') as IDBRequest<SyncStateRecord | undefined>
+    )
+    await txDone(tx)
+    return existing ?? {
+      id: 'singleton',
+      consecutiveFailures: 0,
+      authPaused: false,
+      missedWindowDetected: false,
+    }
+  }
+
+  async updateSyncState(patch: Partial<Omit<SyncStateRecord, 'id'>>): Promise<SyncStateRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_SYNC_STATE], 'readwrite')
+    const store = tx.objectStore(STORE_SYNC_STATE)
+    const current = (await reqPromise(store.get('singleton') as IDBRequest<SyncStateRecord | undefined>)) ?? {
+      id: 'singleton',
+      consecutiveFailures: 0,
+      authPaused: false,
+      missedWindowDetected: false,
+    }
+    const next: SyncStateRecord = { ...current, ...patch, id: 'singleton' }
+    store.put(next)
+    await txDone(tx)
+    return next
+  }
+
+  async getStorageHealth(): Promise<StorageHealthRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_STORAGE_HEALTH], 'readonly')
+    const existing = await reqPromise(
+      tx.objectStore(STORE_STORAGE_HEALTH).get('singleton') as IDBRequest<StorageHealthRecord | undefined>
+    )
+    await txDone(tx)
+    return existing ?? {
+      id: 'singleton',
+      dbVersion: TELEMETRY_DB_VERSION,
+      dataGapDetected: false,
+      droppedDebugCount: 0,
+      droppedCriticalCount: 0,
+      updatedAtMs: this.now(),
+    }
+  }
+
+  async updateStorageHealth(patch: Partial<Omit<StorageHealthRecord, 'id' | 'dbVersion'>>): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_STORAGE_HEALTH], 'readwrite')
+    const store = tx.objectStore(STORE_STORAGE_HEALTH)
+    const current = (await reqPromise(store.get('singleton') as IDBRequest<StorageHealthRecord | undefined>)) ?? {
+      id: 'singleton',
+      dbVersion: TELEMETRY_DB_VERSION,
+      dataGapDetected: false,
+      droppedDebugCount: 0,
+      droppedCriticalCount: 0,
+      updatedAtMs: this.now(),
+    }
+    store.put({ ...current, ...patch, id: 'singleton', dbVersion: TELEMETRY_DB_VERSION, updatedAtMs: this.now() })
+    await txDone(tx)
+  }
+
+  async getCounts(): Promise<TelemetryStorageCounts> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    await txDone(tx)
+    let pendingCount = 0
+    let inFlightCount = 0
+    let acknowledgedCount = 0
+    let quarantinedCount = 0
+    let estimatedBytes = 0
+    let oldestPendingAtMs: number | undefined
+    let desktopMirroredCount = 0
+    for (const rec of all) {
+      estimatedBytes += rec.byteSize
+      if (rec.desktopMirrored) desktopMirroredCount += 1
+      if (rec.status === 'pending') {
+        pendingCount += 1
+        if (oldestPendingAtMs === undefined || rec.createdAtMs < oldestPendingAtMs) {
+          oldestPendingAtMs = rec.createdAtMs
+        }
+      } else if (rec.status === 'in_flight') {
+        inFlightCount += 1
+        if (oldestPendingAtMs === undefined || rec.createdAtMs < oldestPendingAtMs) {
+          oldestPendingAtMs = rec.createdAtMs
+        }
+      } else if (rec.status === 'acknowledged') {
+        acknowledgedCount += 1
+      } else if (rec.status === 'quarantined') {
+        quarantinedCount += 1
+      }
+    }
+    return {
+      pendingCount,
+      inFlightCount,
+      acknowledgedCount,
+      quarantinedCount,
+      estimatedBytes,
+      oldestPendingAtMs,
+      desktopMirroredCount,
+    }
+  }
+
+  /**
+   * Prune ONLY acknowledged events older than retentionMs. Unacknowledged events are NEVER deleted silently.
+   */
+  async pruneAcknowledged(retentionMs: number, nowMs = this.now()): Promise<number> {
+    const cutoff = nowMs - Math.max(0, retentionMs)
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readwrite')
+    const store = tx.objectStore(STORE_EVENTS)
+    const acked = await reqPromise(store.index('by_status').getAll('acknowledged') as IDBRequest<OutboxRecord[]>)
+    let removed = 0
+    for (const rec of acked) {
+      if ((rec.acknowledgedAtMs ?? rec.updatedAtMs) <= cutoff) {
+        store.delete(rec.eventId)
+        removed += 1
+      }
+    }
+    await txDone(tx)
+    return removed
+  }
+
+  async listRecentEvents(limit = 200): Promise<OutboxRecord[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    await txDone(tx)
+    all.sort((a, b) => b.sequence - a.sequence)
+    return all.slice(0, Math.max(1, Math.min(limit, 1000)))
+  }
+
+  async listPendingEvents(limit = 200): Promise<OutboxRecord[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const pending = await reqPromise(
+      tx.objectStore(STORE_EVENTS).index('by_status').getAll('pending') as IDBRequest<OutboxRecord[]>
+    )
+    await txDone(tx)
+    pending.sort((a, b) => a.sequence - b.sequence)
+    return pending.slice(0, Math.max(1, Math.min(limit, 1000)))
+  }
+
+  async listDeadLetters(limit = 100): Promise<DeadLetterEventRecord[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_DEAD_LETTER], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_DEAD_LETTER).getAll() as IDBRequest<DeadLetterEventRecord[]>)
+    await txDone(tx)
+    all.sort((a, b) => b.quarantinedAtMs - a.quarantinedAtMs)
+    return all.slice(0, Math.max(1, Math.min(limit, 500)))
+  }
+
+  async listWorkflowRuns(limit = 100): Promise<WorkflowRunStateRecord[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_RUN_STATE], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_RUN_STATE).getAll() as IDBRequest<WorkflowRunStateRecord[]>)
+    await txDone(tx)
+    all.sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    return all.slice(0, Math.max(1, Math.min(limit, 500)))
+  }
+}
