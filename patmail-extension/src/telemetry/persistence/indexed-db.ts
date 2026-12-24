@@ -708,6 +708,37 @@ export class TelemetryOutboxStore {
     return pending.slice(0, Math.max(1, Math.min(limit, 1000)))
   }
 
+  /**
+   * Cursor-based lookup of unmirrored pending events to prevent head-of-line starvation
+   * when the first N pending events are already mirrored to Desktop SQLite (Phase 9.1-R R04).
+   */
+  async listUnmirroredEvents(limit = 50): Promise<OutboxRecord[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const index = tx.objectStore(STORE_EVENTS).index('by_status')
+    const cap = Math.max(1, Math.min(limit, 500))
+    const collected: OutboxRecord[] = []
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor('pending')
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('cursor_failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor || collected.length >= cap) {
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        if (!rec.desktopMirrored) {
+          collected.push(rec)
+        }
+        cursor.continue()
+      }
+    })
+    await txDone(tx)
+    collected.sort((a, b) => a.sequence - b.sequence)
+    return collected
+  }
+
   async listDeadLetters(limit = 100): Promise<DeadLetterEventRecord[]> {
     const db = await this.open()
     const tx = db.transaction([STORE_DEAD_LETTER], 'readonly')

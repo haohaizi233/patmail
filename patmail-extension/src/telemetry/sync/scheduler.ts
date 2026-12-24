@@ -375,7 +375,7 @@ export class TelemetrySyncScheduler {
             continue
           }
           await this.store.releaseBatchToPending(claimed.batch.batchId, 'HTTP_413', errNow)
-          const reducedMax = Math.max(10, Math.floor(this.policy.maxBatchEvents / 2))
+          const reducedMax = Math.max(1, Math.floor(this.policy.maxBatchEvents / 2))
           this.policy.maxBatchEvents = reducedMax
           await this.store.updateSyncState({
             activeBatchId: undefined,
@@ -393,25 +393,48 @@ export class TelemetrySyncScheduler {
 
         if (!response.ok) {
           const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          let quarantinedSpecific = false
           if (response.status === 400) {
-            await this.store.settleBatch(
-              claimed.batch.batchId,
-              {
-                acceptedEventIds: [],
-                duplicateEventIds: [],
-                rejectedEvents: claimed.events.map(ev => ({ eventId: ev.eventId, errorCode: 'HTTP_400', reason: 'bad_request_quarantined', permanent: true })),
-              },
-              errNow
-            )
-            rejectedCount += claimed.events.length
-          } else {
+            // Only quarantine explicitly schema-rejected events; never drop an entire batch on proxy/gateway 400 (R06).
+            try {
+              const maybeErr = (await response.json()) as { rejectedEvents?: Array<{ eventId?: string; reason?: string; errorCode?: string; permanent?: boolean }> }
+              if (Array.isArray(maybeErr?.rejectedEvents) && maybeErr.rejectedEvents.length > 0) {
+                const allowedIds = new Set(claimed.batch.eventIds)
+                const validRejected = maybeErr.rejectedEvents
+                  .filter(r => r && typeof r.eventId === 'string' && allowedIds.has(r.eventId) && r.permanent === true)
+                  .map(r => ({
+                    eventId: String(r.eventId),
+                    reason: String(r.reason || 'schema_rejected'),
+                    errorCode: String(r.errorCode || 'HTTP_400'),
+                    permanent: true,
+                  }))
+                if (validRejected.length > 0) {
+                  await this.store.settleBatch(
+                    claimed.batch.batchId,
+                    { acceptedEventIds: [], duplicateEventIds: [], rejectedEvents: validRejected },
+                    errNow
+                  )
+                  rejectedCount += validRejected.length
+                  quarantinedSpecific = true
+                }
+              }
+            } catch {
+              // Non-JSON 400 from proxy/WAF: release back to pending below
+            }
+          }
+          if (!quarantinedSpecific) {
             await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, errNow)
           }
+          const nextRetryAtMs = errNow + retryAfterMs
           await this.store.updateSyncState({
             activeBatchId: undefined,
-            consecutiveFailures: syncState.consecutiveFailures + 1,
+            consecutiveFailures: failures,
+            nextRetryAtMs,
             lastSyncError: `HTTP ${response.status}`,
           })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
             status: 'failed',
             uploadedBatches,
@@ -419,13 +442,50 @@ export class TelemetrySyncScheduler {
             duplicateCount,
             rejectedCount,
             error: `HTTP_${response.status}`,
+            retryAfterMs,
           }
         }
 
-        const rawJson: unknown = await response.json()
+        let rawJson: unknown
+        try {
+          rawJson = await response.json()
+        } catch {
+          const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          const nextRetryAtMs = errNow + retryAfterMs
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'invalid_json_response', errNow)
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            nextRetryAtMs,
+            lastSyncError: 'invalid_json_response',
+          })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: 'invalid_json_response',
+            retryAfterMs,
+          }
+        }
         const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, rawJson)
         if (!validated.ok) {
-          await this.store.releaseBatchToPending(claimed.batch.batchId, validated.reason, this.now())
+          const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          const nextRetryAtMs = errNow + retryAfterMs
+          await this.store.releaseBatchToPending(claimed.batch.batchId, validated.reason, errNow)
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            nextRetryAtMs,
+            lastSyncError: validated.reason,
+          })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
             status: 'failed',
             uploadedBatches,
@@ -433,6 +493,7 @@ export class TelemetrySyncScheduler {
             duplicateCount,
             rejectedCount,
             error: validated.reason,
+            retryAfterMs,
           }
         }
         const body = validated.body
@@ -460,14 +521,15 @@ export class TelemetrySyncScheduler {
 
       const endMs = this.now()
       await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
+      const finalCounts = await this.store.getCounts()
+      const fullyDrained = finalCounts.pendingCount === 0
       await this.store.updateSyncState({
         activeBatchId: undefined,
         consecutiveFailures: 0,
         nextRetryAtMs: undefined,
         lastSuccessfulSyncAtMs: uploadedBatches > 0 ? endMs : syncState.lastSuccessfulSyncAtMs,
         lastSyncError: undefined,
-        lastSyncedWindowKey: win.dateKey,
-        missedWindowDetected: false,
+        ...(fullyDrained ? { lastSyncedWindowKey: win.dateKey, missedWindowDetected: false } : { missedWindowDetected: true }),
       })
 
       return {
@@ -485,6 +547,18 @@ export class TelemetrySyncScheduler {
 }
 
 export const TELEMETRY_SYNC_ALARM = 'patmail.telemetry.sync'
+export const TELEMETRY_RETRY_ALARM = 'patmail.telemetry.retry'
+
+export function scheduleTelemetryRetryAlarm(whenMs: number, alarmsApi?: typeof chrome.alarms): void {
+  const api = alarmsApi ?? (typeof chrome !== 'undefined' ? chrome.alarms : undefined)
+  if (!api || !Number.isFinite(whenMs) || whenMs <= 0) return
+  try {
+    const maybe = api.create(TELEMETRY_RETRY_ALARM, { when: whenMs })
+    void Promise.resolve(maybe).catch(() => undefined)
+  } catch {
+    // Ignore on restricted environments
+  }
+}
 
 export function ensureTelemetrySyncAlarm(alarmsApi?: typeof chrome.alarms): void {
   if (!alarmsApi) return

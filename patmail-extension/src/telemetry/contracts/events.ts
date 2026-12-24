@@ -144,7 +144,7 @@ export interface TelemetryWorkflowInfo {
   workflowId: string
   workflowVersion?: string
   categoryId?: string
-  runId: string
+  runId?: string
   parentRunId?: string
   attemptId?: string
 }

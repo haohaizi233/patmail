@@ -45,7 +45,7 @@ describe('telemetry workflow coverage gate', () => {
       if (!source.includes(`createWorkflowTelemetrySession('${workflowId}')`)) {
         missingIntegration.push(`${workflowId} (${relPath})`)
       }
-      if (!source.includes('.start(') || !source.includes('.complete(')) {
+      if ((!source.includes('.start(') && !source.includes('.beginExecution(')) || !source.includes('.complete(')) {
         missingIntegration.push(`${workflowId} missing start/complete (${relPath})`)
       }
     }

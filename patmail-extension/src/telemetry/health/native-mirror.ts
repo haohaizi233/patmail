@@ -89,8 +89,7 @@ export class TelemetryNativeMirror {
       return { mirrored: 0, degraded: true }
     }
     try {
-      const pending = await this.store.listPendingEvents(this.maxBatch)
-      const unmirrored = pending.filter(r => !r.desktopMirrored)
+      const unmirrored = await this.store.listUnmirroredEvents(this.maxBatch)
       if (unmirrored.length === 0) return { mirrored: 0, degraded: !this.available }
 
       const sanitized: TelemetryEventV1[] = unmirrored.map(r => sanitizeTelemetryEvent(r.event))

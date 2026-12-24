@@ -80,13 +80,17 @@ export async function loadTelemetryConfig(fallbackInstallationId = ''): Promise<
       const data = await chrome.storage.local.get(TELEMETRY_CONFIG_STORAGE_KEY)
       const raw = data[TELEMETRY_CONFIG_STORAGE_KEY] as Partial<TelemetryInstallationConfig> | undefined
       if (raw && typeof raw === 'object' && raw.schemaVersion === 1) {
+        const effectiveEnabled =
+          raw.enabled !== undefined ? Boolean(raw.enabled) : raw.syncPolicy?.enabled !== undefined ? Boolean(raw.syncPolicy.enabled) : true
         const merged: TelemetryInstallationConfig = {
           ...createDefaultConfig(fallbackInstallationId),
           ...raw,
+          enabled: effectiveEnabled,
           serverBaseUrl: normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
           syncPolicy: {
             ...DEFAULT_TELEMETRY_SYNC_POLICY,
             ...(raw.syncPolicy ?? {}),
+            enabled: effectiveEnabled,
             endpointUrl: buildBatchEndpoint(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
           },
         }
@@ -117,9 +121,16 @@ export async function saveTelemetryConfig(
     // Never send old server's credential to a different telemetry server origin (Phase 9E).
     await saveTelemetryCredential(null)
   }
+  const effectiveEnabled =
+    patch.enabled !== undefined
+      ? Boolean(patch.enabled)
+      : patch.syncPolicy?.enabled !== undefined
+        ? Boolean(patch.syncPolicy.enabled)
+        : current.enabled
   const next: TelemetryInstallationConfig = {
     ...current,
     ...patch,
+    enabled: effectiveEnabled,
     ...(originChanged
       ? {
           enrollmentStatus: 'unenrolled' as const,
@@ -132,6 +143,7 @@ export async function saveTelemetryConfig(
     syncPolicy: {
       ...current.syncPolicy,
       ...(patch.syncPolicy ?? {}),
+      enabled: effectiveEnabled,
       endpointUrl: buildBatchEndpoint(serverBaseUrl),
     },
     schemaVersion: 1,

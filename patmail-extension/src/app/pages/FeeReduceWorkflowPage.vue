@@ -661,14 +661,18 @@ async function executeSelected(): Promise<void> {
       statusNotice.value = `批次已暂停。已提交 ${okCount} 件，跳过 ${skippedCount} 件，失败 ${failCount} 件，待核对 ${verifyCount} 件，未派发 ${targets.length - completed - verifyCount} 件。${pauseReason}`
       updateProgress(completed, 'hold', statusNotice.value)
       if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
+      if (skippedCount > 0) feeReduceTelemetry.recordItems('skipped', skippedCount)
       if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
       if (verifyCount > 0) feeReduceTelemetry.recordItems('unknown', verifyCount)
-      feeReduceTelemetry.complete({ status: okCount > 0 ? 'partial_success' : 'blocked' })
+      feeReduceTelemetry.complete({
+        status: okCount > 0 ? 'partial_success' : verifyCount > 0 ? 'waiting_for_confirmation' : 'blocked',
+      })
       return
     }
     statusNotice.value = `执行结束：成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}${failCount ? `，失败 ${failCount} 件，请查看各行结果` : ''}。`
     updateProgress(okCount + skippedCount + failCount, failCount ? 'fail' : 'done', statusNotice.value)
     if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
+    if (skippedCount > 0) feeReduceTelemetry.recordItems('skipped', skippedCount)
     if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
     feeReduceTelemetry.complete({ status: failCount > 0 && okCount > 0 ? 'partial_success' : failCount > 0 ? 'failed' : 'success' })
   } catch (error) {

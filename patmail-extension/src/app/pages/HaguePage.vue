@@ -236,22 +236,25 @@ const hagueTelemetry = createWorkflowTelemetrySession('hague')
 async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if(busy.value||!workspaceReady.value||oa.checking.value||oa.listing.value||stopping.value)return
   if(!materialsDurable.value){notice.value='材料尚未可靠落盘，请重新导入后再运行。';return}
-  hagueTelemetry.start()
-  hagueTelemetry.recordItems('detected', targets.length)
+  const exec = hagueTelemetry.beginExecution()
+  const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
+  exec.recordItems('detected', targets.length)
   try{
     await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
-    const savedCount = targets.filter(r => r.draft?.status === 'saved').length
+    const newSavedCount = targets.filter(r => r.draft?.status === 'saved' && !preExistingSaved.has(r)).length
+    const alreadySavedCount = targets.filter(r => r.draft?.status === 'saved' && preExistingSaved.has(r)).length
     const failedCount = targets.filter(r => r.draft?.status === 'failed').length
-    if (savedCount > 0) hagueTelemetry.recordItems('verified', savedCount)
-    if (failedCount > 0) hagueTelemetry.recordItems('failed', failedCount)
+    if (alreadySavedCount > 0) exec.recordItems('skipped', alreadySavedCount)
+    if (newSavedCount > 0) exec.recordItems('verified', newSavedCount)
+    if (failedCount > 0) exec.recordItems('failed', failedCount)
     if (stopping.value) {
-      hagueTelemetry.cancel('user_stopped')
+      exec.cancel('user_stopped')
     } else {
-      hagueTelemetry.complete({ status: failedCount > 0 && savedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
+      exec.complete({ status: failedCount > 0 && newSavedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
     }
   }
   catch(error){
-    hagueTelemetry.complete({ status: 'failed', error })
+    exec.fail(error)
     notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'
   }
 }

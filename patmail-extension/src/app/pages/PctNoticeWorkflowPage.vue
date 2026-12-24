@@ -878,32 +878,35 @@ const pctNoticeTelemetry = createWorkflowTelemetrySession('pctNotice')
 async function executeFullWorkflow(restart = false): Promise<void> {
   if (running.value || starting.value || checkingSystems.value || disposed) return
   starting.value = true
-  pctNoticeTelemetry.start()
+  const exec = pctNoticeTelemetry.beginExecution()
   try {
-    await runFullWorkflow(restart)
-    pctNoticeTelemetry.complete({ status: 'success' })
+    const snap = await silentCheckDualSystems()
+    if (!snap?.allReady) {
+      exec.complete({ status: 'blocked', attributes: { reason: 'dual_systems_not_ready' } })
+      await infoDialog({ title: '预准备未通过', message: '请先确保大客户与中小客户系统均在线后再执行。' })
+      return
+    }
+    if (!samePctNoticeOperator(snap.large, snap.sme)) {
+      exec.complete({ status: 'blocked', attributes: { reason: 'operator_mismatch' } })
+      await infoDialog({ title: '双系统账号不一致', message: PCT_SAME_OPERATOR_REQUIRED })
+      return
+    }
+    if (!snap.writeSwitchOpen) {
+      exec.complete({ status: 'blocked', attributes: { reason: 'write_switch_closed' } })
+      await infoDialog({ title: '写开关未开启', message: '全流程会执行删除待下载、二次分析与导入系统等写操作，请先在「系统设置」开启写开关。' })
+      return
+    }
+    await runFullWorkflow(restart, snap)
+    exec.complete({ status: 'success' })
   } catch (error) {
-    pctNoticeTelemetry.complete({ status: 'failed', error })
+    exec.fail(error)
     throw error
   } finally {
     starting.value = false
   }
 }
 
-async function runFullWorkflow(restart: boolean): Promise<void> {
-  const snap = await silentCheckDualSystems()
-  if (!snap?.allReady) {
-    await infoDialog({ title: '预准备未通过', message: '请先确保大客户与中小客户系统均在线后再执行。' })
-    return
-  }
-  if (!samePctNoticeOperator(snap.large, snap.sme)) {
-    await infoDialog({ title: '双系统账号不一致', message: PCT_SAME_OPERATOR_REQUIRED })
-    return
-  }
-  if (!snap.writeSwitchOpen) {
-    await infoDialog({ title: '写开关未开启', message: '全流程会执行删除待下载、二次分析与导入系统等写操作，请先在「系统设置」开启写开关。' })
-    return
-  }
+async function runFullWorkflow(restart: boolean, snap: NonNullable<Awaited<ReturnType<typeof silentCheckDualSystems>>>): Promise<void> {
   await loadDualInit(false)
   if (disposed) return
   let batch: PctBatch

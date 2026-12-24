@@ -6,40 +6,151 @@ import { TelemetrySyncScheduler } from '../sync/scheduler'
 import { TelemetryClient } from './sdk'
 
 export const TELEMETRY_CHANNEL = 'patmail-telemetry'
-export const PATMAIL_NATIVE_HOST_NAME = 'com.patmail.desktop'
+export const PATMAIL_NATIVE_HOST_NAME = 'com.patmail.desktop_manager'
+const NATIVE_PROTOCOL_VERSION = 2
+const NATIVE_REQUEST_TIMEOUT_MS = 10_000
 
 let sharedStore: TelemetryOutboxStore | null = null
 let sharedClient: TelemetryClient | null = null
 let sharedScheduler: TelemetrySyncScheduler | null = null
 let sharedMirror: TelemetryNativeMirror | null = null
+let mirrorTimer: ReturnType<typeof setTimeout> | null = null
 
+/**
+ * Protocol v2 Native Messaging sender matching patmail-desktop-manager/extension_bridge/native-bridge.js:
+ * persistent connectNative port, hello handshake for sessionNonce, requestId correlation, response in payload.
+ */
 function createChromeNativeSender(): NativeBridgeSender | undefined {
-  if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendNativeMessage !== 'function') {
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
     return undefined
   }
-  return (command, payload) =>
-    new Promise(resolve => {
+  let port: chrome.runtime.Port | null = null
+  let sessionNonce = ''
+  let requestCounter = 0
+  let helloPromise: Promise<string> | null = null
+  const pending = new Map<
+    string,
+    {
+      resolve: (value: { ok?: boolean; acceptedEventIds?: string[]; error?: string; mirroredCount?: number }) => void
+      timer: ReturnType<typeof setTimeout>
+    }
+  >()
+
+  const cleanupPort = (reason: string): void => {
+    port = null
+    sessionNonce = ''
+    helloPromise = null
+    for (const [reqId, entry] of pending.entries()) {
+      clearTimeout(entry.timer)
+      entry.resolve({ ok: false, error: reason })
+      pending.delete(reqId)
+    }
+  }
+
+  const nextRequestId = (): string => {
+    requestCounter += 1
+    return `tel_${Date.now()}_${requestCounter}`
+  }
+
+  const ensureConnected = (): Promise<string> => {
+    if (port && sessionNonce) return Promise.resolve(sessionNonce)
+    if (helloPromise) return helloPromise
+    helloPromise = new Promise<string>((resolve, reject) => {
       try {
-        chrome.runtime.sendNativeMessage(
-          PATMAIL_NATIVE_HOST_NAME,
-          { protocolVersion: 1, command, payload },
-          response => {
-            if (chrome.runtime.lastError) {
-              resolve({ ok: false, error: chrome.runtime.lastError.message })
-              return
-            }
-            resolve((response ?? { ok: false, error: 'empty_native_response' }) as {
-              ok?: boolean
-              acceptedEventIds?: string[]
-              error?: string
-              mirroredCount?: number
-            })
+        const opened = chrome.runtime.connectNative(PATMAIL_NATIVE_HOST_NAME)
+        port = opened
+        const helloId = nextRequestId()
+        const timer = setTimeout(() => {
+          pending.delete(helloId)
+          cleanupPort('native_hello_timeout')
+          reject(new Error('native_hello_timeout'))
+        }, NATIVE_REQUEST_TIMEOUT_MS)
+
+        opened.onDisconnect.addListener(() => {
+          const msg = chrome.runtime.lastError?.message || 'native_host_disconnected'
+          cleanupPort(msg)
+        })
+
+        opened.onMessage.addListener((raw: unknown) => {
+          if (!raw || typeof raw !== 'object') return
+          const msg = raw as {
+            requestId?: unknown
+            messageType?: unknown
+            payload?: { ok?: boolean; acceptedEventIds?: string[]; error?: string; mirroredCount?: number; sessionNonce?: string }
           }
-        )
+          const reqId = typeof msg.requestId === 'string' ? msg.requestId : ''
+          const entry = pending.get(reqId)
+          if (!entry) return
+          clearTimeout(entry.timer)
+          pending.delete(reqId)
+          if (msg.messageType === 'hello_result' && msg.payload?.sessionNonce) {
+            sessionNonce = String(msg.payload.sessionNonce)
+            entry.resolve({ ok: true })
+            return
+          }
+          if (msg.payload && typeof msg.payload === 'object') {
+            entry.resolve(msg.payload)
+          } else {
+            entry.resolve({ ok: false, error: 'empty_native_payload' })
+          }
+        })
+
+        pending.set(helloId, {
+          timer,
+          resolve: res => {
+            if (res.ok && sessionNonce) {
+              resolve(sessionNonce)
+            } else {
+              reject(new Error(res.error || 'native_hello_failed'))
+            }
+          },
+        })
+
+        opened.postMessage({
+          protocolVersion: NATIVE_PROTOCOL_VERSION,
+          requestId: helloId,
+          messageType: 'hello',
+          payload: {},
+        })
       } catch (err) {
-        resolve({ ok: false, error: err instanceof Error ? err.message : 'native_send_failed' })
+        cleanupPort(err instanceof Error ? err.message : 'native_connect_failed')
+        reject(err instanceof Error ? err : new Error('native_connect_failed'))
       }
+    }).finally(() => {
+      helloPromise = null
     })
+    return helloPromise
+  }
+
+  return async (command, payload) => {
+    try {
+      const nonce = await ensureConnected()
+      if (!port) return { ok: false, error: 'native_port_unavailable' }
+      const requestId = nextRequestId()
+      return await new Promise(resolve => {
+        const timer = setTimeout(() => {
+          pending.delete(requestId)
+          resolve({ ok: false, error: 'native_request_timeout' })
+        }, NATIVE_REQUEST_TIMEOUT_MS)
+        pending.set(requestId, { resolve, timer })
+        try {
+          port!.postMessage({
+            protocolVersion: NATIVE_PROTOCOL_VERSION,
+            requestId,
+            sessionNonce: nonce,
+            messageType: command,
+            payload,
+          })
+        } catch (err) {
+          clearTimeout(timer)
+          pending.delete(requestId)
+          resolve({ ok: false, error: err instanceof Error ? err.message : 'native_send_failed' })
+        }
+      })
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'native_connect_failed' }
+    }
+  }
 }
 
 function resolveRelease() {
@@ -87,9 +198,11 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       release: resolveRelease(),
       desktopMirrorStatus: () => mirror.isAvailable,
       onEventPersisted: () => {
-        if (source === 'background') {
+        if (mirrorTimer !== null) return
+        mirrorTimer = setTimeout(() => {
+          mirrorTimer = null
           void mirror.mirrorPending().catch(() => undefined)
-        }
+        }, 500)
       },
     })
   }

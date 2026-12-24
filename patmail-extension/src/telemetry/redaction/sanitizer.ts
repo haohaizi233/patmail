@@ -53,6 +53,12 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
   'detectMethod',
   'reviewStatus',
   'diagnosticEnabled',
+  'visitId',
+  'businessItemId',
+  'itemKey',
+  'operationId',
+  'contextSource',
+  'reason',
 ])
 
 const FORBIDDEN_KEY_RE =

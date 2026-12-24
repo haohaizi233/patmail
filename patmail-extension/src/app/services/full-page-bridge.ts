@@ -63,7 +63,7 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 
 function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBridge {
   const bridge: MessageBridge = {
-    async request(message, signal): Promise<ContentResponse> {
+    async request(message, signal, telemetryContext): Promise<ContentResponse> {
       if (signal?.aborted) {
         return { type: MessageType.Error, payload: { message: '请求已取消。' } }
       }
@@ -82,11 +82,22 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
       }
       const reqStartMs = Date.now()
       const requestId = generateTelemetryId('req')
-      const spanId = generateTelemetryId('spn')
-      const activeRun = getActiveRunContext(workflowId)
-      const bridgeRunId = activeRun?.runId ?? generateTelemetryId('run')
-      const traceId = activeRun?.traceId ?? requestId
-      const attemptId = activeRun?.attemptId
+      const spanId = telemetryContext?.spanId || generateTelemetryId('spn')
+      const activeRun = telemetryContext ? undefined : getActiveRunContext(workflowId)
+      const bridgeRunId = telemetryContext?.runId || activeRun?.runId || generateTelemetryId('run')
+      const traceId = telemetryContext?.traceId || activeRun?.traceId || requestId
+      const attemptId = telemetryContext?.attemptId || activeRun?.attemptId
+      const contextSource = telemetryContext ? 'explicit' : activeRun ? 'fallback' : 'generated'
+      const safeForwardedCtx = telemetryContext
+        ? {
+            runId: telemetryContext.runId.slice(0, 96),
+            traceId: telemetryContext.traceId.slice(0, 96),
+            ...(telemetryContext.attemptId ? { attemptId: telemetryContext.attemptId.slice(0, 96) } : {}),
+            spanId: spanId.slice(0, 96),
+            ...(telemetryContext.parentSpanId ? { parentSpanId: telemetryContext.parentSpanId.slice(0, 96) } : {}),
+            ...(telemetryContext.operationId ? { operationId: telemetryContext.operationId.slice(0, 96) } : {}),
+          }
+        : undefined
       if (workflowId) {
         emitTelemetryEvent({
           eventType: 'api.request.started',
@@ -94,8 +105,13 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
           severity: 'debug',
           source: 'extension',
           workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
-          trace: { traceId, spanId, requestId },
-          attributes: { module: 'full-page-bridge', messageType: message.type, ...(targetMode ? { platform: targetMode } : {}) },
+          trace: { traceId, spanId, requestId, ...(telemetryContext?.parentSpanId ? { parentSpanId: telemetryContext.parentSpanId } : {}) },
+          attributes: {
+            module: 'full-page-bridge',
+            messageType: message.type,
+            contextSource,
+            ...(targetMode ? { platform: targetMode } : {}),
+          },
           outcome: { status: 'started' },
         })
       }
@@ -103,7 +119,13 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
         sendToBackground(
           {
             type: MessageType.Workspace,
-            payload: { action: 'forward', message, ...(targetMode ? { targetMode } : {}), ...(workflowId ? { workflowId } : {}) }
+            payload: {
+              action: 'forward',
+              message,
+              ...(targetMode ? { targetMode } : {}),
+              ...(workflowId ? { workflowId } : {}),
+              ...(safeForwardedCtx ? { telemetryContext: safeForwardedCtx } : {}),
+            }
           },
           forwardTimeoutMs(message, workflowId)
         ),

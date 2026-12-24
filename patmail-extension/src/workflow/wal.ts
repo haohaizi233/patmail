@@ -42,12 +42,14 @@ export abstract class WorkflowWal<Result, Progress = never> {
     step: string,
     canDispatch: () => boolean | Promise<boolean>,
     dispatch: (checkpoint: (progress: Progress) => Promise<void>, progress: Progress | undefined) => Promise<Result>,
-    recovery?: WorkflowRecovery<Progress>
+    recovery?: WorkflowRecovery<Progress>,
+    runContext?: RunContext,
+    operationId?: string,
   ): Promise<Result> {
     if (this.active.has(scope)) throw new Error('该工作流正在执行，请等待当前结果。')
     this.active.add(scope)
     try {
-      return await this.runLocked(scope, once, step, canDispatch, dispatch, recovery)
+      return await this.runLocked(scope, once, step, canDispatch, dispatch, recovery, runContext, operationId)
     } finally {
       this.active.delete(scope)
     }
@@ -59,7 +61,9 @@ export abstract class WorkflowWal<Result, Progress = never> {
     step: string,
     canDispatch: () => boolean | Promise<boolean>,
     dispatch: (checkpoint: (progress: Progress) => Promise<void>, progress: Progress | undefined) => Promise<Result>,
-    recovery?: WorkflowRecovery<Progress>
+    recovery?: WorkflowRecovery<Progress>,
+    runContext?: RunContext,
+    operationId?: string,
   ): Promise<Result> {
     const key = { slot: 'workflow-write' as const, scope }
     const head = await this.journal({ ...key, op: 'get' })
@@ -90,14 +94,21 @@ export abstract class WorkflowWal<Result, Progress = never> {
       progress = next
     }
     await save('pending')
-    const telemetryEnv = this.resolveTelemetryEnvelope()
+    const telemetryEnv = this.resolveTelemetryEnvelope(runContext)
+    const walAttrs: Record<string, string | number | boolean> = {
+      walSlot: 'workflow-write',
+      walState: 'pending',
+      walStep: step,
+      walOnce: once,
+    }
+    if (operationId) walAttrs.operationId = operationId.slice(0, 96)
     emitTelemetryEvent({
       eventType: 'wal.intent.persisted',
       eventClass: 'audit',
       severity: 'info',
       source: 'background',
       ...telemetryEnv,
-      attributes: { walSlot: 'workflow-write', walState: 'pending', walStep: step, walOnce: once },
+      attributes: walAttrs,
       outcome: { status: 'waiting_for_confirmation', certainty: 'unconfirmed', sideEffectState: 'not_sent' },
     })
     if (!(await canDispatch())) {

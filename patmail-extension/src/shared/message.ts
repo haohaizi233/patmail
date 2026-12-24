@@ -458,7 +458,7 @@ export type WorkspaceAction =
   | { action: 'saveRules'; bundle: MailRuleBundle; expectedScope: ExpectedAccountScope }
   | { action: 'createTaskPlan'; files: SelectedPatentFile[]; queryTemplateVersion: number; expectedScope: ExpectedAccountScope }
   | { action: 'recordFileManageRun'; expectedScope: ExpectedAccountScope; run: FileManageRunInput }
-  | { action: 'forward'; message: ContentRequest; targetMode?: CustomerMode; workflowId?: string }
+  | { action: 'forward'; message: ContentRequest; targetMode?: CustomerMode; workflowId?: string; telemetryContext?: ForwardTelemetryContext }
   | { action: 'runAcceptance'; call: string; caseTypeId?: string; mailId?: string; flowType?: string; expectedFields?: Record<string, string> }
 
 export interface CreatedTaskResult {
@@ -1907,8 +1907,18 @@ function isDictionaryRequest(value: unknown): value is DictionaryLoadRequest {
   return Object.keys(value).length === 2
 }
 
+/** Minimal serializable execution context forwarded from UI workflows to background/WAL (Phase 9.1-R R02). */
+export interface ForwardTelemetryContext {
+  runId: string
+  traceId: string
+  attemptId?: string
+  spanId?: string
+  parentSpanId?: string
+  operationId?: string
+}
+
 /** 浮窗和 Content Script 同处隔离环境，通过依赖注入收发消息。 */
 export interface MessageBridge {
-  request(message: ContentRequest, signal?: AbortSignal): Promise<ContentResponse>
+  request(message: ContentRequest, signal?: AbortSignal, telemetryContext?: ForwardTelemetryContext): Promise<ContentResponse>
 }
 
