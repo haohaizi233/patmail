@@ -1,0 +1,49 @@
+{
+  "generatedAt": "2026-12-24T18:46:24.177Z",
+  "env": {
+    "node": "v26.13.0",
+    "platform": "win32 x64",
+    "cpus": 20
+  },
+  "productionFunctions": [
+    "src/telemetry/core/collection-gate.ts#DefaultCollectionGate.evaluate",
+    "src/telemetry/discovery/plan-builder.ts#compileDiscoverySnapshot",
+    "src/telemetry/profiles/registry.ts#getMeasurementProfile.normalize",
+    "src/telemetry/sync/scheduler.ts#computeStableJitterMinutes"
+  ],
+  "collectionGate200OverridesMs": {
+    "samples": 9500,
+    "p50": 0.0002,
+    "p95": 0.0003,
+    "p99": 0.0004,
+    "checksum": 10000
+  },
+  "discoveryColdCompileMs": {
+    "21": 0.214,
+    "67": 0.058,
+    "117": 0.066,
+    "217": 0.113
+  },
+  "measurementNormalizeMs": {
+    "samples": 4500,
+    "p50": 0.0001,
+    "p95": 0.0002,
+    "p99": 0.0003
+  },
+  "jitterDistribution500Insts": {
+    "windowMinutes": 90,
+    "bucketSizeMinutes": 10,
+    "maxInSingle10MinBucket": 74,
+    "buckets": {
+      "0": 63,
+      "10": 58,
+      "20": 54,
+      "30": 58,
+      "40": 40,
+      "50": 41,
+      "60": 53,
+      "70": 59,
+      "80": 74
+    }
+  }
+}

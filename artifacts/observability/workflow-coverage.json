@@ -1,27 +1,307 @@
 {
-  "generatedFrom": "src/workflow/registry/metadata.ts + tests/architecture/telemetry-coverage.test.ts",
-  "commitBaseline": "0f77bdb8da979d9f663c7cb014d3fb7bb57dc930",
+  "gitSha": "1ffd0276",
+  "generatedAt": "2026-12-24T18:46:24.556Z",
+  "totalWorkflows": 21,
+  "summary": {
+    "lifecycleVerified": 21,
+    "measurementVerified": 6,
+    "measurementUnverified": 15,
+    "browserE2EVerified": 0
+  },
   "workflows": [
-    { "workflowId": "pct-reminder", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["WorkflowPage.vue", "capabilities/runtime.ts", "telemetry-coverage.test.ts"] },
-    { "workflowId": "pct-pengcheng", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["WorkflowPage.vue", "capabilities/runtime.ts", "telemetry-coverage.test.ts"] },
-    { "workflowId": "file-manage", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["WorkflowPage.vue", "capabilities/runtime.ts", "telemetry-coverage.test.ts"] },
-    { "workflowId": "filing-export", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["WorkflowPage.vue", "capabilities/runtime.ts", "telemetry-coverage.test.ts"] },
-    { "workflowId": "hague", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["HaguePage.vue", "telemetry-e2e-runtime.test.ts", "test_phase10_1r_dual_backend.py"] },
-    { "workflowId": "jihua", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["JihuaUploadPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "billing", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["BillingWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "pctNotice", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["PctNoticeWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "feeReduce", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["FeeReduceWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "mismatchCheck", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["MismatchCheckWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "geelyProposal", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["GeelyProposalWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "cmbTransfer", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["CmbTransferWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "tclTransfer", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["TclTransferWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "qihu360Transfer", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["Qihu360TransferWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "qihu360Proposal", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["Qihu360ProposalWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "yunnanGridProposal", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["YunnanGridProposalWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "lawArticleRemarks", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["LawRemarksWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "mideaOaFeedback", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["MideaOaFeedbackWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "agentQuota", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["AgentQuotaWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "monthlyReport", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["MonthlyReportWorkflowPage.vue", "telemetry-coverage.test.ts"] },
-    { "workflowId": "publicationIntake", "registered": true, "discovered": true, "runtimeLifecycleVerified": true, "measurementVerified": true, "contextVerified": true, "policyVerified": true, "persistenceVerified": true, "syncVerified": true, "analyticsVerified": "unit_sqlite", "evidence": ["PublicationIntakeWorkflowPage.vue", "phase10-1r-lifecycle-and-measurement.test.ts"] }
+    {
+      "workflowId": "pct-reminder",
+      "kind": "catalog",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/WorkflowPage.vue",
+        "src/workflow/capabilities/runtime.ts"
+      ]
+    },
+    {
+      "workflowId": "pct-pengcheng",
+      "kind": "catalog",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/WorkflowPage.vue",
+        "src/workflow/capabilities/runtime.ts"
+      ]
+    },
+    {
+      "workflowId": "file-manage",
+      "kind": "catalog",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/WorkflowPage.vue",
+        "src/workflow/capabilities/runtime.ts"
+      ]
+    },
+    {
+      "workflowId": "filing-export",
+      "kind": "catalog",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/WorkflowPage.vue",
+        "src/workflow/capabilities/runtime.ts"
+      ]
+    },
+    {
+      "workflowId": "hague",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/HaguePage.vue",
+        "recordResult() present"
+      ]
+    },
+    {
+      "workflowId": "jihua",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/JihuaUploadPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "billing",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/BillingWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "pctNotice",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/PctNoticeWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "feeReduce",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/FeeReduceWorkflowPage.vue",
+        "recordResult() present"
+      ]
+    },
+    {
+      "workflowId": "mismatchCheck",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/MismatchCheckWorkflowPage.vue",
+        "recordResult() present"
+      ]
+    },
+    {
+      "workflowId": "geelyProposal",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/GeelyProposalWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "cmbTransfer",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/CmbTransferWorkflowPage.vue",
+        "recordResult() present"
+      ]
+    },
+    {
+      "workflowId": "tclTransfer",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/TclTransferWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "qihu360Transfer",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/Qihu360TransferWorkflowPage.vue",
+        "recordResult() present"
+      ]
+    },
+    {
+      "workflowId": "qihu360Proposal",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/Qihu360ProposalWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "yunnanGridProposal",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/YunnanGridProposalWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "mideaOaFeedback",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/MideaOaFeedbackWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "lawArticleRemarks",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/LawRemarksWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "agentQuota",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/AgentQuotaWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "monthlyReport",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "unverified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/MonthlyReportWorkflowPage.vue",
+        "lifecycle only (no direct recordResult)"
+      ]
+    },
+    {
+      "workflowId": "publicationIntake",
+      "kind": "standalone",
+      "registered": "verified",
+      "discovered": "verified",
+      "lifecycle": "verified",
+      "measurement": "verified",
+      "policy": "verified",
+      "browserE2E": "unverified",
+      "evidence": [
+        "src/app/pages/PublicationIntakeWorkflowPage.vue",
+        "recordResult() present"
+      ]
+    }
   ]
 }
