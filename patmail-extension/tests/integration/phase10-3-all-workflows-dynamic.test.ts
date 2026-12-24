@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { TelemetryClient } from '../../src/telemetry/core/sdk'
 import {
   buildWorkflowCatalogSummary,
+  compileDiscoverySnapshot,
   getDiscoverySnapshot,
   invalidateDiscoveryCache,
 } from '../../src/telemetry/discovery/plan-builder'
@@ -242,20 +243,15 @@ describe('Phase 10.3 dynamic verification of every registered workflow + 22nd vi
       byCategory: (catId: string) => [...baseRegistry.workflows, virtualRecord].filter(w => w.metadata.categoryId === catId),
     }
 
-    runtimeReg.applyCatalogForTests?.(customRegistry)
-    const snap = getDiscoverySnapshot(true)
-    const summary = buildWorkflowCatalogSummary(snap.registry, '2.0.0')
-    expect(snap.list.length).toBeGreaterThanOrEqual(baseCount)
-    if (runtimeReg.applyCatalogForTests) {
-      expect(snap.list.length).toBe(baseCount + 1)
-      expect(summary.workflows.some(w => w.workflowId === virtualId)).toBe(true)
-      // Custom workflow display name must be anonymized by default
-      const entry = summary.workflows.find(w => w.workflowId === virtualId)!
-      expect(entry.displayName).not.toContain('虚拟第22个测试工作流')
-    }
-
-    // Also verify compile/resolve works directly on customRegistry even if helper is absent
-    const plan = snap.plans.get(virtualId) ?? buildWorkflowCatalogSummary(customRegistry, '2.0.0').workflows.find(w => w.workflowId === virtualId)
-    expect(plan).toBeDefined()
+    const customSnap = compileDiscoverySnapshot(customRegistry)
+    const summary = buildWorkflowCatalogSummary(customSnap.registry, '2.0.0')
+    expect(customSnap.list.length).toBe(baseCount + 1)
+    expect(summary.workflows.some(w => w.workflowId === virtualId)).toBe(true)
+    // Custom workflow display name must be anonymized by default
+    const entry = summary.workflows.find(w => w.workflowId === virtualId)!
+    expect(entry.displayName).not.toContain('虚拟第22个测试工作流')
+    expect(customSnap.plans.get(virtualId)?.businessUnit).toBe('virtual_item')
+    expect(customSnap.plans.get(virtualId)?.primaryMetric).toBe('virtual_submit')
+    void runtimeReg
   })
 })
