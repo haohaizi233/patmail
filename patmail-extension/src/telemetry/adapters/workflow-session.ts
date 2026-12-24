@@ -1,11 +1,7 @@
-import {
-  emitTelemetryEvent,
-  getTelemetryClient,
-  getWorkflowTelemetrySpec,
-  type ActiveSpan,
-  type ActiveWorkflowRun,
-  type TelemetryOutcome,
-} from '../index'
+import type { TelemetryOutcome } from '../contracts/events'
+import { emitTelemetryEvent, getTelemetryClient } from '../core/runtime-singleton'
+import type { ActiveSpan, ActiveWorkflowRun } from '../core/sdk'
+import { getWorkflowTelemetrySpec } from './workflow-coverage'
 
 function makeUuid(prefix: string): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {

@@ -116,8 +116,8 @@ class NativeSessions:
             if command == "telemetry_sync_request":
                 from patmail_desktop.telemetry.store import DesktopTelemetryStore
 
-                status = DesktopTelemetryStore().query_status()
-                return {"ok": True, "accepted": True, **status}
+                telemetry_status = DesktopTelemetryStore().query_status()
+                return {"ok": True, "accepted": True, **telemetry_status}
             if command == "poll_commands":
                 commands = (
                     [pending.envelope] if active and pending is not None and pending.response is None else []
