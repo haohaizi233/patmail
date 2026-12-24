@@ -16,6 +16,7 @@ import {
 } from '../contracts/events'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { buildErrorFingerprint, extractStackSignature, sanitizeTelemetryEvent } from '../redaction/sanitizer'
+import type { CollectionGate, CollectionGateStats } from './collection-gate'
 
 function genId(prefix: string): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -137,6 +138,7 @@ export interface TelemetryClientOptions {
   maxQueueSize?: number
   onEventPersisted?: (eventId: string) => void
   desktopMirrorStatus?: () => boolean
+  collectionGate?: CollectionGate
 }
 
 /**
@@ -162,6 +164,7 @@ export class TelemetryClient {
   private droppedCriticalCount = 0
   private cachedInstallationId = 'pending'
   private debugEnabledUntilMs = 0
+  private collectionGate?: CollectionGate
 
   constructor(options: TelemetryClientOptions) {
     this.store = options.store
@@ -172,6 +175,15 @@ export class TelemetryClient {
     this.maxQueueSize = options.maxQueueSize ?? 500
     this.onEventPersisted = options.onEventPersisted
     this.desktopMirrorStatus = options.desktopMirrorStatus
+    this.collectionGate = options.collectionGate
+  }
+
+  setCollectionGate(gate: CollectionGate | undefined): void {
+    this.collectionGate = gate
+  }
+
+  getCollectionGateStats(): CollectionGateStats | null {
+    return this.collectionGate ? this.collectionGate.getStats() : null
   }
 
   enableDiagnosticMode(durationMs: number): void {
@@ -194,12 +206,33 @@ export class TelemetryClient {
 
   emit(input: TelemetryEventInput): void {
     if (this.internalErrorGuard) return
-    if (input.severity === 'debug' && !this.isDiagnosticModeActive()) {
+    let eventToQueue = input
+    if (this.collectionGate) {
+      const decision = this.collectionGate.evaluate(input, {
+        nowMs: this.now(),
+        localDiagnosticActive: this.isDiagnosticModeActive(),
+      })
+      if (!decision.allowed) {
+        if (input.severity === 'debug') {
+          this.droppedDebugCount += 1
+        }
+        return
+      }
+      if (decision.diagnosticSessionId) {
+        eventToQueue = {
+          ...input,
+          attributes: {
+            ...(input.attributes ?? {}),
+            diagnosticSessionId: decision.diagnosticSessionId,
+          },
+        }
+      }
+    } else if (input.severity === 'debug' && !this.isDiagnosticModeActive()) {
       this.droppedDebugCount += 1
       return
     }
     if (this.pendingQueue.length >= this.maxQueueSize) {
-      const protectedEv = this.isProtectedEvent(input)
+      const protectedEv = this.isProtectedEvent(eventToQueue)
       if (!protectedEv) {
         this.droppedDebugCount += 1
         return
@@ -211,7 +244,7 @@ export class TelemetryClient {
         this.pendingQueue.splice(idx, 1)
         this.droppedDebugCount += 1
       } else {
-        const isWalEvent = input.eventType.startsWith('wal.')
+        const isWalEvent = eventToQueue.eventType.startsWith('wal.')
         const evictIdx = isWalEvent
           ? this.pendingQueue.findIndex(item => !item.eventType.startsWith('wal.'))
           : -1
@@ -239,7 +272,7 @@ export class TelemetryClient {
         }
       }
     }
-    this.pendingQueue.push(input)
+    this.pendingQueue.push(eventToQueue)
     if (!this.flushPromise) {
       void this.flush()
     }

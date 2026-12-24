@@ -1,0 +1,276 @@
+import type { TelemetryEventInput } from '../contracts/events'
+import type { ActiveDiagnosticPolicy, TelemetryPolicyV1 } from '../policy/contracts'
+import { DEFAULT_RUNTIME_POLICY } from '../policy/contracts'
+import { detectContainsSensitiveContent } from '../redaction/sanitizer'
+
+export type CollectionDecisionReason =
+  | 'allowed'
+  | 'local-disabled'
+  | 'global-disabled'
+  | 'workflow-disabled'
+  | 'event-disabled'
+  | 'sampled-out'
+  | 'diagnostic-expired'
+  | 'privacy-rejected'
+  | 'invalid-event'
+
+export interface CollectionDecision {
+  readonly allowed: boolean
+  readonly reason: CollectionDecisionReason
+  readonly policyRevision: number
+  readonly diagnosticSessionId?: string
+}
+
+export interface CollectionContext {
+  readonly nowMs?: number
+  readonly sampleRoll?: number
+  readonly localDiagnosticActive?: boolean
+}
+
+export interface CollectionGateStats {
+  readonly allowedCount: number
+  readonly blockedByLocalCount: number
+  readonly blockedByGlobalCount: number
+  readonly blockedByWorkflowCount: number
+  readonly blockedByEventCount: number
+  readonly blockedBySamplingCount: number
+  readonly blockedByPrivacyCount: number
+  readonly diagnosticExpiredCount: number
+  readonly invalidEventCount: number
+  readonly lastPolicyRevision: number
+}
+
+export interface CollectionGate {
+  evaluate(event: TelemetryEventInput, context?: CollectionContext): CollectionDecision
+  getStats(): CollectionGateStats
+  resetStats(): void
+}
+
+export interface DefaultCollectionGateOptions {
+  getPolicy: () => Readonly<TelemetryPolicyV1>
+  isLocalEnabled?: () => boolean
+  now?: () => number
+  random?: () => number
+}
+
+const FORBIDDEN_ATTR_KEY_RE =
+  /cookie|authorization|password|passwd|secret|private_key|api_key|apikey|bearer|rawbody|mailbody|clipboard|screenshot/i
+
+function containsPrivacyViolation(event: TelemetryEventInput): boolean {
+  if (!event.attributes || typeof event.attributes !== 'object') return false
+  for (const [key, value] of Object.entries(event.attributes)) {
+    if (FORBIDDEN_ATTR_KEY_RE.test(key)) return true
+    if (typeof value === 'string' && detectContainsSensitiveContent(value)) return true
+  }
+  return false
+}
+
+function resolveActiveDiagnostic(
+  policy: Readonly<TelemetryPolicyV1>,
+  workflowId: string | undefined,
+  nowMs: number
+): { state: 'none' | 'active' | 'expired'; policy?: ActiveDiagnosticPolicy } {
+  const diag = policy.activeDiagnostic
+  if (!diag) return { state: 'none' }
+  const matchesWorkflow = !workflowId || diag.workflowId === '*' || diag.workflowId === workflowId
+  if (!matchesWorkflow) return { state: 'none' }
+  const expMs = Date.parse(diag.expiresAt)
+  if (!Number.isFinite(expMs) || expMs <= nowMs) {
+    return { state: 'expired', policy: diag }
+  }
+  return { state: 'active', policy: diag }
+}
+
+function isEventAllowedByCategory(event: TelemetryEventInput, policy: Readonly<TelemetryPolicyV1>): boolean {
+  const c = policy.collection
+  const t = event.eventType
+  if (t.startsWith('workflow.')) return c.workflowLifecycle
+  if (t.startsWith('step.')) return c.stepLifecycle
+  if (t.startsWith('business.item.')) return c.businessOutcomes
+  if (t.startsWith('wal.')) return c.wal
+  if (event.severity === 'error' || event.severity === 'critical' || t.includes('.failed')) {
+    return c.errors
+  }
+  return true
+}
+
+function deterministicRoll(event: TelemetryEventInput, fallbackRandom: () => number): number {
+  const seed = event.trace?.traceId || event.workflow?.runId || event.eventId
+  if (!seed) return fallbackRandom()
+  let h = 0x811c9dc5
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return ((h >>> 0) % 10_000) / 10_000
+}
+
+/**
+ * Single synchronous in-memory policy enforcement gate evaluated inside TelemetryClient.emit()
+ * BEFORE queueing, IndexedDB persistence, or Native Mirror dispatch.
+ *
+ * Priority order:
+ *   local kill switch > invalid/privacy > global disable > workflow disable
+ *   > event category disable > diagnostic permission > sampling > allow
+ */
+export class DefaultCollectionGate implements CollectionGate {
+  private readonly getPolicy: () => Readonly<TelemetryPolicyV1>
+  private readonly isLocalEnabled: () => boolean
+  private readonly now: () => number
+  private readonly random: () => number
+
+  private allowedCount = 0
+  private blockedByLocalCount = 0
+  private blockedByGlobalCount = 0
+  private blockedByWorkflowCount = 0
+  private blockedByEventCount = 0
+  private blockedBySamplingCount = 0
+  private blockedByPrivacyCount = 0
+  private diagnosticExpiredCount = 0
+  private invalidEventCount = 0
+  private lastPolicyRevision = 0
+
+  constructor(options: DefaultCollectionGateOptions) {
+    this.getPolicy = options.getPolicy
+    this.isLocalEnabled = options.isLocalEnabled ?? (() => true)
+    this.now = options.now ?? (() => Date.now())
+    this.random = options.random ?? (() => Math.random())
+  }
+
+  evaluate(event: TelemetryEventInput, context: CollectionContext = {}): CollectionDecision {
+    const policy = this.getPolicy() ?? DEFAULT_RUNTIME_POLICY
+    const revision = policy.revision
+    this.lastPolicyRevision = revision
+    const nowMs = context.nowMs ?? this.now()
+
+    // 1. Local non-overridable master switch
+    if (!this.isLocalEnabled()) {
+      this.blockedByLocalCount += 1
+      return { allowed: false, reason: 'local-disabled', policyRevision: revision }
+    }
+
+    // 2. Structural sanity
+    if (!event || typeof event.eventType !== 'string' || event.eventType.trim().length === 0) {
+      this.invalidEventCount += 1
+      return { allowed: false, reason: 'invalid-event', policyRevision: revision }
+    }
+
+    // 3. Privacy invariant (cannot be bypassed by diagnostics)
+    if (containsPrivacyViolation(event)) {
+      this.blockedByPrivacyCount += 1
+      return { allowed: false, reason: 'privacy-rejected', policyRevision: revision }
+    }
+
+    // 4. Organization global collection switch
+    if (!policy.collection.enabled) {
+      this.blockedByGlobalCount += 1
+      return { allowed: false, reason: 'global-disabled', policyRevision: revision }
+    }
+
+    const workflowId = event.workflow?.workflowId
+    const wfOverride = workflowId ? policy.workflowOverrides?.[workflowId] : undefined
+
+    // 5. Workflow-level override (cannot be bypassed by diagnostics)
+    if (wfOverride && wfOverride.enabled === false) {
+      this.blockedByWorkflowCount += 1
+      return { allowed: false, reason: 'workflow-disabled', policyRevision: revision }
+    }
+
+    // 6. Event-class policy
+    if (!isEventAllowedByCategory(event, policy)) {
+      this.blockedByEventCount += 1
+      return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+    }
+
+    // 7. Scoped diagnostic gating for debug events
+    const diag = resolveActiveDiagnostic(policy, workflowId, nowMs)
+    if (event.severity === 'debug') {
+      if (diag.state === 'active' && diag.policy) {
+        this.allowedCount += 1
+        return {
+          allowed: true,
+          reason: 'allowed',
+          policyRevision: revision,
+          diagnosticSessionId: diag.policy.sessionId,
+        }
+      }
+      if (context.localDiagnosticActive) {
+        this.allowedCount += 1
+        return { allowed: true, reason: 'allowed', policyRevision: revision }
+      }
+      if (diag.state === 'expired') {
+        this.diagnosticExpiredCount += 1
+        return { allowed: false, reason: 'diagnostic-expired', policyRevision: revision }
+      }
+      this.blockedByEventCount += 1
+      return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+    }
+
+    // 8. Performance sampling (diagnostic session overrides sampling for target workflow)
+    if (event.eventClass === 'performance' && !event.eventType.startsWith('workflow.')) {
+      if (!policy.collection.performance.enabled) {
+        this.blockedByEventCount += 1
+        return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+      }
+      if (diag.state === 'active' && diag.policy?.stepTiming) {
+        this.allowedCount += 1
+        return {
+          allowed: true,
+          reason: 'allowed',
+          policyRevision: revision,
+          diagnosticSessionId: diag.policy.sessionId,
+        }
+      }
+      const isSlow =
+        typeof event.outcome?.durationMs === 'number' &&
+        event.outcome.durationMs >= policy.collection.performance.slowThresholdMs
+      const isError = event.severity === 'error' || event.severity === 'critical'
+      if (!isSlow && !isError) {
+        const rate = wfOverride?.sampleRate ?? policy.collection.performance.sampleRate
+        if (rate < 1) {
+          const roll = context.sampleRoll ?? deterministicRoll(event, this.random)
+          if (rate <= 0 || roll >= rate) {
+            this.blockedBySamplingCount += 1
+            return { allowed: false, reason: 'sampled-out', policyRevision: revision }
+          }
+        }
+      }
+    }
+
+    this.allowedCount += 1
+    return {
+      allowed: true,
+      reason: 'allowed',
+      policyRevision: revision,
+      ...(diag.state === 'active' && diag.policy ? { diagnosticSessionId: diag.policy.sessionId } : {}),
+    }
+  }
+
+  getStats(): CollectionGateStats {
+    return {
+      allowedCount: this.allowedCount,
+      blockedByLocalCount: this.blockedByLocalCount,
+      blockedByGlobalCount: this.blockedByGlobalCount,
+      blockedByWorkflowCount: this.blockedByWorkflowCount,
+      blockedByEventCount: this.blockedByEventCount,
+      blockedBySamplingCount: this.blockedBySamplingCount,
+      blockedByPrivacyCount: this.blockedByPrivacyCount,
+      diagnosticExpiredCount: this.diagnosticExpiredCount,
+      invalidEventCount: this.invalidEventCount,
+      lastPolicyRevision: this.lastPolicyRevision,
+    }
+  }
+
+  resetStats(): void {
+    this.allowedCount = 0
+    this.blockedByLocalCount = 0
+    this.blockedByGlobalCount = 0
+    this.blockedByWorkflowCount = 0
+    this.blockedByEventCount = 0
+    this.blockedBySamplingCount = 0
+    this.blockedByPrivacyCount = 0
+    this.diagnosticExpiredCount = 0
+    this.invalidEventCount = 0
+    this.lastPolicyRevision = 0
+  }
+}

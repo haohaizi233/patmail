@@ -1,11 +1,12 @@
 import { bridgeRequest } from '../../../../patmail-desktop-manager/extension_bridge/native-bridge.js'
-import { loadTelemetryConfig, loadTelemetryCredential } from '../configuration/config-store'
+import { loadTelemetryConfig, loadTelemetryCredential, TELEMETRY_CONFIG_STORAGE_KEY } from '../configuration/config-store'
 import type { TelemetrySource } from '../contracts/events'
 import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native-mirror'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { TelemetryPolicyManager } from '../policy/manager'
 import { buildWorkflowCatalogSummary } from '../discovery/plan-builder'
 import { TelemetrySyncScheduler } from '../sync/scheduler'
+import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
 import { TelemetryClient } from './sdk'
 
 export const TELEMETRY_CHANNEL = 'patmail-telemetry'
@@ -16,8 +17,64 @@ let sharedClient: TelemetryClient | null = null
 let sharedScheduler: TelemetrySyncScheduler | null = null
 let sharedMirror: TelemetryNativeMirror | null = null
 let sharedPolicyManager: TelemetryPolicyManager | null = null
+let sharedCollectionGate: DefaultCollectionGate | null = null
+let localTelemetryEnabled = true
+let configWatchRegistered = false
 let lastReportedCatalogRevision = ''
 let mirrorTimer: ReturnType<typeof setTimeout> | null = null
+
+function ensureConfigWatch(): void {
+  if (configWatchRegistered) return
+  configWatchRegistered = true
+  void loadTelemetryConfig()
+    .then(cfg => {
+      localTelemetryEnabled = cfg.enabled
+    })
+    .catch(() => undefined)
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !(TELEMETRY_CONFIG_STORAGE_KEY in changes)) return
+      const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as { enabled?: boolean } | undefined
+      if (next && typeof next.enabled === 'boolean') {
+        localTelemetryEnabled = next.enabled
+      }
+    })
+  }
+}
+
+export function getTelemetryCollectionGate(): DefaultCollectionGate {
+  if (!sharedCollectionGate) {
+    ensureConfigWatch()
+    sharedCollectionGate = new DefaultCollectionGate({
+      getPolicy: () => getTelemetryPolicyManager().current(),
+      isLocalEnabled: () => localTelemetryEnabled,
+    })
+  }
+  return sharedCollectionGate
+}
+
+export function getTelemetryCollectionStats(): CollectionGateStats {
+  return getTelemetryCollectionGate().getStats()
+}
+
+export function setLocalTelemetryEnabledForTests(enabled: boolean): void {
+  localTelemetryEnabled = enabled
+}
+
+export function resetTelemetrySingletonsForTests(): void {
+  if (mirrorTimer !== null) {
+    clearTimeout(mirrorTimer)
+    mirrorTimer = null
+  }
+  sharedStore = null
+  sharedClient = null
+  sharedScheduler = null
+  sharedMirror = null
+  sharedPolicyManager = null
+  sharedCollectionGate = null
+  localTelemetryEnabled = true
+  lastReportedCatalogRevision = ''
+}
 
 /**
  * Reuses the authenticated protocol v2 `bridgeRequest()` from Desktop Manager's
@@ -108,6 +165,7 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       store: getTelemetryStore(),
       source,
       release: resolveRelease(),
+      collectionGate: getTelemetryCollectionGate(),
       desktopMirrorStatus: () => mirror.isAvailable,
       onEventPersisted: () => {
         if (mirrorTimer !== null) return
