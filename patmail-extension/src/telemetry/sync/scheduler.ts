@@ -175,6 +175,8 @@ export class TelemetrySyncScheduler {
   private readonly onProgress?: SyncSchedulerOptions['onProgress']
   private inProgress = false
   private runtimeBatchCap: number | null = null
+  private activeAbortController: AbortController | null = null
+  private abortReason: string | null = null
 
   constructor(options: SyncSchedulerOptions) {
     this.store = options.store
@@ -196,9 +198,19 @@ export class TelemetrySyncScheduler {
 
   updatePolicy(patch: Partial<TelemetrySyncPolicy>): void {
     Object.assign(this.policy, patch)
+    if (patch.enabled === false) {
+      this.abortActiveSync('permission_revoked')
+    }
     // Preserve HTTP 413 adaptive batch cap unless new policy is already smaller or equal.
     if (this.runtimeBatchCap !== null && patch.maxBatchEvents !== undefined && patch.maxBatchEvents <= this.runtimeBatchCap) {
       this.runtimeBatchCap = null
+    }
+  }
+
+  abortActiveSync(reason = 'permission_revoked'): void {
+    if (this.activeAbortController) {
+      this.abortReason = reason
+      this.activeAbortController.abort()
     }
   }
 
@@ -342,6 +354,8 @@ export class TelemetrySyncScheduler {
         }
 
         const controller = new AbortController()
+        this.activeAbortController = controller
+        this.abortReason = null
         const timer = setTimeout(() => controller.abort(), 30_000)
         let response: Response
         try {
@@ -353,6 +367,20 @@ export class TelemetrySyncScheduler {
           })
         } catch (err) {
           clearTimeout(timer)
+          this.activeAbortController = null
+          const abortReason = this.abortReason
+          this.abortReason = null
+          if (abortReason === 'permission_revoked') {
+            await this.store.releaseBatchToPending(claimed.batch.batchId, 'permission_revoked_in_flight', this.now())
+            await this.store.updateSyncState({ activeBatchId: undefined })
+            return {
+              status: 'skipped_local_disabled',
+              uploadedBatches,
+              acceptedCount,
+              duplicateCount,
+              rejectedCount,
+            }
+          }
           const msg = err instanceof Error ? err.message : 'network_error'
           await this.store.releaseBatchToPending(claimed.batch.batchId, msg, this.now())
           const failures = syncState.consecutiveFailures + 1
@@ -377,6 +405,9 @@ export class TelemetrySyncScheduler {
           }
         } finally {
           clearTimeout(timer)
+          if (this.activeAbortController === controller) {
+            this.activeAbortController = null
+          }
         }
 
         if (response.status === 401 || response.status === 403) {
@@ -417,6 +448,28 @@ export class TelemetrySyncScheduler {
             duplicateCount,
             rejectedCount,
             error: `HTTP_${response.status}`,
+            retryAfterMs,
+          }
+        }
+
+        if (response.status === 409) {
+          const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'HTTP_409_CONFLICT', errNow)
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            nextRetryAtMs: errNow + retryAfterMs,
+            lastSyncError: 'HTTP 409',
+          })
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: 'HTTP_409',
             retryAfterMs,
           }
         }

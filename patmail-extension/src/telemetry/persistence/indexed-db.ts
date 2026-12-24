@@ -303,7 +303,7 @@ export class TelemetryOutboxStore {
       ) {
         const status: TelemetryOutcome = sanitized.outcome.status
         nextRun.status = status
-        if (['success', 'partial_success', 'failed', 'cancelled', 'interrupted', 'blocked'].includes(status)) {
+        if (['success', 'no_op', 'unknown', 'partial_success', 'failed', 'cancelled', 'interrupted', 'blocked'].includes(status)) {
           nextRun.completedAtMs = nowMs
         }
       }
@@ -688,24 +688,131 @@ export class TelemetryOutboxStore {
     return removed
   }
 
+  /**
+   * Bounded reverse-cursor scan over `by_sequence` (never loads the entire table into memory).
+   */
   async listRecentEvents(limit = 200): Promise<OutboxRecord[]> {
     const db = await this.open()
     const tx = db.transaction([STORE_EVENTS], 'readonly')
-    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
+    const cap = Math.max(1, Math.min(limit, 1000))
+    const collected: OutboxRecord[] = []
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor(undefined, 'prev')
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('cursor_failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor || collected.length >= cap) {
+          resolve()
+          return
+        }
+        collected.push(cursor.value as OutboxRecord)
+        cursor.continue()
+      }
+    })
     await txDone(tx)
-    all.sort((a, b) => b.sequence - a.sequence)
-    return all.slice(0, Math.max(1, Math.min(limit, 1000)))
+    return collected
   }
 
+  /**
+   * Bounded cursor scan over `by_status_sequence` for pending events (never loads all events into memory).
+   */
   async listPendingEvents(limit = 200): Promise<OutboxRecord[]> {
     const db = await this.open()
     const tx = db.transaction([STORE_EVENTS], 'readonly')
-    const pending = await reqPromise(
-      tx.objectStore(STORE_EVENTS).index('by_status').getAll('pending') as IDBRequest<OutboxRecord[]>
-    )
+    const index = tx.objectStore(STORE_EVENTS).index('by_status_sequence')
+    const range =
+      typeof IDBKeyRange !== 'undefined'
+        ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
+        : undefined
+    const cap = Math.max(1, Math.min(limit, 1000))
+    const collected: OutboxRecord[] = []
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor(range)
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('cursor_failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor || collected.length >= cap) {
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        if (rec.status === 'pending') {
+          collected.push(rec)
+        }
+        cursor.continue()
+      }
+    })
     await txDone(tx)
-    pending.sort((a, b) => a.sequence - b.sequence)
-    return pending.slice(0, Math.max(1, Math.min(limit, 1000)))
+    return collected
+  }
+
+  /**
+   * Soft-limit capacity governance:
+   * 1. Prunes acknowledged records older than retentionMs first.
+   * 2. If still over maxEventsSoftLimit, drops low-priority pending `debug` records only.
+   * 3. NEVER silently deletes unacknowledged audit/business/WAL records.
+   */
+  async enforceCapacityBudget(
+    maxEventsSoftLimit: number,
+    ackRetentionMs: number,
+    nowMs = this.now(),
+  ): Promise<{ prunedAcknowledged: number; droppedDebug: number; degraded: boolean }> {
+    const prunedAcknowledged = await this.pruneAcknowledged(ackRetentionMs, nowMs)
+    const counts = await this.getCounts()
+    const total = counts.pendingCount + counts.inFlightCount + counts.acknowledgedCount + counts.quarantinedCount
+    if (total <= maxEventsSoftLimit) {
+      return { prunedAcknowledged, droppedDebug: 0, degraded: false }
+    }
+    let toDrop = total - maxEventsSoftLimit
+    let droppedDebug = 0
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_STORAGE_HEALTH], 'readwrite')
+    const store = tx.objectStore(STORE_EVENTS)
+    const index = store.index('by_status_sequence')
+    const range =
+      typeof IDBKeyRange !== 'undefined'
+        ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
+        : undefined
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor(range)
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('cursor_failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor || toDrop <= 0) {
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        if (rec.status === 'pending' && rec.event.severity === 'debug') {
+          cursor.delete()
+          droppedDebug += 1
+          toDrop -= 1
+        }
+        cursor.continue()
+      }
+    })
+    const degraded = toDrop > 0
+    if (droppedDebug > 0 || degraded) {
+      const healthStore = tx.objectStore(STORE_STORAGE_HEALTH)
+      const curHealth = (await reqPromise(healthStore.get('singleton') as IDBRequest<StorageHealthRecord | undefined>)) ?? {
+        id: 'singleton',
+        dbVersion: TELEMETRY_DB_VERSION,
+        dataGapDetected: false,
+        droppedDebugCount: 0,
+        droppedCriticalCount: 0,
+        updatedAtMs: nowMs,
+      }
+      curHealth.droppedDebugCount += droppedDebug
+      if (degraded) {
+        curHealth.dataGapDetected = true
+        curHealth.dataGapReason = 'soft_limit_pressure'
+      }
+      curHealth.updatedAtMs = nowMs
+      healthStore.put(curHealth)
+    }
+    await txDone(tx)
+    return { prunedAcknowledged, droppedDebug, degraded }
   }
 
   /**

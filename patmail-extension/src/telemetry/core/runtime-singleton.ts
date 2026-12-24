@@ -211,6 +211,9 @@ export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> 
       initializedAt = Date.now()
       initState = localPermissions.enabled ? 'ready' : 'disabled'
       lastInitErrorCode = resolved.status === 'last_known_good' ? resolved.errorCode : undefined
+      if (sharedScheduler) {
+        await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      }
     } catch (err) {
       initState = 'degraded'
       lastInitErrorCode = err instanceof Error ? err.message.slice(0, 64) : 'bootstrap_error'
@@ -401,6 +404,7 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
   if (!sharedScheduler) {
     sharedScheduler = new TelemetrySyncScheduler({
       store: getTelemetryStore(),
+      policy: { enabled: false },
       getAuthToken: () => loadTelemetryCredential(),
       canUpload: async () => {
         const cfg = await loadTelemetryConfig()
@@ -439,7 +443,19 @@ export function getTelemetryPolicyManager(): TelemetryPolicyManager {
     sharedPolicyManager.subscribe(() => {
       void refreshTelemetrySchedulerConfig().catch(() => undefined)
     })
-    void sharedPolicyManager.hydrate().catch(() => undefined)
+    void sharedPolicyManager
+      .hydrate()
+      .then(() => {
+        const status = sharedPolicyManager?.getCacheStatus() ?? 'uninitialized'
+        if (!policyLoaded && status !== 'invalid' && status !== 'storage_unavailable') {
+          policyCacheStatus = status
+          policyLoaded = true
+        }
+        if (sharedScheduler) {
+          void refreshTelemetrySchedulerConfig().catch(() => undefined)
+        }
+      })
+      .catch(() => undefined)
   }
   return sharedPolicyManager
 }
@@ -460,6 +476,9 @@ export async function refreshTelemetrySchedulerConfig(): Promise<void> {
     serverBaseUrlConfigured: Boolean(cfg.serverBaseUrl),
     hasAuthToken: true,
   })
+  if (!perms.canUpload) {
+    scheduler.abortActiveSync('permission_revoked')
+  }
   scheduler.updatePolicy({
     ...cfg.syncPolicy,
     ...policyPatch,
