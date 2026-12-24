@@ -2,11 +2,17 @@ export interface OverviewMetrics {
   organizationId: string
   totalRuns: number
   activeUsers: number
+  activeTerminals?: number
   verifiedItems: number
   failedItems: number
   unknownItems: number
   confirmedSuccessRate: number | null
+  verificationCoverageRate?: number | null
+  volumeByWorkflow?: Record<string, { verified: number; failed: number; unknown: number }>
+  automationWallClockHours?: number
   baselineWorkloadHours: number | null
+  humanInterventionHours?: number | null
+  estimatedNetLaborSavedHours?: number | null
   estimatedSavedHours: number | null
   totalInstallations: number
   unsyncedInstallations: number
@@ -39,6 +45,7 @@ export interface DepartmentMetric {
 }
 
 export interface WorkflowRunItem {
+  installation_id?: string
   run_id: string
   workflow_id: string
   extension_version: string | null
@@ -143,6 +150,18 @@ export async function apiLogin(username: string, password: string): Promise<Sess
   })
   if (!resp.ok) throw new Error(`登录失败（HTTP ${resp.status}）`)
   return (await resp.json()) as SessionAuth
+}
+
+export async function apiLogout(token: string): Promise<void> {
+  if (!token) return
+  try {
+    await fetch('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: buildHeaders(token),
+    })
+  } catch {
+    /* ignore logout network errors */
+  }
 }
 
 export async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   apiGet,
   apiLogin,
+  apiLogout,
   apiPatch,
   apiPost,
   workflowLabel,
@@ -52,6 +53,7 @@ const runsTotal = ref(0)
 const runsOffset = ref(0)
 const runsLimit = 25
 const selectedRunId = ref('')
+const selectedInstallationId = ref('')
 const spans = ref<SpanItem[]>([])
 const errors = ref<ErrorItem[]>([])
 const regressions = ref<RegressionItem[]>([])
@@ -132,6 +134,8 @@ async function doLogin(): Promise<void> {
 }
 
 function logout(): void {
+  const tok = session.value?.token
+  if (tok) void apiLogout(tok)
   session.value = null
   localStorage.removeItem(SESSION_KEY)
   errorState.value = ''
@@ -176,7 +180,10 @@ async function loadCurrentPage(): Promise<void> {
       runs.value = res.items
       runsTotal.value = res.total
     } else if (activePage.value === 'trace' && selectedRunId.value) {
-      const res = await apiGet<{ items: SpanItem[] }>(`/api/v1/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`, tok, controller.signal)
+      const traceUrl = selectedInstallationId.value
+        ? `/api/v1/installations/${encodeURIComponent(selectedInstallationId.value)}/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`
+        : `/api/v1/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`
+      const res = await apiGet<{ items: SpanItem[] }>(traceUrl, tok, controller.signal)
       spans.value = res.items
     } else if (activePage.value === 'errors') {
       const res = await apiGet<{ items: ErrorItem[] }>('/api/v1/errors', tok, controller.signal)
@@ -223,8 +230,9 @@ function drillToWorkflow(workflowId: string): void {
   activePage.value = 'runs'
 }
 
-function openTrace(runId: string): void {
+function openTrace(runId: string, installationId = ''): void {
   selectedRunId.value = runId
+  selectedInstallationId.value = installationId
   activePage.value = 'trace'
 }
 
@@ -325,14 +333,14 @@ onBeforeUnmount(() => {
             <small>不含重试 attempt</small>
           </div>
           <div class="kpi">
-            <span>活跃执行用户</span>
-            <strong>{{ overview.activeUsers }}</strong>
-            <small>仅计有效业务运行</small>
+            <span>活跃终端 / 活跃用户</span>
+            <strong>{{ overview.activeTerminals ?? 0 }} / {{ overview.activeUsers }}</strong>
+            <small>终端与假名化用户分离统计</small>
           </div>
           <div class="kpi" @click="activePage = 'workflows'">
             <span>已核验业务单元</span>
             <strong>{{ overview.verifiedItems }}</strong>
-            <small>失败 {{ overview.failedItems }} / 待核验 {{ overview.unknownItems }}</small>
+            <small>失败 {{ overview.failedItems }} / 待核验 {{ overview.unknownItems }} · 覆盖率 {{ formatRate(overview.verificationCoverageRate) }}</small>
           </div>
           <div class="kpi">
             <span>已确认成功率</span>
@@ -342,7 +350,7 @@ onBeforeUnmount(() => {
           <div class="kpi" @click="activePage = 'baselines'">
             <span>人工基准工作量 (小时)</span>
             <strong>{{ overview.baselineWorkloadHours ?? '暂无可靠估算' }}</strong>
-            <small>按运行日生效基线版本计算</small>
+            <small>自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h · 净节约待实测人工介入</small>
           </div>
         </div>
       </template>
@@ -470,7 +478,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="r in runs" :key="r.run_id">
+            <tr v-for="r in runs" :key="`${r.installation_id ?? 'default'}:${r.run_id}`">
               <td>{{ formatTime(r.started_at) }}</td>
               <td><strong>{{ workflowLabel(r.workflow_id) }}</strong></td>
               <td>{{ r.extension_version || '-' }}</td>
@@ -478,7 +486,7 @@ onBeforeUnmount(() => {
               <td>{{ r.duration_ms ?? '-' }}</td>
               <td>{{ r.item_verified }} / {{ r.item_failed }} / {{ r.item_unknown }}</td>
               <td>{{ r.completeness_status || (r.data_complete ? 'complete' : 'partial') }}</td>
-              <td><button class="btn" @click="openTrace(r.run_id)">查看链路</button></td>
+              <td><button class="btn" @click="openTrace(r.run_id, r.installation_id ?? '')">查看链路</button></td>
             </tr>
           </tbody>
         </table>

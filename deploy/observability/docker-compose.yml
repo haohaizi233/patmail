@@ -18,8 +18,8 @@ services:
 
   telemetry-server:
     build:
-      context: ../../patmail-telemetry-server
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: patmail-telemetry-server/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
