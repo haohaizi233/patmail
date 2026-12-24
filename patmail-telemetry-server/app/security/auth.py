@@ -155,6 +155,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "installations:read",
         "policy:read",
         "diagnostics:write",
+        "reconciliation:read",
     },
     "system_admin": {
         "metrics:read",
@@ -171,8 +172,9 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "policy:read",
         "policy:write",
         "diagnostics:write",
+        "reconciliation:read",
     },
-    "auditor": {"audit:read", "metrics:read", "policy:read"},
+    "auditor": {"audit:read", "metrics:read", "policy:read", "reconciliation:read"},
 }
 
 

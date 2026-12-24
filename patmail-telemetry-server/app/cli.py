@@ -88,6 +88,23 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    import json
+
+    from app.security.auth import TenantScope
+
+    repo = _init_repo()
+    report = repo.get_reconciliation_report(
+        TenantScope(organization_id=args.org_id),
+        date_from=args.date_from or None,
+        date_to=args.date_to or None,
+        workflow_id=args.workflow_id or None,
+        installation_id=args.installation_id or None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("consistent") else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="PatMail Telemetry Server CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -107,6 +124,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rebuild.add_argument("--dry-run", action="store_true", help="Preview rebuild counts without writing")
     p_rebuild.add_argument("--verify-only", action="store_true", help="Compare projection counts against raw events")
     p_rebuild.set_defaults(func=cmd_rebuild_projections)
+
+    p_rec = sub.add_parser("reconcile", help="Print JSON reconciliation report for an organization")
+    p_rec.add_argument("--org-id", required=True)
+    p_rec.add_argument("--date-from", default="")
+    p_rec.add_argument("--date-to", default="")
+    p_rec.add_argument("--workflow-id", default="")
+    p_rec.add_argument("--installation-id", default="")
+    p_rec.set_defaults(func=cmd_reconcile)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

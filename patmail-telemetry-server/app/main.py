@@ -514,6 +514,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return {"ok": True, "buckets": repo.rebuild_daily_metrics(principal.organization_id)}
 
+    @app.post("/api/v1/projections/rebuild")
+    def rebuild_projections_endpoint(
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+        dry_run: bool = Query(default=False, alias="dryRun"),
+        verify_only: bool = Query(default=False, alias="verifyOnly"),
+        principal: AuthPrincipal = Depends(require_permission("installations:write")),
+    ) -> dict[str, Any]:
+        res = repo.rebuild_org_projections(
+            principal.organization_id,
+            date_from=date_from,
+            date_to=date_to,
+            workflow_id=workflow_id,
+            dry_run=dry_run,
+            verify_only=verify_only,
+        )
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "projections.rebuild",
+            workflow_id or "all",
+            f"consistent={res.get('consistent')}",
+        )
+        return res
+
+    @app.get("/api/v1/reconciliation")
+    def reconciliation_report(
+        principal: AuthPrincipal = Depends(require_permission("reconciliation:read")),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        measurement_version: int | None = Query(default=None, alias="measurementVersion"),
+    ) -> dict[str, Any]:
+        report = repo.get_reconciliation_report(
+            principal.tenant_scope(),
+            date_from=date_from,
+            date_to=date_to,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            measurement_version=measurement_version,
+        )
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "reconciliation.read",
+            workflow_id or "all",
+            "ok",
+        )
+        return report
+
     # --- Phase 10: Dynamic Policy Center, Temporary Diagnostics & Dynamic Workflow Catalog ---
 
     def resolve_installation(authorization: str | None = Header(default=None)) -> dict[str, Any]:
