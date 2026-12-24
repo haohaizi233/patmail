@@ -567,6 +567,13 @@ const messageRegistry = createBackgroundMessageRegistry({
       const result = await scheduler.runSync('manual')
       return { ok: true, ...result }
     }
+    if (action === 'refreshPolicy') {
+      const perms = await getEffectiveTelemetryPermissions()
+      if (!perms.canRefreshPolicy) return { ok: false, error: 'policy_refresh_not_permitted' }
+      const res = await getTelemetryPolicyManager().refresh()
+      await refreshTelemetrySchedulerConfig()
+      return { ok: true, ...res }
+    }
     if (action === 'emit' && isRecord(message.event)) {
       client.emit(message.event as unknown as TelemetryEventInput)
       return { ok: true }

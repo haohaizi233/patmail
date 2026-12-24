@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn, execSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
@@ -19,7 +19,7 @@ const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
 const serverRoot = resolve(repoRoot, 'patmail-telemetry-server')
 const distDir = resolve(extRoot, 'dist')
-const gitSha = execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim()
+const gitSha = execSync('git rev-parse HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim()
 
 function getFreePort() {
   return new Promise((res, rej) => {
@@ -130,7 +130,7 @@ const recordResult = (testId, workflowId, layer, result, detail) => {
     gitSha,
     testFile: 'patmail-extension/tests/e2e/observability-fullstack.e2e.mjs',
     result,
-    executionMode: 'real-browser',
+    executionMode: 'transport-integration',
     backend,
     timestamp: new Date().toISOString(),
     detail,
@@ -344,12 +344,25 @@ try {
 
   const outDir = resolve(repoRoot, 'artifacts/observability')
   mkdirSync(outDir, { recursive: true })
+  const outPath = resolve(outDir, 'observability-test-results.json')
+  let merged = []
+  if (existsSync(outPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(outPath, 'utf8'))
+      if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
+        const newIds = new Set(testResults.map(r => `${r.workflowId}:${r.layer}:${r.testId}`))
+        merged = parsed.results.filter(r => !newIds.has(`${r.workflowId}:${r.layer}:${r.testId}`))
+      }
+    } catch {
+      merged = []
+    }
+  }
   writeFileSync(
-    resolve(outDir, 'observability-test-results.json'),
-    JSON.stringify({ gitSha, backend, generatedAt: new Date().toISOString(), results: testResults }, null, 2) + '\n',
+    outPath,
+    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results: [...merged, ...testResults] }, null, 2) + '\n',
     'utf8'
   )
-  console.log(`[obs-e2e] PASS (${testResults.length} real-browser scenarios, backend=${backend}, sha=${gitSha})`)
+  console.log(`[obs-e2e] PASS (${testResults.length} transport-integration scenarios, backend=${backend}, sha=${gitSha.slice(0, 8)})`)
 } catch (err) {
   console.error('[obs-e2e] FAILED:', err)
   if (serverStderr) console.error('[obs-e2e] server stderr:\n', serverStderr.slice(-2000))
