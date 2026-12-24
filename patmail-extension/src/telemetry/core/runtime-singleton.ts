@@ -65,13 +65,21 @@ function isLocalConfigReady(): boolean {
   return localConfigLoaded || !hasPersistentStorage()
 }
 
-function isCollectionReady(): boolean {
-  // R201/R202: Require BOTH trusted local config AND restored policy cache before allowing ordinary collection.
+function isControlPlaneReady(): boolean {
+  return isLocalConfigReady() && localConfigStatus !== 'invalid' && localConfigStatus !== 'storage_unavailable'
+}
+
+function isDataPlaneReady(): boolean {
+  // R301/R302: ALL data-plane capabilities (collect, upload, mirror) require BOTH trusted local config AND restored policy cache.
   if (!hasPersistentStorage()) return true
   if (!localConfigLoaded || !policyLoaded) return false
   if (localConfigStatus === 'invalid' || localConfigStatus === 'storage_unavailable') return false
   if (policyCacheStatus === 'invalid' || policyCacheStatus === 'storage_unavailable') return false
   return true
+}
+
+function isCollectionReady(): boolean {
+  return isDataPlaneReady()
 }
 
 function applyLocalConfig(cfg: {
@@ -154,7 +162,8 @@ export async function getEffectiveTelemetryPermissions(): Promise<EffectiveTelem
   }
   const remote = getTelemetryPolicyManager().current()
   return computeEffectivePermissions({
-    initialized: isLocalConfigReady(),
+    initialized: isControlPlaneReady(),
+    policyInitialized: isDataPlaneReady(),
     local: localPermissions,
     remote,
     endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),
@@ -375,11 +384,11 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       collectionGate: getTelemetryCollectionGate(),
       desktopMirrorStatus: () => mirror.isAvailable,
       onEventPersisted: () => {
-        if (!isLocalConfigReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
+        if (!isDataPlaneReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
         if (mirrorTimer !== null) return
         mirrorTimer = setTimeout(() => {
           mirrorTimer = null
-          if (!isLocalConfigReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
+          if (!isDataPlaneReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
           void mirror.mirrorPending().catch(() => undefined)
         }, 500)
       },
@@ -395,10 +404,13 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
       getAuthToken: () => loadTelemetryCredential(),
       canUpload: async () => {
         const cfg = await loadTelemetryConfig()
-        applyLocalConfig(cfg)
+        if (localConfigStatus !== 'invalid' && localConfigStatus !== 'storage_unavailable') {
+          applyLocalConfig(cfg)
+        }
         const remote = getTelemetryPolicyManager().current()
         const perms = computeEffectivePermissions({
-          initialized: isLocalConfigReady(),
+          initialized: isControlPlaneReady(),
+          policyInitialized: isDataPlaneReady(),
           local: localPermissions,
           remote,
           endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),
@@ -440,7 +452,8 @@ export async function refreshTelemetrySchedulerConfig(): Promise<void> {
   const policyPatch = getTelemetryPolicyManager().toSyncPolicyPatch()
   // R102: NEVER let remote sync.enabled override explicit local disable.
   const perms = computeEffectivePermissions({
-    initialized: isLocalConfigReady(),
+    initialized: isControlPlaneReady(),
+    policyInitialized: isDataPlaneReady(),
     local: localPermissions,
     remote,
     endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),

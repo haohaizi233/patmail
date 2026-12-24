@@ -55,6 +55,7 @@ export interface EffectiveTelemetryPermissions {
 
 export interface EffectivePermissionsInput {
   readonly initialized: boolean
+  readonly policyInitialized?: boolean
   readonly local: LocalTelemetryPermissions
   readonly remote: Pick<TelemetryPolicyV1, 'collection' | 'sync'>
   readonly endpointConfigured: boolean
@@ -100,11 +101,14 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
     })
   }
 
-  const canCollect = input.local.collectionEnabled && input.remote.collection.enabled
+  const dataPlaneReady = input.policyInitialized ?? input.initialized
+  if (!dataPlaneReady) reasons.push('policy_uninitialized')
+
+  const canCollect = dataPlaneReady && input.local.collectionEnabled && input.remote.collection.enabled
   if (!input.local.collectionEnabled) reasons.push('local_collection_disabled')
   if (!input.remote.collection.enabled) reasons.push('remote_collection_disabled')
 
-  const canUpload = input.local.syncEnabled && input.remote.sync.enabled && input.endpointConfigured
+  const canUpload = dataPlaneReady && input.local.syncEnabled && input.remote.sync.enabled && input.endpointConfigured
   if (!input.local.syncEnabled) reasons.push('local_sync_disabled')
   if (!input.remote.sync.enabled) reasons.push('remote_sync_disabled')
   if (!input.endpointConfigured) reasons.push('endpoint_unconfigured')
@@ -115,7 +119,7 @@ export function computeEffectivePermissions(input: EffectivePermissionsInput): E
   if (!input.serverBaseUrlConfigured) reasons.push('server_url_unconfigured')
   if (!input.hasAuthToken) reasons.push('missing_auth_token')
 
-  const canMirror = input.local.nativeMirrorEnabled
+  const canMirror = dataPlaneReady && input.local.nativeMirrorEnabled
   if (!input.local.nativeMirrorEnabled) reasons.push('local_mirror_disabled')
 
   return Object.freeze({
