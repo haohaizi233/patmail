@@ -66,16 +66,24 @@ export async function launchHarness({ profile = 'extension' } = {}) {
   }
 
   async function dispose() {
+    if (keepalive !== undefined) clearInterval(keepalive)
     context.off('page', watch)
     await mock.dispose()
     await context.close()
     await fixtureServer.close()
   }
 
+  let keepalive
   try {
     const worker = await extensionWorker(context)
     const extensionId = new URL(worker.url()).host
     assert.match(extensionId, /^[a-p]{32}$/)
+    // MV3 Service Worker 空闲约 30 秒会被 Chrome 回收；终止窗口内的 sendMessage
+    // 可能丢失或唤醒过慢（历史 flake：查询不返回、每页数量持续禁用）。套件期间
+    // 每 10 秒心跳保活，把空闲终止从根上排除；真发生重启时 worker 句柄自带恢复。
+    keepalive = setInterval(() => {
+      void worker.evaluate(() => true).catch(() => undefined)
+    }, 10_000)
     const tabFor = (targetPage) => waitForContentScript(worker, targetPage, { attempts: 50, intervalMs: 250 })
     async function showPanel(targetPage) {
       const tab = await tabFor(targetPage)
