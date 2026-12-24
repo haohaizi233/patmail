@@ -22,6 +22,10 @@ describe('Phase 10.1-R transport security & privacy hardening (R03 + R12)', () =
     expect(normalizeServerBaseUrl('javascript:alert(1)')).toBe('')
     expect(resolveDefaultTelemetryServerUrl('https://inanshan.sjhcip.com:8443/')).toBe('https://inanshan.sjhcip.com:8443')
     expect(resolveDefaultTelemetryServerUrl('http://inanshan.sjhcip.com:8099')).toBe('')
+    expect(resolveDefaultTelemetryServerUrl('http://43.138.138.200:8099/')).toBe('')
+    expect(resolveDefaultTelemetryServerUrl('http://43.138.138.200:8099/', { allowInsecureHttp: true })).toBe(
+      'http://43.138.138.200:8099',
+    )
   })
 
   it('R12: redacts custom workflow titles in catalog summary by default', () => {

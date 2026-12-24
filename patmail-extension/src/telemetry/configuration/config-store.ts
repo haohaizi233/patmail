@@ -35,21 +35,41 @@ export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
  * Never hardcode a public plaintext HTTP telemetry server URL in production builds (R03).
  * Configure an HTTPS endpoint via build-time VITE_TELEMETRY_SERVER_URL, deployment policy, or extension settings.
  */
-export function resolveDefaultTelemetryServerUrl(rawEnv?: string): string {
+export function resolveDefaultTelemetryServerUrl(rawEnv?: string, options?: { allowInsecureHttp?: boolean }): string {
   const candidate = typeof rawEnv === 'string' ? rawEnv : ''
-  return normalizeServerBaseUrl(candidate)
+  return normalizeServerBaseUrl(candidate, options)
 }
 
-function readBuildTimeTelemetryServerUrl(): string {
+function readBuildTimeAllowInsecureHttp(): boolean {
+  try {
+    if (import.meta.env.MODE === 'test') return false
+    return import.meta.env.VITE_TELEMETRY_ALLOW_INSECURE_HTTP === 'true'
+  } catch {
+    return false
+  }
+}
+
+function readBuildTimeTelemetryServerUrl(allowInsecureHttp: boolean): string {
   try {
     if (import.meta.env.MODE === 'test') return ''
-    return resolveDefaultTelemetryServerUrl(import.meta.env.VITE_TELEMETRY_SERVER_URL as string | undefined)
+    return resolveDefaultTelemetryServerUrl(import.meta.env.VITE_TELEMETRY_SERVER_URL as string | undefined, {
+      allowInsecureHttp,
+    })
   } catch {
     return ''
   }
 }
 
-export const DEFAULT_TELEMETRY_SERVER_URL = readBuildTimeTelemetryServerUrl()
+const BUILD_TIME_ALLOW_INSECURE_HTTP = readBuildTimeAllowInsecureHttp()
+export const DEFAULT_TELEMETRY_SERVER_URL = readBuildTimeTelemetryServerUrl(BUILD_TIME_ALLOW_INSECURE_HTTP)
+const BUILD_TIME_ALLOWED_HTTP_ORIGIN = (() => {
+  if (!BUILD_TIME_ALLOW_INSECURE_HTTP || !DEFAULT_TELEMETRY_SERVER_URL.startsWith('http://')) return ''
+  try {
+    return new URL(DEFAULT_TELEMETRY_SERVER_URL).origin
+  } catch {
+    return ''
+  }
+})()
 
 let memoryConfig: TelemetryInstallationConfig | null = null
 let memoryCredential: string | null = null
@@ -84,7 +104,14 @@ export function normalizeServerBaseUrl(raw: string, options?: { allowInsecureHtt
     if (parsed.protocol === 'https:') {
       return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
     }
-    if (parsed.protocol === 'http:' && (isLoopbackHost(parsed.hostname) || options?.allowInsecureHttp === true)) {
+    if (
+      parsed.protocol === 'http:' &&
+      (isLoopbackHost(parsed.hostname) ||
+        options?.allowInsecureHttp === true ||
+        (options?.allowInsecureHttp !== false &&
+          Boolean(BUILD_TIME_ALLOWED_HTTP_ORIGIN) &&
+          parsed.origin === BUILD_TIME_ALLOWED_HTTP_ORIGIN))
+    ) {
       return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
     }
     return ''
