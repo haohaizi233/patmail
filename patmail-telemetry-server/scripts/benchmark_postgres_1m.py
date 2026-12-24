@@ -28,7 +28,7 @@ def percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
     s = sorted(values)
-    idx = min(len(s) - 1, max(0, int(round((p / 100.0) * (len(s) - 1)))))
+    idx = min(len(s) - 1, max(0, round((p / 100.0) * (len(s) - 1))))
     return round(s[idx], 3)
 
 
@@ -155,7 +155,8 @@ def main() -> None:
 
             cur.execute("SELECT COUNT(*) FROM telemetry_events")
             actual_count = int(cur.fetchone()[0])
-            assert actual_count == total_events, f"expected {total_events}, got {actual_count}"
+            if actual_count != total_events:
+                raise RuntimeError(f"expected {total_events}, got {actual_count}")
 
             # Duplicate idempotency check
             cur.execute(

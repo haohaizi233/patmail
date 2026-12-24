@@ -17,9 +17,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi.testclient import TestClient
-
 from app.main import create_app
+from fastapi.testclient import TestClient
 from tests.db_factory import make_test_settings
 
 
@@ -54,10 +53,11 @@ def main() -> None:
 
         app = create_app(make_test_settings(db_url, org_id))
         client = TestClient(app)
-        app.state.repo.create_admin_user("bench-admin", "StrongBenchPass123!", org_id, [], ["system_admin"])
+        ephemeral_pw = f"ephemeral-{uuid.uuid4().hex}"
+        app.state.repo.create_admin_user("bench-admin", ephemeral_pw, org_id, [], ["system_admin"])
         admin_tok = client.post(
             "/api/v1/auth/login",
-            json={"username": "bench-admin", "password": "StrongBenchPass123!"},
+            json={"username": "bench-admin", "password": ephemeral_pw},
         ).json()["token"]
         auth_admin = {"Authorization": f"Bearer {admin_tok}"}
 
