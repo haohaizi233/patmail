@@ -23,6 +23,7 @@ import { isQueryGuid } from '../query/query-validator'
 import { joinCaseVolumes, splitCaseVolumes } from '../customer/volume-list'
 import { TemplateLoadCoordinator } from '../query/load-coordinator'
 import { historyLabels } from '../query/history-labels'
+import { peekHistoryList, readHistoryList, reconcileHistoryList } from '../query/history-list-cache'
 import { confirmDialog } from '../app/dialog'
 import { downloadTemplateJson, readTemplateJson, templateJsonFileName, templateJsonText } from '../query/template-json'
 import { MessageType, type MessageBridge } from '../shared/message'
@@ -253,30 +254,43 @@ function titleToSave(): string {
   if (!selected) return typed
   return typed === templateLabel(selected) ? selected.name : typed
 }
-async function loadTemplates(force: boolean): Promise<void> {
+async function loadTemplates(force: boolean, options: { allowEmpty?: boolean } = {}): Promise<void> {
   if (!canRead.value || !props.bridge) {
-    message.value = '请先确认 EASY 已登录。'
+    if (templates.value.length === 0) message.value = '请先确认 EASY 已登录。'
     return
   }
+  const hasCache = templates.value.length > 0
+  const silent = hasCache && !force
   const ticket = loads.begin()
-  loading.value = true
-  message.value = ''
+  if (!silent) loading.value = true
+  if (!hasCache) message.value = ''
   try {
     const response = await props.bridge.request({ type: MessageType.ListHistoryQueries, payload: { force, surface: 'limit' } }, ticket.signal)
     if (!loads.isCurrent(ticket.id)) return
     if (response.type !== MessageType.HistoryQueriesResult || !response.payload.ok) {
-      templates.value = []
-      message.value = response.type === MessageType.Error
-        ? response.payload.message
-        : response.type === MessageType.HistoryQueriesResult && !response.payload.ok
-          ? response.payload.error.message
-          : '期限模板没有读到。'
+      if (!hasCache || force) {
+        if (!hasCache) templates.value = []
+        message.value = response.type === MessageType.Error
+          ? response.payload.message
+          : response.type === MessageType.HistoryQueriesResult && !response.payload.ok
+            ? response.payload.error.message
+            : '期限模板没有读到。'
+      }
       return
     }
-    templates.value = response.payload.data
-    if (response.payload.data.length === 0) message.value = '当前账号还没有期限监控模板。'
+    if (props.userId) {
+      const reconciled = await reconcileHistoryList(props.userId, 'limit', response.payload.data, { allowEmpty: options.allowEmpty })
+      if (!loads.isCurrent(ticket.id)) return
+      if (reconciled.changed || templates.value.length === 0) {
+        templates.value = reconciled.list
+      }
+      if (reconciled.list.length === 0) message.value = '当前账号还没有期限监控模板。'
+    } else {
+      templates.value = response.payload.data
+      if (response.payload.data.length === 0) message.value = '当前账号还没有期限监控模板。'
+    }
   } catch {
-    if (loads.isCurrent(ticket.id)) message.value = '读取期限模板失败。'
+    if (loads.isCurrent(ticket.id) && (!hasCache || force)) message.value = '读取期限模板失败。'
   } finally {
     if (loads.isCurrent(ticket.id)) loading.value = false
   }
@@ -350,7 +364,7 @@ async function saveTemplate(): Promise<void> {
         : response.type === MessageType.Error ? response.payload.message : '原网站没有保存这份期限模板。'
       return
     }
-    await loadTemplates(true)
+    await loadTemplates(true, { allowEmpty: true })
     // 原站带 query_id 保存也是另存一份新的，不是覆盖。优先选中新存出来的那份。
     const created = templates.value.find(item => !before.has(item.id) && item.name === title)
     const saved = created ?? (queryId ? templates.value.find(item => item.id === queryId) : undefined)
@@ -398,7 +412,7 @@ async function deleteTemplate(): Promise<void> {
       return
     }
     selectedId.value = ''
-    await loadTemplates(true)
+    await loadTemplates(true, { allowEmpty: true })
     message.value = '已从原网站删除这份期限模板。'
   } catch {
     message.value = '删除期限模板失败。'
@@ -627,8 +641,18 @@ watch(() => props.userId, () => {
   checkMessage.value = ''
   applySeed()
   if (props.userId) {
-    activateOptionFallback(props.userId)
-    void hydrateOptionFallback(props.userId)
+    const userId = props.userId
+    const syncCached = peekHistoryList(userId, 'limit')
+    if (syncCached.length > 0) templates.value = syncCached
+    else {
+      void readHistoryList(userId, 'limit').then(stored => {
+        if (props.userId === userId && templates.value.length === 0 && stored.length > 0) {
+          templates.value = stored
+        }
+      })
+    }
+    activateOptionFallback(userId)
+    void hydrateOptionFallback(userId)
     void loadTemplates(false)
     void loadPickers(false)
   }

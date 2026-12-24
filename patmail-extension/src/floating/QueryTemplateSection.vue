@@ -18,7 +18,7 @@ import { fallbackFields, formCheckDiff, formFieldKey, hiddenFormFields, mergeFor
 import { activateOptionFallback, FILE_BASIC_OPTION_FIELDS, FILE_FLOW_OPTION_FIELDS, hasSavedChoices, hydrateOptionFallback, optionFallbackEpoch, rememberDictionaries, rememberFormFields, savedChoices, scopeSavedChoices, subscribeOptionFallback } from '../query/option-fallback'
 import { describeOptionPull, describeOptionUpdate, OPTION_PULL_FALLBACK, OPTION_PULL_UNCHANGED } from '../query/option-pull-notes'
 import EmptyGuide from '../app/components/EmptyGuide.vue'
-import { peekHistoryList, readHistoryList, saveHistoryList } from '../query/history-list-cache'
+import { peekHistoryList, readHistoryList, reconcileHistoryList, saveHistoryList } from '../query/history-list-cache'
 import { historyLabels } from '../query/history-labels'
 import { confirmDialog } from '../app/dialog'
 import { TemplateLoadCoordinator } from '../query/load-coordinator'
@@ -877,9 +877,11 @@ async function loadHistory(force: boolean): Promise<void> {
     if (historyOptions.value.length === 0) historyMessage.value = '请先确认 EASY 已登录。'
     return
   }
+  const hasCache = historyOptions.value.length > 0
+  const silent = hasCache && !force
   const ticket = loads.begin()
-  loadingHistory.value = true
-  if (historyOptions.value.length === 0) historyMessage.value = ''
+  if (!silent) loadingHistory.value = true
+  if (!hasCache) historyMessage.value = ''
   try {
     let response = await props.bridge.request({ type: MessageType.ListHistoryQueries, payload: { force } }, ticket.signal)
     if (loads.isCurrent(ticket.id) && response.type === MessageType.HistoryQueriesResult && !response.payload.ok && response.payload.error.code === 'SESSION_EXPIRED') {
@@ -905,8 +907,17 @@ async function loadHistory(force: boolean): Promise<void> {
       historyMessage.value = response.payload.error.message
       return
     }
-    rememberHistory(response.payload.data)
-    if (response.payload.data.length === 0 && localTemplates.value.length === 0 && props.mode === 'history' && current) historyMessage.value = '当前账号还没有查询模板。'
+    if (props.userId) {
+      const reconciled = await reconcileHistoryList(props.userId, 'file', response.payload.data, { allowEmpty: force })
+      if (!loads.isCurrent(ticket.id)) return
+      if (reconciled.changed || historyOptions.value.length === 0) {
+        historyOptions.value = reconciled.list
+        if (reconciled.list.length > 0) historyMessage.value = ''
+      }
+    } else {
+      rememberHistory(response.payload.data)
+    }
+    if (response.payload.data.length === 0 && localTemplates.value.length === 0 && props.mode === 'history' && current && historyOptions.value.length === 0) historyMessage.value = '当前账号还没有查询模板。'
     if (!current) return
     const summary = await loadDictionaries(ticket.id, ticket.signal)
     if (!loads.isCurrent(ticket.id)) return

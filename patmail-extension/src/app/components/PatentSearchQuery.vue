@@ -12,6 +12,8 @@ import {
 } from '../../api/patent-form'
 import type { PatentInitData, PatentOptionItem, PatentSearchQuery, PatentSearchRow } from '../../api/patent-search-types'
 import { searchPatents } from '../../query/query-requests'
+import { peekHistoryList, readHistoryList, reconcileHistoryList } from '../../query/history-list-cache'
+import { peekQueryMeta, queryMetaScope, readQueryMeta, reconcileQueryMeta } from '../../query/query-meta-cache'
 import type { HistoryQueryOption } from '../../api/query-history'
 import { readFilingTimeout, writeFilingTimeout } from '../../api/query-timeout'
 import type { FileSearchTimeoutMs } from '../../api/file-search-params'
@@ -320,43 +322,150 @@ function buildQuery(): PatentSearchQuery {
   }
 }
 
-async function loadInit(): Promise<void> {
+function hasPatentInitOptions(data: PatentInitData | null): boolean {
+  if (!data) return false
+  return (
+    data.countries.length > 0 ||
+    data.applyTypes.length > 0 ||
+    data.bussTypes.length > 0 ||
+    data.caseStatuses.length > 0 ||
+    data.ctrlProcs.length > 0 ||
+    data.procStatuses.length > 0 ||
+    data.caseDirections.length > 0 ||
+    data.customerStatuses.length > 0 ||
+    data.applyTags.length > 0 ||
+    data.reviewStages.length > 0 ||
+    data.technicals.length > 0 ||
+    data.products.length > 0 ||
+    data.branchDepts.length > 0 ||
+    data.depts.length > 0 ||
+    data.users.length > 0 ||
+    data.agencies.length > 0
+  )
+}
+
+function mergePatentInitData(previous: PatentInitData | null, incoming: PatentInitData): PatentInitData {
+  if (!previous) return incoming
+  const pickList = <T>(next: readonly T[], prev: readonly T[]): T[] => (next.length > 0 ? [...next] : [...prev])
+  const zlLanguages = pickList(incoming.zlLanguages ?? [], previous.zlLanguages ?? [])
+  return {
+    caseTypeId: incoming.caseTypeId || previous.caseTypeId,
+    countries: pickList(incoming.countries, previous.countries),
+    applyTypes: pickList(incoming.applyTypes, previous.applyTypes),
+    bussTypes: pickList(incoming.bussTypes, previous.bussTypes),
+    caseStatuses: pickList(incoming.caseStatuses, previous.caseStatuses),
+    ctrlProcs: pickList(incoming.ctrlProcs, previous.ctrlProcs),
+    procStatuses: pickList(incoming.procStatuses, previous.procStatuses),
+    caseDirections: pickList(incoming.caseDirections, previous.caseDirections),
+    customerStatuses: pickList(incoming.customerStatuses, previous.customerStatuses),
+    applyTags: pickList(incoming.applyTags, previous.applyTags),
+    reviewStages: pickList(incoming.reviewStages, previous.reviewStages),
+    technicals: pickList(incoming.technicals, previous.technicals),
+    products: pickList(incoming.products, previous.products),
+    branchDepts: pickList(incoming.branchDepts, previous.branchDepts),
+    depts: pickList(incoming.depts, previous.depts),
+    users: pickList(incoming.users, previous.users),
+    agencies: pickList(incoming.agencies, previous.agencies),
+    caseCoefficients: pickList(incoming.caseCoefficients, previous.caseCoefficients),
+    customerFroms: pickList(incoming.customerFroms, previous.customerFroms),
+    fromStages: pickList(incoming.fromStages, previous.fromStages),
+    generationStatuses: pickList(incoming.generationStatuses, previous.generationStatuses),
+    ...(zlLanguages.length > 0 ? { zlLanguages } : {}),
+    protectionCenters: pickList(incoming.protectionCenters, previous.protectionCenters),
+    applicantTypes: pickList(incoming.applicantTypes, previous.applicantTypes),
+    sourceTypes: pickList(incoming.sourceTypes, previous.sourceTypes),
+    customerClasses: pickList(incoming.customerClasses, previous.customerClasses),
+    businessCoops: pickList(incoming.businessCoops, previous.businessCoops),
+    relateTypes: pickList(incoming.relateTypes, previous.relateTypes),
+    savedColumns: pickList(incoming.savedColumns, previous.savedColumns),
+    fieldColumns: Object.keys(incoming.fieldColumns).length > 0 ? { ...incoming.fieldColumns } : { ...previous.fieldColumns },
+    warnings: [],
+  }
+}
+
+function applyPatentInitData(data: PatentInitData): void {
+  initData.value = data
+  if (data.caseTypeId) {
+    fields.value.case_type = data.caseTypeId
+  }
+  if (!hasCustomColEdit.value && data.savedColumns.length) {
+    const validSet = new Set(PATENT_COLUMNS.map(c => c.field))
+    const filtered = data.savedColumns.filter(col => validSet.has(col))
+    if (filtered.length) visibleCols.value = filtered
+  }
+}
+
+function hydratePatentCaches(): void {
+  if (!props.userId) return
+  const userId = props.userId
+  const cachedHistory = peekHistoryList(userId, 'patent')
+  if (cachedHistory.length > 0) {
+    historyOptions.value = cachedHistory
+  } else {
+    void readHistoryList(userId, 'patent').then(stored => {
+      if (props.userId === userId && historyOptions.value.length === 0 && stored.length > 0) {
+        historyOptions.value = stored
+      }
+    })
+  }
+  const initScope = queryMetaScope('patent-init', userId)
+  const cachedInit = peekQueryMeta<PatentInitData>(initScope)
+  if (hasPatentInitOptions(cachedInit) && cachedInit) {
+    applyPatentInitData(cachedInit)
+  } else {
+    void readQueryMeta<PatentInitData>(initScope).then(saved => {
+      if (props.userId === userId && !hasPatentInitOptions(initData.value) && hasPatentInitOptions(saved) && saved) {
+        applyPatentInitData(saved)
+      }
+    })
+  }
+}
+
+async function loadInit(force = false): Promise<void> {
   const b = activeBridge()
   if (!b || !props.userId) return
-  initLoading.value = true
-  initError.value = ''
+  const hasCache = hasPatentInitOptions(initData.value)
+  const silent = hasCache && !force
+  if (!silent) {
+    initLoading.value = true
+    initError.value = ''
+  }
   try {
     const res = await b.request({ type: MessageType.LoadPatentInit })
     if (res.type === MessageType.LoadPatentInitResult && res.payload.ok) {
-      initData.value = res.payload.data
-      if (res.payload.data.caseTypeId) {
-        fields.value.case_type = res.payload.data.caseTypeId
+      const reconciled = await reconcileQueryMeta(queryMetaScope('patent-init', props.userId), res.payload.data, {
+        isMeaningful: hasPatentInitOptions,
+        merge: (prev, incoming) => mergePatentInitData(prev, incoming),
+      })
+      if (reconciled.changed && reconciled.value) {
+        applyPatentInitData(reconciled.value)
+      } else if (!hasCache) {
+        applyPatentInitData(res.payload.data)
       }
-      if (!hasCustomColEdit.value && res.payload.data.savedColumns.length) {
-        const validSet = new Set(PATENT_COLUMNS.map(c => c.field))
-        const filtered = res.payload.data.savedColumns.filter(col => validSet.has(col))
-        if (filtered.length) visibleCols.value = filtered
-      }
-      if (res.payload.data.warnings.length) {
+      if (!silent && res.payload.data.warnings.length) {
         initError.value = res.payload.data.warnings.join('；')
       }
-    } else if (res.type === MessageType.LoadPatentInitResult && !res.payload.ok) {
-      initError.value = res.payload.error.message
-    } else if (res.type === MessageType.Error) {
-      initError.value = res.payload.message
+    } else if (!silent) {
+      if (res.type === MessageType.LoadPatentInitResult && !res.payload.ok) {
+        initError.value = res.payload.error.message
+      } else if (res.type === MessageType.Error) {
+        initError.value = res.payload.message
+      }
     }
   } finally {
-    initLoading.value = false
+    if (!silent) initLoading.value = false
   }
 }
 
 let historyListSeq = 0
 
-async function loadHistoryList(force = false): Promise<void> {
+async function loadHistoryList(force = false, opts: { allowEmpty?: boolean } = {}): Promise<void> {
   const b = activeBridge()
   if (!b || !props.userId) return
+  const hasCache = historyOptions.value.length > 0
+  const silent = hasCache && !force
   const seq = ++historyListSeq
-  loadingHistory.value = true
+  if (!silent) loadingHistory.value = true
   try {
     const res = await b.request({
       type: MessageType.ListHistoryQueries,
@@ -364,7 +473,11 @@ async function loadHistoryList(force = false): Promise<void> {
     })
     if (seq !== historyListSeq) return
     if (res.type === MessageType.HistoryQueriesResult && res.payload.ok) {
-      historyOptions.value = res.payload.data
+      const reconciled = await reconcileHistoryList(props.userId, 'patent', res.payload.data, { allowEmpty: opts.allowEmpty })
+      if (seq !== historyListSeq) return
+      if (reconciled.changed || historyOptions.value.length === 0) {
+        historyOptions.value = reconciled.list
+      }
       if (selectedHistoryId.value && !historyOptions.value.some(item => item.id === selectedHistoryId.value)) {
         selectedHistoryId.value = ''
         historyExportColumns.value = []
@@ -484,7 +597,7 @@ async function saveHistoryQuery(): Promise<void> {
     if (res.type === MessageType.HistoryQuerySaved && res.payload.ok) {
       saveTitle.value = ''
       historyMessage.value = `已保存模板「${title}」`
-      await loadHistoryList(true)
+      await loadHistoryList(true, { allowEmpty: true })
     } else if (res.type === MessageType.HistoryQuerySaved && !res.payload.ok) {
       historyMessage.value = res.payload.error.message
     } else if (res.type === MessageType.Error) {
@@ -509,7 +622,7 @@ async function deleteHistoryQuery(): Promise<void> {
     if (res.type === MessageType.HistoryQueryDeleted && res.payload.ok) {
       selectedHistoryId.value = ''
       historyMessage.value = '已删除模板'
-      await loadHistoryList(true)
+      await loadHistoryList(true, { allowEmpty: true })
     } else if (res.type === MessageType.HistoryQueryDeleted && !res.payload.ok) {
       historyMessage.value = res.payload.error.message
     } else if (res.type === MessageType.Error) {
@@ -531,8 +644,17 @@ watch(
     }
     let current = true
     onCleanup(() => { current = false })
-    ctrlProcStatus.value = 'loading'
-    ctrlProcOptions.value = []
+    const scope = queryMetaScope('patent-ctrl-proc', props.userId, `${countryIds}|${procType}`)
+    const cached = peekQueryMeta<TreeOption[]>(scope) ?? await readQueryMeta<TreeOption[]>(scope)
+    if (!current) return
+    const hasCache = Boolean(cached && cached.length > 0)
+    if (hasCache && cached) {
+      ctrlProcOptions.value = cached
+      ctrlProcStatus.value = 'ready'
+    } else {
+      ctrlProcStatus.value = 'loading'
+      ctrlProcOptions.value = []
+    }
     try {
       const res = await b.request({
         type: MessageType.LoadPatentCtrlProc,
@@ -540,13 +662,22 @@ watch(
       })
       if (!current) return
       if (res.type !== MessageType.LoadPatentCtrlProcResult || !res.payload.ok) {
-        ctrlProcStatus.value = 'invalid'
+        if (!hasCache) ctrlProcStatus.value = 'invalid'
         return
       }
-      ctrlProcOptions.value = res.payload.data
-      ctrlProcStatus.value = res.payload.data.length ? 'ready' : 'empty'
+      const reconciled = await reconcileQueryMeta(scope, res.payload.data, {
+        isMeaningful: list => list.length > 0,
+      })
+      if (!current) return
+      if (reconciled.changed && reconciled.value) {
+        ctrlProcOptions.value = reconciled.value
+        ctrlProcStatus.value = reconciled.value.length ? 'ready' : 'empty'
+      } else if (!hasCache) {
+        ctrlProcOptions.value = res.payload.data
+        ctrlProcStatus.value = res.payload.data.length ? 'ready' : 'empty'
+      }
     } catch {
-      if (current) ctrlProcStatus.value = 'invalid'
+      if (current && !hasCache) ctrlProcStatus.value = 'invalid'
     }
   }
 )
@@ -693,10 +824,14 @@ onMounted(() => {
       queryTimeoutMs.value = value
     })
   }
+  hydratePatentCaches()
   void loadInit()
 })
 watch(() => props.isActive, active => {
-  if (active) void loadHistoryList()
+  if (active) {
+    hydratePatentCaches()
+    void loadHistoryList()
+  }
 }, { immediate: true })
 </script>
 

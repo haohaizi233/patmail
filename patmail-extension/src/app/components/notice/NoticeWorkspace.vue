@@ -6,6 +6,7 @@ import {
   mergeNoticeInitData,
   peekNoticeInitCache,
   readNoticeInitCache,
+  sameNoticeInitSnapshot,
   saveNoticeInitCache
 } from '../../../query/notice-init-cache'
 import { searchNotices } from '../../../query/query-requests'
@@ -414,12 +415,18 @@ async function loadInit(options: { silent?: boolean } = {}): Promise<void> {
         preserveCounts: true,
         silent: silent || hadCachedBefore
       })
-      initData.value = merged
-      if (merged.users.length > 0) {
-        userOptions.value = mapUsersToTree(merged.users)
+      const nextUsers = merged.users.length > 0 ? mapUsersToTree(merged.users) : userOptions.value
+      const currentSnap = initData.value
+        ? { initData: initData.value, userOptions: userOptions.value }
+        : null
+      if (!sameNoticeInitSnapshot(currentSnap, { initData: merged, userOptions: nextUsers })) {
+        initData.value = merged
+        if (merged.users.length > 0) {
+          userOptions.value = nextUsers
+        }
+        applyInitDefaults(merged)
+        persistNoticeCache()
       }
-      applyInitDefaults(merged)
-      persistNoticeCache()
     } else if (!silent && !hadCachedBefore) {
       if (initResp.type === MessageType.LoadNoticeInitResult && !initResp.payload.ok) {
         statusError.value = initResp.payload.error.message

@@ -4,6 +4,7 @@ import type {
   NoticeOptionItem
 } from '../api/notice-types'
 import type { TreeOption } from './option-tree'
+import { peekQueryMeta, queryMetaScope, readQueryMeta, reconcileQueryMeta, sameQueryMeta } from './query-meta-cache'
 
 export interface NoticeInitCacheSnapshot {
   initData: NoticeInitData
@@ -245,15 +246,51 @@ export function mergeNoticeInitData(
   return merged
 }
 
+export function sameNoticeInitSnapshot(
+  left: { initData: NoticeInitData; userOptions: TreeOption[] } | null,
+  right: { initData: NoticeInitData; userOptions: TreeOption[] }
+): boolean {
+  if (!left) return false
+  const cleanLeft = sanitizeSnapshot({
+    initData: { ...left.initData, warnings: [] },
+    userOptions: left.userOptions,
+    savedAt: 0
+  })
+  const cleanRight = sanitizeSnapshot({
+    initData: { ...right.initData, warnings: [] },
+    userOptions: right.userOptions,
+    savedAt: 0
+  })
+  if (!cleanLeft || !cleanRight) return false
+  return sameQueryMeta(
+    { initData: cleanLeft.initData, userOptions: cleanLeft.userOptions },
+    { initData: cleanRight.initData, userOptions: cleanRight.userOptions }
+  )
+}
+
 export function peekNoticeInitCache(userId: string): NoticeInitCacheSnapshot | null {
-  const hit = memory.get(normalizeUserKey(userId))
-  return hit ? cloneSnapshot(hit) : null
+  const key = normalizeUserKey(userId)
+  const hit = memory.get(key)
+  if (hit) return cloneSnapshot(hit)
+  const walHit = peekQueryMeta<unknown>(queryMetaScope('notice-init', key))
+  const parsed = sanitizeSnapshot(walHit)
+  if (parsed) {
+    memory.set(key, parsed)
+    return cloneSnapshot(parsed)
+  }
+  return null
 }
 
 export async function readNoticeInitCache(userId: string): Promise<NoticeInitCacheSnapshot | null> {
   const key = normalizeUserKey(userId)
   const hit = memory.get(key)
   if (hit) return cloneSnapshot(hit)
+  const walHit = await readQueryMeta<unknown>(queryMetaScope('notice-init', key))
+  const walParsed = sanitizeSnapshot(walHit)
+  if (walParsed && hasCachedNoticeOptions(walParsed.initData)) {
+    memory.set(key, walParsed)
+    return cloneSnapshot(walParsed)
+  }
   const area = globalThis.chrome?.storage?.local
   if (!area) return null
   try {
@@ -281,6 +318,14 @@ export async function saveNoticeInitCache(
   })
   if (!sanitized) return
   memory.set(key, sanitized)
+  void reconcileQueryMeta(
+    queryMetaScope('notice-init', key),
+    { initData: sanitized.initData, userOptions: sanitized.userOptions },
+    {
+      isMeaningful: value => hasCachedNoticeOptions(value.initData) || value.userOptions.length > 0,
+      allowEmpty: true
+    }
+  ).catch(() => undefined)
   const area = globalThis.chrome?.storage?.local
   if (!area) return
   try {

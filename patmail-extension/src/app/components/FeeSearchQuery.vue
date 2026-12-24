@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, inject, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, toRef, watch } from 'vue'
 import { fileSearchTimeoutMs, type FileSearchTimeoutMs } from '../../api/file-search-params'
 import type { NormalizedDictionary } from '../../api/dictionaries'
 import { choicesFromDictionary } from '../../api/dictionaries/picker-catalog'
 import { isUnrequestedFee } from '../../application/billing/billing-validation'
 import type { FeeSearchQuery } from '../../api/fee-search-params'
 import { searchFees } from '../../query/query-requests'
+import { peekQueryMeta, queryMetaScope, readQueryMeta, reconcileQueryMeta } from '../../query/query-meta-cache'
 import type { FeeApplicantItem, FeeInitData, FeeOptionItem, FeeSearchResult, FeeSearchRow } from '../../api/fee-search-types'
 import { runPagedFetch } from '../page-pool'
 import { paintTaskCheckProgress, resetTaskCheckProgress, type TaskCheckStatus, taskCheckProgress } from '../check-progress'
@@ -254,12 +255,101 @@ function buildPickerPayload(force: boolean): { kind: 'picker'; force: boolean; c
   }
 }
 
+interface FeeInitCacheSnapshot {
+  feeInit: FeeInitData | null
+  dictionaries: Record<string, NormalizedDictionary>
+}
+
+function hasFeeInitOptions(snap: FeeInitCacheSnapshot | null): boolean {
+  if (!snap) return false
+  if (Object.keys(snap.dictionaries).length > 0) return true
+  const init = snap.feeInit
+  if (!init) return false
+  return (
+    init.caseTypes.length > 0 ||
+    init.directions.length > 0 ||
+    init.receiveStatuses.length > 0 ||
+    init.payTypes.length > 0 ||
+    init.feeTypes.length > 0 ||
+    init.applyTypes.length > 0 ||
+    init.bussTypes.length > 0 ||
+    init.caseStatuses.length > 0 ||
+    init.customerStatuses.length > 0 ||
+    init.reviewStages.length > 0 ||
+    init.currencies.length > 0 ||
+    init.sourceTypes.length > 0 ||
+    init.bankList.length > 0 ||
+    init.agencies.length > 0 ||
+    init.contactTypes.length > 0 ||
+    init.products.length > 0 ||
+    init.technicals.length > 0
+  )
+}
+
+function mergeFeeInitSnapshot(previous: FeeInitCacheSnapshot | null, incoming: FeeInitCacheSnapshot): FeeInitCacheSnapshot {
+  if (!previous) return incoming
+  const pickList = <T>(next: readonly T[], prev: readonly T[]): T[] => (next.length > 0 ? [...next] : [...prev])
+  const prevInit = previous.feeInit
+  const nextInit = incoming.feeInit
+  const mergedInit: FeeInitData | null = nextInit && prevInit
+    ? {
+        caseTypes: pickList(nextInit.caseTypes, prevInit.caseTypes),
+        directions: pickList(nextInit.directions, prevInit.directions),
+        receiveStatuses: pickList(nextInit.receiveStatuses, prevInit.receiveStatuses),
+        payTypes: pickList(nextInit.payTypes, prevInit.payTypes),
+        feeTypes: pickList(nextInit.feeTypes, prevInit.feeTypes),
+        applyTypes: pickList(nextInit.applyTypes, prevInit.applyTypes),
+        bussTypes: pickList(nextInit.bussTypes, prevInit.bussTypes),
+        caseStatuses: pickList(nextInit.caseStatuses, prevInit.caseStatuses),
+        customerStatuses: pickList(nextInit.customerStatuses, prevInit.customerStatuses),
+        reviewStages: pickList(nextInit.reviewStages, prevInit.reviewStages),
+        currencies: pickList(nextInit.currencies, prevInit.currencies),
+        sourceTypes: pickList(nextInit.sourceTypes, prevInit.sourceTypes),
+        bankList: pickList(nextInit.bankList, prevInit.bankList),
+        agencies: pickList(nextInit.agencies, prevInit.agencies),
+        contactTypes: pickList(nextInit.contactTypes, prevInit.contactTypes),
+        products: pickList(nextInit.products, prevInit.products),
+        technicals: pickList(nextInit.technicals, prevInit.technicals),
+        fieldColumns: Object.keys(nextInit.fieldColumns).length > 0 ? { ...nextInit.fieldColumns } : { ...prevInit.fieldColumns },
+      }
+    : (nextInit ?? prevInit)
+  return {
+    feeInit: mergedInit,
+    dictionaries: { ...previous.dictionaries, ...incoming.dictionaries },
+  }
+}
+
+function hydrateFeeInitCache(userId: string): void {
+  if (!userId) return
+  const scope = queryMetaScope('fee-init', userId)
+  const apply = (snap: FeeInitCacheSnapshot | null): void => {
+    if (!hasFeeInitOptions(snap)) return
+    if (snap?.feeInit) feeInit.value = snap.feeInit
+    if (snap?.dictionaries && Object.keys(snap.dictionaries).length > 0) {
+      dictionaries.value = snap.dictionaries
+    }
+    pickersReady.value = true
+  }
+  const syncHit = peekQueryMeta<FeeInitCacheSnapshot>(scope)
+  if (hasFeeInitOptions(syncHit)) {
+    apply(syncHit)
+    return
+  }
+  void readQueryMeta<FeeInitCacheSnapshot>(scope).then(saved => {
+    if (props.userId === userId && !pickersReady.value) apply(saved)
+  })
+}
+
 async function loadPickers(force = false): Promise<void> {
   const b = activeBridge()
   if (!b) return
-  showPickerStatus.value = force || !props.initialContext
-  loadingPickers.value = true
-  pickerMessage.value = '正在向原网站读取费用查询字典…'
+  const hasCache = pickersReady.value && hasFeeInitOptions({ feeInit: feeInit.value, dictionaries: dictionaries.value })
+  const silent = hasCache && !force
+  showPickerStatus.value = force || (!props.initialContext && !hasCache)
+  if (!silent) {
+    loadingPickers.value = true
+    pickerMessage.value = '正在向原网站读取费用查询字典…'
+  }
   try {
     const [dictResp, initResp] = await Promise.all([
       b.request({
@@ -271,8 +361,10 @@ async function loadPickers(force = false): Promise<void> {
       })
     ])
     const errors: string[] = []
+    let nextDicts: Record<string, NormalizedDictionary> | null = null
+    let nextInit: FeeInitData | null = null
     if (dictResp.type === MessageType.DictionaryResult && dictResp.payload.ok && dictResp.payload.data.kind === 'picker') {
-      dictionaries.value = dictResp.payload.data.dictionaries
+      nextDicts = dictResp.payload.data.dictionaries
       pickersReady.value = true
     } else if (dictResp.type === MessageType.Error) {
       errors.push(dictResp.payload.message)
@@ -280,20 +372,44 @@ async function loadPickers(force = false): Promise<void> {
       errors.push(dictResp.payload.error.message)
     }
     if (initResp.type === MessageType.LoadFeeInitResult && initResp.payload.ok) {
-      feeInit.value = initResp.payload.data
+      nextInit = initResp.payload.data
       pickersReady.value = true
     } else if (initResp.type === MessageType.Error) {
       errors.push(initResp.payload.message)
     } else if (initResp.type === MessageType.LoadFeeInitResult && !initResp.payload.ok) {
       errors.push(initResp.payload.error.message)
     }
-    pickerMessage.value = errors.length
-      ? `字典读取未完全成功：${errors[0]}`
-      : ''
+    if (nextDicts || nextInit) {
+      const incoming: FeeInitCacheSnapshot = {
+        feeInit: nextInit,
+        dictionaries: nextDicts ?? {},
+      }
+      if (props.userId) {
+        const reconciled = await reconcileQueryMeta(queryMetaScope('fee-init', props.userId), incoming, {
+          isMeaningful: hasFeeInitOptions,
+          merge: mergeFeeInitSnapshot,
+        })
+        if (reconciled.changed && reconciled.value) {
+          if (reconciled.value.feeInit) feeInit.value = reconciled.value.feeInit
+          if (Object.keys(reconciled.value.dictionaries).length > 0) dictionaries.value = reconciled.value.dictionaries
+        } else if (!hasCache) {
+          if (nextInit) feeInit.value = nextInit
+          if (nextDicts) dictionaries.value = nextDicts
+        }
+      } else {
+        if (nextInit) feeInit.value = nextInit
+        if (nextDicts) dictionaries.value = nextDicts
+      }
+    }
+    if (!silent) {
+      pickerMessage.value = errors.length
+        ? `字典读取未完全成功：${errors[0]}`
+        : ''
+    }
   } catch (e: unknown) {
-    pickerMessage.value = e instanceof Error ? e.message : '读取下拉字典失败'
+    if (!silent) pickerMessage.value = e instanceof Error ? e.message : '读取下拉字典失败'
   } finally {
-    loadingPickers.value = false
+    if (!silent) loadingPickers.value = false
   }
 }
 
@@ -1172,6 +1288,7 @@ const {
   templateMessage,
   templateJsonInput,
   templateLabel,
+  hydrateTemplates,
   loadTemplates,
   applyTemplate,
   saveTemplate,
@@ -1181,6 +1298,7 @@ const {
   resetTemplatesForUser,
   disposeTemplates,
 } = useFeeQueryTemplates({
+  userId: toRef(props, 'userId'),
   defaultValues: DEFAULT_FEE_VALUES,
   values,
   checkedBoxes,
@@ -1213,8 +1331,10 @@ watch(
       invalidateSearch()
     }
     if (nextUser) {
+      hydrateTemplates()
+      hydrateFeeInitCache(nextUser)
       void loadTemplates(false)
-      if (!pickersReady.value && !loadingPickers.value) void loadPickers(false)
+      void loadPickers(false)
     }
   },
   { immediate: true },
