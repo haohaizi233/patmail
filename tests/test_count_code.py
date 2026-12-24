@@ -168,3 +168,58 @@ class ReportOutputTest(unittest.TestCase):
             syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
             self.assertEqual(syntax_warnings, [])
             self.assertEqual(result["test_cases"], 1)
+
+    def test_classifies_telemetry_observability_and_deploy_modules(self):
+        self.assertEqual(classify_module("patmail-extension/src/telemetry/core/sdk.ts"), "src/telemetry")
+        self.assertEqual(classify_module("patmail-telemetry-server/app/main.py"), "telemetry-server")
+        self.assertEqual(classify_module("patmail-telemetry-server/migrations/001_initial_schema.sql"), "telemetry-server")
+        self.assertEqual(classify_module("patmail-telemetry-server/tests/test_telemetry_server.py"), "tests")
+        self.assertEqual(classify_module("patmail-telemetry-server/docs/api.md"), "docs")
+        self.assertEqual(classify_module("patmail-observability-web/src/App.vue"), "observability-web")
+        self.assertEqual(classify_module("patmail-observability-web/tests/app.test.ts"), "tests")
+        self.assertEqual(classify_module("deploy/observability/docker-compose.yml"), "deploy")
+
+        self.assertEqual(
+            classify_test_suite("patmail-telemetry-server/tests/test_telemetry_server.py", is_test=True),
+            "telemetry-server",
+        )
+        self.assertEqual(
+            classify_test_suite("patmail-telemetry-server/tests/integration/test_pg.py", is_test=True),
+            "integration",
+        )
+        self.assertEqual(
+            classify_test_suite("patmail-observability-web/tests/app.test.ts", is_test=True),
+            "observability-web",
+        )
+
+    def test_scans_all_four_subprojects_and_skips_telemetry_runtime_dirs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kept_files = (
+                root / "patmail-extension" / "src" / "telemetry" / "index.ts",
+                root / "patmail-desktop-manager" / "src" / "app.py",
+                root / "patmail-telemetry-server" / "app" / "main.py",
+                root / "patmail-telemetry-server" / "tests" / "test_health.py",
+                root / "patmail-observability-web" / "src" / "main.ts",
+                root / "patmail-observability-web" / "tests" / "app.test.ts",
+            )
+            for path in kept_files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x = 1\n", encoding="utf-8")
+
+            ignored_files = (
+                root / "patmail-telemetry-server" / "static" / "assets" / "index.js",
+                root / "patmail-telemetry-server" / "data" / "seed.sql",
+                root / "patmail-observability-web" / "dist" / "assets" / "index.js",
+            )
+            for path in ignored_files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("console.log(1)\n", encoding="utf-8")
+
+            result = scan_project(root, analyze_complexity=False)
+            self.assertEqual(result["code_files"], len(kept_files))
+            self.assertEqual(
+                set(result["by_module"]),
+                {"src/telemetry", "desktop-manager", "telemetry-server", "observability-web", "tests"},
+            )
+            self.assertEqual(set(result["by_suite"]), {"telemetry-server", "observability-web"})

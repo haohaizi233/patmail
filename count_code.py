@@ -377,17 +377,27 @@ MODULE_BUCKETS = (
     "src/schema",
     "src/services",
     "src/storage",
+    "src/telemetry",
     "src/utils",
     "src/other",
     "desktop-manager",
+    "telemetry-server",
+    "observability-web",
     "scripts",
     "tests",
     "ci",
+    "deploy",
     "docs",
     "public",
     "root",
     "other",
 )
+
+SUBPROJECT_MODULES: dict[str, tuple[str, str]] = {
+    "patmail-desktop-manager": ("desktop-manager", "desktop"),
+    "patmail-telemetry-server": ("telemetry-server", "telemetry-server"),
+    "patmail-observability-web": ("observability-web", "observability-web"),
+}
 
 TEST_SUITE_ROOTS = (
     "unit",
@@ -398,6 +408,8 @@ TEST_SUITE_ROOTS = (
     "workflow",
     "windows",
     "desktop",
+    "telemetry-server",
+    "observability-web",
     "factories",
     "fixtures",
     "helpers",
@@ -546,6 +558,9 @@ def should_skip_dir(path: Path, root: Path | None = None) -> bool:
         pass
     # docs/js 为原站参考脚本归档，docs/governance 为生成的文档治理清单，不计入业务源码
     if name in {"js", "governance"} and path.parent.name == "docs":
+        return True
+    # patmail-telemetry-server/static 与 data 为拷贝产物和运行期数据库目录，不计入源码
+    if name in {"static", "data"} and path.parent.name == "patmail-telemetry-server":
         return True
     if name in OUTPUT_ONLY_EXCLUDE_DIRS or name.startswith("dist-"):
         if root is not None:
@@ -800,11 +815,13 @@ def _strip_workspace_prefix(parts: list[str]) -> list[str]:
 
 
 def classify_module(rel_path: str | Path) -> str:
-    """按 PatMail 仓库核心业务域归类，兼容根目录、patmail-extension 与 patmail-desktop-manager。"""
+    """按 PatMail 仓库核心业务域归类，兼容根目录及四个子项目。"""
     raw_parts = [part for part in normalize_rel_path(rel_path).split("/") if part]
     if not raw_parts:
         return "other"
-    if raw_parts[0] == "patmail-desktop-manager":
+    subproject = SUBPROJECT_MODULES.get(raw_parts[0])
+    if subproject is not None:
+        module_bucket, _ = subproject
         sub = raw_parts[1:]
         if sub and sub[0] in TEST_DIR_NAMES:
             return "tests"
@@ -812,7 +829,7 @@ def classify_module(rel_path: str | Path) -> str:
             return "ci"
         if sub and sub[0] == "docs":
             return "docs"
-        return "desktop-manager"
+        return module_bucket
     parts = _strip_workspace_prefix(raw_parts)
     top = parts[0]
 
@@ -826,6 +843,8 @@ def classify_module(rel_path: str | Path) -> str:
         return "src/other"
     if top in {"ci", ".github"}:
         return "ci"
+    if top == "deploy":
+        return "deploy"
     if top in {"docs", "API"}:
         return "docs"
     if top == "public":
@@ -844,11 +863,13 @@ def classify_test_suite(rel_path: str | Path, *, is_test: bool) -> str:
     raw_parts = [part for part in normalize_rel_path(rel_path).split("/") if part]
     if not raw_parts:
         return "other"
-    if raw_parts[0] == "patmail-desktop-manager":
+    subproject = SUBPROJECT_MODULES.get(raw_parts[0])
+    if subproject is not None:
+        _, default_suite = subproject
         sub = raw_parts[1:]
         if len(sub) >= 2 and sub[0] in TEST_DIR_NAMES and sub[1] in TEST_SUITE_ROOTS:
             return sub[1]
-        return "desktop"
+        return default_suite
     parts = _strip_workspace_prefix(raw_parts)
     if not parts:
         return "other"
