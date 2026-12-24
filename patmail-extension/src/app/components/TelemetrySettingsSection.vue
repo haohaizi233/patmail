@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
+  DEFAULT_TELEMETRY_SERVER_URL,
   TELEMETRY_CHANNEL,
   getTelemetryClient,
   type TelemetryHealthSnapshot,
@@ -16,11 +17,11 @@ interface TelemetryConfigView {
 
 const health = ref<TelemetryHealthSnapshot | null>(null)
 const config = ref<TelemetryConfigView>({
-  serverBaseUrl: '',
+  serverBaseUrl: DEFAULT_TELEMETRY_SERVER_URL,
   enrollmentStatus: 'unenrolled',
   enabled: true,
 })
-const serverUrlInput = ref('')
+const serverUrlInput = ref(DEFAULT_TELEMETRY_SERVER_URL)
 const enrollmentTokenInput = ref('')
 
 const loading = ref(false)
@@ -29,11 +30,12 @@ const enrolling = ref(false)
 const testing = ref(false)
 const exporting = ref(false)
 const message = ref('')
+const messageTone = ref<'ok' | 'warn' | 'err'>('ok')
 
 const storageLabel = computed(() => {
   if (!health.value) return '读取中'
   if (health.value.storageStatus === 'healthy') return '存储正常'
-  if (health.value.storageStatus === 'degraded') return '容量预警/存在缺口'
+  if (health.value.storageStatus === 'degraded') return '容量预警/有缺口'
   return '不可用'
 })
 
@@ -54,13 +56,20 @@ const syncLabel = computed(() => {
   const map: Record<TelemetryHealthSnapshot['syncStatus'], string> = {
     idle: '已同步',
     syncing: '同步中',
-    paused_auth: '认证暂停（待重签）',
-    offline: '离线缓存模式',
-    error: '同步异常（保留积压）',
-    window_pending: '等待午休同步窗口',
+    paused_auth: '认证暂停',
+    offline: '离线缓存',
+    error: '同步异常',
+    window_pending: '待午休上报',
   }
   return map[health.value.syncStatus]
 })
+
+const consoleUrl = computed(() => (serverUrlInput.value.trim() || DEFAULT_TELEMETRY_SERVER_URL).replace(/\/+$/, ''))
+
+function setNotice(text: string, tone: 'ok' | 'warn' | 'err' = 'ok'): void {
+  message.value = text
+  messageTone.value = tone
+}
 
 function sendBg<T>(payload: Record<string, unknown>): Promise<T | undefined> {
   return new Promise(resolve => {
@@ -94,7 +103,7 @@ async function refreshHealth(): Promise<void> {
       health.value = reply.health
       if (reply.config) {
         config.value = reply.config
-        if (!serverUrlInput.value) serverUrlInput.value = reply.config.serverBaseUrl
+        serverUrlInput.value = reply.config.serverBaseUrl || DEFAULT_TELEMETRY_SERVER_URL
       }
     } else {
       health.value = await getTelemetryClient('extension').getHealth()
@@ -112,7 +121,7 @@ async function saveServerConfig(): Promise<void> {
   })
   if (reply?.ok && reply.config) {
     config.value = reply.config
-    message.value = reply.config.serverBaseUrl ? '服务器地址已保存。' : '已切换为纯离线模式。'
+    setNotice(reply.config.serverBaseUrl ? '服务器地址已保存～' : '已切换为纯离线缓存模式～', 'ok')
   }
 }
 
@@ -121,34 +130,37 @@ async function testConnection(): Promise<void> {
   try {
     const reply = await sendBg<{ ok?: boolean; latencyMs?: number; error?: string }>({
       action: 'test-connection',
-      serverBaseUrl: serverUrlInput.value.trim(),
+      serverBaseUrl: serverUrlInput.value.trim() || DEFAULT_TELEMETRY_SERVER_URL,
     })
-    message.value = reply?.ok
-      ? `服务器连通正常（延迟 ${reply.latencyMs ?? 0} ms）。`
-      : `连通测试失败：${reply?.error || '无法访问'}（不影响本地业务运行）`
+    if (reply?.ok) {
+      setNotice(`公网遥测服务连通正常（延迟 ${reply.latencyMs ?? 0} ms）`, 'ok')
+    } else {
+      setNotice(`连通失败：${reply?.error || '无法访问'}（不影响正常业务）`, 'err')
+    }
   } finally {
     testing.value = false
   }
 }
 
 async function doEnroll(): Promise<void> {
-  if (!enrollmentTokenInput.value.trim()) {
-    message.value = '请先输入管理员签发的一次性注册凭证。'
+  const token = enrollmentTokenInput.value.trim()
+  if (!token) {
+    setNotice('请先在管理后台「终端健康管理」签发一次性注册凭证并粘贴到这里～', 'warn')
     return
   }
   enrolling.value = true
   try {
     const reply = await sendBg<{ ok?: boolean; config?: TelemetryConfigView; error?: string }>({
       action: 'enroll',
-      serverBaseUrl: serverUrlInput.value.trim(),
-      enrollmentToken: enrollmentTokenInput.value.trim(),
+      serverBaseUrl: serverUrlInput.value.trim() || DEFAULT_TELEMETRY_SERVER_URL,
+      enrollmentToken: token,
     })
     if (reply?.ok && reply.config) {
       config.value = reply.config
       enrollmentTokenInput.value = ''
-      message.value = `终端注册成功（组织：${reply.config.organizationId ?? '已绑定'}）。`
+      setNotice(`终端绑定成功！已归属组织：${reply.config.organizationId ?? '已绑定'}`, 'ok')
     } else {
-      message.value = reply?.error || '注册失败，请检查凭证是否有效。'
+      setNotice(reply?.error || '注册失败，请检查凭证是否已过期或已使用。', 'err')
     }
     await refreshHealth()
   } finally {
@@ -159,21 +171,21 @@ async function doEnroll(): Promise<void> {
 async function triggerManualSync(): Promise<void> {
   if (syncing.value) return
   syncing.value = true
-  message.value = '正在触发增量同步…'
+  setNotice('正在增量上传日志…', 'ok')
   try {
     const reply = await sendBg<{ ok?: boolean; status?: string; acceptedCount?: number; duplicateCount?: number; error?: string }>({
       action: 'sync',
     })
     if (reply?.status === 'synced') {
-      message.value = `同步完成：新增接收 ${reply.acceptedCount ?? 0} 条，去重 ${reply.duplicateCount ?? 0} 条。`
+      setNotice(`同步完成：新增接收 ${reply.acceptedCount ?? 0} 条，去重 ${reply.duplicateCount ?? 0} 条`, 'ok')
     } else if (reply?.status === 'empty') {
-      message.value = '当前无待上传的遥测事件。'
+      setNotice('当前没有待上传的新日志～', 'ok')
     } else if (reply?.status === 'offline') {
-      message.value = '当前处于离线模式或未配置中央服务地址，事件已安全保留在本地 IndexedDB。'
+      setNotice('当前离线或未配置地址，事件已安全保存在本地 IndexedDB。', 'warn')
     } else if (reply?.status === 'paused_auth') {
-      message.value = '认证已暂停，事件继续在本地安全累积。'
+      setNotice('认证已暂停，请先完成终端注册后再同步。', 'warn')
     } else {
-      message.value = reply?.error ? `同步未完成：${reply.error}` : '同步任务暂不可用，事件已保留在本地。'
+      setNotice(reply?.error ? `同步未完成：${reply.error}` : '同步暂不可用，事件已保留在本地。', 'err')
     }
     await refreshHealth()
   } finally {
@@ -184,7 +196,7 @@ async function triggerManualSync(): Promise<void> {
 async function exportBundle(): Promise<void> {
   if (exporting.value) return
   exporting.value = true
-  message.value = ''
+  setNotice('', 'ok')
   try {
     const bundle = await getTelemetryClient('extension').exportSanitizedDiagnostics(200)
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
@@ -194,9 +206,9 @@ async function exportBundle(): Promise<void> {
     a.download = `patmail-diagnostics-${new Date().toISOString().slice(0, 10)}.json`
     a.click()
     URL.revokeObjectURL(url)
-    message.value = `已导出脱敏诊断包（${bundle.events.length} 条事件）。`
+    setNotice(`已导出脱敏诊断包（${bundle.events.length} 条事件）～`, 'ok')
   } catch {
-    message.value = '导出诊断包失败。'
+    setNotice('导出诊断包失败。', 'err')
   } finally {
     exporting.value = false
   }
@@ -208,183 +220,323 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="card telemetry-settings-card">
-    <div class="telemetry-head">
-      <div>
-        <h2>运行日志与诊断</h2>
-        <p class="hint">
-          离线优先遥测引擎：仅采集脱敏的工作流标识、状态、耗时、业务单元计数与错误指纹；绝不采集 Cookie、密码、API Key、邮件正文、附件或专利正文。中央服务不可用时不影响任何业务操作。
+  <section class="card tel-card">
+    <div class="tel-head">
+      <div class="tel-title-block">
+        <div class="tel-title-row">
+          <span class="tel-icon-pill" aria-hidden="true">♡</span>
+          <h2>运行日志与诊断</h2>
+          <span class="tel-pill" :class="config.enrollmentStatus === 'enrolled' ? 'is-ok' : 'is-warn'">
+            {{ enrollmentLabel }}
+          </span>
+          <span class="tel-pill" :class="health?.storageStatus === 'unavailable' ? 'is-err' : health?.storageStatus === 'degraded' ? 'is-warn' : 'is-ok'">
+            {{ storageLabel }}
+          </span>
+        </div>
+        <p class="tel-desc">
+          离线优先遥测中心：仅采集脱敏的工作流标识、状态、耗时、业务计数与错误指纹，绝不采集 Cookie、密码、API Key、邮件或专利正文。服务离线时完全不影响日常办案～
         </p>
       </div>
-      <div class="telemetry-badges">
-        <span class="telemetry-badge" :class="config.enrollmentStatus === 'enrolled' ? 'healthy' : 'degraded'">
-          {{ enrollmentLabel }}
-        </span>
-        <span class="telemetry-badge" :class="health?.storageStatus ?? 'healthy'">{{ storageLabel }}</span>
+      <a class="tel-btn ghost tel-console-link" :href="consoleUrl" target="_blank" rel="noopener noreferrer">
+        打开运营看板 ↗
+      </a>
+    </div>
+
+    <div class="tel-config-box">
+      <div class="tel-field-row">
+        <label class="tel-field">
+          <span>公网遥测服务地址</span>
+          <input v-model="serverUrlInput" type="url" placeholder="http://43.138.138.200:8099" />
+        </label>
+        <label class="tel-field">
+          <span>一次性注册凭证（在看板签发）</span>
+          <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="粘贴 pmenr_ 开头的一次性凭证" />
+        </label>
+      </div>
+      <div class="tel-config-actions">
+        <button type="button" class="tel-btn ghost" @click="saveServerConfig">保存地址</button>
+        <button type="button" class="tel-btn ghost" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连通' }}</button>
+        <button type="button" class="tel-btn primary" :disabled="enrolling" @click="doEnroll">{{ enrolling ? '注册中…' : '终端注册' }}</button>
       </div>
     </div>
 
-    <div class="telemetry-config-row">
-      <label class="telemetry-field">
-        <span>遥测服务地址</span>
-        <input v-model="serverUrlInput" type="url" placeholder="https://telemetry.example.com" />
-      </label>
-      <label class="telemetry-field">
-        <span>一次性注册凭证（仅首次绑定）</span>
-        <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="留空表示不重新注册" />
-      </label>
-      <div class="telemetry-inline-actions">
-        <button type="button" class="probe" @click="saveServerConfig">保存地址</button>
-        <button type="button" class="probe" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连通' }}</button>
-        <button type="button" class="probe" :disabled="enrolling" @click="doEnroll">{{ enrolling ? '注册中…' : '终端注册' }}</button>
-      </div>
-    </div>
-
-    <div v-if="health" class="telemetry-grid">
-      <div class="telemetry-stat">
+    <div v-if="health" class="tel-stats-grid">
+      <div class="tel-stat">
         <span>待上传事件</span>
         <strong>{{ health.pendingCount }}</strong>
       </div>
-      <div class="telemetry-stat">
+      <div class="tel-stat">
         <span>已确认事件</span>
         <strong>{{ health.acknowledgedCount }}</strong>
       </div>
-      <div class="telemetry-stat">
+      <div class="tel-stat">
         <span>隔离异常</span>
         <strong>{{ health.quarantinedCount }}</strong>
       </div>
-      <div class="telemetry-stat">
+      <div class="tel-stat">
         <span>本地占用</span>
         <strong>{{ formatBytes(health.estimatedBytes) }}</strong>
       </div>
-      <div class="telemetry-stat">
+      <div class="tel-stat">
         <span>同步状态</span>
         <strong>{{ syncLabel }}</strong>
       </div>
-      <div class="telemetry-stat">
+      <div class="tel-stat">
         <span>最近同步</span>
         <strong>{{ formatTime(health.lastSuccessfulSyncAtMs) }}</strong>
       </div>
     </div>
 
-    <div v-if="health" class="telemetry-meta">
-      <span>实例 ID：<code>{{ health.installationId }}</code></span>
-      <span v-if="config.organizationId">组织绑定：<code>{{ config.organizationId }}</code></span>
-      <span>同步窗口：{{ health.syncPolicy.timezone }} {{ health.syncPolicy.windowStart }}–{{ health.syncPolicy.windowEnd }}</span>
-      <span>桌面副本：{{ health.desktopMirrorAvailable ? `已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 模式' }}</span>
-      <span v-if="health.lastSyncError" class="telemetry-err">最近错误：{{ health.lastSyncError }}</span>
-      <span v-if="health.dataGapDetected" class="telemetry-err">数据缺口提示：{{ health.dataGapReason || '存储受限' }}</span>
+    <div v-if="health" class="tel-meta">
+      <span class="tel-chip">实例 <code>{{ health.installationId }}</code></span>
+      <span v-if="config.organizationId" class="tel-chip">组织 <code>{{ config.organizationId }}</code></span>
+      <span class="tel-chip">午休同步 {{ health.syncPolicy.timezone }} {{ health.syncPolicy.windowStart }}–{{ health.syncPolicy.windowEnd }}</span>
+      <span class="tel-chip">{{ health.desktopMirrorAvailable ? `桌面副本已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 离线模式' }}</span>
+      <span v-if="health.lastSyncError" class="tel-chip is-err">最近错误：{{ health.lastSyncError }}</span>
+      <span v-if="health.dataGapDetected" class="tel-chip is-err">数据缺口：{{ health.dataGapReason || '存储受限' }}</span>
     </div>
 
-    <div class="telemetry-actions">
-      <button type="button" class="probe" :disabled="syncing" @click="triggerManualSync">
-        {{ syncing ? '同步中…' : '立即增量同步' }}
-      </button>
-      <button type="button" class="probe" :disabled="exporting" @click="exportBundle">
-        {{ exporting ? '导出中…' : '导出脱敏诊断包' }}
-      </button>
-      <button type="button" class="probe" :disabled="loading" @click="refreshHealth">刷新状态</button>
-      <span v-if="message" class="hint">{{ message }}</span>
+    <div class="tel-footer">
+      <div class="tel-footer-btns">
+        <button type="button" class="tel-btn primary" :disabled="syncing" @click="triggerManualSync">
+          {{ syncing ? '同步中…' : '立即增量同步' }}
+        </button>
+        <button type="button" class="tel-btn ghost" :disabled="exporting" @click="exportBundle">
+          {{ exporting ? '导出中…' : '导出脱敏诊断包' }}
+        </button>
+        <button type="button" class="tel-btn ghost" :disabled="loading" @click="refreshHealth">刷新状态</button>
+      </div>
+      <p v-if="message" class="tel-notice" :class="`is-${messageTone}`" role="status">{{ message }}</p>
     </div>
   </section>
 </template>
 
 <style scoped>
-.telemetry-settings-card {
+.tel-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+  border: 1.5px solid #f7d6e6;
+  border-radius: 22px;
+  background: linear-gradient(180deg, #fffdfd 0%, #fff6fa 100%);
+  box-shadow: 0 10px 26px rgba(244, 143, 184, 0.12);
 }
-.telemetry-head {
+.tel-head {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
-}
-.telemetry-badges {
-  display: flex;
-  gap: 6px;
   flex-wrap: wrap;
 }
-.telemetry-badge {
-  padding: 4px 10px;
+.tel-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 780px;
+}
+.tel-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tel-icon-pill {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #ff85b5 0%, #ff5c9e 100%);
+  box-shadow: 0 4px 10px rgba(255, 92, 158, 0.28);
+}
+.tel-title-row h2 {
+  margin: 0;
+  font-size: 18px;
+  color: #4f2c42;
+}
+.tel-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #846277;
+}
+.tel-pill {
+  padding: 3px 10px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-  background: #eaf8f0;
+}
+.tel-pill.is-ok {
+  background: #e9f9f0;
   color: #1f7a4c;
+  border: 1px solid #c5edd5;
 }
-.telemetry-badge.degraded {
-  background: #fff4e5;
-  color: #b25e09;
+.tel-pill.is-warn {
+  background: #fff3e6;
+  color: #b4600e;
+  border: 1px solid #fad8b4;
 }
-.telemetry-badge.unavailable {
-  background: #fdecec;
-  color: #b53a3a;
+.tel-pill.is-err {
+  background: #ffeef2;
+  color: #be3b61;
+  border: 1px solid #f7c3d3;
 }
-.telemetry-config-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: flex-end;
-}
-.telemetry-field {
+.tel-config-box {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  flex: 1 1 220px;
-  font-size: 12px;
-  color: #6f5a75;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid #f6dbe8;
 }
-.telemetry-field input {
-  border: 1px solid #e6d7e8;
-  border-radius: 8px;
-  padding: 7px 10px;
-  font-size: 13px;
-  background: #fff;
-}
-.telemetry-inline-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.telemetry-grid {
+.tel-field-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.tel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #7c566d;
+}
+.tel-field input {
+  border: 1.5px solid #f3cde0;
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-size: 13px;
+  color: #4b2d40;
+  background: #fff;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.tel-field input:focus {
+  border-color: #ff76ae;
+  box-shadow: 0 0 0 3px rgba(255, 118, 174, 0.2);
+}
+.tel-config-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.tel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+.tel-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.tel-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.tel-btn.primary {
+  border: none;
+  color: #fff;
+  background: linear-gradient(135deg, #ff85b5 0%, #ff5c9e 100%);
+  box-shadow: 0 6px 14px rgba(255, 92, 158, 0.26);
+}
+.tel-btn.primary:hover:not(:disabled) {
+  box-shadow: 0 8px 18px rgba(255, 92, 158, 0.34);
+}
+.tel-btn.ghost {
+  border: 1.5px solid #f4c8dc;
+  color: #b84276;
+  background: #fff6fa;
+}
+.tel-btn.ghost:hover:not(:disabled) {
+  background: #ffebf4;
+}
+.tel-console-link {
+  flex-shrink: 0;
+}
+.tel-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 10px;
 }
-.telemetry-stat {
-  border: 1px solid #efe4f1;
-  border-radius: 12px;
-  padding: 10px 12px;
-  background: #fffafd;
+.tel-stat {
+  border: 1px solid #f5d8e6;
+  border-radius: 16px;
+  padding: 12px 14px;
+  background: linear-gradient(180deg, #fffafd 0%, #fff2f8 100%);
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.telemetry-stat span {
+.tel-stat span {
   font-size: 12px;
-  color: #7c6782;
+  color: #8b687c;
 }
-.telemetry-stat strong {
-  font-size: 15px;
-  color: #3f2848;
+.tel-stat strong {
+  font-size: 16px;
+  font-weight: 700;
+  color: #4f2c42;
 }
-.telemetry-meta {
+.tel-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px 18px;
-  font-size: 12px;
-  color: #6f5a75;
+  gap: 8px;
 }
-.telemetry-err {
-  color: #b53a3a;
+.tel-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: #7c566d;
+  background: #fff;
+  border: 1px solid #f5d8e6;
 }
-.telemetry-actions {
+.tel-chip code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #b84276;
+}
+.tel-chip.is-err {
+  color: #be3b61;
+  background: #ffeef2;
+  border-color: #f7c3d3;
+}
+.tel-footer {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
+}
+.tel-footer-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tel-notice {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.tel-notice.is-ok {
+  color: #1f7a4c;
+}
+.tel-notice.is-warn {
+  color: #b4600e;
+}
+.tel-notice.is-err {
+  color: #be3b61;
 }
 </style>

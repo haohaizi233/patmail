@@ -122,6 +122,9 @@ for (const origin of new Set(manifest.host_permissions ?? [])) {
   } else if (origin === 'http://43.138.138.200:8588/*') {
     warnings += 1
     note(`host_permissions 含内置 Qwen 明文 HTTP 地址：${origin}（运行时仅允许固定模型和 /v1 端点）`)
+  } else if (origin === 'http://43.138.138.200:8099/*') {
+    warnings += 1
+    note(`host_permissions 含内置遥测平台明文 HTTP 地址：${origin}（当前经 FRP 公网映射，后续切 HTTPS 时收紧）`)
   } else if (origin.startsWith('http://')) {
     warnings += 1
     note(`host_permissions 含明文 HTTP 业务 Origin：${origin}（历史 EASY 部署如此；不得无迁移方案强制改 https）`)

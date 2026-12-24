@@ -62,6 +62,38 @@ const installations = ref<InstallationItem[]>([])
 const runFilterWorkflow = ref('')
 const runFilterStatus = ref('')
 
+const enrollDeptInput = ref('')
+const issuedEnrollToken = ref('')
+const issuedEnrollExpires = ref('')
+const enrollIssueMsg = ref('')
+
+async function issueEnrollmentToken(): Promise<void> {
+  if (!session.value?.token) return
+  enrollIssueMsg.value = ''
+  try {
+    const res = await apiPost<{ enrollmentToken: string; expiresAt: string }>(
+      '/api/v1/enrollment-tokens',
+      { departmentId: enrollDeptInput.value.trim() || null, purpose: 'terminal_enroll', expiresInHours: 72 },
+      session.value.token,
+    )
+    issuedEnrollToken.value = res.enrollmentToken
+    issuedEnrollExpires.value = res.expiresAt
+    enrollIssueMsg.value = '已签发一次性注册凭证（72 小时内有效，请复制到插件设置页完成绑定）'
+  } catch (err) {
+    enrollIssueMsg.value = err instanceof Error ? err.message : '签发失败'
+  }
+}
+
+async function copyEnrollToken(): Promise<void> {
+  if (!issuedEnrollToken.value) return
+  try {
+    await navigator.clipboard.writeText(issuedEnrollToken.value)
+    enrollIssueMsg.value = '已复制到剪贴板，去 PatMail「系统设置 → 运行日志与诊断」粘贴并点「终端注册」即可'
+  } catch {
+    enrollIssueMsg.value = '复制失败，请手动选中复制'
+  }
+}
+
 const newBl = ref({
   workflowId: 'publicationIntake',
   businessUnit: 'publication_notice',
@@ -584,6 +616,20 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
         <div v-else class="empty">暂无版本对比数据</div>
+      </section>
+
+      <section v-if="activePage === 'installations'" class="card" style="margin-bottom: 14px;">
+        <h3 style="margin-top: 0;">签发终端一次性注册凭证</h3>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+          <input v-model="enrollDeptInput" class="btn" placeholder="部门 ID（可选，留空为未分配部门）" style="min-width: 240px;" />
+          <button class="btn primary" @click="issueEnrollmentToken">生成注册凭证</button>
+        </div>
+        <div v-if="issuedEnrollToken" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px;">
+          <code style="padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg);">{{ issuedEnrollToken }}</code>
+          <button class="btn" @click="copyEnrollToken">复制凭证</button>
+          <span style="font-size: 12px; color: var(--muted);">有效期至 {{ formatTime(issuedEnrollExpires) }}</span>
+        </div>
+        <p v-if="enrollIssueMsg" style="margin: 8px 0 0; font-size: 12px; color: var(--muted);">{{ enrollIssueMsg }}</p>
       </section>
 
       <section v-if="activePage === 'installations'" class="card table-wrap">

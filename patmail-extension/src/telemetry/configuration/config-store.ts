@@ -27,6 +27,7 @@ export interface TelemetryInstallationConfig {
 
 export const TELEMETRY_CONFIG_STORAGE_KEY = 'patmail_telemetry_config_v1'
 export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
+export const DEFAULT_TELEMETRY_SERVER_URL = 'http://43.138.138.200:8099'
 
 let memoryConfig: TelemetryInstallationConfig | null = null
 let memoryCredential: string | null = null
@@ -35,10 +36,13 @@ function createDefaultConfig(installationId = ''): TelemetryInstallationConfig {
   return {
     schemaVersion: 1,
     enabled: true,
-    serverBaseUrl: '',
+    serverBaseUrl: DEFAULT_TELEMETRY_SERVER_URL,
     installationId,
     enrollmentStatus: 'unenrolled',
-    syncPolicy: { ...DEFAULT_TELEMETRY_SYNC_POLICY },
+    syncPolicy: {
+      ...DEFAULT_TELEMETRY_SYNC_POLICY,
+      endpointUrl: buildBatchEndpoint(DEFAULT_TELEMETRY_SERVER_URL),
+    },
     configRevision: 1,
     lastUpdatedAt: new Date().toISOString(),
   }
