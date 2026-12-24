@@ -1,20 +1,73 @@
+export interface VolumeByUnitItem {
+  businessUnit: string
+  measurementVersion: number
+  workflowId: string
+  metricId: string
+  verified: number
+  failed: number
+  pending: number
+  skipped: number
+  detected: number
+  processed: number
+  unknown: number
+  failureAttempts: number
+}
+
+export interface ReconciliationReport {
+  organizationId: string
+  receivedEvents: number
+  uniqueEvents: number
+  duplicateEvents: number
+  rejectedEvents: number
+  runCount: number
+  operationCount: number
+  verifiedCount: number
+  pendingCount: number
+  failedCount: number
+  skippedCount: number
+  unknownCount: number
+  missingTerminalRuns: number
+  missingBusinessUnitEvents: number
+  incompatibleMeasurementVersions: number
+  projectionDriftCount: number
+  volumeByUnit: VolumeByUnitItem[]
+  consistent: boolean
+}
+
 export interface OverviewMetrics {
   organizationId: string
+  pageVisitCount?: number
+  workflowStartCount?: number
+  finishedRunCount?: number
+  workflowCompletedCount?: number
+  workflowFailedCount?: number
+  workflowCancelledCount?: number
+  workflowBlockedCount?: number
+  workflowInterruptedCount?: number
+  workflowPartialCount?: number
+  noOpRunCount?: number
+  unknownOutcomeRunCount?: number
+  identityMode?: 'pseudonymous_user' | 'terminal_only'
   totalRuns: number
   activeUsers: number
   activeTerminals?: number
   verifiedItems: number
   failedItems: number
   unknownItems: number
+  pendingItems?: number
+  skippedItems?: number
+  detectedItems?: number
   confirmedSuccessRate: number | null
   verificationCoverageRate?: number | null
   volumeByWorkflow?: Record<string, { verified: number; failed: number; unknown: number }>
+  volumeByUnit?: VolumeByUnitItem[]
   automationWallClockHours?: number
   baselineWorkloadHours: number | null
   humanInterventionHours?: number | null
   estimatedNetLaborSavedHours?: number | null
   estimatedSavedHours: number | null
   totalInstallations: number
+  syncedInstallations?: number
   unsyncedInstallations: number
   lastDataSyncedAt: string | null
 }
@@ -244,16 +297,30 @@ export interface DiagnosticSessionItem {
 }
 
 const dynamicWorkflowNames = new Map<string, string>()
+const dynamicUnitLabels = new Map<string, string>()
 
 export function setDynamicWorkflowCatalog(entries: readonly WorkflowCatalogEntry[]): void {
   dynamicWorkflowNames.clear()
+  dynamicUnitLabels.clear()
   for (const entry of entries) {
     if (entry.workflow_id && entry.display_name) {
       dynamicWorkflowNames.set(entry.workflow_id, entry.display_name)
+    }
+    if (entry.business_unit && entry.business_unit_label) {
+      dynamicUnitLabels.set(entry.business_unit, entry.business_unit_label)
     }
   }
 }
 
 export function workflowLabel(id: string): string {
   return dynamicWorkflowNames.get(id) ?? id
+}
+
+export function unitLabel(unit: string): string {
+  return dynamicUnitLabels.get(unit) ?? unit
+}
+
+export function formatSavedHoursDisplay(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined) return '暂未配置人工处理基线'
+  return `${hours} h`
 }

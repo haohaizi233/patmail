@@ -6,13 +6,16 @@ import {
   apiLogout,
   apiPatch,
   apiPost,
+  formatSavedHoursDisplay,
   setDynamicWorkflowCatalog,
+  unitLabel,
   workflowLabel,
   type BaselineItem,
   type DepartmentMetric,
   type ErrorItem,
   type InstallationItem,
   type OverviewMetrics,
+  type ReconciliationReport,
   type RegressionItem,
   type SessionAuth,
   type SpanItem,
@@ -32,6 +35,7 @@ type PageId =
   | 'errors'
   | 'releases'
   | 'installations'
+  | 'reconciliation'
   | 'policies'
 
 const SESSION_KEY = 'patmail_obs_session_v1'
@@ -62,6 +66,8 @@ const spans = ref<SpanItem[]>([])
 const errors = ref<ErrorItem[]>([])
 const regressions = ref<RegressionItem[]>([])
 const installations = ref<InstallationItem[]>([])
+const reconciliation = ref<ReconciliationReport | null>(null)
+const copyTraceMsg = ref('')
 
 const runFilterWorkflow = ref('')
 const runFilterStatus = ref('')
@@ -131,6 +137,7 @@ const pageTitles: Record<PageId, string> = {
   errors: '错误聚类分析',
   releases: '版本回归检测',
   installations: '终端健康管理',
+  reconciliation: '数据对账',
   policies: '遥测策略中心',
 }
 
@@ -245,6 +252,8 @@ async function loadCurrentPage(): Promise<void> {
     } else if (activePage.value === 'installations') {
       const res = await apiGet<{ items: InstallationItem[] }>('/api/v1/installations', tok, controller.signal)
       installations.value = res.items
+    } else if (activePage.value === 'reconciliation') {
+      reconciliation.value = await apiGet<ReconciliationReport>(`/api/v1/reconciliation${tq}`, tok, controller.signal)
     }
     // Best-effort refresh of dynamic workflow catalog (never blocks main view)
     void apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', tok, controller.signal)
@@ -283,6 +292,38 @@ function drillToWorkflow(workflowId: string): void {
   runFilterWorkflow.value = workflowId
   runsOffset.value = 0
   activePage.value = 'runs'
+}
+
+function applyQuickDate(preset: 'today' | 'yesterday' | '7d' | '30d'): void {
+  const fmt = (d: Date) => d.toISOString().slice(0, 10)
+  const now = new Date()
+  if (preset === 'today') {
+    dateFrom.value = fmt(now)
+    dateTo.value = fmt(now)
+  } else if (preset === 'yesterday') {
+    const y = new Date(now.getTime() - 86_400_000)
+    dateFrom.value = fmt(y)
+    dateTo.value = fmt(y)
+  } else if (preset === '7d') {
+    dateFrom.value = fmt(new Date(now.getTime() - 6 * 86_400_000))
+    dateTo.value = fmt(now)
+  } else {
+    dateFrom.value = fmt(new Date(now.getTime() - 29 * 86_400_000))
+    dateTo.value = fmt(now)
+  }
+  void loadCurrentPage()
+}
+
+async function copySanitizedTrace(): Promise<void> {
+  if (!spans.value.length) return
+  copyTraceMsg.value = ''
+  const payload = JSON.stringify({ runId: selectedRunId.value, installationId: selectedInstallationId.value, spans: spans.value }, null, 2)
+  try {
+    await navigator.clipboard.writeText(payload)
+    copyTraceMsg.value = '已复制脱敏诊断 JSON'
+  } catch {
+    copyTraceMsg.value = '复制失败，请手动选中'
+  }
 }
 
 function openTrace(runId: string, installationId = ''): void {
@@ -362,6 +403,7 @@ onBeforeUnmount(() => {
         <button class="nav-btn" :class="{ active: activePage === 'errors' }" @click="activePage = 'errors'">错误聚类分析</button>
         <button class="nav-btn" :class="{ active: activePage === 'releases' }" @click="activePage = 'releases'">版本回归检测</button>
         <button class="nav-btn" :class="{ active: activePage === 'installations' }" @click="activePage = 'installations'">终端健康管理</button>
+        <button class="nav-btn" :class="{ active: activePage === 'reconciliation' }" @click="activePage = 'reconciliation'">数据对账</button>
         <button class="nav-btn" :class="{ active: activePage === 'policies' }" @click="activePage = 'policies'">遥测策略中心</button>
       </div>
 
@@ -372,6 +414,10 @@ onBeforeUnmount(() => {
       <header class="topbar">
         <h1>{{ pageTitles[activePage] }}</h1>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <button class="btn" @click="applyQuickDate('today')">今天</button>
+          <button class="btn" @click="applyQuickDate('yesterday')">昨天</button>
+          <button class="btn" @click="applyQuickDate('7d')">近 7 天</button>
+          <button class="btn" @click="applyQuickDate('30d')">近 30 天</button>
           <input v-model="dateFrom" type="date" class="btn" aria-label="开始日期" />
           <input v-model="dateTo" type="date" class="btn" aria-label="截止日期" />
           <button class="btn primary" :disabled="loading" @click="loadCurrentPage">
@@ -387,36 +433,47 @@ onBeforeUnmount(() => {
       <template v-if="activePage === 'overview'">
         <div class="freshness">
           数据新鲜度：最近收到日志 {{ formatTime(overview?.lastDataSyncedAt) }} ·
-          终端总数 {{ overview?.totalInstallations ?? 0 }} ·
-          尚未同步终端 {{ overview?.unsyncedInstallations ?? 0 }}（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）
+          已同步终端 {{ overview?.syncedInstallations ?? 0 }} / {{ overview?.totalInstallations ?? 0 }} ·
+          未同步终端 {{ overview?.unsyncedInstallations ?? 0 }} ·
+          待确认业务项 {{ overview?.pendingItems ?? 0 }}（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）
         </div>
         <div v-if="overview" class="kpi-grid">
           <div class="kpi" @click="activePage = 'runs'">
-            <span>工作流执行次数 (runId)</span>
-            <strong>{{ overview.totalRuns }}</strong>
-            <small>不含重试 attempt</small>
+            <span>工作流执行 / 页面访问</span>
+            <strong>{{ overview.totalRuns }} / {{ overview.pageVisitCount ?? 0 }}</strong>
+            <small>完成 {{ overview.workflowCompletedCount ?? 0 }} · 部分 {{ overview.workflowPartialCount ?? 0 }} · 失败 {{ overview.workflowFailedCount ?? 0 }} · 无增量 {{ overview.noOpRunCount ?? 0 }}</small>
           </div>
           <div class="kpi">
-            <span>活跃终端 / 活跃用户</span>
+            <span>活跃终端 / 已识别用户</span>
             <strong>{{ overview.activeTerminals ?? 0 }} / {{ overview.activeUsers }}</strong>
-            <small>终端与假名化用户分离统计</small>
+            <small>{{ overview.identityMode === 'terminal_only' ? '仅终端标识（未上报员工身份）' : '终端与假名化用户分离统计' }}</small>
           </div>
           <div class="kpi" @click="activePage = 'workflows'">
-            <span>已核验业务单元</span>
-            <strong>{{ overview.verifiedItems }}</strong>
-            <small>失败 {{ overview.failedItems }} / 待核验 {{ overview.unknownItems }} · 覆盖率 {{ formatRate(overview.verificationCoverageRate) }}</small>
+            <span>已核验 / 待确认 / 失败</span>
+            <strong>{{ overview.verifiedItems }} / {{ overview.pendingItems ?? overview.unknownItems }} / {{ overview.failedItems }}</strong>
+            <small>核验覆盖率 {{ formatRate(overview.verificationCoverageRate) }} · 不同单位不直接相加</small>
           </div>
           <div class="kpi">
             <span>已确认成功率</span>
             <strong>{{ formatRate(overview.confirmedSuccessRate) }}</strong>
-            <small>unknown 旁路明示，不隐瞒</small>
+            <small>unknown {{ overview.unknownOutcomeRunCount ?? 0 }} 笔旁路明示，不计入成功</small>
           </div>
           <div class="kpi" @click="activePage = 'baselines'">
-            <span>人工基准工作量 (小时)</span>
-            <strong>{{ overview.baselineWorkloadHours ?? '暂无可靠估算' }}</strong>
-            <small>自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h · 净节约待实测人工介入</small>
+            <span>节省工时估算</span>
+            <strong>{{ formatSavedHoursDisplay(overview.estimatedSavedHours) }}</strong>
+            <small>人工基准 {{ overview.baselineWorkloadHours ?? '未配置' }} · 自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h</small>
           </div>
         </div>
+        <section v-if="overview?.volumeByUnit?.length" class="card" style="margin-bottom: 16px;">
+          <h3 style="margin-top: 0;">按业务单位分组产量（严禁跨单位相加）</h3>
+          <div class="kpi-grid">
+            <div v-for="u in overview.volumeByUnit" :key="`${u.workflowId}:${u.businessUnit}:${u.measurementVersion}:${u.metricId}`" class="kpi">
+              <span>{{ unitLabel(u.businessUnit) }} <small style="color: var(--muted)">v{{ u.measurementVersion }}</small></span>
+              <strong>{{ u.verified }}</strong>
+              <small>{{ workflowLabel(u.workflowId) }} · 失败 {{ u.failed }} · 跳过 {{ u.skipped }} · 待确认 {{ u.pending + u.unknown }}</small>
+            </div>
+          </div>
+        </section>
       </template>
 
       <section v-if="activePage === 'workflows' || activePage === 'overview'" class="card table-wrap">
@@ -481,6 +538,30 @@ onBeforeUnmount(() => {
 
       <section v-if="activePage === 'policies' && session?.token">
         <PolicyCenterPanel :token="session.token" />
+      </section>
+
+      <section v-if="activePage === 'reconciliation'" class="card table-wrap">
+        <h3 style="margin-top: 0;">数据对账与投影一致性</h3>
+        <div v-if="reconciliation">
+          <div class="kpi-grid" style="margin-bottom: 14px;">
+            <div class="kpi"><span>接收 / 唯一 / 重复 / 拒绝</span><strong>{{ reconciliation.receivedEvents }} / {{ reconciliation.uniqueEvents }} / {{ reconciliation.duplicateEvents }} / {{ reconciliation.rejectedEvents }}</strong></div>
+            <div class="kpi"><span>运行数 / 业务操作数</span><strong>{{ reconciliation.runCount }} / {{ reconciliation.operationCount }}</strong></div>
+            <div class="kpi"><span>投影差异 / 缺失终态</span><strong>{{ reconciliation.projectionDriftCount }} / {{ reconciliation.missingTerminalRuns }}</strong><small><span class="badge" :class="reconciliation.consistent ? 'ok' : 'err'">{{ reconciliation.consistent ? '一致' : '存在差异' }}</span></small></div>
+            <div class="kpi"><span>缺失单位 / 版本异常</span><strong>{{ reconciliation.missingBusinessUnitEvents }} / {{ reconciliation.incompatibleMeasurementVersions }}</strong></div>
+          </div>
+          <table v-if="reconciliation.volumeByUnit.length">
+            <thead>
+              <tr><th>业务单位</th><th>版本</th><th>工作流</th><th>指标 ID</th><th>已核验</th><th>待确认</th><th>失败</th><th>跳过</th><th>历史失败尝试</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="u in reconciliation.volumeByUnit" :key="`${u.workflowId}:${u.businessUnit}:${u.measurementVersion}:${u.metricId}`">
+                <td><code>{{ u.businessUnit }}</code></td><td>v{{ u.measurementVersion }}</td><td>{{ workflowLabel(u.workflowId) }}</td><td><code>{{ u.metricId }}</code></td>
+                <td>{{ u.verified }}</td><td>{{ u.pending + u.unknown }}</td><td>{{ u.failed }}</td><td>{{ u.skipped }}</td><td>{{ u.failureAttempts }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty">点击刷新加载对账报告（需管理员/开发者/审计权限）</div>
       </section>
 
       <section v-if="activePage === 'baselines'" class="card table-wrap">
@@ -569,9 +650,11 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-if="activePage === 'trace'" class="card">
-        <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+        <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap;">
           <input v-model="selectedRunId" class="btn" style="flex: 1" placeholder="输入或从运行列表选择 runId" />
           <button class="btn primary" @click="loadCurrentPage">加载链路</button>
+          <button v-if="traceTimeline.length" class="btn" @click="copySanitizedTrace">复制脱敏诊断 JSON</button>
+          <span v-if="copyTraceMsg" style="font-size: 12px; color: var(--muted);">{{ copyTraceMsg }}</span>
         </div>
         <div v-if="traceTimeline.length">
           <div v-for="sp in traceTimeline" :key="sp.event_id" class="waterfall-row">
