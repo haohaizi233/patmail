@@ -95,9 +95,21 @@ const userDataDir = resolve(workDir, 'chrome-profile')
 const dbPath = resolve(workDir, 'telemetry.sqlite3')
 const port = await getFreePort()
 const baseUrl = `http://127.0.0.1:${port}`
-const dbUrl = process.env.TELEMETRY_DATABASE_URL || `sqlite:///${dbPath.replace(/\\/g, '/')}`
-const backend = dbUrl.startsWith('postgres') ? 'postgresql' : 'sqlite'
+const basePgUrl = process.env.TELEMETRY_DATABASE_URL || ''
+const isPg = basePgUrl.startsWith('postgres')
+const schemaName = isPg ? `p103_fs_${Date.now()}_${Math.floor(Math.random() * 10000)}` : ''
+const dbUrl = isPg
+  ? `${basePgUrl}${basePgUrl.includes('?') ? '&' : '?'}options=-csearch_path%3D${schemaName}`
+  : `sqlite:///${dbPath.replace(/\\/g, '/')}`
+const backend = isPg ? 'postgresql' : 'sqlite'
 const pythonCmd = process.env.PYTHON_CMD || 'python'
+
+if (isPg) {
+  execSync(
+    `${pythonCmd} -c "import psycopg2; c=psycopg2.connect('${basePgUrl}'); c.autocommit=True; cur=c.cursor(); cur.execute('CREATE SCHEMA ${schemaName}'); c.close()"`,
+    { stdio: 'pipe' },
+  )
+}
 
 console.log(`[obs-e2e] starting real FastAPI (${backend}) at ${baseUrl}`)
 const serverProc = spawn(
@@ -374,5 +386,15 @@ try {
   serverProc.kill('SIGTERM')
   await new Promise(r => setTimeout(r, 300))
   if (!serverProc.killed) serverProc.kill('SIGKILL')
+  if (isPg) {
+    try {
+      execSync(
+        `${pythonCmd} -c "import psycopg2; c=psycopg2.connect('${basePgUrl}'); c.autocommit=True; cur=c.cursor(); cur.execute('DROP SCHEMA IF EXISTS ${schemaName} CASCADE'); c.close()"`,
+        { stdio: 'pipe' },
+      )
+    } catch {
+      /* ignore cleanup error */
+    }
+  }
   rmSync(workDir, { recursive: true, force: true })
 }

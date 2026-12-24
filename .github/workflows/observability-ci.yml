@@ -1,5 +1,8 @@
 name: Observability CI
 
+env:
+  SME_SNAPSHOT_STUB: "1"
+
 on:
   push:
     branches: [main]
@@ -316,7 +319,7 @@ jobs:
           PYTHON_CMD: python
         run: |
           pnpm build:ci
-          npx playwright install chromium
+          npx playwright install --with-deps chromium
           xvfb-run -a node tests/e2e/observability-fullstack.e2e.mjs
           xvfb-run -a node tests/e2e/observability-business-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-monthly-hague-ui.e2e.mjs
