@@ -152,14 +152,17 @@ async function loadBindCustomers(): Promise<void> {
   bindCustomers.value = payload.customers.map(item => ({ id: item.id, name: item.name }))
 }
 
-watch(() => `${workspace.connection.value.easyOrigin}\n${workspace.connection.value.operatorId}`, (next, previous) => {
-  if (!previous || next === previous) return
-  selected.value = {}
-  bindProfileId.value = ''
-  bindCustomers.value = []
-  showMail.value = false
-  epoch.value += 1
-})
+watch(
+  () => [workspace.connection.value.easyOrigin, workspace.connection.value.operatorId] as const,
+  ([nextOrigin, nextOperator], [prevOrigin, prevOperator]) => {
+    if (props.showSession || !prevOperator || (nextOrigin === prevOrigin && nextOperator === prevOperator)) return
+    selected.value = {}
+    bindProfileId.value = ''
+    bindCustomers.value = []
+    showMail.value = false
+    epoch.value += 1
+  },
+)
 
 onMounted(() => { if (props.showSession) void checkSession() })
 onBeforeUnmount(() => {

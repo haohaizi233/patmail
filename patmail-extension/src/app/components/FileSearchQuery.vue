@@ -346,9 +346,13 @@ watch(() => props.canSearch, allowed => {
   downloadConnectionRecovered.value = false
   stopBulk()
   generation += 1
-  if (props.autoSelectBills && searchState.value === 'loading') {
-    searchState.value = 'error'
-    searchMessage.value = '连接已断开，请重新查询账单。'
+  if (searchState.value === 'loading') {
+    if (props.autoSelectBills) {
+      searchState.value = 'error'
+      searchMessage.value = '连接已断开，请重新查询账单。'
+    } else {
+      searchState.value = result.value ? (result.value.total === 0 ? 'empty' : 'success') : 'idle'
+    }
   }
   pauseActiveDownload()
   downloadWait?.abort()
@@ -1245,7 +1249,13 @@ watch(() => props.legacyRecoverySurface, async legacySurface => {
   }
 })
 
-watch(() => props.epoch, () => { stopBulk(); generation += 1 })
+watch(() => props.epoch, () => {
+  stopBulk()
+  generation += 1
+  if (searchState.value === 'loading') {
+    searchState.value = result.value ? (result.value.total === 0 ? 'empty' : 'success') : 'idle'
+  }
+})
 watch(() => props.seedToken, () => {
   if (!props.searchOnSeedChange || !props.seedToken || !props.seed) return
   const fields: Record<string, string> = {}
@@ -1337,14 +1347,16 @@ onBeforeUnmount(() => {
       </section>
       <p v-if="searchState === 'idle'" class="hint">输入条件后查询文件。</p>
       <p v-else-if="searchState === 'loading'" class="hint" role="status">正在查询…</p>
-      <p v-else-if="searchState === 'error'" class="error" role="alert">{{ searchMessage }}</p>
-      <button v-if="searchState === 'error' && searchMessage.includes('没有接住')" type="button" class="solid tiny" @click="reloadExtension">重新加载扩展</button>
+      <template v-else-if="searchState === 'error'">
+        <p class="error" role="alert">{{ searchMessage }}</p>
+        <button v-if="searchMessage.includes('没有接住')" type="button" class="solid tiny" @click="reloadExtension">重新加载扩展</button>
+      </template>
       <p v-else-if="searchState === 'empty'" class="hint" role="status">没有符合条件的文件。结案仍会查到；若把「是否包含结案」选成了「否」，结案文件不会出现。</p>
       <template v-else-if="result">
         <p v-if="sourceNotice" class="hint" role="status">{{ sourceNotice }}</p>
         <div v-if="selectable" class="result-toolbar">
           <label class="deduplicate-opt" v-hint="'同一案件内按最终下载名称合并重复版本，doc/docx 视为同类，保留上传时间最新的文件'"><input v-model="deduplicate" type="checkbox" :disabled="needsRevalidation || !canSearch || downloading || choosingTarget || selectingAll" @change="changeDeduplicate" />同名文件仅保留最新</label>
-          <button type="button" class="ghost" :disabled="needsRevalidation || !canSearch || !result || searchState === 'loading' || selectingAll" @click="selectCurrentPage(true)">全选本页</button>
+          <button type="button" class="ghost" :disabled="needsRevalidation || !canSearch || !result || selectingAll" @click="selectCurrentPage(true)">全选本页</button>
           <button type="button" class="ghost" :disabled="needsRevalidation || !canSearch || !result || selectedCount === 0 || selectingAll" @click="selectCurrentPage(false)">取消全选本页</button>
           <button type="button" class="ghost" :disabled="needsRevalidation || !canSearch || !result || selectingAll || downloading" @click="selectAllPages(false)">{{ selectingAll && !selectingBillsOnly ? '正在全选…' : '全选所有' }}</button>
           <button type="button" class="ghost" :disabled="needsRevalidation || !canSearch || !result || selectingAll || downloading" v-hint="'将清除当前已选的非账单文件，仅勾选本次查询范围内识别出的账单'" @click="selectAllPages(true)">{{ selectingAll && selectingBillsOnly ? '正在只选账单…' : '只选所有账单' }}</button>
@@ -1392,9 +1404,9 @@ onBeforeUnmount(() => {
           </table>
         </div>
         <nav class="pagination" aria-label="文件分页">
-          <button type="button" :disabled="result.pageIndex <= 1 || searchState === 'loading' || selectingAll" @click="page(-1)">上一页</button>
+          <button type="button" :disabled="result.pageIndex <= 1 || selectingAll" @click="page(-1)">上一页</button>
           <span>第 {{ result.pageIndex }} / {{ result.totalPages }} 页</span>
-          <button type="button" :disabled="result.pageIndex >= result.totalPages || searchState === 'loading' || selectingAll" @click="page(1)">下一页</button>
+          <button type="button" :disabled="result.pageIndex >= result.totalPages || selectingAll" @click="page(1)">下一页</button>
         </nav>
       </template>
     </section>
