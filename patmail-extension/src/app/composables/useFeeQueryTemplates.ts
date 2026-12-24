@@ -9,6 +9,7 @@ import {
 } from '../../api/fee-form'
 import type { HistoryQueryOption } from '../../api/query-history'
 import { historyLabels } from '../../query/history-labels'
+import { peekHistoryList, readHistoryList, reconcileHistoryList } from '../../query/history-list-cache'
 import { TemplateLoadCoordinator } from '../../query/load-coordinator'
 import { isQueryGuid } from '../../query/query-validator'
 import {
@@ -26,6 +27,7 @@ export interface SelectedCustomerRef {
 }
 
 export interface UseFeeQueryTemplatesOptions {
+  userId?: Ref<string>
   defaultValues: Record<string, string>
   values: Ref<Record<string, string>>
   checkedBoxes: Ref<Record<string, boolean>>
@@ -72,15 +74,34 @@ export function useFeeQueryTemplates(options: UseFeeQueryTemplatesOptions) {
     return fields
   }
 
-  async function loadTemplates(force: boolean): Promise<void> {
-    const b = options.activeBridge()
-    if (!options.canRead.value || !b) {
-      templateMessage.value = '请先确认 EASY 已登录。'
+  function hydrateTemplates(): void {
+    const uid = options.userId?.value?.trim() ?? ''
+    if (!uid) return
+    const syncHit = peekHistoryList(uid, 'fee')
+    if (syncHit.length > 0) {
+      templates.value = syncHit
       return
     }
+    const version = accountVersion
+    void readHistoryList(uid, 'fee').then(stored => {
+      if (version === accountVersion && templates.value.length === 0 && stored.length > 0) {
+        templates.value = stored
+      }
+    })
+  }
+
+  async function loadTemplates(force: boolean, opts: { allowEmpty?: boolean } = {}): Promise<void> {
+    const b = options.activeBridge()
+    if (!options.canRead.value || !b) {
+      if (templates.value.length === 0) templateMessage.value = '请先确认 EASY 已登录。'
+      return
+    }
+    const uid = options.userId?.value?.trim() ?? ''
+    const hasCache = templates.value.length > 0
+    const silent = hasCache && !force
     const ticket = templateLists.begin()
-    loadingTemplates.value = true
-    templateMessage.value = ''
+    if (!silent) loadingTemplates.value = true
+    if (!hasCache) templateMessage.value = ''
     try {
       const resp = await b.request(
         { type: MessageType.ListHistoryQueries, payload: { force, surface: 'fee' } },
@@ -88,21 +109,34 @@ export function useFeeQueryTemplates(options: UseFeeQueryTemplatesOptions) {
       )
       if (!templateLists.isCurrent(ticket.id)) return
       if (resp.type !== MessageType.HistoryQueriesResult || !resp.payload.ok) {
-        templates.value = []
-        templateMessage.value =
-          resp.type === MessageType.Error
-            ? resp.payload.message
-            : resp.type === MessageType.HistoryQueriesResult && !resp.payload.ok
-              ? resp.payload.error.message
-              : '费用模板没有读到。'
+        if (!hasCache || force) {
+          if (!hasCache) templates.value = []
+          templateMessage.value =
+            resp.type === MessageType.Error
+              ? resp.payload.message
+              : resp.type === MessageType.HistoryQueriesResult && !resp.payload.ok
+                ? resp.payload.error.message
+                : '费用模板没有读到。'
+        }
         return
       }
-      templates.value = resp.payload.data
-      if (resp.payload.data.length === 0) {
-        templateMessage.value = '当前账号还没有费用查询模板。'
+      if (uid) {
+        const reconciled = await reconcileHistoryList(uid, 'fee', resp.payload.data, { allowEmpty: opts.allowEmpty })
+        if (!templateLists.isCurrent(ticket.id)) return
+        if (reconciled.changed || templates.value.length === 0) {
+          templates.value = reconciled.list
+        }
+        if (reconciled.list.length === 0) {
+          templateMessage.value = '当前账号还没有费用查询模板。'
+        }
+      } else {
+        templates.value = resp.payload.data
+        if (resp.payload.data.length === 0) {
+          templateMessage.value = '当前账号还没有费用查询模板。'
+        }
       }
     } catch {
-      if (templateLists.isCurrent(ticket.id)) templateMessage.value = '读取费用模板失败。'
+      if (templateLists.isCurrent(ticket.id) && (!hasCache || force)) templateMessage.value = '读取费用模板失败。'
     } finally {
       if (templateLists.isCurrent(ticket.id)) loadingTemplates.value = false
     }
@@ -225,7 +259,7 @@ export function useFeeQueryTemplates(options: UseFeeQueryTemplatesOptions) {
               : '原网站没有保存这份费用模板。'
         return
       }
-      await loadTemplates(true)
+      await loadTemplates(true, { allowEmpty: true })
       if (version !== accountVersion) return
       const created = templates.value.find(item => !before.has(item.id) && item.name === title)
       const saved = created ?? (queryId ? templates.value.find(item => item.id === queryId) : undefined)
@@ -294,7 +328,7 @@ export function useFeeQueryTemplates(options: UseFeeQueryTemplatesOptions) {
         saveName.value = ''
         saveNameDirty.value = false
       }
-      await loadTemplates(true)
+      await loadTemplates(true, { allowEmpty: true })
       if (version !== accountVersion) return
       templateMessage.value = '已从原网站删除这份费用模板。'
     } catch {
@@ -437,6 +471,7 @@ export function useFeeQueryTemplates(options: UseFeeQueryTemplatesOptions) {
     templateLabelMap,
     templateLabel,
     collectDraftFields,
+    hydrateTemplates,
     loadTemplates,
     applyTemplate,
     saveTemplate,
