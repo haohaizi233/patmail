@@ -146,6 +146,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="invalid_credentials")
         return LoginResponse(**res)
 
+    @app.post("/api/v1/auth/logout")
+    def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+        if authorization and authorization.lower().startswith("bearer "):
+            repo.revoke_session(authorization.split(" ", 1)[1].strip())
+        return {"ok": True}
+
     @app.get("/api/v1/auth/me")
     def auth_me(principal: AuthPrincipal = Depends(resolve_principal)) -> dict[str, Any]:
         return {
@@ -428,12 +434,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return repo.list_runs(principal.tenant_scope(), workflow_id, status, version, date_from, date_to, limit, offset)
 
-    @app.get("/api/v1/workflow-runs/{run_id}/spans")
-    def workflow_run_spans(
+    @app.get("/api/v1/installations/{installation_id}/workflow-runs/{run_id}")
+    def installation_workflow_run_detail(
+        installation_id: str,
         run_id: str,
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
     ) -> dict[str, Any]:
-        return {"runId": run_id, "items": repo.get_run_spans(principal.tenant_scope(), run_id)}
+        detail = repo.get_run_detail(principal.tenant_scope(), installation_id, run_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="workflow_run_not_found")
+        return detail
+
+    @app.get("/api/v1/installations/{installation_id}/workflow-runs/{run_id}/spans")
+    def installation_workflow_run_spans(
+        installation_id: str,
+        run_id: str,
+        principal: AuthPrincipal = Depends(require_permission("runs:read")),
+    ) -> dict[str, Any]:
+        return {
+            "installationId": installation_id,
+            "runId": run_id,
+            "items": repo.get_run_spans(principal.tenant_scope(), run_id, installation_id),
+        }
+
+    @app.get("/api/v1/workflow-runs/{run_id}/spans")
+    def workflow_run_spans(
+        run_id: str,
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        principal: AuthPrincipal = Depends(require_permission("runs:read")),
+    ) -> dict[str, Any]:
+        return {"runId": run_id, "items": repo.get_run_spans(principal.tenant_scope(), run_id, installation_id)}
 
     @app.get("/api/v1/errors")
     def errors_list(

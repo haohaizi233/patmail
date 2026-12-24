@@ -330,6 +330,13 @@ class TelemetryRepository:
                 "departmentIds": json.loads(str(user["department_ids_json"] or "[]")),
             }
 
+    def revoke_session(self, raw_token: str) -> bool:
+        sess_hash = hash_credential(raw_token)
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(self.db.adapt_sql("DELETE FROM admin_sessions WHERE session_hash = ?"), (sess_hash,))
+            return int(cur.rowcount or 0) > 0
+
     def resolve_session_principal(self, raw_token: str) -> AuthPrincipal | None:
         sess_hash = hash_credential(raw_token)
         with self.db.transaction() as conn:
@@ -345,6 +352,19 @@ class TelemetryRepository:
                 return None
             if datetime.now(UTC) > exp:
                 return None
+            # Verify live user status, roles, and departments on every request (Phase 9E).
+            cur.execute(self.db.adapt_sql("SELECT * FROM admin_users WHERE user_id = ?"), (sess["user_id"],))
+            user_row = cur.fetchone()
+            if user_row:
+                user = _row_to_dict(user_row)
+                if int(user.get("active") or 0) != 1:
+                    return None
+                return AuthPrincipal(
+                    actor_id=str(user["user_id"]),
+                    organization_id=str(user["organization_id"]),
+                    roles=tuple(json.loads(str(user["roles_json"] or "[]"))),
+                    department_ids=tuple(json.loads(str(user["department_ids_json"] or "[]"))),
+                )
             return AuthPrincipal(
                 actor_id=str(sess["user_id"]),
                 organization_id=str(sess["organization_id"]),
@@ -441,7 +461,7 @@ class TelemetryRepository:
                     (
                         ev.eventId,
                         organization_id,
-                        department_id or (ev.actor.departmentId if ev.actor else None),
+                        department_id or "unassigned",
                         installation_id,
                         ev.sequence,
                         ev.schemaVersion,
@@ -775,8 +795,8 @@ class TelemetryRepository:
             )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM installations WHERE organization_id = ?"),
-                (scope.organization_id,),
+                self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
+                tuple([scope.organization_id, *dept_params]),
             )
             installations = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
@@ -788,21 +808,27 @@ class TelemetryRepository:
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
 
         active_users = {r["pseudonymous_user_id"] for r in runs if r.get("pseudonymous_user_id")}
+        active_terminals = {r["installation_id"] for r in runs if r.get("installation_id")}
         verified = sum(int(r["item_verified"] or 0) for r in runs)
         failed = sum(int(r["item_failed"] or 0) for r in runs)
         unknown = sum(int(r["item_unknown"] or 0) for r in runs)
         denom = verified + failed
         success_rate = round(verified / denom, 4) if denom > 0 else None
+        total_outcomes = verified + failed + unknown
+        verification_coverage = round(denom / total_outcomes, 4) if total_outcomes > 0 else None
+        automation_wall_ms = sum(int(r["duration_ms"] or 0) for r in runs)
 
+        volume_by_unit: dict[str, dict[str, int]] = defaultdict(lambda: {"verified": 0, "failed": 0, "unknown": 0})
         baseline_workload_seconds = 0.0
         matched_any_baseline = False
         for r in runs:
-            wf_baselines = [
-                b for b in baselines if b["workflow_id"] == r["workflow_id"] and _baseline_applies(b, str(r["started_at"]))
-            ]
+            wf_id = str(r["workflow_id"])
+            volume_by_unit[wf_id]["verified"] += int(r["item_verified"] or 0)
+            volume_by_unit[wf_id]["failed"] += int(r["item_failed"] or 0)
+            volume_by_unit[wf_id]["unknown"] += int(r["item_unknown"] or 0)
+            wf_baselines = [b for b in baselines if b["workflow_id"] == wf_id and _baseline_applies(b, str(r["started_at"]))]
             if wf_baselines:
                 matched_any_baseline = True
-                # Pick latest effective_from matching this run's date
                 chosen = max(wf_baselines, key=lambda b: str(b["effective_from"]))
                 baseline_workload_seconds += int(r["item_verified"] or 0) * float(chosen["baseline_seconds_per_unit"])
 
@@ -812,17 +838,25 @@ class TelemetryRepository:
             if classify_installation_status(i.get("last_received_at"), i.get("last_sync_error")) != "healthy"
         )
         latest_sync = max((i["last_received_at"] for i in installations if i.get("last_received_at")), default=None)
+        baseline_hours = round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None
 
         return {
             "organizationId": scope.organization_id,
             "totalRuns": len(runs),
             "activeUsers": len(active_users),
+            "activeTerminals": len(active_terminals),
             "verifiedItems": verified,
             "failedItems": failed,
             "unknownItems": unknown,
             "confirmedSuccessRate": success_rate,
-            "baselineWorkloadHours": round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None,
-            "estimatedSavedHours": round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None,
+            "verificationCoverageRate": verification_coverage,
+            "volumeByWorkflow": dict(volume_by_unit),
+            "automationWallClockHours": round(automation_wall_ms / 3_600_000.0, 3),
+            "baselineWorkloadHours": baseline_hours,
+            "humanInterventionHours": None,
+            # Never equate baselineWorkloadHours to net labor saved without measured human intervention time (Phase 9H).
+            "estimatedNetLaborSavedHours": None,
+            "estimatedSavedHours": baseline_hours,
             "totalInstallations": len(installations),
             "unsyncedInstallations": unsynced,
             "lastDataSyncedAt": latest_sync,
@@ -948,19 +982,52 @@ class TelemetryRepository:
             items = [_row_to_dict(r) for r in cur.fetchall()]
         return {"total": total, "limit": safe_limit, "offset": safe_offset, "items": items}
 
-    def get_run_spans(self, scope: TenantScope, run_id: str) -> list[dict[str, Any]]:
+    def get_run_detail(self, scope: TenantScope, installation_id: str, run_id: str) -> dict[str, Any] | None:
+        dept_sql, dept_params = _dept_clause(scope)
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT event_id, event_type, severity, occurred_at, trace_id, span_id, parent_span_id, "
+                    f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ? AND installation_id = ? AND run_id = ?{dept_sql}"
+                ),
+                tuple([scope.organization_id, installation_id, run_id, *dept_params]),
+            )
+            row = cur.fetchone()
+            return _row_to_dict(row) if row else None
+
+    def get_run_spans(self, scope: TenantScope, run_id: str, installation_id: str | None = None) -> list[dict[str, Any]]:
+        dept_sql, dept_params = _dept_clause(scope)
+        inst_sql = " AND installation_id = ?" if installation_id else ""
+        inst_params = [installation_id] if installation_id else []
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT event_id, event_type, severity, occurred_at, installation_id, trace_id, span_id, parent_span_id, "
                     "step_id, capability_id, outcome_status, duration_ms, error_code, error_category, "
                     "side_effect_state, attributes_json FROM telemetry_events "
-                    "WHERE organization_id = ? AND run_id = ? ORDER BY occurred_at ASC, sequence ASC"
+                    f"WHERE organization_id = ? AND run_id = ?{inst_sql}{dept_sql} ORDER BY occurred_at ASC, sequence ASC"
                 ),
-                (scope.organization_id, run_id),
+                tuple([scope.organization_id, run_id, *inst_params, *dept_params]),
             )
             return [_row_to_dict(r) for r in cur.fetchall()]
+
+    def rebuild_org_projections(self, organization_id: str) -> dict[str, int]:
+        """Idempotently rebuild workflow_runs_v2 and daily metrics from raw telemetry_events."""
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT DISTINCT installation_id, run_id FROM telemetry_events "
+                    "WHERE organization_id = ? AND run_id IS NOT NULL"
+                ),
+                (organization_id,),
+            )
+            pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
+            for inst_id, run_id in pairs:
+                self._rebuild_run_projection(cur, organization_id, inst_id, run_id, utc_now_iso())
+        daily_rows = self.rebuild_daily_metrics(organization_id)
+        return {"rebuiltRuns": len(pairs), "dailyMetricRows": daily_rows}
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
