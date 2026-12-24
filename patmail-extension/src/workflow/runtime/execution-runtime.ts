@@ -35,10 +35,13 @@ export interface WorkflowActionHandle {
   fail(error: unknown, attributes?: Record<string, string | number | boolean>): void
 }
 
+export type CompletionMode = 'explicit' | 'classified-result' | 'resolved-action'
+
 export interface ExecuteWorkflowActionOptions<T> {
   workflowId: string
   categoryId?: string
   trigger?: WorkflowTrigger
+  completionMode?: CompletionMode
   parentContext?: Pick<WorkflowExecutionContext, 'runId' | 'traceId' | 'rootRunId'>
   runId?: string
   traceId?: string
@@ -233,8 +236,20 @@ export async function executeWorkflowAction<T>(options: ExecuteWorkflowActionOpt
   try {
     const result = await options.action(handle)
     if (!finished) {
-      const summary = options.classifyResult ? options.classifyResult(result) : { status: 'success' as const }
-      finishWith(summary)
+      const mode: CompletionMode = options.completionMode ?? (options.classifyResult ? 'classified-result' : 'resolved-action')
+      if (mode === 'explicit') {
+        finishWith({ status: 'unknown', attributes: { reason: 'unconfirmed_completion' } })
+      } else if (options.classifyResult) {
+        try {
+          const summary = options.classifyResult(result)
+          finishWith(summary ?? { status: 'unknown', attributes: { reason: 'unclassified_result' } })
+        } catch {
+          // Classifier error must never break or retry already-completed business execution (R108).
+          finishWith({ status: 'unknown', attributes: { reason: 'classifier_error' } })
+        }
+      } else {
+        finishWith({ status: 'success' })
+      }
     }
     return result
   } catch (error) {

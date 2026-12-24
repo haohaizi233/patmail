@@ -222,17 +222,25 @@ onMounted(() => {
     <div>
       <h3>终端策略生效情况</h3>
       <p style="margin: 4px 0 8px; opacity: 0.85;">
-        目标终端：{{ rollout.length }} · 已应用：{{ rollout.filter(r => r.state === 'applied').length }} · 待应用：{{ rollout.filter(r => r.state === 'pending').length }} · 拒绝：{{ rollout.filter(r => r.state === 'rejected').length }}
+        目标终端：{{ rollout.length }}
+        · 已应用：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'applied').length }}
+        · 待应用：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'pending').length }}
+        · 拒绝：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'rejected').length }}
+        · 离线：{{ rollout.filter(r => r.connectivityState === 'offline').length }}
+        · 已吊销：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'revoked').length }}
       </p>
       <table v-if="rollout.length" style="width: 100%; border-collapse: collapse;">
-        <thead><tr><th>终端</th><th>版本</th><th>当前策略</th><th>目标策略</th><th>状态</th><th>最近检查</th></tr></thead>
+        <thead><tr><th>终端</th><th>部门</th><th>版本</th><th>当前策略</th><th>目标策略</th><th>应用状态</th><th>在线状态</th><th>错误原因</th><th>最近检查</th></tr></thead>
         <tbody>
           <tr v-for="r in rollout" :key="r.installation_id">
             <td>{{ r.installation_id }}</td>
+            <td>{{ r.department_id || '-' }}</td>
             <td>{{ r.extension_version }}</td>
             <td>v{{ r.applied_revision }}</td>
             <td>v{{ r.target_revision }}</td>
-            <td>{{ r.state }}</td>
+            <td>{{ r.policyApplicationState || r.state }}</td>
+            <td>{{ r.connectivityState || 'unknown' }}</td>
+            <td>{{ r.last_error || '-' }}</td>
             <td>{{ r.last_checked_at || '暂无连接' }}</td>
           </tr>
         </tbody>

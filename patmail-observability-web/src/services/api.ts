@@ -219,11 +219,14 @@ export interface PolicyVersionItem {
 
 export interface PolicyRolloutItem {
   installation_id: string
+  department_id?: string | null
   extension_version: string
   last_received_at: string | null
   applied_revision: number
   target_revision: number
   state: string
+  policyApplicationState?: string
+  connectivityState?: string
   last_checked_at: string | null
   last_applied_at: string | null
   last_error: string | null
