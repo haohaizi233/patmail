@@ -190,30 +190,67 @@ export async function apiPatch<T>(path: string, body: unknown, token: string): P
   return (await resp.json()) as T
 }
 
-export const WORKFLOW_DISPLAY_NAMES: Record<string, string> = {
-  'pct-reminder': 'PCT 提醒',
-  'pct-pengcheng': 'PCT 鹏城专案',
-  'file-manage': '文件管理（自动发文）',
-  'filing-export': '递交管理导出',
-  hague: '海牙新申请',
-  jihua: '季华实验室文件导入',
-  billing: '涉外请款',
-  pctNotice: 'PCT 官文下载上传',
-  feeReduce: '请求费用减缓',
-  mismatchCheck: '货不对板筛查',
-  geelyProposal: '吉利新建提案',
-  cmbTransfer: '招商官文转文',
-  tclTransfer: 'TCL 官文上传',
-  qihu360Transfer: '360 转文自动化',
-  qihu360Proposal: '360 立案',
-  yunnanGridProposal: '云南电网立案',
-  lawArticleRemarks: '引用法条自动备注',
-  mideaOaFeedback: '美的 OA 反馈',
-  agentQuota: '代理人数据统计',
-  monthlyReport: '大客户月度报表',
-  publicationIntake: '收文公布',
+export interface WorkflowCatalogEntry {
+  workflow_id: string
+  measurement_version: number
+  display_name: string
+  category_id: string
+  measurement_profile: string
+  business_unit: string
+  business_unit_label: string
+  operation_type: string
+  source: string
+  status: string
+  catalog_revision: string
+  last_seen_at: string
+}
+
+export interface PolicyVersionItem {
+  policy_id: string
+  revision: number
+  status: string
+  etag: string
+  created_by: string
+  created_at: string
+  published_at: string | null
+  notes: string | null
+  policy: Record<string, unknown>
+}
+
+export interface PolicyRolloutItem {
+  installation_id: string
+  extension_version: string
+  last_received_at: string | null
+  applied_revision: number
+  target_revision: number
+  state: string
+  last_checked_at: string | null
+  last_applied_at: string | null
+  last_error: string | null
+}
+
+export interface DiagnosticSessionItem {
+  session_id: string
+  installation_id: string
+  workflow_id: string
+  status: string
+  started_at: string
+  expires_at: string
+  created_by: string
+  config: Record<string, boolean>
+}
+
+const dynamicWorkflowNames = new Map<string, string>()
+
+export function setDynamicWorkflowCatalog(entries: readonly WorkflowCatalogEntry[]): void {
+  dynamicWorkflowNames.clear()
+  for (const entry of entries) {
+    if (entry.workflow_id && entry.display_name) {
+      dynamicWorkflowNames.set(entry.workflow_id, entry.display_name)
+    }
+  }
 }
 
 export function workflowLabel(id: string): string {
-  return WORKFLOW_DISPLAY_NAMES[id] ?? id
+  return dynamicWorkflowNames.get(id) ?? id
 }

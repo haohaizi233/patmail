@@ -3,6 +3,7 @@ import { MessageType, isMessage, type ContentRequest } from '../shared/message'
 import { isWriteSwitchOpen } from '../settings/write-switch'
 import { isRecord } from '../shared/guards'
 import { WorkflowWal } from '../workflow/wal'
+import type { RunContext } from '../telemetry'
 import { dispatchRecoveryRequest } from './recovery'
 import { canResumeFeeReduce, type FeeReduceProgress } from './fee-reduce-checkpoint'
 
@@ -59,13 +60,17 @@ export async function runWorkflowWrite(
   write: NonNullable<ReturnType<typeof workflowWriteStep>>,
   account: { easyOrigin: string; operatorId: string },
   sameAccount: () => boolean | Promise<boolean>,
-  dispatch: (checkpoint: (progress: FeeReduceProgress) => Promise<void>, progress: FeeReduceProgress | undefined) => Promise<unknown>
+  dispatch: (checkpoint: (progress: FeeReduceProgress) => Promise<void>, progress: FeeReduceProgress | undefined) => Promise<unknown>,
+  runContext?: RunContext,
+  operationId?: string,
 ): Promise<unknown> {
   if (!isWriteSwitchOpen()) throw new Error('写开关已关闭，工作流没有发送。')
   const scope = JSON.stringify([write.workflow, account.easyOrigin, account.operatorId.toLowerCase(), write.target])
   const { result } = await wal.run(scope, write.once, write.step,
     async () => (await sameAccount()) && isWriteSwitchOpen(),
     async (checkpoint, progress) => ({ result: await dispatch(checkpoint, progress), requestType: write.requestType }),
-    write.requestType === MessageType.SubmitFeeReduceFiling ? { initial: { phase: 'preflight' }, canResume: canResumeFeeReduce } : undefined)
+    write.requestType === MessageType.SubmitFeeReduceFiling ? { initial: { phase: 'preflight' }, canResume: canResumeFeeReduce } : undefined,
+    runContext,
+    operationId)
   return result
 }

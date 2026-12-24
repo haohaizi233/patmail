@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildWorkflowRegistry } from '../../src/workflow/registry/registry'
-import { WORKFLOW_TELEMETRY_SPECS, listWorkflowTelemetryCoverage } from '../../src/telemetry/adapters/workflow-coverage'
+import { listResolvedTelemetryPlans, listWorkflowTelemetryCoverage } from '../../src/telemetry/adapters/workflow-coverage'
 
 const STANDALONE_WORKFLOW_PAGES: Record<string, string> = {
   hague: 'src/app/pages/HaguePage.vue',
@@ -24,20 +24,25 @@ const STANDALONE_WORKFLOW_PAGES: Record<string, string> = {
   publicationIntake: 'src/app/pages/PublicationIntakeWorkflowPage.vue',
 }
 
-describe('telemetry workflow coverage gate', () => {
-  it('ensures every registered system workflow has an explicit telemetry contract and business unit', () => {
+describe('telemetry workflow coverage gate (Phase 10 registry-driven)', () => {
+  it('auto-discovers every registered system workflow with a resolved telemetry plan', () => {
     const registry = buildWorkflowRegistry()
     const coverage = listWorkflowTelemetryCoverage()
+    const plans = listResolvedTelemetryPlans()
+
     expect(coverage.length).toBe(registry.workflows.length)
+    expect(plans.length).toBe(registry.workflows.length)
 
-    const missing = registry.workflows
-      .filter(wf => !Object.hasOwn(WORKFLOW_TELEMETRY_SPECS, wf.metadata.id))
-      .map(wf => wf.metadata.id)
-
-    expect(missing).toEqual([])
+    for (const wf of registry.workflows) {
+      const plan = plans.find(p => p.workflowId === wf.metadata.id)
+      expect(plan, `missing plan for ${wf.metadata.id}`).toBeDefined()
+      expect(plan?.lifecycleEnabled).toBe(true)
+      expect(plan?.businessUnit).toBeTruthy()
+      expect(plan?.resolutionSource).not.toBe('default')
+    }
   })
 
-  it('verifies real entry-point integration across all 17 standalone workflow pages, WorkflowPage and capability runtime', () => {
+  it('verifies real entry-point integration across standalone workflow pages, WorkflowPage and capability runtime', () => {
     const root = resolve(__dirname, '../..')
     const missingIntegration: string[] = []
     for (const [workflowId, relPath] of Object.entries(STANDALONE_WORKFLOW_PAGES)) {
@@ -51,6 +56,7 @@ describe('telemetry workflow coverage gate', () => {
     }
     const runtimeSource = readFileSync(resolve(root, 'src/workflow/capabilities/runtime.ts'), 'utf8')
     expect(runtimeSource).toContain('createWorkflowTelemetrySession(plan.workflowId)')
+    expect(runtimeSource).toContain('beginExecution(')
     expect(runtimeSource).not.toContain('run-${Date.now()}')
 
     const workflowPageSource = readFileSync(resolve(root, 'src/app/pages/WorkflowPage.vue'), 'utf8')

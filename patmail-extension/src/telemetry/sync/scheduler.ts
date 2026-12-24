@@ -167,6 +167,7 @@ export class TelemetrySyncScheduler {
   private readonly random: () => number
   private readonly onProgress?: SyncSchedulerOptions['onProgress']
   private inProgress = false
+  private runtimeBatchCap: number | null = null
 
   constructor(options: SyncSchedulerOptions) {
     this.store = options.store
@@ -179,14 +180,25 @@ export class TelemetrySyncScheduler {
   }
 
   getPolicy(): TelemetrySyncPolicy {
-    return { ...this.policy, retryPolicy: { ...this.policy.retryPolicy } }
+    const effectiveMax = this.runtimeBatchCap !== null
+      ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
+      : this.policy.maxBatchEvents
+    return { ...this.policy, maxBatchEvents: effectiveMax, retryPolicy: { ...this.policy.retryPolicy } }
   }
 
   updatePolicy(patch: Partial<TelemetrySyncPolicy>): void {
     Object.assign(this.policy, patch)
+    // Preserve HTTP 413 adaptive batch cap unless new policy is already smaller or equal.
+    if (this.runtimeBatchCap !== null && patch.maxBatchEvents !== undefined && patch.maxBatchEvents <= this.runtimeBatchCap) {
+      this.runtimeBatchCap = null
+    }
   }
 
-  async runSync(trigger: 'scheduled' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
+  async runCoordinatedSync(trigger: 'scheduled' | 'retry' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
+    return this.runSync(trigger)
+  }
+
+  async runSync(trigger: 'scheduled' | 'retry' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
     if (this.inProgress) {
       return { status: 'skipped_busy', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
     }
@@ -248,8 +260,11 @@ export class TelemetrySyncScheduler {
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
 
       for (let i = 0; i < maxBatchesPerRun; i += 1) {
+        const effectiveMaxEvents = this.runtimeBatchCap !== null
+          ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
+          : this.policy.maxBatchEvents
         const claimed = await this.store.claimPendingBatch({
-          maxEvents: this.policy.maxBatchEvents,
+          maxEvents: effectiveMaxEvents,
           maxBytes: this.policy.maxBatchBytes,
           nowMs: this.now(),
         })
@@ -304,12 +319,14 @@ export class TelemetrySyncScheduler {
           const failures = syncState.consecutiveFailures + 1
           const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
           const errNow = this.now()
+          const nextRetryAtMs = errNow + retryAfterMs
           await this.store.updateSyncState({
             activeBatchId: undefined,
             consecutiveFailures: failures,
-            nextRetryAtMs: errNow + retryAfterMs,
+            nextRetryAtMs,
             lastSyncError: msg.slice(0, 160),
           })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
             status: 'offline',
             uploadedBatches,
@@ -346,12 +363,14 @@ export class TelemetrySyncScheduler {
           const failures = syncState.consecutiveFailures + 1
           const retryAfterMs = parsedHeader ?? computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
           await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, errNow)
+          const nextRetryAtMs = errNow + retryAfterMs
           await this.store.updateSyncState({
             activeBatchId: undefined,
             consecutiveFailures: failures,
-            nextRetryAtMs: errNow + retryAfterMs,
+            nextRetryAtMs,
             lastSyncError: `HTTP ${response.status}`,
           })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
             status: 'failed',
             uploadedBatches,
@@ -375,8 +394,11 @@ export class TelemetrySyncScheduler {
             continue
           }
           await this.store.releaseBatchToPending(claimed.batch.batchId, 'HTTP_413', errNow)
-          const reducedMax = Math.max(1, Math.floor(this.policy.maxBatchEvents / 2))
-          this.policy.maxBatchEvents = reducedMax
+          const currentMax = this.runtimeBatchCap !== null
+            ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
+            : this.policy.maxBatchEvents
+          const reducedMax = Math.max(1, Math.floor(currentMax / 2))
+          this.runtimeBatchCap = reducedMax
           await this.store.updateSyncState({
             activeBatchId: undefined,
             lastSyncError: `HTTP 413: batch reduced to ${reducedMax}`,

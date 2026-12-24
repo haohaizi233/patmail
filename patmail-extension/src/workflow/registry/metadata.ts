@@ -1,5 +1,5 @@
 import { WORKFLOW_CUSTOMER_REGISTRY, type WorkflowRoleId } from './taxonomy'
-import type { WorkflowCategory, WorkflowMetadata, WorkspaceRecommendation } from './types'
+import type { WorkflowCategory, WorkflowMeasurementDescriptor, WorkflowMetadata, WorkspaceRecommendation } from './types'
 
 export const UNCATEGORIZED = 'uncategorized'
 
@@ -39,6 +39,7 @@ export type MetadataPreset = Pick<WorkflowMetadata, 'categoryId' | 'operationTyp
     customerIds?: (keyof typeof WORKFLOW_CUSTOMERS)[]
     roleIds?: WorkflowRoleId[]
     recommendation?: Partial<WorkspaceRecommendation>
+    measurement?: WorkflowMeasurementDescriptor
   }
 
 export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
@@ -51,6 +52,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['表格'],
     outputs: ['邮件草稿'],
     recommendation: { priority: 95, defaultPinForRoleIds: ['international-process'], lifecycle: 'active' },
+    measurement: { profile: 'mail-draft', unit: 'mail_draft', unitLabel: '已核验提醒邮件', runtimeType: 'bridge', measurementVersion: 1 },
   },
   'pct-pengcheng': {
     categoryId: 'mail-processing',
@@ -63,6 +65,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['表格'],
     outputs: ['邮件草稿'],
     recommendation: { priority: 85, defaultPinForRoleIds: ['international-process'], defaultPinForCustomerIds: ['pengcheng'], lifecycle: 'active' },
+    measurement: { profile: 'mail-draft', unit: 'mail_draft', unitLabel: '已核验专案邮件', runtimeType: 'bridge', measurementVersion: 1 },
   },
   'file-manage': {
     categoryId: 'mail-processing',
@@ -73,6 +76,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['案件文件'],
     outputs: ['邮件草稿'],
     recommendation: { priority: 95, defaultPinForRoleIds: ['domestic-process'], lifecycle: 'active' },
+    measurement: { profile: 'mail-draft', unit: 'mail_draft', unitLabel: '已核验发文邮件', runtimeType: 'bridge', measurementVersion: 1 },
   },
   'filing-export': {
     categoryId: 'data-analytics',
@@ -82,6 +86,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['递交记录'],
     outputs: ['Excel'],
     recommendation: { priority: 85, defaultPinForRoleIds: ['domestic-process'], lifecycle: 'active' },
+    measurement: { profile: 'report-export', unit: 'export_row', unitLabel: '已导出递交记录', runtimeType: 'bridge', measurementVersion: 1 },
   },
   hague: {
     categoryId: 'patent-application',
@@ -93,6 +98,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['申请材料'],
     outputs: ['申请草稿', 'Summary'],
     recommendation: { priority: 90, defaultPinForRoleIds: ['international-process'], lifecycle: 'active' },
+    measurement: { profile: 'mail-draft', unit: 'hague_draft', unitLabel: '已创建海牙草稿', runtimeType: 'standalone', measurementVersion: 1 },
   },
   jihua: {
     categoryId: 'customer-collaboration',
@@ -105,6 +111,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['案件文件'],
     outputs: ['上传回执'],
     recommendation: { priority: 90, defaultPinForCustomerIds: ['jihua'], lifecycle: 'active' },
+    measurement: { profile: 'file-upload', unit: 'uploaded_file', unitLabel: '已确认上传文件', runtimeType: 'standalone', measurementVersion: 1 },
   },
   billing: {
     categoryId: 'finance-billing',
@@ -117,6 +124,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['账单'],
     outputs: ['Excel'],
     recommendation: { priority: 95, defaultPinForRoleIds: ['finance'], defaultPinForCustomerIds: ['goertek'], lifecycle: 'active' },
+    measurement: { profile: 'validation', unit: 'billing_record', unitLabel: '已校验请款记录', runtimeType: 'bridge', measurementVersion: 1 },
   },
   pctNotice: {
     categoryId: 'official-sync',
@@ -128,6 +136,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['官文'],
     outputs: ['回传结果'],
     recommendation: { priority: 92, defaultPinForRoleIds: ['international-process'], lifecycle: 'active' },
+    measurement: { profile: 'composite', unit: 'official_notice', unitLabel: '已同步PCT官文', runtimeType: 'bridge', measurementVersion: 1 },
   },
   feeReduce: {
     categoryId: 'patent-application',
@@ -138,6 +147,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['我方文号'],
     outputs: ['费减递交'],
     recommendation: { priority: 90, defaultPinForRoleIds: ['domestic-process'], lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'fee_reduce_case', unitLabel: '已递交费减案件', runtimeType: 'bridge', measurementVersion: 1 },
   },
   mismatchCheck: {
     categoryId: 'quality-inspection',
@@ -147,6 +157,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['申请附件'],
     outputs: ['异常清单'],
     recommendation: { priority: 88, defaultPinForRoleIds: ['domestic-process'], lifecycle: 'active' },
+    measurement: { profile: 'validation', unit: 'checked_file', unitLabel: '已筛查附件记录', runtimeType: 'bridge', measurementVersion: 1 },
   },
   geelyProposal: {
     categoryId: 'proposal-management',
@@ -157,6 +168,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['文号清单', '委托邮件', '交底书 Excel'],
     outputs: ['建案核对清单', '提案建案回执'],
     recommendation: { priority: 92, defaultPinForCustomerIds: ['geely'], lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'proposal_case', unitLabel: '已创建或核对提案', runtimeType: 'standalone', measurementVersion: 1 },
   },
   cmbTransfer: {
     categoryId: 'official-transfer',
@@ -169,6 +181,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['CPC 官文'],
     outputs: ['转文计划'],
     recommendation: { priority: 75, defaultPinForCustomerIds: ['cmb'], lifecycle: 'active' },
+    measurement: { profile: 'transfer', unit: 'transfer_notice', unitLabel: '已规划招行官文', runtimeType: 'standalone', measurementVersion: 1 },
   },
   tclTransfer: {
     categoryId: 'official-transfer',
@@ -181,6 +194,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['CPC 官文', 'ZIP'],
     outputs: ['IPMS 归档回执'],
     recommendation: { priority: 78, defaultPinForCustomerIds: ['tcl'], lifecycle: 'active' },
+    measurement: { profile: 'transfer', unit: 'transfer_notice', unitLabel: '已归档TCL官文', runtimeType: 'standalone', measurementVersion: 1 },
   },
   qihu360Transfer: {
     categoryId: 'official-transfer',
@@ -194,6 +208,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['CPC 官文'],
     outputs: ['转文计划', '提交回执'],
     recommendation: { priority: 82, defaultPinForCustomerIds: ['qihu360'], lifecycle: 'active' },
+    measurement: { profile: 'transfer', unit: 'transfer_notice', unitLabel: '已提交360官文', runtimeType: 'standalone', measurementVersion: 1 },
   },
   qihu360Proposal: {
     categoryId: 'proposal-management',
@@ -206,6 +221,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['360 OA 新申请委托', '技术交底书'],
     outputs: ['建案核对清单', '提案建案回执'],
     recommendation: { priority: 86, defaultPinForCustomerIds: ['qihu360'], lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'proposal_case', unitLabel: '已创建360提案', runtimeType: 'standalone', measurementVersion: 1 },
   },
   yunnanGridProposal: {
     categoryId: 'proposal-management',
@@ -219,6 +235,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['微信委案文案', '技术交底书 (.docx/.doc/.pdf/.zip)'],
     outputs: ['查新检索报告 (.docx)', '建案核对清单', '提案建案回执'],
     recommendation: { priority: 87, defaultPinForCustomerIds: ['yunnanGrid'], lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'proposal_case', unitLabel: '已创建云南电网立案', runtimeType: 'standalone', measurementVersion: 1 },
   },
   lawArticleRemarks: {
     categoryId: 'official-sync',
@@ -229,6 +246,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['我方文号', 'Excel'],
     outputs: ['处理事项备注', 'Excel 核对清单'],
     recommendation: { priority: 80, lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'remark_record', unitLabel: '已备注处理事项', runtimeType: 'bridge', measurementVersion: 1 },
   },
   mideaOaFeedback: {
     categoryId: 'customer-collaboration',
@@ -242,6 +260,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['管理编号', '文件清单', '官方回执与陈述书'],
     outputs: ['IPMS 提交回执', '核对清单'],
     recommendation: { priority: 84, defaultPinForCustomerIds: ['midea'], lifecycle: 'active' },
+    measurement: { profile: 'business-submit', unit: 'feedback_case', unitLabel: '已提交美的OA反馈', runtimeType: 'standalone', measurementVersion: 1 },
   },
   agentQuota: {
     categoryId: 'data-analytics',
@@ -252,6 +271,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['EASY 专利查询', '案件清单 Excel'],
     outputs: ['代理额度统计 Excel', 'CSV'],
     recommendation: { priority: 78, lifecycle: 'active' },
+    measurement: { profile: 'query', unit: 'report_record', unitLabel: '已统计代理额度记录', runtimeType: 'bridge', measurementVersion: 1 },
   },
   monthlyReport: {
     categoryId: 'data-analytics',
@@ -262,6 +282,7 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['只读 SQL 服务 / 离线 JSON', '客户月报模板 (.xlsx / .zip)'],
     outputs: ['月报核对表 (.xlsx)', '保真成品报表 (.zip)'],
     recommendation: { priority: 82, lifecycle: 'active' },
+    measurement: { profile: 'report-export', unit: 'report_file', unitLabel: '已生成大客户月报', runtimeType: 'bridge', measurementVersion: 1 },
   },
   publicationIntake: {
     categoryId: 'official-sync',
@@ -272,5 +293,13 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
     inputs: ['企微邮件', '官文 PDF'],
     outputs: ['公开著录表', 'CSV / TSV / JSON'],
     recommendation: { priority: 92, defaultPinForRoleIds: ['international-process'], lifecycle: 'active' },
+    measurement: {
+      profile: 'document-recognition',
+      unit: 'publication_notice',
+      unitLabel: '已识别公开著录',
+      resultContract: 'document-review-v1',
+      measurementVersion: 1,
+      runtimeType: 'standalone',
+    },
   },
 }

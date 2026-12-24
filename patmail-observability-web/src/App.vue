@@ -6,6 +6,7 @@ import {
   apiLogout,
   apiPatch,
   apiPost,
+  setDynamicWorkflowCatalog,
   workflowLabel,
   type BaselineItem,
   type DepartmentMetric,
@@ -15,9 +16,11 @@ import {
   type RegressionItem,
   type SessionAuth,
   type SpanItem,
+  type WorkflowCatalogEntry,
   type WorkflowMetric,
   type WorkflowRunItem,
 } from './services/api'
+import PolicyCenterPanel from './components/PolicyCenterPanel.vue'
 
 type PageId =
   | 'overview'
@@ -29,6 +32,7 @@ type PageId =
   | 'errors'
   | 'releases'
   | 'installations'
+  | 'policies'
 
 const SESSION_KEY = 'patmail_obs_session_v1'
 const activePage = ref<PageId>('overview')
@@ -127,6 +131,7 @@ const pageTitles: Record<PageId, string> = {
   errors: '错误聚类分析',
   releases: '版本回归检测',
   installations: '终端健康管理',
+  policies: '遥测策略中心',
 }
 
 const traceTimeline = computed(() => {
@@ -241,6 +246,10 @@ async function loadCurrentPage(): Promise<void> {
       const res = await apiGet<{ items: InstallationItem[] }>('/api/v1/installations', tok, controller.signal)
       installations.value = res.items
     }
+    // Best-effort refresh of dynamic workflow catalog (never blocks main view)
+    void apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', tok, controller.signal)
+      .then(cat => { if (cat?.items) setDynamicWorkflowCatalog(cat.items) })
+      .catch(() => undefined)
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     const msg = err instanceof Error ? err.message : '请求失败'
@@ -353,6 +362,7 @@ onBeforeUnmount(() => {
         <button class="nav-btn" :class="{ active: activePage === 'errors' }" @click="activePage = 'errors'">错误聚类分析</button>
         <button class="nav-btn" :class="{ active: activePage === 'releases' }" @click="activePage = 'releases'">版本回归检测</button>
         <button class="nav-btn" :class="{ active: activePage === 'installations' }" @click="activePage = 'installations'">终端健康管理</button>
+        <button class="nav-btn" :class="{ active: activePage === 'policies' }" @click="activePage = 'policies'">遥测策略中心</button>
       </div>
 
       <button class="btn" style="margin-top: auto;" @click="logout">退出登录</button>
@@ -467,6 +477,10 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
         <div v-else class="empty">暂无部门聚合数据</div>
+      </section>
+
+      <section v-if="activePage === 'policies' && session?.token">
+        <PolicyCenterPanel :token="session.token" />
       </section>
 
       <section v-if="activePage === 'baselines'" class="card table-wrap">

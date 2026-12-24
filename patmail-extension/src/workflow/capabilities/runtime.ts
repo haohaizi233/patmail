@@ -4,7 +4,7 @@ import { isRecord } from '../../shared/guards'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
-import { createWorkflowTelemetrySession } from '../../telemetry'
+import { createWorkflowTelemetrySession, type RunContext } from '../../telemetry'
 import type {
   ArtifactRecord,
   CompiledWorkflowPlan,
@@ -184,6 +184,7 @@ export interface RunPlanOptions {
   onProgress?: (progress: WorkflowRunProgress) => void
   executors?: Readonly<Record<string, CapabilityExecutorFn>>
   allowWrite?: boolean
+  parentContext?: RunContext
 }
 
 export async function runCompiledWorkflowPlan(
@@ -191,11 +192,14 @@ export async function runCompiledWorkflowPlan(
   options: RunPlanOptions = {}
 ): Promise<WorkflowRunResult> {
   const telemetry = createWorkflowTelemetrySession(plan.workflowId)
-  const run = telemetry.start()
-  const runId = run.runId
+  const exec = telemetry.beginExecution({
+    parentRunId: options.parentContext?.runId,
+    traceId: options.parentContext?.traceId,
+  })
+  const runId = exec.run.runId
   if (!plan.runnable) {
     const msg = plan.diagnostics.map(d => d.message).join('；') || '工作流未通过编译校验'
-    telemetry.complete({ status: 'blocked', error: new Error(msg) })
+    exec.complete({ status: 'blocked', error: new Error(msg) })
     return {
       runId,
       workflowId: plan.workflowId,
@@ -217,7 +221,7 @@ export async function runCompiledWorkflowPlan(
   for (let i = 0; i < plan.steps.length; i += 1) {
     const step = plan.steps[i]
     if (options.signal?.aborted) {
-      telemetry.cancel('signal_aborted')
+      exec.cancel('signal_aborted')
       return {
         runId,
         workflowId: plan.workflowId,
@@ -232,7 +236,7 @@ export async function runCompiledWorkflowPlan(
 
     if (step.capability.operationType === 'write' && options.allowWrite !== true) {
       const msg = `写操作能力「${step.capability.title}」被安全边界拦截`
-      telemetry.complete({ status: 'blocked', error: new Error(msg) })
+      exec.complete({ status: 'blocked', error: new Error(msg) })
       return {
         runId,
         workflowId: plan.workflowId,
@@ -267,7 +271,7 @@ export async function runCompiledWorkflowPlan(
         durationMs: 0,
         error: msg,
       })
-      telemetry.complete({ status: 'failed', error: new Error(msg) })
+      exec.complete({ status: 'failed', error: new Error(msg) })
       return {
         runId,
         workflowId: plan.workflowId,
@@ -283,7 +287,7 @@ export async function runCompiledWorkflowPlan(
     const executor = executors[step.capability.executorId]
     if (!executor) {
       const msg = `未找到执行器：${step.capability.executorId}`
-      telemetry.complete({ status: 'failed', error: new Error(msg) })
+      exec.complete({ status: 'failed', error: new Error(msg) })
       return {
         runId,
         workflowId: plan.workflowId,
@@ -304,7 +308,7 @@ export async function runCompiledWorkflowPlan(
       phase: 'running',
     })
 
-    const stepSpan = telemetry.span(step.stepId, step.capability.id)
+    const stepSpan = exec.span(step.stepId, step.capability.id)
     const started = performance.now()
     let lastError: unknown = null
     let output: unknown = null
@@ -327,11 +331,11 @@ export async function runCompiledWorkflowPlan(
       const msg = lastError instanceof Error ? lastError.message : asText(lastError, '执行失败')
       const cancelled = Boolean(options.signal?.aborted)
       const durationMs = Math.round(performance.now() - started)
-      telemetry.failSpan(stepSpan, lastError)
+      exec.failSpan(stepSpan, lastError)
       if (cancelled) {
-        telemetry.cancel('signal_aborted')
+        exec.cancel('signal_aborted')
       } else {
-        telemetry.complete({ status: 'failed', error: lastError })
+        exec.complete({ status: 'failed', error: lastError })
       }
       snapshots.push({
         stepId: step.stepId,
@@ -361,7 +365,7 @@ export async function runCompiledWorkflowPlan(
       }
     }
 
-    telemetry.completeSpan(stepSpan)
+    exec.completeSpan(stepSpan)
     stepOutputs.set(step.stepId, output)
     finalOutput = output
     snapshots.push({
@@ -381,7 +385,7 @@ export async function runCompiledWorkflowPlan(
     })
   }
 
-  telemetry.complete({
+  exec.complete({
     status: 'success',
     attributes: { stepCount: snapshots.length },
   })

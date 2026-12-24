@@ -193,3 +193,122 @@ class BaselineUpsert(BaseModel):
 class ErrorLifecycleUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: ErrorLifecycle
+
+
+# --- Phase 10: Dynamic Policy Center, Diagnostics & Workflow Catalog ---
+
+
+class PolicyPerformanceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    sampleRate: float = Field(default=0.25, ge=0.0, le=1.0)
+    slowThresholdMs: int = Field(default=3000, ge=100, le=300_000)
+
+
+class PolicyCollectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    workflowLifecycle: bool = True
+    stepLifecycle: bool = True
+    businessOutcomes: bool = True
+    errors: bool = True
+    wal: bool = True
+    performance: PolicyPerformanceConfig = Field(default_factory=PolicyPerformanceConfig)
+
+
+class PolicySyncConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    timezone: str = Field(default="Asia/Shanghai", min_length=1, max_length=64)
+    windowStart: str = Field(default="12:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    windowEnd: str = Field(default="14:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    jitterMinutes: int = Field(default=90, ge=0, le=720)
+    maxBatchEvents: int = Field(default=250, ge=1, le=1000)
+    maxBatchBytes: int = Field(default=262_144, ge=4096, le=5_242_880)
+    compression: Literal["gzip", "none"] = "gzip"
+    catchUpMissedWindow: bool = True
+
+
+class PolicyRetryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    initialDelayMs: int = Field(default=30_000, ge=1000, le=3_600_000)
+    maxDelayMs: int = Field(default=3_600_000, ge=1000, le=86_400_000)
+    multiplier: float = Field(default=2.0, ge=1.0, le=5.0)
+    jitterRatio: float = Field(default=0.2, ge=0.0, le=0.5)
+
+
+class PolicyRetentionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    acknowledgedDays: int = Field(default=7, ge=1, le=365)
+    diagnosticDays: int = Field(default=7, ge=1, le=90)
+
+
+class PolicyWorkflowOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    sampleRate: float | None = Field(default=None, ge=0.0, le=1.0)
+    diagnostic: bool | None = None
+
+
+class PolicyDraftCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policyId: str = Field(default="enterprise-default", pattern=r"^[a-zA-Z0-9._-]{2,80}$")
+    scopeType: Literal["organization", "department", "workflow"] = "organization"
+    scopeTarget: str = Field(default="*", min_length=1, max_length=80)
+    collection: PolicyCollectionConfig = Field(default_factory=PolicyCollectionConfig)
+    sync: PolicySyncConfig = Field(default_factory=PolicySyncConfig)
+    retry: PolicyRetryConfig = Field(default_factory=PolicyRetryConfig)
+    retention: PolicyRetentionConfig = Field(default_factory=PolicyRetentionConfig)
+    workflowOverrides: dict[str, PolicyWorkflowOverride] = Field(default_factory=dict)
+    notes: str | None = Field(default=None, max_length=256)
+
+
+class PolicyPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=1)
+
+
+class PolicyRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    targetRevision: int = Field(ge=1)
+    notes: str | None = Field(default=None, max_length=256)
+
+
+class PolicyAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    appliedRevision: int = Field(ge=0)
+    state: Literal["applied", "rejected"]
+    error: str | None = Field(default=None, max_length=160)
+
+
+class DiagnosticSessionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    installationId: str = Field(min_length=4, max_length=96)
+    workflowId: str = Field(min_length=1, max_length=80)
+    durationMinutes: int = Field(default=30, ge=5, le=240)
+    stepTiming: bool = True
+    failureCategory: bool = True
+    httpStatus: bool = True
+    walState: bool = True
+    retries: bool = True
+
+
+class WorkflowCatalogEntryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workflowId: str = Field(min_length=1, max_length=80)
+    displayName: str = Field(min_length=1, max_length=80)
+    categoryId: str = Field(default="uncategorized", max_length=64)
+    measurementProfile: str = Field(default="generic", max_length=64)
+    businessUnit: str = Field(default="workflow_item", max_length=64)
+    businessUnitLabel: str = Field(default="已处理业务单元", max_length=80)
+    operationType: str = Field(default="unknown", max_length=32)
+    measurementVersion: int = Field(default=1, ge=1, le=100)
+    source: Literal["system", "custom"] = "system"
+    status: Literal["active", "deprecated", "disabled"] = "active"
+
+
+class WorkflowCatalogReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    catalogRevision: str = Field(min_length=1, max_length=96)
+    extensionVersion: str = Field(default="2.0.0", max_length=32)
+    workflows: list[WorkflowCatalogEntryPayload] = Field(min_length=1, max_length=500)

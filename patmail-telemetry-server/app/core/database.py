@@ -60,6 +60,27 @@ class Database:
             else:
                 conn.executescript(ddl)
 
+    def ensure_phase10_columns(self) -> None:
+        """Idempotently add nullable Phase 10 columns to workflow_runs_v2 for upgrades."""
+        columns = [
+            ("parent_run_id", "TEXT"),
+            ("policy_revision", "INTEGER"),
+            ("measurement_version", "INTEGER"),
+            ("profile_id", "TEXT"),
+            ("business_unit", "TEXT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in columns:
+                    cur.execute(f"ALTER TABLE workflow_runs_v2 ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(workflow_runs_v2)")
+                existing = {row[1] for row in cur.fetchall()}
+                for name, col_type in columns:
+                    if name not in existing:
+                        cur.execute(f"ALTER TABLE workflow_runs_v2 ADD COLUMN {name} {col_type}")
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

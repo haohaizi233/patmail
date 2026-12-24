@@ -91,22 +91,128 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Verify migrations and CLI against PostgreSQL 16
+      - name: Verify migrations, CLI, and smoke ingestion against PostgreSQL 16
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
+          pytest -v tests/test_phase9_1r_regressions.py tests/test_phase10_regressions.py -k "not sqlite_only"
 
   observability-docker-smoke:
-    name: Docker Compose Config & Image Build Smoke
+    name: Docker Compose Deploy & Restart Persistence Smoke
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      POSTGRES_DB: patmail_telemetry_ci
+      POSTGRES_USER: patmail_ci
+      POSTGRES_PASSWORD: ci-smoke-pass-not-prod
+      TELEMETRY_ADMIN_KEY: ci-smoke-admin-key-not-prod
+      TELEMETRY_ENV: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate docker-compose.yml syntax
         run: docker compose -f deploy/observability/docker-compose.yml config --quiet
-      - name: Build telemetry server Docker image
-        run: docker build -t patmail-telemetry-server:ci patmail-telemetry-server
+      - name: Build images via docker compose
+        run: docker compose -f deploy/observability/docker-compose.yml build
+      - name: Start stack and wait for readiness
+        run: |
+          docker compose -f deploy/observability/docker-compose.yml up -d
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8790/readyz >/dev/null 2>&1; then
+              echo "telemetry-server ready"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8790/readyz >/dev/null
+      - name: Bootstrap admin, verify web console, ingest, and check restart persistence
+        run: |
+          docker compose -f deploy/observability/docker-compose.yml exec -T telemetry-server \
+            python -m app.cli bootstrap-admin --username ci-admin --password CiSmokePass123! --org-id org-ci --roles system_admin
+          python3 - <<'PY'
+          import json, urllib.request
+          base = "http://127.0.0.1:8790"
+          # 1. Web console static asset
+          with urllib.request.urlopen(base + "/") as r:
+              assert r.status == 200, f"index status={r.status}"
+          def req(method, path, body=None, token=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(r) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+          # 2. Login
+          login = req("POST", "/api/v1/auth/login", {"username": "ci-admin", "password": "CiSmokePass123!"})
+          admin_tok = login["token"]
+          # 3. Issue enrollment token & enroll
+          enr = req("POST", "/api/v1/enrollment-tokens", {"departmentId": "dept-ci"}, admin_tok)
+          inst = req("POST", "/api/v1/installations/enroll", {
+              "installationId": "inst-ci-docker-1",
+              "enrollmentToken": enr["enrollmentToken"],
+              "extensionVersion": "2.0.0",
+          })
+          inst_tok = inst["token"]
+          # 4. Upload batch
+          batch = {
+              "protocolVersion": 1,
+              "batchId": "batch-ci-1",
+              "installationId": "inst-ci-docker-1",
+              "firstSequence": 1,
+              "lastSequence": 2,
+              "events": [
+                  {
+                      "schemaVersion": 1, "eventId": "ev-ci-1", "installationId": "inst-ci-docker-1",
+                      "sequence": 1, "occurredAt": "2026-04-12T04:00:00Z", "eventType": "workflow.started",
+                      "severity": "info", "source": "extension", "release": {"extensionVersion": "2.0.0"},
+                      "workflow": {"workflowId": "hague", "categoryId": "patent-application", "runId": "run-ci-1", "attemptId": "att-1"},
+                      "trace": {"traceId": "trc-ci-1"}, "outcome": {"status": "started"},
+                  },
+                  {
+                      "schemaVersion": 1, "eventId": "ev-ci-2", "installationId": "inst-ci-docker-1",
+                      "sequence": 2, "occurredAt": "2026-04-12T04:00:05Z", "eventType": "workflow.completed",
+                      "severity": "info", "source": "extension", "release": {"extensionVersion": "2.0.0"},
+                      "workflow": {"workflowId": "hague", "categoryId": "patent-application", "runId": "run-ci-1", "attemptId": "att-1"},
+                      "trace": {"traceId": "trc-ci-1"}, "outcome": {"status": "success", "durationMs": 5000},
+                  },
+              ],
+          }
+          res = req("POST", "/api/v1/telemetry/events/batch", batch, inst_tok)
+          assert len(res["acceptedEventIds"]) == 2
+          ov = req("GET", "/api/v1/metrics/overview", token=admin_tok)
+          assert ov["totalRuns"] == 1
+          PY
+          docker compose -f deploy/observability/docker-compose.yml restart telemetry-server
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8790/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          python3 - <<'PY'
+          import json, urllib.request
+          base = "http://127.0.0.1:8790"
+          def req(method, path, body=None, token=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(r) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+          admin_tok = req("POST", "/api/v1/auth/login", {"username": "ci-admin", "password": "CiSmokePass123!"})["token"]
+          ov = req("GET", "/api/v1/metrics/overview", token=admin_tok)
+          wf = req("GET", "/api/v1/metrics/workflows", token=admin_tok)
+          dept = req("GET", "/api/v1/metrics/departments", token=admin_tok)
+          assert ov["totalRuns"] == 1, f"expected 1 after restart, got {ov['totalRuns']}"
+          assert sum(x["runCount"] for x in wf["items"]) == ov["totalRuns"]
+          assert sum(x["runCount"] for x in dept["items"]) == ov["totalRuns"]
+          print("Docker smoke persistence verified")
+          PY
+      - name: Cleanup docker compose stack
+        if: always()
+        run: docker compose -f deploy/observability/docker-compose.yml down -v
 
   observability-web:
     name: Observability Web (typecheck / build)
@@ -138,7 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
-      - run: npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts
+      - run: npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts
 
   observability-gate:
     name: Observability Gate

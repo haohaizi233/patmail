@@ -57,6 +57,7 @@ export function buildWorkflowRegistry(
       operationType: preset?.operationType ?? 'unknown', source, icon: card.icon, tone: card.tone,
       defaultOrder, defaultVisible: recommendation.defaultVisible,
       recommendation,
+      ...((preset?.measurement ?? flow?.measurement) ? { measurement: preset?.measurement ?? flow?.measurement } : {}),
     }
     if (card.kind === 'tool' && !card.toolTarget || card.kind === 'catalog' && flow?.id !== card.id) {
       throw new Error(`Invalid workflow entry: ${card.id}`)
@@ -65,8 +66,11 @@ export function buildWorkflowRegistry(
       | Pick<Extract<WorkflowEntry, { entryType: 'catalog' }>, 'entryType' | 'target'> = card.toolTarget
         ? { entryType: 'tool', target: card.toolTarget }
         : { entryType: 'catalog', target: card.id }
+    const requiredCapabilities = flow
+      ? [...new Set(flow.steps.map(step => step.capabilityId).filter((cap): cap is string => typeof cap === 'string' && cap.length > 0))]
+      : []
     const entry: WorkflowEntry = {
-      ...target, workflowId: card.id, requiredCapabilities: [],
+      ...target, workflowId: card.id, requiredCapabilities,
       supportsGuide: card.canGuide, supportsExecution: card.canUse, supportsCopy: card.canCopy,
       supportsEdit: source === 'custom', supportsDelete: card.canRemove
     }

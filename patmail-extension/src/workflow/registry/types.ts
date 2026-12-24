@@ -26,6 +26,23 @@ export interface WorkflowCategory {
   builtIn: boolean
 }
 
+export interface WorkflowMeasurementDescriptor {
+  /** Logical measurement profile ID (e.g. 'document-recognition', 'mail-draft', 'transfer'). */
+  profile?: string
+  /** Canonical business unit identifier (e.g. 'publication_notice', 'hague_draft'). */
+  unit?: string
+  /** Human-readable label for the business unit. */
+  unitLabel?: string
+  /** Versioned result contract name. */
+  resultContract?: string
+  /** Schema version for the unit's semantics (never mix incompatible versions). */
+  measurementVersion?: number
+  /** Supported outcome kinds emitted by this workflow's domain result contract. */
+  supportedOutcomes?: readonly string[]
+  /** Execution container type. */
+  runtimeType?: 'capability' | 'bridge' | 'standalone'
+}
+
 export interface WorkflowMetadata {
   id: string
   title: string
@@ -49,6 +66,7 @@ export interface WorkflowMetadata {
   defaultOrder: number
   defaultVisible: boolean
   recommendation: WorkspaceRecommendation
+  measurement?: WorkflowMeasurementDescriptor
 }
 
 export type WorkflowEntry = ({

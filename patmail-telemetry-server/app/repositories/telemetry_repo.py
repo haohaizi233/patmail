@@ -9,7 +9,13 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.database import Database
-from app.domain.analytics import classify_installation_status, compute_error_fingerprint, percentile, utc_now_iso
+from app.domain.analytics import (
+    RunEligibilityPolicy,
+    classify_installation_status,
+    compute_error_fingerprint,
+    percentile,
+    utc_now_iso,
+)
 from app.schemas.telemetry import BaselineUpsert, RejectedEvent, TelemetryEventV1
 from app.security.auth import (
     AuthPrincipal,
@@ -760,10 +766,10 @@ class TelemetryRepository:
             cur = conn.cursor()
             cur.execute(self.db.adapt_sql("DELETE FROM workflow_daily_metrics WHERE organization_id = ?"), (organization_id,))
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ? AND status != 'missing_start'"),
+                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
                 (organization_id,),
             )
-            runs = [_row_to_dict(r) for r in cur.fetchall()]
+            runs = [_row_to_dict(r) for r in cur.fetchall() if RunEligibilityPolicy.is_counted_run(_row_to_dict(r))]
             buckets: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
                 lambda: {
                     "run_count": 0,
@@ -853,9 +859,16 @@ class TelemetryRepository:
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
 
-        # Exclude diagnostic-only orphan runs (missing_start) from real workflow run counts (R01).
-        runs = [r for r in all_runs if str(r.get("status") or "") != "missing_start"]
-        incomplete_run_count = len(all_runs) - len(runs)
+        # Unified RunEligibilityPolicy: exclude orphan/visit-only/invalid/child runs from top-level counts.
+        runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
+        sub_workflow_run_count = sum(
+            1
+            for r in all_runs
+            if RunEligibilityPolicy.is_child_run(r) and RunEligibilityPolicy.is_counted_run(r, include_children=True)
+        )
+        incomplete_run_count = sum(
+            1 for r in all_runs if not RunEligibilityPolicy.is_child_run(r) and not RunEligibilityPolicy.is_counted_run(r)
+        )
         active_users = {r["pseudonymous_user_id"] for r in runs if r.get("pseudonymous_user_id")}
         active_terminals = {r["installation_id"] for r in runs if r.get("installation_id")}
         verified = sum(int(r["item_verified"] or 0) for r in runs)
@@ -908,6 +921,7 @@ class TelemetryRepository:
             "workflowInterruptedCount": wf_interrupted,
             "workflowPartialCount": wf_partial,
             "incompleteRunCount": incomplete_run_count,
+            "subWorkflowRunCount": sub_workflow_run_count,
             "totalRuns": len(runs),
             "activeUsers": len(active_users),
             "activeTerminals": len(active_terminals),
@@ -944,7 +958,8 @@ class TelemetryRepository:
                 self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
                 tuple([scope.organization_id, *dept_params, *time_params]),
             )
-            runs = [_row_to_dict(r) for r in cur.fetchall()]
+            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+        runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
             grouped[str(r["workflow_id"])].append(r)
@@ -988,7 +1003,8 @@ class TelemetryRepository:
                 self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
                 tuple([scope.organization_id, *dept_params, *time_params]),
             )
-            runs = [_row_to_dict(r) for r in cur.fetchall()]
+            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+        runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
             grouped[str(r.get("department_id") or "unassigned")].append(r)
@@ -1247,7 +1263,8 @@ class TelemetryRepository:
                 self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
                 (scope.organization_id,),
             )
-            runs = [_row_to_dict(r) for r in cur.fetchall()]
+            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+        runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         by_version: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
             by_version[str(r.get("extension_version") or "unknown")].append(r)

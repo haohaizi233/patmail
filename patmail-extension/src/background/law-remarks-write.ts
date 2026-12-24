@@ -4,6 +4,7 @@ import { isLawDigest, LAW_REMARKS_WORKFLOW_ID, type LawRemarkWrite } from '../sh
 import { isMessage, MessageType } from '../shared/message'
 import { isWriteSwitchOpen } from '../settings/write-switch'
 import { WorkflowWal } from '../workflow/wal'
+import type { RunContext } from '../telemetry'
 
 type LawWriteProgress = { phase: 'preflight' } | { phase: 'verify'; receipt: string }
 
@@ -28,7 +29,9 @@ const wal = new LawRemarksWal(dispatchRecoveryRequest)
 export async function runLawRemarksWrite(
   request: LawRemarkWrite,
   sameAccount: () => boolean,
-  dispatch: (verifyReceipt?: string) => Promise<unknown>
+  dispatch: (verifyReceipt?: string) => Promise<unknown>,
+  runContext?: RunContext,
+  operationId?: string,
 ): Promise<unknown> {
   const { easyOrigin, operatorId } = request.expectedScope
   const scope = JSON.stringify([LAW_REMARKS_WORKFLOW_ID, easyOrigin, operatorId.toLowerCase(), request.procId.toLowerCase()])
@@ -47,7 +50,9 @@ export async function runLawRemarksWrite(
       verifyPending: value => isRecord(value) && value.phase === 'verify' && isLawDigest(value.receipt)
         ? { phase: 'verify', receipt: value.receipt }
         : undefined
-    })
+    },
+    runContext,
+    operationId)
   const payload = lawResult(result)
   if (verifyReceipt && verifyReceipt !== request.receipt && payload?.ok && payload.data.status === 'verified') {
     return {

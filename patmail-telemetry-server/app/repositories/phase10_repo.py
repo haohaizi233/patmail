@@ -1,0 +1,612 @@
+"""Phase 10 repository operations: policies, rollout tracking, temporary diagnostics, and workflow catalog."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid4
+
+from app.core.database import Database
+from app.domain.analytics import utc_now_iso
+from app.schemas.telemetry import (
+    DiagnosticSessionCreate,
+    PolicyDraftCreate,
+    WorkflowCatalogReportRequest,
+)
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    return dict(row) if row is not None else {}
+
+
+def _default_policy_body(policy_id: str = "enterprise-default") -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "policyId": policy_id,
+        "revision": 0,
+        "etag": '"policy-revision-0"',
+        "status": "published",
+        "collection": {
+            "enabled": True,
+            "workflowLifecycle": True,
+            "stepLifecycle": True,
+            "businessOutcomes": True,
+            "errors": True,
+            "wal": True,
+            "performance": {"enabled": True, "sampleRate": 0.25, "slowThresholdMs": 3000},
+        },
+        "sync": {
+            "enabled": True,
+            "timezone": "Asia/Shanghai",
+            "windowStart": "12:00",
+            "windowEnd": "14:00",
+            "jitterMinutes": 90,
+            "maxBatchEvents": 250,
+            "maxBatchBytes": 262_144,
+            "compression": "gzip",
+            "catchUpMissedWindow": True,
+        },
+        "retry": {"initialDelayMs": 30_000, "maxDelayMs": 3_600_000, "multiplier": 2.0, "jitterRatio": 0.2},
+        "retention": {"acknowledgedDays": 7, "diagnosticDays": 7},
+        "workflowOverrides": {},
+        "activeDiagnostic": None,
+    }
+
+
+def _parse_window_minutes(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+class Phase10Repository:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def _audit(
+        self,
+        cur: Any,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        target_id: str,
+        from_rev: int | None = None,
+        to_rev: int | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        cur.execute(
+            self.db.adapt_sql(
+                "INSERT INTO policy_audit_logs (audit_id, organization_id, actor_id, actor_role, action, "
+                "target_id, from_revision, to_revision, detail_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (
+                f"paud_{uuid4().hex[:12]}",
+                organization_id,
+                actor_id,
+                actor_role,
+                action,
+                target_id,
+                from_rev,
+                to_rev,
+                json.dumps(detail) if detail else None,
+                utc_now_iso(),
+            ),
+        )
+
+    def create_policy_draft(
+        self,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        payload: PolicyDraftCreate,
+    ) -> dict[str, Any]:
+        if _parse_window_minutes(payload.sync.windowEnd) <= _parse_window_minutes(payload.sync.windowStart):
+            raise ValueError("invalid_sync_window_order")
+        if payload.retry.maxDelayMs < payload.retry.initialDelayMs:
+            raise ValueError("invalid_retry_max_delay")
+
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(MAX(revision), 0) AS max_rev FROM telemetry_policy_versions "
+                    "WHERE organization_id = ? AND policy_id = ?"
+                ),
+                (organization_id, payload.policyId),
+            )
+            next_rev = int(_row_to_dict(cur.fetchone()).get("max_rev", 0)) + 1
+            etag = f'"policy-revision-{next_rev}"'
+            body = {
+                "schemaVersion": 1,
+                "policyId": payload.policyId,
+                "revision": next_rev,
+                "etag": etag,
+                "status": "draft",
+                "collection": payload.collection.model_dump(),
+                "sync": payload.sync.model_dump(),
+                "retry": payload.retry.model_dump(),
+                "retention": payload.retention.model_dump(),
+                "workflowOverrides": {k: v.model_dump(exclude_none=True) for k, v in payload.workflowOverrides.items()},
+                "activeDiagnostic": None,
+            }
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO telemetry_policies (organization_id, policy_id, scope_type, scope_target, active_revision, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 0, ?, ?) "
+                    "ON CONFLICT (organization_id, policy_id) DO UPDATE SET updated_at = excluded.updated_at"
+                ),
+                (organization_id, payload.policyId, payload.scopeType, payload.scopeTarget, now, now),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO telemetry_policy_versions (organization_id, policy_id, revision, status, etag, policy_json, created_by, created_at, notes) "
+                    "VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?)"
+                ),
+                (organization_id, payload.policyId, next_rev, etag, json.dumps(body), actor_id, now, payload.notes),
+            )
+            self._audit(cur, organization_id, actor_id, actor_role, "policy.draft", payload.policyId, None, next_rev)
+            return body
+
+    def publish_policy(
+        self,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        policy_id: str,
+        revision: int,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT * FROM telemetry_policy_versions WHERE organization_id = ? AND policy_id = ? AND revision = ?"
+                ),
+                (organization_id, policy_id, revision),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            rec = _row_to_dict(row)
+            cur.execute(
+                self.db.adapt_sql("SELECT active_revision FROM telemetry_policies WHERE organization_id = ? AND policy_id = ?"),
+                (organization_id, policy_id),
+            )
+            prev_row = cur.fetchone()
+            prev_rev = int(_row_to_dict(prev_row).get("active_revision", 0)) if prev_row else 0
+
+            # Supersede previous published versions
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_policy_versions SET status = 'superseded' "
+                    "WHERE organization_id = ? AND policy_id = ? AND status = 'published'"
+                ),
+                (organization_id, policy_id),
+            )
+            body: dict[str, Any] = json.loads(str(rec["policy_json"]))
+            body["status"] = "published"
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_policy_versions SET status = 'published', published_at = ?, policy_json = ? "
+                    "WHERE organization_id = ? AND policy_id = ? AND revision = ?"
+                ),
+                (now, json.dumps(body), organization_id, policy_id, revision),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? "
+                    "WHERE organization_id = ? AND policy_id = ?"
+                ),
+                (revision, now, organization_id, policy_id),
+            )
+            self._audit(cur, organization_id, actor_id, actor_role, "policy.publish", policy_id, prev_rev, revision)
+            return body
+
+    def rollback_policy(
+        self,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        policy_id: str,
+        target_revision: int,
+        notes: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Rollback creates a NEW monotonically increasing revision to prevent stale replay."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT policy_json FROM telemetry_policy_versions WHERE organization_id = ? AND policy_id = ? AND revision = ?"
+                ),
+                (organization_id, policy_id, target_revision),
+            )
+            target_row = cur.fetchone()
+            if not target_row:
+                return None
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(MAX(revision), 0) AS max_rev FROM telemetry_policy_versions "
+                    "WHERE organization_id = ? AND policy_id = ?"
+                ),
+                (organization_id, policy_id),
+            )
+            new_rev = int(_row_to_dict(cur.fetchone()).get("max_rev", 0)) + 1
+            cur.execute(
+                self.db.adapt_sql("SELECT active_revision FROM telemetry_policies WHERE organization_id = ? AND policy_id = ?"),
+                (organization_id, policy_id),
+            )
+            prev_rev = int(_row_to_dict(cur.fetchone()).get("active_revision", 0))
+
+            body: dict[str, Any] = json.loads(str(_row_to_dict(target_row)["policy_json"]))
+            body["revision"] = new_rev
+            body["etag"] = f'"policy-revision-{new_rev}"'
+            body["status"] = "published"
+            body["activeDiagnostic"] = None
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_policy_versions SET status = 'superseded' "
+                    "WHERE organization_id = ? AND policy_id = ? AND status = 'published'"
+                ),
+                (organization_id, policy_id),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO telemetry_policy_versions (organization_id, policy_id, revision, status, etag, policy_json, created_by, created_at, published_at, notes) "
+                    "VALUES (?, ?, ?, 'published', ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    organization_id,
+                    policy_id,
+                    new_rev,
+                    body["etag"],
+                    json.dumps(body),
+                    actor_id,
+                    now,
+                    now,
+                    notes or f"Rollback to revision {target_revision}",
+                ),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? "
+                    "WHERE organization_id = ? AND policy_id = ?"
+                ),
+                (new_rev, now, organization_id, policy_id),
+            )
+            self._audit(
+                cur,
+                organization_id,
+                actor_id,
+                actor_role,
+                "policy.rollback",
+                policy_id,
+                prev_rev,
+                new_rev,
+                {"targetRevision": target_revision},
+            )
+            return body
+
+    def list_policies(self, organization_id: str) -> dict[str, Any]:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql("SELECT * FROM telemetry_policies WHERE organization_id = ? ORDER BY updated_at DESC"),
+                (organization_id,),
+            )
+            policies = [_row_to_dict(r) for r in cur.fetchall()]
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT policy_id, revision, status, etag, policy_json, created_by, created_at, published_at, notes "
+                    "FROM telemetry_policy_versions WHERE organization_id = ? ORDER BY revision DESC LIMIT 100"
+                ),
+                (organization_id,),
+            )
+            versions = []
+            for r in cur.fetchall():
+                d = _row_to_dict(r)
+                d["policy"] = json.loads(str(d.pop("policy_json")))
+                versions.append(d)
+        return {"policies": policies, "versions": versions}
+
+    def get_effective_policy_for_installation(self, organization_id: str, installation_id: str) -> dict[str, Any]:
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT policy_json, revision, etag FROM telemetry_policy_versions "
+                    "WHERE organization_id = ? AND policy_id = 'enterprise-default' AND status = 'published' "
+                    "ORDER BY revision DESC LIMIT 1"
+                ),
+                (organization_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                rec = _row_to_dict(row)
+                policy: dict[str, Any] = json.loads(str(rec["policy_json"]))
+                target_rev = int(rec["revision"])
+            else:
+                policy = _default_policy_body()
+                target_rev = 0
+
+            # Attach active non-expired temporary diagnostic session if one exists
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT * FROM diagnostic_sessions WHERE organization_id = ? AND installation_id = ? "
+                    "AND status = 'active' AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
+                ),
+                (organization_id, installation_id, now_iso),
+            )
+            diag_row = cur.fetchone()
+            if diag_row:
+                d = _row_to_dict(diag_row)
+                cfg = json.loads(str(d["config_json"]))
+                policy["activeDiagnostic"] = {
+                    "sessionId": str(d["session_id"]),
+                    "workflowId": str(d["workflow_id"]),
+                    "expiresAt": str(d["expires_at"]),
+                    **cfg,
+                }
+                # Include diagnostic session id in ETag so client refreshes immediately
+                policy["etag"] = f'"policy-revision-{target_rev}-diag-{d["session_id"]}"'
+            else:
+                policy["activeDiagnostic"] = None
+                policy["etag"] = f'"policy-revision-{target_rev}"'
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO installation_policy_states (organization_id, installation_id, applied_revision, target_revision, state, last_checked_at) "
+                    "VALUES (?, ?, 0, ?, 'pending', ?) "
+                    "ON CONFLICT (organization_id, installation_id) DO UPDATE SET "
+                    "target_revision = excluded.target_revision, last_checked_at = excluded.last_checked_at"
+                ),
+                (organization_id, installation_id, target_rev, now_iso),
+            )
+            return policy
+
+    def record_policy_ack(
+        self,
+        organization_id: str,
+        installation_id: str,
+        applied_revision: int,
+        state: str,
+        error: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO installation_policy_states "
+                    "(organization_id, installation_id, applied_revision, target_revision, state, last_checked_at, last_applied_at, last_error) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (organization_id, installation_id) DO UPDATE SET "
+                    "applied_revision = excluded.applied_revision, "
+                    "state = excluded.state, "
+                    "last_applied_at = CASE WHEN excluded.state = 'applied' THEN excluded.last_applied_at ELSE installation_policy_states.last_applied_at END, "
+                    "last_error = excluded.last_error, "
+                    "last_checked_at = excluded.last_checked_at"
+                ),
+                (
+                    organization_id,
+                    installation_id,
+                    applied_revision,
+                    applied_revision,
+                    state,
+                    now,
+                    now if state == "applied" else None,
+                    error,
+                ),
+            )
+
+    def list_policy_rollout(self, organization_id: str) -> list[dict[str, Any]]:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT i.installation_id, i.extension_version, i.last_received_at, "
+                    "COALESCE(s.applied_revision, 0) AS applied_revision, "
+                    "COALESCE(s.target_revision, 0) AS target_revision, "
+                    "COALESCE(s.state, 'pending') AS state, "
+                    "s.last_checked_at, s.last_applied_at, s.last_error "
+                    "FROM installations i LEFT JOIN installation_policy_states s "
+                    "ON i.organization_id = s.organization_id AND i.installation_id = s.installation_id "
+                    "WHERE i.organization_id = ? ORDER BY i.created_at DESC"
+                ),
+                (organization_id,),
+            )
+            return [_row_to_dict(r) for r in cur.fetchall()]
+
+    def list_policy_audit(self, organization_id: str) -> list[dict[str, Any]]:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql("SELECT * FROM policy_audit_logs WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100"),
+                (organization_id,),
+            )
+            return [_row_to_dict(r) for r in cur.fetchall()]
+
+    # --- Temporary diagnostics ---
+
+    def create_diagnostic_session(
+        self,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        payload: DiagnosticSessionCreate,
+    ) -> dict[str, Any]:
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        expires_at = (now_dt + timedelta(minutes=payload.durationMinutes)).isoformat().replace("+00:00", "Z")
+        session_id = f"diag_{uuid4().hex[:12]}"
+        cfg = {
+            "stepTiming": payload.stepTiming,
+            "failureCategory": payload.failureCategory,
+            "httpStatus": payload.httpStatus,
+            "walState": payload.walState,
+            "retries": payload.retries,
+        }
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO diagnostic_sessions (session_id, organization_id, installation_id, workflow_id, status, "
+                    "started_at, expires_at, created_by, config_json, created_at) "
+                    "VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)"
+                ),
+                (
+                    session_id,
+                    organization_id,
+                    payload.installationId,
+                    payload.workflowId,
+                    now_iso,
+                    expires_at,
+                    actor_id,
+                    json.dumps(cfg),
+                    now_iso,
+                ),
+            )
+            self._audit(
+                cur,
+                organization_id,
+                actor_id,
+                actor_role,
+                "diagnostic.create",
+                session_id,
+                None,
+                None,
+                {
+                    "installationId": payload.installationId,
+                    "workflowId": payload.workflowId,
+                    "durationMinutes": payload.durationMinutes,
+                },
+            )
+        return {
+            "sessionId": session_id,
+            "installationId": payload.installationId,
+            "workflowId": payload.workflowId,
+            "status": "active",
+            "startedAt": now_iso,
+            "expiresAt": expires_at,
+            "config": cfg,
+        }
+
+    def list_diagnostic_sessions(self, organization_id: str) -> list[dict[str, Any]]:
+        now_iso = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE diagnostic_sessions SET status = 'expired' "
+                    "WHERE organization_id = ? AND status = 'active' AND expires_at <= ?"
+                ),
+                (organization_id, now_iso),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT * FROM diagnostic_sessions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100"
+                ),
+                (organization_id,),
+            )
+            items = []
+            for r in cur.fetchall():
+                d = _row_to_dict(r)
+                d["config"] = json.loads(str(d.pop("config_json")))
+                items.append(d)
+            return items
+
+    def revoke_diagnostic_session(
+        self,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        session_id: str,
+    ) -> bool:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE diagnostic_sessions SET status = 'revoked', revoked_by = ?, revoked_at = ? "
+                    "WHERE organization_id = ? AND session_id = ? AND status = 'active'"
+                ),
+                (actor_id, now, organization_id, session_id),
+            )
+            ok = bool(cur.rowcount)
+            if ok:
+                self._audit(cur, organization_id, actor_id, actor_role, "diagnostic.revoke", session_id)
+            return ok
+
+    # --- Dynamic workflow catalog ---
+
+    def upsert_workflow_catalog(
+        self,
+        organization_id: str,
+        installation_id: str,
+        payload: WorkflowCatalogReportRequest,
+    ) -> int:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO workflow_catalog_versions (organization_id, catalog_revision, extension_version, reported_by_installation_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT (organization_id, catalog_revision) DO NOTHING"
+                ),
+                (organization_id, payload.catalogRevision, payload.extensionVersion, installation_id, now),
+            )
+            for wf in payload.workflows:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO workflow_catalog_entries ("
+                        "organization_id, workflow_id, measurement_version, display_name, category_id, "
+                        "measurement_profile, business_unit, business_unit_label, operation_type, source, status, "
+                        "catalog_revision, first_seen_at, last_seen_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT (organization_id, workflow_id, measurement_version) DO UPDATE SET "
+                        "display_name = excluded.display_name, "
+                        "category_id = excluded.category_id, "
+                        "measurement_profile = excluded.measurement_profile, "
+                        "business_unit = excluded.business_unit, "
+                        "business_unit_label = excluded.business_unit_label, "
+                        "operation_type = excluded.operation_type, "
+                        "status = excluded.status, "
+                        "catalog_revision = excluded.catalog_revision, "
+                        "last_seen_at = excluded.last_seen_at"
+                    ),
+                    (
+                        organization_id,
+                        wf.workflowId,
+                        wf.measurementVersion,
+                        wf.displayName,
+                        wf.categoryId,
+                        wf.measurementProfile,
+                        wf.businessUnit,
+                        wf.businessUnitLabel,
+                        wf.operationType,
+                        wf.source,
+                        wf.status,
+                        payload.catalogRevision,
+                        now,
+                        now,
+                    ),
+                )
+        return len(payload.workflows)
+
+    def list_workflow_catalog(self, organization_id: str) -> list[dict[str, Any]]:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT * FROM workflow_catalog_entries WHERE organization_id = ? "
+                    "ORDER BY workflow_id ASC, measurement_version DESC"
+                ),
+                (organization_id,),
+            )
+            return [_row_to_dict(r) for r in cur.fetchall()]

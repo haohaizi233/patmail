@@ -59,6 +59,13 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
   'operationId',
   'contextSource',
   'reason',
+  'policyRevision',
+  'profileId',
+  'profileVersion',
+  'measurementVersion',
+  'resolutionSource',
+  'rootRunId',
+  'diagnosticSessionId',
 ])
 
 const FORBIDDEN_KEY_RE =

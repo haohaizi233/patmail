@@ -1,154 +1,71 @@
+import { bridgeRequest } from '../../../../patmail-desktop-manager/extension_bridge/native-bridge.js'
 import { loadTelemetryConfig, loadTelemetryCredential } from '../configuration/config-store'
 import type { TelemetrySource } from '../contracts/events'
 import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native-mirror'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
+import { TelemetryPolicyManager } from '../policy/manager'
+import { buildWorkflowCatalogSummary } from '../discovery/plan-builder'
 import { TelemetrySyncScheduler } from '../sync/scheduler'
 import { TelemetryClient } from './sdk'
 
 export const TELEMETRY_CHANNEL = 'patmail-telemetry'
 export const PATMAIL_NATIVE_HOST_NAME = 'com.patmail.desktop_manager'
-const NATIVE_PROTOCOL_VERSION = 2
-const NATIVE_REQUEST_TIMEOUT_MS = 10_000
 
 let sharedStore: TelemetryOutboxStore | null = null
 let sharedClient: TelemetryClient | null = null
 let sharedScheduler: TelemetrySyncScheduler | null = null
 let sharedMirror: TelemetryNativeMirror | null = null
+let sharedPolicyManager: TelemetryPolicyManager | null = null
+let lastReportedCatalogRevision = ''
 let mirrorTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
- * Protocol v2 Native Messaging sender matching patmail-desktop-manager/extension_bridge/native-bridge.js:
- * persistent connectNative port, hello handshake for sessionNonce, requestId correlation, response in payload.
+ * Reuses the authenticated protocol v2 `bridgeRequest()` from Desktop Manager's
+ * extension_bridge/native-bridge.js (Extension ID, sessionNonce, command & timestamp envelope).
+ * Never duplicates handshake logic or bypasses security checks.
  */
 function createChromeNativeSender(): NativeBridgeSender | undefined {
   if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
     return undefined
   }
-  let port: chrome.runtime.Port | null = null
-  let sessionNonce = ''
-  let requestCounter = 0
-  let helloPromise: Promise<string> | null = null
-  const pending = new Map<
-    string,
-    {
-      resolve: (value: { ok?: boolean; acceptedEventIds?: string[]; error?: string; mirroredCount?: number }) => void
-      timer: ReturnType<typeof setTimeout>
-    }
-  >()
+  let helloDone = false
+  let helloInflight: Promise<void> | null = null
 
-  const cleanupPort = (reason: string): void => {
-    port = null
-    sessionNonce = ''
-    helloPromise = null
-    for (const [reqId, entry] of pending.entries()) {
-      clearTimeout(entry.timer)
-      entry.resolve({ ok: false, error: reason })
-      pending.delete(reqId)
-    }
-  }
-
-  const nextRequestId = (): string => {
-    requestCounter += 1
-    return `tel_${Date.now()}_${requestCounter}`
-  }
-
-  const ensureConnected = (): Promise<string> => {
-    if (port && sessionNonce) return Promise.resolve(sessionNonce)
-    if (helloPromise) return helloPromise
-    helloPromise = new Promise<string>((resolve, reject) => {
-      try {
-        const opened = chrome.runtime.connectNative(PATMAIL_NATIVE_HOST_NAME)
-        port = opened
-        const helloId = nextRequestId()
-        const timer = setTimeout(() => {
-          pending.delete(helloId)
-          cleanupPort('native_hello_timeout')
-          reject(new Error('native_hello_timeout'))
-        }, NATIVE_REQUEST_TIMEOUT_MS)
-
-        opened.onDisconnect.addListener(() => {
-          const msg = chrome.runtime.lastError?.message || 'native_host_disconnected'
-          cleanupPort(msg)
-        })
-
-        opened.onMessage.addListener((raw: unknown) => {
-          if (!raw || typeof raw !== 'object') return
-          const msg = raw as {
-            requestId?: unknown
-            messageType?: unknown
-            payload?: { ok?: boolean; acceptedEventIds?: string[]; error?: string; mirroredCount?: number; sessionNonce?: string }
-          }
-          const reqId = typeof msg.requestId === 'string' ? msg.requestId : ''
-          const entry = pending.get(reqId)
-          if (!entry) return
-          clearTimeout(entry.timer)
-          pending.delete(reqId)
-          if (msg.messageType === 'hello_result' && msg.payload?.sessionNonce) {
-            sessionNonce = String(msg.payload.sessionNonce)
-            entry.resolve({ ok: true })
-            return
-          }
-          if (msg.payload && typeof msg.payload === 'object') {
-            entry.resolve(msg.payload)
-          } else {
-            entry.resolve({ ok: false, error: 'empty_native_payload' })
-          }
-        })
-
-        pending.set(helloId, {
-          timer,
-          resolve: res => {
-            if (res.ok && sessionNonce) {
-              resolve(sessionNonce)
-            } else {
-              reject(new Error(res.error || 'native_hello_failed'))
-            }
-          },
-        })
-
-        opened.postMessage({
-          protocolVersion: NATIVE_PROTOCOL_VERSION,
-          requestId: helloId,
-          messageType: 'hello',
-          payload: {},
-        })
-      } catch (err) {
-        cleanupPort(err instanceof Error ? err.message : 'native_connect_failed')
-        reject(err instanceof Error ? err : new Error('native_connect_failed'))
-      }
-    }).finally(() => {
-      helloPromise = null
-    })
-    return helloPromise
+  const ensureHello = async (force = false): Promise<void> => {
+    if (helloDone && !force) return
+    if (helloInflight) return helloInflight
+    helloInflight = bridgeRequest('hello', chrome.runtime)
+      .then(() => {
+        helloDone = true
+      })
+      .finally(() => {
+        helloInflight = null
+      })
+    await helloInflight
   }
 
   return async (command, payload) => {
     try {
-      const nonce = await ensureConnected()
-      if (!port) return { ok: false, error: 'native_port_unavailable' }
-      const requestId = nextRequestId()
-      return await new Promise(resolve => {
-        const timer = setTimeout(() => {
-          pending.delete(requestId)
-          resolve({ ok: false, error: 'native_request_timeout' })
-        }, NATIVE_REQUEST_TIMEOUT_MS)
-        pending.set(requestId, { resolve, timer })
-        try {
-          port!.postMessage({
-            protocolVersion: NATIVE_PROTOCOL_VERSION,
-            requestId,
-            sessionNonce: nonce,
-            messageType: command,
-            payload,
-          })
-        } catch (err) {
-          clearTimeout(timer)
-          pending.delete(requestId)
-          resolve({ ok: false, error: err instanceof Error ? err.message : 'native_send_failed' })
+      await ensureHello()
+      let reply = (await bridgeRequest(command, chrome.runtime, payload)) as {
+        ok?: boolean
+        acceptedEventIds?: string[]
+        error?: string
+        mirroredCount?: number
+      }
+      if (reply?.error === 'invalid_or_expired_session') {
+        await ensureHello(true)
+        reply = (await bridgeRequest(command, chrome.runtime, payload)) as {
+          ok?: boolean
+          acceptedEventIds?: string[]
+          error?: string
+          mirroredCount?: number
         }
-      })
+      }
+      return reply ?? { ok: false, error: 'empty_native_payload' }
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'native_connect_failed' }
+      helloDone = false
+      return { ok: false, error: err instanceof Error ? err.message : 'native_bridge_error' }
     }
   }
 }
@@ -224,10 +141,51 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
   return sharedScheduler
 }
 
+export function getTelemetryPolicyManager(): TelemetryPolicyManager {
+  if (!sharedPolicyManager) {
+    sharedPolicyManager = new TelemetryPolicyManager({
+      getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
+      getAuthToken: () => loadTelemetryCredential(),
+    })
+    sharedPolicyManager.subscribe(() => {
+      const patch = sharedPolicyManager!.toSyncPolicyPatch()
+      sharedScheduler?.updatePolicy(patch)
+    })
+    void sharedPolicyManager.hydrate().catch(() => undefined)
+  }
+  return sharedPolicyManager
+}
+
 export async function refreshTelemetrySchedulerConfig(): Promise<void> {
   const scheduler = getTelemetryScheduler()
   const cfg = await loadTelemetryConfig()
-  scheduler.updatePolicy(cfg.syncPolicy)
+  const policyPatch = getTelemetryPolicyManager().toSyncPolicyPatch()
+  scheduler.updatePolicy({ ...cfg.syncPolicy, ...policyPatch, endpointUrl: cfg.syncPolicy.endpointUrl })
+}
+
+export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {
+  const cfg = await loadTelemetryConfig()
+  const token = await loadTelemetryCredential()
+  if (!cfg.enabled || !cfg.serverBaseUrl || !token) return false
+  const summary = buildWorkflowCatalogSummary(undefined, resolveRelease().extensionVersion)
+  if (summary.catalogRevision === lastReportedCatalogRevision) return false
+  try {
+    const resp = await fetch(`${cfg.serverBaseUrl}/api/v1/telemetry/catalog`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(summary),
+    })
+    if (resp.ok) {
+      lastReportedCatalogRevision = summary.catalogRevision
+      return true
+    }
+  } catch {
+    // Offline-first: retry on next sync window.
+  }
+  return false
 }
 
 /**

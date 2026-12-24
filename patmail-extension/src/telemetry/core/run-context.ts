@@ -12,6 +12,10 @@ export interface RunContext {
   categoryId?: string
   attemptId: string
   parentRunId?: string
+  rootRunId?: string
+  policyRevision?: number
+  profileVersion?: number
+  measurementVersion?: number
   startedAt: string
 }
 
@@ -48,16 +52,25 @@ export function createRunContext(input: {
   traceId?: string
   attemptId?: string
   parentRunId?: string
+  rootRunId?: string
+  policyRevision?: number
+  profileVersion?: number
+  measurementVersion?: number
   startedAt?: string
 }): RunContext {
+  const runId = input.runId || generateTelemetryId('run')
   return {
     schemaVersion: 1,
-    runId: input.runId || generateTelemetryId('run'),
+    runId,
     traceId: input.traceId || generateTelemetryId('trc'),
     workflowId: input.workflowId,
     ...(input.categoryId ? { categoryId: input.categoryId } : {}),
     attemptId: input.attemptId || generateTelemetryId('att'),
     ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+    rootRunId: input.rootRunId || input.parentRunId || runId,
+    ...(input.policyRevision !== undefined ? { policyRevision: input.policyRevision } : {}),
+    ...(input.profileVersion !== undefined ? { profileVersion: input.profileVersion } : {}),
+    ...(input.measurementVersion !== undefined ? { measurementVersion: input.measurementVersion } : {}),
     startedAt: input.startedAt || new Date().toISOString(),
   }
 }

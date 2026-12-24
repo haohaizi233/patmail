@@ -124,12 +124,28 @@ ALLOWED_ATTRIBUTE_KEYS = {
     "operationId",
     "contextSource",
     "reason",
+    "policyRevision",
+    "profileId",
+    "profileVersion",
+    "measurementVersion",
+    "resolutionSource",
+    "rootRunId",
+    "diagnosticSessionId",
 }
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
-    "enterprise_manager": {"metrics:read", "efficiency:read"},
+    "enterprise_manager": {"metrics:read", "efficiency:read", "policy:read"},
     "department_manager": {"metrics:read", "efficiency:read"},
-    "developer": {"metrics:read", "runs:read", "errors:read", "errors:write", "releases:read", "installations:read"},
+    "developer": {
+        "metrics:read",
+        "runs:read",
+        "errors:read",
+        "errors:write",
+        "releases:read",
+        "installations:read",
+        "policy:read",
+        "diagnostics:write",
+    },
     "system_admin": {
         "metrics:read",
         "efficiency:read",
@@ -142,8 +158,11 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "installations:write",
         "enrollment:write",
         "audit:read",
+        "policy:read",
+        "policy:write",
+        "diagnostics:write",
     },
-    "auditor": {"audit:read", "metrics:read"},
+    "auditor": {"audit:read", "metrics:read", "policy:read"},
 }
 
 

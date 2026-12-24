@@ -41,15 +41,20 @@ import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
+  TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
   enrollInstallation,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
+  getTelemetryPolicyManager,
   getTelemetryScheduler,
+  getTelemetryStore,
   loadTelemetryConfig,
   refreshTelemetrySchedulerConfig,
+  reportWorkflowCatalogIfChanged,
   saveTelemetryConfig,
+  scheduleTelemetryRetryAlarm,
   testTelemetryConnection,
   type TelemetryEventInput,
 } from '../telemetry'
@@ -597,12 +602,16 @@ beat()
 void keepHagueSessionAlive()
 setInterval(beat, HEARTBEAT_MS)
 if (chrome.alarms) {
-  chrome.alarms.onAlarm.addListener(alarm => {
-    if (alarm.name === TELEMETRY_SYNC_ALARM) {
-      void (async () => {
+  let telemetrySyncBusy = false
+  const runCoordinatedTelemetryAlarm = (trigger: 'scheduled' | 'retry'): void => {
+    if (telemetrySyncBusy) return
+    telemetrySyncBusy = true
+    void (async () => {
+      try {
         const client = getTelemetryClient('background')
         const health = await client.getHealth()
         const cfg = await loadTelemetryConfig(health.installationId)
+        if (!cfg.enabled || !cfg.syncPolicy.enabled) return
         if (cfg.enrollmentStatus === 'unenrolled' && cfg.serverBaseUrl) {
           await autoEnrollInstallation({
             serverBaseUrl: cfg.serverBaseUrl,
@@ -611,9 +620,22 @@ if (chrome.alarms) {
             compatibilityTarget: client.getRelease().compatibilityTarget,
           })
         }
+        await getTelemetryPolicyManager().refresh()
+        await reportWorkflowCatalogIfChanged()
         await refreshTelemetrySchedulerConfig()
-        await getTelemetryScheduler().runSync('scheduled')
-      })()
+        await getTelemetryScheduler().runCoordinatedSync(trigger)
+      } finally {
+        telemetrySyncBusy = false
+      }
+    })()
+  }
+  chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === TELEMETRY_SYNC_ALARM) {
+      runCoordinatedTelemetryAlarm('scheduled')
+      return
+    }
+    if (alarm.name === TELEMETRY_RETRY_ALARM) {
+      runCoordinatedTelemetryAlarm('retry')
       return
     }
     if (alarm.name !== 'patmail-keepalive') return
@@ -630,6 +652,11 @@ if (chrome.alarms) {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
   ensureTelemetrySyncAlarm(chrome.alarms)
+  void getTelemetryStore().getSyncState().then(state => {
+    if (state.nextRetryAtMs && state.nextRetryAtMs > Date.now()) {
+      scheduleTelemetryRetryAlarm(state.nextRetryAtMs, chrome.alarms)
+    }
+  }).catch(() => undefined)
 }
 
 /** 工作台停靠栏连着这条端口时，服务工作线程不会在等模型的空档里被回收。 */

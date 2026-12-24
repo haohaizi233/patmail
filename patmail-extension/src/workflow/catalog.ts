@@ -3,7 +3,7 @@ import { inventorCustomers } from '../customer/pct-recipients'
 import { isQueryGuid } from '../query/query-validator'
 import { SYSTEM_METADATA, WORKFLOW_CUSTOMERS } from './registry/metadata'
 import type { WorkflowRoleId } from './registry/taxonomy'
-import type { WorkflowLifecycle } from './registry/types'
+import type { WorkflowLifecycle, WorkflowMeasurementDescriptor } from './registry/types'
 import type { ParameterBinding, WorkflowInputSpec } from './capabilities/types'
 import { PCT_CUSTOMER_VOLUME_TYPE_NAME, PCT_OUR_VOLUME_TYPE_NAME, resolvePctRuntime, type PctRuntimeConfig, type PctRuntimeInput } from './pct-config'
 import { isSkillId, skillById } from './skills'
@@ -48,6 +48,8 @@ export interface WorkflowDefinition {
   /** 工作流级输入声明与共享变量。 */
   inputs?: WorkflowInputSpec[]
   variables?: Record<string, unknown>
+  /** 可选业务计量语义（仅描述领域结果契约，不包含遥测传输配置）。 */
+  measurement?: WorkflowMeasurementDescriptor
   /** 系统自带的。页面上不能改，只能复制成副本。 */
   system?: boolean
 }

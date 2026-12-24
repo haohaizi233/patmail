@@ -19,12 +19,15 @@ export abstract class WorkflowWal<Result, Progress = never> {
 
   private resolveTelemetryEnvelope(runContext?: RunContext) {
     const active = runContext ?? getActiveRunContext(this.workflowId)
-    if (!active) return {}
+    const contextSource = runContext ? 'explicit' : active ? 'fallback' : 'none'
+    if (!active) return { contextSource }
     return {
+      contextSource,
       workflow: {
         workflowId: active.workflowId,
         runId: active.runId,
         attemptId: active.attemptId,
+        ...(active.parentRunId ? { parentRunId: active.parentRunId } : {}),
       },
       trace: {
         traceId: active.traceId,
@@ -94,12 +97,13 @@ export abstract class WorkflowWal<Result, Progress = never> {
       progress = next
     }
     await save('pending')
-    const telemetryEnv = this.resolveTelemetryEnvelope(runContext)
+    const { contextSource, ...telemetryEnv } = this.resolveTelemetryEnvelope(runContext)
     const walAttrs: Record<string, string | number | boolean> = {
       walSlot: 'workflow-write',
       walState: 'pending',
       walStep: step,
       walOnce: once,
+      contextSource,
     }
     if (operationId) walAttrs.operationId = operationId.slice(0, 96)
     emitTelemetryEvent({

@@ -8,7 +8,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
@@ -16,12 +16,14 @@ from pydantic import ValidationError
 from app.core.config import Settings, load_settings
 from app.core.database import Database
 from app.domain.analytics import utc_now_iso
+from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
     AdminUserCreate,
     BaselineUpsert,
     BatchRequest,
     BatchResponse,
+    DiagnosticSessionCreate,
     EnrollmentTokenCreate,
     EnrollmentTokenResponse,
     EnrollRequest,
@@ -29,8 +31,13 @@ from app.schemas.telemetry import (
     ErrorLifecycleUpdate,
     LoginRequest,
     LoginResponse,
+    PolicyAckRequest,
+    PolicyDraftCreate,
+    PolicyPublishRequest,
+    PolicyRollbackRequest,
     RejectedEvent,
     TelemetryEventV1,
+    WorkflowCatalogReportRequest,
 )
 from app.security.auth import (
     AuthPrincipal,
@@ -79,12 +86,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = Database(cfg.database_url)
     for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
         db.init_schema(migration)
+    db.ensure_phase10_columns()
     repo = TelemetryRepository(db)
+    p10 = Phase10Repository(db)
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
     app.state.db = db
     app.state.repo = repo
+    app.state.p10 = p10
 
     def resolve_principal(
         authorization: str | None = Header(default=None),
@@ -503,6 +513,135 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(require_permission("installations:write")),
     ) -> dict[str, Any]:
         return {"ok": True, "buckets": repo.rebuild_daily_metrics(principal.organization_id)}
+
+    # --- Phase 10: Dynamic Policy Center, Temporary Diagnostics & Dynamic Workflow Catalog ---
+
+    def resolve_installation(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="missing_bearer_token")
+        raw_token = authorization.split(" ", 1)[1].strip()
+        # Look up installation by verifying credential hash (bounded check via org-agnostic lookup)
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(db.adapt_sql("SELECT * FROM installations WHERE credential_revoked = 0"))
+            rows = [dict(r) for r in cur.fetchall()]
+        for inst in rows:
+            if verify_credential(raw_token, str(inst.get("credential_hash") or "")):
+                return inst
+        raise HTTPException(status_code=401, detail="invalid_installation_credential")
+
+    @app.get("/api/v1/policies")
+    def policies_list(principal: AuthPrincipal = Depends(require_permission("policy:read"))) -> dict[str, Any]:
+        return p10.list_policies(principal.organization_id)
+
+    @app.post("/api/v1/policies/draft")
+    def policies_create_draft(
+        payload: PolicyDraftCreate,
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        try:
+            return p10.create_policy_draft(principal.organization_id, principal.actor_id, principal.primary_role, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/policies/{policy_id}/publish")
+    def policies_publish(
+        policy_id: str,
+        payload: PolicyPublishRequest,
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        published = p10.publish_policy(
+            principal.organization_id, principal.actor_id, principal.primary_role, policy_id, payload.revision
+        )
+        if not published:
+            raise HTTPException(status_code=404, detail="policy_version_not_found")
+        return published
+
+    @app.post("/api/v1/policies/{policy_id}/rollback")
+    def policies_rollback(
+        policy_id: str,
+        payload: PolicyRollbackRequest,
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        rolled = p10.rollback_policy(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            policy_id,
+            payload.targetRevision,
+            payload.notes,
+        )
+        if not rolled:
+            raise HTTPException(status_code=404, detail="policy_version_not_found")
+        return rolled
+
+    @app.get("/api/v1/policies/rollout")
+    def policies_rollout(principal: AuthPrincipal = Depends(require_permission("policy:read"))) -> dict[str, Any]:
+        return {"items": p10.list_policy_rollout(principal.organization_id)}
+
+    @app.get("/api/v1/policies/audit")
+    def policies_audit(principal: AuthPrincipal = Depends(require_permission("policy:read"))) -> dict[str, Any]:
+        return {"items": p10.list_policy_audit(principal.organization_id)}
+
+    @app.get("/api/v1/telemetry/policies/effective")
+    def telemetry_effective_policy(
+        response: Response,
+        if_none_match: str | None = Header(default=None),
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> Any:
+        policy = p10.get_effective_policy_for_installation(str(inst["organization_id"]), str(inst["installation_id"]))
+        etag = str(policy.get("etag") or '"policy-revision-0"')
+        response.headers["ETag"] = etag
+        if if_none_match and if_none_match.strip() == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        return policy
+
+    @app.post("/api/v1/telemetry/policies/ack")
+    def telemetry_policy_ack(
+        payload: PolicyAckRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, bool]:
+        p10.record_policy_ack(
+            str(inst["organization_id"]),
+            str(inst["installation_id"]),
+            payload.appliedRevision,
+            payload.state,
+            payload.error,
+        )
+        return {"ok": True}
+
+    @app.get("/api/v1/diagnostics/sessions")
+    def diagnostics_list(principal: AuthPrincipal = Depends(require_permission("policy:read"))) -> dict[str, Any]:
+        return {"items": p10.list_diagnostic_sessions(principal.organization_id)}
+
+    @app.post("/api/v1/diagnostics/sessions")
+    def diagnostics_create(
+        payload: DiagnosticSessionCreate,
+        principal: AuthPrincipal = Depends(require_permission("diagnostics:write")),
+    ) -> dict[str, Any]:
+        return p10.create_diagnostic_session(principal.organization_id, principal.actor_id, principal.primary_role, payload)
+
+    @app.post("/api/v1/diagnostics/sessions/{session_id}/revoke")
+    def diagnostics_revoke(
+        session_id: str,
+        principal: AuthPrincipal = Depends(require_permission("diagnostics:write")),
+    ) -> dict[str, Any]:
+        ok = p10.revoke_diagnostic_session(principal.organization_id, principal.actor_id, principal.primary_role, session_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="diagnostic_session_not_found")
+        return {"ok": True, "sessionId": session_id}
+
+    @app.post("/api/v1/telemetry/catalog")
+    def telemetry_catalog_report(
+        payload: WorkflowCatalogReportRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, Any]:
+        count = p10.upsert_workflow_catalog(str(inst["organization_id"]), str(inst["installation_id"]), payload)
+        return {"ok": True, "catalogRevision": payload.catalogRevision, "upserted": count}
+
+    @app.get("/api/v1/catalog/workflows")
+    def catalog_workflows(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
+        return {"items": p10.list_workflow_catalog(principal.organization_id)}
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

@@ -30,6 +30,23 @@ import { LAW_REMARKS_WORKFLOW_ID } from '../shared/law-remarks'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
 import { pctNoticeWal, readPctPendingDownloadIds, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
+import { createRunContext, type RunContext } from '../telemetry'
+
+function extractForwardedRunContext(
+  workflowId: string | undefined,
+  raw?: { runId?: string; traceId?: string; attemptId?: string; operationId?: string }
+): { runContext?: RunContext; operationId?: string } {
+  if (!raw || !raw.runId || !raw.traceId || !workflowId) return {}
+  return {
+    runContext: createRunContext({
+      workflowId,
+      runId: raw.runId,
+      traceId: raw.traceId,
+      attemptId: raw.attemptId,
+    }),
+    ...(raw.operationId ? { operationId: raw.operationId } : {}),
+  }
+}
 
 const mailJournal = createRecoveryClient(dispatchRecoveryRequest)
 const guardLimitMail = createLimitMailWriteGuard({
@@ -1125,12 +1142,15 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
             },
           )
           : host.sendToTab(target.tabId, stripSearchContinuation(request))
+        const forwardedCtx = extractForwardedRunContext(action.workflowId, action.telemetryContext)
         if (request.type === MessageType.WriteLawRemark) {
           response = await runLawRemarksWrite(request.payload,
             () => accountScopeMatches(host.connection.context, request.payload.expectedScope),
             verifyReceipt => host.sendToTab(target.tabId, {
               type: MessageType.ExecuteLawRemark, payload: { ...request.payload, verifyReceipt }
-            }))
+            }),
+            forwardedCtx.runContext,
+            forwardedCtx.operationId)
         } else if (workflowWrite) {
           if (!initialWorkflowAccount || initialWorkflowAccount.easyTabId !== target.tabId ||
               !sameAccountContext(host.connection.context, initialWorkflowAccount)) return feeSubmit
@@ -1162,7 +1182,9 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
                   payload: { ...request.payload, walToken, ...(resumeFilingId ? { resumeFilingId } : {}) }
                 })
               })
-            }
+            },
+            forwardedCtx.runContext,
+            forwardedCtx.operationId
           )
         } else {
           response = await send()
