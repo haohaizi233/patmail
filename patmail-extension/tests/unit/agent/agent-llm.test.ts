@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { chatCompletion, LlmError, llmFailureKind, modelDialect, servedModel } from '../../../src/agent/llm'
-import { AGENT_CONFIG_DEFAULT, agentConnectionIssue, effectiveAgentApiKey, isAgentConfig, normalizeAgentConfig } from '../../../src/agent/config'
+import { chatCompletion, chatCompletionWithFallback, listModels, LlmError, llmFailureKind, modelDialect, servedModel } from '../../../src/agent/llm'
+import {
+  AGENT_CONFIG_DEFAULT,
+  BUILT_IN_VISION_ENDPOINT,
+  BUILT_IN_VISION_MODEL,
+  FALLBACK_AGENT_CONFIG_DEFAULT,
+  agentConnectionIssue,
+  effectiveAgentApiKey,
+  isAgentConfig,
+  normalizeAgentConfig,
+  resolveFallbackConfig,
+} from '../../../src/agent/config'
+import { isMessage, MessageType } from '../../../src/shared/message'
 
 const endpoint = 'https://model.example.test/v1'
 const builtInEndpoint = 'http://43.138.138.200:8588/v1'
@@ -65,7 +76,6 @@ describe('chatCompletion', () => {
       { ...config, baseUrl: 'https://another.example.test/v1' },
       { ...config, baseUrl: 'https://model.example.test/v1?' },
       { ...config, baseUrl: 'http://model.example.test/v1', approvedEndpoint: 'http://model.example.test/v1' },
-      { ...config, baseUrl: builtInEndpoint, approvedEndpoint: builtInEndpoint, model: 'different-model' },
       { ...AGENT_CONFIG_DEFAULT, baseUrl: `${builtInEndpoint}/other`, approvedEndpoint: `${builtInEndpoint}/other`, apiKey: config.apiKey },
       { ...config, apiKey: '' },
     ]) {
@@ -326,5 +336,200 @@ describe('model connection failures', () => {
       onDelta: () => {}
     })).rejects.toBeInstanceOf(LlmError)
     expect(calls).toBe(1)
+  })
+})
+
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') return input
+  return input instanceof URL ? input.href : input.url
+}
+
+describe('fallback config & failover routing', () => {
+  it('defaults fallback to built-in Xiaomi MiMo and preserves disabled or custom fallback', () => {
+    const legacy = normalizeAgentConfig({ ...config, fallback: undefined })
+    expect(legacy.fallback).toEqual(FALLBACK_AGENT_CONFIG_DEFAULT)
+    expect(legacy.fallback?.baseUrl).toBe(BUILT_IN_VISION_ENDPOINT)
+    expect(legacy.fallback?.model).toBe(BUILT_IN_VISION_MODEL)
+    expect(legacy.fallback?.enabled).toBe(true)
+
+    const disabled = normalizeAgentConfig({
+      ...config,
+      fallback: { enabled: false, baseUrl: BUILT_IN_VISION_ENDPOINT, apiKey: '', model: BUILT_IN_VISION_MODEL },
+    })
+    expect(disabled.fallback?.enabled).toBe(false)
+    expect(resolveFallbackConfig(disabled)).toBeNull()
+
+    const custom = normalizeAgentConfig({
+      ...config,
+      fallback: {
+        enabled: true,
+        baseUrl: 'https://backup.example.test/v1/',
+        apiKey: 'backup-key',
+        model: 'backup-model',
+        approvedEndpoint: 'https://backup.example.test/v1',
+      },
+    })
+    expect(custom.fallback).toMatchObject({
+      enabled: true,
+      baseUrl: 'https://backup.example.test/v1',
+      apiKey: 'backup-key',
+      model: 'backup-model',
+      approvedEndpoint: 'https://backup.example.test/v1',
+    })
+    expect(resolveFallbackConfig(custom)).toMatchObject({
+      baseUrl: 'https://backup.example.test/v1',
+      model: 'backup-model',
+      apiKey: 'backup-key',
+    })
+
+    // Self-fallback is ignored
+    const selfFallback = {
+      ...config,
+      fallback: {
+        enabled: true,
+        baseUrl: config.baseUrl,
+        apiKey: config.apiKey,
+        model: config.model,
+        approvedEndpoint: config.baseUrl,
+      },
+    }
+    expect(resolveFallbackConfig(selfFallback)).toBeNull()
+  })
+
+  it('does not call fallback when primary succeeds', async () => {
+    const urls: string[] = []
+    const fetcher = (async (url: string | URL | Request) => {
+      urls.push(requestUrl(url))
+      return jsonResponse({ choices: [{ message: { content: 'primary ok' } }], model: 'primary-served' })
+    }) as typeof fetch
+    const result = await chatCompletionWithFallback({
+      ...config,
+      fallback: {
+        enabled: true,
+        baseUrl: BUILT_IN_VISION_ENDPOINT,
+        apiKey: 'mimo-key',
+        model: BUILT_IN_VISION_MODEL,
+        approvedEndpoint: BUILT_IN_VISION_ENDPOINT,
+      },
+    }, { messages: [{ role: 'user', content: 'hi' }], fetcher })
+    expect(result.usedFallback).toBe(false)
+    expect(result.activeConfig.model).toBe(config.model)
+    expect(result.choices[0]?.content).toBe('primary ok')
+    expect(urls).toEqual([`${endpoint}/chat/completions`])
+  })
+
+  it('fails over to Xiaomi MiMo with mimo dialect when primary fails with 502', async () => {
+    const seen: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = []
+    const notices: Array<{ from: string; to: string }> = []
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = requestUrl(url)
+      seen.push({
+        url: target,
+        headers: new Headers(init?.headers),
+        body: JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>,
+      })
+      if (target === `${endpoint}/chat/completions`) {
+        return jsonResponse({ error: 'bad gateway' }, 502)
+      }
+      return jsonResponse({ choices: [{ message: { content: 'mimo ok' } }], model: BUILT_IN_VISION_MODEL })
+    }) as typeof fetch
+
+    const result = await chatCompletionWithFallback({
+      ...config,
+      fallback: {
+        enabled: true,
+        baseUrl: BUILT_IN_VISION_ENDPOINT,
+        apiKey: 'mimo-test-key',
+        model: BUILT_IN_VISION_MODEL,
+        approvedEndpoint: BUILT_IN_VISION_ENDPOINT,
+      },
+    }, {
+      messages: [{ role: 'user', content: 'hi' }],
+      fetcher,
+      onFallback: notice => notices.push({ from: notice.from.model, to: notice.to.model }),
+    })
+
+    expect(result.usedFallback).toBe(true)
+    expect(result.activeConfig.model).toBe(BUILT_IN_VISION_MODEL)
+    expect(result.choices[0]?.content).toBe('mimo ok')
+    expect(notices).toEqual([{ from: config.model, to: BUILT_IN_VISION_MODEL }])
+    expect(seen).toHaveLength(2)
+    expect(seen[1]?.url).toBe(`${BUILT_IN_VISION_ENDPOINT}/chat/completions`)
+    expect(seen[1]?.headers.get('api-key')).toBe('mimo-test-key')
+    expect(seen[1]?.body.thinking).toEqual({ type: 'disabled' })
+  })
+
+  it('does not fail over on context overflow or user abort, and reports combined error when both fail', async () => {
+    let calls = 0
+    const overflowFetcher = (async () => {
+      calls += 1
+      return jsonResponse({ error: 'maximum context length exceeded' }, 400)
+    }) as typeof fetch
+    const withFallback = {
+      ...config,
+      fallback: {
+        enabled: true,
+        baseUrl: BUILT_IN_VISION_ENDPOINT,
+        apiKey: 'mimo-test-key',
+        model: BUILT_IN_VISION_MODEL,
+        approvedEndpoint: BUILT_IN_VISION_ENDPOINT,
+      },
+    }
+    await expect(chatCompletionWithFallback(withFallback, { messages: [{ role: 'user', content: 'hi' }], fetcher: overflowFetcher }))
+      .rejects.toMatchObject({ status: 413 })
+    expect(calls).toBe(1)
+
+    const bothFailFetcher = (async () => jsonResponse({ error: 'down' }, 503)) as typeof fetch
+    await expect(chatCompletionWithFallback(withFallback, { messages: [{ role: 'user', content: 'hi' }], fetcher: bothFailFetcher }))
+      .rejects.toSatisfy((error: unknown) => {
+        return error instanceof LlmError && error.message.includes('主模型') && error.message.includes('备用模型')
+      })
+  })
+})
+
+describe('listModels', () => {
+  it('hot-loads and deduplicates OpenAI model lists while enforcing endpoint policy', async () => {
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      expect(requestUrl(url)).toBe(`${endpoint}/models`)
+      expect(init?.method).toBe('GET')
+      return jsonResponse({
+        data: [
+          { id: 'model-a' },
+          { id: ' model-b ' },
+          { id: 'model-a' },
+          { id: '' },
+        ],
+      })
+    }) as typeof fetch
+    await expect(listModels(config, { fetcher })).resolves.toEqual(['model-a', 'model-b'])
+
+    await expect(listModels({ ...config, baseUrl: 'http://model.example.test/v1' }, { fetcher }))
+      .rejects.toBeInstanceOf(LlmError)
+  })
+})
+
+describe('agent chat message validation for models and fallback probe', () => {
+  it('validates models requests, target probes, and models result payloads', () => {
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'models', target: 'primary' } })).toBe(true)
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'models', target: 'fallback', baseUrl: BUILT_IN_VISION_ENDPOINT, apiKey: 'k' } })).toBe(true)
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'models', target: 'other' } })).toBe(false)
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'models', target: 'primary', extra: true } })).toBe(false)
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'probe', message: '你好', target: 'fallback' } })).toBe(true)
+    expect(isMessage({ type: MessageType.AgentChat, payload: { action: 'probe', message: '你好', target: 'unknown' } })).toBe(false)
+    expect(isMessage({
+      type: MessageType.AgentChatResult,
+      payload: {
+        ok: true,
+        data: {
+          reply: '',
+          model: 'm',
+          steps: 0,
+          history: [],
+          sessions: [{ id: 'sess-1234', title: 't', updatedAt: '2026-12-24T00:00:00Z', active: true }],
+          activeId: 'sess-1234',
+          models: ['Qwen4-35B-A3B-oQ4e-mtp', 'mimo-v2.6-pro'],
+        },
+      },
+    })).toBe(true)
   })
 })

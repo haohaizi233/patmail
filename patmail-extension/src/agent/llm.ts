@@ -1,4 +1,4 @@
-import { agentConnectionIssue, effectiveAgentApiKey, type AgentConfig } from './config'
+import { agentConnectionIssue, agentEndpointIssue, effectiveAgentApiKey, resolveFallbackConfig, type AgentConfig } from './config'
 
 export type ChatContentPart =
   | { type: 'text'; text: string }
@@ -85,13 +85,32 @@ export function llmFailureKind(error: LlmError): LlmFailureKind {
 }
 
 /** 小米 MiMo 用 thinking / api-key；本地 Qwen 用 chat_template_kwargs。 */
-export function modelDialect(config: AgentConfig): 'qwen' | 'mimo' {
+export function modelDialect(config: Pick<AgentConfig, 'baseUrl'>): 'qwen' | 'mimo' {
   try {
     if (new URL(config.baseUrl).hostname === 'api.xiaomimimo.com') return 'mimo'
   } catch {
     // 地址不合法时仍按主模型的请求格式发。
   }
   return 'qwen'
+}
+
+/** 只有用户主动停止和上下文超长不触发避退；其余故障均尝试切换备用模型。 */
+export function isFailoverEligible(error: LlmError): boolean {
+  if (error.message === '已停下。') return false
+  if (llmFailureKind(error) === 'overflow') return false
+  return true
+}
+
+export interface FailoverNotice {
+  from: AgentConfig
+  to: AgentConfig
+  error: LlmError
+}
+
+export interface ChatWithFallbackOutcome extends ChatOutcome {
+  activeConfig: AgentConfig
+  usedFallback: boolean
+  fallbackReason?: string
 }
 
 export interface ChatDelta {
@@ -155,7 +174,7 @@ function endpointOf(baseUrl: string): string {
   return `${trimmed}/chat/completions`
 }
 
-function requestHeaders(config: AgentConfig, apiKey: string): Record<string, string> {
+function requestHeaders(config: Pick<AgentConfig, 'baseUrl'>, apiKey: string): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     // 本地端点用 x-api-key；小米端点用 api-key。Bearer 两边都带。
@@ -308,6 +327,132 @@ export async function chatCompletionMultimodal(
   options: Omit<ChatOptions, 'messages'> & { messages: MultimodalChatMessage[] }
 ): Promise<ChatOutcome> {
   return runChatCompletion(config, options)
+}
+
+/** 主模型失效时自动避退路由到配置中的备用模型（默认小米 MiMo）。 */
+export async function chatCompletionWithFallback(
+  config: AgentConfig,
+  options: ChatOptions & { onFallback?: (notice: FailoverNotice) => void }
+): Promise<ChatWithFallbackOutcome> {
+  return runWithFallback(config, options)
+}
+
+/** 支持图文多模态的主备容灾调用。 */
+export async function chatCompletionMultimodalWithFallback(
+  config: AgentConfig,
+  options: Omit<ChatOptions, 'messages'> & { messages: MultimodalChatMessage[]; onFallback?: (notice: FailoverNotice) => void }
+): Promise<ChatWithFallbackOutcome> {
+  return runWithFallback(config, options)
+}
+
+async function runWithFallback(
+  config: AgentConfig,
+  options: Omit<ChatOptions, 'messages'> & {
+    messages: Array<ChatMessage | MultimodalChatMessage>
+    onFallback?: (notice: FailoverNotice) => void
+  }
+): Promise<ChatWithFallbackOutcome> {
+  try {
+    const outcome = await runChatCompletion(config, options)
+    return { ...outcome, activeConfig: config, usedFallback: false }
+  } catch (error) {
+    if (!(error instanceof LlmError)) throw error
+    if (options.signal?.aborted || !isFailoverEligible(error)) throw error
+    const fallback = resolveFallbackConfig(config)
+    if (!fallback) throw error
+    options.onFallback?.({ from: config, to: fallback, error })
+    try {
+      const outcome = await runChatCompletion(fallback, options)
+      return { ...outcome, activeConfig: fallback, usedFallback: true, fallbackReason: error.message }
+    } catch (fallbackError) {
+      if (fallbackError instanceof LlmError) {
+        if (options.signal?.aborted || fallbackError.message === '已停下。') throw fallbackError
+        throw new LlmError(
+          fallbackError.code,
+          `主模型（${config.model}）不可用：${error.message}；备用模型（${fallback.model}）也失败：${fallbackError.message}`,
+          fallbackError.status
+        )
+      }
+      throw fallbackError
+    }
+  }
+}
+
+function extractModelIds(payload: unknown): string[] {
+  if (typeof payload !== 'object' || payload === null) return []
+  const record = payload as Record<string, unknown>
+  const rawList = Array.isArray(record.data) ? record.data : (Array.isArray(record.models) ? record.models : [])
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const item of rawList) {
+    let raw = ''
+    if (typeof item === 'string') raw = item
+    else if (typeof item === 'object' && item !== null) {
+      const entry = item as Record<string, unknown>
+      if (typeof entry.id === 'string') raw = entry.id
+      else if (typeof entry.name === 'string') raw = entry.name
+    }
+    const trimmed = raw.trim().slice(0, 200)
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    ids.push(trimmed)
+    if (ids.length >= 200) break
+  }
+  return ids
+}
+
+/** 热载模型列表（GET /models）。 */
+export async function listModels(
+  config: Pick<AgentConfig, 'baseUrl' | 'apiKey' | 'model'>,
+  options: { timeoutMs?: number; fetcher?: typeof fetch; signal?: AbortSignal } = {}
+): Promise<string[]> {
+  if (options.signal?.aborted) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
+  const baseUrl = config.baseUrl.trim().replace(/\/+$/, '')
+  const issue = agentEndpointIssue({ ...config, baseUrl })
+  if (issue) throw new LlmError('HTTP_ERROR', issue, 403)
+  const apiKey = effectiveAgentApiKey({ ...config, baseUrl })
+  const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis)
+  const controller = new AbortController()
+  let timedOut = false
+  const onExternalAbort = () => controller.abort()
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, options.timeoutMs ?? 10_000)
+  try {
+    const response = await fetcher(`${baseUrl}/models`, {
+      method: 'GET',
+      headers: {
+        ...requestHeaders({ baseUrl }, apiKey),
+        Accept: 'application/json'
+      },
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal
+    })
+    if (!response.ok) {
+      throw new LlmError('HTTP_ERROR', `模型列表服务返回 HTTP ${response.status}。`, response.status)
+    }
+    const body = await response.text()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(body)
+    } catch {
+      throw new LlmError('INVALID_RESPONSE', '模型列表响应不是有效 JSON。')
+    }
+    return extractModelIds(parsed).map(id => redactModelCredentials(id, apiKey))
+  } catch (error) {
+    if (error instanceof LlmError) throw error
+    if (options.signal?.aborted && !timedOut) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
+    if (timedOut) throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表超时。')
+    if (controller.signal.aborted) throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表已取消。')
+    throw new LlmError('NETWORK_ERROR', '无法连接模型列表接口，请检查地址、密钥和网络。')
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
+  }
 }
 
 async function runChatCompletion(

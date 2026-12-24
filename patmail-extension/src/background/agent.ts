@@ -1,7 +1,7 @@
 import { apiError, type ApiResult } from '../api/types'
 import type { AgentQuestion } from '../agent/ask'
-import { loadAgentConfig, type AgentConfig } from '../agent/config'
-import { LlmError, chatCompletion, servedModel } from '../agent/llm'
+import { AGENT_FAILOVER_STATUS_KEY, FALLBACK_AGENT_CONFIG_DEFAULT, isBuiltInEndpoint, loadAgentConfig, type AgentConfig, type AgentFailoverEvent } from '../agent/config'
+import { LlmError, chatCompletion, chatCompletionWithFallback, listModels, servedModel } from '../agent/llm'
 import { compactAgentMemory, runAgentTurn } from '../agent/loop'
 import { AGENT_DEADLINE_KEEP, AGENT_FILE_KEEP, createAgentSession, loadMemory, openAgentSession, readAgentSessions, removeAgentSession, renameAgentSession, saveMemory, visibleHistory, type AgentMemoryState, type AgentSessionInfo } from '../agent/memory'
 import { helpText, resolveSlash } from '../agent/slash'
@@ -34,6 +34,15 @@ export interface AgentTurnView {
   history: Array<{ role: 'user' | 'assistant'; content: string }>
   sessions: AgentSessionInfo[]
   activeId: string
+  models?: string[]
+}
+
+async function recordFailoverEvent(area: LocalArea, event: AgentFailoverEvent | null): Promise<void> {
+  try {
+    await area.set({ [AGENT_FAILOVER_STATUS_KEY]: event })
+  } catch {
+    // 避退记录仅用于前端展示，写入失败不影响主流程。
+  }
 }
 
 const ACTIVITY_CHANNEL = 'patmail-agent-activity'
@@ -522,8 +531,8 @@ async function createTaskFromSearch(
   return `${response.payload.message}。共 ${count} 个文件。任务在发文任务里，这一步没有提交到 EASY。`
 }
 
-/** 工作台的助手请求。probe 只测连通；turn 走工具循环并写入记忆。 */
-export async function handleAgentChat(payload: { action?: unknown; message?: unknown; id?: unknown; title?: unknown; plain?: unknown; skill?: unknown }, host: WorkspaceHost): Promise<ApiResult<AgentTurnView>> {
+/** 工作台的助手请求。probe 只测连通；models 热载模型列表；turn 走工具循环并写入记忆（主模型失效时自动避退）。 */
+export async function handleAgentChat(payload: { action?: unknown; message?: unknown; id?: unknown; title?: unknown; plain?: unknown; skill?: unknown; target?: unknown; baseUrl?: unknown; apiKey?: unknown }, host: WorkspaceHost): Promise<ApiResult<AgentTurnView>> {
   const area = host.area
   const config = await loadAgentConfig(area)
   const action = payload.action
@@ -562,8 +571,40 @@ export async function handleAgentChat(payload: { action?: unknown; message?: unk
     stopAgentTurn()
     return { ok: true, data: await viewOf(area, '已停下。', config.model, 0) }
   }
+  if (action === 'models') {
+    const target = payload.target === 'fallback' ? 'fallback' : 'primary'
+    const storedTarget = target === 'fallback'
+      ? (config.fallback ?? FALLBACK_AGENT_CONFIG_DEFAULT)
+      : config
+    const rawBaseUrl = typeof payload.baseUrl === 'string' && payload.baseUrl.trim()
+      ? payload.baseUrl.trim().replace(/\/+$/, '')
+      : storedTarget.baseUrl
+    const rawApiKey = typeof payload.apiKey === 'string' && payload.apiKey.trim()
+      ? payload.apiKey.trim()
+      : (rawBaseUrl === storedTarget.baseUrl ? storedTarget.apiKey : '')
+    const candidate = { baseUrl: rawBaseUrl, apiKey: rawApiKey, model: storedTarget.model }
+    try {
+      const models = await listModels(candidate)
+      return { ok: true, data: { ...(await viewOf(area, '', candidate.model, 0)), models } }
+    } catch (error) {
+      if (error instanceof LlmError) return apiError(error.code, error.message, error.status)
+      return apiError('NETWORK_ERROR', '无法拉取模型列表。')
+    }
+  }
   if (action === 'probe') {
-    const requested = { ...config, thinking: false }
+    const isFallback = payload.target === 'fallback'
+    const fb = config.fallback ?? FALLBACK_AGENT_CONFIG_DEFAULT
+    const fbBaseUrl = fb.baseUrl.trim().replace(/\/+$/, '')
+    const requested: AgentConfig = isFallback
+      ? {
+          baseUrl: fbBaseUrl,
+          apiKey: fb.apiKey.trim(),
+          model: fb.model.trim(),
+          maxTokens: config.maxTokens,
+          thinking: false,
+          ...(fb.approvedEndpoint === fbBaseUrl || isBuiltInEndpoint(fbBaseUrl) ? { approvedEndpoint: fbBaseUrl } : {})
+        }
+      : { ...config, thinking: false }
     try {
       const outcome = await chatCompletion(requested, {
         messages: [
@@ -574,6 +615,7 @@ export async function handleAgentChat(payload: { action?: unknown; message?: unk
       })
       const reply = outcome.choices[0]?.content?.trim() ?? ''
       if (!reply) return apiError('INVALID_RESPONSE', `${requested.model} 没有返回内容。`)
+      if (!isFallback) await recordFailoverEvent(area, null)
       return { ok: true, data: await viewOf(area, reply, servedModel(outcome, requested.model), 1) }
     } catch (error) {
       const name = requested.model
@@ -600,11 +642,45 @@ export async function handleAgentChat(payload: { action?: unknown; message?: unk
   turnAbort = abort
   try {
     const loaded = await loadMemory(area)
-    const turn = await runAgentTurn(config, loaded, message, toolContext(host, loaded, abort.signal), (next, options) => chatCompletion(next, { ...options, signal: abort.signal }), async state => {
-      if (abort.signal.aborted) return
-      await saveMemory(area, state)
-    }, publishActivity, action === 'turn' && payload.skill === 'hague-filing-arbitration' ? 'hague-filing-arbitration' : action === 'turn' && payload.plain === true)
-    return { ok: true, data: await viewOf(area, turn.reply, config.model, turn.steps, turn.memory) }
+    let activeModel = config.model
+    let fellBack = false
+    const turn = await runAgentTurn(
+      config,
+      loaded,
+      message,
+      toolContext(host, loaded, abort.signal),
+      async (next, options) => {
+        const result = await chatCompletionWithFallback(next, {
+          ...options,
+          signal: abort.signal,
+          onFallback: ({ from, to, error }) => {
+            fellBack = true
+            activeModel = to.model
+            publishActivity(`主模型 ${from.model} 不可用，已自动避退至 ${to.model}`, undefined, error.message)
+            void recordFailoverEvent(area, {
+              at: new Date().toISOString(),
+              fromModel: from.model,
+              fromBaseUrl: from.baseUrl,
+              toModel: to.model,
+              toBaseUrl: to.baseUrl,
+              reason: error.message
+            })
+          }
+        })
+        activeModel = servedModel(result, result.activeConfig.model)
+        if (!result.usedFallback && !fellBack) {
+          void recordFailoverEvent(area, null)
+        }
+        return result
+      },
+      async state => {
+        if (abort.signal.aborted) return
+        await saveMemory(area, state)
+      },
+      publishActivity,
+      action === 'turn' && payload.skill === 'hague-filing-arbitration' ? 'hague-filing-arbitration' : action === 'turn' && payload.plain === true
+    )
+    return { ok: true, data: await viewOf(area, turn.reply, activeModel, turn.steps, turn.memory) }
   } catch (error) {
     if (error instanceof LlmError) return apiError(error.code, error.message, error.status)
     return apiError('NETWORK_ERROR', AGENT_FAILURE_MESSAGE)

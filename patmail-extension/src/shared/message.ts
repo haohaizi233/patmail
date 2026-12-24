@@ -390,7 +390,7 @@ export type BackgroundRequest =
   | Response<'DOWNLOAD_STATE', { downloadId: number }>
   | Response<'STREAM_DOWNLOAD', StreamDownloadCommand>
   | Response<'BROWSER_STREAM_DOWNLOAD', StreamDownloadCommand>
-  | Response<'AGENT_CHAT', { action: 'probe' | 'turn'; message: string } | { action: 'turn'; message: string; plain: true } | { action: 'turn'; message: string; skill: 'hague-filing-arbitration' } | { action: 'answer'; message: string } | { action: 'history' | 'reset' | 'facts' | 'compact' | 'stop' | 'create' } | { action: 'create'; title: string } | { action: 'open' | 'remove'; id: string } | { action: 'rename'; id: string; title: string }>
+  | Response<'AGENT_CHAT', { action: 'probe'; message: string; target?: 'primary' | 'fallback' } | { action: 'models'; target: 'primary' | 'fallback'; baseUrl?: string; apiKey?: string } | { action: 'turn'; message: string } | { action: 'turn'; message: string; plain: true } | { action: 'turn'; message: string; skill: 'hague-filing-arbitration' } | { action: 'answer'; message: string } | { action: 'history' | 'reset' | 'facts' | 'compact' | 'stop' | 'create' } | { action: 'create'; title: string } | { action: 'open' | 'remove'; id: string } | { action: 'rename'; id: string; title: string }>
 export type BackgroundResponse =
   | Response<'PAUSE_DOWNLOAD_RESULT', { ok: true }>
   | Response<'DISCARD_DOWNLOAD_RESULT', { ok: true }>
@@ -404,7 +404,7 @@ export type BackgroundResponse =
   | Response<'SAVE_DOWNLOAD_RESULT', { ok: true; fileName: string; downloadId?: number }>
   | Response<'DOWNLOAD_STATE_RESULT', { ok: true; state: 'inProgress' | 'complete' | 'interrupted'; receivedBytes: number; totalBytes: number | null; error?: string; fileName?: string }>
   | Response<'STREAM_DOWNLOAD_RESULT', { ok: true; token?: string; downloadId?: number; taskId?: string; info?: Record<string, unknown>; data?: string }>
-  | Response<'AGENT_CHAT_RESULT', ApiResult<{ reply: string; model: string; steps: number; history: Array<{ role: 'user' | 'assistant'; content: string }>; sessions: Array<{ id: string; title: string; updatedAt: string; active: boolean }>; activeId: string }>>
+  | Response<'AGENT_CHAT_RESULT', ApiResult<{ reply: string; model: string; steps: number; history: Array<{ role: 'user' | 'assistant'; content: string }>; sessions: Array<{ id: string; title: string; updatedAt: string; active: boolean }>; activeId: string; models?: string[] }>>
   | ErrorMessage
 
 export interface LeaseCommand {
@@ -1497,9 +1497,21 @@ function isAgentChatRequest(value: unknown): boolean {
   if (value.action === 'rename') return isAgentSessionId(value.id) && isSessionTitle(value.title) && Object.keys(value).length === 3
   if (value.action === 'open' || value.action === 'remove') return isAgentSessionId(value.id) && Object.keys(value).length === 2
   if (value.action === 'answer') return typeof value.message === 'string' && value.message.trim().length > 0 && value.message.length <= 4_000 && Object.keys(value).length === 2
+  if (value.action === 'models') {
+    if (value.target !== 'primary' && value.target !== 'fallback') return false
+    const allowed = new Set(['action', 'target', 'baseUrl', 'apiKey'])
+    if (Object.keys(value).some(key => !allowed.has(key))) return false
+    if (value.baseUrl !== undefined && (typeof value.baseUrl !== 'string' || value.baseUrl.length > 300)) return false
+    if (value.apiKey !== undefined && (typeof value.apiKey !== 'string' || value.apiKey.length > 200)) return false
+    return true
+  }
   if (value.action !== 'probe' && value.action !== 'turn') return false
   if (typeof value.message !== 'string' || value.message.trim().length === 0 || value.message.length > AGENT_TURN_CHARS) return false
   const keys = Object.keys(value)
+  if (value.action === 'probe') {
+    if (keys.length === 2) return true
+    return keys.length === 3 && (value.target === 'primary' || value.target === 'fallback')
+  }
   if (value.action === 'turn' && value.skill === 'hague-filing-arbitration') return keys.length === 3 && keys.includes('skill')
   if (value.action === 'turn' && value.plain === true) return keys.length === 3 && keys.includes('plain')
   return keys.length === 2
@@ -1512,19 +1524,21 @@ function isAgentSessionCard(value: unknown): boolean {
     typeof value.active === 'boolean'
 }
 
-function isAgentChatResult(value: unknown): value is ApiResult<{ reply: string; model: string; steps: number; history: Array<{ role: 'user' | 'assistant'; content: string }>; sessions: Array<{ id: string; title: string; updatedAt: string; active: boolean }>; activeId: string }> {
+function isAgentChatResult(value: unknown): value is ApiResult<{ reply: string; model: string; steps: number; history: Array<{ role: 'user' | 'assistant'; content: string }>; sessions: Array<{ id: string; title: string; updatedAt: string; active: boolean }>; activeId: string; models?: string[] }> {
   if (!isRecord(value)) return false
   if (value.ok === false) return isRecord(value.error) && typeof value.error.code === 'string' && typeof value.error.message === 'string'
   if (value.ok !== true || !isRecord(value.data)) return false
   const history = value.data.history
   const sessions = value.data.sessions
+  const models = value.data.models
   return typeof value.data.reply === 'string' && value.data.reply.length <= AGENT_TURN_CHARS &&
     typeof value.data.model === 'string' && value.data.model.length <= 200 &&
     typeof value.data.steps === 'number' && Number.isSafeInteger(value.data.steps) && value.data.steps >= 0 && value.data.steps <= 20 &&
     Array.isArray(history) && history.length <= AGENT_HISTORY_LIMIT && history.every(item => isRecord(item) &&
       (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content.length <= AGENT_TURN_CHARS) &&
     isAgentSessionId(value.data.activeId) &&
-    Array.isArray(sessions) && sessions.length > 0 && sessions.length <= 30 && sessions.every(isAgentSessionCard)
+    Array.isArray(sessions) && sessions.length > 0 && sessions.length <= 30 && sessions.every(isAgentSessionCard) &&
+    (models === undefined || (Array.isArray(models) && models.length <= 200 && models.every(item => typeof item === 'string' && item.length <= 200)))
 }
 
 export function isContentRequest(value: unknown): value is ContentRequest {
