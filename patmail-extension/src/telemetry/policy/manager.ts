@@ -8,6 +8,8 @@ import {
 } from './contracts'
 import { validateTelemetryPolicy } from './validator'
 
+export const TELEMETRY_POLICY_REFRESH_ALARM = 'patmail.telemetry.policy_refresh'
+
 export interface PolicyRefreshResult {
   status: 'updated' | 'not_modified' | 'offline' | 'rejected' | 'skipped'
   revision: number
@@ -18,6 +20,8 @@ export interface PolicyManagerOptions {
   fetchImpl?: typeof fetch
   getServerBaseUrl?: () => Promise<string>
   getAuthToken?: () => Promise<string | null>
+  isNetworkEnabled?: () => Promise<boolean>
+  requestTimeoutMs?: number
   now?: () => number
 }
 
@@ -25,6 +29,38 @@ type PolicyListener = (policy: Readonly<TelemetryPolicyV1>) => void
 
 function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && typeof chrome.storage?.local?.get === 'function'
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`
+}
+
+function basePolicyDigest(policy: Readonly<TelemetryPolicyV1>): string {
+  const { activeDiagnostic: _diag, etag: _etag, ...rest } = policy
+  return stableJson(rest)
+}
+
+function diagnosticDigest(diag: ActiveDiagnosticPolicy | null | undefined): string {
+  return stableJson(diag ?? null)
+}
+
+export function ensureTelemetryPolicyRefreshAlarm(
+  alarmsApi?: typeof chrome.alarms,
+  periodInMinutes = 15
+): void {
+  const api = alarmsApi ?? (typeof chrome !== 'undefined' ? chrome.alarms : undefined)
+  if (!api || !Number.isFinite(periodInMinutes) || periodInMinutes <= 0) return
+  try {
+    const maybe = api.create(TELEMETRY_POLICY_REFRESH_ALARM, { periodInMinutes })
+    void Promise.resolve(maybe).catch(() => undefined)
+  } catch {
+    // Ignore on restricted environments
+  }
 }
 
 export class TelemetryPolicyManager {
@@ -35,13 +71,54 @@ export class TelemetryPolicyManager {
   private readonly fetchImpl: typeof fetch
   private readonly getServerBaseUrl?: () => Promise<string>
   private readonly getAuthToken?: () => Promise<string | null>
+  private readonly isNetworkEnabled?: () => Promise<boolean>
+  private readonly requestTimeoutMs: number
   private readonly now: () => number
+
+  private applyQueue: Promise<unknown> = Promise.resolve()
+  private inflightRefresh: Promise<PolicyRefreshResult> | null = null
+  private storageListener:
+    | ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void)
+    | null = null
+  private disposed = false
 
   constructor(options: PolicyManagerOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.getServerBaseUrl = options.getServerBaseUrl
     this.getAuthToken = options.getAuthToken
+    this.isNetworkEnabled = options.isNetworkEnabled
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000
     this.now = options.now ?? (() => Date.now())
+    this.attachStorageWatcher()
+  }
+
+  private attachStorageWatcher(): void {
+    if (this.storageListener || typeof chrome === 'undefined' || !chrome.storage?.onChanged) return
+    this.storageListener = (changes, areaName) => {
+      if (this.disposed || areaName !== 'local' || !(TELEMETRY_POLICY_STORAGE_KEY in changes)) return
+      const nextRaw = changes[TELEMETRY_POLICY_STORAGE_KEY]?.newValue
+      if (!nextRaw) return
+      // Apply from storage change WITHOUT re-persisting to avoid broadcast loops (R08).
+      void this.enqueue(() => this.applyCandidateInternal(nextRaw, false))
+    }
+    try {
+      chrome.storage.onChanged.addListener(this.storageListener)
+    } catch {
+      this.storageListener = null
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.storageListener && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      try {
+        chrome.storage.onChanged.removeListener(this.storageListener)
+      } catch {
+        // Ignore teardown failures
+      }
+      this.storageListener = null
+    }
+    this.listeners.clear()
   }
 
   current(): Readonly<TelemetryPolicyV1> {
@@ -102,17 +179,24 @@ export class TelemetryPolicyManager {
     }
   }
 
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.applyQueue.then(fn, fn)
+    this.applyQueue = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
   async hydrate(): Promise<Readonly<TelemetryPolicyV1>> {
     if (hasChromeStorage()) {
       try {
         const stored = await chrome.storage.local.get(TELEMETRY_POLICY_STORAGE_KEY)
         const raw = stored[TELEMETRY_POLICY_STORAGE_KEY]
         if (raw) {
-          const check = validateTelemetryPolicy(raw, this.now())
-          if (check.ok) {
-            this.currentPolicy = check.policy
-            invalidateDiscoveryCache(check.policy.revision)
-          }
+          // Read happens outside the queue so a slow storage read never blocks live updates;
+          // applying goes through the serialized monotonic guard so stale cache never overwrites newer policy (R07).
+          await this.enqueue(() => this.applyCandidateInternal(raw, false))
         }
       } catch {
         // Keep built-in default on storage failure.
@@ -140,21 +224,68 @@ export class TelemetryPolicyManager {
     }
   }
 
-  async applyCandidate(raw: unknown): Promise<PolicyRefreshResult> {
+  private async applyCandidateInternal(raw: unknown, persist: boolean): Promise<PolicyRefreshResult> {
     const validated = validateTelemetryPolicy(raw, this.now())
     if (!validated.ok) {
       this.lastError = validated.reason
       return { status: 'rejected', revision: this.currentPolicy.revision, error: validated.reason }
     }
-    this.currentPolicy = validated.policy
+    const candidate = validated.policy
+    const current = this.currentPolicy
+
+    // Monotonic revision guard (R07)
+    if (candidate.revision < current.revision) {
+      this.lastError = `stale_policy_revision:${candidate.revision}<${current.revision}`
+      return { status: 'rejected', revision: current.revision, error: this.lastError }
+    }
+
+    if (candidate.revision === current.revision) {
+      const sameBase = basePolicyDigest(candidate) === basePolicyDigest(current)
+      if (!sameBase) {
+        // Allow upgrading from built-in default revision 0 to server revision 0 on cold boot only
+        if (current !== DEFAULT_RUNTIME_POLICY || current.revision !== 0) {
+          this.lastError = `policy_revision_conflict:${candidate.revision}`
+          return { status: 'rejected', revision: current.revision, error: this.lastError }
+        }
+      } else {
+        const sameDiag = diagnosticDigest(candidate.activeDiagnostic) === diagnosticDigest(current.activeDiagnostic)
+        if (sameDiag) {
+          this.lastError = undefined
+          return { status: 'not_modified', revision: current.revision }
+        }
+        // Same base revision, diagnostic session toggled/updated/revoked/expired -> apply immediately (R09).
+      }
+    }
+
+    this.currentPolicy = candidate
     this.lastError = undefined
-    invalidateDiscoveryCache(validated.policy.revision)
-    await this.persistPolicy(validated.policy)
+    invalidateDiscoveryCache(candidate.revision)
+    if (persist) {
+      await this.persistPolicy(candidate)
+    }
     this.notifyListeners()
-    return { status: 'updated', revision: validated.policy.revision }
+    return { status: 'updated', revision: candidate.revision }
+  }
+
+  async applyCandidate(raw: unknown): Promise<PolicyRefreshResult> {
+    return this.enqueue(() => this.applyCandidateInternal(raw, true))
   }
 
   async refresh(): Promise<PolicyRefreshResult> {
+    if (this.inflightRefresh) return this.inflightRefresh
+    this.inflightRefresh = this.doRefresh().finally(() => {
+      this.inflightRefresh = null
+    })
+    return this.inflightRefresh
+  }
+
+  private async doRefresh(): Promise<PolicyRefreshResult> {
+    if (this.isNetworkEnabled) {
+      const allowed = await this.isNetworkEnabled().catch(() => false)
+      if (!allowed) {
+        return { status: 'skipped', revision: this.currentPolicy.revision }
+      }
+    }
     const baseUrl = (await this.getServerBaseUrl?.().catch(() => ''))?.trim().replace(/\/+$/, '') || ''
     const token = await this.getAuthToken?.().catch(() => null)
     if (!baseUrl || !token) {
@@ -169,15 +300,20 @@ export class TelemetryPolicyManager {
       headers['If-None-Match'] = this.currentPolicy.etag
     }
 
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
     let resp: Response
     try {
       resp = await this.fetchImpl(`${baseUrl}/api/v1/telemetry/policies/effective`, {
         method: 'GET',
         headers,
+        signal: controller.signal,
       })
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'policy_network_error'
       return { status: 'offline', revision: this.currentPolicy.revision, error: this.lastError }
+    } finally {
+      clearTimeout(timer)
     }
 
     if (resp.status === 304) {
@@ -202,7 +338,7 @@ export class TelemetryPolicyManager {
     await this.reportAck(
       baseUrl,
       token,
-      result.status === 'updated' ? 'applied' : 'rejected',
+      result.status === 'updated' || result.status === 'not_modified' ? 'applied' : 'rejected',
       result.error
     )
     return result

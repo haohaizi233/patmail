@@ -41,11 +41,13 @@ import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
+  TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
   enrollInstallation,
   ensureTelemetryLifecycleObserver,
+  ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
   getTelemetryPolicyManager,
@@ -630,7 +632,24 @@ if (chrome.alarms) {
       }
     })()
   }
+  const runControlPlanePolicyRefresh = () => {
+    void (async () => {
+      try {
+        const cfg = await loadTelemetryConfig()
+        if (!cfg.enabled || !cfg.serverBaseUrl) return
+        await getTelemetryPolicyManager().refresh()
+        await reportWorkflowCatalogIfChanged()
+        await refreshTelemetrySchedulerConfig()
+      } catch {
+        // Offline-first: control plane failure never interrupts business execution.
+      }
+    })()
+  }
   chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === TELEMETRY_POLICY_REFRESH_ALARM) {
+      runControlPlanePolicyRefresh()
+      return
+    }
     if (alarm.name === TELEMETRY_SYNC_ALARM) {
       runCoordinatedTelemetryAlarm('scheduled')
       return
@@ -653,6 +672,7 @@ if (chrome.alarms) {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
   ensureTelemetryLifecycleObserver()
+  ensureTelemetryPolicyRefreshAlarm(chrome.alarms)
   ensureTelemetrySyncAlarm(chrome.alarms)
   void getTelemetryStore().getSyncState().then(state => {
     if (state.nextRetryAtMs && state.nextRetryAtMs > Date.now()) {

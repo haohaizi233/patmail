@@ -218,6 +218,7 @@ export function getTelemetryPolicyManager(): TelemetryPolicyManager {
     sharedPolicyManager = new TelemetryPolicyManager({
       getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
       getAuthToken: () => loadTelemetryCredential(),
+      isNetworkEnabled: async () => (await loadTelemetryConfig()).enabled,
     })
     sharedPolicyManager.subscribe(() => {
       const patch = sharedPolicyManager!.toSyncPolicyPatch()
