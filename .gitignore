@@ -14,6 +14,8 @@ Thumbs.db
 Desktop.ini
 .env
 .env.*
+patmail-telemetry-server/data/
+deploy/observability/frpc.local.toml
 *.key
 *.pem
 dist.pem

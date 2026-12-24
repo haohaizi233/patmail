@@ -1,0 +1,40 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-patmail_telemetry}
+      POSTGRES_USER: ${POSTGRES_USER:-patmail}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-patmail}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  telemetry-server:
+    build:
+      context: ../../patmail-telemetry-server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TELEMETRY_DATABASE_URL: postgresql://${POSTGRES_USER:-patmail}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-patmail_telemetry}
+      TELEMETRY_ADMIN_KEY: ${TELEMETRY_ADMIN_KEY:?Set TELEMETRY_ADMIN_KEY in .env}
+      TELEMETRY_ENV: production
+    ports:
+      - "127.0.0.1:8790:8790"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  pgdata:

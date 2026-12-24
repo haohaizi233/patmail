@@ -1,0 +1,14 @@
+# PatMail Telemetry Server FRPC Template
+# Verify port availability and firewall/security-group rules before enabling.
+# Do NOT overwrite existing odoo or other production FRP proxies.
+
+serverAddr = "43.138.138.200"
+serverPort = 7000
+auth.token = "{{ .Envs.FRP_AUTH_TOKEN }}"
+
+[[proxies]]
+name = "patmail-telemetry"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8790
+remotePort = 18790
