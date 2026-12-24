@@ -52,8 +52,8 @@ export class WorkflowLifecycleBus {
       for (const observer of this.observers) {
         try {
           const maybePromise = observer.onWorkflowEvent(Object.freeze(event))
-          if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
-            void (maybePromise as Promise<void>).catch(() => {
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            void maybePromise.catch(() => {
               this.errorCount += 1
             })
           }

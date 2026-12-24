@@ -153,7 +153,7 @@ describe('Phase 10 Zero-Config 22nd Workflow Gate & Dynamic Engine', () => {
     const mgr = new TelemetryPolicyManager({
       getServerBaseUrl: async () => 'http://127.0.0.1:8790',
       getAuthToken: async () => 'tok-test',
-      fetchImpl: (async () => {
+      fetchImpl: async () => {
         if (serverStatus === 304) return new Response(null, { status: 304 })
         if (serverStatus === 500) return new Response('boom', { status: 500 })
         return new Response(JSON.stringify({
@@ -172,7 +172,7 @@ describe('Phase 10 Zero-Config 22nd Workflow Gate & Dynamic Engine', () => {
           retry: { initialDelayMs: 30000, maxDelayMs: 1800000, multiplier: 2, jitterRatio: 0.2 },
           retention: { acknowledgedDays: 14, diagnosticDays: 7 },
         }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }) as typeof fetch,
+      },
     })
 
     const r1 = await mgr.refresh()

@@ -127,8 +127,8 @@ jobs:
           curl -fsS http://127.0.0.1:8790/readyz >/dev/null
       - name: Bootstrap admin, verify web console, ingest, and check restart persistence
         run: |
-          docker compose -f deploy/observability/docker-compose.yml exec -T telemetry-server \
-            python -m app.cli bootstrap-admin --username ci-admin --password CiSmokePass123! --org-id org-ci --roles system_admin
+          printf '%s\n' 'CiSmokePass123!' | docker compose -f deploy/observability/docker-compose.yml exec -T telemetry-server \
+            python -m app.cli bootstrap-admin --username ci-admin --org-id org-ci --password-stdin
           python3 - <<'PY'
           import json, urllib.request
           base = "http://127.0.0.1:8790"
@@ -248,7 +248,14 @@ jobs:
 
   observability-gate:
     name: Observability Gate
-    needs: [telemetry-server, telemetry-server-postgres, observability-docker-smoke, observability-web, extension-telemetry]
+    needs:
+      [
+        telemetry-server,
+        telemetry-server-postgres,
+        observability-docker-smoke,
+        observability-web,
+        extension-telemetry,
+      ]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

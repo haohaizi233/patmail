@@ -194,7 +194,7 @@ describe('Phase 9.1-R regressions', () => {
     const s413 = new TelemetrySyncScheduler({
       store: r413.store,
       policy: { endpointUrl: 'https://example.test/batch', maxBatchEvents: 2, enableCompression: false },
-      fetchImpl: vi.fn(async () => new Response('too large', { status: 413 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(async () => new Response('too large', { status: 413 })),
     })
     await s413.runSync('manual')
     expect(s413.getPolicy().maxBatchEvents).toBe(1)
@@ -217,7 +217,7 @@ describe('Phase 9.1-R regressions', () => {
     const s400 = new TelemetrySyncScheduler({
       store: r400.store,
       policy: { endpointUrl: 'https://example.test/batch', enableCompression: false },
-      fetchImpl: vi.fn(async () => new Response('<html>WAF blocked</html>', { status: 400 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(async () => new Response('<html>WAF blocked</html>', { status: 400 })),
     })
     const res400 = await s400.runSync('manual')
     expect(res400.status).toBe('failed')
@@ -243,7 +243,7 @@ describe('Phase 9.1-R regressions', () => {
     const s200 = new TelemetrySyncScheduler({
       store: r200.store,
       policy: { endpointUrl: 'https://example.test/batch', enableCompression: false },
-      fetchImpl: vi.fn(async () => new Response('not json', { status: 200 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(async () => new Response('not json', { status: 200 })),
     })
     const res200 = await s200.runSync('manual')
     expect(res200.status).toBe('failed')
@@ -269,8 +269,9 @@ describe('Phase 9.1-R regressions', () => {
     const sPart = new TelemetrySyncScheduler({
       store: rPart.store,
       policy: { endpointUrl: 'https://example.test/batch', maxBatchEvents: 1, enableCompression: false },
-      fetchImpl: vi.fn(async (_url, init) => {
-        const body = JSON.parse(String(init?.body)) as { batchId: string; events: TelemetryEventV1[] }
+      fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+        const rawBody = typeof init?.body === 'string' ? init.body : ''
+        const body = JSON.parse(rawBody) as { batchId: string; events: TelemetryEventV1[] }
         return new Response(
           JSON.stringify({
             protocolVersion: 1,
@@ -282,7 +283,7 @@ describe('Phase 9.1-R regressions', () => {
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
-      }) as unknown as typeof fetch,
+      }),
     })
     const resPart = await sPart.runSync('manual')
     expect(resPart.status).toBe('synced')

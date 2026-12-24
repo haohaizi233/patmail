@@ -55,12 +55,7 @@ function createChromeNativeSender(): NativeBridgeSender | undefined {
       }
       if (reply?.error === 'invalid_or_expired_session') {
         await ensureHello(true)
-        reply = (await bridgeRequest(command, chrome.runtime, payload)) as {
-          ok?: boolean
-          acceptedEventIds?: string[]
-          error?: string
-          mirroredCount?: number
-        }
+        reply = await bridgeRequest(command, chrome.runtime, payload)
       }
       return reply ?? { ok: false, error: 'empty_native_payload' }
     } catch (err) {

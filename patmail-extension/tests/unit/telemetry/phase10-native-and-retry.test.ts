@@ -84,7 +84,7 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
   it('T10-040: bridgeRequest emits strict protocol v2 envelope with sessionNonce and extensionVersion', async () => {
     const posted: Array<Record<string, unknown>> = []
     let onMessageHandler: ((msg: unknown) => void) | null = null
-    let onDisconnectHandler: (() => void) | null = null
+    const disconnectRef: { current: (() => void) | null } = { current: null }
 
     const mockPort = {
       onMessage: {
@@ -94,7 +94,7 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
       },
       onDisconnect: {
         addListener(fn: () => void) {
-          onDisconnectHandler = fn
+          disconnectRef.current = fn
         },
       },
       postMessage(msg: Record<string, unknown>) {
@@ -145,7 +145,7 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
     })
 
     // Disconnect cleanly so singleton port resets for other tests
-    onDisconnectHandler?.()
+    disconnectRef.current?.()
   })
 
   it('T10-038/T10-039: HTTP 429 schedules TELEMETRY_RETRY_ALARM and respects backoff deadline', async () => {
@@ -169,10 +169,10 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
           maxBatchEvents: 50,
           enableCompression: false,
         },
-        fetchImpl: (async () => {
+        fetchImpl: async () => {
           fetchCalls += 1
           return new Response('rate_limited', { status: 429, headers: { 'Retry-After': '120' } })
-        }) as typeof fetch,
+        },
       })
 
       const res1 = await scheduler.runCoordinatedSync('manual')
@@ -208,7 +208,7 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
         maxBatchEvents: 100,
         enableCompression: false,
       },
-      fetchImpl: (async () => new Response('too_large', { status: 413 })) as typeof fetch,
+      fetchImpl: async () => new Response('too_large', { status: 413 }),
     })
 
     const res413 = await scheduler.runCoordinatedSync('manual')
