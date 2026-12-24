@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "serverBaseUrl": "https://telemetry.example.internal",
+  "requireHttps": true,
+  "policyRefreshIntervalMinutes": 15,
+  "syncWindow": {
+    "timezone": "Asia/Shanghai",
+    "windowStart": "12:00",
+    "windowEnd": "14:00",
+    "jitterMinutes": 90
+  }
+}

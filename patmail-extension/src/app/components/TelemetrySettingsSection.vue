@@ -246,7 +246,7 @@ onMounted(() => {
       <div class="tel-field-row">
         <label class="tel-field">
           <span>公网遥测服务地址</span>
-          <input v-model="serverUrlInput" type="url" placeholder="http://43.138.138.200:8099" />
+          <input v-model="serverUrlInput" type="url" placeholder="https://telemetry.example.internal" />
         </label>
         <label class="tel-field">
           <span>一次性注册凭证（可选，仅指定部门时填写）</span>

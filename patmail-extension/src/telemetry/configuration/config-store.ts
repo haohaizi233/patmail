@@ -27,7 +27,11 @@ export interface TelemetryInstallationConfig {
 
 export const TELEMETRY_CONFIG_STORAGE_KEY = 'patmail_telemetry_config_v1'
 export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
-export const DEFAULT_TELEMETRY_SERVER_URL = 'http://43.138.138.200:8099'
+/**
+ * Never hardcode a public plaintext HTTP telemetry server URL in production builds (R03).
+ * Configure an HTTPS endpoint via deployment policy or extension settings.
+ */
+export const DEFAULT_TELEMETRY_SERVER_URL = ''
 
 let memoryConfig: TelemetryInstallationConfig | null = null
 let memoryCredential: string | null = null
@@ -48,15 +52,23 @@ function createDefaultConfig(installationId = ''): TelemetryInstallationConfig {
   }
 }
 
-export function normalizeServerBaseUrl(raw: string): string {
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+}
+
+export function normalizeServerBaseUrl(raw: string, options?: { allowInsecureHttp?: boolean }): string {
   const trimmed = raw.trim().replace(/\/+$/, '')
   if (!trimmed) return ''
   try {
     const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return ''
+    if (parsed.protocol === 'https:') {
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
     }
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+    if (parsed.protocol === 'http:' && (isLoopbackHost(parsed.hostname) || options?.allowInsecureHttp === true)) {
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+    }
+    return ''
   } catch {
     return ''
   }
