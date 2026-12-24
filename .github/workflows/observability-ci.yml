@@ -93,10 +93,11 @@ jobs:
           pip install -e ".[dev]" psycopg2-binary
       - name: Verify migrations, CLI, and smoke ingestion against PostgreSQL 16
         env:
+          TELEMETRY_TEST_BACKEND: postgresql
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
-          pytest -v tests/test_phase9_1r_regressions.py tests/test_phase10_regressions.py -k "not sqlite_only"
+          pytest -v tests/test_phase10_1r_dual_backend.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
@@ -244,7 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
-      - run: npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts
+      - run: npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts tests/integration/telemetry-e2e-runtime.test.ts
 
   observability-gate:
     name: Observability Gate
