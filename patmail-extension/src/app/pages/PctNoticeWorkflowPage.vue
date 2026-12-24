@@ -879,6 +879,7 @@ async function executeFullWorkflow(restart = false): Promise<void> {
   try {
     await executeWorkflowAction({
       workflowId: 'pctNotice',
+      completionMode: 'explicit',
       action: async exec => {
         const snap = await silentCheckDualSystems()
         if (!snap?.allReady) {

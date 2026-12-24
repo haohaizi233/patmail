@@ -1034,6 +1034,7 @@ async function startOrResume(): Promise<void> {
   pauseRequested.value = false
   await executeWorkflowAction({
     workflowId: 'jihua',
+    completionMode: 'explicit',
     action: async exec => {
       try {
         // Permission requests happen directly from this click before the background task starts.

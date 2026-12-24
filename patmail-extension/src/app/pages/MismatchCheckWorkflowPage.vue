@@ -507,6 +507,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function startCheck(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'mismatchCheck',
+    completionMode: 'explicit',
     action: async handle => {
       await startCheckInner()
       if (cancelled.value) {

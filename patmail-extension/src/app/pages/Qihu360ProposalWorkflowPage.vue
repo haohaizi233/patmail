@@ -664,6 +664,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'qihu360Proposal',
+    completionMode: 'explicit',
     action: async handle => {
       await executeBatchCreateInner(resumeItem)
       if (errorMessage.value) {

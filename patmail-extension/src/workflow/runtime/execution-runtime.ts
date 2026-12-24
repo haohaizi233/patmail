@@ -236,7 +236,7 @@ export async function executeWorkflowAction<T>(options: ExecuteWorkflowActionOpt
   try {
     const result = await options.action(handle)
     if (!finished) {
-      const mode: CompletionMode = options.completionMode ?? (options.classifyResult ? 'classified-result' : 'resolved-action')
+      const mode: CompletionMode = options.completionMode ?? (options.classifyResult ? 'classified-result' : 'explicit')
       if (mode === 'explicit') {
         finishWith({ status: 'unknown', attributes: { reason: 'unconfirmed_completion' } })
       } else if (options.classifyResult) {

@@ -264,11 +264,13 @@ describe('Phase 10.2-R security closure (R201–R204)', () => {
     // Mid-flight permission revoke after claimPendingBatch stops fetchImpl
     const store = getTelemetryClient().store
     vi.spyOn(store, 'getSyncState').mockResolvedValue({
+      id: 'singleton',
       consecutiveFailures: 0,
       authPaused: false,
       missedWindowDetected: false,
     })
     vi.spyOn(store, 'updateSyncState').mockResolvedValue({
+      id: 'singleton',
       consecutiveFailures: 0,
       authPaused: false,
       missedWindowDetected: false,
@@ -280,7 +282,7 @@ describe('Phase 10.2-R security closure (R201–R204)', () => {
         firstSequence: 1,
         lastSequence: 1,
         eventIds: ['e1'],
-        status: 'claimed',
+        status: 'in_flight',
         claimedAtMs: 1,
         leaseExpiresAtMs: 9999999,
         attemptCount: 1,
@@ -299,8 +301,12 @@ describe('Phase 10.2-R security closure (R201–R204)', () => {
           installationId: 'inst_1',
           release: { extensionVersion: '2.0.0', compatibilityTarget: 'chrome114+' },
           privacy: { redacted: true, schemaChecked: true },
-        } as unknown as Parameters<typeof store.appendEvent>[0],
-      ],
+        },
+      ] as unknown as Awaited<ReturnType<typeof store.claimPendingBatch>> extends infer R
+        ? R extends { events: infer E }
+          ? E
+          : never
+        : never,
     })
     const releaseSpy = vi.spyOn(store, 'releaseBatchToPending').mockResolvedValue()
     let uploadCheck = 0

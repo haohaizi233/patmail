@@ -860,10 +860,13 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function runBatchSubmit(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'mideaOaFeedback',
+    completionMode: 'explicit',
     action: async handle => {
       await runBatchSubmitInner()
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: 'success' })
       }
     },
   })

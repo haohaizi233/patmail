@@ -457,6 +457,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'monthlyReport',
+    completionMode: 'explicit',
     action: async handle => {
       await executeEasyPipelineInner(onlyTaskKeys)
       if (errorMessage.value) {

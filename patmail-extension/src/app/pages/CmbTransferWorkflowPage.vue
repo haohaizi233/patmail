@@ -1308,6 +1308,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function startFetch(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'cmbTransfer',
+    completionMode: 'explicit',
     action: async handle => {
       await startFetchInner()
       if (cancelled.value) {

@@ -1062,10 +1062,13 @@ async function runOnlineFetch(): Promise<void> {
   if (!canRunOnline.value) return
   await executeWorkflowAction({
     workflowId: 'agentQuota',
+    completionMode: 'explicit',
     action: async handle => {
       await runChunkedFetch(selectedMode.value, null, false)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: 'success' })
       }
     },
   })

@@ -236,6 +236,7 @@ async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=fa
   if(!materialsDurable.value){notice.value='材料尚未可靠落盘，请重新导入后再运行。';return}
   await executeWorkflowAction({
     workflowId: 'hague',
+    completionMode: 'explicit',
     action: async exec => {
       const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
       exec.recordResult({ outcome: 'detected', count: targets.length })

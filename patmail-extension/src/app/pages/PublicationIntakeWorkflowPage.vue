@@ -822,6 +822,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function runBatchScan(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'publicationIntake',
+    completionMode: 'explicit',
     action: async exec => {
       const preExistingConfirmedIds = new Set(
         rows.value.filter(r => r.reviewStatus === 'confirmed').map(r => r.id)

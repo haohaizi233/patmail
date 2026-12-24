@@ -530,8 +530,12 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function runWrite(verifyOnly = false): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'lawArticleRemarks',
-    action: async () => {
+    completionMode: 'explicit',
+    action: async handle => {
       await runWriteInner(verifyOnly)
+      if (!busy.value && notice.value && notice.value.includes('失败')) {
+        handle.fail(new Error(notice.value))
+      }
     },
   })
 }

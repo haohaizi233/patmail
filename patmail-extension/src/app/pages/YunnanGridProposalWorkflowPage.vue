@@ -1025,6 +1025,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'yunnanGridProposal',
+    completionMode: 'explicit',
     action: async handle => {
       await runBatchCreateInner(resumeOnlyItem)
       if (errorMessage.value) {

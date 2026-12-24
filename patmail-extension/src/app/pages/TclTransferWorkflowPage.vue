@@ -883,6 +883,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'tclTransfer',
+    completionMode: 'explicit',
     action: async handle => {
       await runTransferToIpmsInner(resumeReceipt)
       if (errorMessage.value) {

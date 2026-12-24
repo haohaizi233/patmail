@@ -587,6 +587,7 @@ async function executeSelected(): Promise<void> {
   }
   await executeWorkflowAction({
     workflowId: 'feeReduce',
+    completionMode: 'explicit',
     action: async exec => {
       exec.recordResult({ outcome: 'detected', count: targets.length })
       const account = targets[0].row.account

@@ -194,6 +194,7 @@ export async function runCompiledWorkflowPlan(
 ): Promise<WorkflowRunResult> {
   return executeWorkflowAction<WorkflowRunResult>({
     workflowId: plan.workflowId,
+    completionMode: 'explicit',
     parentContext: options.parentContext,
     action: async exec => {
       const runId = exec.context.runId

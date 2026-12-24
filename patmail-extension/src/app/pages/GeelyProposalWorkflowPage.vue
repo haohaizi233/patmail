@@ -603,10 +603,13 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 async function scanAndLoadBusinessMails(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'geelyProposal',
+    completionMode: 'explicit',
     action: async handle => {
       await scanAndLoadBusinessMailsInner()
       if (businessError.value) {
         handle.fail(new Error(businessError.value))
+      } else {
+        handle.complete({ status: 'success' })
       }
     },
   })

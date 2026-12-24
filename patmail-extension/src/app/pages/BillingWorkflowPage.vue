@@ -225,8 +225,10 @@ async function handleExportClick(): Promise<void> {
   }
   await executeWorkflowAction({
     workflowId: 'billing',
+    completionMode: 'explicit',
     action: async () => {
       await doExportExcel()
+      // Do not fabricate completed download without confirmed receipt; explicit mode leaves unconfirmed runs as unknown.
     },
   })
 }
