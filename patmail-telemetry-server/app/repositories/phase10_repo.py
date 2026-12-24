@@ -197,8 +197,7 @@ class Phase10Repository:
             )
             cur.execute(
                 self.db.adapt_sql(
-                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? "
-                    "WHERE organization_id = ? AND policy_id = ?"
+                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? WHERE organization_id = ? AND policy_id = ?"
                 ),
                 (revision, now, organization_id, policy_id),
             )
@@ -273,8 +272,7 @@ class Phase10Repository:
             )
             cur.execute(
                 self.db.adapt_sql(
-                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? "
-                    "WHERE organization_id = ? AND policy_id = ?"
+                    "UPDATE telemetry_policies SET active_revision = ?, updated_at = ? WHERE organization_id = ? AND policy_id = ?"
                 ),
                 (new_rev, now, organization_id, policy_id),
             )
@@ -652,8 +650,7 @@ class Phase10Repository:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "UPDATE diagnostic_sessions SET status = 'expired' "
-                    "WHERE organization_id = ? AND status = 'active' AND expires_at <= ?"
+                    "UPDATE diagnostic_sessions SET status = 'expired' WHERE organization_id = ? AND status = 'active' AND expires_at <= ?"
                 ),
                 (organization_id, now_iso),
             )
@@ -753,8 +750,7 @@ class Phase10Repository:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM workflow_catalog_entries WHERE organization_id = ? "
-                    "ORDER BY workflow_id ASC, measurement_version DESC"
+                    "SELECT * FROM workflow_catalog_entries WHERE organization_id = ? ORDER BY workflow_id ASC, measurement_version DESC"
                 ),
                 (organization_id,),
             )

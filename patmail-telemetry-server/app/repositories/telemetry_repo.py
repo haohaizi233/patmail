@@ -529,8 +529,7 @@ class TelemetryRepository:
             )
             cur.execute(
                 self.db.adapt_sql(
-                    "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL "
-                    "WHERE installation_id = ?"
+                    "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL WHERE installation_id = ?"
                 ),
                 (now, now, installation_id),
             )

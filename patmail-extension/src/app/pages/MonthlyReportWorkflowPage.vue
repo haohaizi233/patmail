@@ -459,13 +459,18 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
     workflowId: 'monthlyReport',
     completionMode: 'explicit',
     action: async handle => {
+      const prevDoneKeys = new Set(easyTasks.value.filter(t => t.status === 'done').map(t => t.key))
       await executeEasyPipelineInner(onlyTaskKeys)
-      const doneTasks = easyTasks.value.filter(t => t.status === 'done').length
-      if (doneTasks > 0) {
-        handle.recordResult({ outcome: 'detected', count: doneTasks })
+      const newlyDone = easyTasks.value.filter(t => t.status === 'done' && !prevDoneKeys.has(t.key)).length
+      if (newlyDone > 0) {
+        handle.recordResult({ outcome: 'detected', count: newlyDone }, { unit: 'monthly_report_task' })
       }
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else if (newlyDone > 0) {
+        handle.complete({ status: 'success' })
+      } else {
+        handle.complete({ status: 'no_op' })
       }
     },
   })

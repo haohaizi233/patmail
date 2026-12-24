@@ -26,6 +26,7 @@ export type TelemetryOutcome =
   | 'started'
   | 'running'
   | 'success'
+  | 'no_op'
   | 'partial_success'
   | 'failed'
   | 'cancelled'

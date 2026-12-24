@@ -77,6 +77,7 @@ describe('Phase 10.2-R completionMode migration & verified outcomes (R206–R207
       const src = readFileSync(resolve(extRoot, rel), 'utf8')
       expect(src, `${rel} must explicitly specify completionMode`).toContain("completionMode: 'explicit'")
       expect(src, `${rel} must wire honest recordResult() business fact reporting`).toContain('recordResult(')
+      expect(src, `${rel} must explicitly declare .complete() terminal`).toContain('.complete(')
     }
   })
 })

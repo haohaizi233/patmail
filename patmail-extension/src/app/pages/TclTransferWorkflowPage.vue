@@ -893,6 +893,8 @@ async function runTransferToIpms(resumeReceipt?: TclUploadReceipt): Promise<void
       }
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: newlyUploaded > 0 ? 'success' : 'no_op' })
       }
     },
   })

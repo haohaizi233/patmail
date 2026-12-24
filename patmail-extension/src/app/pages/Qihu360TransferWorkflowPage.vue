@@ -861,6 +861,8 @@ async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promis
       await runSingleOrBatchInner(targets)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: targets.length > 0 ? 'success' : 'no_op' })
       }
     },
   })

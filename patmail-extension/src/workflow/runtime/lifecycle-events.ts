@@ -12,6 +12,7 @@ export type WorkflowTerminalStatus =
   | 'cancelled'
   | 'blocked'
   | 'interrupted'
+  | 'no_op'
   | 'unknown'
 
 export type WorkflowBusinessOutcome = 'detected' | 'processed' | 'verified' | 'failed' | 'skipped' | 'unknown'

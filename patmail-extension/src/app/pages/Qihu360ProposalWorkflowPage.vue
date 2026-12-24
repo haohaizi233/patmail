@@ -671,6 +671,8 @@ async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise
       await executeBatchCreateInner(resumeItem)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: targetCount > 0 ? 'success' : 'no_op' })
       }
     },
   })

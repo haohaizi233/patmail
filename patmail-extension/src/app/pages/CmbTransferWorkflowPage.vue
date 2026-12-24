@@ -1317,6 +1317,7 @@ async function startFetch(): Promise<void> {
         handle.fail(new Error(errorMessage.value))
       } else {
         handle.recordResult({ outcome: 'detected', count: rawFiles.value.length })
+        handle.complete({ status: rawFiles.value.length > 0 ? 'success' : 'no_op' })
       }
     },
   })

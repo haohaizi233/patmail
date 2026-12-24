@@ -516,6 +516,7 @@ async function startCheck(): Promise<void> {
         handle.fail(new Error(errorMessage.value))
       } else {
         handle.recordResult({ resultStatus: 'verified', count: results.value.length })
+        handle.complete({ status: results.value.length > 0 ? 'success' : 'no_op' })
       }
     },
   })

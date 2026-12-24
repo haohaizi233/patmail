@@ -537,6 +537,8 @@ async function runWrite(verifyOnly = false): Promise<void> {
       await runWriteInner(verifyOnly)
       if (!busy.value && notice.value && notice.value.includes('失败')) {
         handle.fail(new Error(notice.value))
+      } else {
+        handle.complete({ status: targetCount > 0 ? 'success' : 'no_op' })
       }
     },
   })

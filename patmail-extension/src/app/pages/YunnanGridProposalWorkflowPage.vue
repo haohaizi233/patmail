@@ -1032,6 +1032,8 @@ async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<
       await runBatchCreateInner(resumeOnlyItem)
       if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.complete({ status: targetCount > 0 ? 'success' : 'no_op' })
       }
     },
   })

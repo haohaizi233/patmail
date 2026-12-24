@@ -899,6 +899,7 @@ async function executeFullWorkflow(restart = false): Promise<void> {
         }
         exec.recordResult({ outcome: 'detected', count: 1 })
         await runFullWorkflow(restart, snap)
+        exec.complete({ status: 'success' })
       },
     })
   } finally {
