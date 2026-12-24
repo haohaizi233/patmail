@@ -601,13 +601,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload: PolicyAckRequest,
         inst: dict[str, Any] = Depends(resolve_installation),
     ) -> dict[str, bool]:
-        p10.record_policy_ack(
-            str(inst["organization_id"]),
-            str(inst["installation_id"]),
-            payload.appliedRevision,
-            payload.state,
-            payload.error,
-        )
+        try:
+            p10.record_policy_ack(
+                str(inst["organization_id"]),
+                str(inst["installation_id"]),
+                payload.appliedRevision,
+                payload.state,
+                payload.error,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True}
 
     @app.get("/api/v1/diagnostics/sessions")

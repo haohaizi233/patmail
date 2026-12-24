@@ -291,6 +291,23 @@ class Phase10Repository:
             )
             return body
 
+    def _current_published_revision(
+        self,
+        cur: Any,
+        organization_id: str,
+        policy_id: str = "enterprise-default",
+    ) -> int:
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT revision FROM telemetry_policy_versions "
+                "WHERE organization_id = ? AND policy_id = ? AND status = 'published' "
+                "ORDER BY revision DESC LIMIT 1"
+            ),
+            (organization_id, policy_id),
+        )
+        row = cur.fetchone()
+        return int(_row_to_dict(row).get("revision", 0)) if row else 0
+
     def list_policies(self, organization_id: str) -> dict[str, Any]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
@@ -364,7 +381,13 @@ class Phase10Repository:
                     "INSERT INTO installation_policy_states (organization_id, installation_id, applied_revision, target_revision, state, last_checked_at) "
                     "VALUES (?, ?, 0, ?, 'pending', ?) "
                     "ON CONFLICT (organization_id, installation_id) DO UPDATE SET "
-                    "target_revision = excluded.target_revision, last_checked_at = excluded.last_checked_at"
+                    "target_revision = excluded.target_revision, "
+                    "state = CASE "
+                    "  WHEN installation_policy_states.applied_revision >= excluded.target_revision THEN 'applied' "
+                    "  WHEN installation_policy_states.state = 'rejected' AND installation_policy_states.target_revision = excluded.target_revision THEN 'rejected' "
+                    "  ELSE 'pending' "
+                    "END, "
+                    "last_checked_at = excluded.last_checked_at"
                 ),
                 (organization_id, installation_id, target_rev, now_iso),
             )
@@ -383,37 +406,80 @@ class Phase10Repository:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
+                    "SELECT credential_revoked FROM installations WHERE organization_id = ? AND installation_id = ?"
+                ),
+                (organization_id, installation_id),
+            )
+            inst_row = cur.fetchone()
+            if not inst_row:
+                raise PermissionError("installation_not_found")
+            if int(_row_to_dict(inst_row).get("credential_revoked", 0)) != 0:
+                raise PermissionError("installation_revoked")
+
+            published_rev = self._current_published_revision(cur, organization_id)
+            if applied_revision > published_rev:
+                raise ValueError(f"unpublished_policy_revision:{applied_revision}>{published_rev}")
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT applied_revision, last_applied_at FROM installation_policy_states "
+                    "WHERE organization_id = ? AND installation_id = ?"
+                ),
+                (organization_id, installation_id),
+            )
+            existing = cur.fetchone()
+            existing_applied = int(_row_to_dict(existing).get("applied_revision", 0)) if existing else 0
+            existing_last_applied = _row_to_dict(existing).get("last_applied_at") if existing else None
+
+            if state == "applied":
+                # Stale ACK must never regress applied_revision (T102-E009).
+                new_applied = max(existing_applied, applied_revision)
+                effective_state = "applied" if new_applied >= published_rev else "pending"
+                last_applied_at = now if applied_revision >= existing_applied else existing_last_applied
+                effective_error = None
+            else:
+                # Rejected ACK preserves the last known good applied_revision (T102-E008).
+                new_applied = existing_applied
+                effective_state = "rejected"
+                last_applied_at = existing_last_applied
+                effective_error = error
+
+            cur.execute(
+                self.db.adapt_sql(
                     "INSERT INTO installation_policy_states "
                     "(organization_id, installation_id, applied_revision, target_revision, state, last_checked_at, last_applied_at, last_error) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (organization_id, installation_id) DO UPDATE SET "
                     "applied_revision = excluded.applied_revision, "
+                    "target_revision = excluded.target_revision, "
                     "state = excluded.state, "
-                    "last_applied_at = CASE WHEN excluded.state = 'applied' THEN excluded.last_applied_at ELSE installation_policy_states.last_applied_at END, "
+                    "last_applied_at = excluded.last_applied_at, "
                     "last_error = excluded.last_error, "
                     "last_checked_at = excluded.last_checked_at"
                 ),
                 (
                     organization_id,
                     installation_id,
-                    applied_revision,
-                    applied_revision,
-                    state,
+                    new_applied,
+                    published_rev,
+                    effective_state,
                     now,
-                    now if state == "applied" else None,
-                    error,
+                    last_applied_at,
+                    effective_error,
                 ),
             )
 
     def list_policy_rollout(self, organization_id: str) -> list[dict[str, Any]]:
+        offline_cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            published_rev = self._current_published_revision(cur, organization_id)
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT i.installation_id, i.extension_version, i.last_received_at, "
+                    "SELECT i.installation_id, i.department_id, i.extension_version, i.credential_revoked, i.last_received_at, "
                     "COALESCE(s.applied_revision, 0) AS applied_revision, "
-                    "COALESCE(s.target_revision, 0) AS target_revision, "
-                    "COALESCE(s.state, 'pending') AS state, "
+                    "COALESCE(s.target_revision, 0) AS stored_target_revision, "
+                    "COALESCE(s.state, 'pending') AS stored_state, "
                     "s.last_checked_at, s.last_applied_at, s.last_error "
                     "FROM installations i LEFT JOIN installation_policy_states s "
                     "ON i.organization_id = s.organization_id AND i.installation_id = s.installation_id "
@@ -421,7 +487,39 @@ class Phase10Repository:
                 ),
                 (organization_id,),
             )
-            return [_row_to_dict(r) for r in cur.fetchall()]
+            out: list[dict[str, Any]] = []
+            for r in cur.fetchall():
+                d = _row_to_dict(r)
+                revoked = int(d.pop("credential_revoked", 0) or 0) != 0
+                applied_rev = int(d.get("applied_revision", 0) or 0)
+                stored_target = int(d.pop("stored_target_revision", 0) or 0)
+                stored_state = str(d.pop("stored_state", "pending") or "pending")
+                last_checked = d.get("last_checked_at")
+
+                if revoked:
+                    policy_state = "revoked"
+                    conn_state = "revoked"
+                else:
+                    if applied_rev >= published_rev:
+                        policy_state = "applied"
+                    elif stored_state == "rejected" and stored_target == published_rev:
+                        policy_state = "rejected"
+                    else:
+                        policy_state = "pending"
+
+                    if not last_checked:
+                        conn_state = "unknown"
+                    elif str(last_checked) >= offline_cutoff:
+                        conn_state = "online"
+                    else:
+                        conn_state = "offline"
+
+                d["target_revision"] = published_rev
+                d["state"] = policy_state
+                d["policyApplicationState"] = policy_state
+                d["connectivityState"] = conn_state
+                out.append(d)
+            return out
 
     def list_policy_audit(self, organization_id: str) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
