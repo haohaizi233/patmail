@@ -251,7 +251,27 @@ function surfaceSnapshot(): FileQuerySnapshot | null {
     readPages: readPages.value, activeTask: activeTask.value
   })
 }
+/**
+ * 恢复账本的写「不等空闲」要落盘，但查询完成态不能被无响应的 Service Worker
+ * 无限拖住（用户可感知的每页数量/翻页会一直禁用）。预算内等待；超时后账本写
+ * 继续在后台完成，不影响落盘语义。
+ */
+async function withRecoveryBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), budgetMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 async function protectSurface(): Promise<void> {
+
   if (!recoveryReady || !snapshotScope) throw new Error('恢复账本尚未就绪，当前工作尚未保护。')
   const snapshot = surfaceSnapshot()
   if (!snapshot) throw new Error('尚未确认工作面所属账号。')
@@ -471,8 +491,11 @@ async function executeSearch(query: FileSearchQuery, run: 'start' | 'continue' =
     if (run === 'start' && !preserveRecoveredSelection) candidateSelection.value = {}
     needsRevalidation.value = revalidate
     readPages.value = [...new Set([...readPages.value, result.value.pageIndex])]
-    await rememberRecovery('file-query', `${snapshotScope}:page:${querySessionId.value}:${result.value.pageIndex}`, result.value).catch(error => { recoveryNotice.value = String(error) })
-    await protectSurface().catch(() => {})
+    await withRecoveryBudget(
+      rememberRecovery('file-query', `${snapshotScope}:page:${querySessionId.value}:${result.value.pageIndex}`, result.value).catch(error => { recoveryNotice.value = String(error) }),
+      8_000
+    )
+    await withRecoveryBudget(protectSurface().catch(() => {}), 7_000)
     if (current !== generation) return
     searchState.value = result.value.total === 0 ? 'empty' : 'success'
     if (scrollOnSuccess || revalidate) void showResults()
