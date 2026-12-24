@@ -198,9 +198,7 @@ function scrollToExportConfirm(): void {
   target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const billingTelemetry = createWorkflowTelemetrySession('billing')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function handleExportClick(): Promise<void> {
   if (exportDisabled.value || exporting.value) return
@@ -225,14 +223,12 @@ async function handleExportClick(): Promise<void> {
     })
     if (!confirmed || exportDisabled.value || exporting.value) return
   }
-  billingTelemetry.start()
-  try {
-    await doExportExcel()
-    billingTelemetry.complete({ status: 'success' })
-  } catch (error) {
-    billingTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'billing',
+    action: async () => {
+      await doExportExcel()
+    },
+  })
 }
 
 function batchItemStatusLabel(status: string): string {

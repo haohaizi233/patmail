@@ -452,23 +452,18 @@ function applyStreamUpdate(update: MonthlyEasyStreamUpdate, forceWal = false): v
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const monthlyReportTelemetry = createWorkflowTelemetrySession('monthlyReport')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
-  monthlyReportTelemetry.start()
-  try {
-    await executeEasyPipelineInner(onlyTaskKeys)
-    if (errorMessage.value) {
-      monthlyReportTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      monthlyReportTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    monthlyReportTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'monthlyReport',
+    action: async handle => {
+      await executeEasyPipelineInner(onlyTaskKeys)
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 async function executeEasyPipelineInner(onlyTaskKeys?: string[]): Promise<void> {

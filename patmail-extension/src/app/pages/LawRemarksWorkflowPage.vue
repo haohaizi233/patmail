@@ -525,19 +525,15 @@ async function submitRow(
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const lawRemarksTelemetry = createWorkflowTelemetrySession('lawArticleRemarks')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runWrite(verifyOnly = false): Promise<void> {
-  lawRemarksTelemetry.start()
-  try {
-    await runWriteInner(verifyOnly)
-    lawRemarksTelemetry.complete({ status: 'success' })
-  } catch (error) {
-    lawRemarksTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'lawArticleRemarks',
+    action: async () => {
+      await runWriteInner(verifyOnly)
+    },
+  })
 }
 
 async function runWriteInner(verifyOnly = false): Promise<void> {

@@ -1020,23 +1020,18 @@ async function buildUploadPayloads(item: YunnanGridProposalItem): Promise<GeelyU
   return files
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const yunnanGridTelemetry = createWorkflowTelemetrySession('yunnanGridProposal')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runBatchCreate(resumeOnlyItem?: YunnanGridProposalItem): Promise<void> {
-  yunnanGridTelemetry.start()
-  try {
-    await runBatchCreateInner(resumeOnlyItem)
-    if (errorMessage.value) {
-      yunnanGridTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      yunnanGridTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    yunnanGridTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'yunnanGridProposal',
+    action: async handle => {
+      await runBatchCreateInner(resumeOnlyItem)
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 async function runBatchCreateInner(resumeOnlyItem?: YunnanGridProposalItem): Promise<void> {

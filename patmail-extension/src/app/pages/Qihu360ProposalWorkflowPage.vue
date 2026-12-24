@@ -658,24 +658,19 @@ function toSubmitPayload(item: Qihu360OaDelegationItem): Qihu360ProposalSubmitPa
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const qihu360ProposalTelemetry = createWorkflowTelemetrySession('qihu360Proposal')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 // Create proposals
 async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise<void> {
-  qihu360ProposalTelemetry.start()
-  try {
-    await executeBatchCreateInner(resumeItem)
-    if (errorMessage.value) {
-      qihu360ProposalTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      qihu360ProposalTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    qihu360ProposalTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'qihu360Proposal',
+    action: async handle => {
+      await executeBatchCreateInner(resumeItem)
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Promise<void> {

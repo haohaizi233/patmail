@@ -1023,9 +1023,7 @@ async function prepareSelectedTask(operation: ControlledAction): Promise<JihuaTa
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const jihuaTelemetry = createWorkflowTelemetrySession('jihua')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function startOrResume(): Promise<void> {
   if (!canRun.value || !transport.value || !task.value) return
@@ -1034,44 +1032,46 @@ async function startOrResume(): Promise<void> {
   const operation = beginAction('run')
   let runner: InstanceType<typeof JihuaRunner> | undefined
   pauseRequested.value = false
-  jihuaTelemetry.start()
-  try {
-    // Permission requests happen directly from this click before the background task starts.
-    await controlled(operation, ensureSourcePermissions(operation))
-    await controlled(operation, transport.value.checkSession())
-    const prepared = await prepareSelectedTask(operation)
-    assertCurrentAction(operation)
-    const currentTransport = transport.value
-    if (!sameSession(prepared.session, currentTransport.session)) throw new Error('当前季华平台登录会话与任务不一致，请重新连接。')
-    runStartedAt = Date.now()
-    runner = new JihuaRunner(prepared, repository, currentTransport, { onChange: next => {
-      if (isCurrentAction(operation) && task.value?.id === next.id) scheduledRender(next)
-    } })
-    activeRunner = runner
-    localRunning.value = true
-    action.value = ''
-    runningCompletion = runner.run({ resetWriteFailureStreak: ['paused', 'failed', 'cancelled'].includes(prepared.status)
-      && Boolean(prepared.writeFailureStreak?.circuitOpen || (prepared.writeFailureStreak?.upload ?? 0) >= 3 || (prepared.writeFailureStreak?.association ?? 0) >= 3) })
-    await runningCompletion
-    if (!isCurrentAction(operation)) {
-      jihuaTelemetry.cancel('superseded')
-      return
-    }
-    notice.value = prepared.status === 'completed' ? '所选行已处理结束，请查看上传成功、已经传过和没匹配到的各行结果。'
-      : prepared.status === 'failed' ? '有文件上传失败，详细原因和附件回执已保留，可核对后继续。' : '任务已暂停，可以在核对会话后继续。'
-    jihuaTelemetry.complete({
-      status: prepared.status === 'completed' ? 'success' : prepared.status === 'failed' ? 'failed' : 'cancelled',
-    })
-  } catch (error) {
-    if (isAborted(error)) {
-      jihuaTelemetry.cancel('user_aborted')
-    } else {
-      jihuaTelemetry.complete({ status: 'failed', error })
-    }
-    if (!isAborted(error) && isCurrentAction(operation)) showActionError(error, '上传任务没有完成。')
-  } finally {
-    if (activeRunner === runner) { activeRunner = null; runningCompletion = null }
-    if (isCurrentAction(operation)) {
+  await executeWorkflowAction({
+    workflowId: 'jihua',
+    action: async exec => {
+      try {
+        // Permission requests happen directly from this click before the background task starts.
+        await controlled(operation, ensureSourcePermissions(operation))
+        await controlled(operation, transport.value!.checkSession())
+        const prepared = await prepareSelectedTask(operation)
+        assertCurrentAction(operation)
+        const currentTransport = transport.value!
+        if (!sameSession(prepared.session, currentTransport.session)) throw new Error('当前季华平台登录会话与任务不一致，请重新连接。')
+        runStartedAt = Date.now()
+        runner = new JihuaRunner(prepared, repository, currentTransport, { onChange: next => {
+          if (isCurrentAction(operation) && task.value?.id === next.id) scheduledRender(next)
+        } })
+        activeRunner = runner
+        localRunning.value = true
+        action.value = ''
+        runningCompletion = runner.run({ resetWriteFailureStreak: ['paused', 'failed', 'cancelled'].includes(prepared.status)
+          && Boolean(prepared.writeFailureStreak?.circuitOpen || (prepared.writeFailureStreak?.upload ?? 0) >= 3 || (prepared.writeFailureStreak?.association ?? 0) >= 3) })
+        await runningCompletion
+        if (!isCurrentAction(operation)) {
+          exec.cancel('superseded')
+          return
+        }
+        notice.value = prepared.status === 'completed' ? '所选行已处理结束，请查看上传成功、已经传过和没匹配到的各行结果。'
+          : prepared.status === 'failed' ? '有文件上传失败，详细原因和附件回执已保留，可核对后继续。' : '任务已暂停，可以在核对会话后继续。'
+        exec.complete({
+          status: prepared.status === 'completed' ? 'success' : prepared.status === 'failed' ? 'failed' : 'cancelled',
+        })
+      } catch (error) {
+        if (isAborted(error)) {
+          exec.cancel('user_aborted')
+        } else {
+          exec.fail(error)
+        }
+        if (!isAborted(error) && isCurrentAction(operation)) showActionError(error, '上传任务没有完成。')
+      } finally {
+        if (activeRunner === runner) { activeRunner = null; runningCompletion = null }
+        if (isCurrentAction(operation)) {
       localRunning.value = false
       pauseRequested.value = false
       finishAction(operation)
@@ -1087,8 +1087,10 @@ async function startOrResume(): Promise<void> {
         // Keep the in-memory runner state visible; the next explicit refresh can retry storage.
       }
       publishUploadProgress()
-    }
-  }
+        }
+      }
+    },
+  })
 }
 
 function pauseUpload(): void {

@@ -850,24 +850,19 @@ async function parseSelectedTasks(): Promise<void> {
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const qihu360TransferTelemetry = createWorkflowTelemetrySession('qihu360Transfer')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promise<void> {
-  qihu360TransferTelemetry.start()
-  qihu360TransferTelemetry.recordItems('detected', targets.length)
-  try {
-    await runSingleOrBatchInner(targets)
-    if (errorMessage.value) {
-      qihu360TransferTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      qihu360TransferTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    qihu360TransferTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'qihu360Transfer',
+    action: async handle => {
+      handle.recordResult({ outcome: 'detected', count: targets.length })
+      await runSingleOrBatchInner(targets)
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): Promise<void> {

@@ -18,11 +18,13 @@ function collectFiles(dir: string, exts = ['.ts', '.js', '.vue']): string[] {
 describe('Phase 10 telemetry architecture boundaries', () => {
   const root = resolve(__dirname, '../..')
 
-  it('prevents circular dependency: workflow/registry must never import telemetry', () => {
-    const files = collectFiles(resolve(root, 'src/workflow/registry'))
-    for (const file of files) {
-      const text = readFileSync(file, 'utf8')
-      expect(text, file).not.toMatch(/from\s+['"][^'"]*telemetry/)
+  it('prevents circular dependency: workflow/registry and workflow/runtime must never import telemetry', () => {
+    for (const rel of ['src/workflow/registry', 'src/workflow/runtime']) {
+      const files = collectFiles(resolve(root, rel))
+      for (const file of files) {
+        const text = readFileSync(file, 'utf8')
+        expect(text, file).not.toMatch(/from\s+['"][^'"]*telemetry/)
+      }
     }
   })
 
@@ -44,10 +46,11 @@ describe('Phase 10 telemetry architecture boundaries', () => {
     }
   })
 
-  it('forbids business workflow pages from importing telemetry/sync, persistence, or enrollment directly', () => {
+  it('forbids business workflow pages from importing telemetry session, client, sync, persistence, or enrollment directly', () => {
     const files = collectFiles(resolve(root, 'src/app/pages'), ['.vue', '.ts'])
     for (const file of files) {
       const text = readFileSync(file, 'utf8')
+      expect(text, file).not.toContain('createWorkflowTelemetrySession')
       expect(text, file).not.toMatch(/from\s+['"][^'"]*telemetry\/sync/)
       expect(text, file).not.toMatch(/from\s+['"][^'"]*telemetry\/persistence/)
       expect(text, file).not.toMatch(/from\s+['"][^'"]*telemetry\/enrollment/)

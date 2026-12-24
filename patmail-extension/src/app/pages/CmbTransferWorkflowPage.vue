@@ -1303,26 +1303,22 @@ function appendStreamFiles(items: readonly PatentFile[], token: number): void {
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const cmbTelemetry = createWorkflowTelemetrySession('cmbTransfer')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function startFetch(): Promise<void> {
-  cmbTelemetry.start()
-  try {
-    await startFetchInner()
-    if (cancelled.value) {
-      cmbTelemetry.cancel('user_cancelled')
-    } else if (errorMessage.value) {
-      cmbTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      cmbTelemetry.recordItems('detected', rawFiles.value.length)
-      cmbTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    cmbTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'cmbTransfer',
+    action: async handle => {
+      await startFetchInner()
+      if (cancelled.value) {
+        handle.cancel('user_cancelled')
+      } else if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      } else {
+        handle.recordResult({ outcome: 'detected', count: rawFiles.value.length })
+      }
+    },
+  })
 }
 
 async function startFetchInner(): Promise<void> {

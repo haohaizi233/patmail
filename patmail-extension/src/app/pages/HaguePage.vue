@@ -229,34 +229,35 @@ async function exportDraftZip():Promise<void>{
   notice.value=`已导出 ${total} 份 PDF，ZIP 下载已完成。`;await chrome.downloads.show(result.downloadId)
  }catch(error){if(zipProgress.value)zipProgress.value={...zipProgress.value,error:true};notice.value=error instanceof Error?error.message:'批量导出失败。'}finally{busy.value=false;stopping.value=false}
 }
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const hagueTelemetry = createWorkflowTelemetrySession('hague')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if(busy.value||!workspaceReady.value||oa.checking.value||oa.listing.value||stopping.value)return
   if(!materialsDurable.value){notice.value='材料尚未可靠落盘，请重新导入后再运行。';return}
-  const exec = hagueTelemetry.beginExecution()
-  const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
-  exec.recordItems('detected', targets.length)
-  try{
-    await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
-    const newSavedCount = targets.filter(r => r.draft?.status === 'saved' && !preExistingSaved.has(r)).length
-    const alreadySavedCount = targets.filter(r => r.draft?.status === 'saved' && preExistingSaved.has(r)).length
-    const failedCount = targets.filter(r => r.draft?.status === 'failed').length
-    if (alreadySavedCount > 0) exec.recordItems('skipped', alreadySavedCount)
-    if (newSavedCount > 0) exec.recordItems('verified', newSavedCount)
-    if (failedCount > 0) exec.recordItems('failed', failedCount)
-    if (stopping.value) {
-      exec.cancel('user_stopped')
-    } else {
-      exec.complete({ status: failedCount > 0 && newSavedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
-    }
-  }
-  catch(error){
-    exec.fail(error)
-    notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'
-  }
+  await executeWorkflowAction({
+    workflowId: 'hague',
+    action: async exec => {
+      const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
+      exec.recordResult({ outcome: 'detected', count: targets.length })
+      try {
+        await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
+        const newSavedCount = targets.filter(r => r.draft?.status === 'saved' && !preExistingSaved.has(r)).length
+        const alreadySavedCount = targets.filter(r => r.draft?.status === 'saved' && preExistingSaved.has(r)).length
+        const failedCount = targets.filter(r => r.draft?.status === 'failed').length
+        if (alreadySavedCount > 0) exec.recordResult({ resultStatus: 'skipped', count: alreadySavedCount })
+        if (newSavedCount > 0) exec.recordResult({ resultStatus: 'verified', count: newSavedCount })
+        if (failedCount > 0) exec.recordResult({ resultStatus: 'failed', count: failedCount })
+        if (stopping.value) {
+          exec.cancel('user_stopped')
+        } else {
+          exec.complete({ status: failedCount > 0 && newSavedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
+        }
+      } catch (error) {
+        exec.fail(error)
+        notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'
+      }
+    },
+  })
 }
 async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if (busy.value || !targets.length) return

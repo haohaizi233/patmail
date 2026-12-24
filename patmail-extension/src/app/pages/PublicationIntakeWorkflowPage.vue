@@ -817,61 +817,63 @@ async function parseCurrentMail(): Promise<void> {
   }
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const publicationIntakeTelemetry = createWorkflowTelemetrySession('publicationIntake')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runBatchScan(): Promise<void> {
-  const exec = publicationIntakeTelemetry.beginExecution()
-  const preExistingConfirmedIds = new Set(
-    rows.value.filter(r => r.reviewStatus === 'confirmed').map(r => r.id)
-  )
-  const preExistingIds = new Set(rows.value.map(r => r.id))
-  try {
-    if (!hasValidTab.value) {
-      errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
-      exec.complete({ status: 'blocked', attributes: { reason: 'missing_mail_tab' } })
-      return
-    }
-    if (startDate.value && endDate.value && startDate.value > endDate.value) {
-      errorMessage.value = '开始日期不能晚于截止日期。'
-      exec.complete({ status: 'blocked', attributes: { reason: 'invalid_date_range' } })
-      return
-    }
-    await runBatchScanInner()
-    const newRows = rows.value.filter(r => !preExistingIds.has(r.id))
-    const newConfirmedCount = rows.value.filter(
-      r => r.reviewStatus === 'confirmed' && !preExistingConfirmedIds.has(r.id)
-    ).length
-    const newReviewCount = newRows.filter(
-      r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict'
-    ).length
-    const newNonPubCount = newRows.filter(r => r.reviewStatus === 'not-publication').length
-    const skippedCount = skippedByPreFilter.value + newNonPubCount
-    if (progressCurrent.value > 0) exec.recordItems('detected', progressCurrent.value)
-    if (newConfirmedCount > 0) exec.recordItems('verified', newConfirmedCount)
-    if (newReviewCount > 0) exec.recordItems('unknown', newReviewCount)
-    if (skippedCount > 0) exec.recordItems('skipped', skippedCount)
-    if (scanPhase.value === 'stopped') {
-      exec.cancel('user_stopped')
-    } else if (errorMessage.value) {
-      exec.complete({
-        status: newConfirmedCount > 0 ? 'partial_success' : 'failed',
-        error: new Error(errorMessage.value),
-      })
-    } else {
-      exec.complete({
-        status: newReviewCount > 0 && newConfirmedCount > 0 ? 'partial_success' : 'success',
-      })
-    }
-  } catch (error) {
-    if (isAbortError(error)) {
-      exec.cancel('user_stopped')
-    } else {
-      exec.fail(error)
-    }
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'publicationIntake',
+    action: async exec => {
+      const preExistingConfirmedIds = new Set(
+        rows.value.filter(r => r.reviewStatus === 'confirmed').map(r => r.id)
+      )
+      const preExistingIds = new Set(rows.value.map(r => r.id))
+      try {
+        if (!hasValidTab.value) {
+          errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
+          exec.block('missing_mail_tab')
+          return
+        }
+        if (startDate.value && endDate.value && startDate.value > endDate.value) {
+          errorMessage.value = '开始日期不能晚于截止日期。'
+          exec.block('invalid_date_range')
+          return
+        }
+        await runBatchScanInner()
+        const newRows = rows.value.filter(r => !preExistingIds.has(r.id))
+        const newConfirmedCount = rows.value.filter(
+          r => r.reviewStatus === 'confirmed' && !preExistingConfirmedIds.has(r.id)
+        ).length
+        const newReviewCount = newRows.filter(
+          r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict'
+        ).length
+        const newNonPubCount = newRows.filter(r => r.reviewStatus === 'not-publication').length
+        const skippedCount = skippedByPreFilter.value + newNonPubCount
+        if (progressCurrent.value > 0) exec.recordResult({ outcome: 'detected', count: progressCurrent.value })
+        if (newConfirmedCount > 0) exec.recordResult({ resultStatus: 'confirmed', count: newConfirmedCount })
+        if (newReviewCount > 0) exec.recordResult({ resultStatus: 'needs-review', count: newReviewCount })
+        if (skippedCount > 0) exec.recordResult({ resultStatus: 'not-publication', count: skippedCount })
+        if (scanPhase.value === 'stopped') {
+          exec.cancel('user_stopped')
+        } else if (errorMessage.value) {
+          exec.complete({
+            status: newConfirmedCount > 0 ? 'partial_success' : 'failed',
+            error: new Error(errorMessage.value),
+          })
+        } else {
+          exec.complete({
+            status: newReviewCount > 0 && newConfirmedCount > 0 ? 'partial_success' : 'success',
+          })
+        }
+      } catch (error) {
+        if (isAbortError(error)) {
+          exec.cancel('user_stopped')
+        } else {
+          exec.fail(error)
+        }
+        throw error
+      }
+    },
+  })
 }
 
 async function runBatchScanInner(): Promise<void> {

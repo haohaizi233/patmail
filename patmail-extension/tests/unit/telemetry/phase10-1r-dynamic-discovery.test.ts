@@ -134,13 +134,13 @@ describe('Phase 10.1-R dynamic RuntimeWorkflowRegistry & discovery (R02 + R12)',
     const stalePromise = new Promise<WorkflowCatalog>(res => {
       resolveStaleLoad = res
     })
-    let watchCb: ((c: WorkflowCatalog) => void) | null = null
+    const watchRef: { cb: ((c: WorkflowCatalog) => void) | null } = { cb: null }
     const reg = new RuntimeWorkflowRegistry({
       loadCatalog: () => stalePromise,
       watchCatalog: cb => {
-        watchCb = cb
+        watchRef.cb = cb
         return () => {
-          watchCb = null
+          watchRef.cb = null
         }
       },
     })
@@ -148,7 +148,7 @@ describe('Phase 10.1-R dynamic RuntimeWorkflowRegistry & discovery (R02 + R12)',
     const hydrating = reg.hydrate()
 
     // Watch pushes newer catalog with +1 workflow BEFORE stale hydrate resolves
-    watchCb?.({ workflows: [...baselineCatalog.workflows, makeCustomWorkflow('watch-new', '新推送')] })
+    watchRef.cb?.({ workflows: [...baselineCatalog.workflows, makeCustomWorkflow('watch-new', '新推送')] })
     expect(reg.getSnapshot().workflows.length).toBe(baseCount + 1)
 
     // Stale load resolves with old baseline catalog — must NOT overwrite

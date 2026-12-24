@@ -24,7 +24,7 @@ const STANDALONE_WORKFLOW_PAGES: Record<string, string> = {
   publicationIntake: 'src/app/pages/PublicationIntakeWorkflowPage.vue',
 }
 
-describe('telemetry workflow coverage gate (Phase 10 registry-driven)', () => {
+describe('telemetry workflow coverage gate (Phase 10.1-R unified runtime)', () => {
   it('auto-discovers every registered system workflow with a resolved telemetry plan', () => {
     const registry = buildWorkflowRegistry()
     const coverage = listWorkflowTelemetryCoverage()
@@ -42,26 +42,37 @@ describe('telemetry workflow coverage gate (Phase 10 registry-driven)', () => {
     }
   })
 
-  it('verifies real entry-point integration across standalone workflow pages, WorkflowPage and capability runtime', () => {
+  it('verifies all standalone workflow pages, WorkflowPage and capability runtime use business-neutral workflow/runtime', () => {
     const root = resolve(__dirname, '../..')
     const missingIntegration: string[] = []
+    const forbiddenTelemetryImports: string[] = []
+
     for (const [workflowId, relPath] of Object.entries(STANDALONE_WORKFLOW_PAGES)) {
       const source = readFileSync(resolve(root, relPath), 'utf8')
-      if (!source.includes(`createWorkflowTelemetrySession('${workflowId}')`)) {
-        missingIntegration.push(`${workflowId} (${relPath})`)
+      if (source.includes('createWorkflowTelemetrySession')) {
+        forbiddenTelemetryImports.push(`${workflowId} (${relPath}) still imports createWorkflowTelemetrySession`)
       }
-      if ((!source.includes('.start(') && !source.includes('.beginExecution(')) || !source.includes('.complete(')) {
-        missingIntegration.push(`${workflowId} missing start/complete (${relPath})`)
+      if (!source.includes('executeWorkflowAction') || !source.includes(`workflowId: '${workflowId}'`)) {
+        missingIntegration.push(`${workflowId} (${relPath}) missing executeWorkflowAction`)
       }
     }
+
     const runtimeSource = readFileSync(resolve(root, 'src/workflow/capabilities/runtime.ts'), 'utf8')
-    expect(runtimeSource).toContain('createWorkflowTelemetrySession(plan.workflowId)')
-    expect(runtimeSource).toContain('beginExecution(')
+    expect(runtimeSource).not.toContain('createWorkflowTelemetrySession')
+    expect(runtimeSource).toContain('executeWorkflowAction')
     expect(runtimeSource).not.toContain('run-${Date.now()}')
 
     const workflowPageSource = readFileSync(resolve(root, 'src/app/pages/WorkflowPage.vue'), 'utf8')
-    expect(workflowPageSource).toContain('.opened()')
+    expect(workflowPageSource).not.toContain('createWorkflowTelemetrySession')
+    expect(workflowPageSource).toContain('recordWorkflowVisit')
 
+    const bgSource = readFileSync(resolve(root, 'src/background/index.ts'), 'utf8')
+    expect(bgSource).toContain('ensureTelemetryLifecycleObserver()')
+
+    const mainSource = readFileSync(resolve(root, 'src/app/main.ts'), 'utf8')
+    expect(mainSource).toContain('ensureTelemetryLifecycleObserver()')
+
+    expect(forbiddenTelemetryImports).toEqual([])
     expect(missingIntegration).toEqual([])
   })
 })

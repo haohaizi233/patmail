@@ -546,9 +546,7 @@ async function runSingleRow(row: FeeReduceRowState, payload: FeeReduceSubmitRequ
   return 'failed'
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const feeReduceTelemetry = createWorkflowTelemetrySession('feeReduce')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function executeSelected(): Promise<void> {
   if (disposed || selectionLocked.value) return
@@ -587,101 +585,108 @@ async function executeSelected(): Promise<void> {
     errorNotice.value = '案件列表或 EASY 账号已变化，请重新确认。'
     return
   }
-  feeReduceTelemetry.start()
-  feeReduceTelemetry.recordItems('detected', targets.length)
-
-  const account = targets[0].row.account
-  executing.value = true
-  let journal: Awaited<ReturnType<typeof beginBatch>>
-  try {
-    journal = await beginBatch(account, targets.map(target => target.payload))
-  } catch (err) {
-    executing.value = false
-    errorNotice.value = err instanceof Error ? err.message : '批次恢复记录未能保存，未开始递交。'
-    await restoreBatch(account)
-    return
-  }
-
-  errorNotice.value = ''
-  const updateProgress = startProgress('费减递交', targets.length, '正在校验、XML 转档与流程提交')
-  let okCount = 0
-  let skippedCount = 0
-  let failCount = 0
-  let verifyCount = 0
-  let pauseReason = ''
-  let nextIndex = 0
-  const unfinished = new Set(targets.map(({ row }) => row))
-  try {
-    async function runWorker(): Promise<void> {
-      while (!disposed && !pauseReason && nextIndex < targets.length) {
-        if (!writeOpen.value || !accountScopeMatches(connection.value, targets[0].row.account)) {
-          pauseReason = 'EASY 连接或写开关已变化。'
-          return
-        }
-        const idx = nextIndex
-        nextIndex += 1
-        try {
-          // Persist the queue cursor before permitting this worker to dispatch.
-          await journal.persist(nextIndex)
-        } catch {
-          pauseReason ||= '批次发出位置写入 WAL 失败，已暂停派发。'
-          return
-        }
-        if (disposed || pauseReason) return
-        const { row, payload } = targets[idx]
-        const outcome = await runSingleRow(row, payload)
-        journal.outcomes[idx] = outcomeCode[outcome]
-        try {
-          await journal.persist(nextIndex)
-        } catch {
-          row.execStatus = 'unconfirmed'
-          row.checked = false
-          row.execMessage = '回执未能写入恢复账本，请重新检索核对。'
-          verifyCount += 1
-          pauseReason ||= row.execMessage
-          return
-        }
-        if (outcome === 'submitted' || outcome === 'skipped' || outcome === 'failed') unfinished.delete(row)
-        if (outcome === 'submitted') okCount += 1
-        else if (outcome === 'skipped') skippedCount += 1
-        else if (outcome === 'failed') failCount += 1
-        else {
-          if (outcome === 'verify') verifyCount += 1
-          pauseReason ||= row.execMessage || 'EASY 连接已中断。'
-        }
-        updateProgress(okCount + skippedCount + failCount, pauseReason ? 'hold' : 'run',
-          pauseReason || `已成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}，失败 ${failCount} 件`)
+  await executeWorkflowAction({
+    workflowId: 'feeReduce',
+    action: async exec => {
+      exec.recordResult({ outcome: 'detected', count: targets.length })
+      const account = targets[0].row.account
+      executing.value = true
+      let journal: Awaited<ReturnType<typeof beginBatch>>
+      try {
+        journal = await beginBatch(account, targets.map(target => target.payload))
+      } catch (err) {
+        executing.value = false
+        errorNotice.value = err instanceof Error ? err.message : '批次恢复记录未能保存，未开始递交。'
+        exec.block('journal_unavailable', err)
+        await restoreBatch(account)
+        return
       }
-    }
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
-    if (disposed) return
-    if (pauseReason) {
-      const completed = okCount + skippedCount + failCount
-      if (unfinished.size) pausedBatch.value = { account, rows: [...unfinished], journalId: journal.id }
-      statusNotice.value = `批次已暂停。已提交 ${okCount} 件，跳过 ${skippedCount} 件，失败 ${failCount} 件，待核对 ${verifyCount} 件，未派发 ${targets.length - completed - verifyCount} 件。${pauseReason}`
-      updateProgress(completed, 'hold', statusNotice.value)
-      if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
-      if (skippedCount > 0) feeReduceTelemetry.recordItems('skipped', skippedCount)
-      if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
-      if (verifyCount > 0) feeReduceTelemetry.recordItems('unknown', verifyCount)
-      feeReduceTelemetry.complete({
-        status: okCount > 0 ? 'partial_success' : verifyCount > 0 ? 'waiting_for_confirmation' : 'blocked',
-      })
-      return
-    }
-    statusNotice.value = `执行结束：成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}${failCount ? `，失败 ${failCount} 件，请查看各行结果` : ''}。`
-    updateProgress(okCount + skippedCount + failCount, failCount ? 'fail' : 'done', statusNotice.value)
-    if (okCount > 0) feeReduceTelemetry.recordItems('verified', okCount)
-    if (skippedCount > 0) feeReduceTelemetry.recordItems('skipped', skippedCount)
-    if (failCount > 0) feeReduceTelemetry.recordItems('failed', failCount)
-    feeReduceTelemetry.complete({ status: failCount > 0 && okCount > 0 ? 'partial_success' : failCount > 0 ? 'failed' : 'success' })
-  } catch (error) {
-    feeReduceTelemetry.complete({ status: 'failed', error })
-    errorNotice.value = error instanceof Error ? error.message : '批次收尾记录未能保存。'
-    updateProgress(okCount + skippedCount + failCount, 'hold', errorNotice.value)
-  } finally {
-    executing.value = false
-  }
+
+      errorNotice.value = ''
+      const updateProgress = startProgress('费减递交', targets.length, '正在校验、XML 转档与流程提交')
+      let okCount = 0
+      let skippedCount = 0
+      let failCount = 0
+      let verifyCount = 0
+      let pauseReason = ''
+      let nextIndex = 0
+      const unfinished = new Set(targets.map(({ row }) => row))
+      try {
+        async function runWorker(): Promise<void> {
+          while (!disposed && !pauseReason && nextIndex < targets.length) {
+            if (!writeOpen.value || !accountScopeMatches(connection.value, targets[0].row.account)) {
+              pauseReason = 'EASY 连接或写开关已变化。'
+              return
+            }
+            const idx = nextIndex
+            nextIndex += 1
+            try {
+              // Persist the queue cursor before permitting this worker to dispatch.
+              await journal.persist(nextIndex)
+            } catch {
+              pauseReason ||= '批次发出位置写入 WAL 失败，已暂停派发。'
+              return
+            }
+            if (disposed || pauseReason) return
+            const { row, payload } = targets[idx]
+            const outcome = await runSingleRow(row, payload)
+            journal.outcomes[idx] = outcomeCode[outcome]
+            try {
+              await journal.persist(nextIndex)
+            } catch {
+              row.execStatus = 'unconfirmed'
+              row.checked = false
+              row.execMessage = '回执未能写入恢复账本，请重新检索核对。'
+              verifyCount += 1
+              pauseReason ||= row.execMessage
+              return
+            }
+            if (outcome === 'submitted' || outcome === 'skipped' || outcome === 'failed') unfinished.delete(row)
+            if (outcome === 'submitted') okCount += 1
+            else if (outcome === 'skipped') skippedCount += 1
+            else if (outcome === 'failed') failCount += 1
+            else {
+              if (outcome === 'verify') verifyCount += 1
+              pauseReason ||= row.execMessage || 'EASY 连接已中断。'
+            }
+            updateProgress(okCount + skippedCount + failCount, pauseReason ? 'hold' : 'run',
+              pauseReason || `已成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}，失败 ${failCount} 件`)
+          }
+        }
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+        if (disposed) {
+          exec.cancel('disposed')
+          return
+        }
+        if (pauseReason) {
+          const completed = okCount + skippedCount + failCount
+          if (unfinished.size) pausedBatch.value = { account, rows: [...unfinished], journalId: journal.id }
+          statusNotice.value = `批次已暂停。已提交 ${okCount} 件，跳过 ${skippedCount} 件，失败 ${failCount} 件，待核对 ${verifyCount} 件，未派发 ${targets.length - completed - verifyCount} 件。${pauseReason}`
+          updateProgress(completed, 'hold', statusNotice.value)
+          if (okCount > 0) exec.recordResult({ resultStatus: 'verified', count: okCount })
+          if (skippedCount > 0) exec.recordResult({ resultStatus: 'skipped', count: skippedCount })
+          if (failCount > 0) exec.recordResult({ resultStatus: 'failed', count: failCount })
+          if (verifyCount > 0) exec.recordResult({ resultStatus: 'pending', outcome: 'unknown', count: verifyCount })
+          exec.complete({
+            status: okCount > 0 ? 'partial_success' : verifyCount > 0 ? 'unknown' : 'blocked',
+          })
+          return
+        }
+        statusNotice.value = `执行结束：成功 ${okCount} 件${skippedCount ? `，跳过 ${skippedCount} 件` : ''}${failCount ? `，失败 ${failCount} 件，请查看各行结果` : ''}。`
+        updateProgress(okCount + skippedCount + failCount, failCount ? 'fail' : 'done', statusNotice.value)
+        if (okCount > 0) exec.recordResult({ resultStatus: 'verified', count: okCount })
+        if (skippedCount > 0) exec.recordResult({ resultStatus: 'skipped', count: skippedCount })
+        if (failCount > 0) exec.recordResult({ resultStatus: 'failed', count: failCount })
+        exec.complete({ status: failCount > 0 && okCount > 0 ? 'partial_success' : failCount > 0 ? 'failed' : 'success' })
+      } catch (error) {
+        exec.fail(error)
+        errorNotice.value = error instanceof Error ? error.message : '批次收尾记录未能保存。'
+        updateProgress(okCount + skippedCount + failCount, 'hold', errorNotice.value)
+      } finally {
+        executing.value = false
+      }
+    },
+  })
 }
 
 async function retryRow(row: FeeReduceRowState): Promise<void> {

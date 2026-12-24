@@ -1056,24 +1056,19 @@ async function resumePendingExport(pending: AgentQuotaPendingExport): Promise<vo
   await runChunkedFetch(mode, pending, true)
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const agentQuotaTelemetry = createWorkflowTelemetrySession('agentQuota')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runOnlineFetch(): Promise<void> {
   if (!canRunOnline.value) return
-  agentQuotaTelemetry.start()
-  try {
-    await runChunkedFetch(selectedMode.value, null, false)
-    if (errorMessage.value) {
-      agentQuotaTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      agentQuotaTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    agentQuotaTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'agentQuota',
+    action: async handle => {
+      await runChunkedFetch(selectedMode.value, null, false)
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 function cancelOnlineRun(): void {

@@ -855,23 +855,18 @@ async function fileToBase64(file: File): Promise<string> {
   return btoa(binary)
 }
 
-import { createWorkflowTelemetrySession } from '../../telemetry'
-
-const mideaOaTelemetry = createWorkflowTelemetrySession('mideaOaFeedback')
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runBatchSubmit(): Promise<void> {
-  mideaOaTelemetry.start()
-  try {
-    await runBatchSubmitInner()
-    if (errorMessage.value) {
-      mideaOaTelemetry.complete({ status: 'failed', error: new Error(errorMessage.value) })
-    } else {
-      mideaOaTelemetry.complete({ status: 'success' })
-    }
-  } catch (error) {
-    mideaOaTelemetry.complete({ status: 'failed', error })
-    throw error
-  }
+  await executeWorkflowAction({
+    workflowId: 'mideaOaFeedback',
+    action: async handle => {
+      await runBatchSubmitInner()
+      if (errorMessage.value) {
+        handle.fail(new Error(errorMessage.value))
+      }
+    },
+  })
 }
 
 async function runBatchSubmitInner(): Promise<void> {

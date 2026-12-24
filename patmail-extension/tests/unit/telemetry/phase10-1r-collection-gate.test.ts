@@ -148,13 +148,14 @@ describe('Phase 10.1-R CollectionGate at SDK boundary (R01)', () => {
   it('T101-007 & T101-008: disabling telemetry does not break business WAL or execution', async () => {
     setLocalTelemetryEnabledForTests(false)
     const records = new Map<string, { revision: number; payload: unknown }>()
-    const journal = async (req: { op: string; scope: string; payload?: unknown }) => {
+    const journal = async (req: { op: string; scope?: string; payload?: unknown }) => {
+      const scope = req.scope ?? 'default'
       if (req.op === 'get') {
-        const hit = records.get(req.scope)
+        const hit = records.get(scope)
         return hit ? { ok: true, revision: hit.revision, payload: hit.payload } : { ok: true, revision: 0, payload: null }
       }
-      const nextRev = (records.get(req.scope)?.revision ?? 0) + 1
-      records.set(req.scope, { revision: nextRev, payload: req.payload })
+      const nextRev = (records.get(scope)?.revision ?? 0) + 1
+      records.set(scope, { revision: nextRev, payload: req.payload })
       return { ok: true, revision: nextRev, payload: req.payload }
     }
     class TestWal extends WorkflowWal<{ ok: boolean }> {
