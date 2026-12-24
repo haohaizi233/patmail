@@ -101,6 +101,23 @@ class NativeSessions:
             session.seen_wall = datetime.now(UTC).isoformat()
             pending = self._pending
             active = pending is not None and pending.nonce == session.nonce and pending.deadline > now
+            if command == "telemetry_append_batch":
+                from patmail_desktop.telemetry.store import DesktopTelemetryStore
+
+                events = payload.get("events")
+                if not isinstance(events, list):
+                    return {"ok": False, "error": "invalid_events_payload"}
+                store = DesktopTelemetryStore()
+                return store.append_batch(extension_id, events)
+            if command == "telemetry_query_status":
+                from patmail_desktop.telemetry.store import DesktopTelemetryStore
+
+                return DesktopTelemetryStore().query_status()
+            if command == "telemetry_sync_request":
+                from patmail_desktop.telemetry.store import DesktopTelemetryStore
+
+                status = DesktopTelemetryStore().query_status()
+                return {"ok": True, "accepted": True, **status}
             if command == "poll_commands":
                 commands = (
                     [pending.envelope] if active and pending is not None and pending.response is None else []

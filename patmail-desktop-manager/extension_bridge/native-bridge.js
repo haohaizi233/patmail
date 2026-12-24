@@ -98,7 +98,7 @@ function connect(runtime) {
 }
 
 export function bridgeRequest(command, runtime = chrome.runtime, extraPayload = {}) {
-  if (!['hello', 'status', 'heartbeat', 'poll_commands', 'ack_command'].includes(command)) {
+  if (!['hello', 'status', 'heartbeat', 'poll_commands', 'ack_command', 'telemetry_append_batch', 'telemetry_query_status', 'telemetry_sync_request'].includes(command)) {
     return Promise.reject(new Error('Unsupported desktop command'));
   }
   const id = crypto.randomUUID();

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +16,9 @@ from typing import Any
 
 MAX_BATCH_EVENTS = 100
 MAX_EVENT_BYTES = 8 * 1024
+_SENSITIVE_KEY_RE = re.compile(
+    r"cookie|authorization|token|secret|password|apikey|api_key|mail_?body", re.IGNORECASE
+)
 
 
 def default_telemetry_dir() -> Path:
@@ -84,6 +88,10 @@ class DesktopTelemetryStore:
                     or not isinstance(occurred_at, str)
                 ):
                     rejected.append(str(event_id or "invalid"))
+                    continue
+                attrs = item.get("attributes")
+                if isinstance(attrs, dict) and any(_SENSITIVE_KEY_RE.search(str(k)) for k in attrs):
+                    rejected.append(event_id)
                     continue
                 encoded = json.dumps(item, separators=(",", ":"), ensure_ascii=False)
                 if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
