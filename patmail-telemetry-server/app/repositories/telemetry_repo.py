@@ -1,19 +1,80 @@
-"""Repository layer handling idempotent persistence, projections, and analytical queries."""
+"""Repository layer: tenant-scoped atomic persistence, order-independent projections, and trusted analytics."""
 
 from __future__ import annotations
 
 import json
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from app.core.database import Database
 from app.domain.analytics import classify_installation_status, compute_error_fingerprint, percentile, utc_now_iso
-from app.schemas.telemetry import BaselineUpsert, TelemetryEventV1
+from app.schemas.telemetry import BaselineUpsert, RejectedEvent, TelemetryEventV1
+from app.security.auth import (
+    AuthPrincipal,
+    TenantScope,
+    canonical_event_digest,
+    generate_credential,
+    hash_credential,
+    hash_password,
+    verify_password,
+)
+
+TERMINAL_STATUSES = {"success", "partial_success", "failed", "cancelled", "interrupted", "blocked"}
+STATUS_RANK: dict[str, int] = {
+    "unknown": 0,
+    "started": 1,
+    "running": 2,
+    "waiting_for_confirmation": 3,
+    "recovered": 4,
+    "skipped": 5,
+    "partial_success": 6,
+    "cancelled": 6,
+    "interrupted": 6,
+    "blocked": 6,
+    "failed": 7,
+    "success": 8,
+}
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
     return dict(row) if row is not None else {}
+
+
+def _dept_clause(scope: TenantScope, column: str = "department_id") -> tuple[str, list[Any]]:
+    if not scope.restrict_departments:
+        return "", []
+    if not scope.department_ids:
+        return " AND 1 = 0", []
+    placeholders = ", ".join(["?"] * len(scope.department_ids))
+    return f" AND {column} IN ({placeholders})", list(scope.department_ids)
+
+
+def _time_clause(
+    date_from: str | None,
+    date_to: str | None,
+    column: str = "started_at",
+) -> tuple[str, list[Any]]:
+    sql = ""
+    params: list[Any] = []
+    if date_from:
+        sql += f" AND {column} >= ?"
+        params.append(date_from)
+    if date_to:
+        end_val = date_to if "T" in date_to else f"{date_to}T23:59:59Z"
+        sql += f" AND {column} <= ?"
+        params.append(end_val)
+    return sql, params
+
+
+def _baseline_applies(bl: dict[str, Any], started_at: str) -> bool:
+    eff_from = str(bl.get("effective_from") or "")
+    eff_until = bl.get("effective_until")
+    day = started_at[:10]
+    if eff_from and day < eff_from[:10]:
+        return False
+    return not (eff_until and day >= str(eff_until)[:10])
 
 
 class TelemetryRepository:
@@ -23,68 +84,156 @@ class TelemetryRepository:
     def ensure_org(self, org_id: str, name: str | None = None) -> None:
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            sql = self.db.adapt_sql(
-                "INSERT INTO organizations (organization_id, name, created_at) VALUES (?, ?, ?) "
-                "ON CONFLICT (organization_id) DO NOTHING"
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO organizations (organization_id, name, created_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (organization_id) DO NOTHING"
+                ),
+                (org_id, name or org_id, utc_now_iso()),
             )
-            cur.execute(sql, (org_id, name or org_id, utc_now_iso()))
 
-    def enroll_installation(
+    # --- Enrollment tokens & Installation lifecycle (P0-05) ---
+
+    def create_enrollment_token(
         self,
-        installation_id: str,
         organization_id: str,
         department_id: str | None,
-        credential_hash: str,
+        purpose: str,
+        expires_in_hours: int,
+        issued_by: str,
+    ) -> tuple[str, str]:
+        self.ensure_org(organization_id)
+        raw_token = generate_credential("pmenr")
+        expires_at = (datetime.now(UTC) + timedelta(hours=expires_in_hours)).isoformat().replace("+00:00", "Z")
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO enrollment_tokens (token_hash, organization_id, authorized_department_id, "
+                    "purpose, expires_at, revoked, issued_by, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)"
+                ),
+                (
+                    hash_credential(raw_token),
+                    organization_id,
+                    department_id,
+                    purpose,
+                    expires_at,
+                    issued_by,
+                    utc_now_iso(),
+                ),
+            )
+        return raw_token, expires_at
+
+    def enroll_installation_with_token(
+        self,
+        installation_id: str,
+        enrollment_token: str | None,
         extension_version: str,
         desktop_version: str | None,
         browser_major_version: int | None,
         compatibility_target: str | None,
-    ) -> None:
-        self.ensure_org(organization_id)
-        now = utc_now_iso()
+        allow_public_enroll: bool = False,
+        default_org_id: str = "org-default",
+    ) -> tuple[str, str | None, str] | tuple[None, None, str]:
+        """Returns (organization_id, department_id, raw_credential) on success or (None, None, error_code) on denial."""
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            existing_sql = self.db.adapt_sql("SELECT installation_id FROM installations WHERE installation_id = ?")
-            cur.execute(existing_sql, (installation_id,))
-            if cur.fetchone():
-                upd = self.db.adapt_sql(
-                    "UPDATE installations SET organization_id=?, department_id=?, credential_hash=?, "
-                    "credential_revoked=0, extension_version=?, desktop_version=?, browser_major_version=?, "
-                    "compatibility_target=? WHERE installation_id=?"
-                )
-                cur.execute(
-                    upd,
-                    (
-                        organization_id,
-                        department_id,
-                        credential_hash,
-                        extension_version,
-                        desktop_version,
-                        browser_major_version,
-                        compatibility_target,
-                        installation_id,
-                    ),
-                )
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT installation_id, organization_id, credential_revoked FROM installations WHERE installation_id = ?"
+                ),
+                (installation_id,),
+            )
+            existing_inst = cur.fetchone()
+            if existing_inst:
+                existing_dict = _row_to_dict(existing_inst)
+                if int(existing_dict.get("credential_revoked") or 0) == 1:
+                    return None, None, "installation_revoked"
+                return None, None, "installation_already_enrolled"
+
+            if not enrollment_token:
+                if not allow_public_enroll:
+                    return None, None, "enrollment_token_required"
+                org_id = default_org_id
+                dept_id: str | None = None
             else:
-                ins = self.db.adapt_sql(
+                tok_hash = hash_credential(enrollment_token)
+                cur.execute(
+                    self.db.adapt_sql("SELECT * FROM enrollment_tokens WHERE token_hash = ?"),
+                    (tok_hash,),
+                )
+                tok_row = cur.fetchone()
+                if not tok_row:
+                    return None, None, "invalid_enrollment_token"
+                tok = _row_to_dict(tok_row)
+                if int(tok.get("revoked") or 0) == 1:
+                    return None, None, "enrollment_token_revoked"
+                if tok.get("consumed_at"):
+                    return None, None, "enrollment_token_consumed"
+                try:
+                    exp_dt = datetime.fromisoformat(str(tok["expires_at"]).replace("Z", "+00:00"))
+                except ValueError:
+                    return None, None, "enrollment_token_expired"
+                if now_dt > exp_dt:
+                    return None, None, "enrollment_token_expired"
+
+                org_id = str(tok["organization_id"])
+                dept_id = tok.get("authorized_department_id")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE enrollment_tokens SET consumed_at = ?, consumed_by_installation_id = ? "
+                        "WHERE token_hash = ? AND consumed_at IS NULL"
+                    ),
+                    (now_iso, installation_id, tok_hash),
+                )
+                if not cur.rowcount:
+                    return None, None, "enrollment_token_consumed"
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO organizations (organization_id, name, created_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (organization_id) DO NOTHING"
+                ),
+                (org_id, org_id, now_iso),
+            )
+            raw_cred = generate_credential("pmt")
+            cur.execute(
+                self.db.adapt_sql(
                     "INSERT INTO installations (installation_id, organization_id, department_id, extension_version, "
                     "desktop_version, browser_major_version, compatibility_target, credential_hash, credential_revoked, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"
-                )
-                cur.execute(
-                    ins,
-                    (
-                        installation_id,
-                        organization_id,
-                        department_id,
-                        extension_version,
-                        desktop_version,
-                        browser_major_version,
-                        compatibility_target,
-                        credential_hash,
-                        now,
-                    ),
-                )
+                ),
+                (
+                    installation_id,
+                    org_id,
+                    dept_id,
+                    extension_version,
+                    desktop_version,
+                    browser_major_version,
+                    compatibility_target,
+                    hash_credential(raw_cred),
+                    now_iso,
+                ),
+            )
+            return org_id, dept_id, raw_cred
+
+    def rotate_installation_credential(self, installation_id: str, organization_id: str) -> str | None:
+        new_cred = generate_credential("pmt")
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE installations SET credential_hash = ? "
+                    "WHERE installation_id = ? AND organization_id = ? AND credential_revoked = 0"
+                ),
+                (hash_credential(new_cred), installation_id, organization_id),
+            )
+            if not cur.rowcount:
+                return None
+        return new_cred
 
     def get_installation(self, installation_id: str) -> dict[str, Any] | None:
         with self.db.transaction() as conn:
@@ -107,6 +256,104 @@ class TelemetryRepository:
             )
             return bool(cur.rowcount)
 
+    # --- Real admin auth (PBKDF2 users & session tokens) ---
+
+    def create_admin_user(
+        self,
+        username: str,
+        password: str,
+        organization_id: str,
+        department_ids: list[str],
+        roles: list[str],
+    ) -> dict[str, Any]:
+        self.ensure_org(organization_id)
+        user_id = f"usr_{uuid4().hex[:12]}"
+        now_iso = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO admin_users (user_id, username, password_hash, organization_id, "
+                    "department_ids_json, roles_json, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)"
+                ),
+                (
+                    user_id,
+                    username,
+                    hash_password(password),
+                    organization_id,
+                    json.dumps(department_ids),
+                    json.dumps(roles),
+                    now_iso,
+                ),
+            )
+        return {
+            "userId": user_id,
+            "username": username,
+            "organizationId": organization_id,
+            "departmentIds": department_ids,
+            "roles": roles,
+        }
+
+    def authenticate_user(self, username: str, password: str, ttl_hours: int = 12) -> dict[str, Any] | None:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(self.db.adapt_sql("SELECT * FROM admin_users WHERE username = ? AND active = 1"), (username,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            user = _row_to_dict(row)
+            if not verify_password(password, str(user["password_hash"])):
+                return None
+            session_token = generate_credential("pms")
+            expires_at = (datetime.now(UTC) + timedelta(hours=ttl_hours)).isoformat().replace("+00:00", "Z")
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO admin_sessions (session_hash, user_id, organization_id, department_ids_json, "
+                    "roles_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    hash_credential(session_token),
+                    user["user_id"],
+                    user["organization_id"],
+                    user["department_ids_json"],
+                    user["roles_json"],
+                    expires_at,
+                    utc_now_iso(),
+                ),
+            )
+            return {
+                "token": session_token,
+                "expiresAt": expires_at,
+                "userId": str(user["user_id"]),
+                "organizationId": str(user["organization_id"]),
+                "roles": json.loads(str(user["roles_json"] or "[]")),
+                "departmentIds": json.loads(str(user["department_ids_json"] or "[]")),
+            }
+
+    def resolve_session_principal(self, raw_token: str) -> AuthPrincipal | None:
+        sess_hash = hash_credential(raw_token)
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(self.db.adapt_sql("SELECT * FROM admin_sessions WHERE session_hash = ?"), (sess_hash,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            sess = _row_to_dict(row)
+            try:
+                exp = datetime.fromisoformat(str(sess["expires_at"]).replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if datetime.now(UTC) > exp:
+                return None
+            return AuthPrincipal(
+                actor_id=str(sess["user_id"]),
+                organization_id=str(sess["organization_id"]),
+                roles=tuple(json.loads(str(sess["roles_json"] or "[]"))),
+                department_ids=tuple(json.loads(str(sess["department_ids_json"] or "[]"))),
+            )
+
+    # --- Atomic idempotent ingestion with conflict detection & order-independent projection (P0-06/07/08) ---
+
     def ingest_events_atomic(
         self,
         batch_id: str,
@@ -115,36 +362,82 @@ class TelemetryRepository:
         department_id: str | None,
         first_sequence: int,
         last_sequence: int,
-        events: list[TelemetryEventV1],
-        rejected_count: int,
-    ) -> tuple[list[str], list[str]]:
+        events: list[tuple[TelemetryEventV1, dict[str, Any]]],
+        pre_rejected: list[RejectedEvent],
+    ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
         accepted: list[str] = []
         duplicates: list[str] = []
+        rejected: list[RejectedEvent] = list(pre_rejected)
+        touched_runs: set[tuple[str, str, str]] = set()
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            for ev in events:
-                exists_sql = self.db.adapt_sql(
-                    "SELECT event_id FROM telemetry_events WHERE event_id = ? OR (installation_id = ? AND sequence = ?)"
+            for ev, raw_ev in events:
+                digest = canonical_event_digest(raw_ev)
+
+                # Atomic insert into digest ledger prevents concurrent race conditions
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO telemetry_event_digests (event_id, organization_id, installation_id, sequence, payload_sha256, recorded_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING"
+                    ),
+                    (ev.eventId, organization_id, installation_id, ev.sequence, digest, now),
                 )
-                cur.execute(exists_sql, (ev.eventId, installation_id, ev.sequence))
-                if cur.fetchone():
-                    duplicates.append(ev.eventId)
+                if cur.rowcount == 0:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT organization_id, installation_id, payload_sha256 FROM telemetry_event_digests WHERE event_id = ?"
+                        ),
+                        (ev.eventId,),
+                    )
+                    existing_digest = _row_to_dict(cur.fetchone())
+                    if (
+                        existing_digest.get("organization_id") == organization_id
+                        and existing_digest.get("installation_id") == installation_id
+                        and existing_digest.get("payload_sha256") == digest
+                    ):
+                        duplicates.append(ev.eventId)
+                    else:
+                        rejected.append(
+                            RejectedEvent(
+                                eventId=ev.eventId,
+                                reason="event_id_payload_conflict",
+                                errorCode="EVENT_CONFLICT",
+                                permanent=True,
+                            )
+                        )
                     continue
 
-                ins_sql = self.db.adapt_sql(
-                    "INSERT INTO telemetry_events ("
-                    "event_id, organization_id, department_id, installation_id, sequence, schema_version, "
-                    "event_type, event_class, severity, source, occurred_at, received_at, "
-                    "extension_version, compatibility_target, pseudonymous_user_id, workflow_id, category_id, "
-                    "run_id, attempt_id, trace_id, span_id, parent_span_id, step_id, capability_id, "
-                    "outcome_status, duration_ms, error_code, error_category, certainty, side_effect_state, "
-                    "metrics_json, attributes_json"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                )
+                # Also guard sequence conflict under same installation
                 cur.execute(
-                    ins_sql,
+                    self.db.adapt_sql("SELECT event_id FROM telemetry_events WHERE installation_id = ? AND sequence = ?"),
+                    (installation_id, ev.sequence),
+                )
+                seq_hit = cur.fetchone()
+                if seq_hit:
+                    rejected.append(
+                        RejectedEvent(
+                            eventId=ev.eventId,
+                            reason="sequence_already_used_by_different_event",
+                            errorCode="SEQUENCE_CONFLICT",
+                            permanent=True,
+                        )
+                    )
+                    cur.execute(self.db.adapt_sql("DELETE FROM telemetry_event_digests WHERE event_id = ?"), (ev.eventId,))
+                    continue
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO telemetry_events ("
+                        "event_id, organization_id, department_id, installation_id, sequence, schema_version, "
+                        "event_type, event_class, severity, source, occurred_at, received_at, "
+                        "extension_version, compatibility_target, pseudonymous_user_id, workflow_id, category_id, "
+                        "run_id, attempt_id, trace_id, span_id, parent_span_id, step_id, capability_id, "
+                        "outcome_status, duration_ms, error_code, error_category, certainty, side_effect_state, "
+                        "metrics_json, attributes_json"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
                     (
                         ev.eventId,
                         organization_id,
@@ -181,25 +474,30 @@ class TelemetryRepository:
                     ),
                 )
                 accepted.append(ev.eventId)
-                self._project_event(cur, ev, organization_id, department_id, installation_id, now)
+                if ev.workflow and ev.workflow.runId:
+                    touched_runs.add((organization_id, installation_id, ev.workflow.runId))
+                if ev.severity in {"error", "critical"} and ev.outcome and ev.outcome.errorCategory != "USER_CANCELLED":
+                    self._project_error(cur, ev, organization_id, installation_id)
 
-            batch_sql = self.db.adapt_sql(
-                "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
-                "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
-            )
+            for org_id, inst_id, run_id in touched_runs:
+                self._rebuild_run_projection(cur, org_id, inst_id, run_id, now)
+
             cur.execute(
-                batch_sql,
+                self.db.adapt_sql(
+                    "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
+                    "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
+                ),
                 (
                     batch_id,
                     organization_id,
                     installation_id,
                     first_sequence,
                     last_sequence,
-                    len(events) + rejected_count,
+                    len(events) + len(pre_rejected),
                     len(accepted),
                     len(duplicates),
-                    rejected_count,
+                    len(rejected),
                     now,
                 ),
             )
@@ -210,187 +508,202 @@ class TelemetryRepository:
                 ),
                 (now, now, installation_id),
             )
-        return accepted, duplicates
+        return accepted, duplicates, rejected
 
-    def _project_event(
+    def _rebuild_run_projection(
+        self,
+        cur: Any,
+        organization_id: str,
+        installation_id: str,
+        run_id: str,
+        now: str,
+    ) -> None:
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT * FROM telemetry_events "
+                "WHERE organization_id = ? AND installation_id = ? AND run_id = ? "
+                "ORDER BY occurred_at ASC, sequence ASC"
+            ),
+            (organization_id, installation_id, run_id),
+        )
+        rows = [_row_to_dict(r) for r in cur.fetchall()]
+        if not rows:
+            return
+
+        first = rows[0]
+        has_start = False
+        has_terminal = False
+        status = "started"
+        status_rank = STATUS_RANK["started"]
+        completed_at: str | None = None
+        duration_ms: int | None = None
+        item_detected = item_processed = item_verified = item_failed = item_skipped = item_unknown = 0
+        error_count = 0
+        wal_pending_steps: set[str] = set()
+
+        for r in rows:
+            ev_type = str(r["event_type"])
+            out_status = str(r["outcome_status"] or "")
+            metrics = json.loads(str(r["metrics_json"])) if r.get("metrics_json") else {}
+            attrs = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else {}
+            delta = int(metrics.get("itemCount", 1))
+
+            if ev_type == "workflow.started":
+                has_start = True
+            if ev_type.startswith("workflow.") and out_status:
+                rank = STATUS_RANK.get(out_status, 0)
+                if rank >= status_rank:
+                    status = out_status
+                    status_rank = rank
+                if out_status in TERMINAL_STATUSES:
+                    has_terminal = True
+                    completed_at = str(r["occurred_at"])
+                if r.get("duration_ms") is not None:
+                    duration_ms = int(r["duration_ms"])
+
+            if ev_type == "business.item.detected":
+                item_detected += delta
+            elif ev_type == "business.item.processed":
+                item_processed += delta
+            elif ev_type == "business.item.verified":
+                item_verified += delta
+            elif ev_type == "business.item.failed":
+                item_failed += delta
+            elif ev_type == "business.item.skipped":
+                item_skipped += delta
+            elif ev_type == "business.item.unknown":
+                item_unknown += delta
+
+            wal_step = str(attrs.get("walStep") or "default")
+            if ev_type in {"wal.intent.persisted", "wal.pending_verification"}:
+                wal_pending_steps.add(wal_step)
+            elif ev_type in {"wal.receipt.verified", "wal.not_sent"}:
+                wal_pending_steps.discard(wal_step)
+
+            if str(r.get("severity")) in {"error", "critical"}:
+                error_count += 1
+
+        has_wal_pending = 1 if wal_pending_steps else 0
+        if has_wal_pending:
+            completeness_status = "pending_verification"
+            data_complete = 0
+        elif not has_start:
+            completeness_status = "missing_start"
+            data_complete = 0
+        elif not has_terminal:
+            completeness_status = "missing_terminal"
+            data_complete = 0
+        else:
+            completeness_status = "complete"
+            data_complete = 1
+
+        cur.execute(
+            self.db.adapt_sql(
+                "INSERT INTO workflow_runs_v2 ("
+                "organization_id, installation_id, run_id, department_id, workflow_id, category_id, trace_id, "
+                "extension_version, pseudonymous_user_id, status, started_at, completed_at, duration_ms, "
+                "item_detected, item_processed, item_verified, item_failed, item_skipped, item_unknown, "
+                "error_count, has_wal_pending, data_complete, completeness_status, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (organization_id, installation_id, run_id) DO UPDATE SET "
+                "status=excluded.status, started_at=excluded.started_at, completed_at=excluded.completed_at, "
+                "duration_ms=excluded.duration_ms, item_detected=excluded.item_detected, "
+                "item_processed=excluded.item_processed, item_verified=excluded.item_verified, "
+                "item_failed=excluded.item_failed, item_skipped=excluded.item_skipped, "
+                "item_unknown=excluded.item_unknown, error_count=excluded.error_count, "
+                "has_wal_pending=excluded.has_wal_pending, data_complete=excluded.data_complete, "
+                "completeness_status=excluded.completeness_status, updated_at=excluded.updated_at"
+            ),
+            (
+                organization_id,
+                installation_id,
+                run_id,
+                first.get("department_id"),
+                str(first.get("workflow_id") or "unknown"),
+                first.get("category_id"),
+                str(first.get("trace_id") or run_id),
+                first.get("extension_version"),
+                first.get("pseudonymous_user_id"),
+                status,
+                str(first["occurred_at"]),
+                completed_at,
+                duration_ms,
+                item_detected,
+                item_processed,
+                item_verified,
+                item_failed,
+                item_skipped,
+                item_unknown,
+                error_count,
+                has_wal_pending,
+                data_complete,
+                completeness_status,
+                now,
+            ),
+        )
+
+    def _project_error(
         self,
         cur: Any,
         ev: TelemetryEventV1,
         organization_id: str,
-        department_id: str | None,
         installation_id: str,
-        now: str,
     ) -> None:
-        if ev.workflow and ev.workflow.runId:
-            run_id = ev.workflow.runId
-            cur.execute(self.db.adapt_sql("SELECT * FROM workflow_runs WHERE run_id = ?"), (run_id,))
-            existing = cur.fetchone()
-            row = (
-                _row_to_dict(existing)
-                if existing
-                else {
-                    "run_id": run_id,
-                    "organization_id": organization_id,
-                    "department_id": department_id or (ev.actor.departmentId if ev.actor else None),
-                    "installation_id": installation_id,
-                    "workflow_id": ev.workflow.workflowId,
-                    "category_id": ev.workflow.categoryId,
-                    "trace_id": ev.trace.traceId if ev.trace else run_id,
-                    "extension_version": ev.release.extensionVersion,
-                    "pseudonymous_user_id": ev.actor.pseudonymousUserId if ev.actor else None,
-                    "status": "started",
-                    "started_at": ev.occurredAt,
-                    "completed_at": None,
-                    "duration_ms": None,
-                    "item_detected": 0,
-                    "item_processed": 0,
-                    "item_verified": 0,
-                    "item_failed": 0,
-                    "item_skipped": 0,
-                    "item_unknown": 0,
-                    "error_count": 0,
-                    "has_wal_pending": 0,
-                    "data_complete": 0,
-                    "updated_at": now,
-                }
+        attrs = ev.attributes or {}
+        wf_id = ev.workflow.workflowId if ev.workflow else "global"
+        comp = str(attrs.get("componentId") or (ev.trace.capabilityId if ev.trace else None) or "unknown")
+        stack_sig = str(attrs.get("stackSignature") or "none")
+        assert ev.outcome is not None
+        fp = compute_error_fingerprint(wf_id, ev.outcome.errorCategory, ev.outcome.errorCode, comp, stack_sig)
+
+        cur.execute(
+            self.db.adapt_sql("SELECT * FROM error_fingerprints_v2 WHERE organization_id = ? AND fingerprint = ?"),
+            (organization_id, fp),
+        )
+        ex = cur.fetchone()
+        if ex:
+            d = _row_to_dict(ex)
+            insts = set(json.loads(str(d["affected_installations_json"] or "[]")))
+            insts.add(installation_id)
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE error_fingerprints_v2 SET occurrence_count = occurrence_count + 1, "
+                    "last_seen_at = ?, affected_installations_json = ?, primary_version = ? "
+                    "WHERE organization_id = ? AND fingerprint = ?"
+                ),
+                (ev.occurredAt, json.dumps(sorted(insts)), ev.release.extensionVersion, organization_id, fp),
             )
-            if ev.eventType.startswith("workflow.") and ev.outcome:
-                row["status"] = ev.outcome.status
-                if ev.outcome.status in {"success", "partial_success", "failed", "cancelled", "interrupted", "blocked"}:
-                    row["completed_at"] = ev.occurredAt
-                    row["data_complete"] = 1
-                if ev.outcome.durationMs is not None:
-                    row["duration_ms"] = ev.outcome.durationMs
-            delta = int(ev.metrics.get("itemCount", 1)) if ev.metrics else 1
-            if ev.eventType == "business.item.detected":
-                row["item_detected"] = int(row["item_detected"] or 0) + delta
-            elif ev.eventType == "business.item.processed":
-                row["item_processed"] = int(row["item_processed"] or 0) + delta
-            elif ev.eventType == "business.item.verified":
-                row["item_verified"] = int(row["item_verified"] or 0) + delta
-            elif ev.eventType == "business.item.failed":
-                row["item_failed"] = int(row["item_failed"] or 0) + delta
-            elif ev.eventType == "business.item.skipped":
-                row["item_skipped"] = int(row["item_skipped"] or 0) + delta
-            elif ev.eventType == "business.item.unknown":
-                row["item_unknown"] = int(row["item_unknown"] or 0) + delta
-            if ev.eventType == "wal.pending_verification":
-                row["has_wal_pending"] = 1
-            if ev.severity in {"error", "critical"}:
-                row["error_count"] = int(row["error_count"] or 0) + 1
-            row["updated_at"] = now
-
-            if existing:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "UPDATE workflow_runs SET status=?, completed_at=?, duration_ms=?, "
-                        "item_detected=?, item_processed=?, item_verified=?, item_failed=?, item_skipped=?, item_unknown=?, "
-                        "error_count=?, has_wal_pending=?, data_complete=?, updated_at=? WHERE run_id=?"
-                    ),
-                    (
-                        row["status"],
-                        row["completed_at"],
-                        row["duration_ms"],
-                        row["item_detected"],
-                        row["item_processed"],
-                        row["item_verified"],
-                        row["item_failed"],
-                        row["item_skipped"],
-                        row["item_unknown"],
-                        row["error_count"],
-                        row["has_wal_pending"],
-                        row["data_complete"],
-                        row["updated_at"],
-                        run_id,
-                    ),
-                )
-            else:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "INSERT INTO workflow_runs (run_id, organization_id, department_id, installation_id, "
-                        "workflow_id, category_id, trace_id, extension_version, pseudonymous_user_id, status, "
-                        "started_at, completed_at, duration_ms, item_detected, item_processed, item_verified, "
-                        "item_failed, item_skipped, item_unknown, error_count, has_wal_pending, data_complete, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    (
-                        row["run_id"],
-                        row["organization_id"],
-                        row["department_id"],
-                        row["installation_id"],
-                        row["workflow_id"],
-                        row["category_id"],
-                        row["trace_id"],
-                        row["extension_version"],
-                        row["pseudonymous_user_id"],
-                        row["status"],
-                        row["started_at"],
-                        row["completed_at"],
-                        row["duration_ms"],
-                        row["item_detected"],
-                        row["item_processed"],
-                        row["item_verified"],
-                        row["item_failed"],
-                        row["item_skipped"],
-                        row["item_unknown"],
-                        row["error_count"],
-                        row["has_wal_pending"],
-                        row["data_complete"],
-                        row["updated_at"],
-                    ),
-                )
-
-        if ev.severity in {"error", "critical"} and ev.outcome and ev.outcome.errorCategory != "USER_CANCELLED":
-            attrs = ev.attributes or {}
-            wf_id = ev.workflow.workflowId if ev.workflow else "global"
-            comp = str(attrs.get("componentId") or (ev.trace.capabilityId if ev.trace else None) or "unknown")
-            stack_sig = str(attrs.get("stackSignature") or "none")
-            fp = compute_error_fingerprint(wf_id, ev.outcome.errorCategory, ev.outcome.errorCode, comp, stack_sig)
-            cur.execute(self.db.adapt_sql("SELECT * FROM error_fingerprints WHERE fingerprint = ?"), (fp,))
-            ex = cur.fetchone()
-            if ex:
-                d = _row_to_dict(ex)
-                insts = set(json.loads(d["affected_installations_json"] or "[]"))
-                insts.add(installation_id)
-                cur.execute(
-                    self.db.adapt_sql(
-                        "UPDATE error_fingerprints SET occurrence_count = occurrence_count + 1, "
-                        "last_seen_at = ?, affected_installations_json = ?, primary_version = ? WHERE fingerprint = ?"
-                    ),
-                    (ev.occurredAt, json.dumps(sorted(insts)), ev.release.extensionVersion, fp),
-                )
-            else:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "INSERT INTO error_fingerprints (fingerprint, organization_id, workflow_id, error_category, "
-                        "error_code, component_id, status, occurrence_count, first_seen_at, last_seen_at, "
-                        "affected_installations_json, primary_version, sample_run_id, severity, recoverable) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    (
-                        fp,
-                        organization_id,
-                        wf_id,
-                        ev.outcome.errorCategory or "UNKNOWN",
-                        ev.outcome.errorCode or "UNKNOWN",
-                        comp,
-                        ev.occurredAt,
-                        ev.occurredAt,
-                        json.dumps([installation_id]),
-                        ev.release.extensionVersion,
-                        ev.workflow.runId if ev.workflow else None,
-                        ev.severity,
-                        1 if attrs.get("recoverable") is True else 0,
-                    ),
-                )
+        else:
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO error_fingerprints_v2 (organization_id, fingerprint, workflow_id, error_category, "
+                    "error_code, component_id, status, occurrence_count, first_seen_at, last_seen_at, "
+                    "affected_installations_json, primary_version, sample_run_id, severity, recoverable) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    organization_id,
+                    fp,
+                    wf_id,
+                    ev.outcome.errorCategory or "UNKNOWN",
+                    ev.outcome.errorCode or "UNKNOWN",
+                    comp,
+                    ev.occurredAt,
+                    ev.occurredAt,
+                    json.dumps([installation_id]),
+                    ev.release.extensionVersion,
+                    ev.workflow.runId if ev.workflow else None,
+                    ev.severity,
+                    1 if attrs.get("recoverable") is True else 0,
+                ),
+            )
 
     def rebuild_daily_metrics(self, organization_id: str) -> int:
-        """Idempotent full recomputation of workflow_daily_metrics from raw events/runs (handles late arrivals)."""
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(self.db.adapt_sql("DELETE FROM workflow_daily_metrics WHERE organization_id = ?"), (organization_id,))
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs WHERE organization_id = ?"),
+                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
                 (organization_id,),
             )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
@@ -444,32 +757,35 @@ class TelemetryRepository:
                 )
             return len(buckets)
 
-    def get_overview_metrics(self, organization_id: str, department_id: str | None = None) -> dict[str, Any]:
+    # --- Tenant-scoped analytics queries (P1-06) ---
+
+    def get_overview_metrics(
+        self,
+        scope: TenantScope,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> dict[str, Any]:
+        dept_sql, dept_params = _dept_clause(scope)
+        time_sql, time_params = _time_clause(date_from, date_to)
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            if department_id:
-                cur.execute(
-                    self.db.adapt_sql("SELECT * FROM workflow_runs WHERE organization_id = ? AND department_id = ?"),
-                    (organization_id, department_id),
-                )
-            else:
-                cur.execute(
-                    self.db.adapt_sql("SELECT * FROM workflow_runs WHERE organization_id = ?"),
-                    (organization_id,),
-                )
+            cur.execute(
+                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                tuple([scope.organization_id, *dept_params, *time_params]),
+            )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql("SELECT * FROM installations WHERE organization_id = ?"),
-                (organization_id,),
+                (scope.organization_id,),
             )
             installations = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
                 ),
-                (organization_id,),
+                (scope.organization_id,),
             )
-            baselines = {_row_to_dict(r)["workflow_id"]: _row_to_dict(r) for r in cur.fetchall()}
+            baselines = [_row_to_dict(r) for r in cur.fetchall()]
 
         active_users = {r["pseudonymous_user_id"] for r in runs if r.get("pseudonymous_user_id")}
         verified = sum(int(r["item_verified"] or 0) for r in runs)
@@ -478,11 +794,17 @@ class TelemetryRepository:
         denom = verified + failed
         success_rate = round(verified / denom, 4) if denom > 0 else None
 
-        saved_seconds = 0.0
+        baseline_workload_seconds = 0.0
+        matched_any_baseline = False
         for r in runs:
-            bl = baselines.get(r["workflow_id"])
-            if bl:
-                saved_seconds += int(r["item_verified"] or 0) * float(bl["baseline_seconds_per_unit"])
+            wf_baselines = [
+                b for b in baselines if b["workflow_id"] == r["workflow_id"] and _baseline_applies(b, str(r["started_at"]))
+            ]
+            if wf_baselines:
+                matched_any_baseline = True
+                # Pick latest effective_from matching this run's date
+                chosen = max(wf_baselines, key=lambda b: str(b["effective_from"]))
+                baseline_workload_seconds += int(r["item_verified"] or 0) * float(chosen["baseline_seconds_per_unit"])
 
         unsynced = sum(
             1
@@ -492,25 +814,33 @@ class TelemetryRepository:
         latest_sync = max((i["last_received_at"] for i in installations if i.get("last_received_at")), default=None)
 
         return {
-            "organizationId": organization_id,
+            "organizationId": scope.organization_id,
             "totalRuns": len(runs),
             "activeUsers": len(active_users),
             "verifiedItems": verified,
             "failedItems": failed,
             "unknownItems": unknown,
             "confirmedSuccessRate": success_rate,
-            "estimatedSavedHours": round(saved_seconds / 3600.0, 2) if baselines else None,
+            "baselineWorkloadHours": round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None,
+            "estimatedSavedHours": round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None,
             "totalInstallations": len(installations),
             "unsyncedInstallations": unsynced,
             "lastDataSyncedAt": latest_sync,
         }
 
-    def get_workflow_metrics(self, organization_id: str) -> list[dict[str, Any]]:
+    def get_workflow_metrics(
+        self,
+        scope: TenantScope,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> list[dict[str, Any]]:
+        dept_sql, dept_params = _dept_clause(scope)
+        time_sql, time_params = _time_clause(date_from, date_to)
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs WHERE organization_id = ?"),
-                (organization_id,),
+                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                tuple([scope.organization_id, *dept_params, *time_params]),
             )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -542,17 +872,58 @@ class TelemetryRepository:
             )
         return items
 
+    def get_department_metrics(
+        self,
+        scope: TenantScope,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> list[dict[str, Any]]:
+        dept_sql, dept_params = _dept_clause(scope)
+        time_sql, time_params = _time_clause(date_from, date_to)
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                tuple([scope.organization_id, *dept_params, *time_params]),
+            )
+            runs = [_row_to_dict(r) for r in cur.fetchall()]
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in runs:
+            grouped[str(r.get("department_id") or "unassigned")].append(r)
+
+        results: list[dict[str, Any]] = []
+        for dept_id, rows in sorted(grouped.items()):
+            verified = sum(int(r["item_verified"] or 0) for r in rows)
+            failed = sum(int(r["item_failed"] or 0) for r in rows)
+            denom = verified + failed
+            results.append(
+                {
+                    "departmentId": dept_id,
+                    "runCount": len(rows),
+                    "activeUsers": len({r["pseudonymous_user_id"] for r in rows if r.get("pseudonymous_user_id")}),
+                    "workflowCount": len({r["workflow_id"] for r in rows}),
+                    "verifiedItems": verified,
+                    "failedItems": failed,
+                    "confirmedSuccessRate": round(verified / denom, 4) if denom > 0 else None,
+                }
+            )
+        return results
+
     def list_runs(
         self,
-        organization_id: str,
+        scope: TenantScope,
         workflow_id: str | None = None,
         status: str | None = None,
         version: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
+        dept_sql, dept_params = _dept_clause(scope)
+        time_sql, time_params = _time_clause(date_from, date_to)
         clauses = ["organization_id = ?"]
-        params: list[Any] = [organization_id]
+        params: list[Any] = [scope.organization_id]
         if workflow_id:
             clauses.append("workflow_id = ?")
             params.append(workflow_id)
@@ -562,21 +933,22 @@ class TelemetryRepository:
         if version:
             clauses.append("extension_version = ?")
             params.append(version)
-        where = " AND ".join(clauses)
+        where = " AND ".join(clauses) + dept_sql + time_sql
+        all_params = [*params, *dept_params, *time_params]
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM workflow_runs WHERE {where}"), tuple(params))
+            cur.execute(self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM workflow_runs_v2 WHERE {where}"), tuple(all_params))
             total = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs WHERE {where} ORDER BY started_at DESC LIMIT ? OFFSET ?"),
-                tuple([*params, safe_limit, safe_offset]),
+                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE {where} ORDER BY started_at DESC LIMIT ? OFFSET ?"),
+                tuple([*all_params, safe_limit, safe_offset]),
             )
             items = [_row_to_dict(r) for r in cur.fetchall()]
         return {"total": total, "limit": safe_limit, "offset": safe_offset, "items": items}
 
-    def get_run_spans(self, organization_id: str, run_id: str) -> list[dict[str, Any]]:
+    def get_run_spans(self, scope: TenantScope, run_id: str) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -584,46 +956,46 @@ class TelemetryRepository:
                     "SELECT event_id, event_type, severity, occurred_at, trace_id, span_id, parent_span_id, "
                     "step_id, capability_id, outcome_status, duration_ms, error_code, error_category, "
                     "side_effect_state, attributes_json FROM telemetry_events "
-                    "WHERE organization_id = ? AND run_id = ? ORDER BY sequence ASC"
+                    "WHERE organization_id = ? AND run_id = ? ORDER BY occurred_at ASC, sequence ASC"
                 ),
-                (organization_id, run_id),
+                (scope.organization_id, run_id),
             )
             return [_row_to_dict(r) for r in cur.fetchall()]
 
-    def list_errors(self, organization_id: str, status: str | None = None) -> list[dict[str, Any]]:
+    def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if status:
                 cur.execute(
                     self.db.adapt_sql(
-                        "SELECT * FROM error_fingerprints WHERE organization_id = ? AND status = ? ORDER BY occurrence_count DESC"
+                        "SELECT * FROM error_fingerprints_v2 WHERE organization_id = ? AND status = ? ORDER BY occurrence_count DESC"
                     ),
-                    (organization_id, status),
+                    (scope.organization_id, status),
                 )
             else:
                 cur.execute(
                     self.db.adapt_sql(
-                        "SELECT * FROM error_fingerprints WHERE organization_id = ? ORDER BY occurrence_count DESC"
+                        "SELECT * FROM error_fingerprints_v2 WHERE organization_id = ? ORDER BY occurrence_count DESC"
                     ),
-                    (organization_id,),
+                    (scope.organization_id,),
                 )
             return [_row_to_dict(r) for r in cur.fetchall()]
 
-    def update_error_status(self, organization_id: str, fingerprint: str, status: str) -> bool:
+    def update_error_status(self, scope: TenantScope, fingerprint: str, status: str) -> bool:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql("UPDATE error_fingerprints SET status = ? WHERE organization_id = ? AND fingerprint = ?"),
-                (status, organization_id, fingerprint),
+                self.db.adapt_sql("UPDATE error_fingerprints_v2 SET status = ? WHERE organization_id = ? AND fingerprint = ?"),
+                (status, scope.organization_id, fingerprint),
             )
             return bool(cur.rowcount)
 
-    def list_installations(self, organization_id: str) -> list[dict[str, Any]]:
+    def list_installations(self, scope: TenantScope) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql("SELECT * FROM installations WHERE organization_id = ? ORDER BY created_at DESC"),
-                (organization_id,),
+                (scope.organization_id,),
             )
             rows = [_row_to_dict(r) for r in cur.fetchall()]
         for row in rows:
@@ -661,21 +1033,21 @@ class TelemetryRepository:
             )
         return {"baselineId": baseline_id, **payload.model_dump(), "updatedAt": now}
 
-    def list_baselines(self, organization_id: str) -> list[dict[str, Any]]:
+    def list_baselines(self, scope: TenantScope) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql("SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? ORDER BY updated_at DESC"),
-                (organization_id,),
+                (scope.organization_id,),
             )
             return [_row_to_dict(r) for r in cur.fetchall()]
 
-    def get_release_regressions(self, organization_id: str) -> list[dict[str, Any]]:
+    def get_release_regressions(self, scope: TenantScope) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs WHERE organization_id = ?"),
-                (organization_id,),
+                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
+                (scope.organization_id,),
             )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
         by_version: dict[str, list[dict[str, Any]]] = defaultdict(list)

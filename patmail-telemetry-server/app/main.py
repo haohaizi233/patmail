@@ -1,10 +1,10 @@
-"""FastAPI application entrypoint for PatMail Telemetry Server."""
+"""FastAPI application entrypoint for PatMail Telemetry Server (Phase 8 hardened)."""
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -18,54 +18,105 @@ from app.core.database import Database
 from app.domain.analytics import utc_now_iso
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
+    AdminUserCreate,
     BaselineUpsert,
     BatchRequest,
     BatchResponse,
+    EnrollmentTokenCreate,
+    EnrollmentTokenResponse,
     EnrollRequest,
     EnrollResponse,
     ErrorLifecycleUpdate,
+    LoginRequest,
+    LoginResponse,
     RejectedEvent,
     TelemetryEventV1,
 )
 from app.security.auth import (
     AuthPrincipal,
     detect_sensitive_event,
-    generate_credential,
-    hash_credential,
     verify_credential,
 )
 
-MIGRATION_FILE = Path(__file__).resolve().parent.parent / "migrations" / "001_initial_schema.sql"
+MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+
+
+async def read_body_bounded(request: Request, max_bytes: int) -> bytes:
+    """Stream request body and abort immediately when exceeding max_bytes."""
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(status_code=413, detail="batch_payload_too_large")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def decompress_gzip_bounded(raw: bytes, max_bytes: int) -> bytes:
+    """Streaming gzip decompression that halts immediately if decompressed size exceeds max_bytes."""
+    try:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = bytearray()
+        chunk_size = 64 * 1024
+        for idx in range(0, len(raw), chunk_size):
+            part = dec.decompress(raw[idx : idx + chunk_size], max_bytes - len(out) + 1)
+            out.extend(part)
+            if len(out) > max_bytes or dec.unconsumed_tail:
+                raise HTTPException(status_code=413, detail="decompressed_payload_too_large")
+        tail = dec.flush()
+        if len(out) + len(tail) > max_bytes:
+            raise HTTPException(status_code=413, detail="decompressed_payload_too_large")
+        out.extend(tail)
+        return bytes(out)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="invalid_gzip_payload") from exc
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
+    cfg.validate_startup()
     db = Database(cfg.database_url)
-    db.init_schema(MIGRATION_FILE)
+    for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        db.init_schema(migration)
     repo = TelemetryRepository(db)
 
-    app = FastAPI(title="PatMail Telemetry Server", version="1.0.0")
+    app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
     app.state.db = db
     app.state.repo = repo
 
     def resolve_principal(
+        authorization: str | None = Header(default=None),
         x_admin_key: str | None = Header(default=None),
         x_org_id: str | None = Header(default=None),
         x_role: str | None = Header(default=None),
         x_department_id: str | None = Header(default=None),
         x_actor_id: str | None = Header(default=None),
     ) -> AuthPrincipal:
-        if cfg.admin_api_key and x_admin_key != cfg.admin_api_key:
-            raise HTTPException(status_code=401, detail="invalid_admin_key")
-        if not x_org_id or not x_role:
-            raise HTTPException(status_code=401, detail="missing_auth_context")
-        return AuthPrincipal(
-            actor_id=x_actor_id or "api-user",
-            organization_id=x_org_id,
-            role=x_role,
-            department_id=x_department_id,
-        )
+        # 1. Preferred: real Bearer session token issued by /api/v1/auth/login
+        if authorization and authorization.lower().startswith("bearer "):
+            raw_tok = authorization.split(" ", 1)[1].strip()
+            principal = repo.resolve_session_principal(raw_tok)
+            if principal is None:
+                raise HTTPException(status_code=401, detail="invalid_or_expired_session")
+            return principal
+
+        # 2. Controlled dev/test header auth (STRICTLY disabled in production)
+        if cfg.allow_dev_header_auth and cfg.environment in {"development", "test"}:
+            if cfg.admin_api_key and x_admin_key != cfg.admin_api_key:
+                raise HTTPException(status_code=401, detail="invalid_admin_key")
+            if not x_org_id or not x_role:
+                raise HTTPException(status_code=401, detail="missing_auth_context")
+            depts = (x_department_id,) if x_department_id else ()
+            return AuthPrincipal(
+                actor_id=x_actor_id or "dev-user",
+                organization_id=x_org_id,
+                roles=(x_role,),
+                department_ids=depts,
+            )
+
+        raise HTTPException(status_code=401, detail="authentication_required")
 
     def require_permission(permission: str):
         def _dep(principal: AuthPrincipal = Depends(resolve_principal)) -> AuthPrincipal:
@@ -86,25 +137,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="database_unavailable")
         return {"status": "ready", "time": utc_now_iso()}
 
+    # --- Real admin authentication ---
+
+    @app.post("/api/v1/auth/login", response_model=LoginResponse)
+    def login(payload: LoginRequest) -> LoginResponse:
+        res = repo.authenticate_user(payload.username, payload.password, cfg.session_ttl_hours)
+        if not res:
+            raise HTTPException(status_code=401, detail="invalid_credentials")
+        return LoginResponse(**res)
+
+    @app.get("/api/v1/auth/me")
+    def auth_me(principal: AuthPrincipal = Depends(resolve_principal)) -> dict[str, Any]:
+        return {
+            "userId": principal.actor_id,
+            "organizationId": principal.organization_id,
+            "roles": list(principal.roles),
+            "departmentIds": list(principal.department_ids),
+        }
+
+    @app.post("/api/v1/admin/users")
+    def create_user(
+        payload: AdminUserCreate,
+        principal: AuthPrincipal = Depends(require_permission("enrollment:write")),
+    ) -> dict[str, Any]:
+        return repo.create_admin_user(
+            username=payload.username,
+            password=payload.password,
+            organization_id=principal.organization_id,
+            department_ids=payload.departmentIds,
+            roles=payload.roles,
+        )
+
+    # --- Enrollment tokens & Installation lifecycle (P0-05) ---
+
+    @app.post("/api/v1/enrollment-tokens", response_model=EnrollmentTokenResponse)
+    def issue_enrollment_token(
+        payload: EnrollmentTokenCreate,
+        principal: AuthPrincipal = Depends(require_permission("enrollment:write")),
+    ) -> EnrollmentTokenResponse:
+        raw_token, expires_at = repo.create_enrollment_token(
+            organization_id=principal.organization_id,
+            department_id=payload.departmentId,
+            purpose=payload.purpose,
+            expires_in_hours=payload.expiresInHours,
+            issued_by=principal.actor_id,
+        )
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "enrollment_token.issue",
+            payload.departmentId or "org",
+            "ok",
+        )
+        return EnrollmentTokenResponse(
+            enrollmentToken=raw_token,
+            organizationId=principal.organization_id,
+            departmentId=payload.departmentId,
+            expiresAt=expires_at,
+        )
+
     @app.post("/api/v1/installations/enroll", response_model=EnrollResponse)
     def enroll(payload: EnrollRequest) -> EnrollResponse:
-        token = generate_credential()
-        repo.enroll_installation(
+        org_id, dept_id, cred_or_err = repo.enroll_installation_with_token(
             installation_id=payload.installationId,
-            organization_id=payload.organizationId,
-            department_id=payload.departmentId,
-            credential_hash=hash_credential(token),
+            enrollment_token=payload.enrollmentToken,
             extension_version=payload.extensionVersion,
             desktop_version=payload.desktopVersion,
             browser_major_version=payload.browserMajorVersion,
             compatibility_target=payload.compatibilityTarget,
+            allow_public_enroll=cfg.allow_public_enroll,
+            default_org_id=cfg.default_org_id,
         )
+        if org_id is None:
+            status_code = (
+                409 if cred_or_err == "installation_already_enrolled" else 403 if cred_or_err == "installation_revoked" else 401
+            )
+            raise HTTPException(status_code=status_code, detail=cred_or_err)
         return EnrollResponse(
             installationId=payload.installationId,
-            organizationId=payload.organizationId,
-            token=token,
+            organizationId=org_id,
+            departmentId=dept_id,
+            token=cred_or_err,
             syncWindow={"timezone": "Asia/Shanghai", "windowStart": "12:00", "windowEnd": "14:00"},
         )
+
+    @app.post("/api/v1/installations/{installation_id}/rotate")
+    def rotate(
+        installation_id: str,
+        principal: AuthPrincipal = Depends(require_permission("installations:write")),
+    ) -> dict[str, Any]:
+        new_cred = repo.rotate_installation_credential(installation_id, principal.organization_id)
+        if not new_cred:
+            raise HTTPException(status_code=404, detail="installation_not_found_or_revoked")
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "installation.rotate",
+            installation_id,
+            "ok",
+        )
+        return {"ok": True, "installationId": installation_id, "token": new_cred}
 
     @app.post("/api/v1/installations/{installation_id}/revoke")
     def revoke(
@@ -115,7 +249,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
-            principal.role,
+            principal.primary_role,
             "installation.revoke",
             installation_id,
             "ok" if ok else "not_found",
@@ -135,6 +269,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "maxBatchBytes": cfg.max_batch_bytes,
         }
 
+    # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
+
     @app.post("/api/v1/telemetry/events/batch", response_model=BatchResponse)
     async def ingest_batch(
         request: Request,
@@ -145,18 +281,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="missing_bearer_token")
         raw_token = authorization.split(" ", 1)[1].strip()
 
-        raw_body = await request.body()
-        if len(raw_body) > cfg.max_batch_bytes:
-            raise HTTPException(status_code=413, detail="batch_payload_too_large")
-
+        raw_body = await read_body_bounded(request, cfg.max_batch_bytes)
         if content_encoding and content_encoding.lower() == "gzip":
-            try:
-                decompressed = gzip.decompress(raw_body)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail="invalid_gzip_payload") from exc
-            if len(decompressed) > cfg.max_decompressed_bytes:
-                raise HTTPException(status_code=413, detail="decompressed_payload_too_large")
-            raw_body = decompressed
+            raw_body = decompress_gzip_bounded(raw_body, cfg.max_decompressed_bytes)
 
         try:
             parsed_json = json.loads(raw_body.decode("utf-8"))
@@ -173,30 +300,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not verify_credential(raw_token, str(inst["credential_hash"])):
             raise HTTPException(status_code=401, detail="invalid_installation_credential")
 
-        valid_events: list[TelemetryEventV1] = []
-        rejected: list[RejectedEvent] = []
+        valid_events: list[tuple[TelemetryEventV1, dict[str, Any]]] = []
+        pre_rejected: list[RejectedEvent] = []
         for raw_ev in batch.events:
             ev_id = str(raw_ev.get("eventId") or "unknown")
             if raw_ev.get("schemaVersion") != 1:
-                rejected.append(
+                pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason="unsupported_schema_version", errorCode="SCHEMA_VERSION", permanent=True)
+                )
+                continue
+            if raw_ev.get("installationId") != batch.installationId:
+                pre_rejected.append(
+                    RejectedEvent(
+                        eventId=ev_id,
+                        reason="installation_id_mismatch",
+                        errorCode="INSTALLATION_MISMATCH",
+                        permanent=True,
+                    )
                 )
                 continue
             sensitive = detect_sensitive_event(raw_ev)
             if sensitive:
-                rejected.append(
+                pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason=sensitive, errorCode="SENSITIVE_DATA_REJECTED", permanent=True)
                 )
                 continue
             try:
                 ev = TelemetryEventV1.model_validate(raw_ev)
-                valid_events.append(ev)
+                valid_events.append((ev, raw_ev))
             except ValidationError:
-                rejected.append(
+                pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason="event_validation_failed", errorCode="SCHEMA_INVALID", permanent=True)
                 )
 
-        accepted, duplicates = repo.ingest_events_atomic(
+        accepted, duplicates, rejected = repo.ingest_events_atomic(
             batch_id=batch.batchId,
             installation_id=batch.installationId,
             organization_id=str(inst["organization_id"]),
@@ -204,7 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             first_sequence=batch.firstSequence,
             last_sequence=batch.lastSequence,
             events=valid_events,
-            rejected_count=len(rejected),
+            pre_rejected=pre_rejected,
         )
         return BatchResponse(
             protocolVersion=1,
@@ -215,33 +352,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             serverTime=utc_now_iso(),
         )
 
+    # --- Tenant-scoped analytics & diagnostics APIs ---
+
     @app.get("/api/v1/metrics/overview")
     def metrics_overview(
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
         department_id: str | None = Query(default=None, alias="departmentId"),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        scoped_dept = principal.department_id if principal.role == "department_manager" else department_id
-        return repo.get_overview_metrics(principal.organization_id, scoped_dept)
+        return repo.get_overview_metrics(principal.tenant_scope(department_id), date_from, date_to)
 
     @app.get("/api/v1/metrics/workflows")
     def metrics_workflows(
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        return {"items": repo.get_workflow_metrics(principal.organization_id)}
+        return {"items": repo.get_workflow_metrics(principal.tenant_scope(department_id), date_from, date_to)}
+
+    @app.get("/api/v1/metrics/departments")
+    def metrics_departments(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        return {"items": repo.get_department_metrics(principal.tenant_scope(), date_from, date_to)}
 
     @app.get("/api/v1/metrics/efficiency")
     def metrics_efficiency(
         principal: AuthPrincipal = Depends(require_permission("efficiency:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        overview = repo.get_overview_metrics(principal.organization_id)
-        baselines = repo.list_baselines(principal.organization_id)
-        return {"overview": overview, "baselines": baselines}
+        scope = principal.tenant_scope(department_id)
+        return {
+            "overview": repo.get_overview_metrics(scope, date_from, date_to),
+            "baselines": repo.list_baselines(scope),
+        }
 
     @app.get("/api/v1/baselines")
     def list_baselines(
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
     ) -> dict[str, Any]:
-        return {"items": repo.list_baselines(principal.organization_id)}
+        return {"items": repo.list_baselines(principal.tenant_scope())}
 
     @app.post("/api/v1/baselines")
     def create_baseline(
@@ -250,7 +406,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         created = repo.upsert_baseline(principal.organization_id, payload)
         repo.write_audit_log(
-            principal.organization_id, principal.actor_id, principal.role, "baseline.create", payload.workflowId, "ok"
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "baseline.create",
+            payload.workflowId,
+            "ok",
         )
         return created
 
@@ -260,25 +421,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workflow_id: str | None = Query(default=None, alias="workflowId"),
         status: str | None = Query(default=None),
         version: str | None = Query(default=None, alias="extensionVersion"),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return repo.list_runs(principal.organization_id, workflow_id, status, version, limit, offset)
+        return repo.list_runs(principal.tenant_scope(), workflow_id, status, version, date_from, date_to, limit, offset)
 
     @app.get("/api/v1/workflow-runs/{run_id}/spans")
     def workflow_run_spans(
         run_id: str,
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
     ) -> dict[str, Any]:
-        spans = repo.get_run_spans(principal.organization_id, run_id)
-        return {"runId": run_id, "items": spans}
+        return {"runId": run_id, "items": repo.get_run_spans(principal.tenant_scope(), run_id)}
 
     @app.get("/api/v1/errors")
     def errors_list(
         principal: AuthPrincipal = Depends(require_permission("errors:read")),
         status: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return {"items": repo.list_errors(principal.organization_id, status)}
+        return {"items": repo.list_errors(principal.tenant_scope(), status)}
 
     @app.patch("/api/v1/errors/{fingerprint}")
     def error_update(
@@ -286,7 +448,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload: ErrorLifecycleUpdate,
         principal: AuthPrincipal = Depends(require_permission("errors:write")),
     ) -> dict[str, Any]:
-        ok = repo.update_error_status(principal.organization_id, fingerprint, payload.status)
+        ok = repo.update_error_status(principal.tenant_scope(), fingerprint, payload.status)
         if not ok:
             raise HTTPException(status_code=404, detail="error_not_found")
         return {"ok": True, "fingerprint": fingerprint, "status": payload.status}
@@ -295,21 +457,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def release_regressions(
         principal: AuthPrincipal = Depends(require_permission("releases:read")),
     ) -> dict[str, Any]:
-        return {"items": repo.get_release_regressions(principal.organization_id)}
+        return {"items": repo.get_release_regressions(principal.tenant_scope())}
 
     @app.get("/api/v1/installations")
     def installations_list(
         principal: AuthPrincipal = Depends(require_permission("installations:read")),
     ) -> dict[str, Any]:
-        return {"items": repo.list_installations(principal.organization_id)}
+        return {"items": repo.list_installations(principal.tenant_scope())}
 
     @app.post("/api/v1/aggregation/rebuild")
     def rebuild_agg(
         principal: AuthPrincipal = Depends(require_permission("installations:write")),
     ) -> dict[str, Any]:
-        count = repo.rebuild_daily_metrics(principal.organization_id)
-        return {"ok": True, "buckets": count}
+        return {"ok": True, "buckets": repo.rebuild_daily_metrics(principal.organization_id)}
 
+    # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))
     index_file = static_dir / "index.html"
     assets_dir = static_dir / "assets"

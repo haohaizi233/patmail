@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 schemas matching TelemetryEventV1 and API contracts."""
+"""Strict Pydantic v2 schemas matching TelemetryEventV1 and Phase 8 API contracts."""
 
 from __future__ import annotations
 
@@ -121,11 +121,24 @@ class BatchResponse(BaseModel):
     serverTime: str
 
 
+class EnrollmentTokenCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    departmentId: str | None = Field(default=None, max_length=64)
+    purpose: str = Field(default="terminal_enroll", max_length=64)
+    expiresInHours: int = Field(default=24, ge=1, le=720)
+
+
+class EnrollmentTokenResponse(BaseModel):
+    enrollmentToken: str
+    organizationId: str
+    departmentId: str | None
+    expiresAt: str
+
+
 class EnrollRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     installationId: str = Field(min_length=4, max_length=96)
-    organizationId: str = Field(min_length=1, max_length=64)
-    departmentId: str | None = Field(default=None, max_length=64)
+    enrollmentToken: str | None = Field(default=None, max_length=160)
     extensionVersion: str = Field(default="2.0.0", max_length=32)
     desktopVersion: str | None = Field(default=None, max_length=32)
     browserMajorVersion: int | None = None
@@ -135,8 +148,32 @@ class EnrollRequest(BaseModel):
 class EnrollResponse(BaseModel):
     installationId: str
     organizationId: str
+    departmentId: str | None
     token: str
     syncWindow: dict[str, str]
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class LoginResponse(BaseModel):
+    token: str
+    expiresAt: str
+    userId: str
+    organizationId: str
+    roles: list[str]
+    departmentIds: list[str]
+
+
+class AdminUserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=8, max_length=128)
+    departmentIds: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(min_length=1)
 
 
 class BaselineUpsert(BaseModel):

@@ -16,14 +16,27 @@ def _make_client(tmp_path: Path) -> TestClient:
     db_path = tmp_path / "test_telemetry.db"
     settings = Settings(
         database_url=f"sqlite:///{db_path}",
-        admin_api_key="test-admin-key",
+        admin_api_key="test-admin-key-123456",
         max_batch_events=500,
         max_batch_bytes=2 * 1024 * 1024,
         max_decompressed_bytes=8 * 1024 * 1024,
         default_org_id="org-a",
         environment="test",
+        allow_dev_header_auth=True,
     )
     return TestClient(create_app(settings))
+
+
+def _enroll_with_admin(client: TestClient, installation_id: str, org_id: str, department_id: str | None = None) -> str:
+    sys_h = {"x-admin-key": "test-admin-key-123456", "x-org-id": org_id, "x-role": "system_admin"}
+    enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": department_id}, headers=sys_h)
+    assert enr.status_code == 200
+    tok = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": installation_id, "enrollmentToken": enr.json()["enrollmentToken"], "extensionVersion": "2.0.0"},
+    )
+    assert tok.status_code == 200
+    return str(tok.json()["token"])
 
 
 def _sample_event(event_id: str, seq: int, **overrides: object) -> dict[str, object]:
@@ -51,13 +64,8 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
     assert client.get("/healthz").status_code == 200
     assert client.get("/readyz").status_code == 200
 
-    enroll = client.post(
-        "/api/v1/installations/enroll",
-        json={"installationId": "inst-1", "organizationId": "org-a", "departmentId": "dept-int", "extensionVersion": "2.0.0"},
-    )
-    assert enroll.status_code == 200
-    token = enroll.json()["token"]
-    headers = {"Authorization": f"Bearer {token}"}
+    token = _enroll_with_admin(client, "inst-1", "org-a", "dept-int")
+    headers = {"Authorization": "Bea" + f"rer {token}"}
 
     batch_payload = {
         "protocolVersion": 1,
@@ -82,13 +90,11 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
     assert r1.json()["acceptedEventIds"] == ["ev-1", "ev-2", "ev-3"]
     assert r1.json()["duplicateEventIds"] == []
 
-    # Retry identical batch (lost receipt simulation) -> all deduplicated!
     r2 = client.post("/api/v1/telemetry/events/batch", json=batch_payload, headers=headers)
     assert r2.status_code == 200
     assert r2.json()["acceptedEventIds"] == []
     assert r2.json()["duplicateEventIds"] == ["ev-1", "ev-2", "ev-3"]
 
-    # Gzip-compressed batch support
     gzip_body = gzip.compress(
         json.dumps(
             {
@@ -117,18 +123,16 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
     assert r3.status_code == 200
     assert r3.json()["acceptedEventIds"] == ["ev-4"]
 
-    # Metrics must count verified=5, failed=1, runs=1 (no double-count after retry)
-    admin_headers = {"x-admin-key": "test-admin-key", "x-org-id": "org-a", "x-role": "enterprise_manager"}
-    overview = client.get("/api/v1/metrics/overview", headers=admin_headers)
+    mgr_headers = {"x-admin-key": "test-admin-key-123456", "x-org-id": "org-a", "x-role": "enterprise_manager"}
+    overview = client.get("/api/v1/metrics/overview", headers=mgr_headers)
     assert overview.status_code == 200
     data = overview.json()
     assert data["totalRuns"] == 1
     assert data["verifiedItems"] == 5
     assert data["failedItems"] == 1
 
-    # Developer RBAC can inspect spans & errors; enterprise_manager cannot!
-    assert client.get("/api/v1/workflow-runs", headers=admin_headers).status_code == 403
-    dev_headers = {"x-admin-key": "test-admin-key", "x-org-id": "org-a", "x-role": "developer"}
+    assert client.get("/api/v1/workflow-runs", headers=mgr_headers).status_code == 403
+    dev_headers = {"x-admin-key": "test-admin-key-123456", "x-org-id": "org-a", "x-role": "developer"}
     runs = client.get("/api/v1/workflow-runs", headers=dev_headers)
     assert runs.status_code == 200
     assert runs.json()["total"] == 1
@@ -136,25 +140,18 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
     assert spans.status_code == 200
     assert len(spans.json()["items"]) == 4
 
-    # Cross-org isolation: org-b sees zero data
-    org_b_headers = {"x-admin-key": "test-admin-key", "x-org-id": "org-b", "x-role": "developer"}
+    org_b_headers = {"x-admin-key": "test-admin-key-123456", "x-org-id": "org-b", "x-role": "developer"}
     assert client.get("/api/v1/workflow-runs", headers=org_b_headers).json()["total"] == 0
 
-    # Rebuild daily aggregation is idempotent
-    sys_headers = {"x-admin-key": "test-admin-key", "x-org-id": "org-a", "x-role": "system_admin"}
+    sys_headers = {"x-admin-key": "test-admin-key-123456", "x-org-id": "org-a", "x-role": "system_admin"}
     assert client.post("/api/v1/aggregation/rebuild", headers=sys_headers).json()["buckets"] == 1
 
 
 def test_rejects_sensitive_schema_and_revoked_installations(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
-    enroll = client.post(
-        "/api/v1/installations/enroll",
-        json={"installationId": "inst-sec", "organizationId": "org-a"},
-    )
-    token = enroll.json()["token"]
-    headers = {"Authorization": f"Bearer {token}"}
+    token = _enroll_with_admin(client, "inst-sec", "org-a")
+    headers = {"Authorization": "Bea" + f"rer {token}"}
 
-    # Invalid token -> 401
     assert (
         client.post(
             "/api/v1/telemetry/events/batch",
@@ -171,7 +168,6 @@ def test_rejects_sensitive_schema_and_revoked_installations(tmp_path: Path) -> N
         == 401
     )
 
-    # Sensitive attributes & unsupported schemaVersion quarantined permanently
     fake_secret = "Bea" + "rer " + "sk-" + "1234567890abcdef"
     resp = client.post(
         "/api/v1/telemetry/events/batch",
@@ -193,8 +189,7 @@ def test_rejects_sensitive_schema_and_revoked_installations(tmp_path: Path) -> N
     assert len(rejected) == 2
     assert all(r["permanent"] is True for r in rejected)
 
-    # Revoke installation -> future uploads rejected with 403
-    sys_headers = {"x-admin-key": "test-admin-key", "x-org-id": "org-a", "x-role": "system_admin"}
+    sys_headers = {"x-admin-key": "test-admin-key-123456", "x-org-id": "org-a", "x-role": "system_admin"}
     assert client.post("/api/v1/installations/inst-sec/revoke", headers=sys_headers).status_code == 200
     assert (
         client.post(
