@@ -14,6 +14,10 @@ export type EnrollmentStatus =
 export interface TelemetryInstallationConfig {
   schemaVersion: 1
   enabled: boolean
+  collectionEnabled?: boolean
+  syncEnabled?: boolean
+  controlPlaneEnabled?: boolean
+  nativeMirrorEnabled?: boolean
   serverBaseUrl: string
   installationId: string
   enrollmentStatus: EnrollmentStatus
@@ -35,6 +39,7 @@ export const DEFAULT_TELEMETRY_SERVER_URL = ''
 
 let memoryConfig: TelemetryInstallationConfig | null = null
 let memoryCredential: string | null = null
+let configSeq = 0
 
 function createDefaultConfig(installationId = ''): TelemetryInstallationConfig {
   return {
@@ -87,23 +92,33 @@ function hasChromeStorage(): boolean {
 }
 
 export async function loadTelemetryConfig(fallbackInstallationId = ''): Promise<TelemetryInstallationConfig> {
+  const startedSeq = configSeq
   if (hasChromeStorage()) {
     try {
       const data = await chrome.storage.local.get(TELEMETRY_CONFIG_STORAGE_KEY)
+      if (startedSeq !== configSeq && memoryConfig) {
+        // A newer saveTelemetryConfig() completed while storage read was in flight (T102-A010).
+        return { ...memoryConfig, syncPolicy: { ...memoryConfig.syncPolicy } }
+      }
       const raw = data[TELEMETRY_CONFIG_STORAGE_KEY] as Partial<TelemetryInstallationConfig> | undefined
       if (raw && typeof raw === 'object' && raw.schemaVersion === 1) {
         const effectiveEnabled =
           raw.enabled !== undefined ? Boolean(raw.enabled) : raw.syncPolicy?.enabled !== undefined ? Boolean(raw.syncPolicy.enabled) : true
+        const normalizedUrl = normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : '')
         const merged: TelemetryInstallationConfig = {
           ...createDefaultConfig(fallbackInstallationId),
           ...raw,
           enabled: effectiveEnabled,
-          serverBaseUrl: normalizeServerBaseUrl(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
+          ...(raw.collectionEnabled !== undefined ? { collectionEnabled: Boolean(raw.collectionEnabled) } : {}),
+          ...(raw.syncEnabled !== undefined ? { syncEnabled: Boolean(raw.syncEnabled) } : {}),
+          ...(raw.controlPlaneEnabled !== undefined ? { controlPlaneEnabled: Boolean(raw.controlPlaneEnabled) } : {}),
+          ...(raw.nativeMirrorEnabled !== undefined ? { nativeMirrorEnabled: Boolean(raw.nativeMirrorEnabled) } : {}),
+          serverBaseUrl: normalizedUrl,
           syncPolicy: {
             ...DEFAULT_TELEMETRY_SYNC_POLICY,
             ...(raw.syncPolicy ?? {}),
-            enabled: effectiveEnabled,
-            endpointUrl: buildBatchEndpoint(typeof raw.serverBaseUrl === 'string' ? raw.serverBaseUrl : ''),
+            enabled: effectiveEnabled && (raw.syncEnabled !== undefined ? Boolean(raw.syncEnabled) : raw.syncPolicy?.enabled !== undefined ? Boolean(raw.syncPolicy.enabled) : true),
+            endpointUrl: buildBatchEndpoint(normalizedUrl),
           },
         }
         memoryConfig = merged
@@ -123,6 +138,7 @@ export async function saveTelemetryConfig(
   patch: Partial<Omit<TelemetryInstallationConfig, 'schemaVersion' | 'configRevision' | 'lastUpdatedAt'>>
 ): Promise<TelemetryInstallationConfig> {
   const current = await loadTelemetryConfig(patch.installationId)
+  configSeq += 1
   const serverBaseUrl =
     patch.serverBaseUrl !== undefined ? normalizeServerBaseUrl(patch.serverBaseUrl) : current.serverBaseUrl
   const originChanged =
@@ -207,4 +223,5 @@ export async function saveTelemetryCredential(token: string | null): Promise<voi
 export function resetTelemetryConfigMemoryForTests(): void {
   memoryConfig = null
   memoryCredential = null
+  configSeq = 0
 }

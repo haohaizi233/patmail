@@ -3,7 +3,7 @@ import { hintDirective, installHintHost } from '../shell/components/hint'
 import { bindFileManageRecovery } from '../customer/file-manage-submit'
 import { bindLimitMailRecovery } from '../customer/limit-mail-submit'
 import { recallRecovery, rememberRecovery } from '../recovery/wal-ledger'
-import { ensureTelemetryLifecycleObserver } from '../telemetry/core/runtime-singleton'
+import { bootstrapTelemetryRuntime } from '../telemetry/core/runtime-singleton'
 import App from './App.vue'
 import '../floating/style.css'
 import './styles/workspace.css'
@@ -20,7 +20,7 @@ bindFileManageRecovery({
   save: marks => { void rememberRecovery('file-mail', 'local', marks) }
 })
 
-ensureTelemetryLifecycleObserver()
+void bootstrapTelemetryRuntime()
 
 const app = createApp(App)
 app.directive('hint', hintDirective)

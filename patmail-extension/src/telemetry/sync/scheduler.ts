@@ -9,7 +9,7 @@ import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { sanitizeTelemetryEvent } from '../redaction/sanitizer'
 
 export interface SyncRunResult {
-  status: 'synced' | 'empty' | 'skipped_window' | 'skipped_busy' | 'paused_auth' | 'offline' | 'failed'
+  status: 'synced' | 'empty' | 'skipped_window' | 'skipped_busy' | 'skipped_local_disabled' | 'paused_auth' | 'offline' | 'failed'
   uploadedBatches: number
   acceptedCount: number
   duplicateCount: number
@@ -23,6 +23,7 @@ export interface SyncSchedulerOptions {
   policy?: Partial<TelemetrySyncPolicy>
   fetchImpl?: typeof fetch
   getAuthToken?: () => Promise<string | null>
+  canUpload?: () => boolean | Promise<boolean>
   now?: () => number
   random?: () => number
   onProgress?: (progress: { accepted: number; remaining: number; batchIndex: number }) => void
@@ -163,6 +164,7 @@ export class TelemetrySyncScheduler {
   private readonly policy: TelemetrySyncPolicy
   private readonly fetchImpl: typeof fetch
   private readonly getAuthToken?: () => Promise<string | null>
+  private readonly canUpload?: () => boolean | Promise<boolean>
   private readonly now: () => number
   private readonly random: () => number
   private readonly onProgress?: SyncSchedulerOptions['onProgress']
@@ -174,6 +176,7 @@ export class TelemetrySyncScheduler {
     this.policy = { ...DEFAULT_TELEMETRY_SYNC_POLICY, ...(options.policy ?? {}) }
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.getAuthToken = options.getAuthToken
+    this.canUpload = options.canUpload
     this.now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
     this.onProgress = options.onProgress
@@ -202,8 +205,15 @@ export class TelemetrySyncScheduler {
     if (this.inProgress) {
       return { status: 'skipped_busy', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
     }
+    // R102: Hard permission check BEFORE manual/scheduled/retry/catchup syncs.
+    if (this.canUpload) {
+      const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
+      if (!allowed) {
+        return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+      }
+    }
     if (!this.policy.enabled) {
-      return { status: 'skipped_window', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
+      return { status: 'skipped_local_disabled', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
     }
     if (!this.policy.endpointUrl) {
       return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
@@ -260,6 +270,16 @@ export class TelemetrySyncScheduler {
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
 
       for (let i = 0; i < maxBatchesPerRun; i += 1) {
+        // Re-check permission before claiming each subsequent batch (T102-B010).
+        if (this.canUpload) {
+          const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
+          if (!allowed) {
+            break
+          }
+        }
+        if (!this.policy.enabled) {
+          break
+        }
         const effectiveMaxEvents = this.runtimeBatchCap !== null
           ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
           : this.policy.maxBatchEvents

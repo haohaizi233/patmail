@@ -10,6 +10,12 @@ import { TelemetrySyncScheduler } from '../sync/scheduler'
 import { workflowLifecycleBus } from '../../workflow/runtime/lifecycle-bus'
 import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
+import {
+  computeEffectivePermissions,
+  type LocalTelemetryPermissions,
+  type TelemetryInitializationState,
+  type TelemetryRuntimeReadiness,
+} from './effective-permissions'
 import { TelemetryClient } from './sdk'
 
 export const TELEMETRY_CHANNEL = 'patmail-telemetry'
@@ -22,28 +28,121 @@ let sharedMirror: TelemetryNativeMirror | null = null
 let sharedPolicyManager: TelemetryPolicyManager | null = null
 let sharedCollectionGate: DefaultCollectionGate | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
-let localTelemetryEnabled = true
+let localPermissions: LocalTelemetryPermissions = {
+  enabled: true,
+  collectionEnabled: true,
+  syncEnabled: true,
+  controlPlaneEnabled: true,
+  nativeMirrorEnabled: true,
+}
+let localConfigLoaded = false
+let localConfigRevision = 0
+let policyLoaded = false
+let initState: TelemetryInitializationState = 'uninitialized'
+let initializedAt: number | undefined
+let lastInitErrorCode: string | undefined
+let bootstrapPromise: Promise<TelemetryRuntimeReadiness> | null = null
 let configWatchRegistered = false
 let lastReportedCatalogRevision = ''
 let mirrorTimer: ReturnType<typeof setTimeout> | null = null
 
+function hasPersistentStorage(): boolean {
+  return typeof chrome !== 'undefined' && typeof chrome.storage?.local?.get === 'function'
+}
+
+function isLocalConfigReady(): boolean {
+  // R101: When chrome.storage.local exists, fail closed until config is actually loaded.
+  // Pure Node unit tests without chrome.storage may proceed immediately.
+  return localConfigLoaded || !hasPersistentStorage()
+}
+
+function applyLocalConfig(cfg: {
+  enabled: boolean
+  collectionEnabled?: boolean
+  syncEnabled?: boolean
+  controlPlaneEnabled?: boolean
+  nativeMirrorEnabled?: boolean
+  configRevision?: number
+}): void {
+  const rev = cfg.configRevision ?? 0
+  if (localConfigLoaded && rev > 0 && rev < localConfigRevision) {
+    return
+  }
+  localPermissions = {
+    enabled: Boolean(cfg.enabled),
+    collectionEnabled: cfg.collectionEnabled !== undefined ? Boolean(cfg.collectionEnabled) : true,
+    syncEnabled: cfg.syncEnabled !== undefined ? Boolean(cfg.syncEnabled) : true,
+    controlPlaneEnabled: cfg.controlPlaneEnabled !== undefined ? Boolean(cfg.controlPlaneEnabled) : true,
+    nativeMirrorEnabled: cfg.nativeMirrorEnabled !== undefined ? Boolean(cfg.nativeMirrorEnabled) : true,
+  }
+  localConfigRevision = Math.max(localConfigRevision, rev)
+  localConfigLoaded = true
+}
+
 function ensureConfigWatch(): void {
   if (configWatchRegistered) return
   configWatchRegistered = true
-  void loadTelemetryConfig()
-    .then(cfg => {
-      localTelemetryEnabled = cfg.enabled
-    })
-    .catch(() => undefined)
+  void bootstrapTelemetryRuntime().catch(() => undefined)
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !(TELEMETRY_CONFIG_STORAGE_KEY in changes)) return
-      const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as { enabled?: boolean } | undefined
+      const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as
+        | {
+            enabled?: boolean
+            collectionEnabled?: boolean
+            syncEnabled?: boolean
+            controlPlaneEnabled?: boolean
+            nativeMirrorEnabled?: boolean
+            configRevision?: number
+          }
+        | undefined
       if (next && typeof next.enabled === 'boolean') {
-        localTelemetryEnabled = next.enabled
+        applyLocalConfig({ ...next, enabled: next.enabled })
+        void refreshTelemetrySchedulerConfig().catch(() => undefined)
       }
     })
   }
+}
+
+export function getTelemetryReadiness(): TelemetryRuntimeReadiness {
+  const regSnap = getRuntimeWorkflowRegistry().getSnapshot()
+  const polRev = sharedPolicyManager ? sharedPolicyManager.current().revision : 0
+  return {
+    state: !localPermissions.enabled ? 'disabled' : initState,
+    localConfigLoaded: isLocalConfigReady(),
+    policyLoaded,
+    registryLoaded: regSnap.hydrated,
+    localConfigRevision,
+    policyRevision: polRev,
+    registryRevision: regSnap.revision,
+    observerCount: workflowLifecycleBus.observerCount,
+    ...(initializedAt !== undefined ? { initializedAt } : {}),
+    ...(lastInitErrorCode ? { lastErrorCode: lastInitErrorCode } : {}),
+  }
+}
+
+export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> {
+  if (bootstrapPromise) return bootstrapPromise
+  initState = 'initializing'
+  bootstrapPromise = (async () => {
+    try {
+      ensureTelemetryLifecycleObserver()
+      const cfg = await loadTelemetryConfig()
+      applyLocalConfig(cfg)
+      const mgr = getTelemetryPolicyManager()
+      await mgr.hydrate()
+      policyLoaded = true
+      await getRuntimeWorkflowRegistry().hydrate()
+      initializedAt = Date.now()
+      initState = localPermissions.enabled ? 'ready' : 'disabled'
+      lastInitErrorCode = undefined
+    } catch (err) {
+      initState = 'degraded'
+      lastInitErrorCode = err instanceof Error ? err.message.slice(0, 64) : 'bootstrap_error'
+    }
+    return getTelemetryReadiness()
+  })()
+  return bootstrapPromise
 }
 
 export function getTelemetryCollectionGate(): DefaultCollectionGate {
@@ -51,7 +150,8 @@ export function getTelemetryCollectionGate(): DefaultCollectionGate {
     ensureConfigWatch()
     sharedCollectionGate = new DefaultCollectionGate({
       getPolicy: () => getTelemetryPolicyManager().current(),
-      isLocalEnabled: () => localTelemetryEnabled,
+      isInitialized: () => isLocalConfigReady(),
+      isLocalEnabled: () => localPermissions.enabled && localPermissions.collectionEnabled,
     })
   }
   return sharedCollectionGate
@@ -62,7 +162,8 @@ export function getTelemetryCollectionStats(): CollectionGateStats {
 }
 
 export function setLocalTelemetryEnabledForTests(enabled: boolean): void {
-  localTelemetryEnabled = enabled
+  localPermissions = { ...localPermissions, enabled }
+  localConfigLoaded = true
 }
 
 export function ensureTelemetryLifecycleObserver(): () => void {
@@ -72,6 +173,8 @@ export function ensureTelemetryLifecycleObserver(): () => void {
     getPolicyRevision: () => getTelemetryPolicyManager().current().revision,
   })
   lifecycleObserverUnsub = workflowLifecycleBus.subscribe(observer)
+  // R105: proactively hydrate persisted workflow catalog when observer attaches.
+  void getRuntimeWorkflowRegistry().hydrate().catch(() => undefined)
   return lifecycleObserverUnsub
 }
 
@@ -90,7 +193,21 @@ export function resetTelemetrySingletonsForTests(): void {
   sharedMirror = null
   sharedPolicyManager = null
   sharedCollectionGate = null
-  localTelemetryEnabled = true
+  localPermissions = {
+    enabled: true,
+    collectionEnabled: true,
+    syncEnabled: true,
+    controlPlaneEnabled: true,
+    nativeMirrorEnabled: true,
+  }
+  localConfigLoaded = false
+  localConfigRevision = 0
+  policyLoaded = false
+  initState = 'uninitialized'
+  initializedAt = undefined
+  lastInitErrorCode = undefined
+  bootstrapPromise = null
+  configWatchRegistered = false
   lastReportedCatalogRevision = ''
 }
 
@@ -187,9 +304,11 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       collectionGate: getTelemetryCollectionGate(),
       desktopMirrorStatus: () => mirror.isAvailable,
       onEventPersisted: () => {
+        if (!isLocalConfigReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
         if (mirrorTimer !== null) return
         mirrorTimer = setTimeout(() => {
           mirrorTimer = null
+          if (!isLocalConfigReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
           void mirror.mirrorPending().catch(() => undefined)
         }, 500)
       },
@@ -203,12 +322,22 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
     sharedScheduler = new TelemetrySyncScheduler({
       store: getTelemetryStore(),
       getAuthToken: () => loadTelemetryCredential(),
+      canUpload: async () => {
+        const cfg = await loadTelemetryConfig()
+        applyLocalConfig(cfg)
+        const remote = getTelemetryPolicyManager().current()
+        const perms = computeEffectivePermissions({
+          initialized: isLocalConfigReady(),
+          local: localPermissions,
+          remote,
+          endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),
+          serverBaseUrlConfigured: Boolean(cfg.serverBaseUrl),
+          hasAuthToken: true,
+        })
+        return perms.canUpload
+      },
     })
-    void loadTelemetryConfig()
-      .then(cfg => {
-        sharedScheduler?.updatePolicy(cfg.syncPolicy)
-      })
-      .catch(() => undefined)
+    void refreshTelemetrySchedulerConfig().catch(() => undefined)
   }
   return sharedScheduler
 }
@@ -218,11 +347,14 @@ export function getTelemetryPolicyManager(): TelemetryPolicyManager {
     sharedPolicyManager = new TelemetryPolicyManager({
       getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
       getAuthToken: () => loadTelemetryCredential(),
-      isNetworkEnabled: async () => (await loadTelemetryConfig()).enabled,
+      isNetworkEnabled: async () => {
+        const cfg = await loadTelemetryConfig()
+        applyLocalConfig(cfg)
+        return cfg.enabled && (cfg.controlPlaneEnabled !== false)
+      },
     })
     sharedPolicyManager.subscribe(() => {
-      const patch = sharedPolicyManager!.toSyncPolicyPatch()
-      sharedScheduler?.updatePolicy(patch)
+      void refreshTelemetrySchedulerConfig().catch(() => undefined)
     })
     void sharedPolicyManager.hydrate().catch(() => undefined)
   }
@@ -232,8 +364,24 @@ export function getTelemetryPolicyManager(): TelemetryPolicyManager {
 export async function refreshTelemetrySchedulerConfig(): Promise<void> {
   const scheduler = getTelemetryScheduler()
   const cfg = await loadTelemetryConfig()
+  applyLocalConfig(cfg)
+  const remote = getTelemetryPolicyManager().current()
   const policyPatch = getTelemetryPolicyManager().toSyncPolicyPatch()
-  scheduler.updatePolicy({ ...cfg.syncPolicy, ...policyPatch, endpointUrl: cfg.syncPolicy.endpointUrl })
+  // R102: NEVER let remote sync.enabled override explicit local disable.
+  const perms = computeEffectivePermissions({
+    initialized: isLocalConfigReady(),
+    local: localPermissions,
+    remote,
+    endpointConfigured: Boolean(cfg.syncPolicy.endpointUrl),
+    serverBaseUrlConfigured: Boolean(cfg.serverBaseUrl),
+    hasAuthToken: true,
+  })
+  scheduler.updatePolicy({
+    ...cfg.syncPolicy,
+    ...policyPatch,
+    enabled: perms.canUpload,
+    endpointUrl: cfg.syncPolicy.endpointUrl,
+  })
 }
 
 export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {

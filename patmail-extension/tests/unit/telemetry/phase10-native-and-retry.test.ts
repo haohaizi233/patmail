@@ -223,6 +223,6 @@ describe('Phase 10 Native Bridge v2 Contract & Retry Alarm Coordinator', () => {
     // Disabling sync stops uploads immediately
     scheduler.updatePolicy({ enabled: false })
     const resDisabled = await scheduler.runCoordinatedSync('scheduled')
-    expect(resDisabled.status).toBe('skipped_window')
+    expect(resDisabled.status).toBe('skipped_local_disabled')
   })
 })

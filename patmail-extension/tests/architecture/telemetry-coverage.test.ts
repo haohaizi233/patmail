@@ -67,10 +67,10 @@ describe('telemetry workflow coverage gate (Phase 10.1-R unified runtime)', () =
     expect(workflowPageSource).toContain('recordWorkflowVisit')
 
     const bgSource = readFileSync(resolve(root, 'src/background/index.ts'), 'utf8')
-    expect(bgSource).toContain('ensureTelemetryLifecycleObserver()')
+    expect(bgSource).toMatch(/bootstrapTelemetryRuntime\(\)|ensureTelemetryLifecycleObserver\(\)/)
 
     const mainSource = readFileSync(resolve(root, 'src/app/main.ts'), 'utf8')
-    expect(mainSource).toContain('ensureTelemetryLifecycleObserver()')
+    expect(mainSource).toMatch(/bootstrapTelemetryRuntime\(\)|ensureTelemetryLifecycleObserver\(\)/)
 
     expect(forbiddenTelemetryImports).toEqual([])
     expect(missingIntegration).toEqual([])

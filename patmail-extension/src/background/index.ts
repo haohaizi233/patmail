@@ -45,8 +45,8 @@ import {
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
+  bootstrapTelemetryRuntime,
   enrollInstallation,
-  ensureTelemetryLifecycleObserver,
   ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
   getTelemetryClient,
@@ -671,7 +671,7 @@ if (chrome.alarms) {
   void Promise.resolve(created).catch(() => {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
-  ensureTelemetryLifecycleObserver()
+  void bootstrapTelemetryRuntime()
   ensureTelemetryPolicyRefreshAlarm(chrome.alarms)
   ensureTelemetrySyncAlarm(chrome.alarms)
   void getTelemetryStore().getSyncState().then(state => {

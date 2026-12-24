@@ -49,6 +49,7 @@ export interface CollectionGate {
 export interface DefaultCollectionGateOptions {
   getPolicy: () => Readonly<TelemetryPolicyV1>
   isLocalEnabled?: () => boolean
+  isInitialized?: () => boolean
   now?: () => number
   random?: () => number
 }
@@ -72,13 +73,22 @@ function resolveActiveDiagnostic(
 ): { state: 'none' | 'active' | 'expired'; policy?: ActiveDiagnosticPolicy } {
   const diag = policy.activeDiagnostic
   if (!diag) return { state: 'none' }
-  const matchesWorkflow = !workflowId || diag.workflowId === '*' || diag.workflowId === workflowId
+  // R104: workflow-scoped diagnostics MUST NOT match events lacking workflowId.
+  const matchesWorkflow = diag.workflowId === '*' ? true : Boolean(workflowId && diag.workflowId === workflowId)
   if (!matchesWorkflow) return { state: 'none' }
   const expMs = Date.parse(diag.expiresAt)
   if (!Number.isFinite(expMs) || expMs <= nowMs) {
     return { state: 'expired', policy: diag }
   }
   return { state: 'active', policy: diag }
+}
+
+function isDiagnosticScopePermitted(event: TelemetryEventInput, diag: ActiveDiagnosticPolicy): boolean {
+  const t = event.eventType
+  if (t.startsWith('api.') && !diag.httpStatus) return false
+  if (t.startsWith('wal.') && !diag.walState) return false
+  if (t.startsWith('step.') && !diag.stepTiming && !diag.failureCategory && !diag.retries) return false
+  return true
 }
 
 function isEventAllowedByCategory(event: TelemetryEventInput, policy: Readonly<TelemetryPolicyV1>): boolean {
@@ -116,6 +126,7 @@ function deterministicRoll(event: TelemetryEventInput, fallbackRandom: () => num
 export class DefaultCollectionGate implements CollectionGate {
   private readonly getPolicy: () => Readonly<TelemetryPolicyV1>
   private readonly isLocalEnabled: () => boolean
+  private readonly isInitialized: () => boolean
   private readonly now: () => number
   private readonly random: () => number
 
@@ -133,6 +144,7 @@ export class DefaultCollectionGate implements CollectionGate {
   constructor(options: DefaultCollectionGateOptions) {
     this.getPolicy = options.getPolicy
     this.isLocalEnabled = options.isLocalEnabled ?? (() => true)
+    this.isInitialized = options.isInitialized ?? (() => true)
     this.now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
   }
@@ -143,8 +155,8 @@ export class DefaultCollectionGate implements CollectionGate {
     this.lastPolicyRevision = revision
     const nowMs = context.nowMs ?? this.now()
 
-    // 1. Local non-overridable master switch
-    if (!this.isLocalEnabled()) {
+    // 1. Fail-closed cold start & local non-overridable master switch (R101)
+    if (!this.isInitialized() || !this.isLocalEnabled()) {
       this.blockedByLocalCount += 1
       return { allowed: false, reason: 'local-disabled', policyRevision: revision }
     }
@@ -182,10 +194,14 @@ export class DefaultCollectionGate implements CollectionGate {
       return { allowed: false, reason: 'event-disabled', policyRevision: revision }
     }
 
-    // 7. Scoped diagnostic gating for debug events
+    // 7. Scoped diagnostic gating for debug events (R104)
     const diag = resolveActiveDiagnostic(policy, workflowId, nowMs)
     if (event.severity === 'debug') {
       if (diag.state === 'active' && diag.policy) {
+        if (!isDiagnosticScopePermitted(event, diag.policy)) {
+          this.blockedByEventCount += 1
+          return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+        }
         this.allowedCount += 1
         return {
           allowed: true,
