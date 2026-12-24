@@ -142,6 +142,19 @@
         "dependencyAudit": false
       },
       "reason": "遥测服务与桌面管理器同模式：独立项目环境（patmail-telemetry-server/pyproject.toml 声明 fastapi/uvicorn/pydantic/psycopg2 依赖）。ruff 与 format 由本仓门禁强制；mypy/coverage/bandit/依赖审计属其独立部署面的检查，扩展的 stdlib-only AST 策略与依赖白名单不适用。"
+    },
+    {
+      "pattern": "deploy/observability/**/*.py",
+      "category": "tooling",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": true
+      },
+      "reason": "可观测性只读预检脚本（标准库-only），开发环境与运维前检查运行，不入生产扩展产物；ruff/format/依赖审计强制。"
     }
   ],
   "categoryDependencies": {

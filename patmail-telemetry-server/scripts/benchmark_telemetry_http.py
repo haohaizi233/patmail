@@ -17,8 +17,9 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.main import create_app
 from fastapi.testclient import TestClient
+
+from app.main import create_app
 from tests.db_factory import make_test_settings
 
 
