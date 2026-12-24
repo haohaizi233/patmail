@@ -60,15 +60,32 @@ function readBuildTimeTelemetryServerUrl(allowInsecureHttp: boolean): string {
   }
 }
 
-const BUILD_TIME_ALLOW_INSECURE_HTTP = readBuildTimeAllowInsecureHttp()
-export const DEFAULT_TELEMETRY_SERVER_URL = readBuildTimeTelemetryServerUrl(BUILD_TIME_ALLOW_INSECURE_HTTP)
-const BUILD_TIME_ALLOWED_HTTP_ORIGIN = (() => {
-  if (!BUILD_TIME_ALLOW_INSECURE_HTTP || !DEFAULT_TELEMETRY_SERVER_URL.startsWith('http://')) return ''
+function readBuildTimeFallbackTelemetryServerUrl(allowInsecureHttp: boolean): string {
   try {
-    return new URL(DEFAULT_TELEMETRY_SERVER_URL).origin
+    if (import.meta.env.MODE === 'test') return ''
+    return resolveDefaultTelemetryServerUrl(import.meta.env.VITE_TELEMETRY_FALLBACK_SERVER_URL as string | undefined, {
+      allowInsecureHttp,
+    })
   } catch {
     return ''
   }
+}
+
+const BUILD_TIME_ALLOW_INSECURE_HTTP = readBuildTimeAllowInsecureHttp()
+export const DEFAULT_TELEMETRY_SERVER_URL = readBuildTimeTelemetryServerUrl(BUILD_TIME_ALLOW_INSECURE_HTTP)
+export const DEFAULT_TELEMETRY_FALLBACK_SERVER_URL = readBuildTimeFallbackTelemetryServerUrl(BUILD_TIME_ALLOW_INSECURE_HTTP)
+const BUILD_TIME_ALLOWED_HTTP_ORIGINS: ReadonlySet<string> = (() => {
+  const origins = new Set<string>()
+  if (!BUILD_TIME_ALLOW_INSECURE_HTTP) return origins
+  for (const url of [DEFAULT_TELEMETRY_SERVER_URL, DEFAULT_TELEMETRY_FALLBACK_SERVER_URL]) {
+    if (!url.startsWith('http://')) continue
+    try {
+      origins.add(new URL(url).origin)
+    } catch {
+      /* ignore invalid */
+    }
+  }
+  return origins
 })()
 
 let memoryConfig: TelemetryInstallationConfig | null = null
@@ -108,9 +125,7 @@ export function normalizeServerBaseUrl(raw: string, options?: { allowInsecureHtt
       parsed.protocol === 'http:' &&
       (isLoopbackHost(parsed.hostname) ||
         options?.allowInsecureHttp === true ||
-        (options?.allowInsecureHttp !== false &&
-          Boolean(BUILD_TIME_ALLOWED_HTTP_ORIGIN) &&
-          parsed.origin === BUILD_TIME_ALLOWED_HTTP_ORIGIN))
+        (options?.allowInsecureHttp !== false && BUILD_TIME_ALLOWED_HTTP_ORIGINS.has(parsed.origin)))
     ) {
       return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
     }

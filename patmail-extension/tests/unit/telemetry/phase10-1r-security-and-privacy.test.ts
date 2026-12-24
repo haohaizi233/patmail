@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
   DEFAULT_TELEMETRY_SERVER_URL,
   normalizeServerBaseUrl,
   resolveDefaultTelemetryServerUrl,
@@ -14,6 +15,7 @@ import { defaultWorkflowCatalog } from '../../../src/workflow/catalog'
 describe('Phase 10.1-R transport security & privacy hardening (R03 + R12)', () => {
   it('R03: removes hardcoded public HTTP default and enforces HTTPS for non-loopback hosts', () => {
     expect(DEFAULT_TELEMETRY_SERVER_URL).toBe('')
+    expect(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL).toBe('')
     expect(normalizeServerBaseUrl('https://telemetry.example.internal/')).toBe('https://telemetry.example.internal')
     expect(normalizeServerBaseUrl('http://127.0.0.1:8790/')).toBe('http://127.0.0.1:8790')
     expect(normalizeServerBaseUrl('http://localhost:8790')).toBe('http://localhost:8790')

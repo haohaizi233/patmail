@@ -41,6 +41,8 @@ import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
+  DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
+  DEFAULT_TELEMETRY_SERVER_URL,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
@@ -64,6 +66,45 @@ import {
   testTelemetryConnection,
   type TelemetryEventInput,
 } from '../telemetry'
+
+/**
+ * Runtime failover for built-in telemetry endpoint: tries primary HTTPS first,
+ * falls back to the configured backup endpoint if unreachable/TLS-blocked, and
+ * automatically upgrades back to primary once it becomes reachable again.
+ * Never overrides custom URLs explicitly configured by an admin or tests.
+ */
+async function ensureReachableTelemetryEndpoint(installationId: string, currentUrl: string): Promise<string> {
+  if (
+    !DEFAULT_TELEMETRY_SERVER_URL ||
+    !DEFAULT_TELEMETRY_FALLBACK_SERVER_URL ||
+    DEFAULT_TELEMETRY_FALLBACK_SERVER_URL === DEFAULT_TELEMETRY_SERVER_URL
+  ) {
+    return currentUrl
+  }
+  const normalizedCurrent = currentUrl.trim().replace(/\/+$/, '')
+  if (
+    normalizedCurrent &&
+    normalizedCurrent !== DEFAULT_TELEMETRY_SERVER_URL &&
+    normalizedCurrent !== DEFAULT_TELEMETRY_FALLBACK_SERVER_URL
+  ) {
+    return currentUrl
+  }
+  const primaryProbe = await testTelemetryConnection(DEFAULT_TELEMETRY_SERVER_URL)
+  if (primaryProbe.ok) {
+    if (normalizedCurrent !== DEFAULT_TELEMETRY_SERVER_URL) {
+      await saveTelemetryConfig({ installationId, serverBaseUrl: DEFAULT_TELEMETRY_SERVER_URL })
+    }
+    return DEFAULT_TELEMETRY_SERVER_URL
+  }
+  const fallbackProbe = await testTelemetryConnection(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL)
+  if (fallbackProbe.ok) {
+    if (normalizedCurrent !== DEFAULT_TELEMETRY_FALLBACK_SERVER_URL) {
+      await saveTelemetryConfig({ installationId, serverBaseUrl: DEFAULT_TELEMETRY_FALLBACK_SERVER_URL })
+    }
+    return DEFAULT_TELEMETRY_FALLBACK_SERVER_URL
+  }
+  return currentUrl
+}
 
 const streamDownloads = new LocalStreamDownloads(chrome.downloads)
 let legacyStreamsUsed = false
@@ -526,8 +567,24 @@ const messageRegistry = createBackgroundMessageRegistry({
       return { ok: true, config: { serverBaseUrl: cfg.serverBaseUrl, enrollmentStatus: cfg.enrollmentStatus, enabled: cfg.enabled } }
     }
     if (action === 'test-connection') {
-      const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
-      return testTelemetryConnection(serverBaseUrl)
+      const requested = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl.trim().replace(/\/+$/, '') : ''
+      const primaryRes = await testTelemetryConnection(requested)
+      if (
+        !primaryRes.ok &&
+        DEFAULT_TELEMETRY_SERVER_URL &&
+        DEFAULT_TELEMETRY_FALLBACK_SERVER_URL &&
+        DEFAULT_TELEMETRY_FALLBACK_SERVER_URL !== DEFAULT_TELEMETRY_SERVER_URL &&
+        (!requested || requested === DEFAULT_TELEMETRY_SERVER_URL)
+      ) {
+        const fallbackRes = await testTelemetryConnection(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL)
+        if (fallbackRes.ok) {
+          const health = await client.getHealth()
+          await saveTelemetryConfig({ installationId: health.installationId, serverBaseUrl: DEFAULT_TELEMETRY_FALLBACK_SERVER_URL })
+          await refreshTelemetrySchedulerConfig()
+          return { ...fallbackRes, fallbackActive: true }
+        }
+      }
+      return primaryRes
     }
     if (action === 'enroll') {
       const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
@@ -555,7 +612,9 @@ const messageRegistry = createBackgroundMessageRegistry({
     }
     if (action === 'sync') {
       const health = await client.getHealth()
-      const cfg = await loadTelemetryConfig(health.installationId)
+      const initialCfg = await loadTelemetryConfig(health.installationId)
+      const activeUrl = await ensureReachableTelemetryEndpoint(health.installationId, initialCfg.serverBaseUrl)
+      const cfg = activeUrl !== initialCfg.serverBaseUrl ? await loadTelemetryConfig(health.installationId) : initialCfg
       const perms = await getEffectiveTelemetryPermissions()
       if (
         cfg.serverBaseUrl &&
@@ -641,7 +700,9 @@ if (chrome.alarms) {
       try {
         const client = getTelemetryClient('background')
         const health = await client.getHealth()
-        const cfg = await loadTelemetryConfig(health.installationId)
+        const initialCfg = await loadTelemetryConfig(health.installationId)
+        const activeUrl = await ensureReachableTelemetryEndpoint(health.installationId, initialCfg.serverBaseUrl)
+        const cfg = activeUrl !== initialCfg.serverBaseUrl ? await loadTelemetryConfig(health.installationId) : initialCfg
         const perms = await getEffectiveTelemetryPermissions()
         if (!perms.canUpload && !perms.canAutoEnroll && !perms.canRefreshPolicy) return
         if (
