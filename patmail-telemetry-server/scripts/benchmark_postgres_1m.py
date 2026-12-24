@@ -187,7 +187,9 @@ def main() -> None:
             dept_rows = cur.fetchall()
             dept_query_ms = (time.perf_counter() - q_t1) * 1000.0
 
-            cur.execute(f"SELECT pg_total_relation_size('{schema}.telemetry_events'), pg_indexes_size('{schema}.telemetry_events')")
+            cur.execute(
+                f"SELECT pg_total_relation_size('{schema}.telemetry_events'), pg_indexes_size('{schema}.telemetry_events')"
+            )
             total_bytes, index_bytes = cur.fetchone()
 
             summary = {

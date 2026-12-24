@@ -15,6 +15,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,7 +31,7 @@ def _frame(msg: dict[str, object]) -> bytes:
     return struct.pack("<I", len(raw)) + raw
 
 
-def _read_frame(data: bytes, offset: int = 0) -> tuple[dict[str, object], int]:
+def _read_frame(data: bytes, offset: int = 0) -> tuple[dict[str, Any], int]:
     (size,) = struct.unpack_from("<I", data, offset)
     offset += 4
     obj = json.loads(data[offset : offset + size].decode("utf-8"))
@@ -48,7 +49,9 @@ def test_live_windows_native_host_roundtrip_and_chinese_path(tmp_path: Path) -> 
             return {"ok": True, "protocolVersion": 2, "sessionNonce": "nonce-live-1"}
         if cmd == "telemetry_append_batch":
             events = req.get("events")
-            return store.append_batch(str(req.get("extensionId", EXT_ID)), events if isinstance(events, list) else [])
+            return store.append_batch(
+                str(req.get("extensionId", EXT_ID)), events if isinstance(events, list) else []
+            )
         if cmd == "telemetry_query_status":
             return store.query_status()
         return {"ok": False, "error": "unsupported_command"}
@@ -113,7 +116,11 @@ def test_live_windows_native_host_roundtrip_and_chinese_path(tmp_path: Path) -> 
 
         assert r1["payload"]["ok"] is True
         assert r2["payload"]["ok"] is True and r2["payload"]["newCount"] == 1
-        assert r3["payload"]["ok"] is True and r3["payload"]["newCount"] == 0 and r3["payload"]["duplicateCount"] == 1
+        assert (
+            r3["payload"]["ok"] is True
+            and r3["payload"]["newCount"] == 0
+            and r3["payload"]["duplicateCount"] == 1
+        )
         assert r4["payload"]["ok"] is True and r4["payload"]["mirroredCount"] == 1
 
         # Verify invalid origin is strictly rejected (exit code 2)
