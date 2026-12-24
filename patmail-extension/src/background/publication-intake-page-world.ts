@@ -1,5 +1,5 @@
-import { getBuiltInVisionConfig, loadAgentConfig } from '../agent/config'
-import { LlmError, chatCompletionMultimodal, llmFailureKind, modelDialect, servedModel } from '../agent/llm'
+import { AGENT_FAILOVER_STATUS_KEY, getBuiltInVisionConfig, loadAgentConfig } from '../agent/config'
+import { LlmError, chatCompletionMultimodal, chatCompletionMultimodalWithFallback, llmFailureKind, modelDialect, servedModel, type ChatWithFallbackOutcome } from '../agent/llm'
 import {
   PUBLICATION_INTAKE_CHANNEL,
   type PublicationAnalyzeLlmReply,
@@ -648,15 +648,35 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
         const invokeOnce = async (maxTokensOverride?: number) => {
           const effectiveConfig =
             maxTokensOverride !== undefined ? { ...config, maxTokens: maxTokensOverride } : config
-          return chatCompletionMultimodal(effectiveConfig, {
+          if (mode === 'vision') {
+            return chatCompletionMultimodal(effectiveConfig, {
+              messages,
+              temperature: 0,
+              ...(useResponseFormat ? { responseFormat: { type: 'json_object' } } : {}),
+              timeoutMs: 90_000,
+            })
+          }
+          return chatCompletionMultimodalWithFallback(effectiveConfig, {
             messages,
             temperature: 0,
             ...(useResponseFormat ? { responseFormat: { type: 'json_object' } } : {}),
             timeoutMs: 90_000,
+            onFallback: ({ from, to, error }) => {
+              void chrome.storage.local.set({
+                [AGENT_FAILOVER_STATUS_KEY]: {
+                  at: new Date().toISOString(),
+                  fromModel: from.model,
+                  fromBaseUrl: from.baseUrl,
+                  toModel: to.model,
+                  toBaseUrl: to.baseUrl,
+                  reason: error.message,
+                },
+              }).catch(() => {})
+            },
           })
         }
 
-        let outcome
+        let outcome: ChatWithFallbackOutcome | Awaited<ReturnType<typeof chatCompletionMultimodal>>
         let lastError: unknown
         let retriedFormat = false
         let retriedTransient = false
@@ -694,10 +714,14 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
               continue
             }
             const result = parsePublicationLlmJson(rawText)
+            const activeModel =
+              outcome && typeof outcome === 'object' && 'activeConfig' in outcome
+                ? (outcome as ChatWithFallbackOutcome).activeConfig.model
+                : config.model
             const reply: PublicationAnalyzeLlmReply = {
               ok: true,
               result,
-              model: servedModel(outcome, config.model),
+              model: servedModel(outcome, activeModel),
             }
             return reply
           } catch (parseErr) {
