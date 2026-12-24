@@ -55,12 +55,15 @@ export interface PublicationLlmResult {
 
 export type PublicationIntakeRequest =
   | { action: 'list-exmail-tabs' }
+  | { action: 'cancel-scan'; tabId: number }
   | { action: 'read-current-mail'; tabId: number }
   | {
       action: 'scan-exmail-list'
       tabId: number
       folderId: string
-      daysBack: number
+      daysBack?: number
+      startDate?: string
+      endDate?: string
       keyword?: string
       maxPages?: number
       excludeDomains?: string[]
@@ -99,12 +102,32 @@ export type PublicationAnalyzeLlmReply =
   | { ok: true; result: PublicationLlmResult; model: string }
   | { ok: false; error: string; visionUnsupported?: boolean }
 
-export function sendPublicationIntakeMessage<T>(payload: PublicationIntakeRequest): Promise<T> {
+export function sendPublicationIntakeMessage<T>(
+  payload: PublicationIntakeRequest,
+  signal?: AbortSignal
+): Promise<T> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
     try {
       chrome.runtime.sendMessage(
         { channel: PUBLICATION_INTAKE_CHANNEL, ...payload },
         (response: unknown) => {
+          cleanup()
+          if (settled) return
+          settled = true
           const err = chrome.runtime.lastError?.message
           if (err) {
             reject(new Error(err))
@@ -114,6 +137,9 @@ export function sendPublicationIntakeMessage<T>(payload: PublicationIntakeReques
         }
       )
     } catch (error) {
+      cleanup()
+      if (settled) return
+      settled = true
       reject(error instanceof Error ? error : new Error(String(error)))
     }
   })

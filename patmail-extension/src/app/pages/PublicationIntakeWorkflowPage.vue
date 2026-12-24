@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
+import WDatePicker from '../../shell/components/WDatePicker.vue'
 import {
   sendPublicationIntakeMessage,
   type PublicationAnalyzeLlmReply,
@@ -51,13 +52,34 @@ const tabs = ref<PublicationExmailTab[]>([])
 const selectedTabId = ref<number>(-1)
 const loadingTabs = ref(false)
 
-const scanMode = ref<'firms' | 'all'>('firms')
-const targetDomainsText = ref('westbridgeip.com, fidelilaw.com, ipfirm.com')
+function formatLocalYmd(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+type ScanMode = 'firms' | 'westbridge' | 'fideli' | 'hauptman' | 'all'
+
+const SCAN_MODE_DOMAINS: Record<Exclude<ScanMode, 'all'>, string> = {
+  firms: 'westbridgeip.com, fidelilaw.com, ipfirm.com',
+  westbridge: 'westbridgeip.com',
+  fideli: 'fidelilaw.com',
+  hauptman: 'ipfirm.com',
+}
+
+const scanMode = ref<ScanMode>('firms')
+const targetDomainsText = ref(SCAN_MODE_DOMAINS.firms)
+
+watch(scanMode, mode => {
+  if (mode !== 'all') targetDomainsText.value = SCAN_MODE_DOMAINS[mode]
+})
 const folderId = ref('1')
-const daysBack = ref(30)
+const endDate = ref(formatLocalYmd(new Date()))
+const startDate = ref(formatLocalYmd(new Date(Date.now() - 29 * 86_400_000)))
 const keyword = ref('')
-const maxInspectCount = ref(450)
 const excludeDomainsText = ref('centips.com')
+const INTERNAL_MAX_INSPECT_COUNT = 1000
 
 const isRunning = ref(false)
 const scanPhase = ref<'idle' | 'list' | 'running' | 'done' | 'stopped' | 'error'>('idle')
@@ -77,6 +99,7 @@ const expandedId = ref<string | null>(null)
 const copySuccess = ref(false)
 
 let activeAbort: AbortController | null = null
+let activeRunId = 0
 let elapsedTimer: ReturnType<typeof setInterval> | null = null
 let settledTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -87,20 +110,16 @@ const tabOptions = computed(() =>
 )
 
 const scanModeOptions = [
-  { value: 'firms', label: '美国常用所（Westbridge / Fideli / Hauptman）' },
+  { value: 'firms', label: '美国常用所' },
+  { value: 'westbridge', label: 'Westbridge' },
+  { value: 'fideli', label: 'Fideli' },
+  { value: 'hauptman', label: 'Hauptman' },
   { value: 'all', label: '全部外部邮件（按文件夹）' },
 ]
 
 const folderOptions = [
   { value: '1', label: '收件箱' },
   { value: 'all', label: '全部邮件' },
-]
-
-const daysBackOptions = [
-  { value: 7, label: '近 7 天' },
-  { value: 14, label: '近 14 天' },
-  { value: 30, label: '近 30 天' },
-  { value: 90, label: '近 90 天' },
 ]
 
 const hasValidTab = computed(() => selectedTabId.value >= 0 && tabs.value.some(t => t.tabId === selectedTabId.value))
@@ -140,9 +159,10 @@ function dismissTopProgress(): void {
     clearTimeout(settledTimer)
     settledTimer = null
   }
-  if (!isRunning.value) {
-    scanPhase.value = 'idle'
+  if (isRunning.value) {
+    stopScan()
   }
+  scanPhase.value = 'idle'
 }
 
 const topProgress = computed<TopProgress>(() => {
@@ -298,6 +318,9 @@ async function analyzeOneMail(
   const pdfAtts = sortPublicationPdfAttachments(rawPdfAtts)
 
   // Fast-path 1: Email body already carries both Publication No. & Publication Date (e.g., Fideli Law).
+  // Skip PDF download only when applicationNo is also present (or no PDF exists); otherwise fall back
+  // to inspecting the PDF to fill applicationNo and cross-check against the email body.
+  let bodyCrossCheck: PublicationAttachmentAnalysis | null = null
   if (!forceVision) {
     const bodyParsed = parsePublicationFromEmailBody({
       subject: mail.subject,
@@ -305,43 +328,56 @@ async function analyzeOneMail(
       attachmentNames: mail.attachments.map(a => a.name),
     })
     if (bodyParsed) {
-      const fnPubNo = pdfAtts.map(a => extractPubNoFromFileName(a.name)).find(Boolean) || ''
-      const results: PublicationAttachmentAnalysis[] = [
-        {
-          fileName: pdfAtts[0]?.name || '邮件正文',
-          href: pdfAtts[0]?.href || '',
-          pdfKind: 'unknown',
-          meaningfulChars: topReplyText.length,
-          detectMethod: 'rule',
-          parsed: bodyParsed,
-        },
-      ]
-      if (fnPubNo && fnPubNo !== bodyParsed.publicationNo) {
-        results.push({
-          fileName: pdfAtts.find(a => extractPubNoFromFileName(a.name) === fnPubNo)?.name || '附件文件名',
-          href: '',
-          pdfKind: 'unknown',
-          meaningfulChars: 0,
-          detectMethod: 'rule',
-          parsed: {
-            ...bodyParsed,
-            publicationNo: fnPubNo,
-            reason: `附件文件名含公开号 ${fnPubNo}`,
+      if (bodyParsed.applicationNo || pdfAtts.length === 0) {
+        const fnPubNo = pdfAtts.map(a => extractPubNoFromFileName(a.name)).find(Boolean) || ''
+        const results: PublicationAttachmentAnalysis[] = [
+          {
+            fileName: pdfAtts[0]?.name || '邮件正文',
+            href: pdfAtts[0]?.href || '',
+            pdfKind: 'unknown',
+            meaningfulChars: topReplyText.length,
+            detectMethod: 'rule',
+            parsed: bodyParsed,
           },
-        })
+        ]
+        if (fnPubNo && fnPubNo !== bodyParsed.publicationNo) {
+          results.push({
+            fileName: pdfAtts.find(a => extractPubNoFromFileName(a.name) === fnPubNo)?.name || '附件文件名',
+            href: '',
+            pdfKind: 'unknown',
+            meaningfulChars: 0,
+            detectMethod: 'rule',
+            parsed: {
+              ...bodyParsed,
+              publicationNo: fnPubNo,
+              reason: `附件文件名含公开号 ${fnPubNo}`,
+            },
+          })
+        }
+        return mergeAttachmentPublicationResults(
+          {
+            mailid: mail.mailid,
+            subject: mail.subject,
+            sender: mail.sender,
+            senderDomain: mail.senderDomain,
+            sentAt: mail.sentAt,
+            sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
+            topReplyText,
+          },
+          results
+        )
       }
-      return mergeAttachmentPublicationResults(
-        {
-          mailid: mail.mailid,
-          subject: mail.subject,
-          sender: mail.sender,
-          senderDomain: mail.senderDomain,
-          sentAt: mail.sentAt,
-          sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
-          topReplyText,
+      bodyCrossCheck = {
+        fileName: '邮件正文',
+        href: '',
+        pdfKind: 'unknown',
+        meaningfulChars: topReplyText.length,
+        detectMethod: 'rule',
+        parsed: {
+          ...bodyParsed,
+          reason: '邮件正文含公开号与公开日（与 PDF 交叉校验）',
         },
-        results
-      )
+      }
     }
   }
 
@@ -365,12 +401,15 @@ async function analyzeOneMail(
   const inspectOneAttachment = async (att: (typeof pdfAtts)[number]): Promise<PublicationAttachmentAnalysis> => {
     const fetched = await pools.pdfPool.run(
       () =>
-        sendPublicationIntakeMessage<PublicationFetchAttachmentReply>({
-          action: 'fetch-exmail-attachment',
-          tabId,
-          href: att.href,
-          fileName: att.name,
-        }),
+        sendPublicationIntakeMessage<PublicationFetchAttachmentReply>(
+          {
+            action: 'fetch-exmail-attachment',
+            tabId,
+            href: att.href,
+            fileName: att.name,
+          },
+          signal
+        ),
       signal
     )
 
@@ -435,15 +474,18 @@ async function analyzeOneMail(
       llmCallCount.value += 1
       const llmRes = await pools.llmPool.run(
         () =>
-          sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
-            action: 'analyze-publication-with-llm',
-            mode: 'text',
-            fileName: att.name,
-            emailSubject: mail.subject,
-            emailSender: mail.sender,
-            topReplyText,
-            pdfPageText: inspect.page1Text,
-          }),
+          sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>(
+            {
+              action: 'analyze-publication-with-llm',
+              mode: 'text',
+              fileName: att.name,
+              emailSubject: mail.subject,
+              emailSender: mail.sender,
+              topReplyText,
+              pdfPageText: inspect.page1Text,
+            },
+            signal
+          ),
         signal
       )
 
@@ -530,15 +572,18 @@ async function analyzeOneMail(
     llmCallCount.value += 1
     const visionRes = await pools.llmPool.run(
       () =>
-        sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>({
-          action: 'analyze-publication-with-llm',
-          mode: 'vision',
-          fileName: att.name,
-          emailSubject: mail.subject,
-          emailSender: mail.sender,
-          topReplyText,
-          imageDataUrl: inspect.imageDataUrl,
-        }),
+        sendPublicationIntakeMessage<PublicationAnalyzeLlmReply>(
+          {
+            action: 'analyze-publication-with-llm',
+            mode: 'vision',
+            fileName: att.name,
+            emailSubject: mail.subject,
+            emailSender: mail.sender,
+            topReplyText,
+            imageDataUrl: inspect.imageDataUrl,
+          },
+          signal
+        ),
       signal
     )
 
@@ -636,7 +681,7 @@ async function analyzeOneMail(
           sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
           topReplyText,
         },
-        results
+        bodyCrossCheck ? [...results, bodyCrossCheck] : results
       )
     }
   } catch (err) {
@@ -710,7 +755,7 @@ async function analyzeOneMail(
       sentTimeText: formatSentTime(mail.sentAt, mail.sentTimeText),
       topReplyText,
     },
-    results
+    bodyCrossCheck ? [...results, bodyCrossCheck] : results
   )
 }
 
@@ -719,6 +764,7 @@ async function parseCurrentMail(): Promise<void> {
     errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
     return
   }
+  const runId = ++activeRunId
   const abort = new AbortController()
   activeAbort = abort
   isRunning.value = true
@@ -731,10 +777,14 @@ async function parseCurrentMail(): Promise<void> {
   startClock()
 
   try {
-    const res = await sendPublicationIntakeMessage<PublicationReadMailReply>({
-      action: 'read-current-mail',
-      tabId: selectedTabId.value,
-    })
+    const res = await sendPublicationIntakeMessage<PublicationReadMailReply>(
+      {
+        action: 'read-current-mail',
+        tabId: selectedTabId.value,
+      },
+      abort.signal
+    )
+    if (runId !== activeRunId || abort.signal.aborted) return
     if (!res.ok) {
       errorMessage.value = res.error
       scanPhase.value = 'error'
@@ -742,6 +792,7 @@ async function parseCurrentMail(): Promise<void> {
     }
     const pools = { pdfPool: new PermitPool(4), llmPool: new PermitPool(3) }
     const row = await analyzeOneMail(selectedTabId.value, res.mail, pools, abort.signal, false)
+    if (runId !== activeRunId || abort.signal.aborted) return
     upsertRow(row)
     expandedId.value = row.id
     progressCurrent.value = 1
@@ -749,6 +800,7 @@ async function parseCurrentMail(): Promise<void> {
     scanPhase.value = 'done'
     scheduleSettledHide()
   } catch (err) {
+    if (runId !== activeRunId) return
     if (isAbortError(err)) {
       scanPhase.value = 'stopped'
       statusMessage.value = '已停止当前解析。'
@@ -757,9 +809,11 @@ async function parseCurrentMail(): Promise<void> {
       scanPhase.value = 'error'
     }
   } finally {
-    isRunning.value = false
-    activeAbort = null
-    stopClock()
+    if (runId === activeRunId) {
+      isRunning.value = false
+      activeAbort = null
+      stopClock()
+    }
   }
 }
 
@@ -768,6 +822,11 @@ async function runBatchScan(): Promise<void> {
     errorMessage.value = '请先打开并选择腾讯企业邮标签页。'
     return
   }
+  if (startDate.value && endDate.value && startDate.value > endDate.value) {
+    errorMessage.value = '开始日期不能晚于截止日期。'
+    return
+  }
+  const runId = ++activeRunId
   const abort = new AbortController()
   activeAbort = abort
   isRunning.value = true
@@ -787,7 +846,7 @@ async function runBatchScan(): Promise<void> {
     .map(d => d.trim().toLowerCase())
     .filter(Boolean)
   const senderDomains =
-    scanMode.value === 'firms'
+    scanMode.value !== 'all'
       ? targetDomainsText.value
           .split(/[,，\s]+/)
           .map(d => d.trim().toLowerCase())
@@ -795,16 +854,22 @@ async function runBatchScan(): Promise<void> {
       : []
 
   try {
-    const listRes = await sendPublicationIntakeMessage<PublicationScanListReply>({
-      action: 'scan-exmail-list',
-      tabId: selectedTabId.value,
-      folderId: folderId.value,
-      daysBack: daysBack.value,
-      keyword: keyword.value.trim(),
-      maxPages: scanMode.value === 'firms' ? 15 : 20,
-      excludeDomains,
-      senderDomains,
-    })
+    const listRes = await sendPublicationIntakeMessage<PublicationScanListReply>(
+      {
+        action: 'scan-exmail-list',
+        tabId: selectedTabId.value,
+        folderId: folderId.value,
+        daysBack: 0,
+        startDate: startDate.value,
+        endDate: endDate.value,
+        keyword: keyword.value.trim(),
+        maxPages: 30,
+        excludeDomains,
+        senderDomains,
+      },
+      abort.signal
+    )
+    if (runId !== activeRunId || abort.signal.aborted) return
     if (!listRes.ok) {
       errorMessage.value = listRes.error
       scanPhase.value = 'error'
@@ -820,7 +885,7 @@ async function runBatchScan(): Promise<void> {
       return true
     })
 
-    const candidates = keptRows.slice(0, Math.max(1, maxInspectCount.value))
+    const candidates = keptRows.slice(0, INTERNAL_MAX_INSPECT_COUNT)
     progressTotal.value = candidates.length
     scanPhase.value = 'running'
     stageLabel.value = '并发解析中'
@@ -843,11 +908,14 @@ async function runBatchScan(): Promise<void> {
         try {
           const detailRes = await mailPool.run(
             () =>
-              sendPublicationIntakeMessage<PublicationReadMailReply>({
-                action: 'read-exmail-detail',
-                tabId: selectedTabId.value,
-                mailid: item.mailid,
-              }),
+              sendPublicationIntakeMessage<PublicationReadMailReply>(
+                {
+                  action: 'read-exmail-detail',
+                  tabId: selectedTabId.value,
+                  mailid: item.mailid,
+                },
+                abort.signal
+              ),
             abort.signal
           )
           if (!detailRes.ok) return
@@ -890,6 +958,7 @@ async function runBatchScan(): Promise<void> {
       })
     )
 
+    if (runId !== activeRunId) return
     if (abort.signal.aborted) {
       scanPhase.value = 'stopped'
       statusMessage.value = `已停止（已完成 ${progressCurrent.value}/${candidates.length} 封，命中 ${hitCount} 条，跳过 ${skippedByPreFilter.value} 封，用时 ${formattedElapsed.value}）`
@@ -902,6 +971,7 @@ async function runBatchScan(): Promise<void> {
       scheduleSettledHide()
     }
   } catch (err) {
+    if (runId !== activeRunId) return
     if (isAbortError(err)) {
       scanPhase.value = 'stopped'
       statusMessage.value = '已手动停止扫描。'
@@ -910,9 +980,11 @@ async function runBatchScan(): Promise<void> {
       scanPhase.value = 'error'
     }
   } finally {
-    isRunning.value = false
-    activeAbort = null
-    stopClock()
+    if (runId === activeRunId) {
+      isRunning.value = false
+      activeAbort = null
+      stopClock()
+    }
   }
 }
 
@@ -921,6 +993,7 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
     errorMessage.value = '请先选择腾讯企业邮标签页。'
     return
   }
+  const runId = ++activeRunId
   const abort = new AbortController()
   activeAbort = abort
   isRunning.value = true
@@ -932,11 +1005,15 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
   statusMessage.value = `正在使用视觉 AI 重新识别：${row.subject.slice(0, 36)}…`
   startClock()
   try {
-    const detailRes = await sendPublicationIntakeMessage<PublicationReadMailReply>({
-      action: 'read-exmail-detail',
-      tabId: selectedTabId.value,
-      mailid: row.mailid,
-    })
+    const detailRes = await sendPublicationIntakeMessage<PublicationReadMailReply>(
+      {
+        action: 'read-exmail-detail',
+        tabId: selectedTabId.value,
+        mailid: row.mailid,
+      },
+      abort.signal
+    )
+    if (runId !== activeRunId || abort.signal.aborted) return
     if (!detailRes.ok) {
       errorMessage.value = detailRes.error
       scanPhase.value = 'error'
@@ -948,12 +1025,14 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
     if (!detailRes.mail.sentTimeText && row.sentTimeText) detailRes.mail.sentTimeText = row.sentTimeText
     const pools = { pdfPool: new PermitPool(4), llmPool: new PermitPool(3) }
     const updated = await analyzeOneMail(selectedTabId.value, detailRes.mail, pools, abort.signal, true)
+    if (runId !== activeRunId || abort.signal.aborted) return
     upsertRow(updated)
     progressCurrent.value = 1
     statusMessage.value = `视觉 AI 重扫完成：${reviewStatusLabel(updated.reviewStatus)}`
     scanPhase.value = 'done'
     scheduleSettledHide()
   } catch (err) {
+    if (runId !== activeRunId) return
     if (isAbortError(err)) {
       scanPhase.value = 'stopped'
       statusMessage.value = '已停止重扫。'
@@ -962,14 +1041,31 @@ async function reanalyzeWithVision(row: PublicationIntakeRow): Promise<void> {
       scanPhase.value = 'error'
     }
   } finally {
-    isRunning.value = false
-    activeAbort = null
-    stopClock()
+    if (runId === activeRunId) {
+      isRunning.value = false
+      activeAbort = null
+      stopClock()
+    }
   }
 }
 
 function stopScan(): void {
-  activeAbort?.abort()
+  activeRunId += 1
+  const currentAbort = activeAbort
+  activeAbort = null
+  currentAbort?.abort()
+  isRunning.value = false
+  stopClock()
+  if (scanPhase.value === 'list' || scanPhase.value === 'running') {
+    scanPhase.value = 'stopped'
+    statusMessage.value = '已手动停止扫描。'
+  }
+  if (hasValidTab.value) {
+    void sendPublicationIntakeMessage({
+      action: 'cancel-scan',
+      tabId: selectedTabId.value,
+    }).catch(() => {})
+  }
 }
 
 function markManualEdit(row: PublicationIntakeRow): void {
@@ -1061,7 +1157,7 @@ onBeforeUnmount(() => {
           <span class="field-caption">扫描模式</span>
           <ThemeSelect v-model="scanMode" :options="scanModeOptions" :disabled="isRunning" aria-label="扫描模式" />
         </div>
-        <label v-if="scanMode === 'firms'" class="field-group">
+        <label v-if="scanMode !== 'all'" class="field-group">
           <span class="field-caption">目标外所域名</span>
           <input v-model="targetDomainsText" type="text" class="pub-input" placeholder="westbridgeip.com, fidelilaw.com, ipfirm.com" :disabled="isRunning" />
         </label>
@@ -1070,16 +1166,16 @@ onBeforeUnmount(() => {
           <ThemeSelect v-model="folderId" :options="folderOptions" :disabled="isRunning" aria-label="扫描范围" />
         </div>
         <div class="field-group">
-          <span class="field-caption">时间窗口</span>
-          <ThemeSelect v-model="daysBack" :options="daysBackOptions" :disabled="isRunning" aria-label="时间窗口" />
+          <span class="field-caption">开始日期</span>
+          <WDatePicker v-model="startDate" :max="endDate" :disabled="isRunning" placeholder="开始日期" />
+        </div>
+        <div class="field-group">
+          <span class="field-caption">截止日期</span>
+          <WDatePicker v-model="endDate" :min="startDate" :disabled="isRunning" placeholder="截止日期" />
         </div>
         <label class="field-group">
           <span class="field-caption">关键词（可选）</span>
           <input v-model="keyword" type="text" class="pub-input" placeholder="留空则按附件粗筛" :disabled="isRunning" />
-        </label>
-        <label class="field-group">
-          <span class="field-caption">最多检测封数</span>
-          <input v-model.number="maxInspectCount" type="number" min="1" max="1000" class="pub-input" :disabled="isRunning" />
         </label>
         <div class="scan-actions">
           <button
@@ -1098,7 +1194,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="pub-hint">
-        并发管线：邮件详情 8 路 · PDF 下载/渲染 4 路 · 视觉 AI（mimo-v2.6-pro）4 路；正文直出公开号/公开日（如 Fideli Law）免下载 PDF，双附件优先读小体积通知书并跳过大体积第二份。
+        并发管线：邮件详情 8 路 · PDF 下载/渲染 4 路 · 视觉 AI（mimo-v2.6-pro）4 路；正文直出公开号/公开日与申请号（如含申请号）免下载 PDF，缺申请号时自动回退读 PDF 第 1 页补齐并与正文交叉校验，双附件优先读小体积通知书并跳过大体积第二份。
       </p>
 
       <p v-if="errorMessage" class="pub-alert is-error">{{ errorMessage }}</p>
@@ -1106,38 +1202,6 @@ onBeforeUnmount(() => {
         {{ statusMessage }}
         <span v-if="visionUnsupportedCount > 0">（有 {{ visionUnsupportedCount }} 份图片型 PDF 调用内置视觉模型 mimo-v2.6-pro 失败，请检查本地 .env 中的 VITE_VISION_DEFAULT_KEY）</span>
       </p>
-    </section>
-
-    <!-- Native KPI metric row -->
-    <section class="metric-row pub-metrics">
-      <div class="metric tone-pink" :class="{ 'is-zero': stats.pubTotal === 0 }">
-        <div class="metric-body">
-          <b>公布业务命中</b>
-          <strong>{{ stats.pubTotal }}</strong>
-          <small>已确认 {{ stats.confirmed }} 条</small>
-        </div>
-      </div>
-      <div class="metric tone-orange" :class="{ 'is-zero': stats.review === 0 }">
-        <div class="metric-body">
-          <b>需复核 / 冲突</b>
-          <strong>{{ stats.review }}</strong>
-          <small>多附件交叉校验保护</small>
-        </div>
-      </div>
-      <div class="metric tone-purple" :class="{ 'is-zero': skippedByPreFilter === 0 }">
-        <div class="metric-body">
-          <b>预筛已跳过</b>
-          <strong>{{ skippedByPreFilter }}</strong>
-          <small>省去无效下载与 AI 耗时</small>
-        </div>
-      </div>
-      <div class="metric tone-blue" :class="{ 'is-zero': llmCallCount === 0 }">
-        <div class="metric-body">
-          <b>AI 调用次数</b>
-          <strong>{{ llmCallCount }}</strong>
-          <small>累计用时 {{ formattedElapsed }}</small>
-        </div>
-      </div>
     </section>
 
     <!-- Summary & export bar -->
@@ -1219,12 +1283,11 @@ onBeforeUnmount(() => {
                   />
                 </td>
                 <td>
-                  <input
+                  <WDatePicker
                     v-model="row.publicationDate"
-                    type="text"
-                    class="inline-edit inline-date"
+                    class="inline-date-picker"
                     placeholder="YYYY-MM-DD"
-                    @change="markManualEdit(row)"
+                    @update:model-value="markManualEdit(row)"
                   />
                 </td>
                 <td class="cell-nowrap">
@@ -1507,10 +1570,6 @@ button:disabled {
   color: #7a3e86;
 }
 
-.pub-metrics {
-  margin: 0;
-}
-
 .pub-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -1645,6 +1704,16 @@ button:disabled {
 
 .inline-date {
   width: 108px;
+}
+
+.inline-date-picker {
+  width: 140px;
+}
+
+.inline-date-picker :deep(input),
+.inline-date-picker :deep(.w-date-trigger) {
+  height: 30px;
+  font-size: 12px;
 }
 
 .sub-muted {

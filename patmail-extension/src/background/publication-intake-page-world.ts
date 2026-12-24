@@ -195,6 +195,19 @@ export function runReadCurrentExmailPageWorld(): PublicationReadMailReply {
 }
 
 /**
+ * Self-contained MAIN world script to cancel an in-flight exmail scan immediately.
+ */
+export function runCancelExmailScanPageWorld(): { ok: true } {
+  const host = globalThis as Record<string, unknown>
+  const active = host.__patmailPubScanController
+  if (active instanceof AbortController) {
+    active.abort()
+    host.__patmailPubScanController = undefined
+  }
+  return { ok: true }
+}
+
+/**
  * Self-contained MAIN world script for scanning exmail.qq.com mail list pages.
  * Zero module-scope closures allowed.
  */
@@ -204,7 +217,9 @@ export async function runScanExmailListPageWorld(
   keyword: string,
   maxPages: number,
   excludeDomains: string[],
-  senderDomains: string[] = []
+  senderDomains: string[] = [],
+  startDate = '',
+  endDate = ''
 ): Promise<PublicationScanListReply> {
   const resolveSid = (): string => {
     try {
@@ -235,8 +250,21 @@ export async function runScanExmailListPageWorld(
     return ''
   }
 
+  const scanHost = globalThis as Record<string, unknown>
+  if (scanHost.__patmailPubScanController instanceof AbortController) {
+    scanHost.__patmailPubScanController.abort()
+  }
+  const scanAbort = new AbortController()
+  scanHost.__patmailPubScanController = scanAbort
+
   const fetchDecodedHtml = async (url: string): Promise<{ ok: boolean; status: number; html: string }> => {
     const controller = new AbortController()
+    const onOuterAbort = () => controller.abort()
+    if (scanAbort.signal.aborted) {
+      controller.abort()
+    } else {
+      scanAbort.signal.addEventListener('abort', onOuterAbort, { once: true })
+    }
     const timer = setTimeout(() => controller.abort(), 25_000)
     try {
       const resp = await fetch(url, { credentials: 'include', signal: controller.signal })
@@ -256,6 +284,7 @@ export async function runScanExmailListPageWorld(
       return { ok: resp.ok, status: resp.status, html }
     } finally {
       clearTimeout(timer)
+      scanAbort.signal.removeEventListener('abort', onOuterAbort)
     }
   }
 
@@ -264,7 +293,21 @@ export async function runScanExmailListPageWorld(
     return { ok: false, error: '未能在当前企业邮页面获取会话标识 (sid)，请确认已登录并停留在腾讯企业邮主界面。' }
   }
 
-  const cutoffMs = daysBack > 0 ? Date.now() - daysBack * 86_400_000 : 0
+  const parseYmdBound = (raw: string, endOfDay: boolean): number => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim())
+    if (!m) return 0
+    const y = Number(m[1])
+    const mo = Number(m[2])
+    const d = Number(m[3])
+    return endOfDay
+      ? new Date(y, mo - 1, d, 23, 59, 59, 999).getTime()
+      : new Date(y, mo - 1, d, 0, 0, 0, 0).getTime()
+  }
+  const parsedStartMs = parseYmdBound(startDate, false)
+  const startMs = parsedStartMs > 0
+    ? parsedStartMs
+    : (daysBack > 0 ? Date.now() - daysBack * 86_400_000 : 0)
+  const endMs = parseYmdBound(endDate, true)
   const excluded = excludeDomains.map(d => d.trim().toLowerCase()).filter(Boolean)
   const targetSenders = Array.from(
     new Set(senderDomains.map(d => d.trim().toLowerCase()).filter(Boolean))
@@ -284,6 +327,7 @@ export async function runScanExmailListPageWorld(
   try {
     const scanLoop = async (senderQuery: string): Promise<void> => {
       for (let page = 0; page < limitPages; page += 1) {
+        if (scanAbort.signal.aborted) break
         const url = senderQuery
           ? `/cgi-bin/mail_list?sid=${encodeURIComponent(sid)}&s=search&folderid=all&page=${page}&sender=${encodeURIComponent(senderQuery)}&subject=${encodeURIComponent(safeKeyword)}&receiver=&searchmode=&topmails=0&advancesearch=0`
           : safeKeyword
@@ -314,8 +358,11 @@ export async function runScanExmailListPageWorld(
           const rawTime = Number(inp.getAttribute('totime') || '0')
           const sentAt = rawTime > 0 && rawTime < 1e12 ? rawTime * 1000 : rawTime
           pageValidRows += 1
-          if (cutoffMs > 0 && sentAt > 0 && sentAt < cutoffMs) {
+          if (startMs > 0 && sentAt > 0 && sentAt < startMs) {
             pageOlderRows += 1
+            continue
+          }
+          if (endMs > 0 && sentAt > 0 && sentAt > endMs) {
             continue
           }
 
@@ -355,14 +402,15 @@ export async function runScanExmailListPageWorld(
           })
         }
 
-        if (newCount === 0) break
-        if (cutoffMs > 0 && pageValidRows > 0 && pageOlderRows === pageValidRows && !safeKeyword) break
+        if (newCount === 0 || scanAbort.signal.aborted) break
+        if (startMs > 0 && pageValidRows > 0 && pageOlderRows === pageValidRows && !safeKeyword) break
         if (page === limitPages - 1) truncated = true
       }
     }
 
     if (targetSenders.length > 0) {
       for (const dom of targetSenders) {
+        if (scanAbort.signal.aborted) break
         await scanLoop(dom)
       }
     } else {
@@ -371,7 +419,14 @@ export async function runScanExmailListPageWorld(
 
     return { ok: true, rows, totalScanned, truncated }
   } catch (err) {
+    if (scanAbort.signal.aborted) {
+      return { ok: true, rows, totalScanned, truncated: true }
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    if (scanHost.__patmailPubScanController === scanAbort) {
+      scanHost.__patmailPubScanController = undefined
+    }
   }
 }
 
@@ -755,6 +810,16 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
     const tab = await host.getTab(tabId)
     if (!isExmailTab(tab)) return { ok: false, error: '目标标签页不是已登录的腾讯企业邮页面。' }
 
+    if (action === 'cancel-scan') {
+      const injected = await host.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: runCancelExmailScanPageWorld,
+        args: [],
+      })
+      return (injected[0]?.result) ?? { ok: true }
+    }
+
     if (action === 'read-current-mail') {
       const injected = await host.executeScript({
         target: { tabId },
@@ -767,7 +832,9 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
 
     if (action === 'scan-exmail-list') {
       const folderId = typeof message.folderId === 'string' ? message.folderId : '1'
-      const daysBack = typeof message.daysBack === 'number' ? message.daysBack : 14
+      const daysBack = typeof message.daysBack === 'number' ? message.daysBack : 0
+      const startDate = typeof message.startDate === 'string' ? message.startDate : ''
+      const endDate = typeof message.endDate === 'string' ? message.endDate : ''
       const keyword = typeof message.keyword === 'string' ? message.keyword : ''
       const maxPages = typeof message.maxPages === 'number' ? message.maxPages : 5
       const excludeDomains = Array.isArray(message.excludeDomains)
@@ -781,7 +848,7 @@ export function createPublicationIntakeHandler(host: PublicationIntakeHost) {
         target: { tabId },
         world: 'MAIN',
         func: runScanExmailListPageWorld,
-        args: [folderId, daysBack, keyword, maxPages, excludeDomains, senderDomains],
+        args: [folderId, daysBack, keyword, maxPages, excludeDomains, senderDomains, startDate, endDate],
       })
       return (injected[0]?.result) ?? { ok: false, error: '扫描企业邮列表无返回。' }
     }

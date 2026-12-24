@@ -632,4 +632,104 @@ describe('publication-intake prefilter and normalization branches', () => {
       ])[0].name
     ).toBe('2020-08-27_NP.pdf')
   })
+
+  it('prefers PDF result with applicationNo over email body cross-check and verifies consistency', () => {
+    const baseMail = {
+      mailid: 'm-fideli',
+      subject: '[Report of Publication] Your Ref.:PA2610533PCT-US Our Ref.:CNF075WOUS10',
+      sender: 'patent@fidelilaw.com',
+      senderDomain: 'fidelilaw.com',
+      sentAt: 1764800000000,
+      sentTimeText: '2026-12-04 15:59',
+      topReplyText: 'Publication No.【公开号】：US-2026-0384769-A1\nPublication Date【公开日】：2026-12-03',
+    }
+
+    const bodyCrossCheck: PublicationAttachmentAnalysis = {
+      fileName: '邮件正文',
+      href: '',
+      pdfKind: 'unknown',
+      meaningfulChars: baseMail.topReplyText.length,
+      detectMethod: 'rule',
+      parsed: {
+        isPublication: true,
+        country: 'US',
+        docKind: 'publication_notice',
+        publicationNo: 'US-2026-0384769-A1',
+        publicationDate: '2026-12-03',
+        applicationNo: '',
+        docketNo: 'PA2610533PCT-US',
+        title: '',
+        confidence: 0.96,
+        missingFields: [],
+        reason: '邮件正文含公开号与公开日（与 PDF 交叉校验）',
+      },
+    }
+
+    const pdfVision: PublicationAttachmentAnalysis = {
+      fileName: 'PA2610533PCT-US CNF075WOUS10-Notice of Publication US-2026-0384769-A1.PDF',
+      href: 'https://exmail.qq.com/download/1',
+      pdfKind: 'image',
+      meaningfulChars: 0,
+      detectMethod: 'llm-vision',
+      parsed: {
+        isPublication: true,
+        country: 'US',
+        docKind: 'publication_notice',
+        publicationNo: 'US-2026-0384769-A1',
+        publicationDate: '2026-12-03',
+        applicationNo: '19/123,456',
+        docketNo: 'PA2610533PCT-US',
+        title: 'TEST PATENT',
+        confidence: 0.92,
+        missingFields: [],
+        reason: 'USPTO 公开通知书',
+      },
+    }
+
+    // 1. Consistent PDF + email body -> PDF wins as primary, applicationNo filled, confirmed
+    const merged = mergeAttachmentPublicationResults(baseMail, [pdfVision, bodyCrossCheck])
+    expect(merged.pdfKind).toBe('image')
+    expect(merged.detectMethod).toBe('llm-vision')
+    expect(merged.applicationNo).toBe('19/123,456')
+    expect(merged.publicationNo).toBe('US-2026-0384769-A1')
+    expect(merged.publicationDate).toBe('2026-12-03')
+    expect(merged.reviewStatus).toBe('confirmed')
+    expect(merged.reviewNote).toContain('邮件正文交叉校验一致')
+
+    // 2. Conflicting publicationNo or publicationDate -> conflict
+    const conflicted = mergeAttachmentPublicationResults(baseMail, [
+      {
+        ...pdfVision,
+        parsed: { ...pdfVision.parsed, publicationNo: 'US-2026-9999999-A1' },
+      },
+      bodyCrossCheck,
+    ])
+    expect(conflicted.reviewStatus).toBe('conflict')
+    expect(conflicted.reviewNote).toContain('公开号不一致')
+
+    // 3. PDF failed -> falls back to email body values
+    const pdfFailed: PublicationAttachmentAnalysis = {
+      ...pdfVision,
+      detectMethod: 'rule',
+      error: '下载失败',
+      parsed: {
+        isPublication: false,
+        country: '',
+        docKind: 'unknown',
+        publicationNo: '',
+        publicationDate: '',
+        applicationNo: '',
+        docketNo: '',
+        title: '',
+        confidence: 0,
+        missingFields: ['publicationNo', 'publicationDate'],
+        reason: '下载失败',
+      },
+    }
+    const fallback = mergeAttachmentPublicationResults(baseMail, [pdfFailed, bodyCrossCheck])
+    expect(fallback.publicationNo).toBe('US-2026-0384769-A1')
+    expect(fallback.publicationDate).toBe('2026-12-03')
+    expect(fallback.applicationNo).toBe('')
+    expect(fallback.reviewStatus).toBe('confirmed')
+  })
 })

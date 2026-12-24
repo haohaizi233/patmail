@@ -867,6 +867,8 @@ export function mergeAttachmentPublicationResults(
     const score = (x: PublicationAttachmentAnalysis): number =>
       (x.parsed.publicationNo ? 4 : 0) +
       (x.parsed.publicationDate ? 4 : 0) +
+      (x.parsed.applicationNo ? 2 : 0) +
+      (x.pdfKind !== 'unknown' ? 1 : 0) +
       (x.parsed.docKind === 'publication_notice' ? 1 : 0) +
       x.parsed.confidence
     return score(b) - score(a)
@@ -912,7 +914,16 @@ export function mergeAttachmentPublicationResults(
     reviewNote = `缺少关键字段：${missing.join('、')}`
   } else if (pubHits.length >= 2) {
     reviewStatus = 'confirmed'
-    reviewNote = `已通过 ${pubHits.length} 份附件交叉校验一致`
+    const hasBodyCrossCheck = pubHits.some(a => a.fileName === '邮件正文')
+    const pdfHitCount = pubHits.filter(a => a.fileName !== '邮件正文').length
+    if (hasBodyCrossCheck) {
+      reviewNote =
+        pdfHitCount >= 2
+          ? `已通过 ${pdfHitCount} 份附件并与邮件正文交叉校验一致`
+          : '已与邮件正文交叉校验一致'
+    } else {
+      reviewNote = `已通过 ${pubHits.length} 份附件交叉校验一致`
+    }
   } else if (primary.parsed.confidence >= 0.85) {
     reviewStatus = 'confirmed'
   } else {
