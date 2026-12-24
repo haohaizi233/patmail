@@ -10,6 +10,16 @@ export interface BatchExportItemOutcome {
   blockCount: number
   warnings: string[]
   reason?: string
+  operationId?: string
+  downloadId?: number
+}
+
+export interface BillingExportRunReport {
+  exportBatchId: string
+  outcome: ExportOutcome | null
+  items: BatchExportItemOutcome[]
+  blockedReason?: string
+  error?: unknown
 }
 
 export interface BatchExportProgress {

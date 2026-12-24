@@ -2,7 +2,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { createLeadingFrameCoalescer } from '../frame-coalesce'
 import { toPlainCloneable } from '../plain-snapshot'
 import type { FeeSearchRow } from '../../api/fee-search-types'
-import type { BatchExportItemOutcome, BatchExportProgress, BillingDeskSnapshot } from '../../application/billing/billing-contracts'
+import type { BatchExportItemOutcome, BatchExportProgress, BillingDeskSnapshot, BillingExportRunReport } from '../../application/billing/billing-contracts'
 import {
   BillingApplicationService,
   formatExportOutcomeNotice,
@@ -592,11 +592,19 @@ export function useBillingWorkflow(options: {
     }
   })
 
-  async function doExportExcel(): Promise<void> {
+  async function doExportExcel(): Promise<BillingExportRunReport> {
+    const exportBatchId =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? `bill_batch_${globalThis.crypto.randomUUID()}`
+        : `bill_batch_${Date.now()}`
     const jobTemplateId = selectedTemplateId.value
     const jobScope = exportScopeKey.value
-    if (getExportState(jobScope).exporting) return
-    if (needsForeignRates.value && ratesLoading.value) return
+    if (getExportState(jobScope).exporting) {
+      return { exportBatchId, outcome: null, items: [], blockedReason: 'export_in_progress' }
+    }
+    if (needsForeignRates.value && ratesLoading.value) {
+      return { exportBatchId, outcome: null, items: [], blockedReason: 'rates_loading' }
+    }
     const initialAccount = connection.value.operatorId
     const initialOrigin = connection.value.easyOrigin
     const initialBillingScope = billingScope.value
@@ -613,7 +621,7 @@ export function useBillingWorkflow(options: {
         billingScope.value !== initialBillingScope
       ) {
         patchExportState(jobScope, { resultNotice: '请款范围已变化，请核对后重新导出。' })
-        return
+        return { exportBatchId, outcome: null, items: [], blockedReason: 'scope_changed' }
       }
       const templateId = jobTemplateId
       const rows = selectedFeeRows.value
@@ -632,7 +640,7 @@ export function useBillingWorkflow(options: {
       const selectionIssue = billingExportSelectionIssue(selection())
       if (selectionIssue) {
         patchExportState(jobScope, { resultNotice: selectionIssue })
-        return
+        return { exportBatchId, outcome: null, items: [], blockedReason: 'selection_issue' }
       }
       const accountOrScopeChanged = () =>
         connection.value.operatorId !== account ||
@@ -655,7 +663,7 @@ export function useBillingWorkflow(options: {
       if (needsForeignRates.value) await loadPbcRates()
       if (preStartSelectionChanged()) {
         patchExportState(jobScope, { resultNotice: '请款范围已变化，请核对后重新导出。' })
-        return
+        return { exportBatchId, outcome: null, items: [], blockedReason: 'scope_changed_after_rates' }
       }
       const parameters = exportParameters.value
       const parametersJson = JSON.stringify(parameters)
@@ -702,7 +710,7 @@ export function useBillingWorkflow(options: {
         patchExportState(jobScope, {
           resultNotice: precheck.needsRateRefresh && ratesError.value ? ratesError.value : precheck.reason,
         })
-        return
+        return { exportBatchId, outcome: null, items: [], blockedReason: 'precondition_failed' }
       }
       const splitCount = !parameters.allowMixedCustomers && selectedCustomerGroups.value.length > 1
         ? selectedCustomerGroups.value.length
@@ -728,10 +736,46 @@ export function useBillingWorkflow(options: {
         ) {
           outcomePatch.warnings = outcome.warnings
         }
+        let reportItems: BatchExportItemOutcome[] = []
         if (outcome.status === 'batch_completed') {
           outcomePatch.batchItems = outcome.items
+          reportItems = outcome.items.map((item, idx) => ({
+            ...item,
+            operationId: item.operationId ?? `${exportBatchId}_item_${idx}`,
+          }))
+        } else if (
+          outcome.status === 'download_completed' ||
+          outcome.status === 'download_started' ||
+          outcome.status === 'generated'
+        ) {
+          reportItems = [
+            {
+              customer: parameters.allowMixedCustomers ? 'merged' : 'single',
+              status: outcome.status,
+              fileName: outcome.fileName,
+              savedFileName: outcome.status === 'download_completed' ? outcome.savedFileName : undefined,
+              blockCount: outcome.blockCount,
+              warnings: outcome.warnings,
+              operationId: `${exportBatchId}_single`,
+              downloadId: outcome.status === 'generated' ? undefined : outcome.downloadId,
+            },
+          ]
+        } else {
+          reportItems = [
+            {
+              customer: parameters.allowMixedCustomers ? 'merged' : 'single',
+              status: outcome.status,
+              fileName: '',
+              blockCount: 0,
+              warnings: [],
+              reason: outcome.reason,
+              operationId: `${exportBatchId}_single`,
+              downloadId: outcome.status === 'unknown' ? outcome.downloadId : undefined,
+            },
+          ]
         }
         patchExportState(jobScope, outcomePatch)
+        return { exportBatchId, outcome, items: reportItems }
       } finally {
         exportProgressCoalescer.cancel()
       }
@@ -739,6 +783,7 @@ export function useBillingWorkflow(options: {
       patchExportState(jobScope, {
         resultNotice: err instanceof Error ? err.message : '请款表生成失败',
       })
+      return { exportBatchId, outcome: null, items: [], error: err }
     } finally {
       patchExportState(jobScope, {
         progress: null,

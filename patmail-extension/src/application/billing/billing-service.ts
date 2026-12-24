@@ -251,6 +251,10 @@ export class BillingApplicationService {
                 warnings: slot.result.warnings,
                 ...buildJobSpec(slot.input),
               })
+              const opId =
+                typeof globalThis.crypto?.randomUUID === 'function'
+                  ? `bill_op_${globalThis.crypto.randomUUID()}`
+                  : `bill_op_${Date.now()}_${index}`
               if (dl.status === 'download_completed' || dl.status === 'download_started' || dl.status === 'generated') {
                 items[index] = {
                   customer: group.customer,
@@ -259,6 +263,8 @@ export class BillingApplicationService {
                   savedFileName: dl.status === 'download_completed' ? dl.savedFileName : undefined,
                   blockCount: dl.blockCount,
                   warnings: dl.warnings,
+                  operationId: opId,
+                  downloadId: dl.status === 'download_completed' || dl.status === 'download_started' ? dl.downloadId : undefined,
                 }
               } else {
                 items[index] = {
@@ -268,6 +274,8 @@ export class BillingApplicationService {
                   blockCount: slot.result.blockCount,
                   warnings: slot.result.warnings,
                   reason: dl.status === 'batch_completed' ? '批量导出嵌套异常。' : dl.reason,
+                  operationId: opId,
+                  downloadId: dl.status === 'unknown' ? dl.downloadId : undefined,
                 }
               }
             } catch (error) {

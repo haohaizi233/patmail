@@ -199,6 +199,7 @@ function scrollToExportConfirm(): void {
 }
 
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { applyExportResults } from '../../workflow/runtime/result-adapters'
 
 async function handleExportClick(): Promise<void> {
   if (exportDisabled.value || exporting.value) return
@@ -227,25 +228,16 @@ async function handleExportClick(): Promise<void> {
     workflowId: 'billing',
     completionMode: 'explicit',
     action: async handle => {
-      const beforeKeys = new Set(exportBatchItems.value.map(i => i.fileName))
-      await doExportExcel()
-      const currentItems = exportBatchItems.value.filter(i => !beforeKeys.has(i.fileName))
-      const verified = currentItems.filter(i => i.status === 'download_completed').length
-      const pending = currentItems.filter(i => i.status === 'download_started' || i.status === 'generated').length
-      const failed = currentItems.filter(i => i.status === 'download_interrupted' || i.status === 'failed').length
-      if (verified > 0) handle.recordResult({ resultStatus: 'verified', count: verified }, { unit: 'billing_workbook' })
-      if (pending > 0) handle.recordResult({ resultStatus: 'pending', count: pending }, { unit: 'billing_workbook' })
-      if (failed > 0) handle.recordResult({ resultStatus: 'failed', count: failed }, { unit: 'billing_workbook' })
-      if (currentItems.length === 0) {
-        handle.complete({ status: 'no_op' })
-      } else if (verified === currentItems.length) {
-        handle.complete({ status: 'success' })
-      } else if (failed === currentItems.length) {
-        handle.fail(new Error('billing_export_all_failed'))
-      } else if (verified > 0) {
-        handle.complete({ status: 'partial_success' })
+      const report = await doExportExcel()
+      if (report.blockedReason) {
+        handle.block(report.blockedReason)
+        return
       }
-      // Leave pure pending/download_started runs explicitly unknown until download receipt arrives.
+      if (report.error !== undefined) {
+        handle.fail(report.error)
+        return
+      }
+      applyExportResults(handle, 'workbook_export', report.items)
     },
   })
 }

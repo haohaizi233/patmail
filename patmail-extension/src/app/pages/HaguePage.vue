@@ -230,6 +230,16 @@ async function exportDraftZip():Promise<void>{
  }catch(error){if(zipProgress.value)zipProgress.value={...zipProgress.value,error:true};notice.value=error instanceof Error?error.message:'批量导出失败。'}finally{busy.value=false;stopping.value=false}
 }
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { applyDraftResults } from '../../workflow/runtime/result-adapters'
+
+function opaqueHagueOpId(seed: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return `hague_op_${(h >>> 0).toString(16).padStart(8, '0')}`
+}
 
 async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=false): Promise<void> {
   if(busy.value||!workspaceReady.value||oa.checking.value||oa.listing.value||stopping.value)return
@@ -239,20 +249,22 @@ async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=fa
     completionMode: 'explicit',
     action: async exec => {
       const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
-      exec.recordResult({ outcome: 'detected', count: targets.length })
       try {
         await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
-        const newSavedCount = targets.filter(r => r.draft?.status === 'saved' && !preExistingSaved.has(r)).length
-        const alreadySavedCount = targets.filter(r => r.draft?.status === 'saved' && preExistingSaved.has(r)).length
-        const failedCount = targets.filter(r => r.draft?.status === 'failed').length
-        if (alreadySavedCount > 0) exec.recordResult({ resultStatus: 'skipped', count: alreadySavedCount })
-        if (newSavedCount > 0) exec.recordResult({ resultStatus: 'verified', count: newSavedCount })
-        if (failedCount > 0) exec.recordResult({ resultStatus: 'failed', count: failedCount })
-        if (stopping.value) {
-          exec.cancel('user_stopped')
-        } else {
-          exec.complete({ status: failedCount > 0 && newSavedCount > 0 ? 'partial_success' : failedCount > 0 ? 'failed' : 'success' })
-        }
+        const draftItems = targets.map(r => {
+          const opId = opaqueHagueOpId(`${exec.context.runId}:${r.draft?.caseRunId ?? r.folder.path}`)
+          if (r.draft?.status === 'saved' && preExistingSaved.has(r)) {
+            return { status: 'preexisting_saved' as const, operationId: opId }
+          }
+          if (r.draft?.status === 'saved') {
+            return { status: 'saved' as const, operationId: opId }
+          }
+          if (r.draft?.status === 'failed') {
+            return { status: 'failed' as const, operationId: opId }
+          }
+          return { status: 'uncertain' as const, operationId: opId }
+        })
+        applyDraftResults(exec, 'hague_draft_save', draftItems, { cancelled: stopping.value })
       } catch (error) {
         exec.fail(error)
         notice.value=error instanceof Error?error.message:'工作流运行锁不可用。'

@@ -454,6 +454,15 @@ function applyStreamUpdate(update: MonthlyEasyStreamUpdate, forceWal = false): v
 
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
+function opaqueMonthlyOpId(prefix: string, seed: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return `${prefix}_${(h >>> 0).toString(16).padStart(8, '0')}`
+}
+
 async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'monthlyReport',
@@ -461,13 +470,20 @@ async function executeEasyPipeline(onlyTaskKeys?: string[]): Promise<void> {
     action: async handle => {
       const prevDoneKeys = new Set(easyTasks.value.filter(t => t.status === 'done').map(t => t.key))
       await executeEasyPipelineInner(onlyTaskKeys)
-      const newlyDone = easyTasks.value.filter(t => t.status === 'done' && !prevDoneKeys.has(t.key)).length
-      if (newlyDone > 0) {
-        handle.recordResult({ outcome: 'detected', count: newlyDone }, { unit: 'monthly_report_task' })
+      const newlyDoneTasks = easyTasks.value.filter(t => t.status === 'done' && !prevDoneKeys.has(t.key))
+      for (const task of newlyDoneTasks) {
+        handle.recordResult({
+          metricId: 'monthly_data_task',
+          status: 'verified',
+          count: 1,
+          operationId: opaqueMonthlyOpId('mr_task', `${handle.context.runId}:${targetMonth.value}:${task.key}`),
+        })
       }
-      if (errorMessage.value) {
+      if (errorMessage.value && newlyDoneTasks.length > 0) {
+        handle.complete({ status: 'partial_success' })
+      } else if (errorMessage.value) {
         handle.fail(new Error(errorMessage.value))
-      } else if (newlyDone > 0) {
+      } else if (newlyDoneTasks.length > 0) {
         handle.complete({ status: 'success' })
       } else {
         handle.complete({ status: 'no_op' })
@@ -690,25 +706,42 @@ function onDropTemplates(ev: DragEvent): void {
 
 async function runBatchPatchWithFiles(files: Array<{ name: string; bytes: Uint8Array }>, autoDownload = false): Promise<void> {
   if (patchingTemplates.value || !effectivePayload.value || !files.length) return
-  errorMessage.value = ''
-  patchingTemplates.value = true
-  try {
-    const res = await batchPatchMonthlyTemplates(files, effectivePayload.value)
-    patchResults.value = res.results
-    patchedZipBytes.value = res.zipBytes
-    const firstMatched = res.results.find(r => r.diffs.length > 0)
-    activeDiffFile.value = firstMatched?.filename ?? res.results[0]?.filename ?? ''
-    const matchedCount = res.results.filter(r => r.matched).length
-    const totalCells = res.results.reduce((sum, r) => sum + r.diffs.length, 0)
-    statusMessage.value = `本地保真填表完成：成功匹配 ${matchedCount}/${res.results.length} 个模板文件，共写入 ${totalCells} 个单元格（嵌入图片与公式已保留）。`
-    if (autoDownload) {
-      downloadPatchedZip()
-    }
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    patchingTemplates.value = false
-  }
+  await executeWorkflowAction({
+    workflowId: 'monthlyReport',
+    completionMode: 'explicit',
+    action: async handle => {
+      errorMessage.value = ''
+      patchingTemplates.value = true
+      try {
+        const res = await batchPatchMonthlyTemplates(files, effectivePayload.value!)
+        patchResults.value = res.results
+        patchedZipBytes.value = res.zipBytes
+        const firstMatched = res.results.find(r => r.diffs.length > 0)
+        activeDiffFile.value = firstMatched?.filename ?? res.results[0]?.filename ?? ''
+        const matchedItems = res.results.filter(r => r.matched)
+        matchedItems.forEach((_, idx) => {
+          handle.recordResult({
+            metricId: 'monthly_report_file',
+            status: 'verified',
+            count: 1,
+            operationId: opaqueMonthlyOpId('mr_file', `${handle.context.runId}:${targetMonth.value}:${idx}`),
+          })
+        })
+        const matchedCount = matchedItems.length
+        const totalCells = res.results.reduce((sum, r) => sum + r.diffs.length, 0)
+        statusMessage.value = `本地保真填表完成：成功匹配 ${matchedCount}/${res.results.length} 个模板文件，共写入 ${totalCells} 个单元格（嵌入图片与公式已保留）。`
+        if (autoDownload) {
+          downloadPatchedZip()
+        }
+        handle.complete({ status: matchedCount > 0 ? 'success' : 'no_op' })
+      } catch (err) {
+        errorMessage.value = err instanceof Error ? err.message : String(err)
+        handle.fail(err)
+      } finally {
+        patchingTemplates.value = false
+      }
+    },
+  })
 }
 
 async function runBatchPatch(): Promise<void> {
