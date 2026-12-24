@@ -97,7 +97,7 @@ class NamedPipeServer:
         descriptor = win32security.SECURITY_DESCRIPTOR()
         acl = win32security.ACL()
         acl.AddAccessAllowedAce(win32security.ACL_REVISION, 0x001F01FF, sid)
-        descriptor.SetSecurityDescriptorDacl(1, acl, 0)
+        descriptor.SetSecurityDescriptorDacl(True, acl, False)
         sa = pywintypes.SECURITY_ATTRIBUTES()
         sa.SECURITY_DESCRIPTOR = descriptor
         self._running = True

@@ -16,7 +16,7 @@ it('keeps a saved procedure outside the country filter without displaying its ID
           users: [], depts: [], businessCoops: [], zlLanguages: [], savedColumns: [], fieldColumns: {}, warnings: []
         } } }
       case MessageType.ListHistoryQueries:
-        return { type: MessageType.HistoryQueriesResult, payload: { ok: true, data: [{ id: 'template', name: '测试模板' }] } }
+        return { type: MessageType.HistoryQueriesResult, payload: { ok: true, data: [{ id: 'template', name: '测试模板', source: 'easy' }] } }
       case MessageType.GetHistoryQuery:
         return { type: MessageType.HistoryQueryResult, payload: { ok: true, data: {
           name: '测试模板', queryXml: `<xmlRoot><is_proc>1</is_proc><country>CN</country><i_ctrl_proc>${visible.value},${retained}</i_ctrl_proc></xmlRoot>`
@@ -40,9 +40,12 @@ it('keeps a saved procedure outside the country filter without displaying its ID
   app.mount(host)
   try {
     await settle()
+    // 模板水合与控制事项加载都经缓存 reconcile 链（多层 await），须用 waitFor 等待。
+    await vi.waitFor(() => expect(button('测试模板')).toBeDefined())
     button('测试模板')?.click()
-    await settle()
-    expect(request).toHaveBeenCalledWith({ type: MessageType.LoadPatentCtrlProc, payload: { countryIds: 'CN', procType: '' } })
+    await vi.waitFor(() =>
+      expect(request).toHaveBeenCalledWith({ type: MessageType.LoadPatentCtrlProc, payload: { countryIds: 'CN', procType: '' } })
+    )
     const combo = host.querySelector('.proc-combo')
     expect(combo?.textContent).toContain('保留了 1 项当前不可选的原选项')
     expect(combo?.textContent).not.toContain(retained)
@@ -62,7 +65,7 @@ it('keeps a saved procedure outside the country filter without displaying its ID
     await settle()
     host.querySelector<HTMLInputElement>('.proc-switch input')?.click()
     await settle()
-    expect(request).toHaveBeenCalledWith({ type: MessageType.LoadPatentCtrlProc, payload: { countryIds: '', procType: '' } })
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith({ type: MessageType.LoadPatentCtrlProc, payload: { countryIds: '', procType: '' } }))
   } finally {
     app.unmount()
     host.remove()

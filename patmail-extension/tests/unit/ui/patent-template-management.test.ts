@@ -12,7 +12,7 @@ vi.mock('../../../src/app/composables/useWorkspace', () => ({
 
 it('manages the original EASY patent templates and refreshes them when returning to patent search', async () => {
   const activeRoute = ref('/patents')
-  const options = [{ id: 'existing', name: '我的模板' }]
+  const options = [{ id: 'existing', name: '我的模板', source: 'easy' }]
   const request = vi.fn(async (message: ContentRequest) => {
     switch (message.type) {
       case MessageType.ListHistoryQueries:
@@ -22,7 +22,7 @@ it('manages the original EASY patent templates and refreshes them when returning
           name: '我的模板', queryXml: '<xmlRoot><case_volume>TEST</case_volume></xmlRoot>'
         } } }
       case MessageType.SaveHistoryQuery:
-        options.push({ id: 'added', name: message.payload.title })
+        options.push({ id: 'added', name: message.payload.title, source: 'easy' })
         return { type: MessageType.HistoryQuerySaved, payload: { ok: true, data: { saved: true } } }
       case MessageType.DeleteHistoryQuery:
         options.splice(options.findIndex(item => item.id === message.payload.queryId), 1)
