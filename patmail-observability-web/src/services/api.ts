@@ -6,6 +6,7 @@ export interface OverviewMetrics {
   failedItems: number
   unknownItems: number
   confirmedSuccessRate: number | null
+  baselineWorkloadHours: number | null
   estimatedSavedHours: number | null
   totalInstallations: number
   unsyncedInstallations: number
@@ -27,6 +28,16 @@ export interface WorkflowMetric {
   errorCount: number
 }
 
+export interface DepartmentMetric {
+  departmentId: string
+  runCount: number
+  activeUsers: number
+  workflowCount: number
+  verifiedItems: number
+  failedItems: number
+  confirmedSuccessRate: number | null
+}
+
 export interface WorkflowRunItem {
   run_id: string
   workflow_id: string
@@ -40,6 +51,7 @@ export interface WorkflowRunItem {
   error_count: number
   has_wal_pending: number
   data_complete: number
+  completeness_status?: string
 }
 
 export interface SpanItem {
@@ -104,40 +116,85 @@ export interface BaselineItem {
   confidence_level: string
   review_status: string
   effective_from: string
+  effective_until: string | null
 }
 
-export interface AuthConfig {
-  orgId: string
-  role: string
-  adminKey: string
+export interface SessionAuth {
+  token: string
+  userId: string
+  organizationId: string
+  roles: string[]
+  departmentIds: string[]
 }
 
-export function buildHeaders(auth: AuthConfig): Record<string, string> {
+export function buildHeaders(token: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'x-org-id': auth.orgId,
-    'x-role': auth.role,
   }
-  if (auth.adminKey) headers['x-admin-key'] = auth.adminKey
+  if (token) headers.Authorization = `Bearer ${token}`
   return headers
 }
 
-export async function apiGet<T>(path: string, auth: AuthConfig, signal?: AbortSignal): Promise<T> {
-  const resp = await fetch(path, { headers: buildHeaders(auth), signal })
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`)
-  }
+export async function apiLogin(username: string, password: string): Promise<SessionAuth> {
+  const resp = await fetch('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  if (!resp.ok) throw new Error(`登录失败（HTTP ${resp.status}）`)
+  return (await resp.json()) as SessionAuth
+}
+
+export async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
+  const resp = await fetch(path, { headers: buildHeaders(token), signal })
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   return (await resp.json()) as T
 }
 
-export async function apiPatch<T>(path: string, body: unknown, auth: AuthConfig): Promise<T> {
+export async function apiPost<T>(path: string, body: unknown, token: string): Promise<T> {
   const resp = await fetch(path, {
-    method: 'PATCH',
-    headers: buildHeaders(auth),
+    method: 'POST',
+    headers: buildHeaders(token),
     body: JSON.stringify(body),
   })
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`)
-  }
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   return (await resp.json()) as T
+}
+
+export async function apiPatch<T>(path: string, body: unknown, token: string): Promise<T> {
+  const resp = await fetch(path, {
+    method: 'PATCH',
+    headers: buildHeaders(token),
+    body: JSON.stringify(body),
+  })
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+  return (await resp.json()) as T
+}
+
+export const WORKFLOW_DISPLAY_NAMES: Record<string, string> = {
+  'pct-reminder': 'PCT 提醒',
+  'pct-pengcheng': 'PCT 鹏城专案',
+  'file-manage': '文件管理（自动发文）',
+  'filing-export': '递交管理导出',
+  hague: '海牙新申请',
+  jihua: '季华实验室文件导入',
+  billing: '涉外请款',
+  pctNotice: 'PCT 官文下载上传',
+  feeReduce: '请求费用减缓',
+  mismatchCheck: '货不对板筛查',
+  geelyProposal: '吉利新建提案',
+  cmbTransfer: '招商官文转文',
+  tclTransfer: 'TCL 官文上传',
+  qihu360Transfer: '360 转文自动化',
+  qihu360Proposal: '360 立案',
+  yunnanGridProposal: '云南电网立案',
+  lawArticleRemarks: '引用法条自动备注',
+  mideaOaFeedback: '美的 OA 反馈',
+  agentQuota: '代理人数据统计',
+  monthlyReport: '大客户月度报表',
+  publicationIntake: '收文公布',
+}
+
+export function workflowLabel(id: string): string {
+  return WORKFLOW_DISPLAY_NAMES[id] ?? id
 }

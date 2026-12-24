@@ -2,13 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   apiGet,
+  apiLogin,
   apiPatch,
-  type AuthConfig,
+  apiPost,
+  workflowLabel,
   type BaselineItem,
+  type DepartmentMetric,
   type ErrorItem,
   type InstallationItem,
   type OverviewMetrics,
   type RegressionItem,
+  type SessionAuth,
   type SpanItem,
   type WorkflowMetric,
   type WorkflowRunItem,
@@ -25,21 +29,28 @@ type PageId =
   | 'releases'
   | 'installations'
 
+const SESSION_KEY = 'patmail_obs_session_v1'
 const activePage = ref<PageId>('overview')
-const auth = ref<AuthConfig>({
-  orgId: 'org-default',
-  role: 'system_admin',
-  adminKey: '',
-})
+const session = ref<SessionAuth | null>(null)
+const loginUser = ref('')
+const loginPass = ref('')
+const loginError = ref('')
 
 const loading = ref(false)
-const errorState = ref<string>('')
+const errorState = ref('')
 let activeController: AbortController | null = null
+
+const dateFrom = ref('')
+const dateTo = ref('')
 
 const overview = ref<OverviewMetrics | null>(null)
 const workflowMetrics = ref<WorkflowMetric[]>([])
+const departmentMetrics = ref<DepartmentMetric[]>([])
 const baselines = ref<BaselineItem[]>([])
 const runs = ref<WorkflowRunItem[]>([])
+const runsTotal = ref(0)
+const runsOffset = ref(0)
+const runsLimit = 25
 const selectedRunId = ref('')
 const spans = ref<SpanItem[]>([])
 const errors = ref<ErrorItem[]>([])
@@ -48,6 +59,15 @@ const installations = ref<InstallationItem[]>([])
 
 const runFilterWorkflow = ref('')
 const runFilterStatus = ref('')
+
+const newBl = ref({
+  workflowId: 'publicationIntake',
+  businessUnit: 'publication_notice',
+  baselineSecondsPerUnit: 120,
+  sampleSize: 30,
+  effectiveFrom: new Date().toISOString().slice(0, 10),
+  reviewStatus: 'draft' as 'draft' | 'approved',
+})
 
 const pageTitles: Record<PageId, string> = {
   overview: '企业自动化总览',
@@ -69,14 +89,23 @@ const traceTimeline = computed(() => {
   const total = Math.max(100, maxT - minT)
   return spans.value.map((s, idx) => {
     const startPct = ((times[idx] - minT) / total) * 100
-    const widthPct = Math.max(2, ((s.duration_ms || 50) / total) * 100)
+    const widthPct = s.duration_ms !== null ? Math.max(2, (s.duration_ms / total) * 100) : 2
     return {
       ...s,
+      depth: s.parent_span_id ? 1 : 0,
       startPct: Math.min(98, startPct),
       widthPct: Math.min(100 - startPct, widthPct),
     }
   })
 })
+
+function timeQuery(): string {
+  const params = new URLSearchParams()
+  if (dateFrom.value) params.set('from', dateFrom.value)
+  if (dateTo.value) params.set('to', dateTo.value)
+  const s = params.toString()
+  return s ? `?${s}` : ''
+}
 
 function formatRate(rate: number | null | undefined): string {
   if (rate === null || rate === undefined) return '暂无数据'
@@ -89,51 +118,87 @@ function formatTime(iso: string | null | undefined): string {
   return Number.isNaN(dt.getTime()) ? iso : dt.toLocaleString('zh-CN', { hour12: false })
 }
 
+async function doLogin(): Promise<void> {
+  loginError.value = ''
+  try {
+    const res = await apiLogin(loginUser.value.trim(), loginPass.value)
+    session.value = res
+    localStorage.setItem(SESSION_KEY, JSON.stringify(res))
+    loginPass.value = ''
+    await loadCurrentPage()
+  } catch (err) {
+    loginError.value = err instanceof Error ? err.message : '登录失败'
+  }
+}
+
+function logout(): void {
+  session.value = null
+  localStorage.removeItem(SESSION_KEY)
+  errorState.value = ''
+}
+
 async function loadCurrentPage(): Promise<void> {
+  if (!session.value?.token) return
   if (activeController) activeController.abort()
   const controller = new AbortController()
   activeController = controller
   loading.value = true
   errorState.value = ''
+  const tok = session.value.token
 
   try {
-    if (activePage.value === 'overview' || activePage.value === 'departments') {
-      overview.value = await apiGet<OverviewMetrics>('/api/v1/metrics/overview', auth.value, controller.signal)
-      const wf = await apiGet<{ items: WorkflowMetric[] }>('/api/v1/metrics/workflows', auth.value, controller.signal)
+    const tq = timeQuery()
+    if (activePage.value === 'overview') {
+      const [ov, wf] = await Promise.all([
+        apiGet<OverviewMetrics>(`/api/v1/metrics/overview${tq}`, tok, controller.signal),
+        apiGet<{ items: WorkflowMetric[] }>(`/api/v1/metrics/workflows${tq}`, tok, controller.signal),
+      ])
+      overview.value = ov
       workflowMetrics.value = wf.items
     } else if (activePage.value === 'workflows') {
-      const wf = await apiGet<{ items: WorkflowMetric[] }>('/api/v1/metrics/workflows', auth.value, controller.signal)
+      const wf = await apiGet<{ items: WorkflowMetric[] }>(`/api/v1/metrics/workflows${tq}`, tok, controller.signal)
       workflowMetrics.value = wf.items
+    } else if (activePage.value === 'departments') {
+      const dm = await apiGet<{ items: DepartmentMetric[] }>(`/api/v1/metrics/departments${tq}`, tok, controller.signal)
+      departmentMetrics.value = dm.items
     } else if (activePage.value === 'baselines') {
-      const res = await apiGet<{ items: BaselineItem[] }>('/api/v1/baselines', auth.value, controller.signal)
+      const res = await apiGet<{ items: BaselineItem[] }>('/api/v1/baselines', tok, controller.signal)
       baselines.value = res.items
     } else if (activePage.value === 'runs') {
       const params = new URLSearchParams()
       if (runFilterWorkflow.value) params.set('workflowId', runFilterWorkflow.value)
       if (runFilterStatus.value) params.set('status', runFilterStatus.value)
-      const res = await apiGet<{ items: WorkflowRunItem[] }>(`/api/v1/workflow-runs?${params.toString()}`, auth.value, controller.signal)
+      if (dateFrom.value) params.set('from', dateFrom.value)
+      if (dateTo.value) params.set('to', dateTo.value)
+      params.set('limit', String(runsLimit))
+      params.set('offset', String(runsOffset.value))
+      const res = await apiGet<{ total: number; items: WorkflowRunItem[] }>(`/api/v1/workflow-runs?${params.toString()}`, tok, controller.signal)
       runs.value = res.items
+      runsTotal.value = res.total
     } else if (activePage.value === 'trace' && selectedRunId.value) {
-      const res = await apiGet<{ items: SpanItem[] }>(`/api/v1/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`, auth.value, controller.signal)
+      const res = await apiGet<{ items: SpanItem[] }>(`/api/v1/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`, tok, controller.signal)
       spans.value = res.items
     } else if (activePage.value === 'errors') {
-      const res = await apiGet<{ items: ErrorItem[] }>('/api/v1/errors', auth.value, controller.signal)
+      const res = await apiGet<{ items: ErrorItem[] }>('/api/v1/errors', tok, controller.signal)
       errors.value = res.items
     } else if (activePage.value === 'releases') {
-      const res = await apiGet<{ items: RegressionItem[] }>('/api/v1/releases/regressions', auth.value, controller.signal)
+      const res = await apiGet<{ items: RegressionItem[] }>('/api/v1/releases/regressions', tok, controller.signal)
       regressions.value = res.items
     } else if (activePage.value === 'installations') {
-      const res = await apiGet<{ items: InstallationItem[] }>('/api/v1/installations', auth.value, controller.signal)
+      const res = await apiGet<{ items: InstallationItem[] }>('/api/v1/installations', tok, controller.signal)
       installations.value = res.items
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     const msg = err instanceof Error ? err.message : '请求失败'
-    errorState.value = msg.includes('403')
-      ? '无权限访问当前视图（RBAC 门禁已拦截）'
-      : msg.includes('401')
-        ? '认证失败，请核对组织与管理凭证'
-        : `接口加载失败：${msg}`
+    if (msg.includes('401')) {
+      logout()
+      errorState.value = '登录态已过期，请重新登录'
+    } else if (msg.includes('403')) {
+      errorState.value = '无权限访问当前视图（后端 RBAC 已拦截）'
+    } else {
+      errorState.value = `接口加载失败：${msg}`
+    }
   } finally {
     if (activeController === controller) {
       loading.value = false
@@ -142,8 +207,19 @@ async function loadCurrentPage(): Promise<void> {
   }
 }
 
+async function createBaseline(): Promise<void> {
+  if (!session.value?.token) return
+  try {
+    await apiPost('/api/v1/baselines', newBl.value, session.value.token)
+    await loadCurrentPage()
+  } catch (err) {
+    errorState.value = err instanceof Error ? err.message : '创建基线失败'
+  }
+}
+
 function drillToWorkflow(workflowId: string): void {
   runFilterWorkflow.value = workflowId
+  runsOffset.value = 0
   activePage.value = 'runs'
 }
 
@@ -153,8 +229,9 @@ function openTrace(runId: string): void {
 }
 
 async function updateErrorLifecycle(fp: string, status: string): Promise<void> {
+  if (!session.value?.token) return
   try {
-    await apiPatch(`/api/v1/errors/${encodeURIComponent(fp)}`, { status }, auth.value)
+    await apiPatch(`/api/v1/errors/${encodeURIComponent(fp)}`, { status }, session.value.token)
     await loadCurrentPage()
   } catch (err) {
     errorState.value = err instanceof Error ? err.message : '更新状态失败'
@@ -166,7 +243,13 @@ watch(activePage, () => {
 })
 
 onMounted(() => {
-  void loadCurrentPage()
+  try {
+    const raw = localStorage.getItem(SESSION_KEY)
+    if (raw) session.value = JSON.parse(raw) as SessionAuth
+  } catch {
+    /* ignore */
+  }
+  if (session.value?.token) void loadCurrentPage()
 })
 
 onBeforeUnmount(() => {
@@ -175,11 +258,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="layout">
+  <div v-if="!session" style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;">
+    <form class="card" style="width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 12px;" @submit.prevent="doLogin">
+      <h2 style="margin: 0;">PatMail Observability Center</h2>
+      <p style="margin: 0; font-size: 13px; color: var(--muted);">请使用管理员签发的账号登录（服务端 RBAC 会话认证）。</p>
+      <input v-model="loginUser" class="btn" placeholder="用户名" required />
+      <input v-model="loginPass" class="btn" type="password" placeholder="密码" required />
+      <div v-if="loginError" style="color: var(--err); font-size: 13px;">{{ loginError }}</div>
+      <button class="btn primary" type="submit">登录控制台</button>
+    </form>
+  </div>
+
+  <div v-else class="layout">
     <aside class="sidebar">
       <div class="brand">
         PatMail Observability
-        <small>离线遥测 · 效能量化 · 全链路诊断</small>
+        <small>{{ session.organizationId }} · {{ session.roles.join(', ') }}</small>
       </div>
 
       <div class="nav-group">
@@ -198,22 +292,18 @@ onBeforeUnmount(() => {
         <button class="nav-btn" :class="{ active: activePage === 'releases' }" @click="activePage = 'releases'">版本回归检测</button>
         <button class="nav-btn" :class="{ active: activePage === 'installations' }" @click="activePage = 'installations'">终端健康管理</button>
       </div>
+
+      <button class="btn" style="margin-top: auto;" @click="logout">退出登录</button>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <h1>{{ pageTitles[activePage] }}</h1>
-        <div style="display: flex; gap: 8px; align-items: center;">
-          <input v-model="auth.orgId" class="btn" style="width: 120px" placeholder="组织 ID" />
-          <select v-model="auth.role" class="btn">
-            <option value="system_admin">系统管理员</option>
-            <option value="enterprise_manager">企业管理者</option>
-            <option value="department_manager">部门管理者</option>
-            <option value="developer">开发者</option>
-            <option value="auditor">审计人员</option>
-          </select>
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <input v-model="dateFrom" type="date" class="btn" aria-label="开始日期" />
+          <input v-model="dateTo" type="date" class="btn" aria-label="截止日期" />
           <button class="btn primary" :disabled="loading" @click="loadCurrentPage">
-            {{ loading ? '加载中…' : '刷新真实数据' }}
+            {{ loading ? '加载中…' : '刷新数据' }}
           </button>
         </div>
       </header>
@@ -247,22 +337,22 @@ onBeforeUnmount(() => {
           <div class="kpi">
             <span>已确认成功率</span>
             <strong>{{ formatRate(overview.confirmedSuccessRate) }}</strong>
-            <small>已隐藏 unknown 不计入分母，但旁路明示</small>
+            <small>unknown 旁路明示，不隐瞒</small>
           </div>
           <div class="kpi" @click="activePage = 'baselines'">
-            <span>预计节省工时 (小时)</span>
-            <strong>{{ overview.estimatedSavedHours ?? '暂无可靠估算' }}</strong>
-            <small>基于已审核人工耗时基线</small>
+            <span>人工基准工作量 (小时)</span>
+            <strong>{{ overview.baselineWorkloadHours ?? '暂无可靠估算' }}</strong>
+            <small>按运行日生效基线版本计算</small>
           </div>
         </div>
       </template>
 
       <section v-if="activePage === 'workflows' || activePage === 'overview'" class="card table-wrap">
-        <h3 style="margin-top: 0;">动态注册工作流效能（无硬编码卡片）</h3>
+        <h3 style="margin-top: 0;">工作流效能（动态中文目录）</h3>
         <table v-if="workflowMetrics.length">
           <thead>
             <tr>
-              <th>工作流 ID</th>
+              <th>工作流</th>
               <th>分类</th>
               <th>执行次数</th>
               <th>活跃人数</th>
@@ -275,7 +365,7 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-for="wf in workflowMetrics" :key="wf.workflowId" style="cursor: pointer;" @click="drillToWorkflow(wf.workflowId)">
-              <td><code>{{ wf.workflowId }}</code></td>
+              <td><strong>{{ workflowLabel(wf.workflowId) }}</strong> <small style="color: var(--muted)">{{ wf.workflowId }}</small></td>
               <td>{{ wf.categoryId }}</td>
               <td>{{ wf.runCount }}</td>
               <td>{{ wf.activeUsers }}</td>
@@ -290,14 +380,45 @@ onBeforeUnmount(() => {
         <div v-else class="empty">当前时间范围内暂无已同步的工作流数据</div>
       </section>
 
-      <section v-if="activePage === 'departments'" class="card">
-        <h3 style="margin-top: 0;">部门聚合视角</h3>
-        <p style="color: var(--muted); font-size: 13px;">
-          仅展示部门级聚合覆盖与业务产出，不提供个人活跃时长排行榜。当前组织活跃执行用户：<strong>{{ overview?.activeUsers ?? 0 }}</strong>，累计运行：<strong>{{ overview?.totalRuns ?? 0 }}</strong>。
-        </p>
+      <section v-if="activePage === 'departments'" class="card table-wrap">
+        <h3 style="margin-top: 0;">部门聚合分析（不含个人效率排行）</h3>
+        <table v-if="departmentMetrics.length">
+          <thead>
+            <tr>
+              <th>部门 ID</th>
+              <th>覆盖工作流数</th>
+              <th>活跃人数</th>
+              <th>执行次数</th>
+              <th>已核验 / 失败</th>
+              <th>成功率</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="dm in departmentMetrics" :key="dm.departmentId">
+              <td><code>{{ dm.departmentId }}</code></td>
+              <td>{{ dm.workflowCount }}</td>
+              <td>{{ dm.activeUsers }}</td>
+              <td>{{ dm.runCount }}</td>
+              <td>{{ dm.verifiedItems }} / {{ dm.failedItems }}</td>
+              <td>{{ formatRate(dm.confirmedSuccessRate) }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="empty">暂无部门聚合数据</div>
       </section>
 
       <section v-if="activePage === 'baselines'" class="card table-wrap">
+        <form style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;" @submit.prevent="createBaseline">
+          <input v-model="newBl.workflowId" class="btn" placeholder="workflowId" />
+          <input v-model="newBl.businessUnit" class="btn" placeholder="业务单位" />
+          <input v-model.number="newBl.baselineSecondsPerUnit" type="number" min="1" class="btn" style="width: 110px" placeholder="秒/件" />
+          <input v-model="newBl.effectiveFrom" type="date" class="btn" />
+          <select v-model="newBl.reviewStatus" class="btn">
+            <option value="draft">草稿</option>
+            <option value="approved">已审批</option>
+          </select>
+          <button class="btn primary" type="submit">新增基线版本</button>
+        </form>
         <table v-if="baselines.length">
           <thead>
             <tr>
@@ -305,28 +426,26 @@ onBeforeUnmount(() => {
               <th>业务单元</th>
               <th>人工基准 (秒/件)</th>
               <th>样本量</th>
-              <th>可信度</th>
               <th>审核状态</th>
-              <th>生效时间</th>
+              <th>生效区间</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="bl in baselines" :key="bl.baseline_id">
-              <td><code>{{ bl.workflow_id }}</code></td>
+              <td><strong>{{ workflowLabel(bl.workflow_id) }}</strong></td>
               <td>{{ bl.business_unit }}</td>
               <td>{{ bl.baseline_seconds_per_unit }}</td>
               <td>{{ bl.sample_size }}</td>
-              <td>{{ bl.confidence_level }}</td>
               <td><span class="badge" :class="bl.review_status === 'approved' ? 'ok' : 'warn'">{{ bl.review_status }}</span></td>
-              <td>{{ bl.effective_from }}</td>
+              <td>{{ bl.effective_from }} ~ {{ bl.effective_until || '长期' }}</td>
             </tr>
           </tbody>
         </table>
-        <div v-else class="empty">暂未配置已审核的人工耗时基线（工时节省将显示「暂无可靠估算」）</div>
+        <div v-else class="empty">暂未配置人工耗时基线</div>
       </section>
 
       <section v-if="activePage === 'runs'" class="card table-wrap">
-        <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+        <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
           <input v-model="runFilterWorkflow" class="btn" placeholder="按 workflowId 筛选" />
           <select v-model="runFilterStatus" class="btn">
             <option value="">全部状态</option>
@@ -335,7 +454,7 @@ onBeforeUnmount(() => {
             <option value="cancelled">cancelled</option>
             <option value="unknown">unknown</option>
           </select>
-          <button class="btn" @click="loadCurrentPage">查询</button>
+          <button class="btn" @click="runsOffset = 0; loadCurrentPage()">查询</button>
         </div>
         <table v-if="runs.length">
           <thead>
@@ -353,17 +472,24 @@ onBeforeUnmount(() => {
           <tbody>
             <tr v-for="r in runs" :key="r.run_id">
               <td>{{ formatTime(r.started_at) }}</td>
-              <td><code>{{ r.workflow_id }}</code></td>
+              <td><strong>{{ workflowLabel(r.workflow_id) }}</strong></td>
               <td>{{ r.extension_version || '-' }}</td>
               <td><span class="badge" :class="r.status === 'success' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'">{{ r.status }}</span></td>
               <td>{{ r.duration_ms ?? '-' }}</td>
               <td>{{ r.item_verified }} / {{ r.item_failed }} / {{ r.item_unknown }}</td>
-              <td>{{ r.data_complete ? '完整' : '链路不完整' }}</td>
+              <td>{{ r.completeness_status || (r.data_complete ? 'complete' : 'partial') }}</td>
               <td><button class="btn" @click="openTrace(r.run_id)">查看链路</button></td>
             </tr>
           </tbody>
         </table>
         <div v-else class="empty">暂无匹配的工作流运行记录</div>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 13px;">
+          <span>共 {{ runsTotal }} 条</span>
+          <div style="display: flex; gap: 8px;">
+            <button class="btn" :disabled="runsOffset === 0" @click="runsOffset = Math.max(0, runsOffset - runsLimit); loadCurrentPage()">上一页</button>
+            <button class="btn" :disabled="runsOffset + runsLimit >= runsTotal" @click="runsOffset += runsLimit; loadCurrentPage()">下一页</button>
+          </div>
+        </div>
       </section>
 
       <section v-if="activePage === 'trace'" class="card">
@@ -373,7 +499,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="traceTimeline.length">
           <div v-for="sp in traceTimeline" :key="sp.event_id" class="waterfall-row">
-            <div>
+            <div :style="{ paddingLeft: `${sp.depth * 16}px` }">
               <strong>{{ sp.step_id || sp.event_type }}</strong>
               <div style="color: var(--muted);">{{ sp.side_effect_state ? `副作用: ${sp.side_effect_state}` : sp.outcome_status || '未完成' }}</div>
             </div>
@@ -384,7 +510,7 @@ onBeforeUnmount(() => {
                 :style="{ left: `${sp.startPct}%`, width: `${sp.widthPct}%` }"
               ></div>
             </div>
-            <div>{{ sp.duration_ms !== null ? `${sp.duration_ms} ms` : '结果未知' }}</div>
+            <div>{{ sp.duration_ms !== null ? `${sp.duration_ms} ms` : '耗时未知' }}</div>
           </div>
         </div>
         <div v-else class="empty">尚未选择 runId 或该运行暂无已同步链路事件</div>
@@ -406,7 +532,7 @@ onBeforeUnmount(() => {
           <tbody>
             <tr v-for="er in errors" :key="er.fingerprint">
               <td><code>{{ er.fingerprint }}</code></td>
-              <td>{{ er.workflow_id }}</td>
+              <td>{{ workflowLabel(er.workflow_id) }}</td>
               <td>{{ er.error_category }} / {{ er.error_code }}</td>
               <td>{{ er.occurrence_count }}</td>
               <td>{{ er.primary_version || '-' }}</td>
