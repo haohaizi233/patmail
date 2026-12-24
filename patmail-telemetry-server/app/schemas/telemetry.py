@@ -48,7 +48,7 @@ class WorkflowInfo(BaseModel):
     workflowId: str = Field(min_length=1, max_length=80)
     workflowVersion: str | None = Field(default=None, max_length=32)
     categoryId: str | None = Field(default=None, max_length=64)
-    runId: str = Field(min_length=1, max_length=96)
+    runId: str | None = Field(default=None, min_length=1, max_length=96)
     parentRunId: str | None = Field(default=None, max_length=96)
     attemptId: str | None = Field(default=None, max_length=96)
 

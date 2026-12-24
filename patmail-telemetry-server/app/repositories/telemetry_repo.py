@@ -494,7 +494,7 @@ class TelemetryRepository:
                     ),
                 )
                 accepted.append(ev.eventId)
-                if ev.workflow and ev.workflow.runId:
+                if ev.workflow and ev.workflow.runId and ev.eventType != "workflow.opened":
                     touched_runs.add((organization_id, installation_id, ev.workflow.runId))
                 if ev.severity in {"error", "critical"} and ev.outcome and ev.outcome.errorCategory != "USER_CANCELLED":
                     self._project_error(cur, ev, organization_id, installation_id)
@@ -547,7 +547,15 @@ class TelemetryRepository:
             (organization_id, installation_id, run_id),
         )
         rows = [_row_to_dict(r) for r in cur.fetchall()]
+        # Exclude page visits (workflow.opened) from run projections even for legacy clients sending open_* runIds (R01).
+        rows = [r for r in rows if str(r.get("event_type")) != "workflow.opened"]
         if not rows:
+            cur.execute(
+                self.db.adapt_sql(
+                    "DELETE FROM workflow_runs_v2 WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                ),
+                (organization_id, installation_id, run_id),
+            )
             return
 
         first = rows[0]
@@ -558,6 +566,8 @@ class TelemetryRepository:
         completed_at: str | None = None
         duration_ms: int | None = None
         item_detected = item_processed = item_verified = item_failed = item_skipped = item_unknown = 0
+        # Deduplicate business items across retries/recovery when a stable proxy item key is present (R03).
+        keyed_item_status: dict[str, str] = {}
         error_count = 0
         wal_pending_steps: set[str] = set()
 
@@ -568,7 +578,7 @@ class TelemetryRepository:
             attrs = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else {}
             delta = int(metrics.get("itemCount", 1))
 
-            if ev_type == "workflow.started":
+            if ev_type in {"workflow.started", "workflow.resumed"}:
                 has_start = True
             if ev_type.startswith("workflow.") and out_status:
                 rank = STATUS_RANK.get(out_status, 0)
@@ -581,18 +591,23 @@ class TelemetryRepository:
                 if r.get("duration_ms") is not None:
                     duration_ms = int(r["duration_ms"])
 
-            if ev_type == "business.item.detected":
-                item_detected += delta
-            elif ev_type == "business.item.processed":
-                item_processed += delta
-            elif ev_type == "business.item.verified":
-                item_verified += delta
-            elif ev_type == "business.item.failed":
-                item_failed += delta
-            elif ev_type == "business.item.skipped":
-                item_skipped += delta
-            elif ev_type == "business.item.unknown":
-                item_unknown += delta
+            if ev_type.startswith("business.item."):
+                item_kind = ev_type.split(".", 2)[2]
+                item_key_raw = attrs.get("businessItemId") or attrs.get("itemKey")
+                if item_key_raw:
+                    keyed_item_status[str(item_key_raw)] = item_kind
+                elif ev_type == "business.item.detected":
+                    item_detected += delta
+                elif ev_type == "business.item.processed":
+                    item_processed += delta
+                elif ev_type == "business.item.verified":
+                    item_verified += delta
+                elif ev_type == "business.item.failed":
+                    item_failed += delta
+                elif ev_type == "business.item.skipped":
+                    item_skipped += delta
+                elif ev_type == "business.item.unknown":
+                    item_unknown += delta
 
             wal_step = str(attrs.get("walStep") or "default")
             if ev_type in {"wal.intent.persisted", "wal.pending_verification"}:
@@ -602,6 +617,24 @@ class TelemetryRepository:
 
             if str(r.get("severity")) in {"error", "critical"}:
                 error_count += 1
+
+        for item_kind in keyed_item_status.values():
+            if item_kind == "detected":
+                item_detected += 1
+            elif item_kind == "processed":
+                item_processed += 1
+            elif item_kind == "verified":
+                item_verified += 1
+            elif item_kind == "failed":
+                item_failed += 1
+            elif item_kind == "skipped":
+                item_skipped += 1
+            elif item_kind == "unknown":
+                item_unknown += 1
+
+        # Orphan non-workflow events (e.g. API/step/WAL without start or terminal) are diagnostic-only (R01).
+        if not has_start and not has_terminal:
+            status = "missing_start"
 
         has_wal_pending = 1 if wal_pending_steps else 0
         if has_wal_pending:
@@ -685,13 +718,17 @@ class TelemetryRepository:
             d = _row_to_dict(ex)
             insts = set(json.loads(str(d["affected_installations_json"] or "[]")))
             insts.add(installation_id)
+            prev_first = str(d.get("first_seen_at") or ev.occurredAt)
+            prev_last = str(d.get("last_seen_at") or ev.occurredAt)
+            new_first = min(prev_first, ev.occurredAt)
+            new_last = max(prev_last, ev.occurredAt)
             cur.execute(
                 self.db.adapt_sql(
                     "UPDATE error_fingerprints_v2 SET occurrence_count = occurrence_count + 1, "
-                    "last_seen_at = ?, affected_installations_json = ?, primary_version = ? "
+                    "first_seen_at = ?, last_seen_at = ?, affected_installations_json = ?, primary_version = ? "
                     "WHERE organization_id = ? AND fingerprint = ?"
                 ),
-                (ev.occurredAt, json.dumps(sorted(insts)), ev.release.extensionVersion, organization_id, fp),
+                (new_first, new_last, json.dumps(sorted(insts)), ev.release.extensionVersion, organization_id, fp),
             )
         else:
             cur.execute(
@@ -723,7 +760,7 @@ class TelemetryRepository:
             cur = conn.cursor()
             cur.execute(self.db.adapt_sql("DELETE FROM workflow_daily_metrics WHERE organization_id = ?"), (organization_id,))
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
+                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ? AND status != 'missing_start'"),
                 (organization_id,),
             )
             runs = [_row_to_dict(r) for r in cur.fetchall()]
@@ -793,7 +830,16 @@ class TelemetryRepository:
                 self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
                 tuple([scope.organization_id, *dept_params, *time_params]),
             )
-            runs = [_row_to_dict(r) for r in cur.fetchall()]
+            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+            visit_time_sql = time_sql.replace("started_at", "occurred_at")
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COUNT(*) AS cnt FROM telemetry_events "
+                    f"WHERE organization_id = ? AND event_type = 'workflow.opened'{dept_sql}{visit_time_sql}"
+                ),
+                tuple([scope.organization_id, *dept_params, *time_params]),
+            )
+            page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
                 tuple([scope.organization_id, *dept_params]),
@@ -807,6 +853,9 @@ class TelemetryRepository:
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
 
+        # Exclude diagnostic-only orphan runs (missing_start) from real workflow run counts (R01).
+        runs = [r for r in all_runs if str(r.get("status") or "") != "missing_start"]
+        incomplete_run_count = len(all_runs) - len(runs)
         active_users = {r["pseudonymous_user_id"] for r in runs if r.get("pseudonymous_user_id")}
         active_terminals = {r["installation_id"] for r in runs if r.get("installation_id")}
         verified = sum(int(r["item_verified"] or 0) for r in runs)
@@ -817,6 +866,13 @@ class TelemetryRepository:
         total_outcomes = verified + failed + unknown
         verification_coverage = round(denom / total_outcomes, 4) if total_outcomes > 0 else None
         automation_wall_ms = sum(int(r["duration_ms"] or 0) for r in runs)
+
+        wf_completed = sum(1 for r in runs if r.get("status") in {"success", "completed"})
+        wf_failed = sum(1 for r in runs if r.get("status") == "failed")
+        wf_cancelled = sum(1 for r in runs if r.get("status") == "cancelled")
+        wf_blocked = sum(1 for r in runs if r.get("status") == "blocked")
+        wf_interrupted = sum(1 for r in runs if r.get("status") == "interrupted")
+        wf_partial = sum(1 for r in runs if r.get("status") == "partial_success")
 
         volume_by_unit: dict[str, dict[str, int]] = defaultdict(lambda: {"verified": 0, "failed": 0, "unknown": 0})
         baseline_workload_seconds = 0.0
@@ -837,14 +893,25 @@ class TelemetryRepository:
             for i in installations
             if classify_installation_status(i.get("last_received_at"), i.get("last_sync_error")) != "healthy"
         )
+        synced_installations = len(installations) - unsynced
         latest_sync = max((i["last_received_at"] for i in installations if i.get("last_received_at")), default=None)
         baseline_hours = round(baseline_workload_seconds / 3600.0, 2) if matched_any_baseline else None
 
         return {
             "organizationId": scope.organization_id,
+            "pageVisitCount": page_visit_count,
+            "workflowStartCount": len(runs),
+            "workflowCompletedCount": wf_completed,
+            "workflowFailedCount": wf_failed,
+            "workflowCancelledCount": wf_cancelled,
+            "workflowBlockedCount": wf_blocked,
+            "workflowInterruptedCount": wf_interrupted,
+            "workflowPartialCount": wf_partial,
+            "incompleteRunCount": incomplete_run_count,
             "totalRuns": len(runs),
             "activeUsers": len(active_users),
             "activeTerminals": len(active_terminals),
+            "identityMode": "pseudonymous_user" if active_users else "terminal_only",
             "verifiedItems": verified,
             "failedItems": failed,
             "unknownItems": unknown,
@@ -854,10 +921,11 @@ class TelemetryRepository:
             "automationWallClockHours": round(automation_wall_ms / 3_600_000.0, 3),
             "baselineWorkloadHours": baseline_hours,
             "humanInterventionHours": None,
-            # Never equate baselineWorkloadHours to net labor saved without measured human intervention time (Phase 9H).
+            # Never equate baselineWorkloadHours to net labor saved without measured human intervention time (R07.4).
             "estimatedNetLaborSavedHours": None,
-            "estimatedSavedHours": baseline_hours,
+            "estimatedSavedHours": None,
             "totalInstallations": len(installations),
+            "syncedInstallations": synced_installations,
             "unsyncedInstallations": unsynced,
             "lastDataSyncedAt": latest_sync,
         }
@@ -1012,22 +1080,85 @@ class TelemetryRepository:
             )
             return [_row_to_dict(r) for r in cur.fetchall()]
 
-    def rebuild_org_projections(self, organization_id: str) -> dict[str, int]:
-        """Idempotently rebuild workflow_runs_v2 and daily metrics from raw telemetry_events."""
+    def count_run_installations(self, scope: TenantScope, run_id: str) -> int:
+        dept_sql, dept_params = _dept_clause(scope)
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT DISTINCT installation_id, run_id FROM telemetry_events "
-                    "WHERE organization_id = ? AND run_id IS NOT NULL"
+                    "SELECT COUNT(DISTINCT installation_id) AS cnt FROM telemetry_events "
+                    f"WHERE organization_id = ? AND run_id = ?{dept_sql}"
                 ),
-                (organization_id,),
+                tuple([scope.organization_id, run_id, *dept_params]),
+            )
+            return int(_row_to_dict(cur.fetchone()).get("cnt", 0))
+
+    def rebuild_org_projections(
+        self,
+        organization_id: str,
+        *,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        workflow_id: str | None = None,
+        dry_run: bool = False,
+        verify_only: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently rebuild workflow_runs_v2 and daily metrics from raw telemetry_events."""
+        clauses = ["organization_id = ?", "run_id IS NOT NULL", "event_type != 'workflow.opened'"]
+        params: list[Any] = [organization_id]
+        if workflow_id:
+            clauses.append("workflow_id = ?")
+            params.append(workflow_id)
+        if date_from:
+            clauses.append("occurred_at >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("occurred_at <= ?")
+            params.append(date_to)
+        where = " AND ".join(clauses)
+
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(f"SELECT DISTINCT installation_id, run_id FROM telemetry_events WHERE {where}"),
+                tuple(params),
             )
             pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
-            for inst_id, run_id in pairs:
+            if verify_only or dry_run:
+                cur.execute(
+                    self.db.adapt_sql("SELECT COUNT(*) AS cnt FROM workflow_runs_v2 WHERE organization_id = ?"),
+                    (organization_id,),
+                )
+                existing_runs = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
+                drift = abs(existing_runs - len(pairs))
+                return {
+                    "rebuiltRuns": len(pairs),
+                    "existingRuns": existing_runs,
+                    "dailyMetricRows": 0,
+                    "consistent": drift == 0,
+                    "driftCount": drift,
+                    "dryRun": dry_run,
+                    "verifyOnly": verify_only,
+                }
+            # Remove any stale projection rows created solely from workflow.opened events.
+            cur.execute(
+                self.db.adapt_sql("SELECT DISTINCT installation_id, run_id FROM workflow_runs_v2 WHERE organization_id = ?"),
+                (organization_id,),
+            )
+            existing_pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
+            all_pairs = set(pairs) | set(existing_pairs)
+            target_pairs = pairs if workflow_id or date_from or date_to else sorted(all_pairs)
+            for inst_id, run_id in target_pairs:
                 self._rebuild_run_projection(cur, organization_id, inst_id, run_id, utc_now_iso())
         daily_rows = self.rebuild_daily_metrics(organization_id)
-        return {"rebuiltRuns": len(pairs), "dailyMetricRows": daily_rows}
+        return {
+            "rebuiltRuns": len(pairs),
+            "dailyMetricRows": daily_rows,
+            "consistent": True,
+            "driftCount": 0,
+            "dryRun": False,
+            "verifyOnly": False,
+        }
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:

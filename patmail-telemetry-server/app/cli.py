@@ -61,7 +61,21 @@ def cmd_bootstrap_admin(args: argparse.Namespace) -> int:
 
 def cmd_rebuild_projections(args: argparse.Namespace) -> int:
     repo = _init_repo()
-    stats = repo.rebuild_org_projections(args.org_id)
+    stats = repo.rebuild_org_projections(
+        args.org_id,
+        date_from=args.date_from or None,
+        date_to=args.date_to or None,
+        workflow_id=args.workflow_id or None,
+        dry_run=args.dry_run,
+        verify_only=args.verify_only,
+    )
+    if args.verify_only:
+        status = "consistent" if stats["consistent"] else f"drift={stats['driftCount']}"
+        print(f"verify org={args.org_id}: {status} (expected={stats['rebuiltRuns']}, existing={stats['existingRuns']})")
+        return 0 if stats["consistent"] else 2
+    if args.dry_run:
+        print(f"dry-run org={args.org_id}: would rebuild {stats['rebuiltRuns']} runs")
+        return 0
     repo.write_audit_log(
         args.org_id,
         "cli",
@@ -87,6 +101,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rebuild = sub.add_parser("rebuild-projections", help="Idempotently rebuild projections from raw telemetry_events")
     p_rebuild.add_argument("--org-id", required=True)
+    p_rebuild.add_argument("--date-from", default="")
+    p_rebuild.add_argument("--date-to", default="")
+    p_rebuild.add_argument("--workflow-id", default="")
+    p_rebuild.add_argument("--dry-run", action="store_true", help="Preview rebuild counts without writing")
+    p_rebuild.add_argument("--verify-only", action="store_true", help="Compare projection counts against raw events")
     p_rebuild.set_defaults(func=cmd_rebuild_projections)
 
     args = parser.parse_args(argv)

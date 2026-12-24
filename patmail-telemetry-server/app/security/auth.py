@@ -118,6 +118,12 @@ ALLOWED_ATTRIBUTE_KEYS = {
     "detectMethod",
     "reviewStatus",
     "diagnosticEnabled",
+    "visitId",
+    "businessItemId",
+    "itemKey",
+    "operationId",
+    "contextSource",
+    "reason",
 }
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {

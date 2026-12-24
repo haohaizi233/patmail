@@ -128,7 +128,10 @@ def test_reg_006_007_real_login_and_department_isolation(tmp_path: Path) -> None
             "installationId": "inst-d1",
             "firstSequence": 1,
             "lastSequence": 1,
-            "events": [_ev("e-d1", "inst-d1", 1, eventType="business.item.verified", metrics={"itemCount": 3})],
+            "events": [
+                _ev("e-d1-s", "inst-d1", 0, eventType="workflow.started"),
+                _ev("e-d1", "inst-d1", 1, eventType="business.item.verified", metrics={"itemCount": 3}),
+            ],
         },
         headers={"Authorization": "Bea" + f"rer {tok1}"},
     )
@@ -140,7 +143,10 @@ def test_reg_006_007_real_login_and_department_isolation(tmp_path: Path) -> None
             "installationId": "inst-d2",
             "firstSequence": 1,
             "lastSequence": 1,
-            "events": [_ev("e-d2", "inst-d2", 1, eventType="business.item.verified", metrics={"itemCount": 19})],
+            "events": [
+                _ev("e-d2-s", "inst-d2", 0, eventType="workflow.started"),
+                _ev("e-d2", "inst-d2", 1, eventType="business.item.verified", metrics={"itemCount": 19}),
+            ],
         },
         headers={"Authorization": "Bea" + f"rer {tok2}"},
     )
@@ -171,6 +177,7 @@ def test_reg_008_009_cross_tenant_run_and_error_isolation(tmp_path: Path) -> Non
             "firstSequence": 1,
             "lastSequence": 2,
             "events": [
+                _ev("ea-0", "inst-org-a", 0, eventType="workflow.started"),
                 _ev("ea-1", "inst-org-a", 1, eventType="business.item.verified", metrics={"itemCount": 5}),
                 _ev(
                     "ea-2",
@@ -193,6 +200,7 @@ def test_reg_008_009_cross_tenant_run_and_error_isolation(tmp_path: Path) -> Non
             "firstSequence": 1,
             "lastSequence": 2,
             "events": [
+                _ev("eb-0", "inst-org-b", 0, eventType="workflow.started"),
                 _ev("eb-1", "inst-org-b", 1, eventType="business.item.verified", metrics={"itemCount": 17}),
                 _ev(
                     "eb-2",
@@ -374,6 +382,7 @@ def test_reg_025_production_startup_fail_closed_and_baseline_window(tmp_path: Pa
             "firstSequence": 1,
             "lastSequence": 1,
             "events": [
+                _ev("e-bl-s", "inst-bl", 0, occurredAt="2026-12-24T03:59:59Z", eventType="workflow.started"),
                 _ev(
                     "e-bl",
                     "inst-bl",
@@ -381,7 +390,7 @@ def test_reg_025_production_startup_fail_closed_and_baseline_window(tmp_path: Pa
                     occurredAt="2026-12-24T04:00:00Z",
                     eventType="business.item.verified",
                     metrics={"itemCount": 30},
-                )
+                ),
             ],
         },
         headers={"Authorization": "Bea" + f"rer {tok}"},

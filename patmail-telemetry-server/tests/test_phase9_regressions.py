@@ -114,6 +114,20 @@ def test_p9_029_composite_run_spans_and_p9_045_honest_efficiency(tmp_path: Path)
                 "events": [
                     {
                         "schemaVersion": 1,
+                        "eventId": f"ev-{iid}-start",
+                        "installationId": iid,
+                        "sequence": 0,
+                        "occurredAt": "2026-12-24T03:59:59Z",
+                        "eventType": "workflow.started",
+                        "eventClass": "audit",
+                        "severity": "info",
+                        "source": "extension",
+                        "release": {"extensionVersion": "2.0.0"},
+                        "workflow": {"workflowId": "hague", "runId": "shared-run-id"},
+                        "outcome": {"status": "started"},
+                    },
+                    {
+                        "schemaVersion": 1,
                         "eventId": f"ev-{iid}",
                         "installationId": iid,
                         "sequence": 1,
@@ -125,7 +139,7 @@ def test_p9_029_composite_run_spans_and_p9_045_honest_efficiency(tmp_path: Path)
                         "release": {"extensionVersion": "2.0.0"},
                         "workflow": {"workflowId": "hague", "runId": "shared-run-id"},
                         "metrics": {"itemCount": cnt},
-                    }
+                    },
                 ],
             },
             headers={"Authorization": f"Bearer {inst_tokens[iid]}"},
@@ -134,8 +148,8 @@ def test_p9_029_composite_run_spans_and_p9_045_honest_efficiency(tmp_path: Path)
 
     spans_a = client.get("/api/v1/installations/inst-a/workflow-runs/shared-run-id/spans", headers=admin_h).json()["items"]
     spans_b = client.get("/api/v1/installations/inst-b/workflow-runs/shared-run-id/spans", headers=admin_h).json()["items"]
-    assert [s["event_id"] for s in spans_a] == ["ev-inst-a"]
-    assert [s["event_id"] for s in spans_b] == ["ev-inst-b"]
+    assert [s["event_id"] for s in spans_a] == ["ev-inst-a-start", "ev-inst-a"]
+    assert [s["event_id"] for s in spans_b] == ["ev-inst-b-start", "ev-inst-b"]
 
     ov = client.get("/api/v1/metrics/overview", headers=admin_h).json()
     assert ov["activeTerminals"] == 2

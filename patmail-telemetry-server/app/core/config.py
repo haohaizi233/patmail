@@ -26,6 +26,8 @@ class Settings:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_DEV_HEADER_AUTH cannot be enabled in production.")
             if self.allow_public_enroll:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_PUBLIC_ENROLL cannot be enabled in production.")
+            if self.allow_auto_enroll:
+                raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_AUTO_ENROLL cannot be enabled in production.")
             if not self.admin_api_key or len(self.admin_api_key) < 16:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ADMIN_KEY must be set (>= 16 chars) in production.")
 

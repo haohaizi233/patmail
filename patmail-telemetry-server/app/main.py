@@ -463,7 +463,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         installation_id: str | None = Query(default=None, alias="installationId"),
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
     ) -> dict[str, Any]:
-        return {"runId": run_id, "items": repo.get_run_spans(principal.tenant_scope(), run_id, installation_id)}
+        scope = principal.tenant_scope()
+        if not installation_id and repo.count_run_installations(scope, run_id) > 1:
+            raise HTTPException(status_code=409, detail="ambiguous_run_id_installation_required")
+        return {"runId": run_id, "items": repo.get_run_spans(scope, run_id, installation_id)}
 
     @app.get("/api/v1/errors")
     def errors_list(
