@@ -8,7 +8,8 @@
     "tooling": "仓库工具脚本（质量工具/数据快照/统计），开发环境运行",
     "research": "一次性诊断与研究脚本，本机使用，不入产物",
     "tests": "测试代码",
-    "desktop": "Windows 桌面管理器，使用独立项目环境与质量门禁"
+    "desktop": "Windows 桌面管理器，使用独立项目环境与质量门禁",
+    "telemetry-server": "遥测服务（可观测性平台后端），独立部署的 Python 项目（自有 pyproject/Dockerfile/迁移）"
   },
   "rules": [
     {
@@ -128,6 +129,19 @@
         "dependencyAudit": true
       },
       "reason": "仓库根 tests/（count_code 的测试）。"
+    },
+    {
+      "pattern": "patmail-telemetry-server/**/*.py",
+      "category": "telemetry-server",
+      "checks": {
+        "ruff": true,
+        "format": true,
+        "mypy": false,
+        "coverage": false,
+        "bandit": false,
+        "dependencyAudit": false
+      },
+      "reason": "遥测服务与桌面管理器同模式：独立项目环境（patmail-telemetry-server/pyproject.toml 声明 fastapi/uvicorn/pydantic/psycopg2 依赖）。ruff 与 format 由本仓门禁强制；mypy/coverage/bandit/依赖审计属其独立部署面的检查，扩展的 stdlib-only AST 策略与依赖白名单不适用。"
     }
   ],
   "categoryDependencies": {
@@ -137,7 +151,8 @@
     "tooling": "tooling-declared",
     "research": "tooling-declared",
     "tests": "tests-stdlib",
-    "desktop": "desktop-project"
+    "desktop": "desktop-project",
+    "telemetry-server": "telemetry-project"
   },
   "dependencyPolicies": {
     "desktop-project": {
@@ -158,6 +173,10 @@
         "tomli": "count_code.py 解析 pyproject.toml（Python<3.11 兼容）；仅开发环境使用。",
         "pymssql": "pull-sme-customers.py 授权本地快照工具与 tmp-db-probe.py 一次性诊断的数据库驱动；仅开发环境使用，绝不入生产扩展。"
       }
+    },
+    "telemetry-project": {
+      "allowedThirdParty": {},
+      "reason": "遥测服务的依赖声明在 patmail-telemetry-server/pyproject.toml，随其部署环境与镜像构建审计；不进扩展产物。"
     }
   }
 }
