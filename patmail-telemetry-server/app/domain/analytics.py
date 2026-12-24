@@ -23,7 +23,19 @@ class RunEligibility(StrEnum):
 class RunEligibilityPolicy:
     """Single source of truth deciding which workflow run rows enter aggregate counts."""
 
-    TERMINAL_STATUSES = frozenset({"success", "completed", "partial_success", "failed", "cancelled", "interrupted", "blocked"})
+    TERMINAL_STATUSES = frozenset(
+        {"success", "completed", "partial_success", "failed", "cancelled", "interrupted", "blocked", "no_op"}
+    )
+    FINISHED_EVENT_TYPES = frozenset(
+        {
+            "workflow.completed",
+            "workflow.failed",
+            "workflow.cancelled",
+            "workflow.blocked",
+            "workflow.interrupted",
+            "workflow.partially_completed",
+        }
+    )
     VALID_STATUSES = TERMINAL_STATUSES | frozenset(
         {"started", "running", "waiting_for_confirmation", "recovered", "skipped", "unknown", "missing_start"}
     )

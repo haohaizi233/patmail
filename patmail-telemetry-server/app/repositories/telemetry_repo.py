@@ -886,6 +886,9 @@ class TelemetryRepository:
         wf_blocked = sum(1 for r in runs if r.get("status") == "blocked")
         wf_interrupted = sum(1 for r in runs if r.get("status") == "interrupted")
         wf_partial = sum(1 for r in runs if r.get("status") == "partial_success")
+        wf_no_op = sum(1 for r in runs if r.get("status") == "no_op")
+        wf_unknown = sum(1 for r in runs if r.get("status") == "unknown")
+        finished_runs = wf_completed + wf_failed + wf_cancelled + wf_blocked + wf_interrupted + wf_partial + wf_no_op + wf_unknown
 
         volume_by_unit: dict[str, dict[str, int]] = defaultdict(lambda: {"verified": 0, "failed": 0, "unknown": 0})
         baseline_workload_seconds = 0.0
@@ -914,12 +917,15 @@ class TelemetryRepository:
             "organizationId": scope.organization_id,
             "pageVisitCount": page_visit_count,
             "workflowStartCount": len(runs),
+            "finishedRunCount": finished_runs,
             "workflowCompletedCount": wf_completed,
             "workflowFailedCount": wf_failed,
             "workflowCancelledCount": wf_cancelled,
             "workflowBlockedCount": wf_blocked,
             "workflowInterruptedCount": wf_interrupted,
             "workflowPartialCount": wf_partial,
+            "noOpRunCount": wf_no_op,
+            "unknownOutcomeRunCount": wf_unknown,
             "incompleteRunCount": incomplete_run_count,
             "subWorkflowRunCount": sub_workflow_run_count,
             "totalRuns": len(runs),
