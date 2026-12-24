@@ -221,6 +221,9 @@ onMounted(() => {
 
     <div>
       <h3>终端策略生效情况</h3>
+      <p style="margin: 4px 0 8px; opacity: 0.85;">
+        目标终端：{{ rollout.length }} · 已应用：{{ rollout.filter(r => r.state === 'applied').length }} · 待应用：{{ rollout.filter(r => r.state === 'pending').length }} · 拒绝：{{ rollout.filter(r => r.state === 'rejected').length }}
+      </p>
       <table v-if="rollout.length" style="width: 100%; border-collapse: collapse;">
         <thead><tr><th>终端</th><th>版本</th><th>当前策略</th><th>目标策略</th><th>状态</th><th>最近检查</th></tr></thead>
         <tbody>
