@@ -93,7 +93,16 @@ class DesktopTelemetryStore:
                     "INSERT OR IGNORE INTO mirrored_events "
                     "(event_id, installation_id, sequence, extension_id, event_type, occurred_at, mirrored_at, payload_json) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (event_id, installation_id, sequence, extension_id, event_type, occurred_at, now, encoded),
+                    (
+                        event_id,
+                        installation_id,
+                        sequence,
+                        extension_id,
+                        event_type,
+                        occurred_at,
+                        now,
+                        encoded,
+                    ),
                 )
                 if cur.rowcount == 1:
                     accepted.append(event_id)
@@ -109,7 +118,9 @@ class DesktopTelemetryStore:
 
     def query_status(self) -> dict[str, Any]:
         with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt, MAX(mirrored_at) AS latest FROM mirrored_events").fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, MAX(mirrored_at) AS latest FROM mirrored_events"
+            ).fetchone()
         return {
             "ok": True,
             "mirroredCount": int(row["cnt"]) if row else 0,
