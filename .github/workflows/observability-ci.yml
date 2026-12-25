@@ -113,7 +113,7 @@ jobs:
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
           python -m app.cli reconcile --org-id org-default
-          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py
+          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py tests/test_phase10_3r2_p0_repro.py tests/test_phase10_3r2_governance.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
