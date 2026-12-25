@@ -1,4 +1,4 @@
-import { BlobWriter, TextReader, Uint8ArrayReader, ZipWriter } from '@zip.js/zip.js'
+import { TextReader, Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js'
 import { downloadXlsxSheets, xlsxBookBytes, type XlsxSheet } from '../customer/xlsx-table'
 import { downloadNamedBlob } from '../utils/download-blob'
 import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
@@ -184,10 +184,10 @@ export function exportAnnuityReportXlsx(
   downloadXlsxSheets(sheets, `专利年费智能核查报告_${datePart}.xlsx`)
 }
 
-export async function buildAnnuityEvidenceZipBlob(
+export async function buildAnnuityEvidenceZipBytes(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
-): Promise<Blob> {
+): Promise<Uint8Array> {
   const datePart = new Date().toISOString().slice(0, 10)
   const results = filteredResults ? [...filteredResults] : Object.values(task.resultsByAppNo)
   const sheets = buildAnnuityWorkbookSheets(task, results)
@@ -244,11 +244,19 @@ export async function buildAnnuityEvidenceZipBlob(
     securityNote: '本证据包不包含任何 Cookie、SESSION、Authorization 或令牌字段。',
   }
 
-  const writer = new ZipWriter(new BlobWriter('application/zip'))
+  const writer = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false })
   await writer.add(`专利年费智能核查报告_${datePart}.xlsx`, new Uint8ArrayReader(xlsxBytes))
   await writer.add('sanitized-fee-records.json', new TextReader(JSON.stringify(sanitizedRecords, null, 2)))
   await writer.add('evidence-index.json', new TextReader(JSON.stringify(evidenceIndex, null, 2)))
   return writer.close()
+}
+
+export async function buildAnnuityEvidenceZipBlob(
+  task: AnnuityVerificationTask,
+  filteredResults?: readonly AnnuityCaseResult[],
+): Promise<Blob> {
+  const bytes = await buildAnnuityEvidenceZipBytes(task, filteredResults)
+  return new Blob([new Uint8Array(bytes)], { type: 'application/zip' })
 }
 
 export async function exportAnnuityEvidenceZip(

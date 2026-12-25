@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { BlobReader, ZipReader } from '@zip.js/zip.js'
+import { Uint8ArrayReader, ZipReader } from '@zip.js/zip.js'
 import type { FeeSearchRow } from '../../src/api/fee-search-types'
 import { aggregateEasyFeeSnapshots, mapEasyFeeRowToPatentFeeRecord } from '../../src/annuity/easy-source'
-import { buildAnnuityEvidenceZipBlob, buildAnnuityWorkbookSheets, sanitizeSpreadsheetCell } from '../../src/annuity/export'
+import { buildAnnuityEvidenceZipBlob, buildAnnuityEvidenceZipBytes, buildAnnuityWorkbookSheets, sanitizeSpreadsheetCell } from '../../src/annuity/export'
 import { addCalendarMonths, classifyFeeType, extractPatentYear, type PatentFeeRecord } from '../../src/annuity/fee-model'
 import { buildIdentityBatch, computeCnCheckDigit, normalizeApplicationNumber } from '../../src/annuity/identity'
 import { compareMoney, diffMoney, sumMoney } from '../../src/annuity/money'
@@ -250,8 +250,11 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       pendingAppNos: [],
       telemetry: { totalQueryMs: 10, requestCount: 1, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
     }
+    const zipBytes = await buildAnnuityEvidenceZipBytes(task)
     const zipBlob = await buildAnnuityEvidenceZipBlob(task)
-    const reader = new ZipReader(new BlobReader(zipBlob))
+    expect(zipBlob).toBeInstanceOf(Blob)
+    expect(zipBlob.size).toBe(zipBytes.byteLength)
+    const reader = new ZipReader(new Uint8ArrayReader(zipBytes), { useWebWorkers: false })
     const entries = await reader.getEntries()
     await reader.close()
     const names = entries.map(e => e.filename)
