@@ -2097,7 +2097,7 @@ export async function runGeelyEasySubmitProposalFlowPageWorld(
           return { ok: false, applyId, submitted: false, error, pendingVerification: false, steps }
         }
       } else {
-        const userRes = await postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'IhgFlow.aspx' }).catch(() => ({} as Record<string, unknown>))
+        const userRes = await postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'IhgFlow.aspx' }).catch((): Record<string, unknown> => ({}))
         const siteUsers = asArr(userRes.UserList || userRes.UserInfo || userRes.Result || userRes.users)
         if (siteUsers.length > 0) {
           const siteUserIds = new Set(
