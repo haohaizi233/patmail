@@ -238,38 +238,6 @@ async function handleExportClick(): Promise<void> {
         return
       }
       applyExportResults(handle, 'workbook_export', report.items)
-      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        for (const item of report.items) {
-          if (
-            item.downloadId !== undefined &&
-            item.operationId &&
-            (item.status === 'download_started' || item.status === 'unknown')
-          ) {
-            try {
-              const maybePromise = chrome.runtime.sendMessage({
-                channel: 'patmail-telemetry',
-                action: 'track-download-receipt',
-                receipt: {
-                  operationId: item.operationId,
-                  runId: handle.context.runId,
-                  traceId: handle.context.traceId,
-                  workflowId: 'billing',
-                  metricId: 'workbook_export',
-                  businessUnit: 'billing_workbook',
-                  measurementVersion: 2,
-                  downloadId: item.downloadId,
-                  state: item.status === 'download_started' ? 'download_started' : 'generated',
-                },
-              })
-              if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
-                void (maybePromise as Promise<unknown>).catch(() => undefined)
-              }
-            } catch {
-              // 遥测回执注册异常不得影响账单导出结果
-            }
-          }
-        }
-      }
     },
   })
 }

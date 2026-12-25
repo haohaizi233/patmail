@@ -44,11 +44,13 @@ import {
   DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
   DEFAULT_TELEMETRY_SERVER_URL,
   DownloadReceiptCoordinator,
+  TELEMETRY_RECEIPT_CHECK_ALARM,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
   bootstrapTelemetryRuntime,
+  createTelemetryAlarmCoordinator,
   enrollInstallation,
   ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
@@ -475,6 +477,15 @@ const downloadReceiptCoordinator = new DownloadReceiptCoordinator({
     typeof chrome !== 'undefined' && chrome.downloads?.search
       ? chrome.downloads.search(query)
       : Promise.resolve([]),
+  onScheduleCheck: nextCheckAtMs => {
+    if (typeof chrome === 'undefined' || !chrome.alarms) return
+    if (nextCheckAtMs === null) {
+      void chrome.alarms.clear(TELEMETRY_RECEIPT_CHECK_ALARM)
+      return
+    }
+    const when = Math.max(Date.now() + 1000, nextCheckAtMs)
+    void chrome.alarms.create(TELEMETRY_RECEIPT_CHECK_ALARM, { when })
+  },
 })
 if (typeof chrome !== 'undefined' && chrome.downloads?.onChanged) {
   chrome.downloads.onChanged.addListener(delta => {
@@ -822,17 +833,22 @@ if (chrome.alarms) {
       }
     })()
   }
+  const handleTelemetryAlarm = createTelemetryAlarmCoordinator({
+    onPolicyRefreshAlarm: () => runControlPlanePolicyRefresh(),
+    onSyncAlarm: trigger => runCoordinatedTelemetryAlarm(trigger),
+    onReceiptCheckAlarm: async () => {
+      await downloadReceiptCoordinator.hydrate()
+      await downloadReceiptCoordinator.reconcilePending()
+    },
+  })
   chrome.alarms.onAlarm.addListener(alarm => {
-    if (alarm.name === TELEMETRY_POLICY_REFRESH_ALARM) {
-      runControlPlanePolicyRefresh()
-      return
-    }
-    if (alarm.name === TELEMETRY_SYNC_ALARM) {
-      runCoordinatedTelemetryAlarm('scheduled')
-      return
-    }
-    if (alarm.name === TELEMETRY_RETRY_ALARM) {
-      runCoordinatedTelemetryAlarm('retry')
+    if (
+      alarm.name === TELEMETRY_POLICY_REFRESH_ALARM ||
+      alarm.name === TELEMETRY_SYNC_ALARM ||
+      alarm.name === TELEMETRY_RETRY_ALARM ||
+      alarm.name === TELEMETRY_RECEIPT_CHECK_ALARM
+    ) {
+      void handleTelemetryAlarm(alarm.name)
       return
     }
     if (alarm.name !== 'patmail-keepalive') return

@@ -39,6 +39,12 @@ export interface WorkflowBusinessResult {
   readonly businessItemId?: string
   readonly confirmationId?: string
   readonly reasonCode?: string
+  /** Optional business-neutral external receipt descriptor handled by runtime observers (never telemetry protocol). */
+  readonly externalReceipt?: {
+    readonly kind: 'chrome_download'
+    readonly downloadId: number
+    readonly state: 'generated' | 'download_started'
+  }
 }
 
 export interface WorkflowExecutionResult<T> {

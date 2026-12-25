@@ -25,9 +25,12 @@ export interface PendingDownloadReceipt {
 }
 
 export const PENDING_RECEIPTS_STORAGE_KEY = 'patmail_telemetry_pending_receipts_v1'
+export const TELEMETRY_RECEIPT_CHECK_ALARM = 'patmail-telemetry-receipt-check'
+
+const PRE_CONFIRMATION_STATES: ReadonlySet<DownloadReceiptState> = new Set(['created', 'generated', 'download_started'])
 
 const VALID_TRANSITIONS: Readonly<Record<DownloadReceiptState, ReadonlySet<DownloadReceiptState>>> = {
-  created: new Set(['generated', 'download_started', 'download_completed', 'download_interrupted', 'cancelled', 'failed']),
+  created: new Set(['generated', 'download_started', 'download_completed', 'download_interrupted', 'cancelled', 'failed', 'confirmation_timeout']),
   generated: new Set(['download_started', 'download_completed', 'download_interrupted', 'cancelled', 'failed', 'confirmation_timeout']),
   download_started: new Set(['download_completed', 'download_interrupted', 'cancelled', 'failed', 'confirmation_timeout']),
   confirmation_timeout: new Set(['download_completed', 'download_interrupted', 'failed']),
@@ -47,14 +50,20 @@ export interface DownloadReceiptCoordinatorOptions {
   storageGet?: (key: string) => Promise<Record<string, unknown>>
   storageSet?: (items: Record<string, unknown>) => Promise<void>
   searchDownloads?: (query: { id?: number }) => Promise<Array<{ id: number; state?: string; error?: string }>>
+  onScheduleCheck?: (nextCheckAtMs: number | null) => void
   timeoutMs?: number
+  lateReceiptWindowMs?: number
+  seenTtlMs?: number
+  maxPending?: number
+  maxSeen?: number
 }
 
 /**
  * Tracks pending download receipts with:
- * - Explicit state machine transitions
- * - Deduplication of duplicate receipts per (operationId, state)
+ * - Explicit state machine transitions across created / generated / download_started / confirmation_timeout
+ * - TTL-bounded deduplication map (prevents unbounded memory growth while protecting against duplicate callbacks)
  * - Late receipt reconciliation (emits compensating business.item.* events referencing original operationId/runId)
+ * - Alarm-driven timeout scheduling (`TELEMETRY_RECEIPT_CHECK_ALARM`) without forcing SW keepalive intervals
  * - Service Worker restart recovery via existing chrome.downloads.search (NO extra permissions)
  */
 export class DownloadReceiptCoordinator {
@@ -63,10 +72,15 @@ export class DownloadReceiptCoordinator {
   private readonly storageGet?: DownloadReceiptCoordinatorOptions['storageGet']
   private readonly storageSet?: DownloadReceiptCoordinatorOptions['storageSet']
   private readonly searchDownloads?: DownloadReceiptCoordinatorOptions['searchDownloads']
+  private readonly onScheduleCheck?: DownloadReceiptCoordinatorOptions['onScheduleCheck']
   private readonly timeoutMs: number
+  private readonly lateReceiptWindowMs: number
+  private readonly seenTtlMs: number
+  private readonly maxPending: number
+  private readonly maxSeen: number
 
   private readonly pending = new Map<string, PendingDownloadReceipt>()
-  private readonly seenReceipts = new Set<string>()
+  private readonly seenReceipts = new Map<string, number>()
 
   constructor(options: DownloadReceiptCoordinatorOptions) {
     this.emit = options.emit
@@ -74,11 +88,61 @@ export class DownloadReceiptCoordinator {
     this.storageGet = options.storageGet
     this.storageSet = options.storageSet
     this.searchDownloads = options.searchDownloads
+    this.onScheduleCheck = options.onScheduleCheck
     this.timeoutMs = options.timeoutMs ?? 5 * 60 * 1000
+    this.lateReceiptWindowMs = options.lateReceiptWindowMs ?? 24 * 60 * 60 * 1000
+    this.seenTtlMs = options.seenTtlMs ?? 24 * 60 * 60 * 1000
+    this.maxPending = options.maxPending ?? 500
+    this.maxSeen = options.maxSeen ?? 2000
   }
 
   private receiptKey(operationId: string, state: DownloadReceiptState): string {
     return `${operationId}::${state}`
+  }
+
+  private pruneBounded(nowMs: number): void {
+    for (const [k, ts] of this.seenReceipts) {
+      if (nowMs - ts >= this.seenTtlMs) {
+        this.seenReceipts.delete(k)
+      }
+    }
+    while (this.seenReceipts.size > this.maxSeen) {
+      const oldest = this.seenReceipts.keys().next().value
+      if (oldest === undefined) break
+      this.seenReceipts.delete(oldest)
+    }
+    for (const [opId, item] of this.pending) {
+      if (item.state === 'confirmation_timeout' && nowMs - item.updatedAtMs >= this.lateReceiptWindowMs) {
+        this.pending.delete(opId)
+      }
+    }
+    while (this.pending.size > this.maxPending) {
+      const oldest = this.pending.keys().next().value
+      if (oldest === undefined) break
+      this.pending.delete(oldest)
+    }
+  }
+
+  getNextCheckAtMs(): number | null {
+    let earliest: number | null = null
+    for (const item of this.pending.values()) {
+      if (PRE_CONFIRMATION_STATES.has(item.state)) {
+        const due = item.createdAtMs + this.timeoutMs
+        if (earliest === null || due < earliest) {
+          earliest = due
+        }
+      }
+    }
+    return earliest
+  }
+
+  private syncSchedule(): void {
+    if (!this.onScheduleCheck) return
+    try {
+      this.onScheduleCheck(this.getNextCheckAtMs())
+    } catch {
+      // Never break business execution if alarm scheduling fails.
+    }
   }
 
   private async persist(): Promise<void> {
@@ -93,6 +157,7 @@ export class DownloadReceiptCoordinator {
   async hydrate(): Promise<number> {
     if (!this.storageGet) return 0
     try {
+      const nowMs = this.now()
       const data = await this.storageGet(PENDING_RECEIPTS_STORAGE_KEY)
       const list = data?.[PENDING_RECEIPTS_STORAGE_KEY]
       if (!Array.isArray(list)) return 0
@@ -101,10 +166,12 @@ export class DownloadReceiptCoordinator {
         if (raw && typeof raw === 'object' && typeof (raw as PendingDownloadReceipt).operationId === 'string') {
           const item = raw as PendingDownloadReceipt
           this.pending.set(item.operationId, item)
-          this.seenReceipts.add(this.receiptKey(item.operationId, item.state))
+          this.seenReceipts.set(this.receiptKey(item.operationId, item.state), item.updatedAtMs || nowMs)
           loaded += 1
         }
       }
+      this.pruneBounded(nowMs)
+      this.syncSchedule()
       return loaded
     } catch {
       return 0
@@ -122,8 +189,10 @@ export class DownloadReceiptCoordinator {
       updatedAtMs: nowMs,
     }
     this.pending.set(record.operationId, record)
-    this.seenReceipts.add(this.receiptKey(record.operationId, record.state))
+    this.seenReceipts.set(this.receiptKey(record.operationId, record.state), nowMs)
+    this.pruneBounded(nowMs)
     await this.persist()
+    this.syncSchedule()
     return record
   }
 
@@ -132,6 +201,8 @@ export class DownloadReceiptCoordinator {
     nextState: DownloadReceiptState,
     errorCode?: string,
   ): Promise<'applied' | 'duplicate' | 'ignored' | 'missing'> {
+    const nowMs = this.now()
+    this.pruneBounded(nowMs)
     const key = this.receiptKey(operationId, nextState)
     if (this.seenReceipts.has(key)) return 'duplicate'
 
@@ -142,12 +213,11 @@ export class DownloadReceiptCoordinator {
     const updated: PendingDownloadReceipt = {
       ...existing,
       state: nextState,
-      updatedAtMs: this.now(),
+      updatedAtMs: nowMs,
     }
-    this.seenReceipts.add(key)
 
+    // Emit BEFORE deleting pending state so a synchronous emit failure preserves recoverability (R605.5).
     if (nextState === 'download_completed') {
-      this.pending.delete(operationId)
       this.emit({
         eventType: 'business.item.verified',
         eventClass: 'audit',
@@ -169,8 +239,9 @@ export class DownloadReceiptCoordinator {
           reason: existing.state === 'confirmation_timeout' ? 'late_download_receipt' : 'download_completed',
         },
       })
-    } else if (nextState === 'download_interrupted' || nextState === 'failed') {
+      this.seenReceipts.set(key, nowMs)
       this.pending.delete(operationId)
+    } else if (nextState === 'download_interrupted' || nextState === 'failed') {
       this.emit({
         eventType: 'business.item.failed',
         eventClass: 'audit',
@@ -196,8 +267,9 @@ export class DownloadReceiptCoordinator {
           reason: nextState,
         },
       })
+      this.seenReceipts.set(key, nowMs)
+      this.pending.delete(operationId)
     } else if (nextState === 'confirmation_timeout') {
-      this.pending.set(operationId, updated)
       this.emit({
         eventType: 'business.item.unknown',
         eventClass: 'audit',
@@ -219,13 +291,18 @@ export class DownloadReceiptCoordinator {
           reason: 'confirmation_timeout',
         },
       })
+      this.seenReceipts.set(key, nowMs)
+      this.pending.set(operationId, updated)
     } else if (nextState === 'cancelled') {
+      this.seenReceipts.set(key, nowMs)
       this.pending.delete(operationId)
     } else {
+      this.seenReceipts.set(key, nowMs)
       this.pending.set(operationId, updated)
     }
 
     await this.persist()
+    this.syncSchedule()
     return 'applied'
   }
 
@@ -234,6 +311,7 @@ export class DownloadReceiptCoordinator {
     let failed = 0
     let timedOut = 0
     const nowMs = this.now()
+    this.pruneBounded(nowMs)
     for (const item of [...this.pending.values()]) {
       if (this.searchDownloads) {
         try {
@@ -253,16 +331,21 @@ export class DownloadReceiptCoordinator {
           // Ignore transient query errors; check timeout below.
         }
       }
-      if (item.state === 'download_started' && nowMs - item.createdAtMs >= this.timeoutMs) {
+      if (PRE_CONFIRMATION_STATES.has(item.state) && nowMs - item.createdAtMs >= this.timeoutMs) {
         const res = await this.applyReceipt(item.operationId, 'confirmation_timeout')
         if (res === 'applied') timedOut += 1
       }
     }
+    this.syncSchedule()
     return { completed, failed, timedOut }
   }
 
   getPendingCount(): number {
     return this.pending.size
+  }
+
+  getSeenCount(): number {
+    return this.seenReceipts.size
   }
 
   getPending(operationId: string): PendingDownloadReceipt | undefined {

@@ -1,0 +1,38 @@
+import { TELEMETRY_RECEIPT_CHECK_ALARM } from '../receipts/download-receipt'
+import {
+  TELEMETRY_POLICY_REFRESH_ALARM,
+  TELEMETRY_RETRY_ALARM,
+  TELEMETRY_SYNC_ALARM,
+} from './scheduler'
+
+export interface TelemetryAlarmCoordinatorDeps {
+  onPolicyRefreshAlarm: () => void | Promise<void>
+  onSyncAlarm: (trigger: 'scheduled' | 'retry') => void | Promise<void>
+  onReceiptCheckAlarm: () => void | Promise<void>
+}
+
+/**
+ * Shared production alarm dispatcher used by `src/background/index.ts` and tested directly
+ * without mocking or duplicating scheduling logic (R606.2).
+ */
+export function createTelemetryAlarmCoordinator(deps: TelemetryAlarmCoordinatorDeps) {
+  return async (alarmName: string): Promise<boolean> => {
+    if (alarmName === TELEMETRY_POLICY_REFRESH_ALARM) {
+      await deps.onPolicyRefreshAlarm()
+      return true
+    }
+    if (alarmName === TELEMETRY_SYNC_ALARM) {
+      await deps.onSyncAlarm('scheduled')
+      return true
+    }
+    if (alarmName === TELEMETRY_RETRY_ALARM) {
+      await deps.onSyncAlarm('retry')
+      return true
+    }
+    if (alarmName === TELEMETRY_RECEIPT_CHECK_ALARM) {
+      await deps.onReceiptCheckAlarm()
+      return true
+    }
+    return false
+  }
+}

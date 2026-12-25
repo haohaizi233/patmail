@@ -252,6 +252,29 @@ export function ensureTelemetryLifecycleObserver(): () => void {
   const observer = createTelemetryWorkflowObserver({
     emit: event => emitTelemetryEvent(event),
     getPolicyRevision: () => getTelemetryPolicyManager().current().revision,
+    isWorkflowEnabled: workflowId => {
+      if (!localTelemetryEnabled) return false
+      const policy = getTelemetryPolicyManager().current()
+      if (!policy.collection.enabled) return false
+      const ov = policy.workflowOverrides?.[workflowId]
+      return ov?.enabled !== false
+    },
+    onTrackDownloadReceipt: receipt => {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        try {
+          const maybePromise = chrome.runtime.sendMessage({
+            channel: 'patmail-telemetry',
+            action: 'track-download-receipt',
+            receipt,
+          })
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            void (maybePromise as Promise<unknown>).catch(() => undefined)
+          }
+        } catch {
+          // Offline-first isolation: never disrupt workflow execution.
+        }
+      }
+    },
   })
   lifecycleObserverUnsub = workflowLifecycleBus.subscribe(observer)
   // R105: proactively hydrate persisted workflow catalog when observer attaches.

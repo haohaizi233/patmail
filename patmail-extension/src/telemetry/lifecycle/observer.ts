@@ -13,11 +13,24 @@ import { buildErrorFingerprint } from '../redaction/sanitizer'
  * - real MeasurementProfile.normalize() for business outcomes (R06)
  * - TelemetryClient's CollectionGate for policy enforcement (R01)
  */
+export interface TrackDownloadReceiptRequest {
+  readonly operationId: string
+  readonly runId: string
+  readonly traceId: string
+  readonly workflowId: string
+  readonly metricId: string
+  readonly businessUnit: string
+  readonly measurementVersion: number
+  readonly downloadId: number
+  readonly state: 'generated' | 'download_started'
+}
+
 export function createTelemetryWorkflowObserver(options: {
   emit: (event: TelemetryEventInput) => void
   getPolicyRevision?: () => number
   isWorkflowEnabled?: (workflowId: string) => boolean
   snapshotStore?: MeasurementSnapshotStore
+  onTrackDownloadReceipt?: (receipt: TrackDownloadReceiptRequest) => void
 }): WorkflowObserver {
   const emitTelemetryEvent = options.emit
   const snapshots = options.snapshotStore ?? new MeasurementSnapshotStore()
@@ -322,6 +335,30 @@ export function createTelemetryWorkflowObserver(options: {
               measurementVersion: def.measurementVersion,
             },
           })
+        }
+        const extReceipt = event.result.externalReceipt
+        if (
+          extReceipt &&
+          extReceipt.kind === 'chrome_download' &&
+          options.onTrackDownloadReceipt &&
+          (event.result.operationId ?? ctx.operationId) &&
+          (!options.isWorkflowEnabled || options.isWorkflowEnabled(ctx.workflowId))
+        ) {
+          try {
+            options.onTrackDownloadReceipt({
+              operationId: String(event.result.operationId ?? ctx.operationId),
+              runId: ctx.runId,
+              traceId: ctx.traceId,
+              workflowId: ctx.workflowId,
+              metricId: def.metricId,
+              businessUnit: def.unit,
+              measurementVersion: def.measurementVersion,
+              downloadId: extReceipt.downloadId,
+              state: extReceipt.state,
+            })
+          } catch {
+            // Observer isolation: receipt tracking errors never affect business execution.
+          }
         }
       }
     },

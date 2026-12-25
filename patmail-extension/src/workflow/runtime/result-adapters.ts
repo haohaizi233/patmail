@@ -23,6 +23,7 @@ export function applyBatchResults(
     businessItemId?: string
     confirmationId?: string
     reasonCode?: string
+    externalReceipt?: WorkflowBusinessResult['externalReceipt']
   }>,
   options?: { cancelled?: boolean; blockedReason?: string; error?: unknown },
 ): WorkflowTerminalStatus {
@@ -45,6 +46,7 @@ export function applyBatchResults(
       ...(item.businessItemId ? { businessItemId: item.businessItemId } : {}),
       ...(item.confirmationId ? { confirmationId: item.confirmationId } : {}),
       ...(item.reasonCode ? { reasonCode: item.reasonCode } : {}),
+      ...(item.externalReceipt ? { externalReceipt: item.externalReceipt } : {}),
     })
     if (item.status === 'verified') verified += 1
     else if (item.status === 'failed') failed += 1
@@ -97,12 +99,38 @@ export function applyExportResults(
       return { status: 'verified' as const, operationId: item.operationId, confirmationId }
     }
     if (item.status === 'download_started' || item.status === 'generated') {
-      return { status: 'pending' as const, operationId: item.operationId, confirmationId }
+      return {
+        status: 'pending' as const,
+        operationId: item.operationId,
+        confirmationId,
+        ...(item.downloadId !== undefined && item.operationId
+          ? {
+              externalReceipt: {
+                kind: 'chrome_download' as const,
+                downloadId: item.downloadId,
+                state: item.status === 'download_started' ? ('download_started' as const) : ('generated' as const),
+              },
+            }
+          : {}),
+      }
     }
     if (item.status === 'download_interrupted' || item.status === 'failed') {
       return { status: 'failed' as const, operationId: item.operationId, confirmationId, reasonCode: item.status }
     }
-    return { status: 'unknown' as const, operationId: item.operationId, confirmationId }
+    return {
+      status: 'unknown' as const,
+      operationId: item.operationId,
+      confirmationId,
+      ...(item.downloadId !== undefined && item.operationId
+        ? {
+            externalReceipt: {
+              kind: 'chrome_download' as const,
+              downloadId: item.downloadId,
+              state: 'generated' as const,
+            },
+          }
+        : {}),
+    }
   })
   return applyBatchResults(handle, metricId, mapped, options)
 }

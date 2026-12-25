@@ -106,6 +106,15 @@ describe('Phase 10.3 AST telemetry architecture boundaries', () => {
     }
   })
 
+  it('forbids business Vue pages from embedding telemetry protocol strings (R605.8)', () => {
+    const files = collectFiles(resolve(root, 'src/app/pages'), ['.vue'])
+    for (const file of files) {
+      const raw = readFileSync(file, 'utf8')
+      expect(raw, `${file} must not reference patmail-telemetry channel directly`).not.toContain('patmail-telemetry')
+      expect(raw, `${file} must not reference track-download-receipt action directly`).not.toContain('track-download-receipt')
+    }
+  })
+
   it('confirms legacy hardcoded WORKFLOW_TELEMETRY_SPECS map is completely removed', () => {
     const files = collectFiles(resolve(root, 'src/telemetry'))
     for (const file of files) {
