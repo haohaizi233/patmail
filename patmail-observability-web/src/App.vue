@@ -446,9 +446,9 @@ onBeforeUnmount(() => {
             <small>{{ overview.identityMode === 'terminal_only' ? '仅终端标识（未上报员工身份）' : '终端与假名化用户分离统计' }}</small>
           </div>
           <div class="kpi" @click="activePage = 'workflows'">
-            <span>已核验 / 待确认 / 失败</span>
-            <strong>{{ overview.verifiedItems }} / {{ overview.pendingItems ?? overview.unknownItems }} / {{ overview.failedItems }}</strong>
-            <small>核验覆盖率 {{ formatRate(overview.verificationCoverageRate) }} · 不同单位不直接相加</small>
+            <span>已确认业务操作 / 指标事实</span>
+            <strong>{{ overview.confirmedOperationCount ?? 0 }} / {{ overview.measurementFactCount ?? 0 }}</strong>
+            <small>按唯一逻辑操作去重 · 分单位产量见下方分组卡片</small>
           </div>
           <div class="kpi">
             <span>已确认成功率</span>

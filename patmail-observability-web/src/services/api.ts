@@ -53,8 +53,16 @@ export interface OverviewMetrics {
   totalRuns: number
   activeUsers: number
   activeTerminals?: number
+  confirmedOperationCount?: number
+  measurementFactCount?: number
+  unclassifiedEventCount?: number
+  incompleteContractEventCount?: number
+  unavailableContractEventCount?: number
+  /** @deprecated Mixed-unit legacy scalar; do not render as a combined business volume total. */
   verifiedItems: number
+  /** @deprecated Mixed-unit legacy scalar. */
   failedItems: number
+  /** @deprecated Mixed-unit legacy scalar. */
   unknownItems: number
   pendingItems?: number
   skippedItems?: number
