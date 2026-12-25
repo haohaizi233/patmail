@@ -4,6 +4,7 @@ import {
   type Qihu360ConfirmDelegateReply,
   type Qihu360ExecuteProposalReply,
   type Qihu360ListOaDelegationsReply,
+  type Qihu360ListUndertakersReply,
   type Qihu360OaTaskScope,
   type Qihu360OpenEasyProposalReply,
   type Qihu360ProposalRequest,
@@ -124,6 +125,13 @@ export function confirm360ProposalDelegate(params: {
     action: 'confirmDelegate',
     ...params,
   })
+}
+
+export function list360Undertakers(): Promise<Qihu360ListUndertakersReply> {
+  return sendRequest<Qihu360ListUndertakersReply>({
+    channel: QIHU360_PROPOSAL_CHANNEL,
+    action: 'listUndertakers',
+  }, 20_000)
 }
 
 export function open360EasyProposal(

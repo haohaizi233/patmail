@@ -61,6 +61,8 @@ export interface Qihu360ProposalSubmitPayload {
   applicantNames: string[]
   inventorNames: string[]
   attorneyName: string
+  undertakerName?: string
+  procName?: string
   dueDate: string
   remark: string
   disclosureFile?: {
@@ -150,6 +152,23 @@ export interface Qihu360OpenEasyProposalReply {
 
 export type Qihu360ProposalSubmitFlowReply = GeelyProposalFlowSubmitReply
 
+export interface Qihu360UndertakerOption {
+  id: string
+  name: string
+  deptId?: string
+  deptName?: string
+}
+
+export type Qihu360ListUndertakersReply =
+  | {
+      ok: true
+      users: Qihu360UndertakerOption[]
+    }
+  | {
+      ok: false
+      error: string
+    }
+
 export interface Qihu360ConfirmDelegateReply {
   ok: boolean
   confirmed?: boolean
@@ -210,6 +229,10 @@ export type Qihu360ProposalRequest =
       applyId?: string
       caseVolume?: string
       attorneyName?: string
+    }
+  | {
+      channel: typeof QIHU360_PROPOSAL_CHANNEL
+      action: 'listUndertakers'
     }
   | {
       channel: typeof QIHU360_PROPOSAL_CHANNEL

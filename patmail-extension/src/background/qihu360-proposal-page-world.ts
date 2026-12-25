@@ -21,12 +21,14 @@ import {
   type Qihu360ConfirmDelegateReply,
   type Qihu360ExecuteProposalReply,
   type Qihu360ListOaDelegationsReply,
+  type Qihu360ListUndertakersReply,
   type Qihu360OaTaskScope,
   type Qihu360OpenEasyProposalReply,
   type Qihu360ProposalReceipt,
   type Qihu360ProposalSubmitPayload,
   type Qihu360ProposalWalProgress,
   type Qihu360SyncWalStatesReply,
+  type Qihu360UndertakerOption,
   type Qihu360VerifyProposalReply,
 } from '../shared/qihu360-proposal-channel'
 import { PermitPool } from '../utils/permit-pool'
@@ -198,6 +200,19 @@ export async function runQihu360EasyCreateProposalPageWorld(
     typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
   const xmlEsc = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+  const buildElementXml = (
+    table: string,
+    keyCol: string,
+    keyVal: string,
+    fields: Record<string, string>
+  ): string => {
+    let inner = `&lt;${keyCol}&gt;${xmlEsc(keyVal)}&lt;/${keyCol}&gt;`
+    for (const [k, v] of Object.entries(fields)) {
+      inner += `&lt;${k}&gt;${xmlEsc(v)}&lt;/${k}&gt;`
+    }
+    return `&lt;${table}&gt;${inner}&lt;/${table}&gt;`
+  }
+  const normText = (s: string): string => s.trim().replace(/\s+/g, '').toLowerCase()
   const isBusyMsg = (msg: string): boolean => /系统繁忙|稍后重试|请稍候|busy/i.test(msg)
   const isBusyErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'busy' in err)
   const isNonRetryableErr = (err: unknown): boolean => Boolean(err && typeof err === 'object' && 'nonRetryable' in err)
@@ -283,6 +298,17 @@ export async function runQihu360EasyCreateProposalPageWorld(
     throw lastErr instanceof Error ? lastErr : new Error('EASY 请求失败')
   }
 
+  const assertReadOk = (res: Record<string, unknown>, label: string): Record<string, unknown> => {
+    const ci = asRec(res.ClientInfo)
+    if (ci.Status === false) {
+      const msg = asText(ci.Message) || `${label} 查询失败`
+      const err = new Error(msg)
+      if (isBusyMsg(msg)) throw Object.assign(err, { busy: true })
+      throw err
+    }
+    return res
+  }
+
   const assertWriteOk = (res: Record<string, unknown>, label: string): void => {
     const ci = asRec(res.ClientInfo)
     if (ci.Status === false || ci.Result === false) {
@@ -291,6 +317,41 @@ export async function runQihu360EasyCreateProposalPageWorld(
       if (isBusyMsg(msg)) throw Object.assign(err, { busy: true })
       throw err
     }
+  }
+
+  const runBusyRetry = async (label: string, fn: () => Promise<Record<string, unknown>>): Promise<void> => {
+    let lastErr: unknown = null
+    for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        const res = await fn()
+        assertWriteOk(res, label)
+        return
+      } catch (err) {
+        lastErr = err
+        if (isNonRetryableErr(err) && !isBusyErr(err)) throw err
+        if (isBusyErr(err) && attempt < BUSY_RETRY_DELAYS_MS.length) {
+          await waitMs(BUSY_RETRY_DELAYS_MS[attempt])
+          continue
+        }
+        throw err
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`${label} 失败`)
+  }
+
+  const verifyMainProposal = async (id: string): Promise<boolean> => {
+    const checkRes = await postForm('PatentAction.ashx', {
+      Call: 'GetPatentData',
+      TableList: 'a_apply_info;',
+      KeyColumn: 'apply_id',
+      Element: buildElementXml('a_apply_info', 'apply_id', id, {
+        apply_name: '',
+        customer_id: '',
+      }),
+      log_pagename: 'ApplyPatent.aspx',
+    }, true)
+    const rows = asArr(checkRes.a_apply_info)
+    return rows.some(r => asText(r.apply_id) === id)
   }
 
   const recoverWrite = async <T>(
@@ -406,25 +467,50 @@ export async function runQihu360EasyCreateProposalPageWorld(
         r => asText(r.case_volume_customer || r.customer_volume).toUpperCase() === managerNoUpper
       )
       if (exactMatches.length > 0) {
-        steps.push({ name: '建案前客户文号查重', ok: true, detail: `库中已存在 ${exactMatches.length} 条精确匹配记录，跳过新建。` })
+        const hitVolume = asText(exactMatches[0]?.case_volume)
+        steps.push({ name: '建案前客户文号查重', ok: true, detail: `库中已存在 ${exactMatches.length} 条精确匹配记录${hitVolume ? `（${hitVolume}）` : ''}，跳过新建。` })
         return {
           managerNo,
           status: 'already_submitted',
           steps,
           finishedAt: finishedNow(),
+          ...(hitVolume ? { caseVolume: hitVolume } : {}),
           writeStarted: false,
           retryable: false,
+        }
+      }
+      const draftRes = await postForm('Common.ashx', {
+        Call: 'GetProcessByTypeAP',
+        pageIndex: '1',
+        pageSize: '50',
+      }, true).catch((): Record<string, unknown> => ({}))
+      const targetNorm = normText(patentTitle)
+      const draftHit = asArr(draftRes.TableRows).find(
+        r => targetNorm && normText(asText(r.apply_name || r.case_name)) === targetNorm
+      )
+      const draftApplyId = asText(draftHit?.obj_id || draftHit?.objid || draftHit?.apply_id)
+      if (draftApplyId) {
+        return {
+          managerNo,
+          status: 'pending_verification',
+          steps: [{ name: '建案前草稿箱查重', ok: false, detail: `草稿箱已存在同名提案（${draftApplyId}），已拦截重复新建，请点击「核验」确认状态。` }],
+          finishedAt: finishedNow(),
+          error: '草稿箱已存在同名提案，已拦截重复新建，请点击「核验」确认状态。',
+          applyId: draftApplyId,
+          writeStarted: true,
+          retryable: false,
+          failedStep: '建案前草稿箱查重',
+          canResume: true,
         }
       }
       steps.push({ name: '建案前客户文号查重', ok: true, detail: '未发现重复文号' })
     }
 
-    const [guidRes, custRes, bizRes, userRes, caseTypeRes] = await Promise.all([
+    // Phase 1: GUID, basic case types, user list
+    const [guidRes, caseTypeRes, userRes] = await Promise.all([
       applyId ? Promise.resolve({} as Record<string, unknown>) : postForm('PatentAction.ashx', { Call: 'GetGUID', log_pagename: 'ApplyPatent.aspx' }, true),
-      postForm('PatentAction.ashx', { Call: 'LoadCustomer', Key: customerKey, en_name: '1', case_type_id: '', log_pagename: 'ApplyPatent.aspx' }, true),
-      postForm('Common.ashx', { Call: 'LoadBusinessType', log_pagename: 'UncoilPatent.aspx' }, true),
-      postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }, true),
       postForm('CaseInfo.ashx', { Call: 'IPGetBasicData', log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }, true),
     ])
 
     if (!applyId) {
@@ -432,57 +518,101 @@ export async function runQihu360EasyCreateProposalPageWorld(
       if (!applyId) return fail('生成提案GUID', 'GetGUID 未返回有效的 apply_id', 'failed', true)
     }
 
+    const caseTypes = asArr(caseTypeRes.CaseType ?? caseTypeRes.caseType ?? caseTypeRes.case_type)
+    const patentCaseType =
+      caseTypes.find(c => asText(c.case_type_code ?? c.code) === 'P') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name) === '专利') ??
+      caseTypes.find(c => asText(c.case_type ?? c.text_zh_cn ?? c.name ?? c.case_type_name).includes('专利'))
+    const caseTypeId = asText(patentCaseType?.case_type_id || patentCaseType?.id || patentCaseType?.value) || '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+
+    // Phase 2: case-type-scoped customer, init dict, business types, file types
+    const [custRes, initRes, bizRes, ftRes] = await Promise.all([
+      postForm('PatentAction.ashx', { Call: 'LoadCustomer', Key: customerKey, en_name: '1', case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' }, true),
+      postForm('PatentAction.ashx', { Call: 'Initalization', case_type_id: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true),
+      postForm('Common.ashx', { Call: 'LoadBusinessType', Key: '', Case_type: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true),
+      uploadFile
+        ? postForm('Common.ashx', { Call: 'LoadFileTypeByCaseType', official: '1', case_type: caseTypeId, file_type: '', log_pagename: 'ApplyPatent.aspx' }, true)
+        : Promise.resolve({} as Record<string, unknown>),
+    ])
+
     const customers = asArr(custRes.customer)
-    const customer = customers.find(c => asText(c.name) === customerKey) ?? customers[0]
+    const customer = customers.find(c => asText(c.name ?? c.cn_name) === customerKey) ?? customers[0]
     const customerId = asText(customer?.id)
     if (!customerId) return fail('加载客户字典', `未在 EASY 找到客户「${customerKey}」`, 'failed', true)
 
-    const caseTypes = asArr(caseTypeRes.case_type || caseTypeRes.CaseType)
-    const patentCaseType = caseTypes.find(c => asText(c.text || c.name || c.case_type_name).includes('专利'))
-    const caseTypeId = asText(patentCaseType?.id || patentCaseType?.value || patentCaseType?.case_type_id) || '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+    const ctrlProcs = [...asArr(initRes.CtrlProc), ...asArr(caseTypeRes.CtrlProc)].filter(
+      p => !p.case_type_id || asText(p.case_type_id) === caseTypeId
+    )
+    const targetProcName = asText(payload.procName) || '新申请'
+    const matchedProc =
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name) === targetProcName) ??
+      ctrlProcs.find(p => asText(p.ctrl_proc ?? p.text_zh_cn ?? p.text ?? p.name).includes(targetProcName))
+    const ctrlProcId = asText(matchedProc?.ctrl_proc_id || matchedProc?.value || matchedProc?.id)
+    if (!ctrlProcId) {
+      return fail('加载处理事项字典', `未在 EASY 处理事项字典中找到「${targetProcName}」`, 'failed', true)
+    }
 
-    const initRes = await postForm('PatentAction.ashx', { Call: 'Initalization', type_id: caseTypeId, log_pagename: 'UncoilPatent.aspx' }, true)
-    const ctrlProcs = asArr(initRes.CtrlProc || initRes.ctrl_proc)
-    const newAppProc = ctrlProcs.find(p => asText(p.text_zh_cn || p.text || p.name).trim() === '新申请')
-      ?? ctrlProcs.find(p => asText(p.text_zh_cn || p.text || p.name).includes('新申请'))
-    const ctrlProcId = asText(newAppProc?.value || newAppProc?.id) || '6DD56B2B-1E1A-4E8B-9AC0-760CD305506A'
-
-    const applyTypes = asArr(initRes.ApplyType || caseTypeRes.apply_type || caseTypeRes.ApplyType)
+    const applyTypes = [...asArr(caseTypeRes.ApplyType), ...asArr(initRes.ApplyType)].filter(
+      a => !a.case_type_id || asText(a.case_type_id) === caseTypeId
+    )
     let applyTypeId = payload.applyTypeId.trim()
     if (!applyTypeId) {
-      const hitType = applyTypes.find(t => asText(t.text_zh_cn || t.text || t.name || t.apply_type_name).includes(payload.patentType))
-      applyTypeId = asText(hitType?.value || hitType?.id || hitType?.apply_type_id)
+      const hitType =
+        applyTypes.find(t => asText(t.apply_type ?? t.text_zh_cn ?? t.text ?? t.name ?? t.apply_type_name) === payload.patentType) ??
+        applyTypes.find(t => asText(t.apply_type ?? t.text_zh_cn ?? t.text ?? t.name ?? t.apply_type_name).includes(payload.patentType))
+      applyTypeId = asText(hitType?.apply_type_id || hitType?.value || hitType?.id)
     }
     if (!applyTypeId) return fail('加载申请类型字典', `未匹配到申请类型「${payload.patentType}」`, 'failed', true)
 
-    const bizTypes = asArr(bizRes.BusinessType || bizRes.business_type || bizRes.Result)
-    const normalBiz = bizTypes.find(b => asText(b.text_zh_cn || b.text || b.name).includes('普通新申请'))
+    const bizTypes = asArr(bizRes.businesstype ?? bizRes.BusinessType ?? bizRes.business_type ?? bizRes.Result)
+    const normalBiz =
+      bizTypes.find(b => asText(b.code) === 'CP' || asText(b.text_zh_cn ?? b.text ?? b.name) === '普通新申请') ??
+      bizTypes.find(b => asText(b.text_zh_cn ?? b.text ?? b.name).includes('普通新申请')) ??
+      bizTypes[0]
     const businessTypeId = asText(normalBiz?.value || normalBiz?.id) || '05E75F37-60F5-44E1-8B57-456AC8B4CFF7'
 
-    const users = asArr(userRes.UserInfo || userRes.Result || userRes.users)
-    const cleanAgent = payload.attorneyName.replace(/[（(][^）)]*[）)]\s*$/, '').trim()
-    const matchedAgent = cleanAgent
-      ? users.find(u => asText(u.cn_name || u.name || u.Name || u.text) === cleanAgent)
+    const users = asArr(userRes.UserList || userRes.UserInfo || userRes.Result || userRes.users)
+    const targetUndertaker = (asText(payload.undertakerName) || '晏波').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
+    const matchedUser = targetUndertaker
+      ? users.find(u => asText(u.name || u.cn_name || u.Name || u.text) === targetUndertaker)
+        ?? users.find(u => asText(u.name || u.cn_name || u.Name || u.text).includes(targetUndertaker))
       : undefined
-    const undertakerId = asText(matchedAgent?.user_id || matchedAgent?.id || matchedAgent?.value)
+    const undertakerId = asText(matchedUser?.id || matchedUser?.user_id || matchedUser?.value)
+    const matchedUserDeptId = asText(matchedUser?.dept_id)
+    if (targetUndertaker && !undertakerId) {
+      return fail('加载处理人字典', `未在 EASY 人员列表中找到处理人「${targetUndertaker}」`, 'failed', true)
+    }
 
     let jdsFileTypeId = ''
     if (uploadFile) {
-      const ftRes = await postForm('Common.ashx', { Call: 'LoadFileTypeByCaseType', case_type_id: caseTypeId, log_pagename: 'ApplyPatent.aspx' }, true)
-      jdsFileTypeId = findFileTypeId(ftRes.Result || ftRes.FileType || ftRes.nodes || ftRes, '技术交底书') || 'f0ba0138-610b-4c2b-9380-2b629fd3e8b4'
+      const types = asArr(ftRes.FileType ?? ftRes.Types ?? ftRes.TableRows)
+      const jds =
+        types.find(t => asText(t.name ?? t.default_name ?? t.text_zh_cn) === '技术交底书') ??
+        types.find(t => asText(t.name ?? t.default_name ?? t.text_zh_cn).includes('技术交底书'))
+      jdsFileTypeId =
+        asText(jds?.id ?? jds?.value) ||
+        findFileTypeId(ftRes.Result || ftRes.FileType || ftRes.nodes || ftRes, '技术交底书') ||
+        'f0ba0138-610b-4c2b-9380-2b629fd3e8b4'
     }
-    steps.push({ name: '读取动态字典与客户', ok: true, detail: `${customerKey} · ${payload.patentType}` })
+    steps.push({ name: '读取动态字典与客户', ok: true, detail: `${customerKey} · ${payload.patentType} · 处理事项：${targetProcName} · 处理人：${targetUndertaker}` })
 
     // 2. Create/save proposal main table
-    const proposalExists = Boolean(resumeState?.applyId)
+    let proposalExists = false
+    if (resumeState?.applyId) {
+      try {
+        proposalExists = await verifyMainProposal(applyId)
+      } catch {
+        proposalExists = false
+      }
+    }
     if (!proposalExists) {
       writeStarted = true
-      const applyXml =
-        `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
-        `<case_type_id>${xmlEsc(caseTypeId)}</case_type_id>` +
-        `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
-        `<customer_id>${xmlEsc(customerId)}</customer_id>` +
-        `</a_apply_info>`
+      const applyXml = buildElementXml('a_apply_info', 'apply_id', applyId, {
+        case_type_id: caseTypeId,
+        apply_name: patentTitle,
+        customer_id: customerId,
+        exist_technical_submission: 'true',
+      })
       try {
         await recoverWrite(
           '创建提案主表',
@@ -498,15 +628,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
             assertWriteOk(saveMainRes, 'SaveApplyInfo')
             return true
           },
-          async () => {
-            const checkRes = await postForm('PatentAction.ashx', {
-              Call: 'GetApplyInfo',
-              id: applyId,
-              log_pagename: 'ApplyPatent.aspx',
-            }, true)
-            const rows = asArr(checkRes.TableRows || checkRes.ApplyInfo)
-            return rows.length > 0 || asText(asRec(checkRes.data).apply_id) === applyId ? true : undefined
-          }
+          async () => ((await verifyMainProposal(applyId)) ? true : undefined)
         )
       } catch (err) {
         return fail('创建提案主表', err instanceof Error ? err.message : 'SaveApplyInfo 未返回成功', 'pending_verification', false)
@@ -518,79 +640,117 @@ export async function runQihu360EasyCreateProposalPageWorld(
 
     // 3. Contact bind/create
     if (payload.contactName.trim()) {
-      const boundContacts = asArr((await postForm('PatentAction.ashx', { Call: 'GetCaseContact', id: applyId, log_pagename: 'ApplyPatent.aspx' }, true)).TableRows)
-      const alreadyBound = boundContacts.some(c => asText(c.contact_name) === payload.contactName.trim())
+      const cleanContactName = payload.contactName.trim()
+      const boundContacts = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseContactParams(applyId), true), 'GetCaseContact').TableRows)
+      const alreadyBound = boundContacts.some(c => asText(c.contact_name) === cleanContactName)
       if (!alreadyBound) {
-        const searchContactRes = await postForm('PatentAction.ashx', {
-          Call: 'SearchContact',
-          customer_id: customerId,
-          searchKey: payload.contactName.trim(),
-          pageIndex: '1',
-          pageSize: '20',
-          log_pagename: 'ApplyPatent.aspx',
-        }, true)
-        const hit = asArr(searchContactRes.TableRows).find(c => asText(c.contact_name) === payload.contactName.trim())
-        let contactId = asText(hit?.contact_id)
-        if (!contactId) {
-          const createContactRes = await postForm('Customer.ashx', {
-            Call: 'SaveContactInfo',
-            customer_id: customerId,
-            contact_id: '',
-            contact_name: payload.contactName.trim(),
-            contact_type: 'IPR经办人',
-            mobile: payload.contactPhone.trim(),
-            email: payload.contactEmail.trim(),
-            log_pagename: 'Contact.aspx',
-          })
-          contactId = asText(asArr(createContactRes.ContactInfo)[0]?.contact_id || createContactRes.contact_id)
+        const searchContact = async (): Promise<string | undefined> => {
+          const searchContactRes = assertReadOk(await postForm('PatentAction.ashx', {
+            Call: 'SearchContact',
+            cust_id: customerId,
+            SearchKey: cleanContactName,
+            PageIndex: '1',
+            PageSize: '50',
+            log_pagename: 'ApplyPatent.aspx',
+          }, true), 'SearchContact')
+          const hit = asArr(searchContactRes.TableRows).find(c => asText(c.contact_name) === cleanContactName)
+          return asText(hit?.contact_id) || undefined
         }
-        if (contactId) {
+        let contactId = await searchContact()
+        if (!contactId) {
+          let contactTypeId = 'IPR经办人'
           try {
-            await recoverWrite(
-              '绑定联系人',
+            const initContactRes = await postForm('Customer.ashx', { Call: 'ContactInit' }, true)
+            const contactTypes = asArr(initContactRes.contacttype ?? initContactRes.ContactType)
+            const matchedType =
+              contactTypes.find(t => asText(t.text_zh_cn ?? t.name) === 'IPR经办人') ??
+              contactTypes.find(t => asText(t.text_zh_cn ?? t.name).includes('IPR经办人'))
+            contactTypeId = asText(matchedType?.value ?? matchedType?.id) || contactTypeId
+          } catch {
+            // fallback to label string
+          }
+          try {
+            contactId = await recoverWrite(
+              '创建联系人',
               async () => {
-                const addRes = await postForm('PatentAction.ashx', {
-                  Call: 'AddContact',
-                  contactid: contactId,
-                  applyid: applyId,
-                  log_pagename: 'ApplyPatent.aspx',
+                const createContactRes = await postForm('Customer.ashx', {
+                  Call: 'SaveContactInfo',
+                  customer_id: customerId,
+                  contact_id: '',
+                  contact_name: cleanContactName,
+                  contact_type: contactTypeId,
+                  mobile: payload.contactPhone.trim() || '/',
+                  email: payload.contactEmail.trim() || '/',
+                  contact_address_cn: '/',
+                  is_enabled: '1',
+                  is_filecontact: '0',
+                  is_feecontact: '0',
+                  log_pagename: 'Contact.aspx',
                 })
-                assertWriteOk(addRes, 'AddContact')
-                return true
+                assertWriteOk(createContactRes, 'SaveContactInfo')
+                const directId = asText(
+                  asArr(createContactRes.ContactInfo)[0]?.contact_id ||
+                  createContactRes.contact_id ||
+                  createContactRes.NEWGUID
+                )
+                if (directId) return directId
+                const lookedUp = await searchContact()
+                if (lookedUp) return lookedUp
+                throw new Error(`SaveContactInfo 未返回联系人「${cleanContactName}」ID`)
               },
-              async () => {
-                const rows = asArr((await postForm('PatentAction.ashx', getCaseContactParams(applyId), true)).TableRows)
-                return rows.some(c => asText(c.contact_name) === payload.contactName.trim()) ? true : undefined
-              }
+              searchContact
             )
           } catch (err) {
-            return fail('绑定联系人', err instanceof Error ? err.message : 'AddContact 失败', 'pending_verification', false)
+            return fail('创建联系人', err instanceof Error ? err.message : 'SaveContactInfo 失败', 'pending_verification', false)
           }
-          steps.push({ name: '绑定联系人', ok: true, detail: payload.contactName.trim() })
         }
+        if (!contactId) {
+          return fail('创建/绑定联系人', `未能获取联系人「${cleanContactName}」的 ID，请回查后继续`, 'pending_verification', false)
+        }
+        const idToBind = contactId
+        try {
+          await recoverWrite(
+            '绑定联系人',
+            async () => {
+              const addRes = await postForm('PatentAction.ashx', {
+                Call: 'AddContact',
+                contactid: idToBind,
+                applyid: applyId,
+                log_pagename: 'ApplyPatent.aspx',
+              })
+              assertWriteOk(addRes, 'AddContact')
+              return true
+            },
+            async () => {
+              const rows = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseContactParams(applyId), true), 'GetCaseContact').TableRows)
+              return rows.some(c => asText(c.contact_name) === cleanContactName) ? true : undefined
+            }
+          )
+        } catch (err) {
+          return fail('绑定联系人', err instanceof Error ? err.message : 'AddContact 失败', 'pending_verification', false)
+        }
+        steps.push({ name: '绑定联系人', ok: true, detail: cleanContactName })
       } else {
-        steps.push({ name: '联系人已存在', ok: true, detail: payload.contactName.trim() })
+        steps.push({ name: '联系人已存在', ok: true, detail: cleanContactName })
       }
     }
 
     // 4. Applicant(s) bind
     if (payload.applicantNames.length > 0) {
-      const boundApps = asArr((await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true)).TableRows)
+      const boundApps = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true), 'GetCaseApplicant').TableRows)
       for (const appName of payload.applicantNames) {
         const clean = appName.trim()
         if (!clean) continue
         if (boundApps.some(a => asText(a.applicant_name_cn) === clean)) continue
-        const selRes = await postForm('PatentAction.ashx', {
+        const selRes = assertReadOk(await postForm('PatentAction.ashx', {
           Call: 'Selectapplicant',
           cust_id: customerId,
           case_type_id: caseTypeId,
-          pageSize: '20',
-          pageIndex: '1',
-          _PK: 'applicant_id',
-          searchKey: clean,
-          colsel: ';button;applicant_name_cn;applicant_name_en;applicant_code;country_zh_cn;tel;email;contact;',
+          PageSize: '50',
+          PageIndex: '1',
+          SearchKey: clean,
           log_pagename: 'Selectapplicant.aspx',
-        }, true)
+        }, true), 'Selectapplicant')
         const appRows = asArr(selRes.TableRows)
         const matched = appRows.find(a => asText(a.applicant_name_cn) === clean) ?? appRows[0]
         const applicantId = asText(matched?.applicant_id)
@@ -611,7 +771,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
               return true
             },
             async () => {
-              const rows = asArr((await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true)).TableRows)
+              const rows = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseApplicantParams(applyId), true), 'GetCaseApplicant').TableRows)
               return rows.some(a => asText(a.applicant_name_cn) === clean) ? true : undefined
             }
           )
@@ -624,57 +784,75 @@ export async function runQihu360EasyCreateProposalPageWorld(
 
     // 5. Inventor(s) bind/create
     if (payload.inventorNames.length > 0) {
-      const boundInvs = asArr((await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true)).TableRows)
+      const boundInvs = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true), 'GetCaseInventor').TableRows)
       for (const invName of payload.inventorNames) {
         const clean = invName.trim()
         if (!clean) continue
         if (boundInvs.some(i => asText(i.inventor_name_cn) === clean)) continue
-        const searchInvRes = await postForm('PatentAction.ashx', {
-          Call: 'SearchInevntor',
-          customer_id: customerId,
-          searchKey: clean,
-          pageIndex: '1',
-          pageSize: '20',
-          log_pagename: 'SelectInventors.aspx',
-        }, true)
-        const hitInv = asArr(searchInvRes.TableRows).find(i => asText(i.inventor_name_cn) === clean)
-        let invId = asText(hitInv?.inventor_id)
+        const searchInventor = async (): Promise<string | undefined> => {
+          const searchInvRes = assertReadOk(await postForm('PatentAction.ashx', {
+            Call: 'SearchInevntor',
+            cust_id: customerId,
+            SearchKey: clean,
+            PageIndex: '1',
+            PageSize: '50',
+            log_pagename: 'SelectInventors.aspx',
+          }, true), 'SearchInevntor')
+          const hitInv = asArr(searchInvRes.TableRows).find(i => asText(i.inventor_name_cn) === clean)
+          return asText(hitInv?.inventor_id) || undefined
+        }
+        let invId = await searchInventor()
         if (!invId) {
-          const saveInvRes = await postForm('Customer.ashx', {
-            Call: 'SaveInventorInfo',
-            customer_id: customerId,
-            inventor_id: '',
-            inventor_name_cn: clean,
-            inventor_name_en: '',
-            contact_address_cn: '',
-            contact_address_en: '',
-            country_id: 'CN',
-            country_district: 'CN',
-            id_number: '',
-            id_type: '',
-            tel: '',
-            mobile: '',
-            email: '',
-            qq: '',
-            inventor_employer: '',
-            remark: '',
-            code: '',
-            postcode: '',
-            is_techContact: '0',
-            log_pagename: 'Inventor.aspx',
-          })
-          invId = asText(asArr(saveInvRes.InventorInfo)[0]?.inventor_id)
+          try {
+            invId = await recoverWrite(
+              '创建发明人',
+              async () => {
+                const saveInvRes = await postForm('Customer.ashx', {
+                  Call: 'SaveInventorInfo',
+                  customer_id: customerId,
+                  inventor_id: '',
+                  inventor_name_cn: clean,
+                  inventor_name_en: '',
+                  contact_address_cn: '',
+                  contact_address_en: '',
+                  country_id: 'CN',
+                  country_district: 'CN',
+                  id_number: '',
+                  id_type: '',
+                  tel: '',
+                  mobile: '',
+                  email: '',
+                  qq: '',
+                  inventor_employer: '',
+                  remark: '',
+                  code: '',
+                  postcode: '',
+                  is_techContact: '0',
+                  log_pagename: 'Inventor.aspx',
+                })
+                const directId = asText(asArr(saveInvRes.InventorInfo)[0]?.inventor_id || saveInvRes.inventor_id || saveInvRes.NEWGUID)
+                if (directId) return directId
+                const lookedUp = await searchInventor()
+                if (lookedUp) return lookedUp
+                throw new Error(`SaveInventorInfo 未返回发明人「${clean}」ID`)
+              },
+              searchInventor
+            )
+          } catch (err) {
+            return fail('创建/绑定发明人', err instanceof Error ? err.message : `创建发明人「${clean}」失败`, 'pending_verification', false)
+          }
         }
         if (!invId) {
           return fail('创建/绑定发明人', `未能获取发明人「${clean}」的 ID，请回查后继续`, 'pending_verification', false)
         }
+        const boundInvId = invId
         try {
           await recoverWrite(
             '绑定发明人',
             async () => {
               const addInvRes = await postForm('PatentAction.ashx', {
                 Call: 'AddInventor',
-                inventor_id: invId,
+                inventor_id: boundInvId,
                 apply_id: applyId,
                 log_pagename: 'SelectInventors.aspx',
               })
@@ -682,7 +860,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
               return true
             },
             async () => {
-              const rows = asArr((await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true)).TableRows)
+              const rows = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseInventorParams(applyId), true), 'GetCaseInventor').TableRows)
               return rows.some(i => asText(i.inventor_name_cn) === clean) ? true : undefined
             }
           )
@@ -694,7 +872,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
     }
 
     // 6. Subcase create & save
-    const existingSubcases = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
+    const existingSubcases = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseListParams(applyId), true), 'GetCaseList').TableRows)
     const matchedSub = existingSubcases.find(s => asText(s.customer_volume) === managerNo) ?? existingSubcases[0]
     if (matchedSub) {
       applyCaseId = asText(matchedSub.apply_case_id)
@@ -716,27 +894,48 @@ export async function runQihu360EasyCreateProposalPageWorld(
         return fail('初始化子案', 'InitNewApplyCase 未返回子案 ID', 'pending_verification', false)
       }
 
-      await postForm('PatentAction.ashx', {
-        Call: 'SaveAgent',
-        objid: applyCaseId,
-        AgentList: '',
-        log_pagename: 'UncoilPatent.aspx',
-      })
+      try {
+        await runBusyRetry('SaveAgent', () =>
+          postForm('PatentAction.ashx', {
+            Call: 'SaveAgent',
+            objid: applyCaseId,
+            AgentList: '',
+            log_pagename: 'UncoilPatent.aspx',
+          })
+        )
+      } catch (err) {
+        return fail('保存代理人', err instanceof Error ? err.message : 'SaveAgent 失败', 'pending_verification', false)
+      }
 
-      let chargeDeptId = ''
+      let chargeDeptId = asText(initCaseRes.dept_id)
       if (undertakerId) {
-        await postForm('PatentAction.ashx', {
-          Call: 'SaveUndertaker',
-          objid: applyCaseId,
-          Undertaker: undertakerId,
-          log_pagename: 'UncoilPatent.aspx',
-        })
-        const deptRes = await postForm('PatentAction.ashx', {
+        try {
+          await runBusyRetry('SaveUndertaker', () =>
+            postForm('PatentAction.ashx', {
+              Call: 'SaveUndertaker',
+              objid: applyCaseId,
+              Undertaker: undertakerId,
+              log_pagename: 'UncoilPatent.aspx',
+            })
+          )
+        } catch (err) {
+          return fail('设置处理人', err instanceof Error ? err.message : 'SaveUndertaker 失败', 'pending_verification', false)
+        }
+        const deptRes = assertReadOk(await postForm('PatentAction.ashx', {
           Call: 'GetUserDeptInfo',
           user_id: undertakerId,
           log_pagename: 'UncoilPatent.aspx',
-        }, true)
-        chargeDeptId = asText(deptRes.dept_id || asArr(deptRes.UserDeptInfo)[0]?.dept_id)
+        }, true), 'GetUserDeptInfo')
+        const resolvedDept = asText(
+          deptRes.dept_id ||
+          asRec(deptRes.DeptInfo).dept_id ||
+          asArr(deptRes.UserDeptInfo)[0]?.dept_id ||
+          matchedUserDeptId
+        )
+        if (resolvedDept) chargeDeptId = resolvedDept
+      }
+      if (!chargeDeptId) {
+        return fail('获取承办部门', `未能获取处理人「${targetUndertaker || '默认'}」的承办部门`, 'pending_verification', false)
       }
 
       const flowDirection = payload.countryCode.toUpperCase() === 'CN' ? 'II' : 'OI'
@@ -744,11 +943,11 @@ export async function runQihu360EasyCreateProposalPageWorld(
       const isCn = (payload.countryCode.toUpperCase() || 'CN') === 'CN'
       let isFeeReduce = false
       if (isCn) {
-        const feeAppRes = await postForm('PatentAction.ashx', {
+        const feeAppRes = assertReadOk(await postForm('PatentAction.ashx', {
           Call: 'GetApplyCaseApplicant',
           id: applyId,
           log_pagename: 'UncoilPatent.aspx',
-        }, true)
+        }, true), 'GetApplyCaseApplicant')
         const feeAppRows = asArr(feeAppRes.TableRows)
         isFeeReduce = feeAppRows.length > 0 && feeAppRows.every(row => {
           const rec = row.is_fee_reduce_record
@@ -759,33 +958,31 @@ export async function runQihu360EasyCreateProposalPageWorld(
           return Boolean(start && end && today >= start && today <= end)
         })
       }
-      const subXml =
-        `<a_apply_case_list>` +
-        `<apply_case_id>${xmlEsc(applyCaseId)}</apply_case_id>` +
-        `<apply_id>${xmlEsc(applyId)}</apply_id>` +
-        `<case_volume></case_volume>` +
-        `<customer_volume>${xmlEsc(managerNo)}</customer_volume>` +
-        `<case_name>${xmlEsc(patentTitle)}</case_name>` +
-        `<country_id>${xmlEsc(payload.countryCode.toUpperCase() || 'CN')}</country_id>` +
-        `<from_country_id>CN</from_country_id>` +
-        `<business_type_id>${xmlEsc(businessTypeId)}</business_type_id>` +
-        `<apply_type_id>${xmlEsc(applyTypeId)}</apply_type_id>` +
-        `<from_stage>AP</from_stage>` +
-        `<flow_direction>${flowDirection}</flow_direction>` +
-        `<filing_type>e</filing_type>` +
-        `<charge_dept_id>${xmlEsc(chargeDeptId)}</charge_dept_id>` +
-        `<charge_date>${today}</charge_date>` +
-        `<ctrl_proc_id>${xmlEsc(ctrlProcId)}</ctrl_proc_id>` +
-        `<int_due_date>${xmlEsc(payload.dueDate)}</int_due_date>` +
-        `<cus_due_date>${xmlEsc(payload.dueDate)}</cus_due_date>` +
-        `<legal_due_date>_date_null</legal_due_date>` +
-        `<remark>${xmlEsc(payload.remark)}</remark>` +
-        `<case_id>${xmlEsc(caseId)}</case_id>` +
-        `<is_allocate>true</is_allocate>` +
-        `<is_first_apply>true</is_first_apply>` +
-        `<is_fee_reduce>${isFeeReduce ? 'true' : 'false'}</is_fee_reduce>` +
-        `<fee_reduce_stage>${isFeeReduce ? 'a' : ''}</fee_reduce_stage>` +
-        `</a_apply_case_list>`
+      const subXml = buildElementXml('a_apply_case_list', 'apply_case_id', applyCaseId, {
+        apply_id: applyId,
+        case_volume: '',
+        customer_volume: managerNo,
+        case_name: patentTitle,
+        country_id: payload.countryCode.toUpperCase() || 'CN',
+        from_country_id: 'CN',
+        business_type_id: businessTypeId,
+        apply_type_id: applyTypeId,
+        from_stage: 'AP',
+        flow_direction: flowDirection,
+        filing_type: 'e',
+        charge_dept_id: chargeDeptId,
+        charge_date: today,
+        ctrl_proc_id: ctrlProcId,
+        int_due_date: payload.dueDate,
+        cus_due_date: payload.dueDate,
+        legal_due_date: '_date_null',
+        remark: payload.remark,
+        case_id: caseId,
+        is_allocate: 'true',
+        is_first_apply: 'true',
+        is_fee_reduce: isFeeReduce ? 'true' : 'false',
+        fee_reduce_stage: isFeeReduce ? 'a' : '',
+      })
 
       try {
         const verifiedVolume = await recoverWrite(
@@ -802,6 +999,14 @@ export async function runQihu360EasyCreateProposalPageWorld(
               is_multiples_type: 'false',
               agency_fee_sum: '',
               agency_currency_id: '',
+              flow_user: '',
+              mentor: '',
+              fa_user_id: '',
+              quality_user_id: '',
+              annual_user_id: '',
+              agency_dept_head_id: '',
+              ids_admin_id: '',
+              ep_admin_id: '',
               case_id: caseId,
               is_copy_demand: '0',
               Element: subXml,
@@ -821,25 +1026,35 @@ export async function runQihu360EasyCreateProposalPageWorld(
         return fail('保存子案', err instanceof Error ? err.message : 'SaveApplyCase 未返回成功', 'pending_verification', false)
       }
 
-      await postForm('PatentAction.ashx', {
-        Call: 'SaveRelation',
-        apply_case_id: applyCaseId,
-        relation_agent: caseId,
-        log_pagename: 'UncoilPatent.aspx',
-      })
+      try {
+        await runBusyRetry('SaveRelation', () =>
+          postForm('PatentAction.ashx', {
+            Call: 'SaveRelation',
+            apply_case_id: applyCaseId,
+            relation_agent: caseId,
+            log_pagename: 'UncoilPatent.aspx',
+          })
+        )
+      } catch (err) {
+        return fail('保存子案关联', err instanceof Error ? err.message : 'SaveRelation 失败', 'pending_verification', false)
+      }
 
       // Readback to confirm caseVolume
-      const readbackCases = asArr((await postForm('PatentAction.ashx', getCaseListParams(applyId), true)).TableRows)
+      const readbackCases = asArr(assertReadOk(await postForm('PatentAction.ashx', getCaseListParams(applyId), true), 'GetCaseList').TableRows)
       const createdSub = readbackCases.find(s => asText(s.apply_case_id) === applyCaseId) ?? readbackCases[0]
       if (createdSub) {
         caseVolume = asText(createdSub.case_volume)
       }
-      steps.push({ name: '创建并保存子案', ok: true, detail: `${caseVolume || applyCaseId} · 费减：${isFeeReduce ? '是（申请人备案有效）' : '否'}` })
+      steps.push({
+        name: '创建并保存子案',
+        ok: true,
+        detail: `${caseVolume || applyCaseId} · 处理事项：${targetProcName} · 处理人：${targetUndertaker} · 费减：${isFeeReduce ? '是（申请人备案有效）' : '否'}`,
+      })
     }
 
     // 7. Upload disclosure file if provided and not yet uploaded
     if (uploadFile && jdsFileTypeId) {
-      const existingFiles = asArr((await postForm('PatentAction.ashx', {
+      const existingFiles = asArr(assertReadOk(await postForm('PatentAction.ashx', {
         Call: 'GetFileList',
         id: applyId,
         pageSize: '20',
@@ -847,7 +1062,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
         _PK: 'file_id',
         colsel: ';file_name;file_type;file_desc;cn_name;upload_time;remark;contact_id;',
         log_pagename: 'ApplyPatent.aspx',
-      }, true)).TableRows)
+      }, true), 'GetFileList').TableRows)
       const hasFile = existingFiles.some(f => asText(f.file_name) === uploadFile.name)
       if (hasFile) {
         steps.push({ name: '交底书附件已存在', ok: true, detail: uploadFile.name })
@@ -930,11 +1145,10 @@ export async function runQihu360EasyCreateProposalPageWorld(
     }
 
     // 8. Final save UpdatePatentInfo
-    const finalXml =
-      `<a_apply_info><apply_id>${xmlEsc(applyId)}</apply_id>` +
-      `<apply_name>${xmlEsc(patentTitle)}</apply_name>` +
-      `<customer_id>${xmlEsc(customerId)}</customer_id>` +
-      `</a_apply_info>`
+    const finalXml = buildElementXml('a_apply_info', 'apply_id', applyId, {
+      apply_name: patentTitle,
+      customer_id: customerId,
+    })
     try {
       await recoverWrite(
         '最终保存主提案',
@@ -948,7 +1162,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
           assertWriteOk(finalRes, 'UpdatePatentInfo')
           return true
         },
-        () => Promise.resolve(undefined)
+        async () => ((await verifyMainProposal(applyId)) ? true : undefined)
       )
     } catch (err) {
       return fail('最终保存主提案', err instanceof Error ? err.message : 'UpdatePatentInfo 失败', 'pending_verification', false)
@@ -1098,6 +1312,147 @@ export async function runQihu360EasyLookupHandlerPageWorld(
   }
 }
 
+export async function runQihu360EasyDiscoverProposalPageWorld(
+  managerNo: string,
+  patentTitle: string,
+  duplicateSearchParams?: Record<string, string> | null
+): Promise<
+  | { ok: true; kind: 'existing'; caseVolume: string }
+  | { ok: true; kind: 'draft'; applyId: string }
+  | { ok: true; kind: 'absent' }
+  | { ok: false; error: string }
+> {
+  const TIMEOUT_MS = 20_000
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+  const normText = (s: string): string => s.trim().replace(/\s+/g, '').toLowerCase()
+
+  const postForm = async (ashx: string, params: Record<string, string>): Promise<Record<string, unknown>> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const resp = await fetch(`/AjaxServers/${ashx}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(params).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) throw new Error(`EASY ${ashx} (${params.Call ?? ''}) HTTP ${resp.status}`)
+      const json = asRec(JSON.parse(await resp.text()))
+      const ci = asRec(json.ClientInfo)
+      if (ci.IsLogin === false) throw new Error('EASY 登录态已失效，请重新登录。')
+      if (ci.Status === false) throw new Error(asText(ci.Message) || `EASY ${params.Call ?? ''} 查询失败`)
+      return json
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  try {
+    const cleanNo = asText(managerNo).toUpperCase()
+    const searchParams = duplicateSearchParams ?? {
+      Call: 'GetSearchFiles',
+      customer_name_vague: '360',
+      case_volume_customer: asText(managerNo),
+      pageIndex: '1',
+      pageSize: '50',
+      log_pagename: 'FileSearch.aspx',
+    }
+    const searchRes = await postForm('CaseInfo.ashx', searchParams)
+    const hit = asArr(searchRes.TableRows).find(
+      r => asText(r.case_volume_customer || r.customer_volume).toUpperCase() === cleanNo
+    )
+    if (hit) {
+      return { ok: true, kind: 'existing', caseVolume: asText(hit.case_volume) }
+    }
+
+    const targetNorm = normText(asText(patentTitle))
+    if (targetNorm) {
+      const draftRes = await postForm('Common.ashx', {
+        Call: 'GetProcessByTypeAP',
+        pageIndex: '1',
+        pageSize: '50',
+      })
+      const draftHit = asArr(draftRes.TableRows).find(
+        r => normText(asText(r.apply_name || r.case_name)) === targetNorm
+      )
+      const draftApplyId = asText(draftHit?.obj_id || draftHit?.objid || draftHit?.apply_id)
+      if (draftApplyId) {
+        return { ok: true, kind: 'draft', applyId: draftApplyId }
+      }
+    }
+
+    return { ok: true, kind: 'absent' }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '反查 EASY 提案状态失败。' }
+  }
+}
+
+export async function runQihu360EasyListUndertakersPageWorld(): Promise<Qihu360ListUndertakersReply> {
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const asArr = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')) : []
+  const asText = (v: unknown): string =>
+    typeof v === 'string' ? v.trim() : typeof v === 'number' || typeof v === 'boolean' ? String(v).trim() : ''
+
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    let json: Record<string, unknown>
+    try {
+      const resp = await fetch('/AjaxServers/Common.ashx', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({ Call: 'GetUserInfo', log_pagename: 'UncoilPatent.aspx' }).toString(),
+        signal: controller.signal,
+      })
+      if (!resp.ok) return { ok: false, error: `EASY GetUserInfo HTTP ${resp.status}` }
+      json = asRec(JSON.parse(await resp.text()))
+    } finally {
+      clearTimeout(timer)
+    }
+
+    const ci = asRec(json.ClientInfo)
+    if (ci.IsLogin === false) {
+      return { ok: false, error: 'EASY 登录态已失效，请重新登录。' }
+    }
+
+    const rawUsers = asArr(json.UserList || json.UserInfo || json.Result || json.users)
+    const seen = new Set<string>()
+    const users: Qihu360UndertakerOption[] = []
+    for (const u of rawUsers) {
+      const id = asText(u.id || u.user_id || u.value)
+      const name = asText(u.name || u.cn_name || u.Name || u.text)
+      if (!name || seen.has(name)) continue
+      seen.add(name)
+      const deptId = asText(u.dept_id)
+      const deptName = asText(u.dept_name || u.DeptName || u.department)
+      users.push({
+        id,
+        name,
+        ...(deptId ? { deptId } : {}),
+        ...(deptName ? { deptName } : {}),
+      })
+    }
+    return { ok: true, users }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '加载 EASY 人员列表失败。' }
+  }
+}
+
 export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost) {
   const proposalWal = new Qihu360ProposalWal(host.journal)
   const submitFlowWal = new Qihu360SubmitFlowWal(host.journal)
@@ -1145,6 +1500,36 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
     }
     if (message.channel !== QIHU360_PROPOSAL_CHANNEL) {
       return { ok: false, error: '不支持的 360 立案消息通道。' }
+    }
+
+    if (message.action === 'listUndertakers') {
+      const ctx = await getFreshContext()
+      if (ctx.sessionStatus !== 'authenticated' || ctx.easyTabId == null) {
+        return { ok: false, error: '未连接已登录的 EASY 账号，无法加载人员列表。' } satisfies Qihu360ListUndertakersReply
+      }
+      if (!host.allowsEasyOrigin(ctx.easyOrigin)) {
+        return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies Qihu360ListUndertakersReply
+      }
+      try {
+        const res = await host.executeScript({
+          target: { tabId: ctx.easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runQihu360EasyListUndertakersPageWorld,
+          args: [],
+        })
+        const reply = res[0]?.result as Qihu360ListUndertakersReply | undefined
+        return (
+          reply ?? {
+            ok: false,
+            error: 'EASY 页面未返回人员列表。',
+          }
+        ) satisfies Qihu360ListUndertakersReply
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '加载 EASY 人员列表失败。',
+        } satisfies Qihu360ListUndertakersReply
+      }
     }
 
     if (message.action === 'cancelListOaDelegations') {
@@ -1404,11 +1789,118 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
         return { ok: false, error: '当前 EASY 站点不在允许范围内。' } satisfies Qihu360VerifyProposalReply
       }
       const managerNo = typeof message.managerNo === 'string' ? message.managerNo.trim().toUpperCase() : ''
-      const applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
+      let applyId = typeof message.applyId === 'string' ? message.applyId.trim() : ''
       if (!managerNo) return { ok: false, error: '缺少客户文号。' } satisfies Qihu360VerifyProposalReply
       const expectedOrigin = ctx.easyOrigin
       const expectedOperator = ctx.operatorId.toLowerCase()
       const scope = JSON.stringify(['qihu360-proposal', expectedOrigin, expectedOperator, managerNo])
+      const msgDisclosureFileName = typeof message.disclosureFileName === 'string' ? message.disclosureFileName.trim() : ''
+      const msgPayload = isRecord(message.payload) ? message.payload : null
+      const patentTitle = typeof msgPayload?.patentTitle === 'string' ? msgPayload.patentTitle.trim() : ''
+
+      let walRev = 0
+      let walExpectedFile = ''
+      try {
+        const curWal = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+        walRev = curWal.revision ?? 0
+        const walRec = isRecord(curWal.payload) ? curWal.payload : null
+        const walProg = walRec && isRecord(walRec.progress) ? walRec.progress : null
+        if (!applyId && typeof walProg?.applyId === 'string') applyId = walProg.applyId.trim()
+        if (typeof walProg?.disclosureFileName === 'string') walExpectedFile = walProg.disclosureFileName.trim()
+      } catch {
+        // non-fatal
+      }
+
+      if (!applyId) {
+        let dupParams: Record<string, string> | null = null
+        try {
+          dupParams = buildQihu360EasyDuplicateSearchParams(managerNo)
+        } catch {
+          dupParams = null
+        }
+        const discoverRes = await host.executeScript({
+          target: { tabId: ctx.easyTabId, frameIds: [0] },
+          world: 'MAIN',
+          func: runQihu360EasyDiscoverProposalPageWorld,
+          args: [managerNo, patentTitle, dupParams],
+        })
+        const discovered = discoverRes[0]?.result as Awaited<ReturnType<typeof runQihu360EasyDiscoverProposalPageWorld>> | undefined
+        if (!discovered?.ok) {
+          return { ok: false, error: discovered?.error || '缺少 apply_id 且反查 EASY 失败。' } satisfies Qihu360VerifyProposalReply
+        }
+        if (discovered.kind === 'existing') {
+          try {
+            await host.journal({
+              slot: 'workflow-write',
+              scope,
+              op: 'put',
+              expectedRevision: walRev,
+              payload: {
+                step: 'create-360-proposal',
+                at: Date.now(),
+                state: 'completed',
+                progress: {
+                  phase: 'completed',
+                  writeStarted: true,
+                  ...(discovered.caseVolume ? { caseVolume: discovered.caseVolume } : {}),
+                  ...(walExpectedFile || msgDisclosureFileName ? { disclosureFileName: walExpectedFile || msgDisclosureFileName } : {}),
+                  lastStep: '原站核验（已入库）',
+                } satisfies Qihu360ProposalWalProgress,
+              },
+            })
+          } catch {
+            // ignore revision race
+          }
+          return {
+            ok: true,
+            receipt: {
+              managerNo,
+              status: 'already_submitted',
+              originState: 'present',
+              steps: [{ name: '原站核验', ok: true, detail: discovered.caseVolume || 'EASY 库中已存在该客户文号' }],
+              finishedAt: new Date().toISOString(),
+              ...(discovered.caseVolume ? { caseVolume: discovered.caseVolume } : {}),
+              easyOrigin: expectedOrigin,
+              writeStarted: false,
+              retryable: false,
+            },
+          } satisfies Qihu360VerifyProposalReply
+        }
+        if (discovered.kind === 'draft') {
+          applyId = discovered.applyId
+        } else {
+          try {
+            await host.journal({
+              slot: 'workflow-write',
+              scope,
+              op: 'put',
+              expectedRevision: walRev,
+              payload: {
+                step: 'create-360-proposal',
+                at: Date.now(),
+                state: 'not-sent',
+                progress: { phase: 'init', originState: 'removed', writeStarted: false } satisfies Qihu360ProposalWalProgress,
+              },
+            })
+          } catch {
+            // ignore revision race
+          }
+          return {
+            ok: true,
+            receipt: {
+              managerNo,
+              status: 'failed',
+              originState: 'removed',
+              confirmedAbsent: true,
+              steps: [{ name: '原站核验', ok: true, detail: '原站与草稿箱均无该提案，已解除 WAL 锁允许重建。' }],
+              finishedAt: new Date().toISOString(),
+              easyOrigin: expectedOrigin,
+              writeStarted: false,
+              retryable: true,
+            },
+          } satisfies Qihu360VerifyProposalReply
+        }
+      }
 
       const inspectRes = await host.executeScript({
         target: { tabId: ctx.easyTabId, frameIds: [0] },
@@ -1423,18 +1915,34 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
 
       const st = report.state
       if (st.proposalExists && st.subcase) {
-        let expectedFile = ''
-        try {
-          const curWal = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
-          const walRec = isRecord(curWal.payload) ? curWal.payload : null
-          const walProg = walRec && isRecord(walRec.progress) ? walRec.progress : null
-          if (typeof walProg?.disclosureFileName === 'string') expectedFile = walProg.disclosureFileName.trim()
-        } catch {
-          // non-fatal
-        }
+        const expectedFile = walExpectedFile || msgDisclosureFileName
         const missingDisclosure = Boolean(expectedFile) &&
           !(st.fileNames ?? []).some(name => name.trim() === expectedFile)
         if (missingDisclosure) {
+          try {
+            await host.journal({
+              slot: 'workflow-write',
+              scope,
+              op: 'put',
+              expectedRevision: walRev,
+              payload: {
+                step: 'create-360-proposal',
+                at: Date.now(),
+                state: 'pending',
+                progress: {
+                  phase: 'writing',
+                  writeStarted: true,
+                  applyId: st.applyId,
+                  applyCaseId: st.subcase.applyCaseId,
+                  caseVolume: st.subcase.caseVolume,
+                  ...(expectedFile ? { disclosureFileName: expectedFile } : {}),
+                  lastStep: '原站核验（待补传交底书）',
+                } satisfies Qihu360ProposalWalProgress,
+              },
+            })
+          } catch {
+            // ignore revision race
+          }
           return {
             ok: false,
             receipt: {
@@ -1454,6 +1962,30 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
             },
           } satisfies Qihu360VerifyProposalReply
         }
+        try {
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: walRev,
+            payload: {
+              step: 'create-360-proposal',
+              at: Date.now(),
+              state: 'completed',
+              progress: {
+                phase: 'completed',
+                writeStarted: true,
+                applyId: st.applyId,
+                applyCaseId: st.subcase.applyCaseId,
+                caseVolume: st.subcase.caseVolume,
+                ...(expectedFile ? { disclosureFileName: expectedFile } : {}),
+                lastStep: '原站核验',
+              } satisfies Qihu360ProposalWalProgress,
+            },
+          })
+        } catch {
+          // ignore revision race
+        }
         const receipt: Qihu360ProposalReceipt = {
           managerNo,
           status: 'created',
@@ -1471,6 +2003,29 @@ export function createQihu360ProposalAutomationHandler(host: Qihu360ProposalHost
         return { ok: true, receipt } satisfies Qihu360VerifyProposalReply
       }
       if (st.proposalExists && !st.subcase) {
+        try {
+          const curWal = await host.journal({ slot: 'workflow-write', scope, op: 'get' })
+          await host.journal({
+            slot: 'workflow-write',
+            scope,
+            op: 'put',
+            expectedRevision: curWal.revision ?? 0,
+            payload: {
+              step: 'create-360-proposal',
+              at: Date.now(),
+              state: 'pending',
+              progress: {
+                phase: 'writing',
+                writeStarted: true,
+                applyId: st.applyId,
+                ...(msgDisclosureFileName ? { disclosureFileName: msgDisclosureFileName } : {}),
+                lastStep: '原站核验（待补建子案）',
+              } satisfies Qihu360ProposalWalProgress,
+            },
+          })
+        } catch {
+          // ignore revision race
+        }
         return {
           ok: false,
           receipt: {

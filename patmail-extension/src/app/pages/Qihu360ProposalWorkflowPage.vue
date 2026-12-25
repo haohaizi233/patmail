@@ -13,6 +13,7 @@ import type {
   Qihu360OaDelegationItem,
   Qihu360ProposalReceipt,
   Qihu360ProposalSubmitPayload,
+  Qihu360UndertakerOption,
 } from '../../shared/qihu360-proposal-channel'
 import { PermitPool } from '../../utils/permit-pool'
 import { runWithStatusBackoff } from '../../workflow/geely-status-resilience'
@@ -20,6 +21,8 @@ import {
   build360ProposalExportSheets,
   parseQihu360ProposalDeskSnapshot,
   QIHU360_DEFAULT_CUSTOMER_NAME,
+  QIHU360_DEFAULT_PROC_NAME,
+  QIHU360_DEFAULT_UNDERTAKER_NAME,
   qihu360ProposalDeskScope,
   type Qihu360ProposalDeskSnapshot,
 } from '../../workflow/qihu360-proposal'
@@ -32,6 +35,7 @@ import {
   confirm360ProposalDelegate,
   execute360Proposal,
   list360OaDelegations,
+  list360Undertakers,
   open360EasyProposal,
   submit360ProposalFlow,
   sync360ProposalWalStates,
@@ -102,6 +106,9 @@ const statusMessage = ref('')
 const errorMessage = ref('')
 
 // Submit flow config (defaults reviewer to current logged-in EASY user)
+const undertakerName = ref(QIHU360_DEFAULT_UNDERTAKER_NAME)
+const undertakerOptions = ref<Qihu360UndertakerOption[]>([])
+const undertakersLoaded = ref(false)
 const submitFlowConfig = ref({
   autoSubmitAfterCreate: false,
   autoConfirmDelegateAfterCreate: false,
@@ -169,9 +176,30 @@ async function loadSubmitReviewers(): Promise<void> {
   }
 }
 
-watch(submitFlowConfig, cfg => {
+const undertakerSelectOptions = computed(() => {
+  const list = [...undertakerOptions.value]
+  if (undertakerName.value && !list.some(u => u.name === undertakerName.value)) {
+    list.unshift({ id: '', name: undertakerName.value })
+  }
+  return list
+})
+
+async function loadUndertakers(): Promise<void> {
+  if (undertakersLoaded.value || !isEasyConnected.value) return
   try {
-    localStorage.setItem(SUBMIT_FLOW_STORAGE_KEY, JSON.stringify(cfg))
+    const res = await list360Undertakers()
+    if (res.ok && res.users.length > 0) {
+      undertakerOptions.value = res.users
+      undertakersLoaded.value = true
+    }
+  } catch {
+    // non-fatal: operator can still keep default undertakerName
+  }
+}
+
+watch([submitFlowConfig, undertakerName], ([cfg, uName]) => {
+  try {
+    localStorage.setItem(SUBMIT_FLOW_STORAGE_KEY, JSON.stringify({ ...cfg, undertakerName: uName }))
   } catch {
     // ignore storage errors
   }
@@ -652,6 +680,8 @@ function toSubmitPayload(item: Qihu360OaDelegationItem): Qihu360ProposalSubmitPa
     applicantNames: item.applicantNames,
     inventorNames: item.inventorNames,
     attorneyName: item.attorneyName,
+    undertakerName: undertakerName.value.trim() || QIHU360_DEFAULT_UNDERTAKER_NAME,
+    procName: QIHU360_DEFAULT_PROC_NAME,
     dueDate: item.dueDate,
     remark: item.remark,
     ...(att ? { disclosureFile: { fileId: att.fileId, fileName: att.fileName } } : {}),
@@ -699,7 +729,7 @@ async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Pr
     title: resumeItem
       ? `确认断点续传「${resumeItem.managerNo}」？`
       : `确认批量自动立案 ${targets.length} 件 360 提案？`,
-    message: `目标客户：${QIHU360_DEFAULT_CUSTOMER_NAME}\n目标 EASY：${easyBadgeText.value}\n交底书附件：${attCount} 份\n受 WorkflowWal 保护，建案前再次查重。`,
+    message: `目标客户：${QIHU360_DEFAULT_CUSTOMER_NAME}\n处理人：${undertakerName.value.trim() || QIHU360_DEFAULT_UNDERTAKER_NAME}\n处理事项：${QIHU360_DEFAULT_PROC_NAME}\n目标 EASY：${easyBadgeText.value}\n交底书附件：${attCount} 份\n受 WorkflowWal 保护，建案前再次查重。`,
     confirmLabel: resumeItem ? '开始续传' : '确认开始立案',
   })
   if (!confirmed) return
@@ -921,10 +951,13 @@ async function submitAllPendingFlows(): Promise<void> {
 async function verifySingleItem(item: Qihu360OaDelegationItem): Promise<void> {
   const existing = receipts.value[item.id]
   errorMessage.value = ''
+  const selectedAtt = item.attachments.find(a => a.fileId === item.selectedAttachmentId)
   const res = await verify360Proposal({
     managerNo: item.managerNo,
     applyId: existing?.applyId,
     expectUpload: Boolean(item.selectedAttachmentId),
+    ...(selectedAtt?.fileName ? { disclosureFileName: selectedAtt.fileName } : {}),
+    payload: { patentTitle: item.patentTitle },
   })
   if (res.receipt) {
     const sameApply = existing?.applyId && existing.applyId === res.receipt.applyId
@@ -1036,10 +1069,16 @@ const onTabRemoved = () => {
   if (!oaConnected.value) scheduleOaRefresh(true)
 }
 
-watch(currentAccount, next => {
+watch(currentAccount, (next, prev) => {
+  const changedScope = !prev || next?.easyOrigin !== prev.easyOrigin || next?.operatorId !== prev.operatorId
+  if (changedScope) {
+    undertakersLoaded.value = false
+    undertakerOptions.value = []
+  }
   if (next) {
     applyDefaultSubmitReviewer()
     void loadSubmitReviewers()
+    void loadUndertakers()
     if (items.value.length === 0) void restoreDeskSnapshot()
     else void syncWalReceipts()
   }
@@ -1072,12 +1111,16 @@ onMounted(() => {
       if (typeof parsed.reviewerName === 'string') submitFlowConfig.value.reviewerName = parsed.reviewerName
       if (typeof parsed.urgencyId === 'string' && parsed.urgencyId) submitFlowConfig.value.urgencyId = parsed.urgencyId
       if (typeof parsed.remark === 'string') submitFlowConfig.value.remark = parsed.remark
+      if (typeof parsed.undertakerName === 'string' && parsed.undertakerName.trim()) {
+        undertakerName.value = parsed.undertakerName.trim()
+      }
     }
   } catch {
     // ignore
   }
   applyDefaultSubmitReviewer()
   void loadSubmitReviewers()
+  void loadUndertakers()
   void restoreDeskSnapshot()
   void cancel360OaDelegations()
     .catch(() => undefined)
@@ -1203,7 +1246,13 @@ onBeforeUnmount(() => {
       <div class="q360p-bottom-actions">
         <div class="q360p-tags">
           <span>客户：{{ QIHU360_DEFAULT_CUSTOMER_NAME }}</span>
-          <span>流程：新申请</span>
+          <label class="q360p-tag-select">
+            <span>处理人：</span>
+            <select v-model="undertakerName" :disabled="isBusy" @focus="loadUndertakers">
+              <option v-for="u in undertakerSelectOptions" :key="`${u.id}-${u.name}`" :value="u.name">{{ u.name }}</option>
+            </select>
+          </label>
+          <span>处理事项：{{ QIHU360_DEFAULT_PROC_NAME }}</span>
           <span>费用规则：AX</span>
           <span>请求费减：按申请人自动带出</span>
           <span>保护：WorkflowWal 双层幂等</span>
@@ -1519,6 +1568,32 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   background: #fdf4f8;
   border: 1px solid #f2dce6;
+}
+
+.q360p-tag-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fdf4f8;
+  border: 1px solid #f2dce6;
+}
+
+.q360p-tag-select span {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.q360p-tag-select select {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  outline: none;
+  cursor: pointer;
 }
 
 .q360p-action-right {
