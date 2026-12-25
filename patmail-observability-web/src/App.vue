@@ -8,7 +8,6 @@ import {
   apiPost,
   formatSavedHoursDisplay,
   setDynamicWorkflowCatalog,
-  unitLabel,
   workflowLabel,
   type BaselineItem,
   type DepartmentMetric,
@@ -24,6 +23,9 @@ import {
   type WorkflowRunItem,
 } from './services/api'
 import PolicyCenterPanel from './components/PolicyCenterPanel.vue'
+import DataFreshnessPanel from './components/DataFreshnessPanel.vue'
+import BusinessVolumeGrid from './components/BusinessVolumeGrid.vue'
+import ReconciliationSummary from './components/ReconciliationSummary.vue'
 
 type PageId =
   | 'overview'
@@ -431,12 +433,7 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-if="activePage === 'overview'">
-        <div class="freshness">
-          数据新鲜度：最近收到日志 {{ formatTime(overview?.lastDataSyncedAt) }} ·
-          已同步终端 {{ overview?.syncedInstallations ?? 0 }} / {{ overview?.totalInstallations ?? 0 }} ·
-          未同步终端 {{ overview?.unsyncedInstallations ?? 0 }} ·
-          待确认业务项 {{ overview?.pendingItems ?? 0 }}（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）
-        </div>
+        <DataFreshnessPanel :overview="overview" :format-time="formatTime" />
         <div v-if="overview" class="kpi-grid">
           <div class="kpi" @click="activePage = 'runs'">
             <span>工作流执行 / 页面访问</span>
@@ -464,16 +461,7 @@ onBeforeUnmount(() => {
             <small>人工基准 {{ overview.baselineWorkloadHours ?? '未配置' }} · 自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h</small>
           </div>
         </div>
-        <section v-if="overview?.volumeByUnit?.length" class="card" style="margin-bottom: 16px;">
-          <h3 style="margin-top: 0;">按业务单位分组产量（严禁跨单位相加）</h3>
-          <div class="kpi-grid">
-            <div v-for="u in overview.volumeByUnit" :key="`${u.workflowId}:${u.businessUnit}:${u.measurementVersion}:${u.metricId}`" class="kpi">
-              <span>{{ unitLabel(u.businessUnit) }} <small style="color: var(--muted)">v{{ u.measurementVersion }}</small></span>
-              <strong>{{ u.verified }}</strong>
-              <small>{{ workflowLabel(u.workflowId) }} · 失败 {{ u.failed }} · 跳过 {{ u.skipped }} · 待确认 {{ u.pending + u.unknown }}</small>
-            </div>
-          </div>
-        </section>
+        <BusinessVolumeGrid v-if="overview?.volumeByUnit?.length" :items="overview.volumeByUnit" />
       </template>
 
       <section v-if="activePage === 'workflows' || activePage === 'overview'" class="card table-wrap">
@@ -540,29 +528,7 @@ onBeforeUnmount(() => {
         <PolicyCenterPanel :token="session.token" />
       </section>
 
-      <section v-if="activePage === 'reconciliation'" class="card table-wrap">
-        <h3 style="margin-top: 0;">数据对账与投影一致性</h3>
-        <div v-if="reconciliation">
-          <div class="kpi-grid" style="margin-bottom: 14px;">
-            <div class="kpi"><span>接收 / 唯一 / 重复 / 拒绝</span><strong>{{ reconciliation.receivedEvents }} / {{ reconciliation.uniqueEvents }} / {{ reconciliation.duplicateEvents }} / {{ reconciliation.rejectedEvents }}</strong></div>
-            <div class="kpi"><span>运行数 / 业务操作数</span><strong>{{ reconciliation.runCount }} / {{ reconciliation.operationCount }}</strong></div>
-            <div class="kpi"><span>投影差异 / 缺失终态</span><strong>{{ reconciliation.projectionDriftCount }} / {{ reconciliation.missingTerminalRuns }}</strong><small><span class="badge" :class="reconciliation.consistent ? 'ok' : 'err'">{{ reconciliation.consistent ? '一致' : '存在差异' }}</span></small></div>
-            <div class="kpi"><span>缺失单位 / 版本异常</span><strong>{{ reconciliation.missingBusinessUnitEvents }} / {{ reconciliation.incompatibleMeasurementVersions }}</strong></div>
-          </div>
-          <table v-if="reconciliation.volumeByUnit.length">
-            <thead>
-              <tr><th>业务单位</th><th>版本</th><th>工作流</th><th>指标 ID</th><th>已核验</th><th>待确认</th><th>失败</th><th>跳过</th><th>历史失败尝试</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="u in reconciliation.volumeByUnit" :key="`${u.workflowId}:${u.businessUnit}:${u.measurementVersion}:${u.metricId}`">
-                <td><code>{{ u.businessUnit }}</code></td><td>v{{ u.measurementVersion }}</td><td>{{ workflowLabel(u.workflowId) }}</td><td><code>{{ u.metricId }}</code></td>
-                <td>{{ u.verified }}</td><td>{{ u.pending + u.unknown }}</td><td>{{ u.failed }}</td><td>{{ u.skipped }}</td><td>{{ u.failureAttempts }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-else class="empty">点击刷新加载对账报告（需管理员/开发者/审计权限）</div>
-      </section>
+      <ReconciliationSummary v-if="activePage === 'reconciliation'" :reconciliation="reconciliation" />
 
       <section v-if="activePage === 'baselines'" class="card table-wrap">
         <form style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;" @submit.prevent="createBaseline">

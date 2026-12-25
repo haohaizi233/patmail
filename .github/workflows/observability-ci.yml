@@ -113,7 +113,7 @@ jobs:
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
           python -m app.cli reconcile --org-id org-default
-          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py
+          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
@@ -266,7 +266,7 @@ jobs:
         env:
           WRITE_OBSERVABILITY_EVIDENCE: "1"
         run: |
-          npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts tests/integration/telemetry-e2e-runtime.test.ts tests/integration/phase10-3-all-workflows-dynamic.test.ts
+          npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts tests/integration/telemetry-e2e-runtime.test.ts tests/integration/phase10-3-all-workflows-dynamic.test.ts tests/integration/phase10-3r1-production-adapters.test.ts
           node scripts/ci/generate-observability-coverage.mjs --strict
       - name: Upload dynamic coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

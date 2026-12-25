@@ -32,6 +32,8 @@ export interface ReconciliationReport {
   projectionDriftCount: number
   volumeByUnit: VolumeByUnitItem[]
   consistent: boolean
+  status?: string
+  diagnostics?: Array<{ code: string; severity: string; message: string; context?: Record<string, unknown> }>
 }
 
 export interface OverviewMetrics {
