@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from app.core.config import Settings, load_settings
 from app.core.database import Database
 from app.domain.analytics import utc_now_iso
+from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
@@ -87,14 +88,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
         db.init_schema(migration)
     db.ensure_phase10_columns()
+    db.ensure_phase10_3r1_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
+    measurement_catalog = TrustedMeasurementCatalog.from_file()
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
     app.state.db = db
     app.state.repo = repo
     app.state.p10 = p10
+    app.state.measurement_catalog = measurement_catalog
 
     def resolve_principal(
         authorization: str | None = Header(default=None),
@@ -343,11 +347,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 continue
             try:
                 ev = TelemetryEventV1.model_validate(raw_ev)
-                valid_events.append((ev, raw_ev))
             except ValidationError:
                 pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason="event_validation_failed", errorCode="SCHEMA_INVALID", permanent=True)
                 )
+                continue
+            contract_res = measurement_catalog.validate_business_event(
+                event_type=ev.eventType,
+                workflow_id=ev.workflow.workflowId if ev.workflow else None,
+                metrics=ev.metrics,
+                attributes=ev.attributes,
+            )
+            if not contract_res.ok:
+                pre_rejected.append(
+                    RejectedEvent(
+                        eventId=ev_id,
+                        reason=contract_res.reason or "measurement_contract_violation",
+                        errorCode=contract_res.error_code or "CONTRACT_INVALID",
+                        permanent=True,
+                    )
+                )
+                continue
+            valid_events.append((ev, raw_ev))
 
         accepted, duplicates, rejected = repo.ingest_events_atomic(
             batch_id=batch.batchId,
@@ -702,6 +723,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/catalog/workflows")
     def catalog_workflows(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
         return {"items": p10.list_workflow_catalog(principal.organization_id)}
+
+    @app.get("/api/v1/measurement-catalog")
+    def get_measurement_catalog(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
+        return {"summary": measurement_catalog.summary(), "catalog": measurement_catalog.export_full()}
+
+    @app.post("/api/v1/measurement-catalog/activate")
+    def activate_measurement_catalog(
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        try:
+            summary = measurement_catalog.activate(payload, verify_digest=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "measurement_catalog.activate",
+            str(summary.get("catalogVersion") or "unknown"),
+            "ok",
+        )
+        return {"ok": True, "summary": summary}
+
+    @app.post("/api/v1/measurement-catalog/rollback")
+    def rollback_measurement_catalog(
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        summary = measurement_catalog.rollback()
+        if summary is None:
+            raise HTTPException(status_code=409, detail="no_previous_catalog_version")
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "measurement_catalog.rollback",
+            str(summary.get("catalogVersion") or "unknown"),
+            "ok",
+        )
+        return {"ok": True, "summary": summary}
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

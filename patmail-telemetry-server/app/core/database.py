@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,6 +81,179 @@ class Database:
                 for name, col_type in columns:
                     if name not in existing:
                         cur.execute(f"ALTER TABLE workflow_runs_v2 ADD COLUMN {name} {col_type}")
+
+    def ensure_phase10_3r1_schema(self) -> None:
+        """Idempotently upgrade telemetry_events and business_operation_states for Phase 10.3-R1.
+
+        - Adds structured indexed identity columns on telemetry_events (zero full-workflow JSON scans).
+        - Upgrades business_operation_states PK to (organization_id, installation_id, workflow_id, operation_id, metric_id)
+          without deleting or losing historical rows.
+        - Backfills structured columns for pre-existing business.item.* rows once.
+        """
+        event_cols = [
+            ("operation_id", "TEXT"),
+            ("metric_id", "TEXT"),
+            ("business_unit", "TEXT"),
+            ("measurement_version", "INTEGER"),
+            ("business_item_id", "TEXT"),
+            ("confirmation_id", "TEXT"),
+        ]
+        op_extra_cols = [
+            ("confirmation_id", "TEXT"),
+            ("confirmed_at", "TEXT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in event_cols:
+                    cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS {name} {col_type}")
+                for name, col_type in op_extra_cols:
+                    cur.execute(f"ALTER TABLE business_operation_states ADD COLUMN IF NOT EXISTS {name} {col_type}")
+                # Inspect current primary key columns on business_operation_states
+                cur.execute(
+                    "SELECT kcu.column_name, tc.constraint_name "
+                    "FROM information_schema.table_constraints tc "
+                    "JOIN information_schema.key_column_usage kcu "
+                    "ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
+                    "WHERE tc.table_schema = current_schema() "
+                    "AND tc.table_name = 'business_operation_states' "
+                    "AND tc.constraint_type = 'PRIMARY KEY' "
+                    "ORDER BY kcu.ordinal_position"
+                )
+                pk_rows = cur.fetchall()
+                pk_cols = [str(r["column_name"]) for r in pk_rows]
+                if "metric_id" not in pk_cols and pk_rows:
+                    pk_name = str(pk_rows[0]["constraint_name"])
+                    cur.execute(f'ALTER TABLE business_operation_states DROP CONSTRAINT "{pk_name}"')
+                    cur.execute(
+                        "ALTER TABLE business_operation_states "
+                        "ADD PRIMARY KEY (organization_id, installation_id, workflow_id, operation_id, metric_id)"
+                    )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_org_inst_wf_op_metric "
+                    "ON telemetry_events (organization_id, installation_id, workflow_id, operation_id, metric_id)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_org_wf_time "
+                    "ON telemetry_events (organization_id, workflow_id, occurred_at)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_inst_run "
+                    "ON business_operation_states (organization_id, installation_id, run_id)"
+                )
+            else:
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                ev_existing = {row[1] for row in cur.fetchall()}
+                for name, col_type in event_cols:
+                    if name not in ev_existing:
+                        cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN {name} {col_type}")
+
+                cur.execute("PRAGMA table_info(business_operation_states)")
+                op_info = cur.fetchall()
+                op_existing = {row[1] for row in op_info}
+                pk_cols = [row[1] for row in sorted((r for r in op_info if r[5] > 0), key=lambda r: r[5])]
+                if "metric_id" not in pk_cols:
+                    # Atomic SQLite table rebuild preserving all existing rows.
+                    cur.execute("DROP TABLE IF EXISTS business_operation_states_v2")
+                    cur.execute(
+                        "CREATE TABLE business_operation_states_v2 ("
+                        "organization_id TEXT NOT NULL, "
+                        "installation_id TEXT NOT NULL, "
+                        "workflow_id TEXT NOT NULL, "
+                        "operation_id TEXT NOT NULL, "
+                        "run_id TEXT NOT NULL, "
+                        "department_id TEXT, "
+                        "metric_id TEXT NOT NULL DEFAULT 'default', "
+                        "business_unit TEXT NOT NULL DEFAULT 'unknown_unit', "
+                        "measurement_version INTEGER NOT NULL DEFAULT 0, "
+                        "business_item_id TEXT, "
+                        "confirmation_id TEXT, "
+                        "effective_outcome TEXT NOT NULL, "
+                        "certainty TEXT NOT NULL DEFAULT 'not_applicable', "
+                        "item_count INTEGER NOT NULL DEFAULT 1, "
+                        "attempt_count INTEGER NOT NULL DEFAULT 1, "
+                        "failure_attempt_count INTEGER NOT NULL DEFAULT 0, "
+                        "first_occurred_at TEXT NOT NULL, "
+                        "last_occurred_at TEXT NOT NULL, "
+                        "confirmed_at TEXT, "
+                        "updated_at TEXT NOT NULL, "
+                        "PRIMARY KEY (organization_id, installation_id, workflow_id, operation_id, metric_id)"
+                        ")"
+                    )
+                    conf_sel = "confirmation_id" if "confirmation_id" in op_existing else "NULL"
+                    conf_at_sel = "confirmed_at" if "confirmed_at" in op_existing else "NULL"
+                    cur.execute(
+                        "INSERT INTO business_operation_states_v2 ("
+                        "organization_id, installation_id, workflow_id, operation_id, run_id, department_id, "
+                        "metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
+                        "effective_outcome, certainty, item_count, attempt_count, failure_attempt_count, "
+                        "first_occurred_at, last_occurred_at, confirmed_at, updated_at"
+                        ") SELECT "
+                        "organization_id, installation_id, workflow_id, operation_id, run_id, department_id, "
+                        f"COALESCE(metric_id, 'default'), COALESCE(business_unit, 'unknown_unit'), "
+                        f"COALESCE(measurement_version, 0), business_item_id, {conf_sel}, "
+                        "effective_outcome, certainty, item_count, attempt_count, failure_attempt_count, "
+                        f"first_occurred_at, last_occurred_at, {conf_at_sel}, updated_at "
+                        "FROM business_operation_states"
+                    )
+                    cur.execute("DROP TABLE business_operation_states")
+                    cur.execute("ALTER TABLE business_operation_states_v2 RENAME TO business_operation_states")
+                    cur.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_unit "
+                        "ON business_operation_states (organization_id, business_unit, measurement_version)"
+                    )
+                    cur.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_wf_time "
+                        "ON business_operation_states (organization_id, workflow_id, last_occurred_at)"
+                    )
+                    cur.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_run "
+                        "ON business_operation_states (organization_id, installation_id, run_id)"
+                    )
+                else:
+                    for name, col_type in op_extra_cols:
+                        if name not in op_existing:
+                            cur.execute(f"ALTER TABLE business_operation_states ADD COLUMN {name} {col_type}")
+
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_org_inst_wf_op_metric "
+                    "ON telemetry_events (organization_id, installation_id, workflow_id, operation_id, metric_id)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_org_wf_time "
+                    "ON telemetry_events (organization_id, workflow_id, occurred_at)"
+                )
+
+            # One-time idempotent backfill for legacy business.item.* rows missing structured columns.
+            cur.execute(
+                self.adapt_sql(
+                    "SELECT event_id, attributes_json FROM telemetry_events WHERE event_type LIKE ? AND operation_id IS NULL"
+                ),
+                ("business.item.%",),
+            )
+            legacy_rows = cur.fetchall()
+            for r in legacy_rows:
+                ev_id = str(r["event_id"])
+                raw_attrs = r["attributes_json"]
+                attrs = json.loads(str(raw_attrs)) if raw_attrs else {}
+                op_id = str(attrs.get("operationId") or attrs.get("businessItemId") or ev_id)
+                metric_id = str(attrs.get("metricId") or "default")
+                b_unit = str(attrs.get("businessUnit") or "unknown_unit")
+                raw_mv = attrs.get("measurementVersion")
+                mv_val: int | None
+                try:
+                    mv_val = int(raw_mv) if raw_mv is not None else None
+                except (TypeError, ValueError):
+                    mv_val = None
+                b_item_id = str(attrs["businessItemId"]) if attrs.get("businessItemId") else None
+                conf_id = str(attrs["confirmationId"]) if attrs.get("confirmationId") else None
+                cur.execute(
+                    self.adapt_sql(
+                        "UPDATE telemetry_events SET operation_id = ?, metric_id = ?, business_unit = ?, "
+                        "measurement_version = ?, business_item_id = ?, confirmation_id = ? WHERE event_id = ?"
+                    ),
+                    (op_id, metric_id, b_unit, mv_val, b_item_id, conf_id, ev_id),
+                )
 
     def health_check(self) -> bool:
         try:

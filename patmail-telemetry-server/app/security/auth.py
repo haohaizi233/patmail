@@ -49,6 +49,7 @@ ALLOWED_EVENT_TYPES = {
     "business.item.verified",
     "business.item.failed",
     "business.item.skipped",
+    "business.item.pending",
     "business.item.unknown",
     "api.request.started",
     "api.request.completed",

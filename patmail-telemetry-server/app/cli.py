@@ -19,6 +19,8 @@ def _init_repo() -> TelemetryRepository:
     db = Database(cfg.database_url)
     for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
         db.init_schema(migration)
+    db.ensure_phase10_columns()
+    db.ensure_phase10_3r1_schema()
     return TelemetryRepository(db)
 
 
@@ -66,6 +68,9 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
         date_from=args.date_from or None,
         date_to=args.date_to or None,
         workflow_id=args.workflow_id or None,
+        installation_id=getattr(args, "installation_id", None) or None,
+        operation_id=getattr(args, "operation_id", None) or None,
+        metric_id=getattr(args, "metric_id", None) or None,
         dry_run=args.dry_run,
         verify_only=args.verify_only,
     )
@@ -121,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
     p_rebuild.add_argument("--date-from", default="")
     p_rebuild.add_argument("--date-to", default="")
     p_rebuild.add_argument("--workflow-id", default="")
+    p_rebuild.add_argument("--installation-id", default="")
+    p_rebuild.add_argument("--operation-id", default="")
+    p_rebuild.add_argument("--metric-id", default="")
     p_rebuild.add_argument("--dry-run", action="store_true", help="Preview rebuild counts without writing")
     p_rebuild.add_argument("--verify-only", action="store_true", help="Compare projection counts against raw events")
     p_rebuild.set_defaults(func=cmd_rebuild_projections)

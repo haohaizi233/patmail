@@ -294,7 +294,7 @@ def _run_unit_aware_projections(db_url: str) -> None:
                     "billing",
                     "run_shared_1",
                     outcome_status="success",
-                    item_count=7,
+                    item_count=1,
                     attrs={
                         "operationId": "op_bill_1",
                         "businessUnit": "billing_workbook",
@@ -335,7 +335,7 @@ def _run_unit_aware_projections(db_url: str) -> None:
     # Org B stays isolated
     ov_b = client.get("/api/v1/metrics/overview", headers={"Authorization": f"Bearer {tok_admin_b}"}).json()
     units_b = {(u["businessUnit"], u["measurementVersion"]): u for u in ov_b["volumeByUnit"]}
-    assert units_b[("billing_workbook", 2)]["verified"] == 7
+    assert units_b[("billing_workbook", 2)]["verified"] == 1
 
 
 def test_server_rejects_sensitive_values_and_negative_metrics(tmp_path: Path) -> None:
