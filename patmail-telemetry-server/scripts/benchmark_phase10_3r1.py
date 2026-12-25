@@ -14,7 +14,7 @@ import statistics
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -41,7 +41,7 @@ def percentile(values: list[float], pct: float) -> float:
 
 
 def make_batch(inst_id: str, start_seq: int, size: int) -> list[dict]:
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     out: list[dict] = []
     for i in range(size):
         seq = start_seq + i
@@ -116,7 +116,7 @@ def main() -> int:
                 with app.state.db.transaction() as tx:
                     c = tx.cursor()
                     rows = []
-                    now_s = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    now_s = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                     for j in range(seed_needed):
                         s = seq + j
                         rows.append(
@@ -256,7 +256,7 @@ def main() -> int:
                 {
                     "schemaVersion": 1,
                     "backend": "postgresql",
-                    "generatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "generatedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                     "results": results,
                 },
                 indent=2,

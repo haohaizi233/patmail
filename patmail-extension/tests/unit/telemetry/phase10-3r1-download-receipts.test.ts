@@ -22,7 +22,7 @@ function createMemStorage() {
 
 describe('Phase 10.3-R1: DownloadReceiptCoordinator & business.item.pending', () => {
   it('handles immediate completion, duplicate suppression, and removes pending state', async () => {
-    let nowMs = 1_000_000
+    const nowMs = 1_000_000
     const emitted: TelemetryEventInput[] = []
     const storage = createMemStorage()
     const coord = new DownloadReceiptCoordinator({
@@ -228,7 +228,7 @@ describe('Phase 10.3-R1: DownloadReceiptCoordinator & business.item.pending', ()
         operationId: 'op_pend_1',
       },
     }
-    observer.onWorkflowEvent(ev)
+    void observer.onWorkflowEvent(ev)
     expect(emitted).toHaveLength(1)
     expect(emitted[0].eventType).toBe('business.item.pending')
     expect(emitted[0].outcome?.status).toBe('waiting_for_confirmation')

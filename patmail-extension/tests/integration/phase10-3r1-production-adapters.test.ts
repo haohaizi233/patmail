@@ -20,6 +20,20 @@ import { DEFAULT_RUNTIME_POLICY, type TelemetryPolicyV1 } from '../../src/teleme
 import type { TelemetryEventInput } from '../../src/telemetry/contracts/events'
 import { sanitizeTelemetryEvent } from '../../src/telemetry/redaction/sanitizer'
 
+interface EvidenceEntry {
+  testId: string
+  workflowId: string
+  layer: string
+  gitSha: string
+  result: string
+  executionMode: string
+}
+
+interface EvidenceFile {
+  gitSha?: string
+  results?: EvidenceEntry[]
+}
+
 const repoRoot = resolve(__dirname, '../../..')
 const gitSha = execSync('git rev-parse HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim()
 
@@ -28,7 +42,7 @@ describe('Phase 10.3-R1: Production result adapters & 22nd virtual workflow', ()
     const registry = buildWorkflowRegistry()
     expect(registry.workflows.length).toBeGreaterThan(0)
 
-    const evidenceEntries: Array<Record<string, unknown>> = []
+    const evidenceEntries: EvidenceEntry[] = []
 
     for (const record of registry.workflows) {
       const wfId = record.metadata.id
@@ -116,14 +130,14 @@ describe('Phase 10.3-R1: Production result adapters & 22nd virtual workflow', ()
     const outDir = resolve(repoRoot, 'artifacts/observability')
     mkdirSync(outDir, { recursive: true })
     const evPath = resolve(outDir, 'observability-test-results.json')
-    let existing: Array<Record<string, unknown>> = []
+    let existing: EvidenceEntry[] = []
     if (existsSync(evPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(evPath, 'utf8'))
-        if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
+        const parsed = JSON.parse(readFileSync(evPath, 'utf8')) as EvidenceFile
+        if (parsed.gitSha === gitSha && Array.isArray(parsed.results)) {
           const newKeys = new Set(evidenceEntries.map(e => `${e.workflowId}:${e.layer}:${e.testId}`))
           existing = parsed.results.filter(
-            (e: Record<string, unknown>) => !newKeys.has(`${e.workflowId}:${e.layer}:${e.testId}`),
+            e => !newKeys.has(`${e.workflowId}:${e.layer}:${e.testId}`),
           )
         }
       } catch {
