@@ -515,6 +515,29 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
     const customerId = asText(customer?.id)
     if (!customerId) return fail('加载客户字典', `未在 EASY 找到客户「${customerKey}」`, 'failed', true)
 
+    // 2c. Load customer-linked sales/assistant defaults (matches EASY ApplyPatentNew.js GetContactByCustomer)
+    const custContactRes = await postForm(
+      'PatentAction.ashx',
+      {
+        Call: 'GetContactByCustomer',
+        custid: customerId,
+        case_type_id: caseTypeId,
+        log_pagename: 'ApplyPatent.aspx',
+      },
+      true
+    ).catch((): Record<string, unknown> => ({}))
+    const salesInfo = asArr(custContactRes.salesinfo)[0]
+    const salesHelpInfo = asArr(custContactRes.saleshelpinfo)[0]
+    const custInfo = asRec(custContactRes.customerinfo)
+    const topRec = (window.top ?? window) as unknown as Record<string, unknown>
+    const winRec = window as unknown as Record<string, unknown>
+    const userModel = asRec(topRec._UserModel || winRec._UserModel)
+    const salesUserId = asText(salesInfo?.user_id) || asText(userModel.user_id)
+    const salesUserName = asText(salesInfo?.cn_name) || asText(userModel.Name)
+    const salesHelpUserId = asText(salesHelpInfo?.user_id)
+    const introducer = asText(custInfo.introducer)
+    const insideIntroducer = asText(custInfo.inside_introducer)
+
     const ctrlProcs = [...asArr(initRes.CtrlProc), ...asArr(caseTypeRes.CtrlProc)].filter(
       p => !p.case_type_id || asText(p.case_type_id) === caseTypeId
     )
@@ -569,7 +592,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
     steps.push({
       name: '读取动态字典与客户',
       ok: true,
-      detail: `${customerKey} · ${patentType} · 承办：${targetProcName} · 配案：${cleanAgent || '未指定'}${cleanAgent && !undertakerId ? '（未匹配到用户ID）' : ''}`,
+      detail: `${customerKey} · ${patentType} · 承办：${targetProcName} · 配案：${cleanAgent || '未指定'}${cleanAgent && !undertakerId ? '（未匹配到用户ID）' : ''}${salesUserName ? ` · 业务：${salesUserName}` : ''}`,
     })
 
     // 3. Create/save proposal main table
@@ -588,6 +611,10 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
         apply_name: patentTitle,
         customer_id: customerId,
         exist_technical_submission: 'true',
+        ...(salesUserId ? { sales_user_id: salesUserId } : {}),
+        ...(salesHelpUserId ? { sales_help_user_id: salesHelpUserId } : {}),
+        ...(introducer ? { introducer } : {}),
+        ...(insideIntroducer ? { inside_introducer: insideIntroducer } : {}),
       })
       try {
         await recoverWrite(
@@ -914,7 +941,7 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
               Call: 'SaveApplyCase',
               KeyColumn: 'apply_case_id',
               is_new: '1',
-              agency_fee_rule: 'AX',
+              agency_fee_rule: '',
               third_fee_rule: '',
               technical_field_name: '',
               Hague_country: '',
@@ -1067,11 +1094,15 @@ export async function runYunnanGridEasyCreateProposalPageWorld(
       }
     }
 
-    // 9. Final save SaveApplyInfo (matching Geely proven flow)
+    // 9. Final save SaveApplyInfo (matching Geely proven flow + customer sales defaults)
     const finalXml = buildElementXml('a_apply_info', 'apply_id', applyId, {
       apply_name: patentTitle,
       customer_id: customerId,
       exist_technical_submission: 'true',
+      ...(salesUserId ? { sales_user_id: salesUserId } : {}),
+      ...(salesHelpUserId ? { sales_help_user_id: salesHelpUserId } : {}),
+      ...(introducer ? { introducer } : {}),
+      ...(insideIntroducer ? { inside_introducer: insideIntroducer } : {}),
     })
     try {
       await recoverWrite(
@@ -1828,6 +1859,26 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
             },
           }).catch(() => undefined)
         }
+        const staleApplyId = GUID_RE.test(state.applyId) ? state.applyId : (GUID_RE.test(applyId) ? applyId : '')
+        if (staleApplyId) {
+          const subScope = JSON.stringify(['yunnan-grid-proposal-submit', expectedOrigin, expectedOperator, staleApplyId.toLowerCase()])
+          const subRec = await host.journal({ slot: 'workflow-write', scope: subScope, op: 'get' }).catch(() => null)
+          const subRev = subRec && isRecord(subRec) && typeof subRec.revision === 'number' ? subRec.revision : undefined
+          if (subRev != null) {
+            await host.journal({
+              slot: 'workflow-write',
+              scope: subScope,
+              op: 'put',
+              expectedRevision: subRev,
+              payload: {
+                step: 'submit-flow',
+                at: Date.now(),
+                state: 'not-sent',
+                progress: { phase: 'init', writeStarted: false, applyId: staleApplyId, businessKey },
+              },
+            }).catch(() => undefined)
+          }
+        }
         const receipt: YunnanGridProposalReceipt = {
           businessKey,
           patentTitle,
@@ -1945,18 +1996,21 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
         const caseVolume = typeof progress.caseVolume === 'string' ? progress.caseVolume : ''
         const applyCaseId = typeof progress.applyCaseId === 'string' ? progress.applyCaseId : ''
         const state = typeof p.state === 'string' ? p.state : ''
-        if (state === 'completed' || (state === 'pending' && applyId)) {
+        const finishedAt = new Date(typeof p.at === 'number' ? p.at : Date.now()).toISOString()
+        if (state === 'completed') {
           receipts[businessKey] = {
             businessKey,
             patentTitle: '',
-            status: state === 'completed' ? 'created' : 'pending_verification',
-            steps: [],
-            finishedAt: new Date(typeof p.at === 'number' ? p.at : Date.now()).toISOString(),
+            status: 'created',
+            originState: 'unverified',
+            steps: [{ name: 'WAL 状态同步', ok: true, detail: caseVolume || applyId || '已完成' }],
+            finishedAt,
             easyOrigin: expectedOrigin,
             ...(applyId ? { applyId } : {}),
             ...(applyCaseId ? { applyCaseId } : {}),
             ...(caseVolume ? { caseVolume } : {}),
-            writeStarted: Boolean(progress.writeStarted),
+            writeStarted: true,
+            retryable: false,
           }
           if (applyId && GUID_RE.test(applyId)) {
             const subScope = JSON.stringify(['yunnan-grid-proposal-submit', expectedOrigin, expectedOperator, applyId.toLowerCase()])
@@ -1969,6 +2023,36 @@ export function createYunnanGridProposalAutomationHandler(host: YunnanGridPropos
               hadWal: Boolean(subPayload),
               rev: subRec && isRecord(subRec) && typeof subRec.revision === 'number' ? subRec.revision : undefined,
             })
+          }
+        } else if (state === 'not-sent' && progress.originState === 'removed') {
+          receipts[businessKey] = {
+            businessKey,
+            patentTitle: '',
+            status: 'failed',
+            originState: 'removed',
+            confirmedAbsent: true,
+            steps: [],
+            finishedAt,
+            easyOrigin: expectedOrigin,
+            writeStarted: false,
+            retryable: true,
+          }
+        } else if (state === 'pending' && progress.writeStarted !== false) {
+          receipts[businessKey] = {
+            businessKey,
+            patentTitle: '',
+            status: 'pending_verification',
+            originState: 'unverified',
+            steps: [],
+            finishedAt,
+            error: '上次建案写入结果未确认，请点击「核验回执」或「断点续传」。',
+            easyOrigin: expectedOrigin,
+            ...(applyId ? { applyId } : {}),
+            ...(applyCaseId ? { applyCaseId } : {}),
+            ...(caseVolume ? { caseVolume } : {}),
+            writeStarted: true,
+            retryable: false,
+            canResume: true,
           }
         }
       }

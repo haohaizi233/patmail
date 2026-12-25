@@ -80,7 +80,11 @@ defineEmits<{
 }>()
 
 const CONCURRENCY = 6
-const SUBMIT_FLOW_STORAGE_KEY = 'patmail.yunnanGridProposal.submitFlow.v1'
+const SUBMIT_FLOW_STORAGE_PREFIX = 'patmail.yunnanGridProposal.submitFlow.v2:'
+function submitFlowStorageKey(): string {
+  const origin = currentAccount.value?.easyOrigin?.trim().toLowerCase()
+  return origin ? `${SUBMIT_FLOW_STORAGE_PREFIX}${origin}` : ''
+}
 
 const MATCH_CONFIDENCE_LABELS: Record<YunnanGridFileMatchConfidence, string> = {
   exact_docx: '交底书精确匹配',
@@ -139,6 +143,15 @@ const parsingFiles = ref(false)
 const runningPreflight = ref(false)
 const runningCreate = ref(false)
 const runningSubmitAll = ref(false)
+const submittingItemId = ref('')
+const verifyingItemId = ref('')
+const refreshingDetail = ref(false)
+const copiedApplyId = ref(false)
+const receiptDetail = ref<{
+  businessKey: string
+  item?: YunnanGridProposalItem
+  receipt: YunnanGridProposalReceipt
+} | null>(null)
 const progressDone = ref(0)
 const progressTotal = ref(0)
 const progressLabel = ref('')
@@ -260,8 +273,18 @@ function applyDefaultSubmitReviewer(): void {
   if (hasSavedSubmitReviewer && submitFlowConfig.value.reviewerId) return
   const acct = currentAccount.value
   if (!acct?.operatorId) return
-  submitFlowConfig.value.reviewerId = acct.operatorId
-  submitFlowConfig.value.reviewerName = connection.value.displayName || acct.operatorId
+  const operatorId = acct.operatorId.trim()
+  const displayName = (connection.value.displayName || '').trim()
+  const hit =
+    reviewerOptions.value.find(r => r.value.toLowerCase() === operatorId.toLowerCase()) ??
+    (displayName ? reviewerOptions.value.find(r => r.label.trim() === displayName) : undefined)
+  if (hit) {
+    submitFlowConfig.value.reviewerId = hit.value
+    submitFlowConfig.value.reviewerName = hit.label
+    return
+  }
+  submitFlowConfig.value.reviewerId = operatorId
+  submitFlowConfig.value.reviewerName = displayName || operatorId
 }
 
 async function loadSubmitReviewers(): Promise<void> {
@@ -271,6 +294,25 @@ async function loadSubmitReviewers(): Promise<void> {
     if (res.type === MessageType.DictionaryResult && res.payload.ok && res.payload.data.kind === 'reviewer') {
       reviewerOptions.value = res.payload.data.reviewers.map(r => ({ value: r.id, label: r.name }))
       reviewersLoaded.value = true
+      if (submitFlowConfig.value.reviewerId) {
+        const exists = reviewerOptions.value.some(
+          o => o.value.toLowerCase() === submitFlowConfig.value.reviewerId.toLowerCase()
+        )
+        if (!exists) {
+          const nameKey = submitFlowConfig.value.reviewerName.trim()
+          const nameMatches = nameKey
+            ? reviewerOptions.value.filter(o => o.label.trim() === nameKey)
+            : []
+          if (nameMatches.length === 1) {
+            submitFlowConfig.value.reviewerId = nameMatches[0].value
+            submitFlowConfig.value.reviewerName = nameMatches[0].label
+          } else {
+            hasSavedSubmitReviewer = false
+            submitFlowConfig.value.reviewerId = ''
+            submitFlowConfig.value.reviewerName = ''
+          }
+        }
+      }
       applyDefaultSubmitReviewer()
     }
   } catch {
@@ -308,8 +350,10 @@ function resetDefaultsToFixed(): void {
 }
 
 function loadSavedSubmitFlowConfig(): void {
+  const key = submitFlowStorageKey()
+  if (!key) return
   try {
-    const raw = localStorage.getItem(SUBMIT_FLOW_STORAGE_KEY)
+    const raw = localStorage.getItem(key)
     if (!raw) return
     const parsed = JSON.parse(raw) as Partial<typeof submitFlowConfig.value>
     if (typeof parsed.autoSubmitAfterCreate === 'boolean') {
@@ -336,8 +380,10 @@ function loadSavedSubmitFlowConfig(): void {
 watch(
   submitFlowConfig,
   val => {
+    const key = submitFlowStorageKey()
+    if (!key) return
     try {
-      localStorage.setItem(SUBMIT_FLOW_STORAGE_KEY, JSON.stringify(val))
+      localStorage.setItem(key, JSON.stringify(val))
     } catch {
       // ignore storage errors
     }
@@ -391,6 +437,13 @@ async function restoreDeskSnapshot(): Promise<void> {
   if (!acct) return
   const scope = yunnanGridProposalDeskScope(acct)
   if (deskRestoredScope === scope) return
+  if (deskRestoredScope && deskRestoredScope !== scope) {
+    items.value = []
+    selectedIds.value = new Set()
+    receipts.value = {}
+    expandedIds.value = new Set()
+    receiptDetail.value = null
+  }
   deskRestoredScope = scope
   try {
     const raw = await recovery.get('workflow-desk', scope)
@@ -411,9 +464,44 @@ async function restoreDeskSnapshot(): Promise<void> {
     receipts.value = { ...snap.receipts, ...receipts.value }
     if (snap.statusMessage && !statusMessage.value) statusMessage.value = snap.statusMessage
     await syncWalStatesForItems()
+    if (
+      isEasyConnected.value &&
+      items.value.some(i =>
+        safeTrim(i.patentTitle) && (
+          i.checkStatus === 'pending' ||
+          i.checkStatus === 'error' ||
+          needsOriginCheck(receipts.value[i.businessKey])
+        )
+      )
+    ) {
+      void runDuplicateCheck({ onlyPending: true, auto: true })
+    }
   } catch {
     // ignore restore errors
   }
+}
+
+function isFinalizedReceiptStatus(status: YunnanGridProposalReceipt['status'] | undefined): boolean {
+  return status === 'created' || status === 'already_submitted' || status === 'pending_verification'
+}
+
+function needsOriginCheck(r?: YunnanGridProposalReceipt): boolean {
+  if (!r) return false
+  if (r.originState === 'removed') return false
+  return r.status === 'created' || (r.status === 'pending_verification' && (Boolean(r.applyId) || r.originState === 'conflict'))
+}
+
+function mergeReceiptSteps(
+  base: YunnanGridProposalReceipt['steps'] | undefined,
+  incoming: YunnanGridProposalReceipt['steps'] | undefined
+): YunnanGridProposalReceipt['steps'] {
+  const out = [...(base ?? [])]
+  for (const s of incoming ?? []) {
+    const last = out.at(-1)
+    if (last && last.name === s.name && last.ok === s.ok && last.detail === s.detail) continue
+    out.push(s)
+  }
+  return out
 }
 
 async function syncWalStatesForItems(): Promise<void> {
@@ -422,16 +510,74 @@ async function syncWalStatesForItems(): Promise<void> {
   if (keys.length === 0) return
   try {
     const res = await syncYunnanGridProposalWalStates(keys)
-    if (res.ok) {
-      const next = { ...receipts.value }
-      for (const [k, r] of Object.entries(res.receipts)) {
-        next[k] = {
-          ...(next[k] ?? {}),
-          ...r,
-          patentTitle: r.patentTitle || next[k]?.patentTitle || '',
+    if (!res.ok) return
+    const next = { ...receipts.value }
+    const nextSel = new Set(selectedIds.value)
+    let changed = false
+    for (const item of items.value) {
+      const k = item.businessKey
+      const walReceipt = res.receipts[k]
+      if (!walReceipt) continue
+      const existing = next[k]
+      const passive = walReceipt.originState === 'unverified' || (!walReceipt.originState && walReceipt.status === 'created')
+      const keepVerified =
+        passive &&
+        existing?.applyId === walReceipt.applyId &&
+        Boolean(existing?.originState) &&
+        existing.originState !== 'unverified' &&
+        existing.originState !== 'removed'
+      const flowChanged =
+        walReceipt.flowSubmitted !== undefined &&
+        (existing?.flowSubmitted !== walReceipt.flowSubmitted || existing?.flowSubmitLabel !== walReceipt.flowSubmitLabel)
+
+      if (keepVerified) {
+        if (flowChanged && existing) {
+          next[k] = {
+            ...existing,
+            flowSubmitted: walReceipt.flowSubmitted,
+            flowSubmitLabel: walReceipt.flowSubmitLabel,
+          }
+          changed = true
         }
+      } else if (
+        !existing ||
+        existing.status !== walReceipt.status ||
+        existing.originState !== walReceipt.originState ||
+        existing.applyId !== walReceipt.applyId ||
+        (walReceipt.caseVolume && !existing.caseVolume) ||
+        (walReceipt.easyOrigin && !existing.easyOrigin) ||
+        flowChanged
+      ) {
+        next[k] =
+          walReceipt.originState === 'removed'
+            ? walReceipt
+            : {
+                ...walReceipt,
+                patentTitle: walReceipt.patentTitle || existing?.patentTitle || safeTrim(item.patentTitle),
+                steps: existing?.steps?.length ? existing.steps : walReceipt.steps,
+                caseVolume: walReceipt.caseVolume || existing?.caseVolume,
+                applyCaseId: walReceipt.applyCaseId || existing?.applyCaseId,
+                easyOrigin: walReceipt.easyOrigin || existing?.easyOrigin,
+                serverState: walReceipt.serverState || existing?.serverState,
+                flowSubmitted: walReceipt.flowSubmitted ?? existing?.flowSubmitted,
+                flowSubmitLabel: walReceipt.flowSubmitLabel || existing?.flowSubmitLabel,
+              }
+        changed = true
       }
+
+      const effective = next[k]
+      if (effective?.status === 'already_submitted') {
+        item.checkStatus = 'exists'
+        if (effective.caseVolume) item.existingCaseVolume = effective.caseVolume
+        if (effective.existingCaseId) item.existingCaseId = effective.existingCaseId
+      }
+      if (effective && isFinalizedReceiptStatus(effective.status) && effective.originState !== 'removed') {
+        if (nextSel.delete(item.id)) changed = true
+      }
+    }
+    if (changed) {
       receipts.value = next
+      selectedIds.value = nextSel
     }
   } catch {
     // ignore sync errors
@@ -446,10 +592,10 @@ const counts = computed(() => {
   let issues = 0
   for (const item of items.value) {
     const r = receipts.value[item.businessKey]
-    if (r?.status === 'created' && !r.flowSubmitted) pendingSubmit += 1
+    if (r?.status === 'created' && r.originState !== 'removed' && !r.flowSubmitted) pendingSubmit += 1
     if (item.checkStatus === 'exists' || r?.status === 'already_submitted') exists += 1
-    else if (item.checkStatus === 'available' && r?.status !== 'created') available += 1
-    if (item.warnings.length > 0 || item.checkStatus === 'error' || r?.status === 'failed' || r?.status === 'pending_verification') {
+    else if (item.checkStatus === 'available' && (r?.status !== 'created' || r?.originState === 'removed')) available += 1
+    if (item.warnings.length > 0 || item.checkStatus === 'error' || (r?.status === 'failed' && r.originState !== 'removed') || r?.status === 'pending_verification') {
       issues += 1
     }
   }
@@ -487,7 +633,7 @@ const selectedItems = computed(() => items.value.filter(i => selectedIds.value.h
 const pendingSubmitCount = computed(() =>
   items.value.filter(i => {
     const r = receipts.value[i.businessKey]
-    return r?.status === 'created' && Boolean(r.applyId) && !r.flowSubmitted
+    return r?.status === 'created' && r.originState !== 'removed' && Boolean(r.applyId) && !r.flowSubmitted
   }).length
 )
 
@@ -522,10 +668,12 @@ function toggleSelectAllFiltered(): void {
 }
 
 function canSelectForCreate(item: YunnanGridProposalItem): boolean {
+  if (!safeTrim(item.patentTitle)) return false
+  if (item.checkStatus === 'exists') return false
   const r = receipts.value[item.businessKey]
-  if (r?.status === 'created' || r?.status === 'already_submitted') return false
-  if (item.checkStatus !== 'available') return false
-  return Boolean(safeTrim(item.patentTitle))
+  if (r?.originState === 'removed') return true
+  if (r && isFinalizedReceiptStatus(r.status)) return false
+  return item.checkStatus === 'available'
 }
 
 function toggleItemSelect(id: string): void {
@@ -573,7 +721,6 @@ function parseWechatText(): void {
   const matchedCount = matched.filter(i => i.matchedFileId).length
   statusMessage.value = `已解析 ${matched.length} 件案件${uploadedFiles.value.length ? `，智能匹配交底书 ${matchedCount}/${matched.length} 件` : ''}${isEasyConnected.value ? '，正在前置查重…' : '（连接 EASY 后自动查重）'}。`
   scheduleDeskPersist()
-  void syncWalStatesForItems()
   if (isEasyConnected.value) void runDuplicateCheck({ onlyPending: true, auto: true })
 }
 
@@ -861,33 +1008,43 @@ async function downloadSearchReportTemplate(patentTitle = ''): Promise<void> {
   }
 }
 
-// 6-way concurrent EASY duplicate check (upfront & fail-closed before create)
+// 6-way concurrent EASY duplicate check & origin verification (aligned with Geely preflight)
 async function runDuplicateCheck(options: { onlyPending?: boolean; auto?: boolean } = {}): Promise<void> {
   if (!isEasyConnected.value) {
     if (!options.auto) errorMessage.value = '请先在浏览器中登录并连接 EASY 系统。'
     return
   }
   if (runningPreflight.value) return
-  const targets = items.value.filter(i => {
-    if (!safeTrim(i.patentTitle)) return false
-    const r = receipts.value[i.businessKey]
-    if (options.onlyPending && (r?.status === 'created' || r?.status === 'already_submitted')) return false
-    return !options.onlyPending || i.checkStatus === 'pending' || i.checkStatus === 'error'
-  })
-  if (targets.length === 0) {
-    if (!options.auto) errorMessage.value = '请先解析文案或导入交底书。'
-    return
-  }
   runningPreflight.value = true
   errorMessage.value = ''
-  progressStartedAt.value = Date.now()
-  progressDone.value = 0
-  progressTotal.value = targets.length
-  progressLabel.value = '6 路查重'
-  progressDetail.value = '正在并发查重（客户 + 案件名称）…'
 
-  const pool = new PermitPool(CONCURRENCY)
   try {
+    await syncWalStatesForItems()
+    const targets = items.value.filter(i => {
+      if (!safeTrim(i.patentTitle)) return false
+      if (!options.onlyPending) return true
+      return (
+        i.checkStatus === 'pending' ||
+        i.checkStatus === 'error' ||
+        needsOriginCheck(receipts.value[i.businessKey])
+      )
+    })
+    if (targets.length === 0) {
+      if (options.auto) {
+        statusMessage.value = `已就绪：可新建 ${counts.value.available} 件，待提审 ${counts.value.pendingSubmit} 件，已存在 ${counts.value.exists} 件${counts.value.issues > 0 ? `，提醒/异常 ${counts.value.issues} 件` : ''}。`
+      } else {
+        errorMessage.value = '请先解析文案或导入交底书。'
+      }
+      return
+    }
+
+    progressStartedAt.value = Date.now()
+    progressDone.value = 0
+    progressTotal.value = targets.length
+    progressLabel.value = '6 路查重'
+    progressDetail.value = '正在并发查重与原站核验…'
+
+    const pool = new PermitPool(CONCURRENCY)
     await Promise.all(
       targets.map(item =>
         pool.run(async () => {
@@ -899,6 +1056,58 @@ async function runDuplicateCheck(options: { onlyPending?: boolean; auto?: boolea
           const custName = safeTrim(item.customerName) || YUNNAN_GRID_DEFAULT_CUSTOMER_NAME
           const custKey = custName.includes('云南电网') ? '云南电网' : custName
           try {
+            const existingReceipt = receipts.value[item.businessKey]
+            if (needsOriginCheck(existingReceipt)) {
+              const expectedFileNames: string[] = []
+              if (item.matchedFileName) expectedFileNames.push(item.matchedFileName)
+              if (item.includeSearchReport) expectedFileNames.push(buildSearchReportFileName(item.patentTitle))
+              const verified = await verifyYunnanGridProposal({
+                businessKey: item.businessKey,
+                patentTitle: safeTrim(item.patentTitle),
+                customerName: custName,
+                applyId: existingReceipt?.applyId,
+                expectedFileNames,
+              })
+              if (!verified.receipt) {
+                item.checkStatus = 'error'
+                item.checkMessage = verified.error || '原站核验失败'
+                return
+              }
+              if (verified.receipt.originState === 'removed') {
+                const removedReceipt: YunnanGridProposalReceipt = {
+                  ...verified.receipt,
+                  patentTitle: verified.receipt.patentTitle || safeTrim(item.patentTitle),
+                }
+                receipts.value = { ...receipts.value, [item.businessKey]: removedReceipt }
+                if (receiptDetail.value?.businessKey === item.businessKey) {
+                  receiptDetail.value = { ...receiptDetail.value, receipt: removedReceipt }
+                }
+                // Fall through to SearchFiles below to confirm no formal case exists with same title
+              } else {
+                const merged: YunnanGridProposalReceipt = {
+                  ...verified.receipt,
+                  patentTitle: verified.receipt.patentTitle || existingReceipt?.patentTitle || safeTrim(item.patentTitle),
+                  steps: mergeReceiptSteps(existingReceipt?.steps, verified.receipt.steps),
+                }
+                receipts.value = { ...receipts.value, [item.businessKey]: merged }
+                if (receiptDetail.value?.businessKey === item.businessKey) {
+                  receiptDetail.value = { ...receiptDetail.value, receipt: merged }
+                }
+                item.checkStatus = 'exists'
+                item.existingCount = Math.max(1, item.existingCount || 0)
+                if (merged.caseVolume) item.existingCaseVolume = merged.caseVolume
+                item.checkMessage = merged.flowSubmitted
+                  ? `已提审（${merged.caseVolume || merged.flowSubmitLabel || '完成'}）`
+                  : merged.status === 'created'
+                    ? `已建案未提审${merged.caseVolume ? ` · ${merged.caseVolume}` : ''}`
+                    : '原站核验待补全'
+                const nextSel = new Set(selectedIds.value)
+                nextSel.delete(item.id)
+                selectedIds.value = nextSel
+                return
+              }
+            }
+
             const res = await bridge.request({
               type: MessageType.SearchFiles,
               payload: {
@@ -930,8 +1139,9 @@ async function runDuplicateCheck(options: { onlyPending?: boolean; auto?: boolea
                 nextSel.delete(item.id)
                 selectedIds.value = nextSel
               } else {
+                const wasRemoved = receipts.value[item.businessKey]?.originState === 'removed'
                 item.checkStatus = 'available'
-                item.checkMessage = '未建案，可新建'
+                item.checkMessage = wasRemoved ? '原站已无记录，可重新建案' : '未建案，可新建'
                 if (canSelectForCreate(item)) {
                   const nextSel = new Set(selectedIds.value)
                   nextSel.add(item.id)
@@ -960,7 +1170,7 @@ async function runDuplicateCheck(options: { onlyPending?: boolean; auto?: boolea
         })
       )
     )
-    statusMessage.value = `查重完成：可新建 ${counts.value.available} 件，已存在 ${counts.value.exists} 件${counts.value.issues > 0 ? `，提醒/异常 ${counts.value.issues} 件` : ''}。`
+    statusMessage.value = `查重完成：可新建 ${counts.value.available} 件，待提审 ${counts.value.pendingSubmit} 件，已存在 ${counts.value.exists} 件${counts.value.issues > 0 ? `，提醒/异常 ${counts.value.issues} 件` : ''}。`
     scheduleDeskPersist()
   } finally {
     runningPreflight.value = false
@@ -1141,11 +1351,12 @@ async function runBatchCreateInner(resumeOnlyItem?: YunnanGridProposalItem): Pro
 }
 
 async function submitSingleFlow(item: YunnanGridProposalItem, receipt: YunnanGridProposalReceipt): Promise<boolean> {
-  if (!receipt.applyId) return false
+  if (!receipt.applyId || submittingItemId.value === item.id) return false
   if (!writeSwitchOpen.value) {
     errorMessage.value = '请先开启「写开关」后再执行提审。'
     return false
   }
+  submittingItemId.value = item.id
   try {
     const res = await submitYunnanGridProposalFlow(receipt.applyId, item.businessKey, {
       reviewerId: submitFlowConfig.value.reviewerId || currentAccount.value?.operatorId || '',
@@ -1153,23 +1364,46 @@ async function submitSingleFlow(item: YunnanGridProposalItem, receipt: YunnanGri
       urgencyId: submitFlowConfig.value.urgencyId,
       remark: submitFlowConfig.value.remark,
     })
+    const latest = receipts.value[item.businessKey] ?? receipt
     if (res.ok && res.submitted) {
-      receipts.value = {
-        ...receipts.value,
-        [item.businessKey]: {
-          ...receipt,
-          flowSubmitted: true,
-          flowSubmitLabel: res.nodeLabel || '已提审',
-        },
+      const updated: YunnanGridProposalReceipt = {
+        ...latest,
+        steps: mergeReceiptSteps(latest.steps, res.steps),
+        flowSubmitted: true,
+        flowSubmitLabel: res.nodeLabel || '已提审',
+        error: undefined,
+      }
+      receipts.value = { ...receipts.value, [item.businessKey]: updated }
+      if (receiptDetail.value?.businessKey === item.businessKey) {
+        receiptDetail.value = { ...receiptDetail.value, receipt: updated }
       }
       scheduleDeskPersist()
       return true
     }
-    errorMessage.value = res.error || `「${item.patentTitle}」提审未成功`
+    const failMsg = res.pendingVerification
+      ? `${res.error || '提审结果待确认'}，请点击「核验回执」确认服务端流程状态。`
+      : (res.error || `「${item.patentTitle}」提审未成功`)
+    const updated: YunnanGridProposalReceipt = {
+      ...latest,
+      steps: mergeReceiptSteps(
+        latest.steps,
+        res.steps?.length ? res.steps : [{ name: '提案提审', ok: false, detail: failMsg }]
+      ),
+      error: failMsg,
+    }
+    receipts.value = { ...receipts.value, [item.businessKey]: updated }
+    if (receiptDetail.value?.businessKey === item.businessKey) {
+      receiptDetail.value = { ...receiptDetail.value, receipt: updated }
+    }
+    errorMessage.value = failMsg
+    scheduleDeskPersist()
     return false
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : `「${item.patentTitle}」提审异常`
+    const msg = err instanceof Error ? err.message : `「${item.patentTitle}」提审异常`
+    errorMessage.value = msg
     return false
+  } finally {
+    if (submittingItemId.value === item.id) submittingItemId.value = ''
   }
 }
 
@@ -1211,11 +1445,13 @@ async function submitAllPendingFlows(): Promise<void> {
 }
 
 async function verifySingleItem(item: YunnanGridProposalItem): Promise<void> {
+  if (verifyingItemId.value === item.id) return
   const r = receipts.value[item.businessKey]
   const expectedFileNames: string[] = []
   if (item.matchedFileName) expectedFileNames.push(item.matchedFileName)
   if (item.includeSearchReport) expectedFileNames.push(buildSearchReportFileName(item.patentTitle))
 
+  verifyingItemId.value = item.id
   try {
     const res = await verifyYunnanGridProposal({
       businessKey: item.businessKey,
@@ -1225,12 +1461,39 @@ async function verifySingleItem(item: YunnanGridProposalItem): Promise<void> {
       expectedFileNames,
     })
     if (res.receipt) {
+      const merged: YunnanGridProposalReceipt =
+        res.receipt.originState === 'removed'
+          ? {
+              ...res.receipt,
+              patentTitle: res.receipt.patentTitle || safeTrim(item.patentTitle),
+            }
+          : {
+              ...res.receipt,
+              patentTitle: res.receipt.patentTitle || r?.patentTitle || safeTrim(item.patentTitle),
+              steps: mergeReceiptSteps(r?.steps, res.receipt.steps),
+            }
       receipts.value = {
         ...receipts.value,
-        [item.businessKey]: {
-          ...res.receipt,
-          patentTitle: res.receipt.patentTitle || safeTrim(item.patentTitle),
-        },
+        [item.businessKey]: merged,
+      }
+      if (merged.originState === 'removed') {
+        item.checkStatus = 'available'
+        item.checkMessage = '原站已无记录，可重新建案'
+        if (canSelectForCreate(item)) {
+          const nextSel = new Set(selectedIds.value)
+          nextSel.add(item.id)
+          selectedIds.value = nextSel
+        }
+      } else if (merged.status === 'already_submitted') {
+        item.checkStatus = 'exists'
+        if (merged.caseVolume) item.existingCaseVolume = merged.caseVolume
+        if (merged.existingCaseId) item.existingCaseId = merged.existingCaseId
+      } else if (merged.status === 'created' || merged.status === 'pending_verification') {
+        const nextSel = new Set(selectedIds.value)
+        if (nextSel.delete(item.id)) selectedIds.value = nextSel
+      }
+      if (receiptDetail.value?.businessKey === item.businessKey) {
+        receiptDetail.value = { ...receiptDetail.value, receipt: merged }
       }
       scheduleDeskPersist()
       statusMessage.value = `核验「${item.patentTitle}」：${res.receipt.steps.at(-1)?.detail || res.receipt.status}`
@@ -1239,6 +1502,8 @@ async function verifySingleItem(item: YunnanGridProposalItem): Promise<void> {
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '核验异常'
+  } finally {
+    if (verifyingItemId.value === item.id) verifyingItemId.value = ''
   }
 }
 
@@ -1284,13 +1549,26 @@ function flagSummaryText(item: YunnanGridProposalItem): string {
   return parts.length > 0 ? parts.join('·') : '不费减'
 }
 
-function statusBadgeText(item: YunnanGridProposalItem): string {
-  const r = receipts.value[item.businessKey]
-  if (r?.flowSubmitted) return `已提审（${r.flowSubmitLabel || '完成'}）`
-  if (r?.status === 'created') return r.caseVolume ? `已建案 · ${r.caseVolume}` : '已建案'
-  if (r?.status === 'pending_verification') return '待核验'
-  if (r?.status === 'already_submitted') return '已存在（跳过）'
-  if (r?.status === 'failed') return '建案失败'
+function receiptLabel(item: YunnanGridProposalItem | undefined, receipt?: YunnanGridProposalReceipt): string {
+  if (receipt) {
+    switch (receipt.originState) {
+      case 'unverified': return '待原站核验'
+      case 'partial': return '原站部分完成'
+      case 'removed': return '原站已删除'
+      case 'conflict': return '同文号仍存在'
+      case 'unavailable': return '原站核验失败'
+    }
+    if (receipt.status === 'created') {
+      if (receipt.flowSubmitted) {
+        return `已提审 · ${receipt.caseVolume || receipt.flowSubmitLabel || '完成'}`
+      }
+      return `已建案未提审${receipt.caseVolume ? ` · ${receipt.caseVolume}` : ''}`
+    }
+    if (receipt.status === 'already_submitted') return '已存在/已提交'
+    if (receipt.status === 'pending_verification') return '待核验'
+    return receipt.confirmedAbsent ? '原站已删除' : '上次建案失败'
+  }
+  if (!item) return '待执行'
   if (item.checkStatus === 'checking') return '查重中…'
   if (item.checkStatus === 'exists') return `已存在 (${item.existingCount})`
   if (item.checkStatus === 'available') return '可新建'
@@ -1298,18 +1576,83 @@ function statusBadgeText(item: YunnanGridProposalItem): string {
   return '待查重'
 }
 
-function statusBadgeClass(item: YunnanGridProposalItem): string {
-  const r = receipts.value[item.businessKey]
-  if (r?.flowSubmitted || r?.status === 'created' || item.checkStatus === 'available') return 'yg-badge-ok'
-  if (r?.status === 'pending_verification') return 'yg-badge-warn'
-  if (r?.status === 'failed' || item.checkStatus === 'error') return 'yg-badge-err'
-  if (r?.status === 'already_submitted' || item.checkStatus === 'exists') return 'yg-badge-muted'
-  return 'yg-badge-idle'
+function receiptToneClass(item: YunnanGridProposalItem | undefined, receipt?: YunnanGridProposalReceipt): string {
+  if (receipt) {
+    if (receipt.status === 'created' && receipt.flowSubmitted) return 'tone-mint'
+    if (receipt.status === 'created' || receipt.status === 'already_submitted') return 'tone-lavender'
+    if (receipt.status === 'pending_verification' || receipt.originState === 'partial') return 'tone-amber'
+    if (receipt.status === 'failed' || receipt.originState === 'conflict' || receipt.originState === 'unavailable') return 'tone-rose'
+  }
+  if (item?.checkStatus === 'available') return 'tone-mint'
+  if (item?.checkStatus === 'error') return 'tone-rose'
+  if (item?.checkStatus === 'exists') return 'tone-lavender'
+  return 'tone-idle'
+}
+
+function formatReceiptTime(iso?: string): string {
+  if (!iso) return '—'
+  const ms = Date.parse(iso)
+  if (Number.isNaN(ms)) return iso
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}
+
+function formatReceiptTooltip(receipt: YunnanGridProposalReceipt): string {
+  const parts: string[] = []
+  if (receipt.applyId) parts.push(`apply_id=${receipt.applyId}`)
+  if (receipt.caseVolume) parts.push(`案卷号=${receipt.caseVolume}`)
+  if (receipt.flowSubmitLabel) parts.push(`流程=${receipt.flowSubmitLabel}`)
+  if (receipt.missingSteps?.length) parts.push(`待补步骤=${receipt.missingSteps.join('、')}`)
+  if (receipt.failedStep) parts.push(`失败步骤=${receipt.failedStep}`)
+  const stepSummary = receipt.steps.map(s => `${s.name}:${s.ok ? '成功' : '失败'}`).join(' | ')
+  if (stepSummary) parts.push(stepSummary)
+  if (receipt.error) parts.push(receipt.error)
+  return parts.join('\n')
+}
+
+function openReceiptDetail(item: YunnanGridProposalItem, receipt: YunnanGridProposalReceipt): void {
+  copiedApplyId.value = false
+  receiptDetail.value = {
+    businessKey: item.businessKey,
+    item,
+    receipt,
+  }
+}
+
+async function copyApplyId(applyId: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(applyId)
+    copiedApplyId.value = true
+    setTimeout(() => { copiedApplyId.value = false }, 1500)
+  } catch {
+    // ignore clipboard errors
+  }
+}
+
+async function refreshReceiptDetail(): Promise<void> {
+  const detail = receiptDetail.value
+  if (!detail || refreshingDetail.value) return
+  const targetItem = detail.item ?? items.value.find(i => i.businessKey === detail.businessKey)
+  if (!targetItem) return
+  refreshingDetail.value = true
+  try {
+    await verifySingleItem(targetItem)
+  } finally {
+    refreshingDetail.value = false
+  }
 }
 
 watch(
   () => [currentAccount.value?.easyOrigin, currentAccount.value?.operatorId],
   () => {
+    reviewersLoaded.value = false
+    undertakersLoaded.value = false
+    reviewerOptions.value = []
+    undertakerOptions.value = []
+    hasSavedSubmitReviewer = false
+    submitFlowConfig.value.reviewerId = ''
+    submitFlowConfig.value.reviewerName = ''
+    receiptDetail.value = null
+    loadSavedSubmitFlowConfig()
     applyDefaultSubmitReviewer()
     void loadSubmitReviewers()
     void loadUndertakers()
@@ -1361,7 +1704,8 @@ onBeforeUnmount(() => {
         <span class="yg-rule-chip">基本信息：普通新申请</span>
         <span class="yg-rule-chip">承办：{{ defaultProcName }}</span>
         <span class="yg-rule-chip">配案：{{ defaultAgentName }}</span>
-        <span class="yg-rule-chip">绝限：今天+{{ defaultDueDays }}天（周末顺延）</span>
+        <span class="yg-rule-chip">绝限：今天+{{ defaultDueDays }}个工作日</span>
+        <span class="yg-rule-chip">费用信息：自定义</span>
         <span class="yg-rule-chip">发明默认：实审 + 公布 · 不费减 · 监控年费：是</span>
         <span class="yg-rule-chip">客户联系人：默认绑定（发明人/技术联系人）</span>
         <span class="yg-rule-chip">发明人：不填写</span>
@@ -1415,7 +1759,7 @@ onBeforeUnmount(() => {
           />
         </div>
         <label class="yg-field">
-          <span>默认绝限天数（+N 天）</span>
+          <span>默认绝限（+N 个工作日）</span>
           <input v-model.number="defaultDueDays" type="number" min="0" max="60" class="yg-input yg-config-input" />
         </label>
       </div>
@@ -1683,13 +2027,71 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>
-                <span
-                  class="yg-badge"
-                  :class="statusBadgeClass(item)"
-                  :title="receipts[item.businessKey]?.error || statusBadgeText(item)"
-                >
-                  {{ statusBadgeText(item) }}
-                </span>
+                <div class="yg-receipt-cell">
+                  <span
+                    class="yg-pill-sm"
+                    :class="receiptToneClass(item, receipts[item.businessKey])"
+                    :title="receipts[item.businessKey] ? formatReceiptTooltip(receipts[item.businessKey]!) : receiptLabel(item, undefined)"
+                  >
+                    {{ receiptLabel(item, receipts[item.businessKey]) }}
+                  </span>
+                  <div
+                    v-if="receipts[item.businessKey]"
+                    class="yg-receipt-actions"
+                  >
+                    <button
+                      type="button"
+                      class="yg-btn yg-btn-xs"
+                      @click="openReceiptDetail(item, receipts[item.businessKey]!)"
+                    >
+                      查看回执
+                    </button>
+                    <button
+                      v-if="receipts[item.businessKey]?.applyId && receipts[item.businessKey]?.originState !== 'conflict'"
+                      type="button"
+                      class="yg-btn yg-btn-xs"
+                      @click="openInEasy(item)"
+                    >
+                      打开 EASY
+                    </button>
+                    <button
+                      v-if="receipts[item.businessKey]?.status === 'created' && receipts[item.businessKey]?.applyId && !receipts[item.businessKey]?.flowSubmitted && receipts[item.businessKey]?.originState !== 'removed'"
+                      type="button"
+                      class="yg-btn yg-btn-xs yg-btn-primary"
+                      :disabled="submittingItemId === item.id || runningSubmitAll || runningCreate"
+                      @click="submitSingleFlow(item, receipts[item.businessKey]!)"
+                    >
+                      {{ submittingItemId === item.id ? '提审中…' : '提审' }}
+                    </button>
+                    <template v-if="receipts[item.businessKey]?.status === 'pending_verification'">
+                      <button
+                        type="button"
+                        class="yg-btn yg-btn-xs"
+                        :disabled="verifyingItemId === item.id || runningCreate"
+                        @click="verifySingleItem(item)"
+                      >
+                        {{ verifyingItemId === item.id ? '核验中…' : '核验回执' }}
+                      </button>
+                      <button
+                        v-if="receipts[item.businessKey]?.canResume !== false"
+                        type="button"
+                        class="yg-btn yg-btn-xs"
+                        :disabled="verifyingItemId === item.id || runningCreate"
+                        @click="runBatchCreate(item)"
+                      >
+                        断点续传
+                      </button>
+                    </template>
+                  </div>
+                  <div
+                    v-else-if="item.checkStatus === 'exists'"
+                    class="yg-receipt-actions"
+                  >
+                    <button type="button" class="yg-btn yg-btn-xs" @click="openInEasy(item)">
+                      打开 EASY
+                    </button>
+                  </div>
+                </div>
               </td>
               <td>
                 <div class="yg-row-actions">
@@ -1700,38 +2102,6 @@ onBeforeUnmount(() => {
                     @click="toggleRowExpand(item.id)"
                   >
                     {{ expandedIds.has(item.id) ? '收起' : '详情' }}
-                  </button>
-                  <button
-                    v-if="receipts[item.businessKey]?.applyId || receipts[item.businessKey]?.status === 'failed' || receipts[item.businessKey]?.status === 'pending_verification'"
-                    type="button"
-                    class="yg-btn yg-btn-xs"
-                    @click="verifySingleItem(item)"
-                  >
-                    核验
-                  </button>
-                  <button
-                    v-if="receipts[item.businessKey]?.canResume"
-                    type="button"
-                    class="yg-btn yg-btn-xs"
-                    @click="runBatchCreate(item)"
-                  >
-                    续传
-                  </button>
-                  <button
-                    v-if="receipts[item.businessKey]?.status === 'created' && receipts[item.businessKey]?.applyId && !receipts[item.businessKey]?.flowSubmitted"
-                    type="button"
-                    class="yg-btn yg-btn-xs yg-btn-primary"
-                    @click="submitSingleFlow(item, receipts[item.businessKey]!)"
-                  >
-                    提审
-                  </button>
-                  <button
-                    v-if="receipts[item.businessKey]?.applyId || item.checkStatus === 'exists' || receipts[item.businessKey]?.status === 'already_submitted'"
-                    type="button"
-                    class="yg-btn yg-btn-xs"
-                    @click="openInEasy(item)"
-                  >
-                    打开EASY
                   </button>
                 </div>
               </td>
@@ -1891,17 +2261,19 @@ onBeforeUnmount(() => {
                     <strong>微信附注原文：</strong>{{ item.extraNote }}
                   </div>
 
-                  <div v-if="receipts[item.businessKey]?.steps?.length" class="yg-steps">
-                    <h4>执行步骤回执</h4>
-                    <ul>
-                      <li
-                        v-for="(s, sIdx) in receipts[item.businessKey]!.steps"
-                        :key="sIdx"
-                        :class="s.ok ? 'ok' : 'err'"
-                      >
-                        {{ s.ok ? '✓' : '✗' }} {{ s.name }}<span v-if="s.detail"> — {{ s.detail }}</span>
-                      </li>
-                    </ul>
+                  <div v-if="receipts[item.businessKey]" class="yg-detail-receipt-hint">
+                    <span>
+                      回执状态：<strong>{{ receiptLabel(item, receipts[item.businessKey]) }}</strong>
+                      <template v-if="receipts[item.businessKey]?.caseVolume"> · {{ receipts[item.businessKey]?.caseVolume }}</template>
+                      <template v-if="receipts[item.businessKey]?.steps?.length"> · 共 {{ receipts[item.businessKey]!.steps.length }} 步</template>
+                    </span>
+                    <button
+                      type="button"
+                      class="yg-link-btn"
+                      @click="openReceiptDetail(item, receipts[item.businessKey]!)"
+                    >
+                      查看回执详情
+                    </button>
                   </div>
                 </div>
               </td>
@@ -1909,6 +2281,137 @@ onBeforeUnmount(() => {
           </template>
         </tbody>
       </table>
+    </div>
+
+    <!-- 吉利风格回执详情弹窗 -->
+    <div
+      v-if="receiptDetail"
+      class="yg-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="云南电网建案回执详情"
+      @click.self="receiptDetail = null"
+    >
+      <div class="yg-modal-card">
+        <div class="yg-modal-head">
+          <div>
+            <h3>建案回执详情 · {{ receiptDetail.item?.patentTitle || receiptDetail.receipt.patentTitle }}</h3>
+            <p class="yg-subtitle">
+              {{ receiptDetail.item?.customerName || customerName }} · {{ receiptDetail.item?.patentType || '专利' }}
+            </p>
+          </div>
+          <span
+            class="yg-pill-sm"
+            :class="receiptToneClass(receiptDetail.item, receiptDetail.receipt)"
+          >
+            {{ receiptLabel(receiptDetail.item, receiptDetail.receipt) }}
+          </span>
+        </div>
+
+        <div class="yg-detail-grid">
+          <div class="yg-detail-item">
+            <span class="yg-detail-label">EASY 案卷号</span>
+            <strong class="yg-mono">{{ receiptDetail.receipt.caseVolume || '未记录（可点击刷新获取）' }}</strong>
+          </div>
+          <div class="yg-detail-item">
+            <span class="yg-detail-label">更新时间</span>
+            <span class="yg-mono">{{ formatReceiptTime(receiptDetail.receipt.finishedAt) }}</span>
+          </div>
+          <div class="yg-detail-item yg-detail-wide">
+            <span class="yg-detail-label">提案 ID (apply_id)</span>
+            <div class="yg-detail-inline">
+              <span class="yg-mono">{{ receiptDetail.receipt.applyId || '—' }}</span>
+              <button
+                v-if="receiptDetail.receipt.applyId"
+                type="button"
+                class="yg-btn yg-btn-xs"
+                @click="copyApplyId(receiptDetail.receipt.applyId)"
+              >
+                {{ copiedApplyId ? '已复制' : '复制' }}
+              </button>
+            </div>
+          </div>
+          <div class="yg-detail-item">
+            <span class="yg-detail-label">子案 ID (apply_case_id)</span>
+            <span class="yg-mono">{{ receiptDetail.receipt.applyCaseId || '—' }}</span>
+          </div>
+          <div class="yg-detail-item">
+            <span class="yg-detail-label">提审状态</span>
+            <span>{{ receiptDetail.receipt.flowSubmitLabel || (receiptDetail.receipt.flowSubmitted ? '已提审' : '待提审') }}</span>
+          </div>
+        </div>
+
+        <div v-if="receiptDetail.receipt.missingSteps?.length" class="yg-msg yg-msg-err">
+          待补全步骤：{{ receiptDetail.receipt.missingSteps.join('、') }}
+        </div>
+        <div v-else-if="receiptDetail.receipt.error" class="yg-msg yg-msg-err">
+          {{ receiptDetail.receipt.error }}
+        </div>
+
+        <div v-if="receiptDetail.receipt.steps.length" class="yg-detail-steps">
+          <div class="yg-detail-label">执行步骤</div>
+          <ul class="yg-step-list">
+            <li v-for="(st, idx) in receiptDetail.receipt.steps" :key="`${st.name}-${idx}`" class="yg-step-row">
+              <span class="yg-pill-sm" :class="st.ok ? 'tone-mint' : 'tone-rose'">
+                {{ st.ok ? '成功' : '失败' }}
+              </span>
+              <strong>{{ st.name }}</strong>
+              <span v-if="st.detail" class="yg-step-detail">{{ st.detail }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div v-if="receiptDetail.receipt.serverState" class="yg-detail-server">
+          <div class="yg-detail-label">服务端实时核验摘要</div>
+          <p class="yg-subtitle">
+            联系人：{{ receiptDetail.receipt.serverState.contactNames.join('、') || '无' }} ·
+            申请人：{{ receiptDetail.receipt.serverState.applicantNames.join('、') || '无' }} ·
+            附件：{{ receiptDetail.receipt.serverState.fileNames.join('、') || '无' }}
+          </p>
+        </div>
+
+        <div class="yg-modal-footer">
+          <div class="yg-modal-actions">
+            <button
+              type="button"
+              class="yg-btn yg-btn-sm yg-btn-primary"
+              :disabled="refreshingDetail || Boolean(verifyingItemId)"
+              @click="refreshReceiptDetail"
+            >
+              {{ refreshingDetail ? '刷新中…' : '刷新服务端回执' }}
+            </button>
+            <button
+              v-if="receiptDetail.receipt.applyId && receiptDetail.receipt.originState !== 'conflict' && receiptDetail.item"
+              type="button"
+              class="yg-btn yg-btn-sm"
+              @click="openInEasy(receiptDetail.item)"
+            >
+              在 EASY 中打开提案
+            </button>
+            <button
+              v-if="receiptDetail.receipt.status === 'pending_verification' && receiptDetail.receipt.canResume !== false && receiptDetail.item"
+              type="button"
+              class="yg-btn yg-btn-sm"
+              :disabled="refreshingDetail || Boolean(verifyingItemId) || runningCreate"
+              @click="runBatchCreate(receiptDetail.item)"
+            >
+              断点续传
+            </button>
+            <button
+              v-if="receiptDetail.receipt.status === 'created' && receiptDetail.receipt.applyId && !receiptDetail.receipt.flowSubmitted && receiptDetail.receipt.originState !== 'removed' && receiptDetail.item"
+              type="button"
+              class="yg-btn yg-btn-sm yg-btn-primary"
+              :disabled="submittingItemId === receiptDetail.item.id || runningSubmitAll || runningCreate"
+              @click="submitSingleFlow(receiptDetail.item, receiptDetail.receipt)"
+            >
+              {{ submittingItemId === receiptDetail.item.id ? '提审中…' : '提审' }}
+            </button>
+          </div>
+          <button type="button" class="yg-btn yg-btn-sm" @click="receiptDetail = null">
+            关闭
+          </button>
+        </div>
+      </div>
     </div>
   </section>
 </template>
@@ -2581,4 +3084,114 @@ onBeforeUnmount(() => {
 .yg-steps li { padding: 5px 10px; border-radius: 8px; background: #fff; border: 1px solid #f2dce6; font-size: 12px; }
 .yg-steps li.ok { color: #1f7a44; }
 .yg-steps li.err { color: #be123c; }
+
+/* Geely-style receipt cell, pills & modal */
+.yg-pill-sm {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tone-mint { background: #eefaf2; color: #1f7a44; }
+.tone-amber { background: #fff7ea; color: #9b5d16; }
+.tone-rose { background: #fdf2f4; color: #a63452; }
+.tone-lavender { background: #f5f1ff; color: #6b54a8; }
+.tone-idle { background: #fdf4f8; color: #8c5a71; border: 1px solid #f2dce6; }
+.yg-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+.yg-receipt-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.yg-receipt-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; white-space: nowrap; }
+.yg-detail-receipt-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #f2dce6;
+  font-size: 12px;
+  color: var(--muted, #7d6272);
+}
+.yg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(54, 34, 46, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.yg-modal-card {
+  width: min(640px, 100%);
+  max-height: 85vh;
+  overflow-y: auto;
+  background: #ffffff;
+  border-radius: 18px;
+  border: 1px solid rgba(235, 207, 221, 0.85);
+  box-shadow: 0 18px 46px rgba(54, 34, 46, 0.22);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.yg-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.yg-modal-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink, #4a3140);
+}
+.yg-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  background: #fff9fc;
+  border: 1px solid rgba(235, 207, 221, 0.72);
+  border-radius: 12px;
+  padding: 12px;
+}
+.yg-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
+  min-width: 0;
+}
+.yg-detail-wide { grid-column: 1 / -1; }
+.yg-detail-label { font-size: 11.5px; font-weight: 600; color: var(--muted, #7d6272); }
+.yg-detail-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.yg-detail-steps, .yg-detail-server { display: flex; flex-direction: column; gap: 6px; }
+.yg-step-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.yg-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--ink, #4a3140);
+  background: #fff9fc;
+  border: 1px solid rgba(235, 207, 221, 0.65);
+  border-radius: 10px;
+  padding: 7px 10px;
+}
+.yg-step-detail { color: var(--muted, #7d6272); font-size: 12px; word-break: break-word; }
+.yg-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.yg-modal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 </style>

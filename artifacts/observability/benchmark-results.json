@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T02:37:34.084Z",
+  "generatedAt": "2026-12-25T08:14:51.653Z",
   "env": {
     "node": "v26.13.0",
     "platform": "win32 x64",
@@ -19,16 +19,16 @@
     "checksum": 10000
   },
   "discoveryColdCompileMs": {
-    "21": 0.295,
-    "67": 0.072,
-    "117": 0.08,
-    "217": 0.138
+    "20": 0.275,
+    "66": 0.071,
+    "116": 0.081,
+    "216": 0.167
   },
   "measurementNormalizeMs": {
     "samples": 4500,
     "p50": 0.0001,
     "p95": 0.0002,
-    "p99": 0.0003
+    "p99": 0.0009
   },
   "jitterDistribution500Insts": {
     "windowMinutes": 90,

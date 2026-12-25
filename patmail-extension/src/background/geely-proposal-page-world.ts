@@ -2073,6 +2073,44 @@ export async function runGeelyEasySubmitProposalFlowPageWorld(
       steps.push({ name: '提案提审', ok: false, detail: error })
       return { ok: false, applyId, error, pendingVerification: false, steps }
     }
+    if (!isDirectEnd) {
+      const GUID_RE_LOCAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+      const candidateIds = new Set<string>()
+      if (Array.isArray(next.user_list)) {
+        for (const item of next.user_list) {
+          const id = asText(asRec(item).user_id || asRec(item).id).trim().toLowerCase()
+          if (GUID_RE_LOCAL.test(id)) candidateIds.add(id)
+        }
+      } else {
+        const rawList = asText(next.user_list_id || next.user_list)
+        if (rawList) {
+          for (const part of rawList.split(/[;,]/)) {
+            const id = part.trim().toLowerCase()
+            if (GUID_RE_LOCAL.test(id)) candidateIds.add(id)
+          }
+        }
+      }
+      if (candidateIds.size > 0) {
+        if (!candidateIds.has(reviewerId.toLowerCase())) {
+          const error = `审核人「${reviewerName || reviewerId}」不在当前站点下一节点候选列表中（可能来自其他 EASY 站点），请重新选择当前站点审核人。`
+          steps.push({ name: '提案提审', ok: false, detail: error })
+          return { ok: false, applyId, submitted: false, error, pendingVerification: false, steps }
+        }
+      } else {
+        const userRes = await postForm('Common.ashx', { Call: 'GetUserInfo', log_pagename: 'IhgFlow.aspx' }).catch(() => ({} as Record<string, unknown>))
+        const siteUsers = asArr(userRes.UserList || userRes.UserInfo || userRes.Result || userRes.users)
+        if (siteUsers.length > 0) {
+          const siteUserIds = new Set(
+            siteUsers.map(u => asText(u.id || u.user_id || u.value).trim().toLowerCase()).filter(Boolean)
+          )
+          if (!siteUserIds.has(reviewerId.toLowerCase())) {
+            const error = `审核人「${reviewerName || reviewerId}」不在当前站点用户列表中（可能来自其他 EASY 站点），请重新选择当前站点审核人。`
+            steps.push({ name: '提案提审', ok: false, detail: error })
+            return { ok: false, applyId, submitted: false, error, pendingVerification: false, steps }
+          }
+        }
+      }
+    }
 
     const lastStatus = asRec(lastRes.last_status)
     if (asText(lastStatus.status).trim() && asText(f.status).trim() && asText(lastStatus.status).trim() !== asText(f.status).trim()) {

@@ -237,13 +237,15 @@ describe('yunnan-grid-proposal', () => {
     ])
   })
 
-  it('computes due date as today + 3 days rolling weekends to Monday', () => {
-    // Wednesday 2026-12-23 + 3 = Saturday 2026-12-26 -> Monday 2026-12-28
+  it('computes due date as today + 3 business days skipping weekends', () => {
+    // Monday 2026-12-21 + 3 business days -> Thursday 2026-12-24
+    expect(computeYunnanGridDueDate(new Date(2026, 11, 21), 3)).toBe('2026-12-24')
+    // Wednesday 2026-12-23 + 3 business days -> Monday 2026-12-28 (Thu 24, Fri 25, Mon 28)
     expect(computeYunnanGridDueDate(new Date(2026, 11, 23), 3)).toBe('2026-12-28')
-    // Thursday 2026-12-24 + 3 = Sunday 2026-12-27 -> Monday 2026-12-28
-    expect(computeYunnanGridDueDate(new Date(2026, 11, 24), 3)).toBe('2026-12-28')
-    // Friday 2026-12-25 + 3 = Monday 2026-12-28
-    expect(computeYunnanGridDueDate(new Date(2026, 11, 25), 3)).toBe('2026-12-28')
+    // Thursday 2026-12-24 + 3 business days -> Tuesday 2026-12-29 (Fri 25, Mon 28, Tue 29)
+    expect(computeYunnanGridDueDate(new Date(2026, 11, 24), 3)).toBe('2026-12-29')
+    // Friday 2026-12-25 + 3 business days -> Wednesday 2026-12-30 (Mon 28, Tue 29, Wed 30)
+    expect(computeYunnanGridDueDate(new Date(2026, 11, 25), 3)).toBe('2026-12-30')
   })
 
   it('normalizes patent and applicant values used by proposal matching', () => {
@@ -1116,5 +1118,375 @@ describe('yunnan-grid ZIP bundle handling', () => {
     const fp1Again = computeUploadFingerprint('技术交底书.doc', new TextEncoder().encode('content-1'))
     expect(fp1).not.toBe(fp2)
     expect(fp1).toBe(fp1Again)
+  })
+})
+
+describe('yunnan-grid sales_user_id auto-fill', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  function parseBody(init?: RequestInit): Record<string, string> {
+    if (init?.body instanceof FormData) {
+      const call = init.body.get('Call')
+      return { Call: typeof call === 'string' ? call : '' }
+    }
+    if (typeof init?.body === 'string') return Object.fromEntries(new URLSearchParams(init.body).entries())
+    return {}
+  }
+
+  function jsonResp(data: unknown): Response {
+    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+
+  it('fetches GetContactByCustomer and writes sales_user_id and sales_help_user_id into initial and final SaveApplyInfo', async () => {
+    const saveApplyElements: string[] = []
+    let saveCaseFeeRule: string | undefined
+    let sawGetContactByCustomer = false
+    const applyId = '22222222-2222-4222-8222-222222222222'
+    const caseTypeId = '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = parseBody(init)
+      if (params.Call === 'GetSearchFiles') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      if (params.Call === 'GetProcessByTypeAP') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      if (params.Call === 'GetGUID') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: applyId })
+      if (params.Call === 'IPGetBasicData') {
+        return jsonResp({
+          ClientInfo: { IsLogin: true, Status: true },
+          CaseType: [{ case_type_id: caseTypeId, case_type_code: 'P', case_type: '专利' }],
+          ApplyType: [{ apply_type_id: 'AT-INV', apply_type: '发明', case_type_id: caseTypeId }],
+        })
+      }
+      if (params.Call === 'GetUserInfo') {
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'U-YAN', name: '晏波' }] })
+      }
+      if (params.Call === 'LoadCustomer') {
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, customer: [{ id: 'CUST-YN', name: '云南电网' }] })
+      }
+      if (params.Call === 'GetContactByCustomer') {
+        sawGetContactByCustomer = true
+        return jsonResp({
+          ClientInfo: { IsLogin: true, Status: true },
+          salesinfo: [{ user_id: 'D10AA459-A0E6-4F3E-B8BF-7EDF360BCEA4', cn_name: '刘冰' }],
+          saleshelpinfo: [{ user_id: 'HELP-001', cn_name: '助理甲' }],
+          customerinfo: { introducer: '推荐人A', inside_introducer: '内部推荐人B' },
+        })
+      }
+      if (params.Call === 'Initalization') {
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, CtrlProc: [{ ctrl_proc_id: 'CP-1', ctrl_proc: '案前检索' }] })
+      }
+      if (params.Call === 'LoadBusinessType') {
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'BT-1', code: 'CP', name: '普通新申请' }] })
+      }
+      if (params.Call === 'SaveApplyInfo') {
+        saveApplyElements.push(params.Element || '')
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'GetCaseList') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      if (params.Call === 'InitNewApplyCase') {
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: 'AC-1', GUIDTWO: 'C-1', dept_id: 'D-1' })
+      }
+      if (params.Call === 'GetUserDeptInfo') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, dept_id: 'D-1' })
+      if (params.Call === 'SaveAgent' || params.Call === 'SaveUndertaker' || params.Call === 'SaveApplyCase' || params.Call === 'SaveRelation') {
+        if (params.Call === 'SaveApplyCase') saveCaseFeeRule = params.agency_fee_rule
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+    })
+
+    const receipt = await runYunnanGridEasyCreateProposalPageWorld(
+      {
+        businessKey: '云南电网::测试业务人员自动带出',
+        patentTitle: '测试业务人员自动带出',
+        patentType: '发明',
+        applyTypeId: '',
+        customerName: '云南电网',
+        applicantNames: [],
+        contactName: '',
+        contactPhone: '',
+        contactEmail: '',
+        bindContact: false,
+        agentName: '晏波',
+        procName: '案前检索',
+        dueDate: '2026-12-28',
+        isEssenceExam: true,
+        isAheadPub: true,
+        isFeeReduce: false,
+        remark: 'test',
+      },
+      []
+    )
+
+    expect(receipt.status).toBe('created')
+    expect(sawGetContactByCustomer).toBe(true)
+    expect(saveCaseFeeRule).toBe('')
+    expect(saveApplyElements).toHaveLength(2)
+    for (const xml of saveApplyElements) {
+      expect(xml).toContain('&lt;sales_user_id&gt;D10AA459-A0E6-4F3E-B8BF-7EDF360BCEA4&lt;/sales_user_id&gt;')
+      expect(xml).toContain('&lt;sales_help_user_id&gt;HELP-001&lt;/sales_help_user_id&gt;')
+      expect(xml).toContain('&lt;introducer&gt;推荐人A&lt;/introducer&gt;')
+      expect(xml).toContain('&lt;inside_introducer&gt;内部推荐人B&lt;/inside_introducer&gt;')
+    }
+    expect(receipt.steps.find(s => s.name === '读取动态字典与客户')?.detail).toContain('业务：刘冰')
+  })
+
+  it('falls back to window._UserModel.user_id when GetContactByCustomer returns no salesinfo', async () => {
+    const saveApplyElements: string[] = []
+    const applyId = '33333333-3333-4333-8333-333333333333'
+    const caseTypeId = '31D1A147-2931-43B5-94AE-B72B1525BA8A'
+    const win = window as unknown as { _UserModel?: Record<string, string> }
+    const prevUserModel = win._UserModel
+    win._UserModel = { user_id: 'ab1832b0-cc45-4feb-b9b4-13b98ca3b583', Name: '胡翼' }
+
+    try {
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const params = parseBody(init)
+        if (params.Call === 'GetSearchFiles') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        if (params.Call === 'GetProcessByTypeAP') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        if (params.Call === 'GetGUID') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: applyId })
+        if (params.Call === 'IPGetBasicData') {
+          return jsonResp({
+            ClientInfo: { IsLogin: true, Status: true },
+            CaseType: [{ case_type_id: caseTypeId, case_type_code: 'P', case_type: '专利' }],
+            ApplyType: [{ apply_type_id: 'AT-INV', apply_type: '发明', case_type_id: caseTypeId }],
+          })
+        }
+        if (params.Call === 'GetUserInfo') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'U-YAN', name: '晏波' }] })
+        }
+        if (params.Call === 'LoadCustomer') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, customer: [{ id: 'CUST-YN', name: '云南电网' }] })
+        }
+        if (params.Call === 'GetContactByCustomer') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, salesinfo: [], saleshelpinfo: [] })
+        }
+        if (params.Call === 'Initalization') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, CtrlProc: [{ ctrl_proc_id: 'CP-1', ctrl_proc: '案前检索' }] })
+        }
+        if (params.Call === 'LoadBusinessType') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'BT-1', code: 'CP', name: '普通新申请' }] })
+        }
+        if (params.Call === 'SaveApplyInfo') {
+          saveApplyElements.push(params.Element || '')
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        }
+        if (params.Call === 'GetCaseList') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+        if (params.Call === 'InitNewApplyCase') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, NEWGUID: 'AC-2', GUIDTWO: 'C-2', dept_id: 'D-1' })
+        }
+        if (params.Call === 'GetUserDeptInfo') return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, dept_id: 'D-1' })
+        if (params.Call === 'SaveAgent' || params.Call === 'SaveUndertaker' || params.Call === 'SaveApplyCase' || params.Call === 'SaveRelation') {
+          return jsonResp({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+        }
+        return jsonResp({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      })
+
+      const receipt = await runYunnanGridEasyCreateProposalPageWorld(
+        {
+          businessKey: '云南电网::回退当前登录业务人员',
+          patentTitle: '回退当前登录业务人员',
+          patentType: '发明',
+          applyTypeId: '',
+          customerName: '云南电网',
+          applicantNames: [],
+          contactName: '',
+          contactPhone: '',
+          contactEmail: '',
+          bindContact: false,
+          agentName: '晏波',
+          procName: '案前检索',
+          dueDate: '2026-12-28',
+          isEssenceExam: true,
+          isAheadPub: true,
+          isFeeReduce: false,
+          remark: 'test',
+        },
+        []
+      )
+
+      expect(receipt.status).toBe('created')
+      expect(saveApplyElements).toHaveLength(2)
+      for (const xml of saveApplyElements) {
+        expect(xml).toContain('&lt;sales_user_id&gt;ab1832b0-cc45-4feb-b9b4-13b98ca3b583&lt;/sales_user_id&gt;')
+      }
+      expect(receipt.steps.find(s => s.name === '读取动态字典与客户')?.detail).toContain('业务：胡翼')
+    } finally {
+      win._UserModel = prevUserModel
+    }
+  })
+})
+
+describe('yunnan-grid ghost state machine alignment with Geely', () => {
+  it('syncWalStates marks completed WAL as unverified and forwards removed tombstones', async () => {
+    const store = new Map<string, { revision: number; payload: Record<string, unknown> }>()
+    const origin = 'http://183.36.43.66:88'
+    const operator = 'op-1'
+    const keyDone = '云南电网::已完成待核验'
+    const keyRemoved = '云南电网::原站已删除'
+    const scopeDone = JSON.stringify(['yunnan-grid-proposal', origin, operator, keyDone])
+    const scopeRemoved = JSON.stringify(['yunnan-grid-proposal', origin, operator, keyRemoved])
+
+    store.set(scopeDone, {
+      revision: 1,
+      payload: {
+        state: 'completed',
+        at: 1700000000000,
+        progress: { phase: 'completed', writeStarted: true, applyId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', caseVolume: 'PA26001CN' },
+      },
+    })
+    store.set(scopeRemoved, {
+      revision: 2,
+      payload: {
+        state: 'not-sent',
+        at: 1700000001000,
+        progress: { phase: 'init', writeStarted: false, originState: 'removed' },
+      },
+    })
+
+    const handler = createYunnanGridProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: async req => {
+        if (req.op === 'get') {
+          const hit = store.get(req.scope ?? '')
+          return hit ? { ok: true, revision: hit.revision, payload: hit.payload } : { ok: true, revision: 0, payload: null }
+        }
+        return { ok: true, revision: 1 }
+      },
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: null,
+        easyOrigin: origin,
+        operatorId: operator,
+        displayName: '胡翼',
+        mode: 'live',
+      }) as never,
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: async () => [{ result: {} }],
+    })
+
+    const reply = (await handler(
+      { channel: YUNNAN_GRID_PROPOSAL_CHANNEL, action: 'syncWalStates', businessKeys: [keyDone, keyRemoved] },
+      { id: 'ext-id', url: 'chrome-extension://ext-id/app.html' }
+    )) as { ok: true; receipts: Record<string, Record<string, unknown>> }
+
+    expect(reply.ok).toBe(true)
+    expect(reply.receipts[keyDone]).toMatchObject({
+      status: 'created',
+      originState: 'unverified',
+      caseVolume: 'PA26001CN',
+    })
+    expect(reply.receipts[keyRemoved]).toMatchObject({
+      status: 'failed',
+      originState: 'removed',
+      confirmedAbsent: true,
+      writeStarted: false,
+      retryable: true,
+    })
+  })
+
+  it('verifyProposal releases both proposal WAL and submit WAL when origin proposal is deleted', async () => {
+    const store = new Map<string, { revision: number; payload: Record<string, unknown> }>()
+    const origin = 'http://183.36.43.66:88'
+    const operator = 'op-1'
+    const businessKey = '云南电网::草稿已删'
+    const applyId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const propScope = JSON.stringify(['yunnan-grid-proposal', origin, operator, businessKey])
+    const subScope = JSON.stringify(['yunnan-grid-proposal-submit', origin, operator, applyId.toLowerCase()])
+
+    store.set(propScope, {
+      revision: 3,
+      payload: { state: 'completed', at: 1700000000000, progress: { phase: 'completed', writeStarted: true, applyId } },
+    })
+    store.set(subScope, {
+      revision: 4,
+      payload: { state: 'completed', at: 1700000000000, progress: { phase: 'completed', writeStarted: true, applyId, businessKey } },
+    })
+
+    const handler = createYunnanGridProposalAutomationHandler({
+      extensionId: 'ext-id',
+      journal: async req => {
+        const key = req.scope ?? ''
+        if (req.op === 'get') {
+          const hit = store.get(key)
+          return hit ? { ok: true, revision: hit.revision, payload: hit.payload } : { ok: true, revision: 0, payload: null }
+        }
+        if (req.op === 'put') {
+          const prev = store.get(key)
+          const nextRev = (prev?.revision ?? 0) + 1
+          store.set(key, { revision: nextRev, payload: req.payload as Record<string, unknown> })
+          return { ok: true, revision: nextRev }
+        }
+        return { ok: true, revision: 0 }
+      },
+      getConnectionContext: () => ({
+        sessionStatus: 'authenticated',
+        easyTabId: 77,
+        easyOrigin: origin,
+        operatorId: operator,
+        displayName: '胡翼',
+        mode: 'live',
+      }) as never,
+      isWriteSwitchOpen: () => true,
+      allowsEasyOrigin: () => true,
+      executeScript: async () => [
+        {
+          result: {
+            ok: true,
+            state: {
+              applyId,
+              proposalExists: false,
+              patentName: '',
+              contactNames: [],
+              inventorNames: [],
+              applicantNames: [],
+              subcase: null,
+              fileNames: [],
+            },
+          },
+        },
+      ],
+    })
+
+    const reply = (await handler(
+      { channel: YUNNAN_GRID_PROPOSAL_CHANNEL, action: 'verifyProposal', businessKey, patentTitle: '草稿已删', applyId },
+      { id: 'ext-id', url: 'chrome-extension://ext-id/app.html' }
+    )) as { ok: true; receipt: { originState: string; confirmedAbsent: boolean } }
+
+    expect(reply.ok).toBe(true)
+    expect(reply.receipt.originState).toBe('removed')
+    expect(reply.receipt.confirmedAbsent).toBe(true)
+    expect(store.get(propScope)?.payload).toMatchObject({
+      state: 'not-sent',
+      progress: { originState: 'removed', writeStarted: false },
+    })
+    expect(store.get(subScope)?.payload).toMatchObject({
+      state: 'not-sent',
+      progress: { writeStarted: false },
+    })
+  })
+
+  it('parseYunnanGridProposalDeskSnapshot resets interrupted checking status back to pending', () => {
+    const snap = parseYunnanGridProposalDeskSnapshot({
+      version: 1,
+      items: [
+        {
+          id: 'yn-1',
+          businessKey: '云南电网::测试',
+          patentTitle: '测试',
+          customerName: '云南电网',
+          checkStatus: 'checking',
+          checkMessage: '查重中…',
+        },
+      ],
+      selectedIds: [],
+      receipts: {},
+    })
+    expect(snap?.items[0]?.checkStatus).toBe('pending')
+    expect(snap?.items[0]?.checkMessage).toBe('待查重')
   })
 })

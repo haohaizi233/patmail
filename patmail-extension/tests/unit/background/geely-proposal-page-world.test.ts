@@ -2692,6 +2692,70 @@ describe('Geely Stage A preflight & Stage B resilience', () => {
     })
     expect(alreadyDone).toMatchObject({ ok: true, submitted: true, nodeLabel: '已办结(END)' })
 
+    // 3b. Blocks cross-site reviewerId not in next node's candidate user_list without calling ApplySubmit
+    currentNode = 'FIRST'
+    currentStatus = 0
+    submittedParams = null
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'GetFlowInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: { flow_id: 'flow-ap-1', flow_type: 'AP', flow_sub_type: 'P', is_enabled: true, status: 0, node_code: 'FIRST', node_name_zh_cn: '启动流程' },
+        })
+      }
+      if (params.Call === 'GetFlowSubmit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          Result: [
+            { node_id: 'n-first', node_code: 'FIRST', node_name_zh_cn: '启动流程', seq: 1, next: 2 },
+            {
+              node_id: 'n-next',
+              node_code: '',
+              node_name_zh_cn: '程序审核',
+              seq: 2,
+              allow_edit: true,
+              is_parallel: 0,
+              list_id: 'l-next',
+              user_list_id: 'ab1832b0-cc45-4feb-b9b4-13b98ca3b583',
+              user_list_name: '胡翼',
+            },
+          ],
+        })
+      }
+      if (params.Call === 'GetUrgencyList') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UrgencyList: [{ urgency_id: '0FA8EF3F-8A5A-4E1F-BF75-DEA23292E77F', urgency_name: '一般', seq: 1 }] })
+      }
+      if (params.Call === 'GetFlowLastStatus') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, last_status: { status: '0' } })
+      }
+      if (params.Call === 'ApplySubmit') {
+        submittedParams = params
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+    })
+
+    const blockedCrossSite = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: 'aeb00ecf-eee2-4147-b54a-b8ae881748d0',
+      reviewerName: '胡翼',
+      urgencyId: '',
+      remark: '',
+    })
+    expect(blockedCrossSite.ok).toBe(false)
+    expect(blockedCrossSite.pendingVerification).toBe(false)
+    expect(blockedCrossSite.error).toContain('不在当前站点下一节点候选列表中')
+    expect(submittedParams).toBeNull()
+
+    const validCandidate = await runGeelyEasySubmitProposalFlowPageWorld(applyId, {
+      reviewerId: 'ab1832b0-cc45-4feb-b9b4-13b98ca3b583',
+      reviewerName: '胡翼',
+      urgencyId: '',
+      remark: '',
+    })
+    expect(validCandidate).toMatchObject({ ok: true, submitted: true, nodeLabel: '已提审至「胡翼」' })
+    expect(submittedParams).not.toBeNull()
+
     // 4. Handler enforces write switch and WAL idempotency
     let writeOpen = false
     const executeScript = vi.fn(async () => [{ result: { ok: true, applyId, submitted: true, nodeLabel: '已提审至「张志梅」' } }])

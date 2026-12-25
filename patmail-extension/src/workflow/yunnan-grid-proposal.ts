@@ -79,15 +79,26 @@ function rollWeekendToMonday(date: Date): Date {
 }
 
 /**
- * Default due date: today + 3 days (configurable), rolling Saturday/Sunday to Monday.
+ * Default due date: today + N business days (skipping Saturday/Sunday).
  */
 export function computeYunnanGridDueDate(
   baseDate: Date = new Date(),
   offsetDays: number = YUNNAN_GRID_DEFAULT_DUE_DAYS
 ): string {
   const safeDays = Number.isFinite(offsetDays) && offsetDays >= 0 ? Math.floor(offsetDays) : YUNNAN_GRID_DEFAULT_DUE_DAYS
-  const target = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + safeDays)
-  return formatYmd(rollWeekendToMonday(target))
+  const target = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate())
+  if (safeDays === 0) {
+    return formatYmd(rollWeekendToMonday(target))
+  }
+  let added = 0
+  while (added < safeDays) {
+    target.setDate(target.getDate() + 1)
+    const day = target.getDay()
+    if (day !== 0 && day !== 6) {
+      added += 1
+    }
+  }
+  return formatYmd(target)
 }
 
 export function normalizeCompareText(value: string): string {
@@ -970,6 +981,9 @@ export function parseYunnanGridProposalDeskSnapshot(raw: unknown): YunnanGridPro
           customerName: migrateCustomerName(asText(item.customerName)),
           businessKey: migrateBusinessKey(asText(item.businessKey)),
           isFeeMonitor: typeof item.isFeeMonitor === 'boolean' ? item.isFeeMonitor : true,
+          ...(item.checkStatus === 'checking'
+            ? { checkStatus: 'pending' as const, checkMessage: '待查重' }
+            : {}),
         }
       : item
   )
