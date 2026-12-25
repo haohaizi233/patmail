@@ -1,5 +1,6 @@
 import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
 import type {
+  LegacyWorkflowDeclaration,
   MeasurementDefinition,
   WorkflowMeasurementDescriptor,
   WorkflowRecord,
@@ -34,6 +35,7 @@ export interface ResolvedTelemetryPlan {
   readonly businessUnitLabel: string
   readonly primaryMetric: string
   readonly metrics: readonly MeasurementDefinition[]
+  readonly legacyWorkflowIds: readonly LegacyWorkflowDeclaration[]
   readonly supportedEvents: readonly string[]
   readonly resolutionSource: ResolutionSource
   readonly warnings: readonly string[]
@@ -191,6 +193,10 @@ export function resolveTelemetryPlan(input: TelemetryDiscoveryInput): ResolvedTe
       ? measurement.primaryMetric
       : metrics[0].metricId
 
+  const legacyWorkflowIds: readonly LegacyWorkflowDeclaration[] = Object.freeze(
+    measurement?.legacyWorkflowIds ? measurement.legacyWorkflowIds.map(item => Object.freeze({ ...item })) : [],
+  )
+
   return Object.freeze({
     workflowId: input.workflowId,
     categoryId: input.categoryId || 'uncategorized',
@@ -207,6 +213,7 @@ export function resolveTelemetryPlan(input: TelemetryDiscoveryInput): ResolvedTe
     businessUnitLabel,
     primaryMetric,
     metrics,
+    legacyWorkflowIds,
     supportedEvents: businessMeasurementEnabled
       ? Object.freeze([...DEFAULT_SUPPORTED_EVENTS, ...BUSINESS_ITEM_EVENTS])
       : DEFAULT_SUPPORTED_EVENTS,

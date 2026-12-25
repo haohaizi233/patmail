@@ -73,7 +73,10 @@
     "pack:delivery": "node scripts/release/pack-delivery.mjs",
     "verify:archive": "node scripts/release/verify-archive.mjs",
     "docs:check": "node scripts/docs/docs-check.mjs",
-    "docs:audit": "node scripts/docs/docs-audit.mjs"
+    "docs:audit": "node scripts/docs/docs-audit.mjs",
+    "observability:catalog:generate": "node scripts/ci/generate-measurement-catalog.mjs",
+    "observability:catalog:check": "node scripts/ci/generate-measurement-catalog.mjs --check",
+    "observability:catalog:diff": "node scripts/ci/generate-measurement-catalog.mjs --diff"
   },
   "dependencies": {
     "@babel/parser": "^8.1.6",

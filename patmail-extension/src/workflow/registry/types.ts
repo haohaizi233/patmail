@@ -33,6 +33,28 @@ export type MeasurementConfirmation =
   | 'external_confirmation'
   | 'not_applicable'
 
+export interface MeasurementCountConstraints {
+  readonly min: number
+  readonly max: number
+  readonly integerOnly?: boolean
+}
+
+export interface LegacyWorkflowDeclaration {
+  /** Historical workflowId retired or merged into the canonical workflow. */
+  readonly workflowId: string
+  /** Optional canonical metricId on the target workflow for reporting rollup. */
+  readonly metricId?: string
+  /** Historical business unit preserved verbatim for legacy events. */
+  readonly unit: string
+  readonly unitLabel?: string
+  readonly profile?: string
+  readonly measurementVersion?: number
+  readonly aggregation?: MeasurementAggregation
+  readonly confirmation?: MeasurementConfirmation
+  readonly sinceVersion?: string
+  readonly notes?: string
+}
+
 export interface MeasurementDefinition {
   /** Stable metric identifier scoped to the workflow (e.g. 'workbook_export'). */
   readonly metricId: string
@@ -46,6 +68,10 @@ export interface MeasurementDefinition {
   readonly aggregation: MeasurementAggregation
   /** Confirmation level required before counting as verified. */
   readonly confirmation: MeasurementConfirmation
+  /** Optional explicit count bounds (derived deterministically when omitted). */
+  readonly countConstraints?: MeasurementCountConstraints
+  /** Optional supported legacy measurement versions. */
+  readonly supportedVersions?: readonly number[]
   readonly description?: string
 }
 
@@ -64,6 +90,8 @@ export interface WorkflowMeasurementDescriptor {
   primaryMetric?: string
   /** All registered measurement definitions for this workflow. */
   metrics?: readonly MeasurementDefinition[]
+  /** Versioned historical workflow IDs merged or renamed into this workflow. */
+  legacyWorkflowIds?: readonly LegacyWorkflowDeclaration[]
   /** Supported outcome kinds emitted by this workflow's domain result contract. */
   supportedOutcomes?: readonly string[]
   /** Execution container type. */

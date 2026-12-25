@@ -1,1494 +1,1759 @@
 {
-  "schemaVersion": 1,
-  "catalogVersion": "10.3r1-1",
-  "sourceRevision": "c3b19ec790b24551e59d35842eb7620c2b1ea949",
+  "schemaVersion": 2,
+  "catalogVersion": "10.3r3-1",
   "workflows": [
     {
-      "workflowId": "agentQuota",
-      "workflowVersion": "1.0.0",
-      "displayName": "代理人数据统计",
       "categoryId": "data-analytics",
+      "displayName": "代理人数据统计",
       "measurementProfile": "query",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "report_record",
-          "unitLabel": "已统计代理额度记录",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "report_record",
+          "unitLabel": "已统计代理额度记录"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "agentQuota",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "billing",
-      "workflowVersion": "1.0.0",
-      "displayName": "请款",
       "categoryId": "finance-billing",
+      "displayName": "请款",
       "measurementProfile": "validation",
       "measurementVersion": 2,
-      "primaryMetricId": "workbook_export",
       "metrics": [
         {
-          "metricId": "workbook_export",
-          "unit": "billing_workbook",
-          "unitLabel": "请款工作簿",
-          "measurementVersion": 2,
-          "aggregation": "distinct",
-          "confirmation": "receipt_required",
+          "aggregation": "sum",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "immediate",
+          "countConstraints": {
+            "min": 0,
+            "max": 100000,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "billing_fee_record",
+          "supportedVersions": [
+            1
+          ],
+          "unit": "billing_record",
+          "unitLabel": "请款费用明细"
+        },
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "receipt_required",
           "countConstraints": {
             "min": 1,
             "max": 1,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "workbook_export",
           "supportedVersions": [
             1,
             2
           ],
-          "deprecation": null
-        },
-        {
-          "metricId": "billing_fee_record",
-          "unit": "billing_record",
-          "unitLabel": "请款费用明细",
-          "measurementVersion": 1,
-          "aggregation": "sum",
-          "confirmation": "immediate",
-          "allowedOutcomes": [
-            "detected",
-            "processed",
-            "pending",
-            "verified",
-            "failed",
-            "skipped",
-            "unknown"
-          ],
-          "countConstraints": {
-            "min": 0,
-            "max": 100000,
-            "integerOnly": true
-          },
-          "supportedVersions": [
-            1
-          ],
-          "deprecation": null
+          "unit": "billing_workbook",
+          "unitLabel": "请款工作簿"
         }
-      ]
+      ],
+      "primaryMetricId": "workbook_export",
+      "workflowId": "billing",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "cmbTransfer",
-      "workflowVersion": "1.0.0",
-      "displayName": "招商官文转文",
       "categoryId": "official-transfer",
+      "displayName": "招商官文转文",
       "measurementProfile": "transfer",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "transfer_notice",
-          "unitLabel": "已规划招行官文",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "transfer_notice",
+          "unitLabel": "已规划招行官文"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "cmbTransfer",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "feeReduce",
-      "workflowVersion": "1.0.0",
-      "displayName": "请求费用减缓",
       "categoryId": "patent-application",
+      "displayName": "请求费用减缓",
       "measurementProfile": "business-submit",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "fee_reduce_case",
-          "unitLabel": "已递交费减案件",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "fee_reduce_case",
+          "unitLabel": "已递交费减案件"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "feeReduce",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "file-manage",
-      "workflowVersion": "1.0.0",
-      "displayName": "文件管理",
       "categoryId": "mail-processing",
+      "displayName": "文件管理",
       "measurementProfile": "mail-draft",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "mail_draft",
-          "unitLabel": "已核验发文邮件",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "mail_draft",
+          "unitLabel": "已核验发文邮件"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "file-manage",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "filing-export",
-      "workflowVersion": "1.0.0",
-      "displayName": "递交管理-已完成导出",
       "categoryId": "data-analytics",
+      "displayName": "递交管理-已完成导出",
       "measurementProfile": "report-export",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "export_row",
-          "unitLabel": "已导出递交记录",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "export_row",
+          "unitLabel": "已导出递交记录"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "filing-export",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "geelyProposal",
-      "workflowVersion": "1.0.0",
-      "displayName": "吉利新建提案",
       "categoryId": "proposal-management",
+      "displayName": "吉利新建提案",
       "measurementProfile": "business-submit",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "proposal_case",
-          "unitLabel": "已创建或核对提案",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "proposal_case",
+          "unitLabel": "已创建或核对提案"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "geelyProposal",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "hague",
-      "workflowVersion": "1.0.0",
-      "displayName": "海牙新申请",
       "categoryId": "patent-application",
+      "displayName": "海牙新申请",
       "measurementProfile": "mail-draft",
       "measurementVersion": 1,
-      "primaryMetricId": "hague_draft_save",
       "metrics": [
         {
-          "metricId": "hague_draft_save",
-          "unit": "hague_draft",
-          "unitLabel": "海牙草稿",
-          "measurementVersion": 1,
           "aggregation": "distinct",
-          "confirmation": "external_confirmation",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "immediate",
           "countConstraints": {
             "min": 1,
             "max": 1,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "hague_case_review",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "hague_case",
+          "unitLabel": "海牙案件"
         },
         {
-          "metricId": "hague_case_review",
-          "unit": "hague_case",
-          "unitLabel": "海牙案件",
-          "measurementVersion": 1,
           "aggregation": "distinct",
-          "confirmation": "immediate",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "external_confirmation",
           "countConstraints": {
             "min": 1,
             "max": 1,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "hague_draft_save",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "hague_draft",
+          "unitLabel": "海牙草稿"
         }
-      ]
+      ],
+      "primaryMetricId": "hague_draft_save",
+      "workflowId": "hague",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "jihua",
-      "workflowVersion": "1.0.0",
-      "displayName": "季华实验室-文件导入",
       "categoryId": "customer-collaboration",
+      "displayName": "季华实验室-文件导入",
       "measurementProfile": "file-upload",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
+          "aggregation": "sum",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "not_applicable",
+          "countConstraints": {
+            "min": 0,
+            "max": 100000,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
           "metricId": "default",
+          "supportedVersions": [
+            1
+          ],
           "unit": "uploaded_file",
-          "unitLabel": "已确认上传文件",
-          "measurementVersion": 1,
-          "aggregation": "sum",
-          "confirmation": "not_applicable",
-          "allowedOutcomes": [
-            "detected",
-            "processed",
-            "pending",
-            "verified",
-            "failed",
-            "skipped",
-            "unknown"
-          ],
-          "countConstraints": {
-            "min": 0,
-            "max": 100000,
-            "integerOnly": true
-          },
-          "supportedVersions": [
-            1
-          ],
-          "deprecation": null
+          "unitLabel": "已确认上传文件"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "jihua",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "lawArticleRemarks",
-      "workflowVersion": "1.0.0",
-      "displayName": "引用法条自动备注",
       "categoryId": "official-sync",
+      "displayName": "引用法条自动备注",
       "measurementProfile": "business-submit",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
+          "aggregation": "sum",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "not_applicable",
+          "countConstraints": {
+            "min": 0,
+            "max": 100000,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
           "metricId": "default",
+          "supportedVersions": [
+            1
+          ],
           "unit": "remark_record",
-          "unitLabel": "已备注处理事项",
-          "measurementVersion": 1,
-          "aggregation": "sum",
-          "confirmation": "not_applicable",
-          "allowedOutcomes": [
-            "detected",
-            "processed",
-            "pending",
-            "verified",
-            "failed",
-            "skipped",
-            "unknown"
-          ],
-          "countConstraints": {
-            "min": 0,
-            "max": 100000,
-            "integerOnly": true
-          },
-          "supportedVersions": [
-            1
-          ],
-          "deprecation": null
+          "unitLabel": "已备注处理事项"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "lawArticleRemarks",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "mideaOaFeedback",
-      "workflowVersion": "1.0.0",
-      "displayName": "美的OA复审补正反馈",
       "categoryId": "customer-collaboration",
+      "displayName": "美的OA复审补正反馈",
       "measurementProfile": "business-submit",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "feedback_case",
-          "unitLabel": "已提交美的OA反馈",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "feedback_case",
+          "unitLabel": "已提交美的OA反馈"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "mideaOaFeedback",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "mismatchCheck",
-      "workflowVersion": "1.0.0",
-      "displayName": "货不对板筛查",
       "categoryId": "quality-inspection",
+      "displayName": "货不对板筛查",
       "measurementProfile": "validation",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "checked_file",
-          "unitLabel": "已筛查附件记录",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "checked_file",
+          "unitLabel": "已筛查附件记录"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "mismatchCheck",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "monthlyReport",
-      "workflowVersion": "1.0.0",
-      "displayName": "大客户月度报表",
       "categoryId": "data-analytics",
+      "displayName": "大客户月度报表",
       "measurementProfile": "report-export",
       "measurementVersion": 2,
-      "primaryMetricId": "monthly_report_file",
       "metrics": [
         {
-          "metricId": "monthly_report_file",
-          "unit": "monthly_report_file",
-          "unitLabel": "月报文件",
-          "measurementVersion": 2,
           "aggregation": "distinct",
-          "confirmation": "immediate",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "immediate",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "monthly_data_task",
           "supportedVersions": [
             1,
             2
           ],
-          "deprecation": null
+          "unit": "monthly_report_task",
+          "unitLabel": "月报取数任务"
         },
         {
-          "metricId": "monthly_data_task",
-          "unit": "monthly_report_task",
-          "unitLabel": "月报取数任务",
-          "measurementVersion": 2,
           "aggregation": "distinct",
-          "confirmation": "immediate",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "immediate",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "monthly_report_file",
           "supportedVersions": [
             1,
             2
           ],
-          "deprecation": null
+          "unit": "monthly_report_file",
+          "unitLabel": "月报文件"
         }
-      ]
+      ],
+      "primaryMetricId": "monthly_report_file",
+      "workflowId": "monthlyReport",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "pct-pengcheng",
-      "workflowVersion": "1.0.0",
+      "categoryId": "quality-inspection",
+      "displayName": "专利年费智能核查",
+      "measurementProfile": "validation",
+      "measurementVersion": 1,
+      "metrics": [
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "immediate",
+          "countConstraints": {
+            "min": 1,
+            "max": 1,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "annuity_failed",
+          "supportedVersions": [
+            1
+          ],
+          "unit": "verification_failed",
+          "unitLabel": "年费核查失败记录"
+        },
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "immediate",
+          "countConstraints": {
+            "min": 1,
+            "max": 1,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "annuity_pending",
+          "supportedVersions": [
+            1
+          ],
+          "unit": "verification_pending",
+          "unitLabel": "年费待确认记录"
+        },
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "immediate",
+          "countConstraints": {
+            "min": 1,
+            "max": 1,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "annuity_risk_detected",
+          "supportedVersions": [
+            1
+          ],
+          "unit": "risk_detected",
+          "unitLabel": "年费风险命中记录"
+        },
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "external_confirmation",
+          "countConstraints": {
+            "min": 1,
+            "max": 1,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "annuity_verified",
+          "supportedVersions": [
+            1
+          ],
+          "unit": "checked_record",
+          "unitLabel": "已确认核查专利"
+        }
+      ],
+      "primaryMetricId": "annuity_verified",
+      "workflowId": "patent-annuity-verification",
+      "workflowVersion": "1.0.0"
+    },
+    {
+      "categoryId": "mail-processing",
       "displayName": "PCT鹏城专案",
-      "categoryId": "mail-processing",
       "measurementProfile": "mail-draft",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "mail_draft",
-          "unitLabel": "已核验专案邮件",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "mail_draft",
+          "unitLabel": "已核验专案邮件"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "pct-pengcheng",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "pct-reminder",
-      "workflowVersion": "1.0.0",
+      "categoryId": "mail-processing",
       "displayName": "PCT提醒",
-      "categoryId": "mail-processing",
       "measurementProfile": "mail-draft",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "mail_draft",
-          "unitLabel": "已核验提醒邮件",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "mail_draft",
+          "unitLabel": "已核验提醒邮件"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "pct-reminder",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "pctNotice",
-      "workflowVersion": "1.0.0",
-      "displayName": "PCT官文下载上传",
       "categoryId": "official-sync",
+      "displayName": "PCT官文下载上传",
       "measurementProfile": "composite",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "official_notice",
-          "unitLabel": "已同步PCT官文",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "official_notice",
+          "unitLabel": "已同步PCT官文"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "pctNotice",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "publicationIntake",
-      "workflowVersion": "1.0.0",
-      "displayName": "收文公布",
       "categoryId": "official-sync",
+      "displayName": "收文公布",
       "measurementProfile": "document-recognition",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
+          "aggregation": "sum",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "not_applicable",
+          "countConstraints": {
+            "min": 0,
+            "max": 100000,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 1,
           "metricId": "default",
+          "supportedVersions": [
+            1
+          ],
           "unit": "publication_notice",
-          "unitLabel": "已识别公开著录",
-          "measurementVersion": 1,
-          "aggregation": "sum",
-          "confirmation": "not_applicable",
-          "allowedOutcomes": [
-            "detected",
-            "processed",
-            "pending",
-            "verified",
-            "failed",
-            "skipped",
-            "unknown"
-          ],
-          "countConstraints": {
-            "min": 0,
-            "max": 100000,
-            "integerOnly": true
-          },
-          "supportedVersions": [
-            1
-          ],
-          "deprecation": null
+          "unitLabel": "已识别公开著录"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "publicationIntake",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "qihu360Proposal",
-      "workflowVersion": "1.0.0",
-      "displayName": "360立案",
       "categoryId": "proposal-management",
+      "displayName": "360 专利工作台",
       "measurementProfile": "business-submit",
-      "measurementVersion": 1,
-      "primaryMetricId": "default",
+      "measurementVersion": 2,
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "proposal_case",
-          "unitLabel": "已创建360提案",
-          "measurementVersion": 1,
-          "aggregation": "sum",
-          "confirmation": "not_applicable",
+          "aggregation": "distinct",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "external_confirmation",
           "countConstraints": {
-            "min": 0,
-            "max": 100000,
+            "min": 1,
+            "max": 1,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "document_forwarded",
           "supportedVersions": [
-            1
+            1,
+            2
           ],
-          "deprecation": null
-        }
-      ]
-    },
-    {
-      "workflowId": "qihu360Transfer",
-      "workflowVersion": "1.0.0",
-      "displayName": "360转文自动化",
-      "categoryId": "official-transfer",
-      "measurementProfile": "transfer",
-      "measurementVersion": 1,
-      "primaryMetricId": "default",
-      "metrics": [
-        {
-          "metricId": "default",
           "unit": "transfer_notice",
-          "unitLabel": "已提交360官文",
-          "measurementVersion": 1,
+          "unitLabel": "360转文官文"
+        },
+        {
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "external_confirmation",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "official_document_processed",
           "supportedVersions": [
-            1
+            1,
+            2
           ],
-          "deprecation": null
+          "unit": "official_notice",
+          "unitLabel": "360官文状态回写"
+        },
+        {
+          "aggregation": "distinct",
+          "allowedOutcomes": [
+            "detected",
+            "failed",
+            "pending",
+            "processed",
+            "skipped",
+            "unknown",
+            "verified"
+          ],
+          "confirmation": "external_confirmation",
+          "countConstraints": {
+            "min": 1,
+            "max": 1,
+            "integerOnly": true
+          },
+          "deprecation": null,
+          "measurementVersion": 2,
+          "metricId": "proposal_submitted",
+          "supportedVersions": [
+            1,
+            2
+          ],
+          "unit": "proposal_case",
+          "unitLabel": "360新申请提案"
         }
-      ]
+      ],
+      "primaryMetricId": "proposal_submitted",
+      "workflowId": "qihu360Workspace",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "tclTransfer",
-      "workflowVersion": "1.0.0",
+      "categoryId": "official-transfer",
       "displayName": "TCL 官文上传 IPMS",
-      "categoryId": "official-transfer",
       "measurementProfile": "transfer",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "transfer_notice",
-          "unitLabel": "已归档TCL官文",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "transfer_notice",
+          "unitLabel": "已归档TCL官文"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "tclTransfer",
+      "workflowVersion": "1.0.0"
     },
     {
-      "workflowId": "yunnanGridProposal",
-      "workflowVersion": "1.0.0",
-      "displayName": "云南电网立案",
       "categoryId": "proposal-management",
+      "displayName": "云南电网立案",
       "measurementProfile": "business-submit",
       "measurementVersion": 1,
-      "primaryMetricId": "default",
       "metrics": [
         {
-          "metricId": "default",
-          "unit": "proposal_case",
-          "unitLabel": "已创建云南电网立案",
-          "measurementVersion": 1,
           "aggregation": "sum",
-          "confirmation": "not_applicable",
           "allowedOutcomes": [
             "detected",
-            "processed",
-            "pending",
-            "verified",
             "failed",
+            "pending",
+            "processed",
             "skipped",
-            "unknown"
+            "unknown",
+            "verified"
           ],
+          "confirmation": "not_applicable",
           "countConstraints": {
             "min": 0,
             "max": 100000,
             "integerOnly": true
           },
+          "deprecation": null,
+          "measurementVersion": 1,
+          "metricId": "default",
           "supportedVersions": [
             1
           ],
-          "deprecation": null
+          "unit": "proposal_case",
+          "unitLabel": "已创建云南电网立案"
         }
-      ]
+      ],
+      "primaryMetricId": "default",
+      "workflowId": "yunnanGridProposal",
+      "workflowVersion": "1.0.0"
     }
   ],
   "metrics": {
-    "pct-reminder::default": {
-      "metricId": "default",
-      "unit": "mail_draft",
-      "unitLabel": "已核验提醒邮件",
-      "measurementVersion": 1,
+    "agentQuota::default": {
       "aggregation": "sum",
-      "confirmation": "not_applicable",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "pct-pengcheng::default": {
+      "deprecation": null,
+      "measurementVersion": 1,
       "metricId": "default",
-      "unit": "mail_draft",
-      "unitLabel": "已核验专案邮件",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
       "supportedVersions": [
         1
       ],
-      "deprecation": null
-    },
-    "file-manage::default": {
-      "metricId": "default",
-      "unit": "mail_draft",
-      "unitLabel": "已核验发文邮件",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "filing-export::default": {
-      "metricId": "default",
-      "unit": "export_row",
-      "unitLabel": "已导出递交记录",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "hague::hague_draft_save": {
-      "metricId": "hague_draft_save",
-      "unit": "hague_draft",
-      "unitLabel": "海牙草稿",
-      "measurementVersion": 1,
-      "aggregation": "distinct",
-      "confirmation": "external_confirmation",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 1,
-        "max": 1,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "hague::hague_case_review": {
-      "metricId": "hague_case_review",
-      "unit": "hague_case",
-      "unitLabel": "海牙案件",
-      "measurementVersion": 1,
-      "aggregation": "distinct",
-      "confirmation": "immediate",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 1,
-        "max": 1,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "jihua::default": {
-      "metricId": "default",
-      "unit": "uploaded_file",
-      "unitLabel": "已确认上传文件",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "billing::workbook_export": {
-      "metricId": "workbook_export",
-      "unit": "billing_workbook",
-      "unitLabel": "请款工作簿",
-      "measurementVersion": 2,
-      "aggregation": "distinct",
-      "confirmation": "receipt_required",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 1,
-        "max": 1,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1,
-        2
-      ],
-      "deprecation": null
+      "unit": "report_record",
+      "unitLabel": "已统计代理额度记录"
     },
     "billing::billing_fee_record": {
-      "metricId": "billing_fee_record",
-      "unit": "billing_record",
-      "unitLabel": "请款费用明细",
-      "measurementVersion": 1,
       "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
       "confirmation": "immediate",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "pctNotice::default": {
-      "metricId": "default",
-      "unit": "official_notice",
-      "unitLabel": "已同步PCT官文",
+      "deprecation": null,
       "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
+      "metricId": "billing_fee_record",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "billing_record",
+      "unitLabel": "请款费用明细"
     },
-    "feeReduce::default": {
-      "metricId": "default",
-      "unit": "fee_reduce_case",
-      "unitLabel": "已递交费减案件",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
+    "billing::workbook_export": {
+      "aggregation": "distinct",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "receipt_required",
       "countConstraints": {
-        "min": 0,
-        "max": 100000,
+        "min": 1,
+        "max": 1,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "workbook_export",
       "supportedVersions": [
-        1
+        1,
+        2
       ],
-      "deprecation": null
-    },
-    "mismatchCheck::default": {
-      "metricId": "default",
-      "unit": "checked_file",
-      "unitLabel": "已筛查附件记录",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "geelyProposal::default": {
-      "metricId": "default",
-      "unit": "proposal_case",
-      "unitLabel": "已创建或核对提案",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
+      "unit": "billing_workbook",
+      "unitLabel": "请款工作簿"
     },
     "cmbTransfer::default": {
-      "metricId": "default",
-      "unit": "transfer_notice",
-      "unitLabel": "已规划招行官文",
-      "measurementVersion": 1,
       "aggregation": "sum",
-      "confirmation": "not_applicable",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
-    },
-    "tclTransfer::default": {
-      "metricId": "default",
       "unit": "transfer_notice",
-      "unitLabel": "已归档TCL官文",
-      "measurementVersion": 1,
+      "unitLabel": "已规划招行官文"
+    },
+    "feeReduce::default": {
       "aggregation": "sum",
-      "confirmation": "not_applicable",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "fee_reduce_case",
+      "unitLabel": "已递交费减案件"
     },
-    "qihu360Transfer::default": {
-      "metricId": "default",
-      "unit": "transfer_notice",
-      "unitLabel": "已提交360官文",
-      "measurementVersion": 1,
+    "file-manage::default": {
       "aggregation": "sum",
-      "confirmation": "not_applicable",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "mail_draft",
+      "unitLabel": "已核验发文邮件"
     },
-    "qihu360Proposal::default": {
+    "filing-export::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
       "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "export_row",
+      "unitLabel": "已导出递交记录"
+    },
+    "geelyProposal::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
       "unit": "proposal_case",
-      "unitLabel": "已创建360提案",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
+      "unitLabel": "已创建或核对提案"
     },
-    "yunnanGridProposal::default": {
-      "metricId": "default",
-      "unit": "proposal_case",
-      "unitLabel": "已创建云南电网立案",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
+    "hague::hague_case_review": {
+      "aggregation": "distinct",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "immediate",
       "countConstraints": {
-        "min": 0,
-        "max": 100000,
+        "min": 1,
+        "max": 1,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "hague_case_review",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "hague_case",
+      "unitLabel": "海牙案件"
     },
-    "mideaOaFeedback::default": {
-      "metricId": "default",
-      "unit": "feedback_case",
-      "unitLabel": "已提交美的OA反馈",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
+    "hague::hague_draft_save": {
+      "aggregation": "distinct",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "external_confirmation",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "hague_draft_save",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "hague_draft",
+      "unitLabel": "海牙草稿"
+    },
+    "jihua::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "uploaded_file",
+      "unitLabel": "已确认上传文件"
     },
     "lawArticleRemarks::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
       "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
       "unit": "remark_record",
-      "unitLabel": "已备注处理事项",
-      "measurementVersion": 1,
+      "unitLabel": "已备注处理事项"
+    },
+    "mideaOaFeedback::default": {
       "aggregation": "sum",
-      "confirmation": "not_applicable",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
-      "supportedVersions": [
-        1
-      ],
-      "deprecation": null
-    },
-    "agentQuota::default": {
+      "deprecation": null,
+      "measurementVersion": 1,
       "metricId": "default",
-      "unit": "report_record",
-      "unitLabel": "已统计代理额度记录",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
-      "allowedOutcomes": [
-        "detected",
-        "processed",
-        "pending",
-        "verified",
-        "failed",
-        "skipped",
-        "unknown"
-      ],
-      "countConstraints": {
-        "min": 0,
-        "max": 100000,
-        "integerOnly": true
-      },
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "feedback_case",
+      "unitLabel": "已提交美的OA反馈"
     },
-    "monthlyReport::monthly_report_file": {
-      "metricId": "monthly_report_file",
-      "unit": "monthly_report_file",
-      "unitLabel": "月报文件",
-      "measurementVersion": 2,
-      "aggregation": "distinct",
-      "confirmation": "immediate",
+    "mismatchCheck::default": {
+      "aggregation": "sum",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "not_applicable",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
       "supportedVersions": [
-        1,
-        2
+        1
       ],
-      "deprecation": null
+      "unit": "checked_file",
+      "unitLabel": "已筛查附件记录"
     },
     "monthlyReport::monthly_data_task": {
-      "metricId": "monthly_data_task",
-      "unit": "monthly_report_task",
-      "unitLabel": "月报取数任务",
-      "measurementVersion": 2,
       "aggregation": "distinct",
-      "confirmation": "immediate",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "immediate",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "monthly_data_task",
       "supportedVersions": [
         1,
         2
       ],
-      "deprecation": null
+      "unit": "monthly_report_task",
+      "unitLabel": "月报取数任务"
     },
-    "publicationIntake::default": {
-      "metricId": "default",
-      "unit": "publication_notice",
-      "unitLabel": "已识别公开著录",
-      "measurementVersion": 1,
-      "aggregation": "sum",
-      "confirmation": "not_applicable",
+    "monthlyReport::monthly_report_file": {
+      "aggregation": "distinct",
       "allowedOutcomes": [
         "detected",
-        "processed",
-        "pending",
-        "verified",
         "failed",
+        "pending",
+        "processed",
         "skipped",
-        "unknown"
+        "unknown",
+        "verified"
       ],
+      "confirmation": "immediate",
       "countConstraints": {
         "min": 0,
         "max": 100000,
         "integerOnly": true
       },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "monthly_report_file",
+      "supportedVersions": [
+        1,
+        2
+      ],
+      "unit": "monthly_report_file",
+      "unitLabel": "月报文件"
+    },
+    "patent-annuity-verification::annuity_failed": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "immediate",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "annuity_failed",
       "supportedVersions": [
         1
       ],
-      "deprecation": null
+      "unit": "verification_failed",
+      "unitLabel": "年费核查失败记录"
+    },
+    "patent-annuity-verification::annuity_pending": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "immediate",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "annuity_pending",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "verification_pending",
+      "unitLabel": "年费待确认记录"
+    },
+    "patent-annuity-verification::annuity_risk_detected": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "immediate",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "annuity_risk_detected",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "risk_detected",
+      "unitLabel": "年费风险命中记录"
+    },
+    "patent-annuity-verification::annuity_verified": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "external_confirmation",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "annuity_verified",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "checked_record",
+      "unitLabel": "已确认核查专利"
+    },
+    "pct-pengcheng::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "mail_draft",
+      "unitLabel": "已核验专案邮件"
+    },
+    "pct-reminder::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "mail_draft",
+      "unitLabel": "已核验提醒邮件"
+    },
+    "pctNotice::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "official_notice",
+      "unitLabel": "已同步PCT官文"
+    },
+    "publicationIntake::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "publication_notice",
+      "unitLabel": "已识别公开著录"
+    },
+    "qihu360Workspace::document_forwarded": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "external_confirmation",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "document_forwarded",
+      "supportedVersions": [
+        1,
+        2
+      ],
+      "unit": "transfer_notice",
+      "unitLabel": "360转文官文"
+    },
+    "qihu360Workspace::official_document_processed": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "external_confirmation",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "official_document_processed",
+      "supportedVersions": [
+        1,
+        2
+      ],
+      "unit": "official_notice",
+      "unitLabel": "360官文状态回写"
+    },
+    "qihu360Workspace::proposal_submitted": {
+      "aggregation": "distinct",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "external_confirmation",
+      "countConstraints": {
+        "min": 1,
+        "max": 1,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 2,
+      "metricId": "proposal_submitted",
+      "supportedVersions": [
+        1,
+        2
+      ],
+      "unit": "proposal_case",
+      "unitLabel": "360新申请提案"
+    },
+    "tclTransfer::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "transfer_notice",
+      "unitLabel": "已归档TCL官文"
+    },
+    "yunnanGridProposal::default": {
+      "aggregation": "sum",
+      "allowedOutcomes": [
+        "detected",
+        "failed",
+        "pending",
+        "processed",
+        "skipped",
+        "unknown",
+        "verified"
+      ],
+      "confirmation": "not_applicable",
+      "countConstraints": {
+        "min": 0,
+        "max": 100000,
+        "integerOnly": true
+      },
+      "deprecation": null,
+      "measurementVersion": 1,
+      "metricId": "default",
+      "supportedVersions": [
+        1
+      ],
+      "unit": "proposal_case",
+      "unitLabel": "已创建云南电网立案"
     }
   },
   "compatibility": {
@@ -1498,14 +1763,45 @@
       "billing": [
         "billing_record"
       ],
-      "monthlyReport": [
-        "report_file"
-      ],
       "hague": [
         "hague_case"
+      ],
+      "monthlyReport": [
+        "report_file"
       ]
+    },
+    "legacyWorkflows": {
+      "qihu360Proposal": {
+        "aggregation": "sum",
+        "canonicalMetricId": "proposal_submitted",
+        "canonicalWorkflowId": "qihu360Workspace",
+        "confirmation": "not_applicable",
+        "notes": "合并至 qihu360Workspace；历史事件保留原始 workflowId 供审计和兼容报表查询",
+        "profile": "business-submit",
+        "sinceVersion": "10.3r3-1",
+        "supportedVersions": [
+          1
+        ],
+        "unit": "proposal_case",
+        "unitLabel": "已创建360提案",
+        "workflowId": "qihu360Proposal"
+      },
+      "qihu360Transfer": {
+        "aggregation": "sum",
+        "canonicalMetricId": "document_forwarded",
+        "canonicalWorkflowId": "qihu360Workspace",
+        "confirmation": "not_applicable",
+        "notes": "合并至 qihu360Workspace；历史事件保留原始 workflowId 供审计和兼容报表查询",
+        "profile": "transfer",
+        "sinceVersion": "10.3r3-1",
+        "supportedVersions": [
+          1
+        ],
+        "unit": "transfer_notice",
+        "unitLabel": "已提交360官文",
+        "workflowId": "qihu360Transfer"
+      }
     }
   },
-  "generatedAt": "2026-12-25T00:50:45.782Z",
-  "contentDigest": "00ba1da55c2878dd862f76fcc9c9a5c1d782075ca34c64bd39f766272b0d8a5f"
+  "contentDigest": "93671136b013567b30b6661656f2685a4b03cb379f9eae163bfc3c6c7f679fb5"
 }

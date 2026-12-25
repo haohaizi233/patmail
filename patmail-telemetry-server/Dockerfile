@@ -15,6 +15,7 @@ COPY patmail-telemetry-server/migrations ./migrations
 COPY --from=web-builder /web/dist ./static
 
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir .
+RUN python -c "from app.domain.measurement_catalog import TrustedMeasurementCatalog; c = TrustedMeasurementCatalog.from_file(); s = c.summary(); assert s.get('available') and s.get('workflowCount', 0) > 0, f'Invalid catalog: {s}'; print('Verified trusted catalog:', s['catalogVersion'], s['contentDigest'][:12])"
 
 ENV TELEMETRY_HOST=0.0.0.0
 ENV TELEMETRY_PORT=8790
