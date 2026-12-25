@@ -370,4 +370,21 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
       runtimeType: 'standalone',
     },
   },
+  'patent-annuity-verification': {
+    categoryId: 'quality-inspection',
+    operationType: 'readonly',
+    platforms: ['CNIPA', 'EASY'],
+    aliases: ['年费核查', '专利年费', 'CNIPA', 'Patent Annuity Verification', '应缴费查询'],
+    roleIds: ['domestic-process', 'international-process'],
+    inputs: ['申请号列表', 'Excel / CSV', 'EASY 案件'],
+    outputs: ['年费核查报告', '风险异常清单', '年度矩阵'],
+    recommendation: { priority: 94, defaultPinForRoleIds: ['domestic-process'], lifecycle: 'active' },
+    measurement: {
+      profile: 'validation',
+      unit: 'checked_record',
+      unitLabel: '已核查专利',
+      runtimeType: 'standalone',
+      measurementVersion: 1,
+    },
+  },
 }

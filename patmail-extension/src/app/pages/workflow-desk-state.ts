@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Workspace' | 'yunnanGridProposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport' | 'publicationIntake'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Workspace' | 'yunnanGridProposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport' | 'publicationIntake' | 'patentAnnuityVerification'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -23,6 +23,7 @@ export interface WorkflowDeskState<T> {
   agentQuotaView?: 'guide' | 'use'
   monthlyReportView?: 'guide' | 'use'
   publicationIntakeView?: 'guide' | 'use'
+  patentAnnuityVerificationView?: 'guide' | 'use'
   flowView?: WorkflowViewTab
   workflowViews?: Record<string, WorkflowViewTab>
   selectedSteps?: Record<string, string>
@@ -94,7 +95,7 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     qihu360ProposalView?: 'guide' | 'use'
   }
   const rawScreen = String(state.screen)
-  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Workspace', 'yunnanGridProposal', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport', 'publicationIntake']
+  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Workspace', 'yunnanGridProposal', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport', 'publicationIntake', 'patentAnnuityVerification']
   const isLegacyProposal = rawScreen === 'qihu360Proposal'
   const isLegacyTransfer = rawScreen === 'qihu360Transfer'
   if (!screens.includes(rawScreen) && !isLegacyProposal && !isLegacyTransfer) return null
@@ -148,6 +149,7 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     ...(state.yunnanGridProposalView === 'guide' || state.yunnanGridProposalView === 'use' ? { yunnanGridProposalView: state.yunnanGridProposalView } : {}),
     ...(state.lawArticleRemarksView === 'guide' || state.lawArticleRemarksView === 'use' ? { lawArticleRemarksView: state.lawArticleRemarksView } : {}),
     ...(state.agentQuotaView === 'guide' || state.agentQuotaView === 'use' ? { agentQuotaView: state.agentQuotaView } : {}),
+    ...(state.patentAnnuityVerificationView === 'guide' || state.patentAnnuityVerificationView === 'use' ? { patentAnnuityVerificationView: state.patentAnnuityVerificationView } : {}),
     ...(state.monthlyReportView === 'guide' || state.monthlyReportView === 'use' ? { monthlyReportView: state.monthlyReportView } : {}),
     ...(state.publicationIntakeView === 'guide' || state.publicationIntakeView === 'use' ? { publicationIntakeView: state.publicationIntakeView } : {}),
     ...(state.mideaOaFeedbackView === 'guide' || state.mideaOaFeedbackView === 'use' ? { mideaOaFeedbackView: state.mideaOaFeedbackView } : {}),

@@ -27,6 +27,7 @@ type WorkflowScreen =
   | 'agentQuota'
   | 'monthlyReport'
   | 'publicationIntake'
+  | 'patentAnnuityVerification'
 
 interface CatalogPresentationMeta {
   badge: string
@@ -313,6 +314,22 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     badge: '涉外收文',
     icon: 'hague-globe',
     tone: 'starlight',
+    canUse: true,
+    canGuide: true,
+    canCopy: false,
+    canRemove: false
+  },
+  {
+    id: 'patent-annuity-verification',
+    kind: 'tool',
+    toolTarget: 'patentAnnuityVerification',
+    cardClass: 'patent-annuity-verification-card',
+    title: '专利年费智能核查',
+    summary: '只读核查 CNIPA 官方应缴费并支持与 EASY 双源对账：批量查询、多维状态分离、风险分级、年度矩阵与 Excel 核查报告导出。',
+    meta: 'CNIPA 直连 · 双源对账 · 风险分级',
+    badge: '质量检查',
+    icon: 'fee-shield',
+    tone: 'sakura',
     canUse: true,
     canGuide: true,
     canCopy: false,

@@ -1,0 +1,194 @@
+import { describe, expect, it } from 'vitest'
+import { buildIdentityBatch, computeCnCheckDigit } from '../../src/annuity/identity'
+import { runAnnuityVerificationTask } from '../../src/annuity/runner'
+import {
+  buildAnnuityOwnerScope,
+  listAnnuityTasks,
+  saveAnnuityTask,
+  type AnnuityVerificationTask,
+} from '../../src/annuity/store'
+import type { CnipaPlatformCapabilities } from '../../src/cnipa/types'
+
+function makeAppNo(index: number): string {
+  const base = `209910${String(index).padStart(6, '0')}`
+  const chk = computeCnCheckDigit(base) ?? '0'
+  return `${base}${chk}`
+}
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>()
+  return {
+    get length() { return map.size },
+    clear() { map.clear() },
+    getItem(k: string) { return map.get(k) ?? null },
+    key(i: number) { return [...map.keys()][i] ?? null },
+    removeItem(k: string) { map.delete(k) },
+    setItem(k: string, v: string) { map.set(k, v) },
+  }
+}
+
+describe('annuity batch execution, resume, and account isolation', () => {
+  it.each([1, 10, 100, 500, 1000])('handles %i simulated patents with out-of-order responses', async count => {
+    const appNos = Array.from({ length: count }, (_, i) => makeAppNo(i + 1))
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: `batch-${count}`,
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+      inputSummary: `${count} 件`,
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees'> = {
+      async queryBatchPayableFees(numbers) {
+        const reversed = [...numbers].reverse()
+        return {
+          ok: true,
+          outcomes: reversed.map((appNo, idx) => ({
+            applicationNumber: appNo,
+            outcome: 'no_payable_record' as const,
+            fees: [],
+            message: '无应缴费',
+            errorClass: 'empty_business_result' as const,
+            observedAt: '2026-12-25T09:00:00.000Z',
+            evidenceRef: `ev-${idx}`,
+          })),
+          missingApplicationNumbers: [],
+          total: reversed.length,
+          size: 10,
+          current: 1,
+          message: 'ok',
+          observedAt: '2026-12-25T09:00:00.000Z',
+        }
+      },
+      async queryPayableFees(appNo) {
+        return {
+          applicationNumber: appNo,
+          outcome: 'no_payable_record',
+          fees: [],
+          message: '无应缴费',
+          observedAt: '2026-12-25T09:00:00.000Z',
+          evidenceRef: 'ev-single',
+        }
+      },
+    }
+
+    const updated = await runAnnuityVerificationTask(task, client)
+    expect(updated.status).toBe('SUCCEEDED')
+    expect(updated.completedAppNos).toHaveLength(count)
+    expect(updated.pendingAppNos).toHaveLength(0)
+  })
+
+  it('pauses on AUTH_REQUIRED and resumes without re-querying completed cases', async () => {
+    const appNos = Array.from({ length: 4 }, (_, i) => makeAppNo(i + 1))
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: 'resume-test',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+      inputSummary: '4 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 2, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+
+    const seen: string[] = []
+    let failSecond = true
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees'> = {
+      async queryBatchPayableFees(numbers) {
+        seen.push(...numbers)
+        if (failSecond && seen.length > 2) {
+          failSecond = false
+          return {
+            ok: false,
+            outcomes: numbers.map(n => ({
+              applicationNumber: n,
+              outcome: 'auth_required' as const,
+              fees: [],
+              message: 'Not Authenticated',
+              errorClass: 'manual_intervention' as const,
+              observedAt: '2026-12-25T09:00:00.000Z',
+              evidenceRef: 'ev-auth',
+            })),
+            missingApplicationNumbers: [],
+            total: null,
+            size: 2,
+            current: 1,
+            errorClass: 'manual_intervention',
+            code: 'AUTH_REQUIRED',
+            message: 'Not Authenticated',
+            observedAt: '2026-12-25T09:00:00.000Z',
+          }
+        }
+        return {
+          ok: true,
+          outcomes: numbers.map(n => ({
+            applicationNumber: n,
+            outcome: 'no_payable_record' as const,
+            fees: [],
+            message: 'ok',
+            observedAt: '2026-12-25T09:00:00.000Z',
+            evidenceRef: 'ev-ok',
+          })),
+          missingApplicationNumbers: [],
+          total: numbers.length,
+          size: 2,
+          current: 1,
+          message: 'ok',
+          observedAt: '2026-12-25T09:00:00.000Z',
+        }
+      },
+      async queryPayableFees(appNo) {
+        return { applicationNumber: appNo, outcome: 'no_payable_record', fees: [], message: 'ok', observedAt: '2026-12-25T09:00:00.000Z', evidenceRef: 'ev' }
+      },
+    }
+
+    const paused = await runAnnuityVerificationTask(task, client)
+    expect(paused.status).toBe('AUTH_REQUIRED')
+    expect(paused.completedAppNos).toEqual(appNos.slice(0, 2))
+    expect(paused.pendingAppNos).toEqual(appNos.slice(2, 4))
+
+    seen.length = 0
+    const resumed = await runAnnuityVerificationTask(paused, client)
+    expect(resumed.status).toBe('SUCCEEDED')
+    expect(seen).toEqual(appNos.slice(2, 4)) // 未重复请求已完成案件
+  })
+
+  it('isolates stored tasks across user accounts', () => {
+    const storage = createMemoryStorage()
+    const scopeA = buildAnnuityOwnerScope('http://183.36.43.44:88', 'userA')
+    const scopeB = buildAnnuityOwnerScope('http://183.36.43.44:88', 'userB')
+    saveAnnuityTask({
+      taskId: 't-a',
+      schemaVersion: 1,
+      ownerScope: scopeA,
+      createdAt: '',
+      updatedAt: '',
+      inputSummary: 'A',
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'SUCCEEDED',
+      identities: [],
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }, storage)
+
+    expect(listAnnuityTasks(scopeA, storage)).toHaveLength(1)
+    expect(listAnnuityTasks(scopeB, storage)).toHaveLength(0)
+  })
+})

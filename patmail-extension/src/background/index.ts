@@ -2,6 +2,8 @@ import { handleDocumentExport } from './document-export'
 import { handleHagueSessionMessage, keepHagueSessionAlive } from './hague-session'
 import { handleHagueDraftMessage } from './hague-draft'
 import { handleHagueHttp } from './hague-http'
+import { handleCnipaSessionMessage } from './cnipa-session'
+import { handleCnipaHttpMessage } from './cnipa-http'
 import { indexedTransactionStore, ExecutionLedger } from '../automation/ledger'
 import { IndexedTaskStore } from '../automation/indexed-store'
 import { IndexedEvidenceStore, MemoryEvidenceStore } from '../automation/evidence-store'
@@ -583,6 +585,8 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleHagueHttp,
   handleHagueDraft: handleHagueDraftMessage,
   handleHagueSession: handleHagueSessionMessage,
+  handleCnipaSession: handleCnipaSessionMessage,
+  handleCnipaHttp: handleCnipaHttpMessage,
   handleJihua: handleJihuaMessage,
   handleGeelyAutomation,
   handleCmbAutomation,

@@ -1,0 +1,1166 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, shallowRef } from 'vue'
+import ThemeSelect from '../../shell/components/ThemeSelect.vue'
+import { createCnipaClient } from '../../cnipa/client'
+import type { CnipaSessionState } from '../../cnipa/session-contract'
+import {
+  buildBatchFromManualInput,
+  buildBatchFromMappedSheet,
+  previewCsvText,
+  previewSpreadsheetBuffer,
+  type AnnuityExcelColumnKey,
+  type AnnuitySheetPreview,
+} from '../../annuity/import'
+import { exportAnnuityReportXlsx } from '../../annuity/export'
+import type { IdentityBatchSummary, PatentIdentity } from '../../annuity/identity'
+import { sumMoney } from '../../annuity/money'
+import type { ReconciliationDiffItem } from '../../annuity/reconciliation'
+import type { AnnuityRiskFinding } from '../../annuity/risk-rules'
+import { runAnnuityVerificationTask } from '../../annuity/runner'
+import {
+  buildAnnuityOwnerScope,
+  listAnnuityTasks,
+  saveAnnuityTask,
+  type AnnuityCaseResult,
+  type AnnuityVerificationTask,
+} from '../../annuity/store'
+import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
+import { createWorkflowBridge } from '../services/full-page-bridge'
+import { useWorkspace } from '../composables/useWorkspace'
+
+const props = withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean }>(), {
+  embedded: false,
+  isActive: true,
+})
+defineEmits<{ back: [] }>()
+
+const client = createCnipaClient()
+// EASY 只读双源桥接（受后台 WorkflowWal 保护）
+const _easyBridge = createWorkflowBridge('patent-annuity-verification')
+void _easyBridge
+const { connection } = useWorkspace()
+
+const interactiveSession = ref<CnipaSessionState | null>(null)
+const cpquerySession = ref<CnipaSessionState | null>(null)
+const checkingSession = ref(false)
+
+type SourceTab = 'manual' | 'file' | 'easy' | 'history'
+const sourceTab = ref<SourceTab>('manual')
+const manualText = ref('')
+const fileInputRef = ref<HTMLInputElement | null>(null)
+const isDragOver = ref(false)
+const uploadedFileName = ref('')
+const sheetPreview = shallowRef<AnnuitySheetPreview | null>(null)
+const columnMapping = ref<Partial<Record<AnnuityExcelColumnKey, number>>>({})
+const importError = ref('')
+const batchSummary = shallowRef<IdentityBatchSummary | null>(null)
+const showInvalidDetails = ref(false)
+
+// 策略配置
+const mode = ref<'cnipa_only' | 'dual_easy'>('cnipa_only')
+const annualFeeOnly = ref(false)
+const watchWindowDays = ref<number>(90)
+const batchSize = ref<number>(10)
+
+const modeOptions = [
+  { value: 'cnipa_only' as const, label: '仅查询 CNIPA 官方应缴费' },
+  { value: 'dual_easy' as const, label: 'CNIPA × EASY 双源对账' },
+]
+const watchWindowOptions = [
+  { value: 7, label: '未来 7 天' },
+  { value: 15, label: '未来 15 天' },
+  { value: 30, label: '未来 30 天' },
+  { value: 60, label: '未来 60 天' },
+  { value: 90, label: '未来 90 天（推荐）' },
+]
+const batchSizeOptions = [
+  { value: 1, label: '1 件 / 批（逐件保守）' },
+  { value: 5, label: '5 件 / 批' },
+  { value: 10, label: '10 件 / 批（默认）' },
+]
+const riskFilterOptions = [
+  { value: 'ALL', label: '全部风险状态' },
+  { value: 'OVERDUE', label: '逾期 / 滞纳' },
+  { value: 'URGENT', label: '紧急临期' },
+  { value: 'UPCOMING', label: '关注期待缴' },
+  { value: 'RECONCILIATION_CONFLICT', label: '对账冲突' },
+  { value: 'UNKNOWN', label: '未知 / 查询失败' },
+  { value: 'NORMAL', label: '无应缴 / 正常' },
+]
+
+const mappingOptions = computed(() => [
+  { value: -1, label: '（不映射）' },
+  ...(sheetPreview.value?.headers.map((h, idx) => ({
+    value: idx,
+    label: h || `第 ${idx + 1} 列`,
+  })) ?? []),
+])
+
+function mappingValue(key: AnnuityExcelColumnKey): number {
+  return columnMapping.value[key] ?? -1
+}
+
+function setMappingValue(key: AnnuityExcelColumnKey, value: number): void {
+  const next = { ...columnMapping.value }
+  if (value < 0) delete next[key]
+  else next[key] = value
+  columnMapping.value = next
+}
+
+// 任务与运行控制
+const currentTask = ref<AnnuityVerificationTask | null>(null)
+const historyTasks = ref<AnnuityVerificationTask[]>([])
+const running = ref(false)
+const pauseRequested = ref(false)
+const cancelRequested = ref(false)
+const etaMs = ref<number | null>(null)
+const statusNotice = ref('')
+const statusTone = ref<'info' | 'ok' | 'warn' | 'error'>('info')
+
+// 结果视图
+type ResultView = 'overview' | 'fees' | 'matrix' | 'anomalies'
+const resultView = ref<ResultView>('overview')
+const searchText = ref('')
+const riskFilter = ref('ALL')
+const selectedCase = shallowRef<AnnuityCaseResult | null>(null)
+const reviewNote = ref('')
+
+const ownerScope = computed(() =>
+  buildAnnuityOwnerScope(connection.value.easyOrigin, connection.value.operatorId),
+)
+
+const allResults = computed<AnnuityCaseResult[]>(() =>
+  currentTask.value ? Object.values(currentTask.value.resultsByAppNo) : [],
+)
+
+const filteredResults = computed<AnnuityCaseResult[]>(() => {
+  const q = searchText.value.trim().toLowerCase()
+  return allResults.value.filter(r => {
+    if (riskFilter.value !== 'ALL' && r.riskStatus !== riskFilter.value) return false
+    if (!q) return true
+    return (
+      r.applicationNumber.toLowerCase().includes(q) ||
+      (r.identity.caseVolume ?? '').toLowerCase().includes(q) ||
+      (r.identity.clientName ?? '').toLowerCase().includes(q) ||
+      (r.identity.patentTitle ?? '').toLowerCase().includes(q)
+    )
+  })
+})
+
+const invalidIdentities = computed<PatentIdentity[]>(() =>
+  (batchSummary.value?.items ?? []).filter(i => i.validationStatus !== 'VALID'),
+)
+
+const feeDetailRows = computed(() =>
+  filteredResults.value.flatMap(r => [...r.cnipaFees, ...r.easyFees]),
+)
+
+interface AnomalyRow {
+  result: AnnuityCaseResult
+  finding: AnnuityRiskFinding
+  diff: ReconciliationDiffItem | null
+}
+
+const anomalyRows = computed<AnomalyRow[]>(() =>
+  filteredResults.value.flatMap((r): AnomalyRow[] =>
+    r.reconciliationDiffs.length > 0
+      ? r.reconciliationDiffs.map(d => ({ result: r, finding: d.finding, diff: d }))
+      : r.findings.map(f => ({ result: r, finding: f, diff: null })),
+  ),
+)
+
+const kpiStats = computed(() => {
+  const rows = allResults.value
+  const unpaidCases = rows.filter(r => r.feeStatus === 'UNPAID')
+  const noPayableCases = rows.filter(r => r.feeStatus === 'NO_PAYABLE_RECORD')
+  const failCases = rows.filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN')
+  const allFindings = rows.flatMap(r => r.findings)
+  const p0Count = allFindings.filter(f => f.severity === 'P0').length
+  const p1Count = allFindings.filter(f => f.severity === 'P1').length
+  const payableSum = sumMoney(unpaidCases.map(r => r.payableTotal))
+  return {
+    total: rows.length,
+    failCount: failCases.length,
+    unpaidCount: unpaidCases.length,
+    payableSum,
+    noPayableCount: noPayableCases.length,
+    riskTotal: allFindings.length,
+    p0Count,
+    p1Count,
+  }
+})
+
+const progressPercent = computed(() => {
+  const task = currentTask.value
+  if (!task) return 0
+  const total = task.completedAppNos.length + task.pendingAppNos.length
+  return total === 0 ? 0 : Math.round((task.completedAppNos.length / total) * 100)
+})
+
+const topProgressState = computed<TopProgress>(() => {
+  const done = currentTask.value?.completedAppNos.length ?? 0
+  const total = done + (currentTask.value?.pendingAppNos.length ?? 0)
+  const eta = etaMs.value !== null ? `${Math.max(1, Math.round(etaMs.value / 1000))} 秒` : ''
+  const summary = total > 0 ? `已完成 ${done} / ${total} 件` : '正在准备只读查询…'
+  return {
+    visible: running.value,
+    done,
+    total,
+    percent: progressPercent.value,
+    eta,
+    status: running.value ? 'run' : 'done',
+    summary,
+    detail: currentTask.value ? `请求 ${currentTask.value.telemetry.requestCount} 次` : '',
+    label: '专利年费智能核查',
+    mode: 'state',
+    stage: executionLabel(currentTask.value?.status ?? 'RUNNING'),
+  }
+})
+
+useTopProgress(topProgressState, computed(() => props.isActive))
+
+const yearColumns = Array.from({ length: 20 }, (_, i) => i + 1)
+
+function executionLabel(status: string): string {
+  const map: Record<string, string> = {
+    QUEUED: '排队中',
+    RUNNING: '查询中',
+    SUCCEEDED: '已查询',
+    FAILED: '失败',
+    PARTIAL: '部分完成',
+    PAUSED: '已暂停',
+    CANCELLED: '已取消',
+    AUTH_REQUIRED: '待重新登录',
+    UNKNOWN: '未知',
+  }
+  return map[status] ?? status
+}
+
+function feeStatusLabel(status: string): string {
+  const map: Record<string, string> = {
+    PAID: '已缴',
+    UNPAID: '待缴',
+    PARTIALLY_PAID: '部分已缴',
+    NOT_APPLICABLE: '不适用',
+    NO_PAYABLE_RECORD: '无应缴记录',
+    UNKNOWN: '未知',
+  }
+  return map[status] ?? status
+}
+
+function riskStatusLabel(status: string): string {
+  const map: Record<string, string> = {
+    NORMAL: '无应缴/正常',
+    UPCOMING: '关注期待缴',
+    URGENT: '紧急临期',
+    OVERDUE: '逾期/滞纳',
+    LEGAL_STATUS_RISK: '法律状态风险',
+    RECONCILIATION_CONFLICT: '对账冲突',
+    MANUAL_REVIEW_REQUIRED: '待人工核查',
+    UNKNOWN: '未知/失败',
+  }
+  return map[status] ?? status
+}
+
+function riskTagClass(status: string): string {
+  if (status === 'OVERDUE' || status === 'URGENT' || status === 'LEGAL_STATUS_RISK') return 'pink'
+  if (status === 'UPCOMING' || status === 'RECONCILIATION_CONFLICT' || status === 'UNKNOWN') return 'orange'
+  if (status === 'NORMAL') return 'green'
+  return 'gray'
+}
+
+function severityTagClass(severity: string): string {
+  if (severity === 'P0') return 'pink'
+  if (severity === 'P1') return 'orange'
+  if (severity === 'P2') return 'blue'
+  return 'gray'
+}
+
+async function refreshSession(): Promise<void> {
+  if (checkingSession.value) return
+  checkingSession.value = true
+  try {
+    const res = await client.checkSession()
+    interactiveSession.value = res.interactive
+    cpquerySession.value = res.cpquery
+  } finally {
+    checkingSession.value = false
+  }
+}
+
+async function openCnipa(target: 'interactive' | 'cpquery'): Promise<void> {
+  await client.openPortal(target)
+}
+
+function parseManualInput(): void {
+  importError.value = ''
+  showInvalidDetails.value = false
+  const summary = buildBatchFromManualInput(manualText.value)
+  batchSummary.value = summary
+  if (summary.validUniqueCount === 0) {
+    importError.value = '未识别到有效申请号，请检查格式（支持 13 位/9 位、带点及 ZL/CN 前缀）。'
+  }
+}
+
+function fillSamplePlaceholder(): void {
+  manualText.value = '2099100000003\n2099100000018'
+  parseManualInput()
+}
+
+function clearManualInput(): void {
+  manualText.value = ''
+  batchSummary.value = null
+  importError.value = ''
+}
+
+function triggerFilePick(): void {
+  fileInputRef.value?.click()
+}
+
+async function processUploadedFile(file: File): Promise<void> {
+  importError.value = ''
+  uploadedFileName.value = file.name
+  try {
+    if (/\.csv$/i.test(file.name)) {
+      const text = await file.text()
+      const preview = previewCsvText(text)
+      sheetPreview.value = preview
+      columnMapping.value = { ...preview.suggestedMapping }
+    } else {
+      const buffer = await file.arrayBuffer()
+      const preview = await previewSpreadsheetBuffer(buffer)
+      sheetPreview.value = preview
+      columnMapping.value = { ...preview.suggestedMapping }
+    }
+    batchSummary.value = null
+  } catch (err) {
+    importError.value = err instanceof Error ? err.message : '读取表格失败，请确认文件未损坏。'
+  }
+}
+
+async function onFileSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (file) await processUploadedFile(file)
+  input.value = ''
+}
+
+async function onFileDrop(event: DragEvent): Promise<void> {
+  isDragOver.value = false
+  const file = event.dataTransfer?.files?.[0]
+  if (file) await processUploadedFile(file)
+}
+
+function confirmSheetMapping(): void {
+  importError.value = ''
+  showInvalidDetails.value = false
+  if (!sheetPreview.value || columnMapping.value.applicationNumber === undefined) {
+    importError.value = '请先映射“申请号”列（必选）。'
+    return
+  }
+  batchSummary.value = buildBatchFromMappedSheet(
+    sheetPreview.value,
+    columnMapping.value,
+    sheetPreview.value.selectedSheet === 'CSV' ? 'csv' : 'excel',
+  )
+}
+
+function loadHistory(): void {
+  historyTasks.value = listAnnuityTasks(ownerScope.value)
+}
+
+function selectHistoryTask(task: AnnuityVerificationTask): void {
+  currentTask.value = task
+  batchSummary.value = {
+    totalRaw: task.identities.length,
+    validUniqueCount: task.completedAppNos.length + task.pendingAppNos.length,
+    duplicateCount: 0,
+    invalidCount: 0,
+    multiCaseAppNoCount: 0,
+    items: task.identities,
+    uniqueValidAppNumbers: [...task.completedAppNos, ...task.pendingAppNos],
+    duplicateAppNumbers: [],
+    ambiguousAppNumbers: [],
+  }
+  statusTone.value = 'info'
+  statusNotice.value = `已载入历史任务 ${task.taskId}`
+}
+
+async function startVerification(resume = false): Promise<void> {
+  if (running.value) return
+  importError.value = ''
+  statusNotice.value = ''
+
+  let task = resume ? currentTask.value : null
+  if (!task) {
+    if (!batchSummary.value || batchSummary.value.uniqueValidAppNumbers.length === 0) {
+      importError.value = '请先在上方导入并预检至少 1 个有效申请号。'
+      return
+    }
+    const now = new Date().toISOString()
+    task = {
+      taskId: `annuity_${Date.now()}`,
+      schemaVersion: 1,
+      ownerScope: ownerScope.value,
+      createdAt: now,
+      updatedAt: now,
+      inputSummary: `${batchSummary.value.uniqueValidAppNumbers.length} 件去重专利`,
+      policy: {
+        mode: mode.value,
+        annualFeeOnly: annualFeeOnly.value,
+        watchWindowDays: watchWindowDays.value,
+        batchSize: batchSize.value,
+        saveEvidence: true,
+      },
+      status: 'QUEUED',
+      identities: batchSummary.value.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batchSummary.value.uniqueValidAppNumbers],
+      telemetry: {
+        totalQueryMs: 0,
+        requestCount: 0,
+        retryCount: 0,
+        authExpiredCount: 0,
+        exportCount: 0,
+      },
+    }
+    currentTask.value = task
+  }
+
+  running.value = true
+  pauseRequested.value = false
+  cancelRequested.value = false
+  try {
+    const updated = await executeWorkflowAction({
+      workflowId: 'patent-annuity-verification',
+      categoryId: 'quality-inspection',
+      trigger: resume ? 'resume' : 'manual',
+      completionMode: 'classified-result',
+      action: async handle => {
+        const res = await runAnnuityVerificationTask(task, client, {
+          shouldPause: () => pauseRequested.value,
+          shouldCancel: () => cancelRequested.value,
+          onProgress: (t, eta) => {
+            currentTask.value = { ...t }
+            etaMs.value = eta
+          },
+          onCheckpoint: t => {
+            saveAnnuityTask(t)
+            loadHistory()
+          },
+        })
+        handle.recordResult({
+          status: res.status === 'SUCCEEDED' ? 'verified' : res.status === 'PARTIAL' ? 'pending' : 'failed',
+          count: res.completedAppNos.length,
+          unit: 'checked_record',
+        })
+        return res
+      },
+      classifyResult: result => ({
+        status:
+          result.status === 'CANCELLED'
+            ? 'cancelled'
+            : result.status === 'AUTH_REQUIRED'
+              ? 'blocked'
+              : result.status === 'PARTIAL'
+                ? 'partial_success'
+                : result.status === 'SUCCEEDED'
+                  ? 'success'
+                  : 'failed',
+        metrics: {
+          completed: result.completedAppNos.length,
+          pending: result.pendingAppNos.length,
+          requests: result.telemetry.requestCount,
+        },
+      }),
+    })
+    currentTask.value = { ...updated }
+    if (updated.status === 'AUTH_REQUIRED') {
+      statusTone.value = 'warn'
+      statusNotice.value = 'CNIPA 登录已失效或受限，任务已安全暂停。请重新登录后点击“继续核查”。'
+    } else if (updated.status === 'SUCCEEDED') {
+      statusTone.value = 'ok'
+      statusNotice.value = '核查完成！提示：无应缴费记录不代表历史费用已全部缴纳。'
+    } else if (updated.status === 'PARTIAL') {
+      statusTone.value = 'warn'
+      statusNotice.value = '部分案件查询失败或返回未知状态，请前往“异常对照”复核。'
+    } else if (updated.status === 'CANCELLED') {
+      statusTone.value = 'info'
+      statusNotice.value = '已取消当前核查，已完成的结果均已本地保留。'
+    }
+  } finally {
+    running.value = false
+    etaMs.value = null
+  }
+}
+
+function saveReview(status: 'CONFIRMED_ANOMALY' | 'ACCEPTED_DIFF' | 'MANUAL_FOLLOWUP'): void {
+  if (!selectedCase.value || !currentTask.value) return
+  const updated: AnnuityCaseResult = {
+    ...selectedCase.value,
+    manualReview: { status, note: reviewNote.value.trim(), reviewedAt: new Date().toISOString() },
+  }
+  currentTask.value.resultsByAppNo[updated.applicationNumber] = updated
+  selectedCase.value = updated
+  saveAnnuityTask(currentTask.value)
+  statusTone.value = 'ok'
+  statusNotice.value = `已保存本地人工复核记录（不写回 EASY）：${updated.applicationNumber}`
+}
+
+function exportReport(): void {
+  if (!currentTask.value) return
+  currentTask.value.telemetry.exportCount += 1
+  saveAnnuityTask(currentTask.value)
+  exportAnnuityReportXlsx(currentTask.value, filteredResults.value)
+}
+
+function matrixCellText(result: AnnuityCaseResult, year: number): string {
+  const hit = result.cnipaFees.find(f => f.patentYear === year)
+  if (!hit) return '—'
+  if (hit.feeCategory === 'SURCHARGE') return '滞'
+  if (hit.paymentStatus === 'UNPAID') return '待'
+  if (hit.paymentStatus === 'PAID') return '缴'
+  return '?'
+}
+
+function matrixCellTitle(result: AnnuityCaseResult, year: number): string {
+  const hit = result.cnipaFees.find(f => f.patentYear === year)
+  if (!hit) return `第 ${year} 年：未返回官方记录（不代表已缴）`
+  return `第 ${year} 年 · ${hit.feeTypeRaw || hit.feeType || '费用'} · 金额 ${hit.payableAmount ?? '未知'} · 截止 ${hit.normalDueDate ?? '未知'}`
+}
+
+function matrixCellClass(result: AnnuityCaseResult, year: number): string {
+  const hit = result.cnipaFees.find(f => f.patentYear === year)
+  if (!hit) return 'm-unknown'
+  if (hit.feeCategory === 'SURCHARGE') return 'm-overdue'
+  if (hit.paymentStatus === 'UNPAID') return 'm-unpaid'
+  if (hit.paymentStatus === 'PAID') return 'm-paid'
+  return 'm-unknown'
+}
+
+onMounted(() => {
+  loadHistory()
+  void refreshSession()
+})
+</script>
+
+<template>
+  <div class="annuity-desk">
+    <!-- 1. 平台会话连接 -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>1. 平台会话连接</h2>
+          <p class="annuity-sub">纯只读核查，不触发下单或缴费写入；CNIPA 与 EASY 会话相互独立。</p>
+        </div>
+        <div class="annuity-head-tools">
+          <span class="home-live-tag" :class="{ busy: checkingSession }">
+            <i />
+            {{ checkingSession ? '正在探测会话…' : '只读安全模式' }}
+          </span>
+          <button type="button" class="home-tool-btn" :disabled="checkingSession" @click="refreshSession">
+            刷新连接
+          </button>
+        </div>
+      </div>
+
+      <div class="annuity-conn-grid">
+        <article class="annuity-conn-card" :class="{ ok: interactiveSession?.authenticated }">
+          <div class="annuity-conn-top">
+            <div>
+              <strong>CNIPA 专利缴费服务</strong>
+              <small>主查询源 · interactive.cponline.cnipa.gov.cn</small>
+            </div>
+            <span class="tag" :class="interactiveSession?.authenticated ? 'green' : 'orange'">
+              {{ interactiveSession?.authenticated ? '已连接' : '未连接' }}
+            </span>
+          </div>
+          <div class="annuity-conn-foot">
+            <span>{{ interactiveSession?.displayName ? `当前账号：${interactiveSession.displayName}` : (interactiveSession?.message || '请打开并登录官方缴费查询页') }}</span>
+            <button v-if="!interactiveSession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('interactive')">
+              打开缴费页
+            </button>
+          </div>
+        </article>
+
+        <article class="annuity-conn-card" :class="{ ok: cpquerySession?.authenticated }">
+          <div class="annuity-conn-top">
+            <div>
+              <strong>CNIPA 审查信息查询</strong>
+              <small>辅助源 · cpquery.cponline.cnipa.gov.cn</small>
+            </div>
+            <span class="tag" :class="cpquerySession?.authenticated ? 'green' : 'gray'">
+              {{ cpquerySession?.authenticated ? '已连接' : '未连接' }}
+            </span>
+          </div>
+          <div class="annuity-conn-foot">
+            <span>{{ cpquerySession?.displayName ? `当前账号：${cpquerySession.displayName}` : '用于后续历史费用与法律状态核对' }}</span>
+            <button v-if="!cpquerySession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('cpquery')">
+              打开查询页
+            </button>
+          </div>
+        </article>
+
+        <article class="annuity-conn-card" :class="{ ok: connection.sessionStatus === 'authenticated' }">
+          <div class="annuity-conn-top">
+            <div>
+              <strong>EASY 内部系统</strong>
+              <small>可选源 · 仅双源对账需要</small>
+            </div>
+            <span class="tag" :class="connection.sessionStatus === 'authenticated' ? 'green' : 'gray'">
+              {{ connection.sessionStatus === 'authenticated' ? '已连接' : '未连接' }}
+            </span>
+          </div>
+          <div class="annuity-conn-foot">
+            <span>{{ connection.displayName ? `当前登录：${connection.displayName}` : '仅查 CNIPA 时无需登录 EASY' }}</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 2. 案件导入与核查策略 -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>2. 案件导入与核查策略</h2>
+          <p class="annuity-sub">先预检去重申请号，再按保守批次发起只读查询。</p>
+        </div>
+        <span v-if="batchSummary" class="tag purple">
+          已预检 {{ batchSummary.validUniqueCount }} 件有效专利
+        </span>
+      </div>
+
+      <div class="tabs annuity-tabs">
+        <button type="button" :class="{ on: sourceTab === 'manual' }" @click="sourceTab = 'manual'">手动粘贴</button>
+        <button type="button" :class="{ on: sourceTab === 'file' }" @click="sourceTab = 'file'">Excel / CSV 导入</button>
+        <button type="button" :class="{ on: sourceTab === 'easy' }" @click="sourceTab = 'easy'">EASY 在线导入</button>
+        <button type="button" :class="{ on: sourceTab === 'history' }" @click="sourceTab = 'history'; loadHistory()">历史任务</button>
+      </div>
+
+      <div v-if="sourceTab === 'manual'" class="annuity-source-box">
+        <textarea
+          v-model="manualText"
+          class="annuity-textarea"
+          rows="4"
+          placeholder="每行粘贴一个申请号，支持带点、ZL/CN 前缀、全角字符、逗号或制表符分隔"
+        />
+        <div class="annuity-inline-actions">
+          <button type="button" class="solid" @click="parseManualInput">预检申请号</button>
+          <button type="button" class="ghost" @click="fillSamplePlaceholder">填入合成测试号</button>
+          <button v-if="manualText" type="button" class="ghost" @click="clearManualInput">清空</button>
+        </div>
+      </div>
+
+      <div v-else-if="sourceTab === 'file'" class="annuity-source-box">
+        <input
+          ref="fileInputRef"
+          type="file"
+          accept=".xlsx,.csv"
+          class="sr-only"
+          @change="onFileSelected"
+        >
+        <div
+          class="annuity-dropzone"
+          :class="{ over: isDragOver }"
+          @click="triggerFilePick"
+          @dragover.prevent="isDragOver = true"
+          @dragleave="isDragOver = false"
+          @drop.prevent="onFileDrop"
+        >
+          <strong>{{ uploadedFileName ? `已选择：${uploadedFileName}` : '点击选择或拖入 .xlsx / .csv 文件' }}</strong>
+          <span>导入后先确认表头列映射，再执行去重与格式预检</span>
+        </div>
+
+        <div v-if="sheetPreview" class="annuity-map-panel">
+          <div class="annuity-map-grid">
+            <label class="annuity-field">
+              <span>申请号列（必选）</span>
+              <ThemeSelect
+                :model-value="mappingValue('applicationNumber')"
+                :options="mappingOptions"
+                aria-label="申请号列"
+                @update:model-value="v => setMappingValue('applicationNumber', v)"
+              />
+            </label>
+            <label class="annuity-field">
+              <span>我方文号列</span>
+              <ThemeSelect
+                :model-value="mappingValue('caseVolume')"
+                :options="mappingOptions"
+                aria-label="我方文号列"
+                @update:model-value="v => setMappingValue('caseVolume', v)"
+              />
+            </label>
+            <label class="annuity-field">
+              <span>客户名称列</span>
+              <ThemeSelect
+                :model-value="mappingValue('clientName')"
+                :options="mappingOptions"
+                aria-label="客户名称列"
+                @update:model-value="v => setMappingValue('clientName', v)"
+              />
+            </label>
+            <label class="annuity-field">
+              <span>内部官费列</span>
+              <ThemeSelect
+                :model-value="mappingValue('internalFeeAmount')"
+                :options="mappingOptions"
+                aria-label="内部官费列"
+                @update:model-value="v => setMappingValue('internalFeeAmount', v)"
+              />
+            </label>
+            <label class="annuity-field">
+              <span>内部期限列</span>
+              <ThemeSelect
+                :model-value="mappingValue('internalDueDate')"
+                :options="mappingOptions"
+                aria-label="内部期限列"
+                @update:model-value="v => setMappingValue('internalDueDate', v)"
+              />
+            </label>
+            <button type="button" class="solid" @click="confirmSheetMapping">应用映射并预检</button>
+          </div>
+          <div v-if="sheetPreview.sampleRows.length" class="annuity-preview-wrap">
+            <table class="grid">
+              <thead>
+                <tr>
+                  <th v-for="(h, idx) in sheetPreview.headers" :key="idx">{{ h || `列 ${idx + 1}` }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, rIdx) in sheetPreview.sampleRows.slice(0, 3)" :key="rIdx">
+                  <td v-for="(_, cIdx) in sheetPreview.headers" :key="cIdx">{{ row[cIdx] || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="sourceTab === 'easy'" class="annuity-source-box">
+        <div class="annuity-easy-note">
+          <strong>已复用 PatMail 统一 EASY 桥接（受后台 WorkflowWal 保护）</strong>
+          <p>当前双源对账支持在「Excel / CSV 导入」中映射内部官费与期限字段；后续将联动“专利查询 / 费用查询”页面实现跨页勾选一键推送。</p>
+        </div>
+      </div>
+
+      <div v-else class="annuity-source-box">
+        <div v-if="historyTasks.length === 0" class="annuity-empty-inline">暂无历史核查任务记录。</div>
+        <div v-for="item in historyTasks" :key="item.taskId" class="annuity-history-item">
+          <div>
+            <strong>{{ item.inputSummary }}</strong>
+            <small>{{ item.taskId }} · {{ item.updatedAt.slice(0, 19).replace('T', ' ') }}</small>
+          </div>
+          <div class="annuity-inline-actions">
+            <span class="tag gray">{{ executionLabel(item.status) }}</span>
+            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item)">载入任务</button>
+          </div>
+        </div>
+      </div>
+
+      <p v-if="importError" class="annuity-alert error">{{ importError }}</p>
+
+      <div v-if="batchSummary" class="annuity-precheck-bar">
+        <span class="chip">原始输入 <b>{{ batchSummary.totalRaw }}</b></span>
+        <span class="tag green">有效去重 <b>{{ batchSummary.validUniqueCount }}</b></span>
+        <span class="tag gray">重复跳过 <b>{{ batchSummary.duplicateCount }}</b></span>
+        <span class="tag" :class="batchSummary.invalidCount > 0 ? 'pink' : 'gray'">无效待修 <b>{{ batchSummary.invalidCount }}</b></span>
+        <span class="tag" :class="batchSummary.multiCaseAppNoCount > 0 ? 'orange' : 'gray'">多案卷歧义 <b>{{ batchSummary.multiCaseAppNoCount }}</b></span>
+        <button
+          v-if="invalidIdentities.length > 0"
+          type="button"
+          class="linkish"
+          @click="showInvalidDetails = !showInvalidDetails"
+        >
+          {{ showInvalidDetails ? '收起无效明细' : '查看无效明细' }}
+        </button>
+      </div>
+      <div v-if="showInvalidDetails && invalidIdentities.length" class="annuity-invalid-list">
+        <div v-for="bad in invalidIdentities.slice(0, 10)" :key="bad.recordKey">
+          <code>{{ bad.rawInput }}</code> · {{ bad.warnings.join('；') }}
+        </div>
+      </div>
+
+      <div class="annuity-strategy-divider" />
+
+      <div class="annuity-strategy-bar">
+        <div class="annuity-strategy-fields">
+          <label class="annuity-field">
+            <span>核查模式</span>
+            <ThemeSelect v-model="mode" :options="modeOptions" :disabled="running" aria-label="核查模式" />
+          </label>
+          <label class="annuity-field">
+            <span>关注周期</span>
+            <ThemeSelect v-model="watchWindowDays" :options="watchWindowOptions" :disabled="running" aria-label="关注周期" />
+          </label>
+          <label class="annuity-field">
+            <span>批次大小</span>
+            <ThemeSelect v-model="batchSize" :options="batchSizeOptions" :disabled="running" aria-label="批次大小" />
+          </label>
+          <label class="home-picker-item annuity-check-chip">
+            <input v-model="annualFeeOnly" type="checkbox" :disabled="running">
+            <span>仅看年费与滞纳金</span>
+          </label>
+        </div>
+
+        <div class="annuity-run-actions">
+          <button type="button" class="solid" :disabled="running" @click="startVerification(false)">
+            {{ running ? '核查执行中…' : '开始核查' }}
+          </button>
+          <button
+            v-if="currentTask && currentTask.pendingAppNos.length > 0 && !running"
+            type="button"
+            class="ghost"
+            @click="startVerification(true)"
+          >
+            继续核查
+          </button>
+          <button v-if="running" type="button" class="ghost" @click="pauseRequested = true">暂停</button>
+          <button v-if="running" type="button" class="ghost" @click="cancelRequested = true">取消</button>
+          <button type="button" class="ghost" :disabled="!currentTask" @click="exportReport">导出 Excel 报告</button>
+        </div>
+      </div>
+
+      <div v-if="currentTask" class="annuity-progress-box">
+        <div class="annuity-progress-head">
+          <span class="tag" :class="currentTask.status === 'SUCCEEDED' ? 'green' : currentTask.status === 'AUTH_REQUIRED' ? 'orange' : 'purple'">
+            {{ executionLabel(currentTask.status) }}
+          </span>
+          <span>已完成 <b>{{ currentTask.completedAppNos.length }}</b> / 待查 <b>{{ currentTask.pendingAppNos.length }}</b> · 进度 <b>{{ progressPercent }}%</b></span>
+          <span class="annuity-meta-right">
+            请求 {{ currentTask.telemetry.requestCount }} 次 · 重试 {{ currentTask.telemetry.retryCount }} 次
+            <template v-if="etaMs !== null"> · 预计剩余 {{ Math.max(1, Math.round(etaMs / 1000)) }} 秒</template>
+          </span>
+        </div>
+        <div class="annuity-progress-track">
+          <div class="annuity-progress-fill" :style="{ width: progressPercent + '%' }" />
+        </div>
+        <p v-if="statusNotice" class="annuity-alert" :class="statusTone">{{ statusNotice }}</p>
+      </div>
+    </section>
+
+    <!-- 3. 核查结果工作台 -->
+    <template v-if="currentTask">
+      <div class="metric-row annuity-metrics">
+        <article class="metric tone-pink">
+          <div class="metric-body">
+            <b>已核查案件</b>
+            <strong>{{ kpiStats.total }}</strong>
+            <small :class="{ down: kpiStats.failCount > 0 }">失败 / 未知：{{ kpiStats.failCount }} 件</small>
+          </div>
+        </article>
+        <article class="metric tone-orange">
+          <div class="metric-body">
+            <b>有待缴记录</b>
+            <strong>{{ kpiStats.unpaidCount }}</strong>
+            <small>应缴合计：{{ kpiStats.payableSum ? `¥${kpiStats.payableSum}` : '—' }}</small>
+          </div>
+        </article>
+        <article class="metric tone-rose">
+          <div class="metric-body">
+            <b>风险与对账异常</b>
+            <strong>{{ kpiStats.riskTotal }}</strong>
+            <small>P0：{{ kpiStats.p0Count }} · P1：{{ kpiStats.p1Count }}</small>
+          </div>
+        </article>
+        <article class="metric tone-green">
+          <div class="metric-body">
+            <b>无应缴记录</b>
+            <strong>{{ kpiStats.noPayableCount }}</strong>
+            <small>不代表历史费用已全部缴纳</small>
+          </div>
+        </article>
+      </div>
+
+      <section class="card">
+        <div class="annuity-result-bar">
+          <div class="tabs annuity-tabs-inline">
+            <button type="button" :class="{ on: resultView === 'overview' }" @click="resultView = 'overview'">案件总览 ({{ filteredResults.length }})</button>
+            <button type="button" :class="{ on: resultView === 'fees' }" @click="resultView = 'fees'">费用明细 ({{ feeDetailRows.length }})</button>
+            <button type="button" :class="{ on: resultView === 'matrix' }" @click="resultView = 'matrix'">年费矩阵</button>
+            <button type="button" :class="{ on: resultView === 'anomalies' }" @click="resultView = 'anomalies'">异常对照 ({{ anomalyRows.length }})</button>
+          </div>
+
+          <div class="filters annuity-filters">
+            <label class="grow">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+              <input v-model="searchText" placeholder="搜索申请号 / 我方文号 / 客户">
+            </label>
+            <div class="annuity-filter-select">
+              <ThemeSelect v-model="riskFilter" :options="riskFilterOptions" aria-label="筛选风险状态" />
+            </div>
+          </div>
+        </div>
+
+        <div v-if="resultView === 'overview'" class="annuity-table-wrap">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th>申请号</th>
+                <th>我方文号</th>
+                <th>查询状态</th>
+                <th>费用状态</th>
+                <th>应缴合计</th>
+                <th>最近期限</th>
+                <th>风险级别</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="filteredResults.length === 0">
+                <td colspan="8" class="annuity-empty-cell">当前筛选条件下暂无案件记录。</td>
+              </tr>
+              <tr v-for="r in filteredResults" :key="r.applicationNumber">
+                <td class="mono">{{ r.applicationNumber }}</td>
+                <td>{{ r.identity.caseVolume || '—' }}</td>
+                <td><span class="tag gray">{{ executionLabel(r.executionStatus) }}</span></td>
+                <td>{{ feeStatusLabel(r.feeStatus) }}</td>
+                <td class="mono">{{ r.payableTotal ? `¥${r.payableTotal}` : '—' }}</td>
+                <td class="mono">{{ r.nearestDueDate ?? '—' }}</td>
+                <td><span class="tag" :class="riskTagClass(r.riskStatus)">{{ riskStatusLabel(r.riskStatus) }}</span></td>
+                <td><button type="button" class="go" @click="selectedCase = r; reviewNote = r.manualReview?.note ?? ''">详情</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else-if="resultView === 'fees'" class="annuity-table-wrap">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th>申请号</th>
+                <th>来源</th>
+                <th>费用名称</th>
+                <th>年度</th>
+                <th>应缴金额</th>
+                <th>正常期限</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="feeDetailRows.length === 0">
+                <td colspan="7" class="annuity-empty-cell">当前结果暂未包含费用明细记录。</td>
+              </tr>
+              <tr v-for="f in feeDetailRows" :key="f.recordId">
+                <td class="mono">{{ f.applicationNumber }}</td>
+                <td><span class="tag" :class="f.source === 'CNIPA' ? 'purple' : 'blue'">{{ f.source }}</span></td>
+                <td>{{ f.feeTypeRaw || f.feeType || '未分类' }}</td>
+                <td>{{ f.patentYear ? `第 ${f.patentYear} 年` : '—' }}</td>
+                <td class="mono">{{ f.payableAmount ? `¥${f.payableAmount}` : '—' }}</td>
+                <td class="mono">{{ f.normalDueDate ?? '—' }}</td>
+                <td>{{ feeStatusLabel(f.paymentStatus) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else-if="resultView === 'matrix'" class="annuity-table-wrap">
+          <div class="annuity-legend">
+            <span class="m-pill m-overdue">滞 滞纳金</span>
+            <span class="m-pill m-unpaid">待 待缴</span>
+            <span class="m-pill m-paid">缴 已缴</span>
+            <span class="m-pill m-unknown">— 未返回记录（不代表已缴）</span>
+          </div>
+          <table class="grid annuity-matrix">
+            <thead>
+              <tr>
+                <th class="sticky-col">申请号</th>
+                <th v-for="y in yearColumns" :key="y">Y{{ y }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in filteredResults" :key="r.applicationNumber">
+                <td class="mono sticky-col">{{ r.applicationNumber }}</td>
+                <td v-for="y in yearColumns" :key="y" class="m-cell" :title="matrixCellTitle(r, y)">
+                  <span class="m-pill" :class="matrixCellClass(r, y)">{{ matrixCellText(r, y) }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-else class="annuity-anomaly-list">
+          <div v-if="anomalyRows.length === 0" class="annuity-empty-inline">
+            未发现风险或双源对账异常。
+          </div>
+          <article v-for="row in anomalyRows" :key="row.finding.findingId" class="annuity-diff-card">
+            <div class="annuity-diff-head">
+              <div class="annuity-inline-actions">
+                <span class="tag" :class="severityTagClass(row.finding.severity)">{{ row.finding.severity }} · {{ row.finding.ruleId }}</span>
+                <strong class="mono">{{ row.finding.applicationNumber }}</strong>
+                <span>{{ row.finding.title }}</span>
+              </div>
+              <button type="button" class="home-tool-btn" @click="selectedCase = row.result; reviewNote = row.result.manualReview?.note ?? ''">
+                复核详情
+              </button>
+            </div>
+            <div v-if="row.diff" class="annuity-diff-compare">
+              <div class="diff-side easy">
+                <small>EASY 内部记录</small>
+                <b>{{ row.diff.easyValue || '—' }}</b>
+              </div>
+              <div class="diff-mid">
+                <span>{{ row.diff.diffValue || '存在差异' }}</span>
+              </div>
+              <div class="diff-side cnipa">
+                <small>CNIPA 官方数据</small>
+                <b>{{ row.diff.cnipaValue || '—' }}</b>
+              </div>
+            </div>
+            <p class="annuity-diff-desc">{{ row.finding.description }}</p>
+            <div class="annuity-diff-foot">
+              <span>建议动作：{{ row.finding.recommendedAction }}</span>
+              <span class="tag gray">确认度：{{ row.finding.confidence }}</span>
+            </div>
+          </article>
+        </div>
+      </section>
+    </template>
+
+    <!-- 案件详情 Drawer -->
+    <div v-if="selectedCase" class="annuity-drawer-mask" @click.self="selectedCase = null">
+      <aside class="annuity-drawer">
+        <div class="annuity-drawer-head">
+          <div>
+            <h3>{{ selectedCase.applicationNumber }}</h3>
+            <small>{{ selectedCase.identity.caseVolume || '未关联我方文号' }} · {{ selectedCase.identity.clientName || '未关联客户' }}</small>
+          </div>
+          <button type="button" class="qr-close" aria-label="关闭详情" @click="selectedCase = null">×</button>
+        </div>
+
+        <div class="annuity-drawer-tags">
+          <span class="tag gray">查询：{{ executionLabel(selectedCase.executionStatus) }}</span>
+          <span class="tag gray">费用：{{ feeStatusLabel(selectedCase.feeStatus) }}</span>
+          <span class="tag" :class="riskTagClass(selectedCase.riskStatus)">{{ riskStatusLabel(selectedCase.riskStatus) }}</span>
+        </div>
+
+        <p v-if="selectedCase.errorMessage" class="annuity-alert error">{{ selectedCase.errorMessage }}</p>
+
+        <section class="annuity-drawer-sec">
+          <h4>风险与对账发现（{{ selectedCase.findings.length }}）</h4>
+          <p v-if="selectedCase.findings.length === 0" class="annuity-empty-inline">暂无风险发现记录。</p>
+          <ul v-else class="annuity-finding-list">
+            <li v-for="f in selectedCase.findings" :key="f.findingId">
+              <span class="tag" :class="severityTagClass(f.severity)">{{ f.severity }} · {{ f.ruleId }}</span>
+              <strong>{{ f.title }}</strong>
+              <p>{{ f.description }}</p>
+            </li>
+          </ul>
+        </section>
+
+        <section class="annuity-drawer-sec">
+          <h4>本地人工复核（仅保存本机，不写回 EASY）</h4>
+          <textarea v-model="reviewNote" class="annuity-textarea" rows="3" placeholder="输入核查备注或差异原因说明…" />
+          <div class="annuity-inline-actions">
+            <button type="button" class="solid" @click="saveReview('CONFIRMED_ANOMALY')">确认异常</button>
+            <button type="button" class="ghost" @click="saveReview('ACCEPTED_DIFF')">接受差异</button>
+            <button type="button" class="ghost" @click="saveReview('MANUAL_FOLLOWUP')">待人工跟进</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.annuity-desk { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.annuity-sub { margin: 3px 0 0; font-size: 12.5px; color: var(--sub); }
+.annuity-head-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.annuity-conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.annuity-conn-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 14px; border: 1px solid #f0e2ec; background: linear-gradient(180deg, #fff 0%, #fffbfd 100%); transition: border-color .16s ease, box-shadow .16s ease; }
+.annuity-conn-card.ok { border-color: #cdecd9; background: linear-gradient(180deg, #fff 0%, #f5fcf8 100%); }
+.annuity-conn-card:hover { border-color: #f3c4d9; box-shadow: 0 6px 16px #f6d7e530; }
+.annuity-conn-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.annuity-conn-top strong { display: block; font-size: 14px; color: var(--text); }
+.annuity-conn-top small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--sub); }
+.annuity-conn-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: #66758f; margin-top: auto; }
+.annuity-tabs { margin-bottom: 12px; }
+.annuity-tabs button, .annuity-tabs-inline button { font-size: 13px; font-weight: 600; transition: background .15s ease, color .15s ease; }
+.annuity-source-box { display: flex; flex-direction: column; gap: 10px; }
+.annuity-textarea { width: 100%; border: 1px solid #eadff0; border-radius: 12px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.5; background: #fffdfd; }
+.annuity-textarea:focus { border-color: #ff7aaa; box-shadow: 0 0 0 3px #ff4f931a; }
+.annuity-inline-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.annuity-dropzone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 24px 16px; border: 1.5px dashed #f0c2d8; border-radius: 14px; background: #fff9fc; color: #66758f; cursor: pointer; text-align: center; transition: border-color .15s ease, background .15s ease; }
+.annuity-dropzone strong { color: var(--text); font-size: 13.5px; }
+.annuity-dropzone span { font-size: 12px; color: var(--sub); }
+.annuity-dropzone:hover, .annuity-dropzone.over { border-color: #ff4f93; background: #fff0f6; }
+.annuity-map-panel { display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; border: 1px solid #f3e4ec; border-radius: 12px; background: #fffafd; }
+.annuity-map-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: end; }
+.annuity-field { display: flex; flex-direction: column; gap: 5px; min-width: 140px; }
+.annuity-field > span { font-size: 12px; font-weight: 600; color: #5b6782; }
+.annuity-field :deep(.theme-select) { display: block; width: 100%; }
+.annuity-field :deep(.theme-select-trigger) { width: 100%; height: 36px; border-radius: 10px; border-color: #eadff0; font-size: 13px; }
+.annuity-preview-wrap { overflow-x: auto; border: 1px solid #f3e7ee; border-radius: 10px; background: #fff; }
+.annuity-easy-note { padding: 12px 14px; border-radius: 12px; border: 1px solid #f3e4ec; background: #fff9fc; }
+.annuity-easy-note strong { font-size: 13px; color: var(--text); }
+.annuity-easy-note p { margin: 4px 0 0; font-size: 12px; color: #66758f; line-height: 1.5; }
+.annuity-history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid #f3e7ee; background: #fffbfd; }
+.annuity-history-item strong { display: block; font-size: 13px; }
+.annuity-history-item small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--sub); }
+.annuity-precheck-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.annuity-invalid-list { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: #fff5f8; border: 1px solid #f7d0df; font-size: 12px; color: #b42352; display: grid; gap: 4px; }
+.annuity-strategy-divider { height: 1px; background: #f3e7ee; margin: 14px 0; }
+.annuity-strategy-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.annuity-strategy-fields { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.annuity-check-chip { height: 36px; padding: 0 12px; }
+.annuity-run-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.annuity-run-actions button { padding: 0 16px; font-size: 13px; font-weight: 600; }
+.annuity-run-actions button:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+.annuity-progress-box { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: #fff9fc; border: 1px solid #f3d7e5; display: flex; flex-direction: column; gap: 8px; }
+.annuity-progress-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: #4d5975; }
+.annuity-meta-right { margin-left: auto; color: var(--sub); font-size: 12px; font-variant-numeric: tabular-nums; }
+.annuity-progress-track { height: 8px; border-radius: 999px; background: #f6e4ee; overflow: hidden; }
+.annuity-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #ff85b3, #ff4f93, #a864fd); transition: width .22s ease; }
+.annuity-alert { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; background: #f4f7ff; color: #35507c; border: 1px solid #dce6fa; }
+.annuity-alert.ok { background: #e9fbf4; color: #157a45; border-color: #c7efdc; }
+.annuity-alert.warn { background: #fff6e8; color: #9a6700; border-color: #f3d9a8; }
+.annuity-alert.error { background: #fff0f5; color: #c4234e; border-color: #f6c4d6; }
+.annuity-metrics { margin: 0; }
+.annuity-result-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.annuity-tabs-inline { margin-bottom: 0; }
+.annuity-filters { margin-bottom: 0; }
+.annuity-filter-select { width: 168px; }
+.annuity-filter-select :deep(.theme-select) { display: block; width: 100%; }
+.annuity-filter-select :deep(.theme-select-trigger) { width: 100%; height: 36px; border-radius: 10px; border-color: #eadff0; font-size: 13px; }
+.annuity-table-wrap { overflow-x: auto; border: 1px solid #f3e7ee; border-radius: 12px; }
+.annuity-empty-cell { text-align: center !important; padding: 28px !important; color: var(--sub); }
+.annuity-empty-inline { padding: 20px; text-align: center; color: var(--sub); font-size: 13px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.annuity-legend { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-bottom: 1px solid #f3e7ee; background: #fffafd; }
+.annuity-matrix th, .annuity-matrix td { padding: 6px 5px; text-align: center; }
+.sticky-col { position: sticky; left: 0; background: #fff; z-index: 1; text-align: left !important; padding-left: 10px !important; border-right: 1px solid #f3e7ee; }
+.m-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 22px; padding: 0 6px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+.m-unknown { background: #f4f2f7; color: #8c8296; }
+.m-unpaid { background: #fff4df; color: #b25a00; }
+.m-overdue { background: #ffe5ee; color: #c4234e; }
+.m-paid { background: #e6f9ef; color: #157a45; }
+.annuity-anomaly-list { display: grid; gap: 10px; }
+.annuity-diff-card { padding: 12px 14px; border-radius: 14px; border: 1px solid #f3e2ec; background: linear-gradient(180deg, #fff 0%, #fffbfd 100%); display: grid; gap: 8px; }
+.annuity-diff-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.annuity-diff-compare { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 10px; align-items: center; }
+.diff-side { padding: 8px 10px; border-radius: 10px; border: 1px solid #f0e4ec; background: #fff; }
+.diff-side.easy { background: #f8faff; border-color: #e0e8f8; }
+.diff-side.cnipa { background: #fff7fb; border-color: #f5d6e6; }
+.diff-side small { display: block; font-size: 11px; color: var(--sub); }
+.diff-side b { display: block; margin-top: 2px; font-size: 13px; color: var(--text); }
+.diff-mid span { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #ffe8f1; color: #c4234e; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.annuity-diff-desc { margin: 0; font-size: 12.5px; color: #52607a; line-height: 1.5; }
+.annuity-diff-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--sub); }
+.annuity-drawer-mask { position: fixed; inset: 0; z-index: 80; background: #4e405640; display: flex; justify-content: flex-end; }
+.annuity-drawer { width: min(460px, 94vw); height: 100%; background: #fff; border-left: 1px solid #f3e4ec; box-shadow: -12px 0 36px #4e405626; padding: 18px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.annuity-drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-right: 28px; position: relative; }
+.annuity-drawer-head h3 { margin: 0; font-size: 17px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.annuity-drawer-head small { display: block; margin-top: 3px; font-size: 12px; color: var(--sub); }
+.annuity-drawer-head .qr-close { top: -4px; right: -4px; }
+.annuity-drawer-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.annuity-drawer-sec { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid #f3e7ee; }
+.annuity-drawer-sec h4 { margin: 0; font-size: 13.5px; color: var(--text); }
+.annuity-finding-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.annuity-finding-list li { padding: 10px 12px; border-radius: 12px; border: 1px solid #f3e7ee; background: #fffbfd; display: grid; gap: 4px; }
+.annuity-finding-list li strong { font-size: 13px; color: var(--text); }
+.annuity-finding-list li p { margin: 0; font-size: 12px; color: #5b6782; line-height: 1.5; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+@media (max-width: 720px) { .annuity-diff-compare { grid-template-columns: 1fr; } }
+</style>

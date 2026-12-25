@@ -1,0 +1,174 @@
+import { parseBatchPayableResponse } from './parsers'
+import {
+  CNIPA_HTTP_CHANNEL,
+  CNIPA_SESSION_CHANNEL,
+  type CnipaSessionState,
+  type CnipaTabInfo,
+} from './session-contract'
+import type {
+  CnipaApplicationFeeOutcome,
+  CnipaBatchFeeQueryResult,
+  CnipaPlatformCapabilities,
+} from './types'
+
+interface SessionMessageReply {
+  ok: boolean
+  tabs?: CnipaTabInfo[]
+  sessions?: {
+    interactive: CnipaSessionState
+    cpquery: CnipaSessionState
+  }
+  error?: string
+}
+
+interface HttpMessageReply {
+  ok: boolean
+  httpStatus?: number
+  body?: unknown
+  error?: string
+  code?: string
+  observedAt?: string
+}
+
+function defaultSendMessage(payload: Record<string, unknown>): Promise<unknown> {
+  return chrome.runtime.sendMessage(payload)
+}
+
+export class CnipaPlatformClient implements CnipaPlatformCapabilities {
+  constructor(
+    private readonly sendMessage: (payload: Record<string, unknown>) => Promise<unknown> = defaultSendMessage,
+  ) {}
+
+  async listTabs(): Promise<CnipaTabInfo[]> {
+    const reply = (await this.sendMessage({
+      channel: CNIPA_SESSION_CHANNEL,
+      action: 'listTabs',
+    })) as SessionMessageReply | undefined
+    return reply?.ok && Array.isArray(reply.tabs) ? reply.tabs : []
+  }
+
+  async openPortal(target: 'interactive' | 'cpquery' = 'interactive'): Promise<void> {
+    await this.sendMessage({
+      channel: CNIPA_SESSION_CHANNEL,
+      action: 'open',
+      target,
+    })
+  }
+
+  async checkSession(): Promise<{
+    interactive: CnipaSessionState
+    cpquery: CnipaSessionState
+  }> {
+    const reply = (await this.sendMessage({
+      channel: CNIPA_SESSION_CHANNEL,
+      action: 'verify',
+    })) as SessionMessageReply | undefined
+    const now = Date.now()
+    if (!reply?.ok || !reply.sessions) {
+      const msg = reply?.error || '无法连接 CNIPA 会话，请确认已打开并登录官方页面。'
+      return {
+        interactive: {
+          subsystem: 'interactive',
+          authenticated: false,
+          tabId: null,
+          title: '专利缴费服务',
+          status: 'unavailable',
+          message: msg,
+          verifiedAt: now,
+        },
+        cpquery: {
+          subsystem: 'cpquery',
+          authenticated: false,
+          tabId: null,
+          title: '专利审查信息查询',
+          status: 'unavailable',
+          message: msg,
+          verifiedAt: now,
+        },
+      }
+    }
+    return reply.sessions
+  }
+
+  async queryBatchPayableFees(
+    applicationNumbers: readonly string[],
+    options?: { tabId?: number; size?: number; current?: number },
+  ): Promise<CnipaBatchFeeQueryResult> {
+    const size = Math.min(Math.max(options?.size ?? 10, 1), 50)
+    const current = Math.max(options?.current ?? 1, 1)
+    const observedAt = new Date().toISOString()
+    if (applicationNumbers.length === 0) {
+      return {
+        ok: true,
+        outcomes: [],
+        missingApplicationNumbers: [],
+        total: 0,
+        size,
+        current,
+        message: '无待查询申请号',
+        observedAt,
+      }
+    }
+
+    const reply = (await this.sendMessage({
+      channel: CNIPA_HTTP_CHANNEL,
+      operation: 'query_batch_payable_fees',
+      tabId: options?.tabId,
+      applicationNumbers: [...applicationNumbers],
+      size,
+      current,
+    })) as HttpMessageReply | undefined
+
+    if (!reply || (!reply.ok && reply.httpStatus === undefined)) {
+      const message = reply?.error || 'CNIPA 通道未响应或标签页已关闭。'
+      return {
+        ok: false,
+        outcomes: applicationNumbers.map((appNo, idx) => ({
+          applicationNumber: appNo,
+          outcome: reply?.code === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
+          fees: [],
+          message,
+          errorClass: reply?.code === 'AUTH_REQUIRED' ? 'manual_intervention' : 'retryable',
+          observedAt,
+          evidenceRef: `cnipa-err-${Date.now()}#${idx}`,
+        })),
+        missingApplicationNumbers: [],
+        total: null,
+        size,
+        current,
+        errorClass: reply?.code === 'AUTH_REQUIRED' ? 'manual_intervention' : 'retryable',
+        code: reply?.code ?? 'CHANNEL_ERROR',
+        message,
+        observedAt,
+      }
+    }
+
+    return parseBatchPayableResponse({
+      requestedApplicationNumbers: applicationNumbers,
+      httpStatus: reply.httpStatus ?? 0,
+      body: reply.body,
+      observedAt: reply.observedAt ?? observedAt,
+      size,
+      current,
+    })
+  }
+
+  async queryPayableFees(applicationNumber: string, tabId?: number): Promise<CnipaApplicationFeeOutcome> {
+    const batch = await this.queryBatchPayableFees([applicationNumber], { tabId, size: 10, current: 1 })
+    const hit = batch.outcomes[0]
+    if (hit) return hit
+    return {
+      applicationNumber,
+      outcome: 'error',
+      fees: [],
+      message: batch.message || '未返回对应申请号结果。',
+      errorClass: batch.errorClass ?? 'unknown',
+      observedAt: batch.observedAt,
+      evidenceRef: `cnipa-single-miss-${Date.now()}`,
+    }
+  }
+}
+
+export function createCnipaClient(): CnipaPlatformClient {
+  return new CnipaPlatformClient()
+}

@@ -22,6 +22,7 @@ import { QIHU360_AUTOMATION_CHANNEL } from '../shared/qihu360-channel'
 import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
 import { PUBLICATION_INTAKE_CHANNEL } from '../shared/publication-intake-channel'
+import { CNIPA_HTTP_CHANNEL, CNIPA_SESSION_CHANNEL } from '../cnipa/session-contract'
 import { TELEMETRY_CHANNEL } from '../telemetry'
 
 export const CALL_CHANNEL = 'patmail-call'
@@ -132,6 +133,8 @@ export interface BackgroundRegistryDeps {
   handleTelemetry?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleCnipaSession?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleCnipaHttp?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
 }
 
 function err(message: string): BackgroundResponse {
@@ -366,6 +369,32 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
       handle(message, sender, sendResponse) {
         void deps.handleHagueSession(message, sender).then(sendResponse, () => {
           sendResponse({ ok: false, error: 'eHague 登录态验证失败，请重新检测。' })
+        })
+        return true
+      },
+    },
+    {
+      channel: CNIPA_SESSION_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleCnipaSession) {
+          sendResponse({ ok: false, error: 'CNIPA 会话服务未初始化。' })
+          return false
+        }
+        void deps.handleCnipaSession(message, sender).then(sendResponse, () => {
+          sendResponse({ ok: false, error: 'CNIPA 会话检测失败，请确认官方页面已打开。' })
+        })
+        return true
+      },
+    },
+    {
+      channel: CNIPA_HTTP_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleCnipaHttp) {
+          sendResponse({ ok: false, error: 'CNIPA 查询服务未初始化。' })
+          return false
+        }
+        void deps.handleCnipaHttp(message, sender).then(sendResponse, () => {
+          sendResponse({ ok: false, error: 'CNIPA 只读查询通道异常。' })
         })
         return true
       },
