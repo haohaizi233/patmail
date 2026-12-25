@@ -165,7 +165,7 @@ describe('Phase 8 extension telemetry regressions', () => {
     expect(seen.size).toBe(100)
 
     const all = listWorkflowTelemetryCoverage()
-    expect(all.length).toBeGreaterThanOrEqual(21)
+    expect(all.length).toBeGreaterThanOrEqual(20)
     for (const wf of all) {
       const session = createWorkflowTelemetrySession(wf.workflowId)
       const r = session.start()

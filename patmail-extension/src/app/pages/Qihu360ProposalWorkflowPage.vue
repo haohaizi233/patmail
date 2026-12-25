@@ -697,7 +697,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 // Create proposals
 async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise<void> {
   await executeWorkflowAction({
-    workflowId: 'qihu360Proposal',
+    workflowId: 'qihu360Workspace',
     completionMode: 'explicit',
     action: async handle => {
       const targetCount = resumeItem ? 1 : selectedCreateTargets.value.length

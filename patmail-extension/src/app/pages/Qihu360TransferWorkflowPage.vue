@@ -854,7 +854,7 @@ import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 
 async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promise<void> {
   await executeWorkflowAction({
-    workflowId: 'qihu360Transfer',
+    workflowId: 'qihu360Workspace',
     completionMode: 'explicit',
     action: async handle => {
       handle.recordResult({ outcome: 'detected', count: targets.length })

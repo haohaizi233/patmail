@@ -52,6 +52,7 @@ it('authorizes retrying an absent second design when the first design matches ex
  ;(withPlan as unknown as {remote:(name:string)=>Promise<void>}).remote=async()=>{}
  expect(await withPlan.recoverStep({op:'design',index:1,subclass:'3',product:'Second product'},checkpoint)).toMatchObject({outcome:'retry',receipt:{reference:'123',designs:1}})
  const withoutPlan=driver(body)
- expect(await withoutPlan.recoverStep({op:'design',index:1,subclass:'3',product:'Second product'},checkpoint)).toMatchObject({outcome:'unknown',reason:expect.stringContaining('前序设计')})
+ const unverified=await withoutPlan.recoverStep({op:'design',index:1,subclass:'3',product:'Second product'},checkpoint)
+ expect(unverified.outcome).toBe('unknown');expect(unverified.reason).toContain('前序设计')
 })
 

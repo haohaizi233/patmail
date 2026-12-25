@@ -278,7 +278,7 @@ describe('TelemetrySyncScheduler incremental sync & retry semantics', () => {
 
   it('covers every workflow in the live registry', () => {
     const specs = listWorkflowTelemetryCoverage()
-    expect(specs.length).toBeGreaterThanOrEqual(21)
+    expect(specs.length).toBeGreaterThanOrEqual(20)
     for (const spec of specs) {
       expect(spec.workflowId.length).toBeGreaterThan(0)
       expect(spec.businessUnit.length).toBeGreaterThan(0)

@@ -40,7 +40,7 @@ const props = withDefaults(
     isActive?: boolean
     initialMode?: Qihu360WorkspaceMode
   }>(),
-  { embedded: false, isActive: true }
+  { embedded: false, isActive: true, initialMode: undefined }
 )
 
 const emit = defineEmits<{
