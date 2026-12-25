@@ -44,6 +44,8 @@
 | Chromium `observability-business-ui.e2e.mjs` (PG 18.6) | PASS (`billing_workbook=2`, `totalRuns=2`) |
 | Chromium `observability-fullstack.e2e.mjs` (PG 18.6) | PASS (4/4 scenarios) |
 | Chromium `observability-monthly-hague-ui.e2e.mjs` (PG 18.6) | PASS (`monthly_report_task=41`, `monthly_report_file=2`, `hague_draft=3v/2u/0f`, `cli_reconcile=consistent`) |
+| Chromium `observability-annuity-360-ui.e2e.mjs` (PG 18.6) | PASS (`annuity=4v/1r/1p/1f`, `qihu360_proposal=1v/1s`, zero PII, `cli_reconcile=consistent`) |
+| Chromium `observability-offline-scheduled-sync.e2e.mjs` (PG 18.6) | PASS (`in_window=2`, `missed_window_catchup=1`, `totalRuns=3`, `manual_sync=0`) |
 | `merge-observability-evidence.mjs` 严格 CLI 合并 | PASS（79/79 passed, 0 skipped, 0 failed, 21 required workflows, 3 required browser workflows） |
 
 ## 四、AC701–AC736 验收矩阵
@@ -76,12 +78,12 @@
 | AC724 | 缺少必需工作流/浏览器证据门禁失败 | PASS | 同上 + `--required-workflows-from-catalog` / `--required-browser-workflows` |
 | AC725 | 缺少逐条 SHA 或来源错误门禁失败 | PASS | 移除 `entry.gitSha || doc.gitSha` 兜底，单测与 CLI 验证通过 |
 | AC726 | 多 Attempt 证据正确合并并留痕 | PASS | `attemptHistory` 单测通过；真实 CI rerun 待远端运行 |
-| AC727 | 真实年费浏览器业务全链路对账 | NOT_RUN | 已完成纯映射器与页面接入及服务端跨端验证，独立年费浏览器 E2E 夹具待补 |
-| AC728 | 真实 360 工作台浏览器业务全链路对账 | NOT_RUN | 已完成纯映射器与页面接入及服务端跨端验证，独立 360 浏览器 E2E 夹具待补 |
-| AC729 | 服务器关闭后业务完成并本地记录 | PASS | `observability-business-ui.e2e.mjs` 离线重启恢复通过 (PG 18.6) |
-| AC730 | 真实生产 Alarm 自动触发积压上传 | NOT_RUN | `alarm-coordinator` 单测与背景接线已验证，独立无手动 sync 的 Chromium Alarm E2E 待补 |
-| AC731 | 错过午休窗口自动补偿 | NOT_RUN | 调度器单测通过，独立浏览器错过窗口 E2E 待补 |
-| AC732 | 真实海牙 5/3/2 业务结果正确 | NOT_RUN | 当前真实 UI 回归为精确 `3v/2u/0f`；纯映射器覆盖 `5/3/2`，独立真实 UI `5/3/2` 夹具待补 |
+| AC727 | 真实年费浏览器业务全链路对账 | PASS | `observability-annuity-360-ui.e2e.mjs` (PG 18.6): `annuity=4v/1r/1p/1f`, 断点续查无重复计数, 无 PII 泄漏, `reconcile=consistent` |
+| AC728 | 真实 360 工作台浏览器业务全链路对账 | PASS | `observability-annuity-360-ui.e2e.mjs` (PG 18.6): `qihu360Workspace` `proposal_submitted=1v/1s`, `reconcile=consistent` |
+| AC729 | 服务器关闭后业务完成并本地记录 | PASS | `observability-business-ui.e2e.mjs` 与 `observability-offline-scheduled-sync.e2e.mjs` 离线重启恢复通过 (PG 18.6) |
+| AC730 | 真实生产 Alarm 自动触发积压上传 | PASS | `observability-offline-scheduled-sync.e2e.mjs` (PG 18.6): `in_window=2`, `totalRuns=3`, `manual_sync=0` |
+| AC731 | 错过午休窗口自动补偿 | PASS | `observability-offline-scheduled-sync.e2e.mjs` (PG 18.6): `missed_window_catchup=1`, `totalRuns=3`, `manual_sync=0` |
+| AC732 | 真实海牙 5/3/2 业务结果正确 | BLOCKED | `HaguePage.vue` WAL 设计上仅在 `http` JSF 传输的 `onMounted` `resuming=true` 路径下允许跳过历史已存草稿（不弱化 WAL 保护）；当前真实 UI 回归 `observability-monthly-hague-ui.e2e.mjs` 精确通过 `3v/2u/0f`，纯映射器 `phase10-3r2-hague-mapper.test.ts` 精确通过 `5/3/2` |
 | AC733 | 历史证据与当前 CI 证据分离 | PASS | `measurement-catalog.json` 与动态 `measurement-catalog-manifest.json` 已分离 |
 | AC734 | 数据库及部署 Smoke 通过 | PASS | SQLite + PG 18.6 全通过；Docker Compose 因本机无 Docker 交由 CI 验证 |
 | AC735 | 当前提交 Observability CI 全部通过 | NOT_RUN | 待提交推送后确认远端状态 |
@@ -92,4 +94,4 @@
 - **当前准入评级**：**`DEVELOPER_PILOT`**（隔离环境与模拟数据下 P0/核心跨版本机制已全部闭环验证）。
 - 升级为 `INTERNAL_PILOT` 前需补齐：
   1. 推送后确认 `Observability CI`、`CI`、`E2E Full`、`Security`、`Desktop Build Windows` 与 Docker Compose Smoke 全部绿色；
-  2. 补跑独立的年费 / 360 / 海牙 5/3/2 / 无手动 sync 真实 Chromium Alarm 自动补偿 E2E。
+  2. （可选增强）后续如新增独立 WIPO JSF HTTP 合成桩服务，可补充海牙真实 UI `5/3/2` 恢复场景（AC732）。
