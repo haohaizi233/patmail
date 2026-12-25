@@ -113,7 +113,7 @@ jobs:
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
           python -m app.cli reconcile --org-id org-default
-          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py tests/test_phase10_3r2_p0_repro.py tests/test_phase10_3r2_governance.py
+          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py tests/test_phase10_3r2_p0_repro.py tests/test_phase10_3r2_governance.py tests/test_phase10_3r3_catalog_recovery.py tests/test_phase10_3r3_contract_matrix.py
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
@@ -279,6 +279,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
+      - name: Verify trusted measurement catalog matches workflow registry
+        run: |
+          pnpm observability:catalog:check
+          node scripts/ci/generate-measurement-catalog.mjs --diff --format markdown --diff-out ../artifacts/observability/measurement-catalog-diff.md --manifest-out ../artifacts/observability/measurement-catalog-manifest.json
       - name: Run telemetry tests, generate strict dynamic coverage, and upload evidence
         env:
           WRITE_OBSERVABILITY_EVIDENCE: "1"
@@ -294,6 +298,8 @@ jobs:
             artifacts/observability/workflow-coverage.json
             artifacts/observability/workflow-coverage.md
             artifacts/observability/observability-test-results.json
+            artifacts/observability/measurement-catalog-diff.md
+            artifacts/observability/measurement-catalog-manifest.json
 
   chromium-observability-e2e:
     name: Chromium Observability E2E (PostgreSQL 16)
@@ -388,6 +394,9 @@ jobs:
           node patmail-extension/scripts/ci/merge-observability-evidence.mjs
           --sha "${{ github.sha }}"
           --run-id "${{ github.run_id }}"
+          --required-workflows-from-catalog patmail-telemetry-server/app/catalog/measurement-catalog.json
+          --required-browser-workflows billing,monthlyReport,hague
+          --enforce-allowed-jobs
           --out artifacts/observability/merged-evidence.json
           ci-artifacts/coverage/observability-test-results.json
           ci-artifacts/e2e/browser-e2e-report.json

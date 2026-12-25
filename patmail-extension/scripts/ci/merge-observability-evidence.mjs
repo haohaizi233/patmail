@@ -1,23 +1,45 @@
 /**
- * Phase 10.3-R2 R610: Strict cross-job observability evidence merger (`schemaVersion: 3`).
+ * Phase 10.3-R3 R705: Strict cross-job observability evidence merger (`schemaVersion: 3`).
  *
- * Rejects:
- * - Missing or mismatched 40-char gitSha (at root OR per entry)
- * - Missing/mismatched workflowRunId when --workflow-run-id is specified
- * - Wildcard '*' workflowId entries
- * - Empty results arrays
- * - Conflicting 'passed' + 'failed' outcomes for the same (workflowId, scenarioId/testId, layer)
- * - Treating 'skipped' as 'passed'
+ * Enforces:
+ * - Complete 40-char gitSha on root AND every individual entry (NO fallback `entry.gitSha || doc.gitSha`)
+ * - Non-empty matching workflowRunId when --run-id / expectedWorkflowRunId is specified
+ * - Optional jobName allowlist (--allowed-jobs)
+ * - No wildcard '*' or empty workflowId entries
+ * - No empty documents or empty results arrays
+ * - Rejects skipped-only inputs, all-skipped results, and missing required workflows/browser workflows
+ * - Rejects conflicting passed+failed within the same attempt (higher valid runAttempt records history cleanly)
+ * - Rejects layer spoofing (e.g. browser-e2e with unit/mock/adapter executionMode)
+ * - CLI supports --required-workflows-from-catalog <measurement-catalog.json> to avoid duplicating workflow lists
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const SHA40_RE = /^[0-9a-f]{40}$/i
+const DEFAULT_ALLOWED_JOBS = Object.freeze([
+  'extension-telemetry',
+  'chromium-observability-e2e',
+  'telemetry-server',
+  'telemetry-server-postgres',
+  'observability-web',
+  'observability-docker-smoke',
+  'contract-compatibility',
+])
 
-export function mergeObservabilityEvidence(inputs, options) {
-  const { expectedGitSha, expectedWorkflowRunId, requiredWorkflowIds = [], requiredBrowserWorkflowIds = [] } = options
+export function mergeObservabilityEvidence(inputs, options = {}) {
+  const {
+    expectedGitSha,
+    expectedWorkflowRunId,
+    requiredWorkflowIds = [],
+    requiredBrowserWorkflowIds = [],
+    requiredLayersByWorkflow = {},
+    allowedJobs = null,
+    requireEntries = true,
+  } = options
   const errors = []
+  const allowJobSet = Array.isArray(allowedJobs) && allowedJobs.length > 0 ? new Set(allowedJobs) : null
+
   if (!SHA40_RE.test(String(expectedGitSha || ''))) {
     errors.push(`invalid expectedGitSha: ${expectedGitSha}`)
   }
@@ -27,69 +49,153 @@ export function mergeObservabilityEvidence(inputs, options) {
   }
 
   const allEntries = []
-  const byKey = new Map()
+  const attemptHistory = []
+  const byKeyAttempt = new Map()
+  const sources = []
 
   for (const doc of inputs) {
-    if (!doc || typeof doc !== 'object') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
       errors.push('invalid evidence document (not an object)')
       continue
     }
-    if (doc.gitSha !== expectedGitSha) {
-      errors.push(`root gitSha mismatch in job=${doc.jobName || 'unknown'}: expected=${expectedGitSha} got=${doc.gitSha}`)
+    const jobName = String(doc.jobName || '').trim()
+    if (!jobName) {
+      errors.push('missing jobName in evidence document')
       continue
     }
-    if (expectedWorkflowRunId && String(doc.workflowRunId || '') !== String(expectedWorkflowRunId)) {
-      errors.push(
-        `workflowRunId mismatch in job=${doc.jobName || 'unknown'}: expected=${expectedWorkflowRunId} got=${doc.workflowRunId}`,
-      )
+    if (allowJobSet && !allowJobSet.has(jobName)) {
+      errors.push(`disallowed source jobName: ${jobName}`)
+      continue
+    }
+    if (!SHA40_RE.test(String(doc.gitSha || '')) || doc.gitSha !== expectedGitSha) {
+      errors.push(`root gitSha mismatch in job=${jobName}: expected=${expectedGitSha} got=${doc.gitSha}`)
+      continue
+    }
+    const docRunId = String(doc.workflowRunId ?? '').trim()
+    if (expectedWorkflowRunId && docRunId !== String(expectedWorkflowRunId)) {
+      errors.push(`workflowRunId mismatch in job=${jobName}: expected=${expectedWorkflowRunId} got=${doc.workflowRunId}`)
       continue
     }
     if (!Array.isArray(doc.results) || doc.results.length === 0) {
-      errors.push(`empty results array in job=${doc.jobName || 'unknown'}`)
+      errors.push(`empty results array in job=${jobName}`)
       continue
     }
+    const docAttempt = Number.isInteger(Number(doc.runAttempt)) && Number(doc.runAttempt) >= 1 ? Number(doc.runAttempt) : 1
+    sources.push({
+      jobName,
+      workflowRunId: docRunId,
+      runAttempt: docAttempt,
+      gitSha: doc.gitSha,
+      schemaVersion: doc.schemaVersion ?? null,
+      resultCount: doc.results.length,
+    })
+
     for (const entry of doc.results) {
-      if (!entry || typeof entry !== 'object') {
-        errors.push(`invalid entry in job=${doc.jobName || 'unknown'}`)
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push(`invalid entry in job=${jobName}`)
         continue
       }
-      if (entry.workflowId === '*' || !entry.workflowId) {
+      if (!entry.workflowId || entry.workflowId === '*') {
         errors.push(`forbidden wildcard or empty workflowId in testId=${entry.testId || 'unknown'}`)
         continue
       }
-      const entrySha = entry.gitSha || doc.gitSha
-      if (entrySha !== expectedGitSha) {
-        errors.push(`entry gitSha mismatch for ${entry.workflowId}/${entry.testId}: got=${entrySha}`)
+      // R705.2: NEVER fall back to doc.gitSha when entry.gitSha is absent!
+      if (!entry.gitSha || !SHA40_RE.test(String(entry.gitSha))) {
+        errors.push(`missing or invalid per-entry gitSha for ${entry.workflowId}/${entry.testId || 'unknown'}`)
+        continue
+      }
+      if (entry.gitSha !== expectedGitSha) {
+        errors.push(`entry gitSha mismatch for ${entry.workflowId}/${entry.testId || 'unknown'}: got=${entry.gitSha}`)
+        continue
+      }
+      if (!entry.layer || typeof entry.layer !== 'string') {
+        errors.push(`missing layer for ${entry.workflowId}/${entry.testId || 'unknown'}`)
+        continue
+      }
+      if (!['passed', 'failed', 'skipped'].includes(String(entry.result || ''))) {
+        errors.push(`invalid result '${entry.result}' for ${entry.workflowId}/${entry.testId || 'unknown'}`)
         continue
       }
       if (entry.layer === 'browser-e2e' && entry.executionMode && /mock|unit|adapter/i.test(String(entry.executionMode))) {
-        errors.push(`layer spoofing rejected for ${entry.workflowId}/${entry.testId}: mode=${entry.executionMode}`)
+        errors.push(`layer spoofing rejected for ${entry.workflowId}/${entry.testId || 'unknown'}: mode=${entry.executionMode}`)
         continue
       }
-      allEntries.push({ ...entry, gitSha: entrySha, sourceJob: doc.jobName || 'unknown' })
+
+      const entryAttempt =
+        Number.isInteger(Number(entry.runAttempt)) && Number(entry.runAttempt) >= 1 ? Number(entry.runAttempt) : docAttempt
+      const enriched = {
+        ...entry,
+        gitSha: entry.gitSha,
+        sourceJob: jobName,
+        workflowRunId: docRunId,
+        runAttempt: entryAttempt,
+      }
+      allEntries.push(enriched)
+
       const key = `${entry.workflowId}::${entry.layer}::${entry.scenarioId || entry.testId}`
-      const statuses = byKey.get(key) || new Set()
-      statuses.add(entry.result)
-      byKey.set(key, statuses)
+      let byAttempt = byKeyAttempt.get(key)
+      if (!byAttempt) {
+        byAttempt = new Map()
+        byKeyAttempt.set(key, byAttempt)
+      }
+      const list = byAttempt.get(entryAttempt) || []
+      list.push(enriched)
+      byAttempt.set(entryAttempt, list)
     }
   }
 
-  for (const [key, statuses] of byKey) {
-    if (statuses.has('failed')) {
-      errors.push(`conflict or failure recorded for ${key}: statuses=${[...statuses].join(',')}`)
+  // Evaluate authoritative outcome per scenario key (latest attempt if rerun exists, preserving earlier history).
+  const authoritativeEntries = []
+  for (const [key, byAttempt] of byKeyAttempt) {
+    const attempts = [...byAttempt.keys()].sort((a, b) => a - b)
+    const latestAttempt = attempts[attempts.length - 1]
+    if (attempts.length > 1) {
+      for (const att of attempts.slice(0, -1)) {
+        for (const old of byAttempt.get(att)) {
+          attemptHistory.push({ key, runAttempt: att, result: old.result, sourceJob: old.sourceJob })
+        }
+      }
     }
+    const latestList = byAttempt.get(latestAttempt)
+    const statuses = new Set(latestList.map(e => e.result))
+    if (statuses.has('failed')) {
+      errors.push(`conflict or failure recorded for ${key} (attempt=${latestAttempt}): statuses=${[...statuses].join(',')}`)
+    }
+    authoritativeEntries.push(...latestList)
+  }
+
+  const passedCount = authoritativeEntries.filter(e => e.result === 'passed').length
+  const skippedCount = authoritativeEntries.filter(e => e.result === 'skipped').length
+  const failedCount = authoritativeEntries.filter(e => e.result === 'failed').length
+
+  if (requireEntries && authoritativeEntries.length === 0) {
+    errors.push('no valid evidence entries remained after validation')
+  }
+  if (requireEntries && passedCount === 0) {
+    errors.push(`no passed evidence entries found (passed=0, skipped=${skippedCount}, failed=${failedCount})`)
+  }
+  if (requireEntries && authoritativeEntries.length > 0 && skippedCount === authoritativeEntries.length) {
+    errors.push('all evidence entries are skipped')
   }
 
   for (const wfId of requiredWorkflowIds) {
-    const hasPassed = allEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer !== 'skipped')
+    const hasPassed = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer !== 'skipped')
     if (!hasPassed) {
       errors.push(`missing passed evidence for required workflow: ${wfId}`)
     }
   }
   for (const wfId of requiredBrowserWorkflowIds) {
-    const hasE2e = allEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === 'browser-e2e')
+    const hasE2e = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === 'browser-e2e')
     if (!hasE2e) {
       errors.push(`missing browser-e2e evidence for workflow: ${wfId}`)
+    }
+  }
+  for (const [wfId, layers] of Object.entries(requiredLayersByWorkflow || {})) {
+    for (const layer of layers || []) {
+      const hasLayer = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === layer)
+      if (!hasLayer) {
+        errors.push(`missing passed '${layer}' evidence for workflow: ${wfId}`)
+      }
     }
   }
 
@@ -98,21 +204,91 @@ export function mergeObservabilityEvidence(inputs, options) {
     gitSha: expectedGitSha,
     workflowRunId: expectedWorkflowRunId || '',
     generatedAt: new Date().toISOString(),
-    entryCount: allEntries.length,
-    results: allEntries,
+    sources,
+    attemptHistory,
+    summary: {
+      entryCount: authoritativeEntries.length,
+      totalEntriesReceived: allEntries.length,
+      passedCount,
+      skippedCount,
+      failedCount,
+      requiredWorkflowCount: requiredWorkflowIds.length,
+      requiredBrowserWorkflowCount: requiredBrowserWorkflowIds.length,
+    },
+    entryCount: authoritativeEntries.length,
+    results: authoritativeEntries,
   }
   return { ok: errors.length === 0, errors, merged }
 }
 
+function getArgValue(args, flag) {
+  const idx = args.indexOf(flag)
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2)
-  const expectedGitSha = args[args.indexOf('--sha') + 1] || process.env.GITHUB_SHA || ''
-  const expectedWorkflowRunId = args.includes('--run-id') ? args[args.indexOf('--run-id') + 1] : process.env.GITHUB_RUN_ID
-  const outIdx = args.indexOf('--out')
-  const outPath = outIdx >= 0 ? args[outIdx + 1] : resolve(process.cwd(), '../artifacts/observability/merged-evidence.json')
-  const fileArgs = args.filter((a, idx) => a.endsWith('.json') && idx !== outIdx + 1)
-  const docs = fileArgs.filter(f => existsSync(f)).map(f => JSON.parse(readFileSync(f, 'utf8')))
-  const res = mergeObservabilityEvidence(docs, { expectedGitSha, expectedWorkflowRunId })
+  const expectedGitSha = getArgValue(args, '--sha') || process.env.GITHUB_SHA || ''
+  const expectedWorkflowRunId = getArgValue(args, '--run-id') ?? process.env.GITHUB_RUN_ID ?? ''
+  const outPath = getArgValue(args, '--out') || resolve(process.cwd(), '../artifacts/observability/merged-evidence.json')
+  const catalogPath = getArgValue(args, '--required-workflows-from-catalog')
+  const requiredWorkflowsArg = getArgValue(args, '--required-workflows')
+  const requiredBrowserArg = getArgValue(args, '--required-browser-workflows')
+  const allowedJobsArg = getArgValue(args, '--allowed-jobs')
+
+  const flagValueIndices = new Set()
+  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--allowed-jobs']) {
+    const idx = args.indexOf(flag)
+    if (idx >= 0) flagValueIndices.add(idx + 1)
+  }
+  const fileArgs = args.filter((a, idx) => a.endsWith('.json') && !flagValueIndices.has(idx))
+
+  let requiredWorkflowIds = requiredWorkflowsArg
+    ? requiredWorkflowsArg.split(',').map(s => s.trim()).filter(Boolean)
+    : []
+  if (catalogPath) {
+    if (!existsSync(catalogPath)) {
+      console.error(`Observability evidence merge gate FAILED: missing catalog file ${catalogPath}`)
+      process.exit(1)
+    }
+    const catDoc = JSON.parse(readFileSync(catalogPath, 'utf8'))
+    const fromCat = (catDoc.workflows || []).map(w => String(w.workflowId || '')).filter(Boolean)
+    requiredWorkflowIds = [...new Set([...requiredWorkflowIds, ...fromCat])]
+  }
+  const requiredBrowserWorkflowIds = requiredBrowserArg
+    ? requiredBrowserArg.split(',').map(s => s.trim()).filter(Boolean)
+    : []
+  const allowedJobs = allowedJobsArg
+    ? allowedJobsArg.split(',').map(s => s.trim()).filter(Boolean)
+    : args.includes('--enforce-allowed-jobs')
+      ? [...DEFAULT_ALLOWED_JOBS]
+      : null
+
+  const docs = []
+  const parseErrors = []
+  for (const f of fileArgs) {
+    if (!existsSync(f)) {
+      parseErrors.push(`missing evidence file: ${f}`)
+      continue
+    }
+    try {
+      docs.push(JSON.parse(readFileSync(f, 'utf8')))
+    } catch (err) {
+      parseErrors.push(`malformed JSON in ${f}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  if (parseErrors.length > 0) {
+    console.error('Observability evidence merge gate FAILED:\n- ' + parseErrors.join('\n- '))
+    process.exit(1)
+  }
+
+  const res = mergeObservabilityEvidence(docs, {
+    expectedGitSha,
+    expectedWorkflowRunId,
+    requiredWorkflowIds,
+    requiredBrowserWorkflowIds,
+    allowedJobs,
+  })
   if (res.merged) {
     mkdirSync(resolve(outPath, '..'), { recursive: true })
     writeFileSync(outPath, JSON.stringify(res.merged, null, 2) + '\n', 'utf8')

@@ -68,7 +68,7 @@ if (existsSync(evidencePath)) {
     const parsed = JSON.parse(readFileSync(evidencePath, 'utf8'))
     if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
       evidenceShaMatch = true
-      dynamicEvidence = parsed.results.filter(e => e && (!e.gitSha || e.gitSha === gitSha))
+      dynamicEvidence = parsed.results.filter(e => e && e.gitSha === gitSha)
       if (process.env.WRITE_OBSERVABILITY_EVIDENCE === '1') {
         const stamped = {
           ...parsed,

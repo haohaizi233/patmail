@@ -6,22 +6,37 @@ export interface MergeEvidenceEntry {
   gitSha?: string
   executionMode?: string
   result: string
+  runAttempt?: number
+  sourceJob?: string
+  workflowRunId?: string
   [key: string]: unknown
 }
 
-export interface MergeEvidenceDocument {
+export interface MergeEvidenceDoc {
   schemaVersion?: number
   gitSha?: string
   workflowRunId?: string
+  runAttempt?: number
   jobName?: string
   results?: MergeEvidenceEntry[]
+  [key: string]: unknown
 }
 
 export interface MergeEvidenceOptions {
   expectedGitSha: string
   expectedWorkflowRunId?: string
-  requiredWorkflowIds?: string[]
-  requiredBrowserWorkflowIds?: string[]
+  requiredWorkflowIds?: readonly string[]
+  requiredBrowserWorkflowIds?: readonly string[]
+  requiredLayersByWorkflow?: Readonly<Record<string, readonly string[]>>
+  allowedJobs?: readonly string[] | null
+  requireEntries?: boolean
+}
+
+export interface AttemptHistoryEntry {
+  key: string
+  runAttempt: number
+  result: string
+  sourceJob: string
 }
 
 export interface MergeEvidenceResult {
@@ -32,12 +47,15 @@ export interface MergeEvidenceResult {
     gitSha: string
     workflowRunId: string
     generatedAt: string
+    sources: Array<Record<string, unknown>>
+    attemptHistory: AttemptHistoryEntry[]
+    summary: Record<string, number>
     entryCount: number
     results: MergeEvidenceEntry[]
   } | null
 }
 
 export function mergeObservabilityEvidence(
-  inputs: MergeEvidenceDocument[],
+  inputs: readonly MergeEvidenceDoc[],
   options: MergeEvidenceOptions,
 ): MergeEvidenceResult

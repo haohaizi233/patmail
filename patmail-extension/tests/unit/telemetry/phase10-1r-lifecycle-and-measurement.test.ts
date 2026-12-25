@@ -20,6 +20,7 @@ describe('Phase 10.1-R unified lifecycle runtime & MeasurementProfile integratio
   const baselineCatalog = defaultWorkflowCatalog()
 
   beforeEach(async () => {
+    vi.unstubAllGlobals()
     resetTelemetrySingletonsForTests()
     resetRuntimeWorkflowRegistryForTests()
     resetDiscoveryRegistryBindingForTests()
@@ -35,6 +36,7 @@ describe('Phase 10.1-R unified lifecycle runtime & MeasurementProfile integratio
     resetTelemetrySingletonsForTests()
     resetRuntimeWorkflowRegistryForTests()
     resetDiscoveryRegistryBindingForTests()
+    vi.unstubAllGlobals()
   })
 
   it('registers telemetry observer idempotently and isolates sync/async observer failures', async () => {
@@ -162,13 +164,20 @@ describe('Phase 10.1-R unified lifecycle runtime & MeasurementProfile integratio
 
     const v1 = recordWorkflowVisit('hague', { nowMs: 1000 })
     const v2 = recordWorkflowVisit('hague', { nowMs: 1200 })
+    const vOther = recordWorkflowVisit('billing', { nowMs: 1200 })
+    const vAfterWindow = recordWorkflowVisit('hague', { nowMs: 3000 })
     await getTelemetryClient().flush()
     spy.mockRestore()
     availSpy.mockRestore()
 
     expect(v1).toBeTruthy()
     expect(v2).toBe('')
-    expect(appended.filter(e => e.eventType === 'workflow.opened')).toHaveLength(1)
+    expect(vOther).toBeTruthy()
+    expect(vAfterWindow).toBeTruthy()
+    const opened = appended.filter(e => e.eventType === 'workflow.opened')
+    expect(opened).toHaveLength(3)
+    expect(opened.filter(e => e.workflow?.workflowId === 'hague')).toHaveLength(2)
+    expect(opened.filter(e => e.workflow?.workflowId === 'billing')).toHaveLength(1)
     expect(appended.filter(e => e.eventType === 'workflow.started')).toHaveLength(0)
   })
 })
