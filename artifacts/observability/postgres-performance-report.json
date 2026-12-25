@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "backend": "postgresql",
+  "generatedAt": "2026-12-25T01:03:01.176462Z",
+  "results": {
+    "1000_events": {
+      "batchSize": 100,
+      "batchCount": 5,
+      "p50Ms": 176.93,
+      "p95Ms": 287.23,
+      "p99Ms": 290.59,
+      "meanMs": 215.02,
+      "explainExecutionMs": 0.025,
+      "usesOperationMetricIndex": true
+    },
+    "10000_events": {
+      "batchSize": 100,
+      "batchCount": 5,
+      "p50Ms": 167.21,
+      "p95Ms": 289.09,
+      "p99Ms": 291.23,
+      "meanMs": 208.95,
+      "explainExecutionMs": 0.027,
+      "usesOperationMetricIndex": true
+    },
+    "50000_events": {
+      "batchSize": 100,
+      "batchCount": 5,
+      "p50Ms": 140.7,
+      "p95Ms": 148.95,
+      "p99Ms": 149.61,
+      "meanMs": 142.94,
+      "explainExecutionMs": 0.032,
+      "usesOperationMetricIndex": true
+    }
+  }
+}

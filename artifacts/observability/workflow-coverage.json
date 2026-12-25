@@ -1,21 +1,47 @@
 {
-  "gitSha": "8ae81313",
-  "generatedAt": "2026-12-24T21:23:49.080Z",
-  "source": "dynamic:buildWorkflowRegistry()",
+  "schemaVersion": 2,
+  "gitSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc",
+  "generatedAt": "2026-12-25T02:45:46.947Z",
+  "source": "dynamic:buildWorkflowRegistry()+resolveTelemetryPlan()",
   "totalWorkflows": 21,
   "summary": {
     "totalWorkflows": 21,
+    "evidenceShaMatch": true,
     "staticExecutePresent": 21,
     "staticExplicitModePresent": 21,
     "staticRecordResultPresent": 21,
-    "runtimeVerified": 0,
-    "measurementVerified": 0,
-    "browserE2EVerified": 1
+    "runtimeVerified": 21,
+    "measurementVerified": 21,
+    "browserE2EVerified": 3,
+    "L0_registered": 21,
+    "L1_staticWired": 21,
+    "L2_unitTested": 0,
+    "L3_adapterVerified": 21,
+    "L4_runtimeIntegrated": 21,
+    "L5_browserUiVerified": 3,
+    "L6_endToEndVerified": 3
   },
   "workflows": [
     {
       "workflowId": "pct-reminder",
+      "displayName": "PCT提醒",
+      "entryType": "catalog",
       "kind": "catalog",
+      "pagePath": "src/app/pages/WorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "mail-draft",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "mail_draft",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "mail_draft",
+          "unitLabel": "已核验提醒邮件",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "catalog",
@@ -25,17 +51,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "mail-draft",
+        "businessUnit": "mail_draft"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-pct-reminder:production-adapter",
+        "RT-pct-reminder:dynamic-registry-integration",
+        "MS-pct-reminder:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "pct-pengcheng",
+      "displayName": "PCT鹏城专案",
+      "entryType": "catalog",
       "kind": "catalog",
+      "pagePath": "src/app/pages/WorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "mail-draft",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "mail_draft",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "mail_draft",
+          "unitLabel": "已核验专案邮件",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "catalog",
@@ -45,17 +103,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "mail-draft",
+        "businessUnit": "mail_draft"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-pct-pengcheng:production-adapter",
+        "RT-pct-pengcheng:dynamic-registry-integration",
+        "MS-pct-pengcheng:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "file-manage",
+      "displayName": "文件管理",
+      "entryType": "catalog",
       "kind": "catalog",
+      "pagePath": "src/app/pages/WorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "mail-draft",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "mail_draft",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "mail_draft",
+          "unitLabel": "已核验发文邮件",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "catalog",
@@ -65,17 +155,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "mail-draft",
+        "businessUnit": "mail_draft"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-file-manage:production-adapter",
+        "RT-file-manage:dynamic-registry-integration",
+        "MS-file-manage:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "filing-export",
+      "displayName": "递交管理-已完成导出",
+      "entryType": "catalog",
       "kind": "catalog",
+      "pagePath": "src/app/pages/WorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "report-export",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "export_row",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "export_row",
+          "unitLabel": "已导出递交记录",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "catalog",
@@ -85,17 +207,57 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "report-export",
+        "businessUnit": "export_row"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-filing-export:production-adapter",
+        "RT-filing-export:dynamic-registry-integration",
+        "MS-filing-export:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "hague",
+      "displayName": "海牙新申请",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/HaguePage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "mail-draft",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "hague_draft",
+      "supportedMetrics": [
+        {
+          "metricId": "hague_draft_save",
+          "unit": "hague_draft",
+          "unitLabel": "海牙草稿",
+          "measurementVersion": 1,
+          "aggregation": "distinct",
+          "confirmation": "external_confirmation"
+        },
+        {
+          "metricId": "hague_case_review",
+          "unit": "hague_case",
+          "unitLabel": "海牙案件",
+          "measurementVersion": 1,
+          "aggregation": "distinct",
+          "confirmation": "immediate"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -105,20 +267,54 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "mail-draft",
+        "businessUnit": "hague_draft"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": true,
+        "L6_endToEndVerified": true
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "verified",
       "browserE2E": "verified",
       "evidence": [
-        "E2E-R13:real-browser",
-        "E2E-R02:real-browser"
-      ]
+        "ADAPTER-hague:production-adapter",
+        "RT-hague:dynamic-registry-integration",
+        "MS-hague:dynamic-registry-integration",
+        "E2E-R13:transport-integration",
+        "E2E-R02:transport-integration",
+        "E2E-R03:transport-integration",
+        "E2E-R04:transport-integration",
+        "E2E-04:real-business-ui-e2e"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "jihua",
+      "displayName": "季华实验室-文件导入",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/JihuaUploadPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "file-upload",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "uploaded_file",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "uploaded_file",
+          "unitLabel": "已确认上传文件",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -128,17 +324,57 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "file-upload",
+        "businessUnit": "uploaded_file"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-jihua:production-adapter",
+        "RT-jihua:dynamic-registry-integration",
+        "MS-jihua:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "billing",
+      "displayName": "请款",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/BillingWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "validation",
+      "measurementVersion": 2,
+      "primaryBusinessUnit": "billing_workbook",
+      "supportedMetrics": [
+        {
+          "metricId": "workbook_export",
+          "unit": "billing_workbook",
+          "unitLabel": "请款工作簿",
+          "measurementVersion": 2,
+          "aggregation": "distinct",
+          "confirmation": "receipt_required"
+        },
+        {
+          "metricId": "billing_fee_record",
+          "unit": "billing_record",
+          "unitLabel": "请款费用明细",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "immediate"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -148,17 +384,53 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "validation",
+        "businessUnit": "billing_workbook"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
-      "browserE2E": "unverified",
-      "evidence": []
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": true,
+        "L6_endToEndVerified": true
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "verified",
+      "browserE2E": "verified",
+      "evidence": [
+        "ADAPTER-billing:production-adapter",
+        "RT-billing:dynamic-registry-integration",
+        "MS-billing:dynamic-registry-integration",
+        "E2E-07:real-business-ui-e2e",
+        "E2E-01-02:real-business-ui-e2e",
+        "E2E-05:real-business-ui-e2e",
+        "E2E-06:real-business-ui-e2e"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "pctNotice",
+      "displayName": "PCT官文下载上传",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/PctNoticeWorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "composite",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "official_notice",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "official_notice",
+          "unitLabel": "已同步PCT官文",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -168,17 +440,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "composite",
+        "businessUnit": "official_notice"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-pctNotice:production-adapter",
+        "RT-pctNotice:dynamic-registry-integration",
+        "MS-pctNotice:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "feeReduce",
+      "displayName": "请求费用减缓",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/FeeReduceWorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "fee_reduce_case",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "fee_reduce_case",
+          "unitLabel": "已递交费减案件",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -188,17 +492,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "fee_reduce_case"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-feeReduce:production-adapter",
+        "RT-feeReduce:dynamic-registry-integration",
+        "MS-feeReduce:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "mismatchCheck",
+      "displayName": "货不对板筛查",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/MismatchCheckWorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "validation",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "checked_file",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "checked_file",
+          "unitLabel": "已筛查附件记录",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -208,17 +544,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "validation",
+        "businessUnit": "checked_file"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-mismatchCheck:production-adapter",
+        "RT-mismatchCheck:dynamic-registry-integration",
+        "MS-mismatchCheck:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "geelyProposal",
+      "displayName": "吉利新建提案",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/GeelyProposalWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "proposal_case",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "proposal_case",
+          "unitLabel": "已创建或核对提案",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -228,17 +596,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "proposal_case"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-geelyProposal:production-adapter",
+        "RT-geelyProposal:dynamic-registry-integration",
+        "MS-geelyProposal:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "cmbTransfer",
+      "displayName": "招商官文转文",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/CmbTransferWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "transfer",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "transfer_notice",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "transfer_notice",
+          "unitLabel": "已规划招行官文",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -248,17 +648,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "transfer",
+        "businessUnit": "transfer_notice"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-cmbTransfer:production-adapter",
+        "RT-cmbTransfer:dynamic-registry-integration",
+        "MS-cmbTransfer:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "tclTransfer",
+      "displayName": "TCL 官文上传 IPMS",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/TclTransferWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "transfer",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "transfer_notice",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "transfer_notice",
+          "unitLabel": "已归档TCL官文",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -268,17 +700,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "transfer",
+        "businessUnit": "transfer_notice"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-tclTransfer:production-adapter",
+        "RT-tclTransfer:dynamic-registry-integration",
+        "MS-tclTransfer:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "qihu360Transfer",
+      "displayName": "360转文自动化",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/Qihu360TransferWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "transfer",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "transfer_notice",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "transfer_notice",
+          "unitLabel": "已提交360官文",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -288,17 +752,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "transfer",
+        "businessUnit": "transfer_notice"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-qihu360Transfer:production-adapter",
+        "RT-qihu360Transfer:dynamic-registry-integration",
+        "MS-qihu360Transfer:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "qihu360Proposal",
+      "displayName": "360立案",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/Qihu360ProposalWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "proposal_case",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "proposal_case",
+          "unitLabel": "已创建360提案",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -308,17 +804,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "proposal_case"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-qihu360Proposal:production-adapter",
+        "RT-qihu360Proposal:dynamic-registry-integration",
+        "MS-qihu360Proposal:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "yunnanGridProposal",
+      "displayName": "云南电网立案",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/YunnanGridProposalWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "proposal_case",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "proposal_case",
+          "unitLabel": "已创建云南电网立案",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -328,17 +856,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "proposal_case"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-yunnanGridProposal:production-adapter",
+        "RT-yunnanGridProposal:dynamic-registry-integration",
+        "MS-yunnanGridProposal:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "mideaOaFeedback",
+      "displayName": "美的OA复审补正反馈",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/MideaOaFeedbackWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "feedback_case",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "feedback_case",
+          "unitLabel": "已提交美的OA反馈",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -348,17 +908,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "feedback_case"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-mideaOaFeedback:production-adapter",
+        "RT-mideaOaFeedback:dynamic-registry-integration",
+        "MS-mideaOaFeedback:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "lawArticleRemarks",
+      "displayName": "引用法条自动备注",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/LawRemarksWorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "business-submit",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "remark_record",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "remark_record",
+          "unitLabel": "已备注处理事项",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -368,17 +960,49 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "business-submit",
+        "businessUnit": "remark_record"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-lawArticleRemarks:production-adapter",
+        "RT-lawArticleRemarks:dynamic-registry-integration",
+        "MS-lawArticleRemarks:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "agentQuota",
+      "displayName": "代理人数据统计",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/AgentQuotaWorkflowPage.vue",
+      "runtimeType": "bridge",
+      "measurementProfile": "query",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "report_record",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "report_record",
+          "unitLabel": "已统计代理额度记录",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -388,17 +1012,57 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "query",
+        "businessUnit": "report_record"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-agentQuota:production-adapter",
+        "RT-agentQuota:dynamic-registry-integration",
+        "MS-agentQuota:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "monthlyReport",
+      "displayName": "大客户月度报表",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/MonthlyReportWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "report-export",
+      "measurementVersion": 2,
+      "primaryBusinessUnit": "monthly_report_file",
+      "supportedMetrics": [
+        {
+          "metricId": "monthly_report_file",
+          "unit": "monthly_report_file",
+          "unitLabel": "月报文件",
+          "measurementVersion": 2,
+          "aggregation": "distinct",
+          "confirmation": "immediate"
+        },
+        {
+          "metricId": "monthly_data_task",
+          "unit": "monthly_report_task",
+          "unitLabel": "月报取数任务",
+          "measurementVersion": 2,
+          "aggregation": "distinct",
+          "confirmation": "immediate"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -408,17 +1072,50 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "report-export",
+        "businessUnit": "monthly_report_file"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
-      "browserE2E": "unverified",
-      "evidence": []
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": true,
+        "L6_endToEndVerified": true
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "verified",
+      "browserE2E": "verified",
+      "evidence": [
+        "ADAPTER-monthlyReport:production-adapter",
+        "RT-monthlyReport:dynamic-registry-integration",
+        "MS-monthlyReport:dynamic-registry-integration",
+        "E2E-03:real-business-ui-e2e"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     },
     {
       "workflowId": "publicationIntake",
+      "displayName": "收文公布",
+      "entryType": "tool",
       "kind": "standalone",
+      "pagePath": "src/app/pages/PublicationIntakeWorkflowPage.vue",
+      "runtimeType": "standalone",
+      "measurementProfile": "document-recognition",
+      "measurementVersion": 1,
+      "primaryBusinessUnit": "publication_notice",
+      "supportedMetrics": [
+        {
+          "metricId": "default",
+          "unit": "publication_notice",
+          "unitLabel": "已识别公开著录",
+          "measurementVersion": 1,
+          "aggregation": "sum",
+          "confirmation": "not_applicable"
+        }
+      ],
       "staticIntegration": {
         "registered": true,
         "entryType": "tool",
@@ -428,13 +1125,28 @@
         "executeWorkflowActionPresent": true,
         "explicitCompletionModePresent": true,
         "recordResultIntegrationPresent": true,
-        "measurementProfile": "generic",
-        "businessUnit": "workflow_run"
+        "measurementProfile": "document-recognition",
+        "businessUnit": "publication_notice"
       },
-      "runtimeVerification": "unverified",
-      "measurementVerification": "unverified",
+      "layers": {
+        "L0_registered": true,
+        "L1_staticWired": true,
+        "L2_unitTested": false,
+        "L3_adapterVerified": true,
+        "L4_runtimeIntegrated": true,
+        "L5_browserUiVerified": false,
+        "L6_endToEndVerified": false
+      },
+      "runtimeVerification": "verified",
+      "measurementVerification": "verified",
+      "browserVerification": "unverified",
       "browserE2E": "unverified",
-      "evidence": []
+      "evidence": [
+        "ADAPTER-publicationIntake:production-adapter",
+        "RT-publicationIntake:dynamic-registry-integration",
+        "MS-publicationIntake:dynamic-registry-integration"
+      ],
+      "sourceSha": "94b74c8bfe99ca1223f1a5a19887d50c9e432ffc"
     }
   ]
 }
