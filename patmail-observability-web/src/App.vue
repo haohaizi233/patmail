@@ -473,8 +473,7 @@ onBeforeUnmount(() => {
               <th>分类</th>
               <th>执行次数</th>
               <th>活跃人数</th>
-              <th>已核验</th>
-              <th>待核验</th>
+              <th>分单位业务量（严禁跨单位相加）</th>
               <th>成功率</th>
               <th>P50 / P95 (ms)</th>
               <th>错误数</th>
@@ -486,8 +485,20 @@ onBeforeUnmount(() => {
               <td>{{ wf.categoryId }}</td>
               <td>{{ wf.runCount }}</td>
               <td>{{ wf.activeUsers }}</td>
-              <td>{{ wf.verifiedItems }}</td>
-              <td>{{ wf.unknownItems }}</td>
+              <td>
+                <div v-if="wf.volumeByUnit?.length" style="display: flex; gap: 6px; flex-wrap: wrap;">
+                  <span
+                    v-for="u in wf.volumeByUnit"
+                    :key="`${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
+                    class="badge ok"
+                  >
+                    {{ u.businessUnit }} v{{ u.measurementVersion }}: 核验 {{ u.verified }}
+                    <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
+                    <template v-if="u.unknown"> · 未知 {{ u.unknown }}</template>
+                  </span>
+                </div>
+                <small v-else style="color: var(--muted)">暂无分单位计量</small>
+              </td>
               <td>{{ formatRate(wf.confirmedSuccessRate) }}</td>
               <td>{{ wf.p50DurationMs }} / {{ wf.p95DurationMs }}</td>
               <td>{{ wf.errorCount }}</td>
@@ -506,7 +517,7 @@ onBeforeUnmount(() => {
               <th>覆盖工作流数</th>
               <th>活跃人数</th>
               <th>执行次数</th>
-              <th>已核验 / 失败</th>
+              <th>分单位业务量（严禁跨单位相加）</th>
               <th>成功率</th>
             </tr>
           </thead>
@@ -516,7 +527,19 @@ onBeforeUnmount(() => {
               <td>{{ dm.workflowCount }}</td>
               <td>{{ dm.activeUsers }}</td>
               <td>{{ dm.runCount }}</td>
-              <td>{{ dm.verifiedItems }} / {{ dm.failedItems }}</td>
+              <td>
+                <div v-if="dm.volumeByUnit?.length" style="display: flex; gap: 6px; flex-wrap: wrap;">
+                  <span
+                    v-for="u in dm.volumeByUnit"
+                    :key="`${u.workflowId}:${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
+                    class="badge ok"
+                  >
+                    {{ u.businessUnit }}: 核验 {{ u.verified }}
+                    <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
+                  </span>
+                </div>
+                <small v-else style="color: var(--muted)">暂无分单位计量</small>
+              </td>
               <td>{{ formatRate(dm.confirmedSuccessRate) }}</td>
             </tr>
           </tbody>

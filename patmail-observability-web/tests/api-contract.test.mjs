@@ -21,6 +21,10 @@ test('api.ts exposes unit-aware OverviewMetrics and ReconciliationReport contrac
 test('App.vue separates units, avoids fake saved hours, and exposes reconciliation & trace copy', () => {
   assert.match(combinedUiSrc, /按业务单位分组产量（严禁跨单位相加）/)
   assert.doesNotMatch(appSrc, /overview\.verifiedItems/)
+  assert.doesNotMatch(appSrc, /wf\.verifiedItems/)
+  assert.doesNotMatch(appSrc, /dm\.verifiedItems/)
+  assert.match(appSrc, /wf\.volumeByUnit/)
+  assert.match(appSrc, /dm\.volumeByUnit/)
   assert.match(appSrc, /confirmedOperationCount/)
   assert.match(freshnessSrc, /unclassifiedEventCount/)
   assert.match(freshnessSrc, /incompleteContractEventCount/)

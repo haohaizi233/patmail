@@ -87,9 +87,13 @@ export interface WorkflowMetric {
   categoryId: string
   runCount: number
   activeUsers: number
+  /** @deprecated Mixed-unit legacy scalar; prefer volumeByUnit. */
   verifiedItems: number
+  /** @deprecated Mixed-unit legacy scalar; prefer volumeByUnit. */
   failedItems: number
+  /** @deprecated Mixed-unit legacy scalar; prefer volumeByUnit. */
   unknownItems: number
+  volumeByUnit?: VolumeByUnitItem[]
   confirmedSuccessRate: number | null
   avgDurationMs: number
   p50DurationMs: number
@@ -102,8 +106,11 @@ export interface DepartmentMetric {
   runCount: number
   activeUsers: number
   workflowCount: number
+  /** @deprecated Mixed-unit legacy scalar; prefer volumeByUnit. */
   verifiedItems: number
+  /** @deprecated Mixed-unit legacy scalar; prefer volumeByUnit. */
   failedItems: number
+  volumeByUnit?: VolumeByUnitItem[]
   confirmedSuccessRate: number | null
 }
 
