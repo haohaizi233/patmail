@@ -8,19 +8,21 @@ import { downloadDocuments } from '../utils/download-documents'
 import {downloadSummaryPdf,findSummaryDownload} from './summary-download'
 import {withNetworkReadRetry} from './read-retry'
 import type { DocumentExportFormat } from '../utils/document-export'
-import { HagueHttpDriver } from './http-driver'
+import { HagueHttpDriver, type HagueHttpDriverOptions } from './http-driver'
 import type { HagueFetch } from './http-context'
 import type { DraftCommand,DraftReceipt,DraftCheckpoint,DraftRecovery } from './draft-contract'
 import type { DraftPlan } from './draft-plan'
 import { draftSteps } from './draft-runner'
 import { sanitizeSummaryCss } from './summary-css'
 import { HAGUE_HTTP_CHANNEL,type HttpRequest } from '../background/hague-http'
+import { hagueRequestTimeoutMs } from './request-timeout'
 
 const base64=(bytes:Uint8Array)=>{let s='';for(let i=0;i<bytes.length;i+=32768)s+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(s)}
-export function hagueHttpFetch(tabId:number):HagueFetch {
+export function hagueHttpFetch(tabId:number,timeoutMs?:number):HagueFetch {
+ const resolvedTimeoutMs=hagueRequestTimeoutMs(timeoutMs)
  return async(url,init,trace,requestId)=>{
   if(init?.signal?.aborted)throw new DOMException('Request aborted','AbortError')
-  const request:HttpRequest={url,method:init?.method==='POST'?'POST':'GET',diagnosticsEnabled:isDiagnosticModeEnabled(),...(trace?{trace}:{}),...(requestId?{requestId}:{})}
+  const request:HttpRequest={url,method:init?.method==='POST'?'POST':'GET',timeoutMs:resolvedTimeoutMs,diagnosticsEnabled:isDiagnosticModeEnabled(),...(trace?{trace}:{}),...(requestId?{requestId}:{})}
   if(init?.headers)request.headers=Object.fromEntries(new Headers(init.headers))
   if(init?.body instanceof FormData){
    request.params=[]
@@ -56,8 +58,8 @@ export function httpRestoreCommands(plan:DraftPlan,next:number):DraftCommand[]{
 const creationPool=new PermitPool(1)
 const portfolioPool=new HagueSessionGate()
 export const runHagueSessionRead=<T>(read:()=>Promise<T>,signal?:AbortSignal):Promise<T>=>portfolioPool.run(read,true,signal)
-export function createHttpChain(tabId:number,id:string,reference?:string,restore:DraftCommand[]=[],exportFormat:DocumentExportFormat='pdf',signal?:AbortSignal){
- const fetcher=hagueHttpFetch(tabId),driver=new HagueHttpDriver(id,fetcher);let ready=false
+export function createHttpChain(tabId:number,id:string,reference?:string,restore:DraftCommand[]=[],exportFormat:DocumentExportFormat='pdf',signal?:AbortSignal,options?:HagueHttpDriverOptions){
+ const fetcher=hagueHttpFetch(tabId,options?.timeoutMs),driver=new HagueHttpDriver(id,fetcher,options);let ready=false
  const inPortfolio=<T>(work:()=>Promise<T>,owned=false,exclusive=true):Promise<T>=>owned?work():portfolioPool.run(work,exclusive,signal)
  const recover=async(command:DraftCommand,checkpoint:DraftCheckpoint,trace?:TraceContext):Promise<DraftRecovery>=>{
   driver.state.setTrace(trace)
@@ -142,8 +144,8 @@ async function renderSummary(driver:HagueHttpDriver,transport:HagueFetch,caseVol
 
  return {name:reply.fileName,bytes:Uint8Array.from(atob(reply.base64),c=>c.charCodeAt(0))}
 }
-export async function renderSavedSummary(tabId:number,caseVolume:string,reference:string){
- const fetcher=hagueHttpFetch(tabId),driver=new HagueHttpDriver(`export-${crypto.randomUUID()}`,fetcher)
+export async function renderSavedSummary(tabId:number,caseVolume:string,reference:string,timeoutMs?:number){
+ const fetcher=hagueHttpFetch(tabId,timeoutMs),driver=new HagueHttpDriver(`export-${crypto.randomUUID()}`,fetcher,{timeoutMs})
  await portfolioPool.run(async()=>{
   await driver.resume(reference)
   const summary=await driver.call({op:'summary'},reference)
@@ -152,7 +154,7 @@ export async function renderSavedSummary(tabId:number,caseVolume:string,referenc
  return renderSummary(driver,fetcher,caseVolume)
 }
 
-export async function exportPageReproductions(tabId:number,reference:string,caseVolume:string,documentId?:string,trace?:TraceContext,signal?:AbortSignal):Promise<number>{
+export async function exportPageReproductions(tabId:number,reference:string,caseVolume:string,documentId?:string,trace?:TraceContext,signal?:AbortSignal,timeoutMs?:number):Promise<number>{
  signal?.throwIfAborted()
  const request=chrome.runtime.sendMessage<unknown,{ok:boolean;form?:string;title?:string;url?:string;params?:Array<[string,string]>;error?:string}>({channel:HAGUE_HTTP_CHANNEL,action:'reproductionForm',tabId,reference,documentId})
  const reply=await new Promise<Awaited<typeof request>>((resolve,reject)=>{
@@ -165,11 +167,11 @@ export async function exportPageReproductions(tabId:number,reference:string,case
  })
  if(!reply.ok||!reply.form||!reply.url||!reply.params)throw new Error(reply.error??'未取得当前图纸表单。')
  const doc=new DOMParser().parseFromString(reply.form,'text/html');doc.title=reply.title??''
- return exportReproductions(doc,reply.url,reference,caseVolume,hagueHttpFetch(tabId),trace,signal,new URLSearchParams(reply.params))
+ return exportReproductions(doc,reply.url,reference,caseVolume,hagueHttpFetch(tabId,timeoutMs),trace,signal,new URLSearchParams(reply.params))
 }
 
-export async function renderSavedReproductions(tabId:number,caseVolume:string,reference:string){
- const fetcher=hagueHttpFetch(tabId),driver=new HagueHttpDriver(`reproductions-${crypto.randomUUID()}`,fetcher)
+export async function renderSavedReproductions(tabId:number,caseVolume:string,reference:string,timeoutMs?:number){
+ const fetcher=hagueHttpFetch(tabId,timeoutMs),driver=new HagueHttpDriver(`reproductions-${crypto.randomUUID()}`,fetcher,{timeoutMs})
  return portfolioPool.run(async()=>{
   await driver.resume(reference)
   const form=driver.state.document.getElementById('designForm') as HTMLFormElement|null

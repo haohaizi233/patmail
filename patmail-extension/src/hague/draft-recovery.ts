@@ -4,17 +4,59 @@ export function recoverableDraftCommand(command:DraftCommand):boolean {
   return ['create','applicant','representative','parties','locarno','design','upload','legend','closeDesign','description','creator','priority','publication','signature','summary','print','backToApplication','saveDraft'].includes(command.op)
 }
 
+export interface ExpectedDesignSummary {
+  index:number
+  subclass:string
+  product:string
+  reproductions:number
+}
+
+function normalizeCell(value:string):string {
+  return value.trim().replace(/\s+/g,' ')
+}
+
+function matchesDesignRow(row:HTMLTableRowElement,expected:ExpectedDesignSummary):boolean {
+  if(!Number.isSafeInteger(expected.index)||expected.index<0||!Number.isSafeInteger(expected.reproductions)||expected.reproductions<0)return false
+  const values=[...row.cells].map(c=>normalizeCell(c.textContent??''))
+  if(values.length<4)return false
+  return values[0]===String(expected.index+1)&&values[1]===String(expected.reproductions)&&/^\d+$/.test(values[2])&&Number(values[2])===Number(expected.subclass)&&values[3]===normalizeCell(expected.product)
+}
+
+function verifyPrecedingDesigns(rows:HTMLTableRowElement[],count:number,expectedPreceding?:readonly ExpectedDesignSummary[]):boolean {
+  if(count===0)return true
+  if(!expectedPreceding||expectedPreceding.length!==count)return false
+  for(let i=0;i<count;i++){
+    const expected=expectedPreceding[i]
+    if(!expected||expected.index!==i||!matchesDesignRow(rows[i],expected))return false
+  }
+  return true
+}
+
 /** Design save can succeed before a passive JSF update fails. Read the saved
  * table rather than editor inputs; never re-create an existing design. */
-export function inspectDesignRecovery(doc:Document,command:Extract<DraftCommand,{op:'design'}>,reference:string,reproductions=0):DraftRecovery {
+export function inspectDesignRecovery(
+  doc:Document,
+  command:Extract<DraftCommand,{op:'design'}>,
+  reference:string,
+  reproductions=0,
+  expectedPreceding?:readonly ExpectedDesignSummary[],
+):DraftRecovery {
   const table=doc.getElementById('designForm:designsDataTable_data')
-  if(!table||!Number.isSafeInteger(command.index)||command.index<0)return{outcome:'unknown'}
+  if(!table||!Number.isSafeInteger(command.index)||command.index<0)return{outcome:'unknown',reason:'原站设计列表缺失或设计序号无效，无法确认当前设计是否已创建。'}
   const rows=[...table.querySelectorAll<HTMLTableRowElement>('tr[data-ri]')]
   const receipt={ok:true,reference,page:'application' as const,designs:rows.length}
-  if(reproductions===0&&rows.length===0&&command.index===0)return{outcome:'retry',receipt}
-  if(rows.length!==command.index+1)return{outcome:'unknown'}
-  const values=[...rows[command.index].cells].map(c=>(c.textContent??'').trim().replace(/\s+/g,' '))
-  if(values.length<4||values[0]!==String(command.index+1)||values[1]!==String(reproductions)||!/^\d+$/.test(values[2])||Number(values[2])!==Number(command.subclass)||values[3]!==command.product.trim().replace(/\s+/g,' '))return{outcome:'unknown'}
+  if(reproductions===0&&rows.length===command.index){
+    if(command.index===0)return{outcome:'retry',receipt}
+    if(verifyPrecedingDesigns(rows,command.index,expectedPreceding))return{outcome:'retry',receipt}
+    return{outcome:'unknown',reason:`原站当前仅见到 ${rows.length} 项设计，前序设计未能全部核验，未自动重试创建设计 ${command.index+1}。`}
+  }
+  if(rows.length!==command.index+1)return{outcome:'unknown',reason:`原站设计数量为 ${rows.length}，与预期 ${command.index+1} 不符，请核对原站设计表。`}
+  if(!verifyPrecedingDesigns(rows,command.index,expectedPreceding)&&command.index>0&&expectedPreceding!==undefined){
+    return{outcome:'unknown',reason:`前序设计记录与当前材料不符，未确认设计 ${command.index+1}。`}
+  }
+  if(!matchesDesignRow(rows[command.index],{index:command.index,subclass:command.subclass,product:command.product,reproductions})){
+    return{outcome:'unknown',reason:`原站设计 ${command.index+1} 的小类、产品名称或图纸数量与材料不符，请核对。`}
+  }
   return{outcome:'completed',receipt}
 }
 

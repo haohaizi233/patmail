@@ -5,6 +5,7 @@ import {structuralSnapshot,structureDiff,xmlEvidence} from './diagnostics/protoc
 import { HAGUE_ORIGIN } from './session-contract'
 import { PermitPool } from '../utils/permit-pool'
 import {withNetworkReadRetry} from './read-retry'
+import {DEFAULT_HAGUE_REQUEST_TIMEOUT_MS,hagueRequestTimeoutMs} from './request-timeout'
 const network=new PermitPool(6)
 
 export interface JsfAction { source:string; form?:string; process?:string; update?:string; event?:string; params?:Record<string,string>; full?:boolean; analysis?:{scriptHash?:string;fingerprint?:string;callType?:string;line?:number;column?:number;confidence?:string} }
@@ -31,10 +32,11 @@ export class HagueHttpContext {
   setTrace(trace?:TraceContext):void{this.trace=trace}
   private viewState=''
   private tail:Promise<unknown>=Promise.resolve()
-  constructor(readonly id:string,private readonly fetcher:HagueFetch=(url,init)=>fetch(url,init)){}
+  private readonly timeoutMs:number
+  constructor(readonly id:string,private readonly fetcher:HagueFetch=(url,init)=>fetch(url,init),timeoutMs:number=DEFAULT_HAGUE_REQUEST_TIMEOUT_MS){this.timeoutMs=hagueRequestTimeoutMs(timeoutMs)}
   private async fetchComplete(url:string,init:RequestInit):Promise<Response>{
     return network.run(async()=>{
-      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),60000)
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),this.timeoutMs)
       const requestId='req-'+crypto.randomUUID(),started=performance.now()
       this.requestId=requestId;this.observedStatus=null;this.observedProtocol='not_observed'
       emitTrace(this.trace,'request.dispatched',{requestId,httpMethod:init.method==='POST'?'POST':'GET',urlPath:url,httpStatus:null,transportStatus:'dispatched',businessStatus:'unknown',sideEffectMayHaveOccurred:init.method==='POST'})

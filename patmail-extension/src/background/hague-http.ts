@@ -3,12 +3,14 @@ import {normalizeDiagnosticError} from '../hague/diagnostics/errors'
 import { PermitPool } from '../utils/permit-pool'
 import { printOfflineHague } from './hague-offline-pdf'
 import {withHagueBusinessActivity,waitForHagueIdle} from './hague-activity'
+import {hagueRequestTimeoutMs} from '../hague/request-timeout'
 const network=new PermitPool(6)
 export const HAGUE_HTTP_CHANNEL='PATMAIL_HAGUE_HTTP'
-export interface HttpRequest {diagnosticsEnabled?:boolean;trace?:TraceContext;requestId?:string;url:string;method:'GET'|'POST';params?:[string,string][];headers?:Record<string,string>;file?:{field:string;name:string;mime:string;base64:string}}
+export interface HttpRequest {diagnosticsEnabled?:boolean;trace?:TraceContext;requestId?:string;timeoutMs?:number;url:string;method:'GET'|'POST';params?:[string,string][];headers?:Record<string,string>;file?:{field:string;name:string;mime:string;base64:string}}
 /** Executed only on the bound official tab, in an isolated world. No UI manipulation. */
 export async function fetchHague(request:HttpRequest):Promise<{status:number|null;url:string;mime:string;base64:string;diagnosticError?:DiagnosticErrorData}>{
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),60000)
+ const timeoutMs=[60000,120000,300000,600000].includes(Number(request.timeoutMs))?Number(request.timeoutMs):60000
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs)
  let observedStatus:number|null=null
  const authenticationFailure=(status:number|null,url='')=>({status,url,mime:'',base64:'',diagnosticError:{version:1 as const,errorCode:'AUTH_REDIRECT',errorStage:'http' as const,timestamp:new Date().toISOString(),traceId:request.trace?.traceId,httpStatus:status,transportStatus:'completed' as const,protocolStatus:'not_observed' as const,businessStatus:'unknown' as const,certainty:'unknown' as const,sideEffectMayHaveOccurred:request.method==='POST',autoRecoverable:false,message:'海牙认证已失效，请在原站重新登录；当前检查点已保留，未重复发送写入。'}})
  try{
@@ -78,9 +80,10 @@ export async function handleHagueHttp(message:unknown,sender:chrome.runtime.Mess
   for(const key of Object.keys(r.headers??{}))if(!['content-type','faces-request','x-requested-with'].includes(key.toLowerCase()))throw new Error('不允许设置认证或任意请求头。')
   const tabId=Number(m.tabId),tab=await chrome.tabs.get(tabId)
   if(new URL(tab.url??'').origin!==url.origin)throw new Error('绑定的 eHague 标签页已变化。')
+  const normalizedRequest:HttpRequest={...r,timeoutMs:hagueRequestTimeoutMs(r.timeoutMs)}
   return await withHagueBusinessActivity(()=>network.run(async()=>{
    const frame=await chrome.webNavigation.getFrame({tabId,frameId:0});if(!frame?.documentId)throw new Error('无法确认接口宿主文档。')
-   const result=(await chrome.scripting.executeScript({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:fetchHague,args:[r]}))[0]?.result
+   const result=(await chrome.scripting.executeScript({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:fetchHague,args:[normalizedRequest]}))[0]?.result
    if(!result)throw new Error('接口未返回回执，结果待核对。')
    if(result.diagnosticError)return{ok:false,error:result.diagnosticError.message,diagnosticError:result.diagnosticError}
    return{ok:true,...result}

@@ -2,12 +2,15 @@ import type { HagueRow } from './workflow'
 import type { DraftBatchProgress } from './draft-batch'
 import type { DraftCheckpoint } from './draft-contract'
 
+import type { HagueRequestTimeoutMs } from './request-timeout'
+
 export const HAGUE_WORKSPACE_SCOPE = 'local|hague-workspace-v1'
 export interface ActiveDraftBatch { jobs: Array<{ path: string; caseRunId: string }>; parallel: boolean }
 interface AssetRef { key: string; name: string; type: string; size: number; lastModified: number; path: string }
 type StoredRow = Omit<HagueRow, 'folder'> & { folder: Omit<HagueRow['folder'], 'documents' | 'images'> & { documents: AssetRef[]; images: AssetRef[] } }
 export interface HagueWorkspace {
   version: 1; materialId: string; rows: StoredRow[]; selected: number; concurrency: number
+  timeoutMs?: HagueRequestTimeoutMs
   exportReproductions?:boolean; transport: 'http' | 'page'; exportFormat: 'pdf' | 'zip'; batch: DraftBatchProgress
   current: DraftCheckpoint | null; activeBatch?: ActiveDraftBatch; approvedTab?: number
 }

@@ -42,6 +42,11 @@ it.each([false,true])('reads and arbitrates materials with a restored approved c
     concurrency.click()
     await vi.waitFor(() => expect([...document.querySelectorAll('[role="option"]')].map(o => o.textContent?.trim())).toEqual(['1 路（串行）', '2 路', '3 路', '4 路', '5 路', '6 路']))
     concurrency.click()
+    const timeoutSelect=root.querySelector<HTMLButtonElement>('[aria-label="海牙请求超时时间"]')!
+    expect(timeoutSelect.textContent?.trim()).toBe('1 分钟')
+    timeoutSelect.click()
+    await vi.waitFor(() => expect([...document.querySelectorAll('[role="option"]')].map(o => o.textContent?.trim())).toEqual(['1 分钟', '2 分钟', '5 分钟', '10 分钟']))
+    timeoutSelect.click()
     expect(root.querySelector<HTMLButtonElement>('[aria-label="草稿填写方式"]')?.textContent?.trim()).toBe('接口链')
     expect(root.textContent).not.toContain('试运行')
     // 拖放区：高亮反馈、空文件夹提示，以及 drop 后把状态复位。

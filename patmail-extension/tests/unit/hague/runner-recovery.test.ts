@@ -101,3 +101,24 @@ it('never accepts a retry authorization for an allocated create step',async()=>{
  await expect(runDraftPlan(plan,7,{recover,save:async()=>{},call:async c=>{if(c.op==='inspect')return receipt;if(c.op==='create')creates++;return{ok:false,error:'unconfirmed'}}},undefined,checkpoint(1))).rejects.toThrow()
  expect(creates).toBe(1);expect(recover).toHaveBeenCalledOnce()
 })
+
+it('records the stuck step label and recovery failure reason instead of stalling on a loading stage',async()=>{
+ const saved:DraftCheckpoint[]=[]
+ const locarnoIndex=draftSteps(plan).findIndex(s=>s.command.op==='locarno')
+ const recover=vi.fn(async():Promise<DraftRecovery>=>({outcome:'unknown',reason:'原站设计数量与预期不符'}))
+ await expect(runDraftPlan(plan,7,{recover,save:async value=>{saved.push(structuredClone(value))},call:async()=>receipt},undefined,{...checkpoint(locarnoIndex),status:'uncertain'})).rejects.toThrow(/Locarno 大类.*原站设计数量与预期不符/)
+ const last=saved.at(-1)!
+ expect(last.status).toBe('uncertain')
+ expect(last.stage).toContain(`第 ${locarnoIndex+1} 步`)
+ expect(last.stage).toContain('Locarno 大类')
+ expect(last.stage).toContain('原站设计数量与预期不符')
+ expect(last.stage).not.toBe('读取原站回执，核对是否可恢复')
+})
+
+it('surfaces thrown non-retryable recovery errors instead of swallowing them silently',async()=>{
+ const saved:DraftCheckpoint[]=[]
+ const locarnoIndex=draftSteps(plan).findIndex(s=>s.command.op==='locarno')
+ const recover=vi.fn(async():Promise<DraftRecovery>=>{throw new Error('回执 DOM 解析失败')})
+ await expect(runDraftPlan(plan,7,{recover,save:async value=>{saved.push(structuredClone(value))},call:async()=>receipt},undefined,{...checkpoint(locarnoIndex),status:'uncertain'})).rejects.toThrow(/回执 DOM 解析失败/)
+ expect(saved.at(-1)?.stage).toContain('回执 DOM 解析失败')
+})

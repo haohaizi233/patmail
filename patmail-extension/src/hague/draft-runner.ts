@@ -6,6 +6,7 @@ import { HAGUE_DRAFT_CHANNEL, draftCheckpointSnapshot, draftWarnings, type Draft
 import { recoverableDraftCommand } from './draft-recovery'
 import {withNetworkReadRetry} from './read-retry'
 import {createPlanIdentity,comparePlanIdentity} from './plan-identity'
+import {hagueRequestTimeoutMs} from './request-timeout'
 interface Step { label:string;command:DraftCommand;file?:File }
 function receiptError(receipt:DraftReceipt):Error {
  const error=receipt.diagnosticError?new HagueDiagnosticError(receipt.diagnosticError):new Error(receipt.error||'原站未确认操作结果')
@@ -68,30 +69,46 @@ export async function runDraftPlan(plan:DraftPlan,tabId:number,host:Host,signal?
  state.generatedPriorities=plan.priorities.filter(p=>p.generated).map(p=>({...p}))
  const persist=async()=>{await host.save({...state});host.update?.({...state});emitTrace(trace,'checkpoint.persisted',{businessStatus:state.status==='saved'?'confirmed':state.status==='uncertain'?'unknown':'pending',evidenceCodes:state.status==='uncertain'?['CHECKPOINT_BEFORE_SEND']:[]})}
  const recoveredThisRun=new Set<string>()
+ let lastRecoveryReason=''
+ const markRecoveryUnknown=async(reason:string):Promise<'unknown'>=>{
+  lastRecoveryReason=reason
+  const stepLabel=steps[state.next]?.label??`第 ${state.next+1} 步`
+  state.stage=`第 ${state.next+1} 步“${stepLabel}”待核对${reason?`：${reason}`:''}`
+  await persist()
+  return'unknown'
+ }
  const recover=async(command:DraftCommand):Promise<'completed'|'retry'|'unknown'>=>{
   const key=String(state.next)
-  if(!host.recover||!state.reference||!recoverableDraftCommand(command)||signal?.aborted||recoveredThisRun.has(key)||state.recoveryDecision)return'unknown'
+  lastRecoveryReason=''
+  if(state.recoveryDecision)return markRecoveryUnknown('本步骤已记录待确认重试，未重复发送')
+  if(!host.recover||!state.reference||!recoverableDraftCommand(command)||signal?.aborted||recoveredThisRun.has(key))return'unknown'
   recoveredThisRun.add(key)
-  state.recoveryAttempts={...state.recoveryAttempts,[key]:(state.recoveryAttempts?.[key]??0)+1};state.stage='读取原站回执，核对是否可恢复';await persist()
+  state.recoveryAttempts={...state.recoveryAttempts,[key]:(state.recoveryAttempts?.[key]??0)+1};state.stage=`第 ${state.next+1} 步“${steps[state.next]?.label??command.op}”读取原站回执中`;await persist()
   emitTrace(trace,'recovery.started',{businessStatus:'unknown'})
   let result:DraftRecovery
   try{result=await withNetworkReadRetry(async()=>{
    const readback=await host.recover!(command,{...state},trace)
    if(readback.outcome==='unknown'&&readback.diagnosticError)throw new HagueDiagnosticError(readback.diagnosticError)
    return readback
-  },signal)}catch{return'unknown'}
+  },signal)}catch(error){
+   const detail=error instanceof Error&&error.message?error.message.slice(0,200):'原站回执读取失败'
+   return markRecoveryUnknown(detail)
+  }
   // Explicit resumes may re-read a design/upload receipt, but a previously
   // consumed retry authorization must never authorize another write.
-  if((state.recoveryRetries?.[key]??0)>=1&&result.outcome==='retry')return'unknown'
+  if((state.recoveryRetries?.[key]??0)>=1&&result.outcome==='retry')return markRecoveryUnknown('本步骤自动重试次数已用完，未再次重试')
   emitTrace(trace,'recovery.decision',{recoveryDecision:result.outcome,businessStatus:result.outcome==='completed'?'confirmed':'unknown'})
-  if(signal?.aborted||result.outcome==='unknown'||!result.receipt?.ok||result.receipt.reference!==state.reference)return'unknown'
-  if(command.op==='create'&&(result.outcome!=='completed'||result.receipt.page!=='application'))return'unknown'
-  if(command.op==='backToApplication'&&result.receipt.page!=='application'||command.op==='summary'&&result.receipt.page!=='summary')return'unknown'
-  if(command.op==='applicant'&&(result.receipt.page!=='application'||result.receipt.applicants!==command.index+(result.outcome==='completed'?1:0)))return'unknown'
-  if(command.op==='creator'&&(result.receipt.page!=='application'||result.receipt.creators!==command.index+(result.outcome==='completed'?1:0)))return'unknown'
+  if(signal?.aborted)return'unknown'
+  if(result.outcome==='unknown')return markRecoveryUnknown(result.reason||result.diagnosticError?.message||'原站回执未匹配预期结果')
+  if(!result.receipt?.ok)return markRecoveryUnknown(result.receipt?.error||'原站未返回有效回执')
+  if(result.receipt.reference!==state.reference)return markRecoveryUnknown('原站回执编号与检查点不符')
+  if(command.op==='create'&&(result.outcome!=='completed'||result.receipt.page!=='application'))return markRecoveryUnknown('原站未确认新建草稿页面')
+  if(command.op==='backToApplication'&&result.receipt.page!=='application'||command.op==='summary'&&result.receipt.page!=='summary')return markRecoveryUnknown('原站当前页面与本步骤不符')
+  if(command.op==='applicant'&&(result.receipt.page!=='application'||result.receipt.applicants!==command.index+(result.outcome==='completed'?1:0)))return markRecoveryUnknown('原站申请人数量与预期不符')
+  if(command.op==='creator'&&(result.receipt.page!=='application'||result.receipt.creators!==command.index+(result.outcome==='completed'?1:0)))return markRecoveryUnknown('原站设计人数量与预期不符')
   if(command.op==='saveDraft'){
-   if(result.outcome==='completed'&&(!result.receipt.draftSaved||state.acknowledged?.next!==state.next||state.acknowledged.op!=='saveDraft'||state.acknowledged.page!=='portfolio'))return'unknown'
-   if(result.outcome==='retry'&&(!state.summaryKey||result.receipt.summaryKey!==state.summaryKey||result.receipt.page!=='application'))return'unknown'
+   if(result.outcome==='completed'&&(!result.receipt.draftSaved||state.acknowledged?.next!==state.next||state.acknowledged.op!=='saveDraft'||state.acknowledged.page!=='portfolio'))return markRecoveryUnknown('原站未确认草稿列表保存记录')
+   if(result.outcome==='retry'&&(!state.summaryKey||result.receipt.summaryKey!==state.summaryKey||result.receipt.page!=='application'))return markRecoveryUnknown('原站 Summary 摘要与已核验记录不符')
   }
   state.documentId=result.receipt.documentId??state.documentId;state.error=undefined
   if(result.receipt.summaryKey)state.summaryKey=result.receipt.summaryKey
@@ -110,9 +127,12 @@ export async function runDraftPlan(plan:DraftPlan,tabId:number,host:Host,signal?
  // a WIPO application. Reopen Summary normally, preserving all prior steps.
  if(state.status==='uncertain'&&steps[state.next]?.command.op==='print')state.status='stopped'
  if(state.status==='uncertain'){
-  const command=steps[state.next]?.command
-  const outcome=command?await recover(command):'unknown'
-  if(outcome==='unknown')throw new Error('操作结果仍待核对，未自动重试。请在原站核对后再继续。')
+  const step=steps[state.next]
+  const outcome=step?.command?await recover(step.command):'unknown'
+  if(outcome==='unknown'){
+   const stepLabel=step?.label??`第 ${state.next+1} 步`
+   throw new Error(`第 ${state.next+1} 步“${stepLabel}”操作结果仍待核对，未自动重试。${lastRecoveryReason?`${lastRecoveryReason}。`:''}请在原站核对后再继续。`)
+  }
  }
  let receipt=await host.call({op:'inspect'},undefined,state.reference,trace)
  if(!receipt.ok)throw receiptError(receipt)
@@ -173,9 +193,10 @@ export async function runDraftPlan(plan:DraftPlan,tabId:number,host:Host,signal?
  }
  state.status='saved';state.stage='草稿已保存，等待人工审核';await persist();return state
 }
-export async function callDraftPage(tabId:number,command:DraftCommand,documentId?:string,reference?:string,trace?:TraceContext):Promise<DraftReceipt>{
+export async function callDraftPage(tabId:number,command:DraftCommand,documentId?:string,reference?:string,trace?:TraceContext,timeoutMs?:number):Promise<DraftReceipt>{
+ const rpcTimeoutMs=hagueRequestTimeoutMs(timeoutMs)+15000
  return new Promise((resolve,reject)=>{
-  const timer=setTimeout(()=>reject(new HagueDiagnosticError({errorCode:'NETWORK_TIMEOUT',errorStage:'rpc',transportStatus:'timeout',httpStatus:null,traceId:trace?.traceId})),75000)
+  const timer=setTimeout(()=>reject(new HagueDiagnosticError({errorCode:'NETWORK_TIMEOUT',errorStage:'rpc',transportStatus:'timeout',httpStatus:null,traceId:trace?.traceId})),rpcTimeoutMs)
   chrome.runtime.sendMessage({channel:HAGUE_DRAFT_CHANNEL,tabId,documentId,reference,command,trace},(result:unknown)=>{
    clearTimeout(timer)
    if(chrome.runtime.lastError){reject(new HagueDiagnosticError({errorCode:'RPC_FAILED',errorStage:'rpc',transportStatus:'rpc_error',httpStatus:null,traceId:trace?.traceId}));return}

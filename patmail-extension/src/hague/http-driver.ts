@@ -5,7 +5,7 @@ import {extractSafeJsfAction} from './protocol/jsf-action-extractor'
 import { HagueHttpContext, type JsfAction, type HagueFetch } from './http-context'
 import { executeDraftPage } from './draft-page'
 import type { DraftCommand, DraftReceipt,DraftCheckpoint,DraftRecovery } from './draft-contract'
-import { inspectPriorityRecovery,inspectDesignRecovery,inspectUploadRecovery } from './draft-recovery'
+import { inspectPriorityRecovery,inspectDesignRecovery,inspectUploadRecovery,type ExpectedDesignSummary } from './draft-recovery'
 import {summaryEvidenceKey} from './summary-evidence'
 
 const unsupported=()=>new HagueDiagnosticError({errorCode:'PROTOCOL_UNSUPPORTED',errorStage:'ast',transportStatus:'not_dispatched',sideEffectMayHaveOccurred:false})
@@ -17,15 +17,21 @@ export function jsfAction(script:string,element:HTMLElement,doc:Document,onAnaly
   })
 }
 
+export interface HagueHttpDriverOptions {
+  timeoutMs?: number
+  expectedDesigns?: ReadonlyArray<ExpectedDesignSummary>
+}
 /** Detached DOM is a protocol model only; actual page DOM and PrimeFaces globals stay untouched. */
 export class HagueHttpDriver {
   readonly state:HagueHttpContext
   private running=false
   private commandFailure?:Error
+  private readonly expectedDesigns?: ReadonlyArray<ExpectedDesignSummary>
   // Weak keys keep execution DOM/source lifetime within this chain; unchanged scripts are not re-parsed.
   private widgetReports=new WeakMap<HTMLScriptElement,{text:string;report:AstAnalysis;emittedTrace?:string}>()
-  constructor(id:string,fetcher?:HagueFetch){
-    this.state=new HagueHttpContext(id,fetcher)
+  constructor(id:string,fetcher?:HagueFetch,options?:HagueHttpDriverOptions){
+    this.state=new HagueHttpContext(id,fetcher,options?.timeoutMs)
+    this.expectedDesigns=options?.expectedDesigns
     const dispatch=(event:Event)=>{
       const element=event.target instanceof HTMLElement?event.target.closest<HTMLElement>('button,input,select,textarea,a'):null
       if(!element)return
@@ -200,13 +206,14 @@ export class HagueHttpDriver {
         return matches&&associated&&!this.state.document.getElementById('CreatorForm:name:input')&&records().length===count?{outcome:'completed',receipt}:{outcome:'unknown'}
       }
       if(command.op==='design'){
-        if(checkpoint.status!=='uncertain'||!checkpoint.planKey)return{outcome:'unknown'}
+        if(checkpoint.status!=='uncertain'||!checkpoint.planKey)return{outcome:'unknown',reason:'检查点状态或材料指纹缺失，未自动核对设计。'}
         await this.resume(reference)
         await this.remote('refreshDesignUI')
-        const result=inspectDesignRecovery(this.state.document,command,reference)
+        const preceding=this.expectedDesigns&&command.index>0?this.expectedDesigns.slice(0,command.index):undefined
+        const result=inspectDesignRecovery(this.state.document,command,reference,0,preceding)
         if(result.outcome!=='completed')return result
         const opened=await this.call({op:'openDesign',index:command.index},reference)
-        if(!opened.ok||!this.state.document.getElementById('designForm:fileuploader:fileupload_input'))return{outcome:'unknown'}
+        if(!opened.ok||!this.state.document.getElementById('designForm:fileuploader:fileupload_input'))return{outcome:'unknown',reason:'已找到设计记录，但未确认进入图纸上传页。'}
         return{outcome:'completed',receipt:opened}
       }
       if(!['priority','parties','locarno'].includes(command.op))return{outcome:'unknown'}
@@ -233,7 +240,11 @@ export class HagueHttpDriver {
         return{outcome:Number(input.value)===Number(command.value)?'completed':'retry',receipt:{ok:true,reference,page:'application'}}
       }
       return{outcome:'unknown'}
-    }catch(error){return{outcome:'unknown',reason:'原站回执暂无法确认，保留检查点等待核对。',diagnosticError:normalizeDiagnosticError(error,{errorCode:'BUSINESS_UNCONFIRMED',errorStage:'business'},this.state.trace).diagnostic}}
+    }catch(error){
+      const diagnosticError=normalizeDiagnosticError(error,{errorCode:'BUSINESS_UNCONFIRMED',errorStage:'business'},this.state.trace).diagnostic
+      const detail=error instanceof Error&&error.message&&error.message!==diagnosticError.message?error.message:diagnosticError.message
+      return{outcome:'unknown',reason:`原站回执暂无法确认（${detail.slice(0,200)}），保留检查点等待核对。`,diagnosticError}
+    }
   }
   async resume(reference:string):Promise<void>{
     if(!/^\d+$/.test(reference))throw new Error('恢复的 WIPO reference 无效。')

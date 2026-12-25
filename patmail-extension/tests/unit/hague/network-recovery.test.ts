@@ -45,3 +45,13 @@ it('only reopens the exact uniquely named reproduction for an idempotent legend 
  expect(await d.recoverStep({op:'legend',name:'1.2.jpg',label:'Back'},checkpoint)).toMatchObject({outcome:'unknown'})
 })
 
+it('authorizes retrying an absent second design when the first design matches expectedDesigns',async()=>{
+ const body='<form id="designForm"><table><tbody id="designForm:designsDataTable_data"><tr data-ri="0"><td>1</td><td>2</td><td>03</td><td>First product</td></tr></tbody></table></form>'
+ const withPlan=new HagueHttpDriver('design2-ok',async()=>{throw Error('unexpected network')},{expectedDesigns:[{index:0,subclass:'3',product:'First product',reproductions:2},{index:1,subclass:'3',product:'Second product',reproductions:2}]})
+ withPlan.resume=async()=>withPlan.state.load('<title>WIPO reference 123</title>'+body,'/HagueEFilingWeb/protected/page/application.xhtml')
+ ;(withPlan as unknown as {remote:(name:string)=>Promise<void>}).remote=async()=>{}
+ expect(await withPlan.recoverStep({op:'design',index:1,subclass:'3',product:'Second product'},checkpoint)).toMatchObject({outcome:'retry',receipt:{reference:'123',designs:1}})
+ const withoutPlan=driver(body)
+ expect(await withoutPlan.recoverStep({op:'design',index:1,subclass:'3',product:'Second product'},checkpoint)).toMatchObject({outcome:'unknown',reason:expect.stringContaining('前序设计')})
+})
+

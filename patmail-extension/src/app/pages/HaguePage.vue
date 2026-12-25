@@ -34,6 +34,7 @@ import type { DraftCheckpoint,DraftCommand } from '../../hague/draft-contract'
 import { draftCheckpointSnapshot, draftWarnings } from '../../hague/draft-contract'
 import { repairRepeatedDesignNumbers,restoreApprovedDesignNumbers,withDraftCorrections } from '../../hague/draft-repairs'
 import { showDraftCompletion,draftReviewNotes } from '../../hague/draft-completion'
+import { DEFAULT_HAGUE_REQUEST_TIMEOUT_MS, HAGUE_TIMEOUT_OPTIONS, hagueRequestTimeoutMs, type HagueRequestTimeoutMs } from '../../hague/request-timeout'
 import { mapHagueDraftResults } from '../../hague/draft-telemetry-mapper'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../dialog'
@@ -103,12 +104,14 @@ const draftRunning = ref(false)
 const draftProgress = ref<DraftCheckpoint | null>(null)
 const draftBatch = ref<DraftBatchProgress>({done:0,total:0,settled:0,cases:0,succeeded:0,failed:0,skipped:0,active:0,stopped:false})
 const draftConcurrency = ref(6)
+const draftTimeoutMs = ref<HagueRequestTimeoutMs>(DEFAULT_HAGUE_REQUEST_TIMEOUT_MS)
 const draftTransport = ref<'http'|'page'>('http')
 const draftExportReproductions = ref(true)
 const draftExportFormat = ref<'pdf'|'zip'>('pdf')
 const draftExportOptions: { value: 'pdf'|'zip'; label: string }[] = [{ value: 'pdf', label: '单个 PDF' }, { value: 'zip', label: '流式 ZIP' }]
 const draftTransportOptions: { value: 'http'|'page'; label: string }[] = [{ value: 'http', label: '接口链' }, { value: 'page', label: '页面填写' }]
 const draftConcurrencyOptions = [1, 2, 3, 4, 5, 6].map(n => ({ value: n, label: `${n} 路${n === 1 ? '（串行）' : ''}` }))
+const draftTimeoutOptions = [...HAGUE_TIMEOUT_OPTIONS]
 const draftErrors = ref<Record<string,string>>({})
 const draftSkipped = ref<Record<string,boolean>>({})
 const draftActive = ref(new Set<string>())
@@ -118,7 +121,7 @@ const workspaceReady=ref(false),materialsDurable=ref(false)
 const actions=computed(()=>hagueActionState({busy:busy.value,checking:oa.checking.value||authenticationRefreshing.value,listing:oa.listing.value,stopping:stopping.value,verified:oa.verified.value,workspaceReady:workspaceReady.value,materialsDurable:materialsDurable.value,pending:pendingRows.value.length,drafts:rows.value.filter(row=>row.decision&&!issues(row).length).length,saved:savedDraftRows.value.length}))
 let materialId='',ownsBatchLock=false,activeBatch:ActiveDraftBatch|undefined,workspaceTimer:ReturnType<typeof setTimeout>|undefined
 function workspaceSnapshot():HagueWorkspace {
-  return JSON.parse(JSON.stringify({version:1,materialId,rows:workspaceRows(rows.value,materialId),selected:selected.value,concurrency:draftConcurrency.value,transport:draftTransport.value,exportFormat:draftExportFormat.value,exportReproductions:draftExportReproductions.value,batch:draftBatch.value,current:draftProgress.value,activeBatch,approvedTab:oa.selected.value})) as HagueWorkspace
+  return JSON.parse(JSON.stringify({version:1,materialId,rows:workspaceRows(rows.value,materialId),selected:selected.value,concurrency:draftConcurrency.value,timeoutMs:draftTimeoutMs.value,transport:draftTransport.value,exportFormat:draftExportFormat.value,exportReproductions:draftExportReproductions.value,batch:draftBatch.value,current:draftProgress.value,activeBatch,approvedTab:oa.selected.value})) as HagueWorkspace
 }
 async function persistWorkspace():Promise<void>{
   clearTimeout(workspaceTimer)
@@ -137,7 +140,7 @@ function scheduleWorkspace():void {
 }
 // Checkpoint writes have their own mandatory durability barrier. Do not deep-watch
 // them (or File bytes) and reserialize the whole material set on every receipt.
-watch(()=>[selected.value,draftConcurrency.value,draftTransport.value,draftExportFormat.value,draftExportReproductions.value,...rows.value.flatMap(row=>[row.state,row.confirmed,row.error,row.source,row.decision,row.filing,row.folder.caseVolume,...(row.decision?.creators.flatMap(creator=>[creator.givenName,creator.familyName])??[])])],scheduleWorkspace)
+watch(()=>[selected.value,draftConcurrency.value,draftTimeoutMs.value,draftTransport.value,draftExportFormat.value,draftExportReproductions.value,...rows.value.flatMap(row=>[row.state,row.confirmed,row.error,row.source,row.decision,row.filing,row.folder.caseVolume,...(row.decision?.creators.flatMap(creator=>[creator.givenName,creator.familyName])??[])])],scheduleWorkspace)
 function flushWorkspaceOnHide():void{void persistWorkspace().catch(()=>{})}
 window.addEventListener('pagehide',flushWorkspaceOnHide)
 onMounted(async()=>{
@@ -147,7 +150,7 @@ onMounted(async()=>{
       const restored=await restoreWorkspaceRows(snapshot)
       if(!alive)return
       rows.value=restored;materialId=snapshot.materialId;materialsDurable.value=true;selected.value=Math.max(0,Math.min(snapshot.selected,restored.length-1))
-      draftConcurrency.value=Math.max(1,Math.min(6,snapshot.concurrency||6));draftTransport.value=snapshot.transport;draftExportFormat.value=snapshot.exportFormat;draftExportReproductions.value=snapshot.exportReproductions!==false
+      draftConcurrency.value=Math.max(1,Math.min(6,snapshot.concurrency||6));draftTimeoutMs.value=hagueRequestTimeoutMs(snapshot.timeoutMs);draftTransport.value=snapshot.transport;draftExportFormat.value=snapshot.exportFormat;draftExportReproductions.value=snapshot.exportReproductions!==false
       draftBatch.value=snapshot.batch;draftProgress.value=snapshot.current;activeBatch=snapshot.activeBatch
       // The case storage is the authoritative, awaited pre-send journal.
       await Promise.all(rows.value.map(loadDraft))
@@ -226,7 +229,7 @@ async function exportDraftZip():Promise<void>{
   const total=targets.length*kinds.length
   zipProgress.value={done:0,total};notice.value=''
   let done=0
-  const result=await downloadDocuments('zip',targets.flatMap(row=>kinds.map(kind=>({name:`${row.folder.caseVolume}-${kind}-WIPO${row.draft!.reference}.pdf`,open:async()=>{operation.signal.throwIfAborted();const pdf=await(kind==='Reproductions'?renderSavedReproductions:renderSavedSummary)(tabId,row.folder.caseVolume,row.draft!.reference!);operation.signal.throwIfAborted();zipProgress.value={done:++done,total};return pdf.bytes}}))),`Hague-${draftExportReproductions.value?'Documents':'Summaries'}-${new Date().toISOString().slice(0,10)}.zip`)
+  const result=await downloadDocuments('zip',targets.flatMap(row=>kinds.map(kind=>({name:`${row.folder.caseVolume}-${kind}-WIPO${row.draft!.reference}.pdf`,open:async()=>{operation.signal.throwIfAborted();const pdf=await(kind==='Reproductions'?renderSavedReproductions:renderSavedSummary)(tabId,row.folder.caseVolume,row.draft!.reference!,draftTimeoutMs.value);operation.signal.throwIfAborted();zipProgress.value={done:++done,total};return pdf.bytes}}))),`Hague-${draftExportReproductions.value?'Documents':'Summaries'}-${new Date().toISOString().slice(0,10)}.zip`)
   notice.value=`已导出 ${total} 份 PDF，ZIP 下载已完成。`;await chrome.downloads.show(result.downloadId)
  }catch(error){if(zipProgress.value)zipProgress.value={...zipProgress.value,error:true};notice.value=error instanceof Error?error.message:'批量导出失败。'}finally{busy.value=false;stopping.value=false}
 }
@@ -350,7 +353,9 @@ async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resum
           await chrome.storage.local.set({ [`hague.draft.history.v1.${row.folder.caseVolume}.${previous.reference ?? `unassigned-${crypto.randomUUID()}`}`]: previous })
         }
         draftActive.value.add(row.folder.path)
-        let http=draftTransport.value==='http'?createHttpChain(tabId,`hague-http-${crypto.randomUUID()}`,row.draft?.reference,httpRestoreCommands(plan,row.draft?.next??0),draftExportFormat.value,operation.signal):null
+        const expectedDesigns=plan.designs.map((design,index)=>({index,subclass:design.subclass,product:design.product,reproductions:design.images.length}))
+        const chainOptions={timeoutMs:draftTimeoutMs.value,expectedDesigns}
+        let http=draftTransport.value==='http'?createHttpChain(tabId,`hague-http-${crypto.randomUUID()}`,row.draft?.reference,httpRestoreCommands(plan,row.draft?.next??0),draftExportFormat.value,operation.signal,chainOptions):null
         try{
           const gateway: HagueGateway = {
             transport: draftTransport.value,
@@ -359,10 +364,10 @@ async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resum
             refreshAuthentication,
             ...(http ? { recover: async(command:DraftCommand,checkpoint:DraftCheckpoint,trace?:TraceContext)=>{
               if(authenticationRefresh&&!await authenticationRefresh)return{outcome:'unknown' as const}
-              let fresh=createHttpChain(tabId,`hague-recovery-${crypto.randomUUID()}`,checkpoint.reference,[],draftExportFormat.value,operation.signal)
+              let fresh=createHttpChain(tabId,`hague-recovery-${crypto.randomUUID()}`,checkpoint.reference,[],draftExportFormat.value,operation.signal,chainOptions)
               let result=await fresh.recover(command,checkpoint,trace)
               if(result.diagnosticError?.errorCode==='AUTH_REDIRECT'&&await refreshAuthentication()){
-                fresh=createHttpChain(tabId,`hague-recovery-${crypto.randomUUID()}`,checkpoint.reference,[],draftExportFormat.value,operation.signal)
+                fresh=createHttpChain(tabId,`hague-recovery-${crypto.randomUUID()}`,checkpoint.reference,[],draftExportFormat.value,operation.signal,chainOptions)
                 result=await fresh.recover(command,checkpoint,trace)
               }
               if(result.outcome!=='unknown'&&result.receipt?.ok)oa.noteAuthenticatedActivity(tabId)
@@ -375,9 +380,9 @@ async function createDraftsLocked(targets: Row[], batch=false, asNew=false,resum
             if(authenticationRefresh&&!await authenticationRefresh)throw new HagueDiagnosticError({errorCode:'AUTH_REDIRECT',errorStage:'http'})
             if(command.op==='summary'&&draftExportReproductions.value){
               if(pendingCurrent)pendingCurrent={...pendingCurrent,stage:`${row.folder.caseVolume} · 导出图纸 PDF`}
-              await beforeSummaryExport(()=>http?http.exportReproductions(row.folder.caseVolume,trace):exportPageReproductions(workerTab,reference??'',row.folder.caseVolume,documentId,trace,operation.signal),operation.signal)
+              await beforeSummaryExport(()=>http?http.exportReproductions(row.folder.caseVolume,trace):exportPageReproductions(workerTab,reference??'',row.folder.caseVolume,documentId,trace,operation.signal,draftTimeoutMs.value),operation.signal)
             }
-            const receipt=await(http?http.call(command,trace):callDraftPage(workerTab,command,documentId,reference,trace))
+            const receipt=await(http?http.call(command,trace):callDraftPage(workerTab,command,documentId,reference,trace,draftTimeoutMs.value))
             if(receipt.ok)oa.noteAuthenticatedActivity(tabId)
             return receipt
           }
@@ -595,6 +600,7 @@ function exportData(): void {
         <label v-if="draftTransport === 'http'">导出格式 <ThemeSelect v-model="draftExportFormat" :options="draftExportOptions" :disabled="!actions.configure" aria-label="草稿导出格式" /></label>
         <label>填写方式 <ThemeSelect v-model="draftTransport" :options="draftTransportOptions" :disabled="!actions.configure" aria-label="草稿填写方式" /></label>
         <label>草稿并发 <ThemeSelect v-model="draftConcurrency" :options="draftConcurrencyOptions" :disabled="!actions.configure" aria-label="草稿并发路数" /></label>
+        <label>超时时间 <ThemeSelect v-model="draftTimeoutMs" :options="draftTimeoutOptions" :disabled="!actions.configure" aria-label="海牙请求超时时间" /></label>
         <button type="button" class="solid" :disabled="!actions.draft" @click="createDrafts(rows, true)">批量填写并存草稿</button>
         <button v-if="uncertainDraftRows.length" type="button" class="ghost" :disabled="!actions.draft" @click="createDrafts(uncertainDraftRows, true, true)">将异常另建草稿</button>
         <button v-if="rows.some(row=>row.draft)" type="button" class="ghost" :disabled="!actions.draft" @click="createDrafts(rows, true, true)">全部另建草稿</button>
@@ -647,7 +653,7 @@ function exportData(): void {
             <p v-if="draftIssue(active)" class="hint">{{ draftIssue(active) }}</p>
             <p class="hint">导出文件保存至浏览器下载目录，可点击“打开导出文件所在位置”查看。</p>
             <div v-if="active.draft" role="status"><p>WIPO reference：{{ active.draft.reference || '尚未分配' }} · {{ active.draft.next }}/{{ active.draft.total }} 步</p><p>{{ active.draft.stage }}</p><p v-if="active.draft.status === 'saved'" class="hint">以上为本机保存回执，不保证原站当前仍有此草稿；已删除或需要重做时，可点击「再次创建本案草稿」。</p><p v-if="active.draft.error" class="errors">{{ active.draft.error }}</p></div>
-            <p v-for="warning in active.draft?.warnings" :key="warning" class="hint">{{ warning }}</p>
+            <p v-for="warning in active.draft?.warnings" :key="warning" class="hint">{{ active.draft?.error ? `历史提示：${warning}` : warning }}</p>
             <button v-if="active.draft?.downloadId !== undefined" type="button" class="ghost" @click="showDraftPdf(active)">打开导出文件所在位置</button>
             <button type="button" class="solid" :disabled="!actions.draft || !!draftIssue(active) || (active.draft?.status === 'uncertain' && draftTransport !== 'http')" @click="createDrafts([active])">{{ active.draft?.status === 'saved' ? '再次创建本案草稿' : active.draft?.status === 'uncertain' ? '核对并恢复当前草稿' : active.draft ? '继续当前草稿' : '填写并保存本案草稿' }}</button>
             <button v-if="active.draft && active.draft.status !== 'saved'" type="button" class="ghost" :disabled="!actions.draft || !!draftIssue(active)" @click="createDrafts([active], false, true)">另建本案新草稿（保留旧记录）</button>
