@@ -21,6 +21,7 @@ def _init_repo() -> TelemetryRepository:
         db.init_schema(migration)
     db.ensure_phase10_columns()
     db.ensure_phase10_3r1_schema()
+    db.ensure_phase10_3r2_schema()
     return TelemetryRepository(db)
 
 

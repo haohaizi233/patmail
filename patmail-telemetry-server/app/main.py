@@ -89,6 +89,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.init_schema(migration)
     db.ensure_phase10_columns()
     db.ensure_phase10_3r1_schema()
+    db.ensure_phase10_3r2_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog.from_file()
@@ -321,6 +322,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="invalid_installation_credential")
 
         valid_events: list[tuple[TelemetryEventV1, dict[str, Any]]] = []
+        event_eligibility: dict[str, dict[str, Any]] = {}
         pre_rejected: list[RejectedEvent] = []
         for raw_ev in batch.events:
             ev_id = str(raw_ev.get("eventId") or "unknown")
@@ -369,6 +371,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 continue
             valid_events.append((ev, raw_ev))
+            event_eligibility[ev.eventId] = {
+                "classification": contract_res.classification,
+                "eligible": contract_res.eligible_for_business_projection,
+                "normalized_metric_id": contract_res.normalized_metric_id,
+                "normalized_business_unit": contract_res.normalized_business_unit,
+                "normalized_measurement_version": contract_res.normalized_measurement_version,
+            }
 
         accepted, duplicates, rejected = repo.ingest_events_atomic(
             batch_id=batch.batchId,
@@ -379,6 +388,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             last_sequence=batch.lastSequence,
             events=valid_events,
             pre_rejected=pre_rejected,
+            event_eligibility=event_eligibility,
         )
         return BatchResponse(
             protocolVersion=1,
@@ -570,6 +580,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workflow_id: str | None = Query(default=None, alias="workflowId"),
         installation_id: str | None = Query(default=None, alias="installationId"),
         measurement_version: int | None = Query(default=None, alias="measurementVersion"),
+        metric_id: str | None = Query(default=None, alias="metricId"),
+        business_unit: str | None = Query(default=None, alias="businessUnit"),
     ) -> dict[str, Any]:
         report = repo.get_reconciliation_report(
             principal.tenant_scope(),
@@ -578,6 +590,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             workflow_id=workflow_id,
             installation_id=installation_id,
             measurement_version=measurement_version,
+            metric_id=metric_id,
+            business_unit=business_unit,
         )
         repo.write_audit_log(
             principal.organization_id,
@@ -763,6 +777,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ok",
         )
         return {"ok": True, "summary": summary}
+
+    @app.post("/api/v1/measurements/reclassify")
+    def reclassify_measurements(
+        dry_run: bool = Query(default=False, alias="dryRun"),
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        result = repo.reclassify_events(principal.organization_id, measurement_catalog, dry_run=dry_run)
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "measurements.reclassify",
+            f"dryRun={dry_run}",
+            "ok",
+        )
+        return result
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

@@ -255,6 +255,51 @@ class Database:
                     (op_id, metric_id, b_unit, mv_val, b_item_id, conf_id, ev_id),
                 )
 
+    def ensure_phase10_3r2_schema(self) -> None:
+        """Idempotently add Phase 10.3-R2 measurement eligibility columns and backfill existing rows (R601)."""
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS measurement_classification TEXT")
+                cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS measurement_eligible INTEGER")
+                cur.execute(
+                    "ALTER TABLE business_operation_states ADD COLUMN IF NOT EXISTS measurement_classification TEXT DEFAULT 'valid'"
+                )
+            else:
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                ev_cols = {str(r["name"]) for r in cur.fetchall()}
+                if "measurement_classification" not in ev_cols:
+                    cur.execute("ALTER TABLE telemetry_events ADD COLUMN measurement_classification TEXT")
+                if "measurement_eligible" not in ev_cols:
+                    cur.execute("ALTER TABLE telemetry_events ADD COLUMN measurement_eligible INTEGER")
+
+                cur.execute("PRAGMA table_info(business_operation_states)")
+                op_cols = {str(r["name"]) for r in cur.fetchall()}
+                if "measurement_classification" not in op_cols:
+                    cur.execute(
+                        "ALTER TABLE business_operation_states ADD COLUMN measurement_classification TEXT DEFAULT 'valid'"
+                    )
+
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_org_eligibility "
+                "ON telemetry_events (organization_id, event_type, measurement_eligible)"
+            )
+
+            # Backfill NULL rows idempotently: never promote unknown_unit into eligible official metrics.
+            cur.execute(
+                self.adapt_sql(
+                    "UPDATE telemetry_events "
+                    "SET measurement_classification = CASE "
+                    "  WHEN business_unit IS NULL OR business_unit = 'unknown_unit' THEN 'legacy_unclassified' "
+                    "  ELSE 'valid' END, "
+                    "measurement_eligible = CASE "
+                    "  WHEN business_unit IS NULL OR business_unit = 'unknown_unit' THEN 0 "
+                    "  ELSE 1 END "
+                    "WHERE event_type LIKE ? AND measurement_eligible IS NULL"
+                ),
+                ("business.item.%",),
+            )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

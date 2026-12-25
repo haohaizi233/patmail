@@ -75,7 +75,13 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
         "lastSequence": 3,
         "events": [
             _sample_event("ev-1", 1),
-            _sample_event("ev-2", 2, eventType="business.item.verified", metrics={"itemCount": 5}),
+            _sample_event(
+                "ev-2",
+                2,
+                eventType="business.item.verified",
+                metrics={"itemCount": 5},
+                attributes={"metricId": "default", "businessUnit": "publication_notice", "measurementVersion": 1},
+            ),
             _sample_event(
                 "ev-3",
                 3,
@@ -110,6 +116,7 @@ def test_health_and_enroll_and_idempotent_batch(tmp_path: Path) -> None:
                         eventType="business.item.failed",
                         severity="error",
                         outcome={"status": "failed", "errorCategory": "TIMEOUT", "errorCode": "TIMEOUT"},
+                        attributes={"metricId": "default", "businessUnit": "publication_notice", "measurementVersion": 1},
                     )
                 ],
             }

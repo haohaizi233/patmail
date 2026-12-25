@@ -17,6 +17,9 @@ from app.domain.analytics import (
     utc_now_iso,
 )
 from app.domain.reconciliation import (
+    STATUS_RANK,
+    TERMINAL_STATUSES,
+    _is_event_eligible,
     aggregate_effective_operations,
     reconcile_raw_vs_projections,
     resolve_effective_operation_outcome,
@@ -33,21 +36,7 @@ from app.security.auth import (
     verify_password,
 )
 
-TERMINAL_STATUSES = {"success", "partial_success", "failed", "cancelled", "interrupted", "blocked", "no_op"}
-STATUS_RANK: dict[str, int] = {
-    "unknown": 0,
-    "started": 1,
-    "running": 2,
-    "waiting_for_confirmation": 3,
-    "recovered": 4,
-    "skipped": 5,
-    "partial_success": 6,
-    "cancelled": 6,
-    "interrupted": 6,
-    "blocked": 6,
-    "failed": 7,
-    "success": 8,
-}
+# STATUS_RANK & TERMINAL_STATUSES imported from app.domain.reconciliation (single source of truth).
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -396,6 +385,7 @@ class TelemetryRepository:
         last_sequence: int,
         events: list[tuple[TelemetryEventV1, dict[str, Any]]],
         pre_rejected: list[RejectedEvent],
+        event_eligibility: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
         accepted: list[str] = []
@@ -462,10 +452,24 @@ class TelemetryRepository:
 
                 ev_attrs = ev.attributes or {}
                 is_biz = ev.eventType.startswith("business.item.")
+                elig_info = (event_eligibility or {}).get(ev.eventId) or {}
+                meas_cls = str(elig_info.get("classification") or ("valid" if is_biz else "non_business")) if is_biz else None
+                meas_elig: int | None = int(bool(elig_info.get("eligible", True))) if is_biz else None
+                if is_biz and meas_elig and not (elig_info.get("normalized_business_unit") or ev_attrs.get("businessUnit")):
+                    meas_cls = "legacy_unclassified"
+                    meas_elig = 0
                 op_id_col = str(ev_attrs.get("operationId") or ev_attrs.get("businessItemId") or ev.eventId) if is_biz else None
-                metric_id_col = str(ev_attrs.get("metricId") or "default") if is_biz else None
-                b_unit_col = str(ev_attrs.get("businessUnit") or "unknown_unit") if is_biz else None
-                raw_mv_col = ev_attrs.get("measurementVersion")
+                metric_id_col = (
+                    str(elig_info.get("normalized_metric_id") or ev_attrs.get("metricId") or "default") if is_biz else None
+                )
+                b_unit_col = (
+                    str(elig_info.get("normalized_business_unit") or ev_attrs.get("businessUnit") or "unknown_unit")
+                    if is_biz
+                    else None
+                )
+                raw_mv_col = elig_info.get("normalized_measurement_version")
+                if raw_mv_col is None:
+                    raw_mv_col = ev_attrs.get("measurementVersion")
                 mv_col: int | None
                 try:
                     mv_col = int(raw_mv_col) if raw_mv_col is not None else None
@@ -483,8 +487,9 @@ class TelemetryRepository:
                         "run_id, attempt_id, trace_id, span_id, parent_span_id, step_id, capability_id, "
                         "outcome_status, duration_ms, error_code, error_category, certainty, side_effect_state, "
                         "metrics_json, attributes_json, "
-                        "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
+                        "measurement_classification, measurement_eligible"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -525,12 +530,14 @@ class TelemetryRepository:
                         mv_col,
                         b_item_id_col,
                         conf_id_col,
+                        meas_cls,
+                        meas_elig,
                     ),
                 )
                 accepted.append(ev.eventId)
                 if ev.workflow and ev.workflow.runId and ev.eventType != "workflow.opened":
                     touched_runs.add((organization_id, installation_id, ev.workflow.runId))
-                if is_biz and op_id_col is not None and metric_id_col is not None:
+                if is_biz and meas_elig == 1 and op_id_col is not None and metric_id_col is not None:
                     wf_id = ev.workflow.workflowId if ev.workflow else "unknown"
                     touched_ops.add((organization_id, installation_id, wf_id, op_id_col, metric_id_col))
                 if ev.severity in {"error", "critical"} and ev.outcome and ev.outcome.errorCategory != "USER_CANCELLED":
@@ -583,17 +590,20 @@ class TelemetryRepository:
             self.db.adapt_sql(
                 "SELECT event_id, event_type, department_id, run_id, occurred_at, sequence, "
                 "outcome_status, certainty, metrics_json, attributes_json, "
-                "business_unit, measurement_version, business_item_id, confirmation_id "
+                "business_unit, measurement_version, business_item_id, confirmation_id, "
+                "measurement_classification, measurement_eligible "
                 "FROM telemetry_events "
                 "WHERE organization_id = ? AND installation_id = ? AND workflow_id = ? "
                 "AND operation_id = ? AND metric_id = ? "
-                "ORDER BY occurred_at ASC, sequence ASC"
+                "ORDER BY occurred_at ASC, sequence ASC, event_id ASC"
             ),
             (organization_id, installation_id, workflow_id, operation_id, metric_id),
         )
         matched: list[dict[str, Any]] = []
         for raw_row in cur.fetchall():
             r = _row_to_dict(raw_row)
+            if not _is_event_eligible(r):
+                continue
             r["_attrs"] = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else {}
             matched.append(r)
 
@@ -760,6 +770,8 @@ class TelemetryRepository:
                     duration_ms = int(r["duration_ms"])
 
             if ev_type.startswith("business.item."):
+                if not _is_event_eligible(r):
+                    continue
                 item_kind = ev_type.split(".", 2)[2]
                 op_id = str(
                     r.get("operation_id")
@@ -1011,6 +1023,21 @@ class TelemetryRepository:
             )
             page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
+                self.db.adapt_sql(
+                    "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
+                    f"WHERE organization_id = ? AND event_type LIKE ? AND COALESCE(measurement_eligible, 0) = 0{dept_sql}{visit_time_sql} "
+                    "GROUP BY measurement_classification"
+                ),
+                tuple([scope.organization_id, "business.item.%", *dept_params, *time_params]),
+            )
+            inelig_counts: dict[str, int] = {}
+            for ir in cur.fetchall():
+                d_ir = _row_to_dict(ir)
+                inelig_counts[str(d_ir.get("measurement_classification") or "legacy_unclassified")] = int(d_ir.get("cnt") or 0)
+            unclassified_event_count = inelig_counts.get("legacy_unclassified", 0)
+            incomplete_contract_event_count = inelig_counts.get("incomplete_contract", 0)
+            unavailable_contract_event_count = inelig_counts.get("contract_unavailable", 0)
+            cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
                 tuple([scope.organization_id, *dept_params]),
             )
@@ -1107,6 +1134,17 @@ class TelemetryRepository:
             "activeTerminals": len(active_terminals),
             "identityMode": "pseudonymous_user" if active_users else "terminal_only",
             "effectiveOperationCount": len(op_rows),
+            "confirmedOperationCount": len(
+                {
+                    (str(op["installation_id"]), str(op["workflow_id"]), str(op["operation_id"]))
+                    for op in op_rows
+                    if str(op.get("effective_outcome")) == "verified"
+                }
+            ),
+            "measurementFactCount": len(op_rows),
+            "unclassifiedEventCount": unclassified_event_count,
+            "incompleteContractEventCount": incomplete_contract_event_count,
+            "unavailableContractEventCount": unavailable_contract_event_count,
             "verifiedItems": verified,
             "failedItems": failed,
             "unknownItems": unknown,
@@ -1181,6 +1219,7 @@ class TelemetryRepository:
                     "skippedItems": op_totals["skipped"],
                     "failureAttempts": op_totals["failureAttempts"],
                     "confirmedSuccessRate": round(verified / denom, 4) if denom > 0 else None,
+                    "volumeByUnit": summarize_volume_by_unit(ops_by_wf.get(wf_id, [])),
                     "avgDurationMs": round(sum(durations) / len(durations), 1) if durations else 0.0,
                     "p50DurationMs": round(percentile(durations, 50), 1),
                     "p95DurationMs": round(percentile(durations, 95), 1),
@@ -1236,9 +1275,84 @@ class TelemetryRepository:
                     "pendingItems": op_totals["pending"],
                     "skippedItems": op_totals["skipped"],
                     "confirmedSuccessRate": round(verified / denom, 4) if denom > 0 else None,
+                    "volumeByUnit": summarize_volume_by_unit(ops_by_dept.get(dept_id, [])),
                 }
             )
         return results
+
+    def reclassify_events(
+        self,
+        organization_id: str,
+        catalog: Any,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Re-evaluate recoverable / unclassified business.item.* raw events against the active trusted catalog."""
+        now_ts = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT event_id, installation_id, workflow_id, event_type, metrics_json, attributes_json, "
+                    "measurement_classification, measurement_eligible "
+                    "FROM telemetry_events "
+                    "WHERE organization_id = ? AND event_type LIKE ? "
+                    "AND (COALESCE(measurement_eligible, 0) = 0 OR measurement_classification IN (?, ?, ?))"
+                ),
+                (organization_id, "business.item.%", "contract_unavailable", "legacy_unclassified", "incomplete_contract"),
+            )
+            candidates = [_row_to_dict(r) for r in cur.fetchall()]
+            promoted = 0
+            still_isolated = 0
+            rejected_count = 0
+            touched_ops: set[tuple[str, str, str, str, str]] = set()
+            for r in candidates:
+                metrics = json.loads(str(r["metrics_json"])) if r.get("metrics_json") else None
+                attrs = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else None
+                res = catalog.validate_business_event(
+                    event_type=str(r["event_type"]),
+                    workflow_id=str(r["workflow_id"]) if r.get("workflow_id") else None,
+                    metrics=metrics,
+                    attributes=attrs,
+                )
+                if not res.ok:
+                    rejected_count += 1
+                    continue
+                if not res.eligible_for_business_projection:
+                    still_isolated += 1
+                    continue
+                promoted += 1
+                if not dry_run:
+                    ev_attrs = attrs or {}
+                    op_id = str(ev_attrs.get("operationId") or ev_attrs.get("businessItemId") or r["event_id"])
+                    m_id = str(res.normalized_metric_id or ev_attrs.get("metricId") or "default")
+                    b_unit = str(res.normalized_business_unit or ev_attrs.get("businessUnit") or "unknown_unit")
+                    mv = res.normalized_measurement_version
+                    if mv is None:
+                        try:
+                            mv = int(ev_attrs["measurementVersion"]) if ev_attrs.get("measurementVersion") is not None else None
+                        except (TypeError, ValueError):
+                            mv = None
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE telemetry_events SET measurement_classification = ?, measurement_eligible = 1, "
+                            "metric_id = ?, business_unit = ?, measurement_version = ? WHERE event_id = ?"
+                        ),
+                        (res.classification, m_id, b_unit, mv, r["event_id"]),
+                    )
+                    touched_ops.add((organization_id, str(r["installation_id"]), str(r["workflow_id"] or "unknown"), op_id, m_id))
+            if not dry_run:
+                for org_id, inst_id, wf_id, op_id, m_id in sorted(touched_ops):
+                    self._rebuild_operation_projection(cur, org_id, inst_id, wf_id, op_id, m_id, now_ts)
+        return {
+            "organizationId": organization_id,
+            "dryRun": dry_run,
+            "scanned": len(candidates),
+            "promoted": promoted,
+            "stillIsolated": still_isolated,
+            "rejected": rejected_count,
+            "rebuiltOperations": len(touched_ops) if not dry_run else 0,
+        }
 
     def list_runs(
         self,
@@ -1394,7 +1508,7 @@ class TelemetryRepository:
                 self._rebuild_run_projection(cur, organization_id, inst_id, run_id, now_ts)
 
             # Rebuild unit-aware business_operation_states keyed by (inst, wf, op, metric) without deleting raw events.
-            op_clauses = ["organization_id = ?", "event_type LIKE ?"]
+            op_clauses = ["organization_id = ?", "event_type LIKE ?", "COALESCE(measurement_eligible, 0) = 1"]
             op_params: list[Any] = [organization_id, "business.item.%"]
             if workflow_id:
                 op_clauses.append("workflow_id = ?")
@@ -1457,6 +1571,8 @@ class TelemetryRepository:
         workflow_id: str | None = None,
         installation_id: str | None = None,
         measurement_version: int | None = None,
+        metric_id: str | None = None,
+        business_unit: str | None = None,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
         ev_clauses = ["organization_id = ?"]
@@ -1474,20 +1590,29 @@ class TelemetryRepository:
         cur.execute(
             self.db.adapt_sql(
                 "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, "
-                "received_at, certainty, metrics_json, attributes_json, "
-                "operation_id, metric_id, business_unit, measurement_version "
+                "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
+                "operation_id, metric_id, business_unit, measurement_version, "
+                "measurement_classification, measurement_eligible "
                 f"FROM telemetry_events WHERE {ev_where}"
             ),
             tuple(ev_all_params),
         )
         ev_rows = [_row_to_dict(r) for r in cur.fetchall()]
         watermark = max((str(r.get("received_at") or "") for r in ev_rows), default="") or ""
+        if watermark:
+            ev_rows = [r for r in ev_rows if str(r.get("received_at") or "") <= watermark]
 
+        batch_clauses = ["organization_id = ?"]
+        batch_params: list[Any] = [scope.organization_id]
+        if installation_id:
+            batch_clauses.append("installation_id = ?")
+            batch_params.append(installation_id)
         cur.execute(
             self.db.adapt_sql(
-                "SELECT COALESCE(SUM(event_count), 0) AS recv, COALESCE(SUM(duplicate_count), 0) AS dups, COALESCE(SUM(rejected_count), 0) AS rej FROM telemetry_batches WHERE organization_id = ?"
+                "SELECT COALESCE(SUM(event_count), 0) AS recv, COALESCE(SUM(duplicate_count), 0) AS dups, "
+                "COALESCE(SUM(rejected_count), 0) AS rej FROM telemetry_batches WHERE " + " AND ".join(batch_clauses)
             ),
-            (scope.organization_id,),
+            tuple(batch_params),
         )
         batch_stats = _row_to_dict(cur.fetchone())
 
@@ -1502,10 +1627,9 @@ class TelemetryRepository:
         rt_sql, rt_params = _time_clause(date_from, date_to, column="started_at")
         cur.execute(
             self.db.adapt_sql(
-                "SELECT installation_id, run_id, status, completeness_status FROM workflow_runs_v2 WHERE "
-                + " AND ".join(run_clauses)
-                + dept_sql
-                + rt_sql
+                "SELECT installation_id, run_id, workflow_id, status, completeness_status, "
+                "started_at, completed_at, duration_ms, error_count "
+                "FROM workflow_runs_v2 WHERE " + " AND ".join(run_clauses) + dept_sql + rt_sql
             ),
             tuple([*run_params, *dept_params, *rt_params]),
         )
@@ -1522,6 +1646,12 @@ class TelemetryRepository:
         if measurement_version is not None:
             op_clauses.append("measurement_version = ?")
             op_params.append(measurement_version)
+        if metric_id:
+            op_clauses.append("metric_id = ?")
+            op_params.append(metric_id)
+        if business_unit:
+            op_clauses.append("business_unit = ?")
+            op_params.append(business_unit)
         ot_sql, ot_params = _time_clause(date_from, date_to, column="last_occurred_at")
         cur.execute(
             self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(op_clauses) + dept_sql + ot_sql),
@@ -1529,7 +1659,72 @@ class TelemetryRepository:
         )
         op_rows = [_row_to_dict(r) for r in cur.fetchall()]
 
-        cmp = reconcile_raw_vs_projections(ev_rows=ev_rows, run_rows=run_rows, op_rows=op_rows)
+        # R603: Entity-first closure for date ranges so cross-day runs retain full lifecycle events AND operations.
+        if date_from or date_to:
+            matched_run_ids = {(str(r["installation_id"]), str(r["run_id"])) for r in run_rows}
+            matched_run_ids.update(
+                (str(r["installation_id"]), str(r["run_id"]))
+                for r in ev_rows
+                if r.get("run_id") and str(r.get("event_type") or "") != "workflow.opened"
+            )
+            if matched_run_ids:
+                existing_ev_ids = {str(r["event_id"]) for r in ev_rows}
+                existing_op_keys = {
+                    (str(o["installation_id"]), str(o["workflow_id"]), str(o["operation_id"]), str(o["metric_id"]))
+                    for o in op_rows
+                }
+                for inst_id_m, run_id_m in matched_run_ids:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, "
+                            "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
+                            "operation_id, metric_id, business_unit, measurement_version, "
+                            "measurement_classification, measurement_eligible "
+                            "FROM telemetry_events WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                        ),
+                        (scope.organization_id, inst_id_m, run_id_m),
+                    )
+                    for extra_raw in cur.fetchall():
+                        extra = _row_to_dict(extra_raw)
+                        eid = str(extra["event_id"])
+                        if eid not in existing_ev_ids and (not watermark or str(extra.get("received_at") or "") <= watermark):
+                            ev_rows.append(extra)
+                            existing_ev_ids.add(eid)
+                    extra_op_clauses = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+                    extra_op_params: list[Any] = [scope.organization_id, inst_id_m, run_id_m]
+                    if measurement_version is not None:
+                        extra_op_clauses.append("measurement_version = ?")
+                        extra_op_params.append(measurement_version)
+                    if metric_id:
+                        extra_op_clauses.append("metric_id = ?")
+                        extra_op_params.append(metric_id)
+                    if business_unit:
+                        extra_op_clauses.append("business_unit = ?")
+                        extra_op_params.append(business_unit)
+                    cur.execute(
+                        self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(extra_op_clauses)),
+                        tuple(extra_op_params),
+                    )
+                    for extra_op_raw in cur.fetchall():
+                        extra_op = _row_to_dict(extra_op_raw)
+                        okey = (
+                            str(extra_op["installation_id"]),
+                            str(extra_op["workflow_id"]),
+                            str(extra_op["operation_id"]),
+                            str(extra_op["metric_id"]),
+                        )
+                        if okey not in existing_op_keys:
+                            op_rows.append(extra_op)
+                            existing_op_keys.add(okey)
+
+        cmp = reconcile_raw_vs_projections(
+            ev_rows=ev_rows,
+            run_rows=run_rows,
+            op_rows=op_rows,
+            measurement_version=measurement_version,
+            metric_id_filter=metric_id,
+            business_unit_filter=business_unit,
+        )
         missing_terminal = sum(1 for r in run_rows if r.get("completeness_status") == "missing_terminal")
         op_totals = aggregate_effective_operations(op_rows)
 
@@ -1538,6 +1733,9 @@ class TelemetryRepository:
                 "organizationId": scope.organization_id,
                 "installationId": installation_id,
                 "workflowId": workflow_id,
+                "measurementVersion": measurement_version,
+                "metricId": metric_id,
+                "businessUnit": business_unit,
                 "dateFrom": date_from,
                 "dateTo": date_to,
             },
@@ -1573,10 +1771,14 @@ class TelemetryRepository:
         workflow_id: str | None = None,
         installation_id: str | None = None,
         measurement_version: int | None = None,
+        metric_id: str | None = None,
+        business_unit: str | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only tenant-scoped independent raw-event vs projection reconciliation report."""
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            if self.db.is_postgres:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             return self._compute_reconciliation_in_tx(
                 cur,
                 scope,
@@ -1585,6 +1787,8 @@ class TelemetryRepository:
                 workflow_id=workflow_id,
                 installation_id=installation_id,
                 measurement_version=measurement_version,
+                metric_id=metric_id,
+                business_unit=business_unit,
             )
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:

@@ -44,7 +44,16 @@ class ContractValidationResult:
     ok: bool
     error_code: str | None = None
     reason: str | None = None
-    classification: str = "valid"  # valid | legacy_valid | legacy_unclassified | rejected
+    # valid | legacy_valid | legacy_unclassified | incomplete_contract | contract_unavailable | unsupported_version | invalid_contract | rejected
+    classification: str = "valid"
+    raw_event_accepted: bool = True
+    eligible_for_business_projection: bool = True
+    eligible_for_management_metrics: bool = True
+    requires_review: bool = False
+    normalized_metric_id: str | None = None
+    normalized_business_unit: str | None = None
+    normalized_measurement_version: int | None = None
+    normalization_source: str | None = None
 
 
 class TrustedMeasurementCatalog:
@@ -161,13 +170,45 @@ class TrustedMeasurementCatalog:
         # Validate itemCount numeric hygiene regardless of catalog state.
         raw_count: Any = (metrics or {}).get("itemCount", 1)
         if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
-            return ContractValidationResult(False, "INVALID_ITEM_COUNT", "item_count_not_numeric", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_ITEM_COUNT",
+                "item_count_not_numeric",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
         if not math.isfinite(float(raw_count)):
-            return ContractValidationResult(False, "INVALID_ITEM_COUNT", "item_count_not_finite", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_ITEM_COUNT",
+                "item_count_not_finite",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
         if float(raw_count) < 0:
-            return ContractValidationResult(False, "INVALID_ITEM_COUNT", "item_count_negative", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_ITEM_COUNT",
+                "item_count_negative",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
         if float(raw_count) != int(raw_count):
-            return ContractValidationResult(False, "INVALID_ITEM_COUNT", "item_count_not_integer", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_ITEM_COUNT",
+                "item_count_not_integer",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
         item_count = int(raw_count)
 
         attrs = attributes or {}
@@ -179,41 +220,188 @@ class TrustedMeasurementCatalog:
         conf = attrs.get("measurementConfirmation")
 
         if agg is not None and str(agg) not in ALLOWED_AGGREGATIONS:
-            return ContractValidationResult(False, "INVALID_AGGREGATION", f"invalid_aggregation:{agg}", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_AGGREGATION",
+                f"invalid_aggregation:{agg}",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
         if conf is not None and str(conf) not in ALLOWED_CONFIRMATIONS:
-            return ContractValidationResult(False, "INVALID_CONFIRMATION", f"invalid_confirmation:{conf}", "rejected")
+            return ContractValidationResult(
+                False,
+                "INVALID_CONFIRMATION",
+                f"invalid_confirmation:{conf}",
+                "invalid_contract",
+                raw_event_accepted=False,
+                eligible_for_business_projection=False,
+                eligible_for_management_metrics=False,
+            )
 
         with self._lock:
             if self._current is None:
-                # Fail closed only for explicitly structured unknown contracts when catalog is missing;
-                # allow legacy unclassified events so ingestion does not lose historical data during recovery.
-                if metric_id or business_unit:
-                    return ContractValidationResult(
-                        False, "CONTRACT_NOT_AVAILABLE", "measurement_catalog_unavailable", "rejected"
-                    )
-                return ContractValidationResult(True, classification="legacy_unclassified")
+                # Preserve raw event as contract_unavailable so it can be reclassified once the trusted catalog recovers.
+                return ContractValidationResult(
+                    True,
+                    "CONTRACT_NOT_AVAILABLE",
+                    "measurement_catalog_unavailable",
+                    classification="contract_unavailable",
+                    raw_event_accepted=True,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                    requires_review=True,
+                )
 
             wf_entry = self._workflows.get(wf_id)
             if wf_entry is None:
-                # If a legacy client sent no metricId/businessUnit, classify as legacy_unclassified without rejecting.
                 if not metric_id and not business_unit:
-                    return ContractValidationResult(True, classification="legacy_unclassified")
-                return ContractValidationResult(False, "WORKFLOW_UNKNOWN", f"workflow_not_in_catalog:{wf_id}", "rejected")
+                    return ContractValidationResult(
+                        True,
+                        classification="legacy_unclassified",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
+                        requires_review=True,
+                    )
+                return ContractValidationResult(
+                    False,
+                    "WORKFLOW_UNKNOWN",
+                    f"workflow_not_in_catalog:{wf_id}",
+                    "rejected",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                )
 
-            # Legacy event with no metricId and no businessUnit: accept as legacy_unclassified (never guess unit).
+            # Event with no metricId and no businessUnit: preserve raw event as legacy_unclassified, NEVER project into metrics.
             if not metric_id and not business_unit:
-                return ContractValidationResult(True, classification="legacy_unclassified")
+                return ContractValidationResult(
+                    True,
+                    classification="legacy_unclassified",
+                    raw_event_accepted=True,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                    requires_review=True,
+                )
 
-            # Legacy event with known legacy unit and no metricId (e.g., Phase 10.2 billing_record / report_file).
+            # Event missing metricId but carrying businessUnit (R601 core fix):
+            # - If modern structured markers exist (measurementVersion >= 2, aggregation, or confirmation),
+            #   treat strictly as incomplete_contract (raw kept for diagnostics, excluded from official metrics).
+            # - Otherwise, only allow legacy_valid if it matches an approved v1 legacy unit AND passes count constraints.
             if not metric_id and business_unit:
                 unit_str = str(business_unit)
-                legacy_allowed = self._legacy_units.get(wf_id, set())
+                mv_int_opt: int | None = None
+                if raw_mv is not None:
+                    try:
+                        mv_int_opt = int(raw_mv)
+                    except (TypeError, ValueError):
+                        return ContractValidationResult(
+                            False,
+                            "UNSUPPORTED_MEASUREMENT_VERSION",
+                            f"invalid_version:{raw_mv}",
+                            "unsupported_version",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                has_modern_markers = (mv_int_opt is not None and mv_int_opt >= 2) or (agg is not None) or (conf is not None)
+                if has_modern_markers:
+                    return ContractValidationResult(
+                        True,
+                        "INCOMPLETE_CONTRACT",
+                        f"missing_metric_id:{wf_id}:{unit_str}",
+                        classification="incomplete_contract",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
+                        requires_review=True,
+                    )
                 wf_metrics = self._metrics_by_wf.get(wf_id, {})
-                current_units = {str(m.get("unit")) for m in wf_metrics.values()}
-                if unit_str in current_units or unit_str in legacy_allowed:
-                    return ContractValidationResult(True, classification="legacy_valid")
+                matching_defs = [m for m in wf_metrics.values() if str(m.get("unit")) == unit_str]
+                legacy_allowed = self._legacy_units.get(wf_id, set())
+                if len(matching_defs) == 1:
+                    mdef = matching_defs[0]
+                    supported_vers = {int(v) for v in (mdef.get("supportedVersions") or [mdef.get("measurementVersion", 1)])}
+                    if mv_int_opt is not None and mv_int_opt not in supported_vers:
+                        return ContractValidationResult(
+                            True,
+                            "UNSUPPORTED_MEASUREMENT_VERSION",
+                            f"unsupported_version:{wf_id}:{unit_str}:v{mv_int_opt}",
+                            classification="unsupported_version",
+                            raw_event_accepted=True,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                            requires_review=True,
+                        )
+                    constraints = mdef.get("countConstraints") or {}
+                    min_cnt = int(constraints.get("min", 0))
+                    max_cnt = int(constraints.get("max", 100000))
+                    if item_count < min_cnt or item_count > max_cnt:
+                        return ContractValidationResult(
+                            False,
+                            "INVALID_ITEM_COUNT",
+                            f"count_out_of_range:{unit_str}:{item_count}:allowed={min_cnt}..{max_cnt}",
+                            "invalid_contract",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                    if str(mdef.get("aggregation") or "sum") == "distinct" and max_cnt == 1 and item_count != 1:
+                        return ContractValidationResult(
+                            False,
+                            "INVALID_ITEM_COUNT",
+                            f"distinct_metric_requires_count_1:{unit_str}:{item_count}",
+                            "invalid_contract",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                    return ContractValidationResult(
+                        True,
+                        classification="legacy_valid",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=True,
+                        eligible_for_management_metrics=True,
+                        normalized_metric_id=str(mdef.get("metricId")),
+                        normalized_business_unit=unit_str,
+                        normalized_measurement_version=mv_int_opt
+                        if mv_int_opt is not None
+                        else int(mdef.get("measurementVersion", 1)),
+                        normalization_source="legacy_v1_catalog",
+                    )
+                if unit_str in legacy_allowed:
+                    if item_count > 1000:
+                        return ContractValidationResult(
+                            True,
+                            "INCOMPLETE_CONTRACT",
+                            f"legacy_unit_count_review:{wf_id}:{unit_str}:{item_count}",
+                            classification="incomplete_contract",
+                            raw_event_accepted=True,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                            requires_review=True,
+                        )
+                    return ContractValidationResult(
+                        True,
+                        classification="legacy_valid",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=True,
+                        eligible_for_management_metrics=True,
+                        normalized_metric_id=f"legacy_{unit_str}",
+                        normalized_business_unit=unit_str,
+                        normalized_measurement_version=mv_int_opt if mv_int_opt is not None else 1,
+                        normalization_source="approved_legacy_unit",
+                    )
                 return ContractValidationResult(
-                    False, "BUSINESS_UNIT_MISMATCH", f"unregistered_unit_for_workflow:{wf_id}:{unit_str}", "rejected"
+                    False,
+                    "BUSINESS_UNIT_MISMATCH",
+                    f"unregistered_unit_for_workflow:{wf_id}:{unit_str}",
+                    "rejected",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
             # Full structured contract check when metricId is present.
@@ -222,35 +410,58 @@ class TrustedMeasurementCatalog:
             metric_def = wf_metrics.get(metric_str)
             if metric_def is None:
                 return ContractValidationResult(
-                    False, "METRIC_UNKNOWN", f"metric_not_registered:{wf_id}:{metric_str}", "rejected"
+                    False,
+                    "METRIC_UNKNOWN",
+                    f"metric_not_registered:{wf_id}:{metric_str}",
+                    "rejected",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
             expected_unit = str(metric_def.get("unit") or "")
-            if business_unit is not None and str(business_unit) != expected_unit:
+            norm_source: str | None = None
+            if business_unit is None:
+                norm_source = "catalog_by_metric_id"
+            elif str(business_unit) != expected_unit:
                 return ContractValidationResult(
                     False,
                     "BUSINESS_UNIT_MISMATCH",
                     f"unit_mismatch:{wf_id}:{metric_str}:expected={expected_unit}:got={business_unit}",
-                    "rejected",
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
             supported_versions = {
                 int(v) for v in (metric_def.get("supportedVersions") or [metric_def.get("measurementVersion", 1)])
             }
+            norm_mv = int(metric_def.get("measurementVersion", 1))
             if raw_mv is not None:
                 try:
                     mv_int = int(raw_mv)
                 except (TypeError, ValueError):
                     return ContractValidationResult(
-                        False, "UNSUPPORTED_MEASUREMENT_VERSION", f"invalid_version:{raw_mv}", "rejected"
+                        False,
+                        "UNSUPPORTED_MEASUREMENT_VERSION",
+                        f"invalid_version:{raw_mv}",
+                        "unsupported_version",
+                        raw_event_accepted=False,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
                     )
                 if mv_int not in supported_versions:
                     return ContractValidationResult(
                         False,
                         "UNSUPPORTED_MEASUREMENT_VERSION",
                         f"unsupported_version:{wf_id}:{metric_str}:v{mv_int}",
-                        "rejected",
+                        "unsupported_version",
+                        raw_event_accepted=False,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
                     )
+                norm_mv = mv_int
 
             expected_agg = str(metric_def.get("aggregation") or "sum")
             if agg is not None and str(agg) != expected_agg:
@@ -258,7 +469,10 @@ class TrustedMeasurementCatalog:
                     False,
                     "INVALID_AGGREGATION",
                     f"aggregation_mismatch:{metric_str}:expected={expected_agg}:got={agg}",
-                    "rejected",
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
             expected_conf = str(metric_def.get("confirmation") or "immediate")
@@ -267,7 +481,10 @@ class TrustedMeasurementCatalog:
                     False,
                     "INVALID_CONFIRMATION",
                     f"confirmation_mismatch:{metric_str}:expected={expected_conf}:got={conf}",
-                    "rejected",
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
             constraints = metric_def.get("countConstraints") or {}
@@ -278,15 +495,31 @@ class TrustedMeasurementCatalog:
                     False,
                     "INVALID_ITEM_COUNT",
                     f"count_out_of_range:{metric_str}:{item_count}:allowed={min_cnt}..{max_cnt}",
-                    "rejected",
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
-            if expected_agg == "distinct" and int(constraints.get("max", 100000)) == 1 and item_count != 1:
+            if expected_agg == "distinct" and max_cnt == 1 and item_count != 1:
                 return ContractValidationResult(
                     False,
                     "INVALID_ITEM_COUNT",
                     f"distinct_metric_requires_count_1:{metric_str}:{item_count}",
-                    "rejected",
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
                 )
 
-            return ContractValidationResult(True, classification="valid")
+            return ContractValidationResult(
+                True,
+                classification="valid",
+                raw_event_accepted=True,
+                eligible_for_business_projection=True,
+                eligible_for_management_metrics=True,
+                normalized_metric_id=metric_str,
+                normalized_business_unit=expected_unit,
+                normalized_measurement_version=norm_mv,
+                normalization_source=norm_source,
+            )

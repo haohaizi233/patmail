@@ -204,7 +204,12 @@ def test_r03_business_item_dedup_across_recovery(tmp_path: Path) -> None:
                 "workflow": {"workflowId": "hague", "runId": "run_dedup"},
                 "trace": {"traceId": "trc_dedup"},
                 "metrics": {"itemCount": 1},
-                "attributes": {"businessItemId": "proxy_item_abc"},
+                "attributes": {
+                    "businessItemId": "proxy_item_abc",
+                    "metricId": "hague_draft_save",
+                    "businessUnit": "hague_draft",
+                    "measurementVersion": 1,
+                },
             },
             {
                 "schemaVersion": 1,
@@ -219,7 +224,12 @@ def test_r03_business_item_dedup_across_recovery(tmp_path: Path) -> None:
                 "workflow": {"workflowId": "hague", "runId": "run_dedup"},
                 "trace": {"traceId": "trc_dedup"},
                 "metrics": {"itemCount": 1},
-                "attributes": {"businessItemId": "proxy_item_abc"},
+                "attributes": {
+                    "businessItemId": "proxy_item_abc",
+                    "metricId": "hague_draft_save",
+                    "businessUnit": "hague_draft",
+                    "measurementVersion": 1,
+                },
             },
         ],
     )
