@@ -346,6 +346,8 @@ jobs:
           xvfb-run -a node tests/e2e/observability-fullstack.e2e.mjs
           xvfb-run -a node tests/e2e/observability-business-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-monthly-hague-ui.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-annuity-360-ui.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-offline-scheduled-sync.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -395,7 +397,7 @@ jobs:
           --sha "${{ github.sha }}"
           --run-id "${{ github.run_id }}"
           --required-workflows-from-catalog patmail-telemetry-server/app/catalog/measurement-catalog.json
-          --required-browser-workflows billing,monthlyReport,hague
+          --required-browser-workflows billing,monthlyReport,hague,patent-annuity-verification,qihu360Workspace
           --enforce-allowed-jobs
           --out artifacts/observability/merged-evidence.json
           ci-artifacts/coverage/observability-test-results.json
