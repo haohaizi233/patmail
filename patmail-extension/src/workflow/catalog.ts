@@ -74,6 +74,7 @@ export const RESERVED_TOOL_IDS = new Set([
   'geelyProposal',
   'cmbTransfer',
   'tclTransfer',
+  'qihu360Workspace',
   'qihu360Transfer',
   'qihu360Proposal',
   'yunnanGridProposal',

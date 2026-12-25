@@ -444,7 +444,7 @@ describe('Workspace Template Engine V2', () => {
         'lawArticleRemarks',
         'agentQuota',
         'geelyProposal',
-        'qihu360Transfer',
+        'qihu360Workspace',
         'mideaOaFeedback',
         'hague',
         'billing',

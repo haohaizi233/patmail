@@ -46,9 +46,25 @@ function safeId(value: unknown): value is string {
     && value !== '__proto__' && value !== 'constructor' && value !== 'prototype'
 }
 
+const LEGACY_WORKFLOW_ID_MAP: Readonly<Record<string, string>> = {
+  qihu360Proposal: 'qihu360Workspace',
+  qihu360Transfer: 'qihu360Workspace',
+}
+
+function remapWorkflowId(id: string): string {
+  return Object.prototype.hasOwnProperty.call(LEGACY_WORKFLOW_ID_MAP, id)
+    ? LEGACY_WORKFLOW_ID_MAP[id]
+    : id
+}
+
 function unique(value: unknown, limit = REFERENCE_LIMIT): string[] {
   if (!Array.isArray(value)) return []
   return [...new Set(value.filter(safeId))].slice(0, limit)
+}
+
+function uniqueWorkflowIds(value: unknown, limit = REFERENCE_LIMIT): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter(safeId).map(remapWorkflowId))].slice(0, limit)
 }
 
 function count(value: unknown): number {
@@ -74,25 +90,25 @@ function normalizeOverrides(raw: unknown): WorkspaceUserOverrides | undefined {
   const orderByCat: Record<string, string[]> = {}
   if (isRecord(raw.workflowOrderByCategory)) {
     for (const [id, items] of Object.entries(raw.workflowOrderByCategory).slice(0, REFERENCE_LIMIT)) {
-      if (safeId(id)) orderByCat[id] = unique(items)
+      if (safeId(id)) orderByCat[id] = uniqueWorkflowIds(items)
     }
   }
   const disp = isRecord(raw.displayOverrides) ? raw.displayOverrides : {}
   const landing = disp.preferredLandingView
   return {
-    pinnedAdditions: unique(raw.pinnedAdditions),
-    pinnedRemovals: unique(raw.pinnedRemovals),
-    pinnedOrder: unique(raw.pinnedOrder),
-    hiddenWorkflowIds: unique(raw.hiddenWorkflowIds),
-    explicitlyVisibleWorkflowIds: unique(raw.explicitlyVisibleWorkflowIds),
+    pinnedAdditions: uniqueWorkflowIds(raw.pinnedAdditions),
+    pinnedRemovals: uniqueWorkflowIds(raw.pinnedRemovals),
+    pinnedOrder: uniqueWorkflowIds(raw.pinnedOrder),
+    hiddenWorkflowIds: uniqueWorkflowIds(raw.hiddenWorkflowIds),
+    explicitlyVisibleWorkflowIds: uniqueWorkflowIds(raw.explicitlyVisibleWorkflowIds),
     hiddenCategoryIds: unique(raw.hiddenCategoryIds),
     explicitlyVisibleCategoryIds: unique(raw.explicitlyVisibleCategoryIds),
     categoryOrder: unique(raw.categoryOrder),
     workflowOrderByCategory: orderByCat,
-    flatWorkflowOrder: unique(raw.flatWorkflowOrder),
-    favoriteWorkflowIds: unique(raw.favoriteWorkflowIds),
-    favoriteOrder: unique(raw.favoriteOrder),
-    seenNewWorkflowIds: unique(raw.seenNewWorkflowIds),
+    flatWorkflowOrder: uniqueWorkflowIds(raw.flatWorkflowOrder),
+    favoriteWorkflowIds: uniqueWorkflowIds(raw.favoriteWorkflowIds),
+    favoriteOrder: uniqueWorkflowIds(raw.favoriteOrder),
+    seenNewWorkflowIds: uniqueWorkflowIds(raw.seenNewWorkflowIds),
     displayOverrides: {
       ...(landing === 'workspace' || landing === 'classic' || landing === 'all' || landing === 'favorites' ? { preferredLandingView: landing } : {}),
       ...(typeof disp.showRecent === 'boolean' ? { showRecent: disp.showRecent } : {}),
@@ -130,14 +146,14 @@ function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | und
   const orderByCat: Record<string, string[]> = {}
   if (isRecord(raw.workflowOrderByCategory)) {
     for (const [id, items] of Object.entries(raw.workflowOrderByCategory).slice(0, REFERENCE_LIMIT)) {
-      if (safeId(id)) orderByCat[id] = unique(items)
+      if (safeId(id)) orderByCat[id] = uniqueWorkflowIds(items)
     }
   }
   const landing = raw.preferredLandingView
-  const recommendedWorkflowIds = Array.isArray(raw.recommendedWorkflowIds) ? unique(raw.recommendedWorkflowIds) : undefined
+  const recommendedWorkflowIds = Array.isArray(raw.recommendedWorkflowIds) ? uniqueWorkflowIds(raw.recommendedWorkflowIds) : undefined
   const matchReasons = normalizeMatchReasons(raw.matchReasons)
   const effectiveDefaultPinnedWorkflowIds = Array.isArray(raw.effectiveDefaultPinnedWorkflowIds)
-    ? unique(raw.effectiveDefaultPinnedWorkflowIds)
+    ? uniqueWorkflowIds(raw.effectiveDefaultPinnedWorkflowIds)
     : undefined
   const effectiveRulesFingerprint = typeof raw.effectiveRulesFingerprint === 'string'
     ? raw.effectiveRulesFingerprint.slice(0, 80)
@@ -150,21 +166,21 @@ function normalizeBaseline(raw: unknown): WorkspaceTemplateBaseline | null | und
     templateVersion: count(raw.templateVersion) || 1,
     rulesFingerprint: typeof raw.rulesFingerprint === 'string' ? raw.rulesFingerprint.slice(0, 80) : '',
     registryFingerprint: typeof raw.registryFingerprint === 'string' ? raw.registryFingerprint.slice(0, 80) : '',
-    matchedWorkflowIds: unique(raw.matchedWorkflowIds),
+    matchedWorkflowIds: uniqueWorkflowIds(raw.matchedWorkflowIds),
     ...(recommendedWorkflowIds !== undefined ? { recommendedWorkflowIds } : {}),
     ...(matchReasons !== undefined ? { matchReasons } : {}),
-    acceptedDefaultPinnedWorkflowIds: unique(raw.acceptedDefaultPinnedWorkflowIds ?? raw.pinnedWorkflowIds),
+    acceptedDefaultPinnedWorkflowIds: uniqueWorkflowIds(raw.acceptedDefaultPinnedWorkflowIds ?? raw.pinnedWorkflowIds),
     ...(effectiveDefaultPinnedWorkflowIds !== undefined ? { effectiveDefaultPinnedWorkflowIds } : {}),
     ...(effectiveRulesFingerprint !== undefined ? { effectiveRulesFingerprint } : {}),
     ...(effectiveRegistryFingerprint !== undefined ? { effectiveRegistryFingerprint } : {}),
     categoryOrder: unique(raw.categoryOrder),
-    pinnedWorkflowIds: unique(raw.pinnedWorkflowIds),
+    pinnedWorkflowIds: uniqueWorkflowIds(raw.pinnedWorkflowIds),
     hiddenCategoryIds: unique(raw.hiddenCategoryIds),
-    hiddenWorkflowIds: unique(raw.hiddenWorkflowIds),
+    hiddenWorkflowIds: uniqueWorkflowIds(raw.hiddenWorkflowIds),
     workflowOrderByCategory: orderByCat,
-    flatWorkflowOrder: unique(raw.flatWorkflowOrder),
-    favoriteWorkflowIds: unique(raw.favoriteWorkflowIds),
-    favoriteOrder: unique(raw.favoriteOrder),
+    flatWorkflowOrder: uniqueWorkflowIds(raw.flatWorkflowOrder),
+    favoriteWorkflowIds: uniqueWorkflowIds(raw.favoriteWorkflowIds),
+    favoriteOrder: uniqueWorkflowIds(raw.favoriteOrder),
     preferredLandingView: landing === 'classic' || landing === 'all' || landing === 'favorites' ? landing : 'workspace',
     showRecent: raw.showRecent === true,
     showRecommendations: raw.showRecommendations === true,
@@ -177,18 +193,34 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
   if (!isRecord(value) || value.userScope && value.userScope !== scope) return base
   const stats: UserWorkspacePreferences['usageStatistics'] = {}
   if (isRecord(value.usageStatistics)) {
-    for (const [id, row] of Object.entries(value.usageStatistics).slice(0, REFERENCE_LIMIT)) {
-      if (!safeId(id) || !isRecord(row)) continue
-      stats[id] = {
-        workflowId: id, openCount: count(row.openCount), lastUsedAt: typeof row.lastUsedAt === 'string' ? row.lastUsedAt : '',
-        recentOpenEvents: unique(row.recentOpenEvents).slice(-HISTORY_LIMIT)
+    for (const [rawId, row] of Object.entries(value.usageStatistics).slice(0, REFERENCE_LIMIT)) {
+      if (!safeId(rawId) || !isRecord(row)) continue
+      const id = remapWorkflowId(rawId)
+      const incomingCount = count(row.openCount)
+      const incomingLastUsedAt = typeof row.lastUsedAt === 'string' ? row.lastUsedAt : ''
+      const incomingEvents = unique(row.recentOpenEvents).slice(-HISTORY_LIMIT)
+      const existing = stats[id]
+      if (existing) {
+        stats[id] = {
+          workflowId: id,
+          openCount: existing.openCount + incomingCount,
+          lastUsedAt: incomingLastUsedAt > existing.lastUsedAt ? incomingLastUsedAt : existing.lastUsedAt,
+          recentOpenEvents: [...new Set([...existing.recentOpenEvents, ...incomingEvents])].sort().slice(-HISTORY_LIMIT),
+        }
+      } else {
+        stats[id] = {
+          workflowId: id,
+          openCount: incomingCount,
+          lastUsedAt: incomingLastUsedAt,
+          recentOpenEvents: incomingEvents,
+        }
       }
     }
   }
   const order: Record<string, string[]> = {}
   if (isRecord(value.workflowOrderByCategory)) {
     for (const [id, items] of Object.entries(value.workflowOrderByCategory).slice(0, REFERENCE_LIMIT)) {
-      if (safeId(id)) order[id] = unique(items)
+      if (safeId(id)) order[id] = uniqueWorkflowIds(items)
     }
   }
   const landing = value.preferredLandingView
@@ -212,10 +244,10 @@ export function normalizeWorkspacePreferences(value: unknown, scope = LOCAL_SCOP
     schemaVersion,
     revision: count(value.revision), updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : base.updatedAt,
     categoryOrder: unique(value.categoryOrder), hiddenCategoryIds: unique(value.hiddenCategoryIds), workflowOrderByCategory: order,
-    flatWorkflowOrder: unique(value.flatWorkflowOrder),
-    hiddenWorkflowIds: unique(value.hiddenWorkflowIds), pinnedWorkflowIds: unique(value.pinnedWorkflowIds),
-    favoriteWorkflowIds: unique(value.favoriteWorkflowIds), favoriteOrder: unique(value.favoriteOrder),
-    recentWorkflowIds: unique(value.recentWorkflowIds, 10), usageStatistics: stats,
+    flatWorkflowOrder: uniqueWorkflowIds(value.flatWorkflowOrder),
+    hiddenWorkflowIds: uniqueWorkflowIds(value.hiddenWorkflowIds), pinnedWorkflowIds: uniqueWorkflowIds(value.pinnedWorkflowIds),
+    favoriteWorkflowIds: uniqueWorkflowIds(value.favoriteWorkflowIds), favoriteOrder: uniqueWorkflowIds(value.favoriteOrder),
+    recentWorkflowIds: uniqueWorkflowIds(value.recentWorkflowIds, 10), usageStatistics: stats,
     preferredLandingView: landing === 'classic' || landing === 'all' || landing === 'favorites' ? landing : 'workspace',
     showRecent: value.showRecent === true, showRecommendations: value.showRecommendations === true,
     selectedRoleTemplate: typeof value.selectedRoleTemplate === 'string' ? value.selectedRoleTemplate.slice(0, 140) : null,

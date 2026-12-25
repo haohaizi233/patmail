@@ -20,8 +20,7 @@ type WorkflowScreen =
   | 'geelyProposal'
   | 'cmbTransfer'
   | 'tclTransfer'
-  | 'qihu360Transfer'
-  | 'qihu360Proposal'
+  | 'qihu360Workspace'
   | 'yunnanGridProposal'
   | 'mideaOaFeedback'
   | 'lawArticleRemarks'
@@ -208,30 +207,14 @@ const TOOL_CARDS: readonly WorkflowOceanCardView[] = [
     canRemove: false
   },
   {
-    id: 'qihu360Transfer',
+    id: 'qihu360Workspace',
     kind: 'tool',
-    toolTarget: 'qihu360Transfer',
-    cardClass: 'qihu360-transfer-workflow-card',
-    title: '360转文自动化',
-    summary: '流式检索 360 未处理 CPC 官文，按驳回/审查意见/受理/普通通知书 4 分支规划 360 IPMS 转文清单。',
-    meta: '6 路并发 · 4 分支路由 · 360 IPMS',
-    badge: '跨站转文',
-    icon: 'file-folder',
-    tone: 'sky',
-    canUse: true,
-    canGuide: true,
-    canCopy: false,
-    canRemove: false
-  },
-  {
-    id: 'qihu360Proposal',
-    kind: 'tool',
-    toolTarget: 'qihu360Proposal',
-    cardClass: 'qihu360-proposal-workflow-card',
-    title: '360立案',
-    summary: '自动从 360 客户 OA 读取新申请委托与交底书附件，经 EASY 查重与双层 WAL 保护批量建案、上传交底书并闭环提审。',
-    meta: '360 OA 委托 · EASY 建案 · 闭环提审',
-    badge: '自动建案',
+    toolTarget: 'qihu360Workspace',
+    cardClass: 'qihu360-workspace-workflow-card',
+    title: '360 专利工作台',
+    summary: '一站式处理 360 新申请委托立案（OA 建案/提审/确认委托）与 CPC 官文转文自动化（PDF 解析/4 分支直传 IPMS）。',
+    meta: '360 立案 · 360 官文 · 跨平台协同',
+    badge: '立案 · 官文',
     icon: 'file-folder',
     tone: 'sky',
     canUse: true,

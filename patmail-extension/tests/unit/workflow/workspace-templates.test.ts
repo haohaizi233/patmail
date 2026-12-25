@@ -88,15 +88,15 @@ describe('workspace templates system', () => {
         ...defaultDynamicRules(),
         customerIds: ['qihu360'],
         includeWorkflowIds: ['cmbTransfer'],
-        excludeWorkflowIds: ['qihu360Transfer'],
+        excludeWorkflowIds: ['qihu360Workspace'],
         pinnedWorkflowIds: ['cmbTransfer'],
       },
     })
     const res = resolveTemplateMatch(tpl, registry)
     expect(res.matchedWorkflowIds).toContain('cmbTransfer')
-    expect(res.matchedWorkflowIds).not.toContain('qihu360Transfer')
-    expect(res.excludedWorkflowIds).toEqual(['qihu360Transfer'])
-    expect(res.resolvedLayout.pinnedWorkflowIds).toEqual(['cmbTransfer', 'qihu360Proposal'])
+    expect(res.matchedWorkflowIds).not.toContain('qihu360Workspace')
+    expect(res.excludedWorkflowIds).toEqual(['qihu360Workspace'])
+    expect(res.resolvedLayout.pinnedWorkflowIds).toEqual(['cmbTransfer'])
   })
 
   it('round-trips single template and template bundle JSON serialization', () => {
@@ -149,7 +149,7 @@ describe('workspace templates system', () => {
       layout: {
         ...defaultTemplateLayout(),
         categoryOrder: ['official-transfer', 'nonexistent-cat'],
-        pinnedWorkflowIds: ['qihu360Transfer', 'missing-wf-1'],
+        pinnedWorkflowIds: ['qihu360Workspace', 'missing-wf-1'],
       },
     })
     const parsed = parseTemplateImportJson(serializeTemplateDocument(tpl), registry, new Set(['tpl-missing']))
@@ -165,7 +165,7 @@ describe('workspace templates system', () => {
     const incoming = parseTemplateImportJson(
       serializeTemplateDocument(sampleTemplate('tpl-c', {
         name: '外部新版',
-        layout: { ...defaultTemplateLayout(), pinnedWorkflowIds: ['qihu360Transfer', 'ghost-wf'] },
+        layout: { ...defaultTemplateLayout(), pinnedWorkflowIds: ['qihu360Workspace', 'ghost-wf'] },
       })),
       registry,
       new Set(['tpl-c'])
@@ -180,7 +180,7 @@ describe('workspace templates system', () => {
     })
     expect(copied.savedIds).toEqual(['tpl-c-copy-1'])
     const list = (await loadWorkspaceTemplates(scope)).templates
-    expect(list.find(t => t.id === 'tpl-c-copy-1')?.layout.pinnedWorkflowIds).toEqual(['qihu360Transfer'])
+    expect(list.find(t => t.id === 'tpl-c-copy-1')?.layout.pinnedWorkflowIds).toEqual(['qihu360Workspace'])
   })
 
   it('computes diff preview and protects user hidden tools unless explicitly overridden', () => {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
 import { DEFAULT_EASY_FLOW_URGENCY_ID, EASY_FLOW_URGENCY_OPTIONS } from '../../workflow/submit-flow'
@@ -177,9 +178,12 @@ async function loadSubmitReviewers(): Promise<void> {
 }
 
 const undertakerSelectOptions = computed(() => {
-  const list = [...undertakerOptions.value]
-  if (undertakerName.value && !list.some(u => u.name === undertakerName.value)) {
-    list.unshift({ id: '', name: undertakerName.value })
+  const list = undertakerOptions.value.map(u => ({
+    value: u.name,
+    label: u.deptName ? `${u.name}（${u.deptName}）` : u.name,
+  }))
+  if (undertakerName.value && !list.some(u => u.value === undertakerName.value)) {
+    list.unshift({ value: undertakerName.value, label: undertakerName.value })
   }
   return list
 })
@@ -1246,12 +1250,17 @@ onBeforeUnmount(() => {
       <div class="q360p-bottom-actions">
         <div class="q360p-tags">
           <span>客户：{{ QIHU360_DEFAULT_CUSTOMER_NAME }}</span>
-          <label class="q360p-tag-select">
-            <span>处理人：</span>
-            <select v-model="undertakerName" :disabled="isBusy" @focus="loadUndertakers">
-              <option v-for="u in undertakerSelectOptions" :key="`${u.id}-${u.name}`" :value="u.name">{{ u.name }}</option>
-            </select>
-          </label>
+          <div class="q360p-tag-select">
+            <span class="q360p-tag-label">处理人：</span>
+            <ThemeSelect
+              v-model="undertakerName"
+              :options="undertakerSelectOptions"
+              :disabled="isBusy"
+              placeholder="选择处理人"
+              aria-label="处理人"
+              @open="loadUndertakers"
+            />
+          </div>
           <span>处理事项：{{ QIHU360_DEFAULT_PROC_NAME }}</span>
           <span>费用规则：AX</span>
           <span>请求费减：按申请人自动带出</span>
@@ -1573,27 +1582,34 @@ onBeforeUnmount(() => {
 .q360p-tag-select {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 8px;
+  gap: 4px;
+  padding: 2px 4px 2px 9px;
   border-radius: 999px;
   background: #fdf4f8;
   border: 1px solid #f2dce6;
 }
 
-.q360p-tag-select span {
+.q360p-tag-label {
   padding: 0;
   border: none;
   background: transparent;
+  white-space: nowrap;
 }
 
-.q360p-tag-select select {
-  border: none;
-  background: transparent;
-  color: inherit;
-  font-size: inherit;
+.q360p-tag-select :deep(.theme-select) {
+  min-width: 112px;
+}
+
+.q360p-tag-select :deep(.theme-select-trigger) {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
   font-weight: 600;
-  outline: none;
-  cursor: pointer;
+  background: #fff;
+  border-color: #f0d7e2;
+  color: var(--ink, #4a3140);
 }
 
 .q360p-action-right {

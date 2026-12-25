@@ -66,5 +66,39 @@ describe('workflow desk recovery state', () => {
       fallback: 'guide'
     })).toBe('guide')
   })
+
+  it('migrates legacy qihu360Proposal and qihu360Transfer desk states into qihu360Workspace', () => {
+    expect(sanitizeWorkflowDeskState({
+      screen: 'qihu360Proposal',
+      qihu360ProposalView: 'guide',
+      workflowViews: { qihu360Proposal: 'guide', hague: 'use' },
+    }, valid)).toMatchObject({
+      screen: 'qihu360Workspace',
+      qihu360WorkspaceMode: 'proposal',
+      qihu360WorkspaceView: 'guide',
+      workflowViews: { qihu360Workspace: 'guide', hague: 'use' },
+    })
+
+    expect(sanitizeWorkflowDeskState({
+      screen: 'qihu360Transfer',
+      qihu360TransferView: 'use',
+      workflowViews: { qihu360Transfer: 'use' },
+    }, valid)).toMatchObject({
+      screen: 'qihu360Workspace',
+      qihu360WorkspaceMode: 'transfer',
+      qihu360WorkspaceView: 'use',
+      workflowViews: { qihu360Workspace: 'use' },
+    })
+
+    expect(sanitizeWorkflowDeskState({
+      screen: 'qihu360Workspace',
+      qihu360WorkspaceMode: 'transfer',
+      qihu360WorkspaceView: 'guide',
+    }, valid)).toMatchObject({
+      screen: 'qihu360Workspace',
+      qihu360WorkspaceMode: 'transfer',
+      qihu360WorkspaceView: 'guide',
+    })
+  })
 })
 

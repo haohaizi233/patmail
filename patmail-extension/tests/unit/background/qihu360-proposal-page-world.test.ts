@@ -59,7 +59,7 @@ describe('qihu360-proposal-page-world', () => {
     vi.restoreAllMocks()
   })
 
-  it('creates a 360 proposal with dynamic dicts (晏波 / 新申请), encoded XML, subcase, upload, and final UpdatePatentInfo', async () => {
+  it('creates a 360 proposal with dynamic dicts (许峰 / 新申请), encoded XML, subcase, upload, and final UpdatePatentInfo', async () => {
     const calls: string[] = []
     let savedCaseElement = ''
     let savedCaseParams: Record<string, string> = {}
@@ -110,7 +110,7 @@ describe('qihu360-proposal-page-world', () => {
           return Response.json({
             ClientInfo: { IsLogin: true, Status: true },
             UserList: [
-              { id: 'u-yb', name: '晏波', dept_id: 'dept-yb' },
+              { id: 'u-xf', name: '许峰', dept_id: 'dept-xf' },
               { id: 'u-wyf', name: '王艳飞', dept_id: 'dept-wyf' },
             ],
           })
@@ -186,7 +186,7 @@ describe('qihu360-proposal-page-world', () => {
     expect(receipt.applyId).toBe('74D91DCB-0D37-46F6-A5A0-9B826C5D9A55')
     expect(receipt.caseVolume).toBe('PA26319999CN')
     expect(initParams.case_type_id).toBe('31D1A147-2931-43B5-94AE-B72B1525BA8A')
-    expect(savedUndertakerParams.Undertaker).toBe('u-yb')
+    expect(savedUndertakerParams.Undertaker).toBe('u-xf')
     expect(searchContactParams.cust_id).toBe('cust-360')
     expect(searchContactParams.SearchKey).toBe('张行素')
     expect(saveContactParams.contact_type).toBe('ct-ipr')
@@ -237,9 +237,9 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetUserDeptInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-yb' } })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-xf' } })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' }] })
         case 'SaveApplyInfo':
@@ -328,9 +328,9 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetUserDeptInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-yb' } })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-xf' } })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' }] })
         case 'LoadFileTypeByCaseType':
@@ -458,7 +458,7 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: '05E75F37-60F5-44E1-8B57-456AC8B4CFF7', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: 'BE94F72F-BF7E-4F60-A996-F37F9E25C977' }] })
         case 'LoadFileTypeByCaseType':
@@ -1096,7 +1096,7 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'bt-cp', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰' }] })
         default:
           return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
       }
@@ -1107,7 +1107,7 @@ describe('qihu360-proposal-page-world', () => {
     expect(missingProc.failedStep).toBe('加载处理事项字典')
     expect(calls).not.toContain('SaveApplyInfo')
 
-    // Missing undertaker 晏波
+    // Missing undertaker 许峰
     calls.length = 0
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
@@ -1190,9 +1190,9 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'bt-cp', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetUserDeptInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-yb' } })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-xf' } })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' }] })
         case 'SaveUndertaker':
@@ -1475,9 +1475,9 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'bt-cp', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetUserDeptInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-yb' } })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, DeptInfo: { dept_id: 'dept-xf' } })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' }] })
         case 'SaveContactInfo':
@@ -1551,7 +1551,7 @@ describe('qihu360-proposal-page-world', () => {
         case 'LoadBusinessType':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, businesstype: [{ id: 'bt-cp', code: 'CP', name: '普通新申请' }] })
         case 'GetUserInfo':
-          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-yb', name: '晏波', dept_id: 'dept-yb' }] })
+          return Response.json({ ClientInfo: { IsLogin: true, Status: true }, UserList: [{ id: 'u-xf', name: '许峰', dept_id: 'dept-xf' }] })
         case 'GetPatentData':
           return Response.json({ ClientInfo: { IsLogin: true, Status: true }, a_apply_info: [{ apply_id: '74D91DCB-0D37-46F6-A5A0-9B826C5D9A55' }] })
         case 'GetCaseContact':

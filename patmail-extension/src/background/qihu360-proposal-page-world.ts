@@ -572,7 +572,7 @@ export async function runQihu360EasyCreateProposalPageWorld(
     const businessTypeId = asText(normalBiz?.value || normalBiz?.id) || '05E75F37-60F5-44E1-8B57-456AC8B4CFF7'
 
     const users = asArr(userRes.UserList || userRes.UserInfo || userRes.Result || userRes.users)
-    const targetUndertaker = (asText(payload.undertakerName) || '晏波').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
+    const targetUndertaker = (asText(payload.undertakerName) || '许峰').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
     const matchedUser = targetUndertaker
       ? users.find(u => asText(u.name || u.cn_name || u.Name || u.text) === targetUndertaker)
         ?? users.find(u => asText(u.name || u.cn_name || u.Name || u.text).includes(targetUndertaker))

@@ -35,6 +35,7 @@ import cmbTransferGuide from '../../../docs/workflows/招商官文转文.md?raw'
 import tclTransferGuide from '../../../docs/workflows/TCL官文上传IPMS.md?raw'
 import qihu360TransferGuide from '../../../docs/workflows/360转文自动化.md?raw'
 import qihu360ProposalGuide from '../../../docs/workflows/360立案.md?raw'
+const qihu360WorkspaceGuide = `${qihu360ProposalGuide.trim()}\n\n---\n\n${qihu360TransferGuide.trim()}`
 import yunnanGridProposalGuide from '../../../docs/workflows/云南电网立案.md?raw'
 import lawArticleRemarksGuide from '../../../docs/workflows/引用法条自动备注.md?raw'
 import agentQuotaGuide from '../../../docs/workflows/代理人数据统计.md?raw'
@@ -107,8 +108,8 @@ const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchC
 const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
 const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
 const TclTransferWorkflowPage = defineAsyncComponent(() => import('./TclTransferWorkflowPage.vue').then(module => module.default))
-const Qihu360TransferWorkflowPage = defineAsyncComponent(() => import('./Qihu360TransferWorkflowPage.vue').then(module => module.default))
-const Qihu360ProposalWorkflowPage = defineAsyncComponent(() => import('./Qihu360ProposalWorkflowPage.vue').then(module => module.default))
+const Qihu360WorkspacePage = defineAsyncComponent(() => import('./Qihu360WorkspacePage.vue').then(module => module.default))
+import type { Qihu360WorkspaceMode } from './Qihu360WorkspacePage.vue'
 const YunnanGridProposalWorkflowPage = defineAsyncComponent(() => import('./YunnanGridProposalWorkflowPage.vue').then(module => module.default))
 const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
 const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
@@ -135,8 +136,7 @@ const TOOL_DEFAULT_VIEWS: Record<WorkflowToolTarget, 'guide' | 'use'> = {
   geelyProposal: 'use',
   cmbTransfer: 'use',
   tclTransfer: 'use',
-  qihu360Transfer: 'use',
-  qihu360Proposal: 'use',
+  qihu360Workspace: 'use',
   yunnanGridProposal: 'use',
   mideaOaFeedback: 'use',
   lawArticleRemarks: 'use',
@@ -166,8 +166,8 @@ const mismatchCheckView = ref<WorkflowViewTab>('use')
 const geelyProposalView = ref<WorkflowViewTab>('use')
 const cmbTransferView = ref<WorkflowViewTab>('use')
 const tclTransferView = ref<WorkflowViewTab>('use')
-const qihu360TransferView = ref<WorkflowViewTab>('use')
-const qihu360ProposalView = ref<WorkflowViewTab>('use')
+const qihu360WorkspaceView = ref<WorkflowViewTab>('use')
+const qihu360WorkspaceMode = ref<Qihu360WorkspaceMode | undefined>(undefined)
 const yunnanGridProposalView = ref<WorkflowViewTab>('use')
 const lawArticleRemarksView = ref<WorkflowViewTab>('use')
 const agentQuotaView = ref<WorkflowViewTab>('use')
@@ -177,7 +177,7 @@ const mideaOaFeedbackView = ref<WorkflowViewTab>('use')
 const toolViews = {
   hague: hagueView, jihua: jihuaView, billing: billingView, pctNotice: pctNoticeView,
   feeReduce: feeReduceView, mismatchCheck: mismatchCheckView, geelyProposal: geelyProposalView,
-  cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Transfer: qihu360TransferView, qihu360Proposal: qihu360ProposalView, yunnanGridProposal: yunnanGridProposalView, mideaOaFeedback: mideaOaFeedbackView,
+  cmbTransfer: cmbTransferView, tclTransfer: tclTransferView, qihu360Workspace: qihu360WorkspaceView, yunnanGridProposal: yunnanGridProposalView, mideaOaFeedback: mideaOaFeedbackView,
   lawArticleRemarks: lawArticleRemarksView, agentQuota: agentQuotaView, monthlyReport: monthlyReportView,
   publicationIntake: publicationIntakeView
 } satisfies Record<WorkflowToolTarget, typeof hagueView>
@@ -191,8 +191,7 @@ const mismatchCheckMounted = ref(false)
 const geelyProposalMounted = ref(false)
 const cmbTransferMounted = ref(false)
 const tclTransferMounted = ref(false)
-const qihu360TransferMounted = ref(false)
-const qihu360ProposalMounted = ref(false)
+const qihu360WorkspaceMounted = ref(false)
 const yunnanGridProposalMounted = ref(false)
 const lawArticleRemarksMounted = ref(false)
 const agentQuotaMounted = ref(false)
@@ -209,8 +208,7 @@ watch(screen, next => {
   if (next === 'geelyProposal') geelyProposalMounted.value = true
   if (next === 'cmbTransfer') cmbTransferMounted.value = true
   if (next === 'tclTransfer') tclTransferMounted.value = true
-  if (next === 'qihu360Transfer') qihu360TransferMounted.value = true
-  if (next === 'qihu360Proposal') qihu360ProposalMounted.value = true
+  if (next === 'qihu360Workspace') qihu360WorkspaceMounted.value = true
   if (next === 'yunnanGridProposal') yunnanGridProposalMounted.value = true
   if (next === 'lawArticleRemarks') lawArticleRemarksMounted.value = true
   if (next === 'agentQuota') agentQuotaMounted.value = true
@@ -485,8 +483,8 @@ function deskState() {
     geelyProposalView: geelyProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     cmbTransferView: cmbTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
     tclTransferView: tclTransferView.value === 'guide' ? 'guide' as const : 'use' as const,
-    qihu360TransferView: qihu360TransferView.value === 'guide' ? 'guide' as const : 'use' as const,
-    qihu360ProposalView: qihu360ProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
+    qihu360WorkspaceView: qihu360WorkspaceView.value === 'guide' ? 'guide' as const : 'use' as const,
+    ...(qihu360WorkspaceMode.value ? { qihu360WorkspaceMode: qihu360WorkspaceMode.value } : {}),
     yunnanGridProposalView: yunnanGridProposalView.value === 'guide' ? 'guide' as const : 'use' as const,
     lawArticleRemarksView: lawArticleRemarksView.value === 'guide' ? 'guide' as const : 'use' as const,
     agentQuotaView: agentQuotaView.value === 'guide' ? 'guide' as const : 'use' as const,
@@ -521,7 +519,7 @@ onBeforeUnmount(() => {
   flushDeskState()
 })
 
-watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360TransferView, qihu360ProposalView, yunnanGridProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, publicationIntakeView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
+watch([screen, hagueView, jihuaView, billingView, pctNoticeView, feeReduceView, mismatchCheckView, geelyProposalView, cmbTransferView, tclTransferView, qihu360WorkspaceView, qihu360WorkspaceMode, yunnanGridProposalView, mideaOaFeedbackView, lawArticleRemarksView, agentQuotaView, monthlyReportView, publicationIntakeView, flowView, rememberedViews, rememberedSteps, draft, selectedId, dirty, picked, newName], () => {
   if (!hydrated) return
   clearTimeout(persistTimer)
   persistTimer = setTimeout(flushDeskState, 120)
@@ -577,8 +575,8 @@ onMounted(async () => {
       geelyProposalView.value = restored.geelyProposalView ?? 'use'
       cmbTransferView.value = restored.cmbTransferView ?? 'use'
       tclTransferView.value = restored.tclTransferView ?? 'use'
-      qihu360TransferView.value = restored.qihu360TransferView ?? 'use'
-      qihu360ProposalView.value = restored.qihu360ProposalView ?? 'use'
+      qihu360WorkspaceView.value = restored.qihu360WorkspaceView ?? 'use'
+      qihu360WorkspaceMode.value = restored.qihu360WorkspaceMode
       yunnanGridProposalView.value = restored.yunnanGridProposalView ?? 'use'
       lawArticleRemarksView.value = restored.lawArticleRemarksView ?? 'use'
       agentQuotaView.value = restored.agentQuotaView ?? 'use'
@@ -1413,37 +1411,26 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     </WorkflowWorkspace>
   </div>
   <div
-    v-if="qihu360TransferMounted"
-    class="workflow-qihu360-transfer"
-    :class="{ 'is-hidden-pane': screen !== 'qihu360Transfer' }"
-    :inert="screen !== 'qihu360Transfer'"
-    :aria-hidden="screen !== 'qihu360Transfer' ? 'true' : undefined"
+    v-if="qihu360WorkspaceMounted"
+    class="workflow-qihu360-workspace"
+    :class="{ 'is-hidden-pane': screen !== 'qihu360Workspace' }"
+    :inert="screen !== 'qihu360Workspace'"
+    :aria-hidden="screen !== 'qihu360Workspace' ? 'true' : undefined"
   >
     <WorkflowWorkspace
-      workflow-id="qihu360Transfer"
-      :active="screen === 'qihu360Transfer'"
-      v-model:view="qihu360TransferView" :title="registry.get('qihu360Transfer')?.metadata.title ?? ''"
-      :description="registry.get('qihu360Transfer')?.metadata.description"
-      :guide="qihu360TransferGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
+      workflow-id="qihu360Workspace"
+      :active="screen === 'qihu360Workspace'"
+      v-model:view="qihu360WorkspaceView" :title="registry.get('qihu360Workspace')?.metadata.title ?? ''"
+      :description="registry.get('qihu360Workspace')?.metadata.description"
+      :guide="qihu360WorkspaceGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
     >
-      <Qihu360TransferWorkflowPage embedded :is-active="screen === 'qihu360Transfer' && qihu360TransferView === 'use'" @back="screen = 'sea'" />
-    </WorkflowWorkspace>
-  </div>
-  <div
-    v-if="qihu360ProposalMounted"
-    class="workflow-qihu360-proposal"
-    :class="{ 'is-hidden-pane': screen !== 'qihu360Proposal' }"
-    :inert="screen !== 'qihu360Proposal'"
-    :aria-hidden="screen !== 'qihu360Proposal' ? 'true' : undefined"
-  >
-    <WorkflowWorkspace
-      workflow-id="qihu360Proposal"
-      :active="screen === 'qihu360Proposal'"
-      v-model:view="qihu360ProposalView" :title="registry.get('qihu360Proposal')?.metadata.title ?? ''"
-      :description="registry.get('qihu360Proposal')?.metadata.description"
-      :guide="qihu360ProposalGuide" :art="bg('让重复工作变简单.png')" @back="screen = 'sea'"
-    >
-      <Qihu360ProposalWorkflowPage embedded :is-active="screen === 'qihu360Proposal' && qihu360ProposalView === 'use'" @back="screen = 'sea'" />
+      <Qihu360WorkspacePage
+        embedded
+        :is-active="screen === 'qihu360Workspace' && qihu360WorkspaceView === 'use'"
+        :initial-mode="qihu360WorkspaceMode"
+        @mode-change="qihu360WorkspaceMode = $event"
+        @back="screen = 'sea'"
+      />
     </WorkflowWorkspace>
   </div>
   <div

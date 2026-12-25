@@ -84,4 +84,36 @@ describe('workspace preferences', () => {
     await expect(loadWorkspacePreferences('unit:defaults')).resolves.toMatchObject({ preferredLandingView: 'classic' })
   })
 
+  it('remaps and dedupes legacy qihu360 workflow IDs and merges usage statistics', () => {
+    const normalized = normalizeWorkspacePreferences({
+      pinnedWorkflowIds: ['qihu360Proposal', 'hague', 'qihu360Transfer'],
+      favoriteWorkflowIds: ['qihu360Transfer', 'qihu360Proposal'],
+      favoriteOrder: ['qihu360Proposal', 'qihu360Transfer'],
+      recentWorkflowIds: ['qihu360Transfer', 'hague', 'qihu360Proposal'],
+      flatWorkflowOrder: ['qihu360Proposal', 'qihu360Transfer', 'billing'],
+      workflowOrderByCategory: {
+        'proposal-management': ['qihu360Proposal', 'qihu360Transfer', 'geelyProposal'],
+      },
+      usageStatistics: {
+        qihu360Proposal: { openCount: 3, lastUsedAt: '2026-12-01T00:00:00Z', recentOpenEvents: ['e1', 'e2'] },
+        qihu360Transfer: { openCount: 5, lastUsedAt: '2026-12-05T00:00:00Z', recentOpenEvents: ['e2', 'e3'] },
+      },
+    }, 'local:migrate360')
+
+    expect(normalized.pinnedWorkflowIds).toEqual(['qihu360Workspace', 'hague'])
+    expect(normalized.favoriteWorkflowIds).toEqual(['qihu360Workspace'])
+    expect(normalized.favoriteOrder).toEqual(['qihu360Workspace'])
+    expect(normalized.recentWorkflowIds).toEqual(['qihu360Workspace', 'hague'])
+    expect(normalized.flatWorkflowOrder).toEqual(['qihu360Workspace', 'billing'])
+    expect(normalized.workflowOrderByCategory['proposal-management']).toEqual(['qihu360Workspace', 'geelyProposal'])
+    expect(normalized.usageStatistics.qihu360Proposal).toBeUndefined()
+    expect(normalized.usageStatistics.qihu360Transfer).toBeUndefined()
+    expect(normalized.usageStatistics.qihu360Workspace).toEqual({
+      workflowId: 'qihu360Workspace',
+      openCount: 8,
+      lastUsedAt: '2026-12-05T00:00:00Z',
+      recentOpenEvents: ['e1', 'e2', 'e3'],
+    })
+  })
+
 })

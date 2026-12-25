@@ -5,7 +5,7 @@ const MAX_MEMORY_ENTRIES = 100
 const MAX_KEY_LENGTH = 80
 
 export interface WorkflowDeskState<T> {
-  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Transfer' | 'qihu360Proposal' | 'yunnanGridProposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport' | 'publicationIntake'
+  screen: 'sea' | 'ocean' | 'flow' | 'jihua' | 'hague' | 'billing' | 'pctNotice' | 'feeReduce' | 'mismatchCheck' | 'geelyProposal' | 'cmbTransfer' | 'tclTransfer' | 'qihu360Workspace' | 'yunnanGridProposal' | 'mideaOaFeedback' | 'lawArticleRemarks' | 'agentQuota' | 'monthlyReport' | 'publicationIntake'
   hagueView: 'guide' | 'use'
   jihuaView: 'guide' | 'use'
   billingView: 'guide' | 'use'
@@ -15,8 +15,8 @@ export interface WorkflowDeskState<T> {
   geelyProposalView?: 'guide' | 'use'
   cmbTransferView?: 'guide' | 'use'
   tclTransferView?: 'guide' | 'use'
-  qihu360TransferView?: 'guide' | 'use'
-  qihu360ProposalView?: 'guide' | 'use'
+  qihu360WorkspaceView?: 'guide' | 'use'
+  qihu360WorkspaceMode?: 'proposal' | 'transfer'
   yunnanGridProposalView?: 'guide' | 'use'
   mideaOaFeedbackView?: 'guide' | 'use'
   lawArticleRemarksView?: 'guide' | 'use'
@@ -89,14 +89,49 @@ export function resolveWorkflowView(input: {
 
 export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draft: unknown) => draft is T): WorkflowDeskState<T> | null {
   if (!value || typeof value !== 'object') return null
-  const state = value as Partial<WorkflowDeskState<T>>
-  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Transfer', 'qihu360Proposal', 'yunnanGridProposal', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport', 'publicationIntake']
-  if (!screens.includes(String(state.screen))) return null
+  const state = value as Partial<WorkflowDeskState<T>> & {
+    qihu360TransferView?: 'guide' | 'use'
+    qihu360ProposalView?: 'guide' | 'use'
+  }
+  const rawScreen = String(state.screen)
+  const screens = ['sea', 'ocean', 'flow', 'jihua', 'hague', 'billing', 'pctNotice', 'feeReduce', 'mismatchCheck', 'geelyProposal', 'cmbTransfer', 'tclTransfer', 'qihu360Workspace', 'yunnanGridProposal', 'mideaOaFeedback', 'lawArticleRemarks', 'agentQuota', 'monthlyReport', 'publicationIntake']
+  const isLegacyProposal = rawScreen === 'qihu360Proposal'
+  const isLegacyTransfer = rawScreen === 'qihu360Transfer'
+  if (!screens.includes(rawScreen) && !isLegacyProposal && !isLegacyTransfer) return null
   const draft = isValidDraft(state.draft) ? state.draft : null
-  const screen = state.screen === 'flow' && !draft ? 'sea' : state.screen as WorkflowDeskState<T>['screen']
+  const mappedScreen = isLegacyProposal || isLegacyTransfer ? 'qihu360Workspace' : rawScreen
+  const screen = mappedScreen === 'flow' && !draft ? 'sea' : mappedScreen as WorkflowDeskState<T>['screen']
   const flowView: WorkflowViewTab | undefined = isWorkflowViewTab(state.flowView) ? state.flowView : undefined
-  const workflowViews = sanitizeWorkflowViews(state.workflowViews)
+  const rawWorkflowViews = sanitizeWorkflowViews(state.workflowViews)
+  const workflowViews: Record<string, WorkflowViewTab> = {}
+  for (const [k, v] of Object.entries(rawWorkflowViews)) {
+    if (k === 'qihu360Proposal' || k === 'qihu360Transfer') {
+      if (!Object.prototype.hasOwnProperty.call(rawWorkflowViews, 'qihu360Workspace') && !workflowViews.qihu360Workspace) {
+        workflowViews.qihu360Workspace = v
+      }
+      continue
+    }
+    workflowViews[k] = v
+  }
   const selectedSteps = sanitizeSelectedSteps(state.selectedSteps)
+  const qihu360WorkspaceMode: 'proposal' | 'transfer' | undefined =
+    isLegacyProposal ? 'proposal'
+      : isLegacyTransfer ? 'transfer'
+        : state.qihu360WorkspaceMode === 'proposal' || state.qihu360WorkspaceMode === 'transfer'
+          ? state.qihu360WorkspaceMode
+          : undefined
+  const rawQihu360WorkspaceView =
+    state.qihu360WorkspaceView === 'guide' || state.qihu360WorkspaceView === 'use'
+      ? state.qihu360WorkspaceView
+      : isLegacyProposal && (state.qihu360ProposalView === 'guide' || state.qihu360ProposalView === 'use')
+        ? state.qihu360ProposalView
+        : isLegacyTransfer && (state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use')
+          ? state.qihu360TransferView
+          : state.qihu360ProposalView === 'guide' || state.qihu360ProposalView === 'use'
+            ? state.qihu360ProposalView
+            : state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use'
+              ? state.qihu360TransferView
+              : undefined
   return {
     screen,
     hagueView: state.hagueView === 'guide' ? 'guide' : 'use',
@@ -108,8 +143,8 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
     ...(state.geelyProposalView === 'guide' || state.geelyProposalView === 'use' ? { geelyProposalView: state.geelyProposalView } : {}),
     ...(state.cmbTransferView === 'guide' || state.cmbTransferView === 'use' ? { cmbTransferView: state.cmbTransferView } : {}),
     ...(state.tclTransferView === 'guide' || state.tclTransferView === 'use' ? { tclTransferView: state.tclTransferView } : {}),
-    ...(state.qihu360TransferView === 'guide' || state.qihu360TransferView === 'use' ? { qihu360TransferView: state.qihu360TransferView } : {}),
-    ...(state.qihu360ProposalView === 'guide' || state.qihu360ProposalView === 'use' ? { qihu360ProposalView: state.qihu360ProposalView } : {}),
+    ...(rawQihu360WorkspaceView ? { qihu360WorkspaceView: rawQihu360WorkspaceView } : {}),
+    ...(qihu360WorkspaceMode ? { qihu360WorkspaceMode } : {}),
     ...(state.yunnanGridProposalView === 'guide' || state.yunnanGridProposalView === 'use' ? { yunnanGridProposalView: state.yunnanGridProposalView } : {}),
     ...(state.lawArticleRemarksView === 'guide' || state.lawArticleRemarksView === 'use' ? { lawArticleRemarksView: state.lawArticleRemarksView } : {}),
     ...(state.agentQuotaView === 'guide' || state.agentQuotaView === 'use' ? { agentQuotaView: state.agentQuotaView } : {}),

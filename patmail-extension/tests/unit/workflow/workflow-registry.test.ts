@@ -8,24 +8,26 @@ describe('Workflow Center registry', () => {
   const search = buildWorkflowSearch(registry)
   it('registers every built-in entry and groups official transfers', () => {
     const ids = registry.workflows.map(workflow => workflow.metadata.id)
-    expect(ids).toHaveLength(21)
+    expect(ids).toHaveLength(20)
     expect(registry.byCategory('official-sync').map(workflow => workflow.metadata.id)).toContain('lawArticleRemarks')
     expect(registry.byCategory('official-sync').map(workflow => workflow.metadata.id)).toContain('publicationIntake')
     expect(registry.byCategory('data-analytics').map(workflow => workflow.metadata.id)).toContain('agentQuota')
     expect(registry.byCategory('data-analytics').map(workflow => workflow.metadata.id)).toContain('monthlyReport')
     expect(new Set(ids).size).toBe(ids.length)
     expect(registry.byCategory('official-transfer').map(workflow => workflow.metadata.id))
-      .toEqual(['cmbTransfer', 'tclTransfer', 'qihu360Transfer'])
+      .toEqual(['cmbTransfer', 'tclTransfer'])
+    expect(registry.byCategory('proposal-management').map(workflow => workflow.metadata.id))
+      .toContain('qihu360Workspace')
   })
   it.each([
-    ['３６０', 'qihu360Transfer'], ['奇虎', 'qihu360Transfer'], ['PCT 官文', 'pctNotice'],
+    ['３６０', 'qihu360Workspace'], ['奇虎', 'qihu360Workspace'], ['PCT 官文', 'pctNotice'],
     ['季华 上传', 'jihua'], ['WIPO', 'hague'], ['美的 OA反馈', 'mideaOaFeedback']
   ])('ranks %s against the indexed fields', (query, id) => {
     expect(search(query)[0]?.workflow.metadata.id).toBe(id)
   })
   it('combines category, customer and platform filters', () => {
-    expect(search('转文', { categoryId: 'official-transfer', customerId: 'qihu360', platform: 'IPMS' })
-      .map(result => result.workflow.metadata.id)).toEqual(['qihu360Transfer'])
+    expect(search('转文', { categoryId: 'proposal-management', customerId: 'qihu360', platform: 'IPMS' })
+      .map(result => result.workflow.metadata.id)).toEqual(['qihu360Workspace'])
     expect(search('转文 不存在')).toEqual([])
   })
   it('loads legacy and modern custom workflows without losing steps', () => {

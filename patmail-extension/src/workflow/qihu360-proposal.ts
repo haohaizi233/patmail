@@ -10,7 +10,7 @@ import type {
 
 export const QIHU360_DEFAULT_CUSTOMER_NAME = '360-奇虎'
 export const QIHU360_DEFAULT_APPLICANT_NAME = '北京奇虎科技有限公司'
-export const QIHU360_DEFAULT_UNDERTAKER_NAME = '晏波'
+export const QIHU360_DEFAULT_UNDERTAKER_NAME = '许峰'
 export const QIHU360_DEFAULT_PROC_NAME = '新申请'
 
 export const QIHU360_OA_SCOPE_OPTIONS: Array<{ value: Qihu360OaTaskScope; label: string }> = [
