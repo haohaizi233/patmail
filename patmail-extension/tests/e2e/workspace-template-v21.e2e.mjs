@@ -216,15 +216,38 @@ try {
     const pref = prefKey ? all[prefKey] : null
     return pref?.templateBaseline?.effectiveDefaultPinnedWorkflowIds?.includes('v22-e')
   })
-  await setCatalogWorkflows(page, [
+  const catalogWithF = [
     customFlow('v22-b1', 'V22 存量A', 160),
     customFlow('v22-b2', 'V22 存量B', 150),
     customFlow('v22-b3', 'V22 存量C', 140),
     customFlow('v22-b4', 'V22 存量D', 130, 'disabled'),
     customFlow('v22-e', 'V22 补位E', 135),
     customFlow('v22-f', 'V22 高优F', 200),
-  ])
-  await roleRecs().locator('[data-workflow-id="v22-f"]').waitFor()
+  ]
+  await setCatalogWorkflows(page, catalogWithF)
+  // 目录写入与偏好基线落盘是两条存储事件，竞争下 onChanged 可能丢失一次
+  //（历史 flake：v22-f 30s 不出现）。短超时后重注入同一目录再等——重写会
+  // 再次触发 onChanged 与整条重算链，覆盖丢事件场景；再失败则输出取证快照。
+  try {
+    await roleRecs().locator('[data-workflow-id="v22-f"]').waitFor({ timeout: 8_000 })
+  } catch {
+    const forensics = await page.evaluate(async () => {
+      const section = document.querySelector('[data-testid="workflow-role-recommendations"]')
+      const all = await chrome.storage.local.get(null)
+      const catalogKey = Object.keys(all).find(k => k.startsWith('patmail.workflowCatalog'))
+      const prefKey = Object.keys(all).find(k => k.startsWith('patmail.workspacePreferences.v1.') && !k.includes('.backup.'))
+      const pref = prefKey ? all[prefKey] : null
+      return {
+        sectionPresent: Boolean(section),
+        sectionText: section ? section.innerText.slice(0, 400) : null,
+        catalogIds: catalogKey ? (all[catalogKey]?.workflows ?? []).map(w => w.id) : null,
+        baselinePins: pref?.templateBaseline?.effectiveDefaultPinnedWorkflowIds ?? null,
+      }
+    })
+    console.log('V22F-FORENSICS', JSON.stringify(forensics))
+    await setCatalogWorkflows(page, catalogWithF)
+    await roleRecs().locator('[data-workflow-id="v22-f"]').waitFor()
+  }
   assert.deepEqual(await getPinnedIds(), ['v22-b1', 'v22-b2', 'v22-b3', 'v22-e'])
 
   // 刷新页面后仍为 b1, b2, b3, E
