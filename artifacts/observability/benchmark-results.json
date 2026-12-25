@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T08:14:51.653Z",
+  "generatedAt": "2026-12-25T09:38:47.151Z",
   "env": {
     "node": "v26.13.0",
     "platform": "win32 x64",
@@ -15,20 +15,20 @@
     "samples": 9500,
     "p50": 0.0002,
     "p95": 0.0003,
-    "p99": 0.0004,
+    "p99": 0.0005,
     "checksum": 10000
   },
   "discoveryColdCompileMs": {
-    "20": 0.275,
-    "66": 0.071,
-    "116": 0.081,
-    "216": 0.167
+    "21": 0.307,
+    "67": 0.077,
+    "117": 0.082,
+    "217": 0.145
   },
   "measurementNormalizeMs": {
     "samples": 4500,
     "p50": 0.0001,
     "p95": 0.0002,
-    "p99": 0.0009
+    "p99": 0.0003
   },
   "jitterDistribution500Insts": {
     "windowMinutes": 90,

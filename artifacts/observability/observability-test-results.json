@@ -1,13 +1,13 @@
 {
   "schemaVersion": 2,
-  "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
-  "generatedAt": "2026-12-25T08:16:21.742Z",
+  "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
+  "generatedAt": "2026-12-25T09:38:54.040Z",
   "results": [
     {
       "testId": "ADAPTER-pct-reminder",
       "workflowId": "pct-reminder",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -15,7 +15,7 @@
       "testId": "ADAPTER-pct-pengcheng",
       "workflowId": "pct-pengcheng",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -23,7 +23,7 @@
       "testId": "ADAPTER-file-manage",
       "workflowId": "file-manage",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -31,7 +31,7 @@
       "testId": "ADAPTER-filing-export",
       "workflowId": "filing-export",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -39,7 +39,7 @@
       "testId": "ADAPTER-hague",
       "workflowId": "hague",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -47,7 +47,7 @@
       "testId": "ADAPTER-jihua",
       "workflowId": "jihua",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -55,7 +55,7 @@
       "testId": "ADAPTER-billing",
       "workflowId": "billing",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -63,7 +63,7 @@
       "testId": "ADAPTER-pctNotice",
       "workflowId": "pctNotice",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -71,7 +71,7 @@
       "testId": "ADAPTER-feeReduce",
       "workflowId": "feeReduce",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -79,7 +79,7 @@
       "testId": "ADAPTER-mismatchCheck",
       "workflowId": "mismatchCheck",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -87,7 +87,7 @@
       "testId": "ADAPTER-geelyProposal",
       "workflowId": "geelyProposal",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -95,7 +95,7 @@
       "testId": "ADAPTER-cmbTransfer",
       "workflowId": "cmbTransfer",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -103,7 +103,7 @@
       "testId": "ADAPTER-tclTransfer",
       "workflowId": "tclTransfer",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -111,7 +111,7 @@
       "testId": "ADAPTER-qihu360Workspace",
       "workflowId": "qihu360Workspace",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -119,7 +119,7 @@
       "testId": "ADAPTER-yunnanGridProposal",
       "workflowId": "yunnanGridProposal",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -127,7 +127,7 @@
       "testId": "ADAPTER-mideaOaFeedback",
       "workflowId": "mideaOaFeedback",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -135,7 +135,7 @@
       "testId": "ADAPTER-lawArticleRemarks",
       "workflowId": "lawArticleRemarks",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -143,7 +143,7 @@
       "testId": "ADAPTER-agentQuota",
       "workflowId": "agentQuota",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -151,7 +151,7 @@
       "testId": "ADAPTER-monthlyReport",
       "workflowId": "monthlyReport",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     },
@@ -159,7 +159,15 @@
       "testId": "ADAPTER-publicationIntake",
       "workflowId": "publicationIntake",
       "layer": "adapter",
-      "gitSha": "33e7abf4b3b827e055667d68428270b056a07c1d",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
+      "result": "passed",
+      "executionMode": "production-adapter"
+    },
+    {
+      "testId": "ADAPTER-patent-annuity-verification",
+      "workflowId": "patent-annuity-verification",
+      "layer": "adapter",
+      "gitSha": "3f5aeaf1a9bbf689c46c0b24cbbdf6fa99e71f4e",
       "result": "passed",
       "executionMode": "production-adapter"
     }
