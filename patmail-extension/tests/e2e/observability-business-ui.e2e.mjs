@@ -213,6 +213,7 @@ const record = (testId, workflowId, layer, result, detail) => {
   results.push({
     testId,
     workflowId,
+    scenarioId: testId,
     layer,
     gitSha,
     result,
@@ -311,10 +312,16 @@ try {
   serverProc = startFastApi()
   await waitForReady(baseUrl)
   context = await launchExtensionContext(distDir, { viewport: { width: 1440, height: 1000 }, userDataDir })
+  mock = await installEasyMock(context, { fixtureHtml: fixture, profile: 'extension' })
   worker = await extensionWorker(context)
+  await context.addCookies([{ name: 'pm_fixture_session', value: 'active', url: easyFixtureUrl, httpOnly: true, sameSite: 'Lax' }])
+  const easyPage2 = await context.newPage()
+  await easyPage2.goto(easyFixtureUrl)
+  await waitForContentScript(worker, easyPage2, { attempts: 30, intervalMs: 100 })
   const app2 = await context.newPage()
   await app2.goto(`chrome-extension://${extId}/app.html#/workflow`)
-  await app2.waitForTimeout(600)
+  await app2.getByText('测试员', { exact: true }).waitFor({ timeout: 15_000 })
+  await app2.waitForTimeout(400)
   const syncRes = await app2.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }))
   assert.equal(syncRes?.ok, true)
   assert.equal(syncRes?.status, 'synced')
@@ -332,7 +339,23 @@ try {
   record('E2E-01-02', 'billing', 'browser-e2e', 'passed', `Real 2x Billing UI exports -> exact billing_workbook=2, totalRuns=2 (${backend})`)
   record('E2E-05', 'billing', 'browser-e2e', 'passed', `Offline backlog survived Chromium restart and synced cleanly (${backend})`)
 
-  // E2E-06: Policy hot-reload (disable & re-enable without reinstall)
+  // E2E-06 / AC620: Real multi-page live policy hot-reload (disable & re-enable WITHOUT reloading open pages)
+  const pageB = await context.newPage()
+  await pageB.goto(`chrome-extension://${extId}/app.html#/workflow`)
+  await pageB.getByText('测试员', { exact: true }).waitFor({ timeout: 15_000 })
+  await pageB.waitForTimeout(400)
+  const allToolsB = pageB.getByRole('button', { name: '全部工具' })
+  if (!(await allToolsB.isVisible().catch(() => false))) {
+    const backBtn = pageB.locator('.workflow-back-btn').first()
+    if (await backBtn.isVisible().catch(() => false)) {
+      await backBtn.click()
+    }
+  }
+  if (!(await allToolsB.isVisible().catch(() => false))) {
+    console.log('[biz-ui-e2e] pageB url:', pageB.url(), 'text:', (await pageB.locator('body').innerText()).slice(0, 400))
+  }
+  await allToolsB.waitFor({ timeout: 15_000 })
+
   const draftOff = await apiJson(
     baseUrl,
     'POST',
@@ -347,6 +370,23 @@ try {
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draftOff.revision }, adminToken)
   const refreshOff = await app2.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(refreshOff?.ok, true)
+  await app2.waitForTimeout(300)
+
+  const eventsBeforeOffAction = await readIndexedDbEvents(worker)
+  const idsBeforeOff = new Set(eventsBeforeOffAction.map(r => r.eventId))
+  // Perform real UI visit on Page B WITHOUT reloading either Page A (app2) or Page B
+  await pageB.getByRole('button', { name: '全部工具' }).click()
+  await pageB.locator('.billing-workflow-card .sea-open').click()
+  await pageB.locator('.billing-workflow-page').waitFor({ timeout: 15_000 })
+  await pageB.waitForTimeout(450)
+  const eventsWhileOff = await readIndexedDbEvents(worker)
+  const newWhileOff = eventsWhileOff.filter(r => {
+    if (idsBeforeOff.has(r.eventId)) return false
+    const et = r?.event?.eventType || ''
+    return et.startsWith('workflow.') || et.startsWith('business.item.')
+  })
+  assert.equal(newWhileOff.length, 0, `expected 0 business events while collection disabled across open pages, got ${JSON.stringify(newWhileOff)}`)
+
   const draftOn = await apiJson(
     baseUrl,
     'POST',
@@ -361,7 +401,27 @@ try {
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draftOn.revision }, adminToken)
   const refreshOn = await app2.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(refreshOn?.ok, true)
-  record('E2E-06', 'billing', 'browser-e2e', 'passed', 'Policy hot-reload toggled disable/re-enable without reinstall')
+  await app2.waitForTimeout(400)
+
+  const idsBeforeReEnable = new Set((await readIndexedDbEvents(worker)).map(r => r.eventId))
+  const allToolsA = app2.getByRole('button', { name: '全部工具' })
+  if (!(await allToolsA.isVisible().catch(() => false))) {
+    const backBtnA = app2.locator('.workflow-back-btn').first()
+    if (await backBtnA.isVisible().catch(() => false)) {
+      await backBtnA.click()
+    }
+  }
+  await allToolsA.click()
+  await app2.locator('.billing-workflow-card .sea-open').click()
+  await app2.locator('.billing-workflow-page').waitFor({ timeout: 15_000 })
+  await app2.waitForTimeout(450)
+  const eventsAfterReEnable = await readIndexedDbEvents(worker)
+  const newAfterReEnable = eventsAfterReEnable.filter(
+    r => !idsBeforeReEnable.has(r.eventId) && r?.event?.eventType === 'workflow.opened',
+  )
+  assert.ok(newAfterReEnable.length >= 1, 'expected workflow.opened to resume after live policy re-enable without reload')
+  await pageB.close().catch(() => undefined)
+  record('E2E-06', 'billing', 'browser-e2e', 'passed', 'Multi-page live policy hot-reload disabled & re-enabled collection without reloading open pages')
 
   // Web Console smoke in real browser
   const consolePage = await context.newPage()
@@ -371,7 +431,11 @@ try {
   await consolePage.getByPlaceholder('用户名').fill('biz-admin')
   await consolePage.getByPlaceholder('密码').fill('BizUiStrongPass123!')
   await consolePage.getByRole('button', { name: '登录控制台' }).click()
+  await consolePage.getByText('已确认业务操作 / 指标事实').waitFor({ timeout: 15_000 })
   await consolePage.getByText('按业务单位分组产量').waitFor({ timeout: 15_000 })
+  await consolePage.getByText('billing_workbook').first().waitFor({ timeout: 15_000 })
+  const overviewText = await consolePage.locator('main').innerText()
+  assert.ok(!overviewText.includes('总业务量'), 'overview must not display mixed-unit 总业务量')
   await consolePage.getByRole('button', { name: '数据对账' }).click()
   await consolePage.getByText('数据对账与投影一致性').waitFor({ timeout: 15_000 })
   assert.deepEqual(webErrors, [], `web console runtime errors: ${webErrors.join('; ')}`)
@@ -381,7 +445,20 @@ try {
   mkdirSync(outDir, { recursive: true })
   writeFileSync(
     resolve(outDir, 'browser-e2e-report.json'),
-    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        jobName: 'chromium-observability-e2e',
+        backend,
+        generatedAt: new Date().toISOString(),
+        results,
+      },
+      null,
+      2,
+    ) + '\n',
     'utf8',
   )
   const evPath = resolve(outDir, 'observability-test-results.json')
@@ -399,7 +476,20 @@ try {
   }
   writeFileSync(
     evPath,
-    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results: [...merged, ...results] }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        jobName: 'chromium-observability-e2e',
+        backend,
+        generatedAt: new Date().toISOString(),
+        results: [...merged, ...results],
+      },
+      null,
+      2,
+    ) + '\n',
     'utf8',
   )
   console.log(`[biz-ui-e2e] PASS (${results.length} scenarios, backend=${backend}, billing_workbook=${billingUnit.verified}, totalRuns=${overview.totalRuns}, sha=${gitSha.slice(0, 8)})`)

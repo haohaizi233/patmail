@@ -254,6 +254,7 @@ const record = (testId, workflowId, layer, result, detail) => {
   results.push({
     testId,
     workflowId,
+    scenarioId: testId,
     layer,
     gitSha,
     result,
@@ -521,8 +522,8 @@ try {
   const hagueUnit = (overview.volumeByUnit || []).find(u => u.workflowId === 'hague' && u.businessUnit === 'hague_draft')
   assert.ok(hagueUnit, `missing hague_draft in volumeByUnit: ${JSON.stringify(overview.volumeByUnit)}`)
   assert.equal(hagueUnit.verified, 3, `expected hague_draft.verified=3, got ${JSON.stringify(hagueUnit)}`)
-  const hagueUnconfirmed = Number(hagueUnit.unknown ?? 0) + Number(hagueUnit.failed ?? 0)
-  assert.equal(hagueUnconfirmed, 2, `expected hague_draft (unknown+failed)=2, got ${JSON.stringify(hagueUnit)}`)
+  assert.equal(hagueUnit.unknown, 2, `expected exact hague_draft.unknown=2 (ambiguous saveDraft), got ${JSON.stringify(hagueUnit)}`)
+  assert.equal(hagueUnit.failed, 0, `expected exact hague_draft.failed=0 (never fold uncertain into failed), got ${JSON.stringify(hagueUnit)}`)
 
   const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=hague&limit=20', undefined, adminToken)
   const partialRuns = (runsResp.runs || runsResp.items || []).filter(r => r.status === 'partial_success' || r.outcomeStatus === 'partial_success')
@@ -562,7 +563,20 @@ try {
   }
   writeFileSync(
     brPath,
-    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results: [...brMerged, ...results] }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        jobName: 'chromium-observability-e2e',
+        backend,
+        generatedAt: new Date().toISOString(),
+        results: [...brMerged, ...results],
+      },
+      null,
+      2,
+    ) + '\n',
     'utf8',
   )
 
@@ -581,7 +595,20 @@ try {
   }
   writeFileSync(
     evPath,
-    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results: [...evMerged, ...results] }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        jobName: 'chromium-observability-e2e',
+        backend,
+        generatedAt: new Date().toISOString(),
+        results: [...evMerged, ...results],
+      },
+      null,
+      2,
+    ) + '\n',
     'utf8',
   )
 

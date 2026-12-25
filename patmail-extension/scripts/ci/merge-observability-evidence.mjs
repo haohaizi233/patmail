@@ -11,6 +11,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const SHA40_RE = /^[0-9a-f]{40}$/i
 
@@ -103,7 +104,7 @@ export function mergeObservabilityEvidence(inputs, options) {
   return { ok: errors.length === 0, errors, merged }
 }
 
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2)
   const expectedGitSha = args[args.indexOf('--sha') + 1] || process.env.GITHUB_SHA || ''
   const expectedWorkflowRunId = args.includes('--run-id') ? args[args.indexOf('--run-id') + 1] : process.env.GITHUB_RUN_ID

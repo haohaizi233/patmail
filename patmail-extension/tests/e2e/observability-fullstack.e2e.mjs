@@ -138,6 +138,7 @@ const recordResult = (testId, workflowId, layer, result, detail) => {
   testResults.push({
     testId,
     workflowId,
+    scenarioId: testId,
     layer,
     gitSha,
     testFile: 'patmail-extension/tests/e2e/observability-fullstack.e2e.mjs',
@@ -217,7 +218,7 @@ try {
       trace: { traceId },
       outcome: { status: 'started' },
     },
-    {
+    ...Array.from({ length: 5 }, (_, i) => ({
       eventType: 'business.item.verified',
       eventClass: 'business',
       severity: 'info',
@@ -225,8 +226,14 @@ try {
       workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
       trace: { traceId },
       outcome: { status: 'success' },
-      metrics: { itemCount: 5 },
-    },
+      metrics: { itemCount: 1 },
+      attributes: {
+        metricId: 'hague_draft_save',
+        businessUnit: 'hague_draft',
+        measurementVersion: 1,
+        operationId: `op_e2e_hague_verified_${i + 1}`,
+      },
+    })),
     {
       eventType: 'business.item.verified',
       eventClass: 'business',
@@ -235,9 +242,20 @@ try {
       workflow: { workflowId: 'hague', categoryId: 'patent-application', runId: `${runId}_sensitive`, attemptId: 'att_1' },
       trace: { traceId: `${traceId}_sensitive` },
       outcome: { status: 'success' },
+      metrics: { itemCount: 999 },
       attributes: { note: `customer@example.com ${syntheticSecret}` },
     },
     {
+      eventType: 'business.item.verified',
+      eventClass: 'business',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'hague', categoryId: 'patent-application', runId: `${runId}_unclassified`, attemptId: 'att_1' },
+      trace: { traceId: `${traceId}_unclassified` },
+      outcome: { status: 'success' },
+      metrics: { itemCount: 999 },
+    },
+    ...Array.from({ length: 3 }, (_, i) => ({
       eventType: 'business.item.skipped',
       eventClass: 'business',
       severity: 'info',
@@ -245,9 +263,15 @@ try {
       workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
       trace: { traceId },
       outcome: { status: 'skipped' },
-      metrics: { itemCount: 3 },
-    },
-    {
+      metrics: { itemCount: 1 },
+      attributes: {
+        metricId: 'hague_draft_save',
+        businessUnit: 'hague_draft',
+        measurementVersion: 1,
+        operationId: `op_e2e_hague_skipped_${i + 1}`,
+      },
+    })),
+    ...Array.from({ length: 2 }, (_, i) => ({
       eventType: 'business.item.failed',
       eventClass: 'business',
       severity: 'warning',
@@ -255,8 +279,14 @@ try {
       workflow: { workflowId: 'hague', categoryId: 'patent-application', runId, attemptId: 'att_1' },
       trace: { traceId },
       outcome: { status: 'failed' },
-      metrics: { itemCount: 2 },
-    },
+      metrics: { itemCount: 1 },
+      attributes: {
+        metricId: 'hague_draft_save',
+        businessUnit: 'hague_draft',
+        measurementVersion: 1,
+        operationId: `op_e2e_hague_failed_${i + 1}`,
+      },
+    })),
     {
       eventType: 'workflow.partially_completed',
       eventClass: 'business',
@@ -295,18 +325,30 @@ try {
   assert.ok((syncRes?.uploadedBatches ?? 0) >= 1, 'expected at least 1 uploaded batch')
   assert.ok((syncRes?.acceptedCount ?? 0) >= 5, `expected >=5 accepted events, got ${JSON.stringify(syncRes)}`)
 
-  // R308: Strict server analytics assertions
+  // R308 + R601: Strict server analytics assertions (unclassified 999 event MUST NOT pollute official metrics)
   const overview = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
   assert.equal(overview.organizationId, 'org-e2e')
   assert.ok(overview.totalRuns >= 1, `expected totalRuns >= 1, got ${overview.totalRuns}`)
   assert.ok(overview.workflowPartialCount >= 1, `expected workflowPartialCount >= 1, got ${overview.workflowPartialCount}`)
-  assert.ok(overview.verifiedItems >= 5, `expected verifiedItems >= 5, got ${overview.verifiedItems}`)
-  assert.ok(overview.failedItems >= 2, `expected failedItems >= 2, got ${overview.failedItems}`)
+  const hagueUnit = (overview.volumeByUnit || []).find(u => u.workflowId === 'hague' && u.businessUnit === 'hague_draft')
+  assert.ok(hagueUnit, `expected hague_draft in volumeByUnit, got ${JSON.stringify(overview.volumeByUnit)}`)
+  assert.equal(hagueUnit.verified, 5, `expected exact hague_draft.verified=5 (unclassified 999 isolated), got ${JSON.stringify(hagueUnit)}`)
+  assert.equal(hagueUnit.skipped, 3, `expected exact hague_draft.skipped=3, got ${JSON.stringify(hagueUnit)}`)
+  assert.equal(hagueUnit.failed, 2, `expected exact hague_draft.failed=2, got ${JSON.stringify(hagueUnit)}`)
+  assert.ok(
+    (overview.unclassifiedEventCount ?? 0) >= 1,
+    `expected unclassifiedEventCount >= 1 for legacy_unclassified sensitive fixture, got overview=${JSON.stringify({
+      unclassifiedEventCount: overview.unclassifiedEventCount,
+      incompleteContractEventCount: overview.incompleteContractEventCount,
+      unavailableContractEventCount: overview.unavailableContractEventCount,
+      syncRes,
+    })}`,
+  )
   const wfMetrics = await apiJson(baseUrl, 'GET', '/api/v1/metrics/workflows', undefined, adminToken)
   const hagueRow = (wfMetrics.items || []).find(w => w.workflowId === 'hague')
   assert.ok(hagueRow, 'expected hague row in /api/v1/metrics/workflows')
   assert.ok(hagueRow.verifiedItems >= 5 && hagueRow.failedItems >= 2)
-  recordResult('E2E-R02', 'hague', 'browser-e2e', 'passed', 'Real Chromium -> IndexedDB -> HTTP -> FastAPI analytics matched (5 verified, 2 failed, partial_success)')
+  recordResult('E2E-R02', 'hague', 'browser-e2e', 'passed', 'Real Chromium -> IndexedDB -> HTTP -> FastAPI analytics matched (5 verified, 3 skipped, 2 failed, partial_success; 999 unclassified isolated)')
 
   // E2E-R03: Disable locally, close browser, reopen SAME persistent profile, verify disabled persists
   await page.evaluate(
@@ -331,7 +373,7 @@ try {
     chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' })
   )
   assert.equal(syncAfterRestart?.status, 'skipped_local_disabled', `expected skipped_local_disabled, got ${JSON.stringify(syncAfterRestart)}`)
-  recordResult('E2E-R03', '*', 'browser-e2e', 'passed', 'Local disable persisted across real Chromium restart; manual sync skipped')
+  recordResult('E2E-R03', 'hague', 'browser-e2e', 'passed', 'Local disable persisted across real Chromium restart; manual sync skipped')
 
   // E2E-R04: Publish global collection.enabled=false via real admin API
   const draft = await apiJson(
@@ -352,7 +394,7 @@ try {
   const rollout = await apiJson(baseUrl, 'GET', '/api/v1/policies/rollout', undefined, adminToken)
   assert.ok(Array.isArray(rollout.items) && rollout.items.length >= 1, 'enrolled installation must appear in rollout')
   assert.equal(rollout.items[0].target_revision, draft.revision)
-  recordResult('E2E-R04', '*', 'browser-e2e', 'passed', `Published global disable v${draft.revision} visible on rollout`)
+  recordResult('E2E-R04', 'hague', 'browser-e2e', 'passed', `Published global disable v${draft.revision} visible on rollout`)
 
   const outDir = resolve(repoRoot, 'artifacts/observability')
   mkdirSync(outDir, { recursive: true })
@@ -371,8 +413,21 @@ try {
   }
   writeFileSync(
     outPath,
-    JSON.stringify({ schemaVersion: 2, gitSha, backend, generatedAt: new Date().toISOString(), results: [...merged, ...testResults] }, null, 2) + '\n',
-    'utf8'
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        jobName: 'chromium-observability-e2e',
+        backend,
+        generatedAt: new Date().toISOString(),
+        results: [...merged, ...testResults],
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
   )
   console.log(`[obs-e2e] PASS (${testResults.length} transport-integration scenarios, backend=${backend}, sha=${gitSha.slice(0, 8)})`)
 } catch (err) {

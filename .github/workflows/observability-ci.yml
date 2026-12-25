@@ -133,14 +133,31 @@ jobs:
         run: docker compose -f deploy/observability/docker-compose.yml build
       - name: Start stack and wait for readiness
         run: |
-          docker compose -f deploy/observability/docker-compose.yml up -d
+          if ! docker compose -f deploy/observability/docker-compose.yml up -d; then
+            echo "First docker compose up failed; dumping status and retrying once..."
+            docker compose -f deploy/observability/docker-compose.yml ps || true
+            docker compose -f deploy/observability/docker-compose.yml logs --no-color || true
+            docker compose -f deploy/observability/docker-compose.yml up -d || {
+              docker compose -f deploy/observability/docker-compose.yml ps || true
+              docker compose -f deploy/observability/docker-compose.yml logs --no-color || true
+              exit 1
+            }
+          fi
+          ready=0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8790/readyz >/dev/null 2>&1; then
               echo "telemetry-server ready"
+              ready=1
               break
             fi
             sleep 2
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "telemetry-server failed readiness check:"
+            docker compose -f deploy/observability/docker-compose.yml ps || true
+            docker compose -f deploy/observability/docker-compose.yml logs --no-color || true
+            exit 1
+          fi
           curl -fsS http://127.0.0.1:8790/readyz >/dev/null
       - name: Bootstrap admin, verify web console, ingest, and check restart persistence
         run: |
@@ -355,3 +372,27 @@ jobs:
           const bad=Object.entries(n).filter(([,v])=>v.result!=='success');
           if(bad.length){console.error('Failed observability jobs: '+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
           console.log('All observability jobs passed: '+Object.keys(n).join(', '))"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download dynamic coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-dynamic-coverage
+          path: ci-artifacts/coverage
+      - name: Download browser E2E artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-browser-e2e
+          path: ci-artifacts/e2e
+      - name: Merge current-run evidence (schemaVersion 3)
+        run: >-
+          node patmail-extension/scripts/ci/merge-observability-evidence.mjs
+          --sha "${{ github.sha }}"
+          --run-id "${{ github.run_id }}"
+          --out artifacts/observability/merged-evidence.json
+          ci-artifacts/coverage/observability-test-results.json
+          ci-artifacts/e2e/browser-e2e-report.json
+      - name: Upload merged observability evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: observability-merged-evidence
+          path: artifacts/observability/merged-evidence.json

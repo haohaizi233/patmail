@@ -69,6 +69,18 @@ if (existsSync(evidencePath)) {
     if (parsed?.gitSha === gitSha && Array.isArray(parsed.results)) {
       evidenceShaMatch = true
       dynamicEvidence = parsed.results.filter(e => e && (!e.gitSha || e.gitSha === gitSha))
+      if (process.env.WRITE_OBSERVABILITY_EVIDENCE === '1') {
+        const stamped = {
+          ...parsed,
+          schemaVersion: 3,
+          gitSha,
+          workflowRunId: process.env.GITHUB_RUN_ID || parsed.workflowRunId || '',
+          runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || parsed.runAttempt || 1),
+          jobName: parsed.jobName || 'extension-telemetry',
+          results: parsed.results.filter(e => e && e.workflowId && e.workflowId !== '*'),
+        }
+        writeFileSync(evidencePath, JSON.stringify(stamped, null, 2) + '\n', 'utf8')
+      }
     }
   } catch {
     dynamicEvidence = []
