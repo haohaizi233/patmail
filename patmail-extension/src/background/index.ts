@@ -43,6 +43,7 @@ import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from '.
 import {
   DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
   DEFAULT_TELEMETRY_SERVER_URL,
+  DownloadReceiptCoordinator,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
@@ -458,6 +459,38 @@ function formatInvalidMessage(message: unknown): BackgroundResponse {
   return { type: MessageType.Error, payload: { message: `后台没有接住${inner ? `转发 ${inner}` : type}。请在扩展管理页重新加载后再试。` } }
 }
 
+const downloadReceiptCoordinator = new DownloadReceiptCoordinator({
+  emit: event => {
+    getTelemetryClient('background').emit(event)
+  },
+  storageGet: key =>
+    typeof chrome !== 'undefined' && chrome.storage?.local
+      ? chrome.storage.local.get(key)
+      : Promise.resolve({}),
+  storageSet: items =>
+    typeof chrome !== 'undefined' && chrome.storage?.local
+      ? chrome.storage.local.set(items)
+      : Promise.resolve(),
+  searchDownloads: query =>
+    typeof chrome !== 'undefined' && chrome.downloads?.search
+      ? chrome.downloads.search(query)
+      : Promise.resolve([]),
+})
+if (typeof chrome !== 'undefined' && chrome.downloads?.onChanged) {
+  chrome.downloads.onChanged.addListener(delta => {
+    const nextState = delta.state?.current
+    if (nextState === 'complete') {
+      void downloadReceiptCoordinator.applyByDownloadId(delta.id, 'download_completed')
+    } else if (nextState === 'interrupted') {
+      void downloadReceiptCoordinator.applyByDownloadId(
+        delta.id,
+        'download_interrupted',
+        delta.error?.current || 'DOWNLOAD_INTERRUPTED',
+      )
+    }
+  })
+}
+
 const messageRegistry = createBackgroundMessageRegistry({
   extensionId: chrome.runtime.id,
   extensionOrigin: chrome.runtime.getURL(''),
@@ -652,6 +685,34 @@ const messageRegistry = createBackgroundMessageRegistry({
       await refreshTelemetrySchedulerConfig()
       return { ok: true, ...res }
     }
+    if (action === 'track-download-receipt' && isRecord(message.receipt)) {
+      const r = message.receipt
+      const downloadId = typeof r.downloadId === 'number' && Number.isInteger(r.downloadId) && r.downloadId > 0 ? r.downloadId : undefined
+      const operationId = typeof r.operationId === 'string' && r.operationId.trim() ? r.operationId.trim().slice(0, 96) : undefined
+      const runId = typeof r.runId === 'string' && r.runId.trim() ? r.runId.trim().slice(0, 96) : undefined
+      const traceId = typeof r.traceId === 'string' && r.traceId.trim() ? r.traceId.trim().slice(0, 96) : undefined
+      const workflowId = typeof r.workflowId === 'string' && r.workflowId.trim() ? r.workflowId.trim().slice(0, 80) : undefined
+      const metricId = typeof r.metricId === 'string' && r.metricId.trim() ? r.metricId.trim().slice(0, 64) : undefined
+      const businessUnit = typeof r.businessUnit === 'string' && r.businessUnit.trim() ? r.businessUnit.trim().slice(0, 64) : undefined
+      const measurementVersion = typeof r.measurementVersion === 'number' && Number.isInteger(r.measurementVersion) && r.measurementVersion >= 1 ? r.measurementVersion : 1
+      const state = r.state === 'generated' ? 'generated' : 'download_started'
+      if (!downloadId || !operationId || !runId || !traceId || !workflowId || !metricId || !businessUnit) {
+        return { ok: false, error: 'invalid_download_receipt_payload' }
+      }
+      await downloadReceiptCoordinator.registerPending({
+        operationId,
+        runId,
+        traceId,
+        workflowId,
+        metricId,
+        businessUnit,
+        measurementVersion,
+        downloadId,
+        state,
+      })
+      const reconcile = await downloadReceiptCoordinator.reconcilePending()
+      return { ok: true, pendingCount: downloadReceiptCoordinator.getPendingCount(), ...reconcile }
+    }
     if (action === 'emit' && isRecord(message.event)) {
       client.emit(message.event as unknown as TelemetryEventInput)
       return { ok: true }
@@ -787,7 +848,9 @@ if (chrome.alarms) {
   void Promise.resolve(created).catch(() => {
     void chrome.alarms.create('patmail-keepalive', { periodInMinutes: 1 })
   })
-  void bootstrapTelemetryRuntime()
+  void bootstrapTelemetryRuntime().then(() =>
+    downloadReceiptCoordinator.hydrate().then(() => downloadReceiptCoordinator.reconcilePending()),
+  ).catch(() => undefined)
   ensureTelemetryPolicyRefreshAlarm(chrome.alarms)
   ensureTelemetrySyncAlarm(chrome.alarms)
   void getTelemetryStore().getSyncState().then(state => {

@@ -84,7 +84,7 @@ describe('Phase 10.3 P0-402: Billing export scenarios B01-B12 & DownloadReceiptC
     expect(new Set(verified.map(v => v.attributes?.operationId)).size).toBe(6)
   })
 
-  it('B03: 5 workbooks (3 completed, 1 failed, 1 download_started) -> partial_success with pending as unconfirmed unknown', async () => {
+  it('B03: 5 workbooks (3 completed, 1 failed, 1 download_started) -> partial_success with pending as waiting_for_confirmation', async () => {
     await executeWorkflowAction({
       workflowId: 'billing',
       completionMode: 'explicit',
@@ -101,8 +101,9 @@ describe('Phase 10.3 P0-402: Billing export scenarios B01-B12 & DownloadReceiptC
 
     expect(captured.filter(e => e.eventType === 'business.item.verified')).toHaveLength(3)
     expect(captured.filter(e => e.eventType === 'business.item.failed')).toHaveLength(1)
-    const pendingEv = captured.filter(e => e.eventType === 'business.item.unknown')
+    const pendingEv = captured.filter(e => e.eventType === 'business.item.pending')
     expect(pendingEv).toHaveLength(1)
+    expect(pendingEv[0].outcome?.status).toBe('waiting_for_confirmation')
     expect(pendingEv[0].outcome?.certainty).toBe('unconfirmed')
     expect(captured.some(e => e.eventType === 'workflow.partially_completed' && e.outcome?.status === 'partial_success')).toBe(true)
   })

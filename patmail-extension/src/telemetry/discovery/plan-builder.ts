@@ -109,6 +109,7 @@ const BUSINESS_ITEM_EVENTS: readonly string[] = Object.freeze([
   'business.item.verified',
   'business.item.failed',
   'business.item.skipped',
+  'business.item.pending',
   'business.item.unknown',
 ])
 

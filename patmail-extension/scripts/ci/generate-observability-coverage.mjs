@@ -78,7 +78,26 @@ if (existsSync(evidencePath)) {
 function hasPassedEvidence(workflowId, layer) {
   // Never expand wildcard '*' or count 'skipped' as 'passed'.
   return dynamicEvidence.filter(
-    e => e && e.result === 'passed' && e.layer === layer && e.workflowId === workflowId && e.workflowId !== '*',
+    e =>
+      e &&
+      e.result === 'passed' &&
+      e.layer === layer &&
+      e.workflowId === workflowId &&
+      e.workflowId !== '*' &&
+      (!strictMode || e.gitSha === gitSha),
+  )
+}
+
+function hasAnyPassedEvidence(workflowId, layers) {
+  const layerSet = new Set(layers)
+  return dynamicEvidence.filter(
+    e =>
+      e &&
+      e.result === 'passed' &&
+      layerSet.has(e.layer) &&
+      e.workflowId === workflowId &&
+      e.workflowId !== '*' &&
+      (!strictMode || e.gitSha === gitSha),
   )
 }
 
@@ -106,9 +125,22 @@ const rows = registryWorkflows.map(record => {
     businessUnit: plan.businessUnit,
   }
 
+  const unitEv = hasPassedEvidence(id, 'unit')
+  const adapterEv = hasPassedEvidence(id, 'adapter')
   const runtimeEv = hasPassedEvidence(id, 'runtime')
   const measurementEv = hasPassedEvidence(id, 'measurement')
-  const e2eEv = hasPassedEvidence(id, 'browser-e2e')
+  const browserUiEv = hasPassedEvidence(id, 'browser-ui')
+  const e2eEv = hasAnyPassedEvidence(id, ['browser-e2e'])
+
+  const layers = {
+    L0_registered: true,
+    L1_staticWired: Boolean(staticIntegration.executeWorkflowActionPresent && staticIntegration.explicitCompletionModePresent),
+    L2_unitTested: unitEv.length > 0,
+    L3_adapterVerified: adapterEv.length > 0,
+    L4_runtimeIntegrated: runtimeEv.length > 0,
+    L5_browserUiVerified: browserUiEv.length > 0 || e2eEv.length > 0,
+    L6_endToEndVerified: e2eEv.length > 0,
+  }
 
   return {
     workflowId: id,
@@ -129,11 +161,14 @@ const rows = registryWorkflows.map(record => {
       confirmation: m.confirmation,
     })),
     staticIntegration,
+    layers,
     runtimeVerification: runtimeEv.length > 0 ? 'verified' : 'unverified',
     measurementVerification: measurementEv.length > 0 ? 'verified' : 'unverified',
     browserVerification: e2eEv.length > 0 ? 'verified' : 'unverified',
     browserE2E: e2eEv.length > 0 ? 'verified' : 'unverified',
-    evidence: [...runtimeEv, ...measurementEv, ...e2eEv].map(e => `${e.testId}:${e.executionMode || e.layer}`),
+    evidence: [...unitEv, ...adapterEv, ...runtimeEv, ...measurementEv, ...browserUiEv, ...e2eEv].map(
+      e => `${e.testId}:${e.executionMode || e.layer}`,
+    ),
     sourceSha: gitSha,
   }
 })
@@ -150,6 +185,13 @@ const summary = {
   runtimeVerified: rows.filter(r => r.runtimeVerification === 'verified').length,
   measurementVerified: rows.filter(r => r.measurementVerification === 'verified').length,
   browserE2EVerified: rows.filter(r => r.browserVerification === 'verified').length,
+  L0_registered: rows.filter(r => r.layers.L0_registered).length,
+  L1_staticWired: rows.filter(r => r.layers.L1_staticWired).length,
+  L2_unitTested: rows.filter(r => r.layers.L2_unitTested).length,
+  L3_adapterVerified: rows.filter(r => r.layers.L3_adapterVerified).length,
+  L4_runtimeIntegrated: rows.filter(r => r.layers.L4_runtimeIntegrated).length,
+  L5_browserUiVerified: rows.filter(r => r.layers.L5_browserUiVerified).length,
+  L6_endToEndVerified: rows.filter(r => r.layers.L6_endToEndVerified).length,
 }
 
 writeFileSync(

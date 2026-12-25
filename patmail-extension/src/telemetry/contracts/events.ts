@@ -87,6 +87,7 @@ export type TelemetryEventType =
   | 'business.item.verified'
   | 'business.item.failed'
   | 'business.item.skipped'
+  | 'business.item.pending'
   | 'business.item.unknown'
   // API request lifecycle
   | 'api.request.started'

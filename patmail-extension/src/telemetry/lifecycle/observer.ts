@@ -278,8 +278,9 @@ export function createTelemetryWorkflowObserver(options: {
           def.unit
         )
         for (const fact of facts) {
+          const isPending = resolved.isPending
           emitTelemetryEvent({
-            eventType: `business.item.${fact.outcome}`,
+            eventType: isPending ? 'business.item.pending' : `business.item.${fact.outcome}`,
             eventClass: 'audit',
             severity: fact.outcome === 'failed' ? 'warning' : 'info',
             source: 'extension',
@@ -292,15 +293,16 @@ export function createTelemetryWorkflowObserver(options: {
             },
             trace: { traceId: ctx.traceId },
             outcome: {
-              status:
-                fact.outcome === 'failed'
+              status: isPending
+                ? 'waiting_for_confirmation'
+                : fact.outcome === 'failed'
                   ? 'failed'
                   : fact.outcome === 'skipped'
                     ? 'skipped'
                     : fact.outcome === 'unknown'
                       ? 'unknown'
                       : 'success',
-              certainty: resolved.isPending ? 'unconfirmed' : fact.certainty,
+              certainty: isPending ? 'unconfirmed' : fact.certainty,
             },
             metrics: { itemCount: fact.count },
             attributes: {

@@ -268,4 +268,17 @@ export class DownloadReceiptCoordinator {
   getPending(operationId: string): PendingDownloadReceipt | undefined {
     return this.pending.get(operationId)
   }
+
+  async applyByDownloadId(
+    downloadId: number,
+    nextState: DownloadReceiptState,
+    errorCode?: string,
+  ): Promise<'applied' | 'duplicate' | 'ignored' | 'missing'> {
+    for (const item of this.pending.values()) {
+      if (item.downloadId === downloadId) {
+        return this.applyReceipt(item.operationId, nextState, errorCode)
+      }
+    }
+    return 'missing'
+  }
 }
