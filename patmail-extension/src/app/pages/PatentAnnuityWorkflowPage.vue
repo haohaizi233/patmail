@@ -496,6 +496,28 @@ async function startVerification(resume = false): Promise<void> {
   }
 }
 
+function nearestFeeSummary(result: AnnuityCaseResult): string {
+  const dated = result.cnipaFees
+    .filter(f => f.paymentStatus === 'UNPAID' && f.normalDueDate)
+    .sort((a, b) => (a.normalDueDate ?? '').localeCompare(b.normalDueDate ?? ''))
+  const first = dated[0]
+  if (!first) return '—'
+  const yearLabel = first.patentYear ? `第${first.patentYear}年` : (first.feeTypeRaw || first.feeType || '')
+  return `${yearLabel} ${first.payableAmount ? `¥${first.payableAmount}` : ''}`.trim()
+}
+
+async function retryFailedItems(): Promise<void> {
+  if (!currentTask.value || running.value) return
+  const failedNos = Object.values(currentTask.value.resultsByAppNo)
+    .filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN' || r.executionStatus === 'AUTH_REQUIRED')
+    .map(r => r.applicationNumber)
+  if (failedNos.length === 0) return
+  const failedSet = new Set(failedNos)
+  currentTask.value.completedAppNos = currentTask.value.completedAppNos.filter(no => !failedSet.has(no))
+  currentTask.value.pendingAppNos = [...new Set([...currentTask.value.pendingAppNos, ...failedNos])]
+  await startVerification(true)
+}
+
 function saveReview(status: 'CONFIRMED_ANOMALY' | 'ACCEPTED_DIFF' | 'MANUAL_FOLLOWUP'): void {
   if (!selectedCase.value || !currentTask.value) return
   const updated: AnnuityCaseResult = {
@@ -817,6 +839,14 @@ onMounted(() => {
           >
             继续核查
           </button>
+          <button
+            v-if="currentTask && kpiStats.failCount > 0 && !running"
+            type="button"
+            class="ghost"
+            @click="retryFailedItems"
+          >
+            重试失败项 ({{ kpiStats.failCount }})
+          </button>
           <button v-if="running" type="button" class="ghost" @click="pauseRequested = true">暂停</button>
           <button v-if="running" type="button" class="ghost" @click="cancelRequested = true">取消</button>
           <button type="button" class="ghost" :disabled="!currentTask" @click="exportReport">导出 Excel 报告</button>
@@ -902,7 +932,8 @@ onMounted(() => {
                 <th>我方文号</th>
                 <th>查询状态</th>
                 <th>费用状态</th>
-                <th>应缴合计</th>
+                <th>最近一期应缴</th>
+                <th>待缴合计</th>
                 <th>最近期限</th>
                 <th>风险级别</th>
                 <th>操作</th>
@@ -910,13 +941,14 @@ onMounted(() => {
             </thead>
             <tbody>
               <tr v-if="filteredResults.length === 0">
-                <td colspan="8" class="annuity-empty-cell">当前筛选条件下暂无案件记录。</td>
+                <td colspan="9" class="annuity-empty-cell">当前筛选条件下暂无案件记录。</td>
               </tr>
               <tr v-for="r in filteredResults" :key="r.applicationNumber">
                 <td class="mono">{{ r.applicationNumber }}</td>
                 <td>{{ r.identity.caseVolume || '—' }}</td>
                 <td><span class="tag gray">{{ executionLabel(r.executionStatus) }}</span></td>
                 <td>{{ feeStatusLabel(r.feeStatus) }}</td>
+                <td>{{ nearestFeeSummary(r) }}</td>
                 <td class="mono">{{ r.payableTotal ? `¥${r.payableTotal}` : '—' }}</td>
                 <td class="mono">{{ r.nearestDueDate ?? '—' }}</td>
                 <td><span class="tag" :class="riskTagClass(r.riskStatus)">{{ riskStatusLabel(r.riskStatus) }}</span></td>

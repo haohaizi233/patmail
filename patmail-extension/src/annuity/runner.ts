@@ -245,26 +245,75 @@ export async function runAnnuityVerificationTask(
       break
     }
 
-    const returnedMap = new Map(batchResult.outcomes.map(o => [o.applicationNumber, o]))
-    for (const outcome of batchResult.outcomes) {
-      applyOutcome(outcome, retryCount)
-    }
+    // 毒丸隔离：混合批量异常（例如批内某一件触发 400）时自动拆分为单件查询，避免连坐正常案件
+    if (!batchResult.ok && batch.length > 1) {
+      for (const appNo of batch) {
+        if (callbacks.shouldCancel?.()) {
+          cancelled = true
+          break
+        }
+        if (callbacks.shouldPause?.()) {
+          paused = true
+          break
+        }
+        task.telemetry.requestCount += 1
+        const single = await client.queryPayableFees(appNo)
+        if (single.outcome === 'auth_required' || single.outcome === 'rate_limited' || single.outcome === 'permission_denied') {
+          if (single.outcome === 'auth_required') task.telemetry.authExpiredCount += 1
+          applyOutcome(single, retryCount)
+          authPaused = true
+          break
+        }
+        applyOutcome(single, retryCount)
+      }
+      if (authPaused || cancelled || paused) break
+    } else {
+      const collectedOutcomes = [...batchResult.outcomes]
+      const returnedKeys = new Set(collectedOutcomes.map(o => o.applicationNumber))
 
-    // Batch 缺失项或业务异常项拆分单件补查
-    const toSingleRetry = batch.filter(appNo => !returnedMap.has(appNo))
-    for (const appNo of toSingleRetry) {
-      if (callbacks.shouldCancel?.()) {
-        cancelled = true
-        break
+      // 分页自动续拉：当原站 total 大于首屏返回条数时自动拉取后续页
+      let page = 1
+      const maxPages = 20
+      while (
+        batchResult.ok &&
+        batchResult.total !== null &&
+        collectedOutcomes.length < batchResult.total &&
+        collectedOutcomes.length < batch.length &&
+        page < maxPages
+      ) {
+        page += 1
+        task.telemetry.requestCount += 1
+        const nextPage = await client.queryBatchPayableFees(batch, { size: batchSize, current: page })
+        if (!nextPage.ok || nextPage.outcomes.length === 0) break
+        for (const item of nextPage.outcomes) {
+          if (!returnedKeys.has(item.applicationNumber)) {
+            returnedKeys.add(item.applicationNumber)
+            collectedOutcomes.push(item)
+          }
+        }
       }
-      if (callbacks.shouldPause?.()) {
-        paused = true
-        break
+
+      for (const outcome of collectedOutcomes) {
+        applyOutcome(outcome, retryCount)
       }
-      const single = await client.queryPayableFees(appNo)
-      applyOutcome(single, retryCount)
+
+      // Batch 缺失项拆分单件补查
+      const toSingleRetry = batch.filter(appNo => !returnedKeys.has(appNo))
+      for (const appNo of toSingleRetry) {
+        if (callbacks.shouldCancel?.()) {
+          cancelled = true
+          break
+        }
+        if (callbacks.shouldPause?.()) {
+          paused = true
+          break
+        }
+        task.telemetry.requestCount += 1
+        const single = await client.queryPayableFees(appNo)
+        applyOutcome(single, retryCount)
+      }
+      if (cancelled || paused) break
     }
-    if (cancelled || paused) break
 
     task.completedAppNos = [...completedSet]
     task.pendingAppNos = remainingPending()

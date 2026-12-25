@@ -136,4 +136,35 @@ describe('CNIPA contract tests (sanitized live fixtures)', () => {
     expect(payable.outcomes[0].fees[0].payableAmount).toBe('900.00')
     expect(payable.outcomes[0].fees[0].currency).toBe('CNY')
   })
+
+  it('parses the 9-patent live verified payable fixture accurately (18 annual fees)', () => {
+    const body = loadFixture('fee-batch-payable-live.json')
+    const appNos = [
+      '2024200107046',
+      '2023200320822',
+      '2019100111543',
+      '2024200727570',
+      '2023100407267',
+      '2024200746302',
+      '2024200939786',
+      '2024300430983',
+      '2024300431007',
+    ]
+    const res = parseBatchPayableResponse({
+      requestedApplicationNumbers: appNos,
+      httpStatus: 200,
+      body,
+    })
+    expect(res.ok).toBe(true)
+    expect(res.total).toBe(9)
+    expect(res.missingApplicationNumbers).toEqual([])
+    expect(res.outcomes).toHaveLength(9)
+    const totalFees = res.outcomes.reduce((sum, item) => sum + item.fees.length, 0)
+    expect(totalFees).toBe(18)
+    const invention9 = res.outcomes.find(item => item.applicationNumber === '2019100111543')
+    expect(invention9?.outcome).toBe('has_payable')
+    expect(invention9?.fees[0].feeTypeRaw).toBe('发明专利第9年年费')
+    expect(invention9?.fees[0].payableAmount).toBe('300')
+    expect(invention9?.fees[0].dueDate).toBe('2027-02-15')
+  })
 })

@@ -191,4 +191,118 @@ describe('annuity batch execution, resume, and account isolation', () => {
     expect(listAnnuityTasks(scopeA, storage)).toHaveLength(1)
     expect(listAnnuityTasks(scopeB, storage)).toHaveLength(0)
   })
+
+  it('isolates poison-pill batch failures by downgrading to single-item queries', async () => {
+    const appNos = [makeAppNo(1), makeAppNo(2), makeAppNo(3)]
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: 'poison-pill',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+      inputSummary: '3 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees'> = {
+      async queryBatchPayableFees() {
+        return {
+          ok: false,
+          outcomes: [],
+          missingApplicationNumbers: [],
+          total: null,
+          size: 10,
+          current: 1,
+          errorClass: 'unknown',
+          code: 'SCHEMA_CHANGED',
+          message: 'mixed error',
+          observedAt: '2026-12-25T09:00:00.000Z',
+        }
+      },
+      async queryPayableFees(appNo) {
+        if (appNo === appNos[1]) {
+          return {
+            applicationNumber: appNo,
+            outcome: 'invalid_number',
+            fees: [],
+            message: '业务类型错误',
+            errorClass: 'non_retryable',
+            observedAt: '2026-12-25T09:00:00.000Z',
+            evidenceRef: 'ev-bad',
+          }
+        }
+        return {
+          applicationNumber: appNo,
+          outcome: 'no_payable_record',
+          fees: [],
+          message: '无应缴费',
+          observedAt: '2026-12-25T09:00:00.000Z',
+          evidenceRef: 'ev-ok',
+        }
+      },
+    }
+    const updated = await runAnnuityVerificationTask(task, client)
+    expect(updated.status).toBe('PARTIAL')
+    expect(updated.resultsByAppNo[appNos[0]].executionStatus).toBe('SUCCEEDED')
+    expect(updated.resultsByAppNo[appNos[1]].executionStatus).toBe('FAILED')
+    expect(updated.resultsByAppNo[appNos[2]].executionStatus).toBe('SUCCEEDED')
+  })
+
+  it('auto-paginates when total exceeds the first batch response length', async () => {
+    const appNos = [makeAppNo(1), makeAppNo(2)]
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: 'pagination-test',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+      inputSummary: '2 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const pages: number[] = []
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees'> = {
+      async queryBatchPayableFees(_nums, opts) {
+        const current = opts?.current ?? 1
+        pages.push(current)
+        const appNo = appNos[current - 1]
+        return {
+          ok: true,
+          outcomes: appNo ? [{
+            applicationNumber: appNo,
+            outcome: 'no_payable_record' as const,
+            fees: [],
+            message: 'ok',
+            observedAt: '2026-12-25T09:00:00.000Z',
+            evidenceRef: `ev-p${current}`,
+          }] : [],
+          missingApplicationNumbers: [],
+          total: 2,
+          size: 1,
+          current,
+          message: 'ok',
+          observedAt: '2026-12-25T09:00:00.000Z',
+        }
+      },
+      async queryPayableFees(appNo) {
+        return { applicationNumber: appNo, outcome: 'no_payable_record', fees: [], message: 'ok', observedAt: '2026-12-25T09:00:00.000Z', evidenceRef: 'ev' }
+      },
+    }
+    const updated = await runAnnuityVerificationTask(task, client)
+    expect(pages).toEqual([1, 2])
+    expect(updated.status).toBe('SUCCEEDED')
+    expect(updated.completedAppNos).toHaveLength(2)
+  })
 })

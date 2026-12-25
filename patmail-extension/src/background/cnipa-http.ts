@@ -2,7 +2,6 @@ import { CNIPA_HTTP_CHANNEL, CNIPA_INTERACTIVE_ORIGIN } from '../cnipa/session-c
 import { isRecord } from '../shared/guards'
 
 const MAX_BATCH_SIZE = 50
-const REQUEST_TIMEOUT_MS = 25000
 
 interface InPageFetchResult {
   ok: boolean
@@ -53,7 +52,7 @@ async function executeBatchPayableQueryInPage(
   }
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), 25000)
   try {
     const resp = await fetch('https://api.cponline.cnipa.gov.cn/zljffw/fycx/yjfywbl/listyjf-batchhdpage', {
       method: 'POST',
@@ -132,36 +131,44 @@ export async function handleCnipaHttpMessage(
   const current = Number.isSafeInteger(message.current) ? Math.max(Number(message.current), 1) : 1
 
   try {
-    let tabId = Number.isSafeInteger(message.tabId) && Number(message.tabId) >= 0 ? Number(message.tabId) : null
-    if (tabId !== null) {
-      const tab = await chrome.tabs.get(tabId).catch(() => null)
-      if (!tab?.url || !tab.url.startsWith(CNIPA_INTERACTIVE_ORIGIN)) tabId = null
+    const candidates: number[] = []
+    if (Number.isSafeInteger(message.tabId) && Number(message.tabId) >= 0) {
+      const requested = Number(message.tabId)
+      const tab = await chrome.tabs.get(requested).catch(() => null)
+      if (tab?.url && tab.url.startsWith(CNIPA_INTERACTIVE_ORIGIN)) candidates.push(requested)
     }
-    if (tabId === null) {
-      const tabs = await chrome.tabs.query({ url: `${CNIPA_INTERACTIVE_ORIGIN}/*` })
-      const hit = tabs.find(t => Number.isSafeInteger(t.id))
-      tabId = hit?.id ?? null
+    const allTabs = await chrome.tabs.query({ url: `${CNIPA_INTERACTIVE_ORIGIN}/*` })
+    for (const tab of allTabs) {
+      if (Number.isSafeInteger(tab.id) && !candidates.includes(tab.id!)) {
+        candidates.push(tab.id!)
+      }
     }
-    if (tabId === null) {
+    if (candidates.length === 0) {
       return {
         ok: false,
         code: 'AUTH_REQUIRED',
         error: '未找到已打开的专利缴费服务标签页（interactive.cponline.cnipa.gov.cn），请先打开并登录。',
       }
     }
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      world: 'MAIN',
-      func: executeBatchPayableQueryInPage,
-      args: [applicationNumbers, size, current],
-    })
-    return (
-      results[0]?.result ?? {
-        ok: false,
-        code: 'INJECTION_FAILED',
-        error: '未收到 CNIPA 标签页执行结果。',
+    for (const tabId of candidates) {
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [0] },
+          world: 'MAIN',
+          func: executeBatchPayableQueryInPage,
+          args: [applicationNumbers, size, current],
+        })
+        const payload = results[0]?.result
+        if (payload) return payload
+      } catch {
+        // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
       }
-    )
+    }
+    return {
+      ok: false,
+      code: 'TAB_UNAVAILABLE',
+      error: '所有 CNIPA 缴费服务标签页均无法注入执行，请刷新官方页面后重试。',
+    }
   } catch {
     return {
       ok: false,
