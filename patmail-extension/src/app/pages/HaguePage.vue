@@ -34,6 +34,7 @@ import type { DraftCheckpoint,DraftCommand } from '../../hague/draft-contract'
 import { draftCheckpointSnapshot, draftWarnings } from '../../hague/draft-contract'
 import { repairRepeatedDesignNumbers,restoreApprovedDesignNumbers,withDraftCorrections } from '../../hague/draft-repairs'
 import { showDraftCompletion,draftReviewNotes } from '../../hague/draft-completion'
+import { mapHagueDraftResults } from '../../hague/draft-telemetry-mapper'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../dialog'
 import { readDroppedFolders } from '../../hague/dropped-folders'
@@ -248,21 +249,18 @@ async function createDrafts(targets: Row[], batch=false, asNew=false,resuming=fa
     workflowId: 'hague',
     completionMode: 'explicit',
     action: async exec => {
-      const preExistingSaved = new Set(targets.filter(r => r.draft?.status === 'saved').map(r => r))
+      const preExistingSavedRefs = new Map(
+        targets.filter(r => r.draft?.status === 'saved').map(r => [r.folder.path, r.draft?.reference]),
+      )
       try {
         await ownWorkspace(()=>createDraftsLocked(targets,batch,asNew,resuming))
-        const draftItems = targets.map(r => {
-          const opId = opaqueHagueOpId(`${exec.context.runId}:${r.draft?.caseRunId ?? r.folder.path}`)
-          if (r.draft?.status === 'saved' && preExistingSaved.has(r)) {
-            return { status: 'preexisting_saved' as const, operationId: opId }
-          }
-          if (r.draft?.status === 'saved') {
-            return { status: 'saved' as const, operationId: opId }
-          }
-          if (r.draft?.status === 'failed') {
-            return { status: 'failed' as const, operationId: opId }
-          }
-          return { status: 'uncertain' as const, operationId: opId }
+        const draftItems = mapHagueDraftResults(targets, {
+          preExistingSavedRefs,
+          draftErrors: draftErrors.value,
+          draftSkipped: draftSkipped.value,
+          runId: exec.context.runId,
+          opaqueOpId: opaqueHagueOpId,
+          resuming,
         })
         applyDraftResults(exec, 'hague_draft_save', draftItems, { cancelled: stopping.value })
       } catch (error) {
