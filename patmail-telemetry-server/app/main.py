@@ -281,6 +281,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/telemetry/config")
     def telemetry_config() -> dict[str, Any]:
+        cat_summary = measurement_catalog.summary()
         return {
             "protocolVersion": 1,
             "timezone": "Asia/Shanghai",
@@ -288,6 +289,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "windowEnd": "14:00",
             "maxBatchEvents": cfg.max_batch_events,
             "maxBatchBytes": cfg.max_batch_bytes,
+            "catalogSchemaVersion": cat_summary.get("schemaVersion"),
+            "catalogVersion": cat_summary.get("catalogVersion"),
+            "catalogDigest": cat_summary.get("contentDigest"),
+            "workflowCount": cat_summary.get("workflowCount", 0),
+            "metricCount": cat_summary.get("metricCount", 0),
+            "legacyWorkflowCount": cat_summary.get("legacyWorkflowCount", 0),
         }
 
     # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
@@ -324,6 +331,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         valid_events: list[tuple[TelemetryEventV1, dict[str, Any]]] = []
         event_eligibility: dict[str, dict[str, Any]] = {}
         pre_rejected: list[RejectedEvent] = []
+        quarantined_ids: list[str] = []
+        cat_summary = measurement_catalog.summary()
+        catalog_status = measurement_catalog.compare_client_catalog(batch.catalogVersion, batch.catalogDigest)
         for raw_ev in batch.events:
             ev_id = str(raw_ev.get("eventId") or "unknown")
             if raw_ev.get("schemaVersion") != 1:
@@ -359,6 +369,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 workflow_id=ev.workflow.workflowId if ev.workflow else None,
                 metrics=ev.metrics,
                 attributes=ev.attributes,
+                catalog_version=batch.catalogVersion,
+                catalog_digest=batch.catalogDigest,
             )
             if not contract_res.ok:
                 pre_rejected.append(
@@ -370,6 +382,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 )
                 continue
+            if contract_res.classification in {
+                "catalog_pending_approval",
+                "contract_unavailable",
+                "historical_contract_required",
+            }:
+                quarantined_ids.append(ev.eventId)
             valid_events.append((ev, raw_ev))
             event_eligibility[ev.eventId] = {
                 "classification": contract_res.classification,
@@ -396,6 +414,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             acceptedEventIds=accepted,
             duplicateEventIds=duplicates,
             rejectedEvents=rejected,
+            quarantinedEventIds=quarantined_ids,
+            serverCatalogVersion=cat_summary.get("catalogVersion"),
+            serverCatalogDigest=cat_summary.get("contentDigest"),
+            catalogStatus=catalog_status,
             serverTime=utc_now_iso(),
         )
 
@@ -416,8 +438,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         department_id: str | None = Query(default=None, alias="departmentId"),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
+        group_by: str = Query(default="raw", alias="groupBy"),
     ) -> dict[str, Any]:
-        return {"items": repo.get_workflow_metrics(principal.tenant_scope(department_id), date_from, date_to)}
+        return {
+            "items": repo.get_workflow_metrics(
+                principal.tenant_scope(department_id),
+                date_from,
+                date_to,
+                legacy_map=measurement_catalog.get_legacy_workflows(),
+                group_by=group_by if group_by in {"raw", "canonical"} else "raw",
+            )
+        }
 
     @app.get("/api/v1/metrics/departments")
     def metrics_departments(

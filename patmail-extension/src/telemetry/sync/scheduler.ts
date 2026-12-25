@@ -23,6 +23,7 @@ export interface SyncSchedulerOptions {
   policy?: Partial<TelemetrySyncPolicy>
   fetchImpl?: typeof fetch
   getAuthToken?: () => Promise<string | null>
+  getCatalogIdentity?: () => { schemaVersion?: number; catalogVersion?: string; catalogDigest?: string; extensionVersion?: string }
   canUpload?: () => boolean | Promise<boolean>
   now?: () => number
   random?: () => number
@@ -169,6 +170,7 @@ export class TelemetrySyncScheduler {
   private readonly policy: TelemetrySyncPolicy
   private readonly fetchImpl: typeof fetch
   private readonly getAuthToken?: () => Promise<string | null>
+  private readonly getCatalogIdentity?: SyncSchedulerOptions['getCatalogIdentity']
   private readonly canUpload?: () => boolean | Promise<boolean>
   private readonly now: () => number
   private readonly random: () => number
@@ -183,6 +185,7 @@ export class TelemetrySyncScheduler {
     this.policy = { ...DEFAULT_TELEMETRY_SYNC_POLICY, ...(options.policy ?? {}) }
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.getAuthToken = options.getAuthToken
+    this.getCatalogIdentity = options.getCatalogIdentity
     this.canUpload = options.canUpload
     this.now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
@@ -312,12 +315,17 @@ export class TelemetrySyncScheduler {
 
         await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+        const catalogMeta = this.getCatalogIdentity?.()
         const payload: TelemetryBatchRequest = {
           protocolVersion: TELEMETRY_PROTOCOL_VERSION,
           batchId: claimed.batch.batchId,
           installationId: claimed.batch.installationId,
           firstSequence: claimed.batch.firstSequence,
           lastSequence: claimed.batch.lastSequence,
+          ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
+          ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
+          ...(catalogMeta?.catalogDigest ? { catalogDigest: catalogMeta.catalogDigest } : {}),
+          ...(catalogMeta?.extensionVersion ? { extensionVersion: catalogMeta.extensionVersion } : {}),
           events: sanitizedEvents,
         }
 

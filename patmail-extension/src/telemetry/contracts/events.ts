@@ -344,6 +344,10 @@ export interface TelemetryBatchRequest {
   installationId: string
   firstSequence: number
   lastSequence: number
+  catalogSchemaVersion?: number
+  catalogVersion?: string
+  catalogDigest?: string
+  extensionVersion?: string
   events: TelemetryEventV1[]
 }
 
@@ -360,6 +364,10 @@ export interface TelemetryBatchResponse {
   acceptedEventIds: string[]
   duplicateEventIds: string[]
   rejectedEvents: TelemetryRejectedEvent[]
+  quarantinedEventIds?: string[]
+  serverCatalogVersion?: string | null
+  serverCatalogDigest?: string | null
+  catalogStatus?: string | null
   serverTime: string
 }
 

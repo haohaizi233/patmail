@@ -1037,6 +1037,7 @@ class TelemetryRepository:
             unclassified_event_count = inelig_counts.get("legacy_unclassified", 0)
             incomplete_contract_event_count = inelig_counts.get("incomplete_contract", 0)
             unavailable_contract_event_count = inelig_counts.get("contract_unavailable", 0)
+            catalog_pending_approval_event_count = inelig_counts.get("catalog_pending_approval", 0)
             cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
                 tuple([scope.organization_id, *dept_params]),
@@ -1145,6 +1146,7 @@ class TelemetryRepository:
             "unclassifiedEventCount": unclassified_event_count,
             "incompleteContractEventCount": incomplete_contract_event_count,
             "unavailableContractEventCount": unavailable_contract_event_count,
+            "catalogPendingApprovalEventCount": catalog_pending_approval_event_count,
             "verifiedItems": verified,
             "failedItems": failed,
             "unknownItems": unknown,
@@ -1174,6 +1176,9 @@ class TelemetryRepository:
         scope: TenantScope,
         date_from: str | None = None,
         date_to: str | None = None,
+        *,
+        legacy_map: dict[str, dict[str, Any]] | None = None,
+        group_by: str = "raw",
     ) -> list[dict[str, Any]]:
         dept_sql, dept_params = _dept_clause(scope)
         time_sql, time_params = _time_clause(date_from, date_to)
@@ -1191,25 +1196,38 @@ class TelemetryRepository:
             )
             all_ops = [_row_to_dict(r) for r in cur.fetchall()]
         runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
+        lmap = legacy_map or {}
+
+        def _key(wf_id: str) -> str:
+            if group_by == "canonical" and wf_id in lmap:
+                return str(lmap[wf_id].get("canonicalWorkflowId") or wf_id)
+            return wf_id
+
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
-            grouped[str(r["workflow_id"])].append(r)
+            grouped[_key(str(r["workflow_id"]))].append(r)
         ops_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for op in all_ops:
-            ops_by_wf[str(op["workflow_id"])].append(op)
+            ops_by_wf[_key(str(op["workflow_id"]))].append(op)
 
+        all_keys = sorted(set(grouped.keys()) | set(ops_by_wf.keys()))
         items: list[dict[str, Any]] = []
-        for wf_id, rows in sorted(grouped.items()):
+        for wf_id in all_keys:
+            rows = grouped.get(wf_id, [])
+            wf_ops = ops_by_wf.get(wf_id, [])
             durations = [float(r["duration_ms"]) for r in rows if r.get("duration_ms") is not None]
-            op_totals = aggregate_effective_operations(ops_by_wf.get(wf_id, []))
+            op_totals = aggregate_effective_operations(wf_ops)
             verified = op_totals["verified"]
             failed = op_totals["failed"]
             unknown = op_totals["unknown"]
             denom = verified + failed
+            legacy_info = lmap.get(wf_id) if group_by != "canonical" else None
             items.append(
                 {
                     "workflowId": wf_id,
-                    "categoryId": rows[0].get("category_id") or "uncategorized",
+                    "canonicalWorkflowId": str(legacy_info.get("canonicalWorkflowId")) if legacy_info else wf_id,
+                    "legacyAlias": legacy_info is not None,
+                    "categoryId": (rows[0].get("category_id") if rows else None) or "uncategorized",
                     "runCount": len(rows),
                     "activeUsers": len({r["pseudonymous_user_id"] for r in rows if r.get("pseudonymous_user_id")}),
                     "verifiedItems": verified,
@@ -1219,7 +1237,7 @@ class TelemetryRepository:
                     "skippedItems": op_totals["skipped"],
                     "failureAttempts": op_totals["failureAttempts"],
                     "confirmedSuccessRate": round(verified / denom, 4) if denom > 0 else None,
-                    "volumeByUnit": summarize_volume_by_unit(ops_by_wf.get(wf_id, [])),
+                    "volumeByUnit": summarize_volume_by_unit(wf_ops),
                     "avgDurationMs": round(sum(durations) / len(durations), 1) if durations else 0.0,
                     "p50DurationMs": round(percentile(durations, 50), 1),
                     "p95DurationMs": round(percentile(durations, 95), 1),
@@ -1297,9 +1315,17 @@ class TelemetryRepository:
                     "measurement_classification, measurement_eligible "
                     "FROM telemetry_events "
                     "WHERE organization_id = ? AND event_type LIKE ? "
-                    "AND (COALESCE(measurement_eligible, 0) = 0 OR measurement_classification IN (?, ?, ?))"
+                    "AND (COALESCE(measurement_eligible, 0) = 0 OR measurement_classification IN (?, ?, ?, ?, ?))"
                 ),
-                (organization_id, "business.item.%", "contract_unavailable", "legacy_unclassified", "incomplete_contract"),
+                (
+                    organization_id,
+                    "business.item.%",
+                    "contract_unavailable",
+                    "legacy_unclassified",
+                    "incomplete_contract",
+                    "catalog_pending_approval",
+                    "historical_contract_required",
+                ),
             )
             candidates = [_row_to_dict(r) for r in cur.fetchall()]
             promoted = 0

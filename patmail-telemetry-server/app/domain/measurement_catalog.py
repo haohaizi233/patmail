@@ -28,15 +28,57 @@ def _canonical_json(value: Any) -> str:
 
 
 def compute_catalog_digest(catalog: dict[str, Any]) -> str:
-    core = {
-        "schemaVersion": catalog.get("schemaVersion"),
+    schema_version = catalog.get("schemaVersion")
+    core: dict[str, Any] = {
+        "schemaVersion": schema_version,
         "catalogVersion": catalog.get("catalogVersion"),
-        "sourceRevision": catalog.get("sourceRevision"),
         "workflows": catalog.get("workflows"),
         "metrics": catalog.get("metrics"),
         "compatibility": catalog.get("compatibility"),
     }
+    if schema_version == 1 and "sourceRevision" in catalog:
+        core["sourceRevision"] = catalog.get("sourceRevision")
     return hashlib.sha256(_canonical_json(core).encode("utf-8")).hexdigest()
+
+
+def _validate_catalog_structure(data: dict[str, Any]) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("invalid_catalog_schema")
+    if data.get("schemaVersion") not in (1, 2):
+        raise ValueError("unsupported_catalog_schema_version")
+    workflows = data.get("workflows")
+    if not isinstance(workflows, list):
+        raise ValueError("invalid_catalog_workflows")
+    seen_ids: set[str] = set()
+    for wf in workflows:
+        if not isinstance(wf, dict):
+            raise ValueError("invalid_workflow_entry")
+        wf_id = str(wf.get("workflowId") or "").strip()
+        if not wf_id:
+            raise ValueError("missing_workflow_id")
+        if wf_id in seen_ids:
+            raise ValueError(f"duplicate_workflow_id:{wf_id}")
+        seen_ids.add(wf_id)
+        metrics = wf.get("metrics")
+        if not isinstance(metrics, list) or not metrics:
+            raise ValueError(f"missing_workflow_metrics:{wf_id}")
+        seen_m: set[str] = set()
+        for m in metrics:
+            if not isinstance(m, dict):
+                raise ValueError(f"invalid_metric_entry:{wf_id}")
+            mid = str(m.get("metricId") or "").strip()
+            unit = str(m.get("unit") or "").strip()
+            if not mid or not unit:
+                raise ValueError(f"invalid_metric_identity:{wf_id}")
+            if mid in seen_m:
+                raise ValueError(f"duplicate_metric_id:{wf_id}:{mid}")
+            seen_m.add(mid)
+            agg = str(m.get("aggregation") or "sum")
+            if agg not in ALLOWED_AGGREGATIONS:
+                raise ValueError(f"invalid_metric_aggregation:{wf_id}:{mid}:{agg}")
+            conf = str(m.get("confirmation") or "immediate")
+            if conf not in ALLOWED_CONFIRMATIONS:
+                raise ValueError(f"invalid_metric_confirmation:{wf_id}:{mid}:{conf}")
 
 
 @dataclass(frozen=True)
@@ -66,6 +108,7 @@ class TrustedMeasurementCatalog:
         self._workflows: dict[str, dict[str, Any]] = {}
         self._metrics_by_wf: dict[str, dict[str, dict[str, Any]]] = {}
         self._legacy_units: dict[str, set[str]] = {}
+        self._legacy_workflows: dict[str, dict[str, Any]] = {}
         if catalog_data is not None:
             self.activate(catalog_data, verify_digest=verify_digest)
 
@@ -78,7 +121,12 @@ class TrustedMeasurementCatalog:
 
     def _index_catalog(
         self, data: dict[str, Any]
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]], dict[str, set[str]]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, dict[str, dict[str, Any]]],
+        dict[str, set[str]],
+        dict[str, dict[str, Any]],
+    ]:
         workflows: dict[str, dict[str, Any]] = {}
         metrics_by_wf: dict[str, dict[str, dict[str, Any]]] = {}
         for wf in data.get("workflows") or []:
@@ -95,17 +143,18 @@ class TrustedMeasurementCatalog:
         compat = data.get("compatibility") or {}
         raw_legacy = compat.get("legacyUnitsByWorkflow") or {}
         legacy_units: dict[str, set[str]] = {str(k): {str(u) for u in (v or [])} for k, v in raw_legacy.items()}
-        return workflows, metrics_by_wf, legacy_units
+        raw_legacy_wfs = compat.get("legacyWorkflows") or {}
+        legacy_workflows: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in raw_legacy_wfs.items() if isinstance(v, dict)}
+        return workflows, metrics_by_wf, legacy_units, legacy_workflows
 
     def activate(self, data: dict[str, Any], *, verify_digest: bool = True) -> dict[str, Any]:
-        if not isinstance(data, dict) or data.get("schemaVersion") != 1 or not isinstance(data.get("workflows"), list):
-            raise ValueError("invalid_catalog_schema")
+        _validate_catalog_structure(data)
         if verify_digest:
             expected = str(data.get("contentDigest") or "")
             actual = compute_catalog_digest(data)
             if not expected or expected != actual:
                 raise ValueError("catalog_digest_mismatch")
-        workflows, metrics_by_wf, legacy_units = self._index_catalog(data)
+        workflows, metrics_by_wf, legacy_units, legacy_workflows = self._index_catalog(data)
         with self._lock:
             if self._current is not None:
                 self._history.append(self._current)
@@ -113,6 +162,7 @@ class TrustedMeasurementCatalog:
             self._workflows = workflows
             self._metrics_by_wf = metrics_by_wf
             self._legacy_units = legacy_units
+            self._legacy_workflows = legacy_workflows
             return self.summary()
 
     def rollback(self) -> dict[str, Any] | None:
@@ -120,17 +170,25 @@ class TrustedMeasurementCatalog:
             if not self._history:
                 return None
             prev = self._history.pop()
-            workflows, metrics_by_wf, legacy_units = self._index_catalog(prev)
+            workflows, metrics_by_wf, legacy_units, legacy_workflows = self._index_catalog(prev)
             self._current = prev
             self._workflows = workflows
             self._metrics_by_wf = metrics_by_wf
             self._legacy_units = legacy_units
+            self._legacy_workflows = legacy_workflows
             return self.summary()
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
             if self._current is None:
-                return {"available": False, "catalogVersion": None, "workflowCount": 0, "metricCount": 0}
+                return {
+                    "available": False,
+                    "catalogVersion": None,
+                    "contentDigest": None,
+                    "workflowCount": 0,
+                    "metricCount": 0,
+                    "legacyWorkflowCount": 0,
+                }
             metric_count = sum(len(v) for v in self._metrics_by_wf.values())
             return {
                 "available": True,
@@ -141,8 +199,27 @@ class TrustedMeasurementCatalog:
                 "contentDigest": self._current.get("contentDigest"),
                 "workflowCount": len(self._workflows),
                 "metricCount": metric_count,
+                "legacyWorkflowCount": len(self._legacy_workflows),
                 "historyDepth": len(self._history),
             }
+
+    def get_legacy_workflows(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._legacy_workflows.items()}
+
+    def compare_client_catalog(self, client_version: str | None, client_digest: str | None) -> str:
+        with self._lock:
+            if self._current is None:
+                return "unavailable"
+            srv_ver = str(self._current.get("catalogVersion") or "")
+            srv_dig = str(self._current.get("contentDigest") or "")
+            if not client_version and not client_digest:
+                return "unspecified"
+            if client_digest and client_digest == srv_dig:
+                return "matched"
+            if client_version and client_version == srv_ver and (not client_digest or client_digest == srv_dig):
+                return "matched"
+            return "version_mismatch"
 
     def export_full(self) -> dict[str, Any]:
         with self._lock:
@@ -158,6 +235,8 @@ class TrustedMeasurementCatalog:
         workflow_id: str | None,
         metrics: dict[str, Any] | None,
         attributes: dict[str, Any] | None,
+        catalog_version: str | None = None,
+        catalog_digest: str | None = None,
     ) -> ContractValidationResult:
         """Validate a `business.item.*` event against the trusted measurement catalog."""
         if not event_type.startswith("business.item."):
@@ -254,8 +333,104 @@ class TrustedMeasurementCatalog:
                     requires_review=True,
                 )
 
+            eff_client_ver = catalog_version or (str(attrs["catalogVersion"]) if attrs.get("catalogVersion") else None)
+            eff_client_dig = catalog_digest or (str(attrs["catalogDigest"]) if attrs.get("catalogDigest") else None)
+            client_catalog_differs = bool(
+                (eff_client_ver and eff_client_ver != str(self._current.get("catalogVersion") or ""))
+                or (eff_client_dig and eff_client_dig != str(self._current.get("contentDigest") or ""))
+            )
+
             wf_entry = self._workflows.get(wf_id)
             if wf_entry is None:
+                # 1. Check declared versioned historical workflow aliases (e.g. qihu360Proposal / qihu360Transfer).
+                legacy_rule = self._legacy_workflows.get(wf_id)
+                if legacy_rule is not None:
+                    expected_unit = str(legacy_rule.get("unit") or "")
+                    supported_vers = {
+                        int(v) for v in (legacy_rule.get("supportedVersions") or [legacy_rule.get("measurementVersion", 1)])
+                    }
+                    if business_unit is not None and str(business_unit) != expected_unit:
+                        return ContractValidationResult(
+                            False,
+                            "BUSINESS_UNIT_MISMATCH",
+                            f"legacy_unit_mismatch:{wf_id}:expected={expected_unit}:got={business_unit}",
+                            "invalid_contract",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                    mv_int_legacy = int(legacy_rule.get("measurementVersion", 1))
+                    if raw_mv is not None:
+                        try:
+                            mv_int_legacy = int(raw_mv)
+                        except (TypeError, ValueError):
+                            return ContractValidationResult(
+                                False,
+                                "UNSUPPORTED_MEASUREMENT_VERSION",
+                                f"invalid_version:{raw_mv}",
+                                "unsupported_version",
+                                raw_event_accepted=False,
+                                eligible_for_business_projection=False,
+                                eligible_for_management_metrics=False,
+                            )
+                        if mv_int_legacy not in supported_vers:
+                            return ContractValidationResult(
+                                False,
+                                "UNSUPPORTED_MEASUREMENT_VERSION",
+                                f"unsupported_legacy_version:{wf_id}:v{mv_int_legacy}",
+                                "unsupported_version",
+                                raw_event_accepted=False,
+                                eligible_for_business_projection=False,
+                                eligible_for_management_metrics=False,
+                            )
+                    if item_count > 100000:
+                        return ContractValidationResult(
+                            False,
+                            "INVALID_ITEM_COUNT",
+                            f"count_out_of_range:{wf_id}:{item_count}",
+                            "invalid_contract",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                    # Preserve original workflow_id & unit; do NOT rewrite historical identity.
+                    return ContractValidationResult(
+                        True,
+                        classification="legacy_valid",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=True,
+                        eligible_for_management_metrics=True,
+                        normalized_metric_id=str(metric_id or legacy_rule.get("canonicalMetricId") or "default"),
+                        normalized_business_unit=expected_unit,
+                        normalized_measurement_version=mv_int_legacy,
+                        normalization_source="legacy_workflow_alias",
+                    )
+
+                # 2. Events from a newer client catalog version (not yet approved on this server):
+                #    safely persist raw event as catalog_pending_approval for recovery after catalog activation,
+                #    NEVER admit into official management metrics until approved!
+                if client_catalog_differs and (metric_id or business_unit):
+                    if item_count > 100000:
+                        return ContractValidationResult(
+                            False,
+                            "INVALID_ITEM_COUNT",
+                            f"count_out_of_range:{wf_id}:{item_count}",
+                            "invalid_contract",
+                            raw_event_accepted=False,
+                            eligible_for_business_projection=False,
+                            eligible_for_management_metrics=False,
+                        )
+                    return ContractValidationResult(
+                        True,
+                        "CATALOG_VERSION_AHEAD",
+                        f"workflow_pending_catalog_approval:{wf_id}",
+                        classification="catalog_pending_approval",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
+                        requires_review=True,
+                    )
+
                 if not metric_id and not business_unit:
                     return ContractValidationResult(
                         True,
@@ -409,6 +584,17 @@ class TrustedMeasurementCatalog:
             wf_metrics = self._metrics_by_wf.get(wf_id, {})
             metric_def = wf_metrics.get(metric_str)
             if metric_def is None:
+                if client_catalog_differs:
+                    return ContractValidationResult(
+                        True,
+                        "CATALOG_VERSION_AHEAD",
+                        f"metric_pending_catalog_approval:{wf_id}:{metric_str}",
+                        classification="catalog_pending_approval",
+                        raw_event_accepted=True,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
+                        requires_review=True,
+                    )
                 return ContractValidationResult(
                     False,
                     "METRIC_UNKNOWN",

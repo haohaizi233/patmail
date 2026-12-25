@@ -103,6 +103,10 @@ class BatchRequest(BaseModel):
     installationId: str = Field(min_length=1, max_length=96)
     firstSequence: int = Field(ge=0)
     lastSequence: int = Field(ge=0)
+    catalogSchemaVersion: int | None = Field(default=None, ge=1, le=10)
+    catalogVersion: str | None = Field(default=None, max_length=64)
+    catalogDigest: str | None = Field(default=None, max_length=128)
+    extensionVersion: str | None = Field(default=None, max_length=32)
     events: list[dict[str, Any]] = Field(min_length=1, max_length=500)
 
 
@@ -119,6 +123,10 @@ class BatchResponse(BaseModel):
     acceptedEventIds: list[str]
     duplicateEventIds: list[str]
     rejectedEvents: list[RejectedEvent]
+    quarantinedEventIds: list[str] = Field(default_factory=list)
+    serverCatalogVersion: str | None = None
+    serverCatalogDigest: str | None = None
+    catalogStatus: str | None = None
     serverTime: str
 
 
