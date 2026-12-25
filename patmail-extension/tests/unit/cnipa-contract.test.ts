@@ -1,7 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { classifyCnipaError, parseBatchPayableResponse } from '../../src/cnipa/parsers'
+import {
+  classifyCnipaError,
+  parseBatchPayableResponse,
+  parseCpqueryFeeDetailResponse,
+} from '../../src/cnipa/parsers'
 import { CNIPA_CAPABILITIES, CNIPA_READONLY_OPERATION_WHITELIST } from '../../src/cnipa/types'
 
 function loadFixture(name: string): unknown {
@@ -12,8 +16,9 @@ function loadFixture(name: string): unknown {
 describe('CNIPA contract tests (sanitized live fixtures)', () => {
   it('exposes only read-only whitelist operations and verified capabilities', () => {
     expect(CNIPA_READONLY_OPERATION_WHITELIST.has('query_batch_payable_fees')).toBe(true)
+    expect(CNIPA_READONLY_OPERATION_WHITELIST.has('query_cpquery_fee_detail')).toBe(true)
     expect(CNIPA_CAPABILITIES.queryBatchPayableFees).toBe('AVAILABLE')
-    expect(CNIPA_CAPABILITIES.queryHistoricalFees).toBe('UNKNOWN')
+    expect(CNIPA_CAPABILITIES.queryHistoricalFees).toBe('AVAILABLE')
     expect(CNIPA_CAPABILITIES.queryLegalStatus).toBe('UNKNOWN')
   })
 
@@ -166,5 +171,58 @@ describe('CNIPA contract tests (sanitized live fixtures)', () => {
     expect(invention9?.fees[0].feeTypeRaw).toBe('发明专利第9年年费')
     expect(invention9?.fees[0].payableAmount).toBe('300')
     expect(invention9?.fees[0].dueDate).toBe('2027-02-15')
+  })
+
+  it('parses cpquery /api/view/gn/fyxx distinguishing 费足 (PAID) from 未缴 (UNPAID) and merging paid history', () => {
+    const body = loadFixture('cpquery-fyxx-live.json')
+    const res = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2019100111543',
+      httpStatus: 200,
+      body,
+    })
+    expect(res.dataSource).toBe('cpquery')
+    expect(res.outcome).toBe('has_payable')
+    const year9 = res.fees.find(f => f.feeTypeRaw === '发明专利第9年年费')
+    expect(year9?.paymentStatus).toBe('PAID')
+    expect(year9?.paidAmount).toBe('300')
+    expect(year9?.actualPaymentDate).toBe('2026-12-18')
+    expect(year9?.receiptNumber).toBe('0000000001')
+    expect(res.fees.filter(f => f.feeTypeRaw === '发明专利第9年年费')).toHaveLength(1)
+
+    const year10 = res.fees.find(f => f.feeTypeRaw === '发明专利第10年年费')
+    expect(year10?.paymentStatus).toBe('UNPAID')
+    expect(year10?.payableAmount).toBe('600')
+    expect(year10?.dueDate).toBe('2028-02-07')
+
+    const year8 = res.fees.find(f => f.feeTypeRaw === '发明专利第8年年费')
+    expect(year8?.paymentStatus).toBe('PAID')
+    expect(year8?.payableAmount).toBeNull()
+    expect(year8?.paidAmount).toBe('300')
+  })
+
+  it('classifies cpquery HTTP 400 empty body as rate_limited and empty valid response as no_payable_record', () => {
+    const limited = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2024300431007',
+      httpStatus: 400,
+      body: null,
+    })
+    expect(limited.outcome).toBe('rate_limited')
+    expect(limited.errorClass).toBe('retryable')
+
+    const empty = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2099100000010',
+      httpStatus: 200,
+      body: {
+        code: 200,
+        msg: '成功',
+        data: {
+          yijiaofei: { svYijfList: [], isShow: false },
+          yingjiaofei: null,
+          zhinajin: null,
+        },
+      },
+    })
+    expect(empty.outcome).toBe('no_payable_record')
+    expect(empty.fees).toHaveLength(0)
   })
 })

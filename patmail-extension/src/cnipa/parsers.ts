@@ -256,10 +256,11 @@ export function parseBatchPayableResponse(input: ParseBatchPayableInput): CnipaB
     outcomes.push({
       applicationNumber: raw,
       outcome: fees.length > 0 ? 'has_payable' : 'no_payable_record',
+      dataSource: 'interactive',
       fees,
       message:
         fees.length > 0
-          ? `查到 ${fees.length} 笔待缴费用记录`
+          ? `查到 ${fees.length} 笔待缴费用记录（缴费服务清单未核验「费足」状态）`
           : '当前无应缴费记录（不代表历史费用已全部缴纳）',
       errorClass: fees.length > 0 ? undefined : 'empty_business_result',
       httpStatus: input.httpStatus,
@@ -281,5 +282,304 @@ export function parseBatchPayableResponse(input: ParseBatchPayableInput): CnipaB
     httpStatus: input.httpStatus,
     businessCode,
     observedAt,
+  }
+}
+
+export interface ParseCpqueryFeeDetailInput {
+  applicationNumber: string
+  httpStatus: number
+  body: unknown
+  observedAt?: string
+  evidenceRef?: string
+}
+
+function normalizeFeeNameKey(name: string | null | undefined): string {
+  return (name ?? '').replace(/\s+/g, '').trim()
+}
+
+function mapCpqueryPaymentStatus(rawStatus: string | null): 'PAID' | 'UNPAID' | 'PARTIALLY_PAID' | 'UNKNOWN' {
+  if (!rawStatus) return 'UNKNOWN'
+  const text = rawStatus.trim()
+  if (/费足|已缴/.test(text)) return 'PAID'
+  if (/部分缴|欠费/.test(text)) return 'PARTIALLY_PAID'
+  if (/未缴/.test(text)) return 'UNPAID'
+  return 'UNKNOWN'
+}
+
+/**
+ * 解析 CNIPA 审查信息查询 `POST /api/view/gn/fyxx` 响应。
+ * - `yingjiaofei.svYingjfList` 含权威 `yingjiaoffyzt`（`费足` / `未缴`）。
+ * - `yijiaofei.svYijfList` 含历史已缴记录、收据号与实际缴费日期，按费用名称合并回应缴记录，未匹配项追加为历史已缴。
+ * - `zhinajin.svZnjList` 含滞纳金记录。
+ * - HTTP 400 + 空/非 JSON 响应体（或 412 / 429）识别为 `rate_limited`（可重试/频控暂停）。
+ */
+export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput): CnipaApplicationFeeOutcome {
+  const observedAt = input.observedAt ?? new Date().toISOString()
+  const evidenceRef = input.evidenceRef ?? `cnipa-cpq-fyxx-${Date.now()}`
+  const appNo = input.applicationNumber
+
+  if ((input.httpStatus === 400 && !isRecord(input.body)) || input.httpStatus === 429 || input.httpStatus === 412) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'rate_limited',
+      dataSource: 'cpquery',
+      fees: [],
+      message: 'CNIPA 审查信息查询触发访问频控（HTTP 400/429），请稍后继续或重试。',
+      errorClass: 'retryable',
+      httpStatus: input.httpStatus,
+      businessCode: null,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  if (input.httpStatus === 401) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'auth_required',
+      dataSource: 'cpquery',
+      fees: [],
+      message: '专利审查信息查询未登录或登录已过期，请在浏览器重新登录。',
+      errorClass: 'manual_intervention',
+      httpStatus: input.httpStatus,
+      businessCode: 401,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  if (!isRecord(input.body)) {
+    return {
+      applicationNumber: appNo,
+      outcome: input.httpStatus === 0 ? 'error' : 'parse_error',
+      dataSource: 'cpquery',
+      fees: [],
+      message:
+        input.httpStatus === 0
+          ? '请求 CNIPA 审查信息查询网络异常或超时。'
+          : '审查信息查询返回非 JSON 或空响应体，无法判定费用状态。',
+      errorClass: input.httpStatus === 0 ? 'retryable' : 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode: null,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const businessCode = (input.body.code ?? null) as number | string | null
+  const message =
+    typeof input.body.msg === 'string'
+      ? input.body.msg
+      : typeof input.body.message === 'string'
+        ? input.body.message
+        : ''
+
+  if (businessCode === 401) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'auth_required',
+      dataSource: 'cpquery',
+      fees: [],
+      message: message || '专利审查信息查询登录已过期，请重新登录。',
+      errorClass: 'manual_intervention',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  if (businessCode === 999998 || /无权访问/.test(message)) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'permission_denied',
+      dataSource: 'cpquery',
+      fees: [],
+      message: message || '当前账号无权访问该案件费用资源。',
+      errorClass: 'manual_intervention',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const data = input.body.data
+  if (input.httpStatus !== 200 || businessCode !== 200 || !isRecord(data)) {
+    const classified = classifyCnipaError(input.httpStatus, businessCode, message)
+    return {
+      applicationNumber: appNo,
+      outcome: classified.code === 'INVALID_APPLICATION_NUMBER' ? 'invalid_number' : 'error',
+      dataSource: 'cpquery',
+      fees: [],
+      message: message || `审查信息查询异常（HTTP ${input.httpStatus} / code ${String(businessCode)}）`,
+      errorClass: classified.errorClass,
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const yijiaofeiSection = isRecord(data.yijiaofei) ? data.yijiaofei : null
+  const paidRows = Array.isArray(yijiaofeiSection?.svYijfList) ? yijiaofeiSection.svYijfList : []
+
+  interface ParsedPaidRow {
+    index: number
+    merged: boolean
+    feeTypeRaw: string | null
+    paidAmount: string | null
+    actualPaymentDate: string | null
+    receiptNumber: string | null
+    payerName: string | null
+    feeCode: string | null
+  }
+
+  const paidEntries: ParsedPaidRow[] = []
+  const paidByName = new Map<string, ParsedPaidRow[]>()
+  for (let i = 0; i < paidRows.length; i += 1) {
+    const row: unknown = paidRows[i]
+    if (!isRecord(row)) continue
+    const feeTypeRaw = toStringOrNull(row.yijiaofjfzlmc)
+    const entry: ParsedPaidRow = {
+      index: i,
+      merged: false,
+      feeTypeRaw,
+      paidAmount: toStringOrNull(row.yijiaofjfje),
+      actualPaymentDate: toStringOrNull(row.yijiaofjfrq)?.slice(0, 10).replaceAll('/', '-') ?? null,
+      receiptNumber: toStringOrNull(row.yijiaofpjhm),
+      payerName: toStringOrNull(row.yijiaofjfrxm),
+      feeCode: toStringOrNull(row.yijiaofpjdm),
+    }
+    paidEntries.push(entry)
+    const key = normalizeFeeNameKey(feeTypeRaw)
+    if (key) {
+      const bucket = paidByName.get(key) ?? []
+      bucket.push(entry)
+      paidByName.set(key, bucket)
+    }
+  }
+
+  const fees: CnipaPayableFeeEntry[] = []
+
+  const yingjiaofeiSection = isRecord(data.yingjiaofei) ? data.yingjiaofei : null
+  const payableRows = Array.isArray(yingjiaofeiSection?.svYingjfList) ? yingjiaofeiSection.svYingjfList : []
+  for (const row of payableRows) {
+    if (!isRecord(row)) continue
+    const feeTypeRaw = toStringOrNull(row.yingjiaoffyzlmc)
+    const payableAmount = toStringOrNull(row.yingjiaoje)
+    const dueRaw = toStringOrNull(row.jiaofeijzr)
+    const dueDate = dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null
+    const rawStatus = toStringOrNull(row.yingjiaoffyzt)
+    const paymentStatus = mapCpqueryPaymentStatus(rawStatus)
+
+    let paidAmount: string | null = null
+    let actualPaymentDate: string | null = null
+    let receiptNumber: string | null = null
+    let payerName: string | null = null
+    let feeCode: string | null = null
+
+    if (paymentStatus === 'PAID') {
+      const key = normalizeFeeNameKey(feeTypeRaw)
+      const candidates = key ? paidByName.get(key) : undefined
+      const matched = candidates?.find(item => !item.merged)
+      if (matched) {
+        matched.merged = true
+        paidAmount = matched.paidAmount
+        actualPaymentDate = matched.actualPaymentDate
+        receiptNumber = matched.receiptNumber
+        payerName = matched.payerName
+        feeCode = matched.feeCode
+      }
+    }
+
+    fees.push({
+      applicationNumber: appNo,
+      feeTypeRaw,
+      feeCode,
+      payableAmount,
+      currency: 'CNY',
+      dueDate,
+      remark: rawStatus,
+      paymentStatus,
+      paidAmount,
+      actualPaymentDate,
+      receiptNumber,
+      payerName,
+      rawStatus,
+    })
+  }
+
+  const zhinajinSection = isRecord(data.zhinajin) ? data.zhinajin : null
+  const surchargeRows = Array.isArray(zhinajinSection?.svZnjList) ? zhinajinSection.svZnjList : []
+  for (const row of surchargeRows) {
+    if (!isRecord(row)) continue
+    const feeTypeRaw =
+      toStringOrNull(row.zhinajinmc ?? row.feiyongzlmc ?? row.yingjiaoffyzlmc ?? row.zhinajinfyzlmc) ?? '年费滞纳金'
+    const payableAmount = toStringOrNull(row.zhinajinje ?? row.yingjiaoje ?? row.jine)
+    const dueRaw = toStringOrNull(row.jiaofeijzr ?? row.zhinajinjzr)
+    const dueDate = dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null
+    const rawStatus = toStringOrNull(row.feiyongzt ?? row.zhinajinzt)
+    const status = rawStatus ? mapCpqueryPaymentStatus(rawStatus) : 'UNPAID'
+    fees.push({
+      applicationNumber: appNo,
+      feeTypeRaw,
+      feeCode: null,
+      payableAmount,
+      currency: 'CNY',
+      dueDate,
+      remark: rawStatus ?? '滞纳金',
+      paymentStatus: status === 'UNKNOWN' ? 'UNPAID' : status,
+      isSurcharge: true,
+      rawStatus,
+    })
+  }
+
+  for (const paid of paidEntries) {
+    if (paid.merged) continue
+    fees.push({
+      applicationNumber: appNo,
+      feeTypeRaw: paid.feeTypeRaw,
+      feeCode: paid.feeCode,
+      payableAmount: null,
+      currency: 'CNY',
+      dueDate: null,
+      remark: paid.receiptNumber ? `票据号：${paid.receiptNumber}` : '历史已缴',
+      paymentStatus: 'PAID',
+      paidAmount: paid.paidAmount,
+      actualPaymentDate: paid.actualPaymentDate,
+      receiptNumber: paid.receiptNumber,
+      payerName: paid.payerName,
+      rawStatus: '已缴',
+    })
+  }
+
+  const hasUnpaid = fees.some(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
+  const hasPaid = fees.some(f => f.paymentStatus === 'PAID')
+  const outcome: CnipaApplicationFeeOutcome['outcome'] = hasUnpaid
+    ? 'has_payable'
+    : hasPaid
+      ? 'all_paid'
+      : 'no_payable_record'
+
+  const unpaidCount = fees.filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID').length
+  const paidCount = fees.filter(f => f.paymentStatus === 'PAID').length
+
+  return {
+    applicationNumber: appNo,
+    outcome,
+    dataSource: 'cpquery',
+    fees,
+    message:
+      outcome === 'has_payable'
+        ? `审查信息查询核验：待缴 ${unpaidCount} 笔 / 已缴 ${paidCount} 笔`
+        : outcome === 'all_paid'
+          ? `审查信息查询核验：全部 ${paidCount} 笔费用已缴（费足）`
+          : '未查到应缴或已缴费用记录（不代表历史费用已全部缴纳）',
+    errorClass: outcome === 'no_payable_record' ? 'empty_business_result' : undefined,
+    httpStatus: input.httpStatus,
+    businessCode,
+    observedAt,
+    evidenceRef,
   }
 }

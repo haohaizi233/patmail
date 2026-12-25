@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { buildAnnuityWorkbookSheets, sanitizeSpreadsheetCell } from '../../src/annuity/export'
+import { BlobReader, ZipReader } from '@zip.js/zip.js'
+import type { FeeSearchRow } from '../../src/api/fee-search-types'
+import { aggregateEasyFeeSnapshots, mapEasyFeeRowToPatentFeeRecord } from '../../src/annuity/easy-source'
+import { buildAnnuityEvidenceZipBlob, buildAnnuityWorkbookSheets, sanitizeSpreadsheetCell } from '../../src/annuity/export'
 import { addCalendarMonths, classifyFeeType, extractPatentYear, type PatentFeeRecord } from '../../src/annuity/fee-model'
 import { buildIdentityBatch, computeCnCheckDigit, normalizeApplicationNumber } from '../../src/annuity/identity'
 import { compareMoney, diffMoney, sumMoney } from '../../src/annuity/money'
@@ -165,5 +168,95 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       '查询失败',
       '数据口径说明',
     ])
+  })
+
+  it('maps EASY fee rows distinguishing official vs agency fees and emits sanitized evidence ZIP', async () => {
+    const baseRow: FeeSearchRow = {
+      feeId: 'f100',
+      caseId: 'c100',
+      procId: 'p1',
+      sn: 1,
+      caseVolume: 'H2024-001',
+      caseVolumeCustomer: '',
+      caseStatus: '有效',
+      applyType: '实用新型',
+      businessType: '',
+      noticeStatus: '',
+      requestStatus: '',
+      receiveStatus: '',
+      payStatus: '未缴',
+      amount: 135,
+      currency: 'CNY',
+      rate: 1,
+      targetAmount: 135,
+      targetCurrency: 'CNY',
+      reviewStage: '',
+      feeType: '实用新型专利第4年年费',
+      appNo: '202420010704.6',
+      appDate: '2024-01-03',
+      requestNo: '',
+      paymentNo: '',
+      ctrlProc: '年费',
+      feeClassName: '官费',
+      feeClass: 'O',
+      createTime: '',
+      payDueDate: '2027-02-03',
+      caseName: '测试专利',
+      customerName: '测试客户',
+      applicant: '',
+      recieveAmount: '',
+      billNo: '',
+      invoiceNo: '',
+      requestDate: '',
+      payDate: '',
+      receiveDueDate: '',
+      receiveDate: '',
+      finishDate: '',
+      feeCustomer: '',
+      flowUser: '',
+      raw: {},
+    }
+
+    const official = mapEasyFeeRowToPatentFeeRecord(baseRow, '2026-12-25T12:00:00.000Z', 'large')
+    expect(official?.applicationNumber).toBe('2024200107046')
+    expect(official?.isAgencyFee).toBe(false)
+    expect(official?.paymentStatus).toBe('UNPAID')
+    expect(official?.payableAmount).toBe('135.00')
+
+    const agency = mapEasyFeeRowToPatentFeeRecord(
+      { ...baseRow, feeId: 'f101', feeClass: 'A', feeClassName: '内所代理费', feeType: '年费代理费', payDate: '2026-12-20' },
+      '2026-12-25T12:00:00.000Z',
+      'large',
+    )
+    expect(agency?.isAgencyFee).toBe(true)
+    expect(agency?.paymentStatus).toBe('PAID')
+
+    const snap = aggregateEasyFeeSnapshots([{ system: 'large', rows: [baseRow] }], '2026-12-25T12:00:00.000Z', [], true)
+    expect(snap.easyQueryComplete).toBe(true)
+    expect(snap.easyFeesByAppNo['2024200107046']).toHaveLength(1)
+
+    const task: AnnuityVerificationTask = {
+      taskId: 'zip-test',
+      schemaVersion: 1,
+      ownerScope: 'site::user',
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+      inputSummary: '1 件',
+      policy: { mode: 'dual_easy', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'SUCCEEDED',
+      identities: [],
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [],
+      telemetry: { totalQueryMs: 10, requestCount: 1, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const zipBlob = await buildAnnuityEvidenceZipBlob(task)
+    const reader = new ZipReader(new BlobReader(zipBlob))
+    const entries = await reader.getEntries()
+    await reader.close()
+    const names = entries.map(e => e.filename)
+    expect(names.some(n => n.endsWith('.xlsx'))).toBe(true)
+    expect(names).toContain('sanitized-fee-records.json')
+    expect(names).toContain('evidence-index.json')
   })
 })

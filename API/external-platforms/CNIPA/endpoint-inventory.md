@@ -11,8 +11,8 @@
 | `CNIPA-CPQ-AUTH-TOKEN` | 路径 A (`cpquery`) | `POST /auth/token` | SSO 回调换取令牌（原站内部） | — | `CDP_OBSERVED` | 2026-12-25 | 仅原站内部使用 |
 | `CNIPA-CPQ-SEARCH-PUB` | 路径 A (`cpquery`) | `POST /api/search/undomestic/publicSearch` | 公众专利案件查询 | 是 | `STATIC_VERIFIED` | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |
 | `CNIPA-CPQ-SEARCH-CERT` | 路径 A (`cpquery`) | `POST /api/search/domestic/certifiedSearch` | 认证申请人/代理案件查询 | 是 | `LIVE_VERIFIED`（异常码） | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |
-| `CNIPA-CPQ-VIEW-SQXX` | 路径 A (`cpquery`) | `/api/view/gn/sqxx` | 国内案件著录项目/法律状态 | 是 | `STATIC_VERIFIED` | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |
-| `CNIPA-CPQ-VIEW-FYXX` | 路径 A (`cpquery`) | `/api/view/gn/fyxx` | 国内案件费用信息（应缴/已缴/滞纳金/退费/冲红/收据） | 是 | `STATIC_VERIFIED` | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |
+| `CNIPA-CPQ-VIEW-SQXX` | 路径 A (`cpquery`) | `POST /api/view/gn/sqxx` | 国内案件著录项目/法律状态 | 是 | `LIVE_VERIFIED` | 2026-12-25 | 待接入（已实测 `code: 200`） |
+| `CNIPA-CPQ-VIEW-FYXX` | 路径 A (`cpquery`) | `POST /api/view/gn/fyxx` | 国内案件费用信息（应缴含「费足/未缴」状态、已缴历史、滞纳金、退费、冲红、收据） | 是 | `LIVE_VERIFIED` | 2026-12-25 | `queryCpqueryFees` / `queryHistoricalFees` (`AVAILABLE`) |
 | `CNIPA-CPQ-EXP-BASICS` | 路径 A (`cpquery`) | `GET /api/expense/basics/search?shenqingh=` | 单件费用基础查询 | 是 | `LIVE_VERIFIED`（权限码 `999998`） | 2026-12-25 | `UNKNOWN`（受限于资源权限） |
 | `CNIPA-CPQ-EXP-BATCH` | 路径 A (`cpquery`) | `POST /api/expense/batch/search` | 批量费用查询 | 是 | `STATIC_VERIFIED` | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |
 | `CNIPA-CPQ-EXP-BATCH-REC` | 路径 A (`cpquery`) | `POST /api/expense/batch/record/query` | 批量费用查询记录 | 是 | `STATIC_VERIFIED` | 2026-12-25 | `UNKNOWN`（待授权正样本实测） |

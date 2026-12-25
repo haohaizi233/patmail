@@ -1,0 +1,54 @@
+{
+  "code": 200,
+  "msg": "成功",
+  "data": {
+    "yingjiaofei": {
+      "isShow": true,
+      "svYingjfList": [
+        {
+          "yingjiaoffyzlmc": "发明专利第9年年费",
+          "yingjiaoje": "300",
+          "jiaofeijzr": "2027-02-15",
+          "yingjiaoffyzt": "费足"
+        },
+        {
+          "yingjiaoffyzlmc": "发明专利第10年年费",
+          "yingjiaoje": "600",
+          "jiaofeijzr": "2028-02-07",
+          "yingjiaoffyzt": "未缴"
+        },
+        {
+          "yingjiaoffyzlmc": "发明专利第11年年费",
+          "yingjiaoje": "600",
+          "jiaofeijzr": "2029-02-07",
+          "yingjiaoffyzt": "未缴"
+        }
+      ]
+    },
+    "yijiaofei": {
+      "isShow": true,
+      "svYijfList": [
+        {
+          "yijiaofpjhm": "0000000001",
+          "yijiaofjfrq": "2026-12-18",
+          "yijiaofjfrxm": "脱敏代理机构",
+          "yijiaofjfzlmc": "发明专利第9年年费",
+          "yijiaofpjdm": "00010126",
+          "yijiaofjfje": "300"
+        },
+        {
+          "yijiaofpjhm": "0000000002",
+          "yijiaofjfrq": "2026-02-02",
+          "yijiaofjfrxm": "脱敏代理机构",
+          "yijiaofjfzlmc": "发明专利第8年年费",
+          "yijiaofpjdm": "00010125",
+          "yijiaofjfje": "300"
+        }
+      ]
+    },
+    "tuifei": { "isShow": false, "svtfList": [] },
+    "zhinajin": { "isShow": false, "svZnjList": [] },
+    "shoujufawen": { "isShow": false, "svSjfwList": [] },
+    "chonghong": { "isShow": false, "svchList": [] }
+  }
+}

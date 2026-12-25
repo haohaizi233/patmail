@@ -1,4 +1,6 @@
-import { downloadXlsxSheets, type XlsxSheet } from '../customer/xlsx-table'
+import { BlobWriter, TextReader, Uint8ArrayReader, ZipWriter } from '@zip.js/zip.js'
+import { downloadXlsxSheets, xlsxBookBytes, type XlsxSheet } from '../customer/xlsx-table'
+import { downloadNamedBlob } from '../utils/download-blob'
 import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
 
 /**
@@ -180,4 +182,80 @@ export function exportAnnuityReportXlsx(
   const datePart = new Date().toISOString().slice(0, 10)
   const sheets = buildAnnuityWorkbookSheets(task, filteredResults)
   downloadXlsxSheets(sheets, `专利年费智能核查报告_${datePart}.xlsx`)
+}
+
+export async function buildAnnuityEvidenceZipBlob(
+  task: AnnuityVerificationTask,
+  filteredResults?: readonly AnnuityCaseResult[],
+): Promise<Blob> {
+  const datePart = new Date().toISOString().slice(0, 10)
+  const results = filteredResults ? [...filteredResults] : Object.values(task.resultsByAppNo)
+  const sheets = buildAnnuityWorkbookSheets(task, results)
+  const xlsxBytes = new Uint8Array(xlsxBookBytes(sheets))
+
+  const sanitizedRecords = results.map(r => ({
+    applicationNumber: r.applicationNumber,
+    caseVolume: r.identity.caseVolume ?? null,
+    executionStatus: r.executionStatus,
+    legalStatus: r.legalStatus,
+    feeStatus: r.feeStatus,
+    riskStatus: r.riskStatus,
+    payableTotal: r.payableTotal,
+    nearestDueDate: r.nearestDueDate,
+    observedAt: r.observedAt,
+    evidenceRefs: r.evidenceRefs,
+    cnipaFees: r.cnipaFees.map(f => ({
+      feeTypeRaw: f.feeTypeRaw,
+      feeCategory: f.feeCategory,
+      patentYear: f.patentYear,
+      payableAmount: f.payableAmount,
+      currency: f.currency,
+      normalDueDate: f.normalDueDate,
+      paymentStatus: f.paymentStatus,
+    })),
+    findings: r.findings.map(f => ({
+      ruleId: f.ruleId,
+      severity: f.severity,
+      confidence: f.confidence,
+      title: f.title,
+      description: f.description,
+    })),
+    manualReview: r.manualReview ?? null,
+  }))
+
+  const evidenceIndex = {
+    schemaVersion: 1,
+    taskId: task.taskId,
+    generatedAt: new Date().toISOString(),
+    policy: task.policy,
+    status: task.status,
+    counts: {
+      total: results.length,
+      succeeded: results.filter(r => r.executionStatus === 'SUCCEEDED').length,
+      failedOrUnknown: results.filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN').length,
+      unpaid: results.filter(r => r.feeStatus === 'UNPAID').length,
+      noPayableRecord: results.filter(r => r.feeStatus === 'NO_PAYABLE_RECORD').length,
+    },
+    files: [
+      `专利年费智能核查报告_${datePart}.xlsx`,
+      'sanitized-fee-records.json',
+      'evidence-index.json',
+    ],
+    securityNote: '本证据包不包含任何 Cookie、SESSION、Authorization 或令牌字段。',
+  }
+
+  const writer = new ZipWriter(new BlobWriter('application/zip'))
+  await writer.add(`专利年费智能核查报告_${datePart}.xlsx`, new Uint8ArrayReader(xlsxBytes))
+  await writer.add('sanitized-fee-records.json', new TextReader(JSON.stringify(sanitizedRecords, null, 2)))
+  await writer.add('evidence-index.json', new TextReader(JSON.stringify(evidenceIndex, null, 2)))
+  return writer.close()
+}
+
+export async function exportAnnuityEvidenceZip(
+  task: AnnuityVerificationTask,
+  filteredResults?: readonly AnnuityCaseResult[],
+): Promise<void> {
+  const datePart = new Date().toISOString().slice(0, 10)
+  const blob = await buildAnnuityEvidenceZipBlob(task, filteredResults)
+  downloadNamedBlob(blob, `专利年费智能核查证据包_${datePart}.zip`)
 }

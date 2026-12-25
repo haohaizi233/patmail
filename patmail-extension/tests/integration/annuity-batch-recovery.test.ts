@@ -305,4 +305,155 @@ describe('annuity batch execution, resume, and account isolation', () => {
     expect(updated.status).toBe('SUCCEEDED')
     expect(updated.completedAppNos).toHaveLength(2)
   })
+
+  it('prefers cpquery authoritative 费足/未缴 status and excludes paid fees from payableTotal & upcoming risk', async () => {
+    const appNo = '2019100111543'
+    const batch = buildIdentityBatch([{ rawInput: appNo, source: 'manual', sourceRowIndex: 1 }])
+    const task: AnnuityVerificationTask = {
+      taskId: 'cpquery-primary',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T12:00:00.000Z',
+      updatedAt: '2026-12-25T12:00:00.000Z',
+      inputSummary: '1 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [appNo],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees'> = {
+      async queryBatchPayableFees() {
+        throw new Error('should not fall back to interactive')
+      },
+      async queryPayableFees() {
+        throw new Error('should not fall back to interactive')
+      },
+      async queryCpqueryFees(no) {
+        return {
+          applicationNumber: no,
+          outcome: 'has_payable',
+          dataSource: 'cpquery',
+          fees: [
+            {
+              applicationNumber: no,
+              feeTypeRaw: '发明专利第9年年费',
+              feeCode: '00010126',
+              payableAmount: '300',
+              currency: 'CNY',
+              dueDate: '2027-02-15',
+              remark: '费足',
+              paymentStatus: 'PAID',
+              paidAmount: '300',
+              actualPaymentDate: '2026-12-18',
+            },
+            {
+              applicationNumber: no,
+              feeTypeRaw: '发明专利第10年年费',
+              feeCode: null,
+              payableAmount: '600',
+              currency: 'CNY',
+              dueDate: '2028-02-07',
+              remark: '未缴',
+              paymentStatus: 'UNPAID',
+            },
+          ],
+          message: '审查信息查询核验：待缴 1 笔 / 已缴 1 笔',
+          observedAt: '2026-12-25T12:00:00.000Z',
+          evidenceRef: 'ev-cpq',
+        }
+      },
+    }
+
+    const updated = await runAnnuityVerificationTask(task, client, {
+      asOfDate: '2026-12-25',
+      cpqueryDelayMs: 0,
+      sleep: async () => {},
+    })
+    expect(updated.status).toBe('SUCCEEDED')
+    const r = updated.resultsByAppNo[appNo]
+    expect(r.feeStatus).toBe('UNPAID')
+    expect(r.riskStatus).toBe('NORMAL')
+    expect(r.nearestDueDate).toBe('2028-02-07')
+    expect(r.payableTotal).toBe('600.00')
+  })
+
+  it('pauses on cpquery rate limit after 1 retry and preserves completed items', async () => {
+    const appNos = [makeAppNo(1), makeAppNo(2)]
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: 'cpq-ratelimit',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-25T12:00:00.000Z',
+      updatedAt: '2026-12-25T12:00:00.000Z',
+      inputSummary: '2 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    let secondCalls = 0
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees'> = {
+      async queryBatchPayableFees() {
+        throw new Error('unused')
+      },
+      async queryPayableFees() {
+        throw new Error('unused')
+      },
+      async queryCpqueryFees(no) {
+        if (no === appNos[1]) {
+          secondCalls += 1
+          return {
+            applicationNumber: no,
+            outcome: 'rate_limited',
+            dataSource: 'cpquery',
+            fees: [],
+            message: 'HTTP 400',
+            errorClass: 'retryable',
+            observedAt: '2026-12-25T12:00:00.000Z',
+            evidenceRef: 'ev-rl',
+          }
+        }
+        return {
+          applicationNumber: no,
+          outcome: 'all_paid',
+          dataSource: 'cpquery',
+          fees: [
+            {
+              applicationNumber: no,
+              feeTypeRaw: '发明专利第9年年费',
+              feeCode: null,
+              payableAmount: '300',
+              currency: 'CNY',
+              dueDate: '2027-02-15',
+              remark: '费足',
+              paymentStatus: 'PAID',
+              paidAmount: '300',
+              actualPaymentDate: '2026-12-18',
+            },
+          ],
+          message: '费足',
+          observedAt: '2026-12-25T12:00:00.000Z',
+          evidenceRef: 'ev-paid',
+        }
+      },
+    }
+
+    const paused = await runAnnuityVerificationTask(task, client, {
+      asOfDate: '2026-12-25',
+      cpqueryDelayMs: 0,
+      sleep: async () => {},
+    })
+    expect(secondCalls).toBe(2)
+    expect(paused.status).toBe('PAUSED')
+    expect(paused.completedAppNos).toEqual([appNos[0]])
+    expect(paused.resultsByAppNo[appNos[0]].feeStatus).toBe('PAID')
+    expect(paused.resultsByAppNo[appNos[1]].errorCode).toBe('rate_limited')
+  })
 })

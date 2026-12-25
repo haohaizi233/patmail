@@ -12,12 +12,14 @@ export type CnipaReadOnlyOperation =
   | 'check_cpquery_session'
   | 'query_batch_payable_fees'
   | 'query_single_payable_fees'
+  | 'query_cpquery_fee_detail'
 
 export const CNIPA_READONLY_OPERATION_WHITELIST: ReadonlySet<CnipaReadOnlyOperation> = new Set([
   'check_interactive_session',
   'check_cpquery_session',
   'query_batch_payable_fees',
   'query_single_payable_fees',
+  'query_cpquery_fee_detail',
 ])
 
 export const CNIPA_CAPABILITIES = {
@@ -25,7 +27,7 @@ export const CNIPA_CAPABILITIES = {
   queryPayableFees: 'AVAILABLE' as CnipaCapabilityStatus,
   queryBatchPayableFees: 'AVAILABLE' as CnipaCapabilityStatus,
   queryPatent: 'UNKNOWN' as CnipaCapabilityStatus,
-  queryHistoricalFees: 'UNKNOWN' as CnipaCapabilityStatus,
+  queryHistoricalFees: 'AVAILABLE' as CnipaCapabilityStatus,
   queryLegalStatus: 'UNKNOWN' as CnipaCapabilityStatus,
 } as const
 
@@ -49,12 +51,29 @@ export interface CnipaPayableFeeEntry {
   currency: string | null
   dueDate: string | null
   remark: string | null
+  paymentStatus?: 'PAID' | 'UNPAID' | 'PARTIALLY_PAID' | 'UNKNOWN'
+  paidAmount?: string | null
+  actualPaymentDate?: string | null
+  receiptNumber?: string | null
+  payerName?: string | null
+  rawStatus?: string | null
+  isSurcharge?: boolean
   raw?: CnipaRawFeeItem
 }
 
 export interface CnipaApplicationFeeOutcome {
   applicationNumber: string
-  outcome: 'has_payable' | 'no_payable_record' | 'invalid_number' | 'auth_required' | 'permission_denied' | 'rate_limited' | 'parse_error' | 'error'
+  outcome:
+    | 'has_payable'
+    | 'all_paid'
+    | 'no_payable_record'
+    | 'invalid_number'
+    | 'auth_required'
+    | 'permission_denied'
+    | 'rate_limited'
+    | 'parse_error'
+    | 'error'
+  dataSource?: 'cpquery' | 'interactive'
   fees: CnipaPayableFeeEntry[]
   message: string
   errorClass?: CnipaErrorClass
@@ -89,4 +108,5 @@ export interface CnipaPlatformCapabilities {
     applicationNumbers: readonly string[],
     options?: { tabId?: number; size?: number; current?: number },
   ): Promise<CnipaBatchFeeQueryResult>
+  queryCpqueryFees?(applicationNumber: string, tabId?: number): Promise<CnipaApplicationFeeOutcome>
 }

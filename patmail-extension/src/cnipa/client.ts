@@ -1,4 +1,4 @@
-import { parseBatchPayableResponse } from './parsers'
+import { parseBatchPayableResponse, parseCpqueryFeeDetailResponse } from './parsers'
 import {
   CNIPA_HTTP_CHANNEL,
   CNIPA_SESSION_CHANNEL,
@@ -160,12 +160,45 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
     return {
       applicationNumber,
       outcome: 'error',
+      dataSource: 'interactive',
       fees: [],
       message: batch.message || '未返回对应申请号结果。',
       errorClass: batch.errorClass ?? 'unknown',
       observedAt: batch.observedAt,
       evidenceRef: `cnipa-single-miss-${Date.now()}`,
     }
+  }
+
+  async queryCpqueryFees(applicationNumber: string, tabId?: number): Promise<CnipaApplicationFeeOutcome> {
+    const observedAt = new Date().toISOString()
+    const reply = (await this.sendMessage({
+      channel: CNIPA_HTTP_CHANNEL,
+      operation: 'query_cpquery_fee_detail',
+      tabId,
+      applicationNumber,
+    })) as HttpMessageReply | undefined
+
+    if (!reply || (!reply.ok && reply.httpStatus === undefined)) {
+      const message = reply?.error || 'CNIPA 审查信息查询通道未响应或标签页已关闭。'
+      return {
+        applicationNumber,
+        outcome: reply?.code === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
+        dataSource: 'cpquery',
+        fees: [],
+        message,
+        errorClass: reply?.code === 'AUTH_REQUIRED' ? 'manual_intervention' : 'retryable',
+        observedAt,
+        evidenceRef: `cnipa-cpq-err-${Date.now()}`,
+      }
+    }
+
+    return parseCpqueryFeeDetailResponse({
+      applicationNumber,
+      httpStatus: reply.httpStatus ?? 0,
+      body: reply.body,
+      observedAt: reply.observedAt ?? observedAt,
+      evidenceRef: `cnipa-cpq-fyxx-${Date.now()}`,
+    })
   }
 }
 

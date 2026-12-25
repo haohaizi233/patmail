@@ -11,12 +11,22 @@ import {
   type AnnuityExcelColumnKey,
   type AnnuitySheetPreview,
 } from '../../annuity/import'
-import { exportAnnuityReportXlsx } from '../../annuity/export'
+import { searchFees } from '../../query/query-requests'
+import { MessageType } from '../../shared/message'
+import type { FeeSearchRow } from '../../api/fee-search-types'
+import {
+  aggregateEasyFeeSnapshots,
+  buildIdentityBatchFromEasyFeeRows,
+  type EasyAnnuityFeeSnapshot,
+  type EasySystemMode,
+} from '../../annuity/easy-source'
+import { exportAnnuityEvidenceZip, exportAnnuityReportXlsx } from '../../annuity/export'
 import type { IdentityBatchSummary, PatentIdentity } from '../../annuity/identity'
 import { sumMoney } from '../../annuity/money'
 import type { ReconciliationDiffItem } from '../../annuity/reconciliation'
 import type { AnnuityRiskFinding } from '../../annuity/risk-rules'
 import { runAnnuityVerificationTask } from '../../annuity/runner'
+import { mapAnnuityRunResults } from '../../annuity/telemetry-mapper'
 import {
   buildAnnuityOwnerScope,
   listAnnuityTasks,
@@ -36,10 +46,30 @@ const props = withDefaults(defineProps<{ embedded?: boolean; isActive?: boolean 
 defineEmits<{ back: [] }>()
 
 const client = createCnipaClient()
-// EASY 只读双源桥接（受后台 WorkflowWal 保护）
-const _easyBridge = createWorkflowBridge('patent-annuity-verification')
-void _easyBridge
+const easyBridges: Record<EasySystemMode, ReturnType<typeof createWorkflowBridge>> = {
+  large: createWorkflowBridge('patent-annuity-verification', 'large'),
+  sme: createWorkflowBridge('patent-annuity-verification', 'sme'),
+}
 const { connection } = useWorkspace()
+
+// EASY 在线导入条件
+const easySelectedSystems = ref<EasySystemMode[]>(['large', 'sme'])
+const easyKeywordAppNo = ref('')
+const easyKeywordVolume = ref('')
+const easyDueDateFrom = ref('')
+const easyDueDateTo = ref('')
+const easyImporting = ref(false)
+const easyImportNote = ref('')
+
+// 自定义关注周期 & 导出范围
+const customWatchDays = ref<number>(90)
+const exportScope = ref<'all' | 'filtered' | 'anomalies'>('filtered')
+const exportingZip = ref(false)
+const exportScopeOptions = [
+  { value: 'filtered' as const, label: '导出当前筛选' },
+  { value: 'all' as const, label: '导出全部结果' },
+  { value: 'anomalies' as const, label: '导出仅异常' },
+]
 
 const interactiveSession = ref<CnipaSessionState | null>(null)
 const cpquerySession = ref<CnipaSessionState | null>(null)
@@ -73,7 +103,11 @@ const watchWindowOptions = [
   { value: 30, label: '未来 30 天' },
   { value: 60, label: '未来 60 天' },
   { value: 90, label: '未来 90 天（推荐）' },
+  { value: -1, label: '自定义天数' },
 ]
+const effectiveWatchWindowDays = computed(() =>
+  watchWindowDays.value > 0 ? watchWindowDays.value : Math.min(Math.max(Number(customWatchDays.value) || 90, 1), 365),
+)
 const batchSizeOptions = [
   { value: 1, label: '1 件 / 批（逐件保守）' },
   { value: 5, label: '5 件 / 批' },
@@ -239,7 +273,7 @@ function executionLabel(status: string): string {
 
 function feeStatusLabel(status: string): string {
   const map: Record<string, string> = {
-    PAID: '已缴',
+    PAID: '已缴（费足）',
     UNPAID: '待缴',
     PARTIALLY_PAID: '部分已缴',
     NOT_APPLICABLE: '不适用',
@@ -370,21 +404,134 @@ function loadHistory(): void {
   historyTasks.value = listAnnuityTasks(ownerScope.value)
 }
 
-function selectHistoryTask(task: AnnuityVerificationTask): void {
-  currentTask.value = task
+function toggleEasySystem(sys: EasySystemMode): void {
+  if (easySelectedSystems.value.includes(sys)) {
+    easySelectedSystems.value = easySelectedSystems.value.filter(s => s !== sys)
+  } else {
+    easySelectedSystems.value = [...easySelectedSystems.value, sys]
+  }
+}
+
+async function importFromEasyOnline(): Promise<void> {
+  if (easyImporting.value) return
+  importError.value = ''
+  easyImportNote.value = ''
+  if (easySelectedSystems.value.length === 0) {
+    importError.value = '请至少勾选一个 EASY 系统（大客户或中小客户）。'
+    return
+  }
+  easyImporting.value = true
+  try {
+    const rowsBySystem: Array<{ system: EasySystemMode; rows: FeeSearchRow[] }> = []
+    const errors: string[] = []
+    for (const sys of easySelectedSystems.value) {
+      const res = await searchFees(easyBridges[sys], {
+        query: {
+          pageIndex: 1,
+          pageSize: 100,
+          ...(easyKeywordAppNo.value.trim() ? { app_no: easyKeywordAppNo.value.trim(), is_fuzzy_query_app_no: true } : {}),
+          ...(easyKeywordVolume.value.trim() ? { case_volume: easyKeywordVolume.value.trim(), is_fuzzy_query_case_volume: true } : {}),
+          ...(easyDueDateFrom.value ? { pay_due_date_from: easyDueDateFrom.value } : {}),
+          ...(easyDueDateTo.value ? { pay_due_date_to: easyDueDateTo.value } : {}),
+        },
+      })
+      if (res.type === MessageType.SearchFeeResult && res.payload.ok) {
+        rowsBySystem.push({ system: sys, rows: res.payload.data.rows })
+      } else {
+        const msg =
+          res.type === MessageType.Error
+            ? res.payload.message
+            : res.type === MessageType.SearchFeeResult && !res.payload.ok
+              ? res.payload.error.message
+              : 'EASY 未返回有效费用列表'
+        errors.push(`${sys === 'large' ? '大客户' : '中小客户'}：${msg}`)
+      }
+    }
+    const summary = buildIdentityBatchFromEasyFeeRows(rowsBySystem)
+    batchSummary.value = summary
+    const totalRows = rowsBySystem.reduce((s, x) => s + x.rows.length, 0)
+    easyImportNote.value = `已从 EASY 读取 ${totalRows} 条费用记录，识别 ${summary.validUniqueCount} 件有效去重专利。`
+    if (errors.length > 0) importError.value = errors.join('；')
+  } finally {
+    easyImporting.value = false
+  }
+}
+
+async function fetchEasyFeesForAppNos(appNos: readonly string[]): Promise<EasyAnnuityFeeSnapshot> {
+  const observedAt = new Date().toISOString()
+  const systems = easySelectedSystems.value.length > 0 ? easySelectedSystems.value : (['large', 'sme'] as EasySystemMode[])
+  const rowsBySystem: Array<{ system: EasySystemMode; rows: FeeSearchRow[] }> = []
+  const errors: string[] = []
+  let complete = true
+
+  for (const sys of systems) {
+    const collected: FeeSearchRow[] = []
+    for (let i = 0; i < appNos.length; i += 20) {
+      const chunk = appNos.slice(i, i + 20)
+      const res = await searchFees(easyBridges[sys], {
+        query: {
+          pageIndex: 1,
+          pageSize: 100,
+          app_no: chunk.join(';'),
+          is_fuzzy_query_app_no: false,
+        },
+      })
+      if (res.type === MessageType.SearchFeeResult && res.payload.ok) {
+        collected.push(...res.payload.data.rows)
+      } else {
+        complete = false
+        const msg =
+          res.type === MessageType.Error
+            ? res.payload.message
+            : res.type === MessageType.SearchFeeResult && !res.payload.ok
+              ? res.payload.error.message
+              : 'EASY 未返回有效费用列表'
+        errors.push(`${sys === 'large' ? '大客户' : '中小客户'}费用拉取失败：${msg}`)
+      }
+    }
+    rowsBySystem.push({ system: sys, rows: collected })
+  }
+  return aggregateEasyFeeSnapshots(rowsBySystem, observedAt, errors, complete)
+}
+
+function selectHistoryTask(task: AnnuityVerificationTask, subset: 'all' | 'failed' | 'anomaly' | 'unpaid' = 'all'): void {
+  if (subset === 'all') {
+    currentTask.value = task
+    batchSummary.value = {
+      totalRaw: task.identities.length,
+      validUniqueCount: task.completedAppNos.length + task.pendingAppNos.length,
+      duplicateCount: 0,
+      invalidCount: 0,
+      multiCaseAppNoCount: 0,
+      items: task.identities,
+      uniqueValidAppNumbers: [...task.completedAppNos, ...task.pendingAppNos],
+      duplicateAppNumbers: [],
+      ambiguousAppNumbers: [],
+    }
+    statusTone.value = 'info'
+    statusNotice.value = `已载入历史任务 ${task.taskId}`
+    return
+  }
+  const values = Object.values(task.resultsByAppNo)
+  const picked = values.filter(r => {
+    if (subset === 'failed') return r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN' || r.executionStatus === 'AUTH_REQUIRED'
+    if (subset === 'anomaly') return r.findings.length > 0 || r.reconciliationDiffs.length > 0
+    return r.feeStatus === 'UNPAID'
+  })
+  const pickedNos = picked.map(r => r.applicationNumber)
   batchSummary.value = {
-    totalRaw: task.identities.length,
-    validUniqueCount: task.completedAppNos.length + task.pendingAppNos.length,
+    totalRaw: picked.length,
+    validUniqueCount: pickedNos.length,
     duplicateCount: 0,
     invalidCount: 0,
     multiCaseAppNoCount: 0,
-    items: task.identities,
-    uniqueValidAppNumbers: [...task.completedAppNos, ...task.pendingAppNos],
+    items: picked.map(r => r.identity),
+    uniqueValidAppNumbers: pickedNos,
     duplicateAppNumbers: [],
     ambiguousAppNumbers: [],
   }
   statusTone.value = 'info'
-  statusNotice.value = `已载入历史任务 ${task.taskId}`
+  statusNotice.value = `已从历史任务 ${task.taskId} 提取 ${pickedNos.length} 件（${subset}），点击「开始核查」即可复查。`
 }
 
 async function startVerification(resume = false): Promise<void> {
@@ -409,7 +556,7 @@ async function startVerification(resume = false): Promise<void> {
       policy: {
         mode: mode.value,
         annualFeeOnly: annualFeeOnly.value,
-        watchWindowDays: watchWindowDays.value,
+        watchWindowDays: effectiveWatchWindowDays.value,
         batchSize: batchSize.value,
         saveEvidence: true,
       },
@@ -432,6 +579,11 @@ async function startVerification(resume = false): Promise<void> {
   running.value = true
   pauseRequested.value = false
   cancelRequested.value = false
+  const prevCompletedSnapshot = new Set(task.completedAppNos)
+  const prevStatusesSnapshot = new Map(
+    Object.entries(task.resultsByAppNo).map(([appNo, r]) => [appNo, r.executionStatus]),
+  )
+  let latestTelemetrySummary: ReturnType<typeof mapAnnuityRunResults> | null = null
   try {
     const updated = await executeWorkflowAction({
       workflowId: 'patent-annuity-verification',
@@ -439,9 +591,19 @@ async function startVerification(resume = false): Promise<void> {
       trigger: resume ? 'resume' : 'manual',
       completionMode: 'classified-result',
       action: async handle => {
+        const easySnapshot = task.policy.mode === 'dual_easy'
+          ? await fetchEasyFeesForAppNos(task.pendingAppNos)
+          : null
+        if (easySnapshot?.errors.length) {
+          statusTone.value = 'warn'
+          statusNotice.value = `EASY 部分数据读取不完整（将标记 R010）：${easySnapshot.errors.join('；')}`
+        }
         const res = await runAnnuityVerificationTask(task, client, {
           shouldPause: () => pauseRequested.value,
           shouldCancel: () => cancelRequested.value,
+          easyFeesByAppNo: easySnapshot?.easyFeesByAppNo,
+          easyMatchesByAppNo: easySnapshot?.easyMatchesByAppNo,
+          easyQueryComplete: easySnapshot?.easyQueryComplete,
           onProgress: (t, eta) => {
             currentTask.value = { ...t }
             etaMs.value = eta
@@ -451,25 +613,39 @@ async function startVerification(resume = false): Promise<void> {
             loadHistory()
           },
         })
-        handle.recordResult({
-          status: res.status === 'SUCCEEDED' ? 'verified' : res.status === 'PARTIAL' ? 'pending' : 'failed',
-          count: res.completedAppNos.length,
-          unit: 'checked_record',
+        const mapped = mapAnnuityRunResults(res, {
+          previousCompletedAppNos: prevCompletedSnapshot,
+          previousResultStatuses: prevStatusesSnapshot,
         })
+        latestTelemetrySummary = mapped
+        for (const item of mapped.items) {
+          handle.recordResult({
+            metricId: item.metricId,
+            unit: item.unit,
+            status: item.status,
+            count: item.count,
+            operationId: item.operationId,
+            businessItemId: item.businessItemId,
+            ...(item.reasonCode ? { reasonCode: item.reasonCode } : {}),
+          })
+        }
         return res
       },
       classifyResult: result => ({
-        status:
+        status: latestTelemetrySummary?.terminalStatus ?? (
           result.status === 'CANCELLED'
             ? 'cancelled'
             : result.status === 'AUTH_REQUIRED'
               ? 'blocked'
-              : result.status === 'PARTIAL'
-                ? 'partial_success'
-                : result.status === 'SUCCEEDED'
-                  ? 'success'
-                  : 'failed',
-        metrics: {
+              : result.status === 'PAUSED'
+                ? 'interrupted'
+                : result.status === 'PARTIAL'
+                  ? 'partial_success'
+                  : result.status === 'SUCCEEDED'
+                    ? 'success'
+                    : 'failed'
+        ),
+        metrics: latestTelemetrySummary?.metrics ?? {
           completed: result.completedAppNos.length,
           pending: result.pendingAppNos.length,
           requests: result.telemetry.requestCount,
@@ -480,6 +656,12 @@ async function startVerification(resume = false): Promise<void> {
     if (updated.status === 'AUTH_REQUIRED') {
       statusTone.value = 'warn'
       statusNotice.value = 'CNIPA 登录已失效或受限，任务已安全暂停。请重新登录后点击“继续核查”。'
+    } else if (updated.status === 'PAUSED') {
+      const hasRateLimit = Object.values(updated.resultsByAppNo).some(r => r.errorCode === 'rate_limited')
+      statusTone.value = 'warn'
+      statusNotice.value = hasRateLimit
+        ? `CNIPA 审查信息查询触发访问频控，已自动暂停并保留已完成 ${updated.completedAppNos.length} 件。请稍等数秒后点击“继续核查”或“重试失败项”。`
+        : `已暂停当前核查，已完成 ${updated.completedAppNos.length} 件并已本地保存。`
     } else if (updated.status === 'SUCCEEDED') {
       statusTone.value = 'ok'
       statusNotice.value = '核查完成！提示：无应缴费记录不代表历史费用已全部缴纳。'
@@ -498,10 +680,12 @@ async function startVerification(resume = false): Promise<void> {
 
 function nearestFeeSummary(result: AnnuityCaseResult): string {
   const dated = result.cnipaFees
-    .filter(f => f.paymentStatus === 'UNPAID' && f.normalDueDate)
+    .filter(f => (f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID') && f.normalDueDate)
     .sort((a, b) => (a.normalDueDate ?? '').localeCompare(b.normalDueDate ?? ''))
   const first = dated[0]
-  if (!first) return '—'
+  if (!first) {
+    return result.feeStatus === 'PAID' ? '已缴清（费足）' : '—'
+  }
   const yearLabel = first.patentYear ? `第${first.patentYear}年` : (first.feeTypeRaw || first.feeType || '')
   return `${yearLabel} ${first.payableAmount ? `¥${first.payableAmount}` : ''}`.trim()
 }
@@ -531,11 +715,31 @@ function saveReview(status: 'CONFIRMED_ANOMALY' | 'ACCEPTED_DIFF' | 'MANUAL_FOLL
   statusNotice.value = `已保存本地人工复核记录（不写回 EASY）：${updated.applicationNumber}`
 }
 
+function resultsForExport(): AnnuityCaseResult[] {
+  if (exportScope.value === 'all') return allResults.value
+  if (exportScope.value === 'anomalies') {
+    return allResults.value.filter(r => r.findings.length > 0 || r.reconciliationDiffs.length > 0 || r.executionStatus !== 'SUCCEEDED')
+  }
+  return filteredResults.value
+}
+
 function exportReport(): void {
   if (!currentTask.value) return
   currentTask.value.telemetry.exportCount += 1
   saveAnnuityTask(currentTask.value)
-  exportAnnuityReportXlsx(currentTask.value, filteredResults.value)
+  exportAnnuityReportXlsx(currentTask.value, resultsForExport())
+}
+
+async function exportEvidenceZip(): Promise<void> {
+  if (!currentTask.value || exportingZip.value) return
+  exportingZip.value = true
+  try {
+    currentTask.value.telemetry.exportCount += 1
+    saveAnnuityTask(currentTask.value)
+    await exportAnnuityEvidenceZip(currentTask.value, resultsForExport())
+  } finally {
+    exportingZip.value = false
+  }
 }
 
 function matrixCellText(result: AnnuityCaseResult, year: number): string {
@@ -550,7 +754,10 @@ function matrixCellText(result: AnnuityCaseResult, year: number): string {
 function matrixCellTitle(result: AnnuityCaseResult, year: number): string {
   const hit = result.cnipaFees.find(f => f.patentYear === year)
   if (!hit) return `第 ${year} 年：未返回官方记录（不代表已缴）`
-  return `第 ${year} 年 · ${hit.feeTypeRaw || hit.feeType || '费用'} · 金额 ${hit.payableAmount ?? '未知'} · 截止 ${hit.normalDueDate ?? '未知'}`
+  const paidInfo = hit.paymentStatus === 'PAID'
+    ? ` · 实缴 ${hit.paidAmount ?? hit.payableAmount ?? '未知'}${hit.actualPaymentDate ? `（${hit.actualPaymentDate}）` : ''}`
+    : ''
+  return `第 ${year} 年 · ${hit.feeTypeRaw || hit.feeType || '费用'} · ${feeStatusLabel(hit.paymentStatus)} · 金额 ${hit.payableAmount ?? '未知'} · 截止 ${hit.normalDueDate ?? '未知'}${paidInfo}`
 }
 
 function matrixCellClass(result: AnnuityCaseResult, year: number): string {
@@ -593,14 +800,14 @@ onMounted(() => {
           <div class="annuity-conn-top">
             <div>
               <strong>CNIPA 专利缴费服务</strong>
-              <small>主查询源 · interactive.cponline.cnipa.gov.cn</small>
+              <small>降级兜底源 · interactive.cponline.cnipa.gov.cn</small>
             </div>
             <span class="tag" :class="interactiveSession?.authenticated ? 'green' : 'orange'">
               {{ interactiveSession?.authenticated ? '已连接' : '未连接' }}
             </span>
           </div>
           <div class="annuity-conn-foot">
-            <span>{{ interactiveSession?.displayName ? `当前账号：${interactiveSession.displayName}` : (interactiveSession?.message || '请打开并登录官方缴费查询页') }}</span>
+            <span>{{ interactiveSession?.displayName ? `当前账号：${interactiveSession.displayName}` : (interactiveSession?.message || '仅在未登录审查信息查询时作为兜底') }}</span>
             <button v-if="!interactiveSession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('interactive')">
               打开缴费页
             </button>
@@ -611,14 +818,14 @@ onMounted(() => {
           <div class="annuity-conn-top">
             <div>
               <strong>CNIPA 审查信息查询</strong>
-              <small>辅助源 · cpquery.cponline.cnipa.gov.cn</small>
+              <small>权威主源 · cpquery.cponline.cnipa.gov.cn</small>
             </div>
-            <span class="tag" :class="cpquerySession?.authenticated ? 'green' : 'gray'">
+            <span class="tag" :class="cpquerySession?.authenticated ? 'green' : 'orange'">
               {{ cpquerySession?.authenticated ? '已连接' : '未连接' }}
             </span>
           </div>
           <div class="annuity-conn-foot">
-            <span>{{ cpquerySession?.displayName ? `当前账号：${cpquerySession.displayName}` : '用于后续历史费用与法律状态核对' }}</span>
+            <span>{{ cpquerySession?.displayName ? `当前账号：${cpquerySession.displayName}` : '核验「费足 / 未缴」状态与历史已缴记录' }}</span>
             <button v-if="!cpquerySession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('cpquery')">
               打开查询页
             </button>
@@ -762,9 +969,39 @@ onMounted(() => {
       </div>
 
       <div v-else-if="sourceTab === 'easy'" class="annuity-source-box">
-        <div class="annuity-easy-note">
-          <strong>已复用 PatMail 统一 EASY 桥接（受后台 WorkflowWal 保护）</strong>
-          <p>当前双源对账支持在「Excel / CSV 导入」中映射内部官费与期限字段；后续将联动“专利查询 / 费用查询”页面实现跨页勾选一键推送。</p>
+        <div class="annuity-map-panel">
+          <div class="annuity-inline-actions">
+            <label class="home-picker-item annuity-check-chip">
+              <input :checked="easySelectedSystems.includes('large')" type="checkbox" @change="toggleEasySystem('large')">
+              <span>大客户 EASY</span>
+            </label>
+            <label class="home-picker-item annuity-check-chip">
+              <input :checked="easySelectedSystems.includes('sme')" type="checkbox" @change="toggleEasySystem('sme')">
+              <span>中小客户 EASY</span>
+            </label>
+          </div>
+          <div class="annuity-map-grid">
+            <label class="annuity-field">
+              <span>申请号关键词（可选）</span>
+              <input v-model="easyKeywordAppNo" class="annuity-input" placeholder="如 20242001">
+            </label>
+            <label class="annuity-field">
+              <span>我方文号关键词（可选）</span>
+              <input v-model="easyKeywordVolume" class="annuity-input" placeholder="如 H2024-">
+            </label>
+            <label class="annuity-field">
+              <span>应付期限起（可选）</span>
+              <input v-model="easyDueDateFrom" type="date" class="annuity-input">
+            </label>
+            <label class="annuity-field">
+              <span>应付期限止（可选）</span>
+              <input v-model="easyDueDateTo" type="date" class="annuity-input">
+            </label>
+            <button type="button" class="solid" :disabled="easyImporting" @click="importFromEasyOnline">
+              {{ easyImporting ? '正在读取…' : '从 EASY 读取案件' }}
+            </button>
+          </div>
+          <p v-if="easyImportNote" class="annuity-alert ok">{{ easyImportNote }}</p>
         </div>
       </div>
 
@@ -777,7 +1014,10 @@ onMounted(() => {
           </div>
           <div class="annuity-inline-actions">
             <span class="tag gray">{{ executionLabel(item.status) }}</span>
-            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item)">载入任务</button>
+            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item, 'all')">全部</button>
+            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item, 'failed')">仅失败</button>
+            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item, 'anomaly')">仅异常</button>
+            <button type="button" class="home-tool-btn" @click="selectHistoryTask(item, 'unpaid')">仅待缴</button>
           </div>
         </div>
       </div>
@@ -817,6 +1057,10 @@ onMounted(() => {
             <span>关注周期</span>
             <ThemeSelect v-model="watchWindowDays" :options="watchWindowOptions" :disabled="running" aria-label="关注周期" />
           </label>
+          <label v-if="watchWindowDays === -1" class="annuity-field annuity-custom-days">
+            <span>自定义天数</span>
+            <input v-model.number="customWatchDays" type="number" min="1" max="365" class="annuity-input" :disabled="running">
+          </label>
           <label class="annuity-field">
             <span>批次大小</span>
             <ThemeSelect v-model="batchSize" :options="batchSizeOptions" :disabled="running" aria-label="批次大小" />
@@ -849,7 +1093,13 @@ onMounted(() => {
           </button>
           <button v-if="running" type="button" class="ghost" @click="pauseRequested = true">暂停</button>
           <button v-if="running" type="button" class="ghost" @click="cancelRequested = true">取消</button>
-          <button type="button" class="ghost" :disabled="!currentTask" @click="exportReport">导出 Excel 报告</button>
+          <div v-if="currentTask" class="annuity-export-select">
+            <ThemeSelect v-model="exportScope" :options="exportScopeOptions" aria-label="导出范围" />
+          </div>
+          <button type="button" class="ghost" :disabled="!currentTask" @click="exportReport">导出 Excel</button>
+          <button type="button" class="ghost" :disabled="!currentTask || exportingZip" @click="exportEvidenceZip">
+            {{ exportingZip ? '打包中…' : '证据 ZIP' }}
+          </button>
         </div>
       </div>
 
@@ -967,13 +1217,15 @@ onMounted(() => {
                 <th>费用名称</th>
                 <th>年度</th>
                 <th>应缴金额</th>
+                <th>实缴金额</th>
+                <th>缴费日期</th>
                 <th>正常期限</th>
                 <th>状态</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="feeDetailRows.length === 0">
-                <td colspan="7" class="annuity-empty-cell">当前结果暂未包含费用明细记录。</td>
+                <td colspan="9" class="annuity-empty-cell">当前结果暂未包含费用明细记录。</td>
               </tr>
               <tr v-for="f in feeDetailRows" :key="f.recordId">
                 <td class="mono">{{ f.applicationNumber }}</td>
@@ -981,8 +1233,14 @@ onMounted(() => {
                 <td>{{ f.feeTypeRaw || f.feeType || '未分类' }}</td>
                 <td>{{ f.patentYear ? `第 ${f.patentYear} 年` : '—' }}</td>
                 <td class="mono">{{ f.payableAmount ? `¥${f.payableAmount}` : '—' }}</td>
+                <td class="mono">{{ f.paidAmount ? `¥${f.paidAmount}` : '—' }}</td>
+                <td class="mono">{{ f.actualPaymentDate ?? '—' }}</td>
                 <td class="mono">{{ f.normalDueDate ?? '—' }}</td>
-                <td>{{ feeStatusLabel(f.paymentStatus) }}</td>
+                <td>
+                  <span class="tag" :class="f.paymentStatus === 'PAID' ? 'green' : f.paymentStatus === 'UNPAID' ? 'orange' : 'gray'">
+                    {{ feeStatusLabel(f.paymentStatus) }}
+                  </span>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -1128,6 +1386,11 @@ onMounted(() => {
 .annuity-easy-note { padding: 12px 14px; border-radius: 12px; border: 1px solid #f3e4ec; background: #fff9fc; }
 .annuity-easy-note strong { font-size: 13px; color: var(--text); }
 .annuity-easy-note p { margin: 4px 0 0; font-size: 12px; color: #66758f; line-height: 1.5; }
+.annuity-input { width: 100%; height: 36px; border: 1px solid #eadff0; border-radius: 10px; padding: 0 10px; font-size: 13px; background: #fff; }
+.annuity-custom-days { width: 110px; min-width: 110px; }
+.annuity-export-select { width: 132px; }
+.annuity-export-select :deep(.theme-select) { display: block; width: 100%; }
+.annuity-export-select :deep(.theme-select-trigger) { width: 100%; height: 36px; border-radius: 10px; border-color: #eadff0; font-size: 12.5px; }
 .annuity-history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid #f3e7ee; background: #fffbfd; }
 .annuity-history-item strong { display: block; font-size: 13px; }
 .annuity-history-item small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--sub); }

@@ -1,4 +1,8 @@
-import { CNIPA_HTTP_CHANNEL, CNIPA_INTERACTIVE_ORIGIN } from '../cnipa/session-contract'
+import {
+  CNIPA_CPQUERY_ORIGIN,
+  CNIPA_HTTP_CHANNEL,
+  CNIPA_INTERACTIVE_ORIGIN,
+} from '../cnipa/session-contract'
 import { isRecord } from '../shared/guards'
 
 const MAX_BATCH_SIZE = 50
@@ -96,6 +100,85 @@ async function executeBatchPayableQueryInPage(
   }
 }
 
+/**
+ * 严格白名单只读执行函数：仅允许在 `cpquery.cponline.cnipa.gov.cn` 页面 MAIN world
+ * 通过原生 `XMLHttpRequest` 调用 `POST /api/view/gn/fyxx`（以便 RuiShu 原生 XHR Hook 自动附带签名参数）。
+ * 函数必须完全自包含，严禁引用任何模块级变量或函数，绝不返回 Token / Cookie。
+ */
+async function executeCpqueryFeeDetailInPage(applicationNumber: string): Promise<InPageFetchResult> {
+  const observedAt = new Date().toISOString()
+  if (location.origin !== 'https://cpquery.cponline.cnipa.gov.cn') {
+    return {
+      ok: false,
+      httpStatus: 0,
+      body: null,
+      observedAt,
+      code: 'TARGET_CHANGED',
+      error: '所选标签页不是专利审查信息查询官方页面。',
+    }
+  }
+  const token = localStorage.getItem('ACCESS_TOKEN') || ''
+  const userId = localStorage.getItem('USER_ID') || ''
+  const userType = localStorage.getItem('USER_TYPE') || ''
+  if (!token) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      body: { code: 401, message: 'Not Authenticated' },
+      observedAt,
+      code: 'AUTH_REQUIRED',
+      error: '专利审查信息查询未登录或令牌缺失，请在浏览器重新登录。',
+    }
+  }
+
+  return await new Promise<InPageFetchResult>((resolve) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/view/gn/fyxx', true)
+    xhr.timeout = 25000
+    xhr.setRequestHeader('Accept', 'application/json, text/plain, */*')
+    xhr.setRequestHeader('Content-Type', 'application/json;charset=UTF-8')
+    xhr.setRequestHeader('Authorization', 'Bearer ' + token)
+    if (userId) xhr.setRequestHeader('userId', userId)
+    if (userType) xhr.setRequestHeader('userType', userType)
+    xhr.onreadystatechange = () => {
+      if (xhr.readyState !== 4) return
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(xhr.responseText || '')
+      } catch {
+        parsed = null
+      }
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        httpStatus: xhr.status,
+        body: parsed,
+        observedAt,
+      })
+    }
+    xhr.ontimeout = () => {
+      resolve({
+        ok: false,
+        httpStatus: 0,
+        body: null,
+        observedAt,
+        code: 'NETWORK_ERROR',
+        error: '请求 CNIPA 审查信息费用详情超时。',
+      })
+    }
+    xhr.onerror = () => {
+      resolve({
+        ok: false,
+        httpStatus: 0,
+        body: null,
+        observedAt,
+        code: 'NETWORK_ERROR',
+        error: '请求 CNIPA 审查信息费用详情网络中断。',
+      })
+    }
+    xhr.send(JSON.stringify({ zhuanlisqh: applicationNumber }))
+  })
+}
+
 function isTrustedCaller(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
   try {
     const url = new URL(sender.url ?? '')
@@ -113,6 +196,59 @@ export async function handleCnipaHttpMessage(
     return { ok: false, code: 'INVALID_CALLER', error: 'CNIPA 查询通道调用方无效。' }
   }
   const operation = typeof message.operation === 'string' ? message.operation : ''
+  if (operation === 'query_cpquery_fee_detail') {
+    const appNo = typeof message.applicationNumber === 'string' ? message.applicationNumber.trim() : ''
+    if (!appNo) {
+      return { ok: false, code: 'INVALID_INPUT', error: '申请号为空。' }
+    }
+    try {
+      const candidates: number[] = []
+      if (Number.isSafeInteger(message.tabId) && Number(message.tabId) >= 0) {
+        const requested = Number(message.tabId)
+        const tab = await chrome.tabs.get(requested).catch(() => null)
+        if (tab?.url && tab.url.startsWith(CNIPA_CPQUERY_ORIGIN)) candidates.push(requested)
+      }
+      const allTabs = await chrome.tabs.query({ url: `${CNIPA_CPQUERY_ORIGIN}/*` })
+      for (const tab of allTabs) {
+        if (Number.isSafeInteger(tab.id) && !candidates.includes(tab.id!)) {
+          candidates.push(tab.id!)
+        }
+      }
+      if (candidates.length === 0) {
+        return {
+          ok: false,
+          code: 'AUTH_REQUIRED',
+          error: '未找到已打开的专利审查信息查询标签页（cpquery.cponline.cnipa.gov.cn），请先打开并登录。',
+        }
+      }
+      for (const tabId of candidates) {
+        try {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            world: 'MAIN',
+            func: executeCpqueryFeeDetailInPage,
+            args: [appNo],
+          })
+          const payload = results[0]?.result
+          if (payload) return payload
+        } catch {
+          // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
+        }
+      }
+      return {
+        ok: false,
+        code: 'TAB_UNAVAILABLE',
+        error: '所有 CNIPA 审查信息查询标签页均无法注入执行，请刷新官方页面后重试。',
+      }
+    } catch {
+      return {
+        ok: false,
+        code: 'TAB_UNAVAILABLE',
+        error: '无法连接 CNIPA 审查信息查询标签页，请确认页面仍打开后重试。',
+      }
+    }
+  }
+
   if (operation !== 'query_batch_payable_fees') {
     return { ok: false, code: 'OPERATION_DENIED', error: '仅允许执行已登记的只读查询白名单操作。' }
   }

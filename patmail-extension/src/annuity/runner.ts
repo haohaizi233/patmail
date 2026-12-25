@@ -18,6 +18,9 @@ export interface AnnuityRunCallbacks {
   sleep?: (ms: number) => Promise<void>
   asOfDate?: string
   maxRetries?: number
+  preferCpquery?: boolean
+  allowInteractiveFallback?: boolean
+  cpqueryDelayMs?: number
   easyFeesByAppNo?: Record<string, PatentFeeRecord[]>
   easyMatchesByAppNo?: Record<
     string,
@@ -33,8 +36,10 @@ export interface AnnuityRunCallbacks {
 
 function mapCnipaOutcomeToFees(outcome: CnipaApplicationFeeOutcome, annualFeeOnly: boolean): PatentFeeRecord[] {
   const mapped = outcome.fees.map((entry, idx): PatentFeeRecord => {
-    const { feeType, feeCategory } = classifyFeeType(entry.feeTypeRaw)
+    const { feeType, feeCategory: rawCategory } = classifyFeeType(entry.feeTypeRaw)
+    const feeCategory = entry.isSurcharge ? 'SURCHARGE' : rawCategory
     const patentYear = extractPatentYear(entry.feeTypeRaw)
+    const paymentStatus = entry.paymentStatus ?? 'UNPAID'
     return {
       recordId: `${outcome.applicationNumber}:cnipa:${idx}`,
       applicationNumber: outcome.applicationNumber,
@@ -44,14 +49,14 @@ function mapCnipaOutcomeToFees(outcome: CnipaApplicationFeeOutcome, annualFeeOnl
       feeCategory,
       patentYear,
       payableAmount: entry.payableAmount,
-      paidAmount: null,
+      paidAmount: paymentStatus === 'PAID' ? (entry.paidAmount ?? entry.payableAmount) : (entry.paidAmount ?? null),
       surchargeAmount: feeCategory === 'SURCHARGE' ? entry.payableAmount : null,
       currency: entry.currency ?? 'CNY',
       normalDueDate: entry.dueDate,
       additionalPaymentDueDate: null,
-      actualPaymentDate: null,
-      paymentStatus: 'UNPAID',
-      sourceRecordId: entry.feeCode,
+      actualPaymentDate: entry.actualPaymentDate ?? null,
+      paymentStatus,
+      sourceRecordId: entry.receiptNumber ?? entry.feeCode ?? null,
       isAgencyFee: false,
       observedAt: outcome.observedAt,
       evidenceRef: outcome.evidenceRef,
@@ -85,13 +90,16 @@ function todayIsoDate(): string {
  */
 export async function runAnnuityVerificationTask(
   task: AnnuityVerificationTask,
-  client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees'>,
+  client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees'>,
   callbacks: AnnuityRunCallbacks = {},
 ): Promise<AnnuityVerificationTask> {
   const sleep = callbacks.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)))
   const asOfDate = callbacks.asOfDate ?? todayIsoDate()
   const maxRetries = callbacks.maxRetries ?? 2
   const batchSize = Math.min(Math.max(task.policy.batchSize || 10, 1), 50)
+  const preferCpquery = callbacks.preferCpquery ?? typeof client.queryCpqueryFees === 'function'
+  const allowInteractiveFallback = callbacks.allowInteractiveFallback ?? true
+  const cpqueryDelayMs = callbacks.cpqueryDelayMs ?? 1200
 
   task.status = 'RUNNING'
   task.updatedAt = new Date().toISOString()
@@ -103,6 +111,7 @@ export async function runAnnuityVerificationTask(
   const startedAt = Date.now()
   let processedInRun = 0
   let authPaused = false
+  let rateLimitPaused = false
   let cancelled = false
   let paused = false
 
@@ -127,8 +136,13 @@ export async function runAnnuityVerificationTask(
     const identity = identityByAppNo.get(appNo)
     if (!identity) return
 
-    const querySucceeded = outcome.outcome === 'has_payable' || outcome.outcome === 'no_payable_record'
+    const querySucceeded =
+      outcome.outcome === 'has_payable' ||
+      outcome.outcome === 'all_paid' ||
+      outcome.outcome === 'no_payable_record'
     const cnipaFees = querySucceeded ? mapCnipaOutcomeToFees(outcome, task.policy.annualFeeOnly) : []
+    const unpaidFees = cnipaFees.filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
+    const paidFees = cnipaFees.filter(f => f.paymentStatus === 'PAID')
     const easyFees = callbacks.easyFeesByAppNo?.[appNo] ?? []
     const easyMatches = callbacks.easyMatchesByAppNo?.[appNo] ?? (
       identity.caseVolume || identity.easyCaseId
@@ -150,6 +164,24 @@ export async function runAnnuityVerificationTask(
       queryMessage: outcome.message,
       detectedAt: outcome.observedAt,
     })
+
+    const extraFindings = [...riskEval.findings]
+    if (querySucceeded && outcome.dataSource === 'interactive' && unpaidFees.length > 0) {
+      extraFindings.push({
+        findingId: `${appNo}:INTERACTIVE_UNVERIFIED`,
+        applicationNumber: appNo,
+        ruleId: 'R_INTERACTIVE_UNVERIFIED',
+        ruleVersion: 'annuity-risk-v1.0.0',
+        severity: 'P2',
+        title: '缴费服务清单未核验「费足」状态',
+        description: '当前结果仅来自缴费服务应缴清单，未连接审查信息查询核验已缴状态；如费用已缴纳可忽略，请打开并登录审查信息查询页后复核。',
+        evidenceRefs: [outcome.evidenceRef],
+        sourceFacts: { dataSource: 'interactive', unpaidCount: unpaidFees.length },
+        confidence: 'UNKNOWN',
+        recommendedAction: '登录 cpquery.cponline.cnipa.gov.cn 后重新核查以获取权威「费足 / 未缴」状态。',
+        detectedAt: outcome.observedAt,
+      })
+    }
 
     const reconciliationDiffs = task.policy.mode === 'dual_easy'
       ? reconcileCaseDualSource({
@@ -190,16 +222,18 @@ export async function runAnnuityVerificationTask(
       feeStatus:
         !querySucceeded
           ? 'UNKNOWN'
-          : cnipaFees.length > 0
+          : unpaidFees.length > 0
             ? 'UNPAID'
-            : 'NO_PAYABLE_RECORD',
+            : paidFees.length > 0
+              ? 'PAID'
+              : 'NO_PAYABLE_RECORD',
       riskStatus,
       cnipaFees,
       easyFees,
       nearestDueDate: riskEval.nearestDueDate,
       daysToDue: riskEval.daysToDue,
-      payableTotal: sumMoney(cnipaFees.map(f => f.payableAmount)),
-      findings: [...riskEval.findings, ...reconciliationDiffs.map(d => d.finding)],
+      payableTotal: sumMoney(unpaidFees.map(f => f.payableAmount)),
+      findings: [...extraFindings, ...reconciliationDiffs.map(d => d.finding)],
       reconciliationDiffs,
       errorCode: querySucceeded ? undefined : outcome.outcome,
       errorMessage: querySucceeded ? undefined : outcome.message,
@@ -215,6 +249,77 @@ export async function runAnnuityVerificationTask(
     processedInRun += 1
   }
 
+  let useCpqueryMode = preferCpquery && typeof client.queryCpqueryFees === 'function'
+  if (useCpqueryMode && client.queryCpqueryFees) {
+    for (let i = 0; i < pending.length; i += 1) {
+      if (callbacks.shouldCancel?.()) {
+        cancelled = true
+        break
+      }
+      if (callbacks.shouldPause?.()) {
+        paused = true
+        break
+      }
+      const appNo = pending[i]
+      const t0 = Date.now()
+      task.telemetry.requestCount += 1
+      let outcome = await client.queryCpqueryFees(appNo)
+      let retryCount = 0
+
+      if (i === 0 && outcome.outcome === 'auth_required' && allowInteractiveFallback) {
+        useCpqueryMode = false
+        break
+      }
+
+      if (outcome.outcome === 'rate_limited') {
+        retryCount += 1
+        task.telemetry.retryCount += 1
+        await sleep(3000)
+        task.telemetry.requestCount += 1
+        outcome = await client.queryCpqueryFees(appNo)
+      }
+
+      while (outcome.outcome === 'error' && outcome.errorClass === 'retryable' && retryCount < maxRetries) {
+        retryCount += 1
+        task.telemetry.retryCount += 1
+        await sleep(600 * retryCount)
+        task.telemetry.requestCount += 1
+        outcome = await client.queryCpqueryFees(appNo)
+      }
+      task.telemetry.totalQueryMs += Date.now() - t0
+
+      if (outcome.outcome === 'auth_required') {
+        task.telemetry.authExpiredCount += 1
+        applyOutcome(outcome, retryCount)
+        authPaused = true
+        break
+      }
+
+      if (outcome.outcome === 'rate_limited') {
+        applyOutcome(outcome, retryCount)
+        rateLimitPaused = true
+        paused = true
+        break
+      }
+
+      applyOutcome(outcome, retryCount)
+      task.completedAppNos = [...completedSet]
+      task.pendingAppNos = remainingPending()
+      task.updatedAt = new Date().toISOString()
+
+      const elapsed = Date.now() - startedAt
+      const remaining = task.pendingAppNos.length
+      const etaMs = processedInRun >= 2 ? Math.round((elapsed / processedInRun) * remaining) : null
+      callbacks.onProgress?.(task, etaMs)
+      await callbacks.onCheckpoint?.(task)
+
+      if (i < pending.length - 1 && cpqueryDelayMs > 0) {
+        await sleep(cpqueryDelayMs)
+      }
+    }
+  }
+
+  if (!useCpqueryMode && !cancelled && !paused && !authPaused) {
   for (const batch of batches) {
     if (callbacks.shouldCancel?.()) {
       cancelled = true
@@ -325,6 +430,7 @@ export async function runAnnuityVerificationTask(
     callbacks.onProgress?.(task, etaMs)
     await callbacks.onCheckpoint?.(task)
   }
+  }
 
   task.completedAppNos = [...completedSet]
   task.pendingAppNos = remainingPending()
@@ -332,7 +438,7 @@ export async function runAnnuityVerificationTask(
 
   if (authPaused) task.status = 'AUTH_REQUIRED'
   else if (cancelled) task.status = 'CANCELLED'
-  else if (paused) task.status = 'PAUSED'
+  else if (paused || rateLimitPaused) task.status = 'PAUSED'
   else {
     const values = Object.values(task.resultsByAppNo)
     const hasFail = values.some(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN')
