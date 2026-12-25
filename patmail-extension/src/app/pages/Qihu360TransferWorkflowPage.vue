@@ -851,25 +851,57 @@ async function parseSelectedTasks(): Promise<void> {
 }
 
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { mapQihu360OfficialMarkOutcome, mapQihu360TransferOutcome } from '../../workflow/qihu360-telemetry-mapper'
 
 async function runSingleOrBatch(targets: readonly Qihu360TransferTask[]): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'qihu360Workspace',
     completionMode: 'explicit',
     action: async handle => {
-      handle.recordResult({ outcome: 'detected', count: targets.length })
-      await runSingleOrBatchInner(targets)
-      if (errorMessage.value) {
+      const outcomes = await runSingleOrBatchInner(targets)
+      let verifiedCount = 0
+      let skippedCount = 0
+      let failedCount = 0
+      let unknownCount = 0
+      for (const mapped of outcomes) {
+        if (mapped.outcome === 'verified') verifiedCount += 1
+        else if (mapped.outcome === 'skipped') skippedCount += 1
+        else if (mapped.outcome === 'failed') failedCount += 1
+        else unknownCount += 1
+        handle.recordResult(
+          {
+            metricId: mapped.metricId,
+            unit: mapped.unit,
+            status: mapped.status,
+            outcome: mapped.outcome,
+            count: mapped.count,
+            operationId: mapped.operationId,
+            ...(mapped.businessItemId ? { businessItemId: mapped.businessItemId } : {}),
+            ...(mapped.reasonCode ? { reasonCode: mapped.reasonCode } : {}),
+          },
+          { operationType: mapped.operationType },
+        )
+      }
+      if (errorMessage.value && outcomes.length === 0) {
         handle.fail(new Error(errorMessage.value))
+      } else if (outcomes.length === 0) {
+        handle.complete({ status: 'no_op' })
+      } else if (failedCount === 0 && unknownCount === 0) {
+        handle.complete({ status: 'success', metrics: { verifiedCount, skippedCount } })
+      } else if (verifiedCount > 0 || skippedCount > 0) {
+        handle.complete({ status: 'partial_success', metrics: { verifiedCount, skippedCount, failedCount, unknownCount } })
+      } else if (unknownCount > 0 && failedCount === 0) {
+        handle.complete({ status: 'unknown', metrics: { unknownCount } })
       } else {
-        handle.complete({ status: targets.length > 0 ? 'success' : 'no_op' })
+        handle.complete({ status: 'failed', metrics: { failedCount, unknownCount } })
       }
     },
   })
 }
 
-async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): Promise<void> {
-  if (executing.value || parsingPdfs.value || targets.length === 0) return
+async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): Promise<ReturnType<typeof mapQihu360TransferOutcome>[]> {
+  const mappedOutcomes: ReturnType<typeof mapQihu360TransferOutcome>[] = []
+  if (executing.value || parsingPdfs.value || targets.length === 0) return mappedOutcomes
   errorMessage.value = ''
 
   execToken += 1
@@ -896,6 +928,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
           message: '本地防重台账已记录完成，自动跳过',
           steps: [],
         })
+        mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'skipped', reasonCode: 'already_done' }))
         execStateMap.value = nextExec
         execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
         continue
@@ -909,6 +942,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
           message: `官文状态为 ${task.fileStatus}，仅处理未处理(UN)官文，已自动跳过`,
           steps: [],
         })
+        mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'skipped', reasonCode: 'status_not_unprocessed' }))
         execStateMap.value = nextExec
         execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
         continue
@@ -917,6 +951,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
       const skipReason = getTaskSkipReason(task)
       if (skipReason) {
         nextExec.set(task.taskKey, { status: 'skipped', message: skipReason, steps: [] })
+        mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'skipped', reasonCode: 'precheck_skipped' }))
         execStateMap.value = nextExec
         execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
         continue
@@ -935,6 +970,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
         if (effectiveSkip) {
           const skipExec = new Map(execStateMap.value)
           skipExec.set(task.taskKey, { status: 'skipped', message: effectiveSkip, steps: [] })
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'skipped', reasonCode: 'effective_skipped' }))
           execStateMap.value = skipExec
           execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
           continue
@@ -944,6 +980,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
           const missMsg = `缺少必填字段（${parsed.missingFields.join('、')}），已拦截提交`
           const missExec = new Map(execStateMap.value)
           missExec.set(task.taskKey, { status: 'error', message: missMsg, steps: [] })
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'error', reasonCode: 'missing_required_fields' }))
           execStateMap.value = missExec
           errorMessage.value = `${task.customerVolume}（${task.fileDescription}）失败：${missMsg}`
           execProgress.value = { ...execProgress.value, done: execProgress.value.done + 1 }
@@ -979,14 +1016,19 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
         execStateMap.value = afterExec
 
         if (res.status === 'success') {
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'success' }))
           const nextDone = new Set(doneFileIds.value)
           nextDone.add(task.fileId)
           doneFileIds.value = nextDone
           saveDoneFileIds()
         } else if (res.status === 'error') {
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'error', reasonCode: 'wal_transfer_failed' }))
           errorMessage.value = `${task.customerVolume}（${task.fileDescription}）失败：${res.message}`
         } else if (res.status === 'pending') {
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'pending', reasonCode: 'wal_pending_verification' }))
           errorMessage.value = `${task.customerVolume}（${task.fileDescription}）待核验：${res.message}`
+        } else {
+          mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'unknown', reasonCode: 'unconfirmed_status' }))
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -996,6 +1038,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
           message: msg,
           steps: [],
         })
+        mappedOutcomes.push(mapQihu360TransferOutcome({ taskKey: task.taskKey, status: 'error', reasonCode: 'transfer_exception' }))
         execStateMap.value = afterErr
         errorMessage.value = `${task.customerVolume}（${task.fileDescription}）失败：${msg}`
       }
@@ -1018,6 +1061,7 @@ async function runSingleOrBatchInner(targets: readonly Qihu360TransferTask[]): P
       execController = null
     }
   }
+  return mappedOutcomes
 }
 
 function stopExecution(): void {
@@ -1051,7 +1095,39 @@ async function markDoneAsCompleted(): Promise<void> {
   if (!confirmed) return
   markingCompleted.value = true
   try {
-    const res = await batchMarkEasyFilesCompleted('qihu360-transfer', ids)
+    const res = await executeWorkflowAction({
+      workflowId: 'qihu360Workspace',
+      completionMode: 'explicit',
+      action: async handle => {
+        const inner = await batchMarkEasyFilesCompleted('qihu360-transfer', ids)
+        if (inner.ok) {
+          for (const mapped of mapQihu360OfficialMarkOutcome({
+            batchSeed: `${ids.length}:${Date.now()}`,
+            updatedCount: inner.updatedCount,
+            skippedCount: inner.skippedCount,
+          })) {
+            handle.recordResult(
+              {
+                metricId: mapped.metricId,
+                unit: mapped.unit,
+                status: mapped.status,
+                outcome: mapped.outcome,
+                count: mapped.count,
+                operationId: mapped.operationId,
+              },
+              { operationType: mapped.operationType },
+            )
+          }
+          handle.complete({
+            status: inner.updatedCount > 0 || inner.skippedCount > 0 ? 'success' : 'no_op',
+            metrics: { updatedCount: inner.updatedCount, skippedCount: inner.skippedCount },
+          })
+        } else {
+          handle.fail(new Error(inner.error))
+        }
+        return inner
+      },
+    })
     if (res.ok) {
       const idSet = new Set(ids)
       const next = new Set(markedCompletedIds.value)

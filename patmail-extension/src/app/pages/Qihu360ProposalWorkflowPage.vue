@@ -693,6 +693,7 @@ function toSubmitPayload(item: Qihu360OaDelegationItem): Qihu360ProposalSubmitPa
 }
 
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { mapQihu360ProposalOutcome } from '../../workflow/qihu360-telemetry-mapper'
 
 // Create proposals
 async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise<void> {
@@ -700,33 +701,63 @@ async function executeBatchCreate(resumeItem?: Qihu360OaDelegationItem): Promise
     workflowId: 'qihu360Workspace',
     completionMode: 'explicit',
     action: async handle => {
-      const targetCount = resumeItem ? 1 : selectedCreateTargets.value.length
-      if (targetCount > 0) handle.recordResult({ outcome: 'detected', count: targetCount })
-      await executeBatchCreateInner(resumeItem)
-      if (errorMessage.value) {
+      const outcomes = await executeBatchCreateInner(resumeItem)
+      let verifiedCount = 0
+      let failedCount = 0
+      let skippedCount = 0
+      let unknownCount = 0
+      for (const mapped of outcomes) {
+        if (mapped.outcome === 'verified') verifiedCount += 1
+        else if (mapped.outcome === 'failed') failedCount += 1
+        else if (mapped.outcome === 'skipped') skippedCount += 1
+        else unknownCount += 1
+        handle.recordResult(
+          {
+            metricId: mapped.metricId,
+            unit: mapped.unit,
+            status: mapped.status,
+            outcome: mapped.outcome,
+            count: mapped.count,
+            operationId: mapped.operationId,
+            ...(mapped.businessItemId ? { businessItemId: mapped.businessItemId } : {}),
+            ...(mapped.reasonCode ? { reasonCode: mapped.reasonCode } : {}),
+          },
+          { operationType: mapped.operationType },
+        )
+      }
+      if (errorMessage.value && outcomes.length === 0) {
         handle.fail(new Error(errorMessage.value))
+      } else if (outcomes.length === 0) {
+        handle.complete({ status: 'no_op' })
+      } else if (failedCount === 0 && unknownCount === 0) {
+        handle.complete({ status: 'success', metrics: { verifiedCount, skippedCount } })
+      } else if (verifiedCount > 0 || skippedCount > 0) {
+        handle.complete({ status: 'partial_success', metrics: { verifiedCount, skippedCount, failedCount, unknownCount } })
+      } else if (unknownCount > 0 && failedCount === 0) {
+        handle.complete({ status: 'unknown', metrics: { unknownCount } })
       } else {
-        handle.complete({ status: targetCount > 0 ? 'success' : 'no_op' })
+        handle.complete({ status: 'failed', metrics: { failedCount, unknownCount } })
       }
     },
   })
 }
 
-async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Promise<void> {
-  if (isBusy.value) return
+async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Promise<ReturnType<typeof mapQihu360ProposalOutcome>[]> {
+  const mappedOutcomes: ReturnType<typeof mapQihu360ProposalOutcome>[] = []
+  if (isBusy.value) return mappedOutcomes
   errorMessage.value = ''
   if (!writeSwitchOpen.value) {
     errorMessage.value = '写开关已关闭，请先在系统设置开启「写开关」。'
-    return
+    return mappedOutcomes
   }
   if (!isEasyConnected.value) {
     errorMessage.value = '请先连接已登录的 EASY 系统。'
-    return
+    return mappedOutcomes
   }
   const targets = resumeItem ? [resumeItem] : selectedCreateTargets.value
   if (targets.length === 0) {
     errorMessage.value = '请先勾选可建案的 360 委托。'
-    return
+    return mappedOutcomes
   }
   const attCount = targets.filter(i => Boolean(i.selectedAttachmentId)).length
   const confirmed = await confirmDialog({
@@ -736,7 +767,7 @@ async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Pr
     message: `目标客户：${QIHU360_DEFAULT_CUSTOMER_NAME}\n处理人：${undertakerName.value.trim() || QIHU360_DEFAULT_UNDERTAKER_NAME}\n处理事项：${QIHU360_DEFAULT_PROC_NAME}\n目标 EASY：${easyBadgeText.value}\n交底书附件：${attCount} 份\n受 WorkflowWal 保护，建案前再次查重。`,
     confirmLabel: resumeItem ? '开始续传' : '确认开始立案',
   })
-  if (!confirmed) return
+  if (!confirmed) return mappedOutcomes
 
   runningCreate.value = true
   progressLabel.value = resumeItem ? '断点续传 360 立案' : '批量执行 360 自动立案'
@@ -749,6 +780,14 @@ async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Pr
       progressDetail.value = `正在处理：${item.managerNo}`
       const resumeApplyId = resumeItem ? receipts.value[item.id]?.applyId : undefined
       const res = await execute360Proposal(toSubmitPayload(item), resumeApplyId)
+      mappedOutcomes.push(
+        mapQihu360ProposalOutcome({
+          itemId: item.id,
+          ok: res.ok,
+          receiptStatus: res.receipt?.status,
+          errorCode: res.ok ? undefined : 'proposal_failed',
+        }),
+      )
       if (res.receipt) {
         receipts.value = { ...receipts.value, [item.id]: res.receipt }
         if (isFinalized(res.receipt.status)) {
@@ -784,6 +823,7 @@ async function executeBatchCreateInner(resumeItem?: Qihu360OaDelegationItem): Pr
   } finally {
     runningCreate.value = false
   }
+  return mappedOutcomes
 }
 
 async function submitSingleFlow(item: Qihu360OaDelegationItem, silent = false): Promise<boolean> {

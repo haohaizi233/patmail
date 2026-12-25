@@ -1,0 +1,191 @@
+/**
+ * Pure business-layer mapper from Patent Annuity verification task snapshots to
+ * neutral structured measurement items.
+ *
+ * ZERO imports from `src/telemetry/` or Chrome APIs.
+ *
+ * Privacy & correctness invariants (Phase 10.3-R3 R701.2 / R701.3):
+ * - NEVER places raw patent application numbers, client names, case volumes, or file paths
+ *   into `operationId`, `businessItemId`, or `reasonCode`. All identities use deterministic
+ *   opaque FNV-1a hashes scoped to `(taskId, verificationScope, recordKey)`.
+ * - Checkpoint resume safety: skips applications that were already completed BEFORE this run,
+ *   so resuming 80 -> 100 emits exactly 20 newly completed items (total = 100, never 180).
+ * - Separates execution outcome from business fee risk:
+ *     - `executionStatus === 'SUCCEEDED'` (even if UNPAID / overdue / conflict!) -> `annuity_verified`
+ *     - `riskStatus !== 'NORMAL' && riskStatus !== 'UNKNOWN'` on a SUCCEEDED case -> `annuity_risk_detected`
+ *     - `executionStatus === 'UNKNOWN'` -> `annuity_pending` (outcome: `unknown` / pending)
+ *     - `executionStatus === 'FAILED'` -> `annuity_failed` (outcome: `failed`)
+ *     - `AUTH_REQUIRED`, `PAUSED`, `CANCELLED` never mislabel completed items as `failed`.
+ * - Never emits 0-count items.
+ */
+import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
+
+export interface AnnuityMappedMeasurementItem {
+  readonly metricId: 'annuity_verified' | 'annuity_pending' | 'annuity_failed' | 'annuity_risk_detected'
+  readonly unit: 'checked_record' | 'verification_pending' | 'verification_failed' | 'risk_detected'
+  readonly status: 'verified' | 'pending' | 'failed'
+  readonly count: 1
+  readonly operationId: string
+  readonly businessItemId: string
+  readonly reasonCode?: string
+}
+
+export interface AnnuityMappedRunSummary {
+  readonly terminalStatus: 'success' | 'partial_success' | 'blocked' | 'interrupted' | 'cancelled' | 'no_op' | 'failed'
+  readonly items: readonly AnnuityMappedMeasurementItem[]
+  readonly counts: {
+    readonly newlyVerified: number
+    readonly pending: number
+    readonly failed: number
+    readonly riskDetected: number
+    readonly skippedPreexisting: number
+  }
+  readonly metrics: Record<string, number>
+}
+
+export function opaqueAnnuityId(prefix: string, seed: string): string {
+  // Two independent 32-bit FNV-1a hashes for a compact 16-hex opaque token (zero PII leakage).
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < seed.length; i += 1) {
+    const ch = seed.charCodeAt(i)
+    h1 ^= ch
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= ch + (i & 0xff)
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+  return `${prefix}_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
+}
+
+export interface MapAnnuityRunOptions {
+  /** Snapshot of `task.completedAppNos` captured BEFORE this execution started. */
+  readonly previousCompletedAppNos: ReadonlySet<string>
+  /** Optional snapshot of results already recorded before resume (prevents re-emitting identical pending/failed on unchanged items). */
+  readonly previousResultStatuses?: ReadonlyMap<string, AnnuityCaseResult['executionStatus']>
+  /** Optional verification scope qualifier (e.g. query year / period). Defaults to task mode + annualFeeOnly. */
+  readonly verificationScope?: string
+}
+
+export function mapAnnuityRunResults(
+  task: Pick<AnnuityVerificationTask, 'taskId' | 'status' | 'policy' | 'resultsByAppNo' | 'completedAppNos' | 'pendingAppNos' | 'telemetry'>,
+  options: MapAnnuityRunOptions,
+): AnnuityMappedRunSummary {
+  const scope =
+    options.verificationScope ||
+    `${task.policy.mode}:${task.policy.annualFeeOnly ? 'annual' : 'all'}:${task.policy.watchWindowDays}`
+  const items: AnnuityMappedMeasurementItem[] = []
+  let newlyVerified = 0
+  let pending = 0
+  let failed = 0
+  let riskDetected = 0
+  let skippedPreexisting = 0
+
+  const entries = Object.entries(task.resultsByAppNo).sort(([a], [b]) => a.localeCompare(b))
+  for (const [appNo, result] of entries) {
+    if (options.previousCompletedAppNos.has(appNo)) {
+      skippedPreexisting += 1
+      continue
+    }
+
+    const opSeed = `${task.taskId}|${scope}|${result.identity?.recordKey || appNo}`
+    const itemSeed = `${scope}|${appNo}`
+    const baseOpId = opaqueAnnuityId('anop', opSeed)
+    const businessItemId = opaqueAnnuityId('anit', itemSeed)
+
+    if (result.executionStatus === 'SUCCEEDED') {
+      newlyVerified += 1
+      items.push({
+        metricId: 'annuity_verified',
+        unit: 'checked_record',
+        status: 'verified',
+        count: 1,
+        operationId: baseOpId,
+        businessItemId,
+      })
+      if (result.riskStatus && result.riskStatus !== 'NORMAL' && result.riskStatus !== 'UNKNOWN') {
+        riskDetected += 1
+        items.push({
+          metricId: 'annuity_risk_detected',
+          unit: 'risk_detected',
+          status: 'verified',
+          count: 1,
+          operationId: opaqueAnnuityId('anrk', `${opSeed}|${result.riskStatus}`),
+          businessItemId,
+          reasonCode: result.riskStatus,
+        })
+      }
+      continue
+    }
+
+    if (result.executionStatus === 'AUTH_REQUIRED') {
+      // Login expiry is an interruption/block, NEVER a business failure.
+      continue
+    }
+
+    const prevStatus = options.previousResultStatuses?.get(appNo)
+    if (result.executionStatus === 'UNKNOWN') {
+      if (prevStatus === 'UNKNOWN') continue
+      pending += 1
+      items.push({
+        metricId: 'annuity_pending',
+        unit: 'verification_pending',
+        status: 'pending',
+        count: 1,
+        operationId: opaqueAnnuityId('anpd', opSeed),
+        businessItemId,
+        reasonCode: result.errorCode || 'parse_error',
+      })
+      continue
+    }
+
+    if (result.executionStatus === 'FAILED') {
+      if (prevStatus === 'FAILED') continue
+      failed += 1
+      items.push({
+        metricId: 'annuity_failed',
+        unit: 'verification_failed',
+        status: 'failed',
+        count: 1,
+        operationId: opaqueAnnuityId('anfl', opSeed),
+        businessItemId,
+        reasonCode: result.errorCode || 'query_failed',
+      })
+    }
+  }
+
+  let terminalStatus: AnnuityMappedRunSummary['terminalStatus']
+  if (task.status === 'CANCELLED') {
+    terminalStatus = 'cancelled'
+  } else if (task.status === 'AUTH_REQUIRED') {
+    terminalStatus = 'blocked'
+  } else if (task.status === 'PAUSED') {
+    terminalStatus = 'interrupted'
+  } else if (task.status === 'PARTIAL') {
+    terminalStatus = 'partial_success'
+  } else if (task.status === 'SUCCEEDED') {
+    terminalStatus = newlyVerified === 0 && skippedPreexisting === 0 && failed === 0 && pending === 0 ? 'no_op' : 'success'
+  } else {
+    terminalStatus = 'failed'
+  }
+
+  return {
+    terminalStatus,
+    items,
+    counts: {
+      newlyVerified,
+      pending,
+      failed,
+      riskDetected,
+      skippedPreexisting,
+    },
+    metrics: {
+      newlyVerified,
+      completed: task.completedAppNos.length,
+      pending: task.pendingAppNos.length,
+      verificationPending: pending,
+      verificationFailed: failed,
+      riskDetected,
+      requests: task.telemetry.requestCount,
+    },
+  }
+}
