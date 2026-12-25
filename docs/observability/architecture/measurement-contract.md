@@ -59,3 +59,13 @@
   - `legacy_unclassified`：缺少 `metricId` / `businessUnit` 等历史未分类事件 → **隔离**（`measurement_eligible = 0`），严禁污染 `volumeByUnit` / `confirmedOperationCount`。
   - `incomplete_contract` / `contract_unavailable` / `unsupported_version` / `invalid_contract` / `rejected`：不进入正式业务投影，并在管理端 `DataFreshnessPanel` 明示。
 - 管理员可通过 `POST /api/v1/measurements/reclassify`（支持 `?dryRun=true`）在目录升级后对历史事件执行幂等重分类，不会直接篡改原始事件载荷。
+
+## 8. 确定性目录生成、来源分离与跨版本恢复（Phase 10.3-R3）
+
+- **单一事实来源与确定性生成**：`scripts/ci/generate-measurement-catalog.mjs` 从 `buildWorkflowRegistry()` + `resolveTelemetryPlan()` 确定性生成 `schemaVersion: 2` 的 `patmail-telemetry-server/app/catalog/measurement-catalog.json`。目录内**不包含** Git SHA 或动态时间戳，避免提交 SHA 产生无限循环；动态构建来源写入独立 `measurement-catalog-manifest.json`。
+- **语义差异分析**：`scripts/ci/measurement-catalog-diff.mjs` 对工作流集合、指标集合、单位、聚合、确认、数量约束、版本与历史别名进行全量比较；支持显式检出同数量 ID 置换（`WORKFLOW_ID_SWAP_SAME_COUNT`）。
+- **历史身份兼容**：`qihu360Proposal` / `qihu360Transfer` 合并至 `qihu360Workspace` 后，在 `compatibility.legacyWorkflows` 中显式声明历史别名，历史事件保留原 `workflowId`；`/api/v1/metrics/workflows` 支持 `groupBy=raw`（保留历史）与 `groupBy=canonical`（汇总到新工作台）。
+- **跨版本隔离与恢复**：批次协议携带可选 `catalogSchemaVersion` / `catalogVersion` / `catalogDigest`；旧目录服务端收到新目录合法事件时，落库为 `catalog_pending_approval`（不污染正式统计）并在 `BatchResponse.quarantinedEventIds` 明示；非法数量/敏感内容/无版本未知工作流仍直接拒绝。管理员激活新目录后执行幂等 `POST /api/v1/measurements/reclassify` 即可恢复。
+- **专利年费与 360 子操作分离**：
+  - `patent-annuity-verification`：纯映射器 `src/annuity/telemetry-mapper.ts` 拆分 `annuity_verified` / `annuity_pending` / `annuity_failed` / `annuity_risk_detected`，欠费风险与系统失败分离，断点恢复不重复累计已完成对象，且全部标识使用不透明哈希，禁止包含原始申请号。
+  - `qihu360Workspace`：纯映射器 `src/workflow/qihu360-telemetry-mapper.ts` 拆分 `proposal_submitted` / `document_forwarded` / `official_document_processed`，`detected` 不再直接计入完成业务量。
