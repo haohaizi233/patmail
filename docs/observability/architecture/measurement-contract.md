@@ -49,3 +49,13 @@
 - 原始事件写入 `telemetry_events`，幂等业务操作状态写入 `business_operation_states`（主键 `(organization_id, installation_id, workflow_id, operation_id)`）。
 - 相同 `operationId` 依次收到 `pending → pending → verified → verified`，有效状态为 `verified = 1`、`pending = 0`。
 - 若先 `failed` 后 `verified`，有效结果为 `verified = 1`，同时保留 `failure_attempt_count >= 1` 供开发者排查。
+
+## 7. 可信计量准入、旧版分类与正式统计隔离（Phase 10.3-R2 / R601）
+
+- `business_operation_states` 主键为 5 元组：`(organization_id, installation_id, workflow_id, operation_id, metric_id)`，允许同一次业务操作输出多种独立指标（如月报任务与月报文件）。
+- 服务端 `TrustedMeasurementCatalog.validate_business_event()` 对每条业务事件输出 `ContractValidationResult` 并持久化至 `telemetry_events.measurement_classification` / `measurement_eligible`：
+  - `valid`：符合当前受信任目录且字段完整 → 进入正式投影与管理指标。
+  - `legacy_valid`：符合旧版兼容目录约束 → 标记兼容语义并可受控纳入历史统计。
+  - `legacy_unclassified`：缺少 `metricId` / `businessUnit` 等历史未分类事件 → **隔离**（`measurement_eligible = 0`），严禁污染 `volumeByUnit` / `confirmedOperationCount`。
+  - `incomplete_contract` / `contract_unavailable` / `unsupported_version` / `invalid_contract` / `rejected`：不进入正式业务投影，并在管理端 `DataFreshnessPanel` 明示。
+- 管理员可通过 `POST /api/v1/measurements/reclassify`（支持 `?dryRun=true`）在目录升级后对历史事件执行幂等重分类，不会直接篡改原始事件载荷。

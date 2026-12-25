@@ -25,3 +25,10 @@
 - 调度器构造时默认 fail-closed（`enabled: false`），并在 `bootstrapTelemetryRuntime()` 及 `TelemetryPolicyManager.hydrate()` 完成后自动刷新有效策略恢复运行。
 - 当本地或远端策略撤销上传权限时，`scheduler.abortActiveSync('permission_revoked')` 立即通过 `AbortController` 中止在途 `fetch()`，将批次租约安全释放回 `pending`，且不增加连续失败计数、不触发高频重试。
 - HTTP `400`（仅隔离服务端明确标记 `permanent: true` 的毒事件）、`401/403`（暂停鉴权）、`409`（释放重试）、`413`（批次容量减半自适应）、`429/5xx`（退避重试）及 `200` 非法 JSON（释放重试）均保证不丢失待确认事件。
+
+## 5. Alarm 协调、下载回执超时与多页面热加载（Phase 10.3-R2 / R605 & R606）
+
+- **统一 Alarm 协调器**：`src/telemetry/sync/alarm-coordinator.ts`（`createTelemetryAlarmCoordinator()`）由 `src/background/index.ts` 直接调用，统一编排同步窗口 Alarm、策略刷新 Alarm（`TELEMETRY_POLICY_REFRESH_ALARM`）及回执超时检查 Alarm（`TELEMETRY_RECEIPT_CHECK_ALARM`）。
+- **下载回执完全解耦**：业务页面（如 `BillingWorkflowPage.vue`）只调用公共适配器（如 `applyExportResults()`），不再硬编码 `patmail-telemetry` / `track-download-receipt`；适配器附加中性 `externalReceipt`，经 `workflowLifecycleBus` → `observer.ts` → `runtime-singleton.ts` → `DownloadReceiptCoordinator` 自动跟踪。
+- **回执超时与容量治理**：`created` / `generated` / `download_started` 全部按 `timeoutMs` 自动超时，通过 `getNextCheckAtMs()` 动态安排 `TELEMETRY_RECEIPT_CHECK_ALARM`；`seenReceipts` 使用带 TTL 清理与上限的 Map（`maxSeen` / `maxPending` / `lateReceiptWindowMs`），并在落库成功后再移除待处理记录。
+- **多页面策略热加载**：策略变更经 `chrome.storage.local` 广播到所有已打开扩展上下文（工作台、独立工作流页），无需手动刷新即可立即停止/恢复普通业务采集；本地总开关始终优先于远程策略。
