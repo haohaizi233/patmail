@@ -1,0 +1,75 @@
+{
+  "code": 200,
+  "message": "请求成功",
+  "result": {
+    "records": [
+      {
+        "shenqingh": "2024200107046",
+        "feeList": [
+          { "feiyongdm": "40872083415363", "feiyongmc": "实用新型专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-03", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083415364", "feiyongmc": "实用新型专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-03", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2023200320822",
+        "feeList": [
+          { "feiyongdm": "40872083415364", "feiyongmc": "实用新型专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083415365", "feiyongmc": "实用新型专利第6年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-07", "feiyongbzlx": 1, "feiyongbz": "180.00", "feiyongbz_": "--", "shijiaoje": 180.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2019100111543",
+        "feeList": [
+          { "feiyongdm": "40872083405348", "feiyongmc": "发明专利第9年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "300.00", "feiyongbz_": "--", "shijiaoje": 300.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083405349", "feiyongmc": "发明专利第10年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-07", "feiyongbzlx": 1, "feiyongbz": "600.00", "feiyongbz_": "--", "shijiaoje": 600.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2024200727570",
+        "feeList": [
+          { "feiyongdm": "40872083415363", "feiyongmc": "实用新型专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083415364", "feiyongmc": "实用新型专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-11", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2023100407267",
+        "feeList": [
+          { "feiyongdm": "40872083405344", "feiyongmc": "发明专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "180.00", "feiyongbz_": "--", "shijiaoje": 180.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083405345", "feiyongmc": "发明专利第6年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-14", "feiyongbzlx": 1, "feiyongbz": "180.00", "feiyongbz_": "--", "shijiaoje": 180.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2024200746302",
+        "feeList": [
+          { "feiyongdm": "40872083415363", "feiyongmc": "实用新型专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083415364", "feiyongmc": "实用新型专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-14", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2024200939786",
+        "feeList": [
+          { "feiyongdm": "40872083415363", "feiyongmc": "实用新型专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-15", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083415364", "feiyongmc": "实用新型专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-15", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2024300430983",
+        "feeList": [
+          { "feiyongdm": "40872083425373", "feiyongmc": "外观设计专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-23", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083425374", "feiyongmc": "外观设计专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-23", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      },
+      {
+        "shenqingh": "2024300431007",
+        "feeList": [
+          { "feiyongdm": "40872083425373", "feiyongmc": "外观设计专利第4年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2027-02-23", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 },
+          { "feiyongdm": "40872083425374", "feiyongmc": "外观设计专利第5年年费", "feiyonglx": 1, "jiaofeiqxjmr": "2028-02-23", "feiyongbzlx": 1, "feiyongbz": "135.00", "feiyongbz_": "--", "shijiaoje": 135.00, "waibije": 0, "bizhong": 1, "beizhu": "", "tishilx": 0 }
+        ]
+      }
+    ],
+    "total": 9,
+    "size": 10,
+    "current": 1
+  },
+  "timestamp": 1798192292731
+}

@@ -19,7 +19,8 @@
 | 应缴费非法格式号（`0000000000000`） | HTTP 400, `code: 939016`, `"业务类型错误"` | `LIVE_VERIFIED` |
 | `cpquery` 无权限/非法号 (`/api/expense/basics/search`) | HTTP 200, `code: 999998`, 无权访问警告 | `LIVE_VERIFIED` |
 | `cpquery` ES 检索异常 (`/api/search/domestic/certifiedSearch`) | HTTP 200, `code: 910400`, ES 异常 | `LIVE_VERIFIED` |
+| 9 件真实授权专利批量应缴费 (`listyjf-batchhdpage`) | HTTP 200, `code: 200`, 496ms，返回 9 件共 18 笔年费（发明/实用/外观，85% 费减后 `135/180/300/600`） | `LIVE_VERIFIED` |
 
 ## 覆盖缺口（如实记录）
-- 尚未取得用户授权的、具有真实应缴/已缴/滞纳金/费减记录的专利申请号样本。
-- 后续取得授权真实样本后，需补测 `listyjf-batchhdpage` 的 `feeList` 完整正样本及 `cpquery` 的 `/api/view/gn/sqxx`、`/api/view/gn/fyxx` 响应字段并更新 `fixtures/`。
+- 路径 B（`listyjf-batchhdpage`）的真实正样本（发明/实用/外观、应缴费、费减后金额）已全部 `LIVE_VERIFIED`，脱敏样本见 `fixtures/fee-batch-payable-live.json`。
+- 路径 A（`cpquery`）的 `/api/view/gn/sqxx`、`/api/view/gn/fyxx` 历史已缴费用与法律状态正样本仍待进一步核验（当前 `/api/search/undomestic/publicSearch` 直接调用返回 `910400` ES 异常）。
