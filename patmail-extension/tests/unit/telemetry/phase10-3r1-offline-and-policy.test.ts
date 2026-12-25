@@ -35,7 +35,7 @@ async function seedEvents(store: TelemetryOutboxStore, count: number): Promise<v
 }
 
 function okBatchResponse(bodyRaw: BodyInit | null | undefined): Response {
-  const req = JSON.parse(String(bodyRaw)) as TelemetryBatchRequest
+  const req = JSON.parse(typeof bodyRaw === 'string' ? bodyRaw : '{}') as TelemetryBatchRequest
   return new Response(
     JSON.stringify({
       protocolVersion: TELEMETRY_PROTOCOL_VERSION,

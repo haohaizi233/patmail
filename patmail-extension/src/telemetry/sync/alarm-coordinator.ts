@@ -1,9 +1,6 @@
+import { TELEMETRY_POLICY_REFRESH_ALARM } from '../policy/manager'
 import { TELEMETRY_RECEIPT_CHECK_ALARM } from '../receipts/download-receipt'
-import {
-  TELEMETRY_POLICY_REFRESH_ALARM,
-  TELEMETRY_RETRY_ALARM,
-  TELEMETRY_SYNC_ALARM,
-} from './scheduler'
+import { TELEMETRY_RETRY_ALARM, TELEMETRY_SYNC_ALARM } from './scheduler'
 
 export interface TelemetryAlarmCoordinatorDeps {
   onPolicyRefreshAlarm: () => void | Promise<void>

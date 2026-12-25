@@ -419,14 +419,22 @@ try {
   await app.locator('.mr-banner.is-ok').filter({ hasText: 'EASY 双库流式取数' }).waitFor({ timeout: 30_000 })
   await app.waitForTimeout(400)
 
+  // Independent pre-declared fixture expectation (Rule A02 — NEVER computed from emitted events!)
+  const EXPECTED_MONTHLY_TASKS = 41
+  const EXPECTED_MONTHLY_FILES = 2
+
   const idbAfterFetch = await readIndexedDbEvents(worker)
   const taskVerifiedEvents = idbAfterFetch.filter(
     r => r?.event?.workflow?.workflowId === 'monthlyReport'
       && r?.event?.eventType === 'business.item.verified'
       && r?.event?.attributes?.businessUnit === 'monthly_report_task',
   )
-  const expectedTasks = taskVerifiedEvents.length
-  assert.ok(expectedTasks > 0, `expected > 0 real monthly_report_task verified events, got ${expectedTasks}`)
+  assert.equal(
+    taskVerifiedEvents.length,
+    EXPECTED_MONTHLY_TASKS,
+    `expected independent fixture monthly_report_task=${EXPECTED_MONTHLY_TASKS}, got ${taskVerifiedEvents.length}`,
+  )
+  const expectedTasks = EXPECTED_MONTHLY_TASKS
 
   // Upload 2 real customer .xlsx templates & patch them -> exact 2 monthly_report_file verified events
   await app.locator('.monthly-report-page input[type="file"][accept=".xlsx,.zip"]').setInputFiles(templatePaths)
@@ -442,7 +450,11 @@ try {
       && r?.event?.eventType === 'business.item.verified'
       && r?.event?.attributes?.businessUnit === 'monthly_report_file',
   )
-  assert.equal(fileVerifiedEvents.length, 2, `expected exact 2 monthly_report_file verified events, got ${fileVerifiedEvents.length}`)
+  assert.equal(
+    fileVerifiedEvents.length,
+    EXPECTED_MONTHLY_FILES,
+    `expected exact ${EXPECTED_MONTHLY_FILES} monthly_report_file verified events, got ${fileVerifiedEvents.length}`,
+  )
 
   // ---------------------------------------------------------------------------
   // E2E-04: Hague (real UI -> 5 synthetic cases, 3 verified + 2 uncertain/failed -> partial)

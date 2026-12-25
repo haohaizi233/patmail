@@ -253,7 +253,7 @@ export function ensureTelemetryLifecycleObserver(): () => void {
     emit: event => emitTelemetryEvent(event),
     getPolicyRevision: () => getTelemetryPolicyManager().current().revision,
     isWorkflowEnabled: workflowId => {
-      if (!localTelemetryEnabled) return false
+      if (!localPermissions.enabled || !localPermissions.collectionEnabled) return false
       const policy = getTelemetryPolicyManager().current()
       if (!policy.collection.enabled) return false
       const ov = policy.workflowOverrides?.[workflowId]
@@ -267,9 +267,7 @@ export function ensureTelemetryLifecycleObserver(): () => void {
             action: 'track-download-receipt',
             receipt,
           })
-          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
-            void (maybePromise as Promise<unknown>).catch(() => undefined)
-          }
+          void Promise.resolve(maybePromise).catch(() => undefined)
         } catch {
           // Offline-first isolation: never disrupt workflow execution.
         }
