@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
+import PublicationSyncPanel from '../components/PublicationSyncPanel.vue'
 import {
   sendPublicationIntakeMessage,
   type PublicationAnalyzeLlmReply,
@@ -1386,7 +1387,7 @@ onBeforeUnmount(() => {
                     视觉AI重扫
                   </button>
                   <button type="button" class="pub-btn-mini" @click="toggleExpand(row.id)">
-                    {{ expandedId === row.id ? '收起' : '详情' }}
+                    {{ expandedId === row.id ? '收起' : '同步/详情' }}
                   </button>
                 </td>
               </tr>
@@ -1416,6 +1417,12 @@ onBeforeUnmount(() => {
                       </ul>
                     </div>
                   </div>
+                  <PublicationSyncPanel
+                    v-if="row.reviewStatus !== 'not-publication'"
+                    :row="row"
+                    :exmail-tab-id="selectedTabId"
+                    default-system-mode="sme"
+                  />
                 </td>
               </tr>
             </template>

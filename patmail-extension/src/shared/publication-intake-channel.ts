@@ -53,6 +53,129 @@ export interface PublicationLlmResult {
   reason: string
 }
 
+export type PublicationCaseFieldKey =
+  | 'case_status_id'
+  | 'pub_no'
+  | 'pub_date'
+  | 'issue_no'
+  | 'issue_date'
+  | 'certificate_no'
+  | 'expire_date'
+
+export interface PublicationEasyCaseFields {
+  caseStatusId: string
+  caseStatus: string
+  pubNo: string
+  pubDate: string
+  issueNo: string
+  issueDate: string
+  certificateNo: string
+  expireDate: string
+}
+
+export interface PublicationEasyProcRow {
+  procId: string
+  ctrlProcId: string
+  ctrlProc: string
+  procStatus: string
+  finishDate: string
+  legalDueDate: string
+  intDueDate: string
+  cusDueDate: string
+}
+
+export interface PublicationEasyCaseSnapshot {
+  caseId: string
+  caseVolume: string
+  caseVolumeCustomer: string
+  caseName: string
+  customerId: string
+  customerName: string
+  appNo: string
+  caseTypeId: string
+  applyTypeId: string
+  countryId: string
+  flowDirection: string
+  fields: PublicationEasyCaseFields
+  procs: PublicationEasyProcRow[]
+}
+
+export interface PublicationEasyCaseStatusOption {
+  id: string
+  label: string
+  caseTypeId: string
+  statusClass: string
+}
+
+export interface PublicationEasyFileDescOption {
+  id: string
+  typeId: string
+  countryId: string
+  code: string
+  label: string
+  enLabel: string
+}
+
+export interface PublicationEasyMailTypeOption {
+  id: string
+  pid: string
+  name: string
+}
+
+export interface PublicationEasyDictionaries {
+  caseStatuses: PublicationEasyCaseStatusOption[]
+  fileDescs: PublicationEasyFileDescOption[]
+  mailTypes: PublicationEasyMailTypeOption[]
+}
+
+export type PublicationSystemMode = 'sme' | 'large'
+
+export type PublicationLookupEasyReply =
+  | {
+      ok: true
+      systemMode: PublicationSystemMode
+      easyOrigin: string
+      operatorId: string
+      tabId: number
+      cases: PublicationEasyCaseSnapshot[]
+      dictionaries: PublicationEasyDictionaries
+    }
+  | { ok: false; error: string; systemMode: PublicationSystemMode }
+
+export type PublicationUploadEasyFileReply =
+  | {
+      ok: true
+      fileId: string
+      fileName: string
+      verifiedByReadback: boolean
+      skipped?: boolean
+      message: string
+    }
+  | { ok: false; error: string; writeStarted?: boolean }
+
+export type PublicationUpdateEasyCaseReply =
+  | {
+      ok: true
+      verifiedByReadback: boolean
+      skipped?: boolean
+      updatedFields: PublicationCaseFieldKey[]
+      currentFields: PublicationEasyCaseFields
+      message: string
+    }
+  | { ok: false; error: string; writeStarted?: boolean }
+
+export type PublicationCreateEasyDispatchReply =
+  | {
+      ok: true
+      mailId: string
+      finishCtrlProcId: string
+      procIds: string[]
+      verifiedByReadback: boolean
+      skipped?: boolean
+      message: string
+    }
+  | { ok: false; error: string; writeStarted?: boolean }
+
 export type PublicationIntakeRequest =
   | { action: 'list-exmail-tabs' }
   | { action: 'cancel-scan'; tabId: number }
@@ -80,6 +203,51 @@ export type PublicationIntakeRequest =
       topReplyText: string
       pdfPageText?: string
       imageDataUrl?: string
+    }
+  | {
+      action: 'lookup-easy-case'
+      systemMode: PublicationSystemMode
+      docketNo: string
+      applicationNo?: string
+    }
+  | {
+      action: 'upload-easy-case-file'
+      systemMode: PublicationSystemMode
+      expectedOrigin: string
+      operatorId: string
+      caseId: string
+      customerId?: string
+      caseVolume?: string
+      procId: string
+      fileName: string
+      fileBase64: string
+      contentType: string
+      fileDescId: string
+      postDate: string
+      receiptDate: string
+      remark: string
+      mailid: string
+    }
+  | {
+      action: 'update-easy-case-fields'
+      systemMode: PublicationSystemMode
+      expectedOrigin: string
+      operatorId: string
+      caseId: string
+      patch: Partial<Record<PublicationCaseFieldKey, string>>
+    }
+  | {
+      action: 'create-easy-dispatch-draft'
+      systemMode: PublicationSystemMode
+      expectedOrigin: string
+      operatorId: string
+      caseId: string
+      fileId: string
+      fileName: string
+      mailTypeId: string
+      mailStyle?: '1' | '2'
+      finishCtrlProcId: string
+      procId: string
     }
 
 export type PublicationListTabsReply =

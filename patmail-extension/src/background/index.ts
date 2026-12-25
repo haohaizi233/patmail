@@ -38,6 +38,7 @@ import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
 import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
 import { createPublicationIntakeHandler } from './publication-intake-page-world'
+import { createPublicationEasyHandler, isPublicationEasyAction } from './publication-easy-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import {
@@ -192,6 +193,20 @@ const handleTclAutomation = createTclAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handlePublicationIntakeExmail = createPublicationIntakeHandler({
+  extensionId: chrome.runtime.id,
+  queryTabs: () => chrome.tabs.query({}),
+  getTab: tabId => chrome.tabs.get(tabId),
+  executeScript: injection => chrome.scripting.executeScript(injection),
+})
+const handlePublicationIntakeEasy = createPublicationEasyHandler({
+  extensionId: chrome.runtime.id,
+  journal: dispatchRecoveryRequest,
+  isWriteSwitchOpen,
+  allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)),
+  queryTabs: () => chrome.tabs.query({}),
   executeScript: injection => chrome.scripting.executeScript(injection),
 })
 const handleEasyFileStatus = createEasyFileStatusHandler({
@@ -577,12 +592,12 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleQihu360Automation,
   handleQihu360ProposalAutomation,
   handleYunnanGridProposalAutomation,
-  handlePublicationIntakeAutomation: createPublicationIntakeHandler({
-    extensionId: chrome.runtime.id,
-    queryTabs: () => chrome.tabs.query({}),
-    getTab: tabId => chrome.tabs.get(tabId),
-    executeScript: injection => chrome.scripting.executeScript(injection),
-  }),
+  handlePublicationIntakeAutomation: (message, sender) => {
+    const action = typeof message.action === 'string' ? message.action : ''
+    return isPublicationEasyAction(action)
+      ? handlePublicationIntakeEasy(message, sender)
+      : handlePublicationIntakeExmail(message, sender)
+  },
   handleTelemetry: async (message, sender) => {
     if (sender.id !== chrome.runtime.id) return { ok: false, error: 'forbidden' }
     const action = typeof message.action === 'string' ? message.action : ''
