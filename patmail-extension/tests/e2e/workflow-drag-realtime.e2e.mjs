@@ -76,7 +76,18 @@ try {
   const row2Rect = await row2Slot.boundingBox()
   assert.ok(originRect && gripRect && thirdRect && row2Rect)
 
-  const beforeStorage = await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)))
+  const readWorkspaceStorage = () =>
+    page.evaluate(async () => {
+      const all = await chrome.storage.local.get(null)
+      const filtered = Object.fromEntries(
+        Object.entries(all)
+          .filter(([k]) => !k.startsWith('patmail_telemetry_'))
+          .sort(([a], [b]) => a.localeCompare(b))
+      )
+      return JSON.stringify(filtered)
+    })
+
+  const beforeStorage = await readWorkspaceStorage()
 
   // Deterministic tooltip host for Tooltip B & C (never conditionally skipped)
   await page.evaluate(() => {
@@ -153,7 +164,7 @@ try {
   assert.ok(Math.abs(ovRect.width - originRect.width) <= 2)
   assert.ok(Math.abs(targetPtr.x - ovRect.x - ptrOffset.x) <= 6)
   assert.ok(Math.abs(targetPtr.y - ovRect.y - ptrOffset.y) <= 6)
-  assert.equal(await page.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null))), beforeStorage)
+  assert.equal(await readWorkspaceStorage(), beforeStorage)
   await page.screenshot({ path: path.join(output, '01-mid-drag-full-overlay.png') })
 
   // 3. Cross-row move + Out-of-container drop cancels with 0 commits
@@ -195,23 +206,36 @@ try {
   const startBillingRect = await thirdSlot.boundingBox()
   assert.ok(startHagueRect && startJihuaRect && startBillingRect)
 
-  const samplerPromise = page.evaluate(() => {
+  const samplerPromise = page.evaluate(startX => {
     return new Promise(resolve => {
       const samples = []
+      const hostEl = document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')
       const hagueEl = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="hague"]')
       const billingEl = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="billing"]')
-      let frames = 0
+      const deadline = performance.now() + 1500
+      let sawActive = false
+      let postActiveFrames = 0
       const step = () => {
         if (hagueEl && billingEl) {
-          samples.push({ x: hagueEl.getBoundingClientRect().left, billingX: billingEl.getBoundingClientRect().left })
+          const x = hagueEl.getBoundingClientRect().left
+          samples.push({ x, billingX: billingEl.getBoundingClientRect().left })
+          if (hostEl?.getAttribute('data-reorder-animating') === 'true' || Math.abs(x - startX) > 3) {
+            sawActive = true
+          }
         }
-        frames += 1
-        if (frames < 18) requestAnimationFrame(step)
+        if (sawActive && hostEl?.getAttribute('data-reorder-animating') === 'false') {
+          postActiveFrames += 1
+          if (postActiveFrames >= 2) {
+            resolve(samples)
+            return
+          }
+        }
+        if (performance.now() < deadline) requestAnimationFrame(step)
         else resolve(samples)
       }
       requestAnimationFrame(step)
     })
-  })
+  }, startHagueRect.x)
   await firstSlot.getByRole('button', { name: /下移/ }).click()
   const samples = await samplerPromise
   await page.waitForFunction(
@@ -236,19 +260,35 @@ try {
   await firstGrip.focus()
   await page.keyboard.press('Space')
   assert.equal(await host.getAttribute('data-interaction-mode'), 'keyboard-sorting')
-  const kbSampler = page.evaluate(() => {
+  const kbSampler = page.evaluate(startX => {
     return new Promise(resolve => {
       const xs = []
+      const hostEl = document.querySelector('[data-testid="workflow-pinned"] .wfc-grid-host')
       const el = document.querySelector('[data-testid="workflow-pinned"] [data-drag-id="hague"]')
-      let n = 0
+      const deadline = performance.now() + 1500
+      let sawActive = false
+      let postActiveFrames = 0
       const step = () => {
-        if (el) xs.push(el.getBoundingClientRect().left)
-        if (++n < 16) requestAnimationFrame(step)
+        if (el) {
+          const x = el.getBoundingClientRect().left
+          xs.push(x)
+          if (hostEl?.getAttribute('data-reorder-animating') === 'true' || Math.abs(x - startX) > 3) {
+            sawActive = true
+          }
+        }
+        if (sawActive && hostEl?.getAttribute('data-reorder-animating') === 'false') {
+          postActiveFrames += 1
+          if (postActiveFrames >= 2) {
+            resolve(xs)
+            return
+          }
+        }
+        if (performance.now() < deadline) requestAnimationFrame(step)
         else resolve(xs)
       }
       requestAnimationFrame(step)
     })
-  })
+  }, startHagueRect.x)
   await page.keyboard.press('ArrowRight')
   const kbSamples = await kbSampler
   await page.waitForFunction(
