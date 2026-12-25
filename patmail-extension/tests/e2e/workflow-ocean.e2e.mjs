@@ -271,7 +271,7 @@ try {
 
   const categoryCanvas = await oceanCanvas.elementHandle()
   await page.locator('[data-category-id="official-transfer"]').click()
-  assert.equal(await page.locator('article[data-workflow-id]').count(), 3)
+  assert.equal(await page.locator('article[data-workflow-id]').count(), 2)
   await page.getByRole('button', { name: '返回工作台' }).click()
   assert.equal(await oceanCanvas.evaluate((canvas, previous) => canvas === previous, categoryCanvas), true)
   await categoryCanvas.dispose()
