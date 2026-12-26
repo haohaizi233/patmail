@@ -32,6 +32,19 @@ function getStoredPrefs(page) {
   })
 }
 
+async function waitForStoredPrefs(page, predicate, description, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  while (Date.now() < deadline) {
+    last = await getStoredPrefs(page)
+    if (predicate(last)) return last
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for stored prefs (${description}). Last value: ${JSON.stringify(last)}`
+  )
+}
+
 async function setCatalogWorkflows(page, workflows) {
   await page.evaluate(
     async ({ key, items }) => {
@@ -141,13 +154,7 @@ try {
   })
   await page.reload()
   await pinned().locator('[data-workflow-id="filing-export"]').waitFor()
-  await page.waitForFunction(async () => {
-    const all = await chrome.storage.local.get(null)
-    const prefKey = Object.keys(all).find(
-      k => k.startsWith('patmail.workspacePreferences.v1.') && !k.includes('.backup.')
-    )
-    return Boolean(prefKey && all[prefKey]?.schemaVersion === 2)
-  })
+  await waitForStoredPrefs(page, stored => stored?.value?.schemaVersion === 2, 'schemaVersion === 2')
   const migratedStored = await getStoredPrefs(page)
   assert.equal(migratedStored?.value.schemaVersion, 2)
   assert.ok(migratedStored?.value.userOverrides.hiddenWorkflowIds.includes('hague'))
@@ -208,14 +215,11 @@ try {
   assert.deepEqual(await getPinnedIds(), ['v22-b1', 'v22-b2', 'v22-b3', 'v22-e'])
 
   // 等待 Follow 基线持久化完成，再进行热更新 3：新增更高优先级 F (priority 200) -> E 不被挤掉
-  await page.waitForFunction(async () => {
-    const all = await chrome.storage.local.get(null)
-    const prefKey = Object.keys(all).find(
-      k => k.startsWith('patmail.workspacePreferences.v1.') && !k.includes('.backup.')
-    )
-    const pref = prefKey ? all[prefKey] : null
-    return pref?.templateBaseline?.effectiveDefaultPinnedWorkflowIds?.includes('v22-e')
-  })
+  await waitForStoredPrefs(
+    page,
+    stored => Boolean(stored?.value?.templateBaseline?.effectiveDefaultPinnedWorkflowIds?.includes('v22-e')),
+    'effectiveDefaultPinnedWorkflowIds includes v22-e'
+  )
   const catalogWithF = [
     customFlow('v22-b1', 'V22 存量A', 160),
     customFlow('v22-b2', 'V22 存量B', 150),
