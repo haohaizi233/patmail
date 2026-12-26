@@ -237,7 +237,18 @@ try {
   const nextResults = [...existing.filter(e => e.scenarioId !== entry.scenarioId), entry]
   writeFileSync(
     reportPath,
-    JSON.stringify({ schemaVersion: 3, jobName: 'chromium-observability-e2e', gitSha, results: nextResults }, null, 2),
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        jobName: 'chromium-observability-e2e',
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        results: nextResults,
+      },
+      null,
+      2,
+    ),
   )
   console.log('[R905] E2E-HAGUE-DRAFT-5-3-2-UI PASSED (verified=5, skipped=3, failed=2, replay idempotent)')
 } finally {

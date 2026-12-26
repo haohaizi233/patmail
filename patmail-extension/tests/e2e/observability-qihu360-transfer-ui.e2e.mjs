@@ -344,7 +344,18 @@ try {
   const nextResults = [...existing.filter(e => e.scenarioId !== entry.scenarioId), entry]
   writeFileSync(
     reportPath,
-    JSON.stringify({ schemaVersion: 3, jobName: 'chromium-observability-e2e', gitSha, results: nextResults }, null, 2),
+    JSON.stringify(
+      {
+        schemaVersion: 3,
+        jobName: 'chromium-observability-e2e',
+        gitSha,
+        workflowRunId: process.env.GITHUB_RUN_ID || '',
+        runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+        results: nextResults,
+      },
+      null,
+      2,
+    ),
   )
   console.log('[R904] E2E-QIHU360-TRANSFER-UI PASSED (synthetic PDF binary -> pdfjs-dist -> server -> idempotent replay)')
 } finally {
