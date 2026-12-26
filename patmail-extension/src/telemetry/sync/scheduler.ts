@@ -27,6 +27,8 @@ export interface SyncSchedulerOptions {
   getAuthToken?: () => Promise<string | null>
   getCatalogIdentity?: () => { schemaVersion?: number; catalogVersion?: string; catalogDigest?: string; extensionVersion?: string } | null
   requireCatalogIdentity?: boolean
+  maxScanRecordsPerStep?: number
+  maxScanStepsPerRun?: number
   canUpload?: () => boolean | Promise<boolean>
   now?: () => number
   random?: () => number
@@ -175,6 +177,8 @@ export class TelemetrySyncScheduler {
   private readonly getAuthToken?: () => Promise<string | null>
   private readonly getCatalogIdentity?: SyncSchedulerOptions['getCatalogIdentity']
   private readonly requireCatalogIdentity: boolean
+  private readonly maxScanRecordsPerStep?: number
+  private readonly maxScanStepsPerRun: number
   private readonly canUpload?: () => boolean | Promise<boolean>
   private readonly now: () => number
   private readonly random: () => number
@@ -191,6 +195,8 @@ export class TelemetrySyncScheduler {
     this.getAuthToken = options.getAuthToken
     this.getCatalogIdentity = options.getCatalogIdentity
     this.requireCatalogIdentity = Boolean(options.requireCatalogIdentity)
+    this.maxScanRecordsPerStep = options.maxScanRecordsPerStep
+    this.maxScanStepsPerRun = Math.max(1, options.maxScanStepsPerRun ?? 10)
     this.canUpload = options.canUpload
     this.now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
@@ -294,11 +300,18 @@ export class TelemetrySyncScheduler {
 
       await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false })
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
+      const maxDeferredGroups = 20
       const skippedBindingKeys = new Set<string>()
+      let scanAfterSequence = syncState.scanResumeAfterSequence ?? 0
+      const initialScanCursor = scanAfterSequence
+      let scanSteps = 0
+      let deferredGroups = 0
+      let wrappedOnce = false
+      let uploadedSinceStart = 0
       let lastDeferredError: string | undefined
       let lastDeferredRetryMs: number | undefined
 
-      for (let i = 0; i < maxBatchesPerRun; i += 1) {
+      while (uploadedSinceStart < maxBatchesPerRun && deferredGroups < maxDeferredGroups) {
         // Re-check permission before claiming each subsequent batch (T102-B010).
         if (this.canUpload) {
           const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
@@ -312,15 +325,39 @@ export class TelemetrySyncScheduler {
         const effectiveMaxEvents = this.runtimeBatchCap !== null
           ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
           : this.policy.maxBatchEvents
-        const claimed = await this.store.claimPendingBatch({
+        const step = await this.store.claimPendingBatchStep({
           maxEvents: effectiveMaxEvents,
           maxBytes: this.policy.maxBatchBytes,
           nowMs: this.now(),
+          startAfterSequence: scanAfterSequence,
+          ...(this.maxScanRecordsPerStep !== undefined ? { maxScanRecords: this.maxScanRecordsPerStep } : {}),
           ...(skippedBindingKeys.size > 0 ? { excludeBindingKeys: skippedBindingKeys } : {}),
         })
-        if (!claimed) {
+        if (!step.claimed) {
+          if (step.hitScanCap) {
+            if (wrappedOnce) {
+              await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
+              break
+            }
+            scanAfterSequence = step.nextAfterSequence
+            scanSteps += 1
+            await this.store.updateSyncState({ scanResumeAfterSequence: scanAfterSequence })
+            if (scanSteps >= this.maxScanStepsPerRun) {
+              break
+            }
+            continue
+          }
+          if (initialScanCursor > 0 && !wrappedOnce) {
+            wrappedOnce = true
+            scanAfterSequence = 0
+            await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
+            continue
+          }
+          await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
           break
         }
+        const claimed = step.claimed
+        uploadedSinceStart += 1
 
         await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
@@ -339,8 +376,10 @@ export class TelemetrySyncScheduler {
             lastSyncErrorCode: errCode,
             catalogIdentityUnavailable: binding.state === 'capture_unavailable',
           })
-          // Defer this broken group so healthy `known` batches are never starved (R901.7).
+          // Defer this broken group so healthy `known` batches are never starved (R901.7 / D02).
           skippedBindingKeys.add(bindingKey)
+          deferredGroups += 1
+          uploadedSinceStart = Math.max(0, uploadedSinceStart - 1)
           lastDeferredError = errCode
           lastDeferredRetryMs = retryAfterMs
           continue

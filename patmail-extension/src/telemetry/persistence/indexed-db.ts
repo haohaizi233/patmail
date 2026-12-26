@@ -132,6 +132,13 @@ export interface ClaimBatchResult {
   records: OutboxRecord[]
 }
 
+export interface ClaimPendingBatchStepResult {
+  claimed: ClaimBatchResult | null
+  hitScanCap: boolean
+  nextAfterSequence: number
+  scannedCount: number
+}
+
 export interface OutboxStoreOptions {
   indexedDB?: IDBFactory
   dbName?: string
@@ -626,6 +633,23 @@ export class TelemetryOutboxStore {
     excludeBindingKeys?: ReadonlySet<string>
     maxScanRecords?: number
   }): Promise<ClaimBatchResult | null> {
+    const step = await this.claimPendingBatchStep(options)
+    return step.claimed
+  }
+
+  /**
+   * Claim a bounded homogeneous batch while reporting explicit scan-segment continuation metadata
+   * so callers (and restarted Service Workers) never get stuck at the head-of-line scan cap.
+   */
+  async claimPendingBatchStep(options: {
+    maxEvents: number
+    maxBytes: number
+    leaseMs?: number
+    nowMs?: number
+    excludeBindingKeys?: ReadonlySet<string>
+    maxScanRecords?: number
+    startAfterSequence?: number
+  }): Promise<ClaimPendingBatchStepResult> {
     const nowMs = options.nowMs ?? this.now()
     const leaseMs = options.leaseMs ?? TELEMETRY_DEFAULT_LEASE_MS
     const excludeKeys = options.excludeBindingKeys
@@ -640,22 +664,29 @@ export class TelemetryOutboxStore {
     const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
     if (!inst) {
       await txDone(tx)
-      return null
+      return { claimed: null, hitScanCap: false, nextAfterSequence: 0, scannedCount: 0 }
     }
 
     const index = eventStore.index('by_status_sequence')
     const hasExclusions = Boolean(excludeKeys && excludeKeys.size > 0)
-    const startSeq = hasExclusions && this.lastExcludedScanSeq > 0 ? this.lastExcludedScanSeq : -Infinity
+    const hasExplicitCursor = options.startAfterSequence !== undefined
+    const startSeq = hasExplicitCursor
+      ? Math.max(0, options.startAfterSequence ?? 0)
+      : hasExclusions && this.lastExcludedScanSeq > 0
+        ? this.lastExcludedScanSeq
+        : 0
     const range =
       typeof IDBKeyRange !== 'undefined'
-        ? IDBKeyRange.bound(['pending', startSeq], ['pending', Infinity], startSeq !== -Infinity, false)
+        ? startSeq > 0
+          ? IDBKeyRange.bound(['pending', startSeq], ['pending', Infinity], true, false)
+          : IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
         : undefined
     const chosen: OutboxRecord[] = []
     let chosenBinding: EventCatalogBinding | null = null
     let chosenCatalogKey: string | null = null
     let totalBytes = 0
     let scanned = 0
-    let lastScannedSeq = startSeq === -Infinity ? 0 : startSeq
+    let lastScannedSeq = startSeq
     let hitScanCapWithoutMatch = false
 
     await new Promise<void>((resolve, reject) => {
@@ -711,15 +742,22 @@ export class TelemetryOutboxStore {
       }
     })
 
-    if (hitScanCapWithoutMatch && hasExclusions) {
-      this.lastExcludedScanSeq = lastScannedSeq
-    } else if (!hasExclusions || chosen.length === 0) {
-      this.lastExcludedScanSeq = 0
+    if (!hasExplicitCursor) {
+      if (hitScanCapWithoutMatch && hasExclusions) {
+        this.lastExcludedScanSeq = lastScannedSeq
+      } else if (!hasExclusions || chosen.length === 0) {
+        this.lastExcludedScanSeq = 0
+      }
     }
 
     if (chosen.length === 0) {
       await txDone(tx)
-      return null
+      return {
+        claimed: null,
+        hitScanCap: hitScanCapWithoutMatch,
+        nextAfterSequence: hitScanCapWithoutMatch ? lastScannedSeq : 0,
+        scannedCount: scanned,
+      }
     }
 
     const batchId = randomUuid()
@@ -754,9 +792,14 @@ export class TelemetryOutboxStore {
     await txDone(tx)
 
     return {
-      batch,
-      events: chosen.map(r => r.event),
-      records: chosen,
+      claimed: {
+        batch,
+        events: chosen.map(r => r.event),
+        records: chosen,
+      },
+      hitScanCap: false,
+      nextAfterSequence: chosen[chosen.length - 1].sequence,
+      scannedCount: scanned,
     }
   }
 

@@ -402,6 +402,7 @@ export interface SyncStateRecord {
   lastServerCatalogDigest?: string
   lastCatalogStatus?: string
   lastReceiptRecoveryAtMs?: number
+  scanResumeAfterSequence?: number
 }
 
 export interface InstallationRecord {
