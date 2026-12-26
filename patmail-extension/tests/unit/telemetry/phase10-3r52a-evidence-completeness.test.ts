@@ -92,7 +92,7 @@ describe('Phase 10.3-R5.2A A02 evidence completeness gate', () => {
     expect(res.errors).toEqual([])
   })
 
-  it('accepts complete valid evidence for server-integration contract', () => {
+  it('accepts complete valid evidence for upgraded browser-e2e transfer contract', () => {
     const transferContract: ScenarioContractsDoc = {
       schemaVersion: 2,
       scenarios: [getContract('E2E-QIHU360-TRANSFER-UI')],
@@ -102,14 +102,14 @@ describe('Phase 10.3-R5.2A A02 evidence completeness gate', () => {
         makeDoc([
           {
             workflowId: 'qihu360Workspace',
-            layer: 'server-integration',
+            layer: 'browser-e2e',
             scenarioId: 'E2E-QIHU360-TRANSFER-UI',
             testId: 'E2E-QIHU360-TRANSFER-UI',
             metricIds: ['document_forwarded'],
             result: 'passed',
             backend: 'postgresql',
             runId: 'run-transfer-001',
-            assertionCount: 11,
+            assertionCount: 7,
             expectedCounts: { verified: 2, skipped: 1, failed: 1 },
             actualCounts: { verified: 2, skipped: 1, failed: 1 },
             gitSha: SHA,
@@ -120,6 +120,53 @@ describe('Phase 10.3-R5.2A A02 evidence completeness gate', () => {
         expectedGitSha: SHA,
         requiredScenarioIds: ['E2E-QIHU360-TRANSFER-UI'],
         scenarioContracts: transferContract,
+      },
+    )
+    expect(res.ok).toBe(true)
+    expect(res.errors).toEqual([])
+  })
+
+  it('accepts complete valid evidence for server-integration contract', () => {
+    const serverIntContract: ScenarioContractsDoc = {
+      schemaVersion: 2,
+      scenarios: [
+        {
+          scenarioId: 'INTEGRATION-SYNTHETIC-CHECK',
+          workflowId: 'qihu360Workspace',
+          metricId: 'document_forwarded',
+          requiredLayer: 'server-integration',
+          allowedBackends: ['postgresql', 'sqlite'],
+          minAssertionCount: 1,
+          requiresRunId: true,
+          requiresExpectedCounts: true,
+          requiresActualCounts: true,
+          requiredCountKeys: ['verified'],
+        },
+      ],
+    }
+    const res = mergeObservabilityEvidence(
+      [
+        makeDoc([
+          {
+            workflowId: 'qihu360Workspace',
+            layer: 'server-integration',
+            scenarioId: 'INTEGRATION-SYNTHETIC-CHECK',
+            testId: 'INTEGRATION-SYNTHETIC-CHECK',
+            metricIds: ['document_forwarded'],
+            result: 'passed',
+            backend: 'postgresql',
+            runId: 'run-int-001',
+            assertionCount: 3,
+            expectedCounts: { verified: 1 },
+            actualCounts: { verified: 1 },
+            gitSha: SHA,
+          },
+        ]),
+      ],
+      {
+        expectedGitSha: SHA,
+        requiredScenarioIds: ['INTEGRATION-SYNTHETIC-CHECK'],
+        scenarioContracts: serverIntContract,
       },
     )
     expect(res.ok).toBe(true)
