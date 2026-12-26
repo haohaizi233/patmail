@@ -403,25 +403,212 @@ export class TelemetryOutboxStore {
   }
 
   /**
+   * High-throughput atomic batch append: allocates contiguous monotonic sequence numbers,
+   * sanitizes/validates every event, coalesces run-state updates, and commits in ONE readwrite transaction.
+   * Oversized events are isolated to STORE_DEAD_LETTER without aborting valid events.
+   */
+  async appendEventsBatch(inputs: readonly TelemetryEventInput[]): Promise<OutboxRecord[]> {
+    if (inputs.length === 0) return []
+    const db = await this.open()
+    const nowMs = this.now()
+    const hasRunId = inputs.some(i => Boolean(i.workflow?.runId))
+    const storeNames = hasRunId
+      ? [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE]
+      : [STORE_INSTALLATIONS, STORE_EVENTS]
+    const tx = db.transaction(storeNames, 'readwrite')
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const runStore = hasRunId ? tx.objectStore(STORE_RUN_STATE) : null
+
+    let inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (!inst) {
+      inst = {
+        id: 'singleton',
+        installationId: randomUuid(),
+        createdAtMs: nowMs,
+        nextSequence: 1,
+        extensionVersion: this.release.extensionVersion ?? 'unknown',
+        compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+        enrolled: false,
+      }
+    }
+
+    const fallbackBinding = captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
+    const written: OutboxRecord[] = []
+    const oversized: Array<{ event: TelemetryEventV1; reason: string }> = []
+    const runUpdates = new Map<string, TelemetryEventV1[]>()
+
+    for (const input of inputs) {
+      const sequence = inst.nextSequence
+      inst.nextSequence = sequence + 1
+      const explicitBinding = input.catalogBinding
+      let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
+      if (explicitBinding !== undefined) {
+        const { catalogBinding: _stripped, ...rest } = input
+        void _stripped
+        wireInput = rest
+      }
+      const rawEvent: TelemetryEventV1 = {
+        ...wireInput,
+        schemaVersion: 1,
+        eventId: wireInput.eventId || randomUuid(),
+        installationId: inst.installationId,
+        sequence,
+        occurredAt: wireInput.occurredAt || new Date(nowMs).toISOString(),
+        release: {
+          ...this.release,
+          ...(wireInput.release ?? {}),
+        },
+      }
+      const sanitized = sanitizeTelemetryEvent(rawEvent)
+      const sizeCheck = validateEventSize(sanitized)
+      if (!sizeCheck.ok) {
+        oversized.push({ event: sanitized, reason: sizeCheck.reason })
+        continue
+      }
+      const catalogBinding: EventCatalogBinding =
+        explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
+      const catalogRef: EventCatalogRef | undefined =
+        catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
+      const record: OutboxRecord = {
+        eventId: sanitized.eventId,
+        sequence,
+        installationId: inst.installationId,
+        status: 'pending',
+        event: sanitized,
+        byteSize: sizeCheck.byteSize,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        retryCount: 0,
+        catalogBinding,
+        ...(catalogRef ? { catalogRef } : {}),
+      }
+      eventStore.put(record)
+      written.push(record)
+
+      const runId = sanitized.workflow?.runId
+      if (runStore && runId) {
+        let list = runUpdates.get(runId)
+        if (!list) {
+          list = []
+          runUpdates.set(runId, list)
+        }
+        list.push(sanitized)
+      }
+    }
+
+    if (this.release.extensionVersion) inst.extensionVersion = this.release.extensionVersion
+    if (this.release.compatibilityTarget) inst.compatibilityTarget = this.release.compatibilityTarget
+    instStore.put(inst)
+
+    if (runStore) {
+      for (const [runId, events] of runUpdates) {
+        const existingRun = await reqPromise(runStore.get(runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
+        const first = events[0]
+        const nextRun: WorkflowRunStateRecord = existingRun ?? {
+          runId,
+          workflowId: first.workflow!.workflowId,
+          attemptId: first.workflow?.attemptId ?? 'attempt-1',
+          traceId: first.trace?.traceId ?? runId,
+          status: 'started',
+          startedAtMs: nowMs,
+          updatedAtMs: nowMs,
+          itemDetected: 0,
+          itemProcessed: 0,
+          itemVerified: 0,
+          itemFailed: 0,
+          itemSkipped: 0,
+          itemUnknown: 0,
+        }
+        nextRun.updatedAtMs = nowMs
+        for (const sanitized of events) {
+          if (sanitized.workflow?.attemptId) nextRun.attemptId = sanitized.workflow.attemptId
+          if (sanitized.eventType.startsWith('workflow.') && sanitized.outcome?.status) {
+            const status: TelemetryOutcome = sanitized.outcome.status
+            nextRun.status = status
+            if (['success', 'no_op', 'unknown', 'partial_success', 'failed', 'cancelled', 'interrupted', 'blocked'].includes(status)) {
+              nextRun.completedAtMs = nowMs
+            }
+          }
+          const delta = sanitized.metrics?.itemCount ?? 1
+          if (sanitized.eventType === 'business.item.detected') nextRun.itemDetected += delta
+          if (sanitized.eventType === 'business.item.processed') nextRun.itemProcessed += delta
+          if (sanitized.eventType === 'business.item.verified') nextRun.itemVerified += delta
+          if (sanitized.eventType === 'business.item.failed') nextRun.itemFailed += delta
+          if (sanitized.eventType === 'business.item.skipped') nextRun.itemSkipped += delta
+          if (sanitized.eventType === 'business.item.unknown') nextRun.itemUnknown += delta
+        }
+        runStore.put(nextRun)
+      }
+    }
+
+    await txDone(tx)
+
+    if (oversized.length > 0) {
+      const deadTx = db.transaction([STORE_DEAD_LETTER, STORE_STORAGE_HEALTH], 'readwrite')
+      const deadStore = deadTx.objectStore(STORE_DEAD_LETTER)
+      const healthStore = deadTx.objectStore(STORE_STORAGE_HEALTH)
+      for (const item of oversized) {
+        deadStore.put({
+          eventId: item.event.eventId,
+          reason: item.reason,
+          errorCode: 'EVENT_TOO_LARGE',
+          quarantinedAtMs: nowMs,
+          event: { ...item.event, attributes: undefined, metrics: undefined },
+        } satisfies DeadLetterEventRecord)
+      }
+      const health = (await reqPromise(healthStore.get('singleton') as IDBRequest<StorageHealthRecord | undefined>)) ?? {
+        id: 'singleton',
+        dbVersion: TELEMETRY_DB_VERSION,
+        dataGapDetected: false,
+        droppedDebugCount: 0,
+        droppedCriticalCount: 0,
+        updatedAtMs: nowMs,
+      }
+      health.dataGapDetected = true
+      health.dataGapReason = oversized[oversized.length - 1].reason
+      health.updatedAtMs = nowMs
+      healthStore.put(health)
+      await txDone(deadTx)
+    }
+
+    return written
+  }
+
+  /**
    * Recover any in_flight records whose upload lease expired (e.g., after crash/restart).
    */
   async recoverExpiredLeases(nowMs = this.now()): Promise<number> {
     const db = await this.open()
     const tx = db.transaction([STORE_EVENTS, STORE_BATCHES], 'readwrite')
     const store = tx.objectStore(STORE_EVENTS)
-    const index = store.index('by_status')
-    const inFlight = await reqPromise(index.getAll('in_flight') as IDBRequest<OutboxRecord[]>)
+    const index = store.index('by_status_sequence')
+    const range =
+      typeof IDBKeyRange !== 'undefined'
+        ? IDBKeyRange.bound(['in_flight', -Infinity], ['in_flight', Infinity])
+        : undefined
     let recovered = 0
-    for (const rec of inFlight) {
-      if (!rec.leaseExpiresAtMs || rec.leaseExpiresAtMs <= nowMs) {
-        rec.status = 'pending'
-        rec.batchId = undefined
-        rec.leaseExpiresAtMs = undefined
-        rec.updatedAtMs = nowMs
-        store.put(rec)
-        recovered += 1
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = index.openCursor(range)
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Lease recovery cursor failed'))
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor) {
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        if (rec.status === 'in_flight' && (!rec.leaseExpiresAtMs || rec.leaseExpiresAtMs <= nowMs)) {
+          rec.status = 'pending'
+          rec.batchId = undefined
+          rec.leaseExpiresAtMs = undefined
+          rec.updatedAtMs = nowMs
+          cursor.update(rec)
+          recovered += 1
+        }
+        cursor.continue()
       }
-    }
+    })
     await txDone(tx)
     return recovered
   }

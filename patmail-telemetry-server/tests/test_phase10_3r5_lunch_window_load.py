@@ -17,7 +17,7 @@ from app.main import create_app
 pytestmark = pytest.mark.dual_backend
 
 
-@pytest.mark.parametrize("install_count", [10, 50])
+@pytest.mark.parametrize("install_count", [10, 50, 100])
 def test_r910_lunch_window_concurrency_benchmark(managed_db_url: str, install_count: int) -> None:
     settings = Settings(
         database_url=managed_db_url,
@@ -95,8 +95,12 @@ def test_r910_lunch_window_concurrency_benchmark(managed_db_url: str, install_co
         return len(body["acceptedEventIds"])
 
     t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=min(10, install_count)) as pool:
+    with ThreadPoolExecutor(max_workers=min(16, install_count)) as pool:
         accepted = sum(pool.map(upload_one, tokens))
     elapsed_ms = (time.perf_counter() - t0) * 1000
     assert accepted == install_count * events_per_inst
-    print(f"[r910-load] installs={install_count} events={accepted} elapsedMs={elapsed_ms:.1f}")
+    ov = client.get("/api/v1/metrics/overview", headers=admin_headers).json()
+    assert ov["totalRuns"] == install_count * events_per_inst
+    rec = client.get("/api/v1/reconciliation", headers=admin_headers).json()
+    assert rec["consistent"] is True
+    print(f"[r910-load] installs={install_count} events={accepted} elapsedMs={elapsed_ms:.1f} consistent=True")

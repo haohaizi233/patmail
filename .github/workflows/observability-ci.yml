@@ -379,6 +379,7 @@ jobs:
           xvfb-run -a node tests/e2e/observability-catalog-version-recovery.e2e.mjs
           node tests/e2e/observability-qihu360-transfer-ui.e2e.mjs
           node tests/e2e/observability-hague-532-ui.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-synthetic-22nd-workflow.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
