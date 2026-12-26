@@ -1,19 +1,27 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "scenarios": [
     {
       "scenarioId": "E2E-ANNUITY-UI",
       "workflowId": "patent-annuity-verification",
       "requiredLayer": "browser-e2e",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["verified", "pending", "failed"]
     },
     {
       "scenarioId": "E2E-QIHU360-PROPOSAL-UI",
       "workflowId": "qihu360Workspace",
       "requiredLayer": "browser-e2e",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["verified", "skipped"]
     },
     {
       "scenarioId": "E2E-QIHU360-TRANSFER-UI",
@@ -21,7 +29,11 @@
       "metricId": "document_forwarded",
       "requiredLayer": "server-integration",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["verified", "skipped", "failed"]
     },
     {
       "scenarioId": "E2E-HAGUE-DRAFT-5-3-2-UI",
@@ -29,28 +41,44 @@
       "metricId": "hague_draft_save",
       "requiredLayer": "server-integration",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["verified", "skipped", "failed"]
     },
     {
       "scenarioId": "E2E-CATALOG-RECOVERY",
       "workflowId": "patent-annuity-verification",
       "requiredLayer": "browser-e2e",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["quarantined", "promoted"]
     },
     {
       "scenarioId": "E2E-ALARM-IN-WINDOW",
       "workflowId": "billing",
       "requiredLayer": "browser-e2e",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["totalRuns", "verified"]
     },
     {
       "scenarioId": "E2E-ALARM-MISSED-WINDOW",
       "workflowId": "billing",
       "requiredLayer": "browser-e2e",
       "allowedBackends": ["postgresql", "sqlite"],
-      "minAssertionCount": 1
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["totalRuns", "verified"]
     }
   ]
 }

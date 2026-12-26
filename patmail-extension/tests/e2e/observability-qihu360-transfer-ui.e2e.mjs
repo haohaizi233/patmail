@@ -333,6 +333,7 @@ try {
     layer: 'server-integration',
     metricIds: ['document_forwarded'],
     backend: dbUrl.startsWith('postgres') ? 'postgresql' : 'sqlite',
+    runId,
     assertionCount: 11,
     expectedCounts: { verified: 2, skipped: 1, failed: 1 },
     actualCounts: { verified: 2, skipped: 1, failed: 1 },

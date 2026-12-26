@@ -29,6 +29,9 @@ export interface ScenarioContract {
   requiredLayer?: string
   allowedBackends?: readonly string[]
   requiresRunId?: boolean
+  requiresExpectedCounts?: boolean
+  requiresActualCounts?: boolean
+  requiredCountKeys?: readonly string[]
   minAssertionCount?: number
 }
 

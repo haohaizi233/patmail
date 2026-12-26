@@ -230,39 +230,144 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       }
     }
   }
-  // B03: Enforce declarative scenario contracts (exact layer, workflowId, metricId, backend, runId, assertionCount).
-  const contractList = Array.isArray(scenarioContracts?.scenarios) ? scenarioContracts.scenarios : []
-  for (const contract of contractList) {
-    const cid = String(contract.scenarioId || '').trim()
-    if (!cid) continue
-    const matching = authoritativeEntries.filter(
-      e => (e.scenarioId === cid || e.testId === cid) && e.result === 'passed',
-    )
-    if (matching.length === 0) {
-      errors.push(`scenario contract unmet (missing passed entry): ${cid}`)
-      continue
-    }
-    const satisfied = matching.some(e => {
-      if (contract.workflowId && e.workflowId !== contract.workflowId) return false
-      if (contract.requiredLayer && e.layer !== contract.requiredLayer) return false
-      if (contract.metricId) {
-        const hasMetric =
-          e.metricId === contract.metricId ||
-          (Array.isArray(e.metricIds) && e.metricIds.includes(contract.metricId))
-        if (!hasMetric) return false
+  // B03 + A02: Strictly validate scenario contracts themselves and enforce complete evidence fields.
+  if (scenarioContracts !== null && scenarioContracts !== undefined) {
+    if (!scenarioContracts || typeof scenarioContracts !== 'object' || !Array.isArray(scenarioContracts.scenarios)) {
+      errors.push('invalid scenarioContracts document: missing scenarios array')
+    } else {
+      const seenContractIds = new Set()
+      const validLayers = new Set(['browser-e2e', 'server-integration', 'unit', 'integration', 'architecture'])
+      for (const contract of scenarioContracts.scenarios) {
+        if (!contract || typeof contract !== 'object' || Array.isArray(contract)) {
+          errors.push('invalid scenario contract entry (not an object)')
+          continue
+        }
+        const cid = String(contract.scenarioId || '').trim()
+        if (!cid) {
+          errors.push('invalid scenario contract: missing scenarioId')
+          continue
+        }
+        if (seenContractIds.has(cid)) {
+          errors.push(`duplicate scenarioId in scenarioContracts: ${cid}`)
+          continue
+        }
+        seenContractIds.add(cid)
+        if (contract.requiredLayer && !validLayers.has(String(contract.requiredLayer))) {
+          errors.push(`invalid requiredLayer '${contract.requiredLayer}' in scenario contract ${cid}`)
+          continue
+        }
+        if (
+          contract.minAssertionCount !== undefined &&
+          (typeof contract.minAssertionCount !== 'number' ||
+            !Number.isSafeInteger(contract.minAssertionCount) ||
+            contract.minAssertionCount < 1)
+        ) {
+          errors.push(`invalid minAssertionCount (${contract.minAssertionCount}) in scenario contract ${cid}`)
+          continue
+        }
+        if (
+          contract.allowedBackends !== undefined &&
+          (!Array.isArray(contract.allowedBackends) || contract.allowedBackends.length === 0)
+        ) {
+          errors.push(`invalid allowedBackends in scenario contract ${cid}`)
+          continue
+        }
+
+        const matching = authoritativeEntries.filter(
+          e => (e.scenarioId === cid || e.testId === cid) && e.result === 'passed',
+        )
+        if (matching.length === 0) {
+          errors.push(`scenario contract unmet (missing passed entry): ${cid}`)
+          continue
+        }
+        const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+        const isValidCountMap = (obj, requiredKeys) => {
+          if (!isPlainObject(obj)) return false
+          const keys = Object.keys(obj)
+          if (keys.length === 0) return false
+          for (const k of keys) {
+            const val = obj[k]
+            if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) return false
+          }
+          if (Array.isArray(requiredKeys)) {
+            for (const rk of requiredKeys) {
+              if (!Object.prototype.hasOwnProperty.call(obj, rk)) return false
+            }
+          }
+          return true
+        }
+        const minAssert =
+          typeof contract.minAssertionCount === 'number' && Number.isSafeInteger(contract.minAssertionCount)
+            ? contract.minAssertionCount
+            : 1
+        const needsRunId = contract.requiresRunId !== undefined ? Boolean(contract.requiresRunId) : true
+        const needsExpectedCounts =
+          contract.requiresExpectedCounts !== undefined ? Boolean(contract.requiresExpectedCounts) : true
+        const needsActualCounts =
+          contract.requiresActualCounts !== undefined ? Boolean(contract.requiresActualCounts) : true
+
+        const violationReasons = []
+        const satisfied = matching.some(e => {
+          if (contract.workflowId && e.workflowId !== contract.workflowId) {
+            violationReasons.push(`workflowId=${e.workflowId}!=expected:${contract.workflowId}`)
+            return false
+          }
+          if (contract.requiredLayer && e.layer !== contract.requiredLayer) {
+            violationReasons.push(`layer=${e.layer}!=expected:${contract.requiredLayer}`)
+            return false
+          }
+          if (contract.metricId) {
+            const hasMetric =
+              e.metricId === contract.metricId ||
+              (Array.isArray(e.metricIds) && e.metricIds.includes(contract.metricId))
+            if (!hasMetric) {
+              violationReasons.push(`missing metricId=${contract.metricId}`)
+              return false
+            }
+          }
+          if (Array.isArray(contract.allowedBackends) && contract.allowedBackends.length > 0) {
+            if (!contract.allowedBackends.includes(e.backend)) {
+              violationReasons.push(`backend=${e.backend} not in [${contract.allowedBackends.join('|')}]`)
+              return false
+            }
+          }
+          if (needsRunId && (typeof e.runId !== 'string' || e.runId.trim().length === 0)) {
+            violationReasons.push('missing or empty runId')
+            return false
+          }
+          if (
+            typeof e.assertionCount !== 'number' ||
+            !Number.isSafeInteger(e.assertionCount) ||
+            e.assertionCount < minAssert
+          ) {
+            violationReasons.push(`invalid or missing assertionCount=${String(e.assertionCount)} (min=${minAssert})`)
+            return false
+          }
+          if (needsExpectedCounts && !isValidCountMap(e.expectedCounts, contract.requiredCountKeys)) {
+            violationReasons.push('missing or invalid expectedCounts')
+            return false
+          }
+          if (needsActualCounts && !isValidCountMap(e.actualCounts, contract.requiredCountKeys)) {
+            violationReasons.push('missing or invalid actualCounts')
+            return false
+          }
+          if (needsExpectedCounts && needsActualCounts) {
+            const allKeys = new Set([...Object.keys(e.expectedCounts), ...Object.keys(e.actualCounts)])
+            for (const k of allKeys) {
+              if (e.expectedCounts[k] !== e.actualCounts[k]) {
+                violationReasons.push(`count mismatch key=${k}: expected=${e.expectedCounts[k]} actual=${e.actualCounts[k]}`)
+                return false
+              }
+            }
+          }
+          return true
+        })
+        if (!satisfied) {
+          errors.push(
+            `scenario contract violated for ${cid}: ${violationReasons.join('; ') || `expected layer=${contract.requiredLayer || '*'}`}`,
+          )
+        }
       }
-      if (Array.isArray(contract.allowedBackends) && contract.allowedBackends.length > 0) {
-        if (!contract.allowedBackends.includes(e.backend)) return false
-      }
-      if (contract.requiresRunId && !String(e.runId || '').trim()) return false
-      const minAssert = Number.isFinite(Number(contract.minAssertionCount)) ? Number(contract.minAssertionCount) : 1
-      if (e.assertionCount !== undefined && Number(e.assertionCount) < minAssert) return false
-      return true
-    })
-    if (!satisfied) {
-      errors.push(
-        `scenario contract violated for ${cid}: expected layer=${contract.requiredLayer || '*'} workflow=${contract.workflowId || '*'} metric=${contract.metricId || '*'} backends=${(contract.allowedBackends || []).join('|')}`,
-      )
     }
   }
 

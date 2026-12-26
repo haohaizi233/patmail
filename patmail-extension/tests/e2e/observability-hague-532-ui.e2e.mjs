@@ -226,6 +226,7 @@ try {
     layer: 'server-integration',
     metricIds: ['hague_draft_save'],
     backend: dbUrl.startsWith('postgres') ? 'postgresql' : 'sqlite',
+    runId,
     assertionCount: 9,
     expectedCounts: { verified: 5, skipped: 3, failed: 2 },
     actualCounts: { verified: 5, skipped: 3, failed: 2 },
