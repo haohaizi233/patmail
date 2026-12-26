@@ -81,6 +81,121 @@ def _validate_catalog_structure(data: dict[str, Any]) -> None:
                 raise ValueError(f"invalid_metric_confirmation:{wf_id}:{mid}:{conf}")
 
 
+MAX_CATALOG_BYTES = 2_000_000
+
+
+def _validate_legacy_aliases(data: dict[str, Any], active_workflow_ids: set[str]) -> None:
+    compat = data.get("compatibility")
+    if compat is None:
+        return
+    if not isinstance(compat, dict):
+        raise ValueError("invalid_catalog_compatibility")
+    raw_legacy = compat.get("legacyWorkflows")
+    if raw_legacy is None:
+        return
+    if not isinstance(raw_legacy, dict):
+        raise ValueError("invalid_legacy_workflows")
+    alias_targets: dict[str, str] = {}
+    for alias_id, spec in raw_legacy.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"invalid_legacy_workflow_entry:{alias_id}")
+        alias = str(alias_id).strip()
+        if not alias:
+            raise ValueError("empty_legacy_workflow_alias")
+        if alias in active_workflow_ids:
+            raise ValueError(f"legacy_alias_collides_with_active:{alias}")
+        target = str(spec.get("currentWorkflowId") or "").strip()
+        if target:
+            alias_targets[alias] = target
+    # Detect alias cycles.
+    for start in alias_targets:
+        seen = {start}
+        cur = alias_targets.get(start)
+        while cur:
+            if cur in seen:
+                raise ValueError(f"legacy_alias_cycle:{start}")
+            seen.add(cur)
+            cur = alias_targets.get(cur)
+
+
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    data: dict[str, Any]
+    content_digest: str
+    catalog_version: str
+    schema_version: int
+    workflows: dict[str, dict[str, Any]]
+    metrics_by_wf: dict[str, dict[str, dict[str, Any]]]
+    legacy_units: dict[str, set[str]]
+    legacy_workflows: dict[str, dict[str, Any]]
+
+
+def _index_catalog_data(
+    data: dict[str, Any],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, set[str]],
+    dict[str, dict[str, Any]],
+]:
+    workflows: dict[str, dict[str, Any]] = {}
+    metrics_by_wf: dict[str, dict[str, dict[str, Any]]] = {}
+    for wf in data.get("workflows") or []:
+        wf_id = str(wf.get("workflowId") or "")
+        if not wf_id:
+            continue
+        workflows[wf_id] = wf
+        m_map: dict[str, dict[str, Any]] = {}
+        for m in wf.get("metrics") or []:
+            mid = str(m.get("metricId") or "")
+            if mid:
+                m_map[mid] = m
+        metrics_by_wf[wf_id] = m_map
+    compat = data.get("compatibility") or {}
+    raw_legacy = compat.get("legacyUnitsByWorkflow") or {}
+    legacy_units: dict[str, set[str]] = {str(k): {str(u) for u in (v or [])} for k, v in raw_legacy.items()}
+    raw_legacy_wfs = compat.get("legacyWorkflows") or {}
+    legacy_workflows: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in raw_legacy_wfs.items() if isinstance(v, dict)}
+    return workflows, metrics_by_wf, legacy_units, legacy_workflows
+
+
+def validate_catalog_candidate(
+    data: dict[str, Any],
+    *,
+    verify_digest: bool = True,
+    max_bytes: int = MAX_CATALOG_BYTES,
+) -> CatalogSnapshot:
+    """Side-effect-free validation producing an immutable CatalogSnapshot."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid_catalog_schema")
+    serialized = _canonical_json(data)
+    if len(serialized.encode("utf-8")) > max_bytes:
+        raise ValueError("catalog_payload_too_large")
+    _validate_catalog_structure(data)
+    workflows, metrics_by_wf, legacy_units, legacy_workflows = _index_catalog_data(data)
+    _validate_legacy_aliases(data, set(workflows.keys()))
+    actual_digest = compute_catalog_digest(data)
+    if verify_digest:
+        expected = str(data.get("contentDigest") or "")
+        if not expected or expected != actual_digest:
+            raise ValueError("catalog_digest_mismatch")
+    catalog_version = str(data.get("catalogVersion") or "").strip()
+    if not catalog_version:
+        raise ValueError("missing_catalog_version")
+    cloned = json.loads(json.dumps(data))
+    cloned["contentDigest"] = str(data.get("contentDigest") or actual_digest)
+    return CatalogSnapshot(
+        data=cloned,
+        content_digest=actual_digest,
+        catalog_version=catalog_version,
+        schema_version=int(data.get("schemaVersion") or 1),
+        workflows=workflows,
+        metrics_by_wf=metrics_by_wf,
+        legacy_units=legacy_units,
+        legacy_workflows=legacy_workflows,
+    )
+
+
 @dataclass(frozen=True)
 class ContractValidationResult:
     ok: bool
@@ -109,8 +224,63 @@ class TrustedMeasurementCatalog:
         self._metrics_by_wf: dict[str, dict[str, dict[str, Any]]] = {}
         self._legacy_units: dict[str, set[str]] = {}
         self._legacy_workflows: dict[str, dict[str, Any]] = {}
+        self._runtime_revision: int = 0
+        self._snapshot_consistent: bool = True
+        self._recovery_pending: bool = False
+        self._last_activation_at: str | None = None
+        self._last_reload_at: str | None = None
+        self._last_reload_error_code: str | None = None
         if catalog_data is not None:
             self.activate(catalog_data, verify_digest=verify_digest)
+
+    @property
+    def runtime_revision(self) -> int:
+        with self._lock:
+            return self._runtime_revision
+
+    @property
+    def snapshot_consistent(self) -> bool:
+        with self._lock:
+            return self._snapshot_consistent
+
+    @property
+    def recovery_pending(self) -> bool:
+        with self._lock:
+            return self._recovery_pending
+
+    def mark_stale(self, error_code: str) -> None:
+        with self._lock:
+            self._snapshot_consistent = False
+            self._recovery_pending = True
+            self._last_reload_error_code = error_code
+
+    def publish_snapshot(
+        self,
+        snapshot: CatalogSnapshot,
+        revision: int,
+        *,
+        activated_at: str | None = None,
+        reloaded_at: str | None = None,
+        record_history: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically swap the immutable runtime snapshot after DB commit."""
+        with self._lock:
+            if record_history and self._current is not None:
+                self._history.append(self._current)
+            self._current = snapshot.data
+            self._workflows = snapshot.workflows
+            self._metrics_by_wf = snapshot.metrics_by_wf
+            self._legacy_units = snapshot.legacy_units
+            self._legacy_workflows = snapshot.legacy_workflows
+            self._runtime_revision = revision
+            self._snapshot_consistent = True
+            self._recovery_pending = False
+            self._last_reload_error_code = None
+            if activated_at is not None:
+                self._last_activation_at = activated_at
+            if reloaded_at is not None:
+                self._last_reload_at = reloaded_at
+            return self.summary()
 
     @classmethod
     def from_file(cls, path: Path = DEFAULT_CATALOG_PATH) -> TrustedMeasurementCatalog:
@@ -201,6 +371,12 @@ class TrustedMeasurementCatalog:
                 "metricCount": metric_count,
                 "legacyWorkflowCount": len(self._legacy_workflows),
                 "historyDepth": len(self._history),
+                "runtimeRevision": self._runtime_revision,
+                "snapshotConsistent": self._snapshot_consistent,
+                "recoveryPending": self._recovery_pending,
+                "lastActivationAt": self._last_activation_at,
+                "lastReloadAt": self._last_reload_at,
+                "lastReloadErrorCode": self._last_reload_error_code,
             }
 
     def get_legacy_workflows(self) -> dict[str, dict[str, Any]]:

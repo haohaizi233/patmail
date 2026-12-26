@@ -319,6 +319,70 @@ class Database:
                 "ON measurement_catalog_versions (is_active, activated_at)"
             )
 
+    def ensure_phase10_3r5_schema(self) -> None:
+        """Idempotently ensure Phase 10.3-R5 transactional catalog state & history tables exist."""
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS measurement_catalog_state ("
+                "id TEXT PRIMARY KEY, "
+                "revision INTEGER NOT NULL, "
+                "active_digest TEXT NOT NULL, "
+                "previous_digest TEXT, "
+                "updated_by TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS measurement_catalog_history ("
+                "revision INTEGER PRIMARY KEY, "
+                "action TEXT NOT NULL, "
+                "from_digest TEXT, "
+                "to_digest TEXT NOT NULL, "
+                "catalog_version TEXT NOT NULL, "
+                "actor_id TEXT NOT NULL, "
+                "organization_id TEXT NOT NULL, "
+                "reason TEXT, "
+                "idempotency_key TEXT, "
+                "request_digest TEXT, "
+                "created_at TEXT NOT NULL)"
+            )
+            cur.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_measurement_catalog_history_idem "
+                "ON measurement_catalog_history (idempotency_key) "
+                "WHERE idempotency_key IS NOT NULL"
+            )
+            # Seed revision 1 from an existing R4 active row if state table is empty.
+            cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
+            if cur.fetchone() is None:
+                cur.execute(
+                    "SELECT content_digest, catalog_version, activated_by, activated_at "
+                    "FROM measurement_catalog_versions WHERE is_active = 1 "
+                    "ORDER BY activated_at DESC LIMIT 1"
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    digest = str(row["content_digest"] if hasattr(row, "keys") else row[0])
+                    ver = str(row["catalog_version"] if hasattr(row, "keys") else row[1])
+                    actor = str(row["activated_by"] if hasattr(row, "keys") else row[2])
+                    act_at = str(row["activated_at"] if hasattr(row, "keys") else row[3])
+                    cur.execute(
+                        self.adapt_sql(
+                            "INSERT INTO measurement_catalog_state "
+                            "(id, revision, active_digest, previous_digest, updated_by, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)"
+                        ),
+                        ("singleton", 1, digest, None, actor, act_at),
+                    )
+                    cur.execute(
+                        self.adapt_sql(
+                            "INSERT INTO measurement_catalog_history "
+                            "(revision, action, from_digest, to_digest, catalog_version, actor_id, organization_id, "
+                            "reason, idempotency_key, request_digest, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (1, "seed", None, digest, ver, actor, "system", "migrated_from_r4", None, digest, act_at),
+                    )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

@@ -16,6 +16,11 @@ from pydantic import ValidationError
 from app.core.config import Settings, load_settings
 from app.core.database import Database
 from app.domain.analytics import utc_now_iso
+from app.domain.catalog_service import (
+    CatalogConflictError,
+    CatalogPublishError,
+    MeasurementCatalogService,
+)
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
@@ -91,16 +96,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r1_schema()
     db.ensure_phase10_3r2_schema()
     db.ensure_phase10_3r4_schema()
+    db.ensure_phase10_3r5_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
-    persisted_catalog = repo.load_active_catalog()
-    if persisted_catalog is not None:
-        try:
-            measurement_catalog = TrustedMeasurementCatalog(persisted_catalog, verify_digest=True)
-        except ValueError:
-            measurement_catalog = TrustedMeasurementCatalog.from_file()
-    else:
-        measurement_catalog = TrustedMeasurementCatalog.from_file()
+    measurement_catalog = TrustedMeasurementCatalog()
+    catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
+    catalog_service.bootstrap()
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
@@ -108,6 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.repo = repo
     app.state.p10 = p10
     app.state.measurement_catalog = measurement_catalog
+    app.state.catalog_service = catalog_service
 
     def resolve_principal(
         authorization: str | None = Header(default=None),
@@ -319,6 +321,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw_token = authorization.split(" ", 1)[1].strip()
 
         raw_body = await read_body_bounded(request, cfg.max_batch_bytes)
+        catalog_service.sync_if_needed()
         if content_encoding and content_encoding.lower() == "gzip":
             raw_body = decompress_gzip_bounded(raw_body, cfg.max_decompressed_bytes)
 
@@ -780,53 +783,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/measurement-catalog")
     def get_measurement_catalog(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
-        return {"summary": measurement_catalog.summary(), "catalog": measurement_catalog.export_full()}
+        catalog_service.sync_if_needed()
+        return {
+            "summary": measurement_catalog.summary(),
+            "catalog": measurement_catalog.export_full(),
+            "health": catalog_service.health_snapshot(),
+        }
 
     @app.post("/api/v1/measurement-catalog/activate")
     def activate_measurement_catalog(
         payload: dict[str, Any],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        expected_revision: int | None = Query(default=None, alias="expectedRevision"),
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
+        catalog_body = payload
+        eff_expected_rev = expected_revision
+        eff_idem = idempotency_key
+        eff_reason: str | None = None
+        # Support both raw catalog JSON (backward compatible) and envelope {catalog, expectedRevision, idempotencyKey, reason}.
+        if isinstance(payload.get("catalog"), dict):
+            catalog_body = payload["catalog"]
+            if eff_expected_rev is None and payload.get("expectedRevision") is not None:
+                eff_expected_rev = int(payload["expectedRevision"])
+            if not eff_idem and payload.get("idempotencyKey"):
+                eff_idem = str(payload["idempotencyKey"])
+            if payload.get("reason"):
+                eff_reason = str(payload["reason"])
         try:
-            summary = measurement_catalog.activate(payload, verify_digest=True)
+            summary = catalog_service.activate(
+                catalog_body,
+                actor_id=principal.actor_id,
+                organization_id=principal.organization_id,
+                actor_role=principal.primary_role,
+                expected_revision=eff_expected_rev,
+                idempotency_key=eff_idem,
+                reason=eff_reason,
+            )
+        except CatalogConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CatalogPublishError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        repo.save_active_catalog(payload, principal.actor_id)
-        repo.write_audit_log(
-            principal.organization_id,
-            principal.actor_id,
-            principal.primary_role,
-            "measurement_catalog.activate",
-            str(summary.get("catalogVersion") or "unknown"),
-            "ok",
-        )
-        return {"ok": True, "summary": summary}
+        return {"ok": True, "summary": summary, "health": catalog_service.health_snapshot()}
 
     @app.post("/api/v1/measurement-catalog/rollback")
     def rollback_measurement_catalog(
+        target_digest: str | None = Query(default=None, alias="targetDigest"),
+        expected_revision: int | None = Query(default=None, alias="expectedRevision"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
-        summary = measurement_catalog.rollback()
+        try:
+            summary = catalog_service.rollback(
+                actor_id=principal.actor_id,
+                organization_id=principal.organization_id,
+                actor_role=principal.primary_role,
+                target_digest=target_digest,
+                expected_revision=expected_revision,
+                idempotency_key=idempotency_key,
+            )
+        except CatalogConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CatalogPublishError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if summary is None:
             raise HTTPException(status_code=409, detail="no_previous_catalog_version")
-        restored = measurement_catalog.export_full()
-        if restored:
-            repo.save_active_catalog(restored, principal.actor_id)
-        repo.write_audit_log(
-            principal.organization_id,
-            principal.actor_id,
-            principal.primary_role,
-            "measurement_catalog.rollback",
-            str(summary.get("catalogVersion") or "unknown"),
-            "ok",
-        )
-        return {"ok": True, "summary": summary}
+        return {"ok": True, "summary": summary, "health": catalog_service.health_snapshot()}
 
     @app.post("/api/v1/measurements/reclassify")
     def reclassify_measurements(
         dry_run: bool = Query(default=False, alias="dryRun"),
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
+        catalog_service.sync_if_needed()
         result = repo.reclassify_events(principal.organization_id, measurement_catalog, dry_run=dry_run)
         repo.write_audit_log(
             principal.organization_id,
@@ -842,7 +875,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def diagnostics_catalog(
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
     ) -> dict[str, Any]:
-        return repo.get_catalog_diagnostics(principal.tenant_scope(), measurement_catalog.summary())
+        catalog_service.sync_if_needed()
+        diag = repo.get_catalog_diagnostics(principal.tenant_scope(), measurement_catalog.summary())
+        diag["catalogHealth"] = catalog_service.health_snapshot()
+        return diag
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

@@ -1,0 +1,531 @@
+"""Transactional, revision-aware MeasurementCatalogService (Phase 10.3-R5 R903).
+
+Guarantees:
+- Side-effect-free candidate validation before touching DB or runtime memory.
+- Catalog version insert, active pointer CAS update, history insert, and security audit log
+  execute in ONE database transaction.
+- Post-commit atomic immutable snapshot swap (never mutates runtime memory before commit).
+- Durable rollback history surviving restarts (reads from measurement_catalog_history/versions).
+- Optimistic concurrency (`expectedRevision` -> 409 Conflict) and idempotency keys.
+- Multi-process revision synchronization via lightweight DB revision checks.
+- Stale-snapshot recovery diagnostics if post-commit in-memory publish fails.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from app.core.database import Database
+from app.domain.measurement_catalog import (
+    DEFAULT_CATALOG_PATH,
+    CatalogSnapshot,
+    TrustedMeasurementCatalog,
+    validate_catalog_candidate,
+)
+from app.repositories.telemetry_repo import TelemetryRepository
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _row_val(row: Any, key: str, idx: int) -> Any:
+    if row is None:
+        return None
+    if hasattr(row, "keys"):
+        row_keys = row.keys()
+        if key in row_keys:
+            return row[key]
+    if isinstance(row, dict):
+        return row.get(key)
+    return row[idx]
+
+
+class CatalogConflictError(RuntimeError):
+    """Raised on expectedRevision CAS conflict or idempotency key mismatch (HTTP 409)."""
+
+
+class CatalogPublishError(RuntimeError):
+    """Raised when DB commit succeeded but in-memory snapshot publish failed."""
+
+
+class MeasurementCatalogService:
+    """Authoritative coordinator between PostgreSQL/SQLite catalog state and runtime snapshot."""
+
+    def __init__(
+        self,
+        db: Database,
+        repo: TelemetryRepository,
+        catalog: TrustedMeasurementCatalog | None = None,
+    ) -> None:
+        self.db = db
+        self.repo = repo
+        self.catalog = catalog or TrustedMeasurementCatalog()
+        self._sync_lock = threading.RLock()
+
+    def bootstrap(self) -> dict[str, Any]:
+        """Load active catalog and revision from DB; seed from trusted file if DB is empty."""
+        with self._sync_lock:
+            row = self._read_active_db_row()
+            if row is not None:
+                revision, raw_json, activated_at = row
+                try:
+                    data = json.loads(raw_json)
+                    snap = validate_catalog_candidate(data, verify_digest=True)
+                    return self.catalog.publish_snapshot(
+                        snap,
+                        revision,
+                        activated_at=activated_at,
+                        reloaded_at=_utc_now_iso(),
+                        record_history=False,
+                    )
+                except ValueError:
+                    self.catalog.mark_stale("PERSISTED_CATALOG_INVALID")
+
+            # Fallback: load default file catalog and persist as revision 1 if DB has no state row.
+            if DEFAULT_CATALOG_PATH.is_file():
+                data = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+                snap = validate_catalog_candidate(data, verify_digest=True)
+                now_iso = _utc_now_iso()
+                revision = self._seed_if_empty(snap, now_iso)
+                return self.catalog.publish_snapshot(
+                    snap,
+                    revision,
+                    activated_at=now_iso,
+                    reloaded_at=now_iso,
+                    record_history=False,
+                )
+            return self.catalog.summary()
+
+    def _seed_if_empty(self, snap: CatalogSnapshot, now_iso: str) -> int:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
+            existing = cur.fetchone()
+            if existing is not None:
+                return int(_row_val(existing, "revision", 0))
+            self._upsert_version_row(cur, snap, "system", now_iso)
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO measurement_catalog_state "
+                    "(id, revision, active_digest, previous_digest, updated_by, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)"
+                ),
+                ("singleton", 1, snap.content_digest, None, "system", now_iso),
+            )
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO measurement_catalog_history "
+                    "(revision, action, from_digest, to_digest, catalog_version, actor_id, organization_id, "
+                    "reason, idempotency_key, request_digest, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    1,
+                    "seed",
+                    None,
+                    snap.content_digest,
+                    snap.catalog_version,
+                    "system",
+                    "system",
+                    "bootstrap_from_file",
+                    None,
+                    snap.content_digest,
+                    now_iso,
+                ),
+            )
+            return 1
+
+    def _upsert_version_row(self, cur: Any, snap: CatalogSnapshot, actor_id: str, now_iso: str) -> None:
+        catalog_json = json.dumps(snap.data, ensure_ascii=False)
+        cur.execute("UPDATE measurement_catalog_versions SET is_active = 0 WHERE is_active = 1")
+        if self.db.is_postgres:
+            cur.execute(
+                "INSERT INTO measurement_catalog_versions "
+                "(content_digest, catalog_version, schema_version, catalog_json, is_active, activated_by, activated_at) "
+                "VALUES (%s, %s, %s, %s, 1, %s, %s) "
+                "ON CONFLICT (content_digest) DO UPDATE SET "
+                "catalog_version = EXCLUDED.catalog_version, "
+                "schema_version = EXCLUDED.schema_version, "
+                "catalog_json = EXCLUDED.catalog_json, "
+                "is_active = 1, "
+                "activated_by = EXCLUDED.activated_by, "
+                "activated_at = EXCLUDED.activated_at",
+                (snap.content_digest, snap.catalog_version, snap.schema_version, catalog_json, actor_id, now_iso),
+            )
+        else:
+            cur.execute(
+                "INSERT OR REPLACE INTO measurement_catalog_versions "
+                "(content_digest, catalog_version, schema_version, catalog_json, is_active, activated_by, activated_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?)",
+                (snap.content_digest, snap.catalog_version, snap.schema_version, catalog_json, actor_id, now_iso),
+            )
+
+    def _read_database_revision(self) -> tuple[int, str, str] | None:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT revision, active_digest, updated_at FROM measurement_catalog_state WHERE id = 'singleton'")
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return int(_row_val(row, "revision", 0)), str(_row_val(row, "active_digest", 1)), str(_row_val(row, "updated_at", 2))
+
+    def _read_active_db_row(self) -> tuple[int, str, str] | None:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT s.revision, v.catalog_json, s.updated_at "
+                    "FROM measurement_catalog_state s "
+                    "JOIN measurement_catalog_versions v ON v.content_digest = s.active_digest "
+                    "WHERE s.id = 'singleton'"
+                )
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return int(_row_val(row, "revision", 0)), str(_row_val(row, "catalog_json", 1)), str(_row_val(row, "updated_at", 2))
+
+    def _insert_audit_in_tx(
+        self,
+        cur: Any,
+        *,
+        organization_id: str,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        target_resource: str,
+        outcome: str,
+        created_at: str,
+    ) -> None:
+        cur.execute(
+            self.db.adapt_sql(
+                "INSERT INTO security_audit_logs (audit_id, organization_id, actor_id, actor_role, action, "
+                "target_resource, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (f"aud_{uuid4().hex[:12]}", organization_id, actor_id, actor_role, action, target_resource, outcome, created_at),
+        )
+
+    def sync_if_needed(self) -> bool:
+        """Refresh runtime immutable snapshot if DB revision advanced (multi-process consistency)."""
+        try:
+            state = self._read_database_revision()
+            if state is None:
+                return False
+            db_rev, _active_digest, _updated_at = state
+            if db_rev == self.catalog.runtime_revision and self.catalog.snapshot_consistent:
+                return False
+            with self._sync_lock:
+                row = self._read_active_db_row()
+                if row is None:
+                    return False
+                revision, raw_json, activated_at = row
+                snap = validate_catalog_candidate(json.loads(raw_json), verify_digest=True)
+                self.catalog.publish_snapshot(
+                    snap,
+                    revision,
+                    activated_at=activated_at,
+                    reloaded_at=_utc_now_iso(),
+                    record_history=True,
+                )
+                return True
+        except Exception:
+            self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
+            return False
+
+    def activate(
+        self,
+        payload: dict[str, Any],
+        *,
+        actor_id: str,
+        organization_id: str,
+        actor_role: str,
+        expected_revision: int | None = None,
+        idempotency_key: str | None = None,
+        reason: str | None = None,
+        publish_hook: Callable[[CatalogSnapshot, int], None] | None = None,
+    ) -> dict[str, Any]:
+        # Step 1: Side-effect-free validation (raises ValueError on any contract/digest/alias flaw).
+        snap = validate_catalog_candidate(payload, verify_digest=True)
+        now_iso = _utc_now_iso()
+        new_revision = 0
+        idempotent_replay = False
+
+        # Step 2: Single DB transaction for version upsert, state CAS, history insert, and audit log.
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if idempotency_key:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT revision, to_digest, catalog_version, created_at "
+                        "FROM measurement_catalog_history WHERE idempotency_key = ?"
+                    ),
+                    (idempotency_key,),
+                )
+                existing = cur.fetchone()
+                if existing is not None:
+                    ex_rev = int(_row_val(existing, "revision", 0))
+                    ex_digest = str(_row_val(existing, "to_digest", 1))
+                    if ex_digest != snap.content_digest:
+                        raise CatalogConflictError("idempotency_key_payload_mismatch")
+                    new_revision = ex_rev
+                    idempotent_replay = True
+
+            if not idempotent_replay:
+                lock_sql = (
+                    "SELECT revision, active_digest FROM measurement_catalog_state WHERE id = 'singleton' FOR UPDATE"
+                    if self.db.is_postgres
+                    else "SELECT revision, active_digest FROM measurement_catalog_state WHERE id = 'singleton'"
+                )
+                cur.execute(lock_sql)
+                state_row = cur.fetchone()
+                cur_rev = int(_row_val(state_row, "revision", 0)) if state_row is not None else 0
+                prev_digest = str(_row_val(state_row, "active_digest", 1)) if state_row is not None else None
+
+                if expected_revision is not None and cur_rev != expected_revision:
+                    raise CatalogConflictError(f"catalog_revision_conflict:expected={expected_revision},actual={cur_rev}")
+
+                new_revision = cur_rev + 1
+                self._upsert_version_row(cur, snap, actor_id, now_iso)
+                if state_row is None:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "INSERT INTO measurement_catalog_state "
+                            "(id, revision, active_digest, previous_digest, updated_by, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)"
+                        ),
+                        ("singleton", new_revision, snap.content_digest, prev_digest, actor_id, now_iso),
+                    )
+                else:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE measurement_catalog_state "
+                            "SET revision = ?, active_digest = ?, previous_digest = ?, updated_by = ?, updated_at = ? "
+                            "WHERE id = 'singleton' AND revision = ?"
+                        ),
+                        (new_revision, snap.content_digest, prev_digest, actor_id, now_iso, cur_rev),
+                    )
+                    if cur.rowcount == 0:
+                        raise CatalogConflictError("catalog_revision_conflict_cas")
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO measurement_catalog_history "
+                        "(revision, action, from_digest, to_digest, catalog_version, actor_id, organization_id, "
+                        "reason, idempotency_key, request_digest, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        new_revision,
+                        "activate",
+                        prev_digest,
+                        snap.content_digest,
+                        snap.catalog_version,
+                        actor_id,
+                        organization_id,
+                        reason or "api_activate",
+                        idempotency_key,
+                        snap.content_digest,
+                        now_iso,
+                    ),
+                )
+                self._insert_audit_in_tx(
+                    cur,
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    action="measurement_catalog.activate",
+                    target_resource=snap.catalog_version,
+                    outcome=f"ok:rev={new_revision}",
+                    created_at=now_iso,
+                )
+
+        # Step 3: Post-commit atomic snapshot publish (DB is already committed).
+        try:
+            if publish_hook is not None:
+                publish_hook(snap, new_revision)
+            summary = self.catalog.publish_snapshot(
+                snap,
+                new_revision,
+                activated_at=now_iso,
+                reloaded_at=now_iso,
+                record_history=not idempotent_replay,
+            )
+        except Exception as exc:
+            self.catalog.mark_stale("SNAPSHOT_PUBLISH_FAILED")
+            raise CatalogPublishError("snapshot_publish_failed_after_commit") from exc
+
+        return {
+            **summary,
+            "revision": new_revision,
+            "idempotentReplay": idempotent_replay,
+        }
+
+    def rollback(
+        self,
+        *,
+        actor_id: str,
+        organization_id: str,
+        actor_role: str,
+        target_digest: str | None = None,
+        expected_revision: int | None = None,
+        idempotency_key: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _utc_now_iso()
+        new_revision = 0
+        idempotent_replay = False
+        target_snap: CatalogSnapshot | None = None
+
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if idempotency_key:
+                cur.execute(
+                    self.db.adapt_sql("SELECT revision, to_digest FROM measurement_catalog_history WHERE idempotency_key = ?"),
+                    (idempotency_key,),
+                )
+                ex = cur.fetchone()
+                if ex is not None:
+                    new_revision = int(_row_val(ex, "revision", 0))
+                    ex_digest = str(_row_val(ex, "to_digest", 1))
+                    if target_digest and ex_digest != target_digest:
+                        raise CatalogConflictError("idempotency_key_payload_mismatch")
+                    cur.execute(
+                        self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
+                        (ex_digest,),
+                    )
+                    vrow = cur.fetchone()
+                    if vrow is not None:
+                        target_snap = validate_catalog_candidate(
+                            json.loads(str(_row_val(vrow, "catalog_json", 0))), verify_digest=True
+                        )
+                    idempotent_replay = True
+
+            if not idempotent_replay:
+                lock_sql = (
+                    "SELECT revision, active_digest, previous_digest FROM measurement_catalog_state WHERE id = 'singleton' FOR UPDATE"
+                    if self.db.is_postgres
+                    else "SELECT revision, active_digest, previous_digest FROM measurement_catalog_state WHERE id = 'singleton'"
+                )
+                cur.execute(lock_sql)
+                state_row = cur.fetchone()
+                if state_row is None:
+                    return None
+                cur_rev = int(_row_val(state_row, "revision", 0))
+                cur_digest = str(_row_val(state_row, "active_digest", 1))
+                prev_digest = _row_val(state_row, "previous_digest", 2)
+
+                if expected_revision is not None and cur_rev != expected_revision:
+                    raise CatalogConflictError(f"catalog_revision_conflict:expected={expected_revision},actual={cur_rev}")
+
+                chosen_digest = target_digest or (str(prev_digest) if prev_digest else None)
+                if not chosen_digest:
+                    # Fallback to latest distinct earlier digest in durable history.
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT to_digest FROM measurement_catalog_history "
+                            "WHERE to_digest <> ? ORDER BY revision DESC LIMIT 1"
+                        ),
+                        (cur_digest,),
+                    )
+                    hrow = cur.fetchone()
+                    chosen_digest = str(_row_val(hrow, "to_digest", 0)) if hrow is not None else None
+                if not chosen_digest:
+                    return None
+
+                cur.execute(
+                    self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
+                    (chosen_digest,),
+                )
+                vrow = cur.fetchone()
+                if vrow is None:
+                    return None
+                target_snap = validate_catalog_candidate(json.loads(str(_row_val(vrow, "catalog_json", 0))), verify_digest=True)
+
+                new_revision = cur_rev + 1
+                self._upsert_version_row(cur, target_snap, actor_id, now_iso)
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE measurement_catalog_state "
+                        "SET revision = ?, active_digest = ?, previous_digest = ?, updated_by = ?, updated_at = ? "
+                        "WHERE id = 'singleton' AND revision = ?"
+                    ),
+                    (new_revision, target_snap.content_digest, cur_digest, actor_id, now_iso, cur_rev),
+                )
+                if cur.rowcount == 0:
+                    raise CatalogConflictError("catalog_revision_conflict_cas")
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO measurement_catalog_history "
+                        "(revision, action, from_digest, to_digest, catalog_version, actor_id, organization_id, "
+                        "reason, idempotency_key, request_digest, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        new_revision,
+                        "rollback",
+                        cur_digest,
+                        target_snap.content_digest,
+                        target_snap.catalog_version,
+                        actor_id,
+                        organization_id,
+                        reason or "api_rollback",
+                        idempotency_key,
+                        target_snap.content_digest,
+                        now_iso,
+                    ),
+                )
+                self._insert_audit_in_tx(
+                    cur,
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    action="measurement_catalog.rollback",
+                    target_resource=target_snap.catalog_version,
+                    outcome=f"ok:rev={new_revision}",
+                    created_at=now_iso,
+                )
+
+        if target_snap is None:
+            return None
+        try:
+            summary = self.catalog.publish_snapshot(
+                target_snap,
+                new_revision,
+                activated_at=now_iso,
+                reloaded_at=now_iso,
+                record_history=not idempotent_replay,
+            )
+        except Exception as exc:
+            self.catalog.mark_stale("SNAPSHOT_PUBLISH_FAILED")
+            raise CatalogPublishError("snapshot_publish_failed_after_commit") from exc
+
+        return {
+            **summary,
+            "revision": new_revision,
+            "idempotentReplay": idempotent_replay,
+        }
+
+    def health_snapshot(self) -> dict[str, Any]:
+        db_state = self._read_database_revision()
+        db_rev = db_state[0] if db_state is not None else 0
+        summary = self.catalog.summary()
+        rt_rev = int(summary.get("runtimeRevision") or 0)
+        consistent = bool(summary.get("snapshotConsistent", True)) and (db_rev == rt_rev)
+        return {
+            "activeCatalogVersion": summary.get("catalogVersion"),
+            "activeCatalogDigest": summary.get("contentDigest"),
+            "databaseRevision": db_rev,
+            "runtimeRevision": rt_rev,
+            "snapshotConsistent": consistent,
+            "lastActivationAt": summary.get("lastActivationAt"),
+            "lastReloadAt": summary.get("lastReloadAt"),
+            "lastReloadErrorCode": summary.get("lastReloadErrorCode"),
+            "recoveryPending": bool(summary.get("recoveryPending", False)) or not consistent,
+        }
