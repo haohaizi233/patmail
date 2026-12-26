@@ -119,12 +119,26 @@ jobs:
           import json
           from pathlib import Path
           ev = json.loads(Path("../artifacts/observability/postgres-test-evidence.json").read_text(encoding="utf-8"))
+          assert ev["schemaVersion"] == 2, ev
           assert ev["actualBackend"] == "postgresql", ev
-          assert ev["actualPostgresTests"] > 0, ev
+          assert ev["postgresqlVerified"] > 0, ev
           assert ev["actualSqliteTests"] == 0, ev
-          assert ev["backendMismatchCount"] == 0, ev
+          assert ev["backendMismatch"] == 0, ev
+          assert ev["backendUnverified"] == 0, ev
           assert ev["totalFailed"] == 0, ev
-          print(f"Verified PostgreSQL evidence: {ev['actualPostgresTests']} passed on {ev['postgresVersion']}")
+          assert ev["executed"] == len(ev["tests"]), ev
+          assert (
+              ev["postgresqlVerified"]
+              + ev["sqliteVerified"]
+              + ev["databaseIndependent"]
+              + ev["backendUnverified"]
+              + ev["backendMismatch"]
+              == ev["executed"]
+          ), ev
+          print(
+              f"Verified PostgreSQL evidence v2: postgresqlVerified={ev['postgresqlVerified']}, "
+              f"databaseIndependent={ev['databaseIndependent']} on {ev['postgresVersion']}"
+          )
           PY
       - name: Upload PostgreSQL test evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,33 +1,101 @@
-"""Unified dual-backend pytest configuration & PostgreSQL test evidence emitter (Phase 10.3-R5.2A A03)."""
+"""Unified dual-backend pytest configuration & per-test DB backend evidence emitter (Phase 10.3-R5.2C C05)."""
 
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import threading
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app.core.database import Database
 from tests.db_factory import managed_database_url, resolve_backend, verify_database_backend
+
+_ORIG_DB_TRANSACTION = Database.transaction
+_TRACKER_LOCK = threading.Lock()
+_CURRENT_TEST_NODE: str | None = None
+_CURRENT_TEST_START: dict[str, float] = {}
+_PER_TEST_STATE: dict[str, dict[str, Any]] = {}
+_COLLECTED_COUNT = 0
 
 _SESSION_STATS: dict[str, Any] = {
     "passed": 0,
     "failed": 0,
     "skipped": 0,
-    "actualPostgresTests": 0,
-    "actualSqliteTests": 0,
-    "backendMismatchCount": 0,
     "testFiles": set(),
     "postgresVersion": None,
     "databaseName": None,
 }
 
 
+def _ensure_test_state(nodeid: str) -> dict[str, Any]:
+    with _TRACKER_LOCK:
+        st = _PER_TEST_STATE.get(nodeid)
+        if st is None:
+            st = {
+                "nodeId": nodeid,
+                "requestedBackend": resolve_backend(),
+                "fixtureBackend": None,
+                "observedBackends": set(),
+                "connectionVerified": False,
+                "databaseOperationObserved": False,
+                "result": "unknown",
+                "durationMs": 0.0,
+            }
+            _PER_TEST_STATE[nodeid] = st
+        return st
+
+
+def _classify_test(st: dict[str, Any], *, requires_db: bool) -> str:
+    requested = str(st["requestedBackend"])
+    observed: set[str] = st["observedBackends"]
+    fixture_backend = st["fixtureBackend"]
+    if not observed and fixture_backend is None:
+        return "backend_unverified" if requires_db else "database_independent"
+    if any(b != requested for b in observed) or (fixture_backend is not None and fixture_backend != requested):
+        return "backend_mismatch"
+    if requested == "postgresql":
+        if "postgresql" in observed and st["databaseOperationObserved"]:
+            return "postgresql_verified"
+        return "backend_unverified"
+    if "sqlite" in observed and st["databaseOperationObserved"]:
+        return "sqlite_verified"
+    return "database_independent"
+
+
+@contextmanager
+def _instrumented_transaction(self: Database) -> Iterator[Any]:
+    nodeid = _CURRENT_TEST_NODE
+    if nodeid is not None:
+        st = _ensure_test_state(nodeid)
+        backend_name = "postgresql" if self.is_postgres else "sqlite"
+        with _TRACKER_LOCK:
+            st["observedBackends"].add(backend_name)
+            st["databaseOperationObserved"] = True
+            if self.is_postgres:
+                st["connectionVerified"] = True
+    with _ORIG_DB_TRANSACTION(self) as conn:
+        yield conn
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    Database.transaction = _instrumented_transaction  # type: ignore[method-assign]
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    Database.transaction = _ORIG_DB_TRANSACTION  # type: ignore[method-assign]
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    global _COLLECTED_COUNT
+    _COLLECTED_COUNT = len(items)
     backend = resolve_backend()
     skip_pg = pytest.mark.skip(reason="requires TELEMETRY_TEST_BACKEND=postgresql")
     skip_sqlite = pytest.mark.skip(reason="specific to TELEMETRY_TEST_BACKEND=sqlite")
@@ -38,26 +106,45 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip_sqlite)
 
 
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    global _CURRENT_TEST_NODE
+    _CURRENT_TEST_NODE = item.nodeid
+    _CURRENT_TEST_START[item.nodeid] = time.perf_counter()
+    st = _ensure_test_state(item.nodeid)
+    st["requiresDb"] = bool(
+        item.get_closest_marker("dual_backend") or item.get_closest_marker("postgres_only") or "managed_db_url" in getattr(item, "fixturenames", ())
+    )
+
+
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    global _CURRENT_TEST_NODE
+    _CURRENT_TEST_NODE = None
+
+
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> None:
+    st = _ensure_test_state(item.nodeid)
     if call.when == "call":
-        backend = resolve_backend()
         rel = str(item.path.name) if hasattr(item, "path") else item.nodeid.split("::", 1)[0]
+        started = _CURRENT_TEST_START.get(item.nodeid)
+        if started is not None:
+            st["durationMs"] = round((time.perf_counter() - started) * 1000.0, 2)
         if call.excinfo is None:
             _SESSION_STATS["passed"] += 1
             _SESSION_STATS["testFiles"].add(rel)
-            if backend == "postgresql":
-                _SESSION_STATS["actualPostgresTests"] += 1
-            else:
-                _SESSION_STATS["actualSqliteTests"] += 1
+            st["result"] = "passed"
         elif call.excinfo.errisinstance(pytest.skip.Exception):
             _SESSION_STATS["skipped"] += 1
+            st["result"] = "skipped"
         else:
             _SESSION_STATS["failed"] += 1
+            st["result"] = "failed"
     elif call.when == "setup" and call.excinfo is not None:
         if call.excinfo.errisinstance(pytest.skip.Exception):
             _SESSION_STATS["skipped"] += 1
+            st["result"] = "skipped"
         else:
             _SESSION_STATS["failed"] += 1
+            st["result"] = "failed"
 
 
 def _resolve_git_sha() -> str:
@@ -86,22 +173,58 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             pg_version = info["databaseVersion"]
             db_name = info["databaseName"]
         except Exception:
-            _SESSION_STATS["backendMismatchCount"] += 1
             actual = "verification_failed"
 
+    tests_out: list[dict[str, Any]] = []
+    counts = {
+        "postgresql_verified": 0,
+        "sqlite_verified": 0,
+        "database_independent": 0,
+        "backend_unverified": 0,
+        "backend_mismatch": 0,
+    }
+    for st in sorted(_PER_TEST_STATE.values(), key=lambda x: str(x["nodeId"])):
+        if st["result"] == "skipped":
+            continue
+        cls = _classify_test(st, requires_db=bool(st.get("requiresDb", False)))
+        counts[cls] += 1
+        obs_list = sorted(st["observedBackends"])
+        tests_out.append(
+            {
+                "nodeId": st["nodeId"],
+                "requestedBackend": st["requestedBackend"],
+                "observedBackend": obs_list[0] if len(obs_list) == 1 else (",".join(obs_list) if obs_list else "none"),
+                "classification": cls,
+                "connectionVerified": bool(st["connectionVerified"]),
+                "databaseOperationObserved": bool(st["databaseOperationObserved"]),
+                "databaseIndependent": cls == "database_independent",
+                "result": st["result"],
+                "durationMs": float(st["durationMs"]),
+            }
+        )
+
     payload = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "requestedBackend": requested,
         "actualBackend": actual,
         "postgresVersion": pg_version,
         "databaseName": db_name,
+        "collected": _COLLECTED_COUNT,
+        "executed": len(tests_out),
         "totalPassed": _SESSION_STATS["passed"],
         "totalFailed": _SESSION_STATS["failed"],
         "totalSkipped": _SESSION_STATS["skipped"],
-        "actualPostgresTests": _SESSION_STATS["actualPostgresTests"],
-        "actualSqliteTests": _SESSION_STATS["actualSqliteTests"],
-        "backendMismatchCount": _SESSION_STATS["backendMismatchCount"],
+        "postgresqlVerified": counts["postgresql_verified"],
+        "sqliteVerified": counts["sqlite_verified"],
+        "databaseIndependent": counts["database_independent"],
+        "backendUnverified": counts["backend_unverified"],
+        "backendMismatch": counts["backend_mismatch"],
+        # Backward-compatible fields
+        "actualPostgresTests": counts["postgresql_verified"],
+        "actualSqliteTests": counts["sqlite_verified"],
+        "backendMismatchCount": counts["backend_mismatch"],
         "testFiles": sorted(_SESSION_STATS["testFiles"]),
+        "tests": tests_out,
         "exitStatus": int(exitstatus),
         "gitSha": _resolve_git_sha(),
         "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -112,11 +235,15 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 @pytest.fixture
-def managed_db_url(tmp_path: Path) -> Iterator[str]:
+def managed_db_url(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[str]:
     """Provide an isolated database URL matching TELEMETRY_TEST_BACKEND (fail-closed)."""
     with managed_database_url(tmp_path, "fx") as url:
         info = verify_database_backend(url)
-        if info["actualBackend"] == "postgresql":
-            _SESSION_STATS["postgresVersion"] = info["databaseVersion"]
-            _SESSION_STATS["databaseName"] = info["databaseName"]
+        st = _ensure_test_state(request.node.nodeid)
+        with _TRACKER_LOCK:
+            st["fixtureBackend"] = info["actualBackend"]
+            if info["actualBackend"] == "postgresql":
+                st["connectionVerified"] = True
+                _SESSION_STATS["postgresVersion"] = info["databaseVersion"]
+                _SESSION_STATS["databaseName"] = info["databaseName"]
         yield url
