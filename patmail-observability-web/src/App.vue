@@ -53,6 +53,7 @@ let activeController: AbortController | null = null
 
 const dateFrom = ref('')
 const dateTo = ref('')
+const activeQuickDate = ref<'today' | 'yesterday' | '7d' | '30d' | ''>('')
 
 const overview = ref<OverviewMetrics | null>(null)
 const workflowMetrics = ref<WorkflowMetric[]>([])
@@ -172,6 +173,27 @@ function timeQuery(): string {
 function formatRate(rate: number | null | undefined): string {
   if (rate === null || rate === undefined) return '暂无数据'
   return `${(rate * 100).toFixed(1)}%`
+}
+
+const pageSubtitles: Record<PageId, string> = {
+  overview: '实时掌握自动化执行规模、分单位业务产量与终端同步健康度',
+  workflows: '按工作流维度下钻查看执行次数、时延分布与错误情况',
+  departments: '跨部门自动化覆盖率与分单位业务产量聚合分析',
+  baselines: '维护人工处理耗时基线，支撑可审计的节省工时估算',
+  runs: '按工作流、状态与时间范围检索终端上报的单次运行记录',
+  trace: '可视化查看单次运行各步骤耗时与副作用状态瀑布图',
+  errors: '聚合高频异常指纹并跟踪排查、修复与关闭状态',
+  releases: '按扩展版本横向对比失败率、时延分位与 WAL 待核验量',
+  installations: '签发一次性注册凭证并监控各终端同步与在线健康状态',
+  reconciliation: '独立校验事件守恒、运行终态与业务投影一致性',
+  policies: '统一管理采集开关、午休上传窗口、工作流覆盖与限时诊断',
+}
+
+function statusBadgeClass(status: string): string {
+  if (status === 'success' || status === 'approved' || status === 'resolved' || status === 'healthy') return 'badge ok'
+  if (status === 'failed' || status === 'sync_failed' || status === 'error') return 'badge err'
+  if (status === 'open' || status === 'investigating' || status === 'draft' || status === 'unknown' || status === 'pending') return 'badge warn'
+  return 'badge neutral'
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -297,6 +319,7 @@ function drillToWorkflow(workflowId: string): void {
 }
 
 function applyQuickDate(preset: 'today' | 'yesterday' | '7d' | '30d'): void {
+  activeQuickDate.value = preset
   const fmt = (d: Date) => d.toISOString().slice(0, 10)
   const now = new Date()
   if (preset === 'today') {
@@ -372,22 +395,45 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="!session" style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;">
-    <form class="card" style="width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 12px;" @submit.prevent="doLogin">
-      <h2 style="margin: 0;">PatMail Observability Center</h2>
-      <p style="margin: 0; font-size: 13px; color: var(--muted);">请使用管理员签发的账号登录（服务端 RBAC 会话认证）。</p>
-      <input v-model="loginUser" class="btn" placeholder="用户名" required />
-      <input v-model="loginPass" class="btn" type="password" placeholder="密码" required />
-      <div v-if="loginError" style="color: var(--err); font-size: 13px;">{{ loginError }}</div>
-      <button class="btn primary" type="submit">登录控制台</button>
-    </form>
+  <div v-if="!session" class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">P</div>
+        <div>
+          <h2 class="login-title">PatMail Observability</h2>
+          <p class="login-sub">企业自动化可观测性与治理平台</p>
+        </div>
+      </div>
+      <p class="muted" style="margin: 0; font-size: 13px;">请使用管理员签发的账号登录（服务端 RBAC 会话认证）。</p>
+      <form class="login-form" @submit.prevent="doLogin">
+        <label class="field-label">
+          <span>用户名</span>
+          <input v-model="loginUser" class="field-input" placeholder="输入管理员用户名" autocomplete="username" required />
+        </label>
+        <label class="field-label">
+          <span>密码</span>
+          <input v-model="loginPass" class="field-input" type="password" placeholder="输入登录密码" autocomplete="current-password" required />
+        </label>
+        <div v-if="loginError" class="alert-banner err">{{ loginError }}</div>
+        <button class="btn primary login-submit" type="submit">登录控制台</button>
+      </form>
+    </div>
   </div>
 
   <div v-else class="layout">
     <aside class="sidebar">
       <div class="brand">
-        PatMail Observability
-        <small>{{ session.organizationId }} · {{ session.roles.join(', ') }}</small>
+        <div class="brand-row">
+          <div class="brand-mark" aria-hidden="true">P</div>
+          <div>
+            <div class="brand-title">PatMail Observability</div>
+            <div class="brand-subtitle">企业级可观测性中心</div>
+          </div>
+        </div>
+        <div class="brand-meta">
+          <span class="meta-chip" :title="session.organizationId">{{ session.organizationId }}</span>
+          <span class="meta-chip" :title="session.roles.join(', ')">{{ session.roles.join(', ') }}</span>
+        </div>
       </div>
 
       <div class="nav-group">
@@ -409,26 +455,36 @@ onBeforeUnmount(() => {
         <button class="nav-btn" :class="{ active: activePage === 'policies' }" @click="activePage = 'policies'">遥测策略中心</button>
       </div>
 
-      <button class="btn" style="margin-top: auto;" @click="logout">退出登录</button>
+      <div class="sidebar-footer">
+        <button class="btn logout-btn" @click="logout">退出登录</button>
+      </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
-        <h1>{{ pageTitles[activePage] }}</h1>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-          <button class="btn" @click="applyQuickDate('today')">今天</button>
-          <button class="btn" @click="applyQuickDate('yesterday')">昨天</button>
-          <button class="btn" @click="applyQuickDate('7d')">近 7 天</button>
-          <button class="btn" @click="applyQuickDate('30d')">近 30 天</button>
-          <input v-model="dateFrom" type="date" class="btn" aria-label="开始日期" />
-          <input v-model="dateTo" type="date" class="btn" aria-label="截止日期" />
+        <div class="topbar-title-wrap">
+          <h1>{{ pageTitles[activePage] }}</h1>
+          <span class="topbar-sub">{{ pageSubtitles[activePage] }}</span>
+        </div>
+        <div class="toolbar-controls">
+          <div class="quick-date-group" role="group" aria-label="快捷时间范围">
+            <button class="quick-date-btn" :class="{ active: activeQuickDate === 'today' }" @click="applyQuickDate('today')">今天</button>
+            <button class="quick-date-btn" :class="{ active: activeQuickDate === 'yesterday' }" @click="applyQuickDate('yesterday')">昨天</button>
+            <button class="quick-date-btn" :class="{ active: activeQuickDate === '7d' }" @click="applyQuickDate('7d')">近 7 天</button>
+            <button class="quick-date-btn" :class="{ active: activeQuickDate === '30d' }" @click="applyQuickDate('30d')">近 30 天</button>
+          </div>
+          <div class="date-range-group">
+            <input v-model="dateFrom" type="date" class="field-input compact" aria-label="开始日期" @change="activeQuickDate = ''" />
+            <span class="date-sep">至</span>
+            <input v-model="dateTo" type="date" class="field-input compact" aria-label="截止日期" @change="activeQuickDate = ''" />
+          </div>
           <button class="btn primary" :disabled="loading" @click="loadCurrentPage">
             {{ loading ? '加载中…' : '刷新数据' }}
           </button>
         </div>
       </header>
 
-      <div v-if="errorState" class="card" style="border-color: #f3c4c4; background: #fff7f7; color: #b53a3a;">
+      <div v-if="errorState" class="alert-banner err">
         {{ errorState }}
       </div>
 
@@ -440,7 +496,7 @@ onBeforeUnmount(() => {
           :catalog-recovery-pending="overview?.catalogRecoveryPending"
         />
         <div v-if="overview" class="kpi-grid">
-          <div class="kpi" @click="activePage = 'runs'">
+          <div class="kpi kpi-clickable" @click="activePage = 'runs'">
             <span>工作流执行 / 页面访问</span>
             <strong>{{ overview.totalRuns }} / {{ overview.pageVisitCount ?? 0 }}</strong>
             <small>完成 {{ overview.workflowCompletedCount ?? 0 }} · 部分 {{ overview.workflowPartialCount ?? 0 }} · 失败 {{ overview.workflowFailedCount ?? 0 }} · 无增量 {{ overview.noOpRunCount ?? 0 }}</small>
@@ -450,7 +506,7 @@ onBeforeUnmount(() => {
             <strong>{{ overview.activeTerminals ?? 0 }} / {{ overview.activeUsers }}</strong>
             <small>{{ overview.identityMode === 'terminal_only' ? '仅终端标识（未上报员工身份）' : '终端与假名化用户分离统计' }}</small>
           </div>
-          <div class="kpi" @click="activePage = 'workflows'">
+          <div class="kpi kpi-clickable" @click="activePage = 'workflows'">
             <span>已确认业务操作 / 指标事实</span>
             <strong>{{ overview.confirmedOperationCount ?? 0 }} / {{ overview.measurementFactCount ?? 0 }}</strong>
             <small>按唯一逻辑操作去重 · 分单位产量见下方分组卡片</small>
@@ -460,7 +516,7 @@ onBeforeUnmount(() => {
             <strong>{{ formatRate(overview.confirmedSuccessRate) }}</strong>
             <small>unknown {{ overview.unknownOutcomeRunCount ?? 0 }} 笔旁路明示，不计入成功</small>
           </div>
-          <div class="kpi" @click="activePage = 'baselines'">
+          <div class="kpi kpi-clickable" @click="activePage = 'baselines'">
             <span>节省工时估算</span>
             <strong>{{ formatSavedHoursDisplay(overview.estimatedSavedHours) }}</strong>
             <small>人工基准 {{ overview.baselineWorkloadHours ?? '未配置' }} · 自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h</small>
@@ -469,86 +525,113 @@ onBeforeUnmount(() => {
         <BusinessVolumeGrid v-if="overview?.volumeByUnit?.length" :items="overview.volumeByUnit" />
       </template>
 
-      <section v-if="activePage === 'workflows' || activePage === 'overview'" class="card table-wrap">
-        <h3 style="margin-top: 0;">工作流效能（动态中文目录）</h3>
-        <table v-if="workflowMetrics.length">
-          <thead>
-            <tr>
-              <th>工作流</th>
-              <th>分类</th>
-              <th>执行次数</th>
-              <th>活跃人数</th>
-              <th>分单位业务量（严禁跨单位相加）</th>
-              <th>成功率</th>
-              <th>P50 / P95 (ms)</th>
-              <th>错误数</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="wf in workflowMetrics" :key="wf.workflowId" style="cursor: pointer;" @click="drillToWorkflow(wf.workflowId)">
-              <td><strong>{{ workflowLabel(wf.workflowId) }}</strong> <small style="color: var(--muted)">{{ wf.workflowId }}</small></td>
-              <td>{{ wf.categoryId }}</td>
-              <td>{{ wf.runCount }}</td>
-              <td>{{ wf.activeUsers }}</td>
-              <td>
-                <div v-if="wf.volumeByUnit?.length" style="display: flex; gap: 6px; flex-wrap: wrap;">
-                  <span
-                    v-for="u in wf.volumeByUnit"
-                    :key="`${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
-                    class="badge ok"
-                  >
-                    {{ u.businessUnit }} v{{ u.measurementVersion }}: 核验 {{ u.verified }}
-                    <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
-                    <template v-if="u.unknown"> · 未知 {{ u.unknown }}</template>
-                  </span>
-                </div>
-                <small v-else style="color: var(--muted)">暂无分单位计量</small>
-              </td>
-              <td>{{ formatRate(wf.confirmedSuccessRate) }}</td>
-              <td>{{ wf.p50DurationMs }} / {{ wf.p95DurationMs }}</td>
-              <td>{{ wf.errorCount }}</td>
-            </tr>
-          </tbody>
-        </table>
+      <section v-if="activePage === 'workflows' || activePage === 'overview'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              工作流效能（动态中文目录）
+              <span class="badge neutral">{{ workflowMetrics.length }}</span>
+            </h3>
+            <span class="card-sub">点击任意工作流行可下钻查看对应运行明细</span>
+          </div>
+        </div>
+        <div v-if="workflowMetrics.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>工作流</th>
+                <th>分类</th>
+                <th>执行次数</th>
+                <th>活跃人数</th>
+                <th>分单位业务量（严禁跨单位相加）</th>
+                <th>成功率</th>
+                <th>P50 / P95 (ms)</th>
+                <th>错误数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="wf in workflowMetrics" :key="wf.workflowId" class="row-clickable" @click="drillToWorkflow(wf.workflowId)">
+                <td>
+                  <div class="wf-cell">
+                    <strong>{{ workflowLabel(wf.workflowId) }}</strong>
+                    <small>{{ wf.workflowId }}</small>
+                  </div>
+                </td>
+                <td><span class="badge neutral">{{ wf.categoryId }}</span></td>
+                <td class="tabular"><strong>{{ wf.runCount }}</strong></td>
+                <td class="tabular">{{ wf.activeUsers }}</td>
+                <td>
+                  <div v-if="wf.volumeByUnit?.length" class="unit-badges">
+                    <span
+                      v-for="u in wf.volumeByUnit"
+                      :key="`${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
+                      class="badge ok"
+                    >
+                      {{ u.businessUnit }} v{{ u.measurementVersion }}: 核验 {{ u.verified }}
+                      <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
+                      <template v-if="u.unknown"> · 未知 {{ u.unknown }}</template>
+                    </span>
+                  </div>
+                  <small v-else class="muted">暂无分单位计量</small>
+                </td>
+                <td class="tabular">{{ formatRate(wf.confirmedSuccessRate) }}</td>
+                <td class="tabular mono">{{ wf.p50DurationMs }} / {{ wf.p95DurationMs }}</td>
+                <td>
+                  <span class="badge tabular" :class="wf.errorCount > 0 ? 'err' : 'neutral'">{{ wf.errorCount }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">当前时间范围内暂无已同步的工作流数据</div>
       </section>
 
-      <section v-if="activePage === 'departments'" class="card table-wrap">
-        <h3 style="margin-top: 0;">部门聚合分析（不含个人效率排行）</h3>
-        <table v-if="departmentMetrics.length">
-          <thead>
-            <tr>
-              <th>部门 ID</th>
-              <th>覆盖工作流数</th>
-              <th>活跃人数</th>
-              <th>执行次数</th>
-              <th>分单位业务量（严禁跨单位相加）</th>
-              <th>成功率</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="dm in departmentMetrics" :key="dm.departmentId">
-              <td><code>{{ dm.departmentId }}</code></td>
-              <td>{{ dm.workflowCount }}</td>
-              <td>{{ dm.activeUsers }}</td>
-              <td>{{ dm.runCount }}</td>
-              <td>
-                <div v-if="dm.volumeByUnit?.length" style="display: flex; gap: 6px; flex-wrap: wrap;">
-                  <span
-                    v-for="u in dm.volumeByUnit"
-                    :key="`${u.workflowId}:${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
-                    class="badge ok"
-                  >
-                    {{ u.businessUnit }}: 核验 {{ u.verified }}
-                    <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
-                  </span>
-                </div>
-                <small v-else style="color: var(--muted)">暂无分单位计量</small>
-              </td>
-              <td>{{ formatRate(dm.confirmedSuccessRate) }}</td>
-            </tr>
-          </tbody>
-        </table>
+      <section v-if="activePage === 'departments'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              部门聚合分析（不含个人效率排行）
+              <span class="badge neutral">{{ departmentMetrics.length }}</span>
+            </h3>
+            <span class="card-sub">仅展示部门级聚合统计，严格保护员工隐私</span>
+          </div>
+        </div>
+        <div v-if="departmentMetrics.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>部门 ID</th>
+                <th>覆盖工作流数</th>
+                <th>活跃人数</th>
+                <th>执行次数</th>
+                <th>分单位业务量（严禁跨单位相加）</th>
+                <th>成功率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="dm in departmentMetrics" :key="dm.departmentId">
+                <td><code>{{ dm.departmentId }}</code></td>
+                <td class="tabular">{{ dm.workflowCount }}</td>
+                <td class="tabular">{{ dm.activeUsers }}</td>
+                <td class="tabular"><strong>{{ dm.runCount }}</strong></td>
+                <td>
+                  <div v-if="dm.volumeByUnit?.length" class="unit-badges">
+                    <span
+                      v-for="u in dm.volumeByUnit"
+                      :key="`${u.workflowId}:${u.businessUnit}:v${u.measurementVersion}:${u.metricId}`"
+                      class="badge ok"
+                    >
+                      {{ u.businessUnit }}: 核验 {{ u.verified }}
+                      <template v-if="u.failed"> · 失败 {{ u.failed }}</template>
+                    </span>
+                  </div>
+                  <small v-else class="muted">暂无分单位计量</small>
+                </td>
+                <td class="tabular">{{ formatRate(dm.confirmedSuccessRate) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">暂无部门聚合数据</div>
       </section>
 
@@ -558,103 +641,145 @@ onBeforeUnmount(() => {
 
       <ReconciliationSummary v-if="activePage === 'reconciliation'" :reconciliation="reconciliation" />
 
-      <section v-if="activePage === 'baselines'" class="card table-wrap">
-        <form style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;" @submit.prevent="createBaseline">
-          <input v-model="newBl.workflowId" class="btn" placeholder="workflowId" />
-          <input v-model="newBl.businessUnit" class="btn" placeholder="业务单位" />
-          <input v-model.number="newBl.baselineSecondsPerUnit" type="number" min="1" class="btn" style="width: 110px" placeholder="秒/件" />
-          <input v-model="newBl.effectiveFrom" type="date" class="btn" />
-          <select v-model="newBl.reviewStatus" class="btn">
+      <section v-if="activePage === 'baselines'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              自动化效能基线
+              <span class="badge neutral">{{ baselines.length }}</span>
+            </h3>
+            <span class="card-sub">配置各工作流单件人工基准耗时与审批生效区间</span>
+          </div>
+        </div>
+        <form class="filter-bar" @submit.prevent="createBaseline">
+          <input v-model="newBl.workflowId" class="field-input" placeholder="workflowId" />
+          <input v-model="newBl.businessUnit" class="field-input" placeholder="业务单位" />
+          <input v-model.number="newBl.baselineSecondsPerUnit" type="number" min="1" class="field-input" style="width: 118px" placeholder="秒/件" />
+          <input v-model="newBl.effectiveFrom" type="date" class="field-input" aria-label="生效日期" />
+          <select v-model="newBl.reviewStatus" class="field-select">
             <option value="draft">草稿</option>
             <option value="approved">已审批</option>
           </select>
           <button class="btn primary" type="submit">新增基线版本</button>
         </form>
-        <table v-if="baselines.length">
-          <thead>
-            <tr>
-              <th>工作流</th>
-              <th>业务单元</th>
-              <th>人工基准 (秒/件)</th>
-              <th>样本量</th>
-              <th>审核状态</th>
-              <th>生效区间</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="bl in baselines" :key="bl.baseline_id">
-              <td><strong>{{ workflowLabel(bl.workflow_id) }}</strong></td>
-              <td>{{ bl.business_unit }}</td>
-              <td>{{ bl.baseline_seconds_per_unit }}</td>
-              <td>{{ bl.sample_size }}</td>
-              <td><span class="badge" :class="bl.review_status === 'approved' ? 'ok' : 'warn'">{{ bl.review_status }}</span></td>
-              <td>{{ bl.effective_from }} ~ {{ bl.effective_until || '长期' }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="baselines.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>工作流</th>
+                <th>业务单元</th>
+                <th>人工基准 (秒/件)</th>
+                <th>样本量</th>
+                <th>审核状态</th>
+                <th>生效区间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="bl in baselines" :key="bl.baseline_id">
+                <td>
+                  <div class="wf-cell">
+                    <strong>{{ workflowLabel(bl.workflow_id) }}</strong>
+                    <small>{{ bl.workflow_id }}</small>
+                  </div>
+                </td>
+                <td><code>{{ bl.business_unit }}</code></td>
+                <td class="tabular"><strong>{{ bl.baseline_seconds_per_unit }}</strong></td>
+                <td class="tabular">{{ bl.sample_size }}</td>
+                <td><span :class="statusBadgeClass(bl.review_status)">{{ bl.review_status === 'approved' ? '已审批' : '草稿' }}</span></td>
+                <td class="mono muted nowrap">{{ bl.effective_from }} ~ {{ bl.effective_until || '长期' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">暂未配置人工耗时基线</div>
       </section>
 
-      <section v-if="activePage === 'runs'" class="card table-wrap">
-        <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
-          <input v-model="runFilterWorkflow" class="btn" placeholder="按 workflowId 筛选" />
-          <select v-model="runFilterStatus" class="btn">
+      <section v-if="activePage === 'runs'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              工作流运行列表
+              <span class="badge neutral">{{ runsTotal }}</span>
+            </h3>
+            <span class="card-sub">筛选并下钻查看单次执行的链路瀑布图与诊断详情</span>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <input v-model="runFilterWorkflow" class="field-input" style="min-width: 220px;" placeholder="按 workflowId 筛选" />
+          <select v-model="runFilterStatus" class="field-select">
             <option value="">全部状态</option>
             <option value="success">success</option>
             <option value="failed">failed</option>
             <option value="cancelled">cancelled</option>
             <option value="unknown">unknown</option>
           </select>
-          <button class="btn" @click="runsOffset = 0; loadCurrentPage()">查询</button>
+          <button class="btn primary" @click="runsOffset = 0; loadCurrentPage()">查询</button>
         </div>
-        <table v-if="runs.length">
-          <thead>
-            <tr>
-              <th>运行时间</th>
-              <th>工作流</th>
-              <th>版本</th>
-              <th>状态</th>
-              <th>耗时 (ms)</th>
-              <th>已核验 / 失败 / 未知</th>
-              <th>完整性</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in runs" :key="`${r.installation_id ?? 'default'}:${r.run_id}`">
-              <td>{{ formatTime(r.started_at) }}</td>
-              <td><strong>{{ workflowLabel(r.workflow_id) }}</strong></td>
-              <td>{{ r.extension_version || '-' }}</td>
-              <td><span class="badge" :class="r.status === 'success' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'">{{ r.status }}</span></td>
-              <td>{{ r.duration_ms ?? '-' }}</td>
-              <td>{{ r.item_verified }} / {{ r.item_failed }} / {{ r.item_unknown }}</td>
-              <td>{{ r.completeness_status || (r.data_complete ? 'complete' : 'partial') }}</td>
-              <td><button class="btn" @click="openTrace(r.run_id, r.installation_id ?? '')">查看链路</button></td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="runs.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>运行时间</th>
+                <th>工作流</th>
+                <th>版本</th>
+                <th>状态</th>
+                <th>耗时 (ms)</th>
+                <th>已核验 / 失败 / 未知</th>
+                <th>完整性</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in runs" :key="`${r.installation_id ?? 'default'}:${r.run_id}`">
+                <td class="nowrap muted mono">{{ formatTime(r.started_at) }}</td>
+                <td>
+                  <div class="wf-cell">
+                    <strong>{{ workflowLabel(r.workflow_id) }}</strong>
+                    <small>{{ r.workflow_id }}</small>
+                  </div>
+                </td>
+                <td class="mono">{{ r.extension_version || '-' }}</td>
+                <td><span :class="statusBadgeClass(r.status)">{{ r.status }}</span></td>
+                <td class="tabular mono">{{ r.duration_ms ?? '-' }}</td>
+                <td class="tabular">{{ r.item_verified }} / {{ r.item_failed }} / {{ r.item_unknown }}</td>
+                <td>
+                  <span class="badge" :class="(r.completeness_status || (r.data_complete ? 'complete' : 'partial')) === 'complete' ? 'ok' : 'warn'">
+                    {{ r.completeness_status || (r.data_complete ? 'complete' : 'partial') }}
+                  </span>
+                </td>
+                <td><button class="btn sm" @click="openTrace(r.run_id, r.installation_id ?? '')">查看链路</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">暂无匹配的工作流运行记录</div>
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 13px;">
-          <span>共 {{ runsTotal }} 条</span>
-          <div style="display: flex; gap: 8px;">
-            <button class="btn" :disabled="runsOffset === 0" @click="runsOffset = Math.max(0, runsOffset - runsLimit); loadCurrentPage()">上一页</button>
-            <button class="btn" :disabled="runsOffset + runsLimit >= runsTotal" @click="runsOffset += runsLimit; loadCurrentPage()">下一页</button>
+        <div class="pagination-bar">
+          <span>共 <strong>{{ runsTotal }}</strong> 条记录</span>
+          <div class="pagination-actions">
+            <button class="btn sm" :disabled="runsOffset === 0" @click="runsOffset = Math.max(0, runsOffset - runsLimit); loadCurrentPage()">上一页</button>
+            <button class="btn sm" :disabled="runsOffset + runsLimit >= runsTotal" @click="runsOffset += runsLimit; loadCurrentPage()">下一页</button>
           </div>
         </div>
       </section>
 
       <section v-if="activePage === 'trace'" class="card">
-        <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap;">
-          <input v-model="selectedRunId" class="btn" style="flex: 1" placeholder="输入或从运行列表选择 runId" />
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">运行链路追踪</h3>
+            <span class="card-sub">按时间轴展示步骤调用层级、耗时与副作用状态</span>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <input v-model="selectedRunId" class="field-input mono" style="flex: 1; min-width: 240px;" placeholder="输入或从运行列表选择 runId" />
           <button class="btn primary" @click="loadCurrentPage">加载链路</button>
           <button v-if="traceTimeline.length" class="btn" @click="copySanitizedTrace">复制脱敏诊断 JSON</button>
-          <span v-if="copyTraceMsg" style="font-size: 12px; color: var(--muted);">{{ copyTraceMsg }}</span>
+          <span v-if="copyTraceMsg" class="badge ok">{{ copyTraceMsg }}</span>
         </div>
-        <div v-if="traceTimeline.length">
+        <div v-if="traceTimeline.length" class="waterfall-list">
           <div v-for="sp in traceTimeline" :key="sp.event_id" class="waterfall-row">
-            <div :style="{ paddingLeft: `${sp.depth * 16}px` }">
+            <div class="waterfall-label" :style="{ paddingLeft: `${sp.depth * 18}px` }">
               <strong>{{ sp.step_id || sp.event_type }}</strong>
-              <div style="color: var(--muted);">{{ sp.side_effect_state ? `副作用: ${sp.side_effect_state}` : sp.outcome_status || '未完成' }}</div>
+              <small>{{ sp.side_effect_state ? `副作用: ${sp.side_effect_state}` : sp.outcome_status || '未完成' }}</small>
             </div>
             <div class="waterfall-track">
               <div
@@ -663,113 +788,155 @@ onBeforeUnmount(() => {
                 :style="{ left: `${sp.startPct}%`, width: `${sp.widthPct}%` }"
               ></div>
             </div>
-            <div>{{ sp.duration_ms !== null ? `${sp.duration_ms} ms` : '耗时未知' }}</div>
+            <div class="waterfall-dur">{{ sp.duration_ms !== null ? `${sp.duration_ms} ms` : '耗时未知' }}</div>
           </div>
         </div>
         <div v-else class="empty">尚未选择 runId 或该运行暂无已同步链路事件</div>
       </section>
 
-      <section v-if="activePage === 'errors'" class="card table-wrap">
-        <table v-if="errors.length">
-          <thead>
-            <tr>
-              <th>指纹</th>
-              <th>工作流</th>
-              <th>分类 / 错误码</th>
-              <th>次数</th>
-              <th>主版本</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="er in errors" :key="er.fingerprint">
-              <td><code>{{ er.fingerprint }}</code></td>
-              <td>{{ workflowLabel(er.workflow_id) }}</td>
-              <td>{{ er.error_category }} / {{ er.error_code }}</td>
-              <td>{{ er.occurrence_count }}</td>
-              <td>{{ er.primary_version || '-' }}</td>
-              <td><span class="badge" :class="er.status === 'resolved' ? 'ok' : 'warn'">{{ er.status }}</span></td>
-              <td>
-                <select class="btn" :value="er.status" @change="updateErrorLifecycle(er.fingerprint, ($event.target as HTMLSelectElement).value)">
-                  <option value="open">open</option>
-                  <option value="investigating">investigating</option>
-                  <option value="fixed">fixed</option>
-                  <option value="monitoring">monitoring</option>
-                  <option value="resolved">resolved</option>
-                </select>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <section v-if="activePage === 'errors'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              错误聚类分析
+              <span class="badge" :class="errors.length > 0 ? 'warn' : 'neutral'">{{ errors.length }}</span>
+            </h3>
+            <span class="card-sub">按异常指纹归并统计并流转问题处置状态</span>
+          </div>
+        </div>
+        <div v-if="errors.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>指纹</th>
+                <th>工作流</th>
+                <th>分类 / 错误码</th>
+                <th>次数</th>
+                <th>主版本</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="er in errors" :key="er.fingerprint">
+                <td><code>{{ er.fingerprint }}</code></td>
+                <td><strong>{{ workflowLabel(er.workflow_id) }}</strong></td>
+                <td class="mono">{{ er.error_category }} / {{ er.error_code }}</td>
+                <td class="tabular"><strong>{{ er.occurrence_count }}</strong></td>
+                <td class="mono">{{ er.primary_version || '-' }}</td>
+                <td><span :class="statusBadgeClass(er.status)">{{ er.status }}</span></td>
+                <td>
+                  <select class="field-select compact" :value="er.status" @change="updateErrorLifecycle(er.fingerprint, ($event.target as HTMLSelectElement).value)">
+                    <option value="open">open</option>
+                    <option value="investigating">investigating</option>
+                    <option value="fixed">fixed</option>
+                    <option value="monitoring">monitoring</option>
+                    <option value="resolved">resolved</option>
+                  </select>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">当前无异常指纹记录</div>
       </section>
 
-      <section v-if="activePage === 'releases'" class="card table-wrap">
-        <table v-if="regressions.length">
-          <thead>
-            <tr>
-              <th>扩展版本</th>
-              <th>样本量</th>
-              <th>样本充足性</th>
-              <th>失败率</th>
-              <th>P50 / P95 (ms)</th>
-              <th>WAL 待核验</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="rg in regressions" :key="rg.extensionVersion">
-              <td><code>{{ rg.extensionVersion }}</code></td>
-              <td>{{ rg.sampleSize }}</td>
-              <td><span class="badge" :class="rg.sufficientSample ? 'ok' : 'warn'">{{ rg.sufficientSample ? '充足' : '样本偏少' }}</span></td>
-              <td>{{ formatRate(rg.failedRunRate) }}</td>
-              <td>{{ rg.p50DurationMs }} / {{ rg.p95DurationMs }}</td>
-              <td>{{ rg.walPendingCount }}</td>
-            </tr>
-          </tbody>
-        </table>
+      <section v-if="activePage === 'releases'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              版本回归检测
+              <span class="badge neutral">{{ regressions.length }}</span>
+            </h3>
+            <span class="card-sub">横向比较各扩展版本的样本量、失败率与性能分位</span>
+          </div>
+        </div>
+        <div v-if="regressions.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>扩展版本</th>
+                <th>样本量</th>
+                <th>样本充足性</th>
+                <th>失败率</th>
+                <th>P50 / P95 (ms)</th>
+                <th>WAL 待核验</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="rg in regressions" :key="rg.extensionVersion">
+                <td><code>{{ rg.extensionVersion }}</code></td>
+                <td class="tabular"><strong>{{ rg.sampleSize }}</strong></td>
+                <td><span class="badge" :class="rg.sufficientSample ? 'ok' : 'warn'">{{ rg.sufficientSample ? '充足' : '样本偏少' }}</span></td>
+                <td>
+                  <span class="badge tabular" :class="rg.failedRunRate > 0.1 ? 'err' : rg.failedRunRate > 0 ? 'warn' : 'ok'">
+                    {{ formatRate(rg.failedRunRate) }}
+                  </span>
+                </td>
+                <td class="tabular mono">{{ rg.p50DurationMs }} / {{ rg.p95DurationMs }}</td>
+                <td class="tabular">{{ rg.walPendingCount }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">暂无版本对比数据</div>
       </section>
 
-      <section v-if="activePage === 'installations'" class="card" style="margin-bottom: 14px;">
-        <h3 style="margin-top: 0;">签发终端一次性注册凭证</h3>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-          <input v-model="enrollDeptInput" class="btn" placeholder="部门 ID（可选，留空为未分配部门）" style="min-width: 240px;" />
+      <section v-if="activePage === 'installations'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">签发终端一次性注册凭证</h3>
+            <span class="card-sub">72 小时内有效，用于新终端首次绑定接入遥测服务</span>
+          </div>
+        </div>
+        <div class="filter-bar" style="margin-bottom: 0;">
+          <input v-model="enrollDeptInput" class="field-input" placeholder="部门 ID（可选，留空为未分配部门）" style="min-width: 260px;" />
           <button class="btn primary" @click="issueEnrollmentToken">生成注册凭证</button>
         </div>
-        <div v-if="issuedEnrollToken" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px;">
-          <code style="padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg);">{{ issuedEnrollToken }}</code>
-          <button class="btn" @click="copyEnrollToken">复制凭证</button>
-          <span style="font-size: 12px; color: var(--muted);">有效期至 {{ formatTime(issuedEnrollExpires) }}</span>
+        <div v-if="issuedEnrollToken" class="token-box">
+          <code class="token-code">{{ issuedEnrollToken }}</code>
+          <button class="btn sm" @click="copyEnrollToken">复制凭证</button>
+          <span class="badge neutral">有效期至 {{ formatTime(issuedEnrollExpires) }}</span>
         </div>
-        <p v-if="enrollIssueMsg" style="margin: 8px 0 0; font-size: 12px; color: var(--muted);">{{ enrollIssueMsg }}</p>
+        <div v-if="enrollIssueMsg" class="alert-banner info" style="margin-top: 10px;">{{ enrollIssueMsg }}</div>
       </section>
 
-      <section v-if="activePage === 'installations'" class="card table-wrap">
-        <table v-if="installations.length">
-          <thead>
-            <tr>
-              <th>实例 ID</th>
-              <th>扩展版本</th>
-              <th>兼容目标</th>
-              <th>最近收到日志</th>
-              <th>离线状态</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="inst in installations" :key="inst.installation_id">
-              <td><code>{{ inst.installation_id }}</code></td>
-              <td>{{ inst.extension_version }}</td>
-              <td>{{ inst.compatibility_target || '-' }}</td>
-              <td>{{ formatTime(inst.last_received_at) }}</td>
-              <td>
-                <span class="badge" :class="inst.healthStatus === 'healthy' ? 'ok' : inst.healthStatus === 'sync_failed' ? 'err' : 'warn'">
-                  {{ inst.healthStatus }}
-                </span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <section v-if="activePage === 'installations'" class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">
+              已接入终端列表
+              <span class="badge neutral">{{ installations.length }}</span>
+            </h3>
+            <span class="card-sub">监控各终端扩展版本、兼容目标与最近上报状态</span>
+          </div>
+        </div>
+        <div v-if="installations.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>实例 ID</th>
+                <th>扩展版本</th>
+                <th>兼容目标</th>
+                <th>最近收到日志</th>
+                <th>离线状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="inst in installations" :key="inst.installation_id">
+                <td><code>{{ inst.installation_id }}</code></td>
+                <td class="mono">{{ inst.extension_version }}</td>
+                <td class="muted">{{ inst.compatibility_target || '-' }}</td>
+                <td class="nowrap muted mono">{{ formatTime(inst.last_received_at) }}</td>
+                <td>
+                  <span :class="statusBadgeClass(inst.healthStatus)">
+                    {{ inst.healthStatus }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-else class="empty">暂无已注册终端</div>
       </section>
     </main>
