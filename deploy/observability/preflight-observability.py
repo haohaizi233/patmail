@@ -56,7 +56,9 @@ def _check_database(db_url: str, add: Any) -> None:
                     add(
                         "catalog_persistence_table",
                         "PASS" if "measurement_catalog_versions" in tables else "WARN",
-                        "measurement_catalog_versions present" if "measurement_catalog_versions" in tables else "Phase 10.3-R4 catalog table missing (will auto-migrate on startup)",
+                        "measurement_catalog_versions present"
+                        if "measurement_catalog_versions" in tables
+                        else "Phase 10.3-R4 catalog table missing (will auto-migrate on startup)",
                     )
                     if "admin_users" in tables:
                         cur.execute("SELECT COUNT(*) FROM admin_users WHERE active = 1")

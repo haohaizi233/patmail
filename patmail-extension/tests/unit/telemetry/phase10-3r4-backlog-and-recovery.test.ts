@@ -85,7 +85,7 @@ describe('Phase 10.3-R4 backlog catalog snapshots and safe recovery', () => {
     }
 
     const batches: Array<{ catalogVersion?: string; catalogDigest?: string; count: number; eventIds: string[] }> = []
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '') as {
         batchId: string
         catalogVersion?: string
