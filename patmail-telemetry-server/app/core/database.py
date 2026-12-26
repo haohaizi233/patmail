@@ -351,9 +351,13 @@ class Database:
                 "ON measurement_catalog_history (idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
             )
-            # Seed revision 1 from an existing R4 active row if state table is empty.
+            # Seed revision 1 from an existing R4 active row ONLY when history is also empty (fresh migration).
+            # If history already has rows while state is missing, preserve the anomaly so CatalogService fails closed.
             cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
-            if cur.fetchone() is None:
+            state_missing = cur.fetchone() is None
+            cur.execute("SELECT 1 FROM measurement_catalog_history LIMIT 1")
+            history_empty = cur.fetchone() is None
+            if state_missing and history_empty:
                 cur.execute(
                     "SELECT content_digest, catalog_version, activated_by, activated_at "
                     "FROM measurement_catalog_versions WHERE is_active = 1 "

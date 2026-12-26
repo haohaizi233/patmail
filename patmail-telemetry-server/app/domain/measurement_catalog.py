@@ -296,6 +296,9 @@ class TrustedMeasurementCatalog:
                             summary=self.summary(),
                             error_code="CATALOG_SNAPSHOT_CONFLICT",
                         )
+                    self._snapshot_consistent = True
+                    self._recovery_pending = False
+                    self._last_reload_error_code = None
                     return SnapshotPublishResult(status="unchanged", summary=self.summary())
             if record_history and self._current is not None:
                 self._history.append(self._current)
@@ -460,6 +463,12 @@ class TrustedMeasurementCatalog:
                     "workflowCount": 0,
                     "metricCount": 0,
                     "legacyWorkflowCount": 0,
+                    "runtimeRevision": self._runtime_revision,
+                    "snapshotConsistent": self._snapshot_consistent,
+                    "recoveryPending": self._recovery_pending,
+                    "lastReloadErrorCode": self._last_reload_error_code,
+                    "lastActivationAt": self._last_activation_at,
+                    "lastReloadAt": self._last_reload_at,
                 }
             metric_count = sum(len(v) for v in self._metrics_by_wf.values())
             return {

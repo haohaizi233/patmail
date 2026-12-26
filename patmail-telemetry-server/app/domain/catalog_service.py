@@ -147,20 +147,30 @@ class MeasurementCatalogService:
             catalog=isolated,
         )
 
-    def acquire_active_snapshot(self) -> ActiveCatalogSnapshot:
-        """Return a consistent immutable ActiveCatalogSnapshot verified against the DB pointer.
+    def _read_history_latest(self) -> tuple[int, str] | None:
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT revision, to_digest FROM measurement_catalog_history ORDER BY revision DESC LIMIT 1")
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return int(_row_val(row, "revision", 0)), str(_row_val(row, "to_digest", 1))
 
-        Performs ONE lightweight DB revision check per call (O(1) regardless of batch size).
-        Raises CatalogUnavailableError instead of returning a known-stale snapshot on DB/digest errors.
+    def acquire_active_snapshot(self) -> ActiveCatalogSnapshot:
+        """Return a consistent immutable ActiveCatalogSnapshot verified against the DB pointer & history.
+
+        Performs lightweight DB revision/history checks per call (O(1) regardless of batch size).
+        Raises CatalogUnavailableError instead of returning a known-stale snapshot on DB/digest/history errors.
         """
         try:
             state = self._read_database_revision()
+            hist_latest = self._read_history_latest()
         except Exception as exc:
             self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
             raise CatalogUnavailableError("db_revision_check_failed") from exc
 
         if state is None:
-            if self._has_initialized_db_state or self.catalog.runtime_revision > 0:
+            if self._has_initialized_db_state or self.catalog.runtime_revision > 0 or hist_latest is not None:
                 with self._sync_lock:
                     self._active_snapshot = None
                 self.catalog.mark_stale("CATALOG_STATE_MISSING")
@@ -184,6 +194,18 @@ class MeasurementCatalogService:
 
         self._has_initialized_db_state = True
         db_rev, db_digest, _updated_at = state
+        if hist_latest is not None:
+            hist_rev, hist_digest = hist_latest
+            if db_rev < hist_rev:
+                with self._sync_lock:
+                    self._active_snapshot = None
+                self.catalog.mark_stale("CATALOG_REVISION_REGRESSION")
+                raise CatalogUnavailableError("CATALOG_REVISION_REGRESSION")
+            if db_rev == hist_rev and db_digest != hist_digest:
+                with self._sync_lock:
+                    self._active_snapshot = None
+                self.catalog.mark_stale("CATALOG_SNAPSHOT_CONFLICT")
+                raise CatalogUnavailableError("CATALOG_SNAPSHOT_CONFLICT")
         cached = self._active_snapshot
         if (
             cached is not None
@@ -238,8 +260,28 @@ class MeasurementCatalogService:
             return active
 
     def bootstrap(self) -> dict[str, Any]:
-        """Load active catalog and revision from DB; seed from trusted file if DB is empty."""
+        """Load active catalog and revision from DB; seed from trusted file only if DB is genuinely empty."""
         with self._sync_lock:
+            state = self._read_database_revision()
+            hist_latest = self._read_history_latest()
+            if state is None and hist_latest is not None:
+                self._has_initialized_db_state = True
+                self._active_snapshot = None
+                self.catalog.mark_stale("CATALOG_STATE_MISSING")
+                return self.catalog.summary()
+            if state is not None and hist_latest is not None:
+                s_rev, s_digest, _ = state
+                h_rev, h_digest = hist_latest
+                if s_rev < h_rev:
+                    self._has_initialized_db_state = True
+                    self._active_snapshot = None
+                    self.catalog.mark_stale("CATALOG_REVISION_REGRESSION")
+                    return self.catalog.summary()
+                if s_rev == h_rev and s_digest != h_digest:
+                    self._has_initialized_db_state = True
+                    self._active_snapshot = None
+                    self.catalog.mark_stale("CATALOG_SNAPSHOT_CONFLICT")
+                    return self.catalog.summary()
             row = self._read_active_db_row()
             if row is not None:
                 revision, raw_json, activated_at = row
@@ -812,13 +854,19 @@ class MeasurementCatalogService:
 
     def health_snapshot(self) -> dict[str, Any]:
         db_state = self._read_database_revision()
+        hist_latest = self._read_history_latest()
         db_rev = db_state[0] if db_state is not None else 0
         db_digest = db_state[1] if db_state is not None else None
         summary = self.catalog.summary()
         rt_rev = int(summary.get("runtimeRevision") or 0)
         rt_digest = summary.get("contentDigest")
+        history_ok = not (
+            hist_latest is not None
+            and (db_state is None or db_rev < hist_latest[0] or (db_rev == hist_latest[0] and db_digest != hist_latest[1]))
+        )
         consistent = (
             bool(summary.get("snapshotConsistent", True))
+            and history_ok
             and (db_rev == rt_rev)
             and (db_digest is None or db_digest == rt_digest)
             and not (rt_rev > 0 and db_state is None)
