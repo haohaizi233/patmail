@@ -4,6 +4,8 @@ import type { OverviewMetrics } from '../services/api'
 defineProps<{
   overview: OverviewMetrics | null
   formatTime: (iso: string | null | undefined) => string
+  catalogSnapshotConsistent?: boolean
+  catalogRecoveryPending?: boolean
 }>()
 </script>
 
@@ -13,6 +15,13 @@ defineProps<{
     已同步终端 {{ overview?.syncedInstallations ?? 0 }} / {{ overview?.totalInstallations ?? 0 }} ·
     未同步终端 {{ overview?.unsyncedInstallations ?? 0 }} ·
     待确认业务项 {{ overview?.pendingItems ?? 0 }}（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）
+  </div>
+  <div
+    v-if="catalogSnapshotConsistent === false || catalogRecoveryPending === true"
+    data-testid="catalog-consistency-warning"
+    style="margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid #f5b5b5; background: #fff2f2; color: #8a1f1f; font-size: 13px;"
+  >
+    计量目录一致性告警：服务端运行快照与数据库活动版本不一致或正在等待恢复，新到达事件将继续可靠暂存，暂不计入正式管理统计。
   </div>
   <div
     v-if="

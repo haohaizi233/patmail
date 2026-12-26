@@ -438,9 +438,9 @@ try {
       detail: `Real Annuity UI -> verified=4 (resume safe), risk=1, pending=1, failed=1, zero PII (${backend})`,
     },
     {
-      testId: 'E2E-QIHU360-UI',
+      testId: 'E2E-QIHU360-PROPOSAL-UI',
       workflowId: 'qihu360Workspace',
-      scenarioId: 'E2E-QIHU360-UI',
+      scenarioId: 'E2E-QIHU360-PROPOSAL-UI',
       layer: 'browser-e2e',
       gitSha,
       result: 'passed',

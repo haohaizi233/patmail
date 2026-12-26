@@ -121,6 +121,28 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         errors.push(`layer spoofing rejected for ${entry.workflowId}/${entry.testId || 'unknown'}: mode=${entry.executionMode}`)
         continue
       }
+      if (entry.assertionCount !== undefined && (!Number.isFinite(Number(entry.assertionCount)) || Number(entry.assertionCount) <= 0)) {
+        errors.push(`invalid assertionCount (${entry.assertionCount}) for ${entry.workflowId}/${entry.testId || 'unknown'}`)
+        continue
+      }
+      if (
+        entry.expectedCounts &&
+        typeof entry.expectedCounts === 'object' &&
+        entry.actualCounts &&
+        typeof entry.actualCounts === 'object'
+      ) {
+        const expKeys = new Set([...Object.keys(entry.expectedCounts), ...Object.keys(entry.actualCounts)])
+        let mismatch = false
+        for (const k of expKeys) {
+          if (entry.expectedCounts[k] !== entry.actualCounts[k]) {
+            errors.push(
+              `count mismatch for ${entry.workflowId}/${entry.testId || 'unknown'} key=${k}: expected=${entry.expectedCounts[k]} actual=${entry.actualCounts[k]}`,
+            )
+            mismatch = true
+          }
+        }
+        if (mismatch) continue
+      }
 
       const entryAttempt =
         Number.isInteger(Number(entry.runAttempt)) && Number(entry.runAttempt) >= 1 ? Number(entry.runAttempt) : docAttempt
