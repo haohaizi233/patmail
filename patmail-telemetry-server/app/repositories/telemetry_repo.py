@@ -613,6 +613,14 @@ class TelemetryRepository:
             matched.append(r)
 
         if not matched:
+            cur.execute(
+                self.db.adapt_sql(
+                    "DELETE FROM business_operation_states "
+                    "WHERE organization_id = ? AND installation_id = ? AND workflow_id = ? "
+                    "AND operation_id = ? AND metric_id = ?"
+                ),
+                (organization_id, installation_id, workflow_id, operation_id, metric_id),
+            )
             return
 
         first = matched[0]

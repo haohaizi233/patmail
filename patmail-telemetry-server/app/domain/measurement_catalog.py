@@ -301,6 +301,51 @@ class TrustedMeasurementCatalog:
         with self._lock:
             return self._current, self._runtime_revision
 
+    def clone_immutable_view(self) -> TrustedMeasurementCatalog:
+        """Create an isolated single-snapshot read-only view immune to future swaps."""
+        with self._lock:
+            view = TrustedMeasurementCatalog(None)
+            if self._current is not None:
+                cloned_data = json.loads(json.dumps(self._current))
+                workflows, metrics_by_wf, legacy_units, legacy_workflows = self._index_catalog(cloned_data)
+                view._current = cloned_data
+                view._workflows = workflows
+                view._metrics_by_wf = metrics_by_wf
+                view._legacy_units = legacy_units
+                view._legacy_workflows = legacy_workflows
+            view._runtime_revision = self._runtime_revision
+            view._snapshot_consistent = self._snapshot_consistent
+            view._recovery_pending = self._recovery_pending
+            view._last_activation_at = self._last_activation_at
+            view._last_reload_at = self._last_reload_at
+            view._last_reload_error_code = self._last_reload_error_code
+            return view
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: CatalogSnapshot,
+        revision: int,
+        *,
+        activated_at: str | None = None,
+        reloaded_at: str | None = None,
+    ) -> TrustedMeasurementCatalog:
+        """Construct an isolated single-snapshot catalog instance from a validated CatalogSnapshot."""
+        view = cls(None)
+        cloned_data = json.loads(json.dumps(snapshot.data))
+        workflows, metrics_by_wf, legacy_units, legacy_workflows = view._index_catalog(cloned_data)
+        view._current = cloned_data
+        view._workflows = workflows
+        view._metrics_by_wf = metrics_by_wf
+        view._legacy_units = legacy_units
+        view._legacy_workflows = legacy_workflows
+        view._runtime_revision = revision
+        view._snapshot_consistent = True
+        view._recovery_pending = False
+        view._last_activation_at = activated_at
+        view._last_reload_at = reloaded_at
+        return view
+
     @classmethod
     def from_file(cls, path: Path = DEFAULT_CATALOG_PATH) -> TrustedMeasurementCatalog:
         if not path.is_file():

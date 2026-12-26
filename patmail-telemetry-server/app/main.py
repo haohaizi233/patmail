@@ -19,8 +19,10 @@ from app.domain.analytics import utc_now_iso
 from app.domain.catalog_service import (
     CatalogConflictError,
     CatalogPublishError,
+    CatalogUnavailableError,
     MeasurementCatalogService,
 )
+from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
@@ -98,11 +100,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r4_schema()
     db.ensure_phase10_3r5_schema()
     db.ensure_phase10_3r51_schema()
+    db.ensure_phase10_3r52a_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog()
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
     catalog_service.bootstrap()
+    historical_resolution = HistoricalResolutionService(db, repo)
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
@@ -111,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.p10 = p10
     app.state.measurement_catalog = measurement_catalog
     app.state.catalog_service = catalog_service
+    app.state.historical_resolution = historical_resolution
 
     def resolve_principal(
         authorization: str | None = Header(default=None),
@@ -292,7 +297,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/telemetry/config")
     def telemetry_config() -> dict[str, Any]:
-        cat_summary = measurement_catalog.summary()
+        try:
+            snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
+        cat_summary = snapshot.summary()
         return {
             "protocolVersion": 1,
             "timezone": "Asia/Shanghai",
@@ -303,6 +315,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "catalogSchemaVersion": cat_summary.get("schemaVersion"),
             "catalogVersion": cat_summary.get("catalogVersion"),
             "catalogDigest": cat_summary.get("contentDigest"),
+            "catalogRevision": snapshot.revision,
             "workflowCount": cat_summary.get("workflowCount", 0),
             "metricCount": cat_summary.get("metricCount", 0),
             "legacyWorkflowCount": cat_summary.get("legacyWorkflowCount", 0),
@@ -322,7 +335,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw_token = authorization.split(" ", 1)[1].strip()
 
         raw_body = await read_body_bounded(request, cfg.max_batch_bytes)
-        catalog_service.sync_if_needed()
+        try:
+            active_snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
         if content_encoding and content_encoding.lower() == "gzip":
             raw_body = decompress_gzip_bounded(raw_body, cfg.max_decompressed_bytes)
 
@@ -345,8 +364,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         event_eligibility: dict[str, dict[str, Any]] = {}
         pre_rejected: list[RejectedEvent] = []
         quarantined_ids: list[str] = []
-        cat_summary = measurement_catalog.summary()
-        catalog_status = measurement_catalog.compare_client_catalog(batch.catalogVersion, batch.catalogDigest)
+        cat_summary = active_snapshot.summary()
+        catalog_status = active_snapshot.compare_client_catalog(batch.catalogVersion, batch.catalogDigest)
         for raw_ev in batch.events:
             ev_id = str(raw_ev.get("eventId") or "unknown")
             if raw_ev.get("schemaVersion") != 1:
@@ -377,7 +396,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     RejectedEvent(eventId=ev_id, reason="event_validation_failed", errorCode="SCHEMA_INVALID", permanent=True)
                 )
                 continue
-            contract_res = measurement_catalog.validate_business_event(
+            contract_res = active_snapshot.validate_business_event(
                 event_type=ev.eventType,
                 workflow_id=ev.workflow.workflowId if ev.workflow else None,
                 metrics=ev.metrics,
@@ -459,12 +478,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_to: str | None = Query(default=None, alias="to"),
         group_by: str = Query(default="raw", alias="groupBy"),
     ) -> dict[str, Any]:
+        try:
+            active_snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
         return {
             "items": repo.get_workflow_metrics(
                 principal.tenant_scope(department_id),
                 date_from,
                 date_to,
-                legacy_map=measurement_catalog.get_legacy_workflows(),
+                legacy_map=active_snapshot.get_legacy_workflows(),
                 group_by=group_by if group_by in {"raw", "canonical"} else "raw",
             )
         }
@@ -790,10 +816,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/measurement-catalog")
     def get_measurement_catalog(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
-        catalog_service.sync_if_needed()
+        try:
+            active_snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
         return {
-            "summary": measurement_catalog.summary(),
-            "catalog": measurement_catalog.export_full(),
+            "summary": active_snapshot.summary(),
+            "catalog": active_snapshot.export_full(),
             "health": catalog_service.health_snapshot(),
         }
 
@@ -866,8 +898,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dry_run: bool = Query(default=False, alias="dryRun"),
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
-        catalog_service.sync_if_needed()
-        result = repo.reclassify_events(principal.organization_id, measurement_catalog, dry_run=dry_run)
+        try:
+            active_snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
+        result = repo.reclassify_events(principal.organization_id, active_snapshot.catalog, dry_run=dry_run)
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
@@ -882,10 +920,94 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def diagnostics_catalog(
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
     ) -> dict[str, Any]:
-        catalog_service.sync_if_needed()
-        diag = repo.get_catalog_diagnostics(principal.tenant_scope(), measurement_catalog.summary())
+        try:
+            active_snapshot = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
+            ) from exc
+        diag = repo.get_catalog_diagnostics(principal.tenant_scope(), active_snapshot.summary())
         diag["catalogHealth"] = catalog_service.health_snapshot()
         return diag
+
+    # --- Phase 10.3-R5.2A A04: Controlled Historical Unknown-Identity Resolution ---
+
+    @app.post("/api/v1/measurements/historical-resolution/preview")
+    def historical_resolution_preview(
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        try:
+            return historical_resolution.preview(
+                organization_id=principal.organization_id,
+                actor_id=principal.actor_id,
+                actor_role=principal.primary_role,
+                historical_catalog_digest=str(payload.get("historicalCatalogDigest") or ""),
+                reason=str(payload.get("reason") or ""),
+                workflow_id=str(payload["workflowId"]) if payload.get("workflowId") else None,
+                date_from=str(payload["from"]) if payload.get("from") else None,
+                date_to=str(payload["to"]) if payload.get("to") else None,
+                limit=int(payload.get("limit") or 500),
+                ttl_minutes=int(payload.get("ttlMinutes") or 30),
+            )
+        except HistoricalResolutionError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
+            ) from exc
+
+    @app.post("/api/v1/measurements/historical-resolution/apply")
+    def historical_resolution_apply(
+        payload: dict[str, Any],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        eff_idem = idempotency_key or str(payload.get("idempotencyKey") or "")
+        try:
+            return historical_resolution.apply(
+                resolution_id=str(payload.get("resolutionId") or ""),
+                organization_id=principal.organization_id,
+                actor_id=principal.actor_id,
+                actor_role=principal.primary_role,
+                idempotency_key=eff_idem,
+                reason=str(payload["reason"]) if payload.get("reason") else None,
+            )
+        except HistoricalResolutionError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
+            ) from exc
+
+    @app.get("/api/v1/measurements/historical-resolution/{resolution_id}")
+    def historical_resolution_inspect(
+        resolution_id: str,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        try:
+            return historical_resolution.inspect(resolution_id, principal.organization_id)
+        except HistoricalResolutionError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
+            ) from exc
+
+    @app.post("/api/v1/measurements/historical-resolution/{resolution_id}/revoke")
+    def historical_resolution_revoke(
+        resolution_id: str,
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_permission("policy:write")),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        try:
+            return historical_resolution.revoke(
+                resolution_id=resolution_id,
+                organization_id=principal.organization_id,
+                actor_id=principal.actor_id,
+                actor_role=principal.primary_role,
+                reason=str(body.get("reason") or "revoked"),
+            )
+        except HistoricalResolutionError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
+            ) from exc
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

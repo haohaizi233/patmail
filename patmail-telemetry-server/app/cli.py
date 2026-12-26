@@ -22,6 +22,10 @@ def _init_repo() -> TelemetryRepository:
     db.ensure_phase10_columns()
     db.ensure_phase10_3r1_schema()
     db.ensure_phase10_3r2_schema()
+    db.ensure_phase10_3r4_schema()
+    db.ensure_phase10_3r5_schema()
+    db.ensure_phase10_3r51_schema()
+    db.ensure_phase10_3r52a_schema()
     return TelemetryRepository(db)
 
 
@@ -111,6 +115,50 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0 if report.get("consistent") else 2
 
 
+def cmd_historical_resolution(args: argparse.Namespace) -> int:
+    import json
+
+    from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
+
+    repo = _init_repo()
+    svc = HistoricalResolutionService(repo.db, repo)
+    try:
+        if args.hr_action == "preview":
+            out = svc.preview(
+                organization_id=args.org_id,
+                actor_id=args.actor_id,
+                actor_role="system_admin",
+                historical_catalog_digest=args.catalog_digest,
+                reason=args.reason,
+                workflow_id=args.workflow_id or None,
+                limit=args.limit,
+            )
+        elif args.hr_action == "apply":
+            out = svc.apply(
+                resolution_id=args.resolution_id,
+                organization_id=args.org_id,
+                actor_id=args.actor_id,
+                actor_role="system_admin",
+                idempotency_key=args.idempotency_key,
+                reason=args.reason or None,
+            )
+        elif args.hr_action == "inspect":
+            out = svc.inspect(args.resolution_id, args.org_id)
+        else:
+            out = svc.revoke(
+                resolution_id=args.resolution_id,
+                organization_id=args.org_id,
+                actor_id=args.actor_id,
+                actor_role="system_admin",
+                reason=args.reason,
+            )
+    except HistoricalResolutionError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": exc.message}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="PatMail Telemetry Server CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -141,6 +189,38 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--workflow-id", default="")
     p_rec.add_argument("--installation-id", default="")
     p_rec.set_defaults(func=cmd_reconcile)
+
+    p_hr = sub.add_parser("historical-resolution", help="Controlled recovery for legacy_unknown telemetry events")
+    hr_sub = p_hr.add_subparsers(dest="hr_action", required=True)
+
+    p_hr_prev = hr_sub.add_parser("preview", help="Preview recoverable legacy_unknown events without mutating projections")
+    p_hr_prev.add_argument("--org-id", required=True)
+    p_hr_prev.add_argument("--catalog-digest", required=True)
+    p_hr_prev.add_argument("--reason", required=True)
+    p_hr_prev.add_argument("--workflow-id", default="")
+    p_hr_prev.add_argument("--actor-id", default="cli")
+    p_hr_prev.add_argument("--limit", type=int, default=500)
+    p_hr_prev.set_defaults(func=cmd_historical_resolution)
+
+    p_hr_apply = hr_sub.add_parser("apply", help="Apply a previewed historical resolution batch")
+    p_hr_apply.add_argument("--org-id", required=True)
+    p_hr_apply.add_argument("--resolution-id", required=True)
+    p_hr_apply.add_argument("--idempotency-key", required=True)
+    p_hr_apply.add_argument("--reason", default="")
+    p_hr_apply.add_argument("--actor-id", default="cli")
+    p_hr_apply.set_defaults(func=cmd_historical_resolution)
+
+    p_hr_ins = hr_sub.add_parser("inspect", help="Inspect a historical resolution batch")
+    p_hr_ins.add_argument("--org-id", required=True)
+    p_hr_ins.add_argument("--resolution-id", required=True)
+    p_hr_ins.set_defaults(func=cmd_historical_resolution)
+
+    p_hr_rev = hr_sub.add_parser("revoke", help="Revoke an applied historical resolution batch")
+    p_hr_rev.add_argument("--org-id", required=True)
+    p_hr_rev.add_argument("--resolution-id", required=True)
+    p_hr_rev.add_argument("--reason", required=True)
+    p_hr_rev.add_argument("--actor-id", default="cli")
+    p_hr_rev.set_defaults(func=cmd_historical_resolution)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

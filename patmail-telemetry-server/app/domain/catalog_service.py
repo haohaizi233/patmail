@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -54,6 +55,59 @@ class CatalogPublishError(RuntimeError):
     """Raised when DB commit succeeded but in-memory snapshot publish failed."""
 
 
+class CatalogUnavailableError(RuntimeError):
+    """Raised when an authoritative consistent catalog snapshot cannot be acquired."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class ActiveCatalogSnapshot:
+    """Immutable per-request catalog snapshot bound to a single authoritative DB revision."""
+
+    revision: int
+    catalog_version: str
+    catalog_digest: str
+    schema_version: int
+    activated_at: str | None
+    catalog: TrustedMeasurementCatalog
+
+    def summary(self) -> dict[str, Any]:
+        return self.catalog.summary()
+
+    def export_full(self) -> dict[str, Any]:
+        return self.catalog.export_full()
+
+    def get_legacy_workflows(self) -> dict[str, dict[str, Any]]:
+        return self.catalog.get_legacy_workflows()
+
+    def compare_client_catalog(self, client_version: str | None, client_digest: str | None) -> str:
+        return self.catalog.compare_client_catalog(client_version, client_digest)
+
+    def validate_business_event(
+        self,
+        *,
+        event_type: str,
+        workflow_id: str | None,
+        metrics: dict[str, Any] | None,
+        attributes: dict[str, Any] | None,
+        catalog_version: str | None = None,
+        catalog_digest: str | None = None,
+        catalog_identity_state: str | None = None,
+    ) -> Any:
+        return self.catalog.validate_business_event(
+            event_type=event_type,
+            workflow_id=workflow_id,
+            metrics=metrics,
+            attributes=attributes,
+            catalog_version=catalog_version,
+            catalog_digest=catalog_digest,
+            catalog_identity_state=catalog_identity_state,
+        )
+
+
 class MeasurementCatalogService:
     """Authoritative coordinator between PostgreSQL/SQLite catalog state and runtime snapshot."""
 
@@ -67,6 +121,111 @@ class MeasurementCatalogService:
         self.repo = repo
         self.catalog = catalog or TrustedMeasurementCatalog()
         self._sync_lock = threading.RLock()
+        self._active_snapshot: ActiveCatalogSnapshot | None = None
+
+    def _build_active_snapshot(
+        self,
+        snap: CatalogSnapshot,
+        revision: int,
+        *,
+        activated_at: str | None,
+        reloaded_at: str | None,
+    ) -> ActiveCatalogSnapshot:
+        isolated = TrustedMeasurementCatalog.from_snapshot(
+            snap,
+            revision,
+            activated_at=activated_at,
+            reloaded_at=reloaded_at,
+        )
+        return ActiveCatalogSnapshot(
+            revision=revision,
+            catalog_version=snap.catalog_version,
+            catalog_digest=snap.content_digest,
+            schema_version=snap.schema_version,
+            activated_at=activated_at,
+            catalog=isolated,
+        )
+
+    def acquire_active_snapshot(self) -> ActiveCatalogSnapshot:
+        """Return a consistent immutable ActiveCatalogSnapshot verified against the DB pointer.
+
+        Performs ONE lightweight DB revision check per call (O(1) regardless of batch size).
+        Raises CatalogUnavailableError instead of returning a known-stale snapshot on DB/digest errors.
+        """
+        try:
+            state = self._read_database_revision()
+        except Exception as exc:
+            self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
+            raise CatalogUnavailableError("db_revision_check_failed") from exc
+
+        if state is None:
+            # No state row in DB (e.g. fresh file-only test); return view only if runtime has a snapshot.
+            with self._sync_lock:
+                cur_snap = self._active_snapshot
+                if cur_snap is not None:
+                    return cur_snap
+                rt_summary = self.catalog.summary()
+                if rt_summary.get("available"):
+                    return ActiveCatalogSnapshot(
+                        revision=int(rt_summary.get("runtimeRevision") or 0),
+                        catalog_version=str(rt_summary.get("catalogVersion") or ""),
+                        catalog_digest=str(rt_summary.get("contentDigest") or ""),
+                        schema_version=int(rt_summary.get("schemaVersion") or 1),
+                        activated_at=rt_summary.get("lastActivationAt"),
+                        catalog=self.catalog.clone_immutable_view(),
+                    )
+            raise CatalogUnavailableError("catalog_state_missing")
+
+        db_rev, db_digest, _updated_at = state
+        cached = self._active_snapshot
+        if (
+            cached is not None
+            and cached.revision == db_rev
+            and cached.catalog_digest == db_digest
+            and self.catalog.snapshot_consistent
+        ):
+            return cached
+
+        with self._sync_lock:
+            # Double-check after acquiring lock.
+            cached = self._active_snapshot
+            if (
+                cached is not None
+                and cached.revision == db_rev
+                and cached.catalog_digest == db_digest
+                and self.catalog.snapshot_consistent
+            ):
+                return cached
+            try:
+                row = self._read_active_db_row()
+            except Exception as exc:
+                self.catalog.mark_stale("DB_ACTIVE_ROW_FAILED")
+                raise CatalogUnavailableError("db_active_catalog_read_failed") from exc
+            if row is None:
+                self.catalog.mark_stale("ACTIVE_CATALOG_ROW_MISSING")
+                raise CatalogUnavailableError("active_catalog_version_missing")
+            revision, raw_json, activated_at = row
+            try:
+                data = json.loads(raw_json)
+                snap = validate_catalog_candidate(data, verify_digest=True)
+            except Exception as exc:
+                self.catalog.mark_stale("PERSISTED_CATALOG_INVALID")
+                raise CatalogUnavailableError("persisted_catalog_invalid") from exc
+            if snap.content_digest != db_digest:
+                self.catalog.mark_stale("CATALOG_DIGEST_MISMATCH")
+                raise CatalogUnavailableError("active_catalog_digest_mismatch")
+            now_iso = _utc_now_iso()
+            self.catalog.publish_snapshot(
+                snap,
+                revision,
+                activated_at=activated_at,
+                reloaded_at=now_iso,
+                record_history=True,
+                allow_bootstrap_reset=(self.catalog.runtime_revision == 0),
+            )
+            active = self._build_active_snapshot(snap, revision, activated_at=activated_at, reloaded_at=now_iso)
+            self._active_snapshot = active
+            return active
 
     def bootstrap(self) -> dict[str, Any]:
         """Load active catalog and revision from DB; seed from trusted file if DB is empty."""
@@ -77,13 +236,21 @@ class MeasurementCatalogService:
                 try:
                     data = json.loads(raw_json)
                     snap = validate_catalog_candidate(data, verify_digest=True)
-                    return self.catalog.publish_snapshot(
+                    now_iso = _utc_now_iso()
+                    summary = self.catalog.publish_snapshot(
                         snap,
                         revision,
                         activated_at=activated_at,
-                        reloaded_at=_utc_now_iso(),
+                        reloaded_at=now_iso,
                         record_history=False,
                     )
+                    self._active_snapshot = self._build_active_snapshot(
+                        snap,
+                        revision,
+                        activated_at=activated_at,
+                        reloaded_at=now_iso,
+                    )
+                    return summary
                 except ValueError:
                     self.catalog.mark_stale("PERSISTED_CATALOG_INVALID")
 
@@ -93,13 +260,20 @@ class MeasurementCatalogService:
                 snap = validate_catalog_candidate(data, verify_digest=True)
                 now_iso = _utc_now_iso()
                 revision = self._seed_if_empty(snap, now_iso)
-                return self.catalog.publish_snapshot(
+                summary = self.catalog.publish_snapshot(
                     snap,
                     revision,
                     activated_at=now_iso,
                     reloaded_at=now_iso,
                     record_history=False,
                 )
+                self._active_snapshot = self._build_active_snapshot(
+                    snap,
+                    revision,
+                    activated_at=now_iso,
+                    reloaded_at=now_iso,
+                )
+                return summary
             return self.catalog.summary()
 
     def _seed_if_empty(self, snap: CatalogSnapshot, now_iso: str) -> int:
@@ -226,12 +400,19 @@ class MeasurementCatalogService:
                     return False
                 revision, raw_json, activated_at = row
                 snap = validate_catalog_candidate(json.loads(raw_json), verify_digest=True)
+                now_iso = _utc_now_iso()
                 self.catalog.publish_snapshot(
                     snap,
                     revision,
                     activated_at=activated_at,
-                    reloaded_at=_utc_now_iso(),
+                    reloaded_at=now_iso,
                     record_history=True,
+                )
+                self._active_snapshot = self._build_active_snapshot(
+                    snap,
+                    revision,
+                    activated_at=activated_at,
+                    reloaded_at=now_iso,
                 )
                 return True
         except Exception:
@@ -384,7 +565,14 @@ class MeasurementCatalogService:
                 reloaded_at=now_iso,
                 record_history=True,
             )
-            if int(summary.get("runtimeRevision") or 0) < new_revision:
+            if int(summary.get("runtimeRevision") or 0) == new_revision:
+                self._active_snapshot = self._build_active_snapshot(
+                    snap,
+                    new_revision,
+                    activated_at=now_iso,
+                    reloaded_at=now_iso,
+                )
+            elif int(summary.get("runtimeRevision") or 0) < new_revision:
                 self.sync_if_needed()
                 summary = self.catalog.summary()
         except Exception as exc:
@@ -565,7 +753,14 @@ class MeasurementCatalogService:
                 reloaded_at=now_iso,
                 record_history=True,
             )
-            if int(summary.get("runtimeRevision") or 0) < new_revision:
+            if int(summary.get("runtimeRevision") or 0) == new_revision:
+                self._active_snapshot = self._build_active_snapshot(
+                    target_snap,
+                    new_revision,
+                    activated_at=now_iso,
+                    reloaded_at=now_iso,
+                )
+            elif int(summary.get("runtimeRevision") or 0) < new_revision:
                 self.sync_if_needed()
                 summary = self.catalog.summary()
         except Exception as exc:
