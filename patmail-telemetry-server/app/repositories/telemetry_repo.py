@@ -1928,6 +1928,132 @@ class TelemetryRepository:
             )
         return results
 
+    def save_active_catalog(self, catalog_data: dict[str, Any], activated_by: str) -> None:
+        """Persist an activated or rolled-back trusted catalog so server restarts preserve it."""
+        digest = str(catalog_data.get("contentDigest") or "")
+        version = str(catalog_data.get("catalogVersion") or "unknown")
+        schema_ver = int(catalog_data.get("schemaVersion") or 2)
+        if not digest:
+            return
+        now = utc_now_iso()
+        serialized = json.dumps(catalog_data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(self.db.adapt_sql("UPDATE measurement_catalog_versions SET is_active = 0 WHERE is_active = 1"))
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO measurement_catalog_versions "
+                    "(content_digest, catalog_version, schema_version, catalog_json, is_active, activated_by, activated_at) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?) "
+                    "ON CONFLICT (content_digest) DO UPDATE SET "
+                    "catalog_version = excluded.catalog_version, "
+                    "schema_version = excluded.schema_version, "
+                    "catalog_json = excluded.catalog_json, "
+                    "is_active = 1, "
+                    "activated_by = excluded.activated_by, "
+                    "activated_at = excluded.activated_at"
+                ),
+                (digest, version, schema_ver, serialized, activated_by, now),
+            )
+
+    def load_active_catalog(self) -> dict[str, Any] | None:
+        """Load the most recently activated trusted catalog persisted in the database."""
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT catalog_json FROM measurement_catalog_versions WHERE is_active = 1 ORDER BY activated_at DESC LIMIT 1"
+                )
+            )
+            row = cur.fetchone()
+        if not row:
+            return None
+        raw = row["catalog_json"] if isinstance(row, dict) else row[0]
+        try:
+            parsed = json.loads(str(raw))
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def get_catalog_diagnostics(
+        self,
+        scope: TenantScope,
+        catalog_summary: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Tenant-scoped operational diagnostics for catalog versions, quarantine, and rejections."""
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT extension_version, COUNT(*) AS cnt FROM installations "
+                    "WHERE organization_id = ? GROUP BY extension_version"
+                ),
+                (scope.organization_id,),
+            )
+            ext_dist = {str(r["extension_version"] or "unknown"): int(r["cnt"]) for r in cur.fetchall()}
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COUNT(*) AS cnt, MIN(occurred_at) AS oldest_at FROM telemetry_events "
+                    "WHERE organization_id = ? AND measurement_classification = ?"
+                ),
+                (scope.organization_id, "catalog_pending_approval"),
+            )
+            q_row = cur.fetchone()
+            pending_reclass = int(q_row["cnt"] or 0) if q_row else 0
+            oldest_quarantined = str(q_row["oldest_at"]) if (q_row and q_row["oldest_at"]) else None
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COUNT(*) AS cnt FROM telemetry_events WHERE organization_id = ? AND measurement_classification = ?"
+                ),
+                (scope.organization_id, "legacy_unclassified"),
+            )
+            lu_row = cur.fetchone()
+            legacy_unclassified = int(lu_row["cnt"] or 0) if lu_row else 0
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
+                    "WHERE organization_id = ? AND event_type LIKE ? GROUP BY measurement_classification"
+                ),
+                (scope.organization_id, "business.item.%"),
+            )
+            class_dist = {str(r["measurement_classification"] or "unclassified"): int(r["cnt"]) for r in cur.fetchall()}
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT action, target_resource, outcome, created_at FROM security_audit_logs "
+                    "WHERE organization_id = ? AND action IN (?, ?, ?) "
+                    "ORDER BY created_at DESC LIMIT 5"
+                ),
+                (
+                    scope.organization_id,
+                    "measurement_catalog.activate",
+                    "measurement_catalog.rollback",
+                    "measurements.reclassify",
+                ),
+            )
+            recent_actions = [_row_to_dict(r) for r in cur.fetchall()]
+
+        return {
+            "organizationId": scope.organization_id,
+            "activeCatalog": {
+                "schemaVersion": catalog_summary.get("schemaVersion"),
+                "catalogVersion": catalog_summary.get("catalogVersion"),
+                "contentDigestPrefix": str(catalog_summary.get("contentDigest") or "")[:12],
+                "workflowCount": catalog_summary.get("workflowCount", 0),
+                "metricCount": catalog_summary.get("metricCount", 0),
+                "legacyWorkflowCount": catalog_summary.get("legacyWorkflowCount", 0),
+            },
+            "extensionVersionDistribution": ext_dist,
+            "pendingReclassificationCount": pending_reclass,
+            "oldestQuarantinedAt": oldest_quarantined,
+            "legacyUnclassifiedCount": legacy_unclassified,
+            "measurementClassificationCounts": class_dist,
+            "recentCatalogActions": recent_actions,
+        }
+
     def write_audit_log(
         self, organization_id: str, actor_id: str, actor_role: str, action: str, target_resource: str, outcome: str
     ) -> None:

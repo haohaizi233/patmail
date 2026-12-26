@@ -300,6 +300,25 @@ class Database:
                 ("business.item.%",),
             )
 
+    def ensure_phase10_3r4_schema(self) -> None:
+        """Idempotently ensure Phase 10.3-R4 persistent measurement catalog table exists."""
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS measurement_catalog_versions ("
+                "content_digest TEXT PRIMARY KEY, "
+                "catalog_version TEXT NOT NULL, "
+                "schema_version INTEGER NOT NULL, "
+                "catalog_json TEXT NOT NULL, "
+                "is_active INTEGER NOT NULL DEFAULT 0, "
+                "activated_by TEXT NOT NULL, "
+                "activated_at TEXT NOT NULL)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_measurement_catalog_active "
+                "ON measurement_catalog_versions (is_active, activated_at)"
+            )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

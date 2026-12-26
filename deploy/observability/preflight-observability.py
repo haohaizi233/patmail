@@ -45,7 +45,7 @@ def _check_database(db_url: str, add: Any) -> None:
                     add("database_connect", "PASS", f"Connected ({ver})")
                     cur.execute(
                         "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = current_schema() AND table_name IN ('workflow_runs_v2', 'business_operation_states', 'admin_users')"
+                        "WHERE table_schema = current_schema() AND table_name IN ('workflow_runs_v2', 'business_operation_states', 'admin_users', 'measurement_catalog_versions')"
                     )
                     tables = {row[0] for row in cur.fetchall()}
                     missing = {"workflow_runs_v2", "business_operation_states", "admin_users"} - tables
@@ -53,6 +53,11 @@ def _check_database(db_url: str, add: Any) -> None:
                         add("database_schema", "FAIL", f"Missing tables: {', '.join(sorted(missing))}")
                     else:
                         add("database_schema", "PASS", "Core and Phase 10.3 tables present")
+                    add(
+                        "catalog_persistence_table",
+                        "PASS" if "measurement_catalog_versions" in tables else "WARN",
+                        "measurement_catalog_versions present" if "measurement_catalog_versions" in tables else "Phase 10.3-R4 catalog table missing (will auto-migrate on startup)",
+                    )
                     if "admin_users" in tables:
                         cur.execute("SELECT COUNT(*) FROM admin_users WHERE active = 1")
                         cnt = int(cur.fetchone()[0])
@@ -144,6 +149,20 @@ def main() -> int:
                         add(f"endpoint_{ep.strip('/')}", status, f"HTTP {resp.status}")
                 except Exception as exc:
                     add(f"endpoint_{ep.strip('/')}", "FAIL", type(exc).__name__)
+            try:
+                cfg_req = urllib.request.Request(args.server_url.rstrip("/") + "/api/v1/telemetry/config", method="GET")  # noqa: S310  # nosec B310
+                with urllib.request.urlopen(cfg_req, timeout=5) as cfg_resp:  # noqa: S310  # nosec B310
+                    cfg_data = json.loads(cfg_resp.read().decode("utf-8"))
+                digest = str(cfg_data.get("catalogDigest") or "")
+                ver = str(cfg_data.get("catalogVersion") or "")
+                supports_q = bool(cfg_data.get("supportsCatalogQuarantine"))
+                add(
+                    "catalog_config",
+                    "PASS" if ver and digest and supports_q else "WARN",
+                    f"schema={cfg_data.get('catalogSchemaVersion')} version={ver} digest={digest[:12]} quarantine={supports_q}",
+                )
+            except Exception as exc:
+                add("catalog_config", "FAIL", type(exc).__name__)
 
     # 2. Optional database & schema
     _check_database(args.database_url, add)

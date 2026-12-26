@@ -90,9 +90,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_columns()
     db.ensure_phase10_3r1_schema()
     db.ensure_phase10_3r2_schema()
+    db.ensure_phase10_3r4_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
-    measurement_catalog = TrustedMeasurementCatalog.from_file()
+    persisted_catalog = repo.load_active_catalog()
+    if persisted_catalog is not None:
+        try:
+            measurement_catalog = TrustedMeasurementCatalog(persisted_catalog, verify_digest=True)
+        except ValueError:
+            measurement_catalog = TrustedMeasurementCatalog.from_file()
+    else:
+        measurement_catalog = TrustedMeasurementCatalog.from_file()
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
@@ -295,6 +303,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "workflowCount": cat_summary.get("workflowCount", 0),
             "metricCount": cat_summary.get("metricCount", 0),
             "legacyWorkflowCount": cat_summary.get("legacyWorkflowCount", 0),
+            "supportsCatalogQuarantine": True,
         }
 
     # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
@@ -782,6 +791,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             summary = measurement_catalog.activate(payload, verify_digest=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        repo.save_active_catalog(payload, principal.actor_id)
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
@@ -799,6 +809,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         summary = measurement_catalog.rollback()
         if summary is None:
             raise HTTPException(status_code=409, detail="no_previous_catalog_version")
+        restored = measurement_catalog.export_full()
+        if restored:
+            repo.save_active_catalog(restored, principal.actor_id)
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
@@ -824,6 +837,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ok",
         )
         return result
+
+    @app.get("/api/v1/diagnostics/catalog")
+    def diagnostics_catalog(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        return repo.get_catalog_diagnostics(principal.tenant_scope(), measurement_catalog.summary())
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))
