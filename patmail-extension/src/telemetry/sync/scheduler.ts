@@ -1,6 +1,8 @@
 import {
   DEFAULT_TELEMETRY_SYNC_POLICY,
   TELEMETRY_PROTOCOL_VERSION,
+  catalogBindingKey,
+  resolveEventCatalogBinding,
   type TelemetryBatchRequest,
   type TelemetryBatchResponse,
   type TelemetrySyncPolicy,
@@ -292,6 +294,9 @@ export class TelemetrySyncScheduler {
 
       await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false })
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
+      const skippedBindingKeys = new Set<string>()
+      let lastDeferredError: string | undefined
+      let lastDeferredRetryMs: number | undefined
 
       for (let i = 0; i < maxBatchesPerRun; i += 1) {
         // Re-check permission before claiming each subsequent batch (T102-B010).
@@ -311,6 +316,7 @@ export class TelemetrySyncScheduler {
           maxEvents: effectiveMaxEvents,
           maxBytes: this.policy.maxBatchBytes,
           nowMs: this.now(),
+          ...(skippedBindingKeys.size > 0 ? { excludeBindingKeys: skippedBindingKeys } : {}),
         })
         if (!claimed) {
           break
@@ -318,47 +324,35 @@ export class TelemetrySyncScheduler {
 
         await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
-        const batchRef = claimed.batch.catalogRef
-        const isLegacyWithoutRef =
-          !batchRef &&
-          claimed.events.length > 0 &&
-          claimed.events.every(ev => {
-            const evExtVer = ev.release?.extensionVersion
-            const curExtVer = this.getCatalogIdentity?.()?.extensionVersion
-            return Boolean(evExtVer && curExtVer && evExtVer !== curExtVer)
-          })
-        const catalogMeta = batchRef ?? (isLegacyWithoutRef ? undefined : this.getCatalogIdentity?.() ?? undefined)
-        const hasValidCatalogMeta = Boolean(catalogMeta?.catalogVersion && catalogMeta?.catalogDigest)
-        if (this.requireCatalogIdentity && !isLegacyWithoutRef && !hasValidCatalogMeta) {
+        // R901.4: NEVER infer or backfill catalog identity from extensionVersion or current runtime catalog.
+        const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
+        const bindingKey = catalogBindingKey(binding)
+        if (this.requireCatalogIdentity && (binding.state === 'capture_unavailable' || binding.state === 'invalid_reference')) {
+          const errCode = binding.state === 'invalid_reference' ? 'INVALID_CATALOG_REFERENCE' : 'CATALOG_IDENTITY_UNAVAILABLE'
           const errNow = this.now()
           const failures = syncState.consecutiveFailures + 1
           const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
-          const nextRetryAtMs = errNow + retryAfterMs
-          await this.store.releaseBatchToPending(claimed.batch.batchId, 'CATALOG_IDENTITY_UNAVAILABLE', errNow)
+          await this.store.releaseBatchToPending(claimed.batch.batchId, errCode, errNow)
           await this.store.updateSyncState({
             activeBatchId: undefined,
-            consecutiveFailures: failures,
-            nextRetryAtMs,
-            lastSyncError: 'CATALOG_IDENTITY_UNAVAILABLE',
-            lastSyncErrorCode: 'CATALOG_IDENTITY_UNAVAILABLE',
-            catalogIdentityUnavailable: true,
+            lastSyncError: errCode,
+            lastSyncErrorCode: errCode,
+            catalogIdentityUnavailable: binding.state === 'capture_unavailable',
           })
-          return {
-            status: 'failed',
-            uploadedBatches,
-            acceptedCount,
-            duplicateCount,
-            rejectedCount,
-            error: 'CATALOG_IDENTITY_UNAVAILABLE',
-            retryAfterMs,
-          }
+          // Defer this broken group so healthy `known` batches are never starved (R901.7).
+          skippedBindingKeys.add(bindingKey)
+          lastDeferredError = errCode
+          lastDeferredRetryMs = retryAfterMs
+          continue
         }
+        const catalogMeta = binding.state === 'known' ? binding.ref : undefined
         const payload: TelemetryBatchRequest = {
           protocolVersion: TELEMETRY_PROTOCOL_VERSION,
           batchId: claimed.batch.batchId,
           installationId: claimed.batch.installationId,
           firstSequence: claimed.batch.firstSequence,
           lastSequence: claimed.batch.lastSequence,
+          catalogIdentityState: binding.state,
           ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
           ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
           ...(catalogMeta?.catalogDigest ? { catalogDigest: catalogMeta.catalogDigest } : {}),
@@ -704,13 +698,37 @@ export class TelemetrySyncScheduler {
       const endMs = this.now()
       await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
       const finalCounts = await this.store.getCounts()
+      if (uploadedBatches === 0 && lastDeferredError) {
+        const failures = syncState.consecutiveFailures + 1
+        const nextRetryAtMs = lastDeferredRetryMs !== undefined ? endMs + lastDeferredRetryMs : undefined
+        await this.store.updateSyncState({
+          activeBatchId: undefined,
+          consecutiveFailures: failures,
+          nextRetryAtMs,
+          lastSyncError: lastDeferredError,
+          lastSyncErrorCode: lastDeferredError,
+        })
+        if (nextRetryAtMs !== undefined) {
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
+        }
+        return {
+          status: 'failed',
+          uploadedBatches,
+          acceptedCount,
+          duplicateCount,
+          rejectedCount,
+          error: lastDeferredError,
+          retryAfterMs: lastDeferredRetryMs,
+        }
+      }
       const fullyDrained = finalCounts.pendingCount === 0
       await this.store.updateSyncState({
         activeBatchId: undefined,
         consecutiveFailures: 0,
         nextRetryAtMs: undefined,
         lastSuccessfulSyncAtMs: uploadedBatches > 0 ? endMs : syncState.lastSuccessfulSyncAtMs,
-        lastSyncError: undefined,
+        lastSyncError: lastDeferredError,
+        ...(lastDeferredError ? { lastSyncErrorCode: lastDeferredError } : {}),
         ...(fullyDrained ? { lastSyncedWindowKey: win.dateKey, missedWindowDetected: false } : { missedWindowDetected: true }),
       })
 
@@ -720,6 +738,7 @@ export class TelemetrySyncScheduler {
         acceptedCount,
         duplicateCount,
         rejectedCount,
+        ...(lastDeferredError ? { error: lastDeferredError } : {}),
       }
     } finally {
       this.inProgress = false

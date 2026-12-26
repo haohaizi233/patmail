@@ -146,7 +146,10 @@ describe('Phase 10.3-R4 backlog catalog snapshots and safe recovery', () => {
     const dbName = nextDbName()
     let nowMs = 1_000_000
     const legacyStore = new TelemetryOutboxStore({ dbName, now: () => nowMs, release: { extensionVersion: '1.9.0' } })
-    await legacyStore.appendEvent(makeItemEvent(1, 'billing'))
+    await legacyStore.appendEvent({
+      ...makeItemEvent(1, 'billing'),
+      catalogBinding: { state: 'legacy_unknown', reason: 'pre_r901_fixture' },
+    })
     const storeA = new TelemetryOutboxStore({ dbName, now: () => nowMs, getCatalogRef: () => CATALOG_A, release: { extensionVersion: '2.0.0' } })
     await storeA.appendEvent(makeItemEvent(2))
     const storeB = new TelemetryOutboxStore({ dbName, now: () => nowMs, getCatalogRef: () => CATALOG_B, release: { extensionVersion: '2.1.0' } })

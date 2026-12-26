@@ -197,13 +197,109 @@ export type TelemetryEventInput = Omit<
   eventId?: string
   occurredAt?: string
   release?: Partial<TelemetryReleaseInfo>
+  /** Internal immutable catalog binding captured at event creation (stripped before wire serialization). */
+  catalogBinding?: EventCatalogBinding
 }
+
+export type CatalogIdentityState =
+  | 'known'
+  | 'legacy_unknown'
+  | 'capture_unavailable'
+  | 'invalid_reference'
 
 export interface EventCatalogRef {
   schemaVersion: number
   catalogVersion: string
   catalogDigest: string
   extensionVersion: string
+}
+
+export interface EventCatalogBinding {
+  readonly state: CatalogIdentityState
+  readonly ref?: EventCatalogRef
+  readonly capturedAtMs?: number
+  readonly reason?: string
+}
+
+export function isValidEventCatalogRef(ref: unknown): ref is EventCatalogRef {
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return false
+  const r = ref as Record<string, unknown>
+  if (typeof r.schemaVersion !== 'number' || !Number.isInteger(r.schemaVersion) || r.schemaVersion < 1) return false
+  if (typeof r.catalogVersion !== 'string' || !r.catalogVersion.trim()) return false
+  if (typeof r.catalogDigest !== 'string' || !r.catalogDigest.trim()) return false
+  if (r.extensionVersion !== undefined && typeof r.extensionVersion !== 'string') return false
+  return true
+}
+
+export function resolveEventCatalogBinding(
+  binding?: EventCatalogBinding | null,
+  legacyRef?: EventCatalogRef | null,
+): EventCatalogBinding {
+  if (binding && typeof binding === 'object') {
+    if (binding.state === 'known') {
+      if (isValidEventCatalogRef(binding.ref)) {
+        return {
+          state: 'known',
+          ref: {
+            schemaVersion: binding.ref.schemaVersion,
+            catalogVersion: binding.ref.catalogVersion.trim(),
+            catalogDigest: binding.ref.catalogDigest.trim(),
+            extensionVersion: (binding.ref.extensionVersion || 'unknown').trim() || 'unknown',
+          },
+          ...(binding.capturedAtMs !== undefined ? { capturedAtMs: binding.capturedAtMs } : {}),
+        }
+      }
+      return {
+        state: 'invalid_reference',
+        reason: 'malformed_known_catalog_ref',
+        ...(binding.capturedAtMs !== undefined ? { capturedAtMs: binding.capturedAtMs } : {}),
+      }
+    }
+    if (
+      binding.state === 'legacy_unknown' ||
+      binding.state === 'capture_unavailable' ||
+      binding.state === 'invalid_reference'
+    ) {
+      return {
+        state: binding.state,
+        ...(binding.reason ? { reason: binding.reason } : {}),
+        ...(binding.capturedAtMs !== undefined ? { capturedAtMs: binding.capturedAtMs } : {}),
+      }
+    }
+    return {
+      state: 'invalid_reference',
+      reason: 'unknown_catalog_binding_state',
+    }
+  }
+  if (legacyRef !== undefined && legacyRef !== null) {
+    if (isValidEventCatalogRef(legacyRef)) {
+      return {
+        state: 'known',
+        ref: {
+          schemaVersion: legacyRef.schemaVersion,
+          catalogVersion: legacyRef.catalogVersion.trim(),
+          catalogDigest: legacyRef.catalogDigest.trim(),
+          extensionVersion: (legacyRef.extensionVersion || 'unknown').trim() || 'unknown',
+        },
+      }
+    }
+    return {
+      state: 'invalid_reference',
+      reason: 'malformed_legacy_catalog_ref',
+    }
+  }
+  return {
+    state: 'legacy_unknown',
+    reason: 'missing_catalog_binding',
+  }
+}
+
+export function catalogBindingKey(binding: EventCatalogBinding): string {
+  if (binding.state === 'known' && isValidEventCatalogRef(binding.ref)) {
+    const r = binding.ref
+    return `known|${r.schemaVersion}|${r.catalogVersion}|${r.catalogDigest}|${r.extensionVersion || ''}`
+  }
+  return binding.state
 }
 
 export interface RecoveryAuditEntry {
@@ -228,6 +324,7 @@ export interface OutboxRecord {
   lastErrorCode?: string
   desktopMirrored?: boolean
   catalogRef?: EventCatalogRef
+  catalogBinding?: EventCatalogBinding
   recoverableCompatibility?: boolean
   recoveryAudit?: RecoveryAuditEntry[]
 }
@@ -244,6 +341,7 @@ export interface SyncBatchRecord {
   attemptCount: number
   lastError?: string
   catalogRef?: EventCatalogRef
+  catalogBinding?: EventCatalogBinding
 }
 
 export interface WorkflowRunStateRecord {
@@ -270,6 +368,7 @@ export interface DeadLetterEventRecord {
   quarantinedAtMs: number
   event: TelemetryEventV1
   catalogRef?: EventCatalogRef
+  catalogBinding?: EventCatalogBinding
   recoverableCompatibility?: boolean
   recoveryAudit?: RecoveryAuditEntry[]
 }
@@ -374,6 +473,7 @@ export interface TelemetryBatchRequest {
   catalogVersion?: string
   catalogDigest?: string
   extensionVersion?: string
+  catalogIdentityState?: CatalogIdentityState
   events: TelemetryEventV1[]
 }
 
@@ -406,6 +506,10 @@ export interface TelemetryHealthSnapshot {
   inFlightCount: number
   acknowledgedCount: number
   quarantinedCount: number
+  knownCatalogCount?: number
+  legacyUnknownCount?: number
+  captureUnavailableCount?: number
+  invalidCatalogReferenceCount?: number
   estimatedBytes: number
   oldestPendingAtMs?: number
   lastSuccessfulSyncAtMs?: number

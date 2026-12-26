@@ -43,6 +43,8 @@ import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { createPublicationEasyHandler, isPublicationEasyAction } from './publication-easy-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
+import { getBundledMeasurementCatalogIdentity } from '../telemetry/measurement/bundled-catalog-identity'
+import type { EventCatalogBinding } from '../telemetry/contracts/events'
 import {
   DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
   DEFAULT_TELEMETRY_SERVER_URL,
@@ -732,6 +734,27 @@ const messageRegistry = createBackgroundMessageRegistry({
       if (!downloadId || !operationId || !runId || !traceId || !workflowId || !metricId || !businessUnit) {
         return { ok: false, error: 'invalid_download_receipt_payload' }
       }
+      // R902: Capture trusted catalog binding from background runtime (never trust arbitrary page-supplied digest).
+      let catalogBinding: EventCatalogBinding
+      try {
+        const meta = getBundledMeasurementCatalogIdentity(client.getRelease().extensionVersion)
+        catalogBinding = {
+          state: 'known',
+          ref: {
+            schemaVersion: meta.schemaVersion,
+            catalogVersion: meta.catalogVersion,
+            catalogDigest: meta.catalogDigest,
+            extensionVersion: meta.extensionVersion,
+          },
+          capturedAtMs: Date.now(),
+        }
+      } catch {
+        catalogBinding = {
+          state: 'capture_unavailable',
+          reason: 'background_receipt_catalog_unavailable',
+          capturedAtMs: Date.now(),
+        }
+      }
       await downloadReceiptCoordinator.registerPending({
         operationId,
         runId,
@@ -740,6 +763,8 @@ const messageRegistry = createBackgroundMessageRegistry({
         metricId,
         businessUnit,
         measurementVersion,
+        catalogBinding,
+        ...(catalogBinding.state === 'known' && catalogBinding.ref ? { catalogRef: catalogBinding.ref } : {}),
         downloadId,
         state,
       })

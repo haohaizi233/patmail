@@ -1,4 +1,9 @@
-import type { EventCatalogRef, TelemetryEventInput } from '../contracts/events'
+import {
+  resolveEventCatalogBinding,
+  type EventCatalogBinding,
+  type EventCatalogRef,
+  type TelemetryEventInput,
+} from '../contracts/events'
 
 export type DownloadReceiptState =
   | 'created'
@@ -19,6 +24,7 @@ export interface PendingDownloadReceipt {
   readonly businessUnit: string
   readonly measurementVersion: number
   readonly catalogRef?: EventCatalogRef
+  readonly catalogBinding?: EventCatalogBinding
   readonly downloadId: number
   readonly state: DownloadReceiptState
   readonly createdAtMs: number
@@ -217,6 +223,8 @@ export class DownloadReceiptCoordinator {
       updatedAtMs: nowMs,
     }
 
+    // R902: Always inherit original catalogBinding captured at receipt registration time.
+    const inheritedBinding = resolveEventCatalogBinding(existing.catalogBinding, existing.catalogRef)
     // Emit BEFORE deleting pending state so a synchronous emit failure preserves recoverability (R605.5).
     if (nextState === 'download_completed') {
       this.emit({
@@ -224,6 +232,7 @@ export class DownloadReceiptCoordinator {
         eventClass: 'audit',
         severity: 'info',
         source: 'background',
+        catalogBinding: inheritedBinding,
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,
@@ -248,6 +257,7 @@ export class DownloadReceiptCoordinator {
         eventClass: 'audit',
         severity: 'warning',
         source: 'background',
+        catalogBinding: inheritedBinding,
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,
@@ -276,6 +286,7 @@ export class DownloadReceiptCoordinator {
         eventClass: 'audit',
         severity: 'warning',
         source: 'background',
+        catalogBinding: inheritedBinding,
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,

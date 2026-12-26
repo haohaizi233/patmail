@@ -2,6 +2,7 @@ import {
   DEFAULT_TELEMETRY_SYNC_POLICY,
   TELEMETRY_DB_VERSION,
   TELEMETRY_SCHEMA_VERSION,
+  type EventCatalogBinding,
   type TelemetryDiagnosticBundle,
   type TelemetryErrorCategory,
   type TelemetryEventClass,
@@ -116,6 +117,7 @@ export interface ActiveWorkflowRun {
   traceId: string
   startedAtMs: number
   businessUnit?: string
+  catalogBinding?: EventCatalogBinding
 }
 
 export interface ActiveSpan {
@@ -139,6 +141,7 @@ export interface TelemetryClientOptions {
   onEventPersisted?: (eventId: string) => void
   desktopMirrorStatus?: () => boolean
   collectionGate?: CollectionGate
+  getCatalogBinding?: () => EventCatalogBinding
 }
 
 /**
@@ -165,6 +168,7 @@ export class TelemetryClient {
   private cachedInstallationId = 'pending'
   private debugEnabledUntilMs = 0
   private collectionGate?: CollectionGate
+  private readonly getCatalogBinding?: () => EventCatalogBinding
 
   constructor(options: TelemetryClientOptions) {
     this.store = options.store
@@ -176,6 +180,7 @@ export class TelemetryClient {
     this.onEventPersisted = options.onEventPersisted
     this.desktopMirrorStatus = options.desktopMirrorStatus
     this.collectionGate = options.collectionGate
+    this.getCatalogBinding = options.getCatalogBinding
   }
 
   setCollectionGate(gate: CollectionGate | undefined): void {
@@ -207,6 +212,22 @@ export class TelemetryClient {
   emit(input: TelemetryEventInput): void {
     if (this.internalErrorGuard) return
     let eventToQueue = input
+    // R901.3: Freeze catalog binding at event creation time (unless explicitly inherited).
+    if (eventToQueue.catalogBinding === undefined) {
+      const activeRun = eventToQueue.workflow?.runId ? this.runs.get(eventToQueue.workflow.runId) : undefined
+      if (activeRun?.catalogBinding) {
+        eventToQueue = { ...eventToQueue, catalogBinding: activeRun.catalogBinding }
+      } else if (this.getCatalogBinding) {
+        try {
+          eventToQueue = { ...eventToQueue, catalogBinding: this.getCatalogBinding() }
+        } catch {
+          eventToQueue = {
+            ...eventToQueue,
+            catalogBinding: { state: 'capture_unavailable', reason: 'client_binding_error', capturedAtMs: this.now() },
+          }
+        }
+      }
+    }
     if (this.collectionGate) {
       const decision = this.collectionGate.evaluate(input, {
         nowMs: this.now(),
@@ -319,6 +340,14 @@ export class TelemetryClient {
     const runId = context.runId || genId('run')
     const attemptId = context.attemptId || genId('att')
     const traceId = context.traceId || genId('trc')
+    let capturedBinding: EventCatalogBinding | undefined
+    if (this.getCatalogBinding) {
+      try {
+        capturedBinding = this.getCatalogBinding()
+      } catch {
+        capturedBinding = { state: 'capture_unavailable', reason: 'run_start_binding_error', capturedAtMs: this.now() }
+      }
+    }
     const run: ActiveWorkflowRun = {
       workflowId: context.workflowId,
       categoryId: context.categoryId,
@@ -328,6 +357,7 @@ export class TelemetryClient {
       traceId,
       startedAtMs: this.now(),
       businessUnit: context.businessUnit,
+      ...(capturedBinding ? { catalogBinding: capturedBinding } : {}),
     }
     this.runs.set(runId, run)
     this.emit({

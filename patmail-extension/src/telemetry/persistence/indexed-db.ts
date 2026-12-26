@@ -2,7 +2,11 @@ import {
   TELEMETRY_DB_NAME,
   TELEMETRY_DB_VERSION,
   TELEMETRY_DEFAULT_LEASE_MS,
+  catalogBindingKey,
+  isValidEventCatalogRef,
+  resolveEventCatalogBinding,
   type DeadLetterEventRecord,
+  type EventCatalogBinding,
   type EventCatalogRef,
   type InstallationRecord,
   type OutboxRecord,
@@ -16,6 +20,7 @@ import {
   type TelemetryReleaseInfo,
   type WorkflowRunStateRecord,
 } from '../contracts/events'
+import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
 
 const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
   'WORKFLOW_UNKNOWN',
@@ -31,11 +36,37 @@ const BLOCKED_RECOVERY_ERROR_CODES = new Set([
   'UNIT_MISMATCH',
 ])
 
-function catalogRefKey(ref?: EventCatalogRef): string {
-  if (!ref || !ref.catalogVersion || !ref.catalogDigest) return '__legacy__'
-  return `${ref.schemaVersion}|${ref.catalogVersion}|${ref.catalogDigest}|${ref.extensionVersion || ''}`
+function captureFallbackBinding(
+  getCatalogRef: (() => EventCatalogRef | null) | undefined,
+  releaseExtVer: string | undefined,
+  nowMs: number,
+): EventCatalogBinding {
+  if (!getCatalogRef) {
+    return { state: 'capture_unavailable', reason: 'catalog_provider_missing', capturedAtMs: nowMs }
+  }
+  let raw: EventCatalogRef | null = null
+  try {
+    raw = getCatalogRef()
+  } catch {
+    return { state: 'capture_unavailable', reason: 'catalog_provider_error', capturedAtMs: nowMs }
+  }
+  if (raw === null || raw === undefined) {
+    return { state: 'capture_unavailable', reason: 'catalog_identity_null', capturedAtMs: nowMs }
+  }
+  if (!isValidEventCatalogRef(raw)) {
+    return { state: 'invalid_reference', reason: 'malformed_catalog_ref_at_capture', capturedAtMs: nowMs }
+  }
+  return {
+    state: 'known',
+    ref: {
+      schemaVersion: raw.schemaVersion,
+      catalogVersion: raw.catalogVersion.trim(),
+      catalogDigest: raw.catalogDigest.trim(),
+      extensionVersion: (raw.extensionVersion || releaseExtVer || 'unknown').trim() || 'unknown',
+    },
+    capturedAtMs: nowMs,
+  }
 }
-import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
 
 const STORE_EVENTS = 'events'
 const STORE_BATCHES = 'sync_batches'
@@ -81,6 +112,10 @@ export interface TelemetryStorageCounts {
   inFlightCount: number
   acknowledgedCount: number
   quarantinedCount: number
+  knownCatalogCount: number
+  legacyUnknownCount: number
+  captureUnavailableCount: number
+  invalidCatalogReferenceCount: number
   estimatedBytes: number
   oldestPendingAtMs?: number
   desktopMirroredCount: number
@@ -245,16 +280,17 @@ export class TelemetryOutboxStore {
     if (this.release.compatibilityTarget) inst.compatibilityTarget = this.release.compatibilityTarget
     instStore.put(inst)
 
+    const { catalogBinding: explicitBinding, ...wireInput } = input
     const rawEvent: TelemetryEventV1 = {
-      ...input,
+      ...wireInput,
       schemaVersion: 1,
-      eventId: input.eventId || randomUuid(),
+      eventId: wireInput.eventId || randomUuid(),
       installationId: inst.installationId,
       sequence,
-      occurredAt: input.occurredAt || new Date(nowMs).toISOString(),
+      occurredAt: wireInput.occurredAt || new Date(nowMs).toISOString(),
       release: {
         ...this.release,
-        ...(input.release ?? {}),
+        ...(wireInput.release ?? {}),
       },
     }
 
@@ -289,16 +325,12 @@ export class TelemetryOutboxStore {
       return null
     }
 
-    const rawCatalogRef = this.getCatalogRef?.() ?? null
+    const catalogBinding: EventCatalogBinding =
+      explicitBinding !== undefined
+        ? resolveEventCatalogBinding(explicitBinding)
+        : captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
     const catalogRef: EventCatalogRef | undefined =
-      rawCatalogRef && rawCatalogRef.catalogVersion && rawCatalogRef.catalogDigest
-        ? {
-            schemaVersion: rawCatalogRef.schemaVersion,
-            catalogVersion: rawCatalogRef.catalogVersion,
-            catalogDigest: rawCatalogRef.catalogDigest,
-            extensionVersion: rawCatalogRef.extensionVersion || this.release.extensionVersion || 'unknown',
-          }
-        : undefined
+      catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
     const record: OutboxRecord = {
       eventId: sanitized.eventId,
       sequence,
@@ -309,6 +341,7 @@ export class TelemetryOutboxStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       retryCount: 0,
+      catalogBinding,
       ...(catalogRef ? { catalogRef } : {}),
     }
     eventStore.put(record)
@@ -389,9 +422,13 @@ export class TelemetryOutboxStore {
     maxBytes: number
     leaseMs?: number
     nowMs?: number
+    excludeBindingKeys?: ReadonlySet<string>
+    maxScanRecords?: number
   }): Promise<ClaimBatchResult | null> {
     const nowMs = options.nowMs ?? this.now()
     const leaseMs = options.leaseMs ?? TELEMETRY_DEFAULT_LEASE_MS
+    const excludeKeys = options.excludeBindingKeys
+    const maxScan = options.maxScanRecords ?? 20_000
     await this.recoverExpiredLeases(nowMs)
 
     const db = await this.open()
@@ -411,8 +448,10 @@ export class TelemetryOutboxStore {
         ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
         : undefined
     const chosen: OutboxRecord[] = []
+    let chosenBinding: EventCatalogBinding | null = null
     let chosenCatalogKey: string | null = null
     let totalBytes = 0
+    let scanned = 0
 
     await new Promise<void>((resolve, reject) => {
       const cursorReq = index.openCursor(range)
@@ -423,16 +462,31 @@ export class TelemetryOutboxStore {
           resolve()
           return
         }
+        scanned += 1
+        if (chosen.length === 0 && scanned > maxScan) {
+          resolve()
+          return
+        }
         const rec = cursor.value as OutboxRecord
         if (rec.status !== 'pending') {
           cursor.continue()
           return
         }
-        const recKey = catalogRefKey(rec.catalogRef)
+        const recBinding = resolveEventCatalogBinding(rec.catalogBinding, rec.catalogRef)
+        const recKey = catalogBindingKey(recBinding)
+        if (excludeKeys && excludeKeys.has(recKey)) {
+          cursor.continue()
+          return
+        }
         if (chosenCatalogKey === null) {
           chosenCatalogKey = recKey
+          chosenBinding = recBinding
         } else if (recKey !== chosenCatalogKey) {
-          // Keep each uploaded batch strictly homogeneous by catalog identity (R803.3).
+          // Keep each uploaded batch strictly homogeneous by catalog binding state + ref (R901.6).
+          if (scanned > maxScan) {
+            resolve()
+            return
+          }
           cursor.continue()
           return
         }
@@ -456,7 +510,11 @@ export class TelemetryOutboxStore {
     }
 
     const batchId = randomUuid()
-    const batchCatalogRef = chosen[0].catalogRef ? { ...chosen[0].catalogRef } : undefined
+    const resolvedBatchBinding: EventCatalogBinding = chosenBinding ?? resolveEventCatalogBinding(chosen[0].catalogBinding, chosen[0].catalogRef)
+    const batchCatalogRef =
+      resolvedBatchBinding.state === 'known' && resolvedBatchBinding.ref
+        ? { ...resolvedBatchBinding.ref }
+        : undefined
     for (const rec of chosen) {
       rec.status = 'in_flight'
       rec.batchId = batchId
@@ -476,6 +534,7 @@ export class TelemetryOutboxStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       attemptCount: 1,
+      catalogBinding: resolvedBatchBinding,
       ...(batchCatalogRef ? { catalogRef: batchCatalogRef } : {}),
     }
     batchStore.put(batch)
@@ -694,6 +753,10 @@ export class TelemetryOutboxStore {
     let inFlightCount = 0
     let acknowledgedCount = 0
     let quarantinedCount = 0
+    let knownCatalogCount = 0
+    let legacyUnknownCount = 0
+    let captureUnavailableCount = 0
+    let invalidCatalogReferenceCount = 0
     let estimatedBytes = 0
     let oldestPendingAtMs: number | undefined
     let desktopMirroredCount = 0
@@ -715,12 +778,21 @@ export class TelemetryOutboxStore {
       } else if (rec.status === 'quarantined') {
         quarantinedCount += 1
       }
+      const binding = resolveEventCatalogBinding(rec.catalogBinding, rec.catalogRef)
+      if (binding.state === 'known') knownCatalogCount += 1
+      else if (binding.state === 'legacy_unknown') legacyUnknownCount += 1
+      else if (binding.state === 'capture_unavailable') captureUnavailableCount += 1
+      else if (binding.state === 'invalid_reference') invalidCatalogReferenceCount += 1
     }
     return {
       pendingCount,
       inFlightCount,
       acknowledgedCount,
       quarantinedCount,
+      knownCatalogCount,
+      legacyUnknownCount,
+      captureUnavailableCount,
+      invalidCatalogReferenceCount,
       estimatedBytes,
       oldestPendingAtMs,
       desktopMirroredCount,

@@ -419,6 +419,27 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       release: resolveRelease(),
       collectionGate: getTelemetryCollectionGate(),
       desktopMirrorStatus: () => mirror.isAvailable,
+      getCatalogBinding: () => {
+        try {
+          const meta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
+          return {
+            state: 'known',
+            ref: {
+              schemaVersion: meta.schemaVersion,
+              catalogVersion: meta.catalogVersion,
+              catalogDigest: meta.catalogDigest,
+              extensionVersion: meta.extensionVersion,
+            },
+            capturedAtMs: Date.now(),
+          }
+        } catch {
+          return {
+            state: 'capture_unavailable',
+            reason: 'bundled_catalog_identity_error',
+            capturedAtMs: Date.now(),
+          }
+        }
+      },
       onEventPersisted: () => {
         if (!isDataPlaneReady() || !localPermissions.enabled || !localPermissions.nativeMirrorEnabled) return
         if (mirrorTimer !== null) return
@@ -585,6 +606,10 @@ export interface TelemetryRuntimeHealthSnapshot {
   acknowledgedEventCount: number
   quarantinedEventCount: number
   recoverableQuarantinedCount: number
+  knownCatalogCount: number
+  legacyUnknownCount: number
+  captureUnavailableCount: number
+  invalidCatalogReferenceCount: number
   oldestPendingAt?: string
   lastSuccessfulSyncAt?: string
   lastSyncAttemptAt?: string
@@ -635,6 +660,10 @@ export async function getTelemetryHealthSnapshot(): Promise<TelemetryRuntimeHeal
     acknowledgedEventCount: counts.acknowledgedCount,
     quarantinedEventCount: counts.quarantinedCount,
     recoverableQuarantinedCount,
+    knownCatalogCount: counts.knownCatalogCount,
+    legacyUnknownCount: counts.legacyUnknownCount,
+    captureUnavailableCount: counts.captureUnavailableCount,
+    invalidCatalogReferenceCount: counts.invalidCatalogReferenceCount,
     ...(counts.oldestPendingAtMs ? { oldestPendingAt: new Date(counts.oldestPendingAtMs).toISOString() } : {}),
     ...(syncState.lastSuccessfulSyncAtMs ? { lastSuccessfulSyncAt: new Date(syncState.lastSuccessfulSyncAtMs).toISOString() } : {}),
     ...(syncState.lastSyncAttemptAtMs ? { lastSyncAttemptAt: new Date(syncState.lastSyncAttemptAtMs).toISOString() } : {}),
