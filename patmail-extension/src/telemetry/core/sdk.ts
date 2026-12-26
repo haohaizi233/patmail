@@ -311,28 +311,37 @@ export class TelemetryClient {
     return this.flushPromise
   }
 
+  private notifyEventPersisted(eventId: string): void {
+    try {
+      this.onEventPersisted?.(eventId)
+    } catch {
+      // Never re-persist committed events because a post-commit listener threw (D06).
+    }
+  }
+
   private async drainQueue(): Promise<void> {
     while (this.pendingQueue.length > 0) {
       const chunk = this.pendingQueue.splice(0, this.maxBatchPersistSize)
       if (chunk.length > 1 && typeof this.store.appendEventsBatch === 'function') {
+        let recs: Array<{ eventId: string; installationId: string }> | null = null
         try {
-          const recs = await this.store.appendEventsBatch(chunk)
+          recs = await this.store.appendEventsBatch(chunk)
+        } catch {
+          // Fall back to single-event persistence ONLY when the batch write itself failed.
+          recs = null
+        }
+        if (recs !== null) {
           for (const rec of recs) {
             this.cachedInstallationId = rec.installationId
-            this.onEventPersisted?.(rec.eventId)
+            this.notifyEventPersisted(rec.eventId)
           }
           continue
-        } catch {
-          // Fall back to single-event persistence so one bad event never drops valid siblings.
         }
       }
       for (const next of chunk) {
+        let rec: { eventId: string; installationId: string } | null = null
         try {
-          const rec = await this.store.appendEvent(next)
-          if (rec) {
-            this.cachedInstallationId = rec.installationId
-            this.onEventPersisted?.(rec.eventId)
-          }
+          rec = await this.store.appendEvent(next)
         } catch (err) {
           this.internalErrorGuard = true
           try {
@@ -348,6 +357,11 @@ export class TelemetryClient {
           } finally {
             this.internalErrorGuard = false
           }
+          continue
+        }
+        if (rec) {
+          this.cachedInstallationId = rec.installationId
+          this.notifyEventPersisted(rec.eventId)
         }
       }
     }

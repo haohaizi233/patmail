@@ -105,4 +105,32 @@ describe('Phase 10.3-R5.2C C07: production SDK batch persistence & fair IndexedD
     expect(attempts).toBeLessThanOrEqual(5)
     await store.close()
   })
+
+  it('D06: post-commit onEventPersisted error does NOT trigger duplicate batch re-persistence', async () => {
+    const dbName = `r52d-notify-err-${Date.now()}`
+    const store = new TelemetryOutboxStore({ dbName })
+    const batchSpy = vi.spyOn(store, 'appendEventsBatch')
+    const singleSpy = vi.spyOn(store, 'appendEvent')
+    let calls = 0
+    const client = new TelemetryClient({
+      store,
+      maxBatchPersistSize: 10,
+      onEventPersisted: () => {
+        calls += 1
+        if (calls === 2) throw new Error('listener_boom')
+      },
+    })
+
+    for (let i = 0; i < 5; i++) {
+      client.emit(makeEv(i, KNOWN_BINDING))
+    }
+    await client.flush()
+
+    const totalAttempted =
+      singleSpy.mock.calls.length + batchSpy.mock.calls.reduce((sum, args) => sum + args[0].length, 0)
+    expect(totalAttempted).toBe(5)
+    const listed = await store.listPendingEvents(20)
+    expect(listed).toHaveLength(5)
+    await store.close()
+  })
 })
