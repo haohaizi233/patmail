@@ -107,6 +107,7 @@ class BatchRequest(BaseModel):
     catalogVersion: str | None = Field(default=None, max_length=64)
     catalogDigest: str | None = Field(default=None, max_length=128)
     extensionVersion: str | None = Field(default=None, max_length=32)
+    catalogIdentityState: Literal["known", "legacy_unknown", "capture_unavailable", "invalid_reference"] | None = None
     events: list[dict[str, Any]] = Field(min_length=1, max_length=500)
 
 

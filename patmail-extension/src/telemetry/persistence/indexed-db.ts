@@ -36,13 +36,18 @@ const BLOCKED_RECOVERY_ERROR_CODES = new Set([
   'UNIT_MISMATCH',
 ])
 
+const PROVIDER_MISSING_BINDING: EventCatalogBinding = Object.freeze({
+  state: 'capture_unavailable',
+  reason: 'catalog_provider_missing',
+})
+
 function captureFallbackBinding(
   getCatalogRef: (() => EventCatalogRef | null) | undefined,
   releaseExtVer: string | undefined,
   nowMs: number,
 ): EventCatalogBinding {
   if (!getCatalogRef) {
-    return { state: 'capture_unavailable', reason: 'catalog_provider_missing', capturedAtMs: nowMs }
+    return PROVIDER_MISSING_BINDING
   }
   let raw: EventCatalogRef | null = null
   try {
@@ -252,15 +257,13 @@ export class TelemetryOutboxStore {
   async appendEvent(input: TelemetryEventInput): Promise<OutboxRecord | null> {
     const db = await this.open()
     const nowMs = this.now()
-    const tx = db.transaction(
-      [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE, STORE_DEAD_LETTER, STORE_STORAGE_HEALTH],
-      'readwrite'
-    )
+    const storeNames = input.workflow?.runId
+      ? [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE]
+      : [STORE_INSTALLATIONS, STORE_EVENTS]
+    const tx = db.transaction(storeNames, 'readwrite')
     const instStore = tx.objectStore(STORE_INSTALLATIONS)
     const eventStore = tx.objectStore(STORE_EVENTS)
-    const runStore = tx.objectStore(STORE_RUN_STATE)
-    const deadStore = tx.objectStore(STORE_DEAD_LETTER)
-    const healthStore = tx.objectStore(STORE_STORAGE_HEALTH)
+    const runStore = input.workflow?.runId ? tx.objectStore(STORE_RUN_STATE) : null
 
     let inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
     if (!inst) {
@@ -280,7 +283,13 @@ export class TelemetryOutboxStore {
     if (this.release.compatibilityTarget) inst.compatibilityTarget = this.release.compatibilityTarget
     instStore.put(inst)
 
-    const { catalogBinding: explicitBinding, ...wireInput } = input
+    const explicitBinding = input.catalogBinding
+    let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
+    if (explicitBinding !== undefined) {
+      const { catalogBinding: _stripped, ...rest } = input
+      void _stripped
+      wireInput = rest
+    }
     const rawEvent: TelemetryEventV1 = {
       ...wireInput,
       schemaVersion: 1,
@@ -297,6 +306,10 @@ export class TelemetryOutboxStore {
     const sanitized = sanitizeTelemetryEvent(rawEvent)
     const sizeCheck = validateEventSize(sanitized)
     if (!sizeCheck.ok) {
+      await txDone(tx)
+      const deadTx = db.transaction([STORE_DEAD_LETTER, STORE_STORAGE_HEALTH], 'readwrite')
+      const deadStore = deadTx.objectStore(STORE_DEAD_LETTER)
+      const healthStore = deadTx.objectStore(STORE_STORAGE_HEALTH)
       const dead: DeadLetterEventRecord = {
         eventId: sanitized.eventId,
         reason: sizeCheck.reason,
@@ -321,7 +334,7 @@ export class TelemetryOutboxStore {
       health.dataGapReason = sizeCheck.reason
       health.updatedAtMs = nowMs
       healthStore.put(health)
-      await txDone(tx)
+      await txDone(deadTx)
       return null
     }
 
@@ -346,7 +359,7 @@ export class TelemetryOutboxStore {
     }
     eventStore.put(record)
 
-    if (sanitized.workflow?.runId) {
+    if (runStore && sanitized.workflow?.runId) {
       const existingRun = await reqPromise(runStore.get(sanitized.workflow.runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
       const nextRun: WorkflowRunStateRecord = existingRun ?? {
         runId: sanitized.workflow.runId,

@@ -217,3 +217,53 @@ def test_r903_rbac_denied_for_viewer(tmp_path: Path) -> None:
 def test_r903_catalog_conflict_error_type() -> None:
     err = CatalogConflictError("conflict")
     assert isinstance(err, RuntimeError)
+
+
+def test_r901_batch_accepts_catalog_identity_state(tmp_path: Path) -> None:
+    client, _app, headers = _make_app(tmp_path, "r901-identity-state.db")
+    base = client.get("/api/v1/measurement-catalog", headers=headers).json()
+    enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=headers)
+    assert enr.status_code == 200
+    inst = client.post(
+        "/api/v1/installations/enroll",
+        json={
+            "installationId": "inst-r901-state",
+            "enrollmentToken": enr.json()["enrollmentToken"],
+            "extensionVersion": "2.0.0",
+        },
+    )
+    assert inst.status_code == 200
+    inst_headers = {"Authorization": f"Bearer {inst.json()['token']}"}
+
+    for seq, state in [(1, "known"), (2, "legacy_unknown")]:
+        payload: dict[str, Any] = {
+            "protocolVersion": 1,
+            "batchId": f"batch-state-{state}",
+            "installationId": "inst-r901-state",
+            "firstSequence": seq,
+            "lastSequence": seq,
+            "catalogIdentityState": state,
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": f"ev-state-{state}",
+                    "installationId": "inst-r901-state",
+                    "sequence": seq,
+                    "occurredAt": "2026-12-26T12:00:00Z",
+                    "eventType": "workflow.completed",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.0.0"},
+                    "workflow": {"workflowId": "monthly-report", "runId": f"run-state-{state}"},
+                    "outcome": {"status": "success", "certainty": "confirmed"},
+                }
+            ],
+        }
+        if state == "known":
+            payload["catalogSchemaVersion"] = base["catalog"]["schemaVersion"]
+            payload["catalogVersion"] = base["catalog"]["catalogVersion"]
+            payload["catalogDigest"] = base["catalog"]["contentDigest"]
+            payload["extensionVersion"] = "2.0.0"
+        resp = client.post("/api/v1/telemetry/events/batch", json=payload, headers=inst_headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["acceptedEventIds"] == [f"ev-state-{state}"]
