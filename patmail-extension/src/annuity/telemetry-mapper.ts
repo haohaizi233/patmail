@@ -21,12 +21,13 @@
 import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
 
 export interface AnnuityMappedMeasurementItem {
-  readonly metricId: 'annuity_verified' | 'annuity_pending' | 'annuity_failed' | 'annuity_risk_detected'
-  readonly unit: 'checked_record' | 'verification_pending' | 'verification_failed' | 'risk_detected'
+  readonly metricId: 'annuity_verified' | 'annuity_risk_detected'
+  readonly unit: 'checked_record' | 'risk_detected'
   readonly status: 'verified' | 'pending' | 'failed'
   readonly count: 1
   readonly operationId: string
   readonly businessItemId: string
+  readonly measurementVersion: 2 | 1
   readonly reasonCode?: string
 }
 
@@ -101,6 +102,7 @@ export function mapAnnuityRunResults(
         count: 1,
         operationId: baseOpId,
         businessItemId,
+        measurementVersion: 2,
       })
       if (result.riskStatus && result.riskStatus !== 'NORMAL' && result.riskStatus !== 'UNKNOWN') {
         riskDetected += 1
@@ -111,6 +113,7 @@ export function mapAnnuityRunResults(
           count: 1,
           operationId: opaqueAnnuityId('anrk', `${opSeed}|${result.riskStatus}`),
           businessItemId,
+          measurementVersion: 1,
           reasonCode: result.riskStatus,
         })
       }
@@ -127,12 +130,13 @@ export function mapAnnuityRunResults(
       if (prevStatus === 'UNKNOWN') continue
       pending += 1
       items.push({
-        metricId: 'annuity_pending',
-        unit: 'verification_pending',
+        metricId: 'annuity_verified',
+        unit: 'checked_record',
         status: 'pending',
         count: 1,
-        operationId: opaqueAnnuityId('anpd', opSeed),
+        operationId: baseOpId,
         businessItemId,
+        measurementVersion: 2,
         reasonCode: result.errorCode || 'parse_error',
       })
       continue
@@ -142,12 +146,13 @@ export function mapAnnuityRunResults(
       if (prevStatus === 'FAILED') continue
       failed += 1
       items.push({
-        metricId: 'annuity_failed',
-        unit: 'verification_failed',
+        metricId: 'annuity_verified',
+        unit: 'checked_record',
         status: 'failed',
         count: 1,
-        operationId: opaqueAnnuityId('anfl', opSeed),
+        operationId: baseOpId,
         businessItemId,
+        measurementVersion: 2,
         reasonCode: result.errorCode || 'query_failed',
       })
     }

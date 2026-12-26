@@ -568,7 +568,7 @@
       "categoryId": "quality-inspection",
       "displayName": "专利年费智能核查",
       "measurementProfile": "validation",
-      "measurementVersion": 1,
+      "measurementVersion": 2,
       "metrics": [
         {
           "aggregation": "distinct",
@@ -666,10 +666,11 @@
             "integerOnly": true
           },
           "deprecation": null,
-          "measurementVersion": 1,
+          "measurementVersion": 2,
           "metricId": "annuity_verified",
           "supportedVersions": [
-            1
+            1,
+            2
           ],
           "unit": "checked_record",
           "unitLabel": "已确认核查专利"
@@ -1510,10 +1511,11 @@
         "integerOnly": true
       },
       "deprecation": null,
-      "measurementVersion": 1,
+      "measurementVersion": 2,
       "metricId": "annuity_verified",
       "supportedVersions": [
-        1
+        1,
+        2
       ],
       "unit": "checked_record",
       "unitLabel": "已确认核查专利"
@@ -1803,5 +1805,5 @@
       }
     }
   },
-  "contentDigest": "93671136b013567b30b6661656f2685a4b03cb379f9eae163bfc3c6c7f679fb5"
+  "contentDigest": "b08edec0891b096a635698adc5ca31d30fffdebd774f26c4c73007b581fa7364"
 }

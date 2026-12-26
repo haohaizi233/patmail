@@ -449,17 +449,18 @@ export const SYSTEM_METADATA: Readonly<Record<string, MetadataPreset>> = {
       unit: 'checked_record',
       unitLabel: '已核查专利',
       runtimeType: 'standalone',
-      measurementVersion: 1,
+      measurementVersion: 2,
       primaryMetric: 'annuity_verified',
       metrics: [
         {
           metricId: 'annuity_verified',
           unit: 'checked_record',
           unitLabel: '已确认核查专利',
-          measurementVersion: 1,
+          measurementVersion: 2,
+          supportedVersions: [1, 2],
           aggregation: 'distinct',
           confirmation: 'external_confirmation',
-          description: '经 CNIPA 查询确认完成的年费核查记录（含欠费/正常，不含执行失败）',
+          description: '经 CNIPA 查询的年费核查逻辑记录（v2 统一表达 verified/pending/failed 终态，含欠费/正常，风险独立计入 annuity_risk_detected）',
         },
         {
           metricId: 'annuity_pending',

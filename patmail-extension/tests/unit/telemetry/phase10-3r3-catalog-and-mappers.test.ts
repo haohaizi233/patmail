@@ -156,6 +156,55 @@ describe('Phase 10.3-R3: Catalog determinism, semantic diff & annuity/360 mapper
       expect(item.businessItemId).not.toContain('CN2026')
     }
 
+    // Phase 10.3-R4 (R804): multi-round transition on the SAME operationId (12/3/2/3 -> 18/1/1)
+    const r1PendingMap = new Map(mapped.items.filter(i => i.status === 'pending').map(i => [i.businessItemId, i.operationId]))
+    const r1FailedMap = new Map(mapped.items.filter(i => i.status === 'failed').map(i => [i.businessItemId, i.operationId]))
+    expect(r1PendingMap.size).toBe(3)
+    expect(r1FailedMap.size).toBe(2)
+
+    const prevStatuses = new Map<string, AnnuityCaseResult['executionStatus']>()
+    for (const [appNo, res] of Object.entries(resultsByAppNo)) prevStatuses.set(appNo, res.executionStatus)
+
+    const r2Results: Record<string, AnnuityCaseResult> = { ...resultsByAppNo }
+    // 2 of 3 pending -> SUCCEEDED (13, 14); 15 stays UNKNOWN
+    r2Results['CN202600000013'] = makeCaseResult('CN202600000013', 'SUCCEEDED', 'NORMAL')
+    r2Results['CN202600000014'] = makeCaseResult('CN202600000014', 'SUCCEEDED', 'NORMAL')
+    // 1 of 2 failed -> SUCCEEDED (16); 17 stays FAILED
+    r2Results['CN202600000016'] = makeCaseResult('CN202600000016', 'SUCCEEDED', 'NORMAL')
+    // 3 previously unprocessed -> SUCCEEDED (18, 19, 20)
+    r2Results['CN202600000018'] = makeCaseResult('CN202600000018', 'SUCCEEDED', 'NORMAL')
+    r2Results['CN202600000019'] = makeCaseResult('CN202600000019', 'SUCCEEDED', 'NORMAL')
+    r2Results['CN202600000020'] = makeCaseResult('CN202600000020', 'SUCCEEDED', 'NORMAL')
+
+    const r2Mapped = mapAnnuityRunResults(
+      {
+        ...task,
+        resultsByAppNo: r2Results,
+        completedAppNos: [
+          ...completedAppNos,
+          'CN202600000013',
+          'CN202600000014',
+          'CN202600000016',
+          'CN202600000018',
+          'CN202600000019',
+          'CN202600000020',
+        ],
+        pendingAppNos: ['CN202600000015', 'CN202600000017'],
+      },
+      { previousCompletedAppNos: new Set(completedAppNos), previousResultStatuses: prevStatuses },
+    )
+    expect(r2Mapped.counts.newlyVerified).toBe(6)
+    expect(r2Mapped.items.every(i => i.metricId === 'annuity_verified' && i.unit === 'checked_record')).toBe(true)
+    const transitionedOps = r2Mapped.items.filter(
+      i => r1PendingMap.has(i.businessItemId) || r1FailedMap.has(i.businessItemId),
+    )
+    expect(transitionedOps).toHaveLength(3)
+    for (const op of transitionedOps) {
+      const prevOpId = r1PendingMap.get(op.businessItemId) ?? r1FailedMap.get(op.businessItemId)
+      expect(op.operationId).toBe(prevOpId)
+      expect(op.status).toBe('verified')
+    }
+
     // Checkpoint resume: 80 already completed, 20 new -> MUST emit exactly 20, never 100 or 180
     const prevSet = new Set<string>()
     const resumedResults: Record<string, AnnuityCaseResult> = {}
