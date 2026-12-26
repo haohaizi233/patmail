@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.core.database import Database
 from app.domain.catalog_service import CatalogUnavailableError, MeasurementCatalogService
 from app.domain.measurement_catalog import compute_catalog_digest
 from app.main import create_app
@@ -289,6 +290,15 @@ def test_a01_two_independent_uvicorn_processes_share_consistent_catalog(managed_
         assert cfg_b.json()["workflowCount"] == base_count + 1
         assert cfg_b.json()["catalogDigest"] == cat_next["contentDigest"]
         assert cfg_b.json()["catalogRevision"] == 2
+
+        # Independently verify persisted authoritative DB state on the configured backend.
+        with Database(managed_db_url).transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT revision, active_digest FROM measurement_catalog_state WHERE id = 'singleton'")
+            row = cur.fetchone()
+            assert row is not None
+            assert int(row["revision"] if hasattr(row, "keys") else row[0]) == 2
+            assert str(row["active_digest"] if hasattr(row, "keys") else row[1]) == cat_next["contentDigest"]
     finally:
         for p in (proc_a, proc_b):
             if p is not None:
