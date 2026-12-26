@@ -256,6 +256,14 @@ try {
       existing = Array.isArray(parsed.results) ? parsed.results : []
     } catch { /* overwrite */ }
   }
+  const synRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=synthetic-observability-workflow&limit=50', undefined, adminToken)
+  const synRunIds = (synRunsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  const ovSyn = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
+  const synUnit = (ovSyn.volumeByUnit || []).find(u => u.workflowId === 'synthetic-observability-workflow' && u.metricId === 'synthetic_records_processed')
+  const synActual = { verified: Number(synUnit?.verified ?? 0) }
+  const synExpected = { verified: 3 }
+  assert.deepEqual(synActual, synExpected)
+
   const entry = {
     testId: 'E2E-SYNTHETIC-22ND-WORKFLOW',
     workflowId: 'synthetic-observability-workflow',
@@ -263,10 +271,13 @@ try {
     layer: 'browser-e2e',
     metricIds: ['synthetic_records_processed'],
     backend,
-    runId,
+    runId: synRunIds[0] || runId,
+    runIds: synRunIds.length ? synRunIds : [runId],
+    serverRuns: synRunIds.length ? synRunIds : [runId],
     assertionCount: 7,
-    expectedCounts: { verified: 3 },
-    actualCounts: { verified: 3 },
+    expectedCounts: synExpected,
+    actualCounts: synActual,
+    serverProjection: synActual,
     gitSha,
     result: 'passed',
     executionMode: 'real-chromium-extension-and-server',

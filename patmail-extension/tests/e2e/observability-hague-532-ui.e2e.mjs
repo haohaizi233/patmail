@@ -325,6 +325,17 @@ try {
       existing = Array.isArray(parsed.results) ? parsed.results : []
     } catch { /* overwrite */ }
   }
+  const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=hague&limit=50', undefined, adminToken)
+  const realRunIds = (runsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(realRunIds.length >= 1, `expected real hague runId on server, got ${JSON.stringify(runsResp)}`)
+  const actualCounts = {
+    verified: Number(hagueUnit.verified ?? 0),
+    skipped: Number(hagueUnit.skipped ?? 0),
+    failed: Number(hagueUnit.failed ?? 0),
+  }
+  const expectedCounts = { verified: 5, skipped: 3, failed: 2 }
+  assert.deepEqual(actualCounts, expectedCounts)
+
   const entry = {
     testId: 'E2E-HAGUE-DRAFT-5-3-2-UI',
     workflowId: 'hague',
@@ -332,10 +343,13 @@ try {
     layer: 'browser-e2e',
     metricIds: ['hague_draft_save'],
     backend,
-    runId: process.env.GITHUB_RUN_ID || 'local-hague-532-ui',
+    runId: realRunIds[0],
+    runIds: realRunIds,
+    serverRuns: realRunIds,
     assertionCount: 7,
-    expectedCounts: { verified: 5, skipped: 3, failed: 2 },
-    actualCounts: { verified: 5, skipped: 3, failed: 2 },
+    expectedCounts,
+    actualCounts,
+    serverProjection: actualCounts,
     gitSha,
     result: 'passed',
     executionMode: 'real-business-ui-e2e',

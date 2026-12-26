@@ -331,9 +331,24 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               return false
             }
           }
-          if (needsRunId && (typeof e.runId !== 'string' || e.runId.trim().length === 0)) {
-            violationReasons.push('missing or empty runId')
-            return false
+          if (needsRunId) {
+            const rid = typeof e.runId === 'string' ? e.runId.trim() : ''
+            if (!rid) {
+              violationReasons.push('missing or empty runId')
+              return false
+            }
+            if ((expectedWorkflowRunId && rid === String(expectedWorkflowRunId)) || (e.workflowRunId && rid === String(e.workflowRunId))) {
+              violationReasons.push(`runId impersonates GitHub workflowRunId (${rid})`)
+              return false
+            }
+            if (rid.startsWith('local-')) {
+              violationReasons.push(`placeholder runId rejected (${rid})`)
+              return false
+            }
+            if (Array.isArray(e.serverRuns) && !e.serverRuns.includes(rid)) {
+              violationReasons.push(`runId=${rid} not found in serverRuns`)
+              return false
+            }
           }
           if (
             typeof e.assertionCount !== 'number' ||
@@ -360,12 +375,28 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               }
             }
           }
+          if (needsActualCounts && isPlainObject(e.serverProjection)) {
+            for (const k of Object.keys(e.actualCounts)) {
+              if (!Object.prototype.hasOwnProperty.call(e.serverProjection, k) || e.actualCounts[k] !== e.serverProjection[k]) {
+                violationReasons.push(
+                  `serverProjection mismatch key=${k}: actual=${e.actualCounts[k]} server=${e.serverProjection[k]}`,
+                )
+                return false
+              }
+            }
+          }
           return true
         })
         if (!satisfied) {
           errors.push(
             `scenario contract violated for ${cid}: ${violationReasons.join('; ') || `expected layer=${contract.requiredLayer || '*'}`}`,
           )
+        }
+      }
+      // C04: Prevent contract-deletion downgrade — every requiredScenarioId MUST have a contract entry.
+      for (const scId of requiredScenarioIds) {
+        if (!seenContractIds.has(scId)) {
+          errors.push(`required scenario missing contract definition: ${scId}`)
         }
       }
     }

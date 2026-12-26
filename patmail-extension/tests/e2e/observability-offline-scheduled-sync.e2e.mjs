@@ -403,6 +403,14 @@ try {
   assert.equal(rec1.consistent, true, `reconciliation failed after alarm upload: ${JSON.stringify(rec1)}`)
   assert.equal(ov1.totalRuns, 2)
 
+  const runs1Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
+  const runIds1 = (runs1Resp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(runIds1.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs1Resp)}`)
+  const unit1 = (ov1.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
+  const actual1 = { totalRuns: Number(ov1.totalRuns ?? 0), verified: Number(unit1?.verified ?? 0) }
+  const expected1 = { totalRuns: 2, verified: 2 }
+  assert.deepEqual(actual1, expected1)
+
   results.push({
     testId: 'E2E-ALARM-IN-WINDOW',
     workflowId: 'billing',
@@ -413,13 +421,16 @@ try {
     testFile: 'patmail-extension/tests/e2e/observability-offline-scheduled-sync.e2e.mjs',
     executionMode: 'real-business-ui-e2e',
     backend,
-    runId: process.env.GITHUB_RUN_ID || 'local-alarm-in-window',
+    runId: runIds1[0],
+    runIds: runIds1,
+    serverRuns: runIds1,
     assertionCount: 5,
-    expectedCounts: { totalRuns: 2, verified: 2 },
-    actualCounts: { totalRuns: 2, verified: 2 },
+    expectedCounts: expected1,
+    actualCounts: actual1,
+    serverProjection: actual1,
     durationMs: 0,
     fixtureId: 'alarm-in-window',
-    detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${winStart}-${winEnd} Asia/Shanghai, billing_workbook=2, totalRuns=2, no manual sync)`,
+    detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${winStart}-${winEnd} Asia/Shanghai, billing_workbook=${actual1.verified}, totalRuns=${actual1.totalRuns}, no manual sync)`,
   })
 
   await mock.dispose().catch(() => undefined)
@@ -474,6 +485,15 @@ try {
   })
   assert.equal(JSON.parse(cliOut).consistent, true)
 
+  const ov2 = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
+  const unit2 = (ov2.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
+  const runs2Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
+  const runIds2 = (runs2Resp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(runIds2.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs2Resp)}`)
+  const actual2 = { totalRuns: Number(ov2.totalRuns ?? 0), verified: Number(unit2?.verified ?? 0) }
+  const expected2 = { totalRuns: 3, verified: 3 }
+  assert.deepEqual(actual2, expected2)
+
   results.push({
     testId: 'E2E-ALARM-MISSED-WINDOW',
     workflowId: 'billing',
@@ -484,13 +504,16 @@ try {
     testFile: 'patmail-extension/tests/e2e/observability-offline-scheduled-sync.e2e.mjs',
     executionMode: 'real-business-ui-e2e',
     backend,
-    runId: process.env.GITHUB_RUN_ID || 'local-alarm-missed-window',
+    runId: runIds2[0],
+    runIds: runIds2,
+    serverRuns: runIds2,
     assertionCount: 4,
-    expectedCounts: { totalRuns: 3, verified: 3 },
-    actualCounts: { totalRuns: 3, verified: 3 },
+    expectedCounts: expected2,
+    actualCounts: actual2,
+    serverProjection: actual2,
     durationMs: 0,
     fixtureId: 'alarm-missed-window',
-    detail: `Missed window (${missedStart}-${missedEnd} Asia/Shanghai) auto catch-up via real chrome.alarms -> totalRuns=3, billing_workbook=3, no manual sync`,
+    detail: `Missed window (${missedStart}-${missedEnd} Asia/Shanghai) auto catch-up via real chrome.alarms -> totalRuns=${actual2.totalRuns}, billing_workbook=${actual2.verified}, no manual sync`,
   })
 
   // Merge into browser-e2e-report.json

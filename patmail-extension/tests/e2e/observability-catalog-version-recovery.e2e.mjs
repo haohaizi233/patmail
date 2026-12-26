@@ -263,6 +263,16 @@ try {
   const reconcile = await apiJson(baseUrl, 'GET', '/api/v1/reconciliation', undefined, adminToken)
   assert.equal(reconcile.consistent, true)
 
+  const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
+  const realRunIds = (runsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(realRunIds.length >= 1, `expected real annuity runId on server, got ${JSON.stringify(runsResp)}`)
+  const actualCounts = {
+    quarantined: Number(diagBefore.pendingReclassificationCount ?? 0),
+    promoted: Number(rec1.promoted ?? 0),
+  }
+  const expectedCounts = { quarantined: 2, promoted: 2 }
+  assert.deepEqual(actualCounts, expectedCounts)
+
   const outDir = resolve(repoRoot, 'artifacts/observability')
   mkdirSync(outDir, { recursive: true })
   const reportPath = resolve(outDir, 'browser-e2e-report.json')
@@ -298,13 +308,16 @@ try {
             testFile: 'patmail-extension/tests/e2e/observability-catalog-version-recovery.e2e.mjs',
             executionMode: 'real-business-ui-e2e',
             backend,
-            runId: process.env.GITHUB_RUN_ID || 'local-catalog-recovery',
+            runId: realRunIds[0],
+            runIds: realRunIds,
+            serverRuns: realRunIds,
             assertionCount: 9,
-            expectedCounts: { quarantined: 2, promoted: 2 },
-            actualCounts: { quarantined: 2, promoted: 2 },
+            expectedCounts,
+            actualCounts,
+            serverProjection: actualCounts,
             durationMs: 0,
             fixtureId: 'catalog-version-recovery',
-            detail: `Real runtime scheduler -> old catalog quarantine (2 pending, 0 rejected) -> activate -> restart persist -> reclassify=2 idempotent (${backend})`,
+            detail: `Real runtime scheduler -> old catalog quarantine (${actualCounts.quarantined} pending, 0 rejected) -> activate -> restart persist -> reclassify=${actualCounts.promoted} idempotent (${backend})`,
           },
         ],
       },

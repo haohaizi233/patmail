@@ -421,6 +421,28 @@ try {
   })
   assert.equal(JSON.parse(cliOut).consistent, true)
 
+  const annuityRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
+  const annuityRunIds = (annuityRunsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(annuityRunIds.length >= 1, `expected real annuity runId on server, got ${JSON.stringify(annuityRunsResp)}`)
+  const q360RunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
+  const q360RunIds = (q360RunsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(q360RunIds.length >= 1, `expected real qihu360Workspace runId on server, got ${JSON.stringify(q360RunsResp)}`)
+
+  const annuityActual = {
+    verified: Number(annuityVerified?.verified ?? 0),
+    pending: Number(annuityVerified?.pending ?? 0),
+    failed: Number(annuityVerified?.failed ?? 0),
+  }
+  const annuityExpected = { verified: 4, pending: 1, failed: 1 }
+  assert.deepEqual(annuityActual, annuityExpected)
+
+  const q360Actual = {
+    verified: Number(q360Proposal?.verified ?? 0),
+    skipped: Number(q360Proposal?.skipped ?? 0),
+  }
+  const q360Expected = { verified: 1, skipped: 1 }
+  assert.deepEqual(q360Actual, q360Expected)
+
   results.push(
     {
       testId: 'E2E-ANNUITY-UI',
@@ -432,13 +454,16 @@ try {
       testFile: 'patmail-extension/tests/e2e/observability-annuity-360-ui.e2e.mjs',
       executionMode: 'real-business-ui-e2e',
       backend,
-      runId: process.env.GITHUB_RUN_ID || 'local-annuity-ui',
+      runId: annuityRunIds[0],
+      runIds: annuityRunIds,
+      serverRuns: annuityRunIds,
       assertionCount: 6,
-      expectedCounts: { verified: 4, pending: 1, failed: 1 },
-      actualCounts: { verified: 4, pending: 1, failed: 1 },
+      expectedCounts: annuityExpected,
+      actualCounts: annuityActual,
+      serverProjection: annuityActual,
       durationMs: 0,
       fixtureId: 'annuity-6-case-resume',
-      detail: `Real Annuity UI -> verified=4 (resume safe), risk=1, pending=1, failed=1, zero PII (${backend})`,
+      detail: `Real Annuity UI -> verified=${annuityActual.verified} (resume safe), risk=${Number(annuityRisk?.verified ?? 0)}, pending=${annuityActual.pending}, failed=${annuityActual.failed}, zero PII (${backend})`,
     },
     {
       testId: 'E2E-QIHU360-PROPOSAL-UI',
@@ -450,13 +475,16 @@ try {
       testFile: 'patmail-extension/tests/e2e/observability-annuity-360-ui.e2e.mjs',
       executionMode: 'real-business-ui-e2e',
       backend,
-      runId: process.env.GITHUB_RUN_ID || 'local-qihu360-proposal-ui',
+      runId: q360RunIds[0],
+      runIds: q360RunIds,
+      serverRuns: q360RunIds,
       assertionCount: 4,
-      expectedCounts: { verified: 1, skipped: 1 },
-      actualCounts: { verified: 1, skipped: 1 },
+      expectedCounts: q360Expected,
+      actualCounts: q360Actual,
+      serverProjection: q360Actual,
       durationMs: 0,
       fixtureId: 'qihu360-workspace-proposal',
-      detail: `Real 360 Workspace UI -> proposal_submitted verified=1, skipped=1 (${backend})`,
+      detail: `Real 360 Workspace UI -> proposal_submitted verified=${q360Actual.verified}, skipped=${q360Actual.skipped} (${backend})`,
     },
   )
 

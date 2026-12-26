@@ -290,6 +290,17 @@ try {
       existing = Array.isArray(parsed.results) ? parsed.results : []
     } catch { /* overwrite */ }
   }
+  const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
+  const realRunIds = (runsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  assert.ok(realRunIds.length >= 1, `expected real qihu360Workspace runId on server, got ${JSON.stringify(runsResp)}`)
+  const actualCounts = {
+    verified: Number(unit.verified ?? 0),
+    skipped: Number(unit.skipped ?? 0),
+    failed: Number(unit.failed ?? 0),
+  }
+  const expectedCounts = { verified: 2, skipped: 1, failed: 1 }
+  assert.deepEqual(actualCounts, expectedCounts)
+
   const entry = {
     testId: 'E2E-QIHU360-TRANSFER-UI',
     workflowId: 'qihu360Workspace',
@@ -297,10 +308,13 @@ try {
     layer: 'browser-e2e',
     metricIds: ['document_forwarded'],
     backend,
-    runId: process.env.GITHUB_RUN_ID || 'local-qihu360-transfer-ui',
+    runId: realRunIds[0],
+    runIds: realRunIds,
+    serverRuns: realRunIds,
     assertionCount: 7,
-    expectedCounts: { verified: 2, skipped: 1, failed: 1 },
-    actualCounts: { verified: 2, skipped: 1, failed: 1 },
+    expectedCounts,
+    actualCounts,
+    serverProjection: actualCounts,
     gitSha,
     result: 'passed',
     executionMode: 'real-business-ui-e2e',
