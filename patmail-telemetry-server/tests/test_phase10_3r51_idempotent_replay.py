@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.domain.measurement_catalog import compute_catalog_digest
 from app.main import create_app
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _make_catalog(base: dict[str, Any], version: str, *, extra_wf: bool = False) -> dict[str, Any]:
@@ -40,9 +42,9 @@ def _make_catalog(base: dict[str, Any], version: str, *, extra_wf: bool = False)
     return cand
 
 
-def test_b02_repro_replay_older_idempotency_key_must_not_regress_runtime(tmp_path: Path) -> None:
+def test_b02_repro_replay_older_idempotency_key_must_not_regress_runtime(managed_db_url: str) -> None:
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'b02.db'}",
+        database_url=managed_db_url,
         environment="test",
         admin_api_key="b02-admin-key",
         allow_dev_header_auth=True,

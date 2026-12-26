@@ -43,3 +43,8 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "dual_backend: runs on both SQLite and PostgreSQL backends",
+    "postgres_only: requires a real PostgreSQL backend",
+    "sqlite_only: specific to SQLite backend behavior",
+]

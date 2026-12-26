@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.db_factory import make_test_settings, managed_database_url
+
+pytestmark = pytest.mark.dual_backend
 
 
 def test_r307_finished_run_with_unknown_outcome_is_not_incomplete_or_success(tmp_path: Path) -> None:

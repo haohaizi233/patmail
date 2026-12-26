@@ -7,15 +7,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.domain.measurement_catalog import TrustedMeasurementCatalog, compute_catalog_digest
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
 
-def _make_app(tmp_path: Path) -> tuple[TestClient, dict[str, str], str]:
-    db_url = f"sqlite:///{tmp_path / 'r3_recovery.db'}"
+
+def _make_app(db_url: str) -> tuple[TestClient, dict[str, str], str]:
     settings = Settings(
         database_url=db_url,
         environment="test",
@@ -103,8 +105,8 @@ def _old_catalog_without_annuity_and_workspace(current_catalog: dict[str, Any]) 
     return old
 
 
-def test_r701_annuity_360_and_legacy_aliases_accepted(tmp_path: Path) -> None:
-    client, admin_headers, inst_tok = _make_app(tmp_path)
+def test_r701_annuity_360_and_legacy_aliases_accepted(managed_db_url: str) -> None:
+    client, admin_headers, inst_tok = _make_app(managed_db_url)
     cfg = client.get("/api/v1/telemetry/config").json()
     assert cfg["catalogSchemaVersion"] == 2
     assert cfg["workflowCount"] == 21
@@ -202,8 +204,8 @@ def test_r701_annuity_360_and_legacy_aliases_accepted(tmp_path: Path) -> None:
     assert "qihu360Workspace" in canon_ids
 
 
-def test_r703_cross_version_quarantine_recovery_and_idempotency(tmp_path: Path) -> None:
-    client, admin_headers, inst_tok = _make_app(tmp_path)
+def test_r703_cross_version_quarantine_recovery_and_idempotency(managed_db_url: str) -> None:
+    client, admin_headers, inst_tok = _make_app(managed_db_url)
     full_catalog = client.get("/api/v1/measurement-catalog", headers=admin_headers).json()["catalog"]
     old_catalog = _old_catalog_without_annuity_and_workspace(full_catalog)
 

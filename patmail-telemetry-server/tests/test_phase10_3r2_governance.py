@@ -8,10 +8,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.db_factory import make_test_settings, managed_database_url
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _setup(db_url: str, org_id: str = "org-r2g"):
@@ -187,9 +190,10 @@ def test_r601_catalog_unavailable_preserves_raw_event_safely(tmp_path: Path) -> 
     with managed_database_url(tmp_path, "r601unavail") as db_url:
         app, client, tok_adm, tok_i1, _tok_i2 = _setup(db_url)
         h = {"Authorization": f"Bearer {tok_adm}"}
-        orig_current = app.state.measurement_catalog._current
+        active_snap = app.state.catalog_service.acquire_active_snapshot()
+        orig_current = active_snap.catalog._current
         try:
-            app.state.measurement_catalog._current = None
+            active_snap.catalog._current = None
             events = [
                 _ev("inst-1", "u1", 1, "workflow.started", "billing", "run-u1", outcome_status="started"),
                 _ev(
@@ -212,7 +216,7 @@ def test_r601_catalog_unavailable_preserves_raw_event_safely(tmp_path: Path) -> 
             res = _ingest(client, tok_i1, "b-u1", "inst-1", events).json()
             assert "u2" in res["acceptedEventIds"]
         finally:
-            app.state.measurement_catalog._current = orig_current
+            active_snap.catalog._current = orig_current
 
         ov = client.get("/api/v1/metrics/overview", headers=h).json()
         assert ov["verifiedItems"] == 0

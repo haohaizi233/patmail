@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,6 +11,8 @@ from app.domain.catalog_service import CatalogConflictError, CatalogPublishError
 from app.domain.measurement_catalog import TrustedMeasurementCatalog, compute_catalog_digest
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
+
 
 def _make_catalog(base: dict[str, Any], version: str) -> dict[str, Any]:
     cand = copy.deepcopy(base)
@@ -21,9 +22,9 @@ def _make_catalog(base: dict[str, Any], version: str) -> dict[str, Any]:
     return cand
 
 
-def _make_app(tmp_path: Path, db_name: str = "r903.db") -> tuple[TestClient, Any, dict[str, str]]:
+def _make_app(db_url: str) -> tuple[TestClient, Any, dict[str, str]]:
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / db_name}",
+        database_url=db_url,
         environment="test",
         admin_api_key="test-admin-key",
         allow_dev_header_auth=True,
@@ -43,8 +44,8 @@ def _make_app(tmp_path: Path, db_name: str = "r903.db") -> tuple[TestClient, Any
     return client, app, headers
 
 
-def test_r903_db_failure_must_not_mutate_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client, app, headers = _make_app(tmp_path, "r903-tx-fail.db")
+def test_r903_db_failure_must_not_mutate_memory(managed_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, app, headers = _make_app(managed_db_url)
     before_resp = client.get("/api/v1/measurement-catalog", headers=headers)
     assert before_resp.status_code == 200
     before_digest = before_resp.json()["summary"]["contentDigest"]
@@ -68,8 +69,8 @@ def test_r903_db_failure_must_not_mutate_memory(tmp_path: Path, monkeypatch: pyt
     assert after_resp.json()["health"]["runtimeRevision"] == 1
 
 
-def test_r903_invalid_digest_and_alias_collision_rejected_without_side_effects(tmp_path: Path) -> None:
-    client, _app, headers = _make_app(tmp_path, "r903-invalid.db")
+def test_r903_invalid_digest_and_alias_collision_rejected_without_side_effects(managed_db_url: str) -> None:
+    client, _app, headers = _make_app(managed_db_url)
     base = client.get("/api/v1/measurement-catalog", headers=headers).json()
     before_digest = base["summary"]["contentDigest"]
 
@@ -93,8 +94,8 @@ def test_r903_invalid_digest_and_alias_collision_rejected_without_side_effects(t
     assert after["summary"]["contentDigest"] == before_digest
 
 
-def test_r903_cas_conflict_and_idempotency(tmp_path: Path) -> None:
-    client, _app, headers = _make_app(tmp_path, "r903-cas.db")
+def test_r903_cas_conflict_and_idempotency(managed_db_url: str) -> None:
+    client, _app, headers = _make_app(managed_db_url)
     base = client.get("/api/v1/measurement-catalog", headers=headers).json()
     cat_b = _make_catalog(base["catalog"], "10.3r5-b")
     cat_c = _make_catalog(base["catalog"], "10.3r5-c")
@@ -134,8 +135,8 @@ def test_r903_cas_conflict_and_idempotency(tmp_path: Path) -> None:
     assert r_stale.status_code == 409
 
 
-def test_r903_publish_failure_marks_stale_and_recovers(tmp_path: Path) -> None:
-    _client, app, _headers = _make_app(tmp_path, "r903-publish-fail.db")
+def test_r903_publish_failure_marks_stale_and_recovers(managed_db_url: str) -> None:
+    _client, app, _headers = _make_app(managed_db_url)
     svc: MeasurementCatalogService = app.state.catalog_service
     base = svc.catalog.export_full()
     cat_b = _make_catalog(base, "10.3r5-pub-b")
@@ -168,9 +169,8 @@ def test_r903_publish_failure_marks_stale_and_recovers(tmp_path: Path) -> None:
     assert recovered["activeCatalogDigest"] == cat_b["contentDigest"]
 
 
-def test_r903_durable_restart_rollback_and_multiprocess_sync(tmp_path: Path) -> None:
-    db_file = tmp_path / "r903-restart.db"
-    client1, app1, headers = _make_app(tmp_path, db_file.name)
+def test_r903_durable_restart_rollback_and_multiprocess_sync(managed_db_url: str) -> None:
+    client1, app1, headers = _make_app(managed_db_url)
     base = client1.get("/api/v1/measurement-catalog", headers=headers).json()
     cat_b = _make_catalog(base["catalog"], "10.3r5-b")
     cat_c = _make_catalog(base["catalog"], "10.3r5-c")
@@ -189,7 +189,7 @@ def test_r903_durable_restart_rollback_and_multiprocess_sync(tmp_path: Path) -> 
     assert worker2_catalog.summary()["contentDigest"] == cat_c["contentDigest"]
 
     # Restart app2 (fresh process state) -> loads C, then rolls back durably to B, then restarts app3 -> still B.
-    client2, _app2, _ = _make_app(tmp_path, db_file.name)
+    client2, _app2, _ = _make_app(managed_db_url)
     assert (
         client2.get("/api/v1/measurement-catalog", headers=headers).json()["summary"]["contentDigest"] == cat_c["contentDigest"]
     )
@@ -198,15 +198,15 @@ def test_r903_durable_restart_rollback_and_multiprocess_sync(tmp_path: Path) -> 
     assert rb.status_code == 200
     assert rb.json()["summary"]["contentDigest"] == cat_b["contentDigest"]
 
-    client3, _app3, _ = _make_app(tmp_path, db_file.name)
+    client3, _app3, _ = _make_app(managed_db_url)
     c3_state = client3.get("/api/v1/measurement-catalog", headers=headers).json()
     assert c3_state["summary"]["contentDigest"] == cat_b["contentDigest"]
     assert c3_state["health"]["snapshotConsistent"] is True
     assert c3_state["health"]["databaseRevision"] == 4
 
 
-def test_r903_rbac_denied_for_viewer(tmp_path: Path) -> None:
-    client, _app, headers = _make_app(tmp_path, "r903-rbac.db")
+def test_r903_rbac_denied_for_viewer(managed_db_url: str) -> None:
+    client, _app, headers = _make_app(managed_db_url)
     base = client.get("/api/v1/measurement-catalog", headers=headers).json()
     cat_b = _make_catalog(base["catalog"], "10.3r5-rbac-b")
     viewer_headers = {**headers, "X-Role": "viewer"}
@@ -219,8 +219,8 @@ def test_r903_catalog_conflict_error_type() -> None:
     assert isinstance(err, RuntimeError)
 
 
-def test_r901_batch_accepts_catalog_identity_state(tmp_path: Path) -> None:
-    client, _app, headers = _make_app(tmp_path, "r901-identity-state.db")
+def test_r901_batch_accepts_catalog_identity_state(managed_db_url: str) -> None:
+    client, _app, headers = _make_app(managed_db_url)
     base = client.get("/api/v1/measurement-catalog", headers=headers).json()
     enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=headers)
     assert enr.status_code == 200

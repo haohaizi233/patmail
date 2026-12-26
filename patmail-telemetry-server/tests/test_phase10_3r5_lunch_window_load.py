@@ -6,7 +6,6 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,12 +14,13 @@ from app.core.config import Settings
 from app.domain.measurement_catalog import DEFAULT_CATALOG_PATH
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
+
 
 @pytest.mark.parametrize("install_count", [10, 50])
-def test_r910_lunch_window_concurrency_benchmark(tmp_path: Path, install_count: int) -> None:
-    db_url = f"sqlite:///{tmp_path / f'load_{install_count}.db'}"
+def test_r910_lunch_window_concurrency_benchmark(managed_db_url: str, install_count: int) -> None:
     settings = Settings(
-        database_url=db_url,
+        database_url=managed_db_url,
         environment="test",
         admin_api_key="load-admin-key",
         allow_dev_header_auth=True,

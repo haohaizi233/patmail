@@ -33,6 +33,47 @@ def resolve_backend() -> str:
     return raw
 
 
+def verify_database_backend(database_url: str) -> dict[str, str]:
+    """Execute a live query against database_url to verify actual backend, version, database, and schema."""
+    requested = resolve_backend()
+    is_pg = database_url.startswith(("postgresql://", "postgres://"))
+    if is_pg:
+        import psycopg2  # type: ignore[import-untyped]
+
+        conn = psycopg2.connect(database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT version(), current_database(), current_schema()")
+                row = cur.fetchone()
+                if not row:
+                    raise RuntimeError("Failed to read PostgreSQL backend identity")
+                ver = str(row[0]).split(",")[0]
+                info = {
+                    "requestedBackend": requested,
+                    "actualBackend": "postgresql",
+                    "databaseVersion": ver,
+                    "databaseName": str(row[1]),
+                    "schemaName": str(row[2]),
+                }
+        finally:
+            conn.close()
+    else:
+        import sqlite3
+
+        info = {
+            "requestedBackend": requested,
+            "actualBackend": "sqlite",
+            "databaseVersion": f"SQLite {sqlite3.sqlite_version}",
+            "databaseName": database_url.removeprefix("sqlite:///"),
+            "schemaName": "main",
+        }
+    if requested != info["actualBackend"]:
+        raise RuntimeError(
+            f"Backend mismatch: requested={requested!r} actual={info['actualBackend']!r} url_scheme={database_url.split(':', 1)[0]!r}"
+        )
+    return info
+
+
 @contextmanager
 def managed_database_url(tmp_path: Path, prefix: str = "test") -> Iterator[str]:
     backend = resolve_backend()

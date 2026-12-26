@@ -10,11 +10,14 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.domain.measurement_catalog import compute_catalog_digest
 from app.main import create_app
 from tests.db_factory import make_test_settings, managed_database_url
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _setup(db_url: str):

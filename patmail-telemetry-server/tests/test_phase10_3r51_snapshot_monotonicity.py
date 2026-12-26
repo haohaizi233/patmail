@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import threading
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,6 +13,8 @@ from app.core.config import Settings
 from app.domain.catalog_service import CatalogConflictError, MeasurementCatalogService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog, compute_catalog_digest, validate_catalog_candidate
 from app.main import create_app
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _make_catalog(base: dict[str, Any], version: str, *, extra_wf: bool = False) -> dict[str, Any]:
@@ -43,9 +44,9 @@ def _make_catalog(base: dict[str, Any], version: str, *, extra_wf: bool = False)
     return cand
 
 
-def _make_app(tmp_path: Path, name: str) -> tuple[TestClient, Any, dict[str, str]]:
+def _make_app(db_url: str) -> tuple[TestClient, Any, dict[str, str]]:
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / name}",
+        database_url=db_url,
         environment="test",
         admin_api_key="mono-key",
         allow_dev_header_auth=True,
@@ -65,8 +66,8 @@ def _make_app(tmp_path: Path, name: str) -> tuple[TestClient, Any, dict[str, str
     return client, app, headers
 
 
-def test_b02_publish_snapshot_refuses_regression_and_flags_conflict(tmp_path: Path) -> None:
-    client, app, headers = _make_app(tmp_path, "mono.db")
+def test_b02_publish_snapshot_refuses_regression_and_flags_conflict(managed_db_url: str) -> None:
+    client, app, headers = _make_app(managed_db_url)
     base = client.get("/api/v1/measurement-catalog", headers=headers).json()["catalog"]
     cat_b = _make_catalog(base, "10.3r51-b", extra_wf=True)
     cat_c = _make_catalog(base, "10.3r51-c", extra_wf=False)
@@ -93,8 +94,8 @@ def test_b02_publish_snapshot_refuses_regression_and_flags_conflict(tmp_path: Pa
     assert cat.summary()["lastReloadErrorCode"] == "CATALOG_SNAPSHOT_CONFLICT"
 
 
-def test_b02_idempotency_key_rejects_action_mismatch_and_rollback_replay(tmp_path: Path) -> None:
-    client, app, headers = _make_app(tmp_path, "idem-action.db")
+def test_b02_idempotency_key_rejects_action_mismatch_and_rollback_replay(managed_db_url: str) -> None:
+    client, app, headers = _make_app(managed_db_url)
     svc: MeasurementCatalogService = app.state.catalog_service
     base = svc.catalog.export_full()
     cat_b = _make_catalog(base, "10.3r51-act-b", extra_wf=True)
@@ -121,8 +122,8 @@ def test_b02_idempotency_key_rejects_action_mismatch_and_rollback_replay(tmp_pat
     assert svc.health_snapshot()["databaseRevision"] == 4
 
 
-def test_b02_out_of_order_concurrent_publish_keeps_highest_revision(tmp_path: Path) -> None:
-    _client, app, _headers = _make_app(tmp_path, "ooo.db")
+def test_b02_out_of_order_concurrent_publish_keeps_highest_revision(managed_db_url: str) -> None:
+    _client, app, _headers = _make_app(managed_db_url)
     svc: MeasurementCatalogService = app.state.catalog_service
     base = svc.catalog.export_full()
     cat_b = _make_catalog(base, "10.3r51-ooo-b", extra_wf=True)

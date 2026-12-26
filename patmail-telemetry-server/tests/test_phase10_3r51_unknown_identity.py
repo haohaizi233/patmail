@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
 
-def _make_client(tmp_path: Path, db_name: str = "b01.db") -> tuple[TestClient, dict[str, str], dict[str, str]]:
+
+def _make_client(db_url: str) -> tuple[TestClient, dict[str, str], dict[str, str]]:
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / db_name}",
+        database_url=db_url,
         environment="test",
         admin_api_key="b01-admin-key",
         allow_dev_header_auth=True,
@@ -71,8 +73,8 @@ def _item_ev(event_id: str, seq: int, wf_id: str, metric_id: str, unit: str, op_
     }
 
 
-def test_b01_repro_legacy_unknown_annuity_must_not_count_verified(tmp_path: Path) -> None:
-    client, admin_headers, inst_headers = _make_client(tmp_path, "b01-annuity.db")
+def test_b01_repro_legacy_unknown_annuity_must_not_count_verified(managed_db_url: str) -> None:
+    client, admin_headers, inst_headers = _make_client(managed_db_url)
     resp = client.post(
         "/api/v1/telemetry/events/batch",
         json={
@@ -96,8 +98,8 @@ def test_b01_repro_legacy_unknown_annuity_must_not_count_verified(tmp_path: Path
     assert sum(int(u.get("verified") or 0) for u in ann) == 0
 
 
-def test_b01_repro_legacy_unknown_new_workflow_must_not_be_permanently_rejected(tmp_path: Path) -> None:
-    client, _admin_headers, inst_headers = _make_client(tmp_path, "b01-unknown-wf.db")
+def test_b01_repro_legacy_unknown_new_workflow_must_not_be_permanently_rejected(managed_db_url: str) -> None:
+    client, _admin_headers, inst_headers = _make_client(managed_db_url)
     resp = client.post(
         "/api/v1/telemetry/events/batch",
         json={

@@ -106,14 +106,32 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Verify migrations, CLI, and smoke ingestion against PostgreSQL 16
+      - name: Verify migrations, CLI, and auto-discovered dual-backend/PostgreSQL tests against PostgreSQL 16
         env:
           TELEMETRY_TEST_BACKEND: postgresql
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
+          TELEMETRY_PG_EVIDENCE_OUT: ../artifacts/observability/postgres-test-evidence.json
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only
           python -m app.cli reconcile --org-id org-default
-          pytest -v tests/test_phase10_1r_dual_backend.py tests/test_phase10_2_policy_rollout.py tests/test_phase10_2r2_outcome_semantics.py tests/test_phase10_3_measurement_reconciliation.py tests/test_phase10_3r1_p0_regressions.py tests/test_phase10_3r1_reconciliation_and_migrations.py tests/test_phase10_3r2_p0_repro.py tests/test_phase10_3r2_governance.py tests/test_phase10_3r3_catalog_recovery.py tests/test_phase10_3r3_contract_matrix.py tests/test_phase10_3r4_r804_and_persistence.py tests/test_phase10_3r5_catalog_transactions.py tests/test_phase10_3r5_synthetic_onboarding.py tests/test_phase10_3r5_lunch_window_load.py tests/test_phase10_3r51_unknown_identity.py tests/test_phase10_3r51_idempotent_replay.py tests/test_phase10_3r51_snapshot_monotonicity.py tests/test_phase10_3r51_data_conservation.py
+          pytest -v -m "dual_backend or postgres_only"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          ev = json.loads(Path("../artifacts/observability/postgres-test-evidence.json").read_text(encoding="utf-8"))
+          assert ev["actualBackend"] == "postgresql", ev
+          assert ev["actualPostgresTests"] > 0, ev
+          assert ev["actualSqliteTests"] == 0, ev
+          assert ev["backendMismatchCount"] == 0, ev
+          assert ev["totalFailed"] == 0, ev
+          print(f"Verified PostgreSQL evidence: {ev['actualPostgresTests']} passed on {ev['postgresVersion']}")
+          PY
+      - name: Upload PostgreSQL test evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: observability-postgres-evidence
+          path: artifacts/observability/postgres-test-evidence.json
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke

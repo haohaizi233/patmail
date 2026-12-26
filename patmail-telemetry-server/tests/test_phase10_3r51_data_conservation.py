@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.domain.measurement_catalog import DEFAULT_CATALOG_PATH
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
 
-def test_b09_data_conservation_100_unique_operations(tmp_path: Path) -> None:
+
+def test_b09_data_conservation_100_unique_operations(managed_db_url: str) -> None:
     """Independent expected counts: 70 verified, 10 failed, 8 skipped, 7 pending, 5 unknown."""
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'b09.db'}",
+        database_url=managed_db_url,
         environment="test",
         admin_api_key="b09-key",
         allow_dev_header_auth=True,

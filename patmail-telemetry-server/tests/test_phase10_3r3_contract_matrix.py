@@ -6,10 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _make_event(
@@ -50,11 +53,11 @@ def _make_event(
     }
 
 
-def test_r702_full_catalog_contract_compatibility_matrix(tmp_path: Path) -> None:
+def test_r702_full_catalog_contract_compatibility_matrix(managed_db_url: str) -> None:
     catalog_path = Path(__file__).resolve().parent.parent / "app" / "catalog" / "measurement-catalog.json"
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'matrix.db'}",
+        database_url=managed_db_url,
         environment="test",
         admin_api_key="matrix-admin-key",
         allow_dev_header_auth=True,

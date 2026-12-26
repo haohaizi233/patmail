@@ -5,14 +5,16 @@ from __future__ import annotations
 import copy
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.domain.measurement_catalog import DEFAULT_CATALOG_PATH, compute_catalog_digest
 from app.main import create_app
+
+pytestmark = pytest.mark.dual_backend
 
 
 def _make_n_plus_1_catalog(base: dict[str, Any]) -> dict[str, Any]:
@@ -48,13 +50,13 @@ def _make_n_plus_1_catalog(base: dict[str, Any]) -> dict[str, Any]:
     return cand
 
 
-def test_r906_synthetic_22nd_workflow_onboarding_and_hot_reclassify(tmp_path: Path) -> None:
+def test_r906_synthetic_22nd_workflow_onboarding_and_hot_reclassify(managed_db_url: str) -> None:
     # Ensure production catalog is completely clean of synthetic test workflow.
     prod_raw = DEFAULT_CATALOG_PATH.read_text(encoding="utf-8")
     assert "synthetic-observability-workflow" not in prod_raw
 
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'r906.db'}",
+        database_url=managed_db_url,
         environment="test",
         admin_api_key="test-admin-key",
         allow_dev_header_auth=True,

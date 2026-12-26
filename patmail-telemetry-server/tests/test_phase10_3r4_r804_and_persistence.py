@@ -8,19 +8,21 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.domain.measurement_catalog import compute_catalog_digest
 from app.main import create_app
 
+pytestmark = pytest.mark.dual_backend
 
-def _make_settings(tmp_path: Path, name: str = "r4.db") -> Settings:
+
+def _make_settings(db_url: str) -> Settings:
     return Settings(
-        database_url=f"sqlite:///{tmp_path / name}",
+        database_url=db_url,
         environment="test",
         admin_api_key="test-admin-key",
         allow_dev_header_auth=True,
@@ -142,8 +144,8 @@ def _nine_events(inst_id: str) -> list[dict[str, Any]]:
     return events
 
 
-def test_r802_nine_event_matrix_and_persistent_catalog_restart(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path, "r4_nine.db")
+def test_r802_nine_event_matrix_and_persistent_catalog_restart(managed_db_url: str) -> None:
+    settings = _make_settings(managed_db_url)
     client, admin_headers, tok = _setup_client(settings)
 
     cfg = client.get("/api/v1/telemetry/config").json()
@@ -224,8 +226,8 @@ def test_r802_nine_event_matrix_and_persistent_catalog_restart(tmp_path: Path) -
     assert restarted_new.get("/api/v1/metrics/overview", headers=admin_headers).json()["verifiedItems"] == 3
 
 
-def test_r804_annuity_20_case_multi_round_18_1_1_reconciliation(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path, "r4_annuity_1811.db")
+def test_r804_annuity_20_case_multi_round_18_1_1_reconciliation(managed_db_url: str) -> None:
+    settings = _make_settings(managed_db_url)
     client, admin_headers, tok = _setup_client(settings, inst_id="inst-an-1811")
     full_catalog = client.get("/api/v1/measurement-catalog", headers=admin_headers).json()["catalog"]
 
