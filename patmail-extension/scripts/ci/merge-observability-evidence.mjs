@@ -305,6 +305,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
           contract.requiresExpectedCounts !== undefined ? Boolean(contract.requiresExpectedCounts) : true
         const needsActualCounts =
           contract.requiresActualCounts !== undefined ? Boolean(contract.requiresActualCounts) : true
+        const needsServerVerification =
+          contract.requiresServerVerification !== undefined
+            ? Boolean(contract.requiresServerVerification)
+            : contract.requiredLayer === 'browser-e2e'
 
         const violationReasons = []
         const satisfied = matching.some(e => {
@@ -345,6 +349,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               violationReasons.push(`placeholder runId rejected (${rid})`)
               return false
             }
+            if (needsServerVerification && (!Array.isArray(e.serverRuns) || e.serverRuns.length === 0)) {
+              violationReasons.push('missing serverRuns verification evidence')
+              return false
+            }
             if (Array.isArray(e.serverRuns) && !e.serverRuns.includes(rid)) {
               violationReasons.push(`runId=${rid} not found in serverRuns`)
               return false
@@ -374,6 +382,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 return false
               }
             }
+          }
+          if (needsActualCounts && needsServerVerification && !isValidCountMap(e.serverProjection, contract.requiredCountKeys)) {
+            violationReasons.push('missing or invalid serverProjection verification evidence')
+            return false
           }
           if (needsActualCounts && isPlainObject(e.serverProjection)) {
             for (const k of Object.keys(e.actualCounts)) {

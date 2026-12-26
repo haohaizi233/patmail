@@ -38,6 +38,8 @@ function makeEntry(overrides: Partial<MergeEntry> = {}): MergeEntry {
     gitSha: SHA,
     result: 'passed',
     executionMode: 'real-business-ui-e2e',
+    serverRuns: ['run-transfer-1'],
+    serverProjection: { verified: 2, skipped: 1, failed: 1 },
     ...overrides,
   }
 }

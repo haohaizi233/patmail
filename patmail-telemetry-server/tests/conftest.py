@@ -73,15 +73,15 @@ def _classify_test(st: dict[str, Any], *, requires_db: bool) -> str:
 @contextmanager
 def _instrumented_transaction(self: Database) -> Iterator[Any]:
     nodeid = _CURRENT_TEST_NODE
-    if nodeid is not None:
-        st = _ensure_test_state(nodeid)
-        backend_name = "postgresql" if self.is_postgres else "sqlite"
-        with _TRACKER_LOCK:
-            st["observedBackends"].add(backend_name)
-            st["databaseOperationObserved"] = True
-            if self.is_postgres:
-                st["connectionVerified"] = True
     with _ORIG_DB_TRANSACTION(self) as conn:
+        if nodeid is not None:
+            st = _ensure_test_state(nodeid)
+            backend_name = "postgresql" if self.is_postgres else "sqlite"
+            with _TRACKER_LOCK:
+                st["observedBackends"].add(backend_name)
+                st["databaseOperationObserved"] = True
+                if self.is_postgres:
+                    st["connectionVerified"] = True
         yield conn
 
 
@@ -243,8 +243,6 @@ def managed_db_url(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[s
             st["fixtureBackend"] = info["actualBackend"]
             if info["actualBackend"] == "postgresql":
                 st["connectionVerified"] = True
-                st["observedBackends"].add("postgresql")
-                st["databaseOperationObserved"] = True
                 _SESSION_STATS["postgresVersion"] = info["databaseVersion"]
                 _SESSION_STATS["databaseName"] = info["databaseName"]
         yield url

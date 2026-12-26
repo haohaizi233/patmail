@@ -52,3 +52,14 @@ def test_c05_real_db_operation_records_observed_backend(managed_db_url: str) -> 
         cur = conn.cursor()
         cur.execute("SELECT 1")
         assert cur.fetchone() is not None
+
+
+def test_d08_fixture_probe_without_app_sql_is_not_postgresql_verified() -> None:
+    st = {
+        "requestedBackend": "postgresql",
+        "fixtureBackend": "postgresql",
+        "observedBackends": set(),
+        "connectionVerified": True,
+        "databaseOperationObserved": False,
+    }
+    assert _classify_test(st, requires_db=True) == "backend_unverified"

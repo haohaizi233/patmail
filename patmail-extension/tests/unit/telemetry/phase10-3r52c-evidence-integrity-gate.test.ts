@@ -143,4 +143,24 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
     expect(res.ok).toBe(false)
     expect(res.errors.join(' ')).toMatch(/layer=server-integration!=expected:browser-e2e/)
   })
+
+  it('D07: rejects browser-e2e evidence when serverRuns or serverProjection is deleted', () => {
+    const rNoRuns = mergeObservabilityEvidence([makeDoc({ serverRuns: undefined })], {
+      expectedGitSha: SHA,
+      expectedWorkflowRunId: GH_RUN_ID,
+      requiredScenarioIds: ['E2E-QIHU360-TRANSFER-UI'],
+      scenarioContracts: CONTRACT,
+    })
+    expect(rNoRuns.ok).toBe(false)
+    expect(rNoRuns.errors.join(' ')).toMatch(/missing serverRuns verification evidence/)
+
+    const rNoProj = mergeObservabilityEvidence([makeDoc({ serverProjection: undefined })], {
+      expectedGitSha: SHA,
+      expectedWorkflowRunId: GH_RUN_ID,
+      requiredScenarioIds: ['E2E-QIHU360-TRANSFER-UI'],
+      scenarioContracts: CONTRACT,
+    })
+    expect(rNoProj.ok).toBe(false)
+    expect(rNoProj.errors.join(' ')).toMatch(/missing or invalid serverProjection verification evidence/)
+  })
 })

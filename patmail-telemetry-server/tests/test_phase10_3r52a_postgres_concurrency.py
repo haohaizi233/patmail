@@ -41,11 +41,18 @@ def _make_catalog(base: dict[str, Any], version: str) -> dict[str, Any]:
 
 
 def test_pg_backend_self_verification(managed_db_url: str) -> None:
+    from app.core.database import Database
+
     info = verify_database_backend(managed_db_url)
     assert info["requestedBackend"] == "postgresql"
     assert info["actualBackend"] == "postgresql"
     assert "PostgreSQL" in info["databaseVersion"]
     assert info["schemaName"].startswith("patmail_test_")
+    db = Database(managed_db_url)
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        assert cur.fetchone() is not None
 
 
 def test_pg_concurrent_catalog_activation_cas_race(managed_db_url: str) -> None:
