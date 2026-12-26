@@ -142,9 +142,80 @@ const filteredRollout = computed(() => {
 const appliedCount = computed(
   () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'applied').length,
 )
+const pendingCount = computed(
+  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'pending').length,
+)
+const rejectedCount = computed(
+  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'rejected').length,
+)
+const offlineCount = computed(
+  () => rollout.value.filter(r => r.connectivityState === 'offline').length,
+)
+const revokedCount = computed(
+  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'revoked').length,
+)
 const adoptionPct = computed(() =>
   rollout.value.length > 0 ? Math.round((appliedCount.value / rollout.value.length) * 100) : 0,
 )
+
+function formatLocalTime(iso: string | null | undefined): string {
+  if (!iso) return '暂无连接'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function appStateBadgeClass(state: string): string {
+  if (state === 'applied') return 'badge ok'
+  if (state === 'pending') return 'badge warn'
+  if (state === 'rejected' || state === 'revoked') return 'badge err'
+  return 'badge pc-badge-neutral'
+}
+
+function appStateLabel(state: string): string {
+  const map: Record<string, string> = {
+    applied: '已应用',
+    pending: '待应用',
+    rejected: '已拒绝',
+    revoked: '已吊销',
+  }
+  return map[state] ?? state
+}
+
+function connBadgeClass(state: string): string {
+  if (state === 'online') return 'badge ok'
+  if (state === 'offline') return 'badge err'
+  return 'badge pc-badge-neutral'
+}
+
+function connStateLabel(state: string): string {
+  const map: Record<string, string> = {
+    online: '在线',
+    offline: '离线',
+    unknown: '未知',
+  }
+  return map[state] ?? state
+}
+
+function versionBadgeClass(status: string): string {
+  if (status === 'published' || status === 'active') return 'badge ok'
+  if (status === 'draft') return 'badge warn'
+  if (status === 'revoked') return 'badge err'
+  return 'badge pc-badge-neutral'
+}
+
+function versionStatusLabel(status: string): string {
+  const map: Record<string, string> = {
+    published: '已发布',
+    superseded: '已替代',
+    draft: '草稿',
+    active: '生效中',
+    revoked: '已撤销',
+    expired: '已过期',
+  }
+  return map[status] ?? status
+}
 
 const changeSummary = computed(() => {
   const base = baselineSnapshot.value
@@ -324,114 +395,253 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="panel" style="display: grid; gap: 16px;">
-    <div style="display: flex; justify-content: space-between; align-items: center;">
-      <h2 style="margin: 0;">遥测策略中心（当前编辑基线 v{{ baselineRevision }}）</h2>
-      <button type="button" @click="loadAll(false)">刷新并同步基线</button>
-    </div>
-
-    <div v-if="statusMsg" style="color: #15803d;">{{ statusMsg }}</div>
-    <div v-if="errorMsg" style="color: #b91c1c;">{{ errorMsg }}</div>
-
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px;">
-      <div>
-        <h3>采集策略</h3>
-        <label style="font-weight: 600;"><input v-model="draft.enabled" type="checkbox" /> 全局普通业务日志采集开关</label><br />
-        <label><input v-model="draft.workflowLifecycle" type="checkbox" /> 工作流生命周期</label><br />
-        <label><input v-model="draft.businessOutcomes" type="checkbox" /> 业务确认结果</label><br />
-        <label><input v-model="draft.errors" type="checkbox" /> 错误与异常</label><br />
-        <label><input v-model="draft.wal" type="checkbox" /> WAL 与恢复</label><br />
-        <label>性能采样 (0-1) <input v-model.number="draft.sampleRate" type="number" step="0.05" min="0" max="1" /></label><br />
-        <label>慢请求阈值 (ms) <input v-model.number="draft.slowThresholdMs" type="number" min="100" /></label>
+  <section class="pc-stack">
+    <!-- 顶部栏 -->
+    <header class="card pc-header">
+      <div class="pc-header-left">
+        <h2 class="pc-title">遥测策略中心</h2>
+        <span class="pc-version-pill">当前编辑基线 v{{ baselineRevision }}</span>
       </div>
-      <div>
-        <h3>增量上传策略</h3>
-        <label style="font-weight: 600;"><input v-model="draft.syncEnabled" type="checkbox" /> 启用上传</label><br />
-        <label>开始时间 <input v-model="draft.windowStart" type="text" placeholder="12:00" /></label><br />
-        <label>结束时间 <input v-model="draft.windowEnd" type="text" placeholder="14:00" /></label><br />
-        <label>错峰分钟 <input v-model.number="draft.jitterMinutes" type="number" min="0" /></label><br />
-        <label>每批事件数 <input v-model.number="draft.maxBatchEvents" type="number" min="1" max="1000" /></label><br />
-        <label>保留天数 <input v-model.number="draft.acknowledgedDays" type="number" min="1" max="365" /></label>
+      <button type="button" class="btn" @click="loadAll(false)">刷新并同步基线</button>
+    </header>
+
+    <div v-if="statusMsg" class="pc-alert ok">{{ statusMsg }}</div>
+    <div v-if="errorMsg" class="pc-alert err">{{ errorMsg }}</div>
+
+    <!-- 采集策略 & 增量上传策略 -->
+    <div class="pc-grid-2">
+      <div class="card pc-section">
+        <div class="pc-card-head">
+          <h3 class="pc-card-title">采集策略</h3>
+          <span class="pc-card-sub">控制终端采集范围与采样阈值</span>
+        </div>
+
+        <label class="pc-switch pc-switch-master">
+          <span class="pc-switch-text">
+            <strong>全局普通业务日志采集开关</strong>
+            <small>关闭后所有工作流停止写入普通业务日志</small>
+          </span>
+          <input v-model="draft.enabled" type="checkbox" class="pc-switch-input" />
+          <span class="pc-switch-track" aria-hidden="true" />
+        </label>
+
+        <div class="pc-switch-grid">
+          <label class="pc-switch pc-switch-compact">
+            <span>工作流生命周期</span>
+            <input v-model="draft.workflowLifecycle" type="checkbox" class="pc-switch-input" />
+            <span class="pc-switch-track" aria-hidden="true" />
+          </label>
+          <label class="pc-switch pc-switch-compact">
+            <span>业务确认结果</span>
+            <input v-model="draft.businessOutcomes" type="checkbox" class="pc-switch-input" />
+            <span class="pc-switch-track" aria-hidden="true" />
+          </label>
+          <label class="pc-switch pc-switch-compact">
+            <span>错误与异常</span>
+            <input v-model="draft.errors" type="checkbox" class="pc-switch-input" />
+            <span class="pc-switch-track" aria-hidden="true" />
+          </label>
+          <label class="pc-switch pc-switch-compact">
+            <span>WAL 与恢复</span>
+            <input v-model="draft.wal" type="checkbox" class="pc-switch-input" />
+            <span class="pc-switch-track" aria-hidden="true" />
+          </label>
+        </div>
+
+        <div class="pc-form-grid">
+          <label class="pc-field">
+            <span>性能采样 (0-1)</span>
+            <input v-model.number="draft.sampleRate" type="number" step="0.05" min="0" max="1" class="pc-input" />
+          </label>
+          <label class="pc-field">
+            <span>慢请求阈值 (ms)</span>
+            <input v-model.number="draft.slowThresholdMs" type="number" min="100" class="pc-input" />
+          </label>
+        </div>
+      </div>
+
+      <div class="card pc-section">
+        <div class="pc-card-head">
+          <h3 class="pc-card-title">增量上传策略</h3>
+          <span class="pc-card-sub">午休窗口错峰批量上报与保留策略</span>
+        </div>
+
+        <label class="pc-switch pc-switch-master">
+          <span class="pc-switch-text">
+            <strong>启用上传</strong>
+            <small>允许终端在指定窗口内自动同步本地日志</small>
+          </span>
+          <input v-model="draft.syncEnabled" type="checkbox" class="pc-switch-input" />
+          <span class="pc-switch-track" aria-hidden="true" />
+        </label>
+
+        <div class="pc-form-grid">
+          <label class="pc-field">
+            <span>开始时间</span>
+            <input v-model="draft.windowStart" type="text" placeholder="12:00" class="pc-input" />
+          </label>
+          <label class="pc-field">
+            <span>结束时间</span>
+            <input v-model="draft.windowEnd" type="text" placeholder="14:00" class="pc-input" />
+          </label>
+          <label class="pc-field">
+            <span>错峰分钟</span>
+            <input v-model.number="draft.jitterMinutes" type="number" min="0" class="pc-input" />
+          </label>
+          <label class="pc-field">
+            <span>每批事件数</span>
+            <input v-model.number="draft.maxBatchEvents" type="number" min="1" max="1000" class="pc-input" />
+          </label>
+          <label class="pc-field">
+            <span>保留天数</span>
+            <input v-model.number="draft.acknowledgedDays" type="number" min="1" max="365" class="pc-input" />
+          </label>
+        </div>
       </div>
     </div>
 
-    <div>
-      <h3>工作流级采集覆盖（三态：继承 / 允许 / 禁止）</h3>
-      <input
-        v-model="workflowQuery"
-        type="text"
-        placeholder="按工作流 ID、名称或分类筛选"
-        style="margin-bottom: 8px; width: 280px;"
-      />
-      <table v-if="filteredCatalog.length" style="width: 100%; border-collapse: collapse;">
-        <thead><tr><th>工作流</th><th>分类</th><th>来源</th><th>策略覆盖</th></tr></thead>
-        <tbody>
-          <tr v-for="wf in filteredCatalog" :key="wf.workflow_id">
-            <td>{{ wf.display_name }} ({{ wf.workflow_id }})</td>
-            <td>{{ wf.category_id }}</td>
-            <td>{{ wf.source }}</td>
-            <td>
-              <select
-                :value="getWorkflowOverride(wf.workflow_id)"
-                @change="setWorkflowOverride(wf.workflow_id, ($event.target as HTMLSelectElement).value as OverrideMode)"
-              >
-                <option value="inherit">inherit（继承全局）</option>
-                <option value="enabled">enabled（允许）</option>
-                <option value="disabled">disabled（禁止）</option>
-              </select>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else style="opacity: 0.75;">暂无已上报工作流目录（终端上报后自动展示）</p>
+    <!-- 工作流级采集覆盖 -->
+    <div class="card pc-section">
+      <div class="pc-card-head pc-card-head-row">
+        <div>
+          <h3 class="pc-card-title">
+            工作流级采集覆盖
+            <span class="badge pc-badge-neutral pc-count-pill">{{ uniqueCatalog.length }}</span>
+          </h3>
+          <span class="pc-card-sub">三态覆盖：继承全局 / 允许 / 禁止</span>
+        </div>
+        <input
+          v-model="workflowQuery"
+          type="text"
+          placeholder="按工作流 ID、名称或分类筛选"
+          class="pc-input pc-search-input"
+        />
+      </div>
+
+      <div v-if="filteredCatalog.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>工作流</th>
+              <th>分类</th>
+              <th>来源</th>
+              <th style="width: 220px;">策略覆盖</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="wf in filteredCatalog" :key="wf.workflow_id">
+              <td>
+                <div class="pc-wf-name">{{ wf.display_name }}</div>
+                <div class="pc-mono pc-muted">{{ wf.workflow_id }}</div>
+              </td>
+              <td>{{ wf.category_id }}</td>
+              <td><span class="badge pc-badge-neutral">{{ wf.source }}</span></td>
+              <td>
+                <select
+                  class="pc-select"
+                  :value="getWorkflowOverride(wf.workflow_id)"
+                  @change="setWorkflowOverride(wf.workflow_id, ($event.target as HTMLSelectElement).value as OverrideMode)"
+                >
+                  <option value="inherit">继承全局 (inherit)</option>
+                  <option value="enabled">允许 (enabled)</option>
+                  <option value="disabled">禁止 (disabled)</option>
+                </select>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty pc-empty-compact">暂无已上报工作流目录（终端上报后自动展示）</div>
     </div>
 
-    <div v-if="changeSummary.length" style="background: rgba(148,163,184,0.12); padding: 8px 12px; border-radius: 6px;">
-      <strong>待发布变更预览：</strong>
-      <span>{{ changeSummary.join('；') }}</span>
+    <!-- 待发布变更预览与发布栏 -->
+    <div class="card pc-publish-card">
+      <div v-if="changeSummary.length" class="pc-diff-box">
+        <span class="pc-diff-label">待发布变更预览</span>
+        <div class="pc-diff-pills">
+          <span v-for="(diff, idx) in changeSummary" :key="idx" class="pc-diff-pill">{{ diff }}</span>
+        </div>
+      </div>
+      <div class="pc-publish-bar">
+        <input v-model="draft.notes" type="text" placeholder="发布说明（可选）" class="pc-input pc-publish-input" />
+        <button type="button" class="btn primary pc-publish-btn" @click="saveAndPublish">保存并发布新策略</button>
+      </div>
     </div>
 
-    <div style="display: flex; gap: 8px; align-items: center;">
-      <input v-model="draft.notes" type="text" placeholder="发布说明（可选）" style="flex: 1;" />
-      <button type="button" @click="saveAndPublish">保存并发布新策略</button>
-    </div>
-
-    <div>
-      <h3>限时开发者诊断</h3>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
-        <input v-model="diagForm.installationId" type="text" placeholder="终端 ID (installationId)" />
-        <select v-if="uniqueCatalog.length" v-model="diagForm.workflowId">
+    <!-- 限时开发者诊断 -->
+    <div class="card pc-section">
+      <div class="pc-card-head">
+        <h3 class="pc-card-title">限时开发者诊断</h3>
+        <span class="pc-card-sub">按终端与工作流临时开启高细粒度诊断会话</span>
+      </div>
+      <div class="pc-diag-bar">
+        <input
+          v-model="diagForm.installationId"
+          type="text"
+          placeholder="终端 ID (installationId)"
+          class="pc-input pc-diag-id"
+        />
+        <select v-if="uniqueCatalog.length" v-model="diagForm.workflowId" class="pc-select pc-diag-wf">
           <option value="">选择工作流</option>
           <option value="*">*（全局授权诊断）</option>
           <option v-for="wf in uniqueCatalog" :key="wf.workflow_id" :value="wf.workflow_id">
             {{ wf.display_name }} ({{ wf.workflow_id }})
           </option>
         </select>
-        <input v-else v-model="diagForm.workflowId" type="text" placeholder="工作流 ID" />
-        <input v-model.number="diagForm.durationMinutes" type="number" min="5" max="240" style="width: 90px;" />
-        <button type="button" @click="startDiagnostic">开启诊断</button>
+        <input v-else v-model="diagForm.workflowId" type="text" placeholder="工作流 ID" class="pc-input pc-diag-wf" />
+        <div class="pc-diag-duration">
+          <input
+            v-model.number="diagForm.durationMinutes"
+            type="number"
+            min="5"
+            max="240"
+            class="pc-input"
+            aria-label="诊断时长（分钟）"
+          />
+          <span class="pc-unit">分钟</span>
+        </div>
+        <button type="button" class="btn primary" @click="startDiagnostic">开启诊断</button>
       </div>
-      <table v-if="diagnostics.length" style="width: 100%; border-collapse: collapse;">
-        <thead><tr><th>会话</th><th>终端</th><th>工作流</th><th>状态</th><th>过期时间</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="d in diagnostics" :key="d.session_id">
-            <td>{{ d.session_id }}</td>
-            <td>{{ d.installation_id }}</td>
-            <td>{{ d.workflow_id }}</td>
-            <td>{{ d.status }}</td>
-            <td>{{ d.expires_at }}</td>
-            <td>
-              <button v-if="d.status === 'active'" type="button" @click="revokeDiagnostic(d.session_id)">撤销</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+
+      <div v-if="diagnostics.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>会话</th>
+              <th>终端</th>
+              <th>工作流</th>
+              <th>状态</th>
+              <th>过期时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="d in diagnostics" :key="d.session_id">
+              <td class="pc-mono">{{ d.session_id }}</td>
+              <td class="pc-mono">{{ d.installation_id }}</td>
+              <td class="pc-mono">{{ d.workflow_id }}</td>
+              <td><span :class="versionBadgeClass(d.status)">{{ versionStatusLabel(d.status) }}</span></td>
+              <td class="pc-nowrap pc-muted">{{ formatLocalTime(d.expires_at) }}</td>
+              <td>
+                <button v-if="d.status === 'active'" type="button" class="btn pc-btn-sm pc-btn-danger" @click="revokeDiagnostic(d.session_id)">
+                  撤销
+                </button>
+                <span v-else class="pc-muted">-</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
-    <div>
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-        <h3 style="margin: 0;">终端策略生效情况</h3>
-        <select v-model="rolloutFilter">
+    <!-- 终端策略生效情况 -->
+    <div class="card pc-section">
+      <div class="pc-card-head pc-card-head-row">
+        <div>
+          <h3 class="pc-card-title">终端策略生效情况</h3>
+          <span class="pc-card-sub">各终端当前策略版本与最近心跳状态</span>
+        </div>
+        <select v-model="rolloutFilter" class="pc-select pc-filter-select">
           <option value="all">全部状态</option>
           <option value="applied">已应用</option>
           <option value="pending">待应用</option>
@@ -440,51 +650,583 @@ onMounted(() => {
           <option value="revoked">已吊销</option>
         </select>
       </div>
-      <p style="margin: 4px 0 8px; opacity: 0.85;">
-        目标终端：{{ rollout.length }}
-        · 当前目标版本应用率：{{ adoptionPct }}%
-        · 已应用：{{ appliedCount }}
-        · 待应用：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'pending').length }}
-        · 拒绝：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'rejected').length }}
-        · 离线：{{ rollout.filter(r => r.connectivityState === 'offline').length }}
-        · 已吊销：{{ rollout.filter(r => (r.policyApplicationState || r.state) === 'revoked').length }}
-      </p>
-      <table v-if="filteredRollout.length" style="width: 100%; border-collapse: collapse;">
-        <thead><tr><th>终端</th><th>部门</th><th>版本</th><th>当前策略</th><th>目标策略</th><th>应用状态</th><th>在线状态</th><th>错误原因</th><th>最近检查</th></tr></thead>
-        <tbody>
-          <tr v-for="r in filteredRollout" :key="r.installation_id">
-            <td>{{ r.installation_id }}</td>
-            <td>{{ r.department_id || '-' }}</td>
-            <td>{{ r.extension_version }}</td>
-            <td>v{{ r.applied_revision }}</td>
-            <td>v{{ r.target_revision }}</td>
-            <td>{{ r.policyApplicationState || r.state }}</td>
-            <td>{{ r.connectivityState || 'unknown' }}</td>
-            <td>{{ r.last_error || '-' }}</td>
-            <td>{{ r.last_checked_at || '暂无连接' }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else>暂无匹配终端记录</p>
+
+      <div class="pc-kpi-strip">
+        <div class="pc-kpi-item">
+          <span>目标终端</span>
+          <strong>{{ rollout.length }}</strong>
+        </div>
+        <div class="pc-kpi-item accent">
+          <span>应用率</span>
+          <strong>{{ adoptionPct }}%</strong>
+        </div>
+        <div class="pc-kpi-item ok">
+          <span>已应用</span>
+          <strong>{{ appliedCount }}</strong>
+        </div>
+        <div class="pc-kpi-item warn">
+          <span>待应用</span>
+          <strong>{{ pendingCount }}</strong>
+        </div>
+        <div class="pc-kpi-item err">
+          <span>拒绝</span>
+          <strong>{{ rejectedCount }}</strong>
+        </div>
+        <div class="pc-kpi-item">
+          <span>离线</span>
+          <strong>{{ offlineCount }}</strong>
+        </div>
+        <div class="pc-kpi-item">
+          <span>已吊销</span>
+          <strong>{{ revokedCount }}</strong>
+        </div>
+      </div>
+
+      <div v-if="filteredRollout.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>终端</th>
+              <th>部门</th>
+              <th>版本</th>
+              <th>当前策略</th>
+              <th>目标策略</th>
+              <th>应用状态</th>
+              <th>在线状态</th>
+              <th>错误原因</th>
+              <th>最近检查</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in filteredRollout" :key="r.installation_id">
+              <td class="pc-mono">{{ r.installation_id }}</td>
+              <td>{{ r.department_id || '-' }}</td>
+              <td class="pc-mono">{{ r.extension_version }}</td>
+              <td><span class="pc-rev-pill">v{{ r.applied_revision }}</span></td>
+              <td><span class="pc-rev-pill target">v{{ r.target_revision }}</span></td>
+              <td>
+                <span
+                  :class="appStateBadgeClass(r.policyApplicationState || r.state)"
+                  :title="r.policyApplicationState || r.state"
+                >
+                  {{ appStateLabel(r.policyApplicationState || r.state) }}
+                </span>
+              </td>
+              <td>
+                <span
+                  :class="connBadgeClass(r.connectivityState || 'unknown')"
+                  :title="r.connectivityState || 'unknown'"
+                >
+                  {{ connStateLabel(r.connectivityState || 'unknown') }}
+                </span>
+              </td>
+              <td class="pc-muted">{{ r.last_error || '-' }}</td>
+              <td class="pc-nowrap pc-muted" :title="r.last_checked_at || ''">{{ formatLocalTime(r.last_checked_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty pc-empty-compact">暂无匹配终端记录</div>
     </div>
 
-    <div>
-      <h3>发布历史</h3>
-      <table v-if="versions.length" style="width: 100%; border-collapse: collapse;">
-        <thead><tr><th>版本</th><th>状态</th><th>发布人</th><th>时间</th><th>说明</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="v in versions" :key="`${v.policy_id}-${v.revision}`">
-            <td>v{{ v.revision }}</td>
-            <td>{{ v.status }}</td>
-            <td>{{ v.created_by }}</td>
-            <td>{{ v.published_at || v.created_at }}</td>
-            <td>{{ v.notes || '-' }}</td>
-            <td>
-              <button v-if="v.status === 'superseded'" type="button" @click="rollbackTo(v.revision)">回滚</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 发布历史 -->
+    <div class="card pc-section">
+      <div class="pc-card-head">
+        <h3 class="pc-card-title">发布历史</h3>
+        <span class="pc-card-sub">历史策略版本审计与一键回滚</span>
+      </div>
+      <div v-if="versions.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>版本</th>
+              <th>状态</th>
+              <th>发布人</th>
+              <th>时间</th>
+              <th>说明</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="v in versions" :key="`${v.policy_id}-${v.revision}`">
+              <td><span class="pc-rev-pill">v{{ v.revision }}</span></td>
+              <td><span :class="versionBadgeClass(v.status)" :title="v.status">{{ versionStatusLabel(v.status) }}</span></td>
+              <td>{{ v.created_by }}</td>
+              <td class="pc-nowrap pc-muted">{{ formatLocalTime(v.published_at || v.created_at) }}</td>
+              <td>{{ v.notes || '-' }}</td>
+              <td>
+                <button v-if="v.status === 'superseded'" type="button" class="btn pc-btn-sm" @click="rollbackTo(v.revision)">
+                  回滚
+                </button>
+                <span v-else class="pc-muted">-</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty pc-empty-compact">暂无历史发布记录</div>
     </div>
   </section>
 </template>
+
+<style scoped>
+.pc-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pc-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+}
+
+.pc-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pc-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pc-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pc-alert {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.pc-alert.ok {
+  background: var(--ok-soft);
+  border: 1px solid #b7e3cb;
+  color: var(--ok);
+}
+
+.pc-alert.err {
+  background: var(--err-soft);
+  border: 1px solid #f2c0c0;
+  color: var(--err);
+}
+
+.pc-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+}
+
+.pc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+
+.pc-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pc-card-head-row {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pc-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pc-card-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pc-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  user-select: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fafbfd;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pc-switch:hover {
+  border-color: #cbd3e3;
+  background: #f4f6fb;
+}
+
+.pc-switch-master {
+  padding: 12px 14px;
+  background: #fcf7fa;
+  border-color: #f1d4e2;
+}
+
+.pc-switch-master:hover {
+  background: #faeff5;
+  border-color: #e6b8cf;
+}
+
+.pc-switch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pc-switch-text strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pc-switch-text small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pc-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pc-switch-compact {
+  padding: 9px 12px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pc-switch-input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.pc-switch-track {
+  position: relative;
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: #cfd6e3;
+  transition: background 0.18s ease;
+}
+
+.pc-switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  transition: transform 0.18s ease;
+}
+
+.pc-switch-input:checked + .pc-switch-track {
+  background: var(--primary);
+}
+
+.pc-switch-input:checked + .pc-switch-track::after {
+  transform: translateX(16px);
+}
+
+.pc-switch-input:focus-visible + .pc-switch-track {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.pc-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.pc-input,
+.pc-select {
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.pc-input:focus,
+.pc-select:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(201, 59, 123, 0.14);
+}
+
+.pc-search-input {
+  width: 280px;
+  max-width: 100%;
+}
+
+.pc-publish-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  background: #fafbfe;
+}
+
+.pc-diff-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f1f4fa;
+  border: 1px solid #dfe6f2;
+  font-size: 12px;
+}
+
+.pc-diff-label {
+  font-weight: 600;
+  color: #364561;
+  white-space: nowrap;
+}
+
+.pc-diff-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pc-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #d7dfec;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.pc-publish-bar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.pc-publish-input {
+  flex: 1;
+  min-width: 220px;
+}
+
+.pc-publish-btn {
+  height: 36px;
+  padding: 0 18px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pc-diag-bar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.pc-diag-id {
+  flex: 1.2;
+  min-width: 200px;
+}
+
+.pc-diag-wf {
+  flex: 1;
+  min-width: 180px;
+}
+
+.pc-diag-duration {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 126px;
+}
+
+.pc-diag-duration .pc-input {
+  width: 100%;
+}
+
+.pc-unit {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pc-filter-select {
+  min-width: 132px;
+}
+
+.pc-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+  gap: 10px;
+}
+
+.pc-kpi-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fafbfd;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pc-kpi-item span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pc-kpi-item strong {
+  font-size: 19px;
+  line-height: 1.1;
+  color: var(--text);
+}
+
+.pc-kpi-item.accent {
+  background: var(--primary-soft);
+  border-color: #f1d4e2;
+}
+.pc-kpi-item.accent strong { color: var(--primary); }
+
+.pc-kpi-item.ok {
+  background: var(--ok-soft);
+  border-color: #ccead9;
+}
+.pc-kpi-item.ok strong { color: var(--ok); }
+
+.pc-kpi-item.warn {
+  background: var(--warn-soft);
+  border-color: #f5dfb8;
+}
+.pc-kpi-item.warn strong { color: var(--warn); }
+
+.pc-kpi-item.err {
+  background: var(--err-soft);
+  border-color: #f4cbcb;
+}
+.pc-kpi-item.err strong { color: var(--err); }
+
+.pc-wf-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.pc-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.pc-muted {
+  color: var(--muted);
+}
+
+.pc-nowrap {
+  white-space: nowrap;
+}
+
+.pc-rev-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #eef1f7;
+  color: #364561;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.pc-rev-pill.target {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.pc-badge-neutral {
+  background: #eef1f7;
+  color: #4a5772;
+}
+
+.pc-count-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+}
+
+.pc-empty-compact {
+  padding: 20px 12px;
+  font-size: 13px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: #fafbfd;
+}
+
+.pc-btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.pc-btn-danger {
+  color: var(--err);
+  border-color: #efc4c4;
+}
+
+.pc-btn-danger:hover {
+  background: var(--err-soft);
+}
+</style>
