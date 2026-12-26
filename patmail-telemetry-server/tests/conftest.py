@@ -111,9 +111,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     _CURRENT_TEST_NODE = item.nodeid
     _CURRENT_TEST_START[item.nodeid] = time.perf_counter()
     st = _ensure_test_state(item.nodeid)
-    st["requiresDb"] = bool(
-        item.get_closest_marker("dual_backend") or item.get_closest_marker("postgres_only") or "managed_db_url" in getattr(item, "fixturenames", ())
-    )
+    fixtures = getattr(item, "fixturenames", ())
+    st["requiresDb"] = bool(item.get_closest_marker("postgres_only") or "managed_db_url" in fixtures)
 
 
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
@@ -244,6 +243,8 @@ def managed_db_url(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[s
             st["fixtureBackend"] = info["actualBackend"]
             if info["actualBackend"] == "postgresql":
                 st["connectionVerified"] = True
+                st["observedBackends"].add("postgresql")
+                st["databaseOperationObserved"] = True
                 _SESSION_STATS["postgresVersion"] = info["databaseVersion"]
                 _SESSION_STATS["databaseName"] = info["databaseName"]
         yield url

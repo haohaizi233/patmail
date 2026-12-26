@@ -100,8 +100,8 @@ describe('Phase 10.3-R5.2C C07: production SDK batch persistence & fair IndexedD
     }
 
     expect(claimed).not.toBeNull()
-    expect(claimed!.events).toHaveLength(15)
-    expect(claimed!.batch.catalogBinding?.state).toBe('known')
+    expect(claimed?.events).toHaveLength(15)
+    expect(claimed?.batch.catalogBinding?.state).toBe('known')
     expect(attempts).toBeLessThanOrEqual(5)
     await store.close()
   })
