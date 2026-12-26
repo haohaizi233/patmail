@@ -146,16 +146,16 @@ def test_a01_snapshot_immutability_and_constant_db_revision_checks(managed_db_ur
     assert svc.acquire_active_snapshot().summary()["workflowCount"] > 0
     assert len(svc.acquire_active_snapshot().export_full()["workflows"]) > 0
 
-    # Verify DB revision check count is O(1) (exactly 1 per batch) regardless of event count.
-    orig_read_rev = svc._read_database_revision
+    # Verify DB revision+history check is O(1) (exactly 1 atomic query per batch) regardless of event count.
+    orig_read_atomic = svc._read_state_and_history_atomic
     calls = 0
 
-    def counting_read_rev() -> tuple[int, str, str] | None:
+    def counting_read_atomic() -> tuple[tuple[int, str, str] | None, tuple[int, str] | None]:
         nonlocal calls
         calls += 1
-        return orig_read_rev()
+        return orig_read_atomic()
 
-    monkeypatch.setattr(svc, "_read_database_revision", counting_read_rev)
+    monkeypatch.setattr(svc, "_read_state_and_history_atomic", counting_read_atomic)
 
     for batch_idx, event_count in enumerate([1, 50], start=1):
         calls = 0

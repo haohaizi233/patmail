@@ -325,14 +325,27 @@ export class TelemetrySyncScheduler {
         const effectiveMaxEvents = this.runtimeBatchCap !== null
           ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap)
           : this.policy.maxBatchEvents
-        const step = await this.store.claimPendingBatchStep({
+        const hasOwnClaimOverride = Object.prototype.hasOwnProperty.call(this.store, 'claimPendingBatch')
+        const canUseStepClaim =
+          typeof (this.store as { claimPendingBatchStep?: unknown }).claimPendingBatchStep === 'function' &&
+          !hasOwnClaimOverride
+        const claimOptions = {
           maxEvents: effectiveMaxEvents,
           maxBytes: this.policy.maxBatchBytes,
           nowMs: this.now(),
-          startAfterSequence: scanAfterSequence,
-          ...(this.maxScanRecordsPerStep !== undefined ? { maxScanRecords: this.maxScanRecordsPerStep } : {}),
           ...(skippedBindingKeys.size > 0 ? { excludeBindingKeys: skippedBindingKeys } : {}),
-        })
+        }
+        const step = canUseStepClaim
+          ? await this.store.claimPendingBatchStep({
+              ...claimOptions,
+              startAfterSequence: scanAfterSequence,
+              ...(this.maxScanRecordsPerStep !== undefined ? { maxScanRecords: this.maxScanRecordsPerStep } : {}),
+            })
+          : {
+              claimed: await this.store.claimPendingBatch(claimOptions),
+              hitScanCap: false,
+              nextAfterSequence: scanAfterSequence,
+            }
         if (!step.claimed) {
           if (step.hitScanCap) {
             if (wrappedOnce) {
@@ -353,7 +366,9 @@ export class TelemetrySyncScheduler {
             await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
             continue
           }
-          await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
+          if (initialScanCursor > 0 || syncState.scanResumeAfterSequence) {
+            await this.store.updateSyncState({ scanResumeAfterSequence: 0 })
+          }
           break
         }
         const claimed = step.claimed

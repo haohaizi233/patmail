@@ -147,6 +147,46 @@ class MeasurementCatalogService:
             catalog=isolated,
         )
 
+    def _read_state_and_history_atomic(
+        self,
+    ) -> tuple[tuple[int, str, str] | None, tuple[int, str] | None]:
+        """Read singleton catalog pointer and latest history row in ONE atomic SQL snapshot."""
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT
+                  s.revision AS state_revision,
+                  s.active_digest AS state_digest,
+                  s.updated_at AS state_updated_at,
+                  h.revision AS hist_revision,
+                  h.to_digest AS hist_digest
+                FROM (SELECT 1 AS anchor) AS _a
+                LEFT JOIN (
+                  SELECT revision, active_digest, updated_at
+                  FROM measurement_catalog_state
+                  WHERE id = 'singleton'
+                ) AS s ON 1 = 1
+                LEFT JOIN (
+                  SELECT revision, to_digest
+                  FROM measurement_catalog_history
+                  ORDER BY revision DESC
+                  LIMIT 1
+                ) AS h ON 1 = 1
+                """
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None, None
+            state_rev = _row_val(row, "state_revision", 0)
+            state_digest = _row_val(row, "state_digest", 1)
+            state_updated_at = _row_val(row, "state_updated_at", 2)
+            hist_rev = _row_val(row, "hist_revision", 3)
+            hist_digest = _row_val(row, "hist_digest", 4)
+            state = (int(state_rev), str(state_digest), str(state_updated_at)) if state_rev is not None else None
+            hist_latest = (int(hist_rev), str(hist_digest)) if hist_rev is not None else None
+            return state, hist_latest
+
     def _read_history_latest(self) -> tuple[int, str] | None:
         with self.db.transaction() as conn:
             cur = conn.cursor()
@@ -163,8 +203,7 @@ class MeasurementCatalogService:
         Raises CatalogUnavailableError instead of returning a known-stale snapshot on DB/digest/history errors.
         """
         try:
-            state = self._read_database_revision()
-            hist_latest = self._read_history_latest()
+            state, hist_latest = self._read_state_and_history_atomic()
         except Exception as exc:
             self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
             raise CatalogUnavailableError("db_revision_check_failed") from exc
@@ -262,8 +301,7 @@ class MeasurementCatalogService:
     def bootstrap(self) -> dict[str, Any]:
         """Load active catalog and revision from DB; seed from trusted file only if DB is genuinely empty."""
         with self._sync_lock:
-            state = self._read_database_revision()
-            hist_latest = self._read_history_latest()
+            state, hist_latest = self._read_state_and_history_atomic()
             if state is None and hist_latest is not None:
                 self._has_initialized_db_state = True
                 self._active_snapshot = None
@@ -853,8 +891,7 @@ class MeasurementCatalogService:
         }
 
     def health_snapshot(self) -> dict[str, Any]:
-        db_state = self._read_database_revision()
-        hist_latest = self._read_history_latest()
+        db_state, hist_latest = self._read_state_and_history_atomic()
         db_rev = db_state[0] if db_state is not None else 0
         db_digest = db_state[1] if db_state is not None else None
         summary = self.catalog.summary()

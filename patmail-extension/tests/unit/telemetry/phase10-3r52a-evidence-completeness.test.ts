@@ -51,6 +51,8 @@ function validAnnuityEntry(overrides: Record<string, unknown> = {}) {
     assertionCount: 6,
     expectedCounts: { verified: 4, pending: 1, failed: 1 },
     actualCounts: { verified: 4, pending: 1, failed: 1 },
+    serverRuns: ['run-annuity-001'],
+    serverProjection: { verified: 4, pending: 1, failed: 1 },
     gitSha: SHA,
     ...overrides,
   }
@@ -112,6 +114,8 @@ describe('Phase 10.3-R5.2A A02 evidence completeness gate', () => {
             assertionCount: 7,
             expectedCounts: { verified: 2, skipped: 1, failed: 1 },
             actualCounts: { verified: 2, skipped: 1, failed: 1 },
+            serverRuns: ['run-transfer-001'],
+            serverProjection: { verified: 2, skipped: 1, failed: 1 },
             gitSha: SHA,
           },
         ]),
