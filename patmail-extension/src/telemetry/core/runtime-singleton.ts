@@ -12,6 +12,7 @@ import { TelemetryPolicyManager } from '../policy/manager'
 import { buildWorkflowCatalogSummary } from '../discovery/plan-builder'
 import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
 import { TelemetrySyncScheduler } from '../sync/scheduler'
+import { getBundledMeasurementCatalogIdentity } from '../measurement/bundled-catalog-identity'
 import { workflowLifecycleBus } from '../../workflow/runtime/lifecycle-bus'
 import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
@@ -382,7 +383,18 @@ function resolveRelease() {
 
 export function getTelemetryStore(): TelemetryOutboxStore {
   if (!sharedStore) {
-    sharedStore = new TelemetryOutboxStore({ release: resolveRelease() })
+    sharedStore = new TelemetryOutboxStore({
+      release: resolveRelease(),
+      getCatalogRef: () => {
+        const meta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
+        return {
+          schemaVersion: meta.schemaVersion,
+          catalogVersion: meta.catalogVersion,
+          catalogDigest: meta.catalogDigest,
+          extensionVersion: meta.extensionVersion,
+        }
+      },
+    })
   }
   return sharedStore
 }
@@ -427,6 +439,8 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
       store: getTelemetryStore(),
       policy: { enabled: false },
       getAuthToken: () => loadTelemetryCredential(),
+      getCatalogIdentity: () => getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion),
+      requireCatalogIdentity: true,
       canUpload: async () => {
         const cfg = await loadTelemetryConfig()
         if (localConfigStatus !== 'invalid' && localConfigStatus !== 'storage_unavailable') {
@@ -540,6 +554,94 @@ export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {
     // Offline-first: retry on next sync window.
   }
   return false
+}
+
+export type TelemetryHealthState =
+  | 'HEALTHY'
+  | 'OFFLINE'
+  | 'WAITING_FOR_WINDOW'
+  | 'SYNC_DISABLED'
+  | 'COLLECTION_DISABLED'
+  | 'AUTH_REQUIRED'
+  | 'CATALOG_MISMATCH'
+  | 'CATALOG_IDENTITY_UNAVAILABLE'
+  | 'PENDING_RECLASSIFICATION'
+  | 'STORAGE_PRESSURE'
+  | 'DEGRADED'
+
+export interface TelemetryRuntimeHealthSnapshot {
+  runtimeState: TelemetryHealthState
+  localCollectionEnabled: boolean
+  effectiveCollectionEnabled: boolean
+  effectiveUploadEnabled: boolean
+  activePolicyRevision: number
+  activeCatalogVersion: string
+  activeCatalogDigestPrefix: string
+  serverCatalogVersion?: string
+  serverCatalogDigestPrefix?: string
+  catalogCompatibility: string
+  pendingEventCount: number
+  uploadingEventCount: number
+  acknowledgedEventCount: number
+  quarantinedEventCount: number
+  recoverableQuarantinedCount: number
+  oldestPendingAt?: string
+  lastSuccessfulSyncAt?: string
+  lastSyncAttemptAt?: string
+  nextScheduledSyncAt?: string
+  lastSyncErrorCode?: string
+  lastReceiptRecoveryAt?: string
+}
+
+export async function getTelemetryHealthSnapshot(): Promise<TelemetryRuntimeHealthSnapshot> {
+  const perms = await getEffectiveTelemetryPermissions()
+  const store = getTelemetryStore()
+  const counts = await store.getCounts()
+  const syncState = await store.getSyncState()
+  const storageHealth = await store.getStorageHealth()
+  const recoverableQuarantinedCount = await store.countRecoverableQuarantined()
+  const catalogMeta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
+  const serverDigest = syncState.lastServerCatalogDigest
+  const catalogMismatch =
+    Boolean(serverDigest && serverDigest !== catalogMeta.catalogDigest) ||
+    syncState.lastCatalogStatus === 'client_ahead' ||
+    syncState.lastCatalogStatus === 'digest_mismatch'
+
+  let runtimeState: TelemetryHealthState = 'HEALTHY'
+  if (initState === 'degraded') runtimeState = 'DEGRADED'
+  else if (syncState.catalogIdentityUnavailable) runtimeState = 'CATALOG_IDENTITY_UNAVAILABLE'
+  else if (!perms.canCollect) runtimeState = 'COLLECTION_DISABLED'
+  else if (syncState.authPaused) runtimeState = 'AUTH_REQUIRED'
+  else if (!perms.canUpload) runtimeState = 'SYNC_DISABLED'
+  else if (storageHealth.dataGapDetected) runtimeState = 'STORAGE_PRESSURE'
+  else if (catalogMismatch) runtimeState = 'CATALOG_MISMATCH'
+  else if (recoverableQuarantinedCount > 0) runtimeState = 'PENDING_RECLASSIFICATION'
+  else if (syncState.consecutiveFailures > 0) runtimeState = 'OFFLINE'
+  else if (counts.pendingCount > 0) runtimeState = 'WAITING_FOR_WINDOW'
+
+  return {
+    runtimeState,
+    localCollectionEnabled: Boolean(localPermissions.enabled && localPermissions.collectionEnabled),
+    effectiveCollectionEnabled: perms.canCollect,
+    effectiveUploadEnabled: perms.canUpload,
+    activePolicyRevision: getTelemetryPolicyManager().current().revision,
+    activeCatalogVersion: catalogMeta.catalogVersion,
+    activeCatalogDigestPrefix: catalogMeta.catalogDigest.slice(0, 12),
+    ...(syncState.lastServerCatalogVersion ? { serverCatalogVersion: syncState.lastServerCatalogVersion } : {}),
+    ...(serverDigest ? { serverCatalogDigestPrefix: serverDigest.slice(0, 12) } : {}),
+    catalogCompatibility: syncState.lastCatalogStatus || (catalogMismatch ? 'mismatch' : 'unknown'),
+    pendingEventCount: counts.pendingCount,
+    uploadingEventCount: counts.inFlightCount,
+    acknowledgedEventCount: counts.acknowledgedCount,
+    quarantinedEventCount: counts.quarantinedCount,
+    recoverableQuarantinedCount,
+    ...(counts.oldestPendingAtMs ? { oldestPendingAt: new Date(counts.oldestPendingAtMs).toISOString() } : {}),
+    ...(syncState.lastSuccessfulSyncAtMs ? { lastSuccessfulSyncAt: new Date(syncState.lastSuccessfulSyncAtMs).toISOString() } : {}),
+    ...(syncState.lastSyncAttemptAtMs ? { lastSyncAttemptAt: new Date(syncState.lastSyncAttemptAtMs).toISOString() } : {}),
+    ...(syncState.nextScheduledSyncAtMs ? { nextScheduledSyncAt: new Date(syncState.nextScheduledSyncAtMs).toISOString() } : {}),
+    ...(syncState.lastSyncErrorCode ? { lastSyncErrorCode: syncState.lastSyncErrorCode } : {}),
+    ...(syncState.lastReceiptRecoveryAtMs ? { lastReceiptRecoveryAt: new Date(syncState.lastReceiptRecoveryAtMs).toISOString() } : {}),
+  }
 }
 
 /**

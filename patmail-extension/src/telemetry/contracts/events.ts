@@ -199,6 +199,19 @@ export type TelemetryEventInput = Omit<
   release?: Partial<TelemetryReleaseInfo>
 }
 
+export interface EventCatalogRef {
+  schemaVersion: number
+  catalogVersion: string
+  catalogDigest: string
+  extensionVersion: string
+}
+
+export interface RecoveryAuditEntry {
+  atMs: number
+  action: string
+  reason: string
+}
+
 export interface OutboxRecord {
   eventId: string
   sequence: number
@@ -214,6 +227,9 @@ export interface OutboxRecord {
   retryCount: number
   lastErrorCode?: string
   desktopMirrored?: boolean
+  catalogRef?: EventCatalogRef
+  recoverableCompatibility?: boolean
+  recoveryAudit?: RecoveryAuditEntry[]
 }
 
 export interface SyncBatchRecord {
@@ -227,6 +243,7 @@ export interface SyncBatchRecord {
   updatedAtMs: number
   attemptCount: number
   lastError?: string
+  catalogRef?: EventCatalogRef
 }
 
 export interface WorkflowRunStateRecord {
@@ -252,6 +269,9 @@ export interface DeadLetterEventRecord {
   errorCode: string
   quarantinedAtMs: number
   event: TelemetryEventV1
+  catalogRef?: EventCatalogRef
+  recoverableCompatibility?: boolean
+  recoveryAudit?: RecoveryAuditEntry[]
 }
 
 export interface StorageHealthRecord {
@@ -277,6 +297,12 @@ export interface SyncStateRecord {
   lastSyncedWindowKey?: string
   missedWindowDetected: boolean
   activeBatchId?: string
+  lastSyncErrorCode?: string
+  catalogIdentityUnavailable?: boolean
+  lastServerCatalogVersion?: string
+  lastServerCatalogDigest?: string
+  lastCatalogStatus?: string
+  lastReceiptRecoveryAtMs?: number
 }
 
 export interface InstallationRecord {

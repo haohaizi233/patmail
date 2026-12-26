@@ -3,8 +3,10 @@ import {
   TELEMETRY_DB_VERSION,
   TELEMETRY_DEFAULT_LEASE_MS,
   type DeadLetterEventRecord,
+  type EventCatalogRef,
   type InstallationRecord,
   type OutboxRecord,
+  type RecoveryAuditEntry,
   type StorageHealthRecord,
   type SyncBatchRecord,
   type SyncStateRecord,
@@ -14,6 +16,25 @@ import {
   type TelemetryReleaseInfo,
   type WorkflowRunStateRecord,
 } from '../contracts/events'
+
+const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
+  'WORKFLOW_UNKNOWN',
+  'METRIC_UNKNOWN',
+  'UNSUPPORTED_MEASUREMENT_VERSION',
+])
+
+const BLOCKED_RECOVERY_ERROR_CODES = new Set([
+  'SENSITIVE_DATA_REJECTED',
+  'INVALID_ITEM_COUNT',
+  'INVALID_CONTRACT',
+  'EVENT_TOO_LARGE',
+  'UNIT_MISMATCH',
+])
+
+function catalogRefKey(ref?: EventCatalogRef): string {
+  if (!ref || !ref.catalogVersion || !ref.catalogDigest) return '__legacy__'
+  return `${ref.schemaVersion}|${ref.catalogVersion}|${ref.catalogDigest}|${ref.extensionVersion || ''}`
+}
 import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
 
 const STORE_EVENTS = 'events'
@@ -76,6 +97,7 @@ export interface OutboxStoreOptions {
   dbName?: string
   now?: () => number
   release?: TelemetryReleaseInfo
+  getCatalogRef?: () => EventCatalogRef | null
 }
 
 /**
@@ -87,6 +109,7 @@ export class TelemetryOutboxStore {
   private readonly dbName: string
   private readonly now: () => number
   private readonly release: TelemetryReleaseInfo
+  private readonly getCatalogRef?: () => EventCatalogRef | null
   private dbPromise: Promise<IDBDatabase> | null = null
 
   constructor(options: OutboxStoreOptions = {}) {
@@ -94,6 +117,7 @@ export class TelemetryOutboxStore {
     this.dbName = options.dbName ?? TELEMETRY_DB_NAME
     this.now = options.now ?? (() => Date.now())
     this.release = options.release ?? {}
+    this.getCatalogRef = options.getCatalogRef
   }
 
   get isAvailable(): boolean {
@@ -265,6 +289,16 @@ export class TelemetryOutboxStore {
       return null
     }
 
+    const rawCatalogRef = this.getCatalogRef?.() ?? null
+    const catalogRef: EventCatalogRef | undefined =
+      rawCatalogRef && rawCatalogRef.catalogVersion && rawCatalogRef.catalogDigest
+        ? {
+            schemaVersion: rawCatalogRef.schemaVersion,
+            catalogVersion: rawCatalogRef.catalogVersion,
+            catalogDigest: rawCatalogRef.catalogDigest,
+            extensionVersion: rawCatalogRef.extensionVersion || this.release.extensionVersion || 'unknown',
+          }
+        : undefined
     const record: OutboxRecord = {
       eventId: sanitized.eventId,
       sequence,
@@ -275,6 +309,7 @@ export class TelemetryOutboxStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       retryCount: 0,
+      ...(catalogRef ? { catalogRef } : {}),
     }
     eventStore.put(record)
 
@@ -376,6 +411,7 @@ export class TelemetryOutboxStore {
         ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
         : undefined
     const chosen: OutboxRecord[] = []
+    let chosenCatalogKey: string | null = null
     let totalBytes = 0
 
     await new Promise<void>((resolve, reject) => {
@@ -389,6 +425,14 @@ export class TelemetryOutboxStore {
         }
         const rec = cursor.value as OutboxRecord
         if (rec.status !== 'pending') {
+          cursor.continue()
+          return
+        }
+        const recKey = catalogRefKey(rec.catalogRef)
+        if (chosenCatalogKey === null) {
+          chosenCatalogKey = recKey
+        } else if (recKey !== chosenCatalogKey) {
+          // Keep each uploaded batch strictly homogeneous by catalog identity (R803.3).
           cursor.continue()
           return
         }
@@ -412,6 +456,7 @@ export class TelemetryOutboxStore {
     }
 
     const batchId = randomUuid()
+    const batchCatalogRef = chosen[0].catalogRef ? { ...chosen[0].catalogRef } : undefined
     for (const rec of chosen) {
       rec.status = 'in_flight'
       rec.batchId = batchId
@@ -431,6 +476,7 @@ export class TelemetryOutboxStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       attemptCount: 1,
+      ...(batchCatalogRef ? { catalogRef: batchCatalogRef } : {}),
     }
     batchStore.put(batch)
     await txDone(tx)
@@ -451,7 +497,13 @@ export class TelemetryOutboxStore {
     result: {
       acceptedEventIds: readonly string[]
       duplicateEventIds: readonly string[]
-      rejectedEvents: ReadonlyArray<{ eventId: string; reason: string; errorCode: string; permanent: boolean }>
+      rejectedEvents: ReadonlyArray<{
+        eventId: string
+        reason: string
+        errorCode: string
+        permanent: boolean
+        recoverableCompatibility?: boolean
+      }>
     },
     nowMs = this.now()
   ): Promise<void> {
@@ -488,10 +540,14 @@ export class TelemetryOutboxStore {
         ackedCount += 1
       } else if (rejectedMap.get(eventId)?.permanent) {
         const rej = rejectedMap.get(eventId)!
+        const recoverable =
+          rej.recoverableCompatibility === true ||
+          (RECOVERABLE_COMPAT_ERROR_CODES.has(rej.errorCode) && !BLOCKED_RECOVERY_ERROR_CODES.has(rej.errorCode))
         rec.status = 'quarantined'
         rec.leaseExpiresAtMs = undefined
         rec.batchId = undefined
         rec.lastErrorCode = rej.errorCode
+        rec.recoverableCompatibility = recoverable
         rec.updatedAtMs = nowMs
         eventStore.put(rec)
         const dead: DeadLetterEventRecord = {
@@ -500,6 +556,9 @@ export class TelemetryOutboxStore {
           errorCode: rej.errorCode,
           quarantinedAtMs: nowMs,
           event: rec.event,
+          ...(rec.catalogRef ? { catalogRef: rec.catalogRef } : {}),
+          recoverableCompatibility: recoverable,
+          ...(rec.recoveryAudit ? { recoveryAudit: rec.recoveryAudit } : {}),
         }
         deadStore.put(dead)
       } else {
@@ -844,6 +903,92 @@ export class TelemetryOutboxStore {
     await txDone(tx)
     collected.sort((a, b) => a.sequence - b.sequence)
     return collected
+  }
+
+  /**
+   * Controlled re-evaluation of historically quarantined events caused ONLY by
+   * catalog/version mismatch (`WORKFLOW_UNKNOWN`, `METRIC_UNKNOWN`,
+   * `UNSUPPORTED_MEASUREMENT_VERSION`). Never recovers sensitive or invalid events.
+   */
+  async reevaluateQuarantinedEvents(
+    options: {
+      dryRun?: boolean
+      workflowIds?: readonly string[]
+      errorCodes?: readonly string[]
+      sinceMs?: number
+      untilMs?: number
+      reason?: string
+      nowMs?: number
+    } = {},
+  ): Promise<{ scanned: number; eligible: number; recovered: number; skippedBlocked: number; eventIds: string[] }> {
+    const nowMs = options.nowMs ?? this.now()
+    const wfFilter = options.workflowIds ? new Set(options.workflowIds) : null
+    const codeFilter = options.errorCodes ? new Set(options.errorCodes) : null
+    const db = await this.open()
+    const mode: IDBTransactionMode = options.dryRun ? 'readonly' : 'readwrite'
+    const tx = db.transaction([STORE_EVENTS, STORE_DEAD_LETTER], mode)
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const deadStore = tx.objectStore(STORE_DEAD_LETTER)
+    const quarantined = await reqPromise(eventStore.index('by_status').getAll('quarantined') as IDBRequest<OutboxRecord[]>)
+
+    let scanned = 0
+    let eligible = 0
+    let recovered = 0
+    let skippedBlocked = 0
+    const eventIds: string[] = []
+
+    for (const rec of quarantined) {
+      scanned += 1
+      const errCode = rec.lastErrorCode || ''
+      if (BLOCKED_RECOVERY_ERROR_CODES.has(errCode) || !RECOVERABLE_COMPAT_ERROR_CODES.has(errCode)) {
+        skippedBlocked += 1
+        continue
+      }
+      if (codeFilter && !codeFilter.has(errCode)) continue
+      const wfId = rec.event.workflow?.workflowId || ''
+      if (wfFilter && !wfFilter.has(wfId)) continue
+      if (options.sinceMs !== undefined && rec.createdAtMs < options.sinceMs) continue
+      if (options.untilMs !== undefined && rec.createdAtMs > options.untilMs) continue
+
+      const resanitized = sanitizeTelemetryEvent(rec.event)
+      if (!validateEventSize(resanitized).ok) {
+        skippedBlocked += 1
+        continue
+      }
+      eligible += 1
+      eventIds.push(rec.eventId)
+      if (!options.dryRun) {
+        const auditEntry: RecoveryAuditEntry = {
+          atMs: nowMs,
+          action: 'reevaluate_to_pending',
+          reason: options.reason || `recovered_from:${errCode}`,
+        }
+        rec.event = resanitized
+        rec.status = 'pending'
+        rec.batchId = undefined
+        rec.leaseExpiresAtMs = undefined
+        rec.recoverableCompatibility = true
+        rec.recoveryAudit = [...(rec.recoveryAudit ?? []), auditEntry]
+        rec.updatedAtMs = nowMs
+        eventStore.put(rec)
+        deadStore.delete(rec.eventId)
+        recovered += 1
+      }
+    }
+
+    await txDone(tx)
+    return { scanned, eligible, recovered, skippedBlocked, eventIds }
+  }
+
+  async countRecoverableQuarantined(): Promise<number> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const quarantined = await reqPromise(tx.objectStore(STORE_EVENTS).index('by_status').getAll('quarantined') as IDBRequest<OutboxRecord[]>)
+    await txDone(tx)
+    return quarantined.filter(rec => {
+      const code = rec.lastErrorCode || ''
+      return RECOVERABLE_COMPAT_ERROR_CODES.has(code) && !BLOCKED_RECOVERY_ERROR_CODES.has(code)
+    }).length
   }
 
   async listDeadLetters(limit = 100): Promise<DeadLetterEventRecord[]> {

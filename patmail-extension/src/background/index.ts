@@ -61,6 +61,7 @@ import {
   getTelemetryClient,
   getTelemetryPolicyManager,
   getTelemetryScheduler,
+  getTelemetryHealthSnapshot,
   getTelemetryStore,
   loadTelemetryConfig,
   loadTelemetryCredential,
@@ -610,8 +611,10 @@ const messageRegistry = createBackgroundMessageRegistry({
     if (action === 'health') {
       const health = await client.getHealth()
       const config = await loadTelemetryConfig(health.installationId)
+      const runtimeHealth = await getTelemetryHealthSnapshot()
       return {
         ok: true,
+        ...runtimeHealth,
         health,
         config: {
           serverBaseUrl: config.serverBaseUrl,
@@ -742,6 +745,18 @@ const messageRegistry = createBackgroundMessageRegistry({
       })
       const reconcile = await downloadReceiptCoordinator.reconcilePending()
       return { ok: true, pendingCount: downloadReceiptCoordinator.getPendingCount(), ...reconcile }
+    }
+    if (action === 'reevaluate-quarantined') {
+      const store = getTelemetryStore()
+      const dryRun = Boolean(message.dryRun)
+      const workflowIds = Array.isArray(message.workflowIds)
+        ? message.workflowIds.filter((v): v is string => typeof v === 'string')
+        : undefined
+      const errorCodes = Array.isArray(message.errorCodes)
+        ? message.errorCodes.filter((v): v is string => typeof v === 'string')
+        : undefined
+      const result = await store.reevaluateQuarantinedEvents({ dryRun, workflowIds, errorCodes })
+      return { ok: true, ...result }
     }
     if (action === 'emit' && isRecord(message.event)) {
       client.emit(message.event as unknown as TelemetryEventInput)

@@ -23,7 +23,8 @@ export interface SyncSchedulerOptions {
   policy?: Partial<TelemetrySyncPolicy>
   fetchImpl?: typeof fetch
   getAuthToken?: () => Promise<string | null>
-  getCatalogIdentity?: () => { schemaVersion?: number; catalogVersion?: string; catalogDigest?: string; extensionVersion?: string }
+  getCatalogIdentity?: () => { schemaVersion?: number; catalogVersion?: string; catalogDigest?: string; extensionVersion?: string } | null
+  requireCatalogIdentity?: boolean
   canUpload?: () => boolean | Promise<boolean>
   now?: () => number
   random?: () => number
@@ -171,6 +172,7 @@ export class TelemetrySyncScheduler {
   private readonly fetchImpl: typeof fetch
   private readonly getAuthToken?: () => Promise<string | null>
   private readonly getCatalogIdentity?: SyncSchedulerOptions['getCatalogIdentity']
+  private readonly requireCatalogIdentity: boolean
   private readonly canUpload?: () => boolean | Promise<boolean>
   private readonly now: () => number
   private readonly random: () => number
@@ -186,6 +188,7 @@ export class TelemetrySyncScheduler {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.getAuthToken = options.getAuthToken
     this.getCatalogIdentity = options.getCatalogIdentity
+    this.requireCatalogIdentity = Boolean(options.requireCatalogIdentity)
     this.canUpload = options.canUpload
     this.now = options.now ?? (() => Date.now())
     this.random = options.random ?? (() => Math.random())
@@ -315,7 +318,41 @@ export class TelemetrySyncScheduler {
 
         await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
-        const catalogMeta = this.getCatalogIdentity?.()
+        const batchRef = claimed.batch.catalogRef
+        const isLegacyWithoutRef =
+          !batchRef &&
+          claimed.events.length > 0 &&
+          claimed.events.every(ev => {
+            const evExtVer = ev.release?.extensionVersion
+            const curExtVer = this.getCatalogIdentity?.()?.extensionVersion
+            return Boolean(evExtVer && curExtVer && evExtVer !== curExtVer)
+          })
+        const catalogMeta = batchRef ?? (isLegacyWithoutRef ? undefined : this.getCatalogIdentity?.() ?? undefined)
+        const hasValidCatalogMeta = Boolean(catalogMeta?.catalogVersion && catalogMeta?.catalogDigest)
+        if (this.requireCatalogIdentity && !isLegacyWithoutRef && !hasValidCatalogMeta) {
+          const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          const nextRetryAtMs = errNow + retryAfterMs
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'CATALOG_IDENTITY_UNAVAILABLE', errNow)
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            nextRetryAtMs,
+            lastSyncError: 'CATALOG_IDENTITY_UNAVAILABLE',
+            lastSyncErrorCode: 'CATALOG_IDENTITY_UNAVAILABLE',
+            catalogIdentityUnavailable: true,
+          })
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: 'CATALOG_IDENTITY_UNAVAILABLE',
+            retryAfterMs,
+          }
+        }
         const payload: TelemetryBatchRequest = {
           protocolVersion: TELEMETRY_PROTOCOL_VERSION,
           batchId: claimed.batch.batchId,
@@ -618,16 +655,39 @@ export class TelemetrySyncScheduler {
             retryAfterMs,
           }
         }
-        const body = validated.body
+        const body = validated.body as TelemetryBatchResponse & {
+          serverCatalogVersion?: string
+          serverCatalogDigest?: string
+          catalogStatus?: string
+        }
+        const serverSupportsCatalogProtocol = Boolean(body.serverCatalogVersion || body.serverCatalogDigest)
+        const hasLegacyPermanentWorkflowUnknown =
+          !serverSupportsCatalogProtocol &&
+          body.rejectedEvents.some(r => r.permanent && r.errorCode === 'WORKFLOW_UNKNOWN')
         await this.store.settleBatch(
           claimed.batch.batchId,
           {
             acceptedEventIds: body.acceptedEventIds,
             duplicateEventIds: body.duplicateEventIds,
-            rejectedEvents: body.rejectedEvents,
+            rejectedEvents: body.rejectedEvents.map(r =>
+              !serverSupportsCatalogProtocol && r.permanent && r.errorCode === 'WORKFLOW_UNKNOWN'
+                ? { ...r, recoverableCompatibility: true }
+                : r,
+            ),
           },
           this.now()
         )
+        if (serverSupportsCatalogProtocol || hasLegacyPermanentWorkflowUnknown) {
+          await this.store.updateSyncState({
+            catalogIdentityUnavailable: false,
+            ...(body.serverCatalogVersion ? { lastServerCatalogVersion: body.serverCatalogVersion } : {}),
+            ...(body.serverCatalogDigest ? { lastServerCatalogDigest: body.serverCatalogDigest } : {}),
+            ...(body.catalogStatus ? { lastCatalogStatus: body.catalogStatus } : {}),
+            ...(hasLegacyPermanentWorkflowUnknown
+              ? { lastSyncErrorCode: 'CATALOG_SERVER_UPGRADE_REQUIRED' }
+              : {}),
+          })
+        }
         uploadedBatches += 1
         acceptedCount += body.acceptedEventIds?.length ?? 0
         duplicateCount += body.duplicateEventIds?.length ?? 0

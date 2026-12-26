@@ -1,4 +1,4 @@
-import type { TelemetryEventInput } from '../contracts/events'
+import type { EventCatalogRef, TelemetryEventInput } from '../contracts/events'
 
 export type DownloadReceiptState =
   | 'created'
@@ -18,6 +18,7 @@ export interface PendingDownloadReceipt {
   readonly metricId: string
   readonly businessUnit: string
   readonly measurementVersion: number
+  readonly catalogRef?: EventCatalogRef
   readonly downloadId: number
   readonly state: DownloadReceiptState
   readonly createdAtMs: number
