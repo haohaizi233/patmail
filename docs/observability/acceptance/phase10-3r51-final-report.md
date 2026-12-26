@@ -14,15 +14,15 @@
 
 ## 二、核心修改摘要
 
-1. **B01**：新增 [catalog_identity.py](../../patmail-telemetry-server/app/domain/catalog_identity.py)（`CatalogIdentityResolver` 七态分类）与迁移 [009_phase10_3r51_catalog_identity.sql](../../patmail-telemetry-server/migrations/009_phase10_3r51_catalog_identity.sql)；在 `measurement_catalog.py`、`main.py`、`telemetry_repo.py` 强制隔离 `legacy_unknown`、`capture_unavailable`、`invalid_reference`，普通 `reclassify` 禁止自动提升未知历史事件。
+1. **B01**：新增 [catalog_identity.py](../../../patmail-telemetry-server/app/domain/catalog_identity.py)（`CatalogIdentityResolver` 七态分类）与迁移 [009_phase10_3r51_catalog_identity.sql](../../../patmail-telemetry-server/migrations/009_phase10_3r51_catalog_identity.sql)；在 `measurement_catalog.py`、`main.py`、`telemetry_repo.py` 强制隔离 `legacy_unknown`、`capture_unavailable`、`invalid_reference`，普通 `reclassify` 禁止自动提升未知历史事件。
 2. **B02**：在 `measurement_catalog.py` 的 `publish_snapshot()` 增加 Revision 严格单调性保护与同 Revision 摘要冲突检测（`CATALOG_REVISION_REGRESSION` / `CATALOG_SNAPSHOT_CONFLICT`）；在 `catalog_service.py` 禁止幂等重放重新发布旧快照，增加 `action` 冲突检查（`idempotency_key_action_mismatch`），区分返回 `operation` 与 `active`。
-3. **B03**：新增 [observability-scenario-contracts.json](../../patmail-extension/scripts/ci/observability-scenario-contracts.json)，在 `merge-observability-evidence.mjs` 支持 `--scenario-contracts`，新增负向测试 [phase10-3r51-evidence-contract-gate.test.ts](../../patmail-extension/tests/unit/telemetry/phase10-3r51-evidence-contract-gate.test.ts)（G01–G20 核心矩阵 8/8 通过）。
-4. **B06**：新增 [phase10-3r51-synthetic-onboarding-e2e.test.ts](../../patmail-extension/tests/unit/telemetry/phase10-3r51-synthetic-onboarding-e2e.test.ts)，验证在隔离 `WorkflowRegistry` 注册第 22 个工作流（2 个指标）后完整穿透 `executeWorkflowAction -> Bus -> Observer -> SDK -> IDB -> Scheduler`，且生产目录无污染。
+3. **B03**：新增 [observability-scenario-contracts.json](../../../patmail-extension/scripts/ci/observability-scenario-contracts.json)，在 `merge-observability-evidence.mjs` 支持 `--scenario-contracts`，新增负向测试 [phase10-3r51-evidence-contract-gate.test.ts](../../../patmail-extension/tests/unit/telemetry/phase10-3r51-evidence-contract-gate.test.ts)（G01–G20 核心矩阵 8/8 通过）。
+4. **B06**：新增 [phase10-3r51-synthetic-onboarding-e2e.test.ts](../../../patmail-extension/tests/unit/telemetry/phase10-3r51-synthetic-onboarding-e2e.test.ts)，验证在隔离 `WorkflowRegistry` 注册第 22 个工作流（2 个指标）后完整穿透 `executeWorkflowAction -> Bus -> Observer -> SDK -> IDB -> Scheduler`，且生产目录无污染。
 5. **B07**：更新 `.github/workflows/observability-ci.yml` 的 `telemetry-server-postgres` Job，纳入 R4/R5/R5.1 全部关键事务、幂等、单调性与数据守恒测试。
 6. **B08 / B09**：
    - IndexedDB 10k 基准实测（R5 优化后）：`writeMs=15457 listMs=6 claimMs=4607`（较 `20708ms` 降低 25%）。
    - PostgreSQL 18.6 实测：`100 终端 × 20 事件 = 2000 事件` 全部接收无丢失（`totalMs=9611.0ms`, `p50=932.6ms`, `p95=1090.2ms`, `p99=1127.4ms`）。
-   - 数据守恒测试 [test_phase10_3r51_data_conservation.py](../../patmail-telemetry-server/tests/test_phase10_3r51_data_conservation.py)：100 个唯一 `operationId`（70 verified / 10 failed / 8 skipped / 7 pending / 5 unknown）重放幂等、叠加 `legacy_unknown` 与普通 `reclassify` 后统计完全守恒且对账一致。
+   - 数据守恒测试 [test_phase10_3r51_data_conservation.py](../../../patmail-telemetry-server/tests/test_phase10_3r51_data_conservation.py)：100 个唯一 `operationId`（70 verified / 10 failed / 8 skipped / 7 pending / 5 unknown）重放幂等、叠加 `legacy_unknown` 与普通 `reclassify` 后统计完全守恒且对账一致。
 
 ## 三、诚实范围说明（B04 / B05）
 
