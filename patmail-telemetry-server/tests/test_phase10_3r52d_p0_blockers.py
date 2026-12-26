@@ -248,3 +248,25 @@ def test_d03_deleted_pointer_restart_does_not_crash_or_reseed(managed_db_url: st
     h2 = app2.state.catalog_service.health_snapshot()
     assert h2["snapshotConsistent"] is False
     assert h2["lastReloadErrorCode"] == "CATALOG_STATE_MISSING"
+
+
+def test_overview_metrics_exposes_real_catalog_health(managed_db_url: str) -> None:
+    client, app, admin = _make_app(managed_db_url, "org-overview-health")
+    healthy = client.get("/api/v1/metrics/overview", headers=admin)
+    assert healthy.status_code == 200, healthy.text
+    body = healthy.json()
+    assert body["catalogSnapshotConsistent"] is True
+    assert body["catalogRecoveryPending"] is False
+    assert body["catalogHealth"]["snapshotConsistent"] is True
+    assert body["catalogHealth"]["recoveryPending"] is False
+
+    # Simulate DB state loss and confirm overview flips cleanly to warning state.
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM measurement_catalog_state WHERE id = 'singleton'")
+    degraded = client.get("/api/v1/metrics/overview", headers=admin)
+    assert degraded.status_code == 200, degraded.text
+    dbody = degraded.json()
+    assert dbody["catalogSnapshotConsistent"] is False
+    assert dbody["catalogRecoveryPending"] is True
+    assert dbody["catalogHealth"]["snapshotConsistent"] is False

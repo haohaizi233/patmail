@@ -471,7 +471,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        return repo.get_overview_metrics(principal.tenant_scope(department_id), date_from, date_to)
+        overview = repo.get_overview_metrics(principal.tenant_scope(department_id), date_from, date_to)
+        catalog_health = catalog_service.health_snapshot()
+        overview["catalogHealth"] = catalog_health
+        overview["catalogSnapshotConsistent"] = bool(catalog_health.get("snapshotConsistent", True))
+        overview["catalogRecoveryPending"] = bool(catalog_health.get("recoveryPending", False))
+        return overview
 
     @app.get("/api/v1/metrics/workflows")
     def metrics_workflows(

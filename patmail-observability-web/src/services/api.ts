@@ -80,6 +80,17 @@ export interface OverviewMetrics {
   syncedInstallations?: number
   unsyncedInstallations: number
   lastDataSyncedAt: string | null
+  catalogSnapshotConsistent?: boolean
+  catalogRecoveryPending?: boolean
+  catalogHealth?: {
+    activeCatalogVersion?: string | null
+    activeCatalogDigest?: string | null
+    databaseRevision?: number
+    runtimeRevision?: number
+    snapshotConsistent?: boolean
+    recoveryPending?: boolean
+    lastReloadErrorCode?: string | null
+  }
 }
 
 export interface WorkflowMetric {

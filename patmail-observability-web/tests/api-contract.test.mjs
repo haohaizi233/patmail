@@ -35,3 +35,11 @@ test('App.vue separates units, avoids fake saved hours, and exposes reconciliati
   assert.match(combinedUiSrc, /复制脱敏诊断 JSON/)
   assert.match(reconSrc, /对账诊断明细/)
 })
+
+test('DataFreshnessPanel defaults optional catalog health booleans to undefined and App binds real overview flags', () => {
+  assert.match(freshnessSrc, /withDefaults\(/)
+  assert.match(freshnessSrc, /catalogSnapshotConsistent:\s*undefined/)
+  assert.match(freshnessSrc, /catalogRecoveryPending:\s*undefined/)
+  assert.match(appSrc, /:catalog-snapshot-consistent="overview\?\.catalogSnapshotConsistent"/)
+  assert.match(appSrc, /:catalog-recovery-pending="overview\?\.catalogRecoveryPending"/)
+})

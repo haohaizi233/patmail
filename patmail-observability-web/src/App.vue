@@ -433,7 +433,12 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-if="activePage === 'overview'">
-        <DataFreshnessPanel :overview="overview" :format-time="formatTime" />
+        <DataFreshnessPanel
+          :overview="overview"
+          :format-time="formatTime"
+          :catalog-snapshot-consistent="overview?.catalogSnapshotConsistent"
+          :catalog-recovery-pending="overview?.catalogRecoveryPending"
+        />
         <div v-if="overview" class="kpi-grid">
           <div class="kpi" @click="activePage = 'runs'">
             <span>工作流执行 / 页面访问</span>

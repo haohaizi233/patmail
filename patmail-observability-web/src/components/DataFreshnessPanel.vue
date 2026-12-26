@@ -1,12 +1,29 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { OverviewMetrics } from '../services/api'
 
-defineProps<{
-  overview: OverviewMetrics | null
-  formatTime: (iso: string | null | undefined) => string
-  catalogSnapshotConsistent?: boolean
-  catalogRecoveryPending?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    overview: OverviewMetrics | null
+    formatTime: (iso: string | null | undefined) => string
+    catalogSnapshotConsistent?: boolean
+    catalogRecoveryPending?: boolean
+  }>(),
+  {
+    catalogSnapshotConsistent: undefined,
+    catalogRecoveryPending: undefined,
+  },
+)
+
+const effectiveConsistent = computed(
+  () => props.catalogSnapshotConsistent ?? props.overview?.catalogSnapshotConsistent,
+)
+const effectiveRecoveryPending = computed(
+  () => props.catalogRecoveryPending ?? props.overview?.catalogRecoveryPending,
+)
+const showCatalogConsistencyWarning = computed(
+  () => effectiveConsistent.value === false || effectiveRecoveryPending.value === true,
+)
 </script>
 
 <template>
@@ -17,7 +34,7 @@ defineProps<{
     待确认业务项 {{ overview?.pendingItems ?? 0 }}（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）
   </div>
   <div
-    v-if="catalogSnapshotConsistent === false || catalogRecoveryPending === true"
+    v-if="showCatalogConsistencyWarning"
     data-testid="catalog-consistency-warning"
     style="margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid #f5b5b5; background: #fff2f2; color: #8a1f1f; font-size: 13px;"
   >
