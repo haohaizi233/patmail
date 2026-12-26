@@ -33,6 +33,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     expectedWorkflowRunId,
     requiredWorkflowIds = [],
     requiredBrowserWorkflowIds = [],
+    requiredScenarioIds = [],
     requiredLayersByWorkflow = {},
     allowedJobs = null,
     requireEntries = true,
@@ -190,6 +191,14 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       errors.push(`missing browser-e2e evidence for workflow: ${wfId}`)
     }
   }
+  for (const scId of requiredScenarioIds) {
+    const hasScenario = authoritativeEntries.some(
+      e => (e.scenarioId === scId || e.testId === scId) && e.result === 'passed',
+    )
+    if (!hasScenario) {
+      errors.push(`missing passed evidence for required scenario: ${scId}`)
+    }
+  }
   for (const [wfId, layers] of Object.entries(requiredLayersByWorkflow || {})) {
     for (const layer of layers || []) {
       const hasLayer = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === layer)
@@ -214,6 +223,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       failedCount,
       requiredWorkflowCount: requiredWorkflowIds.length,
       requiredBrowserWorkflowCount: requiredBrowserWorkflowIds.length,
+      requiredScenarioCount: requiredScenarioIds.length,
     },
     entryCount: authoritativeEntries.length,
     results: authoritativeEntries,
@@ -234,10 +244,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const catalogPath = getArgValue(args, '--required-workflows-from-catalog')
   const requiredWorkflowsArg = getArgValue(args, '--required-workflows')
   const requiredBrowserArg = getArgValue(args, '--required-browser-workflows')
+  const requiredScenariosArg = getArgValue(args, '--required-scenarios')
   const allowedJobsArg = getArgValue(args, '--allowed-jobs')
 
   const flagValueIndices = new Set()
-  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--allowed-jobs']) {
+  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--allowed-jobs']) {
     const idx = args.indexOf(flag)
     if (idx >= 0) flagValueIndices.add(idx + 1)
   }
@@ -257,6 +268,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const requiredBrowserWorkflowIds = requiredBrowserArg
     ? requiredBrowserArg.split(',').map(s => s.trim()).filter(Boolean)
+    : []
+  const requiredScenarioIds = requiredScenariosArg
+    ? requiredScenariosArg.split(',').map(s => s.trim()).filter(Boolean)
     : []
   const allowedJobs = allowedJobsArg
     ? allowedJobsArg.split(',').map(s => s.trim()).filter(Boolean)
@@ -287,6 +301,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     expectedWorkflowRunId,
     requiredWorkflowIds,
     requiredBrowserWorkflowIds,
+    requiredScenarioIds,
     allowedJobs,
   })
   if (res.merged) {

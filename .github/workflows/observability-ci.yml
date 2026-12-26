@@ -169,6 +169,11 @@ jobs:
           # 1. Web console static asset
           with urllib.request.urlopen(base + "/") as r:
               assert r.status == 200, f"index status={r.status}"
+          # 1b. Verify live container catalogDigest matches trusted measurement-catalog.json
+          expected_cat = json.load(open("patmail-telemetry-server/app/catalog/measurement-catalog.json", encoding="utf-8"))
+          live_cfg = json.loads(urllib.request.urlopen(base + "/api/v1/telemetry/config").read().decode("utf-8"))
+          assert live_cfg.get("catalogDigest") == expected_cat.get("contentDigest"), f"catalogDigest mismatch: {live_cfg}"
+          assert live_cfg.get("supportsCatalogQuarantine") is True, f"missing supportsCatalogQuarantine: {live_cfg}"
           def req(method, path, body=None, token=None):
               data = json.dumps(body).encode("utf-8") if body is not None else None
               headers = {"Content-Type": "application/json"}
@@ -227,6 +232,11 @@ jobs:
           python3 - <<'PY'
           import json, urllib.request
           base = "http://127.0.0.1:8790"
+          # 1b. Verify live container catalogDigest matches trusted measurement-catalog.json
+          expected_cat = json.load(open("patmail-telemetry-server/app/catalog/measurement-catalog.json", encoding="utf-8"))
+          live_cfg = json.loads(urllib.request.urlopen(base + "/api/v1/telemetry/config").read().decode("utf-8"))
+          assert live_cfg.get("catalogDigest") == expected_cat.get("contentDigest"), f"catalogDigest mismatch: {live_cfg}"
+          assert live_cfg.get("supportsCatalogQuarantine") is True, f"missing supportsCatalogQuarantine: {live_cfg}"
           def req(method, path, body=None, token=None):
               data = json.dumps(body).encode("utf-8") if body is not None else None
               headers = {"Content-Type": "application/json"}
@@ -348,6 +358,7 @@ jobs:
           xvfb-run -a node tests/e2e/observability-monthly-hague-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-annuity-360-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-offline-scheduled-sync.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-catalog-version-recovery.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -398,6 +409,7 @@ jobs:
           --run-id "${{ github.run_id }}"
           --required-workflows-from-catalog patmail-telemetry-server/app/catalog/measurement-catalog.json
           --required-browser-workflows billing,monthlyReport,hague,patent-annuity-verification,qihu360Workspace
+          --required-scenarios E2E-ANNUITY-UI,E2E-QIHU360-UI,E2E-CATALOG-RECOVERY,E2E-ALARM-IN-WINDOW,E2E-ALARM-MISSED-WINDOW
           --enforce-allowed-jobs
           --out artifacts/observability/merged-evidence.json
           ci-artifacts/coverage/observability-test-results.json

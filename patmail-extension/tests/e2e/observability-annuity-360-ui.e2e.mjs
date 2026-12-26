@@ -402,13 +402,11 @@ try {
   const overview = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
   const annuityVerified = (overview.volumeByUnit || []).find(u => u.workflowId === 'patent-annuity-verification' && u.metricId === 'annuity_verified')
   const annuityRisk = (overview.volumeByUnit || []).find(u => u.workflowId === 'patent-annuity-verification' && u.metricId === 'annuity_risk_detected')
-  const annuityPending = (overview.volumeByUnit || []).find(u => u.workflowId === 'patent-annuity-verification' && u.metricId === 'annuity_pending')
-  const annuityFailed = (overview.volumeByUnit || []).find(u => u.workflowId === 'patent-annuity-verification' && u.metricId === 'annuity_failed')
 
-  assert.equal(annuityVerified?.verified, 4, `expected annuity_verified=4 (no double count on resume!), got ${JSON.stringify(overview.volumeByUnit)}`)
+  assert.equal(annuityVerified?.verified, 4, `expected annuity_verified.verified=4 (no double count on resume!), got ${JSON.stringify(overview.volumeByUnit)}`)
+  assert.equal(annuityVerified?.pending, 1, `expected annuity_verified.pending=1, got ${JSON.stringify(annuityVerified)}`)
+  assert.equal(annuityVerified?.failed, 1, `expected annuity_verified.failed=1, got ${JSON.stringify(annuityVerified)}`)
   assert.equal(annuityRisk?.verified, 1, `expected annuity_risk_detected=1, got ${JSON.stringify(annuityRisk)}`)
-  assert.equal(annuityPending?.pending, 1, `expected annuity_pending=1, got ${JSON.stringify(annuityPending)}`)
-  assert.equal(annuityFailed?.failed, 1, `expected annuity_failed=1, got ${JSON.stringify(annuityFailed)}`)
 
   const q360Proposal = (overview.volumeByUnit || []).find(u => u.workflowId === 'qihu360Workspace' && u.metricId === 'proposal_submitted')
   assert.equal(q360Proposal?.verified, 1, `expected qihu360Workspace proposal_submitted verified=1, got ${JSON.stringify(q360Proposal)}`)

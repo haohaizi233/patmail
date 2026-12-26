@@ -247,6 +247,26 @@ describe('Phase 10.3-R3 R705: Strict cross-job evidence merge & negative gates',
         goodFile,
       ])
       expect(rOk.status).toBe(0)
+
+      // Missing required scenario MUST fail CLI (R806.4)
+      const rMissScenario = spawnSync(process.execPath, [
+        MERGE_SCRIPT,
+        '--sha',
+        SHA_OK,
+        '--run-id',
+        'run-100',
+        '--required-workflows-from-catalog',
+        catalogFile,
+        '--required-browser-workflows',
+        'billing',
+        '--required-scenarios',
+        'E2E-CATALOG-RECOVERY,E2E-QIHU360-TRANSFER-UI',
+        '--enforce-allowed-jobs',
+        '--out',
+        outFile,
+        goodFile,
+      ])
+      expect(rMissScenario.status).toBe(1)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

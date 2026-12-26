@@ -27,6 +27,7 @@ export interface MergeEvidenceOptions {
   expectedWorkflowRunId?: string
   requiredWorkflowIds?: readonly string[]
   requiredBrowserWorkflowIds?: readonly string[]
+  requiredScenarioIds?: readonly string[]
   requiredLayersByWorkflow?: Readonly<Record<string, readonly string[]>>
   allowedJobs?: readonly string[] | null
   requireEntries?: boolean
