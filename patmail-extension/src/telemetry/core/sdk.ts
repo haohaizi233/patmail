@@ -138,6 +138,7 @@ export interface TelemetryClientOptions {
   syncPolicy?: Partial<TelemetrySyncPolicy>
   now?: () => number
   maxQueueSize?: number
+  maxBatchPersistSize?: number
   onEventPersisted?: (eventId: string) => void
   desktopMirrorStatus?: () => boolean
   collectionGate?: CollectionGate
@@ -155,6 +156,7 @@ export class TelemetryClient {
   private readonly syncPolicy: TelemetrySyncPolicy
   private readonly now: () => number
   private readonly maxQueueSize: number
+  private readonly maxBatchPersistSize: number
   private readonly onEventPersisted?: (eventId: string) => void
   private readonly desktopMirrorStatus?: () => boolean
 
@@ -177,6 +179,7 @@ export class TelemetryClient {
     this.syncPolicy = { ...DEFAULT_TELEMETRY_SYNC_POLICY, ...(options.syncPolicy ?? {}) }
     this.now = options.now ?? (() => Date.now())
     this.maxQueueSize = options.maxQueueSize ?? 500
+    this.maxBatchPersistSize = Math.max(1, Math.min(options.maxBatchPersistSize ?? 50, 200))
     this.onEventPersisted = options.onEventPersisted
     this.desktopMirrorStatus = options.desktopMirrorStatus
     this.collectionGate = options.collectionGate
@@ -310,27 +313,41 @@ export class TelemetryClient {
 
   private async drainQueue(): Promise<void> {
     while (this.pendingQueue.length > 0) {
-      const next = this.pendingQueue.shift()!
-      try {
-        const rec = await this.store.appendEvent(next)
-        if (rec) {
-          this.cachedInstallationId = rec.installationId
-          this.onEventPersisted?.(rec.eventId)
-        }
-      } catch (err) {
-        this.internalErrorGuard = true
+      const chunk = this.pendingQueue.splice(0, this.maxBatchPersistSize)
+      if (chunk.length > 1 && typeof this.store.appendEventsBatch === 'function') {
         try {
-          await this.store.updateStorageHealth({
-            dataGapDetected: true,
-            dataGapReason: 'persist_failed',
-            droppedDebugCount: this.droppedDebugCount,
-            droppedCriticalCount: this.droppedCriticalCount,
-            lastError: err instanceof Error ? err.message.slice(0, 120) : 'persist_failed',
-          })
+          const recs = await this.store.appendEventsBatch(chunk)
+          for (const rec of recs) {
+            this.cachedInstallationId = rec.installationId
+            this.onEventPersisted?.(rec.eventId)
+          }
+          continue
         } catch {
-          // Swallow internal telemetry failure to never impact business execution
-        } finally {
-          this.internalErrorGuard = false
+          // Fall back to single-event persistence so one bad event never drops valid siblings.
+        }
+      }
+      for (const next of chunk) {
+        try {
+          const rec = await this.store.appendEvent(next)
+          if (rec) {
+            this.cachedInstallationId = rec.installationId
+            this.onEventPersisted?.(rec.eventId)
+          }
+        } catch (err) {
+          this.internalErrorGuard = true
+          try {
+            await this.store.updateStorageHealth({
+              dataGapDetected: true,
+              dataGapReason: 'persist_failed',
+              droppedDebugCount: this.droppedDebugCount,
+              droppedCriticalCount: this.droppedCriticalCount,
+              lastError: err instanceof Error ? err.message.slice(0, 120) : 'persist_failed',
+            })
+          } catch {
+            // Swallow internal telemetry failure to never impact business execution
+          } finally {
+            this.internalErrorGuard = false
+          }
         }
       }
     }

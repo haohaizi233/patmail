@@ -151,6 +151,7 @@ export class TelemetryOutboxStore {
   private readonly release: TelemetryReleaseInfo
   private readonly getCatalogRef?: () => EventCatalogRef | null
   private dbPromise: Promise<IDBDatabase> | null = null
+  private lastExcludedScanSeq = 0
 
   constructor(options: OutboxStoreOptions = {}) {
     this.factory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : undefined)
@@ -643,15 +644,19 @@ export class TelemetryOutboxStore {
     }
 
     const index = eventStore.index('by_status_sequence')
+    const hasExclusions = Boolean(excludeKeys && excludeKeys.size > 0)
+    const startSeq = hasExclusions && this.lastExcludedScanSeq > 0 ? this.lastExcludedScanSeq : -Infinity
     const range =
       typeof IDBKeyRange !== 'undefined'
-        ? IDBKeyRange.bound(['pending', -Infinity], ['pending', Infinity])
+        ? IDBKeyRange.bound(['pending', startSeq], ['pending', Infinity], startSeq !== -Infinity, false)
         : undefined
     const chosen: OutboxRecord[] = []
     let chosenBinding: EventCatalogBinding | null = null
     let chosenCatalogKey: string | null = null
     let totalBytes = 0
     let scanned = 0
+    let lastScannedSeq = startSeq === -Infinity ? 0 : startSeq
+    let hitScanCapWithoutMatch = false
 
     await new Promise<void>((resolve, reject) => {
       const cursorReq = index.openCursor(range)
@@ -664,10 +669,12 @@ export class TelemetryOutboxStore {
         }
         scanned += 1
         if (chosen.length === 0 && scanned > maxScan) {
+          hitScanCapWithoutMatch = true
           resolve()
           return
         }
         const rec = cursor.value as OutboxRecord
+        lastScannedSeq = rec.sequence
         if (rec.status !== 'pending') {
           cursor.continue()
           return
@@ -703,6 +710,12 @@ export class TelemetryOutboxStore {
         cursor.continue()
       }
     })
+
+    if (hitScanCapWithoutMatch && hasExclusions) {
+      this.lastExcludedScanSeq = lastScannedSeq
+    } else if (!hasExclusions || chosen.length === 0) {
+      this.lastExcludedScanSeq = 0
+    }
 
     if (chosen.length === 0) {
       await txDone(tx)
