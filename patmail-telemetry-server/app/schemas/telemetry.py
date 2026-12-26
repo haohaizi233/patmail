@@ -336,3 +336,37 @@ class WorkflowCatalogReportRequest(BaseModel):
     catalogRevision: str = Field(min_length=1, max_length=96)
     extensionVersion: str = Field(default="2.0.0", max_length=32)
     workflows: list[WorkflowCatalogEntryPayload] = Field(min_length=1, max_length=500)
+
+
+# --- Phase 10.3-R5.2C C01/C02: Strict Historical Resolution Request Models ---
+
+
+class HistoricalResolutionPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    historicalCatalogDigest: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=500)
+    sourceState: Literal["legacy_unknown"] = "legacy_unknown"
+    workflowId: str | None = Field(default=None, min_length=1, max_length=80)
+    installationIds: list[str] | None = Field(default=None, max_length=500)
+    date_from: str | None = Field(default=None, alias="from", max_length=64)
+    date_to: str | None = Field(default=None, alias="to", max_length=64)
+    limit: int = Field(default=500, ge=1, le=5000)
+    ttlMinutes: int = Field(default=30, ge=1, le=1440)
+    resolutionSource: str | None = Field(default=None, max_length=128)
+    resolutionEvidenceRef: str | None = Field(default=None, max_length=256)
+    mappingRuleId: str | None = Field(default=None, max_length=128)
+    mappingRuleVersion: str | None = Field(default=None, max_length=64)
+
+
+class HistoricalResolutionApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    resolutionId: str = Field(min_length=1, max_length=80)
+    expectedScopeDigest: str = Field(min_length=1, max_length=128)
+    expectedCatalogRevision: int = Field(ge=0)
+    reason: str | None = Field(default=None, max_length=500)
+    idempotencyKey: str | None = Field(default=None, max_length=128)
+
+
+class HistoricalResolutionRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="revoked", min_length=1, max_length=500)

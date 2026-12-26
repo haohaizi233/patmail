@@ -166,6 +166,8 @@ def test_a04_ten_stage_historical_resolution_and_data_conservation(managed_db_ur
     assert prev.status_code == 200, prev.text
     pbody = prev.json()
     res_id = pbody["resolutionId"]
+    scope_digest = pbody["scopeDigest"]
+    cat_rev = pbody["catalogRevision"]
     assert pbody["status"] == "previewed"
     assert pbody["matchedEvents"] == 3
     assert pbody["eligibleEvents"] == 2
@@ -192,7 +194,7 @@ def test_a04_ten_stage_historical_resolution_and_data_conservation(managed_db_ur
     # Stage 7: Apply (ONLY ev-u-1 and ev-u-2 promoted -> verified == 4)
     app_resp = client.post(
         "/api/v1/measurements/historical-resolution/apply",
-        json={"resolutionId": res_id},
+        json={"resolutionId": res_id, "expectedScopeDigest": scope_digest, "expectedCatalogRevision": cat_rev},
         headers={**admin_headers, "Idempotency-Key": "idem-hres-1"},
     )
     assert app_resp.status_code == 200, app_resp.text
@@ -218,7 +220,7 @@ def test_a04_ten_stage_historical_resolution_and_data_conservation(managed_db_ur
     # Stage 8: Idempotent replay of apply -> NO double count
     replay = client.post(
         "/api/v1/measurements/historical-resolution/apply",
-        json={"resolutionId": res_id},
+        json={"resolutionId": res_id, "expectedScopeDigest": scope_digest, "expectedCatalogRevision": cat_rev},
         headers={**admin_headers, "Idempotency-Key": "idem-hres-1"},
     )
     assert replay.status_code == 200
@@ -228,7 +230,7 @@ def test_a04_ten_stage_historical_resolution_and_data_conservation(managed_db_ur
     # Different idempotency key -> 409 Conflict
     diff_key = client.post(
         "/api/v1/measurements/historical-resolution/apply",
-        json={"resolutionId": res_id},
+        json={"resolutionId": res_id, "expectedScopeDigest": scope_digest, "expectedCatalogRevision": cat_rev},
         headers={**admin_headers, "Idempotency-Key": "idem-hres-DIFFERENT"},
     )
     assert diff_key.status_code == 409
@@ -281,6 +283,8 @@ def test_a04_expired_preview_and_rbac_org_isolation(managed_db_url: str) -> None
     )
     assert prev.status_code == 200
     res_id = prev.json()["resolutionId"]
+    exp_scope = prev.json()["scopeDigest"]
+    exp_rev = prev.json()["catalogRevision"]
 
     # Viewer denied policy:write
     viewer = {**admin_headers, "X-Role": "viewer"}
@@ -307,7 +311,7 @@ def test_a04_expired_preview_and_rbac_org_isolation(managed_db_url: str) -> None
         )
     exp_apply = client.post(
         "/api/v1/measurements/historical-resolution/apply",
-        json={"resolutionId": res_id},
+        json={"resolutionId": res_id, "expectedScopeDigest": exp_scope, "expectedCatalogRevision": exp_rev},
         headers={**admin_headers, "Idempotency-Key": "idem-exp"},
     )
     assert exp_apply.status_code == 409

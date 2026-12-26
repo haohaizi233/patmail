@@ -37,6 +37,9 @@ from app.schemas.telemetry import (
     EnrollRequest,
     EnrollResponse,
     ErrorLifecycleUpdate,
+    HistoricalResolutionApplyRequest,
+    HistoricalResolutionPreviewRequest,
+    HistoricalResolutionRevokeRequest,
     LoginRequest,
     LoginResponse,
     PolicyAckRequest,
@@ -935,7 +938,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/measurements/historical-resolution/preview")
     def historical_resolution_preview(
-        payload: dict[str, Any],
+        payload: HistoricalResolutionPreviewRequest,
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
         try:
@@ -943,13 +946,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 organization_id=principal.organization_id,
                 actor_id=principal.actor_id,
                 actor_role=principal.primary_role,
-                historical_catalog_digest=str(payload.get("historicalCatalogDigest") or ""),
-                reason=str(payload.get("reason") or ""),
-                workflow_id=str(payload["workflowId"]) if payload.get("workflowId") else None,
-                date_from=str(payload["from"]) if payload.get("from") else None,
-                date_to=str(payload["to"]) if payload.get("to") else None,
-                limit=int(payload.get("limit") or 500),
-                ttl_minutes=int(payload.get("ttlMinutes") or 30),
+                historical_catalog_digest=payload.historicalCatalogDigest,
+                reason=payload.reason,
+                source_state=payload.sourceState,
+                workflow_id=payload.workflowId,
+                installation_ids=payload.installationIds,
+                date_from=payload.date_from,
+                date_to=payload.date_to,
+                limit=payload.limit,
+                ttl_minutes=payload.ttlMinutes,
+                resolution_source=payload.resolutionSource,
+                resolution_evidence_ref=payload.resolutionEvidenceRef,
+                mapping_rule_id=payload.mappingRuleId,
+                mapping_rule_version=payload.mappingRuleVersion,
             )
         except HistoricalResolutionError as exc:
             raise HTTPException(
@@ -958,19 +967,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/measurements/historical-resolution/apply")
     def historical_resolution_apply(
-        payload: dict[str, Any],
+        payload: HistoricalResolutionApplyRequest,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
-        eff_idem = idempotency_key or str(payload.get("idempotencyKey") or "")
+        eff_idem = idempotency_key or payload.idempotencyKey or ""
         try:
             return historical_resolution.apply(
-                resolution_id=str(payload.get("resolutionId") or ""),
+                resolution_id=payload.resolutionId,
                 organization_id=principal.organization_id,
                 actor_id=principal.actor_id,
                 actor_role=principal.primary_role,
                 idempotency_key=eff_idem,
-                reason=str(payload["reason"]) if payload.get("reason") else None,
+                expected_scope_digest=payload.expectedScopeDigest,
+                expected_catalog_revision=payload.expectedCatalogRevision,
+                reason=payload.reason,
             )
         except HistoricalResolutionError as exc:
             raise HTTPException(
@@ -992,17 +1003,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/measurements/historical-resolution/{resolution_id}/revoke")
     def historical_resolution_revoke(
         resolution_id: str,
-        payload: dict[str, Any] | None = None,
+        payload: HistoricalResolutionRevokeRequest | None = None,
         principal: AuthPrincipal = Depends(require_permission("policy:write")),
     ) -> dict[str, Any]:
-        body = payload or {}
+        body = payload or HistoricalResolutionRevokeRequest()
         try:
             return historical_resolution.revoke(
                 resolution_id=resolution_id,
                 organization_id=principal.organization_id,
                 actor_id=principal.actor_id,
                 actor_role=principal.primary_role,
-                reason=str(body.get("reason") or "revoked"),
+                reason=body.reason,
             )
         except HistoricalResolutionError as exc:
             raise HTTPException(

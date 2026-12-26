@@ -124,6 +124,7 @@ def cmd_historical_resolution(args: argparse.Namespace) -> int:
     svc = HistoricalResolutionService(repo.db, repo)
     try:
         if args.hr_action == "preview":
+            inst_ids = list(args.installation_id) if args.installation_id else None
             out = svc.preview(
                 organization_id=args.org_id,
                 actor_id=args.actor_id,
@@ -131,6 +132,9 @@ def cmd_historical_resolution(args: argparse.Namespace) -> int:
                 historical_catalog_digest=args.catalog_digest,
                 reason=args.reason,
                 workflow_id=args.workflow_id or None,
+                installation_ids=inst_ids,
+                date_from=args.date_from or None,
+                date_to=args.date_to or None,
                 limit=args.limit,
             )
         elif args.hr_action == "apply":
@@ -140,6 +144,8 @@ def cmd_historical_resolution(args: argparse.Namespace) -> int:
                 actor_id=args.actor_id,
                 actor_role="system_admin",
                 idempotency_key=args.idempotency_key,
+                expected_scope_digest=args.expected_scope_digest,
+                expected_catalog_revision=args.expected_catalog_revision,
                 reason=args.reason or None,
             )
         elif args.hr_action == "inspect":
@@ -198,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
     p_hr_prev.add_argument("--catalog-digest", required=True)
     p_hr_prev.add_argument("--reason", required=True)
     p_hr_prev.add_argument("--workflow-id", default="")
+    p_hr_prev.add_argument("--installation-id", action="append", default=[])
+    p_hr_prev.add_argument("--date-from", default="")
+    p_hr_prev.add_argument("--date-to", default="")
     p_hr_prev.add_argument("--actor-id", default="cli")
     p_hr_prev.add_argument("--limit", type=int, default=500)
     p_hr_prev.set_defaults(func=cmd_historical_resolution)
@@ -205,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     p_hr_apply = hr_sub.add_parser("apply", help="Apply a previewed historical resolution batch")
     p_hr_apply.add_argument("--org-id", required=True)
     p_hr_apply.add_argument("--resolution-id", required=True)
+    p_hr_apply.add_argument("--expected-scope-digest", required=True)
+    p_hr_apply.add_argument("--expected-catalog-revision", type=int, required=True)
     p_hr_apply.add_argument("--idempotency-key", required=True)
     p_hr_apply.add_argument("--reason", default="")
     p_hr_apply.add_argument("--actor-id", default="cli")
