@@ -47,17 +47,24 @@ export function useOceanLifecycle(options: {
       }
       intersectionObserver = new IntersectionObserver(
         entries => {
-          const entry = entries[0]
+          const entry = entries[entries.length - 1]
           if (entry) {
             sceneIsVisible.value = entry.isIntersecting || entry.intersectionRatio > 0
           }
         },
-        { threshold: 0.02 }
+        { threshold: [0, 0.02] }
       )
       intersectionObserver.observe(el)
     },
     { immediate: true }
   )
+
+  watch([routeIsWorkflow, options.screenActive], ([routeActive, screenActive]) => {
+    if (routeActive && screenActive && intersectionObserver && options.sceneEl.value) {
+      intersectionObserver.unobserve(options.sceneEl.value)
+      intersectionObserver.observe(options.sceneEl.value)
+    }
+  })
 
   const renderingActive = computed(
     () =>

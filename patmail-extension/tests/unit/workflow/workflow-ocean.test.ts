@@ -256,4 +256,78 @@ describe('workflow-ocean presentation & 2.0 engine', () => {
       }
     }
   })
+
+  it('uses the latest IntersectionObserver entry when batched and re-observes on activation', async () => {
+    const origIO = globalThis.IntersectionObserver
+    let observerCallback: IntersectionObserverCallback | undefined
+    const observe = vi.fn()
+    const unobserve = vi.fn()
+    const disconnect = vi.fn()
+
+    globalThis.IntersectionObserver = class {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb
+      }
+      observe = observe
+      unobserve = unobserve
+      disconnect = disconnect
+    } as unknown as typeof IntersectionObserver
+
+    const route = ref('/workflow')
+    const screenActive = ref(false)
+    const quality = ref<OceanQuality>('balanced')
+    const webglUnavailable = ref(false)
+    const sceneEl = ref<HTMLElement | null>(document.createElement('div'))
+    let sceneIsVisibleRef: ReturnType<typeof useOceanLifecycle>['sceneIsVisible'] | undefined
+    let renderingActiveRef: ReturnType<typeof useOceanLifecycle>['renderingActive'] | undefined
+
+    try {
+      const Child = defineComponent({
+        setup() {
+          const lifecycle = useOceanLifecycle({
+            sceneEl,
+            screenActive,
+            quality,
+            webglUnavailable
+          })
+          sceneIsVisibleRef = lifecycle.sceneIsVisible
+          renderingActiveRef = lifecycle.renderingActive
+          return () => h('div')
+        }
+      })
+
+      const Harness = defineComponent({
+        setup() {
+          provide('activeRoute', route)
+          return () => h(Child)
+        }
+      })
+
+      host = document.body.appendChild(document.createElement('div'))
+      app = createApp(Harness)
+      app.mount(host)
+      await nextTick()
+
+      expect(observe).toHaveBeenCalledTimes(1)
+      expect(observerCallback).toBeDefined()
+
+      observerCallback?.(
+        [
+          { isIntersecting: false, intersectionRatio: 0 } as IntersectionObserverEntry,
+          { isIntersecting: true, intersectionRatio: 0.31 } as IntersectionObserverEntry
+        ],
+        {} as IntersectionObserver
+      )
+      await nextTick()
+      expect(sceneIsVisibleRef?.value).toBe(true)
+
+      screenActive.value = true
+      await nextTick()
+      expect(unobserve).toHaveBeenCalledTimes(1)
+      expect(observe).toHaveBeenCalledTimes(2)
+      expect(renderingActiveRef?.value).toBe(true)
+    } finally {
+      globalThis.IntersectionObserver = origIO
+    }
+  })
 })
