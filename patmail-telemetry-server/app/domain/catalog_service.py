@@ -122,6 +122,7 @@ class MeasurementCatalogService:
         self.catalog = catalog or TrustedMeasurementCatalog()
         self._sync_lock = threading.RLock()
         self._active_snapshot: ActiveCatalogSnapshot | None = None
+        self._has_initialized_db_state: bool = False
 
     def _build_active_snapshot(
         self,
@@ -159,7 +160,12 @@ class MeasurementCatalogService:
             raise CatalogUnavailableError("db_revision_check_failed") from exc
 
         if state is None:
-            # No state row in DB (e.g. fresh file-only test); return view only if runtime has a snapshot.
+            if self._has_initialized_db_state or self.catalog.runtime_revision > 0:
+                with self._sync_lock:
+                    self._active_snapshot = None
+                self.catalog.mark_stale("CATALOG_STATE_MISSING")
+                raise CatalogUnavailableError("CATALOG_STATE_MISSING")
+            # No state row in DB yet (e.g. fresh file-only test); return view only if runtime has a snapshot.
             with self._sync_lock:
                 cur_snap = self._active_snapshot
                 if cur_snap is not None:
@@ -176,6 +182,7 @@ class MeasurementCatalogService:
                     )
             raise CatalogUnavailableError("catalog_state_missing")
 
+        self._has_initialized_db_state = True
         db_rev, db_digest, _updated_at = state
         cached = self._active_snapshot
         if (
@@ -215,7 +222,7 @@ class MeasurementCatalogService:
                 self.catalog.mark_stale("CATALOG_DIGEST_MISMATCH")
                 raise CatalogUnavailableError("active_catalog_digest_mismatch")
             now_iso = _utc_now_iso()
-            self.catalog.publish_snapshot(
+            pub = self.catalog.publish_snapshot_result(
                 snap,
                 revision,
                 activated_at=activated_at,
@@ -223,6 +230,9 @@ class MeasurementCatalogService:
                 record_history=True,
                 allow_bootstrap_reset=(self.catalog.runtime_revision == 0),
             )
+            if pub.status in ("rejected_stale", "rejected_conflict"):
+                self._active_snapshot = None
+                raise CatalogUnavailableError(pub.error_code or pub.status)
             active = self._build_active_snapshot(snap, revision, activated_at=activated_at, reloaded_at=now_iso)
             self._active_snapshot = active
             return active
@@ -233,6 +243,7 @@ class MeasurementCatalogService:
             row = self._read_active_db_row()
             if row is not None:
                 revision, raw_json, activated_at = row
+                self._has_initialized_db_state = True
                 try:
                     data = json.loads(raw_json)
                     snap = validate_catalog_candidate(data, verify_digest=True)
@@ -260,6 +271,7 @@ class MeasurementCatalogService:
                 snap = validate_catalog_candidate(data, verify_digest=True)
                 now_iso = _utc_now_iso()
                 revision = self._seed_if_empty(snap, now_iso)
+                self._has_initialized_db_state = True
                 summary = self.catalog.publish_snapshot(
                     snap,
                     revision,
@@ -390,24 +402,37 @@ class MeasurementCatalogService:
         try:
             state = self._read_database_revision()
             if state is None:
+                if self._has_initialized_db_state or self.catalog.runtime_revision > 0:
+                    self._active_snapshot = None
+                    self.catalog.mark_stale("CATALOG_STATE_MISSING")
                 return False
-            db_rev, _active_digest, _updated_at = state
-            if db_rev == self.catalog.runtime_revision and self.catalog.snapshot_consistent:
+            self._has_initialized_db_state = True
+            db_rev, db_digest, _updated_at = state
+            if (
+                db_rev == self.catalog.runtime_revision
+                and db_digest == str(self.catalog.summary().get("contentDigest") or "")
+                and self.catalog.snapshot_consistent
+            ):
                 return False
             with self._sync_lock:
                 row = self._read_active_db_row()
                 if row is None:
+                    self._active_snapshot = None
+                    self.catalog.mark_stale("ACTIVE_CATALOG_ROW_MISSING")
                     return False
                 revision, raw_json, activated_at = row
                 snap = validate_catalog_candidate(json.loads(raw_json), verify_digest=True)
                 now_iso = _utc_now_iso()
-                self.catalog.publish_snapshot(
+                pub = self.catalog.publish_snapshot_result(
                     snap,
                     revision,
                     activated_at=activated_at,
                     reloaded_at=now_iso,
                     record_history=True,
                 )
+                if pub.status in ("rejected_stale", "rejected_conflict"):
+                    self._active_snapshot = None
+                    return False
                 self._active_snapshot = self._build_active_snapshot(
                     snap,
                     revision,
@@ -788,9 +813,16 @@ class MeasurementCatalogService:
     def health_snapshot(self) -> dict[str, Any]:
         db_state = self._read_database_revision()
         db_rev = db_state[0] if db_state is not None else 0
+        db_digest = db_state[1] if db_state is not None else None
         summary = self.catalog.summary()
         rt_rev = int(summary.get("runtimeRevision") or 0)
-        consistent = bool(summary.get("snapshotConsistent", True)) and (db_rev == rt_rev)
+        rt_digest = summary.get("contentDigest")
+        consistent = (
+            bool(summary.get("snapshotConsistent", True))
+            and (db_rev == rt_rev)
+            and (db_digest is None or db_digest == rt_digest)
+            and not (rt_rev > 0 and db_state is None)
+        )
         return {
             "activeCatalogVersion": summary.get("catalogVersion"),
             "activeCatalogDigest": summary.get("contentDigest"),

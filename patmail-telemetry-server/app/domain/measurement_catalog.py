@@ -14,7 +14,7 @@ import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from app.domain.catalog_identity import CatalogIdentityResolver
 
@@ -215,6 +215,13 @@ class ContractValidationResult:
     normalization_source: str | None = None
 
 
+@dataclass(frozen=True)
+class SnapshotPublishResult:
+    status: Literal["published", "unchanged", "rejected_stale", "rejected_conflict"]
+    summary: dict[str, Any]
+    error_code: str | None = None
+
+
 class TrustedMeasurementCatalog:
     """Thread-safe immutable snapshot manager for the server-trusted measurement catalog."""
 
@@ -256,7 +263,7 @@ class TrustedMeasurementCatalog:
             self._recovery_pending = True
             self._last_reload_error_code = error_code
 
-    def publish_snapshot(
+    def publish_snapshot_result(
         self,
         snapshot: CatalogSnapshot,
         revision: int,
@@ -265,20 +272,31 @@ class TrustedMeasurementCatalog:
         reloaded_at: str | None = None,
         record_history: bool = True,
         allow_bootstrap_reset: bool = False,
-    ) -> dict[str, Any]:
-        """Atomically swap the immutable runtime snapshot with strict revision monotonicity."""
+    ) -> SnapshotPublishResult:
+        """Atomically swap the immutable runtime snapshot and report explicit publish outcome."""
         with self._lock:
             if not allow_bootstrap_reset and self._current is not None:
                 if revision < self._runtime_revision:
+                    self._snapshot_consistent = False
+                    self._recovery_pending = True
                     self._last_reload_error_code = "CATALOG_REVISION_REGRESSION"
-                    return self.summary()
+                    return SnapshotPublishResult(
+                        status="rejected_stale",
+                        summary=self.summary(),
+                        error_code="CATALOG_REVISION_REGRESSION",
+                    )
                 if revision == self._runtime_revision:
                     cur_dig = str(self._current.get("contentDigest") or "")
                     if snapshot.content_digest != cur_dig:
                         self._snapshot_consistent = False
                         self._recovery_pending = True
                         self._last_reload_error_code = "CATALOG_SNAPSHOT_CONFLICT"
-                    return self.summary()
+                        return SnapshotPublishResult(
+                            status="rejected_conflict",
+                            summary=self.summary(),
+                            error_code="CATALOG_SNAPSHOT_CONFLICT",
+                        )
+                    return SnapshotPublishResult(status="unchanged", summary=self.summary())
             if record_history and self._current is not None:
                 self._history.append(self._current)
             self._current = snapshot.data
@@ -294,7 +312,27 @@ class TrustedMeasurementCatalog:
                 self._last_activation_at = activated_at
             if reloaded_at is not None:
                 self._last_reload_at = reloaded_at
-            return self.summary()
+            return SnapshotPublishResult(status="published", summary=self.summary())
+
+    def publish_snapshot(
+        self,
+        snapshot: CatalogSnapshot,
+        revision: int,
+        *,
+        activated_at: str | None = None,
+        reloaded_at: str | None = None,
+        record_history: bool = True,
+        allow_bootstrap_reset: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically swap the immutable runtime snapshot with strict revision monotonicity."""
+        return self.publish_snapshot_result(
+            snapshot,
+            revision,
+            activated_at=activated_at,
+            reloaded_at=reloaded_at,
+            record_history=record_history,
+            allow_bootstrap_reset=allow_bootstrap_reset,
+        ).summary
 
     def get_snapshot(self) -> tuple[dict[str, Any] | None, int]:
         """Return an immutable snapshot view paired with its runtime revision."""
