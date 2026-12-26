@@ -35,6 +35,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     requiredBrowserWorkflowIds = [],
     requiredScenarioIds = [],
     requiredLayersByWorkflow = {},
+    scenarioContracts = null,
     allowedJobs = null,
     requireEntries = true,
   } = options
@@ -229,6 +230,41 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       }
     }
   }
+  // B03: Enforce declarative scenario contracts (exact layer, workflowId, metricId, backend, runId, assertionCount).
+  const contractList = Array.isArray(scenarioContracts?.scenarios) ? scenarioContracts.scenarios : []
+  for (const contract of contractList) {
+    const cid = String(contract.scenarioId || '').trim()
+    if (!cid) continue
+    const matching = authoritativeEntries.filter(
+      e => (e.scenarioId === cid || e.testId === cid) && e.result === 'passed',
+    )
+    if (matching.length === 0) {
+      errors.push(`scenario contract unmet (missing passed entry): ${cid}`)
+      continue
+    }
+    const satisfied = matching.some(e => {
+      if (contract.workflowId && e.workflowId !== contract.workflowId) return false
+      if (contract.requiredLayer && e.layer !== contract.requiredLayer) return false
+      if (contract.metricId) {
+        const hasMetric =
+          e.metricId === contract.metricId ||
+          (Array.isArray(e.metricIds) && e.metricIds.includes(contract.metricId))
+        if (!hasMetric) return false
+      }
+      if (Array.isArray(contract.allowedBackends) && contract.allowedBackends.length > 0) {
+        if (!contract.allowedBackends.includes(e.backend)) return false
+      }
+      if (contract.requiresRunId && !String(e.runId || '').trim()) return false
+      const minAssert = Number.isFinite(Number(contract.minAssertionCount)) ? Number(contract.minAssertionCount) : 1
+      if (e.assertionCount !== undefined && Number(e.assertionCount) < minAssert) return false
+      return true
+    })
+    if (!satisfied) {
+      errors.push(
+        `scenario contract violated for ${cid}: expected layer=${contract.requiredLayer || '*'} workflow=${contract.workflowId || '*'} metric=${contract.metricId || '*'} backends=${(contract.allowedBackends || []).join('|')}`,
+      )
+    }
+  }
 
   const merged = {
     schemaVersion: 3,
@@ -267,10 +303,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const requiredWorkflowsArg = getArgValue(args, '--required-workflows')
   const requiredBrowserArg = getArgValue(args, '--required-browser-workflows')
   const requiredScenariosArg = getArgValue(args, '--required-scenarios')
+  const scenarioContractsPath = getArgValue(args, '--scenario-contracts')
   const allowedJobsArg = getArgValue(args, '--allowed-jobs')
 
   const flagValueIndices = new Set()
-  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--allowed-jobs']) {
+  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--scenario-contracts', '--allowed-jobs']) {
     const idx = args.indexOf(flag)
     if (idx >= 0) flagValueIndices.add(idx + 1)
   }
@@ -318,12 +355,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exit(1)
   }
 
+  let scenarioContracts = null
+  if (scenarioContractsPath) {
+    if (!existsSync(scenarioContractsPath)) {
+      console.error(`Observability evidence merge gate FAILED: missing scenario contracts file ${scenarioContractsPath}`)
+      process.exit(1)
+    }
+    scenarioContracts = JSON.parse(readFileSync(scenarioContractsPath, 'utf8'))
+  }
+
   const res = mergeObservabilityEvidence(docs, {
     expectedGitSha,
     expectedWorkflowRunId,
     requiredWorkflowIds,
     requiredBrowserWorkflowIds,
     requiredScenarioIds,
+    scenarioContracts,
     allowedJobs,
   })
   if (res.merged) {

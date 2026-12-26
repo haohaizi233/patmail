@@ -22,6 +22,21 @@ export interface MergeEvidenceDoc {
   [key: string]: unknown
 }
 
+export interface ScenarioContract {
+  scenarioId: string
+  workflowId?: string
+  metricId?: string
+  requiredLayer?: string
+  allowedBackends?: readonly string[]
+  requiresRunId?: boolean
+  minAssertionCount?: number
+}
+
+export interface ScenarioContractsDoc {
+  schemaVersion: number
+  scenarios: readonly ScenarioContract[]
+}
+
 export interface MergeEvidenceOptions {
   expectedGitSha: string
   expectedWorkflowRunId?: string
@@ -29,6 +44,7 @@ export interface MergeEvidenceOptions {
   requiredBrowserWorkflowIds?: readonly string[]
   requiredScenarioIds?: readonly string[]
   requiredLayersByWorkflow?: Readonly<Record<string, readonly string[]>>
+  scenarioContracts?: ScenarioContractsDoc | null
   allowedJobs?: readonly string[] | null
   requireEntries?: boolean
 }
