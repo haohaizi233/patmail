@@ -54,3 +54,10 @@ pnpm --dir patmail-extension observability:catalog:check
 - 若新目录激活校验失败（摘要不匹配、重复 `workflowId`/`metricId`、非法聚合/确认模式），服务保持原有效目录继续运行，返回 HTTP 400。
 - 如需回滚已激活目录：调用 `POST /api/v1/measurement-catalog/rollback`（仅 `policy:write` 权限），将原子切回上一版本。
 - `POST /api/v1/measurements/reclassify` 幂等：重复执行不会重复晋升或重复累计业务量。
+
+## 六、数据库持久化与运维诊断（Phase 10.3-R4）
+
+- 服务端通过 `migrations/007_phase10_3r4_catalog_state.sql`（`measurement_catalog_versions` 表）持久化管理员激活或回滚的可信目录；服务重启时优先从数据库恢复当前激活目录，不再静默回退至镜像内置旧目录。
+- `/api/v1/telemetry/config` 返回 `supportsCatalogQuarantine: true`，用于区分支持暂存协议的旧目录服务端与完全不支持新版协议的旧二进制服务端。
+- 管理员可通过租户隔离接口 `GET /api/v1/diagnostics/catalog` 查看当前激活目录摘要前缀、扩展版本分布、待重分类暂存数量、最早暂存时间、未分类历史事件数与近期目录操作审计。
+- 试点前执行只读预检查脚本：`python deploy/observability/preflight-observability.py --server-url <URL> --database-url <DB_URL>`，验证 HTTPS、健康状态、目录摘要、`supportsCatalogQuarantine` 及 `measurement_catalog_versions` 表存在性。

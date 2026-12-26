@@ -69,3 +69,9 @@
 - **专利年费与 360 子操作分离**：
   - `patent-annuity-verification`：纯映射器 `src/annuity/telemetry-mapper.ts` 拆分 `annuity_verified` / `annuity_pending` / `annuity_failed` / `annuity_risk_detected`，欠费风险与系统失败分离，断点恢复不重复累计已完成对象，且全部标识使用不透明哈希，禁止包含原始申请号。
   - `qihu360Workspace`：纯映射器 `src/workflow/qihu360-telemetry-mapper.ts` 拆分 `proposal_submitted` / `document_forwarded` / `official_document_processed`，`detected` 不再直接计入完成业务量。
+
+## 9. 构建期目录身份、历史积压快照与年费 v2 状态归约（Phase 10.3-R4）
+
+- **构建期确定性身份**：`generate-measurement-catalog.mjs` 同步生成轻量模块 `src/telemetry/measurement/bundled-catalog-identity.ts`（`schemaVersion` / `catalogVersion` / `catalogDigest` / `generatorVersion`），与服务端 `measurement-catalog.json` 保持完全一致，并在 `--check` 模式下强制校验；`runtime-singleton.ts` 正式注入 `getCatalogIdentity` 与 `requireCatalogIdentity: true`。
+- **历史积压不可变快照（`EventCatalogRef`）**：新写入的 `OutboxRecord` 记录产生时的 `catalogRef`；`claimPendingBatch()` 严格按 `catalogRef` 键分批，禁止在同一上传批次混入不同目录版本；升级前缺失 `catalogRef` 且 `extensionVersion` 不同的旧记录保留为独立兼容批次，绝不强行覆盖为最新目录摘要。
+- **年费 v2 统一操作状态归约**：`annuity_verified` 升级为 `measurementVersion: 2`（`supportedVersions: [1, 2]`），同一次逻辑核查 `(taskId, scope, recordKey)` 的 `verified` / `pending` / `failed` 共享同一不透明 `operationId`（`anop_*`），由服务端 `business_operation_states` 统一归约终态并保留 `failure_attempt_count`；业务风险 `annuity_risk_detected`（`anrk_*`）继续作为独立附加指标记录。

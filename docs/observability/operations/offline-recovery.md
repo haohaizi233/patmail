@@ -37,3 +37,11 @@
 - `chrome.alarms` 驱动 `createTelemetryAlarmCoordinator()` → `TelemetrySyncScheduler.runSync('scheduled' | 'retry')`。
 - 默认午休窗口 `Asia/Shanghai 12:00-14:00`；若错过窗口且 `catchUpMissedWindow: true`，启动或下次唤醒后自动触发补偿上传。
 - 手动或策略禁用上传时，调度器立即放弃并中止在途请求（`AbortController`）。
+
+## 五、扩展升级前历史积压与隔离恢复（Phase 10.3-R4）
+
+- **目录身份缺失保护**：生产 Scheduler 启用 `requireCatalogIdentity: true`；若非历史兼容批次无法获取有效 `catalogVersion`/`catalogDigest`，调度器将批次释放回 `pending`、记录 `CATALOG_IDENTITY_UNAVAILABLE` 并退避，绝不发送无版本业务事件。
+- **真正旧二进制服务端识别**：若响应缺少 `serverCatalogVersion`/`serverCatalogDigest` 且永久拒绝 `WORKFLOW_UNKNOWN`，客户端标记 `recoverableCompatibility: true` 并记录 `lastSyncErrorCode = 'CATALOG_SERVER_UPGRADE_REQUIRED'`，等待服务端升级。
+- **受控隔离重新评估**：通过后台 `action: 'reevaluate-quarantined'`（支持 `dryRun`、`workflowIds`、`errorCodes`）或 `TelemetryOutboxStore.reevaluateQuarantinedEvents()` 仅恢复 `WORKFLOW_UNKNOWN` / `METRIC_UNKNOWN` / `UNSUPPORTED_MEASUREMENT_VERSION` 且保留 `recoveryAudit`；`SENSITIVE_DATA_REJECTED`、`INVALID_ITEM_COUNT`、`INVALID_CONTRACT`、`UNIT_MISMATCH`、`EVENT_TOO_LARGE` 严禁自动恢复。
+- **迟到回执目录保留**：`PendingDownloadReceipt` 支持持久化 `catalogRef`，跨扩展版本到达的迟到下载回执继续关联原业务操作。
+- **健康状态**：`action: 'health'` 返回脱敏 `runtimeState`（`HEALTHY` / `OFFLINE` / `WAITING_FOR_WINDOW` / `SYNC_DISABLED` / `COLLECTION_DISABLED` / `AUTH_REQUIRED` / `CATALOG_MISMATCH` / `CATALOG_IDENTITY_UNAVAILABLE` / `PENDING_RECLASSIFICATION` / `STORAGE_PRESSURE` / `DEGRADED`）及目录摘要前缀。
