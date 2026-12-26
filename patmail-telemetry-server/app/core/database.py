@@ -383,6 +383,39 @@ class Database:
                         (1, "seed", None, digest, ver, actor, "system", "migrated_from_r4", None, digest, act_at),
                     )
 
+    def ensure_phase10_3r51_schema(self) -> None:
+        """Idempotently add Phase 10.3-R5.1 catalog identity tracking columns on telemetry_events."""
+        cols = [
+            ("catalog_identity_state", "TEXT"),
+            ("original_catalog_version", "TEXT"),
+            ("original_catalog_digest", "TEXT"),
+            ("classification_reason", "TEXT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in cols:
+                    cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                existing = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for name, col_type in cols:
+                    if name not in existing:
+                        cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN {name} {col_type}")
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS telemetry_catalog_identity_audit ("
+                "id TEXT PRIMARY KEY, "
+                "organization_id TEXT NOT NULL, "
+                "event_id TEXT NOT NULL, "
+                "previous_state TEXT, "
+                "new_state TEXT NOT NULL, "
+                "resolved_catalog_version TEXT, "
+                "resolved_catalog_digest TEXT, "
+                "resolution_source TEXT NOT NULL, "
+                "actor_id TEXT NOT NULL, "
+                "created_at TEXT NOT NULL)"
+            )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

@@ -488,8 +488,9 @@ class TelemetryRepository:
                         "outcome_status, duration_ms, error_code, error_category, certainty, side_effect_state, "
                         "metrics_json, attributes_json, "
                         "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
-                        "measurement_classification, measurement_eligible"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "measurement_classification, measurement_eligible, "
+                        "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -532,6 +533,10 @@ class TelemetryRepository:
                         conf_id_col,
                         meas_cls,
                         meas_elig,
+                        elig_info.get("catalog_identity_state"),
+                        elig_info.get("original_catalog_version"),
+                        elig_info.get("original_catalog_digest"),
+                        elig_info.get("classification_reason"),
                     ),
                 )
                 accepted.append(ev.eventId)
@@ -1312,10 +1317,11 @@ class TelemetryRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT event_id, installation_id, workflow_id, event_type, metrics_json, attributes_json, "
-                    "measurement_classification, measurement_eligible "
+                    "measurement_classification, measurement_eligible, "
+                    "catalog_identity_state, original_catalog_version, original_catalog_digest "
                     "FROM telemetry_events "
                     "WHERE organization_id = ? AND event_type LIKE ? "
-                    "AND (COALESCE(measurement_eligible, 0) = 0 OR measurement_classification IN (?, ?, ?, ?, ?))"
+                    "AND (COALESCE(measurement_eligible, 0) = 0 OR measurement_classification IN (?, ?, ?, ?, ?, ?))"
                 ),
                 (
                     organization_id,
@@ -1325,6 +1331,7 @@ class TelemetryRepository:
                     "incomplete_contract",
                     "catalog_pending_approval",
                     "historical_contract_required",
+                    "invalid_catalog_reference",
                 ),
             )
             candidates = [_row_to_dict(r) for r in cur.fetchall()]
@@ -1335,11 +1342,19 @@ class TelemetryRepository:
             for r in candidates:
                 metrics = json.loads(str(r["metrics_json"])) if r.get("metrics_json") else None
                 attrs = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else None
+                # B01: Never auto-promote legacy_unknown / capture_unavailable / invalid_reference on ordinary reclassify!
+                stored_state = str(r.get("catalog_identity_state") or "") or None
+                if stored_state in {"legacy_unknown", "capture_unavailable", "invalid_reference"}:
+                    still_isolated += 1
+                    continue
                 res = catalog.validate_business_event(
                     event_type=str(r["event_type"]),
                     workflow_id=str(r["workflow_id"]) if r.get("workflow_id") else None,
                     metrics=metrics,
                     attributes=attrs,
+                    catalog_version=str(r["original_catalog_version"]) if r.get("original_catalog_version") else None,
+                    catalog_digest=str(r["original_catalog_digest"]) if r.get("original_catalog_digest") else None,
+                    catalog_identity_state=stored_state,
                 )
                 if not res.ok:
                     rejected_count += 1

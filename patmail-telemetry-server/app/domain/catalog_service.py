@@ -257,12 +257,13 @@ class MeasurementCatalogService:
         idempotent_replay = False
 
         # Step 2: Single DB transaction for version upsert, state CAS, history insert, and audit log.
+        replay_op: dict[str, Any] | None = None
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if idempotency_key:
                 cur.execute(
                     self.db.adapt_sql(
-                        "SELECT revision, to_digest, catalog_version, created_at "
+                        "SELECT revision, action, to_digest, catalog_version, created_at "
                         "FROM measurement_catalog_history WHERE idempotency_key = ?"
                     ),
                     (idempotency_key,),
@@ -270,11 +271,21 @@ class MeasurementCatalogService:
                 existing = cur.fetchone()
                 if existing is not None:
                     ex_rev = int(_row_val(existing, "revision", 0))
-                    ex_digest = str(_row_val(existing, "to_digest", 1))
+                    ex_action = str(_row_val(existing, "action", 1))
+                    ex_digest = str(_row_val(existing, "to_digest", 2))
+                    ex_ver = str(_row_val(existing, "catalog_version", 3))
+                    if ex_action != "activate":
+                        raise CatalogConflictError("idempotency_key_action_mismatch")
                     if ex_digest != snap.content_digest:
                         raise CatalogConflictError("idempotency_key_payload_mismatch")
                     new_revision = ex_rev
                     idempotent_replay = True
+                    replay_op = {
+                        "revision": ex_rev,
+                        "action": ex_action,
+                        "catalogDigest": ex_digest,
+                        "catalogVersion": ex_ver,
+                    }
 
             if not idempotent_replay:
                 lock_sql = (
@@ -345,6 +356,23 @@ class MeasurementCatalogService:
                     created_at=now_iso,
                 )
 
+        # B02: Idempotent replays MUST NEVER re-publish stale snapshots or regress runtime revision!
+        if idempotent_replay:
+            self.sync_if_needed()
+            active_summary = self.catalog.summary()
+            active_rev = int(active_summary.get("runtimeRevision") or 0)
+            return {
+                **active_summary,
+                "revision": active_rev,
+                "idempotentReplay": True,
+                "operation": replay_op,
+                "active": {
+                    "revision": active_rev,
+                    "catalogDigest": active_summary.get("contentDigest"),
+                    "catalogVersion": active_summary.get("catalogVersion"),
+                },
+            }
+
         # Step 3: Post-commit atomic snapshot publish (DB is already committed).
         try:
             if publish_hook is not None:
@@ -354,16 +382,31 @@ class MeasurementCatalogService:
                 new_revision,
                 activated_at=now_iso,
                 reloaded_at=now_iso,
-                record_history=not idempotent_replay,
+                record_history=True,
             )
+            if int(summary.get("runtimeRevision") or 0) < new_revision:
+                self.sync_if_needed()
+                summary = self.catalog.summary()
         except Exception as exc:
             self.catalog.mark_stale("SNAPSHOT_PUBLISH_FAILED")
             raise CatalogPublishError("snapshot_publish_failed_after_commit") from exc
 
+        active_rev = int(summary.get("runtimeRevision") or new_revision)
         return {
             **summary,
-            "revision": new_revision,
-            "idempotentReplay": idempotent_replay,
+            "revision": active_rev,
+            "idempotentReplay": False,
+            "operation": {
+                "revision": new_revision,
+                "action": "activate",
+                "catalogDigest": snap.content_digest,
+                "catalogVersion": snap.catalog_version,
+            },
+            "active": {
+                "revision": active_rev,
+                "catalogDigest": summary.get("contentDigest"),
+                "catalogVersion": summary.get("catalogVersion"),
+            },
         }
 
     def rollback(
@@ -382,29 +425,33 @@ class MeasurementCatalogService:
         idempotent_replay = False
         target_snap: CatalogSnapshot | None = None
 
+        replay_op: dict[str, Any] | None = None
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if idempotency_key:
                 cur.execute(
-                    self.db.adapt_sql("SELECT revision, to_digest FROM measurement_catalog_history WHERE idempotency_key = ?"),
+                    self.db.adapt_sql(
+                        "SELECT revision, action, to_digest, catalog_version FROM measurement_catalog_history WHERE idempotency_key = ?"
+                    ),
                     (idempotency_key,),
                 )
                 ex = cur.fetchone()
                 if ex is not None:
                     new_revision = int(_row_val(ex, "revision", 0))
-                    ex_digest = str(_row_val(ex, "to_digest", 1))
+                    ex_action = str(_row_val(ex, "action", 1))
+                    ex_digest = str(_row_val(ex, "to_digest", 2))
+                    ex_ver = str(_row_val(ex, "catalog_version", 3))
+                    if ex_action != "rollback":
+                        raise CatalogConflictError("idempotency_key_action_mismatch")
                     if target_digest and ex_digest != target_digest:
                         raise CatalogConflictError("idempotency_key_payload_mismatch")
-                    cur.execute(
-                        self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
-                        (ex_digest,),
-                    )
-                    vrow = cur.fetchone()
-                    if vrow is not None:
-                        target_snap = validate_catalog_candidate(
-                            json.loads(str(_row_val(vrow, "catalog_json", 0))), verify_digest=True
-                        )
                     idempotent_replay = True
+                    replay_op = {
+                        "revision": new_revision,
+                        "action": ex_action,
+                        "catalogDigest": ex_digest,
+                        "catalogVersion": ex_ver,
+                    }
 
             if not idempotent_replay:
                 lock_sql = (
@@ -492,6 +539,22 @@ class MeasurementCatalogService:
                     created_at=now_iso,
                 )
 
+        if idempotent_replay:
+            self.sync_if_needed()
+            active_summary = self.catalog.summary()
+            active_rev = int(active_summary.get("runtimeRevision") or 0)
+            return {
+                **active_summary,
+                "revision": active_rev,
+                "idempotentReplay": True,
+                "operation": replay_op,
+                "active": {
+                    "revision": active_rev,
+                    "catalogDigest": active_summary.get("contentDigest"),
+                    "catalogVersion": active_summary.get("catalogVersion"),
+                },
+            }
+
         if target_snap is None:
             return None
         try:
@@ -500,16 +563,31 @@ class MeasurementCatalogService:
                 new_revision,
                 activated_at=now_iso,
                 reloaded_at=now_iso,
-                record_history=not idempotent_replay,
+                record_history=True,
             )
+            if int(summary.get("runtimeRevision") or 0) < new_revision:
+                self.sync_if_needed()
+                summary = self.catalog.summary()
         except Exception as exc:
             self.catalog.mark_stale("SNAPSHOT_PUBLISH_FAILED")
             raise CatalogPublishError("snapshot_publish_failed_after_commit") from exc
 
+        active_rev = int(summary.get("runtimeRevision") or new_revision)
         return {
             **summary,
-            "revision": new_revision,
-            "idempotentReplay": idempotent_replay,
+            "revision": active_rev,
+            "idempotentReplay": False,
+            "operation": {
+                "revision": new_revision,
+                "action": "rollback",
+                "catalogDigest": target_snap.content_digest,
+                "catalogVersion": target_snap.catalog_version,
+            },
+            "active": {
+                "revision": active_rev,
+                "catalogDigest": summary.get("contentDigest"),
+                "catalogVersion": summary.get("catalogVersion"),
+            },
         }
 
     def health_snapshot(self) -> dict[str, Any]:

@@ -97,6 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r2_schema()
     db.ensure_phase10_3r4_schema()
     db.ensure_phase10_3r5_schema()
+    db.ensure_phase10_3r51_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog()
@@ -383,6 +384,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 attributes=ev.attributes,
                 catalog_version=batch.catalogVersion,
                 catalog_digest=batch.catalogDigest,
+                catalog_identity_state=batch.catalogIdentityState,
             )
             if not contract_res.ok:
                 pre_rejected.append(
@@ -398,6 +400,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "catalog_pending_approval",
                 "contract_unavailable",
                 "historical_contract_required",
+                "invalid_catalog_reference",
             }:
                 quarantined_ids.append(ev.eventId)
             valid_events.append((ev, raw_ev))
@@ -407,6 +410,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "normalized_metric_id": contract_res.normalized_metric_id,
                 "normalized_business_unit": contract_res.normalized_business_unit,
                 "normalized_measurement_version": contract_res.normalized_measurement_version,
+                "catalog_identity_state": batch.catalogIdentityState,
+                "original_catalog_version": batch.catalogVersion,
+                "original_catalog_digest": batch.catalogDigest,
+                "classification_reason": contract_res.reason,
             }
 
         accepted, duplicates, rejected = repo.ingest_events_atomic(

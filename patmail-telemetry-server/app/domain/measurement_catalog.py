@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.domain.catalog_identity import CatalogIdentityResolver
+
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent.parent / "catalog" / "measurement-catalog.json"
 
 ALLOWED_AGGREGATIONS = frozenset({"sum", "distinct", "count"})
@@ -262,9 +264,21 @@ class TrustedMeasurementCatalog:
         activated_at: str | None = None,
         reloaded_at: str | None = None,
         record_history: bool = True,
+        allow_bootstrap_reset: bool = False,
     ) -> dict[str, Any]:
-        """Atomically swap the immutable runtime snapshot after DB commit."""
+        """Atomically swap the immutable runtime snapshot with strict revision monotonicity."""
         with self._lock:
+            if not allow_bootstrap_reset and self._current is not None:
+                if revision < self._runtime_revision:
+                    self._last_reload_error_code = "CATALOG_REVISION_REGRESSION"
+                    return self.summary()
+                if revision == self._runtime_revision:
+                    cur_dig = str(self._current.get("contentDigest") or "")
+                    if snapshot.content_digest != cur_dig:
+                        self._snapshot_consistent = False
+                        self._recovery_pending = True
+                        self._last_reload_error_code = "CATALOG_SNAPSHOT_CONFLICT"
+                    return self.summary()
             if record_history and self._current is not None:
                 self._history.append(self._current)
             self._current = snapshot.data
@@ -281,6 +295,11 @@ class TrustedMeasurementCatalog:
             if reloaded_at is not None:
                 self._last_reload_at = reloaded_at
             return self.summary()
+
+    def get_snapshot(self) -> tuple[dict[str, Any] | None, int]:
+        """Return an immutable snapshot view paired with its runtime revision."""
+        with self._lock:
+            return self._current, self._runtime_revision
 
     @classmethod
     def from_file(cls, path: Path = DEFAULT_CATALOG_PATH) -> TrustedMeasurementCatalog:
@@ -413,10 +432,84 @@ class TrustedMeasurementCatalog:
         attributes: dict[str, Any] | None,
         catalog_version: str | None = None,
         catalog_digest: str | None = None,
+        catalog_identity_state: str | None = None,
     ) -> ContractValidationResult:
         """Validate a `business.item.*` event against the trusted measurement catalog."""
         if not event_type.startswith("business.item."):
             return ContractValidationResult(ok=True)
+
+        # B01: Resolve explicit catalog identity state BEFORE falling back to current catalog.
+        if catalog_identity_state is not None:
+            with self._lock:
+                srv_ver = str(self._current.get("catalogVersion") or "") if self._current else None
+                srv_dig = str(self._current.get("contentDigest") or "") if self._current else None
+            resolved = CatalogIdentityResolver.resolve(
+                catalog_identity_state=catalog_identity_state,
+                catalog_version=catalog_version,
+                catalog_digest=catalog_digest,
+                server_version=srv_ver,
+                server_digest=srv_dig,
+            )
+            if resolved.kind == "identity_conflict":
+                return ContractValidationResult(
+                    False,
+                    "CATALOG_IDENTITY_CONFLICT",
+                    resolved.reason,
+                    "invalid_contract",
+                    raw_event_accepted=False,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                )
+            if resolved.kind == "legacy_unknown":
+                # Still enforce numeric itemCount hygiene before quarantining.
+                raw_cnt: Any = (metrics or {}).get("itemCount", 1)
+                if (
+                    isinstance(raw_cnt, bool)
+                    or not isinstance(raw_cnt, (int, float))
+                    or not math.isfinite(float(raw_cnt))
+                    or float(raw_cnt) <= 0
+                ):
+                    return ContractValidationResult(
+                        False,
+                        "INVALID_ITEM_COUNT",
+                        "item_count_invalid",
+                        "invalid_contract",
+                        raw_event_accepted=False,
+                        eligible_for_business_projection=False,
+                        eligible_for_management_metrics=False,
+                    )
+                return ContractValidationResult(
+                    True,
+                    "CATALOG_IDENTITY_UNKNOWN",
+                    resolved.reason,
+                    classification="historical_contract_required",
+                    raw_event_accepted=True,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                    requires_review=True,
+                )
+            if resolved.kind == "capture_unavailable":
+                return ContractValidationResult(
+                    True,
+                    "CATALOG_IDENTITY_UNAVAILABLE",
+                    resolved.reason,
+                    classification="contract_unavailable",
+                    raw_event_accepted=True,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                    requires_review=True,
+                )
+            if resolved.kind == "invalid_reference":
+                return ContractValidationResult(
+                    True,
+                    "CATALOG_REFERENCE_INVALID",
+                    resolved.reason,
+                    classification="invalid_catalog_reference",
+                    raw_event_accepted=True,
+                    eligible_for_business_projection=False,
+                    eligible_for_management_metrics=False,
+                    requires_review=True,
+                )
 
         outcome_kind = event_type.split(".", 2)[2].strip().lower()
         if outcome_kind not in ALLOWED_ITEM_OUTCOMES:
