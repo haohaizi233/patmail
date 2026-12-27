@@ -457,7 +457,7 @@ def _export_snapshot_and_baseline(
         f"SELECT 'BASE:' || ({baseline_sql});\n"
     )
     proc = subprocess.Popen(  # noqa: S603
-        [*cbase, "exec", "-T", "postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", pg_user, "-d", pg_db, "-tA"],
+        [*cbase, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", pg_user, "-d", pg_db, "-tA"],
         cwd=REPO_ROOT,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -485,11 +485,15 @@ def _export_snapshot_and_baseline(
         if snap_id and baseline is not None:
             break
     if not snap_id or baseline is None:
+        stderr_snippet = ""
         with contextlib.suppress(Exception):
             proc.stdin.write("ROLLBACK;\n")
             proc.stdin.close()
             proc.terminate()
-            proc.wait(timeout=5)
+            _, err_out = proc.communicate(timeout=5)
+            stderr_snippet = (err_out or "").strip()[:300]
+        if stderr_snippet:
+            print(f"SNAPSHOT_EXPORT_ERROR: {stderr_snippet}", file=sys.stderr)
         return None, None, None
     return proc, snap_id, baseline
 

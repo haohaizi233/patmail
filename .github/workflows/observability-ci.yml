@@ -189,6 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      COMPOSE_PROJECT_NAME: patmail-obs-ci
       POSTGRES_DB: patmail_telemetry_ci
       POSTGRES_USER: patmail_ci
       POSTGRES_PASSWORD: ci-smoke-pass-not-prod
@@ -333,11 +334,10 @@ jobs:
             "TELEMETRY_ADMIN_KEY=ci-smoke-admin-key-not-prod" \
             "TELEMETRY_ENV=production" \
             > /tmp/patmail-ci-smoke.env
-          PROJECT_NAME="$(basename "$PWD")"
-          BACKUP_JSON="$(python3 deploy/observability/pilot.py backup --profile lab --project-name "$PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --out-dir /tmp/patmail-ci-backups)"
+          BACKUP_JSON="$(python3 deploy/observability/pilot.py backup --profile lab --project-name "$COMPOSE_PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --out-dir /tmp/patmail-ci-backups)"
           echo "$BACKUP_JSON"
           BACKUP_ID="$(printf '%s' "$BACKUP_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['snapshotMode']=='mvcc_exported_snapshot', d; assert d['sourceBaseline']['eventCount']==2, d; print(d['backupId'])")"
-          RESTORE_JSON="$(python3 deploy/observability/pilot.py restore-check --profile lab --project-name "$PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --backup-id "$BACKUP_ID" --backup-dir /tmp/patmail-ci-backups)"
+          RESTORE_JSON="$(python3 deploy/observability/pilot.py restore-check --profile lab --project-name "$COMPOSE_PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --backup-id "$BACKUP_ID" --backup-dir /tmp/patmail-ci-backups)"
           echo "$RESTORE_JSON"
           printf '%s' "$RESTORE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['passed'] is True, d; assert d['baselineMatched'] is True, d; assert d['sourceBaseline']==d['restoredSummary'], d"
           rm -rf /tmp/patmail-ci-smoke.env /tmp/patmail-ci-backups
