@@ -519,6 +519,35 @@ try {
     ) + '\n',
     'utf8',
   )
+  // E06: Record independent SQL-backed observations for annuity & qihu360 proposal UI scenarios.
+  execFileSync(
+    pythonCmd,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-ANNUITY-UI',
+      '--workflow-id', 'patent-annuity-verification',
+      '--run-id', annuityRunIds[0],
+      '--metric-id', 'annuity_verified',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
+  )
+  execFileSync(
+    pythonCmd,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-QIHU360-PROPOSAL-UI',
+      '--workflow-id', 'qihu360Workspace',
+      '--run-id', q360RunIds[0],
+      '--metric-id', 'proposal_submitted',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
+  )
   console.log(`[annuity-360-e2e] PASS (backend=${backend}, annuity=4v/1r/1p/1f, qihu360_proposal=1v/1s, sha=${gitSha.slice(0, 8)})`)
 } finally {
   if (mock) await mock.dispose().catch(() => undefined)

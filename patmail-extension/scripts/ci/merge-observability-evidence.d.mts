@@ -45,13 +45,21 @@ export interface IndependentServerObservation {
   workflowId: string
   runId: string
   gitSha: string
+  runAttempt?: number
+  source: 'independent-server-db'
   organizationId?: string
+  reconciliationConsistent: boolean
+  serverRuns?: readonly string[]
   projection: Record<string, number>
 }
 
 export interface IndependentServerEvidenceDoc {
   schemaVersion?: number
-  gitSha?: string
+  evidenceKind: 'independent-server-observation'
+  jobName: string
+  workflowRunId?: string
+  runAttempt?: number
+  gitSha: string
   observations: readonly IndependentServerObservation[]
 }
 
@@ -64,6 +72,7 @@ export interface MergeEvidenceOptions {
   requiredLayersByWorkflow?: Readonly<Record<string, readonly string[]>>
   scenarioContracts?: ScenarioContractsDoc | null
   independentServerDocs?: readonly IndependentServerEvidenceDoc[] | null
+  requireIndependentServerEvidence?: boolean
   allowedJobs?: readonly string[] | null
   requireEntries?: boolean
 }

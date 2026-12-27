@@ -174,6 +174,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
     })
     const independentServer = {
       schemaVersion: 1,
+      evidenceKind: 'independent-server-observation' as const,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: GH_RUN_ID,
+      runAttempt: 1,
       gitSha: SHA,
       observations: [
         {
@@ -181,6 +185,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
           workflowId: 'qihu360Workspace',
           runId: REAL_RUN_ID,
           gitSha: SHA,
+          runAttempt: 1,
+          source: 'independent-server-db' as const,
+          reconciliationConsistent: true,
+          serverRuns: [REAL_RUN_ID],
           projection: { verified: 2, skipped: 1, failed: 1 },
         },
       ],
@@ -199,6 +207,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
   it('E06: rejects mismatched gitSha or counts in independent server observation', () => {
     const wrongCounts = {
       schemaVersion: 1,
+      evidenceKind: 'independent-server-observation' as const,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: GH_RUN_ID,
+      runAttempt: 1,
       gitSha: SHA,
       observations: [
         {
@@ -206,6 +218,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
           workflowId: 'qihu360Workspace',
           runId: REAL_RUN_ID,
           gitSha: SHA,
+          runAttempt: 1,
+          source: 'independent-server-db' as const,
+          reconciliationConsistent: true,
+          serverRuns: [REAL_RUN_ID],
           projection: { verified: 99, skipped: 1, failed: 1 },
         },
       ],
@@ -222,6 +238,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
 
     const wrongSha = {
       schemaVersion: 1,
+      evidenceKind: 'independent-server-observation' as const,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: GH_RUN_ID,
+      runAttempt: 1,
       gitSha: '0'.repeat(40),
       observations: [
         {
@@ -229,6 +249,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
           workflowId: 'qihu360Workspace',
           runId: REAL_RUN_ID,
           gitSha: '0'.repeat(40),
+          runAttempt: 1,
+          source: 'independent-server-db' as const,
+          reconciliationConsistent: true,
+          serverRuns: [REAL_RUN_ID],
           projection: { verified: 2, skipped: 1, failed: 1 },
         },
       ],
@@ -241,12 +265,16 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
       independentServerDocs: [wrongSha],
     })
     expect(resSha.ok).toBe(false)
-    expect(resSha.errors.join(' ')).toMatch(/independent server observation missing or mismatched/)
+    expect(resSha.errors.join(' ')).toMatch(/gitSha mismatch|independent server observation/)
   })
 
   it('E06: accepts browser-e2e evidence when independent server observation matches exactly', () => {
     const indep = {
       schemaVersion: 1,
+      evidenceKind: 'independent-server-observation' as const,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: GH_RUN_ID,
+      runAttempt: 1,
       gitSha: SHA,
       observations: [
         {
@@ -254,6 +282,10 @@ describe('Phase 10.3-R5.2C C04 evidence integrity gate', () => {
           workflowId: 'qihu360Workspace',
           runId: REAL_RUN_ID,
           gitSha: SHA,
+          runAttempt: 1,
+          source: 'independent-server-db' as const,
+          reconciliationConsistent: true,
+          serverRuns: [REAL_RUN_ID],
           projection: { verified: 2, skipped: 1, failed: 1 },
         },
       ],

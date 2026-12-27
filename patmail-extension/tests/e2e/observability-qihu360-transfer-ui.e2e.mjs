@@ -336,6 +336,21 @@ try {
     ) + '\n',
     'utf8',
   )
+  const { execFileSync } = await import('node:child_process')
+  execFileSync(
+    pythonBin,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-QIHU360-TRANSFER-UI',
+      '--workflow-id', 'qihu360Workspace',
+      '--run-id', realRunIds[0],
+      '--metric-id', 'document_forwarded',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
+  )
   console.log(`[R5.2B B2] E2E-QIHU360-TRANSFER-UI PASSED (browser-e2e, backend=${backend}, verified=2, skipped=1, failed=1)`)
 } finally {
   if (mock) await mock.dispose().catch(() => undefined)

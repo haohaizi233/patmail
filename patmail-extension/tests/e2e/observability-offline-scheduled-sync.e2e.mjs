@@ -433,6 +433,22 @@ try {
     detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${winStart}-${winEnd} Asia/Shanghai, billing_workbook=${actual1.verified}, totalRuns=${actual1.totalRuns}, no manual sync)`,
   })
 
+  // E06: Collect E2E-ALARM-IN-WINDOW right now BEFORE Scenario 2 adds a 3rd run.
+  execFileSync(
+    pythonCmd,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-ALARM-IN-WINDOW',
+      '--workflow-id', 'billing',
+      '--run-id', runIds1[0],
+      '--metric-id', 'workbook_export',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
+  )
+
   await mock.dispose().catch(() => undefined)
   mock = null
   await context.close()
@@ -547,6 +563,21 @@ try {
       2,
     ) + '\n',
     'utf8',
+  )
+  // E06: Record independent SQL-backed observation for E2E-ALARM-MISSED-WINDOW.
+  execFileSync(
+    pythonCmd,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-ALARM-MISSED-WINDOW',
+      '--workflow-id', 'billing',
+      '--run-id', runIds2[0],
+      '--metric-id', 'workbook_export',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
   )
   console.log(`[offline-alarm-e2e] PASS (backend=${backend}, in_window=2, missed_window_catchup=1, totalRuns=3, manual_sync=0, sha=${gitSha.slice(0, 8)})`)
 } finally {

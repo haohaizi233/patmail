@@ -18,7 +18,7 @@
  * 7. Re-run reclassify & rebuild -> confirm zero double-counting and reconciliation consistent.
  */
 import assert from 'node:assert/strict'
-import { execSync, spawn } from 'node:child_process'
+import { execFileSync, execSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -325,6 +325,19 @@ try {
       2,
     ) + '\n',
     'utf8',
+  )
+  execFileSync(
+    pythonCmd,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-CATALOG-RECOVERY',
+      '--workflow-id', 'patent-annuity-verification',
+      '--run-id', realRunIds[0],
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
   )
   console.log(`[catalog-recovery-e2e] PASS (backend=${backend}, quarantined=2, promoted=2, restart_persisted=true, sha=${gitSha.slice(0, 8)})`)
 } finally {

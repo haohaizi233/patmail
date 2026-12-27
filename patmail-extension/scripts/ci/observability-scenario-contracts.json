@@ -79,6 +79,28 @@
       "requiresExpectedCounts": true,
       "requiresActualCounts": true,
       "requiredCountKeys": ["totalRuns", "verified"]
+    },
+    {
+      "scenarioId": "E2E-IDB-SW-RECYCLE-CURSOR",
+      "workflowId": "patent-annuity-verification",
+      "requiredLayer": "browser-e2e",
+      "allowedBackends": ["postgresql", "sqlite"],
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["verified"]
+    },
+    {
+      "scenarioId": "E2E-SYNTHETIC-22ND-DUAL-METRIC-UI",
+      "workflowId": "synthetic-observability-workflow",
+      "requiredLayer": "browser-e2e",
+      "allowedBackends": ["postgresql", "sqlite"],
+      "minAssertionCount": 1,
+      "requiresRunId": true,
+      "requiresExpectedCounts": true,
+      "requiresActualCounts": true,
+      "requiredCountKeys": ["synthetic_records_processed", "synthetic_files_verified"]
     }
   ]
 }

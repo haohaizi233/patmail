@@ -371,6 +371,21 @@ try {
     ) + '\n',
     'utf8',
   )
+  const { execFileSync } = await import('node:child_process')
+  execFileSync(
+    pythonBin,
+    [
+      resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py'),
+      '--db-url', dbUrl,
+      '--org-id', orgId,
+      '--scenario-id', 'E2E-HAGUE-DRAFT-5-3-2-UI',
+      '--workflow-id', 'hague',
+      '--run-id', realRunIds[0],
+      '--metric-id', 'hague_draft_save',
+      '--git-sha', gitSha,
+    ],
+    { stdio: 'inherit' },
+  )
   console.log(`[R5.2B B3] E2E-HAGUE-DRAFT-5-3-2-UI PASSED (browser-e2e, backend=${backend}, verified=5, skipped=3, failed=2)`)
 } finally {
   if (mock) await mock.dispose().catch(() => undefined)

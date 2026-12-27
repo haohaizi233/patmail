@@ -37,6 +37,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     requiredLayersByWorkflow = {},
     scenarioContracts = null,
     independentServerDocs = null,
+    requireIndependentServerEvidence = false,
     allowedJobs = null,
     requireEntries = true,
   } = options
@@ -231,6 +232,63 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       }
     }
   }
+  // E06: Validate independent server observation documents strictly (prevents self-reported / untrusted spoofing).
+  const validatedIndependentObs = []
+  const mustCheckIndependent = Boolean(requireIndependentServerEvidence) || Array.isArray(independentServerDocs)
+  if (requireIndependentServerEvidence && (!Array.isArray(independentServerDocs) || independentServerDocs.length === 0)) {
+    errors.push('independent server evidence required but no independentServerDocs provided')
+  }
+  if (Array.isArray(independentServerDocs)) {
+    for (const sdoc of independentServerDocs) {
+      if (!sdoc || typeof sdoc !== 'object' || Array.isArray(sdoc)) {
+        errors.push('invalid independent server evidence document (not an object)')
+        continue
+      }
+      if (sdoc.evidenceKind !== 'independent-server-observation') {
+        errors.push(`invalid evidenceKind in independent server doc: expected=independent-server-observation got=${String(sdoc.evidenceKind)}`)
+        continue
+      }
+      const sJob = String(sdoc.jobName || '').trim()
+      if (!sJob) {
+        errors.push('missing jobName in independent server evidence doc')
+        continue
+      }
+      if (allowJobSet && !allowJobSet.has(sJob)) {
+        errors.push(`disallowed jobName in independent server evidence doc: ${sJob}`)
+        continue
+      }
+      if (!SHA40_RE.test(String(sdoc.gitSha || '')) || sdoc.gitSha !== expectedGitSha) {
+        errors.push(`gitSha mismatch in independent server doc job=${sJob}: expected=${expectedGitSha} got=${String(sdoc.gitSha)}`)
+        continue
+      }
+      const sRunId = String(sdoc.workflowRunId ?? '').trim()
+      if (expectedWorkflowRunId && sRunId !== String(expectedWorkflowRunId)) {
+        errors.push(`workflowRunId mismatch in independent server doc job=${sJob}: expected=${expectedWorkflowRunId} got=${String(sdoc.workflowRunId)}`)
+        continue
+      }
+      const sDocAttempt =
+        Number.isInteger(Number(sdoc.runAttempt)) && Number(sdoc.runAttempt) >= 1 ? Number(sdoc.runAttempt) : 1
+      if (!Array.isArray(sdoc.observations) || sdoc.observations.length === 0) {
+        errors.push(`empty observations array in independent server doc job=${sJob}`)
+        continue
+      }
+      for (const obs of sdoc.observations) {
+        if (!obs || typeof obs !== 'object' || Array.isArray(obs)) {
+          errors.push(`invalid observation entry in independent server doc job=${sJob}`)
+          continue
+        }
+        const obsAttempt =
+          Number.isInteger(Number(obs.runAttempt)) && Number(obs.runAttempt) >= 1 ? Number(obs.runAttempt) : sDocAttempt
+        validatedIndependentObs.push({
+          ...obs,
+          sourceJob: sJob,
+          workflowRunId: sRunId,
+          runAttempt: obsAttempt,
+        })
+      }
+    }
+  }
+
   // B03 + A02: Strictly validate scenario contracts themselves and enforce complete evidence fields.
   if (scenarioContracts !== null && scenarioContracts !== undefined) {
     if (!scenarioContracts || typeof scenarioContracts !== 'object' || !Array.isArray(scenarioContracts.scenarios)) {
@@ -398,22 +456,34 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               }
             }
           }
-          // E06: When independent server observation docs are provided, cross-check browser claims
-          // against the independent server-side observation (blocks self-reported fabrication).
-          if (needsServerVerification && Array.isArray(independentServerDocs)) {
-            const indepObs = independentServerDocs.flatMap(d => (Array.isArray(d?.observations) ? d.observations : []))
-            const matchedIndep = indepObs.find(
+          // E06: Cross-check browser claims against strictly validated independent server DB observations.
+          if (needsServerVerification && mustCheckIndependent) {
+            if (!Array.isArray(independentServerDocs) || independentServerDocs.length === 0) {
+              violationReasons.push(`missing independent server observation docs for scenario=${cid}`)
+              return false
+            }
+            const matchedIndep = validatedIndependentObs.find(
               obs =>
                 obs &&
                 obs.scenarioId === cid &&
                 obs.workflowId === e.workflowId &&
                 obs.runId === e.runId &&
-                obs.gitSha === expectedGitSha,
+                obs.gitSha === expectedGitSha &&
+                obs.runAttempt === e.runAttempt &&
+                obs.source === 'independent-server-db',
             )
             if (!matchedIndep) {
               violationReasons.push(
-                `independent server observation missing or mismatched for scenario=${cid}, runId=${e.runId}, sha=${expectedGitSha}`,
+                `independent server observation missing or mismatched for scenario=${cid}, runId=${e.runId}, attempt=${e.runAttempt}, sha=${expectedGitSha}`,
               )
+              return false
+            }
+            if (matchedIndep.reconciliationConsistent !== true) {
+              violationReasons.push(`independent server observation reconciliation not consistent for scenario=${cid}`)
+              return false
+            }
+            if (Array.isArray(matchedIndep.serverRuns) && !matchedIndep.serverRuns.includes(e.runId)) {
+              violationReasons.push(`independent server observation serverRuns does not contain runId=${e.runId}`)
               return false
             }
             if (!isPlainObject(matchedIndep.projection)) {
@@ -490,8 +560,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const requiredScenariosArg = getArgValue(args, '--required-scenarios')
   const scenarioContractsPath = getArgValue(args, '--scenario-contracts')
   const allowedJobsArg = getArgValue(args, '--allowed-jobs')
-
+  const requireIndependent = args.includes('--require-independent-server-evidence')
+  const serverEvidencePaths = []
   const flagValueIndices = new Set()
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--server-evidence' && i + 1 < args.length) {
+      for (const p of args[i + 1].split(',').map(s => s.trim()).filter(Boolean)) {
+        serverEvidencePaths.push(p)
+      }
+      flagValueIndices.add(i + 1)
+    }
+  }
   for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--scenario-contracts', '--allowed-jobs']) {
     const idx = args.indexOf(flag)
     if (idx >= 0) flagValueIndices.add(idx + 1)
@@ -535,6 +614,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       parseErrors.push(`malformed JSON in ${f}: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  let independentServerDocs = null
+  if (serverEvidencePaths.length > 0) {
+    independentServerDocs = []
+    for (const f of serverEvidencePaths) {
+      if (!existsSync(f)) {
+        parseErrors.push(`missing independent server evidence file: ${f}`)
+        continue
+      }
+      try {
+        independentServerDocs.push(JSON.parse(readFileSync(f, 'utf8')))
+      } catch (err) {
+        parseErrors.push(`malformed JSON in server evidence ${f}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
   if (parseErrors.length > 0) {
     console.error('Observability evidence merge gate FAILED:\n- ' + parseErrors.join('\n- '))
     process.exit(1)
@@ -556,6 +650,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     requiredBrowserWorkflowIds,
     requiredScenarioIds,
     scenarioContracts,
+    independentServerDocs,
+    requireIndependentServerEvidence: requireIndependent,
     allowedJobs,
   })
   if (res.merged) {
