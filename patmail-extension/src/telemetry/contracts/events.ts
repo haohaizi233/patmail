@@ -520,6 +520,7 @@ export interface TelemetryHealthSnapshot {
   dataGapDetected: boolean
   dataGapReason?: string
   droppedDebugCount: number
+  droppedCriticalCount?: number
   desktopMirrorAvailable: boolean
   desktopMirroredCount: number
   syncPolicy: Pick<

@@ -309,8 +309,12 @@ def test_f1_canonical_query_matrix_and_cli_parity(managed_db_url: str) -> None:
         json.dumps(
             {
                 "schemaVersion": 1,
+                "gitSha": os.getenv("GITHUB_SHA", "local"),
+                "workflowRunId": os.getenv("GITHUB_RUN_ID", ""),
+                "runAttempt": int(os.getenv("GITHUB_RUN_ATTEMPT", "1") or "1"),
                 "backend": backend,
                 "reportTimezone": "Asia/Shanghai",
+                "passed": True,
                 "cases": recorded,
             },
             indent=2,
@@ -572,3 +576,141 @@ def test_f1_scoped_rebuild_daily_metrics_failure_rolls_back_atomically(
         row = cur.fetchone()
         status = str(row["status"] if hasattr(row, "keys") else row[0])
         assert status == "interrupted", f"partial commit detected! status={status}"
+
+
+def test_f1_cross_day_rbac_and_operation_metric_scoped_rebuild(managed_db_url: str) -> None:
+    """Verify cross-day run retention, cross-day op retry dedup, RBAC dept isolation, cross-org noise, and op/metric rebuild."""
+    org_id = "org-f1-edge"
+    app, client, admin, inst_id, inst_tok, cat = _make_app_and_auth(managed_db_url, org_id)
+
+    # Enroll second department terminal in same org & noise terminal in another org with identical run/op IDs.
+    enr_b = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-b"}, headers=admin).json()
+    inst_b = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": f"inst-{org_id}-b", "enrollmentToken": enr_b["enrollmentToken"], "extensionVersion": "2.0.0"},
+    ).json()["token"]
+    other_admin = {
+        "X-Admin-Key": "f1-admin-key-test",
+        "X-Org-Id": "org-f1-other",
+        "X-Role": "system_admin",
+        "X-Actor-Id": "admin-other",
+    }
+    enr_other = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-a"}, headers=other_admin).json()
+    inst_other = client.post(
+        "/api/v1/installations/enroll",
+        json={
+            "installationId": "inst-org-f1-other-1",
+            "enrollmentToken": enr_other["enrollmentToken"],
+            "extensionVersion": "2.0.0",
+        },
+    ).json()["token"]
+
+    # Cross-day run: started 2026-12-25T15:00:00Z (Shanghai 12-25 23:00), verified & completed 2026-12-26T02:00:00Z.
+    _ingest_verified_run(
+        client,
+        inst_id=inst_id,
+        inst_token=inst_tok,
+        cat=cat,
+        batch_id="b-xday",
+        start_seq=1,
+        occurred_at="2026-12-25T15:00:00Z",
+        completed_at="2026-12-26T02:00:00Z",
+        run_id="r-xday",
+        op_id="op-xday",
+    )
+    # Cross-day retry of same operationId -> deduplicates to 1 verified item.
+    retry_resp = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={
+            "protocolVersion": 1,
+            "batchId": "b-xday-retry",
+            "installationId": inst_id,
+            "firstSequence": 4,
+            "lastSequence": 4,
+            "catalogIdentityState": "known",
+            "catalogSchemaVersion": cat["schemaVersion"],
+            "catalogVersion": cat["catalogVersion"],
+            "catalogDigest": cat["contentDigest"],
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": "ev-b-xday-retry-1",
+                    "installationId": inst_id,
+                    "sequence": 4,
+                    "occurredAt": "2026-12-26T03:00:00Z",
+                    "eventType": "business.item.verified",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.0.0"},
+                    "workflow": {"workflowId": "patent-annuity-verification", "runId": "r-xday"},
+                    "trace": {"traceId": "trc-r-xday"},
+                    "outcome": {"status": "success", "certainty": "confirmed"},
+                    "metrics": {"itemCount": 1},
+                    "attributes": {
+                        "metricId": "annuity_verified",
+                        "businessUnit": "checked_record",
+                        "measurementVersion": 2,
+                        "operationId": "op-xday",
+                    },
+                }
+            ],
+        },
+        headers={"Authorization": f"Bearer {inst_tok}"},
+    )
+    assert retry_resp.status_code == 200
+
+    # Department B run + cross-org identical ID noise.
+    _ingest_verified_run(
+        client,
+        inst_id=f"inst-{org_id}-b",
+        inst_token=inst_b,
+        cat=cat,
+        batch_id="b-deptb",
+        start_seq=1,
+        occurred_at="2026-12-26T02:00:00Z",
+        run_id="r-deptb",
+        op_id="op-deptb",
+    )
+    _ingest_verified_run(
+        client,
+        inst_id="inst-org-f1-other-1",
+        inst_token=inst_other,
+        cat=cat,
+        batch_id="b-other-org",
+        start_seq=1,
+        occurred_at="2026-12-26T02:00:00Z",
+        run_id="r-xday",
+        op_id="op-xday",
+    )
+
+    # Scoped rebuild by day 2 (2026-12-26) for r-xday MUST retain its day-1 start event and complete status!
+    res = app.state.repo.rebuild_org_projections(
+        org_id,
+        date_from="2026-12-26",
+        date_to="2026-12-26",
+        operation_id="op-xday",
+        metric_id="annuity_verified",
+    )
+    assert res["rebuiltRuns"] == 1
+    assert res["rebuiltOperations"] == 1
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("SELECT status, completeness_status FROM workflow_runs_v2 WHERE organization_id = ? AND run_id = ?"),
+            (org_id, "r-xday"),
+        )
+        r = dict(cur.fetchone())
+        assert r["status"] == "success"
+        assert r["completeness_status"] == "complete"
+
+    # Department-scoped RBAC viewer on dept-a MUST only see dept-a (1 verified, not dept-b or other org).
+    dept_a_viewer = {
+        "X-Admin-Key": "f1-admin-key-test",
+        "X-Org-Id": org_id,
+        "X-Role": "department_manager",
+        "X-Department-Id": "dept-a",
+        "X-Actor-Id": "mgr-a",
+    }
+    ov_a = client.get("/api/v1/metrics/overview", params={"from": "2026-12-26", "to": "2026-12-26"}, headers=dept_a_viewer)
+    assert ov_a.status_code == 200
+    assert int(ov_a.json()["verifiedItems"]) == 1

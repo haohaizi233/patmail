@@ -262,6 +262,50 @@ class HistoricalResolutionService:
                 return True
         return False
 
+    @staticmethod
+    def build_preview_candidate_query(
+        organization_id: str,
+        *,
+        source_state: str = "legacy_unknown",
+        workflow_id: str | None = None,
+        norm_inst_ids: list[str] | None = None,
+        from_us: int | None = None,
+        to_us: int | None = None,
+        limit: int = 500,
+    ) -> tuple[str, list[Any]]:
+        """Build the exact read-only candidate SQL & bound params used by preview() (reused by AC1172 EXPLAIN)."""
+        scope_clauses = [
+            "organization_id = ?",
+            "event_type LIKE ?",
+            "catalog_identity_state = ?",
+            "COALESCE(measurement_eligible, 0) = 0",
+        ]
+        scope_params: list[Any] = [organization_id, "business.item.%", source_state]
+        if workflow_id:
+            scope_clauses.append("workflow_id = ?")
+            scope_params.append(workflow_id)
+        if norm_inst_ids is not None:
+            placeholders = ",".join("?" for _ in norm_inst_ids)
+            scope_clauses.append(f"installation_id IN ({placeholders})")
+            scope_params.extend(norm_inst_ids)
+        clauses = [*scope_clauses, "occurred_at_us IS NOT NULL"]
+        params = list(scope_params)
+        if from_us is not None:
+            clauses.append("occurred_at_us >= ?")
+            params.append(from_us)
+        if to_us is not None:
+            clauses.append("occurred_at_us <= ?")
+            params.append(to_us)
+        bounded_limit = max(1, min(limit, 5000))
+        sql = (
+            "SELECT event_id, installation_id, workflow_id, event_type, sequence, certainty, "
+            "metrics_json, attributes_json, occurred_at, occurred_at_us "
+            f"FROM telemetry_events WHERE {' AND '.join(clauses)} "
+            "ORDER BY occurred_at_us ASC, event_id ASC LIMIT ?"
+        )
+        params.append(bounded_limit)
+        return sql, params
+
     def preview(
         self,
         *,
@@ -332,22 +376,15 @@ class HistoricalResolutionService:
                 inv_row = cur.fetchone()
                 excluded_invalid_ts_count = int(_row_dict(inv_row)["cnt"]) if inv_row is not None else 0
 
-                clauses = [*scope_clauses, "occurred_at_us IS NOT NULL"]
-                params = list(scope_params)
-                if from_us is not None:
-                    clauses.append("occurred_at_us >= ?")
-                    params.append(from_us)
-                if to_us is not None:
-                    clauses.append("occurred_at_us <= ?")
-                    params.append(to_us)
-                bounded_limit = max(1, min(limit, 5000))
-                sql = (
-                    "SELECT event_id, installation_id, workflow_id, event_type, sequence, certainty, "
-                    "metrics_json, attributes_json, occurred_at, occurred_at_us "
-                    f"FROM telemetry_events WHERE {' AND '.join(clauses)} "
-                    "ORDER BY occurred_at_us ASC, event_id ASC LIMIT ?"
+                sql, params = self.build_preview_candidate_query(
+                    organization_id,
+                    source_state=source_state,
+                    workflow_id=workflow_id,
+                    norm_inst_ids=norm_inst_ids,
+                    from_us=from_us,
+                    to_us=to_us,
+                    limit=limit,
                 )
-                params.append(bounded_limit)
                 cur.execute(self.db.adapt_sql(sql), tuple(params))
                 rows = [_row_dict(r) for r in cur.fetchall()]
 

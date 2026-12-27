@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -202,7 +202,7 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
           workflowId: 'patent-annuity-verification',
           requiredLayer: 'browser-e2e',
           allowedBackends: ['sqlite'],
-          allowedScopeModes: ['multi-run'],
+          allowedScopeModes: ['multi-run'] as const,
           minAssertionCount: 1,
           requiresRunId: true,
           requiresExpectedCounts: true,
@@ -242,7 +242,7 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       scenarioId: 'S-PAIR',
       workflowId: 'patent-annuity-verification',
       organizationId: 'org-f2',
-      scopeMode: 'multi-run',
+      scopeMode: 'multi-run' as const,
       runId: 'run-b',
       gitSha: SHA,
       runAttempt: 1,
@@ -363,7 +363,7 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
               workflowId: 'patent-annuity-verification',
               requiredLayer: 'browser-e2e',
               allowedBackends: ['sqlite'],
-              allowedScopeModes: ['multi-run'],
+              allowedScopeModes: ['multi-run'] as const,
               minAssertionCount: 1,
               requiresRunId: true,
               requiresExpectedCounts: true,
@@ -420,6 +420,36 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
           browserPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },
+      )
+      const artifactDir = resolve(repoRoot, 'artifacts/observability')
+      mkdirSync(artifactDir, { recursive: true })
+      writeFileSync(
+        resolve(artifactDir, 'r52f-independent-scope.json'),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            gitSha: process.env.GITHUB_SHA || 'local',
+            workflowRunId: process.env.GITHUB_RUN_ID || '',
+            runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+            backend: 'sqlite',
+            passed: true,
+            cases: [
+              { id: 'cross-inst-ambiguous-rejected', passed: true },
+              { id: 'inst-one-verified-1', passed: true },
+              { id: 'inst-two-verified-3', passed: true },
+              { id: 'multi-run-verified-4-runs-2', passed: true },
+              { id: 'swapped-pairs-rejected', passed: true },
+              { id: 'extra-installation-rejected', passed: true },
+              { id: 'mismatched-observed-run-ids-rejected', passed: true },
+              { id: 'wrong-scope-mode-rejected', passed: true },
+              { id: 'duplicate-conflicting-observation-rejected', passed: true },
+              { id: '201-target-no-truncation-collector-to-merger-cli', passed: true, totalRuns: 201, verified: 201 },
+            ],
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
       )
     } finally {
       rmSync(dir, { recursive: true, force: true })

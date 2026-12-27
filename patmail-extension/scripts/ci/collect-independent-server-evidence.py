@@ -82,8 +82,7 @@ def _parse_targets(args: argparse.Namespace) -> list[dict[str, str]]:
         items = json.loads(text)
         if not isinstance(items, list):
             raise ValueError("--target-runs-json must be a JSON array")
-        for item in items:
-            parsed.append(_validate_target_tuple(item, expected_org=args.org_id, expected_wf=args.workflow_id))
+        parsed.extend(_validate_target_tuple(item, expected_org=args.org_id, expected_wf=args.workflow_id) for item in items)
     for spec in args.target_run or []:
         parts = spec.split("|")
         if len(parts) != 4:
@@ -301,14 +300,9 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
 
         for start in range(0, len(target_ev_ids), _TARGET_CHUNK_SIZE):
             chunk = target_ev_ids[start : start + _TARGET_CHUNK_SIZE]
-            ph = ", ".join("?" for _ in chunk)
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT event_id, previous_state, resolution_source FROM telemetry_catalog_identity_audit "
-                    f"WHERE organization_id = ? AND event_id IN ({ph})"
-                ),
-                tuple([args.org_id, *chunk]),
-            )
+            ph = ", ".join(["?"] * len(chunk))
+            audit_sql = "SELECT event_id, previous_state, resolution_source FROM telemetry_catalog_identity_audit WHERE organization_id = ? AND event_id IN (" + ph + ")"  # noqa: S608
+            cur.execute(db.adapt_sql(audit_sql), (args.org_id, *chunk))
             for ar in cur.fetchall():
                 eid = str(_get(ar, "event_id", 0))
                 prev_st = str(_get(ar, "previous_state", 1) or "")

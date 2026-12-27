@@ -165,6 +165,7 @@ export class TelemetryClient {
   private pendingQueue: TelemetryEventInput[] = []
   private flushPromise: Promise<void> | null = null
   private internalErrorGuard = false
+  private healthPersistInFlight = false
   private droppedDebugCount = 0
   private droppedCriticalCount = 0
   private cachedInstallationId = 'pending'
@@ -282,8 +283,8 @@ export class TelemetryClient {
           this.droppedCriticalCount += 1
         } else {
           this.droppedCriticalCount += 1
-          if (this.store.isAvailable) {
-            this.internalErrorGuard = true
+          if (this.store.isAvailable && !this.healthPersistInFlight) {
+            this.healthPersistInFlight = true
             void this.store
               .updateStorageHealth({
                 dataGapDetected: true,
@@ -294,7 +295,7 @@ export class TelemetryClient {
               })
               .catch(() => undefined)
               .finally(() => {
-                this.internalErrorGuard = false
+                this.healthPersistInFlight = false
               })
           }
           return
@@ -724,7 +725,8 @@ export class TelemetryClient {
       consecutiveFailures: syncState.consecutiveFailures,
       dataGapDetected: storageHealth.dataGapDetected,
       dataGapReason: storageHealth.dataGapReason,
-      droppedDebugCount: this.droppedDebugCount + storageHealth.droppedDebugCount,
+      droppedDebugCount: Math.max(this.droppedDebugCount, storageHealth.droppedDebugCount),
+      droppedCriticalCount: Math.max(this.droppedCriticalCount, storageHealth.droppedCriticalCount ?? 0),
       desktopMirrorAvailable: Boolean(this.desktopMirrorStatus?.()),
       desktopMirroredCount: counts.desktopMirroredCount,
       syncPolicy: {

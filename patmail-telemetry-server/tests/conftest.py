@@ -47,11 +47,28 @@ def _ensure_test_state(nodeid: str) -> dict[str, Any]:
                 "connectionVerified": False,
                 "databaseOperationObserved": False,
                 "sqlExecuteCount": 0,
+                "childBusinessSqlCount": 0,
+                "childReports": [],
                 "result": "unknown",
                 "durationMs": 0.0,
             }
             _PER_TEST_STATE[nodeid] = st
         return st
+
+
+def record_child_sql_attribution(nodeid: str, report: dict[str, Any]) -> None:
+    """Record a verified child uvicorn SQL attribution report separately from parent SQL counts (AC1200)."""
+    st = _ensure_test_state(nodeid)
+    with _TRACKER_LOCK:
+        st.setdefault("childReports", []).append(report)
+        actual = str(report.get("actualBackend") or "")
+        biz_sql = int(report.get("businessSqlCount") or 0)
+        if actual and biz_sql > 0:
+            st["observedBackends"].add(actual)
+            st["childBusinessSqlCount"] = int(st.get("childBusinessSqlCount", 0)) + biz_sql
+            st["databaseOperationObserved"] = True
+            if actual == "postgresql":
+                st["connectionVerified"] = True
 
 
 def _classify_test(st: dict[str, Any], *, requires_db: bool) -> str:
@@ -259,6 +276,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                 "connectionVerified": bool(st["connectionVerified"]),
                 "databaseOperationObserved": bool(st["databaseOperationObserved"]),
                 "sqlExecuteCount": int(st.get("sqlExecuteCount", 0)),
+                "parentSqlExecuteCount": int(st.get("sqlExecuteCount", 0)),
+                "childBusinessSqlCount": int(st.get("childBusinessSqlCount", 0)),
+                "childProcessCount": len(st.get("childReports") or []),
                 "databaseIndependent": cls == "database_independent",
                 "result": st["result"],
                 "durationMs": float(st["durationMs"]),

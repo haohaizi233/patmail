@@ -1,9 +1,9 @@
 /**
- * Phase 10.3-R5.2E E08: Real Chromium Full-SDK Drain Benchmark (1k / 10k / 50k).
+ * Phase 10.3-R5.2E E08: Pre-seeded Outbox Queue Drain Benchmark (1k / 10k / 50k).
  *
- * Drives real production `patmail-telemetry` IndexedDB -> production `TelemetrySyncScheduler`
- * (`chrome.alarms` `patmail.telemetry.sync`) -> real live FastAPI server -> HTTP ACK ->
- * `status === 'acknowledged'` in IndexedDB across 1,000 / 10,000 / 50,000 events.
+ * NOTE: This script pre-seeds `patmail-telemetry` IndexedDB via `store.put()` and triggers
+ * `action: 'sync'`. It is explicitly retained as a pre-seeded queue-drain benchmark, NOT as
+ * the AC1203 end-to-end `TelemetryClient.emit()` benchmark (see `observability-f3-sdk-e2e-bench.e2e.mjs`).
  * Writes `artifacts/observability/r52e-queue-load.json`.
  */
 import assert from 'node:assert/strict'
@@ -320,7 +320,18 @@ try {
   mkdirSync(outDir, { recursive: true })
   writeFileSync(
     resolve(outDir, 'r52e-queue-load.json'),
-    JSON.stringify({ schemaVersion: 1, gitSha, backend, tiers: tierResults }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        benchmarkKind: 'preseeded-outbox-queue-drain',
+        notAc1203FullSdkEmit: true,
+        gitSha,
+        backend,
+        tiers: tierResults,
+      },
+      null,
+      2,
+    ) + '\n',
     'utf8',
   )
 } finally {
