@@ -243,12 +243,22 @@ const serverEnv = {
   TELEMETRY_MAX_BATCH_EVENTS: '500',
 }
 
-const startServer = () =>
-  spawn(
+let serverStderrTail = ''
+const startServer = () => {
+  serverStderrTail = ''
+  const proc = spawn(
     pythonBin,
     ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)],
     { cwd: serverRoot, env: serverEnv, stdio: 'pipe' },
   )
+  // Drain stdout/stderr continuously so Linux's 64 KB pipe buffer cannot stall uvicorn across 100+ batches.
+  proc.stdout?.on('data', () => { /* drained */ })
+  proc.stderr?.on('data', chunk => {
+    serverStderrTail += chunk.toString('utf8')
+    if (serverStderrTail.length > 4096) serverStderrTail = serverStderrTail.slice(-4096)
+  })
+  return proc
+}
 
 let serverProc = null
 let context = null
@@ -612,10 +622,17 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
     const deadline = Date.now() + drainTimeoutMs
     let pendingLeft = count
     let inFlightLeft = 0
-    while (pendingLeft > 0 && Date.now() < deadline) {
-      alarmTicks += 1
-      await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
-      await new Promise(r => setTimeout(r, count >= 50000 ? 4000 : 1200))
+    let inFlightOnlyStallMs = 0
+    while ((pendingLeft > 0 || inFlightLeft > 0) && Date.now() < deadline) {
+      if (pendingLeft > 0 || inFlightOnlyStallMs >= 5000) {
+        alarmTicks += 1
+        await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
+        inFlightOnlyStallMs = 0
+        await new Promise(r => setTimeout(r, count >= 50000 ? 4000 : 1200))
+      } else {
+        await new Promise(r => setTimeout(r, 500))
+        inFlightOnlyStallMs += 500
+      }
       const counts = await worker.evaluate(() => new Promise((res, rej) => {
         const req = indexedDB.open('patmail-telemetry')
         req.onerror = () => rej(req.error)
@@ -635,7 +652,7 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
       }))
       pendingLeft = counts.pending
       inFlightLeft = counts.inFlight
-      if (alarmTicks % 5 === 0 || pendingLeft === 0) {
+      if (alarmTicks % 5 === 0 || (pendingLeft === 0 && inFlightLeft === 0)) {
         console.log(`[ac1203-${tier}] tick=${alarmTicks} pending=${pendingLeft} inFlight=${inFlightLeft} elapsedMs=${Date.now() - tDrain0}`)
       }
     }
@@ -696,6 +713,9 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
     writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8')
     console.log(`[ac1203-${tier}] PASS transportMs=${transportMs} alarmTicks=${alarmTicks} sqlCount=${sql.count}`)
   }
+} catch (err) {
+  if (serverStderrTail) console.error(`[ac1203-${tier}] uvicorn stderr tail:\n${serverStderrTail}`)
+  throw err
 } finally {
   if (proxy) await proxy.close().catch(() => undefined)
   if (context) await context.close().catch(() => undefined)

@@ -31,8 +31,6 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app.core.database import Database  # noqa: E402
 from app.domain.reconciliation import reconcile_raw_vs_projections  # noqa: E402
-from app.repositories.telemetry_repo import TelemetryRepository  # noqa: E402
-from app.security.auth import TenantScope  # noqa: E402
 
 _TARGET_CHUNK_SIZE = 100
 
@@ -148,7 +146,6 @@ def _fetch_by_pairs(
 
 def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
     db = Database(args.db_url)
-    repo = TelemetryRepository(db)
     scope_mode = str(args.scope_mode)
     explicit_targets = _parse_targets(args)
 
@@ -331,7 +328,18 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
             op_rows=op_dicts,
         )
 
-    org_rec = repo.get_reconciliation_report(TenantScope(organization_id=args.org_id))
+        # 6. Org-wide diagnostic reconciliation from the exact same read-only snapshot (stdlib-only, no pydantic/repo).
+        cur.execute(db.adapt_sql("SELECT * FROM telemetry_events WHERE organization_id = ?"), (args.org_id,))
+        org_evs = [dict(r) if hasattr(r, "keys") else {} for r in cur.fetchall()]
+        cur.execute(db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"), (args.org_id,))
+        org_runs = [dict(r) if hasattr(r, "keys") else {} for r in cur.fetchall()]
+        cur.execute(db.adapt_sql("SELECT * FROM business_operation_states WHERE organization_id = ?"), (args.org_id,))
+        org_ops = [dict(r) if hasattr(r, "keys") else {} for r in cur.fetchall()]
+        org_rec = reconcile_raw_vs_projections(
+            ev_rows=org_evs,
+            run_rows=org_runs,
+            op_rows=org_ops,
+        )
 
     projection: dict[str, int] = {
         "verified": outcome_totals.get("verified", 0),
