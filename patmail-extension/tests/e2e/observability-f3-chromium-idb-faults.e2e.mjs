@@ -588,9 +588,9 @@ from app.core.database import Database
 db = Database(${JSON.stringify(dbUrl)})
 with db.transaction() as conn:
     cur = conn.cursor()
-    cur.execute(db.adapt_sql("SELECT event_id FROM telemetry_events WHERE organization_id = ? AND event_id LIKE 'ev-upload-%' ORDER BY event_id ASC"), (${JSON.stringify(orgId)},))
+    cur.execute(db.adapt_sql("SELECT event_id FROM telemetry_events WHERE organization_id = ? AND event_id LIKE ? ORDER BY event_id ASC"), (${JSON.stringify(orgId)}, "ev-upload-%"))
     ids = [str(r["event_id"] if hasattr(r, "keys") else r[0]) for r in cur.fetchall()]
-    cur.execute(db.adapt_sql("SELECT COALESCE(SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END), 0) AS vsum FROM business_operation_states WHERE organization_id = ? AND operation_id LIKE 'op-upload-%'"), (${JSON.stringify(orgId)},))
+    cur.execute(db.adapt_sql("SELECT COALESCE(SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END), 0) AS vsum FROM business_operation_states WHERE organization_id = ? AND operation_id LIKE ?"), (${JSON.stringify(orgId)}, "op-upload-%"))
     row = cur.fetchone()
     vsum = int(row["vsum"] if hasattr(row, "keys") else row[0])
 print(json.dumps({"eventIds": ids, "verifiedSum": vsum}))
