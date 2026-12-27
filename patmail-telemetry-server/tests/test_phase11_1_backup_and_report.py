@@ -172,11 +172,12 @@ def _snapshot_pg_baseline(app: Any) -> dict[str, Any]:
             "'policyCount', (SELECT COUNT(*) FROM telemetry_policies),"
             "'adminCount', (SELECT COUNT(*) FROM admin_users WHERE active = 1),"
             "'installationCount', (SELECT COUNT(*) FROM installations)"
-            ")::text"
+            ")::text AS baseline_json"
         )
         row = cur.fetchone()
         assert row is not None
-        parsed = json.loads(row[0])
+        raw = row["baseline_json"] if isinstance(row, dict) else row[0]
+        parsed = json.loads(raw)
         assert isinstance(parsed, dict)
         return parsed
 
