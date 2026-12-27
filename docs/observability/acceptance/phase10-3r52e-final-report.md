@@ -61,6 +61,20 @@
   - `10,000`: `writeMs=553`, `drainMs=12,242`, `816.9 events/s`, `ack=10,000`, `serverVerified=11,000`
   - `50,000`: `writeMs=3,330`, `drainMs=204,381`, `244.6 events/s`, `ack=50,000`, `serverVerified=61,000`（5 次 sync，零丢失零重复）
 
+### CR2 迭代修复（`4bd9c842` 独立复验）
+- **P0 · 非活动版本行键/内容错配**:
+  - 根因：`rollback()` 与 `historical_resolution_service.py::apply()` 加载目标/历史版本行时仅校验 JSON 自身摘要有效性，未比对请求目标或预览冻结摘要，且无效 JSON 未捕获为领域异常（导致 `apply` 500）。
+  - 修复：在 `app/domain/catalog_service.py` 新增共用事务内 `load_verified_version_on_cursor(cur, expected_digest)`（同时校验行存在、JSON/契约有效、内容摘要与主键严格相等），并定义 `CatalogVersionNotFoundError` / `CatalogIntegrityError`；`rollback()` 映射 `409 CATALOG_DIGEST_MISMATCH` / `PERSISTED_CATALOG_INVALID`，`apply()` 映射 `409 HISTORICAL_CATALOG_DIGEST_MISMATCH` / `PERSISTED_CATALOG_INVALID`，已提交批次只读幂等重放保持 `200`。
+  - 验证：`tests/test_phase10_3r52e_cr2_regressions.py`（SQLite + PG16 `dual_backend`）RED → GREEN 全过。
+- **P1 · CLI 显式空日期扩大历史恢复范围**:
+  - 根因：`app/cli.py` 将 `--date-from`/`--date-to` 默认值设为空串并用 `or None` 折叠显式空串。
+  - 修复：默认值改为 `default=None`，原样透传给 `validate_filter_range()`；省略合法，显式 `""`/全空格/无时区/错误偏移退出码 `2` 且不创建预览批次。
+- **E06 独立门禁 4 处鲁棒性缺口与采集器范围标注**:
+  - `merge-observability-evidence.mjs`：新增 `DEFAULT_ALLOWED_SERVER_JOBS`（拦截 `extension-telemetry` 等非服务端任务冒充独立服务端文档）；强制 `sdoc.runAttempt` 与 `obs.runAttempt` 一致；强制 `obs.serverRuns` 非空且包含 `runId`；强制 `obs.backend` 非空且与浏览器 `backend` 一致。
+  - `collect-independent-server-evidence.py`：新增 `--scope-mode`（`single-run` / `multi-run`）并输出 `installationIds`、`observedRunIds`；E05 分离实读 `actualCounts` / `serverProjection` 并使用 `single-run`，E04 显式标明 `multi-run`。
+- **E08 规模口径诚实修正**:
+  - `observability-e08-full-sdk-drain-bench.e2e.mjs` 为本地存量队列排空基准（`store.put` 预置记录后触发 `action=sync`），并非 `TelemetryClient.emit()` 逐条生成 50k 的完整背压/丢弃 CI 验收；`AC1203` 修正为 `PARTIAL`。
+
 ---
 
 ## 3. 原 AC1101–AC1160 逐项验收矩阵（60 项）
@@ -142,7 +156,7 @@
 | AC1166 | E01 | PASS | `test_e01_health_auto_converges_on_legit_refresh` + `overview.catalogHealth` |
 | AC1167 | E02 | PASS | `test_e02_batch_ingest_rejects_invalid_timestamp_and_accepts_valid` + `test_cr_p1_3` |
 | AC1168 | E02 | PASS | `test_e02_legacy_corrupt_timestamp_does_not_500_and_reports_excluded` + `test_cr_p1_3` |
-| AC1169 | E02 | PASS | `test_e02_empty_string_naive_reversed_and_extreme_filters` + `test_cr_p1_3` |
+| AC1169 | E02 | PASS | `test_e02_empty_string_naive_reversed_and_extreme_filters` + `test_cr_p1_3` + `test_cr2_p1_cli_explicit_empty_and_invalid_dates_fail_closed` |
 | AC1170 | E02 | PASS | `app/domain/timestamps.py`（严格 `±00:00..±23:59` 偏移校验与 `OverflowError` 转换） |
 | AC1171 | E02 | PASS | `ensure_phase10_3r52e_schema()` 幂等双次执行验证 |
 | AC1172 | E02 | PARTIAL | 复合索引 `idx_events_org_cat_time` 已建并用于 `preview()`；未单独导出 PG16 `EXPLAIN ANALYZE` 报告 |
@@ -164,11 +178,11 @@
 | AC1188 | E05 | PASS | 真实 Vue 页面触发 `executeWorkflowAction` + `recordResult`（3 records + 2 files） |
 | AC1189 | E05 | PASS | `chrome.alarms` 上传至 Catalog A 暂存 → 激活 Catalog B → `reclassify` 晋升 → 对账一致 |
 | AC1190 | E05 | PASS | 正式目录无 `synthetic-observability-workflow` 污染，未改动 `src/telemetry/**` |
-| AC1191 | E06 | PASS | `merge-observability-evidence.mjs` 支持 `--require-independent-server-evidence` |
-| AC1192 | E06 | PASS | `phase10-3r52e-e06-independent-gate.test.ts` |
+| AC1191 | E06 | PASS | `merge-observability-evidence.mjs` 支持 `--require-independent-server-evidence` 与 `DEFAULT_ALLOWED_SERVER_JOBS` |
+| AC1192 | E06 | PASS | `phase10-3r52e-e06-independent-gate.test.ts`（11/11 PASS，含 CR2 四组鲁棒性负例） |
 | AC1193 | E06 | PASS | 伪造浏览器自报 999 缺独立文档负例拦截 |
-| AC1194 | E06 | PASS | 错误 `workflowRunId`、`runAttempt=99`、`jobName='untrusted'` 负例拦截 |
-| AC1195 | E06 | PASS | `evidenceKind` / `source` / `reconciliationConsistent` 多重绑定校验 |
+| AC1194 | E06 | PASS | 错误 `workflowRunId`、外/内 `runAttempt` 不一致、`extension-telemetry`/`untrusted` 任务名、跨后端 `sqlite`/`postgresql` 错配拦截 |
+| AC1195 | E06 | PASS | `evidenceKind` / `source` / `serverRuns` / `backend` / `reconciliationConsistent` 强制绑定校验 |
 | AC1196 | E06 | PASS | `observability-ci.yml` 的 `observability-gate` 已强制启用 `--require-independent-server-evidence` |
 | AC1197 | E07 | PASS | `test_e07_empty_transaction_is_not_verified_until_sql_executes` |
 | AC1198 | E07 | PASS | `_TrackedCursor` / `_TrackedConnection` 记录真实 `sqlExecuteCount` |
@@ -176,7 +190,7 @@
 | AC1200 | E07 | PARTIAL | 单进程/多线程已跟踪；独立 `uvicorn` 子进程仍无跨进程 SQL 计数回传通道 |
 | AC1201 | E07 | PASS | 隔离子测试验证空事务与错库分类 |
 | AC1202 | E07 | PASS | PG16 CI `TELEMETRY_RUN_SCALE_LOAD=1` 纳入证据统计 |
-| AC1203 | E08 | PASS | 本地真实 Chromium `observability-e08-full-sdk-drain-bench.e2e.mjs` 实测通过（1k: 529ms, 10k: 12.2s, 50k: 204.4s, 61,000/61,000 零丢失） |
+| AC1203 | E08 | PARTIAL | 本地真实 Chromium 存量队列排空 `observability-e08-full-sdk-drain-bench.e2e.mjs`（1k: 529ms, 10k: 12.2s, 50k: 204.4s, 61,000/61,000 零丢失）；系 `store.put` 预置待传记录后触发 `action=sync`，尚待补跑 `TelemetryClient.emit()` 逐条生成 50k 背压/丢弃并纳入 CI |
 | AC1204 | E08 | PASS | PG16 CI `100×100` 压测及独立 SQL `r52c-data-conservation.json` |
 | AC1205 | E08 | PASS | `test_e08_10x100_live_tcp_dropped_ack_retry`（10×100 真实 TCP 断链掉 ACK 重试去重） |
 | AC1206 | E08 | PASS | 删除 1 条投影行负对照准确触发 `consistent=False` |
@@ -195,4 +209,4 @@
 
 ## 6. 结论
 
-CR 报告点名的全部阻断缺陷（`P0-1`、`P0-2A/B/C/D`、`P1-3`、`E03`）及关键验收门禁缺口（`E04` 正式 Outbox+Alarm、`E05` 隔离 Build B 真实 Vue 点击、`E06` 强制独立 SQL 证据门禁、`E08` 独立 SQL 对账、`10×100` 真实 TCP 掉 ACK 与真实 Chromium `1k/10k/50k` 排空）均已闭环修复并通过验证。诚实保留 3 项 `PARTIAL`（AC1172 PG16 EXPLAIN ANALYZE、AC1178 Chromium 死信注入变体、AC1200 跨 `uvicorn` 子进程 SQL 计数回传），不作夸大宣称。
+CR 报告点名的全部阻断缺陷（`P0-1`、`P0-2A/B/C/D`、`P1-3`、`E03`）及 CR2 复验新增阻断（P0 非活动目录版本行错配、P1 CLI 显式空日期、E06 门禁四处鲁棒性缺口）均已闭环修复并通过验证。诚实保留 4 项 `PARTIAL`（AC1172 PG16 `EXPLAIN ANALYZE`、AC1178 Chromium 死信注入变体、AC1200 跨 `uvicorn` 子进程 SQL 计数回传、AC1203 SDK 逐条生成 50k 背压/丢弃并入 CI），不作夸大宣称。
