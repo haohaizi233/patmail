@@ -25,7 +25,7 @@ from app.domain.catalog_service import (
 )
 from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
-from app.domain.timestamps import parse_rfc3339_utc
+from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
@@ -107,7 +107,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r51_schema()
     db.ensure_phase10_3r52a_schema()
     db.ensure_phase10_3r52e_schema()
-    repo = TelemetryRepository(db)
+    db.ensure_phase10_3r52f_schema()
+    repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog()
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
@@ -314,6 +315,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "protocolVersion": 1,
             "timezone": "Asia/Shanghai",
+            "reportTimezone": cfg.report_timezone,
             "windowStart": "12:00",
             "windowEnd": "14:00",
             "maxBatchEvents": cfg.max_batch_events,
@@ -488,7 +490,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        overview = repo.get_overview_metrics(principal.tenant_scope(department_id), date_from, date_to)
+        try:
+            overview = repo.get_overview_metrics(principal.tenant_scope(department_id), date_from, date_to)
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
         catalog_health = catalog_service.health_snapshot()
         overview["catalogHealth"] = catalog_health
         overview["catalogSnapshotConsistent"] = bool(catalog_health.get("snapshotConsistent", True))
@@ -510,15 +515,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=503,
                 detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
             ) from exc
-        return {
-            "items": repo.get_workflow_metrics(
+        try:
+            items = repo.get_workflow_metrics(
                 principal.tenant_scope(department_id),
                 date_from,
                 date_to,
                 legacy_map=active_snapshot.get_legacy_workflows(),
                 group_by=group_by if group_by in {"raw", "canonical"} else "raw",
             )
-        }
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+        return {"items": items}
 
     @app.get("/api/v1/metrics/departments")
     def metrics_departments(
@@ -526,7 +533,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        return {"items": repo.get_department_metrics(principal.tenant_scope(), date_from, date_to)}
+        try:
+            items = repo.get_department_metrics(principal.tenant_scope(), date_from, date_to)
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+        return {"items": items}
 
     @app.get("/api/v1/metrics/efficiency")
     def metrics_efficiency(
@@ -536,8 +547,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
         scope = principal.tenant_scope(department_id)
+        try:
+            overview = repo.get_overview_metrics(scope, date_from, date_to)
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
         return {
-            "overview": repo.get_overview_metrics(scope, date_from, date_to),
+            "overview": overview,
             "baselines": repo.list_baselines(scope),
         }
 
@@ -574,7 +589,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return repo.list_runs(principal.tenant_scope(), workflow_id, status, version, date_from, date_to, limit, offset)
+        try:
+            return repo.list_runs(principal.tenant_scope(), workflow_id, status, version, date_from, date_to, limit, offset)
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
 
     @app.get("/api/v1/installations/{installation_id}/workflow-runs/{run_id}")
     def installation_workflow_run_detail(
@@ -655,14 +673,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         verify_only: bool = Query(default=False, alias="verifyOnly"),
         principal: AuthPrincipal = Depends(require_permission("installations:write")),
     ) -> dict[str, Any]:
-        res = repo.rebuild_org_projections(
-            principal.organization_id,
-            date_from=date_from,
-            date_to=date_to,
-            workflow_id=workflow_id,
-            dry_run=dry_run,
-            verify_only=verify_only,
-        )
+        try:
+            res = repo.rebuild_org_projections(
+                principal.organization_id,
+                date_from=date_from,
+                date_to=date_to,
+                workflow_id=workflow_id,
+                dry_run=dry_run,
+                verify_only=verify_only,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
@@ -684,16 +705,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         metric_id: str | None = Query(default=None, alias="metricId"),
         business_unit: str | None = Query(default=None, alias="businessUnit"),
     ) -> dict[str, Any]:
-        report = repo.get_reconciliation_report(
-            principal.tenant_scope(),
-            date_from=date_from,
-            date_to=date_to,
-            workflow_id=workflow_id,
-            installation_id=installation_id,
-            measurement_version=measurement_version,
-            metric_id=metric_id,
-            business_unit=business_unit,
-        )
+        try:
+            report = repo.get_reconciliation_report(
+                principal.tenant_scope(),
+                date_from=date_from,
+                date_to=date_to,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                measurement_version=measurement_version,
+                metric_id=metric_id,
+                business_unit=business_unit,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,

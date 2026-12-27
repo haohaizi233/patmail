@@ -26,6 +26,13 @@ import PolicyCenterPanel from './components/PolicyCenterPanel.vue'
 import DataFreshnessPanel from './components/DataFreshnessPanel.vue'
 import BusinessVolumeGrid from './components/BusinessVolumeGrid.vue'
 import ReconciliationSummary from './components/ReconciliationSummary.vue'
+import {
+  DEFAULT_REPORT_TIMEZONE,
+  buildDateQueryParams,
+  computeQuickDateRange,
+  formatDateInTimeZone,
+  validateDateRangeInput,
+} from './utils/report-date'
 
 type PageId =
   | 'overview'
@@ -53,6 +60,7 @@ let activeController: AbortController | null = null
 
 const dateFrom = ref('')
 const dateTo = ref('')
+const reportTimezone = ref(DEFAULT_REPORT_TIMEZONE)
 const activeQuickDate = ref<'today' | 'yesterday' | '7d' | '30d' | ''>('')
 
 const overview = ref<OverviewMetrics | null>(null)
@@ -126,7 +134,7 @@ const newBl = ref({
   businessUnit: 'publication_notice',
   baselineSecondsPerUnit: 120,
   sampleSize: 30,
-  effectiveFrom: new Date().toISOString().slice(0, 10),
+  effectiveFrom: formatDateInTimeZone(new Date(), DEFAULT_REPORT_TIMEZONE),
   reviewStatus: 'draft' as 'draft' | 'approved',
 })
 
@@ -163,10 +171,7 @@ const traceTimeline = computed(() => {
 })
 
 function timeQuery(): string {
-  const params = new URLSearchParams()
-  if (dateFrom.value) params.set('from', dateFrom.value)
-  if (dateTo.value) params.set('to', dateTo.value)
-  const s = params.toString()
+  const s = buildDateQueryParams(dateFrom.value, dateTo.value).toString()
   return s ? `?${s}` : ''
 }
 
@@ -225,6 +230,12 @@ function logout(): void {
 
 async function loadCurrentPage(): Promise<void> {
   if (!session.value?.token) return
+  const rangeCheck = validateDateRangeInput(dateFrom.value, dateTo.value)
+  if (!rangeCheck.ok) {
+    if (activeController) activeController.abort()
+    errorState.value = rangeCheck.message
+    return
+  }
   if (activeController) activeController.abort()
   const controller = new AbortController()
   activeController = controller
@@ -240,6 +251,7 @@ async function loadCurrentPage(): Promise<void> {
         apiGet<{ items: WorkflowMetric[] }>(`/api/v1/metrics/workflows${tq}`, tok, controller.signal),
       ])
       overview.value = ov
+      if (ov.reportTimezone) reportTimezone.value = ov.reportTimezone
       workflowMetrics.value = wf.items
     } else if (activePage.value === 'workflows') {
       const wf = await apiGet<{ items: WorkflowMetric[] }>(`/api/v1/metrics/workflows${tq}`, tok, controller.signal)
@@ -251,13 +263,12 @@ async function loadCurrentPage(): Promise<void> {
       const res = await apiGet<{ items: BaselineItem[] }>('/api/v1/baselines', tok, controller.signal)
       baselines.value = res.items
     } else if (activePage.value === 'runs') {
-      const params = new URLSearchParams()
-      if (runFilterWorkflow.value) params.set('workflowId', runFilterWorkflow.value)
-      if (runFilterStatus.value) params.set('status', runFilterStatus.value)
-      if (dateFrom.value) params.set('from', dateFrom.value)
-      if (dateTo.value) params.set('to', dateTo.value)
-      params.set('limit', String(runsLimit))
-      params.set('offset', String(runsOffset.value))
+      const params = buildDateQueryParams(dateFrom.value, dateTo.value, {
+        ...(runFilterWorkflow.value ? { workflowId: runFilterWorkflow.value } : {}),
+        ...(runFilterStatus.value ? { status: runFilterStatus.value } : {}),
+        limit: String(runsLimit),
+        offset: String(runsOffset.value),
+      })
       const res = await apiGet<{ total: number; items: WorkflowRunItem[] }>(`/api/v1/workflow-runs?${params.toString()}`, tok, controller.signal)
       runs.value = res.items
       runsTotal.value = res.total
@@ -277,7 +288,9 @@ async function loadCurrentPage(): Promise<void> {
       const res = await apiGet<{ items: InstallationItem[] }>('/api/v1/installations', tok, controller.signal)
       installations.value = res.items
     } else if (activePage.value === 'reconciliation') {
-      reconciliation.value = await apiGet<ReconciliationReport>(`/api/v1/reconciliation${tq}`, tok, controller.signal)
+      const rec = await apiGet<ReconciliationReport>(`/api/v1/reconciliation${tq}`, tok, controller.signal)
+      reconciliation.value = rec
+      if (rec.reportTimezone) reportTimezone.value = rec.reportTimezone
     }
     // Best-effort refresh of dynamic workflow catalog (never blocks main view)
     void apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', tok, controller.signal)
@@ -320,22 +333,17 @@ function drillToWorkflow(workflowId: string): void {
 
 function applyQuickDate(preset: 'today' | 'yesterday' | '7d' | '30d'): void {
   activeQuickDate.value = preset
-  const fmt = (d: Date) => d.toISOString().slice(0, 10)
-  const now = new Date()
-  if (preset === 'today') {
-    dateFrom.value = fmt(now)
-    dateTo.value = fmt(now)
-  } else if (preset === 'yesterday') {
-    const y = new Date(now.getTime() - 86_400_000)
-    dateFrom.value = fmt(y)
-    dateTo.value = fmt(y)
-  } else if (preset === '7d') {
-    dateFrom.value = fmt(new Date(now.getTime() - 6 * 86_400_000))
-    dateTo.value = fmt(now)
-  } else {
-    dateFrom.value = fmt(new Date(now.getTime() - 29 * 86_400_000))
-    dateTo.value = fmt(now)
-  }
+  const range = computeQuickDateRange(preset, new Date(), reportTimezone.value)
+  dateFrom.value = range.from
+  dateTo.value = range.to
+  void loadCurrentPage()
+}
+
+function clearDateRange(): void {
+  activeQuickDate.value = ''
+  dateFrom.value = ''
+  dateTo.value = ''
+  errorState.value = ''
   void loadCurrentPage()
 }
 
@@ -477,7 +485,9 @@ onBeforeUnmount(() => {
             <input v-model="dateFrom" type="date" class="field-input compact" aria-label="开始日期" @change="activeQuickDate = ''" />
             <span class="date-sep">至</span>
             <input v-model="dateTo" type="date" class="field-input compact" aria-label="截止日期" @change="activeQuickDate = ''" />
+            <button v-if="dateFrom || dateTo" class="quick-date-btn" type="button" @click="clearDateRange">清空</button>
           </div>
+          <span class="badge neutral" title="报表与自然日筛选使用的业务时区">统计时区：{{ reportTimezone }}</span>
           <button class="btn primary" :disabled="loading" @click="loadCurrentPage">
             {{ loading ? '加载中…' : '刷新数据' }}
           </button>

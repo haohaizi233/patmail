@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 @dataclass(frozen=True)
@@ -19,8 +20,13 @@ class Settings:
     session_ttl_hours: int = 12
     allow_public_enroll: bool = False
     allow_auto_enroll: bool = False
+    report_timezone: str = "Asia/Shanghai"
 
     def validate_startup(self) -> None:
+        try:
+            ZoneInfo(self.report_timezone)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            raise RuntimeError(f"INVALID_REPORT_TIMEZONE: unknown IANA timezone {self.report_timezone!r}") from exc
         if self.environment.lower() == "production":
             if self.allow_dev_header_auth:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_DEV_HEADER_AUTH cannot be enabled in production.")
@@ -46,4 +52,5 @@ def load_settings() -> Settings:
         session_ttl_hours=int(os.getenv("TELEMETRY_SESSION_TTL_HOURS", "12")),
         allow_public_enroll=os.getenv("TELEMETRY_ALLOW_PUBLIC_ENROLL", "0") == "1",
         allow_auto_enroll=os.getenv("TELEMETRY_ALLOW_AUTO_ENROLL", "0") == "1",
+        report_timezone=os.getenv("TELEMETRY_REPORT_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
     )

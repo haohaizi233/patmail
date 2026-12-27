@@ -25,6 +25,13 @@ from app.domain.reconciliation import (
     resolve_effective_operation_outcome,
     summarize_volume_by_unit,
 )
+from app.domain.timestamps import (
+    DEFAULT_REPORT_TIMEZONE,
+    ReportTimeRange,
+    epoch_us_to_business_date,
+    parse_report_time_range,
+    parse_rfc3339_utc,
+)
 from app.schemas.telemetry import BaselineUpsert, RejectedEvent, TelemetryEventV1
 from app.security.auth import (
     AuthPrincipal,
@@ -69,18 +76,43 @@ def _time_clause(
     return sql, params
 
 
-def _baseline_applies(bl: dict[str, Any], started_at: str) -> bool:
+def _safe_epoch_us(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    try:
+        _dt, _canon, us = parse_rfc3339_utc(str(raw))
+        return us
+    except ValueError:
+        return None
+
+
+def _row_event_sort_key(r: dict[str, Any]) -> tuple[int, int, int, str]:
+    raw_us = r.get("occurred_at_us")
+    if raw_us is not None:
+        return (0, int(raw_us), int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+    parsed = _safe_epoch_us(r.get("occurred_at"))
+    if parsed is not None:
+        return (0, parsed, int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+    return (1, 0, int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+
+
+def _baseline_applies(bl: dict[str, Any], op_time: str, timezone: str = DEFAULT_REPORT_TIMEZONE) -> bool:
     eff_from = str(bl.get("effective_from") or "")
     eff_until = bl.get("effective_until")
-    day = started_at[:10]
+    op_us = _safe_epoch_us(op_time)
+    day = epoch_us_to_business_date(op_us, timezone) if op_us is not None else op_time[:10]
     if eff_from and day < eff_from[:10]:
         return False
     return not (eff_until and day >= str(eff_until)[:10])
 
 
 class TelemetryRepository:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, report_timezone: str = DEFAULT_REPORT_TIMEZONE) -> None:
         self.db = db
+        self.report_timezone = report_timezone
+
+    def _resolve_report_range(self, date_from: str | None, date_to: str | None) -> ReportTimeRange:
+        return parse_report_time_range(date_from, date_to, timezone=self.report_timezone)
 
     def ensure_org(self, org_id: str, name: str | None = None) -> None:
         with self.db.transaction() as conn:
@@ -596,14 +628,14 @@ class TelemetryRepository:
         """Idempotently project a single (operation_id, metric_id) using the indexed hot path (zero full-workflow scan)."""
         cur.execute(
             self.db.adapt_sql(
-                "SELECT event_id, event_type, department_id, run_id, occurred_at, sequence, "
+                "SELECT event_id, event_type, department_id, run_id, occurred_at, occurred_at_us, sequence, "
                 "outcome_status, certainty, metrics_json, attributes_json, "
                 "business_unit, measurement_version, business_item_id, confirmation_id, "
                 "measurement_classification, measurement_eligible "
                 "FROM telemetry_events "
                 "WHERE organization_id = ? AND installation_id = ? AND workflow_id = ? "
                 "AND operation_id = ? AND metric_id = ? "
-                "ORDER BY occurred_at ASC, sequence ASC, event_id ASC"
+                "ORDER BY occurred_at_us ASC, sequence ASC, event_id ASC"
             ),
             (organization_id, installation_id, workflow_id, operation_id, metric_id),
         )
@@ -614,6 +646,7 @@ class TelemetryRepository:
                 continue
             r["_attrs"] = json.loads(str(r["attributes_json"])) if r.get("attributes_json") else {}
             matched.append(r)
+        matched.sort(key=_row_event_sort_key)
 
         if not matched:
             cur.execute(
@@ -682,14 +715,23 @@ class TelemetryRepository:
             observations
         )
 
+        first_us = (
+            int(first["occurred_at_us"]) if first.get("occurred_at_us") is not None else _safe_epoch_us(first.get("occurred_at"))
+        )
+        last_us = (
+            int(last["occurred_at_us"]) if last.get("occurred_at_us") is not None else _safe_epoch_us(last.get("occurred_at"))
+        )
+        ts_quality = "valid" if (first_us is not None and last_us is not None) else "invalid_legacy"
+
         cur.execute(
             self.db.adapt_sql(
                 "INSERT INTO business_operation_states ("
                 "organization_id, installation_id, workflow_id, operation_id, run_id, department_id, "
                 "metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
                 "effective_outcome, certainty, item_count, attempt_count, failure_attempt_count, "
-                "first_occurred_at, last_occurred_at, confirmed_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "first_occurred_at, last_occurred_at, first_occurred_at_us, last_occurred_at_us, "
+                "timestamp_quality, confirmed_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (organization_id, installation_id, workflow_id, operation_id, metric_id) DO UPDATE SET "
                 "run_id = excluded.run_id, department_id = excluded.department_id, "
                 "business_unit = excluded.business_unit, measurement_version = excluded.measurement_version, "
@@ -698,6 +740,8 @@ class TelemetryRepository:
                 "item_count = excluded.item_count, attempt_count = excluded.attempt_count, "
                 "failure_attempt_count = excluded.failure_attempt_count, "
                 "first_occurred_at = excluded.first_occurred_at, last_occurred_at = excluded.last_occurred_at, "
+                "first_occurred_at_us = excluded.first_occurred_at_us, last_occurred_at_us = excluded.last_occurred_at_us, "
+                "timestamp_quality = excluded.timestamp_quality, "
                 "confirmed_at = excluded.confirmed_at, updated_at = excluded.updated_at"
             ),
             (
@@ -719,6 +763,9 @@ class TelemetryRepository:
                 failure_attempts,
                 str(first["occurred_at"]),
                 str(last["occurred_at"]),
+                first_us,
+                last_us,
+                ts_quality,
                 confirmed_at,
                 now,
             ),
@@ -736,13 +783,14 @@ class TelemetryRepository:
             self.db.adapt_sql(
                 "SELECT * FROM telemetry_events "
                 "WHERE organization_id = ? AND installation_id = ? AND run_id = ? "
-                "ORDER BY occurred_at ASC, sequence ASC"
+                "ORDER BY occurred_at_us ASC, sequence ASC, event_id ASC"
             ),
             (organization_id, installation_id, run_id),
         )
         rows = [_row_to_dict(r) for r in cur.fetchall()]
         # Exclude page visits (workflow.opened) from run projections even for legacy clients sending open_* runIds (R01).
         rows = [r for r in rows if str(r.get("event_type")) != "workflow.opened"]
+        rows.sort(key=_row_event_sort_key)
         if not rows:
             cur.execute(
                 self.db.adapt_sql(
@@ -842,16 +890,26 @@ class TelemetryRepository:
             completeness_status = "complete"
             data_complete = 1
 
+        started_us = (
+            int(first["occurred_at_us"]) if first.get("occurred_at_us") is not None else _safe_epoch_us(first.get("occurred_at"))
+        )
+        completed_us = _safe_epoch_us(completed_at) if completed_at else None
+        run_ts_quality = "valid" if started_us is not None else "invalid_legacy"
+
         cur.execute(
             self.db.adapt_sql(
                 "INSERT INTO workflow_runs_v2 ("
                 "organization_id, installation_id, run_id, department_id, workflow_id, category_id, trace_id, "
-                "extension_version, pseudonymous_user_id, status, started_at, completed_at, duration_ms, "
+                "extension_version, pseudonymous_user_id, status, started_at, completed_at, "
+                "started_at_us, completed_at_us, timestamp_quality, duration_ms, "
                 "item_detected, item_processed, item_verified, item_failed, item_skipped, item_unknown, "
                 "error_count, has_wal_pending, data_complete, completeness_status, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (organization_id, installation_id, run_id) DO UPDATE SET "
+                "department_id=excluded.department_id, workflow_id=excluded.workflow_id, category_id=excluded.category_id, "
                 "status=excluded.status, started_at=excluded.started_at, completed_at=excluded.completed_at, "
+                "started_at_us=excluded.started_at_us, completed_at_us=excluded.completed_at_us, "
+                "timestamp_quality=excluded.timestamp_quality, "
                 "duration_ms=excluded.duration_ms, item_detected=excluded.item_detected, "
                 "item_processed=excluded.item_processed, item_verified=excluded.item_verified, "
                 "item_failed=excluded.item_failed, item_skipped=excluded.item_skipped, "
@@ -872,6 +930,9 @@ class TelemetryRepository:
                 status,
                 str(first["occurred_at"]),
                 completed_at,
+                started_us,
+                completed_us,
+                run_ts_quality,
                 duration_ms,
                 item_detected,
                 item_processed,
@@ -947,64 +1008,135 @@ class TelemetryRepository:
                 ),
             )
 
+    def _run_business_date(self, run: dict[str, Any]) -> str | None:
+        raw_us = run.get("started_at_us")
+        if raw_us is not None:
+            return epoch_us_to_business_date(int(raw_us), self.report_timezone)
+        parsed = _safe_epoch_us(run.get("started_at"))
+        if parsed is not None:
+            return epoch_us_to_business_date(parsed, self.report_timezone)
+        return None
+
+    def _recompute_daily_buckets_in_tx(
+        self,
+        cur: Any,
+        organization_id: str,
+        affected_buckets: set[tuple[str, str, str]],
+    ) -> int:
+        """Recompute only the specified (metric_date, department_id, workflow_id) daily buckets in-transaction."""
+        from app.domain.timestamps import business_date_bounds_us
+
+        written = 0
+        for date_key, dept, wf in sorted(affected_buckets):
+            cur.execute(
+                self.db.adapt_sql(
+                    "DELETE FROM workflow_daily_metrics "
+                    "WHERE organization_id = ? AND metric_date = ? AND department_id = ? AND workflow_id = ?"
+                ),
+                (organization_id, date_key, dept, wf),
+            )
+            start_us, end_excl_us = business_date_bounds_us(date_key, self.report_timezone)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT * FROM workflow_runs_v2 "
+                    "WHERE organization_id = ? AND workflow_id = ? "
+                    "AND COALESCE(department_id, 'unassigned') = ? "
+                    "AND started_at_us IS NOT NULL AND started_at_us >= ? AND started_at_us < ?"
+                ),
+                (organization_id, wf, dept, start_us, end_excl_us),
+            )
+            runs = [_row_to_dict(r) for r in cur.fetchall() if RunEligibilityPolicy.is_counted_run(_row_to_dict(r))]
+            if not runs:
+                continue
+            users = {r["pseudonymous_user_id"] for r in runs if r.get("pseudonymous_user_id")}
+            durations = [float(r["duration_ms"]) for r in runs if r.get("duration_ms") is not None]
+            avg_dur = sum(durations) / len(durations) if durations else 0.0
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO workflow_daily_metrics (metric_date, organization_id, department_id, workflow_id, "
+                    "run_count, active_users, verified_items, failed_items, unknown_items, error_events, avg_duration_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    date_key,
+                    organization_id,
+                    dept,
+                    wf,
+                    len(runs),
+                    len(users),
+                    sum(int(r["item_verified"] or 0) for r in runs),
+                    sum(int(r["item_failed"] or 0) for r in runs),
+                    sum(int(r["item_unknown"] or 0) for r in runs),
+                    sum(int(r["error_count"] or 0) for r in runs),
+                    round(avg_dur, 2),
+                ),
+            )
+            written += 1
+        return written
+
+    def _rebuild_all_daily_metrics_in_tx(self, cur: Any, organization_id: str) -> int:
+        cur.execute(self.db.adapt_sql("DELETE FROM workflow_daily_metrics WHERE organization_id = ?"), (organization_id,))
+        cur.execute(
+            self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
+            (organization_id,),
+        )
+        runs = [_row_to_dict(r) for r in cur.fetchall() if RunEligibilityPolicy.is_counted_run(_row_to_dict(r))]
+        buckets: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
+            lambda: {
+                "run_count": 0,
+                "users": set(),
+                "verified_items": 0,
+                "failed_items": 0,
+                "unknown_items": 0,
+                "error_events": 0,
+                "durations": [],
+            }
+        )
+        for run in runs:
+            date_key = self._run_business_date(run)
+            if not date_key:
+                continue
+            dept = str(run["department_id"] or "unassigned")
+            wf = str(run["workflow_id"])
+            b = buckets[(date_key, dept, wf)]
+            b["run_count"] += 1
+            if run.get("pseudonymous_user_id"):
+                b["users"].add(run["pseudonymous_user_id"])
+            b["verified_items"] += int(run["item_verified"] or 0)
+            b["failed_items"] += int(run["item_failed"] or 0)
+            b["unknown_items"] += int(run["item_unknown"] or 0)
+            b["error_events"] += int(run["error_count"] or 0)
+            if run.get("duration_ms") is not None:
+                b["durations"].append(float(run["duration_ms"]))
+
+        for (date_key, dept, wf), b in buckets.items():
+            avg_dur = sum(b["durations"]) / len(b["durations"]) if b["durations"] else 0.0
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO workflow_daily_metrics (metric_date, organization_id, department_id, workflow_id, "
+                    "run_count, active_users, verified_items, failed_items, unknown_items, error_events, avg_duration_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    date_key,
+                    organization_id,
+                    dept,
+                    wf,
+                    b["run_count"],
+                    len(b["users"]),
+                    b["verified_items"],
+                    b["failed_items"],
+                    b["unknown_items"],
+                    b["error_events"],
+                    round(avg_dur, 2),
+                ),
+            )
+        return len(buckets)
+
     def rebuild_daily_metrics(self, organization_id: str) -> int:
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(self.db.adapt_sql("DELETE FROM workflow_daily_metrics WHERE organization_id = ?"), (organization_id,))
-            cur.execute(
-                self.db.adapt_sql("SELECT * FROM workflow_runs_v2 WHERE organization_id = ?"),
-                (organization_id,),
-            )
-            runs = [_row_to_dict(r) for r in cur.fetchall() if RunEligibilityPolicy.is_counted_run(_row_to_dict(r))]
-            buckets: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
-                lambda: {
-                    "run_count": 0,
-                    "users": set(),
-                    "verified_items": 0,
-                    "failed_items": 0,
-                    "unknown_items": 0,
-                    "error_events": 0,
-                    "durations": [],
-                }
-            )
-            for run in runs:
-                date_key = str(run["started_at"])[:10]
-                dept = str(run["department_id"] or "unassigned")
-                wf = str(run["workflow_id"])
-                b = buckets[(date_key, dept, wf)]
-                b["run_count"] += 1
-                if run.get("pseudonymous_user_id"):
-                    b["users"].add(run["pseudonymous_user_id"])
-                b["verified_items"] += int(run["item_verified"] or 0)
-                b["failed_items"] += int(run["item_failed"] or 0)
-                b["unknown_items"] += int(run["item_unknown"] or 0)
-                b["error_events"] += int(run["error_count"] or 0)
-                if run.get("duration_ms") is not None:
-                    b["durations"].append(float(run["duration_ms"]))
-
-            for (date_key, dept, wf), b in buckets.items():
-                avg_dur = sum(b["durations"]) / len(b["durations"]) if b["durations"] else 0.0
-                cur.execute(
-                    self.db.adapt_sql(
-                        "INSERT INTO workflow_daily_metrics (metric_date, organization_id, department_id, workflow_id, "
-                        "run_count, active_users, verified_items, failed_items, unknown_items, error_events, avg_duration_ms) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    (
-                        date_key,
-                        organization_id,
-                        dept,
-                        wf,
-                        b["run_count"],
-                        len(b["users"]),
-                        b["verified_items"],
-                        b["failed_items"],
-                        b["unknown_items"],
-                        b["error_events"],
-                        round(avg_dur, 2),
-                    ),
-                )
-            return len(buckets)
+            return self._rebuild_all_daily_metrics_in_tx(cur, organization_id)
 
     # --- Tenant-scoped analytics queries (P1-06) ---
 
@@ -1015,7 +1147,10 @@ class TelemetryRepository:
         date_to: str | None = None,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
-        time_sql, time_params = _time_clause(date_from, date_to)
+        tr = self._resolve_report_range(date_from, date_to)
+        time_sql, time_params = tr.sql_clause("started_at_us")
+        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
+        visit_time_sql, visit_time_params = tr.sql_clause("occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -1023,19 +1158,17 @@ class TelemetryRepository:
                 tuple([scope.organization_id, *dept_params, *time_params]),
             )
             all_runs = [_row_to_dict(r) for r in cur.fetchall()]
-            op_time_sql = time_sql.replace("started_at", "last_occurred_at")
             cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
+                tuple([scope.organization_id, *dept_params, *op_time_params]),
             )
             op_rows = [_row_to_dict(r) for r in cur.fetchall()]
-            visit_time_sql = time_sql.replace("started_at", "occurred_at")
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT COUNT(*) AS cnt FROM telemetry_events "
                     f"WHERE organization_id = ? AND event_type = 'workflow.opened'{dept_sql}{visit_time_sql}"
                 ),
-                tuple([scope.organization_id, *dept_params, *time_params]),
+                tuple([scope.organization_id, *dept_params, *visit_time_params]),
             )
             page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
@@ -1044,7 +1177,7 @@ class TelemetryRepository:
                     f"WHERE organization_id = ? AND event_type LIKE ? AND COALESCE(measurement_eligible, 0) = 0{dept_sql}{visit_time_sql} "
                     "GROUP BY measurement_classification"
                 ),
-                tuple([scope.organization_id, "business.item.%", *dept_params, *time_params]),
+                tuple([scope.organization_id, "business.item.%", *dept_params, *visit_time_params]),
             )
             inelig_counts: dict[str, int] = {}
             for ir in cur.fetchall():
@@ -1114,7 +1247,9 @@ class TelemetryRepository:
                 volume_by_unit[wf_id][out_kind] += cnt
             if out_kind == "verified":
                 op_time = str(op.get("first_occurred_at") or op.get("last_occurred_at") or "")
-                wf_baselines = [b for b in baselines if b["workflow_id"] == wf_id and _baseline_applies(b, op_time)]
+                wf_baselines = [
+                    b for b in baselines if b["workflow_id"] == wf_id and _baseline_applies(b, op_time, self.report_timezone)
+                ]
                 if wf_baselines:
                     matched_any_baseline = True
                     chosen = max(wf_baselines, key=lambda b: str(b["effective_from"]))
@@ -1133,6 +1268,8 @@ class TelemetryRepository:
 
         return {
             "organizationId": scope.organization_id,
+            "reportTimezone": self.report_timezone,
+            "timeRange": tr.audit_dict(),
             "pageVisitCount": page_visit_count,
             "workflowStartCount": len(runs),
             "finishedRunCount": finished_runs,
@@ -1197,8 +1334,9 @@ class TelemetryRepository:
         group_by: str = "raw",
     ) -> list[dict[str, Any]]:
         dept_sql, dept_params = _dept_clause(scope)
-        time_sql, time_params = _time_clause(date_from, date_to)
-        op_time_sql = time_sql.replace("started_at", "last_occurred_at")
+        tr = self._resolve_report_range(date_from, date_to)
+        time_sql, time_params = tr.sql_clause("started_at_us")
+        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -1208,7 +1346,7 @@ class TelemetryRepository:
             all_runs = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
+                tuple([scope.organization_id, *dept_params, *op_time_params]),
             )
             all_ops = [_row_to_dict(r) for r in cur.fetchall()]
         runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
@@ -1269,8 +1407,9 @@ class TelemetryRepository:
         date_to: str | None = None,
     ) -> list[dict[str, Any]]:
         dept_sql, dept_params = _dept_clause(scope)
-        time_sql, time_params = _time_clause(date_from, date_to)
-        op_time_sql = time_sql.replace("started_at", "last_occurred_at")
+        tr = self._resolve_report_range(date_from, date_to)
+        time_sql, time_params = tr.sql_clause("started_at_us")
+        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -1280,7 +1419,7 @@ class TelemetryRepository:
             all_runs = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
+                tuple([scope.organization_id, *dept_params, *op_time_params]),
             )
             all_ops = [_row_to_dict(r) for r in cur.fetchall()]
         runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
@@ -1441,7 +1580,8 @@ class TelemetryRepository:
         offset: int = 0,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
-        time_sql, time_params = _time_clause(date_from, date_to)
+        tr = self._resolve_report_range(date_from, date_to)
+        time_sql, time_params = tr.sql_clause("started_at_us")
         clauses = ["organization_id = ?"]
         params: list[Any] = [scope.organization_id]
         if workflow_id:
@@ -1462,7 +1602,9 @@ class TelemetryRepository:
             cur.execute(self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM workflow_runs_v2 WHERE {where}"), tuple(all_params))
             total = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE {where} ORDER BY started_at DESC LIMIT ? OFFSET ?"),
+                self.db.adapt_sql(
+                    f"SELECT * FROM workflow_runs_v2 WHERE {where} ORDER BY started_at_us DESC, started_at DESC LIMIT ? OFFSET ?"
+                ),
                 tuple([*all_params, safe_limit, safe_offset]),
             )
             items = [_row_to_dict(r) for r in cur.fetchall()]
@@ -1511,6 +1653,76 @@ class TelemetryRepository:
             )
             return int(_row_to_dict(cur.fetchone()).get("cnt", 0))
 
+    def _select_rebuild_scope_in_tx(
+        self,
+        cur: Any,
+        organization_id: str,
+        *,
+        tr: ReportTimeRange,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        operation_id: str | None = None,
+        metric_id: str | None = None,
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str, str]], bool]:
+        """Shared selection logic for dry_run, verify_only, and real scoped rebuild (F1)."""
+        scoped = bool(workflow_id or installation_id or tr.is_bounded or operation_id or metric_id)
+
+        op_clauses = ["organization_id = ?", "event_type LIKE ?", "COALESCE(measurement_eligible, 0) = 1"]
+        op_params: list[Any] = [organization_id, "business.item.%"]
+        if workflow_id:
+            op_clauses.append("workflow_id = ?")
+            op_params.append(workflow_id)
+        if installation_id:
+            op_clauses.append("installation_id = ?")
+            op_params.append(installation_id)
+        if operation_id:
+            op_clauses.append("operation_id = ?")
+            op_params.append(operation_id)
+        if metric_id:
+            op_clauses.append("metric_id = ?")
+            op_params.append(metric_id)
+        ev_time_sql, ev_time_params = tr.sql_clause("occurred_at_us")
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT event_id, installation_id, workflow_id, run_id, operation_id, metric_id, attributes_json "
+                "FROM telemetry_events WHERE " + " AND ".join(op_clauses) + ev_time_sql
+            ),
+            tuple([*op_params, *ev_time_params]),
+        )
+        op_keys: set[tuple[str, str, str, str]] = set()
+        op_run_pairs: set[tuple[str, str]] = set()
+        for row in cur.fetchall():
+            d = _row_to_dict(row)
+            attrs = json.loads(str(d["attributes_json"])) if d.get("attributes_json") else {}
+            wf = str(d.get("workflow_id") or "unknown")
+            op_id = str(d.get("operation_id") or attrs.get("operationId") or attrs.get("businessItemId") or d["event_id"])
+            m_id = str(d.get("metric_id") or attrs.get("metricId") or "default")
+            inst_id = str(d["installation_id"])
+            op_keys.add((inst_id, wf, op_id, m_id))
+            if d.get("run_id"):
+                op_run_pairs.add((inst_id, str(d["run_id"])))
+
+        if operation_id or metric_id:
+            # When filtering by operation_id / metric_id, affected runs are strictly those tied to matching operations.
+            pairs = sorted(op_run_pairs)
+        else:
+            clauses = ["organization_id = ?", "run_id IS NOT NULL", "event_type != 'workflow.opened'"]
+            params: list[Any] = [organization_id]
+            if workflow_id:
+                clauses.append("workflow_id = ?")
+                params.append(workflow_id)
+            if installation_id:
+                clauses.append("installation_id = ?")
+                params.append(installation_id)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT DISTINCT installation_id, run_id FROM telemetry_events WHERE " + " AND ".join(clauses) + ev_time_sql
+                ),
+                tuple([*params, *ev_time_params]),
+            )
+            pairs = sorted({(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()} | op_run_pairs)
+        return pairs, sorted(op_keys), scoped
+
     def rebuild_org_projections(
         self,
         organization_id: str,
@@ -1524,31 +1736,20 @@ class TelemetryRepository:
         dry_run: bool = False,
         verify_only: bool = False,
     ) -> dict[str, Any]:
-        """Idempotently rebuild workflow_runs_v2, business_operation_states, and daily metrics from raw telemetry_events."""
-        clauses = ["organization_id = ?", "run_id IS NOT NULL", "event_type != 'workflow.opened'"]
-        params: list[Any] = [organization_id]
-        if workflow_id:
-            clauses.append("workflow_id = ?")
-            params.append(workflow_id)
-        if installation_id:
-            clauses.append("installation_id = ?")
-            params.append(installation_id)
-        if date_from:
-            clauses.append("occurred_at >= ?")
-            params.append(date_from)
-        if date_to:
-            clauses.append("occurred_at <= ?")
-            params.append(date_to)
-        where = " AND ".join(clauses)
-        scoped = bool(workflow_id or installation_id or date_from or date_to or operation_id or metric_id)
+        """Idempotently rebuild workflow_runs_v2, business_operation_states, and daily metrics in one transaction."""
+        tr = self._resolve_report_range(date_from, date_to)
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(f"SELECT DISTINCT installation_id, run_id FROM telemetry_events WHERE {where}"),
-                tuple(params),
+            pairs, op_keys, scoped = self._select_rebuild_scope_in_tx(
+                cur,
+                organization_id,
+                tr=tr,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                operation_id=operation_id,
+                metric_id=metric_id,
             )
-            pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
             if verify_only or dry_run:
                 report = self._compute_reconciliation_in_tx(
                     cur,
@@ -1557,81 +1758,95 @@ class TelemetryRepository:
                     date_to=date_to,
                     workflow_id=workflow_id,
                     installation_id=installation_id,
+                    metric_id=metric_id,
                 )
                 return {
                     "rebuiltRuns": len(pairs),
                     "existingRuns": report["actualRunCount"],
-                    "rebuiltOperations": report["expectedOperationCount"],
+                    "rebuiltOperations": len(op_keys),
                     "existingOperations": report["actualOperationCount"],
                     "dailyMetricRows": 0,
                     "consistent": report["consistent"],
                     "driftCount": report["projectionDriftCount"],
                     "diagnostics": report["diagnostics"],
+                    "timeRange": tr.audit_dict(),
                     "dryRun": dry_run,
                     "verifyOnly": verify_only,
                 }
-            # Remove any stale projection rows created solely from workflow.opened events or deleted raw events.
-            cur.execute(
-                self.db.adapt_sql("SELECT DISTINCT installation_id, run_id FROM workflow_runs_v2 WHERE organization_id = ?"),
-                (organization_id,),
-            )
-            existing_pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
-            all_pairs = set(pairs) | set(existing_pairs)
-            target_pairs = pairs if scoped else sorted(all_pairs)
+
+            affected_buckets: set[tuple[str, str, str]] = set()
+            if scoped:
+                target_pairs = pairs
+                for inst_id, run_id in target_pairs:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT started_at, started_at_us, department_id, workflow_id "
+                            "FROM workflow_runs_v2 WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                        ),
+                        (organization_id, inst_id, run_id),
+                    )
+                    prev = cur.fetchone()
+                    if prev is not None:
+                        pd = _row_to_dict(prev)
+                        b_date = self._run_business_date(pd)
+                        if b_date:
+                            affected_buckets.add((b_date, str(pd.get("department_id") or "unassigned"), str(pd["workflow_id"])))
+            else:
+                cur.execute(
+                    self.db.adapt_sql("SELECT DISTINCT installation_id, run_id FROM workflow_runs_v2 WHERE organization_id = ?"),
+                    (organization_id,),
+                )
+                existing_pairs = [(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()]
+                target_pairs = sorted(set(pairs) | set(existing_pairs))
+
             now_ts = utc_now_iso()
             for inst_id, run_id in target_pairs:
                 self._rebuild_run_projection(cur, organization_id, inst_id, run_id, now_ts)
+                if scoped:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT started_at, started_at_us, department_id, workflow_id "
+                            "FROM workflow_runs_v2 WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                        ),
+                        (organization_id, inst_id, run_id),
+                    )
+                    after = cur.fetchone()
+                    if after is not None:
+                        ad = _row_to_dict(after)
+                        b_date = self._run_business_date(ad)
+                        if b_date:
+                            affected_buckets.add((b_date, str(ad.get("department_id") or "unassigned"), str(ad["workflow_id"])))
 
-            # Rebuild unit-aware business_operation_states keyed by (inst, wf, op, metric) without deleting raw events.
-            op_clauses = ["organization_id = ?", "event_type LIKE ?", "COALESCE(measurement_eligible, 0) = 1"]
-            op_params: list[Any] = [organization_id, "business.item.%"]
-            if workflow_id:
-                op_clauses.append("workflow_id = ?")
-                op_params.append(workflow_id)
-            if installation_id:
-                op_clauses.append("installation_id = ?")
-                op_params.append(installation_id)
-            if operation_id:
-                op_clauses.append("operation_id = ?")
-                op_params.append(operation_id)
-            if metric_id:
-                op_clauses.append("metric_id = ?")
-                op_params.append(metric_id)
-            if date_from:
-                op_clauses.append("occurred_at >= ?")
-                op_params.append(date_from)
-            if date_to:
-                op_clauses.append("occurred_at <= ?")
-                op_params.append(date_to)
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT event_id, installation_id, workflow_id, operation_id, metric_id, attributes_json "
-                    "FROM telemetry_events WHERE " + " AND ".join(op_clauses)
-                ),
-                tuple(op_params),
-            )
-            op_keys: set[tuple[str, str, str, str]] = set()
-            for row in cur.fetchall():
-                d = _row_to_dict(row)
-                attrs = json.loads(str(d["attributes_json"])) if d.get("attributes_json") else {}
-                wf = str(d.get("workflow_id") or "unknown")
-                op_id = str(d.get("operation_id") or attrs.get("operationId") or attrs.get("businessItemId") or d["event_id"])
-                m_id = str(d.get("metric_id") or attrs.get("metricId") or "default")
-                op_keys.add((str(d["installation_id"]), wf, op_id, m_id))
             if not scoped:
                 cur.execute(
                     self.db.adapt_sql("DELETE FROM business_operation_states WHERE organization_id = ?"),
                     (organization_id,),
                 )
-            for inst_id, wf, op_id, m_id in sorted(op_keys):
+            for inst_id, wf, op_id, m_id in op_keys:
                 self._rebuild_operation_projection(cur, organization_id, inst_id, wf, op_id, m_id, now_ts)
-        daily_rows = self.rebuild_daily_metrics(organization_id)
+
+            if scoped:
+                daily_rows = self._recompute_daily_buckets_in_tx(cur, organization_id, affected_buckets)
+            else:
+                daily_rows = self._rebuild_all_daily_metrics_in_tx(cur, organization_id)
+
+            post_report = self._compute_reconciliation_in_tx(
+                cur,
+                TenantScope(organization_id=organization_id, department_ids=(), restrict_departments=False),
+                date_from=date_from,
+                date_to=date_to,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                metric_id=metric_id,
+            )
         return {
             "rebuiltRuns": len(pairs),
             "rebuiltOperations": len(op_keys),
             "dailyMetricRows": daily_rows,
-            "consistent": True,
-            "driftCount": 0,
+            "affectedDailyBuckets": len(affected_buckets) if scoped else daily_rows,
+            "consistent": bool(post_report["consistent"]),
+            "driftCount": int(post_report["projectionDriftCount"]),
+            "timeRange": tr.audit_dict(),
             "dryRun": False,
             "verifyOnly": False,
         }
@@ -1650,6 +1865,7 @@ class TelemetryRepository:
         business_unit: str | None = None,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
+        tr = self._resolve_report_range(date_from, date_to)
         ev_clauses = ["organization_id = ?"]
         ev_params: list[Any] = [scope.organization_id]
         if workflow_id:
@@ -1658,13 +1874,13 @@ class TelemetryRepository:
         if installation_id:
             ev_clauses.append("installation_id = ?")
             ev_params.append(installation_id)
-        t_sql, t_params = _time_clause(date_from, date_to, column="occurred_at")
+        t_sql, t_params = tr.sql_clause("occurred_at_us")
         ev_where = " AND ".join(ev_clauses) + dept_sql + t_sql
         ev_all_params = [*ev_params, *dept_params, *t_params]
 
         cur.execute(
             self.db.adapt_sql(
-                "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, "
+                "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, occurred_at_us, "
                 "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
                 "operation_id, metric_id, business_unit, measurement_version, "
                 "measurement_classification, measurement_eligible "
@@ -1699,11 +1915,11 @@ class TelemetryRepository:
         if installation_id:
             run_clauses.append("installation_id = ?")
             run_params.append(installation_id)
-        rt_sql, rt_params = _time_clause(date_from, date_to, column="started_at")
+        rt_sql, rt_params = tr.sql_clause("started_at_us")
         cur.execute(
             self.db.adapt_sql(
                 "SELECT installation_id, run_id, workflow_id, status, completeness_status, "
-                "started_at, completed_at, duration_ms, error_count "
+                "started_at, started_at_us, completed_at, completed_at_us, duration_ms, error_count "
                 "FROM workflow_runs_v2 WHERE " + " AND ".join(run_clauses) + dept_sql + rt_sql
             ),
             tuple([*run_params, *dept_params, *rt_params]),
@@ -1727,7 +1943,7 @@ class TelemetryRepository:
         if business_unit:
             op_clauses.append("business_unit = ?")
             op_params.append(business_unit)
-        ot_sql, ot_params = _time_clause(date_from, date_to, column="last_occurred_at")
+        ot_sql, ot_params = tr.sql_clause("last_occurred_at_us")
         cur.execute(
             self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(op_clauses) + dept_sql + ot_sql),
             tuple([*op_params, *dept_params, *ot_params]),
@@ -1735,7 +1951,7 @@ class TelemetryRepository:
         op_rows = [_row_to_dict(r) for r in cur.fetchall()]
 
         # R603: Entity-first closure for date ranges so cross-day runs retain full lifecycle events AND operations.
-        if date_from or date_to:
+        if tr.is_bounded:
             matched_run_ids = {(str(r["installation_id"]), str(r["run_id"])) for r in run_rows}
             matched_run_ids.update(
                 (str(r["installation_id"]), str(r["run_id"]))
@@ -1751,7 +1967,7 @@ class TelemetryRepository:
                 for inst_id_m, run_id_m in matched_run_ids:
                     cur.execute(
                         self.db.adapt_sql(
-                            "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, "
+                            "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, occurred_at_us, "
                             "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
                             "operation_id, metric_id, business_unit, measurement_version, "
                             "measurement_classification, measurement_eligible "
@@ -1813,7 +2029,10 @@ class TelemetryRepository:
                 "businessUnit": business_unit,
                 "dateFrom": date_from,
                 "dateTo": date_to,
+                "timezone": self.report_timezone,
             },
+            "reportTimezone": self.report_timezone,
+            "timeRange": tr.audit_dict(),
             "status": "consistent" if cmp["consistent"] else "inconsistent",
             "consistent": cmp["consistent"],
             "complete": True,

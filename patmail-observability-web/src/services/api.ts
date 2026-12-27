@@ -15,6 +15,7 @@ export interface VolumeByUnitItem {
 
 export interface ReconciliationReport {
   organizationId: string
+  reportTimezone?: string
   receivedEvents: number
   uniqueEvents: number
   duplicateEvents: number
@@ -38,6 +39,7 @@ export interface ReconciliationReport {
 
 export interface OverviewMetrics {
   organizationId: string
+  reportTimezone?: string
   pageVisitCount?: number
   workflowStartCount?: number
   finishedRunCount?: number

@@ -27,7 +27,8 @@ def _init_repo() -> TelemetryRepository:
     db.ensure_phase10_3r51_schema()
     db.ensure_phase10_3r52a_schema()
     db.ensure_phase10_3r52e_schema()
-    return TelemetryRepository(db)
+    db.ensure_phase10_3r52f_schema()
+    return TelemetryRepository(db, report_timezone=cfg.report_timezone)
 
 
 def cmd_bootstrap_admin(args: argparse.Namespace) -> int:
@@ -71,6 +72,14 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
     import json
 
     from app.domain.catalog_service import MeasurementCatalogService
+    from app.domain.timestamps import ReportTimeRangeError, parse_report_time_range
+
+    cfg = load_settings()
+    try:
+        parse_report_time_range(args.date_from, args.date_to, timezone=cfg.report_timezone)
+    except ReportTimeRangeError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
     repo = _init_repo()
     if not args.dry_run and not args.verify_only:
@@ -88,17 +97,21 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-    stats = repo.rebuild_org_projections(
-        args.org_id,
-        date_from=args.date_from or None,
-        date_to=args.date_to or None,
-        workflow_id=args.workflow_id or None,
-        installation_id=getattr(args, "installation_id", None) or None,
-        operation_id=getattr(args, "operation_id", None) or None,
-        metric_id=getattr(args, "metric_id", None) or None,
-        dry_run=args.dry_run,
-        verify_only=args.verify_only,
-    )
+    try:
+        stats = repo.rebuild_org_projections(
+            args.org_id,
+            date_from=args.date_from,
+            date_to=args.date_to,
+            workflow_id=args.workflow_id or None,
+            installation_id=getattr(args, "installation_id", None) or None,
+            operation_id=getattr(args, "operation_id", None) or None,
+            metric_id=getattr(args, "metric_id", None) or None,
+            dry_run=args.dry_run,
+            verify_only=args.verify_only,
+        )
+    except ReportTimeRangeError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
     if args.verify_only:
         status = "consistent" if stats["consistent"] else f"drift={stats['driftCount']}"
         print(f"verify org={args.org_id}: {status} (expected={stats['rebuiltRuns']}, existing={stats['existingRuns']})")
@@ -121,16 +134,28 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
 def cmd_reconcile(args: argparse.Namespace) -> int:
     import json
 
+    from app.domain.timestamps import ReportTimeRangeError, parse_report_time_range
     from app.security.auth import TenantScope
 
+    cfg = load_settings()
+    try:
+        parse_report_time_range(args.date_from, args.date_to, timezone=cfg.report_timezone)
+    except ReportTimeRangeError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
     repo = _init_repo()
-    report = repo.get_reconciliation_report(
-        TenantScope(organization_id=args.org_id),
-        date_from=args.date_from or None,
-        date_to=args.date_to or None,
-        workflow_id=args.workflow_id or None,
-        installation_id=args.installation_id or None,
-    )
+    try:
+        report = repo.get_reconciliation_report(
+            TenantScope(organization_id=args.org_id),
+            date_from=args.date_from,
+            date_to=args.date_to,
+            workflow_id=args.workflow_id or None,
+            installation_id=args.installation_id or None,
+        )
+    except ReportTimeRangeError as exc:
+        print(json.dumps({"errorCode": exc.error_code, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report.get("consistent") else 2
 

@@ -550,6 +550,172 @@ class Database:
                         invalid_marked += 1
         return {"validUpdated": valid_updated, "invalidMarked": invalid_marked}
 
+    def ensure_phase10_3r52f_schema(self, *, backfill_chunk_size: int = 1000) -> dict[str, int]:
+        """Idempotently add indexed epoch-microsecond columns on projection tables and backfill (F1)."""
+        from app.domain.timestamps import parse_rfc3339_utc
+
+        chunk = max(1, min(backfill_chunk_size, 5000))
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for col, col_type in (
+                    ("started_at_us", "BIGINT"),
+                    ("completed_at_us", "BIGINT"),
+                    ("timestamp_quality", "TEXT"),
+                ):
+                    cur.execute(f"ALTER TABLE workflow_runs_v2 ADD COLUMN IF NOT EXISTS {col} {col_type}")
+                for col, col_type in (
+                    ("first_occurred_at_us", "BIGINT"),
+                    ("last_occurred_at_us", "BIGINT"),
+                    ("timestamp_quality", "TEXT"),
+                ):
+                    cur.execute(f"ALTER TABLE business_operation_states ADD COLUMN IF NOT EXISTS {col} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(workflow_runs_v2)")
+                run_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for col, col_type in (
+                    ("started_at_us", "BIGINT"),
+                    ("completed_at_us", "BIGINT"),
+                    ("timestamp_quality", "TEXT"),
+                ):
+                    if col not in run_cols:
+                        cur.execute(f"ALTER TABLE workflow_runs_v2 ADD COLUMN {col} {col_type}")
+                cur.execute("PRAGMA table_info(business_operation_states)")
+                op_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for col, col_type in (
+                    ("first_occurred_at_us", "BIGINT"),
+                    ("last_occurred_at_us", "BIGINT"),
+                    ("timestamp_quality", "TEXT"),
+                ):
+                    if col not in op_cols:
+                        cur.execute(f"ALTER TABLE business_operation_states ADD COLUMN {col} {col_type}")
+
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_started_us ON workflow_runs_v2 (organization_id, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_last_us "
+                "ON business_operation_states (organization_id, last_occurred_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_wf_last_us "
+                "ON business_operation_states (organization_id, workflow_id, last_occurred_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_org_occurred_us ON telemetry_events (organization_id, occurred_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_org_type_occurred_us "
+                "ON telemetry_events (organization_id, event_type, occurred_at_us)"
+            )
+
+        runs_valid = 0
+        runs_invalid = 0
+        while True:
+            with self.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.adapt_sql(
+                        "SELECT organization_id, installation_id, run_id, started_at, completed_at "
+                        "FROM workflow_runs_v2 WHERE timestamp_quality IS NULL "
+                        "ORDER BY organization_id ASC, installation_id ASC, run_id ASC LIMIT ?"
+                    ),
+                    (chunk,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    org_id = str(r["organization_id"] if hasattr(r, "keys") else r[0])
+                    inst_id = str(r["installation_id"] if hasattr(r, "keys") else r[1])
+                    run_id = str(r["run_id"] if hasattr(r, "keys") else r[2])
+                    started_raw = r["started_at"] if hasattr(r, "keys") else r[3]
+                    completed_raw = r["completed_at"] if hasattr(r, "keys") else r[4]
+                    completed_us: int | None = None
+                    if completed_raw:
+                        try:
+                            _d, _c, completed_us = parse_rfc3339_utc(str(completed_raw))
+                        except ValueError:
+                            completed_us = None
+                    try:
+                        _d, _c, started_us = parse_rfc3339_utc(str(started_raw))
+                        cur.execute(
+                            self.adapt_sql(
+                                "UPDATE workflow_runs_v2 SET started_at_us = ?, completed_at_us = ?, "
+                                "timestamp_quality = 'valid' "
+                                "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                            ),
+                            (started_us, completed_us, org_id, inst_id, run_id),
+                        )
+                        runs_valid += 1
+                    except ValueError:
+                        cur.execute(
+                            self.adapt_sql(
+                                "UPDATE workflow_runs_v2 SET started_at_us = NULL, completed_at_us = ?, "
+                                "timestamp_quality = 'invalid_legacy' "
+                                "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                            ),
+                            (completed_us, org_id, inst_id, run_id),
+                        )
+                        runs_invalid += 1
+
+        ops_valid = 0
+        ops_invalid = 0
+        while True:
+            with self.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.adapt_sql(
+                        "SELECT organization_id, installation_id, workflow_id, operation_id, metric_id, "
+                        "first_occurred_at, last_occurred_at "
+                        "FROM business_operation_states WHERE timestamp_quality IS NULL "
+                        "ORDER BY organization_id ASC, installation_id ASC, workflow_id ASC, operation_id ASC, metric_id ASC "
+                        "LIMIT ?"
+                    ),
+                    (chunk,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    org_id = str(r["organization_id"] if hasattr(r, "keys") else r[0])
+                    inst_id = str(r["installation_id"] if hasattr(r, "keys") else r[1])
+                    wf_id = str(r["workflow_id"] if hasattr(r, "keys") else r[2])
+                    op_id = str(r["operation_id"] if hasattr(r, "keys") else r[3])
+                    metric_id = str(r["metric_id"] if hasattr(r, "keys") else r[4])
+                    first_raw = r["first_occurred_at"] if hasattr(r, "keys") else r[5]
+                    last_raw = r["last_occurred_at"] if hasattr(r, "keys") else r[6]
+                    first_us: int | None = None
+                    last_us: int | None = None
+                    try:
+                        _d, _c, first_us = parse_rfc3339_utc(str(first_raw))
+                    except ValueError:
+                        first_us = None
+                    try:
+                        _d, _c, last_us = parse_rfc3339_utc(str(last_raw))
+                    except ValueError:
+                        last_us = None
+                    quality = "valid" if (first_us is not None and last_us is not None) else "invalid_legacy"
+                    cur.execute(
+                        self.adapt_sql(
+                            "UPDATE business_operation_states SET first_occurred_at_us = ?, last_occurred_at_us = ?, "
+                            "timestamp_quality = ? "
+                            "WHERE organization_id = ? AND installation_id = ? AND workflow_id = ? "
+                            "AND operation_id = ? AND metric_id = ?"
+                        ),
+                        (first_us, last_us, quality, org_id, inst_id, wf_id, op_id, metric_id),
+                    )
+                    if quality == "valid":
+                        ops_valid += 1
+                    else:
+                        ops_invalid += 1
+        return {
+            "runsValid": runs_valid,
+            "runsInvalid": runs_invalid,
+            "opsValid": ops_valid,
+            "opsInvalid": ops_invalid,
+        }
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

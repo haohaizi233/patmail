@@ -5,6 +5,23 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.domain.timestamps import parse_rfc3339_utc
+
+
+def _event_sort_key(r: dict[str, Any]) -> tuple[int, int, int, str]:
+    raw_us = r.get("occurred_at_us")
+    if raw_us is not None:
+        return (0, int(raw_us), int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+    raw_ts = str(r.get("occurred_at") or "")
+    if raw_ts:
+        try:
+            _dt, _canon, epoch_us = parse_rfc3339_utc(raw_ts)
+            return (0, epoch_us, int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+        except ValueError:
+            pass
+    return (1, 0, int(r.get("sequence") or 0), str(r.get("event_id") or ""))
+
+
 # Single source of truth for workflow run terminal status & rank (shared with telemetry_repo).
 TERMINAL_STATUSES = frozenset({"success", "partial_success", "failed", "cancelled", "interrupted", "blocked", "no_op"})
 STATUS_RANK: dict[str, int] = {
@@ -172,10 +189,7 @@ def reduce_workflow_run_from_events(events: list[dict[str, Any]]) -> dict[str, A
     non_visit = [r for r in events if str(r.get("event_type") or "") != "workflow.opened"]
     if not non_visit:
         return None
-    sorted_rows = sorted(
-        non_visit,
-        key=lambda r: (str(r.get("occurred_at") or ""), int(r.get("sequence") or 0), str(r.get("event_id") or "")),
-    )
+    sorted_rows = sorted(non_visit, key=_event_sort_key)
     first = sorted_rows[0]
     has_start = False
     has_terminal = False
@@ -260,10 +274,7 @@ def reconcile_raw_vs_projections(
 
     Never reads materialized projections to compute expected values.
     """
-    sorted_evs = sorted(
-        ev_rows,
-        key=lambda r: (str(r.get("occurred_at") or ""), int(r.get("sequence") or 0), str(r.get("event_id") or "")),
-    )
+    sorted_evs = sorted(ev_rows, key=_event_sort_key)
 
     evs_by_run: dict[tuple[str, str], list[dict[str, Any]]] = {}
     op_obs: dict[tuple[str, str, str, str], dict[str, Any]] = {}
