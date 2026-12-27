@@ -30,7 +30,7 @@ from app.security.auth import TenantScope  # noqa: E402
 
 
 def _row_dict(row: Any) -> dict[str, Any]:
-    return dict(row) if hasattr(row, "keys") else dict(row)
+    return dict(row)
 
 
 def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
@@ -42,13 +42,11 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
         # Server runs observed independently in workflow_runs_v2 for this workflow + org.
         cur.execute(
             db.adapt_sql(
-                "SELECT run_id FROM workflow_runs_v2 "
-                "WHERE organization_id = ? AND workflow_id = ? "
-                "ORDER BY started_at DESC LIMIT 200"
+                "SELECT run_id FROM workflow_runs_v2 WHERE organization_id = ? AND workflow_id = ? ORDER BY started_at DESC LIMIT 200"
             ),
             (args.org_id, args.workflow_id),
         )
-        server_runs = [str((r["run_id"] if isinstance(r, dict) else r[0])) for r in cur.fetchall()]
+        server_runs = [str(r["run_id"] if isinstance(r, dict) else r[0]) for r in cur.fetchall()]
 
         # Aggregate business_operation_states strictly from SQL.
         if args.metric_id:
