@@ -18,6 +18,7 @@ from app.core.database import Database
 from app.domain.analytics import utc_now_iso
 from app.domain.catalog_service import (
     CatalogConflictError,
+    CatalogIntegrityError,
     CatalogPublishError,
     CatalogUnavailableError,
     MeasurementCatalogService,
@@ -924,6 +925,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "reason": exc.reason,
                     "message": "Measurement catalog authority inconsistent; controlled repair required",
                 },
+            ) from exc
+        except CatalogIntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"errorCode": exc.error_code, "message": str(exc)},
             ) from exc
         except CatalogConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

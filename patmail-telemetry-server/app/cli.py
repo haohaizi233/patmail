@@ -155,8 +155,8 @@ def cmd_historical_resolution(args: argparse.Namespace) -> int:
                 reason=args.reason,
                 workflow_id=args.workflow_id or None,
                 installation_ids=inst_ids,
-                date_from=args.date_from or None,
-                date_to=args.date_to or None,
+                date_from=args.date_from,
+                date_to=args.date_to,
                 limit=args.limit,
             )
         elif args.hr_action == "apply":
@@ -200,8 +200,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rebuild = sub.add_parser("rebuild-projections", help="Idempotently rebuild projections from raw telemetry_events")
     p_rebuild.add_argument("--org-id", required=True)
-    p_rebuild.add_argument("--date-from", default="")
-    p_rebuild.add_argument("--date-to", default="")
+    p_rebuild.add_argument("--date-from", default=None)
+    p_rebuild.add_argument("--date-to", default=None)
     p_rebuild.add_argument("--workflow-id", default="")
     p_rebuild.add_argument("--installation-id", default="")
     p_rebuild.add_argument("--operation-id", default="")
@@ -212,8 +212,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rec = sub.add_parser("reconcile", help="Print JSON reconciliation report for an organization")
     p_rec.add_argument("--org-id", required=True)
-    p_rec.add_argument("--date-from", default="")
-    p_rec.add_argument("--date-to", default="")
+    p_rec.add_argument("--date-from", default=None)
+    p_rec.add_argument("--date-to", default=None)
     p_rec.add_argument("--workflow-id", default="")
     p_rec.add_argument("--installation-id", default="")
     p_rec.set_defaults(func=cmd_reconcile)
@@ -227,8 +227,8 @@ def main(argv: list[str] | None = None) -> int:
     p_hr_prev.add_argument("--reason", required=True)
     p_hr_prev.add_argument("--workflow-id", default="")
     p_hr_prev.add_argument("--installation-id", action="append", default=[])
-    p_hr_prev.add_argument("--date-from", default="")
-    p_hr_prev.add_argument("--date-to", default="")
+    p_hr_prev.add_argument("--date-from", default=None)
+    p_hr_prev.add_argument("--date-to", default=None)
     p_hr_prev.add_argument("--actor-id", default="cli")
     p_hr_prev.add_argument("--limit", type=int, default=500)
     p_hr_prev.set_defaults(func=cmd_historical_resolution)

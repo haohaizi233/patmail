@@ -23,8 +23,8 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.database import Database
-from app.domain.catalog_service import MeasurementCatalogService
-from app.domain.measurement_catalog import TrustedMeasurementCatalog, validate_catalog_candidate
+from app.domain.catalog_service import CatalogIntegrityError, CatalogVersionNotFoundError, MeasurementCatalogService
+from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.domain.timestamps import parse_rfc3339_utc, validate_filter_range
 from app.repositories.telemetry_repo import TelemetryRepository, _is_event_eligible, resolve_effective_operation_outcome
 
@@ -81,30 +81,20 @@ class HistoricalResolutionService:
     def _load_trusted_historical_catalog(self, digest: str) -> tuple[TrustedMeasurementCatalog, str]:
         if not digest or not digest.strip():
             raise HistoricalResolutionError(400, "MISSING_CATALOG_DIGEST", "historicalCatalogDigest is required")
+        target = digest.strip()
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT catalog_version, catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"
-                ),
-                (digest.strip(),),
-            )
-            row = cur.fetchone()
-        if row is None:
-            raise HistoricalResolutionError(
-                404,
-                "UNTRUSTED_HISTORICAL_CATALOG",
-                f"Historical catalog digest not found in trusted registry: {digest}",
-            )
-        d = _row_dict(row)
-        raw_json = str(d["catalog_json"])
-        snap = validate_catalog_candidate(json.loads(raw_json), verify_digest=True)
-        if snap.content_digest != digest.strip():
-            raise HistoricalResolutionError(
-                409,
-                "HISTORICAL_CATALOG_DIGEST_MISMATCH",
-                "Stored historical catalog digest verification failed",
-            )
+            try:
+                snap = self.catalog_service.load_verified_version_on_cursor(cur, target)
+            except CatalogVersionNotFoundError as exc:
+                raise HistoricalResolutionError(
+                    404,
+                    "UNTRUSTED_HISTORICAL_CATALOG",
+                    f"Historical catalog digest not found in trusted registry: {digest}",
+                ) from exc
+            except CatalogIntegrityError as exc:
+                code = "HISTORICAL_CATALOG_DIGEST_MISMATCH" if exc.error_code == "CATALOG_DIGEST_MISMATCH" else exc.error_code
+                raise HistoricalResolutionError(409, code, str(exc)) from exc
         return TrustedMeasurementCatalog.from_snapshot(snap, 0), snap.catalog_version
 
     def _current_catalog_revision(self) -> int:
@@ -653,16 +643,15 @@ class HistoricalResolutionService:
 
                 hist_digest = str(batch["historical_catalog_digest"])
                 hist_version = str(batch["historical_catalog_version"])
-                cur.execute(
-                    self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
-                    (hist_digest,),
-                )
-                cat_row = cur.fetchone()
-                if cat_row is None:
+                try:
+                    snap = self.catalog_service.load_verified_version_on_cursor(cur, hist_digest)
+                except CatalogVersionNotFoundError as exc:
                     raise HistoricalResolutionError(
                         404, "HISTORICAL_CATALOG_UNAVAILABLE", "Historical catalog no longer available"
-                    )
-                snap = validate_catalog_candidate(json.loads(str(_row_dict(cat_row)["catalog_json"])), verify_digest=True)
+                    ) from exc
+                except CatalogIntegrityError as exc:
+                    code = "HISTORICAL_CATALOG_DIGEST_MISMATCH" if exc.error_code == "CATALOG_DIGEST_MISMATCH" else exc.error_code
+                    raise HistoricalResolutionError(409, code, str(exc)) from exc
                 hist_cat = TrustedMeasurementCatalog.from_snapshot(snap, 0)
 
                 candidate_ids: list[str] = json.loads(str(batch["candidate_event_ids_json"]))

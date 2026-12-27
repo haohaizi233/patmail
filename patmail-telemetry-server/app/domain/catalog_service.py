@@ -63,6 +63,18 @@ class CatalogUnavailableError(RuntimeError):
         self.reason = reason
 
 
+class CatalogVersionNotFoundError(RuntimeError):
+    """Raised when a requested catalog digest row does not exist in measurement_catalog_versions."""
+
+
+class CatalogIntegrityError(RuntimeError):
+    """Raised when a persisted catalog version row is malformed or mismatches its digest key."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 CatalogAuthorityState = Literal["uninitialized", "consistent", "refresh_required", "inconsistent", "unavailable"]
 
 
@@ -256,6 +268,30 @@ class MeasurementCatalogService:
                 )
             self._verified_version_pair = (db_digest, raw_json_str)
         return CatalogAuthorityCheck("consistent", None, db_rev, db_digest, db_updated_at, h_rev, h_digest, ver_cnt)
+
+    def load_verified_version_on_cursor(self, cur: Any, expected_digest: str) -> CatalogSnapshot:
+        """Load a catalog version row inside the caller's transaction and verify key/JSON/contract/digest match."""
+        target = (expected_digest or "").strip()
+        if not target:
+            raise CatalogIntegrityError("MISSING_CATALOG_DIGEST", "expected catalog digest is required")
+        cur.execute(
+            self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
+            (target,),
+        )
+        vrow = cur.fetchone()
+        if vrow is None:
+            raise CatalogVersionNotFoundError(f"Catalog digest not found: {target}")
+        raw_json = str(_row_val(vrow, "catalog_json", 0))
+        try:
+            snap = validate_catalog_candidate(json.loads(raw_json), verify_digest=True)
+        except (ValueError, TypeError) as exc:
+            raise CatalogIntegrityError("PERSISTED_CATALOG_INVALID", f"Persisted catalog row invalid for {target}") from exc
+        if snap.content_digest != target:
+            raise CatalogIntegrityError(
+                "CATALOG_DIGEST_MISMATCH",
+                f"Persisted catalog content digest {snap.content_digest} does not match key {target}",
+            )
+        return snap
 
     def inspect_authority_atomic(self) -> CatalogAuthorityCheck:
         with self.db.transaction() as conn:
@@ -860,14 +896,10 @@ class MeasurementCatalogService:
                 if not chosen_digest:
                     return None
 
-                cur.execute(
-                    self.db.adapt_sql("SELECT catalog_json FROM measurement_catalog_versions WHERE content_digest = ?"),
-                    (chosen_digest,),
-                )
-                vrow = cur.fetchone()
-                if vrow is None:
+                try:
+                    target_snap = self.load_verified_version_on_cursor(cur, chosen_digest)
+                except CatalogVersionNotFoundError:
                     return None
-                target_snap = validate_catalog_candidate(json.loads(str(_row_val(vrow, "catalog_json", 0))), verify_digest=True)
 
                 new_revision = cur_rev + 1
                 self._upsert_version_row(cur, target_snap, actor_id, now_iso)
