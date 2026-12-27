@@ -9,7 +9,7 @@
 | 命令 | 作用 | 是否修改状态 |
 |---|---|---|
 | `python deploy/observability/pilot.py plan --profile pilot --env-file .env` | 校验 Compose 并输出脱敏配置白名单与下一步命令 | 只读 |
-| `python deploy/observability/pilot.py doctor --profile pilot --env-file .env --server-url https://... --database-url ... --json` | 执行严格预检（`pre_start_config` / `internal_readiness` / `external_reachability` / `database_schema` / `host_hygiene`） | 只读 |
+| `python deploy/observability/pilot.py doctor --profile pilot --env-file .env --internal-url http://127.0.0.1:8790 --server-url https://... --database-url ... --json` | 部署后严格预检（含全部必需观测时才返回 `READY`；仅配置检查返回 `CONFIG_ONLY`） | 只读 |
 | `python deploy/observability/pilot.py up --profile pilot --env-file .env --build` | 启动 Compose 栈并等待 `/readyz` 就绪 | 写（幂等） |
 | `python deploy/observability/pilot.py status --profile pilot --env-file .env --json` | 查看容器状态、`/healthz`、`/readyz`、目录摘要与报表时区 | 只读 |
 | `python deploy/observability/pilot.py smoke --profile lab --env-file .env.lab` | 仅限隔离 `lab` 或显式 `--allow-synthetic-org` 的合成闭环验证 | 写（隔离） |
@@ -27,8 +27,12 @@
 cp deploy/observability/env.example deploy/observability/.env.pilot
 # 编辑 .env.pilot，替换全部 CHANGE_ME_*（POSTGRES_PASSWORD、TELEMETRY_ADMIN_KEY>=16 位、域名）
 python3 deploy/observability/pilot.py plan --profile pilot --env-file deploy/observability/.env.pilot
+# 预部署配置检查（仅配置无 FAIL 时返回 CONFIG_ONLY，表示尚未观测运行态）
 python3 deploy/observability/pilot.py doctor --profile pilot --env-file deploy/observability/.env.pilot
 python3 deploy/observability/pilot.py up --profile pilot --env-file deploy/observability/.env.pilot --build
+# 部署后完整就绪检查（提供内外地址与数据库 URL 后才可能返回 READY）
+python3 deploy/observability/pilot.py doctor --profile pilot --env-file deploy/observability/.env.pilot \
+  --internal-url http://127.0.0.1:8790 --server-url https://<your-domain> --database-url "$TELEMETRY_DATABASE_URL" --json
 # 首次初始化管理员（口令通过 stdin 安全传递，重复执行拒绝覆盖）
 docker compose -f deploy/observability/docker-compose.yml -p patmail-obs-pilot --env-file deploy/observability/.env.pilot \
   exec -T telemetry-server python -m app.cli bootstrap-admin --username pilot-admin --org-id org-default --password-stdin

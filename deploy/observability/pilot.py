@@ -358,6 +358,66 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 0 if evidence["passed"] else 1
 
 
+def _compare_restore_baseline(
+    source_baseline: dict[str, Any] | None,
+    restored_summary: dict[str, Any] | None,
+) -> tuple[bool, list[str]]:
+    """Compare source backup baseline against restored DB summary (counts + identity digests)."""
+    reasons: list[str] = []
+    if not isinstance(source_baseline, dict) or not source_baseline:
+        return False, ["MISSING_SOURCE_BASELINE"]
+    if not isinstance(restored_summary, dict) or not restored_summary:
+        return False, ["MISSING_RESTORED_SUMMARY"]
+    required_keys = (
+        "eventCount",
+        "runCount",
+        "operationCount",
+        "runIdsDigest",
+        "operationIdsDigest",
+        "activeCatalogDigest",
+        "activeCatalogRevision",
+        "policyCount",
+        "adminCount",
+        "installationCount",
+    )
+    for key in required_keys:
+        if key not in source_baseline:
+            reasons.append(f"SOURCE_MISSING_FIELD:{key}")
+        elif key not in restored_summary:
+            reasons.append(f"RESTORED_MISSING_FIELD:{key}")
+        elif source_baseline[key] != restored_summary[key]:
+            reasons.append(f"MISMATCH:{key}")
+    return len(reasons) == 0, reasons
+
+
+def _pg_baseline_sql() -> str:
+    return (
+        "SELECT json_build_object("
+        "'eventCount', (SELECT COUNT(*) FROM telemetry_events),"
+        "'runCount', (SELECT COUNT(*) FROM workflow_runs_v2),"
+        "'operationCount', (SELECT COUNT(*) FROM business_operation_states),"
+        "'runIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || run_id, ',' ORDER BY organization_id, installation_id, run_id)) FROM workflow_runs_v2), 'empty'),"
+        "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
+        "'activeCatalogDigest', COALESCE((SELECT active_digest FROM measurement_catalog_state WHERE id = 'singleton'), ''),"
+        "'activeCatalogRevision', COALESCE((SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'), 0),"
+        "'policyCount', (SELECT COUNT(*) FROM telemetry_policies),"
+        "'adminCount', (SELECT COUNT(*) FROM admin_users WHERE active = 1),"
+        "'installationCount', (SELECT COUNT(*) FROM installations)"
+        ")::text"
+    )
+
+
+def _read_pg_baseline(cbase: list[str], pg_user: str, db_name: str) -> dict[str, Any] | None:
+    res = _run([*cbase, "exec", "-T", "postgres", "psql", "-U", pg_user, "-d", db_name, "-tAc", _pg_baseline_sql()], timeout=30)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(res.stdout.strip())
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     env_vals = _load_env_file(args.env_file) if args.env_file else {}
     pg_user = env_vals.get("POSTGRES_USER", "patmail")
@@ -368,6 +428,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
     dump_path = out_dir / f"{backup_id}.dump"
     meta_path = out_dir / f"{backup_id}.meta.json"
     cbase = _compose_base(args.profile, args.env_file)
+    source_baseline = _read_pg_baseline(cbase, pg_user, pg_db)
     t0 = time.monotonic()
     with dump_path.open("wb") as fh:
         proc = subprocess.run(  # noqa: S603
@@ -385,7 +446,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
     duration_ms = round((time.monotonic() - t0) * 1000)
     sha256 = hashlib.sha256(dump_path.read_bytes()).hexdigest()
     meta = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "backupId": backup_id,
         "gitSha": _git_sha(),
         "profile": args.profile,
@@ -395,6 +456,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         "sha256": sha256,
         "durationMs": duration_ms,
         "dumpFile": dump_path.name,
+        "sourceBaseline": source_baseline,
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     with contextlib.suppress(OSError):
@@ -419,6 +481,10 @@ def cmd_restore_check(args: argparse.Namespace) -> int:
     if actual_sha != meta.get("sha256"):
         print("BACKUP_CHECKSUM_MISMATCH: refusing restore", file=sys.stderr)
         return 2
+    source_baseline = meta.get("sourceBaseline")
+    if not isinstance(source_baseline, dict) or not source_baseline:
+        print("MISSING_SOURCE_BASELINE: backup metadata lacks sourceBaseline snapshot", file=sys.stderr)
+        return 2
     temp_db = args.target_db or f"patmail_restore_check_{int(time.time())}"
     if temp_db == source_db:
         print("REFUSE_OVERWRITE_SOURCE_DB: target_db must differ from source DB", file=sys.stderr)
@@ -430,8 +496,8 @@ def cmd_restore_check(args: argparse.Namespace) -> int:
     try:
         cr = _run([*cbase, "exec", "-T", "postgres", "createdb", "-U", pg_user, temp_db], timeout=30)
         if cr.returncode != 0:
-            print(cr.stderr, file=sys.stderr)
-            return 1
+            print(f"REFUSE_NON_EMPTY_OR_EXISTING_TARGET_DB: {cr.stderr.strip()}", file=sys.stderr)
+            return 2
         created = True
         with dump_path.open("rb") as fh:
             rr = subprocess.run(  # noqa: S603
@@ -445,33 +511,22 @@ def cmd_restore_check(args: argparse.Namespace) -> int:
         if rr.returncode != 0:
             print(rr.stderr.decode("utf-8", "ignore"), file=sys.stderr)
             return 1
-        chk = _run(
-            [
-                *cbase,
-                "exec",
-                "-T",
-                "postgres",
-                "psql",
-                "-U",
-                pg_user,
-                "-d",
-                temp_db,
-                "-tAc",
-                "SELECT (SELECT COUNT(*) FROM telemetry_events) || ',' || (SELECT COUNT(*) FROM workflow_runs_v2) || ',' || (SELECT COUNT(*) FROM business_operation_states)",
-            ],
-            timeout=30,
-        )
-        counts = [int(x) for x in chk.stdout.strip().split(",")] if chk.returncode == 0 and "," in chk.stdout else []
+        restored_summary = _read_pg_baseline(cbase, pg_user, temp_db)
+        matched, diff_reasons = _compare_restore_baseline(source_baseline, restored_summary)
         report = {
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "gitSha": _git_sha(),
             "environment": args.profile,
             "backupId": args.backup_id,
             "tempDb": temp_db,
             "checksumVerified": True,
+            "emptyTargetVerified": True,
             "restoreDurationMs": round((time.monotonic() - t0) * 1000),
-            "restoredCounts": {"events": counts[0], "runs": counts[1], "operations": counts[2]} if len(counts) == 3 else {},
-            "passed": len(counts) == 3,
+            "sourceBaseline": source_baseline,
+            "restoredSummary": restored_summary,
+            "baselineMatched": matched,
+            "diffReasons": diff_reasons,
+            "passed": matched,
             "checkedAt": _now_iso(),
         }
         DEFAULT_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -531,30 +586,126 @@ def cmd_collect_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _classify_device_coverage(
+    installations: list[dict[str, Any]],
+    samples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify registered devices into reported, never_reported, missing_sample, or offline."""
+    statuses: dict[str, str] = {}
+    sample_seen: dict[str, int] = {}
+    for sample in samples:
+        for dev_id in sample.get("reportedInstallations") or []:
+            sample_seen[str(dev_id)] = sample_seen.get(str(dev_id), 0) + 1
+    total_samples = len(samples)
+    for item in installations:
+        inst_id = str(item.get("installation_id") or "")
+        if not inst_id:
+            continue
+        last_seen = item.get("last_seen_at") or item.get("lastSeenAt")
+        online_state = str(item.get("online_status") or item.get("status") or "").lower()
+        seen_count = sample_seen.get(inst_id, 0)
+        if not last_seen and seen_count == 0:
+            statuses[inst_id] = "never_reported"
+        elif online_state == "offline":
+            statuses[inst_id] = "offline"
+        elif total_samples > 0 and seen_count == 0:
+            statuses[inst_id] = "missing_sample"
+        else:
+            statuses[inst_id] = "reported"
+    summary = {k: sum(1 for v in statuses.values() if v == k) for k in ("reported", "never_reported", "missing_sample", "offline")}
+    return {"byDevice": statuses, "summary": summary}
+
+
 def cmd_observe_window(args: argparse.Namespace) -> int:
-    """Read-only field window observer with checkpoint file & PENDING_FIELD status."""
+    """Read-only field window observer with strict checkpoint binding & PENDING_FIELD status."""
+    pilot_id = str(getattr(args, "pilot_id", "") or f"{args.profile}-default")
+    target_alias = str(getattr(args, "target_alias", "") or (args.server_url or "unbound"))
+    phase = str(getattr(args, "phase", "") or "window")
+    token = str(getattr(args, "token", "") or os.getenv("PILOT_READ_TOKEN", ""))
+    duration_sec = max(0, int(getattr(args, "duration_sec", 0) or 0))
+    interval_sec = max(1, int(getattr(args, "interval_sec", 60) or 60))
+
     out = Path(args.out) if args.out else DEFAULT_EVIDENCE_DIR / f"window-observe-{args.date}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    state: dict[str, Any] = {
-        "schemaVersion": 1,
-        "gitSha": _git_sha(),
+    current_sha = _git_sha()
+    binding = {
+        "pilotId": pilot_id,
         "environment": args.profile,
         "targetDate": args.date,
-        "timezone": "Asia/Shanghai",
-        "window": "12:00-14:00",
-        "status": "PENDING_FIELD",
-        "samples": [],
-        "updatedAt": _now_iso(),
+        "targetAlias": target_alias,
     }
     if out.is_file():
-        with contextlib.suppress(Exception):
-            state = json.loads(out.read_text(encoding="utf-8"))
-    if args.server_url:
-        try:
-            health = _fetch_json(args.server_url.rstrip("/") + "/healthz", timeout=5)
-            state["samples"].append({"observedAt": _now_iso(), "healthz": health.get("status")})
-        except Exception as exc:
-            state["samples"].append({"observedAt": _now_iso(), "error": type(exc).__name__})
+        state = json.loads(out.read_text(encoding="utf-8"))
+        for k, expected in binding.items():
+            actual = state.get(k)
+            if actual is not None and actual != expected:
+                print(
+                    f"CHECKPOINT_MISMATCH: field={k} existing={actual!r} requested={expected!r}",
+                    file=sys.stderr,
+                )
+                return 2
+        state.setdefault("samples", [])
+        state.setdefault("phasesSeen", [])
+    else:
+        state = {
+            "schemaVersion": 2,
+            "gitSha": current_sha,
+            **binding,
+            "timezone": "Asia/Shanghai",
+            "window": "12:00-14:00",
+            "status": "PENDING_FIELD",
+            "phasesSeen": [],
+            "samples": [],
+            "deviceCoverage": {"byDevice": {}, "summary": {"reported": 0, "never_reported": 0, "missing_sample": 0, "offline": 0}},
+            "updatedAt": _now_iso(),
+        }
+
+    deadline = time.monotonic() + duration_sec
+    last_installations: list[dict[str, Any]] = []
+    while True:
+        sample: dict[str, Any] = {"observedAt": _now_iso(), "phase": phase}
+        if args.server_url:
+            base = args.server_url.rstrip("/")
+            try:
+                sample["healthz"] = _fetch_json(f"{base}/healthz", timeout=5).get("status")
+            except Exception as exc:
+                sample["healthzError"] = type(exc).__name__
+            try:
+                sample["readyz"] = _fetch_json(f"{base}/readyz", timeout=5).get("status")
+            except Exception as exc:
+                sample["readyzError"] = type(exc).__name__
+            if token:
+                try:
+                    qs = f"?from={args.date}&to={args.date}"
+                    insts = _fetch_json(f"{base}/api/v1/installations", token=token, timeout=10)
+                    ov = _fetch_json(f"{base}/api/v1/metrics/overview{qs}", token=token, timeout=10)
+                    rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}", token=token, timeout=10)
+                    items = insts.get("items") or []
+                    last_installations = items
+                    sample["registeredInstallations"] = len(items)
+                    sample["reportedInstallations"] = [
+                        str(i.get("installation_id")) for i in items if i.get("last_seen_at") or i.get("lastSeenAt")
+                    ]
+                    sample["verifiedItems"] = ov.get("verifiedItems", 0)
+                    sample["syncedInstallations"] = ov.get("syncedInstallations", 0)
+                    sample["reconciliationConsistent"] = bool(rec.get("consistent"))
+                    sample["projectionDriftCount"] = int(rec.get("projectionDriftCount") or 0)
+                except Exception as exc:
+                    sample["apiError"] = type(exc).__name__
+        state["samples"].append(sample)
+        if phase not in state["phasesSeen"]:
+            state["phasesSeen"].append(phase)
+        if last_installations:
+            state["deviceCoverage"] = _classify_device_coverage(last_installations, state["samples"])
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(interval_sec, max(0.0, deadline - time.monotonic())))
+
+    phases_ok = {"pre", "window", "post"}.issubset(set(state["phasesSeen"]))
+    has_reported = state["deviceCoverage"]["summary"].get("reported", 0) >= 1
+    api_samples = [s for s in state["samples"] if "reconciliationConsistent" in s]
+    rec_ok = bool(api_samples) and all(bool(s["reconciliationConsistent"]) for s in api_samples)
+    state["status"] = "FIELD_OBSERVED_OK" if (phases_ok and has_reported and rec_ok) else "PENDING_FIELD"
     state["updatedAt"] = _now_iso()
     out.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(state, indent=2, ensure_ascii=False))
@@ -631,10 +782,16 @@ def main() -> int:
     p_ce.add_argument("--date", default="")
     p_ce.add_argument("--out", default="")
 
-    p_ow = sub.add_parser("observe-window", help="Read-only field lunch-window observer with checkpoint")
+    p_ow = sub.add_parser("observe-window", help="Read-only field lunch-window observer with strict checkpoint binding")
     add_common(p_ow)
     p_ow.add_argument("--date", required=True)
+    p_ow.add_argument("--pilot-id", default="")
+    p_ow.add_argument("--target-alias", default="")
+    p_ow.add_argument("--phase", choices=("pre", "window", "post"), default="window")
     p_ow.add_argument("--server-url", default="")
+    p_ow.add_argument("--token", default="")
+    p_ow.add_argument("--duration-sec", type=int, default=0)
+    p_ow.add_argument("--interval-sec", type=int, default=60)
     p_ow.add_argument("--out", default="")
 
     p_stop = sub.add_parser("stop", help="Stop containers while preserving database volumes")

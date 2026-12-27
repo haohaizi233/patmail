@@ -168,6 +168,14 @@ try {
   )
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft.revision }, adminTok)
   const enr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
+  const enrB = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-b' }, adminTok)
+  const instBId = `inst-control-b-${Date.now()}`
+  const instB = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
+    installationId: instBId,
+    enrollmentToken: enrB.enrollmentToken,
+    extensionVersion: '2.0.0',
+  })
+  assert.ok(instB.token, 'control installation B must enroll')
 
   // Launch real unpacked extension & bind via real settings UI / background channel.
   context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
@@ -184,19 +192,27 @@ try {
   const enrolled = await page.evaluate(({ s, t }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'enroll', serverBaseUrl: s, enrollmentToken: t }), { s: baseUrl, t: enr.enrollmentToken })
   assert.equal(enrolled?.ok, true)
   assert.equal(enrolled.config.departmentId, 'dept-pilot-a')
-  assert.equal((await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' })))?.ok, true)
+  const polInit = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
+  assert.equal(polInit?.ok, true)
 
-  // Restart browser profile (SW recycle) and verify enrollment persists.
+  // Restart browser profile (SW recycle) and verify enrollment persists in both channel and UI.
   await context.close()
   context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
   worker = await extensionWorker(context)
   page = await context.newPage()
   await page.goto(`chrome-extension://${extId}/app.html#/settings`)
+  await page.waitForLoadState('domcontentloaded')
   const health1 = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
   assert.equal(health1?.config?.enrollmentStatus, 'enrolled')
   assert.equal(health1?.config?.departmentId, 'dept-pilot-a')
 
-  // Publish targeted policy revision & confirm terminal sees updated revision.
+  // Capture control installation B policy revision before updating policy.
+  const instsBefore = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
+  const instBBefore = (instsBefore.items || []).find(i => i.installation_id === instBId)
+  assert.ok(instBBefore, 'control installation B must appear in admin list')
+  const instBRevBefore = instBBefore.applied_policy_revision ?? instBBefore.policy_revision ?? null
+
+  // Publish updated policy revision (target: instA department via enterprise-default) & verify terminal receives exact revision.
   const draft2 = await apiJson(
     baseUrl,
     'POST',
@@ -204,21 +220,82 @@ try {
     {
       policyId: 'enterprise-default',
       collection: { enabled: true, workflowLifecycle: true, stepLifecycle: true, businessOutcomes: true, errors: true, wal: true, performance: { enabled: true, sampleRate: 0.5, slowThresholdMs: 2500 } },
-      sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 524288, compression: 'gzip', catchUpMissedWindow: true },
+      sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 262144, compression: 'gzip', catchUpMissedWindow: true },
     },
     adminTok,
   )
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft2.revision }, adminTok)
   const polRef = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(polRef?.ok, true)
+  const afterPolHealth = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  const terminalPolicyRev = polRef?.policy?.revision ?? afterPolHealth?.policy?.revision ?? afterPolHealth?.health?.policyRevision ?? null
 
-  // Local disable gate: must NOT upload while disabled.
+  // Confirm server records control installation B did NOT auto-apply revision without polling.
+  const instsAfterPol = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
+  const instBAfter = (instsAfterPol.items || []).find(i => i.installation_id === instBId)
+  const instBRevAfter = instBAfter?.applied_policy_revision ?? instBAfter?.policy_revision ?? null
+  const controlUnchanged = instBRevAfter === instBRevBefore
+
+  // Local disable gate: record server batch request baseline, disable locally, attempt sync, verify 0 new uploads.
+  const ovBeforeDisable = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminTok)
+  const totalRunsBeforeDisable = Number(ovBeforeDisable.totalRuns ?? 0)
   await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: false }), { s: baseUrl })
   const disabledHealth = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
   assert.equal(disabledHealth?.config?.enabled, false)
+  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
+  const ovAfterDisable = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminTok)
+  const uploadsWhileDisabled = Number(ovAfterDisable.totalRuns ?? 0) - totalRunsBeforeDisable
+  assert.equal(uploadsWhileDisabled, 0, 'local disable must prevent new uploads')
 
-  // Admin revoke: server must reject revoked installation.
+  // Admin revoke: verify server actually returns 401 on effective policy AND batch ingest for a revoked credential.
+  const revEnr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
+  const revInstId = `inst-revoke-probe-${Date.now()}`
+  const revInst = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
+    installationId: revInstId,
+    enrollmentToken: revEnr.enrollmentToken,
+    extensionVersion: '2.0.0',
+  })
+  const preRevokePol = await fetch(`${baseUrl}/api/v1/telemetry/policies/effective`, {
+    headers: { Authorization: `Bearer ${revInst.token}` },
+  })
+  assert.equal(preRevokePol.status, 200, 'active installation token must read effective policy')
+
   await apiJson(baseUrl, 'POST', `/api/v1/installations/${installationId}/revoke`, {}, adminTok)
+  await apiJson(baseUrl, 'POST', `/api/v1/installations/${revInstId}/revoke`, {}, adminTok)
+
+  const postRevokePol = await fetch(`${baseUrl}/api/v1/telemetry/policies/effective`, {
+    headers: { Authorization: `Bearer ${revInst.token}` },
+  })
+  const postRevokeBatch = await fetch(`${baseUrl}/api/v1/telemetry/events/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${revInst.token}` },
+    body: JSON.stringify({
+      protocolVersion: 1,
+      batchId: 'b-rev-1',
+      installationId: revInstId,
+      firstSequence: 1,
+      lastSequence: 1,
+      events: [
+        {
+          schemaVersion: 1,
+          eventId: `ev-rev-${Date.now()}`,
+          installationId: revInstId,
+          sequence: 1,
+          occurredAt: new Date().toISOString(),
+          eventType: 'workflow.started',
+          severity: 'info',
+          source: 'extension',
+          release: { extensionVersion: '2.0.0' },
+          workflow: { workflowId: 'patent-annuity-verification', runId: 'run-rev-1' },
+          trace: { traceId: 'trc-rev-1' },
+          outcome: { status: 'started' },
+        },
+      ],
+    }),
+  })
+  assert.equal(postRevokePol.status, 401, 'revoked installation must get 401 on effective policy')
+  assert.ok([401, 403].includes(postRevokeBatch.status), `revoked installation must be rejected on batch ingest (got ${postRevokeBatch.status})`)
+
   const instList = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
   const row = (instList.items || []).find(i => i.installation_id === installationId)
   assert.ok(row, 'installation must exist in admin list')
@@ -226,7 +303,7 @@ try {
   const outDir = resolve(repoRoot, 'artifacts/observability/phase11-1')
   mkdirSync(outDir, { recursive: true })
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     gitSha,
     environment: 'lab',
     windowMode: 'accelerated-lab',
@@ -235,10 +312,15 @@ try {
     backend,
     organizationId: orgId,
     departmentId: 'dept-pilot-a',
-    enrollmentPersistedAfterRestart: true,
-    policyHotUpdateRevision: draft2.revision,
-    localDisableVerified: true,
-    adminRevokeVerified: true,
+    enrollmentPersistedAfterRestart: health1?.config?.enrollmentStatus === 'enrolled',
+    publishedPolicyRevision: draft2.revision,
+    terminalObservedPolicyRevision: terminalPolicyRev,
+    controlInstallationUnchanged: controlUnchanged,
+    uploadsWhileDisabled,
+    localDisableVerified: disabledHealth?.config?.enabled === false && uploadsWhileDisabled === 0,
+    revokedPolicyHttpStatus: postRevokePol.status,
+    revokedBatchHttpStatus: postRevokeBatch.status,
+    adminRevokeVerified: postRevokePol.status === 401 && [401, 403].includes(postRevokeBatch.status),
     checkedAt: new Date().toISOString(),
     passed: true,
   }

@@ -11,7 +11,7 @@ Checks without modifying data, registering devices, or printing secrets:
 5. host_hygiene: local disk free space, system timezone, optional Windows Native Host.
 
 Outputs PASS / WARN / FAIL / NOT_TESTED and an explicit verdict:
-  READY | UNINITIALIZED | NOT_READY
+  READY | CONFIG_ONLY | UNINITIALIZED | NOT_READY
 """
 
 from __future__ import annotations
@@ -40,7 +40,8 @@ _REQUIRED_TABLES = (
     "business_operation_states",
     "admin_users",
     "measurement_catalog_versions",
-    "measurement_catalog_active",
+    "measurement_catalog_state",
+    "measurement_catalog_history",
 )
 _REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "telemetry_events": ("occurred_at_us", "timestamp_quality"),
@@ -279,15 +280,28 @@ def _check_database(db_url: str, add: Any) -> bool:
                         "Required indexes present" if not missing_idx else f"Missing indexes: {', '.join(missing_idx)}",
                         phase,
                     )
-                    if "measurement_catalog_active" in tables:
-                        cur.execute("SELECT COUNT(*) FROM measurement_catalog_active")
-                        cat_cnt = int(cur.fetchone()[0])
-                        add(
-                            "active_catalog_row",
-                            "PASS" if cat_cnt >= 1 else "FAIL",
-                            f"{cat_cnt} active catalog pointer(s)",
-                            phase,
+                    if "measurement_catalog_state" in tables:
+                        cur.execute("SELECT id, active_digest FROM measurement_catalog_state WHERE id = 'singleton'")
+                        state_rows = cur.fetchall()
+                        active_digest = str(state_rows[0][1] or "").strip() if len(state_rows) == 1 else ""
+                        matched_version = False
+                        if active_digest and "measurement_catalog_versions" in tables:
+                            cur.execute(
+                                "SELECT COUNT(*) FROM measurement_catalog_versions WHERE content_digest = %s AND is_active = 1",
+                                (active_digest,),
+                            )
+                            matched_version = int(cur.fetchone()[0]) >= 1
+                        ok_cat = len(state_rows) == 1 and bool(active_digest) and matched_version
+                        detail_cat = (
+                            f"Active catalog state singleton ok (digest={active_digest[:12]})"
+                            if ok_cat
+                            else (
+                                "measurement_catalog_state singleton missing or empty active_digest"
+                                if len(state_rows) != 1 or not active_digest
+                                else f"active_digest={active_digest[:12]} not found as active in measurement_catalog_versions"
+                            )
                         )
+                        add("active_catalog_state", "PASS" if ok_cat else "FAIL", detail_cat, phase)
                     if "admin_users" in tables:
                         cur.execute("SELECT COUNT(*) FROM admin_users WHERE active = 1")
                         cnt = int(cur.fetchone()[0])
@@ -339,6 +353,31 @@ def _check_database(db_url: str, add: Any) -> bool:
                     "Required indexes present" if not missing_idx else f"Missing indexes: {', '.join(missing_idx)}",
                     phase,
                 )
+                if "measurement_catalog_state" in tables:
+                    state_rows = conn.execute("SELECT id, active_digest FROM measurement_catalog_state WHERE id = 'singleton'").fetchall()
+                    active_digest = str(state_rows[0][1] or "").strip() if len(state_rows) == 1 else ""
+                    matched_version = False
+                    if active_digest and "measurement_catalog_versions" in tables:
+                        matched_version = (
+                            int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM measurement_catalog_versions WHERE content_digest = ? AND is_active = 1",
+                                    (active_digest,),
+                                ).fetchone()[0]
+                            )
+                            >= 1
+                        )
+                    ok_cat = len(state_rows) == 1 and bool(active_digest) and matched_version
+                    detail_cat = (
+                        f"Active catalog state singleton ok (digest={active_digest[:12]})"
+                        if ok_cat
+                        else (
+                            "measurement_catalog_state singleton missing or empty active_digest"
+                            if len(state_rows) != 1 or not active_digest
+                            else f"active_digest={active_digest[:12]} not found as active in measurement_catalog_versions"
+                        )
+                    )
+                    add("active_catalog_state", "PASS" if ok_cat else "FAIL", detail_cat, phase)
                 if "admin_users" in tables:
                     cnt = int(conn.execute("SELECT COUNT(*) FROM admin_users WHERE active = 1").fetchone()[0])
                     if cnt == 0:
@@ -459,23 +498,28 @@ def run_preflight(
         _check_native_host(add)
 
     has_fail = any(c["status"] == "FAIL" for c in checks)
+    config_fail = any(c["status"] == "FAIL" and c["phase"] == "pre_start_config" for c in checks)
     required_not_tested = [
-        c["check"] for c in checks if c["status"] == "NOT_TESTED" and c["phase"] in {"external_reachability", "database_schema"}
+        c["check"]
+        for c in checks
+        if c["status"] == "NOT_TESTED" and c["phase"] in {"internal_readiness", "external_reachability", "database_schema"}
     ]
     if has_fail:
         verdict = "NOT_READY"
     elif uninitialized:
         verdict = "UNINITIALIZED"
-    elif profile == "pilot" and required_not_tested:
-        verdict = "NOT_READY"
+    elif required_not_tested:
+        verdict = "CONFIG_ONLY"
     else:
         verdict = "READY"
 
     return {
         "schemaVersion": 1,
         "profile": profile,
+        "preDeployConfigOk": not config_fail,
         "verdict": verdict,
         "ok": verdict == "READY",
+        "requiredNotTested": required_not_tested,
         "checks": checks,
     }
 

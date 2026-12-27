@@ -148,28 +148,130 @@ def test_w5_sanitized_pilot_daily_report_no_secrets_leaked(managed_db_url: str) 
 
 
 def _find_pg_bin(name: str) -> str | None:
+    pg16_wrapper = Path("/tmp/pg16-bin") / name  # noqa: S108
+    if pg16_wrapper.is_file() and os.access(pg16_wrapper, os.X_OK):
+        return str(pg16_wrapper)
     pg16_candidate = Path("/usr/lib/postgresql/16/bin") / name
     if pg16_candidate.is_file() and os.access(pg16_candidate, os.X_OK):
         return str(pg16_candidate)
     return shutil.which(name)
 
 
+def _snapshot_pg_baseline(app: Any) -> dict[str, Any]:
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT json_build_object("
+            "'eventCount', (SELECT COUNT(*) FROM telemetry_events),"
+            "'runCount', (SELECT COUNT(*) FROM workflow_runs_v2),"
+            "'operationCount', (SELECT COUNT(*) FROM business_operation_states),"
+            "'runIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || run_id, ',' ORDER BY organization_id, installation_id, run_id)) FROM workflow_runs_v2), 'empty'),"
+            "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
+            "'activeCatalogDigest', COALESCE((SELECT active_digest FROM measurement_catalog_state WHERE id = 'singleton'), ''),"
+            "'activeCatalogRevision', COALESCE((SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'), 0),"
+            "'policyCount', (SELECT COUNT(*) FROM telemetry_policies),"
+            "'adminCount', (SELECT COUNT(*) FROM admin_users WHERE active = 1),"
+            "'installationCount', (SELECT COUNT(*) FROM installations)"
+            ")::text"
+        )
+        row = cur.fetchone()
+        assert row is not None
+        parsed = json.loads(row[0])
+        assert isinstance(parsed, dict)
+        return parsed
+
+
+def test_w5_compare_restore_baseline_unit() -> None:
+    pilot = _load_pilot()
+    base = {
+        "eventCount": 3,
+        "runCount": 1,
+        "operationCount": 1,
+        "runIdsDigest": "aaa",
+        "operationIdsDigest": "bbb",
+        "activeCatalogDigest": "cat1",
+        "activeCatalogRevision": 1,
+        "policyCount": 1,
+        "adminCount": 1,
+        "installationCount": 1,
+    }
+    ok, reasons = pilot._compare_restore_baseline(base, dict(base))
+    assert ok is True and reasons == []
+
+    # Missing baseline must fail.
+    ok_miss, r_miss = pilot._compare_restore_baseline(None, dict(base))
+    assert ok_miss is False and "MISSING_SOURCE_BASELINE" in r_miss
+
+    # Missing row must fail.
+    missing_row = {**base, "operationCount": 0, "operationIdsDigest": "empty"}
+    ok_row, r_row = pilot._compare_restore_baseline(base, missing_row)
+    assert ok_row is False and "MISMATCH:operationCount" in r_row
+
+    # Same count but wrong ID digest must fail.
+    wrong_id = {**base, "runIdsDigest": "zzz"}
+    ok_id, r_id = pilot._compare_restore_baseline(base, wrong_id)
+    assert ok_id is False and "MISMATCH:runIdsDigest" in r_id
+
+
 @pytest.mark.postgres_only
 def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str, tmp_path: Path) -> None:
+    require_drill = os.getenv("TELEMETRY_REQUIRE_PG_BACKUP_DRILL", "").strip() == "1"
     pg_dump_bin = _find_pg_bin("pg_dump")
     pg_restore_bin = _find_pg_bin("pg_restore")
     createdb_bin = _find_pg_bin("createdb")
     dropdb_bin = _find_pg_bin("dropdb") or "dropdb"
     if not pg_dump_bin or not pg_restore_bin or not createdb_bin:
+        if require_drill:
+            raise AssertionError("TELEMETRY_REQUIRE_PG_BACKUP_DRILL=1 requires pg_dump/pg_restore/createdb")
         pytest.skip("pg_dump/pg_restore/createdb CLI not available in current runner")
 
+    pilot = _load_pilot()
     org_id = "org-w5-pg-backup"
-    app, _client, _admin_tok, _inst_tok = _seed_pilot_org(managed_db_url, org_id)
+    app, client, admin_tok, _inst_tok = _seed_pilot_org(managed_db_url, org_id)
+    # Seed a policy row so policy restoration is verified too.
+    draft = client.post(
+        "/api/v1/policies/draft",
+        json={
+            "policyId": "enterprise-default",
+            "collection": {
+                "enabled": True,
+                "workflowLifecycle": True,
+                "stepLifecycle": True,
+                "businessOutcomes": True,
+                "errors": True,
+                "wal": True,
+                "performance": {"enabled": True, "sampleRate": 1.0, "slowThresholdMs": 3000},
+            },
+            "sync": {
+                "enabled": True,
+                "timezone": "Asia/Shanghai",
+                "windowStart": "12:00",
+                "windowEnd": "14:00",
+                "jitterMinutes": 30,
+                "maxBatchEvents": 250,
+                "maxBatchBytes": 262144,
+                "compression": "gzip",
+                "catchUpMissedWindow": True,
+            },
+        },
+        headers={"Authorization": f"Bearer {admin_tok}"},
+    )
+    assert draft.status_code == 200, draft.text
+    source_baseline = _snapshot_pg_baseline(app)
+    assert source_baseline["eventCount"] == 3
+    assert source_baseline["runCount"] == 1
+    assert source_baseline["operationCount"] == 1
+    assert source_baseline["policyCount"] >= 1
+    assert source_baseline["adminCount"] >= 1
+    assert source_baseline["installationCount"] == 1
+    assert source_baseline["activeCatalogDigest"]
 
     parsed = urlparse(managed_db_url)
     base_db = parsed.path.lstrip("/")
     temp_db = f"patmail_w5_restore_{int(time.time())}"
-    dump_file = tmp_path / "w5-backup.dump"
+    dump_dir = Path("/tmp") / f"patmail-w5-pg16-{os.getpid()}-{int(time.time())}" if os.name == "posix" else tmp_path  # noqa: S108
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    dump_file = dump_dir / "w5-backup.dump"
     env = dict(os.environ)
     if parsed.password:
         env["PGPASSWORD"] = parsed.password
@@ -180,28 +282,35 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
 
     pg_args = ["-h", parsed.hostname or "127.0.0.1", "-p", str(parsed.port or 5432), "-U", parsed.username or "patmail"]
 
-    t0 = time.monotonic()
-    dump_cmd = [pg_dump_bin, "-Fc", *pg_args, *(["-n", schema_name] if schema_name else []), "-f", str(dump_file), base_db]
-    d_proc = subprocess.run(dump_cmd, env=env, capture_output=True, text=True, check=False)
-    if d_proc.returncode != 0:
-        err_text = d_proc.stderr or ""
-        if "version mismatch" in err_text.lower():
-            pytest.skip(f"pg_dump client/server version mismatch on runner: {err_text.strip()}")
-        raise AssertionError(err_text)
-    dump_sha = hashlib.sha256(dump_file.read_bytes()).hexdigest()
-    dump_ms = round((time.monotonic() - t0) * 1000)
-
-    # Negative control: corrupted copy checksum must mismatch.
-    bad_dump = tmp_path / "w5-corrupt.dump"
-    bad_dump.write_bytes(dump_file.read_bytes()[:-16] + b"\x00" * 16)
-    assert hashlib.sha256(bad_dump.read_bytes()).hexdigest() != dump_sha
-
     created = False
     try:
+        t0 = time.monotonic()
+        dump_cmd = [pg_dump_bin, "-Fc", *pg_args, *(["-n", schema_name] if schema_name else []), "-f", str(dump_file), base_db]
+        d_proc = subprocess.run(dump_cmd, env=env, capture_output=True, text=True, check=False)
+        if d_proc.returncode != 0:
+            err_text = d_proc.stderr or ""
+            if not require_drill and "version mismatch" in err_text.lower():
+                pytest.skip(f"pg_dump client/server version mismatch on runner: {err_text.strip()}")
+            raise AssertionError(err_text)
+        dump_sha = hashlib.sha256(dump_file.read_bytes()).hexdigest()
+        dump_ms = round((time.monotonic() - t0) * 1000)
+
+        # Negative control 1: corrupted backup checksum mismatch must be rejected.
+        bad_dump = dump_dir / "w5-corrupt.dump"
+        bad_dump.write_bytes(dump_file.read_bytes()[:-16] + b"\x00" * 16)
+        corrupted_rejected = hashlib.sha256(bad_dump.read_bytes()).hexdigest() != dump_sha
+        assert corrupted_rejected is True
+
         t1 = time.monotonic()
         c_proc = subprocess.run([createdb_bin, *pg_args, temp_db], env=env, capture_output=True, text=True, check=False)
         assert c_proc.returncode == 0, c_proc.stderr
         created = True
+
+        # Negative control 2: attempting createdb on an already-existing/non-empty target DB must fail.
+        non_empty_proc = subprocess.run([createdb_bin, *pg_args, temp_db], env=env, capture_output=True, text=True, check=False)
+        non_empty_rejected = non_empty_proc.returncode != 0
+        assert non_empty_rejected is True
+
         r_proc = subprocess.run(
             [pg_restore_bin, "--no-owner", "--no-privileges", *pg_args, "-d", temp_db, str(dump_file)],
             env=env,
@@ -211,7 +320,7 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
         )
         if r_proc.returncode != 0:
             r_err = r_proc.stderr or ""
-            if "transaction_timeout" in r_err.lower() or "version mismatch" in r_err.lower():
+            if not require_drill and ("transaction_timeout" in r_err.lower() or "version mismatch" in r_err.lower()):
                 pytest.skip(f"pg_restore client/server incompatibility on runner: {r_err.strip()}")
             raise AssertionError(r_err)
         restore_ms = round((time.monotonic() - t1) * 1000)
@@ -232,18 +341,42 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
                 max_decompressed_bytes=4_096_000,
             )
         )
+        r_client = TestClient(r_app)
+        assert r_client.get("/readyz").status_code == 200
+        r_login = r_client.post("/api/v1/auth/login", json={"username": "w5-admin", "password": "W5StrongPass!123"})
+        assert r_login.status_code == 200, r_login.text
+        r_tok = r_login.json()["token"]
+        r_rec = r_client.get(
+            "/api/v1/reconciliation",
+            params={"from": "2026-12-27", "to": "2026-12-27"},
+            headers={"Authorization": f"Bearer {r_tok}"},
+        )
+        assert r_rec.status_code == 200 and r_rec.json()["consistent"] is True
+
         r_verify = r_app.state.repo.rebuild_org_projections(org_id, verify_only=True)
         assert r_verify["consistent"] is True
         assert r_verify["rebuiltRuns"] == 1
         assert r_verify["rebuiltOperations"] == 1
-        orig_verify = app.state.repo.rebuild_org_projections(org_id, verify_only=True)
-        assert r_verify["rebuiltRuns"] == orig_verify["rebuiltRuns"]
+
+        restored_summary = _snapshot_pg_baseline(r_app)
+        matched, diff_reasons = pilot._compare_restore_baseline(source_baseline, restored_summary)
+        assert matched is True, diff_reasons
+
+        # Negative control 3: missing row detected.
+        ok_miss_row, _ = pilot._compare_restore_baseline(source_baseline, {**restored_summary, "operationCount": 0})
+        missing_row_detected = not ok_miss_row
+        assert missing_row_detected is True
+
+        # Negative control 4: same count but wrong identity digest detected.
+        ok_wrong_id, _ = pilot._compare_restore_baseline(source_baseline, {**restored_summary, "runIdsDigest": "deadbeef"})
+        same_count_wrong_id_detected = not ok_wrong_id
+        assert same_count_wrong_id_detected is True
 
         EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
         (EVIDENCE_DIR / "restore-check.json").write_text(
             json.dumps(
                 {
-                    "schemaVersion": 1,
+                    "schemaVersion": 2,
                     "gitSha": os.getenv("GITHUB_SHA", "local"),
                     "environment": "ci-postgres16" if os.getenv("CI") else "local",
                     "checkedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -251,8 +384,15 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
                     "dumpSha256Prefix": dump_sha[:16],
                     "dumpDurationMs": dump_ms,
                     "restoreDurationMs": restore_ms,
-                    "corruptedDumpRejected": True,
+                    "corruptedDumpRejected": corrupted_rejected,
+                    "nonEmptyTargetRejected": non_empty_rejected,
+                    "missingRowDetected": missing_row_detected,
+                    "sameCountWrongIdDetected": same_count_wrong_id_detected,
+                    "restoredReadyzOk": True,
+                    "restoredLoginOk": True,
                     "restoredVerifyConsistent": True,
+                    "sourceBaseline": source_baseline,
+                    "restoredSummary": restored_summary,
                     "rebuiltRuns": r_verify["rebuiltRuns"],
                     "rebuiltOperations": r_verify["rebuiltOperations"],
                     "passed": True,
@@ -265,3 +405,5 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
     finally:
         if created:
             subprocess.run([dropdb_bin, "--if-exists", *pg_args, temp_db], env=env, capture_output=True, check=False)
+        if dump_dir != tmp_path:
+            shutil.rmtree(dump_dir, ignore_errors=True)

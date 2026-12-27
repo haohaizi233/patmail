@@ -4,8 +4,9 @@
  * Models theoretical vs effective drain capacity under:
  *   - 15-minute base alarm (`patmail.telemetry.sync`)
  *   - maxBatchesPerRun = 10 (non-manual)
- *   - policy maxBatchEvents = 250 / maxBatchBytes = 524,288 B
- *   - optional bounded 60s in-window continuation
+ *   - policy maxBatchEvents = 250 / maxBatchBytes = 262,144 B (aligned with server default)
+ *   - end-exclusive lunch window [start, end) matching scheduler.ts
+ *   - optional bounded 60s in-window continuation (theoretical upper bound, NOT an SLA)
  *
  * Writes `artifacts/observability/phase11-1/lunch-capacity-estimate.json`.
  */
@@ -22,7 +23,7 @@ try {
 }
 
 const MAX_BATCH_EVENTS = 250
-const MAX_BATCH_BYTES = 524_288
+const MAX_BATCH_BYTES = 262_144
 const MAX_BATCHES_PER_RUN = 10
 const BASE_ALARM_PERIOD_MIN = 15
 const CONTINUATION_GAP_SEC = 60
@@ -31,18 +32,22 @@ function estimateScenario({ name, assumedDailyEvents, avgEventBytes, p95EventByt
   const activeMin = Math.max(0, windowMinutes - startJitterMin)
   const effectiveBatchByAvg = Math.min(MAX_BATCH_EVENTS, Math.max(1, Math.floor(MAX_BATCH_BYTES / avgEventBytes)))
   const effectiveBatchByP95 = Math.min(MAX_BATCH_EVENTS, Math.max(1, Math.floor(MAX_BATCH_BYTES / p95EventBytes)))
-  const baseTicks = Math.max(1, Math.floor(activeMin / BASE_ALARM_PERIOD_MIN) + 1)
+  // End-exclusive window [start, end): 13:30..14:00 (30m) yields 13:30 and 13:45 => 2 ticks.
+  const baseTicks = activeMin > 0 ? Math.ceil(activeMin / BASE_ALARM_PERIOD_MIN) : 0
   const theoreticalBaseOnly = baseTicks * MAX_BATCHES_PER_RUN * MAX_BATCH_EVENTS
   const effectiveBaseOnly = baseTicks * MAX_BATCHES_PER_RUN * effectiveBatchByAvg
   const roundDurationSec = Math.max(1, (MAX_BATCHES_PER_RUN * rttMs) / 1000)
-  const continuationRounds = withContinuation
-    ? Math.max(1, Math.floor((activeMin * 60) / (CONTINUATION_GAP_SEC + roundDurationSec)))
+  const continuationRounds = withContinuation && activeMin > 0
+    ? Math.max(baseTicks, Math.floor((activeMin * 60) / (CONTINUATION_GAP_SEC + roundDurationSec)))
     : baseTicks
   const effectiveWithContinuation = continuationRounds * MAX_BATCHES_PER_RUN * effectiveBatchByAvg
   return {
     scenario: name,
     dataSource: 'synthetic-assumption',
     assumptionsNote,
+    postWindowCatchUpExcluded: true,
+    postWindowCatchUpNote: 'Post-14:00 catch-up sync runs separately and is NOT counted in in-window capacity.',
+    theoreticalUpperBoundNotSla: true,
     assumedDailyEvents,
     avgEventBytes,
     p95EventBytes,
@@ -83,7 +88,7 @@ const scenarios = [
     startJitterMin: 90,
     rttMs: 350,
     withContinuation: true,
-    assumptionsNote: 'Worst-case stable jitter starting at 13:30 Asia/Shanghai (only 13:30 & 13:45 base ticks).',
+    assumptionsNote: 'Worst-case stable jitter starting at 13:30 Asia/Shanghai (end-exclusive [13:30, 14:00) => 13:30 & 13:45 = 2 ticks, base cap 5,000).',
   }),
   estimateScenario({
     name: 'multi_day_offline_backlog',
