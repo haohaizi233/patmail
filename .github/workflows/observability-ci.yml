@@ -330,7 +330,8 @@ jobs:
         env:
           WRITE_OBSERVABILITY_EVIDENCE: "1"
         run: |
-          npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts tests/integration/telemetry-e2e-runtime.test.ts tests/integration/phase10-3-all-workflows-dynamic.test.ts tests/integration/phase10-3r1-production-adapters.test.ts
+          npx vitest run tests/unit/telemetry tests/architecture/telemetry-coverage.test.ts tests/architecture/telemetry-boundaries.test.ts tests/integration/telemetry-e2e-runtime.test.ts
+          npx vitest run --no-file-parallelism tests/integration/phase10-3-all-workflows-dynamic.test.ts tests/integration/phase10-3r1-production-adapters.test.ts
           node scripts/ci/generate-observability-coverage.mjs --strict
       - name: Upload dynamic coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
