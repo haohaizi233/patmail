@@ -162,15 +162,68 @@ describe('Phase 10.3-R5.2E E03: local persistence commit semantics & stable even
   it('rejects conflicting payload reusing an existing eventId instead of silently overwriting', async () => {
     const dbName = `r52e-e03-conflict-${Date.now()}-${Math.random()}`
     const store = new TelemetryOutboxStore({ dbName })
-    await store.appendEvent(makeBizEvent(1, { eventId: 'ev-fixed-1' }))
+    const baseOccurredAt = '2026-12-27T01:00:00.000Z'
+    await store.appendEvent(makeBizEvent(1, { eventId: 'ev-fixed-1', occurredAt: baseOccurredAt }))
     await expect(
       store.appendEvent(
         makeBizEvent(2, {
           eventId: 'ev-fixed-1',
+          occurredAt: baseOccurredAt,
           workflow: { workflowId: 'billing', runId: 'run-other' },
         }),
       ),
     ).rejects.toThrow(/EVENT_ID_CONFLICT|conflict/i)
+
+    // E03 CR: reusing eventId across distinct measurement/outcome/timestamp/catalogBinding semantics MUST throw.
+    const conflictingVariants: Array<{ label: string; override: Partial<TelemetryEventInput> }> = [
+      {
+        label: 'metricId',
+        override: { attributes: { operationId: 'op-1', metricId: 'other_metric', businessUnit: 'checked_record' } },
+      },
+      {
+        label: 'businessUnit',
+        override: { attributes: { operationId: 'op-1', metricId: 'annuity_verified', businessUnit: 'other_unit' } },
+      },
+      {
+        label: 'measurementVersion',
+        override: {
+          attributes: {
+            operationId: 'op-1',
+            metricId: 'annuity_verified',
+            businessUnit: 'checked_record',
+            measurementVersion: 9,
+          },
+        },
+      },
+      { label: 'outcome.status', override: { outcome: { status: 'failed', certainty: 'confirmed' } } },
+      { label: 'outcome.certainty', override: { outcome: { status: 'success', certainty: 'unconfirmed' } } },
+      { label: 'occurredAt', override: { occurredAt: '2026-12-27T02:00:00.000Z' } },
+      {
+        label: 'catalogBinding',
+        override: {
+          catalogBinding: {
+            state: 'known',
+            ref: {
+              schemaVersion: 2,
+              catalogVersion: '10.3r3-other',
+              catalogDigest: 'b'.repeat(64),
+              extensionVersion: '2.0.0',
+            },
+          },
+        },
+      },
+    ]
+    for (const variant of conflictingVariants) {
+      await expect(
+        store.appendEvent(makeBizEvent(1, { eventId: 'ev-fixed-1', occurredAt: baseOccurredAt, ...variant.override })),
+        variant.label,
+      ).rejects.toThrow(/EVENT_ID_CONFLICT/i)
+    }
+
+    // Identical logical replay MUST remain idempotent.
+    const replay = await store.appendEvent(makeBizEvent(1, { eventId: 'ev-fixed-1', occurredAt: baseOccurredAt }))
+    expect(replay?.eventId).toBe('ev-fixed-1')
+    expect(replay?.event.attributes?.metricId).toBe('annuity_verified')
     await store.close()
   })
 

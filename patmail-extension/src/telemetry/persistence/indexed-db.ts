@@ -82,13 +82,27 @@ export class EventIdConflictError extends Error {
   }
 }
 
-function isSameLogicalEvent(existing: TelemetryEventV1, incoming: TelemetryEventV1): boolean {
+function isSameLogicalEvent(
+  existingRecord: OutboxRecord,
+  incoming: TelemetryEventV1,
+  incomingBinding: EventCatalogBinding,
+): boolean {
+  const existing = existingRecord.event
+  const existingBinding = resolveEventCatalogBinding(existingRecord.catalogBinding, existingRecord.catalogRef)
   return (
     existing.eventType === incoming.eventType &&
+    existing.occurredAt === incoming.occurredAt &&
     (existing.workflow?.workflowId ?? '') === (incoming.workflow?.workflowId ?? '') &&
     (existing.workflow?.runId ?? '') === (incoming.workflow?.runId ?? '') &&
+    (existing.workflow?.attemptId ?? '') === (incoming.workflow?.attemptId ?? '') &&
+    (existing.outcome?.status ?? '') === (incoming.outcome?.status ?? '') &&
+    (existing.outcome?.certainty ?? '') === (incoming.outcome?.certainty ?? '') &&
+    (existing.metrics?.itemCount ?? 1) === (incoming.metrics?.itemCount ?? 1) &&
     (existing.attributes?.operationId ?? '') === (incoming.attributes?.operationId ?? '') &&
-    (existing.metrics?.itemCount ?? 1) === (incoming.metrics?.itemCount ?? 1)
+    (existing.attributes?.metricId ?? '') === (incoming.attributes?.metricId ?? '') &&
+    (existing.attributes?.businessUnit ?? '') === (incoming.attributes?.businessUnit ?? '') &&
+    String(existing.attributes?.measurementVersion ?? '') === String(incoming.attributes?.measurementVersion ?? '') &&
+    catalogBindingKey(existingBinding) === catalogBindingKey(incomingBinding)
   )
 }
 
@@ -319,10 +333,15 @@ export class TelemetryOutboxStore {
     const eventStore = tx.objectStore(STORE_EVENTS)
     const runStore = input.workflow?.runId ? tx.objectStore(STORE_RUN_STATE) : null
 
+    const resolvedIncomingBinding: EventCatalogBinding =
+      explicitBinding !== undefined
+        ? resolveEventCatalogBinding(explicitBinding)
+        : captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
+
     // Idempotency / conflict guard by stable eventId BEFORE mutating sequence or run state.
     const existingRecord = await reqPromise(eventStore.get(stableEventId) as IDBRequest<OutboxRecord | undefined>)
     if (existingRecord) {
-      if (!isSameLogicalEvent(existingRecord.event, probeSanitized)) {
+      if (!isSameLogicalEvent(existingRecord, probeSanitized, resolvedIncomingBinding)) {
         tx.abort()
         throw new EventIdConflictError(stableEventId)
       }
@@ -550,9 +569,11 @@ export class TelemetryOutboxStore {
 
     for (const item of prepared) {
       const { wireInput, explicitBinding, eventId, occurredAt, probe } = item
+      const resolvedIncomingBinding: EventCatalogBinding =
+        explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
       const existingRecord = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
       if (existingRecord) {
-        if (!isSameLogicalEvent(existingRecord.event, probe)) {
+        if (!isSameLogicalEvent(existingRecord, probe, resolvedIncomingBinding)) {
           tx.abort()
           throw new EventIdConflictError(eventId)
         }
