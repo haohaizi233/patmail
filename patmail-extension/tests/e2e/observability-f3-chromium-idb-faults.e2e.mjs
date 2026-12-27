@@ -182,6 +182,7 @@ try {
 
   const harnessTs = `
 import { TelemetryClient } from '../telemetry/core/sdk'
+import { getTelemetryStore } from '../telemetry/core/runtime-singleton'
 import { EventIdConflictError, TelemetryOutboxStore } from '../telemetry/persistence/indexed-db'
 import { sanitizeTelemetryEvent, validateEventSize } from '../telemetry/redaction/sanitizer'
 import { ALLOWED_ATTRIBUTE_KEYS } from '../telemetry/redaction/sanitizer'
@@ -383,7 +384,7 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
   },
 
   async runUploadClosureSeed(binding: EventCatalogBinding) {
-    const store = new TelemetryOutboxStore({ dbName: 'patmail-telemetry', release: { extensionVersion: '2.0.0' } })
+    const store = getTelemetryStore()
     const inputs = [
       ...Array.from({ length: 5 }, (_, i) => makeNormalInput(i + 1, 'upload', binding)),
       makeOversizedInput('ev-upload-big', 'run-upload-big', binding),
@@ -391,7 +392,6 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
     await store.appendEventsBatch(inputs)
     const pending = await store.listPendingEvents(50)
     const dead = await store.listDeadLetters()
-    await store.close()
     return {
       expectedIds: ['ev-upload-1', 'ev-upload-2', 'ev-upload-3', 'ev-upload-4', 'ev-upload-5'].sort(),
       pendingIds: pending.map(p => p.eventId).sort(),
@@ -400,10 +400,9 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
   },
 
   async readProductionIdbState() {
-    const store = new TelemetryOutboxStore({ dbName: 'patmail-telemetry', release: { extensionVersion: '2.0.0' } })
+    const store = getTelemetryStore()
     const counts = await store.getCounts()
     const dead = await store.listDeadLetters()
-    await store.close()
     return { counts, deadIds: dead.map(d => d.eventId).sort() }
   },
 }
@@ -547,13 +546,35 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
     alarmTick += 1
     await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
     await new Promise(r => setTimeout(r, 1200))
-    idbAfter = await page.evaluate(() => window.__r52fIdbHarness.readProductionIdbState())
-    if (idbAfter.counts.pendingCount === 0 && idbAfter.counts.inFlightCount === 0 && idbAfter.counts.acknowledgedCount === 5) {
+    const q = await worker.evaluate(() => new Promise((res, rej) => {
+      const req = indexedDB.open('patmail-telemetry')
+      req.onerror = () => rej(req.error)
+      req.onsuccess = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains('events')) { db.close(); res({ pending: -1, inFlight: -1, acknowledged: 0 }); return }
+        const tx = db.transaction('events', 'readonly')
+        const idx = tx.objectStore('events').index('by_status_sequence')
+        const p = idx.count(IDBKeyRange.bound(['pending', 0], ['pending', Infinity]))
+        const f = idx.count(IDBKeyRange.bound(['in_flight', 0], ['in_flight', Infinity]))
+        const a = idx.count(IDBKeyRange.bound(['acknowledged', 0], ['acknowledged', Infinity]))
+        let pv = 0; let fv = 0; let av = 0
+        p.onsuccess = () => { pv = Number(p.result || 0) }
+        f.onsuccess = () => { fv = Number(f.result || 0) }
+        a.onsuccess = () => { av = Number(a.result || 0) }
+        tx.oncomplete = () => { db.close(); res({ pending: pv, inFlight: fv, acknowledged: av }) }
+        tx.onerror = () => { db.close(); rej(tx.error) }
+      }
+    }))
+    if (q.pending === 0 && q.inFlight === 0 && q.acknowledged === 5) {
+      idbAfter = await page.evaluate(() => window.__r52fIdbHarness.readProductionIdbState())
       break
     }
     if (alarmTick % 5 === 0) {
-      console.log(`[ac1178] upload tick=${alarmTick} counts=${JSON.stringify(idbAfter.counts)}`)
+      console.log(`[ac1178] upload tick=${alarmTick} counts=${JSON.stringify(q)}`)
     }
+  }
+  if (!idbAfter) {
+    idbAfter = await page.evaluate(() => window.__r52fIdbHarness.readProductionIdbState())
   }
   assert.equal(idbAfter.counts.pendingCount, 0, `expected 0 pending after upload, got ${JSON.stringify(idbAfter)}`)
   assert.equal(idbAfter.counts.inFlightCount, 0, `expected 0 inFlight after upload, got ${JSON.stringify(idbAfter)}`)
