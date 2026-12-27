@@ -696,7 +696,9 @@ def test_f1_cross_day_rbac_and_operation_metric_scoped_rebuild(managed_db_url: s
     with app.state.db.transaction() as conn:
         cur = conn.cursor()
         cur.execute(
-            app.state.db.adapt_sql("SELECT status, completeness_status FROM workflow_runs_v2 WHERE organization_id = ? AND run_id = ?"),
+            app.state.db.adapt_sql(
+                "SELECT status, completeness_status FROM workflow_runs_v2 WHERE organization_id = ? AND run_id = ?"
+            ),
             (org_id, "r-xday"),
         )
         r = dict(cur.fetchone())

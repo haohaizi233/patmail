@@ -16,83 +16,182 @@ const RUN_ID = '52999000001'
 
 function seedCrossInstDb(dbPath: string, orgId: string, extraTargets = 0): void {
   const py = `
-import json, sys
-from pathlib import Path
-sys.path.insert(0, ${JSON.stringify(serverRoot)})
-from app.core.config import Settings
-from app.domain.measurement_catalog import DEFAULT_CATALOG_PATH
-from app.main import create_app
-from fastapi.testclient import TestClient
-
-db_url = "sqlite:///" + ${JSON.stringify(dbPath.replaceAll('\\', '/'))}
+import sqlite3, json
+db_path = ${JSON.stringify(dbPath)}
 org_id = ${JSON.stringify(orgId)}
-app = create_app(Settings(
-    database_url=db_url, environment="test", admin_api_key="f2-key",
-    allow_dev_header_auth=True, max_batch_events=500, max_batch_bytes=2048000,
-    max_decompressed_bytes=4096000, default_org_id=org_id,
-))
-c = TestClient(app)
-admin = {"X-Admin-Key": "f2-key", "X-Org-Id": org_id, "X-Role": "system_admin", "X-Actor-Id": "adm"}
-cat = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+cur.executescript("""
+CREATE TABLE IF NOT EXISTS telemetry_events (
+  event_id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  department_id TEXT,
+  installation_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL DEFAULT 1,
+  event_type TEXT NOT NULL,
+  event_class TEXT DEFAULT 'audit',
+  severity TEXT NOT NULL DEFAULT 'info',
+  source TEXT NOT NULL DEFAULT 'extension',
+  occurred_at TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  extension_version TEXT,
+  compatibility_target TEXT,
+  pseudonymous_user_id TEXT,
+  workflow_id TEXT,
+  category_id TEXT,
+  run_id TEXT,
+  attempt_id TEXT,
+  trace_id TEXT,
+  span_id TEXT,
+  parent_span_id TEXT,
+  step_id TEXT,
+  capability_id TEXT,
+  outcome_status TEXT,
+  duration_ms INTEGER,
+  error_code TEXT,
+  error_category TEXT,
+  certainty TEXT,
+  side_effect_state TEXT,
+  metrics_json TEXT,
+  attributes_json TEXT,
+  operation_id TEXT,
+  metric_id TEXT,
+  business_unit TEXT,
+  measurement_version INTEGER,
+  business_item_id TEXT,
+  confirmation_id TEXT,
+  measurement_classification TEXT,
+  measurement_eligible INTEGER,
+  catalog_identity_state TEXT,
+  original_catalog_version TEXT,
+  original_catalog_digest TEXT,
+  classification_reason TEXT,
+  occurred_at_us INTEGER,
+  timestamp_quality TEXT
+);
+CREATE TABLE IF NOT EXISTS workflow_runs_v2 (
+  organization_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  department_id TEXT,
+  workflow_id TEXT NOT NULL,
+  category_id TEXT,
+  trace_id TEXT NOT NULL,
+  extension_version TEXT,
+  pseudonymous_user_id TEXT,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  completed_at TEXT,
+  started_at_us INTEGER,
+  completed_at_us INTEGER,
+  timestamp_quality TEXT,
+  duration_ms INTEGER,
+  item_detected INTEGER NOT NULL DEFAULT 0,
+  item_processed INTEGER NOT NULL DEFAULT 0,
+  item_verified INTEGER NOT NULL DEFAULT 0,
+  item_failed INTEGER NOT NULL DEFAULT 0,
+  item_skipped INTEGER NOT NULL DEFAULT 0,
+  item_unknown INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  has_wal_pending INTEGER NOT NULL DEFAULT 0,
+  data_complete INTEGER NOT NULL DEFAULT 0,
+  completeness_status TEXT NOT NULL DEFAULT 'complete',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (organization_id, installation_id, run_id)
+);
+CREATE TABLE IF NOT EXISTS business_operation_states (
+  organization_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  department_id TEXT,
+  metric_id TEXT NOT NULL DEFAULT 'default',
+  business_unit TEXT NOT NULL DEFAULT 'unknown_unit',
+  measurement_version INTEGER NOT NULL DEFAULT 0,
+  business_item_id TEXT,
+  confirmation_id TEXT,
+  effective_outcome TEXT NOT NULL,
+  certainty TEXT NOT NULL DEFAULT 'confirmed',
+  item_count INTEGER NOT NULL DEFAULT 1,
+  attempt_count INTEGER NOT NULL DEFAULT 1,
+  failure_attempt_count INTEGER NOT NULL DEFAULT 0,
+  first_occurred_at TEXT NOT NULL,
+  last_occurred_at TEXT NOT NULL,
+  first_occurred_at_us INTEGER,
+  last_occurred_at_us INTEGER,
+  timestamp_quality TEXT,
+  confirmed_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (organization_id, installation_id, workflow_id, operation_id, metric_id)
+);
+CREATE TABLE IF NOT EXISTS telemetry_batches (
+  batch_id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  first_sequence INTEGER NOT NULL,
+  last_sequence INTEGER NOT NULL,
+  event_count INTEGER NOT NULL,
+  accepted_count INTEGER NOT NULL,
+  duplicate_count INTEGER NOT NULL,
+  rejected_count INTEGER NOT NULL,
+  received_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telemetry_catalog_identity_audit (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  previous_state TEXT,
+  new_state TEXT NOT NULL,
+  resolved_catalog_version TEXT,
+  resolved_catalog_digest TEXT,
+  resolution_source TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+""")
 
-def enroll(iid):
-    e = c.post("/api/v1/enrollment-tokens", json={"departmentId": "d1"}, headers=admin).json()
-    r = c.post("/api/v1/installations/enroll", json={"installationId": iid, "enrollmentToken": e["enrollmentToken"], "extensionVersion": "2.0.0"}).json()
-    return r["token"]
+def seed_run(iid, run_id, count, seq_base):
+    t0 = "2026-12-26T06:00:00Z"
+    t1 = "2026-12-26T06:00:01Z"
+    t2 = "2026-12-26T06:00:02Z"
+    us0 = 1798264800000000
+    cur.execute(
+        "INSERT INTO telemetry_events (event_id, organization_id, department_id, installation_id, sequence, event_type, severity, source, occurred_at, received_at, workflow_id, run_id, trace_id, outcome_status, occurred_at_us, timestamp_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f"ev-{iid}-{run_id}-s", org_id, "d1", iid, seq_base, "workflow.started", "info", "extension", t0, t0, "patent-annuity-verification", run_id, f"t-{iid}-{run_id}", "started", us0, "valid"),
+    )
+    for i in range(count):
+        op_id = f"op-{iid}-{run_id}-{i}"
+        cur.execute(
+            "INSERT INTO telemetry_events (event_id, organization_id, department_id, installation_id, sequence, event_type, severity, source, occurred_at, received_at, workflow_id, run_id, trace_id, outcome_status, certainty, metrics_json, attributes_json, operation_id, metric_id, business_unit, measurement_version, measurement_classification, measurement_eligible, catalog_identity_state, occurred_at_us, timestamp_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"ev-{iid}-{run_id}-b{i}", org_id, "d1", iid, seq_base + 1 + i, "business.item.verified", "info", "extension", t1, t1, "patent-annuity-verification", run_id, f"t-{iid}-{run_id}", "success", "confirmed", json.dumps({"itemCount": 1}), json.dumps({"metricId": "annuity_verified", "businessUnit": "checked_record", "measurementVersion": 2, "operationId": op_id}), op_id, "annuity_verified", "checked_record", 2, "valid", 1, "known", us0 + 1000000, "valid"),
+        )
+        cur.execute(
+            "INSERT INTO business_operation_states (organization_id, installation_id, workflow_id, operation_id, run_id, department_id, metric_id, business_unit, measurement_version, effective_outcome, certainty, item_count, attempt_count, failure_attempt_count, first_occurred_at, last_occurred_at, confirmed_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (org_id, iid, "patent-annuity-verification", op_id, run_id, "d1", "annuity_verified", "checked_record", 2, "verified", "confirmed", 1, 1, 0, t1, t1, t1, t1),
+        )
+    cur.execute(
+        "INSERT INTO telemetry_events (event_id, organization_id, department_id, installation_id, sequence, event_type, severity, source, occurred_at, received_at, workflow_id, run_id, trace_id, outcome_status, duration_ms, occurred_at_us, timestamp_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f"ev-{iid}-{run_id}-d", org_id, "d1", iid, seq_base + 1 + count, "workflow.completed", "info", "extension", t2, t2, "patent-annuity-verification", run_id, f"t-{iid}-{run_id}", "success", 50, us0 + 2000000, "valid"),
+    )
+    cur.execute(
+        "INSERT INTO workflow_runs_v2 (organization_id, installation_id, run_id, department_id, workflow_id, trace_id, extension_version, status, started_at, completed_at, duration_ms, item_verified, error_count, has_wal_pending, data_complete, completeness_status, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (org_id, iid, run_id, "d1", "patent-annuity-verification", f"t-{iid}-{run_id}", "2.0.0", "success", t0, t2, 50, count, 0, 0, 1, "complete", t2),
+    )
 
-def send(iid, tok, run_id, count, seq_base):
-    evs = [
-        {
-            "schemaVersion": 1, "eventId": f"ev-{iid}-{run_id}-s", "installationId": iid, "sequence": seq_base,
-            "occurredAt": "2026-12-26T06:00:00Z", "eventType": "workflow.started", "severity": "info",
-            "source": "extension", "release": {"extensionVersion": "2.0.0"},
-            "workflow": {"workflowId": "patent-annuity-verification", "runId": run_id},
-            "trace": {"traceId": f"t-{iid}-{run_id}"}, "outcome": {"status": "started"},
-        },
-        *[
-            {
-                "schemaVersion": 1, "eventId": f"ev-{iid}-{run_id}-b{i}", "installationId": iid, "sequence": seq_base + 1 + i,
-                "occurredAt": "2026-12-26T06:00:01Z", "eventType": "business.item.verified", "severity": "info",
-                "source": "extension", "release": {"extensionVersion": "2.0.0"},
-                "workflow": {"workflowId": "patent-annuity-verification", "runId": run_id},
-                "trace": {"traceId": f"t-{iid}-{run_id}"}, "outcome": {"status": "success", "certainty": "confirmed"},
-                "metrics": {"itemCount": 1},
-                "attributes": {
-                    "metricId": "annuity_verified", "businessUnit": "checked_record",
-                    "measurementVersion": 2, "operationId": f"op-{iid}-{run_id}-{i}",
-                },
-            } for i in range(count)
-        ],
-        {
-            "schemaVersion": 1, "eventId": f"ev-{iid}-{run_id}-d", "installationId": iid, "sequence": seq_base + 1 + count,
-            "occurredAt": "2026-12-26T06:00:02Z", "eventType": "workflow.completed", "severity": "info",
-            "source": "extension", "release": {"extensionVersion": "2.0.0"},
-            "workflow": {"workflowId": "patent-annuity-verification", "runId": run_id},
-            "trace": {"traceId": f"t-{iid}-{run_id}"}, "outcome": {"status": "success", "durationMs": 50},
-        },
-    ]
-    res = c.post("/api/v1/telemetry/events/batch", json={
-        "protocolVersion": 1, "batchId": f"b-{iid}-{run_id}", "installationId": iid,
-        "firstSequence": seq_base, "lastSequence": seq_base + 1 + count,
-        "catalogIdentityState": "known", "catalogSchemaVersion": cat["schemaVersion"],
-        "catalogVersion": cat["catalogVersion"], "catalogDigest": cat["contentDigest"], "events": evs,
-    }, headers={"Authorization": f"Bearer {tok}"})
-    assert res.status_code == 200, res.text
-    assert len(res.json()["rejectedEvents"]) == 0, res.text
-
-t1 = enroll("inst-one")
-t2 = enroll("inst-two")
-send("inst-one", t1, "run-shared", 1, 1)
-send("inst-two", t2, "run-shared", 3, 1)
-# Extra distinct runs for swap testing
-send("inst-one", t1, "run-a", 1, 20)
-send("inst-two", t2, "run-b", 1, 20)
+seed_run("inst-one", "run-shared", 1, 1)
+seed_run("inst-two", "run-shared", 3, 1)
+seed_run("inst-one", "run-a", 1, 20)
+seed_run("inst-two", "run-b", 1, 20)
 extra = ${extraTargets}
 if extra > 0:
     seq = 100
     for k in range(extra):
-        send("inst-one", t1, f"run-bulk-{k}", 1, seq)
+        seed_run("inst-one", f"run-bulk-{k}", 1, seq)
         seq += 5
+conn.commit()
+conn.close()
 `
   execFileSync(pythonBin, ['-c', py], { cwd: serverRoot, stdio: 'pipe' })
 }

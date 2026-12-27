@@ -170,8 +170,7 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
             # Legacy compatibility: ONLY accept if DB has EXACTLY 1 unambiguous installation for (org, wf, run).
             cur.execute(
                 db.adapt_sql(
-                    "SELECT DISTINCT installation_id FROM workflow_runs_v2 "
-                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ?"
+                    "SELECT DISTINCT installation_id FROM workflow_runs_v2 WHERE organization_id = ? AND workflow_id = ? AND run_id = ?"
                 ),
                 (args.org_id, args.workflow_id, args.run_id),
             )
@@ -263,7 +262,16 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
             ukey = (mk, uk, mv)
             bucket = unit_summary_map.setdefault(
                 ukey,
-                {"metricId": mk, "businessUnit": uk, "measurementVersion": mv, "verified": 0, "failed": 0, "skipped": 0, "pending": 0, "unknown": 0},
+                {
+                    "metricId": mk,
+                    "businessUnit": uk,
+                    "measurementVersion": mv,
+                    "verified": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "pending": 0,
+                    "unknown": 0,
+                },
             )
             if out_k in bucket:
                 bucket[out_k] += cnt
@@ -301,7 +309,11 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
         for start in range(0, len(target_ev_ids), _TARGET_CHUNK_SIZE):
             chunk = target_ev_ids[start : start + _TARGET_CHUNK_SIZE]
             ph = ", ".join(["?"] * len(chunk))
-            audit_sql = "SELECT event_id, previous_state, resolution_source FROM telemetry_catalog_identity_audit WHERE organization_id = ? AND event_id IN (" + ph + ")"  # noqa: S608
+            audit_sql = (
+                "SELECT event_id, previous_state, resolution_source FROM telemetry_catalog_identity_audit WHERE organization_id = ? AND event_id IN ("  # noqa: S608
+                + ph
+                + ")"
+            )
             cur.execute(db.adapt_sql(audit_sql), (args.org_id, *chunk))
             for ar in cur.fetchall():
                 eid = str(_get(ar, "event_id", 0))
