@@ -3,7 +3,8 @@
 ## 1. 基线、提交链与运行环境
 
 - **起始验收基线 SHA**: `d415696ccfc4090a5eaf2c6ceae7a7352e51ba06`
-- **被测代码 SHA（全部 5 条远端 CI 通过版本）**: `9a11d691a67624dba86dea67a4ba8a1fee37d61e`
+- **初版 R5.2F 代码 SHA**: `9a11d691a67624dba86dea67a4ba8a1fee37d61e`（初版报告 `c18ba542`；独立复验指出 P1-1 / P1-2 / P1-3 及 AC1172 / AC1178 / AC1203 证据待补）
+- **最终被测代码 SHA（CR 全部修复后，5/5 远端 CI 43/43 jobs 全绿）**: `0e2c08a22e6ab31c870377a2a6becaf28d76d872`
 - **文档提交**: 本报告单独提交于 `docs/observability/acceptance/phase10-3r52f-final-report.md`，不借用其他 SHA 的 CI 结果。
 - **分支 / 脱敏远端**: `main`（`https://github.com/haohaizi233/patmail.git`）
 - **本机工具版本**: Windows / PowerShell 5.1、`Python 3.13.17`、`Node v26.13.0`、`pnpm 12.16.1`、`SQLite 3.50.4`、Playwright Chromium `159.0.8154.6`（`zoneinfo` + `Asia/Shanghai` 可用；本机未安装 Docker / 本地 PG16）
@@ -18,7 +19,13 @@
 | `48adc1be` | **F3**: AC1172 PG16 `EXPLAIN`、AC1200 子进程 `uvicorn` SQL 归属、AC1178 Chromium IDB 死信/故障注入、AC1203 真实 `TelemetryClient.emit()` 五档 E2E 及两处 SDK 溢出计数真实缺陷修复 |
 | `0f5a5b39` | CI 收口：`ruff format` 与 F2 单测改用 stdlib `sqlite3` |
 | `dccd2b04` | CI 收口：修复 `observability-annuity-360-ui.e2e.mjs` 重复声明及 F2 测试 ESLint 类型标注 |
-| `9a11d691` | **最终被测代码提交**: `collect-independent-server-evidence.py` 彻底去除 `TelemetryRepository` / `pydantic` 依赖（同事务纯 SQL + `reconcile_raw_vs_projections`）；`observability-f3-sdk-e2e-bench.e2e.mjs` 等待 `inFlightLeft === 0` 并持续排空 uvicorn `stdout`/`stderr` 管道；移除 CI 临时 `pydantic tzdata` 安装步骤 |
+| `9a11d691` | 初版 R5.2F 代码收口：`collect-independent-server-evidence.py` 去 `pydantic` 依赖、`observability-f3-sdk-e2e-bench.e2e.mjs` 等待 `inFlightLeft === 0` 并排水管道 |
+| `c18ba542` | 初版 R5.2F 验收报告 |
+| `6690b410` | **CR 修复主提交**：P1-1 跨日运行业务量与完整性分离并补齐实际 `workflow_runs_v2` 投影；P1-2 新增 `_compute_key_scoped_reconciliation_in_tx` 并使 CLI 在 `POST_REBUILD_DRIFT` 时退出 `2`；P1-3 严格合并器禁止回退、强制 `targetDigest` / `observedRunIds` 与浏览器 IDB `readBrowserTargetRunsFromIdb` 冻结；AC1172/AC1178/AC1203 证据补强 |
+| `3d97abcd` | 修复 `phase10-3r52f-f2-independent-scope.test.ts` TS 类型标注及 `test_phase10_3r52f_pg16_explain.py` `workflow_runs_v2` 分布（`narrow=17` / `wide=759` / `f1=9`） |
+| `548f693d` | 修复 3 个文件 Prettier 格式、E04 `worker` 作用域及 AC1178 超时/错误尾日志 |
+| `1a4e5db8` | AC1178 上传闭环复用 `getTelemetryStore()` 与只读 `worker.evaluate` 轮询 |
+| `0e2c08a2` | **最终被测代码提交**：参数化 AC1178 独立 SQL `LIKE ?` 占位符，修复 PG16 `psycopg2` 对字面 `%` 的格式化异常 |
 
 ---
 
@@ -30,7 +37,10 @@
 | `from=2026-12-26&to=2026-12-26`（业务时区 `Asia/Shanghai`） | 按自然日半开区间 `[当地 00:00, 次日 00:00)` 对齐，reconcile / preview / rebuild 选中同一组运行与操作 | reconcile 计 `2`，`rebuild-projections --dry-run` 选 `0` | 统一经 `ReportTimeRange` 过滤，`overview`、`reconcile`、`rebuild --dry-run`、`--verify-only` 与实库重建完全一致 | `test_phase10_3r52f_f1_time_and_rebuild.py` + `r52f-time-scope.json` |
 | 显式空串 `--date-from ""` / `--date-to ""` / 纯空格 | 拒绝执行（HTTP `400` / CLI 退出码 `2`），零业务写入且不提前执行迁移 | CLI 将空串折叠为 `None`，退出 `0` 并扩大到两个运行 | `app/cli.py` 保留原始值并在 `_init_repo()` 前校验，退出码 `2`，零写入 | `test_phase10_3r52f_f1_time_and_rebuild.py` |
 | 跨终端同名 `runId`（`inst-one/run-shared` verified=1、`inst-two/run-shared` verified=3） | 精确隔离 `(org, inst, wf, run)`，不混算；未指定安装端时 `single-run` 拒绝歧义 | 仅按 `(org, wf, run)` 汇总，混算或误绑定 | 精确复合键分块查询，歧义直接拒绝；`inst-one` 得 `1`，`inst-two` 得 `3` | `phase10-3r52f-f2-independent-scope.test.ts` + `r52f-independent-scope.json` |
-| 交叉组合 `(i1,r2)/(i2,r1)` 与超额/重复观察 | 合并器拒绝交叉对、多余安装端、`observedRunIds` 错配、`scopeMode` 错误及重复冲突观察 | 缺少复合身份对校验，仅对比集合摘要或 `runId` 列表 | 全部反例均拒绝，并覆盖 `201` 目标不触发 `LIMIT 200` 截断 | `phase10-3r52f-f2-independent-scope.test.ts`（10/10 cases PASS） |
+| 交叉组合 `(i1,r2)/(i2,r1)` 与超额/重复观察 | 合并器拒绝交叉对、多余安装端、`observedRunIds` 错配、`scopeMode` 错误及重复冲突观察 | 缺少复合身份对校验，仅对比集合摘要或 `runId` 列表 | 全部反例均拒绝，并覆盖 `201` 目标不触发 `LIMIT 200` 截断 | `phase10-3r52f-f2-independent-scope.test.ts`（4/4 tests PASS） |
+| 跨日运行（12/25 23:00 CST 启动 → 12/26 10:00 CST 核验完成） | 12/25 `overview=0`/`reconcile=0`/`consistent=true`；12/26 `overview=1`/`reconcile=1`/`consistent=true`；删除真实运行投影时两天均报 `MISSING_RUN` | 12/25 `reconcile=1`（混入次日业务量）；12/26 报 `MISSING_RUN` 且重建后 `--verify-only` 仍退出 `2` | 业务量保持 `scoped_op_rows` 按操作时间统计，完整性集合按运行身份补齐完整历史及实际 `workflow_runs_v2` 投影 | `test_f1_cr_p1_1_cross_day_run_volume_and_reconciliation_isolated`（SQLite + PG16） |
+| 按 `--operation-id` 校验与重建（`op-early` vs `op-late`） | 查 `op-early` 返回 `expected=1, existing=1`，删 `op-late` 不污染 `op-early`；写后漂移返回退出 `2` | 查 `op-early` 返回 `existing=2`、删 `op-late` 导致 `op-early` 失败 `drift=1`；真实重建退出码未反映写后漂移 | `_compute_key_scoped_reconciliation_in_tx()` 严格按冻结目标键核验；`cli.py` 写后漂移返回 `POST_REBUILD_DRIFT` 与退出码 `2` | `test_f1_cr_p1_2_operation_id_scoped_verify_and_rebuild_unpolluted`（SQLite + PG16） |
+| 严格门禁缺失 `targetRuns` / `targetDigest` / `observedRunIds` | 任一必填身份字段缺失均拒绝合并（退出 `1`） | 删浏览器 `targetRuns`、删双端目标与摘要、单删 `observedRunIds` 仍合并 79 条通过 | 契约全量启用 `requiresCompositeTargets: true`，取消回退、强制 `targetDigest` 摘要与 `observedRunIds`，9 个场景全部先由浏览器 IDB 冻结 `targetRuns` | `phase10-3r52f-f2-independent-scope.test.ts`（含 4 组 CR P1-3 反例） |
 
 ### 关键改动文件与主要函数
 
@@ -74,11 +84,11 @@
 
 ### AC1172 · 真实 PostgreSQL 16 查询计划
 - **实现**: `app/domain/historical_resolution_service.py::build_preview_candidate_query()` + `tests/test_phase10_3r52f_pg16_explain.py`（`@pytest.mark.postgres_only`）。
-- **验证位置**: 仅在 **GitHub Actions Ubuntu PG16**（`telemetry-server-postgres` 任务，Run `52058125684`）真实执行；本机无 PG16，未本地运行。
-- **验证内容**: 隔离库构造多组织/多目录状态/混合日期分布数据，执行 `ANALYZE` 后采集 `preview` 窄窗口与宽窗口及 F1 报表时间查询的 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`。
-- **工件与结果**: `artifacts/observability/r52f-pg16-explain.json`（CI artifact `observability-postgres-evidence`，`observability-gate` 校验 `gitSha == 9a11d691` 且 `passed === true`）。
+- **验证位置**: 仅在 **GitHub Actions Ubuntu PG16**（`telemetry-server-postgres` 任务，Run `52076047682`）真实执行；本机无 PG16，未本地运行。
+- **验证内容**: 隔离库构造 12,000 条事件 / 3,000 个运行（3 组织、4 状态、120 天均匀分布，`(i // 3) % 4 == 1` 且 `day_off = (i // 12) % 120`），执行 `ANALYZE` 后采集 `preview` 窄窗口（非空命中 `17` 行）、宽窗口（`759` 行）及 F1 报表时间查询（非空命中 `9` 行）的 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`，并断言三份计划均 `topActualRows > 0` 且命中对应索引（`idx_events_org_cat_time`、`idx_runs_v2_org_started_us`）。
+- **工件与结果**: `artifacts/observability/r52f-pg16-explain.json`（CI artifact `observability-postgres-evidence`，`observability-gate` 校验 `gitSha == 0e2c08a2` 且 `passed === true`）。
 
-### AC1178 · 真实 Chromium IDB 死信与事务不确定性
+### AC1178 · 真实 Chromium IDB 死信、事务不确定性与上传闭环
 - **实现**: `patmail-extension/tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs`（隔离解包扩展 + 正式 IDB schema / SDK / sanitizer，零 mock；正式 `dist` 确认不含 harness）。
 - **本地 Windows（Chromium `159.0.8154.6` / SQLite）实测结果**（`artifacts/observability/r52f-chromium-idb.json`）:
   - 清洗后真实超限大小: `oversizedSanitizedByteSize = 14490`（`> 8192`）
@@ -86,30 +96,26 @@
   - `preCommitAbort`: `abortHits=1`, `pendingCount=5`, `deadLetterCount=1`
   - `lostCompleteSignal`: `lostCompleteHits=1`, `pendingCount=5`, `deadLetterCount=1`
   - `semanticConflict`: 拒绝 `["businessUnit", "metricId", "occurredAt"]` 三组冲突，保留 `annuity_verified`，`totalPending=1`
-- **远端 CI（Ubuntu Chromium / PG16）结果**: Run `52058125684` job `R5.2F Chromium IDB Faults (AC1178)` **PASS（2m 52s）**，工件 `r52f-chromium-idb-evidence` 校验 `gitSha == 9a11d691` 且 `passed === true`。
+  - `uploadClosure`（CR 补强）：复用 `getTelemetryStore()` 写入 5 条正常 + 1 条真实超限事件 → 经真实 `chrome.alarms` 上传 → 本地 IDB `pending=0, inFlight=0, acknowledged=5` 且 `deadIds=['ev-upload-big']` → 独立参数化 SQL 核验服务端恰好落库 5 条正常 `event_id`（`sqlDeadLetterCount=0`, `sqlVerifiedSum=5`）
+- **远端 CI（Ubuntu Chromium / PG16）结果**: Run `52076047682` job `R5.2F Chromium IDB Faults (AC1178)` **PASS**，工件 `r52f-chromium-idb-evidence` 校验 `gitSha == 0e2c08a2` 且 `passed === true`。
 
 ### AC1200 · 真实 `uvicorn` 子进程 SQL 归属
 - **实现**: `patmail-telemetry-server/tests/child_uvicorn_runner.py`、`tests/child_sql_attribution.py`、`tests/conftest.py::record_child_sql_attribution()`、`tests/test_phase10_3r52f_child_sql_attribution.py`。
 - **验证内容**: 独立子进程 `uvicorn` 接收真实 TCP 请求完成写入，将启动/健康检查/父进程读库/业务请求 SQL 分离记录并按 `(nodeid, round, pid)` 归属；集成既有 `10×100` 真实 TCP 掉 ACK 重试场景与 6 组负向隔离对照。
-- **验证位置**: GitHub Actions Ubuntu PG16（`telemetry-server-postgres` 任务，Run `52058125684`）**PASS（3m 27s）**，工件 `r52f-child-sql.json`（在 `observability-postgres-evidence` 内，由 `observability-gate` 校验 `gitSha == 9a11d691` 且 `passed === true`）。
+- **验证位置**: GitHub Actions Ubuntu PG16（`telemetry-server-postgres` 任务，Run `52076047682`）**PASS**，工件 `r52f-child-sql.json`（在 `observability-postgres-evidence` 内，由 `observability-gate` 校验 `gitSha == 0e2c08a2` 且 `passed === true`）。
 
 ### AC1203 · 真实 Chromium `TelemetryClient.emit()` 五档端到端基准
-- **范围说明**: 原 `observability-e08-full-sdk-drain-bench.e2e.mjs` 已明确标注为 `preseeded-outbox-queue-drain`（存量队列排空基准）；AC1203 由新建 `observability-f3-sdk-e2e-bench.e2e.mjs`（正式 `TelemetryClient.emit()` → 有界队列 → `TelemetryOutboxStore` → 浏览器重启 SW 回收 → 真实 `chrome.alarms` `patmail.telemetry.sync` → FastAPI HTTP ACK → 独立 SQL 排序 ID 摘要相等）独立验证。
+- **范围说明**: 原 `observability-e08-full-sdk-drain-bench.e2e.mjs` 已明确标注为 `preseeded-outbox-queue-drain`（存量队列排空基准）；AC1203 由新建 `observability-f3-sdk-e2e-bench.e2e.mjs`（正式 `TelemetryClient.emit()` → 有界队列 → `TelemetryOutboxStore` → 浏览器重启 SW 回收 → 真实 `chrome.alarms` `patmail.telemetry.sync` → FastAPI HTTP ACK → 独立 SQL 排序 ID 摘要相等）独立验证，并在 `recovery` 档强制断言客户端 IDB 收敛至 `pending=0, inFlight=0, acknowledged=count`，在 `1000`/`10000`/`50000` 档写入真实 IDB 读回的 `acknowledged` 计数。
 - **本地 Windows（Chromium `159.0.8154.6` / SQLite）实测结果**:
 
-| 档位 | `generated` | `persisted` | `acknowledged` | `sql.count` | `droppedDebug` | `droppedCritical` | `inFlight` | 关键耗时 / 说明 | 结果 |
+| 档位 | `generated` | `persisted` | `acknowledged`（IDB 实读） | `sql.count` | `droppedDebug` | `droppedCritical` | `inFlight` | 关键耗时 / 说明 | 结果 |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|
-| `1000` | `1000` | `1000` | `1000` | `1000` | `0` | `0` | `0` | `emitMs=131`, `recoveryMs=966`, `transportMs=1208`, `sqlConvergeMs=89`, `alarmTicks=1`, `setDiffCount=0` | PASS |
+| `1000` | `1000` | `1000` | `1000` | `1000` | `0` | `0` | `0` | `transportMs=1222`, `alarmTicks=1`, `setDiffCount=0` | PASS |
 | `overload` | `1100`（400 debug + 700 critical） | `501` | — | — | `399` | `200` | `0` | `dataGapDetected=true`, `dataGapReason=queue_overflow`, `unattributedDiff=0` | PASS |
-| `recovery` | `250` | `250` | `250` | `250` | `0` | `0` | `0` | `droppedFirstBatch=true`, `batchRequestCount=2`, `reconciliationConsistent=true` | PASS |
+| `recovery` | `250` | `250` | `250` | `250` | `0` | `0` | `0` | `droppedFirstBatch=true`, `batchRequestCount=2`, `client={pending:0,inFlight:0,acknowledged:250}`, `reconciliationConsistent=true` | PASS |
 
-- **远端 CI（GitHub Actions Ubuntu Chromium / PostgreSQL 16，Run `52058125684`）全部 5 档结果**:
-  - `R5.2F SDK E2E (1000)`：job `160964602503` **PASS**（artifact `r52f-sdk-1000`）
-  - `R5.2F SDK E2E (10000)`：job `160964602843` **PASS**（artifact `r52f-sdk-10000`）
-  - `R5.2F SDK E2E (50000)`：job `160964602763` **PASS**（artifact `r52f-sdk-50000`）
-  - `R5.2F SDK E2E (overload)`：job `160964602729` **PASS**（artifact `r52f-sdk-overload`）
-  - `R5.2F SDK E2E (recovery)`：job `160964602807` **PASS**（artifact `r52f-sdk-recovery`）
-  - 所有 5 份工件均由 `observability-gate`（job `160967347442`）校验 `gitSha == 9a11d691` 且 `passed === true`。
+- **远端 CI（GitHub Actions Ubuntu Chromium / PostgreSQL 16，Run `52076047682`）全部 5 档结果**:
+  - `R5.2F SDK E2E (1000)` / `(10000)` / `(50000)` / `(overload)` / `(recovery)` **5/5 全部 PASS**，且全部 10 份 R5.2F 工件均由 `observability-gate` 校验 `gitSha == 0e2c08a2` 且 `passed === true`。
 
 ---
 
@@ -267,20 +273,23 @@
 | `python -m ruff format --check patmail-extension/scripts/ci/collect-independent-server-evidence.py` | 0 | 1 file already formatted | Windows / Python 3.13 |
 | `sys.modules['pydantic']=None` 导入检查 `collect-independent-server-evidence.py` | 0 | `STDLIB_ONLY_IMPORT_OK` | Windows / Python 3.13 |
 | `node --check patmail-extension/tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs` | 0 | 通过 | Windows / Node 26 |
-| `pnpm --dir patmail-extension exec vitest run tests/unit/telemetry/phase10-3r52f-f2-independent-scope.test.ts tests/unit/telemetry/phase10-3r52e-e06-independent-gate.test.ts` | 0 | 2 files / 14 tests PASS | Windows / Vitest 4.1.12 |
-| `node patmail-extension/tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 1000` | 0 | `transportMs=1208`, `alarmTicks=1`, `sqlCount=1000` | Windows / Chromium 159 / SQLite |
-| `patmail-telemetry-server`: `pytest -q`（`dccd2b04` 前序全量） | 0 | 124 passed, 5 skipped | Windows / SQLite |
-| `patmail-observability-web`: `pnpm test` + `pnpm build`（前序） | 0 | 5/5 PASS + build PASS | Windows / Node 26 |
-| `patmail-extension`: `pnpm build:chrome108`（前序） | 0 | `dist-chrome108` PASS | Windows / Node 26 |
+| `patmail-telemetry-server`: `ruff` + `ruff format --check` + `mypy app` + `pytest -q` | 0 | 126 passed, 5 skipped | Windows / SQLite |
+| `pnpm --dir patmail-extension exec vitest run tests/unit/telemetry/phase10-3r52f-f2-independent-scope.test.ts tests/unit/telemetry/phase10-3r52e-e06-independent-gate.test.ts` | 0 | 2 files / 15 tests PASS | Windows / Vitest 4.1.12 |
+| `node patmail-extension/tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs` | 0 | `oversizedBytes=14490`, `sqlUploaded=5` | Windows / Chromium 159 / SQLite |
+| `node patmail-extension/tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier recovery` | 0 | `client={pending:0,inFlight:0,acknowledged:250}`, `sqlCount=250` | Windows / Chromium 159 / SQLite |
+| `node patmail-extension/tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 1000` | 0 | `transportMs=1222`, `alarmTicks=1`, `sqlCount=1000` | Windows / Chromium 159 / SQLite |
+| `node patmail-extension/tests/e2e/observability-annuity-360-ui.e2e.mjs` | 0 | PASS（浏览器 IDB 冻结 `targetRuns`） | Windows / Chromium 159 / SQLite |
+| `node patmail-extension/tests/e2e/observability-e04-backlog-sw-recycle.e2e.mjs` | 0 | PASS（4 档边界 + IDB 冻结 `targetRuns`） | Windows / Chromium 159 / SQLite |
+| `node patmail-extension/tests/e2e/observability-catalog-version-recovery.e2e.mjs` | 0 | PASS（IDB 冻结 `targetRuns`） | Windows / Chromium 159 / SQLite |
 
-### 远端 GitHub Actions（`9a11d691a67624dba86dea67a4ba8a1fee37d61e`，**5/5 工作流、43/43 jobs 全部通过**）
+### 远端 GitHub Actions（`0e2c08a22e6ab31c870377a2a6becaf28d76d872`，**5/5 工作流、43/43 jobs 全部通过**）
 
 | 工作流 | Run ID | Jobs | 结果 | 链接 |
 |---|---:|---:|---|---|
-| Observability CI | `52058125684` | 13/13 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52058125684 |
-| CI | `52058125631` | 9/9 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52058125631 |
-| Security | `52058125625` | 4/4 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52058125625 |
-| E2E Full | `52058125619` | 16/16 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52058125619 |
-| Desktop Build Windows | `52058125623` | 1/1 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52058125623 |
+| Observability CI | `52076047682` | 13/13 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52076047682 |
+| CI | `52076047651` | 9/9 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52076047651 |
+| Security | `52076047657` | 4/4 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52076047657 |
+| E2E Full | `52076047696` | 16/16 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52076047696 |
+| Desktop Build Windows | `52076047643` | 1/1 | PASS | https://github.com/haohaizi233/patmail/actions/runs/52076047643 |
 
 `Observability CI` 上传工件：`observability-dynamic-coverage`、`observability-browser-e2e`、`observability-postgres-evidence`、`observability-merged-evidence`、`r52f-chromium-idb-evidence`、`r52f-sdk-1000`、`r52f-sdk-10000`、`r52f-sdk-50000`、`r52f-sdk-overload`、`r52f-sdk-recovery`。
