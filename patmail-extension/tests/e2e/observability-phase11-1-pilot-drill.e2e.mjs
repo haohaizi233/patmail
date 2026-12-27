@@ -22,7 +22,8 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, execSync, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, createPublicKey } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { createServer } from 'node:net'
@@ -86,8 +87,29 @@ async function apiJson(baseUrl, method, path, body, token) {
 }
 
 function generateTestCert(dir, hostname) {
-  const script = `
-import base64, datetime, hashlib, ipaddress, json, sys
+  const certPath = join(dir, 'fullchain.pem')
+  const keyPath = join(dir, 'privkey.pem')
+  let generated = false
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', keyPath,
+        '-out', certPath,
+        '-days', '2',
+        '-subj', `/CN=${hostname}`,
+        '-addext', `subjectAltName=DNS:${hostname},IP:127.0.0.1`,
+      ],
+      { stdio: 'pipe' },
+    )
+    generated = true
+  } catch {
+    generated = false
+  }
+  if (!generated) {
+    const script = `
+import datetime, ipaddress, sys
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -111,16 +133,16 @@ cert = (
     .add_extension(san, critical=False)
     .sign(key, hashes.SHA256())
 )
-cert_pem = cert.public_bytes(serialization.Encoding.PEM)
-key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption())
-spki_der = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-spki_b64 = base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
-(out_dir / "fullchain.pem").write_bytes(cert_pem)
-(out_dir / "privkey.pem").write_bytes(key_pem)
-print(json.dumps({"spkiBase64": spki_b64, "certPath": str(out_dir / "fullchain.pem"), "keyPath": str(out_dir / "privkey.pem")}))
+(out_dir / "fullchain.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+(out_dir / "privkey.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
 `
-  const out = execFileSync(pythonBin, ['-c', script, dir, hostname], { encoding: 'utf8' })
-  return { ...JSON.parse(out), certPem: execFileSync(pythonBin, ['-c', `import sys; print(open(sys.argv[1],'r').read(), end='')`, join(dir, 'fullchain.pem')], { encoding: 'utf8' }), keyPem: execFileSync(pythonBin, ['-c', `import sys; print(open(sys.argv[1],'r').read(), end='')`, join(dir, 'privkey.pem')], { encoding: 'utf8' }) }
+    execFileSync(pythonBin, ['-c', script, dir, hostname], { stdio: 'pipe' })
+  }
+  const certPem = readFileSync(certPath, 'utf8')
+  const keyPem = readFileSync(keyPath, 'utf8')
+  const spkiDer = createPublicKey(certPem).export({ type: 'spki', format: 'der' })
+  const spkiBase64 = createHash('sha256').update(spkiDer).digest('base64')
+  return { spkiBase64, certPath, keyPath, certPem, keyPem }
 }
 
 function startCountingProxy(targetBaseUrl) {
