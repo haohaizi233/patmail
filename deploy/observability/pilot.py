@@ -18,6 +18,7 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 DEPLOY_DIR = Path(__file__).resolve().parent
 REPO_ROOT = DEPLOY_DIR.parents[1]
@@ -397,7 +398,7 @@ def _pg_baseline_sql() -> str:
         "'runCount', (SELECT COUNT(*) FROM workflow_runs_v2),"
         "'operationCount', (SELECT COUNT(*) FROM business_operation_states),"
         "'runIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || run_id, ',' ORDER BY organization_id, installation_id, run_id)) FROM workflow_runs_v2), 'empty'),"
-        "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
+        "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, installation_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
         "'activeCatalogDigest', COALESCE((SELECT active_digest FROM measurement_catalog_state WHERE id = 'singleton'), ''),"
         "'activeCatalogRevision', COALESCE((SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'), 0),"
         "'policyCount', (SELECT COUNT(*) FROM telemetry_policies),"
@@ -418,6 +419,25 @@ def _read_pg_baseline(cbase: list[str], pg_user: str, db_name: str) -> dict[str,
     return parsed if isinstance(parsed, dict) else None
 
 
+def _is_valid_baseline(baseline: dict[str, Any] | None) -> tuple[bool, list[str]]:
+    if not isinstance(baseline, dict) or not baseline:
+        return False, ["MISSING_SOURCE_BASELINE"]
+    required_keys = (
+        "eventCount",
+        "runCount",
+        "operationCount",
+        "runIdsDigest",
+        "operationIdsDigest",
+        "activeCatalogDigest",
+        "activeCatalogRevision",
+        "policyCount",
+        "adminCount",
+        "installationCount",
+    )
+    missing = [f"SOURCE_MISSING_FIELD:{k}" for k in required_keys if k not in baseline]
+    return len(missing) == 0, missing
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     env_vals = _load_env_file(args.env_file) if args.env_file else {}
     pg_user = env_vals.get("POSTGRES_USER", "patmail")
@@ -429,6 +449,10 @@ def cmd_backup(args: argparse.Namespace) -> int:
     meta_path = out_dir / f"{backup_id}.meta.json"
     cbase = _compose_base(args.profile, args.env_file)
     source_baseline = _read_pg_baseline(cbase, pg_user, pg_db)
+    baseline_ok, baseline_errs = _is_valid_baseline(source_baseline)
+    if not baseline_ok:
+        print(f"BACKUP_BASELINE_UNAVAILABLE: {','.join(baseline_errs)}", file=sys.stderr)
+        return 1
     t0 = time.monotonic()
     with dump_path.open("wb") as fh:
         proc = subprocess.run(  # noqa: S603
@@ -586,38 +610,114 @@ def cmd_collect_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _shanghai_window_bounds(target_date: str, window_start: str = "12:00", window_end: str = "14:00") -> tuple[datetime, datetime]:
+    tz = ZoneInfo("Asia/Shanghai")
+    start_dt = datetime.fromisoformat(f"{target_date}T{window_start}:00").replace(tzinfo=tz).astimezone(UTC)
+    end_dt = datetime.fromisoformat(f"{target_date}T{window_end}:00").replace(tzinfo=tz).astimezone(UTC)
+    return start_dt, end_dt
+
+
 def _classify_device_coverage(
     installations: list[dict[str, Any]],
     samples: list[dict[str, Any]],
+    *,
+    target_date: str = "",
+    has_api_error: bool = False,
+    total_verified_items: int | None = None,
 ) -> dict[str, Any]:
-    """Classify registered devices into reported, never_reported, missing_sample, or offline."""
+    """Classify registered devices against real /api/v1/installations contract & Shanghai lunch window."""
     statuses: dict[str, str] = {}
-    sample_seen: dict[str, int] = {}
+    summary_keys = ("reported_in_window", "historical_only", "never_reported", "offline", "no_business", "unobservable")
+    win_start: datetime | None = None
+    win_end: datetime | None = None
+    if target_date:
+        with contextlib.suppress(ValueError):
+            win_start, win_end = _shanghai_window_bounds(target_date)
+
+    sample_in_window: set[str] = set()
     for sample in samples:
-        for dev_id in sample.get("reportedInstallations") or []:
-            sample_seen[str(dev_id)] = sample_seen.get(str(dev_id), 0) + 1
-    total_samples = len(samples)
+        for dev_id in sample.get("inWindowInstallations") or []:
+            sample_in_window.add(str(dev_id))
+
     for item in installations:
         inst_id = str(item.get("installation_id") or "")
         if not inst_id:
             continue
-        last_seen = item.get("last_seen_at") or item.get("lastSeenAt")
-        online_state = str(item.get("online_status") or item.get("status") or "").lower()
-        seen_count = sample_seen.get(inst_id, 0)
-        if not last_seen and seen_count == 0:
+        if has_api_error:
+            statuses[inst_id] = "unobservable"
+            continue
+        raw_received = item.get("last_received_at")
+        raw_sync = item.get("last_sync_at")
+        health_status = str(item.get("healthStatus") or "").lower()
+        dt_received = _parse_iso_utc(raw_received)
+        dt_sync = _parse_iso_utc(raw_sync)
+        if (raw_received and dt_received is None) or (raw_sync and dt_sync is None):
+            statuses[inst_id] = "unobservable"
+            continue
+        latest_dt = max((d for d in (dt_received, dt_sync) if d is not None), default=None)
+        if latest_dt is None:
             statuses[inst_id] = "never_reported"
-        elif online_state == "offline":
+        elif inst_id in sample_in_window or (win_start is not None and win_end is not None and win_start <= latest_dt < win_end):
+            if total_verified_items == 0:
+                statuses[inst_id] = "no_business"
+            else:
+                statuses[inst_id] = "reported_in_window"
+        elif health_status == "offline":
             statuses[inst_id] = "offline"
-        elif total_samples > 0 and seen_count == 0:
-            statuses[inst_id] = "missing_sample"
         else:
-            statuses[inst_id] = "reported"
-    summary = {k: sum(1 for v in statuses.values() if v == k) for k in ("reported", "never_reported", "missing_sample", "offline")}
+            statuses[inst_id] = "historical_only"
+    summary = {k: sum(1 for v in statuses.values() if v == k) for k in summary_keys}
     return {"byDevice": statuses, "summary": summary}
 
 
+def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
+    anomalies: list[str] = []
+    if state.get("environment") != "pilot":
+        anomalies.append("NON_PILOT_ENVIRONMENT")
+    samples = state.get("samples") or []
+    if any(s.get("apiError") or s.get("healthzError") or s.get("readyzError") for s in samples):
+        anomalies.append("SAMPLE_ERROR_DETECTED")
+    clean_phases = set(state.get("phasesSeen") or [])
+    missing_phases = sorted({"pre", "window", "post"} - clean_phases)
+    if missing_phases:
+        anomalies.append(f"MISSING_CLEAN_PHASES:{','.join(missing_phases)}")
+    api_samples = [s for s in samples if "reconciliationConsistent" in s]
+    if not api_samples:
+        anomalies.append("NO_API_SAMPLES")
+    elif any(not bool(s.get("reconciliationConsistent")) or int(s.get("projectionDriftCount") or 0) > 0 for s in api_samples):
+        anomalies.append("RECONCILIATION_DRIFT_OR_INCONSISTENT")
+    cov_summary = (state.get("deviceCoverage") or {}).get("summary") or {}
+    anomalies.extend(
+        f"DEVICES_{bad_key.upper()}:{cov_summary[bad_key]}"
+        for bad_key in ("never_reported", "unobservable", "offline")
+        if int(cov_summary.get(bad_key) or 0) > 0
+    )
+    if int(cov_summary.get("reported_in_window") or 0) < 1:
+        anomalies.append("NO_DEVICE_REPORTED_IN_WINDOW")
+    if not anomalies:
+        return "FIELD_OBSERVED_OK", []
+    if any(a.startswith(("SAMPLE_ERROR", "RECONCILIATION_", "DEVICES_UNOBSERVABLE")) for a in anomalies):
+        return "FIELD_ANOMALY", anomalies
+    return "PENDING_FIELD", anomalies
+
+
 def cmd_observe_window(args: argparse.Namespace) -> int:
-    """Read-only field window observer with strict checkpoint binding & PENDING_FIELD status."""
+    """Read-only field window observer with strict checkpoint binding & real-contract classification."""
     pilot_id = str(getattr(args, "pilot_id", "") or f"{args.profile}-default")
     target_alias = str(getattr(args, "target_alias", "") or (args.server_url or "unbound"))
     phase = str(getattr(args, "phase", "") or "window")
@@ -636,11 +736,13 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     }
     if out.is_file():
         state = json.loads(out.read_text(encoding="utf-8"))
+        if int(state.get("schemaVersion") or 0) < 3 or any(k not in state for k in (*binding.keys(), "gitSha")):
+            print("CHECKPOINT_MIGRATION_REQUIRED: existing checkpoint lacks v3 binding fields", file=sys.stderr)
+            return 2
         for k, expected in binding.items():
-            actual = state.get(k)
-            if actual is not None and actual != expected:
+            if state.get(k) != expected:
                 print(
-                    f"CHECKPOINT_MISMATCH: field={k} existing={actual!r} requested={expected!r}",
+                    f"CHECKPOINT_MISMATCH: field={k} existing={state.get(k)!r} requested={expected!r}",
                     file=sys.stderr,
                 )
                 return 2
@@ -648,32 +750,49 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
         state.setdefault("phasesSeen", [])
     else:
         state = {
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "gitSha": current_sha,
             **binding,
             "timezone": "Asia/Shanghai",
             "window": "12:00-14:00",
             "status": "PENDING_FIELD",
+            "anomalies": [],
             "phasesSeen": [],
             "samples": [],
-            "deviceCoverage": {"byDevice": {}, "summary": {"reported": 0, "never_reported": 0, "missing_sample": 0, "offline": 0}},
+            "deviceCoverage": {
+                "byDevice": {},
+                "summary": {
+                    "reported_in_window": 0,
+                    "historical_only": 0,
+                    "never_reported": 0,
+                    "offline": 0,
+                    "no_business": 0,
+                    "unobservable": 0,
+                },
+            },
             "updatedAt": _now_iso(),
         }
 
+    win_start, win_end = _shanghai_window_bounds(args.date)
     deadline = time.monotonic() + duration_sec
     last_installations: list[dict[str, Any]] = []
+    last_verified_items: int | None = None
+    any_api_error = False
     while True:
         sample: dict[str, Any] = {"observedAt": _now_iso(), "phase": phase}
+        sample_ok = True
         if args.server_url:
             base = args.server_url.rstrip("/")
             try:
                 sample["healthz"] = _fetch_json(f"{base}/healthz", timeout=5).get("status")
             except Exception as exc:
                 sample["healthzError"] = type(exc).__name__
+                sample_ok = False
             try:
                 sample["readyz"] = _fetch_json(f"{base}/readyz", timeout=5).get("status")
             except Exception as exc:
                 sample["readyzError"] = type(exc).__name__
+                sample_ok = False
             if token:
                 try:
                     qs = f"?from={args.date}&to={args.date}"
@@ -682,30 +801,46 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                     rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}", token=token, timeout=10)
                     items = insts.get("items") or []
                     last_installations = items
+                    in_window_ids: list[str] = []
+                    for i in items:
+                        dt_r = _parse_iso_utc(i.get("last_received_at"))
+                        dt_s = _parse_iso_utc(i.get("last_sync_at"))
+                        latest_dt = max((d for d in (dt_r, dt_s) if d is not None), default=None)
+                        if latest_dt is not None and win_start <= latest_dt < win_end:
+                            in_window_ids.append(str(i.get("installation_id")))
+                    last_verified_items = int(ov.get("verifiedItems") or 0)
                     sample["registeredInstallations"] = len(items)
-                    sample["reportedInstallations"] = [
-                        str(i.get("installation_id")) for i in items if i.get("last_seen_at") or i.get("lastSeenAt")
-                    ]
-                    sample["verifiedItems"] = ov.get("verifiedItems", 0)
+                    sample["inWindowInstallations"] = in_window_ids
+                    sample["verifiedItems"] = last_verified_items
                     sample["syncedInstallations"] = ov.get("syncedInstallations", 0)
                     sample["reconciliationConsistent"] = bool(rec.get("consistent"))
                     sample["projectionDriftCount"] = int(rec.get("projectionDriftCount") or 0)
                 except Exception as exc:
                     sample["apiError"] = type(exc).__name__
+                    sample_ok = False
+                    any_api_error = True
+            else:
+                sample_ok = False
+        else:
+            sample_ok = False
         state["samples"].append(sample)
-        if phase not in state["phasesSeen"]:
+        if sample_ok and phase not in state["phasesSeen"]:
             state["phasesSeen"].append(phase)
         if last_installations:
-            state["deviceCoverage"] = _classify_device_coverage(last_installations, state["samples"])
+            state["deviceCoverage"] = _classify_device_coverage(
+                last_installations,
+                state["samples"],
+                target_date=args.date,
+                has_api_error=any_api_error,
+                total_verified_items=last_verified_items,
+            )
         if time.monotonic() >= deadline:
             break
         time.sleep(min(interval_sec, max(0.0, deadline - time.monotonic())))
 
-    phases_ok = {"pre", "window", "post"}.issubset(set(state["phasesSeen"]))
-    has_reported = state["deviceCoverage"]["summary"].get("reported", 0) >= 1
-    api_samples = [s for s in state["samples"] if "reconciliationConsistent" in s]
-    rec_ok = bool(api_samples) and all(bool(s["reconciliationConsistent"]) for s in api_samples)
-    state["status"] = "FIELD_OBSERVED_OK" if (phases_ok and has_reported and rec_ok) else "PENDING_FIELD"
+    status, anomalies = _evaluate_observe_verdict(state)
+    state["status"] = status
+    state["anomalies"] = anomalies
     state["updatedAt"] = _now_iso()
     out.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(state, indent=2, ensure_ascii=False))

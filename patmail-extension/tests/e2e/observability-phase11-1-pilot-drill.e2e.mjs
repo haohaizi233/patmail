@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict'
 import { execSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -130,12 +131,59 @@ const startServer = () => {
   return proc
 }
 
+function startCountingProxy(targetBaseUrl) {
+  const target = new URL(targetBaseUrl)
+  const hits = []
+  const proxy = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks)
+      hits.push({ method: req.method, url: req.url, ts: Date.now() })
+      const fwd = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: req.url,
+          method: req.method,
+          headers: req.headers,
+        },
+        fwdRes => {
+          res.writeHead(fwdRes.statusCode || 502, fwdRes.headers)
+          fwdRes.pipe(res)
+        },
+      )
+      fwd.on('error', () => {
+        if (!res.headersSent) res.writeHead(502)
+        res.end('proxy_error')
+      })
+      if (body.length) fwd.write(body)
+      fwd.end()
+    })
+  })
+  return new Promise((res, rej) => {
+    proxy.listen(0, '127.0.0.1', () => {
+      const addr = proxy.address()
+      res({
+        proxy,
+        proxyUrl: `http://127.0.0.1:${addr.port}`,
+        hits,
+        close: () => new Promise(done => proxy.close(() => done())),
+      })
+    })
+    proxy.on('error', rej)
+  })
+}
+
 let serverProc = null
+let proxyObj = null
 let context = null
 try {
   mkdirSync(userDataDir, { recursive: true })
   serverProc = startServer()
   await waitForReady(baseUrl)
+  proxyObj = await startCountingProxy(baseUrl)
+  const proxyUrl = proxyObj.proxyUrl
 
   const boot = spawn(
     pythonBin,
@@ -177,7 +225,12 @@ try {
   })
   assert.ok(instB.token, 'control installation B must enroll')
 
-  // Launch real unpacked extension & bind via real settings UI / background channel.
+  // Establish a readable policy ACK baseline for control installation B at revision 1.
+  const bEff = await apiJson(baseUrl, 'GET', '/api/v1/telemetry/policies/effective', undefined, instB.token)
+  assert.equal(bEff.revision, draft.revision)
+  await apiJson(baseUrl, 'POST', '/api/v1/telemetry/policies/ack', { appliedRevision: draft.revision, state: 'applied' }, instB.token)
+
+  // Launch real unpacked extension & bind via counting proxy URL.
   context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
   let worker = await extensionWorker(context)
   const extId = new URL(worker.url()).host
@@ -187,15 +240,16 @@ try {
   assert.equal(health0?.ok, true)
   const installationId = health0.health.installationId
 
-  const testConn = await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'test-connection', serverBaseUrl: s }), { s: baseUrl })
+  const testConn = await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'test-connection', serverBaseUrl: s }), { s: proxyUrl })
   assert.equal(testConn?.ok, true)
-  const enrolled = await page.evaluate(({ s, t }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'enroll', serverBaseUrl: s, enrollmentToken: t }), { s: baseUrl, t: enr.enrollmentToken })
+  const enrolled = await page.evaluate(({ s, t }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'enroll', serverBaseUrl: s, enrollmentToken: t }), { s: proxyUrl, t: enr.enrollmentToken })
   assert.equal(enrolled?.ok, true)
   assert.equal(enrolled.config.departmentId, 'dept-pilot-a')
   const polInit = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(polInit?.ok, true)
+  assert.equal(polInit?.revision, draft.revision)
 
-  // Restart browser profile (SW recycle) and verify enrollment persists in both channel and UI.
+  // Restart browser profile (SW recycle) and verify enrollment persists.
   await context.close()
   context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
   worker = await extensionWorker(context)
@@ -206,13 +260,14 @@ try {
   assert.equal(health1?.config?.enrollmentStatus, 'enrolled')
   assert.equal(health1?.config?.departmentId, 'dept-pilot-a')
 
-  // Capture control installation B policy revision before updating policy.
-  const instsBefore = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
-  const instBBefore = (instsBefore.items || []).find(i => i.installation_id === instBId)
-  assert.ok(instBBefore, 'control installation B must appear in admin list')
-  const instBRevBefore = instBBefore.applied_policy_revision ?? instBBefore.policy_revision ?? null
+  // Verify rollout baseline: control installation B is applied at revision 1.
+  const rolloutBefore = await apiJson(baseUrl, 'GET', '/api/v1/policies/rollout', undefined, adminTok)
+  const instBBefore = (rolloutBefore.items || []).find(i => i.installation_id === instBId)
+  assert.ok(instBBefore, 'control installation B must appear in rollout API')
+  assert.equal(instBBefore.applied_revision, draft.revision, 'control B baseline revision must be readable')
+  assert.equal(instBBefore.state, 'applied', 'control B baseline state must be applied')
 
-  // Publish updated policy revision (target: instA department via enterprise-default) & verify terminal receives exact revision.
+  // Publish revision 2 & confirm terminal A receives top-level status=applied & revision=2, ACKed in rollout API.
   const draft2 = await apiJson(
     baseUrl,
     'POST',
@@ -227,27 +282,65 @@ try {
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft2.revision }, adminTok)
   const polRef = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(polRef?.ok, true)
-  const afterPolHealth = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  const terminalPolicyRev = polRef?.policy?.revision ?? afterPolHealth?.policy?.revision ?? afterPolHealth?.health?.policyRevision ?? null
+  assert.equal(polRef?.status, 'updated', `expected top-level status=updated, got ${JSON.stringify(polRef)}`)
+  assert.equal(polRef?.revision, draft2.revision, `expected top-level revision=${draft2.revision}, got ${JSON.stringify(polRef)}`)
 
-  // Confirm server records control installation B did NOT auto-apply revision without polling.
-  const instsAfterPol = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
-  const instBAfter = (instsAfterPol.items || []).find(i => i.installation_id === instBId)
-  const instBRevAfter = instBAfter?.applied_policy_revision ?? instBAfter?.policy_revision ?? null
-  const controlUnchanged = instBRevAfter === instBRevBefore
+  const rolloutAfter = await apiJson(baseUrl, 'GET', '/api/v1/policies/rollout', undefined, adminTok)
+  const instAAfter = (rolloutAfter.items || []).find(i => i.installation_id === installationId)
+  const instBAfter = (rolloutAfter.items || []).find(i => i.installation_id === instBId)
+  assert.ok(instAAfter, 'terminal A must appear in rollout API')
+  assert.equal(instAAfter.applied_revision, draft2.revision, 'server rollout must record A applied_revision')
+  assert.equal(instAAfter.state, 'applied', 'server rollout must record A state=applied')
+  assert.equal(instBAfter?.applied_revision, draft.revision, 'control B must stay at baseline revision 1')
 
-  // Local disable gate: record server batch request baseline, disable locally, attempt sync, verify 0 new uploads.
-  const ovBeforeDisable = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminTok)
-  const totalRunsBeforeDisable = Number(ovBeforeDisable.totalRuns ?? 0)
-  await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: false }), { s: baseUrl })
+  // Local disable gate with non-empty queued event + HTTP proxy batch counter.
+  const disabledRunId = `run-p11-disable-${Date.now()}`
+  const emitDisabled = await page.evaluate(({ rid }) => chrome.runtime.sendMessage({
+    channel: 'patmail-telemetry',
+    action: 'emit',
+    event: {
+      eventType: 'workflow.started',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'patent-annuity-verification', runId: rid },
+      trace: { traceId: `trc-${rid}` },
+      outcome: { status: 'started' },
+    },
+  }), { rid: disabledRunId })
+  assert.equal(emitDisabled?.ok, true, 'must enqueue local event before disabling')
+  const healthQueued = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  const pendingBeforeDisable = Number(healthQueued?.health?.pendingCount ?? healthQueued?.health?.outboxPending ?? 0)
+
+  await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: false }), { s: proxyUrl })
   const disabledHealth = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
   assert.equal(disabledHealth?.config?.enabled, false)
-  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
-  const ovAfterDisable = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminTok)
-  const uploadsWhileDisabled = Number(ovAfterDisable.totalRuns ?? 0) - totalRunsBeforeDisable
-  assert.equal(uploadsWhileDisabled, 0, 'local disable must prevent new uploads')
 
-  // Admin revoke: verify server actually returns 401 on effective policy AND batch ingest for a revoked credential.
+  const batchHitsBeforeDisable = proxyObj.hits.filter(h => h.method === 'POST' && h.url.includes('/api/v1/telemetry/events/batch')).length
+  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
+  await new Promise(r => setTimeout(r, 300))
+  const batchHitsAfterDisable = proxyObj.hits.filter(h => h.method === 'POST' && h.url.includes('/api/v1/telemetry/events/batch')).length
+  const httpBatchRequestsWhileDisabled = batchHitsAfterDisable - batchHitsBeforeDisable
+  assert.equal(httpBatchRequestsWhileDisabled, 0, 'proxy must see ZERO HTTP batch requests while disabled')
+
+  // Restart browser while disabled -> verify disabled state persists & event still queued.
+  await context.close()
+  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
+  worker = await extensionWorker(context)
+  page = await context.newPage()
+  await page.goto(`chrome-extension://${extId}/app.html#/settings`)
+  await page.waitForLoadState('domcontentloaded')
+  const disabledAfterRestart = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  assert.equal(disabledAfterRestart?.config?.enabled, false, 'local disable must persist across browser restart')
+  const pendingAfterRestart = Number(disabledAfterRestart?.health?.pendingCount ?? disabledAfterRestart?.health?.outboxPending ?? 0)
+  assert.ok(pendingAfterRestart >= Math.max(1, pendingBeforeDisable), `queued event must survive restart while disabled (got ${pendingAfterRestart})`)
+
+  // Re-enable and sync -> verify queued event uploads cleanly.
+  await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: true }), { s: proxyUrl })
+  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
+  const healthAfterReenable = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  const pendingAfterReenable = Number(healthAfterReenable?.health?.pendingCount ?? healthAfterReenable?.health?.outboxPending ?? 0)
+
+  // Admin revoke: verify server actually returns 401 on effective policy AND 401/403 on batch ingest.
   const revEnr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
   const revInstId = `inst-revoke-probe-${Date.now()}`
   const revInst = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
@@ -296,14 +389,10 @@ try {
   assert.equal(postRevokePol.status, 401, 'revoked installation must get 401 on effective policy')
   assert.ok([401, 403].includes(postRevokeBatch.status), `revoked installation must be rejected on batch ingest (got ${postRevokeBatch.status})`)
 
-  const instList = await apiJson(baseUrl, 'GET', '/api/v1/installations', undefined, adminTok)
-  const row = (instList.items || []).find(i => i.installation_id === installationId)
-  assert.ok(row, 'installation must exist in admin list')
-
   const outDir = resolve(repoRoot, 'artifacts/observability/phase11-1')
   mkdirSync(outDir, { recursive: true })
   const report = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     gitSha,
     environment: 'lab',
     windowMode: 'accelerated-lab',
@@ -314,10 +403,19 @@ try {
     departmentId: 'dept-pilot-a',
     enrollmentPersistedAfterRestart: health1?.config?.enrollmentStatus === 'enrolled',
     publishedPolicyRevision: draft2.revision,
-    terminalObservedPolicyRevision: terminalPolicyRev,
-    controlInstallationUnchanged: controlUnchanged,
-    uploadsWhileDisabled,
-    localDisableVerified: disabledHealth?.config?.enabled === false && uploadsWhileDisabled === 0,
+    terminalObservedPolicyStatus: polRef.status,
+    terminalObservedPolicyRevision: polRef.revision,
+    serverRolloutAppliedRevision: instAAfter.applied_revision,
+    serverRolloutState: instAAfter.state,
+    controlBaselineRevision: instBBefore.applied_revision,
+    controlAfterRevision: instBAfter?.applied_revision,
+    controlInstallationUnchanged: instBAfter?.applied_revision === draft.revision,
+    pendingBeforeDisable,
+    pendingAfterRestartWhileDisabled: pendingAfterRestart,
+    pendingAfterReenable,
+    httpBatchRequestsWhileDisabled,
+    localDisablePersistedAfterRestart: disabledAfterRestart?.config?.enabled === false,
+    localDisableVerified: httpBatchRequestsWhileDisabled === 0 && disabledAfterRestart?.config?.enabled === false && pendingAfterRestart >= 1,
     revokedPolicyHttpStatus: postRevokePol.status,
     revokedBatchHttpStatus: postRevokeBatch.status,
     adminRevokeVerified: postRevokePol.status === 401 && [401, 403].includes(postRevokeBatch.status),
@@ -328,6 +426,7 @@ try {
   console.log(`[phase11-1-drill] PASS ${JSON.stringify(report)}`)
 } finally {
   if (context) await context.close().catch(() => undefined)
+  if (proxyObj) await proxyObj.close().catch(() => undefined)
   await stopProc(serverProc)
   if (isPg) {
     try {

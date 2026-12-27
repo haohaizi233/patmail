@@ -166,7 +166,7 @@ def _snapshot_pg_baseline(app: Any) -> dict[str, Any]:
             "'runCount', (SELECT COUNT(*) FROM workflow_runs_v2),"
             "'operationCount', (SELECT COUNT(*) FROM business_operation_states),"
             "'runIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || run_id, ',' ORDER BY organization_id, installation_id, run_id)) FROM workflow_runs_v2), 'empty'),"
-            "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
+            "'operationIdsDigest', COALESCE((SELECT md5(string_agg(organization_id || ':' || installation_id || ':' || workflow_id || ':' || run_id || ':' || operation_id, ',' ORDER BY organization_id, installation_id, workflow_id, run_id, operation_id)) FROM business_operation_states), 'empty'),"
             "'activeCatalogDigest', COALESCE((SELECT active_digest FROM measurement_catalog_state WHERE id = 'singleton'), ''),"
             "'activeCatalogRevision', COALESCE((SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'), 0),"
             "'policyCount', (SELECT COUNT(*) FROM telemetry_policies),"
@@ -182,7 +182,9 @@ def _snapshot_pg_baseline(app: Any) -> dict[str, Any]:
         return parsed
 
 
-def test_w5_compare_restore_baseline_unit() -> None:
+def test_w5_compare_restore_baseline_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
     pilot = _load_pilot()
     base = {
         "eventCount": 3,
@@ -208,10 +210,25 @@ def test_w5_compare_restore_baseline_unit() -> None:
     ok_row, r_row = pilot._compare_restore_baseline(base, missing_row)
     assert ok_row is False and "MISMATCH:operationCount" in r_row
 
-    # Same count but wrong ID digest must fail.
+    # Same count but wrong ID digest (e.g. swapped installation_id) must fail.
     wrong_id = {**base, "runIdsDigest": "zzz"}
     ok_id, r_id = pilot._compare_restore_baseline(base, wrong_id)
     assert ok_id is False and "MISMATCH:runIdsDigest" in r_id
+
+    wrong_op_inst = {**base, "operationIdsDigest": "inst_swapped"}
+    ok_oi, r_oi = pilot._compare_restore_baseline(base, wrong_op_inst)
+    assert ok_oi is False and "MISMATCH:operationIdsDigest" in r_oi
+
+    # SQL must include installation_id in operationIdsDigest.
+    assert "installation_id" in pilot._pg_baseline_sql().split("operationIdsDigest", 1)[1].split("activeCatalogDigest", 1)[0]
+
+    # cmd_backup must fail closed (exit 1, no .dump / .meta.json) when baseline read fails.
+    out_dir = tmp_path / "backups"
+    monkeypatch.setattr(pilot, "_read_pg_baseline", lambda *_a, **_kw: None)
+    rc = pilot.cmd_backup(argparse.Namespace(profile="lab", env_file="", out_dir=str(out_dir)))
+    assert rc == 1
+    assert list(out_dir.glob("*.dump")) == []
+    assert list(out_dir.glob("*.meta.json")) == []
 
 
 @pytest.mark.postgres_only

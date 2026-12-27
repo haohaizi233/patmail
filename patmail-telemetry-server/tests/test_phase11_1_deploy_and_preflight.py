@@ -192,7 +192,7 @@ def test_preflight_real_initialized_db_and_catalog_state_negatives(managed_db_ur
     assert any(c["check"] == "active_catalog_state" and c["status"] == "FAIL" for c in empty_state["checks"])
 
 
-def test_observe_window_checkpoint_binding_and_device_coverage(tmp_path: Path) -> None:
+def test_observe_window_checkpoint_binding_and_device_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pilot = _load_pilot()
     out = tmp_path / "window.json"
 
@@ -213,23 +213,96 @@ def test_observe_window_checkpoint_binding_and_device_coverage(tmp_path: Path) -
     saved = pilot.json.loads(out.read_text(encoding="utf-8"))
     # Single observation without pre/window/post & real reported device MUST remain PENDING_FIELD.
     assert saved["status"] == "PENDING_FIELD"
+    assert saved["schemaVersion"] == 3
 
-    # Changing targetDate MUST be rejected with exit code 2.
+    # Changing targetDate or targetAlias MUST be rejected with exit code 2.
     diff_date = argparse.Namespace(**{**vars(base_args), "date": "2026-12-28"})
     assert pilot.cmd_observe_window(diff_date) == 2
 
-    # Changing targetAlias or pilotId MUST be rejected with exit code 2.
     diff_alias = argparse.Namespace(**{**vars(base_args), "target_alias": "other-gw"})
     assert pilot.cmd_observe_window(diff_alias) == 2
 
+    # Legacy checkpoint missing v3 binding fields MUST be rejected for migration (exit 2).
+    legacy_out = tmp_path / "legacy-window.json"
+    legacy_out.write_text('{"schemaVersion": 1, "targetDate": "2026-12-27", "samples": []}', encoding="utf-8")
+    assert pilot.cmd_observe_window(argparse.Namespace(**{**vars(base_args), "out": str(legacy_out)})) == 2
+
+    # Real /api/v1/installations contract uses last_received_at / last_sync_at / healthStatus.
+    # 2026-12-27T04:10:00Z = 2026-12-27 12:10:00+08:00 (inside Shanghai 12:00-14:00 window)
     cov = pilot._classify_device_coverage(
         [
-            {"installation_id": "d1", "last_seen_at": "2026-12-27T04:10:00Z", "online_status": "online"},
-            {"installation_id": "d2", "last_seen_at": None, "online_status": "offline"},
-            {"installation_id": "d3", "last_seen_at": "2026-12-26T04:00:00Z", "online_status": "online"},
+            {
+                "installation_id": "d-in",
+                "last_received_at": "2026-12-27T04:10:00Z",
+                "last_sync_at": None,
+                "healthStatus": "healthy",
+            },
+            {"installation_id": "d-never", "last_received_at": None, "last_sync_at": None, "healthStatus": "unknown"},
+            {
+                "installation_id": "d-hist",
+                "last_received_at": "2026-12-26T04:00:00Z",
+                "last_sync_at": None,
+                "healthStatus": "healthy",
+            },
+            {
+                "installation_id": "d-off",
+                "last_received_at": "2026-12-25T04:00:00Z",
+                "last_sync_at": None,
+                "healthStatus": "offline",
+            },
         ],
-        [{"reportedInstallations": ["d1"]}],
+        [],
+        target_date="2026-12-27",
+        total_verified_items=1,
     )
-    assert cov["byDevice"]["d1"] == "reported"
-    assert cov["byDevice"]["d2"] == "never_reported"
-    assert cov["byDevice"]["d3"] == "missing_sample"
+    assert cov["byDevice"]["d-in"] == "reported_in_window"
+    assert cov["byDevice"]["d-never"] == "never_reported"
+    assert cov["byDevice"]["d-hist"] == "historical_only"
+    assert cov["byDevice"]["d-off"] == "offline"
+
+    # Negative regression: lab profile + 1999 timestamp + apiError in window MUST NEVER yield FIELD_OBSERVED_OK.
+    neg_out = tmp_path / "neg-window.json"
+
+    def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
+        if url.endswith("/healthz"):
+            return {"status": "ok"}
+        if url.endswith("/readyz"):
+            return {"status": "ready"}
+        if "/api/v1/installations" in url:
+            if neg_call["phase"] == "window":
+                raise ValueError("simulated window API failure")
+            return {
+                "items": [
+                    {"installation_id": "hist-a", "last_received_at": "1999-12-31T04:00:00Z", "healthStatus": "healthy"},
+                    {"installation_id": "never-b", "last_received_at": None, "healthStatus": "unknown"},
+                ]
+            }
+        if "/api/v1/metrics/overview" in url:
+            return {"verifiedItems": 0, "syncedInstallations": 0}
+        return {"consistent": True, "projectionDriftCount": 0}
+
+    neg_call = {"phase": "pre"}
+    monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)
+    for ph in ("pre", "window", "post"):
+        neg_call["phase"] = ph
+        rc = pilot.cmd_observe_window(
+            argparse.Namespace(
+                profile="lab",
+                env_file="",
+                date="2000-01-01",
+                pilot_id="lab-neg",
+                target_alias="fake",
+                phase=ph,
+                server_url="http://127.0.0.1:9999",
+                token="read-tok",
+                duration_sec=0,
+                interval_sec=60,
+                out=str(neg_out),
+            )
+        )
+        assert rc == 0
+    neg_state = pilot.json.loads(neg_out.read_text(encoding="utf-8"))
+    assert neg_state["status"] != "FIELD_OBSERVED_OK"
+    assert neg_state["status"] == "FIELD_ANOMALY"
+    assert "NON_PILOT_ENVIRONMENT" in neg_state["anomalies"]
+    assert "SAMPLE_ERROR_DETECTED" in neg_state["anomalies"]
