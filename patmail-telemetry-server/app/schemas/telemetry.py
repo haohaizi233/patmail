@@ -135,7 +135,7 @@ class EnrollmentTokenCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     departmentId: str | None = Field(default=None, max_length=64)
     purpose: str = Field(default="terminal_enroll", max_length=64)
-    expiresInHours: int = Field(default=24, ge=1, le=720)
+    expiresInHours: int = Field(default=72, ge=1, le=720)
 
 
 class EnrollmentTokenResponse(BaseModel):

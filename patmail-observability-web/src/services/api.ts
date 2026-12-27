@@ -176,6 +176,7 @@ export interface ErrorItem {
 
 export interface InstallationItem {
   installation_id: string
+  department_id?: string | null
   extension_version: string
   desktop_version: string | null
   browser_major_version: number | null

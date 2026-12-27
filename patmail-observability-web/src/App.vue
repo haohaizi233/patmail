@@ -86,20 +86,41 @@ const runFilterStatus = ref('')
 const enrollDeptInput = ref('')
 const issuedEnrollToken = ref('')
 const issuedEnrollExpires = ref('')
+const issuedEnrollOrg = ref('')
+const issuedEnrollDept = ref('')
 const enrollIssueMsg = ref('')
+let enrollClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearIssuedEnrollToken(): void {
+  if (enrollClearTimer !== null) {
+    clearTimeout(enrollClearTimer)
+    enrollClearTimer = null
+  }
+  issuedEnrollToken.value = ''
+  issuedEnrollExpires.value = ''
+  issuedEnrollOrg.value = ''
+  issuedEnrollDept.value = ''
+}
 
 async function issueEnrollmentToken(): Promise<void> {
   if (!session.value?.token) return
   enrollIssueMsg.value = ''
+  clearIssuedEnrollToken()
   try {
-    const res = await apiPost<{ enrollmentToken: string; expiresAt: string }>(
+    const res = await apiPost<{ enrollmentToken: string; expiresAt: string; organizationId?: string; departmentId?: string | null }>(
       '/api/v1/enrollment-tokens',
       { departmentId: enrollDeptInput.value.trim() || null, purpose: 'terminal_enroll', expiresInHours: 72 },
       session.value.token,
     )
     issuedEnrollToken.value = res.enrollmentToken
     issuedEnrollExpires.value = res.expiresAt
-    enrollIssueMsg.value = '已签发一次性注册凭证（72 小时内有效，请复制到插件设置页完成绑定）'
+    issuedEnrollOrg.value = res.organizationId || session.value.organizationId || ''
+    issuedEnrollDept.value = res.departmentId || enrollDeptInput.value.trim() || '未分配部门'
+    enrollIssueMsg.value = '已签发一次性注册凭证（仅显示一次，请勿转发至公开群；5 分钟或离开本页后自动清除）'
+    enrollClearTimer = setTimeout(() => {
+      clearIssuedEnrollToken()
+      enrollIssueMsg.value = '凭证已因超时自动清除显示'
+    }, 5 * 60_000)
   } catch (err) {
     enrollIssueMsg.value = err instanceof Error ? err.message : '签发失败'
   }
@@ -209,6 +230,7 @@ function formatTime(iso: string | null | undefined): string {
 
 async function doLogin(): Promise<void> {
   loginError.value = ''
+  clearIssuedEnrollToken()
   try {
     const res = await apiLogin(loginUser.value.trim(), loginPass.value)
     session.value = res
@@ -222,6 +244,8 @@ async function doLogin(): Promise<void> {
 
 function logout(): void {
   const tok = session.value?.token
+  clearIssuedEnrollToken()
+  enrollIssueMsg.value = ''
   if (tok) void apiLogout(tok)
   session.value = null
   localStorage.removeItem(SESSION_KEY)
@@ -230,6 +254,9 @@ function logout(): void {
 
 async function loadCurrentPage(): Promise<void> {
   if (!session.value?.token) return
+  if (activePage.value !== 'installations' && issuedEnrollToken.value) {
+    clearIssuedEnrollToken()
+  }
   const rangeCheck = validateDateRangeInput(dateFrom.value, dateTo.value)
   if (!rangeCheck.ok) {
     if (activeController) activeController.abort()
@@ -906,6 +933,9 @@ onBeforeUnmount(() => {
         <div v-if="issuedEnrollToken" class="token-box">
           <code class="token-code">{{ issuedEnrollToken }}</code>
           <button class="btn sm" @click="copyEnrollToken">复制凭证</button>
+          <button class="btn sm ghost" @click="clearIssuedEnrollToken">清除显示</button>
+          <span class="badge neutral">组织 {{ issuedEnrollOrg || '未知' }}</span>
+          <span class="badge neutral">部门 {{ issuedEnrollDept || '未分配' }}</span>
           <span class="badge neutral">有效期至 {{ formatTime(issuedEnrollExpires) }}</span>
         </div>
         <div v-if="enrollIssueMsg" class="alert-banner info" style="margin-top: 10px;">{{ enrollIssueMsg }}</div>
@@ -916,28 +946,30 @@ onBeforeUnmount(() => {
           <div class="card-title-group">
             <h3 class="card-title">
               已接入终端列表
-              <span class="badge neutral">{{ installations.length }}</span>
+              <span class="badge neutral">{{ installations.length }} 台设备</span>
             </h3>
-            <span class="card-sub">监控各终端扩展版本、兼容目标与最近上报状态</span>
+            <span class="card-sub">设备数不等于员工人数；未上报字段标注为「未知」，策略心跳不等同于业务上传成功</span>
           </div>
         </div>
         <div v-if="installations.length" class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>实例 ID</th>
+                <th>实例 ID（脱敏）</th>
+                <th>所属部门</th>
                 <th>扩展版本</th>
                 <th>兼容目标</th>
-                <th>最近收到日志</th>
-                <th>离线状态</th>
+                <th>上次业务上传</th>
+                <th>健康状态</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="inst in installations" :key="inst.installation_id">
                 <td><code>{{ inst.installation_id }}</code></td>
-                <td class="mono">{{ inst.extension_version }}</td>
-                <td class="muted">{{ inst.compatibility_target || '-' }}</td>
-                <td class="nowrap muted mono">{{ formatTime(inst.last_received_at) }}</td>
+                <td class="muted">{{ inst.department_id || '未分配' }}</td>
+                <td class="mono">{{ inst.extension_version || '未知' }}</td>
+                <td class="muted">{{ inst.compatibility_target || '未知' }}</td>
+                <td class="nowrap muted mono">{{ inst.last_received_at ? formatTime(inst.last_received_at) : '未知（尚未上报）' }}</td>
                 <td>
                   <span :class="statusBadgeClass(inst.healthStatus)">
                     {{ inst.healthStatus }}

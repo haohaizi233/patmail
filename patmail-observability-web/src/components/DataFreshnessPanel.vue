@@ -36,14 +36,14 @@ const showQualityWarning = computed(
   <div class="freshness">
     <span class="freshness-dot" aria-hidden="true" />
     <div class="freshness-items">
-      <span><strong>数据新鲜度：</strong>最近收到日志 {{ formatTime(overview?.lastDataSyncedAt) }}</span>
+      <span><strong>上次观测时间：</strong>{{ overview?.lastDataSyncedAt ? formatTime(overview.lastDataSyncedAt) : '未知（尚未上报）' }}</span>
       <span>·</span>
-      <span>已同步终端 <strong>{{ overview?.syncedInstallations ?? 0 }} / {{ overview?.totalInstallations ?? 0 }}</strong></span>
+      <span>已上报终端 <strong>{{ overview?.syncedInstallations ?? 0 }} / {{ overview?.totalInstallations ?? 0 }}</strong>（设备数非员工人数）</span>
       <span>·</span>
-      <span>未同步终端 <strong>{{ overview?.unsyncedInstallations ?? 0 }}</strong></span>
+      <span>未报告终端 <strong>{{ overview?.unsyncedInstallations ?? 0 }}</strong></span>
       <span>·</span>
       <span>待确认业务项 <strong>{{ overview?.pendingItems ?? 0 }}</strong></span>
-      <span class="freshness-note">（午休窗口 12:00–14:00 分散上报，未同步不代表今日无业务使用）</span>
+      <span class="freshness-note">（午休窗口 12:00–14:00 分散上报，未报告或离线不代表无业务使用）</span>
     </div>
   </div>
   <div

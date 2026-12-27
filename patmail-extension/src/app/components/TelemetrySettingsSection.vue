@@ -125,6 +125,24 @@ async function saveServerConfig(): Promise<void> {
   }
 }
 
+async function toggleLocalEnabled(): Promise<void> {
+  const nextEnabled = !config.value.enabled
+  const reply = await sendBg<{ ok?: boolean; config?: TelemetryConfigView }>({
+    action: 'configure',
+    serverBaseUrl: serverUrlInput.value.trim(),
+    enabled: nextEnabled,
+  })
+  if (reply?.ok && reply.config) {
+    config.value = reply.config
+    setNotice(
+      nextEnabled
+        ? '已开启运行日志本地采集与午休增量上传。'
+        : '已关闭运行日志：将停止本地采集与自动外发，不影响日常业务使用。',
+      nextEnabled ? 'ok' : 'warn',
+    )
+  }
+}
+
 async function testConnection(): Promise<void> {
   testing.value = true
   try {
@@ -245,19 +263,28 @@ onMounted(() => {
     <div class="tel-config-box">
       <div class="tel-field-row">
         <label class="tel-field">
-          <span>公网遥测服务地址</span>
-          <input v-model="serverUrlInput" type="url" placeholder="https://telemetry.example.internal" />
+          <span>1. 遥测服务地址（正式环境请使用可信 HTTPS）</span>
+          <input v-model="serverUrlInput" type="url" placeholder="https://telemetry.your-company.example" />
         </label>
         <label class="tel-field">
-          <span>一次性注册凭证（可选，仅指定部门时填写）</span>
-          <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="留空则在首次同步时自动免密绑定" />
+          <span>2. 一次性注册凭证（由管理员在管理端签发，仅使用一次）</span>
+          <input v-model="enrollmentTokenInput" type="password" autocomplete="off" placeholder="粘贴一次性注册凭证后点击「终端注册」" />
         </label>
       </div>
       <div class="tel-config-actions">
+        <button type="button" class="tel-btn ghost" @click="toggleLocalEnabled">
+          {{ config.enabled ? '本地停用日志' : '恢复日志采集' }}
+        </button>
         <button type="button" class="tel-btn ghost" @click="saveServerConfig">保存地址</button>
         <button type="button" class="tel-btn ghost" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连通' }}</button>
         <button type="button" class="tel-btn primary" :disabled="enrolling" @click="doEnroll">{{ enrolling ? '注册中…' : '终端注册' }}</button>
       </div>
+      <p v-if="config.enrollmentStatus === 'revoked' || config.enrollmentStatus === 'expired'" class="tel-notice is-warn" role="status">
+        当前终端授权已{{ config.enrollmentStatus === 'revoked' ? '被管理员撤销' : '过期' }}，本地日志已安全保留且已停止无效重试；请联系管理员重新签发一次性凭证后重新绑定。
+      </p>
+      <p v-else-if="!config.enabled" class="tel-notice is-warn" role="status">
+        已本地停用日志：当前不会采集新事件，也不会向服务器自动外发；历史本地记录已保留。
+      </p>
     </div>
 
     <div v-if="health" class="tel-stats-grid">
@@ -290,6 +317,7 @@ onMounted(() => {
     <div v-if="health" class="tel-meta">
       <span class="tel-chip">实例 <code>{{ health.installationId }}</code></span>
       <span v-if="config.organizationId" class="tel-chip">组织 <code>{{ config.organizationId }}</code></span>
+      <span v-if="config.departmentId" class="tel-chip">部门 <code>{{ config.departmentId }}</code></span>
       <span class="tel-chip">午休同步 {{ health.syncPolicy.timezone }} {{ health.syncPolicy.windowStart }}–{{ health.syncPolicy.windowEnd }}</span>
       <span class="tel-chip">{{ health.desktopMirrorAvailable ? `桌面副本已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 离线模式' }}</span>
       <span v-if="health.lastSyncError" class="tel-chip is-err">最近错误：{{ health.lastSyncError }}</span>
