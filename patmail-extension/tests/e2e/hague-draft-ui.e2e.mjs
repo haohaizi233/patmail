@@ -119,6 +119,7 @@ try{
  assert.equal(await page.locator('.hague-cases button').count(),0)
  await dispatchImport()
  await importDialog.getByRole('button',{name:'导入材料',exact:true}).click()
+ await page.locator('.hague-status').filter({hasText:'已识别 1 件案件'}).waitFor()
  await page.getByRole('button',{name:'重新检测',exact:true}).click()
  const create=page.getByRole('button',{name:'填写并保存本案草稿',exact:true})
  await create.waitFor();assert.equal(await create.isEnabled(),true)
