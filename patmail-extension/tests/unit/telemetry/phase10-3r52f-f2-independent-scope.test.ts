@@ -266,10 +266,18 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
         { cwd: repoRoot, stdio: 'pipe' },
       )
 
-      const doc = JSON.parse(readFileSync(outPath, 'utf8'))
-      const obsOne = doc.observations.find((o: { scenarioId: string }) => o.scenarioId === 'S-ONE')
-      const obsTwo = doc.observations.find((o: { scenarioId: string }) => o.scenarioId === 'S-TWO')
-      const obsBoth = doc.observations.find((o: { scenarioId: string }) => o.scenarioId === 'S-BOTH')
+      interface IndepObs {
+        scenarioId: string
+        installationIds: string[]
+        projection: { verified: number; totalRuns: number }
+      }
+      interface IndepDoc {
+        observations: IndepObs[]
+      }
+      const doc = JSON.parse(readFileSync(outPath, 'utf8')) as IndepDoc
+      const obsOne = doc.observations.find(o => o.scenarioId === 'S-ONE')!
+      const obsTwo = doc.observations.find(o => o.scenarioId === 'S-TWO')!
+      const obsBoth = doc.observations.find(o => o.scenarioId === 'S-BOTH')!
       expect(obsOne.projection.verified).toBe(1)
       expect(obsOne.projection.totalRuns).toBe(1)
       expect(obsOne.installationIds).toEqual(['inst-one'])
@@ -448,7 +456,9 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
         ],
         { cwd: repoRoot, stdio: 'pipe' },
       )
-      const indep = JSON.parse(readFileSync(outPath, 'utf8'))
+      const indep = JSON.parse(readFileSync(outPath, 'utf8')) as {
+        observations: Array<{ projection: { totalRuns: number; verified: number } }>
+      }
       expect(indep.observations[0].projection.totalRuns).toBe(201)
       expect(indep.observations[0].projection.verified).toBe(201)
 

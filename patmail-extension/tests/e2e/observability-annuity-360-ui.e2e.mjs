@@ -444,9 +444,7 @@ try {
   const q360Expected = { verified: 1, skipped: 1 }
   assert.deepEqual(q360Actual, q360Expected)
 
-  const annuityRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
   const annuityTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', annuityRunsResp.items || [])
-  const q360RunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
   const q360Targets = buildTargetRunsFromItems(orgId, 'qihu360Workspace', q360RunsResp.items || [])
   results.push(
     {
