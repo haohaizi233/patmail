@@ -351,20 +351,23 @@ class Database:
                 "ON measurement_catalog_history (idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
             )
-            # Seed revision 1 from an existing R4 active row ONLY when history is also empty (fresh migration).
+            # Seed revision 1 from an existing R4 active row ONLY when state, history, and versions are genuinely fresh.
             # If history already has rows while state is missing, preserve the anomaly so CatalogService fails closed.
             cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
             state_missing = cur.fetchone() is None
             cur.execute("SELECT 1 FROM measurement_catalog_history LIMIT 1")
             history_empty = cur.fetchone() is None
             if state_missing and history_empty:
+                cur.execute("SELECT COUNT(*) AS cnt FROM measurement_catalog_versions")
+                ver_row = cur.fetchone()
+                ver_count = int(ver_row["cnt"] if hasattr(ver_row, "keys") else ver_row[0]) if ver_row is not None else 0
                 cur.execute(
                     "SELECT content_digest, catalog_version, activated_by, activated_at "
                     "FROM measurement_catalog_versions WHERE is_active = 1 "
                     "ORDER BY activated_at DESC LIMIT 1"
                 )
                 row = cur.fetchone()
-                if row is not None:
+                if row is not None and ver_count == 1:
                     digest = str(row["content_digest"] if hasattr(row, "keys") else row[0])
                     ver = str(row["catalog_version"] if hasattr(row, "keys") else row[1])
                     actor = str(row["activated_by"] if hasattr(row, "keys") else row[2])
@@ -473,6 +476,76 @@ class Database:
                 "ON historical_resolution_batches (organization_id, idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
             )
+
+    def ensure_phase10_3r52e_schema(self, *, backfill_chunk_size: int = 1000) -> dict[str, int]:
+        """Idempotently add indexed occurred_at_us & timestamp_quality and backfill in resumable batches (E02)."""
+        from app.domain.timestamps import parse_rfc3339_utc
+
+        cols = [
+            ("occurred_at_us", "BIGINT"),
+            ("timestamp_quality", "TEXT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in cols:
+                    cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                existing = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for name, col_type in cols:
+                    if name not in existing:
+                        cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN {name} {col_type}")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_org_cat_time "
+                "ON telemetry_events (organization_id, catalog_identity_state, occurred_at_us, event_id)"
+            )
+
+        chunk = max(1, min(backfill_chunk_size, 5000))
+        valid_updated = 0
+        invalid_marked = 0
+        while True:
+            with self.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.db_adapt_sql(
+                        "SELECT event_id, occurred_at FROM telemetry_events "
+                        "WHERE timestamp_quality IS NULL "
+                        "ORDER BY event_id ASC LIMIT ?"
+                    )
+                    if hasattr(self, "db_adapt_sql")
+                    else self.adapt_sql(
+                        "SELECT event_id, occurred_at FROM telemetry_events "
+                        "WHERE timestamp_quality IS NULL "
+                        "ORDER BY event_id ASC LIMIT ?"
+                    ),
+                    (chunk,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    eid = str(r["event_id"] if hasattr(r, "keys") else r[0])
+                    raw_ts = str(r["occurred_at"] if hasattr(r, "keys") else r[1])
+                    try:
+                        _dt, _canon, epoch_us = parse_rfc3339_utc(raw_ts)
+                        cur.execute(
+                            self.adapt_sql(
+                                "UPDATE telemetry_events SET occurred_at_us = ?, timestamp_quality = 'valid' WHERE event_id = ?"
+                            ),
+                            (epoch_us, eid),
+                        )
+                        valid_updated += 1
+                    except ValueError:
+                        cur.execute(
+                            self.adapt_sql(
+                                "UPDATE telemetry_events SET occurred_at_us = NULL, timestamp_quality = 'invalid_legacy' "
+                                "WHERE event_id = ?"
+                            ),
+                            (eid,),
+                        )
+                        invalid_marked += 1
+        return {"validUpdated": valid_updated, "invalidMarked": invalid_marked}
 
     def health_check(self) -> bool:
         try:

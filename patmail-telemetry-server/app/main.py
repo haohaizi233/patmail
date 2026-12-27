@@ -24,6 +24,7 @@ from app.domain.catalog_service import (
 )
 from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
+from app.domain.timestamps import parse_rfc3339_utc
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
@@ -104,12 +105,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r5_schema()
     db.ensure_phase10_3r51_schema()
     db.ensure_phase10_3r52a_schema()
+    db.ensure_phase10_3r52e_schema()
     repo = TelemetryRepository(db)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog()
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
     catalog_service.bootstrap()
-    historical_resolution = HistoricalResolutionService(db, repo)
+    historical_resolution = HistoricalResolutionService(db, repo, catalog_service=catalog_service)
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
     app.state.settings = cfg
@@ -399,6 +401,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     RejectedEvent(eventId=ev_id, reason="event_validation_failed", errorCode="SCHEMA_INVALID", permanent=True)
                 )
                 continue
+            try:
+                _ev_dt, _ev_canon, ev_us = parse_rfc3339_utc(ev.occurredAt)
+            except ValueError:
+                pre_rejected.append(
+                    RejectedEvent(
+                        eventId=ev_id,
+                        reason="invalid_event_timestamp",
+                        errorCode="INVALID_EVENT_TIMESTAMP",
+                        permanent=True,
+                    )
+                )
+                continue
             contract_res = active_snapshot.validate_business_event(
                 event_type=ev.eventType,
                 workflow_id=ev.workflow.workflowId if ev.workflow else None,
@@ -436,6 +450,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "original_catalog_version": batch.catalogVersion,
                 "original_catalog_digest": batch.catalogDigest,
                 "classification_reason": contract_res.reason,
+                "occurred_at_us": ev_us,
+                "timestamp_quality": "valid",
             }
 
         accepted, duplicates, rejected = repo.ingest_events_atomic(

@@ -18,7 +18,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.core.database import Database
@@ -61,6 +61,23 @@ class CatalogUnavailableError(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+CatalogAuthorityState = Literal["uninitialized", "consistent", "refresh_required", "inconsistent", "unavailable"]
+
+
+@dataclass(frozen=True)
+class CatalogAuthorityCheck:
+    """Single authoritative DB state check result shared by reads, writes, and health checks (E01)."""
+
+    state: CatalogAuthorityState
+    error_code: str | None
+    db_rev: int | None
+    db_digest: str | None
+    db_updated_at: str | None
+    hist_rev: int | None
+    hist_digest: str | None
+    version_count: int
 
 
 @dataclass(frozen=True)
@@ -147,45 +164,87 @@ class MeasurementCatalogService:
             catalog=isolated,
         )
 
+    def inspect_authority_on_cursor(self, cur: Any) -> CatalogAuthorityCheck:
+        """Inspect singleton pointer, latest commit history, and version count in ONE SQL statement."""
+        cur.execute(
+            """
+            SELECT
+              s.revision AS state_revision,
+              s.active_digest AS state_digest,
+              s.updated_at AS state_updated_at,
+              h.revision AS hist_revision,
+              h.to_digest AS hist_digest,
+              (SELECT COUNT(*) FROM measurement_catalog_versions) AS version_count
+            FROM (SELECT 1 AS anchor) AS _a
+            LEFT JOIN (
+              SELECT revision, active_digest, updated_at
+              FROM measurement_catalog_state
+              WHERE id = 'singleton'
+            ) AS s ON 1 = 1
+            LEFT JOIN (
+              SELECT revision, to_digest
+              FROM measurement_catalog_history
+              ORDER BY revision DESC
+              LIMIT 1
+            ) AS h ON 1 = 1
+            """
+        )
+        row = cur.fetchone()
+        if row is None:
+            return CatalogAuthorityCheck("uninitialized", None, None, None, None, None, None, 0)
+        state_rev = _row_val(row, "state_revision", 0)
+        state_digest = _row_val(row, "state_digest", 1)
+        state_updated_at = _row_val(row, "state_updated_at", 2)
+        hist_rev = _row_val(row, "hist_revision", 3)
+        hist_digest = _row_val(row, "hist_digest", 4)
+        ver_cnt_raw = _row_val(row, "version_count", 5)
+        ver_cnt = int(ver_cnt_raw) if ver_cnt_raw is not None else 0
+
+        db_rev = int(state_rev) if state_rev is not None else None
+        db_digest = str(state_digest) if state_digest is not None else None
+        db_updated_at = str(state_updated_at) if state_updated_at is not None else None
+        h_rev = int(hist_rev) if hist_rev is not None else None
+        h_digest = str(hist_digest) if hist_digest is not None else None
+
+        if db_rev is None:
+            if h_rev is not None:
+                return CatalogAuthorityCheck("inconsistent", "CATALOG_STATE_MISSING", None, None, None, h_rev, h_digest, ver_cnt)
+            if ver_cnt > 0:
+                return CatalogAuthorityCheck(
+                    "inconsistent", "CATALOG_INITIALIZED_WITHOUT_STATE", None, None, None, None, None, ver_cnt
+                )
+            return CatalogAuthorityCheck("uninitialized", None, None, None, None, None, None, 0)
+
+        if h_rev is None:
+            return CatalogAuthorityCheck(
+                "inconsistent", "CATALOG_HISTORY_MISSING", db_rev, db_digest, db_updated_at, None, None, ver_cnt
+            )
+        if db_rev < h_rev:
+            return CatalogAuthorityCheck(
+                "inconsistent", "CATALOG_REVISION_REGRESSION", db_rev, db_digest, db_updated_at, h_rev, h_digest, ver_cnt
+            )
+        if db_rev > h_rev:
+            return CatalogAuthorityCheck(
+                "inconsistent", "CATALOG_REVISION_AHEAD", db_rev, db_digest, db_updated_at, h_rev, h_digest, ver_cnt
+            )
+        if db_digest != h_digest:
+            return CatalogAuthorityCheck(
+                "inconsistent", "CATALOG_SNAPSHOT_CONFLICT", db_rev, db_digest, db_updated_at, h_rev, h_digest, ver_cnt
+            )
+        return CatalogAuthorityCheck("consistent", None, db_rev, db_digest, db_updated_at, h_rev, h_digest, ver_cnt)
+
+    def inspect_authority_atomic(self) -> CatalogAuthorityCheck:
+        with self.db.transaction() as conn:
+            return self.inspect_authority_on_cursor(conn.cursor())
+
     def _read_state_and_history_atomic(
         self,
     ) -> tuple[tuple[int, str, str] | None, tuple[int, str] | None]:
-        """Read singleton catalog pointer and latest history row in ONE atomic SQL snapshot."""
-        with self.db.transaction() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT
-                  s.revision AS state_revision,
-                  s.active_digest AS state_digest,
-                  s.updated_at AS state_updated_at,
-                  h.revision AS hist_revision,
-                  h.to_digest AS hist_digest
-                FROM (SELECT 1 AS anchor) AS _a
-                LEFT JOIN (
-                  SELECT revision, active_digest, updated_at
-                  FROM measurement_catalog_state
-                  WHERE id = 'singleton'
-                ) AS s ON 1 = 1
-                LEFT JOIN (
-                  SELECT revision, to_digest
-                  FROM measurement_catalog_history
-                  ORDER BY revision DESC
-                  LIMIT 1
-                ) AS h ON 1 = 1
-                """
-            )
-            row = cur.fetchone()
-            if row is None:
-                return None, None
-            state_rev = _row_val(row, "state_revision", 0)
-            state_digest = _row_val(row, "state_digest", 1)
-            state_updated_at = _row_val(row, "state_updated_at", 2)
-            hist_rev = _row_val(row, "hist_revision", 3)
-            hist_digest = _row_val(row, "hist_digest", 4)
-            state = (int(state_rev), str(state_digest), str(state_updated_at)) if state_rev is not None else None
-            hist_latest = (int(hist_rev), str(hist_digest)) if hist_rev is not None else None
-            return state, hist_latest
+        """Compatibility wrapper over inspect_authority_atomic() returning (state, hist_latest)."""
+        check = self.inspect_authority_atomic()
+        state = (check.db_rev, check.db_digest or "", check.db_updated_at or "") if check.db_rev is not None else None
+        hist_latest = (check.hist_rev, check.hist_digest or "") if check.hist_rev is not None else None
+        return state, hist_latest
 
     def _read_history_latest(self) -> tuple[int, str] | None:
         with self.db.transaction() as conn:
@@ -197,10 +256,10 @@ class MeasurementCatalogService:
             return int(_row_val(row, "revision", 0)), str(_row_val(row, "to_digest", 1))
 
     def acquire_active_snapshot(self) -> ActiveCatalogSnapshot:
-        """Return a consistent immutable ActiveCatalogSnapshot verified against the DB pointer & history.
+        """Return a consistent immutable ActiveCatalogSnapshot verified against the DB pointer, history & versions.
 
-        Performs lightweight DB revision/history checks per call (O(1) regardless of batch size).
-        Raises CatalogUnavailableError instead of returning a known-stale snapshot on DB/digest/history errors.
+        Performs ONE atomic O(1) DB snapshot check per call.
+        Raises CatalogUnavailableError on any authoritative inconsistency.
         """
         try:
             state, hist_latest = self._read_state_and_history_atomic()
@@ -208,13 +267,24 @@ class MeasurementCatalogService:
             self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
             raise CatalogUnavailableError("db_revision_check_failed") from exc
 
+        # Re-run full check including version_count only when state/hist look abnormal.
         if state is None:
-            if self._has_initialized_db_state or self.catalog.runtime_revision > 0 or hist_latest is not None:
+            try:
+                full_check = self.inspect_authority_atomic()
+            except Exception as exc:
+                self.catalog.mark_stale("DB_REVISION_SYNC_FAILED")
+                raise CatalogUnavailableError("db_revision_check_failed") from exc
+            if (
+                full_check.state == "inconsistent"
+                or self._has_initialized_db_state
+                or self.catalog.runtime_revision > 0
+                or hist_latest is not None
+            ):
+                code = full_check.error_code or "CATALOG_STATE_MISSING"
                 with self._sync_lock:
                     self._active_snapshot = None
-                self.catalog.mark_stale("CATALOG_STATE_MISSING")
-                raise CatalogUnavailableError("CATALOG_STATE_MISSING")
-            # No state row in DB yet (e.g. fresh file-only test); return view only if runtime has a snapshot.
+                self.catalog.mark_stale(code)
+                raise CatalogUnavailableError(code)
             with self._sync_lock:
                 cur_snap = self._active_snapshot
                 if cur_snap is not None:
@@ -233,18 +303,27 @@ class MeasurementCatalogService:
 
         self._has_initialized_db_state = True
         db_rev, db_digest, _updated_at = state
-        if hist_latest is not None:
-            hist_rev, hist_digest = hist_latest
-            if db_rev < hist_rev:
-                with self._sync_lock:
-                    self._active_snapshot = None
-                self.catalog.mark_stale("CATALOG_REVISION_REGRESSION")
-                raise CatalogUnavailableError("CATALOG_REVISION_REGRESSION")
-            if db_rev == hist_rev and db_digest != hist_digest:
-                with self._sync_lock:
-                    self._active_snapshot = None
-                self.catalog.mark_stale("CATALOG_SNAPSHOT_CONFLICT")
-                raise CatalogUnavailableError("CATALOG_SNAPSHOT_CONFLICT")
+        if hist_latest is None:
+            with self._sync_lock:
+                self._active_snapshot = None
+            self.catalog.mark_stale("CATALOG_HISTORY_MISSING")
+            raise CatalogUnavailableError("CATALOG_HISTORY_MISSING")
+        hist_rev, hist_digest = hist_latest
+        if db_rev < hist_rev:
+            with self._sync_lock:
+                self._active_snapshot = None
+            self.catalog.mark_stale("CATALOG_REVISION_REGRESSION")
+            raise CatalogUnavailableError("CATALOG_REVISION_REGRESSION")
+        if db_rev > hist_rev:
+            with self._sync_lock:
+                self._active_snapshot = None
+            self.catalog.mark_stale("CATALOG_REVISION_AHEAD")
+            raise CatalogUnavailableError("CATALOG_REVISION_AHEAD")
+        if db_digest != hist_digest:
+            with self._sync_lock:
+                self._active_snapshot = None
+            self.catalog.mark_stale("CATALOG_SNAPSHOT_CONFLICT")
+            raise CatalogUnavailableError("CATALOG_SNAPSHOT_CONFLICT")
         cached = self._active_snapshot
         if (
             cached is not None
@@ -299,29 +378,16 @@ class MeasurementCatalogService:
             return active
 
     def bootstrap(self) -> dict[str, Any]:
-        """Load active catalog and revision from DB; seed from trusted file only if DB is genuinely empty."""
+        """Load active catalog and revision from DB; seed from trusted file ONLY if DB is provably uninitialized."""
         with self._sync_lock:
-            state, hist_latest = self._read_state_and_history_atomic()
-            if state is None and hist_latest is not None:
+            auth = self.inspect_authority_atomic()
+            if auth.state == "inconsistent":
                 self._has_initialized_db_state = True
                 self._active_snapshot = None
-                self.catalog.mark_stale("CATALOG_STATE_MISSING")
+                self.catalog.mark_stale(auth.error_code or "CATALOG_INCONSISTENT")
                 return self.catalog.summary()
-            if state is not None and hist_latest is not None:
-                s_rev, s_digest, _ = state
-                h_rev, h_digest = hist_latest
-                if s_rev < h_rev:
-                    self._has_initialized_db_state = True
-                    self._active_snapshot = None
-                    self.catalog.mark_stale("CATALOG_REVISION_REGRESSION")
-                    return self.catalog.summary()
-                if s_rev == h_rev and s_digest != h_digest:
-                    self._has_initialized_db_state = True
-                    self._active_snapshot = None
-                    self.catalog.mark_stale("CATALOG_SNAPSHOT_CONFLICT")
-                    return self.catalog.summary()
             row = self._read_active_db_row()
-            if row is not None:
+            if row is not None and auth.state == "consistent":
                 revision, raw_json, activated_at = row
                 self._has_initialized_db_state = True
                 try:
@@ -891,24 +957,56 @@ class MeasurementCatalogService:
         }
 
     def health_snapshot(self) -> dict[str, Any]:
-        db_state, hist_latest = self._read_state_and_history_atomic()
-        db_rev = db_state[0] if db_state is not None else 0
-        db_digest = db_state[1] if db_state is not None else None
+        try:
+            auth = self.inspect_authority_atomic()
+        except Exception:
+            summary = self.catalog.summary()
+            return {
+                "authorityState": "unavailable",
+                "activeCatalogVersion": summary.get("catalogVersion"),
+                "activeCatalogDigest": summary.get("contentDigest"),
+                "databaseRevision": 0,
+                "runtimeRevision": int(summary.get("runtimeRevision") or 0),
+                "snapshotConsistent": False,
+                "lastActivationAt": summary.get("lastActivationAt"),
+                "lastReloadAt": summary.get("lastReloadAt"),
+                "lastReloadErrorCode": "DB_REVISION_SYNC_FAILED",
+                "recoveryPending": True,
+            }
+        db_rev = auth.db_rev or 0
+        db_digest = auth.db_digest
         summary = self.catalog.summary()
         rt_rev = int(summary.get("runtimeRevision") or 0)
         rt_digest = summary.get("contentDigest")
-        history_ok = not (
-            hist_latest is not None
-            and (db_state is None or db_rev < hist_latest[0] or (db_rev == hist_latest[0] and db_digest != hist_latest[1]))
-        )
+        if (
+            auth.state == "consistent"
+            and bool(summary.get("snapshotConsistent", True))
+            and (rt_rev < db_rev or (rt_rev == db_rev and db_digest != rt_digest))
+        ):
+            try:
+                self.acquire_active_snapshot()
+                summary = self.catalog.summary()
+                rt_rev = int(summary.get("runtimeRevision") or 0)
+                rt_digest = summary.get("contentDigest")
+            except CatalogUnavailableError:
+                summary = self.catalog.summary()
+        if auth.state == "inconsistent":
+            self.catalog.mark_stale(auth.error_code or "CATALOG_INCONSISTENT")
+            summary = self.catalog.summary()
         consistent = (
-            bool(summary.get("snapshotConsistent", True))
-            and history_ok
+            auth.state in ("consistent", "uninitialized")
+            and bool(summary.get("snapshotConsistent", True))
             and (db_rev == rt_rev)
             and (db_digest is None or db_digest == rt_digest)
-            and not (rt_rev > 0 and db_state is None)
+            and not (rt_rev > 0 and auth.db_rev is None)
+        )
+        eff_authority: CatalogAuthorityState = (
+            "inconsistent"
+            if auth.state == "inconsistent"
+            else ("refresh_required" if auth.state == "consistent" and not consistent else auth.state)
         )
         return {
+            "authorityState": eff_authority,
             "activeCatalogVersion": summary.get("catalogVersion"),
             "activeCatalogDigest": summary.get("contentDigest"),
             "databaseRevision": db_rev,
@@ -916,6 +1014,6 @@ class MeasurementCatalogService:
             "snapshotConsistent": consistent,
             "lastActivationAt": summary.get("lastActivationAt"),
             "lastReloadAt": summary.get("lastReloadAt"),
-            "lastReloadErrorCode": summary.get("lastReloadErrorCode"),
+            "lastReloadErrorCode": auth.error_code if auth.state == "inconsistent" else summary.get("lastReloadErrorCode"),
             "recoveryPending": bool(summary.get("recoveryPending", False)) or not consistent,
         }

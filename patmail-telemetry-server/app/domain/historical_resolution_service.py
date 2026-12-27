@@ -23,7 +23,9 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.database import Database
+from app.domain.catalog_service import MeasurementCatalogService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog, validate_catalog_candidate
+from app.domain.timestamps import validate_filter_range
 from app.repositories.telemetry_repo import TelemetryRepository, _is_event_eligible, resolve_effective_operation_outcome
 
 
@@ -54,9 +56,29 @@ class HistoricalResolutionError(RuntimeError):
 
 
 class HistoricalResolutionService:
-    def __init__(self, db: Database, repo: TelemetryRepository) -> None:
+    def __init__(
+        self,
+        db: Database,
+        repo: TelemetryRepository,
+        catalog_service: MeasurementCatalogService | None = None,
+    ) -> None:
         self.db = db
         self.repo = repo
+        self.catalog_service = catalog_service
+
+    def _ensure_catalog_authority_on_cursor(self, cur: Any) -> int:
+        if self.catalog_service is None:
+            cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
+            row = cur.fetchone()
+            return int(_row_dict(row)["revision"]) if row is not None else 0
+        auth = self.catalog_service.inspect_authority_on_cursor(cur)
+        if auth.state != "consistent" or auth.db_rev is None:
+            raise HistoricalResolutionError(
+                503,
+                "CATALOG_UNAVAILABLE",
+                f"Authoritative measurement catalog inconsistent ({auth.error_code or auth.state})",
+            )
+        return auth.db_rev
 
     def _load_trusted_historical_catalog(self, digest: str) -> tuple[TrustedMeasurementCatalog, str]:
         if not digest or not digest.strip():
@@ -134,36 +156,11 @@ class HistoricalResolutionService:
         return "unique constraint" in msg or "duplicate key" in msg or "idx_hist_res_org_idem" in msg
 
     @staticmethod
-    def _validate_date_range(
-        date_from: str | None, date_to: str | None
-    ) -> tuple[str | None, str | None, datetime | None, datetime | None]:
-        dt_from: datetime | None = None
-        dt_to: datetime | None = None
-        if date_from:
-            try:
-                parsed = _parse_iso(date_from.strip())
-            except ValueError as exc:
-                raise HistoricalResolutionError(
-                    400, "INVALID_RESOLUTION_FILTER", f"Invalid 'from' timestamp: {date_from}"
-                ) from exc
-            if parsed.tzinfo is None:
-                raise HistoricalResolutionError(
-                    400, "INVALID_RESOLUTION_FILTER", "'from' timestamp must include timezone offset or 'Z'"
-                )
-            dt_from = parsed.astimezone(UTC)
-        if date_to:
-            try:
-                parsed = _parse_iso(date_to.strip())
-            except ValueError as exc:
-                raise HistoricalResolutionError(400, "INVALID_RESOLUTION_FILTER", f"Invalid 'to' timestamp: {date_to}") from exc
-            if parsed.tzinfo is None:
-                raise HistoricalResolutionError(
-                    400, "INVALID_RESOLUTION_FILTER", "'to' timestamp must include timezone offset or 'Z'"
-                )
-            dt_to = parsed.astimezone(UTC)
-        if dt_from is not None and dt_to is not None and dt_from > dt_to:
-            raise HistoricalResolutionError(400, "INVALID_RESOLUTION_FILTER", "'from' timestamp must not be later than 'to'")
-        return (_iso(dt_from) if dt_from else None), (_iso(dt_to) if dt_to else None), dt_from, dt_to
+    def _validate_date_range(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None, int | None, int | None]:
+        try:
+            return validate_filter_range(date_from, date_to)
+        except ValueError as exc:
+            raise HistoricalResolutionError(400, "INVALID_RESOLUTION_FILTER", str(exc)) from exc
 
     def _validate_installation_ids(self, cur: Any, organization_id: str, installation_ids: list[str] | None) -> list[str] | None:
         if installation_ids is None:
@@ -298,9 +295,8 @@ class HistoricalResolutionService:
     ) -> dict[str, Any]:
         if not reason or not reason.strip():
             raise HistoricalResolutionError(400, "REASON_REQUIRED", "reason is required for historical resolution")
-        norm_from, norm_to, dt_from, dt_to = self._validate_date_range(date_from, date_to)
+        norm_from, norm_to, from_us, to_us = self._validate_date_range(date_from, date_to)
         hist_cat, hist_version = self._load_trusted_historical_catalog(historical_catalog_digest)
-        catalog_rev = self._current_catalog_revision()
         now = _utc_now()
         expires_at = now + timedelta(minutes=max(1, min(ttl_minutes, 1440)))
         resolution_id = f"hres_{uuid4().hex[:16]}"
@@ -309,54 +305,62 @@ class HistoricalResolutionService:
         eligible_count = 0
         skipped_count = 0
         matched_count = 0
+        excluded_invalid_ts_count = 0
         skip_reasons: dict[str, int] = {}
         op_candidates: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            catalog_rev = self._ensure_catalog_authority_on_cursor(cur)
             norm_inst_ids = self._validate_installation_ids(cur, organization_id, installation_ids)
 
             if norm_inst_ids is not None and len(norm_inst_ids) == 0:
                 rows: list[dict[str, Any]] = []
             else:
-                clauses = [
+                scope_clauses = [
                     "organization_id = ?",
                     "event_type LIKE ?",
                     "catalog_identity_state = ?",
                     "COALESCE(measurement_eligible, 0) = 0",
                 ]
-                params: list[Any] = [organization_id, "business.item.%", source_state]
+                scope_params: list[Any] = [organization_id, "business.item.%", source_state]
                 if workflow_id:
-                    clauses.append("workflow_id = ?")
-                    params.append(workflow_id)
+                    scope_clauses.append("workflow_id = ?")
+                    scope_params.append(workflow_id)
                 if norm_inst_ids is not None:
                     placeholders = ",".join("?" for _ in norm_inst_ids)
-                    clauses.append(f"installation_id IN ({placeholders})")
-                    params.extend(norm_inst_ids)
-                if dt_from is not None:
-                    clauses.append("occurred_at >= ?")
-                    params.append(_iso(dt_from - timedelta(hours=24)))
-                if dt_to is not None:
-                    clauses.append("occurred_at <= ?")
-                    params.append(_iso(dt_to + timedelta(hours=24)))
+                    scope_clauses.append(f"installation_id IN ({placeholders})")
+                    scope_params.extend(norm_inst_ids)
+
+                # Count legacy rows with unparseable/missing timestamps in this scope without crashing.
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT COUNT(*) AS cnt FROM telemetry_events "
+                        f"WHERE {' AND '.join(scope_clauses)} AND occurred_at_us IS NULL"
+                    ),
+                    tuple(scope_params),
+                )
+                inv_row = cur.fetchone()
+                excluded_invalid_ts_count = int(_row_dict(inv_row)["cnt"]) if inv_row is not None else 0
+
+                clauses = [*scope_clauses, "occurred_at_us IS NOT NULL"]
+                params = list(scope_params)
+                if from_us is not None:
+                    clauses.append("occurred_at_us >= ?")
+                    params.append(from_us)
+                if to_us is not None:
+                    clauses.append("occurred_at_us <= ?")
+                    params.append(to_us)
+                bounded_limit = max(1, min(limit, 5000))
                 sql = (
                     "SELECT event_id, installation_id, workflow_id, event_type, sequence, certainty, "
-                    "metrics_json, attributes_json, occurred_at "
-                    f"FROM telemetry_events WHERE {' AND '.join(clauses)} ORDER BY occurred_at ASC, event_id ASC"
+                    "metrics_json, attributes_json, occurred_at, occurred_at_us "
+                    f"FROM telemetry_events WHERE {' AND '.join(clauses)} "
+                    "ORDER BY occurred_at_us ASC, event_id ASC LIMIT ?"
                 )
+                params.append(bounded_limit)
                 cur.execute(self.db.adapt_sql(sql), tuple(params))
-                raw_rows = [_row_dict(r) for r in cur.fetchall()]
-                filtered: list[tuple[datetime, str, dict[str, Any]]] = []
-                for r in raw_rows:
-                    ev_dt_raw = _parse_iso(str(r["occurred_at"]))
-                    ev_dt = ev_dt_raw.replace(tzinfo=UTC) if ev_dt_raw.tzinfo is None else ev_dt_raw.astimezone(UTC)
-                    if dt_from is not None and ev_dt < dt_from:
-                        continue
-                    if dt_to is not None and ev_dt > dt_to:
-                        continue
-                    filtered.append((ev_dt, str(r["event_id"]), r))
-                filtered.sort(key=lambda t: (t[0], t[1]))
-                rows = [t[2] for t in filtered[: max(1, min(limit, 5000))]]
+                rows = [_row_dict(r) for r in cur.fetchall()]
 
             matched_count = len(rows)
             for r in rows:
@@ -405,6 +409,12 @@ class HistoricalResolutionService:
                         "sequence": int(r.get("sequence") or 0),
                         "certainty": str(r.get("certainty") or ""),
                         "_metrics": metrics or {},
+                        "_business_unit": str(res.normalized_business_unit or ev_attrs.get("businessUnit") or "unknown_unit"),
+                        "_measurement_version": str(
+                            res.normalized_measurement_version
+                            if res.normalized_measurement_version is not None
+                            else (ev_attrs.get("measurementVersion") or 0)
+                        ),
                     }
                 )
 
@@ -437,6 +447,25 @@ class HistoricalResolutionService:
             # Remove zero entries so delta dicts stay crisp.
             outcome_deltas = {k: v for k, v in outcome_deltas.items() if v != 0}
             delta_by_key = {k: v for k, v in delta_by_key.items() if v != 0}
+            expected_dim_delta: dict[str, dict[str, int]] = {}
+            for op_key, ev_list in sorted(op_candidates.items()):
+                org_id, inst_id, wf, op_id, m_id = op_key
+                ev0 = ev_list[0]
+                b_unit_d = str(ev0.get("_business_unit") or "unknown_unit")
+                mv_d = str(ev0.get("_measurement_version") or "0")
+                dim_key = f"{wf}|{m_id}|{b_unit_d}|{mv_d}"
+                before_out, before_cnt, _ = self._load_op_observations(cur, org_id, inst_id, wf, op_id, m_id)
+                after_out, after_cnt, _ = self._load_op_observations(cur, org_id, inst_id, wf, op_id, m_id, extra_events=ev_list)
+                d_map = expected_dim_delta.setdefault(dim_key, {})
+                if before_out is not None and before_cnt:
+                    d_map[before_out] = d_map.get(before_out, 0) - before_cnt
+                if after_out is not None and after_cnt:
+                    d_map[after_out] = d_map.get(after_out, 0) + after_cnt
+            expected_dim_delta = {
+                dk: {ok: ov for ok, ov in dm.items() if ov != 0}
+                for dk, dm in expected_dim_delta.items()
+                if any(ov != 0 for ov in dm.values())
+            }
             affected_op_count = len(op_candidates)
             duplicate_event_count = max(0, eligible_count - affected_op_count)
 
@@ -456,6 +485,8 @@ class HistoricalResolutionService:
             estimated_delta = {
                 **outcome_deltas,
                 "expectedOutcomeDelta": outcome_deltas,
+                "expectedDimensionDelta": expected_dim_delta,
+                "excludedInvalidTimestampCount": excluded_invalid_ts_count,
                 "byMetricOutcome": delta_by_key,
                 "byWorkflow": by_workflow,
                 "byMetric": by_metric,
@@ -612,10 +643,8 @@ class HistoricalResolutionService:
                         f"expectedCatalogRevision ({expected_catalog_revision}) != preview revision ({persisted_rev})",
                     )
 
-                # Re-verify authoritative DB catalog revision inside transaction.
-                cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
-                rev_row = cur.fetchone()
-                db_rev = int(_row_dict(rev_row)["revision"]) if rev_row is not None else 0
+                # Re-verify authoritative DB catalog state & revision inside transaction (E01).
+                db_rev = self._ensure_catalog_authority_on_cursor(cur)
                 if db_rev != persisted_rev:
                     raise HistoricalResolutionError(
                         409,
@@ -739,11 +768,13 @@ class HistoricalResolutionService:
 
                 # Snapshot BEFORE operation states.
                 op_before: dict[tuple[str, str, str, str, str], tuple[str | None, int]] = {}
-                for _ev_id, m_id, _b_unit, _mv, inst_id, wf, op_id, _hv, _hd in pending_updates:
+                op_dim: dict[tuple[str, str, str, str, str], str] = {}
+                for _ev_id, m_id, b_unit, mv, inst_id, wf, op_id, _hv, _hd in pending_updates:
                     ok_key = (organization_id, inst_id, wf, op_id, m_id)
                     if ok_key not in op_before:
                         b_out, b_cnt, _ = self._load_op_observations(cur, *ok_key)
                         op_before[ok_key] = (b_out, b_cnt)
+                        op_dim[ok_key] = f"{wf}|{m_id}|{b_unit}|{mv if mv is not None else 0}"
 
                 for ev_id, m_id, b_unit, mv, inst_id, wf, op_id, hv, hd in pending_updates:
                     # STRICTLY preserve catalog_identity_state = 'legacy_unknown'!
@@ -794,24 +825,42 @@ class HistoricalResolutionService:
                     touched_ops.add((organization_id, inst_id, wf, op_id, m_id))
                     applied_count += 1
 
+                actual_dim_delta: dict[str, dict[str, int]] = {}
                 for op_key in sorted(touched_ops):
                     self.repo._rebuild_operation_projection(cur, *op_key, now_iso)
                     b_out, b_cnt = op_before.get(op_key, (None, 0))
                     a_out, a_cnt, _ = self._load_op_observations(cur, *op_key)
+                    dim_k = op_dim[op_key]
+                    dm = actual_dim_delta.setdefault(dim_k, {})
                     if b_out is not None and b_cnt:
                         actual_delta[b_out] = actual_delta.get(b_out, 0) - b_cnt
+                        dm[b_out] = dm.get(b_out, 0) - b_cnt
                     if a_out is not None and a_cnt:
                         actual_delta[a_out] = actual_delta.get(a_out, 0) + a_cnt
+                        dm[a_out] = dm.get(a_out, 0) + a_cnt
                 actual_delta = {k: v for k, v in actual_delta.items() if v != 0}
+                actual_dim_delta = {
+                    dk: {ok: ov for ok, ov in dm.items() if ov != 0}
+                    for dk, dm in actual_dim_delta.items()
+                    if any(ov != 0 for ov in dm.values())
+                }
                 expected_outcome_delta = est_meta.get("expectedOutcomeDelta") if isinstance(est_meta, dict) else None
+                expected_dim_delta = est_meta.get("expectedDimensionDelta") if isinstance(est_meta, dict) else None
                 if isinstance(expected_outcome_delta, dict) and actual_delta != expected_outcome_delta:
                     raise HistoricalResolutionError(
                         409,
                         "RESOLUTION_DELTA_MISMATCH",
                         f"Actual business delta {actual_delta} drifted from preview {expected_outcome_delta}; re-run preview",
                     )
+                if isinstance(expected_dim_delta, dict) and actual_dim_delta != expected_dim_delta:
+                    raise HistoricalResolutionError(
+                        409,
+                        "RESOLUTION_DELTA_MISMATCH",
+                        f"Actual dimensional delta {actual_dim_delta} drifted from preview {expected_dim_delta}; re-run preview",
+                    )
                 if isinstance(est_meta, dict):
                     est_meta["actualDelta"] = actual_delta
+                    est_meta["actualDimensionDelta"] = actual_dim_delta
 
                 cur.execute(
                     self.db.adapt_sql(
@@ -897,6 +946,7 @@ class HistoricalResolutionService:
                 return result
             if str(batch["status"]) != "applied":
                 raise HistoricalResolutionError(409, "INVALID_BATCH_STATUS", f"Cannot revoke batch in status '{batch['status']}'")
+            self._ensure_catalog_authority_on_cursor(cur)
 
             cur.execute(
                 self.db.adapt_sql(
@@ -1017,6 +1067,7 @@ class HistoricalResolutionService:
             "affectedOperationCount": int(est_dict.get("affectedOperationCount", 0)),
             "duplicateEventCount": int(est_dict.get("duplicateEventCount", 0)),
             "conflictingOperationCount": int(est_dict.get("conflictingOperationCount", 0)),
+            "excludedInvalidTimestampCount": int(est_dict.get("excludedInvalidTimestampCount", 0)),
             "estimatedDelta": est_dict,
             "catalogRevision": int(batch["catalog_revision"]),
             "reason": batch["reason"],

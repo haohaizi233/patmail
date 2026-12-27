@@ -489,8 +489,9 @@ class TelemetryRepository:
                         "metrics_json, attributes_json, "
                         "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
                         "measurement_classification, measurement_eligible, "
-                        "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason, "
+                        "occurred_at_us, timestamp_quality"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -537,6 +538,8 @@ class TelemetryRepository:
                         elig_info.get("original_catalog_version"),
                         elig_info.get("original_catalog_digest"),
                         elig_info.get("classification_reason"),
+                        elig_info.get("occurred_at_us"),
+                        elig_info.get("timestamp_quality") or "valid",
                     ),
                 )
                 accepted.append(ev.eventId)

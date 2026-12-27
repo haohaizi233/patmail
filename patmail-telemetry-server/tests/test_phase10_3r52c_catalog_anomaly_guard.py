@@ -156,6 +156,27 @@ def test_c03_same_revision_digest_conflict_rejected_without_poisoning_cache(mana
             app.state.db.adapt_sql("UPDATE measurement_catalog_state SET revision = 3, active_digest = ? WHERE id = 'singleton'"),
             (cat3["contentDigest"],),
         )
+        cur.execute(
+            app.state.db.adapt_sql(
+                "INSERT INTO measurement_catalog_history "
+                "(revision, action, from_digest, to_digest, catalog_version, actor_id, organization_id, "
+                "reason, idempotency_key, request_digest, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (
+                3,
+                "activate",
+                cat2["contentDigest"],
+                cat3["contentDigest"],
+                cat3["catalogVersion"],
+                "admin-c03",
+                "org-c03",
+                "recovery",
+                None,
+                cat3["contentDigest"],
+                "2026-12-26T08:00:00Z",
+            ),
+        )
 
     cfg_ok = client.get("/api/v1/telemetry/config")
     assert cfg_ok.status_code == 200, cfg_ok.text
