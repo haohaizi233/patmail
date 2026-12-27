@@ -7,6 +7,7 @@ NEVER prints secrets, tokens, or raw DSNs. NEVER deletes data volumes on `stop`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -55,7 +56,7 @@ def _now_iso() -> str:
 
 def _git_sha() -> str:
     try:
-        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=5, check=False)
+        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=5, check=False)  # noqa: S607
         return res.stdout.strip() if res.returncode == 0 else "unknown"
     except Exception:
         return "unknown"
@@ -86,7 +87,7 @@ def _compose_base(profile: str, env_file: str) -> list[str]:
 
 
 def _run(cmd: list[str], *, timeout: int = 120, input_text: str | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=REPO_ROOT, input=input_text, capture_output=True, text=True, timeout=timeout, check=check)
+    return subprocess.run(cmd, cwd=REPO_ROOT, input=input_text, capture_output=True, text=True, timeout=timeout, check=check)  # noqa: S603
 
 
 def _fetch_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, token: str = "", timeout: int = 10) -> dict[str, Any]:
@@ -369,7 +370,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
     cbase = _compose_base(args.profile, args.env_file)
     t0 = time.monotonic()
     with dump_path.open("wb") as fh:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603
             [*cbase, "exec", "-T", "postgres", "pg_dump", "-Fc", "-U", pg_user, "-d", pg_db],
             cwd=REPO_ROOT,
             stdout=fh,
@@ -396,11 +397,9 @@ def cmd_backup(args: argparse.Namespace) -> int:
         "dumpFile": dump_path.name,
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    try:
-        os.chmod(dump_path, 0o600)
-        os.chmod(meta_path, 0o600)
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        dump_path.chmod(0o600)
+        meta_path.chmod(0o600)
     print(json.dumps(meta, indent=2))
     return 0
 
@@ -435,7 +434,7 @@ def cmd_restore_check(args: argparse.Namespace) -> int:
             return 1
         created = True
         with dump_path.open("rb") as fh:
-            rr = subprocess.run(
+            rr = subprocess.run(  # noqa: S603
                 [*cbase, "exec", "-T", "postgres", "pg_restore", "--no-owner", "--no-privileges", "-U", pg_user, "-d", temp_db],
                 cwd=REPO_ROOT,
                 stdin=fh,
@@ -548,10 +547,8 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
         "updatedAt": _now_iso(),
     }
     if out.is_file():
-        try:
+        with contextlib.suppress(Exception):
             state = json.loads(out.read_text(encoding="utf-8"))
-        except Exception:
-            pass
     if args.server_url:
         try:
             health = _fetch_json(args.server_url.rstrip("/") + "/healthz", timeout=5)

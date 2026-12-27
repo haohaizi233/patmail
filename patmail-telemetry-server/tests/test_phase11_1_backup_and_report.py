@@ -12,7 +12,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -161,12 +161,17 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
     env = dict(os.environ)
     if parsed.password:
         env["PGPASSWORD"] = parsed.password
+    schema_opts = parse_qs(parsed.query).get("options", [])
+    schema_name = ""
+    if schema_opts and "search_path=" in schema_opts[0]:
+        schema_name = schema_opts[0].split("search_path=", 1)[1].strip()
 
     pg_args = ["-h", parsed.hostname or "127.0.0.1", "-p", str(parsed.port or 5432), "-U", parsed.username or "patmail"]
 
     t0 = time.monotonic()
+    dump_cmd = ["pg_dump", "-Fc", *pg_args, *(["-n", schema_name] if schema_name else []), base_db]
     with dump_file.open("wb") as fh:
-        d_proc = subprocess.run(["pg_dump", "-Fc", *pg_args, base_db], env=env, stdout=fh, stderr=subprocess.PIPE, check=False)
+        d_proc = subprocess.run(dump_cmd, env=env, stdout=fh, stderr=subprocess.PIPE, check=False)
     assert d_proc.returncode == 0, d_proc.stderr.decode("utf-8", "ignore")
     dump_sha = hashlib.sha256(dump_file.read_bytes()).hexdigest()
     dump_ms = round((time.monotonic() - t0) * 1000)
@@ -194,6 +199,8 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
         restore_ms = round((time.monotonic() - t1) * 1000)
 
         restored_url = f"postgresql://{parsed.username}:{parsed.password}@{parsed.hostname}:{parsed.port}/{temp_db}"
+        if schema_name:
+            restored_url += f"?options=-csearch_path%3D{schema_name}"
         r_app = create_app(
             Settings(
                 database_url=restored_url,

@@ -323,7 +323,7 @@ def _check_database(db_url: str, add: Any) -> bool:
                 for tbl, cols in _REQUIRED_COLUMNS.items():
                     if tbl not in tables:
                         continue
-                    present = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}  # noqa: S608
+                    present = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                     missing_cols.extend(f"{tbl}.{c}" for c in cols if c not in present)
                 add(
                     "database_columns_012",
