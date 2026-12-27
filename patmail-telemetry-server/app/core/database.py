@@ -56,8 +56,11 @@ class Database:
         with self.transaction() as conn:
             if self.is_postgres:
                 with conn.cursor() as cur:
-                    for stmt in [s.strip() for s in ddl.split(";") if s.strip()]:
-                        cur.execute(stmt)
+                    for raw_stmt in ddl.split(";"):
+                        lines = [ln for ln in raw_stmt.splitlines() if not ln.strip().startswith("--")]
+                        stmt = "\n".join(lines).strip()
+                        if stmt:
+                            cur.execute(stmt)
             else:
                 conn.executescript(ddl)
 
