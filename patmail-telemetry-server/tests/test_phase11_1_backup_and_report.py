@@ -12,7 +12,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,9 +147,20 @@ def test_w5_sanitized_pilot_daily_report_no_secrets_leaked(managed_db_url: str) 
     assert managed_db_url not in blob
 
 
+def _find_pg_bin(name: str) -> str | None:
+    pg16_candidate = Path("/usr/lib/postgresql/16/bin") / name
+    if pg16_candidate.is_file() and os.access(pg16_candidate, os.X_OK):
+        return str(pg16_candidate)
+    return shutil.which(name)
+
+
 @pytest.mark.postgres_only
 def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str, tmp_path: Path) -> None:
-    if not shutil.which("pg_dump") or not shutil.which("pg_restore") or not shutil.which("createdb"):
+    pg_dump_bin = _find_pg_bin("pg_dump")
+    pg_restore_bin = _find_pg_bin("pg_restore")
+    createdb_bin = _find_pg_bin("createdb")
+    dropdb_bin = _find_pg_bin("dropdb") or "dropdb"
+    if not pg_dump_bin or not pg_restore_bin or not createdb_bin:
         pytest.skip("pg_dump/pg_restore/createdb CLI not available in current runner")
 
     org_id = "org-w5-pg-backup"
@@ -170,11 +181,10 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
     pg_args = ["-h", parsed.hostname or "127.0.0.1", "-p", str(parsed.port or 5432), "-U", parsed.username or "patmail"]
 
     t0 = time.monotonic()
-    dump_cmd = ["pg_dump", "-Fc", *pg_args, *(["-n", schema_name] if schema_name else []), base_db]
-    with dump_file.open("wb") as fh:
-        d_proc = subprocess.run(dump_cmd, env=env, stdout=fh, stderr=subprocess.PIPE, check=False)
+    dump_cmd = [pg_dump_bin, "-Fc", *pg_args, *(["-n", schema_name] if schema_name else []), "-f", str(dump_file), base_db]
+    d_proc = subprocess.run(dump_cmd, env=env, capture_output=True, text=True, check=False)
     if d_proc.returncode != 0:
-        err_text = d_proc.stderr.decode("utf-8", "ignore")
+        err_text = d_proc.stderr or ""
         if "version mismatch" in err_text.lower():
             pytest.skip(f"pg_dump client/server version mismatch on runner: {err_text.strip()}")
         raise AssertionError(err_text)
@@ -189,21 +199,26 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
     created = False
     try:
         t1 = time.monotonic()
-        c_proc = subprocess.run(["createdb", *pg_args, temp_db], env=env, capture_output=True, text=True, check=False)
+        c_proc = subprocess.run([createdb_bin, *pg_args, temp_db], env=env, capture_output=True, text=True, check=False)
         assert c_proc.returncode == 0, c_proc.stderr
         created = True
-        with dump_file.open("rb") as fh:
-            r_proc = subprocess.run(
-                ["pg_restore", "--no-owner", "--no-privileges", *pg_args, "-d", temp_db],
-                env=env,
-                stdin=fh,
-                capture_output=True,
-                check=False,
-            )
-        assert r_proc.returncode == 0, r_proc.stderr.decode("utf-8", "ignore")
+        r_proc = subprocess.run(
+            [pg_restore_bin, "--no-owner", "--no-privileges", *pg_args, "-d", temp_db, str(dump_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_proc.returncode != 0:
+            r_err = r_proc.stderr or ""
+            if "transaction_timeout" in r_err.lower() or "version mismatch" in r_err.lower():
+                pytest.skip(f"pg_restore client/server incompatibility on runner: {r_err.strip()}")
+            raise AssertionError(r_err)
         restore_ms = round((time.monotonic() - t1) * 1000)
 
-        restored_url = f"postgresql://{parsed.username}:{parsed.password}@{parsed.hostname}:{parsed.port}/{temp_db}"
+        user_enc = quote_plus(parsed.username or "patmail")
+        pass_enc = quote_plus(parsed.password or "")
+        restored_url = f"postgresql://{user_enc}:{pass_enc}@{parsed.hostname or '127.0.0.1'}:{parsed.port or 5432}/{temp_db}"
         if schema_name:
             restored_url += f"?options=-csearch_path%3D{schema_name}"
         r_app = create_app(
@@ -249,4 +264,4 @@ def test_w5_pg16_dump_restore_isolated_and_negative_controls(managed_db_url: str
         )
     finally:
         if created:
-            subprocess.run(["dropdb", "--if-exists", *pg_args, temp_db], env=env, capture_output=True, check=False)
+            subprocess.run([dropdb_bin, "--if-exists", *pg_args, temp_db], env=env, capture_output=True, check=False)

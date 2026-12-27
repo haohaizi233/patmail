@@ -106,6 +106,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
+      - name: Ensure PostgreSQL 16 client tools for backup/restore drill
+        run: |
+          if [ -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+            echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          elif ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -q " 16\."; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client-16 || sudo apt-get install -y -qq postgresql-client
+            if [ -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+              echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+            fi
+          fi
       - name: Verify migrations, CLI, and auto-discovered dual-backend/PostgreSQL tests against PostgreSQL 16
         env:
           TELEMETRY_TEST_BACKEND: postgresql
@@ -156,6 +167,7 @@ jobs:
             artifacts/observability/r52f-time-scope.json
             artifacts/observability/r52f-pg16-explain.json
             artifacts/observability/r52f-child-sql.json
+            artifacts/observability/phase11-1/restore-check.json
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke
