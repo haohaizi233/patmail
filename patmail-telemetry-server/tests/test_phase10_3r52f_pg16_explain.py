@@ -90,7 +90,7 @@ def test_ac1172_pg16_explain_historical_preview_and_f1_time_range(managed_db_url
         org_id = orgs[i % 3]
         state = states[(i // 3) % 4]
         day_off = (i // 12) % 120
-        dt = base_dt + timedelta(days=day_off, minutes=i % 1440)
+        dt = base_dt + timedelta(days=day_off, minutes=(i * 97) % 1440)
         iso = dt.isoformat().replace("+00:00", "Z")
         ep_us = datetime_to_epoch_us(dt)
         inst_id = f"inst-{org_id}-{i % 5}"
@@ -147,7 +147,7 @@ def test_ac1172_pg16_explain_historical_preview_and_f1_time_range(managed_db_url
                 "valid",
             )
         )
-        if i % 5 == 0:
+        if (i // 3) % 4 == 1:
             run_batch.append(
                 (
                     org_id,
@@ -267,7 +267,7 @@ def test_ac1172_pg16_explain_historical_preview_and_f1_time_range(managed_db_url
         "postgresVersion": pg_version,
         "dataset": {
             "telemetryEvents": 12_000,
-            "workflowRunsV2": 2_400,
+            "workflowRunsV2": len(run_batch),
             "organizations": list(orgs),
             "catalogIdentityStates": list(states),
             "timeSpanDays": 120,

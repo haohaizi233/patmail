@@ -518,7 +518,7 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       projection: { totalRuns: 1, verified: 1 },
       ...overrides,
     })
-    const wrap = (obs: Record<string, unknown>) => ({
+    const wrap = (obs: ReturnType<typeof makeObs>) => ({
       schemaVersion: 2,
       evidenceKind: 'independent-server-observation' as const,
       jobName: 'chromium-observability-e2e',
@@ -546,12 +546,22 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
     delete noBothObs.targetRuns
     delete noBothObs.observedTargetRuns
     delete noBothObs.targetDigest
-    expect(mergeObservabilityEvidence([noBrowserTarget], { ...opts, independentServerDocs: [wrap(noBothObs)] }).ok).toBe(false)
+    expect(
+      mergeObservabilityEvidence([noBrowserTarget], {
+        ...opts,
+        independentServerDocs: [wrap(noBothObs as ReturnType<typeof makeObs>)],
+      }).ok,
+    ).toBe(false)
 
     // 3. Missing observedRunIds alone MUST FAIL.
     const noObsRunIds = makeObs() as Record<string, unknown>
     delete noObsRunIds.observedRunIds
-    expect(mergeObservabilityEvidence([makeBrowser()], { ...opts, independentServerDocs: [wrap(noObsRunIds)] }).ok).toBe(false)
+    expect(
+      mergeObservabilityEvidence([makeBrowser()], {
+        ...opts,
+        independentServerDocs: [wrap(noObsRunIds as ReturnType<typeof makeObs>)],
+      }).ok,
+    ).toBe(false)
 
     // 4. Mismatched / missing targetDigest MUST FAIL.
     const badDigest = makeObs({ targetDigest: 'deadbeefdeadbeef' })
