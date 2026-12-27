@@ -25,7 +25,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -444,8 +444,16 @@ try {
   const q360Expected = { verified: 1, skipped: 1 }
   assert.deepEqual(q360Actual, q360Expected)
 
-  const annuityTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', annuityRunsResp.items || [])
-  const q360Targets = buildTargetRunsFromItems(orgId, 'qihu360Workspace', q360RunsResp.items || [])
+  const browserAnnuityTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'patent-annuity-verification')
+  const browserQ360Targets = await readBrowserTargetRunsFromIdb(worker, orgId, 'qihu360Workspace')
+  assert.ok(browserAnnuityTargets.length >= 1, 'expected browser IDB targetRuns for patent-annuity-verification')
+  assert.ok(browserQ360Targets.length >= 1, 'expected browser IDB targetRuns for qihu360Workspace')
+  const apiAnnuityTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', annuityRunsResp.items || [])
+  const apiQ360Targets = buildTargetRunsFromItems(orgId, 'qihu360Workspace', q360RunsResp.items || [])
+  assert.deepEqual(browserAnnuityTargets, apiAnnuityTargets, 'browser IDB annuity targetRuns must match server API')
+  assert.deepEqual(browserQ360Targets, apiQ360Targets, 'browser IDB qihu360Workspace targetRuns must match server API')
+  const annuityTargets = browserAnnuityTargets
+  const q360Targets = browserQ360Targets
   results.push(
     {
       testId: 'E2E-ANNUITY-UI',

@@ -78,6 +78,33 @@ function digestIds(ids) {
   return createHash('sha256').update([...ids].sort().join('\n')).digest('hex')
 }
 
+function shanghaiHHMM(offsetMinutes = 0) {
+  const now = new Date(Date.now() + offsetMinutes * 60_000)
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now)
+  const map = Object.fromEntries(parts.map(p => [p.type, p.value]))
+  const hh = String(Number(map.hour ?? '0') % 24).padStart(2, '0')
+  const mm = String(Number(map.minute ?? '0')).padStart(2, '0')
+  return { hh, mm, text: `${hh}:${mm}`, minutesOfDay: Number(hh) * 60 + Number(mm) }
+}
+
+async function apiJson(baseUrl, method, path, body, token) {
+  const headers = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const resp = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const text = await resp.text()
+  if (!resp.ok) throw new Error(`${method} ${path} failed (${resp.status}): ${text}`)
+  return text ? JSON.parse(text) : {}
+}
+
 function checkProdDistClean(dir) {
   if (!existsSync(dir)) return true
   const marker = 'r52f-idb-fault-harness'
@@ -353,6 +380,31 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
     await store.close()
     return { rejectedLabels, keptMetricId: pending[0]?.event.attributes?.metricId, totalPending: pending.length }
   },
+
+  async runUploadClosureSeed(binding: EventCatalogBinding) {
+    const store = new TelemetryOutboxStore({ dbName: 'patmail-telemetry', release: { extensionVersion: '2.0.0' } })
+    const inputs = [
+      ...Array.from({ length: 5 }, (_, i) => makeNormalInput(i + 1, 'upload', binding)),
+      makeOversizedInput('ev-upload-big', 'run-upload-big', binding),
+    ]
+    await store.appendEventsBatch(inputs)
+    const pending = await store.listPendingEvents(50)
+    const dead = await store.listDeadLetters()
+    await store.close()
+    return {
+      expectedIds: ['ev-upload-1', 'ev-upload-2', 'ev-upload-3', 'ev-upload-4', 'ev-upload-5'].sort(),
+      pendingIds: pending.map(p => p.eventId).sort(),
+      deadIds: dead.map(d => d.eventId).sort(),
+    }
+  },
+
+  async readProductionIdbState() {
+    const store = new TelemetryOutboxStore({ dbName: 'patmail-telemetry', release: { extensionVersion: '2.0.0' } })
+    const counts = await store.getCounts()
+    const dead = await store.listDeadLetters()
+    await store.close()
+    return { counts, deadIds: dead.map(d => d.eventId).sort() }
+  },
 }
 `
   writeFileSync(join(buildRoot, 'src/app/r52f-idb-fault-harness.ts'), harnessTs, 'utf8')
@@ -377,7 +429,55 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
     ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)],
     { cwd: serverRoot, env: serverEnv, stdio: 'pipe' },
   )
+  serverProc.stdout?.on('data', () => { /* drained */ })
+  serverProc.stderr?.on('data', () => { /* drained */ })
   await waitForReady(baseUrl)
+  const boot = spawn(
+    pythonBin,
+    ['-m', 'app.cli', 'bootstrap-admin', '--username', 'r52f-idb-admin', '--org-id', orgId, '--password-stdin'],
+    { cwd: serverRoot, env: serverEnv, stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  boot.stdin.write('R52fStrongPass123!\n')
+  boot.stdin.end()
+  await new Promise((res, rej) => boot.on('exit', code => (code === 0 ? res() : rej(new Error(`bootstrap exited ${code}`)))))
+  const adminToken = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', {
+    username: 'r52f-idb-admin',
+    password: 'R52fStrongPass123!',
+  })).token
+  const nowClock = shanghaiHHMM(0)
+  const winStart = nowClock.minutesOfDay >= 10 ? shanghaiHHMM(-10).text : '00:00'
+  const winEnd = nowClock.minutesOfDay <= 23 * 60 + 25 ? shanghaiHHMM(30).text : '23:59'
+  const draft = await apiJson(
+    baseUrl,
+    'POST',
+    '/api/v1/policies/draft',
+    {
+      policyId: 'enterprise-default',
+      collection: {
+        enabled: true,
+        workflowLifecycle: true,
+        stepLifecycle: true,
+        businessOutcomes: true,
+        errors: true,
+        wal: true,
+        performance: { enabled: true, sampleRate: 1, slowThresholdMs: 3000 },
+      },
+      sync: {
+        enabled: true,
+        timezone: 'Asia/Shanghai',
+        windowStart: winStart,
+        windowEnd: winEnd,
+        jitterMinutes: 0,
+        maxBatchEvents: 500,
+        maxBatchBytes: 524288,
+        compression: 'gzip',
+        catchUpMissedWindow: true,
+      },
+    },
+    adminToken,
+  )
+  await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft.revision }, adminToken)
+  const enr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-r52f-idb' }, adminToken)
   const cfg = await (await fetch(`${baseUrl}/api/v1/telemetry/config`)).json()
   const binding = {
     state: 'known',
@@ -427,6 +527,48 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
   assert.equal(conflict.keptMetricId, 'annuity_verified')
   assert.equal(conflict.totalPending, 1)
 
+  // 5. Upload closure (AC1178 CR): 5 normal + 1 oversized dead-letter -> real chrome.alarms upload
+  //    -> independent SQL verifies ONLY the 5 normal event_ids landed and dead-letter stayed local.
+  assert.equal((await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: true }), { s: baseUrl }))?.ok, true)
+  assert.equal((await page.evaluate(({ s, t }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'enroll', serverBaseUrl: s, enrollmentToken: t }), { s: baseUrl, t: enr.enrollmentToken }))?.ok, true)
+  assert.equal((await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' })))?.ok, true)
+  const seeded = await page.evaluate(b => window.__r52fIdbHarness.runUploadClosureSeed(b), binding)
+  assert.deepEqual(seeded.pendingIds, seeded.expectedIds)
+  assert.deepEqual(seeded.deadIds, ['ev-upload-big'])
+
+  const deadline = Date.now() + 30_000
+  let idbAfter = null
+  while (Date.now() < deadline) {
+    await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
+    await new Promise(r => setTimeout(r, 1000))
+    idbAfter = await page.evaluate(() => window.__r52fIdbHarness.readProductionIdbState())
+    if (idbAfter.counts.pendingCount === 0 && idbAfter.counts.inFlightCount === 0 && idbAfter.counts.acknowledgedCount === 5) {
+      break
+    }
+  }
+  assert.equal(idbAfter.counts.pendingCount, 0, `expected 0 pending after upload, got ${JSON.stringify(idbAfter)}`)
+  assert.equal(idbAfter.counts.inFlightCount, 0, `expected 0 inFlight after upload, got ${JSON.stringify(idbAfter)}`)
+  assert.equal(idbAfter.counts.acknowledgedCount, 5, `expected 5 acknowledged after upload, got ${JSON.stringify(idbAfter)}`)
+  assert.deepEqual(idbAfter.deadIds, ['ev-upload-big'], 'dead-letter MUST remain locally preserved')
+
+  const sqlVerifyPy = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(serverRoot)})
+from app.core.database import Database
+db = Database(${JSON.stringify(dbUrl)})
+with db.transaction() as conn:
+    cur = conn.cursor()
+    cur.execute(db.adapt_sql("SELECT event_id FROM telemetry_events WHERE organization_id = ? AND event_id LIKE 'ev-upload-%' ORDER BY event_id ASC"), (${JSON.stringify(orgId)},))
+    ids = [str(r["event_id"] if hasattr(r, "keys") else r[0]) for r in cur.fetchall()]
+    cur.execute(db.adapt_sql("SELECT COALESCE(SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END), 0) AS vsum FROM business_operation_states WHERE organization_id = ? AND operation_id LIKE 'op-upload-%'"), (${JSON.stringify(orgId)},))
+    row = cur.fetchone()
+    vsum = int(row["vsum"] if hasattr(row, "keys") else row[0])
+print(json.dumps({"eventIds": ids, "verifiedSum": vsum}))
+`
+  const sqlUpload = JSON.parse(execFileSync(pythonBin, ['-c', sqlVerifyPy], { cwd: serverRoot, encoding: 'utf8' }).trim())
+  assert.deepEqual(sqlUpload.eventIds, seeded.expectedIds, `server SQL MUST contain only the 5 normal IDs, got ${JSON.stringify(sqlUpload)}`)
+  assert.equal(sqlUpload.verifiedSum, 5, `server verifiedSum must be 5, got ${sqlUpload.verifiedSum}`)
+
   const outDir = resolve(repoRoot, 'artifacts/observability')
   mkdirSync(outDir, { recursive: true })
   const report = {
@@ -444,11 +586,21 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
       preCommitAbort: { abortHits: aborted.abortHits, pendingCount: 5, deadLetterCount: 1, idsDigest: digestIds(aborted.pendingIds) },
       lostCompleteSignal: { lostCompleteHits: lost.lostCompleteHits, pendingCount: 5, deadLetterCount: 1, idsDigest: digestIds(lost.pendingIds) },
       semanticConflict: conflict,
+      uploadClosure: {
+        localPendingRemaining: idbAfter.counts.pendingCount,
+        localInFlightRemaining: idbAfter.counts.inFlightCount,
+        localAcknowledged: idbAfter.counts.acknowledgedCount,
+        localDeadIds: idbAfter.deadIds,
+        sqlEventIds: sqlUpload.eventIds,
+        sqlIdsDigest: digestIds(sqlUpload.eventIds),
+        sqlDeadLetterCount: 0,
+        sqlVerifiedSum: sqlUpload.verifiedSum,
+      },
     },
     passed: true,
   }
   writeFileSync(resolve(outDir, 'r52f-chromium-idb.json'), JSON.stringify(report, null, 2) + '\n', 'utf8')
-  console.log(`[ac1178] PASS oversizedBytes=${sizeCheck.byteSize} abortHits=${aborted.abortHits} lostHits=${lost.lostCompleteHits}`)
+  console.log(`[ac1178] PASS oversizedBytes=${sizeCheck.byteSize} abortHits=${aborted.abortHits} lostHits=${lost.lostCompleteHits} sqlUploaded=${sqlUpload.eventIds.length}`)
 } finally {
   if (context) await context.close().catch(() => undefined)
   await stopProc(serverProc)

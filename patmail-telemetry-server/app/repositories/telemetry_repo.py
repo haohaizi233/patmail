@@ -1723,6 +1723,254 @@ class TelemetryRepository:
             pairs = sorted({(str(r["installation_id"]), str(r["run_id"])) for r in cur.fetchall()} | op_run_pairs)
         return pairs, sorted(op_keys), scoped
 
+    def _compute_key_scoped_reconciliation_in_tx(
+        self,
+        cur: Any,
+        organization_id: str,
+        *,
+        target_run_keys: list[tuple[str, str]],
+        target_op_keys: list[tuple[str, str, str, str]],
+        op_filter_active: bool,
+        tr: ReportTimeRange,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        operation_id: str | None = None,
+        metric_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile strictly against the frozen rebuild target keys (CR P1-2)."""
+        run_key_set: set[tuple[str, str]] = set(target_run_keys)
+        op_key_set: set[tuple[str, str, str, str]] = set(target_op_keys)
+
+        ev_rows: list[dict[str, Any]] = []
+        run_rows: list[dict[str, Any]] = []
+        op_rows: list[dict[str, Any]] = []
+        seen_ev_ids: set[str] = set()
+        seen_run_keys: set[tuple[str, str]] = set()
+        seen_op_keys: set[tuple[str, str, str, str]] = set()
+
+        if op_filter_active:
+            # Catch orphan business_operation_states matching the exact op/metric filter.
+            orphan_clauses = ["organization_id = ?"]
+            orphan_params: list[Any] = [organization_id]
+            if workflow_id:
+                orphan_clauses.append("workflow_id = ?")
+                orphan_params.append(workflow_id)
+            if installation_id:
+                orphan_clauses.append("installation_id = ?")
+                orphan_params.append(installation_id)
+            if operation_id:
+                orphan_clauses.append("operation_id = ?")
+                orphan_params.append(operation_id)
+            if metric_id:
+                orphan_clauses.append("metric_id = ?")
+                orphan_params.append(metric_id)
+            cur.execute(
+                self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(orphan_clauses)),
+                tuple(orphan_params),
+            )
+            for raw in cur.fetchall():
+                od = _row_to_dict(raw)
+                okey = (
+                    str(od["installation_id"]),
+                    str(od["workflow_id"]),
+                    str(od["operation_id"]),
+                    str(od["metric_id"]),
+                )
+                if okey not in seen_op_keys:
+                    op_rows.append(od)
+                    seen_op_keys.add(okey)
+
+            if not run_key_set and not op_key_set and not op_rows:
+                return {
+                    "expectedRunCount": 0,
+                    "actualRunCount": 0,
+                    "expectedOperationCount": 0,
+                    "actualOperationCount": 0,
+                    "projectionDriftCount": 0,
+                    "diagnostics": [],
+                    "consistent": True,
+                }
+
+            for inst_id_m, run_id_m in sorted(run_key_set):
+                ev_c = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+                ev_p: list[Any] = [organization_id, inst_id_m, run_id_m]
+                if workflow_id:
+                    ev_c.append("workflow_id = ?")
+                    ev_p.append(workflow_id)
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, occurred_at_us, "
+                        "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
+                        "operation_id, metric_id, business_unit, measurement_version, "
+                        "measurement_classification, measurement_eligible "
+                        "FROM telemetry_events WHERE " + " AND ".join(ev_c)
+                    ),
+                    tuple(ev_p),
+                )
+                for raw in cur.fetchall():
+                    ed = _row_to_dict(raw)
+                    eid = str(ed["event_id"])
+                    if eid in seen_ev_ids:
+                        continue
+                    if str(ed.get("event_type") or "").startswith("business.item."):
+                        attrs = json.loads(str(ed["attributes_json"])) if ed.get("attributes_json") else {}
+                        wf = str(ed.get("workflow_id") or "unknown")
+                        op_id = str(ed.get("operation_id") or attrs.get("operationId") or attrs.get("businessItemId") or eid)
+                        m_id = str(ed.get("metric_id") or attrs.get("metricId") or "default")
+                        if (str(ed["installation_id"]), wf, op_id, m_id) not in op_key_set:
+                            continue
+                    ev_rows.append(ed)
+                    seen_ev_ids.add(eid)
+
+                r_c = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+                r_p: list[Any] = [organization_id, inst_id_m, run_id_m]
+                if workflow_id:
+                    r_c.append("workflow_id = ?")
+                    r_p.append(workflow_id)
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT installation_id, run_id, workflow_id, status, completeness_status, "
+                        "started_at, started_at_us, completed_at, completed_at_us, duration_ms, error_count "
+                        "FROM workflow_runs_v2 WHERE " + " AND ".join(r_c)
+                    ),
+                    tuple(r_p),
+                )
+                for raw in cur.fetchall():
+                    rd = _row_to_dict(raw)
+                    rk = (str(rd["installation_id"]), str(rd["run_id"]))
+                    if rk not in seen_run_keys:
+                        run_rows.append(rd)
+                        seen_run_keys.add(rk)
+
+            for inst_id_m, wf_m, op_id_m, m_id_m in sorted(op_key_set):
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT * FROM business_operation_states "
+                        "WHERE organization_id = ? AND installation_id = ? AND workflow_id = ? AND operation_id = ? AND metric_id = ?"
+                    ),
+                    (organization_id, inst_id_m, wf_m, op_id_m, m_id_m),
+                )
+                for raw in cur.fetchall():
+                    od = _row_to_dict(raw)
+                    okey = (
+                        str(od["installation_id"]),
+                        str(od["workflow_id"]),
+                        str(od["operation_id"]),
+                        str(od["metric_id"]),
+                    )
+                    if okey not in seen_op_keys:
+                        op_rows.append(od)
+                        seen_op_keys.add(okey)
+
+            return reconcile_raw_vs_projections(
+                ev_rows=ev_rows,
+                run_rows=run_rows,
+                op_rows=op_rows,
+                metric_id_filter=metric_id,
+            )
+
+        # Date / workflow / installation scoped rebuild (no operation_id / metric_id filter):
+        # union frozen run keys with any workflow_runs_v2 rows matching the filter to detect orphan runs.
+        run_c = ["organization_id = ?"]
+        run_p: list[Any] = [organization_id]
+        if workflow_id:
+            run_c.append("workflow_id = ?")
+            run_p.append(workflow_id)
+        if installation_id:
+            run_c.append("installation_id = ?")
+            run_p.append(installation_id)
+        rt_sql, rt_params = tr.sql_clause("started_at_us")
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT DISTINCT installation_id, run_id FROM workflow_runs_v2 WHERE " + " AND ".join(run_c) + rt_sql
+            ),
+            tuple([*run_p, *rt_params]),
+        )
+        for raw in cur.fetchall():
+            rd = _row_to_dict(raw)
+            run_key_set.add((str(rd["installation_id"]), str(rd["run_id"])))
+
+        if not run_key_set:
+            return {
+                "expectedRunCount": 0,
+                "actualRunCount": 0,
+                "expectedOperationCount": 0,
+                "actualOperationCount": 0,
+                "projectionDriftCount": 0,
+                "diagnostics": [],
+                "consistent": True,
+            }
+
+        for inst_id_m, run_id_m in sorted(run_key_set):
+            ev_c2 = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+            ev_p2: list[Any] = [organization_id, inst_id_m, run_id_m]
+            if workflow_id:
+                ev_c2.append("workflow_id = ?")
+                ev_p2.append(workflow_id)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, occurred_at_us, "
+                    "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
+                    "operation_id, metric_id, business_unit, measurement_version, "
+                    "measurement_classification, measurement_eligible "
+                    "FROM telemetry_events WHERE " + " AND ".join(ev_c2)
+                ),
+                tuple(ev_p2),
+            )
+            for raw in cur.fetchall():
+                ed = _row_to_dict(raw)
+                eid = str(ed["event_id"])
+                if eid not in seen_ev_ids:
+                    ev_rows.append(ed)
+                    seen_ev_ids.add(eid)
+
+            r_c2 = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+            r_p2: list[Any] = [organization_id, inst_id_m, run_id_m]
+            if workflow_id:
+                r_c2.append("workflow_id = ?")
+                r_p2.append(workflow_id)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT installation_id, run_id, workflow_id, status, completeness_status, "
+                    "started_at, started_at_us, completed_at, completed_at_us, duration_ms, error_count "
+                    "FROM workflow_runs_v2 WHERE " + " AND ".join(r_c2)
+                ),
+                tuple(r_p2),
+            )
+            for raw in cur.fetchall():
+                rd = _row_to_dict(raw)
+                rk = (str(rd["installation_id"]), str(rd["run_id"]))
+                if rk not in seen_run_keys:
+                    run_rows.append(rd)
+                    seen_run_keys.add(rk)
+
+            o_c = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+            o_p: list[Any] = [organization_id, inst_id_m, run_id_m]
+            if workflow_id:
+                o_c.append("workflow_id = ?")
+                o_p.append(workflow_id)
+            cur.execute(
+                self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(o_c)),
+                tuple(o_p),
+            )
+            for raw in cur.fetchall():
+                od = _row_to_dict(raw)
+                okey = (
+                    str(od["installation_id"]),
+                    str(od["workflow_id"]),
+                    str(od["operation_id"]),
+                    str(od["metric_id"]),
+                )
+                if okey not in seen_op_keys:
+                    op_rows.append(od)
+                    seen_op_keys.add(okey)
+
+        return reconcile_raw_vs_projections(
+            ev_rows=ev_rows,
+            run_rows=run_rows,
+            op_rows=op_rows,
+        )
+
     def rebuild_org_projections(
         self,
         organization_id: str,
@@ -1738,6 +1986,7 @@ class TelemetryRepository:
     ) -> dict[str, Any]:
         """Idempotently rebuild workflow_runs_v2, business_operation_states, and daily metrics in one transaction."""
         tr = self._resolve_report_range(date_from, date_to)
+        op_filter_active = bool(operation_id or metric_id)
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
@@ -1751,15 +2000,29 @@ class TelemetryRepository:
                 metric_id=metric_id,
             )
             if verify_only or dry_run:
-                report = self._compute_reconciliation_in_tx(
-                    cur,
-                    TenantScope(organization_id=organization_id, department_ids=(), restrict_departments=False),
-                    date_from=date_from,
-                    date_to=date_to,
-                    workflow_id=workflow_id,
-                    installation_id=installation_id,
-                    metric_id=metric_id,
-                )
+                if scoped:
+                    report = self._compute_key_scoped_reconciliation_in_tx(
+                        cur,
+                        organization_id,
+                        target_run_keys=pairs,
+                        target_op_keys=op_keys,
+                        op_filter_active=op_filter_active,
+                        tr=tr,
+                        workflow_id=workflow_id,
+                        installation_id=installation_id,
+                        operation_id=operation_id,
+                        metric_id=metric_id,
+                    )
+                else:
+                    report = self._compute_reconciliation_in_tx(
+                        cur,
+                        TenantScope(organization_id=organization_id, department_ids=(), restrict_departments=False),
+                        date_from=date_from,
+                        date_to=date_to,
+                        workflow_id=workflow_id,
+                        installation_id=installation_id,
+                        metric_id=metric_id,
+                    )
                 return {
                     "rebuiltRuns": len(pairs),
                     "existingRuns": report["actualRunCount"],
@@ -1830,15 +2093,29 @@ class TelemetryRepository:
             else:
                 daily_rows = self._rebuild_all_daily_metrics_in_tx(cur, organization_id)
 
-            post_report = self._compute_reconciliation_in_tx(
-                cur,
-                TenantScope(organization_id=organization_id, department_ids=(), restrict_departments=False),
-                date_from=date_from,
-                date_to=date_to,
-                workflow_id=workflow_id,
-                installation_id=installation_id,
-                metric_id=metric_id,
-            )
+            if scoped:
+                post_report = self._compute_key_scoped_reconciliation_in_tx(
+                    cur,
+                    organization_id,
+                    target_run_keys=pairs,
+                    target_op_keys=op_keys,
+                    op_filter_active=op_filter_active,
+                    tr=tr,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    operation_id=operation_id,
+                    metric_id=metric_id,
+                )
+            else:
+                post_report = self._compute_reconciliation_in_tx(
+                    cur,
+                    TenantScope(organization_id=organization_id, department_ids=(), restrict_departments=False),
+                    date_from=date_from,
+                    date_to=date_to,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    metric_id=metric_id,
+                )
         return {
             "rebuiltRuns": len(pairs),
             "rebuiltOperations": len(op_keys),
@@ -1846,6 +2123,7 @@ class TelemetryRepository:
             "affectedDailyBuckets": len(affected_buckets) if scoped else daily_rows,
             "consistent": bool(post_report["consistent"]),
             "driftCount": int(post_report["projectionDriftCount"]),
+            "diagnostics": post_report.get("diagnostics", []),
             "timeRange": tr.audit_dict(),
             "dryRun": False,
             "verifyOnly": False,
@@ -1948,9 +2226,13 @@ class TelemetryRepository:
             self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(op_clauses) + dept_sql + ot_sql),
             tuple([*op_params, *dept_params, *ot_params]),
         )
-        op_rows = [_row_to_dict(r) for r in cur.fetchall()]
+        scoped_op_rows = [_row_to_dict(r) for r in cur.fetchall()]
+        check_ev_rows = list(ev_rows)
+        check_run_rows = list(run_rows)
+        check_op_rows = list(scoped_op_rows)
 
-        # R603: Entity-first closure for date ranges so cross-day runs retain full lifecycle events AND operations.
+        # CR P1-1 / R603: Keep business-date volume (scoped_op_rows) strictly separate from the
+        # entity-closed integrity-check set so cross-day runs retain full history AND actual run projections.
         if tr.is_bounded:
             matched_run_ids = {(str(r["installation_id"]), str(r["run_id"])) for r in run_rows}
             matched_run_ids.update(
@@ -1958,31 +2240,62 @@ class TelemetryRepository:
                 for r in ev_rows
                 if r.get("run_id") and str(r.get("event_type") or "") != "workflow.opened"
             )
+            matched_run_ids.update((str(o["installation_id"]), str(o["run_id"])) for o in scoped_op_rows if o.get("run_id"))
             if matched_run_ids:
-                existing_ev_ids = {str(r["event_id"]) for r in ev_rows}
+                existing_ev_ids = {str(r["event_id"]) for r in check_ev_rows}
+                existing_run_keys = {(str(r["installation_id"]), str(r["run_id"])) for r in check_run_rows}
                 existing_op_keys = {
                     (str(o["installation_id"]), str(o["workflow_id"]), str(o["operation_id"]), str(o["metric_id"]))
-                    for o in op_rows
+                    for o in check_op_rows
                 }
                 for inst_id_m, run_id_m in matched_run_ids:
+                    extra_ev_clauses = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+                    extra_ev_params: list[Any] = [scope.organization_id, inst_id_m, run_id_m]
+                    if workflow_id:
+                        extra_ev_clauses.append("workflow_id = ?")
+                        extra_ev_params.append(workflow_id)
                     cur.execute(
                         self.db.adapt_sql(
                             "SELECT event_id, installation_id, sequence, event_type, run_id, workflow_id, occurred_at, occurred_at_us, "
                             "received_at, outcome_status, duration_ms, severity, certainty, metrics_json, attributes_json, "
                             "operation_id, metric_id, business_unit, measurement_version, "
                             "measurement_classification, measurement_eligible "
-                            "FROM telemetry_events WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                            "FROM telemetry_events WHERE " + " AND ".join(extra_ev_clauses) + dept_sql
                         ),
-                        (scope.organization_id, inst_id_m, run_id_m),
+                        tuple([*extra_ev_params, *dept_params]),
                     )
                     for extra_raw in cur.fetchall():
                         extra = _row_to_dict(extra_raw)
                         eid = str(extra["event_id"])
                         if eid not in existing_ev_ids and (not watermark or str(extra.get("received_at") or "") <= watermark):
-                            ev_rows.append(extra)
+                            check_ev_rows.append(extra)
                             existing_ev_ids.add(eid)
+
+                    extra_run_clauses = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
+                    extra_run_params: list[Any] = [scope.organization_id, inst_id_m, run_id_m]
+                    if workflow_id:
+                        extra_run_clauses.append("workflow_id = ?")
+                        extra_run_params.append(workflow_id)
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT installation_id, run_id, workflow_id, status, completeness_status, "
+                            "started_at, started_at_us, completed_at, completed_at_us, duration_ms, error_count "
+                            "FROM workflow_runs_v2 WHERE " + " AND ".join(extra_run_clauses) + dept_sql
+                        ),
+                        tuple([*extra_run_params, *dept_params]),
+                    )
+                    for extra_run_raw in cur.fetchall():
+                        extra_run = _row_to_dict(extra_run_raw)
+                        rkey = (str(extra_run["installation_id"]), str(extra_run["run_id"]))
+                        if rkey not in existing_run_keys:
+                            check_run_rows.append(extra_run)
+                            existing_run_keys.add(rkey)
+
                     extra_op_clauses = ["organization_id = ?", "installation_id = ?", "run_id = ?"]
                     extra_op_params: list[Any] = [scope.organization_id, inst_id_m, run_id_m]
+                    if workflow_id:
+                        extra_op_clauses.append("workflow_id = ?")
+                        extra_op_params.append(workflow_id)
                     if measurement_version is not None:
                         extra_op_clauses.append("measurement_version = ?")
                         extra_op_params.append(measurement_version)
@@ -1993,8 +2306,10 @@ class TelemetryRepository:
                         extra_op_clauses.append("business_unit = ?")
                         extra_op_params.append(business_unit)
                     cur.execute(
-                        self.db.adapt_sql("SELECT * FROM business_operation_states WHERE " + " AND ".join(extra_op_clauses)),
-                        tuple(extra_op_params),
+                        self.db.adapt_sql(
+                            "SELECT * FROM business_operation_states WHERE " + " AND ".join(extra_op_clauses) + dept_sql
+                        ),
+                        tuple([*extra_op_params, *dept_params]),
                     )
                     for extra_op_raw in cur.fetchall():
                         extra_op = _row_to_dict(extra_op_raw)
@@ -2005,19 +2320,19 @@ class TelemetryRepository:
                             str(extra_op["metric_id"]),
                         )
                         if okey not in existing_op_keys:
-                            op_rows.append(extra_op)
+                            check_op_rows.append(extra_op)
                             existing_op_keys.add(okey)
 
         cmp = reconcile_raw_vs_projections(
-            ev_rows=ev_rows,
-            run_rows=run_rows,
-            op_rows=op_rows,
+            ev_rows=check_ev_rows,
+            run_rows=check_run_rows,
+            op_rows=check_op_rows,
             measurement_version=measurement_version,
             metric_id_filter=metric_id,
             business_unit_filter=business_unit,
         )
-        missing_terminal = sum(1 for r in run_rows if r.get("completeness_status") == "missing_terminal")
-        op_totals = aggregate_effective_operations(op_rows)
+        missing_terminal = sum(1 for r in check_run_rows if r.get("completeness_status") == "missing_terminal")
+        op_totals = aggregate_effective_operations(scoped_op_rows)
 
         return {
             "scope": {
@@ -2038,21 +2353,21 @@ class TelemetryRepository:
             "complete": True,
             "checkedAt": utc_now_iso(),
             "watermark": watermark,
-            "rawEventCount": len(ev_rows),
+            "rawEventCount": len(check_ev_rows),
             "organizationId": scope.organization_id,
             "receivedEvents": int(batch_stats.get("recv") or 0),
-            "uniqueEvents": len(ev_rows),
+            "uniqueEvents": len(check_ev_rows),
             "duplicateEvents": int(batch_stats.get("dups") or 0),
             "rejectedEvents": int(batch_stats.get("rej") or 0),
-            "runCount": len(run_rows),
-            "operationCount": len(op_rows),
+            "runCount": len(check_run_rows),
+            "operationCount": len(scoped_op_rows),
             "verifiedCount": op_totals["verified"],
             "pendingCount": op_totals["pending"],
             "failedCount": op_totals["failed"],
             "skippedCount": op_totals["skipped"],
             "unknownCount": op_totals["unknown"],
             "missingTerminalRuns": missing_terminal,
-            "volumeByUnit": summarize_volume_by_unit(op_rows),
+            "volumeByUnit": summarize_volume_by_unit(scoped_op_rows),
             **cmp,
         }
 

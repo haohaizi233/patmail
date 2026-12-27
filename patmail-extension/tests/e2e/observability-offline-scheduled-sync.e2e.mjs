@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -405,7 +405,11 @@ try {
   assert.equal(ov1.totalRuns, 2)
 
   const runs1Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
-  const targets1 = buildTargetRunsFromItems(orgId, 'billing', runs1Resp.items || [])
+  const browserTargets1 = await readBrowserTargetRunsFromIdb(worker, orgId, 'billing')
+  const apiTargets1 = buildTargetRunsFromItems(orgId, 'billing', runs1Resp.items || [])
+  assert.ok(browserTargets1.length >= 1, 'expected browser IDB targetRuns for E2E-ALARM-IN-WINDOW')
+  assert.deepEqual(browserTargets1, apiTargets1, 'browser IDB billing targets1 must match server API')
+  const targets1 = browserTargets1
   const runIds1 = targets1.map(t => t.runId)
   assert.ok(runIds1.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs1Resp)}`)
   const unit1 = (ov1.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
@@ -511,7 +515,11 @@ try {
   const ov2 = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
   const unit2 = (ov2.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
   const runs2Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
-  const targets2 = buildTargetRunsFromItems(orgId, 'billing', runs2Resp.items || [])
+  const browserTargets2Profile = await readBrowserTargetRunsFromIdb(worker, orgId, 'billing')
+  assert.ok(browserTargets2Profile.length >= 1, 'expected browser IDB targetRuns from profile2 for E2E-ALARM-MISSED-WINDOW')
+  const targets2 = buildTargetRunsFromItems(orgId, 'billing', [...targets1, ...browserTargets2Profile])
+  const apiTargets2 = buildTargetRunsFromItems(orgId, 'billing', runs2Resp.items || [])
+  assert.deepEqual(targets2, apiTargets2, 'browser-frozen billing targets2 (union profile1+profile2) must match server API')
   const runIds2 = targets2.map(t => t.runId)
   assert.ok(runIds2.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs2Resp)}`)
   const actual2 = { totalRuns: Number(ov2.totalRuns ?? 0), verified: Number(unit2?.verified ?? 0) }

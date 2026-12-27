@@ -36,6 +36,7 @@ export interface ScenarioContract {
   requiredLayer?: string
   allowedBackends?: readonly string[]
   allowedScopeModes?: readonly ('single-run' | 'multi-run')[]
+  requiresCompositeTargets?: boolean
   requiresRunId?: boolean
   requiresExpectedCounts?: boolean
   requiresActualCounts?: boolean
@@ -61,6 +62,7 @@ export interface IndependentServerObservation {
   organizationId?: string
   targetRuns?: readonly TargetRunKey[]
   observedTargetRuns?: readonly TargetRunKey[]
+  targetDigest?: string
   observedRunIds?: readonly string[]
   reconciliationConsistent: boolean
   scopedReconciliationConsistent?: boolean

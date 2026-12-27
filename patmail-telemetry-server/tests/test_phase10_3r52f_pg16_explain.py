@@ -89,7 +89,7 @@ def test_ac1172_pg16_explain_historical_preview_and_f1_time_range(managed_db_url
     for i in range(12_000):
         org_id = orgs[i % 3]
         state = states[(i // 3) % 4]
-        day_off = i % 120
+        day_off = (i // 12) % 120
         dt = base_dt + timedelta(days=day_off, minutes=i % 1440)
         iso = dt.isoformat().replace("+00:00", "Z")
         ep_us = datetime_to_epoch_us(dt)
@@ -253,6 +253,9 @@ def test_ac1172_pg16_explain_historical_preview_and_f1_time_range(managed_db_url
 
     assert "idx_events_org_cat_time" in narrow_plan["indexNames"], f"expected idx_events_org_cat_time, got {narrow_plan}"
     assert "idx_runs_v2_org_started_us" in f1_plan["indexNames"], f"expected idx_runs_v2_org_started_us, got {f1_plan}"
+    assert int(narrow_plan["topActualRows"] or 0) > 0, f"narrow preview plan returned 0 rows: {narrow_plan}"
+    assert int(wide_plan["topActualRows"] or 0) > 0, f"wide preview plan returned 0 rows: {wide_plan}"
+    assert int(f1_plan["topActualRows"] or 0) > 0, f"f1 report time plan returned 0 rows: {f1_plan}"
 
     out_dir = REPO_ROOT / "artifacts" / "observability"
     out_dir.mkdir(parents=True, exist_ok=True)

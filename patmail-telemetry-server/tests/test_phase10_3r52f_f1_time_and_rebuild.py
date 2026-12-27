@@ -716,3 +716,196 @@ def test_f1_cross_day_rbac_and_operation_metric_scoped_rebuild(managed_db_url: s
     ov_a = client.get("/api/v1/metrics/overview", params={"from": "2026-12-26", "to": "2026-12-26"}, headers=dept_a_viewer)
     assert ov_a.status_code == 200
     assert int(ov_a.json()["verifiedItems"]) == 1
+
+
+def test_f1_cr_p1_1_cross_day_run_volume_and_reconciliation_isolated(managed_db_url: str) -> None:
+    """CR P1-1: Cross-day run started Dec 25 23:00 CST and completed Dec 26 10:00 CST."""
+    org_id = "org-f1-cr-p11"
+    app, client, admin, inst_id, inst_tok, cat = _make_app_and_auth(managed_db_url, org_id)
+    _ingest_verified_run(
+        client,
+        inst_id=inst_id,
+        inst_token=inst_tok,
+        cat=cat,
+        batch_id="b-xday-cr",
+        start_seq=1,
+        occurred_at="2026-12-25T15:00:00Z",  # 2026-12-25 23:00 Asia/Shanghai
+        completed_at="2026-12-26T02:00:00Z",  # 2026-12-26 10:00 Asia/Shanghai
+        run_id="r-xday-cr",
+        op_id="op-xday-cr",
+    )
+
+    # Dec 25: 0 verified business items, consistent=True, 0 drift
+    ov25 = client.get("/api/v1/metrics/overview", params={"from": "2026-12-25", "to": "2026-12-25"}, headers=admin)
+    assert ov25.status_code == 200
+    assert int(ov25.json()["verifiedItems"]) == 0
+    rec25 = client.get("/api/v1/reconciliation", params={"from": "2026-12-25", "to": "2026-12-25"}, headers=admin)
+    assert rec25.status_code == 200
+    rec25_j = rec25.json()
+    assert rec25_j["consistent"] is True, f"Dec 25 inconsistent: {rec25_j}"
+    assert int(rec25_j["projectionDriftCount"]) == 0
+    assert int(rec25_j["verifiedCount"]) == 0
+
+    # Dec 26: 1 verified business item, consistent=True, 0 drift, CLI verify-only exit 0
+    ov26 = client.get("/api/v1/metrics/overview", params={"from": "2026-12-26", "to": "2026-12-26"}, headers=admin)
+    assert ov26.status_code == 200
+    assert int(ov26.json()["verifiedItems"]) == 1
+    rec26 = client.get("/api/v1/reconciliation", params={"from": "2026-12-26", "to": "2026-12-26"}, headers=admin)
+    assert rec26.status_code == 200
+    rec26_j = rec26.json()
+    assert rec26_j["consistent"] is True, f"Dec 26 inconsistent: {rec26_j}"
+    assert int(rec26_j["projectionDriftCount"]) == 0
+    assert int(rec26_j["verifiedCount"]) == 1
+
+    cli_v26 = _run_cli(
+        managed_db_url,
+        ["rebuild-projections", "--org-id", org_id, "--date-from", "2026-12-26", "--date-to", "2026-12-26", "--verify-only"],
+    )
+    assert cli_v26.returncode == 0, f"Dec 26 verify-only failed: out={cli_v26.stdout} err={cli_v26.stderr}"
+
+    # Negative control: delete the actual run projection -> BOTH days MUST detect MISSING_RUN.
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("DELETE FROM workflow_runs_v2 WHERE organization_id = ? AND run_id = ?"),
+            (org_id, "r-xday-cr"),
+        )
+    for d in ("2026-12-25", "2026-12-26"):
+        rec_bad = client.get("/api/v1/reconciliation", params={"from": d, "to": d}, headers=admin)
+        assert rec_bad.status_code == 200
+        rj = rec_bad.json()
+        assert rj["consistent"] is False, f"{d} must detect deleted run projection: {rj}"
+        assert any(diag["code"] == "MISSING_RUN" for diag in rj["diagnostics"]), f"{d} missing MISSING_RUN diag: {rj}"
+        cli_bad = _run_cli(
+            managed_db_url,
+            ["rebuild-projections", "--org-id", org_id, "--date-from", d, "--date-to", d, "--verify-only"],
+        )
+        assert cli_bad.returncode == 2, f"{d} CLI verify-only must fail rc=2 when run deleted"
+
+    # Rebuild Dec 26 restores run projection -> both days consistent again.
+    cli_fix = _run_cli(
+        managed_db_url,
+        ["rebuild-projections", "--org-id", org_id, "--date-from", "2026-12-26", "--date-to", "2026-12-26"],
+    )
+    assert cli_fix.returncode == 0, f"Dec 26 rebuild failed: out={cli_fix.stdout} err={cli_fix.stderr}"
+    for d in ("2026-12-25", "2026-12-26"):
+        rec_ok = client.get("/api/v1/reconciliation", params={"from": d, "to": d}, headers=admin)
+        assert rec_ok.json()["consistent"] is True
+
+
+def test_f1_cr_p1_2_operation_id_scoped_verify_and_rebuild_unpolluted(
+    managed_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR P1-2: --operation-id verification & post-rebuild check must not be polluted by sibling operations."""
+    org_id = "org-f1-cr-p12"
+    app, client, _admin, inst_id, inst_tok, cat = _make_app_and_auth(managed_db_url, org_id)
+    _ingest_verified_run(
+        client,
+        inst_id=inst_id,
+        inst_token=inst_tok,
+        cat=cat,
+        batch_id="b-op-early",
+        start_seq=1,
+        occurred_at="2026-12-26T06:00:00Z",
+        run_id="r-early",
+        op_id="op-early",
+    )
+    _ingest_verified_run(
+        client,
+        inst_id=inst_id,
+        inst_token=inst_tok,
+        cat=cat,
+        batch_id="b-op-late",
+        start_seq=4,
+        occurred_at="2026-12-26T09:00:00Z",
+        run_id="r-late",
+        op_id="op-late",
+    )
+
+    v_early = _run_cli(managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-early", "--verify-only"])
+    assert v_early.returncode == 0, v_early.stdout + v_early.stderr
+    assert "expected=1, existing=1" in v_early.stdout, f"unexpected stdout: {v_early.stdout!r}"
+
+    v_none = _run_cli(
+        managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-nonexistent", "--verify-only"]
+    )
+    assert v_none.returncode == 0, v_none.stdout + v_none.stderr
+    assert "expected=0, existing=0" in v_none.stdout, f"unexpected stdout: {v_none.stdout!r}"
+
+    # Delete ONLY op-late projection.
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("DELETE FROM business_operation_states WHERE organization_id = ? AND operation_id = ?"),
+            (org_id, "op-late"),
+        )
+
+    # Checking op-early MUST pass and MUST NOT be polluted by missing op-late.
+    v_early_after = _run_cli(
+        managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-early", "--verify-only"]
+    )
+    assert v_early_after.returncode == 0, f"op-early polluted by op-late: {v_early_after.stdout} {v_early_after.stderr}"
+    assert "expected=1, existing=1" in v_early_after.stdout
+
+    # Checking op-late MUST fail with drift=1.
+    v_late = _run_cli(managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-late", "--verify-only"])
+    assert v_late.returncode == 2
+    assert "drift=1" in v_late.stdout
+
+    # Rebuilding op-early succeeds and leaves op-late missing.
+    reb_early = _run_cli(managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-early"])
+    assert reb_early.returncode == 0, reb_early.stdout + reb_early.stderr
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql(
+                "SELECT COUNT(*) AS cnt FROM business_operation_states WHERE organization_id = ? AND operation_id = ?"
+            ),
+            (org_id, "op-late"),
+        )
+        row = cur.fetchone()
+        cnt_late = int(row["cnt"] if hasattr(row, "keys") else row[0])
+        assert cnt_late == 0, "rebuilding op-early must not touch op-late"
+
+    # Rebuilding op-late repairs op-late -> verify-only passes.
+    reb_late = _run_cli(managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-late"])
+    assert reb_late.returncode == 0, reb_late.stdout + reb_late.stderr
+    v_late_ok = _run_cli(
+        managed_db_url, ["rebuild-projections", "--org-id", org_id, "--operation-id", "op-late", "--verify-only"]
+    )
+    assert v_late_ok.returncode == 0, v_late_ok.stdout + v_late_ok.stderr
+
+    # Verify CLI exits 2 when post-rebuild target-scoped reconciliation reports inconsistent.
+    from argparse import Namespace
+
+    from app import cli as app_cli
+    from app.repositories.telemetry_repo import TelemetryRepository
+
+    monkeypatch.setenv("TELEMETRY_DATABASE_URL", managed_db_url)
+    monkeypatch.setenv("TELEMETRY_ENV", "development")
+
+    def _fake_drift_rebuild(self: TelemetryRepository, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "rebuiltRuns": 1,
+            "rebuiltOperations": 1,
+            "dailyMetricRows": 0,
+            "consistent": False,
+            "driftCount": 1,
+            "diagnostics": [{"code": "OUTCOME_MISMATCH", "severity": "ERROR", "detail": "injected"}],
+        }
+
+    monkeypatch.setattr(TelemetryRepository, "rebuild_org_projections", _fake_drift_rebuild)
+    rc = app_cli.cmd_rebuild_projections(
+        Namespace(
+            org_id=org_id,
+            date_from=None,
+            date_to=None,
+            workflow_id=None,
+            installation_id=None,
+            operation_id="op-early",
+            metric_id=None,
+            dry_run=False,
+            verify_only=False,
+        )
+    )
+    assert rc == 2, f"CLI must exit 2 when post-rebuild drift exists, got {rc}"

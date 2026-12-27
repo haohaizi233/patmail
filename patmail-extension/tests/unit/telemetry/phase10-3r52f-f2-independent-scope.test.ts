@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -196,6 +197,26 @@ conn.close()
   execFileSync(pythonBin, ['-c', py], { cwd: serverRoot, stdio: 'pipe' })
 }
 
+function canonicalTargetDigest(
+  targets: Array<{ organizationId: string; installationId: string; workflowId: string; runId: string }>,
+): string {
+  const ordered = [...targets]
+    .map(t => ({
+      installationId: t.installationId,
+      organizationId: t.organizationId,
+      runId: t.runId,
+      workflowId: t.workflowId,
+    }))
+    .sort(
+      (a, b) =>
+        a.organizationId.localeCompare(b.organizationId) ||
+        a.installationId.localeCompare(b.installationId) ||
+        a.workflowId.localeCompare(b.workflowId) ||
+        a.runId.localeCompare(b.runId),
+    )
+  return createHash('sha256').update(JSON.stringify(ordered), 'utf8').digest('hex').slice(0, 16)
+}
+
 describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent SQL scope', () => {
   it('repro/fix: collector isolates inst-one/run-shared (verified=1) from inst-two/run-shared (verified=3)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'patmail-f2-'))
@@ -358,6 +379,7 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       reconciliationConsistent: true,
       targetRuns: tA,
       observedTargetRuns: tA,
+      targetDigest: canonicalTargetDigest(tA),
       installationIds: ['inst-one', 'inst-two'],
       serverRuns: ['run-a', 'run-b'],
       observedRunIds: ['run-a', 'run-b'],
@@ -424,6 +446,116 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       ],
     })
     expect(dupConflict.ok).toBe(false)
+  })
+
+  it('CR P1-3: rejects missing browser targetRuns, missing both-side target lists/digests, missing observedRunIds, and bad targetDigest', () => {
+    const tA = [
+      { organizationId: 'org-f2', installationId: 'inst-one', workflowId: 'patent-annuity-verification', runId: 'run-a' },
+    ]
+    const contract = {
+      schemaVersion: 2,
+      scenarios: [
+        {
+          scenarioId: 'S-STRICT',
+          workflowId: 'patent-annuity-verification',
+          requiredLayer: 'browser-e2e',
+          allowedBackends: ['sqlite'],
+          allowedScopeModes: ['single-run'] as const,
+          requiresCompositeTargets: true,
+          minAssertionCount: 1,
+          requiresRunId: true,
+          requiresExpectedCounts: true,
+          requiresActualCounts: true,
+          requiredCountKeys: ['totalRuns', 'verified'],
+        },
+      ],
+    }
+    const makeBrowser = (overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: 3,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: RUN_ID,
+      runAttempt: 1,
+      gitSha: SHA,
+      results: [
+        {
+          workflowId: 'patent-annuity-verification',
+          scenarioId: 'S-STRICT',
+          testId: 'S-STRICT',
+          layer: 'browser-e2e',
+          backend: 'sqlite',
+          gitSha: SHA,
+          result: 'passed',
+          scopeMode: 'single-run',
+          organizationId: 'org-f2',
+          targetRuns: tA,
+          runId: 'run-a',
+          serverRuns: ['run-a'],
+          assertionCount: 2,
+          expectedCounts: { totalRuns: 1, verified: 1 },
+          actualCounts: { totalRuns: 1, verified: 1 },
+          serverProjection: { totalRuns: 1, verified: 1 },
+          ...overrides,
+        },
+      ],
+    })
+    const makeObs = (overrides: Record<string, unknown> = {}) => ({
+      scenarioId: 'S-STRICT',
+      workflowId: 'patent-annuity-verification',
+      organizationId: 'org-f2',
+      scopeMode: 'single-run' as const,
+      runId: 'run-a',
+      gitSha: SHA,
+      runAttempt: 1,
+      source: 'independent-server-db' as const,
+      backend: 'sqlite',
+      reconciliationConsistent: true,
+      targetRuns: tA,
+      observedTargetRuns: tA,
+      targetDigest: canonicalTargetDigest(tA),
+      installationIds: ['inst-one'],
+      serverRuns: ['run-a'],
+      observedRunIds: ['run-a'],
+      projection: { totalRuns: 1, verified: 1 },
+      ...overrides,
+    })
+    const wrap = (obs: Record<string, unknown>) => ({
+      schemaVersion: 2,
+      evidenceKind: 'independent-server-observation' as const,
+      jobName: 'chromium-observability-e2e',
+      workflowRunId: RUN_ID,
+      runAttempt: 1,
+      gitSha: SHA,
+      observations: [obs],
+    })
+    const opts = {
+      expectedGitSha: SHA,
+      expectedWorkflowRunId: RUN_ID,
+      requiredScenarioIds: ['S-STRICT'],
+      scenarioContracts: contract,
+      allowedJobs: ['chromium-observability-e2e'],
+      requireIndependentServerEvidence: true,
+    }
+
+    // 1. Missing browser-side targetRuns MUST FAIL (no fallback to SQL targetRuns).
+    const noBrowserTarget = makeBrowser()
+    delete (noBrowserTarget.results[0] as Record<string, unknown>).targetRuns
+    expect(mergeObservabilityEvidence([noBrowserTarget], { ...opts, independentServerDocs: [wrap(makeObs())] }).ok).toBe(false)
+
+    // 2. Missing BOTH sides' targetRuns, observedTargetRuns, targetDigest + extra installation in single-run MUST FAIL.
+    const noBothObs = makeObs({ installationIds: ['inst-one', 'inst-extra'] }) as Record<string, unknown>
+    delete noBothObs.targetRuns
+    delete noBothObs.observedTargetRuns
+    delete noBothObs.targetDigest
+    expect(mergeObservabilityEvidence([noBrowserTarget], { ...opts, independentServerDocs: [wrap(noBothObs)] }).ok).toBe(false)
+
+    // 3. Missing observedRunIds alone MUST FAIL.
+    const noObsRunIds = makeObs() as Record<string, unknown>
+    delete noObsRunIds.observedRunIds
+    expect(mergeObservabilityEvidence([makeBrowser()], { ...opts, independentServerDocs: [wrap(noObsRunIds)] }).ok).toBe(false)
+
+    // 4. Mismatched / missing targetDigest MUST FAIL.
+    const badDigest = makeObs({ targetDigest: 'deadbeefdeadbeef' })
+    expect(mergeObservabilityEvidence([makeBrowser()], { ...opts, independentServerDocs: [wrap(badDigest)] }).ok).toBe(false)
   })
 
   it('handles 201 explicit targets without LIMIT 200 truncation via real collector -> merger CLI', () => {

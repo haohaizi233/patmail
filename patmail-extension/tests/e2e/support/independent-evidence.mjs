@@ -30,3 +30,52 @@ export function buildTargetRunsFromItems(orgId, workflowId, items) {
   )
   return out
 }
+
+/**
+ * Freeze composite `(organizationId, installationId, workflowId, runId)` targets directly from
+ * the browser extension's production `patmail-telemetry` IndexedDB before cross-checking API/SQL (CR P1-3).
+ */
+export async function readBrowserTargetRunsFromIdb(workerOrPage, orgId, workflowId, options = {}) {
+  const { runIds = null, dbName = 'patmail-telemetry' } = options
+  const allowRuns = Array.isArray(runIds) && runIds.length > 0 ? runIds.map(String) : null
+  const rawItems = await workerOrPage.evaluate(
+    ({ name, wfId, allowed }) =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open(name)
+        req.onerror = () => reject(req.error)
+        req.onsuccess = () => {
+          const db = req.result
+          if (!db.objectStoreNames.contains('events')) {
+            db.close()
+            resolve([])
+            return
+          }
+          const tx = db.transaction('events', 'readonly')
+          const allReq = tx.objectStore('events').getAll()
+          allReq.onerror = () => {
+            db.close()
+            reject(allReq.error)
+          }
+          allReq.onsuccess = () => {
+            const allowSet = allowed ? new Set(allowed) : null
+            const out = []
+            for (const rec of allReq.result || []) {
+              const ev = rec?.event || rec
+              const wf = String(ev?.workflow?.workflowId || '')
+              const runId = String(ev?.workflow?.runId || '')
+              const instId = String(ev?.installationId || rec?.installationId || '')
+              const evType = String(ev?.eventType || '')
+              if (!wf || wf !== wfId || !runId || !instId) continue
+              if (evType === 'workflow.opened') continue
+              if (allowSet && !allowSet.has(runId)) continue
+              out.push({ installationId: instId, workflowId: wf, runId })
+            }
+            db.close()
+            resolve(out)
+          }
+        }
+      }),
+    { name: dbName, wfId: workflowId, allowed: allowRuns },
+  )
+  return buildTargetRunsFromItems(orgId, workflowId, rawItems)
+}

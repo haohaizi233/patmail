@@ -19,7 +19,7 @@ import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
 import { createHagueFixture } from './support/hague-fixture.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -327,7 +327,11 @@ try {
     } catch { /* overwrite */ }
   }
   const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=hague&limit=50', undefined, adminToken)
-  const targetRuns = buildTargetRunsFromItems(orgId, 'hague', runsResp.items || [])
+  const browserTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'hague')
+  const apiTargets = buildTargetRunsFromItems(orgId, 'hague', runsResp.items || [])
+  assert.ok(browserTargets.length >= 1, 'expected browser IDB targetRuns for hague')
+  assert.deepEqual(browserTargets, apiTargets, 'browser IDB hague targetRuns must match server API')
+  const targetRuns = browserTargets
   const realRunIds = targetRuns.map(t => t.runId)
   assert.ok(realRunIds.length >= 1, `expected real hague runId on server, got ${JSON.stringify(runsResp)}`)
   const actualCounts = {

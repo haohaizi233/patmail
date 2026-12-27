@@ -118,6 +118,29 @@ async function apiJson(baseUrl, method, path, body, token) {
   return text ? JSON.parse(text) : {}
 }
 
+function readIdbQueueCounts(worker) {
+  return worker.evaluate(() => new Promise((res, rej) => {
+    const req = indexedDB.open('patmail-telemetry')
+    req.onerror = () => rej(req.error)
+    req.onsuccess = () => {
+      const db = req.result
+      const tx = db.transaction('events', 'readonly')
+      const idx = tx.objectStore('events').index('by_status_sequence')
+      const p = idx.count(IDBKeyRange.bound(['pending', 0], ['pending', Infinity]))
+      const f = idx.count(IDBKeyRange.bound(['in_flight', 0], ['in_flight', Infinity]))
+      const a = idx.count(IDBKeyRange.bound(['acknowledged', 0], ['acknowledged', Infinity]))
+      let pv = 0
+      let fv = 0
+      let av = 0
+      p.onsuccess = () => { pv = Number(p.result || 0) }
+      f.onsuccess = () => { fv = Number(f.result || 0) }
+      a.onsuccess = () => { av = Number(a.result || 0) }
+      tx.oncomplete = () => { db.close(); res({ pending: pv, inFlight: fv, acknowledged: av }) }
+      tx.onerror = () => { db.close(); rej(tx.error) }
+    }
+  }))
+}
+
 function digestIds(ids) {
   return createHash('sha256').update([...ids].sort().join('\n')).digest('hex')
 }
@@ -558,26 +581,40 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
     await new Promise(r => setTimeout(r, 1500))
     assert.equal(proxy.stats().batchRequestCount, beforeDisabled, 'disabled sync MUST send 0 batch requests')
 
-    // Re-enable sync -> first ACK dropped post-commit -> retry via real chrome.alarms -> 0 duplicates.
+    // Re-enable sync -> first ACK dropped post-commit -> retry via real chrome.alarms -> 0 duplicates
+    // AND verify client-side IDB converges to pending=0, inFlight=0, acknowledged=count (AC1203 CR).
     await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: true }), { s: proxyBaseUrl })
     const deadline = Date.now() + 60_000
+    let clientQueueFinal = { pending: count, inFlight: 0, acknowledged: 0 }
     while (Date.now() < deadline) {
       await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
       await new Promise(r => setTimeout(r, 1500))
       const sql = independentSqlDigest(dbUrl, orgId, prefix)
-      if (sql.count === count && sql.verifiedSum === count) break
+      clientQueueFinal = await readIdbQueueCounts(worker)
+      if (
+        sql.count === count &&
+        sql.verifiedSum === count &&
+        clientQueueFinal.pending === 0 &&
+        clientQueueFinal.inFlight === 0 &&
+        clientQueueFinal.acknowledged === count
+      ) {
+        break
+      }
     }
     const sqlFinal = independentSqlDigest(dbUrl, orgId, prefix)
     const expectedIds = Array.from({ length: count }, (_, i) => `${prefix}-${i}`)
+    assert.equal(clientQueueFinal.pending, 0, `recovery left pending=${clientQueueFinal.pending}`)
+    assert.equal(clientQueueFinal.inFlight, 0, `recovery left inFlight=${clientQueueFinal.inFlight}`)
+    assert.equal(clientQueueFinal.acknowledged, count, `recovery acknowledged=${clientQueueFinal.acknowledged} != ${count}`)
     assert.equal(sqlFinal.count, count)
     assert.equal(sqlFinal.verifiedSum, count)
     assert.equal(sqlFinal.digest, digestIds(expectedIds))
     assert.equal(proxy.stats().droppedFirstBatch, true, 'TCP proxy MUST have dropped first batch ACK post-commit')
     const rec = await apiJson(baseUrl, 'GET', '/api/v1/reconciliation', undefined, adminToken)
     assert.equal(rec.consistent, true)
-    const report = { schemaVersion: 1, tier, gitSha, workflowRunId: process.env.GITHUB_RUN_ID || '', runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || '1'), backend, prodDistClean: true, proxyStats: proxy.stats(), sql: sqlFinal, reconciliationConsistent: true, passed: true }
+    const report = { schemaVersion: 1, tier, gitSha, workflowRunId: process.env.GITHUB_RUN_ID || '', runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || '1'), backend, prodDistClean: true, proxyStats: proxy.stats(), clientQueueFinal, sql: sqlFinal, reconciliationConsistent: true, passed: true }
     writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8')
-    console.log(`[ac1203-recovery] PASS ${JSON.stringify(report.proxyStats)} sqlCount=${sqlFinal.count}`)
+    console.log(`[ac1203-recovery] PASS ${JSON.stringify(report.proxyStats)} client=${JSON.stringify(clientQueueFinal)} sqlCount=${sqlFinal.count}`)
   } else {
     const count = Number(tier)
     const prefix = `r52f-${count}`
@@ -633,23 +670,7 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
         await new Promise(r => setTimeout(r, 500))
         inFlightOnlyStallMs += 500
       }
-      const counts = await worker.evaluate(() => new Promise((res, rej) => {
-        const req = indexedDB.open('patmail-telemetry')
-        req.onerror = () => rej(req.error)
-        req.onsuccess = () => {
-          const db = req.result
-          const tx = db.transaction('events', 'readonly')
-          const idx = tx.objectStore('events').index('by_status_sequence')
-          const p = idx.count(IDBKeyRange.bound(['pending', 0], ['pending', Infinity]))
-          const f = idx.count(IDBKeyRange.bound(['in_flight', 0], ['in_flight', Infinity]))
-          let pv = 0
-          let fv = 0
-          p.onsuccess = () => { pv = Number(p.result || 0) }
-          f.onsuccess = () => { fv = Number(f.result || 0) }
-          tx.oncomplete = () => { db.close(); res({ pending: pv, inFlight: fv }) }
-          tx.onerror = () => { db.close(); rej(tx.error) }
-        }
-      }))
+      const counts = await readIdbQueueCounts(worker)
       pendingLeft = counts.pending
       inFlightLeft = counts.inFlight
       if (alarmTicks % 5 === 0 || (pendingLeft === 0 && inFlightLeft === 0)) {
@@ -657,8 +678,10 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
       }
     }
     const transportMs = Date.now() - tDrain0
-    assert.equal(pendingLeft, 0, `tier=${tier} did not finish draining: pending=${pendingLeft}`)
-    assert.equal(inFlightLeft, 0, `tier=${tier} left inFlight=${inFlightLeft}`)
+    const finalClientCounts = await readIdbQueueCounts(worker)
+    assert.equal(finalClientCounts.pending, 0, `tier=${tier} did not finish draining: pending=${finalClientCounts.pending}`)
+    assert.equal(finalClientCounts.inFlight, 0, `tier=${tier} left inFlight=${finalClientCounts.inFlight}`)
+    assert.equal(finalClientCounts.acknowledged, count, `tier=${tier} IDB acknowledged=${finalClientCounts.acknowledged} != ${count}`)
 
     const tSql0 = Date.now()
     const expectedIds = Array.from({ length: count }, (_, i) => `${prefix}-${i}`)
@@ -689,9 +712,9 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
       prodDistClean: true,
       generated: count,
       persisted: emitRes.pendingCount,
-      acknowledged: count,
-      inFlightRemaining: inFlightLeft,
-      pendingRemaining: pendingLeft,
+      acknowledged: finalClientCounts.acknowledged,
+      inFlightRemaining: finalClientCounts.inFlight,
+      pendingRemaining: finalClientCounts.pending,
       droppedDebug: emitRes.droppedDebugCount,
       droppedCritical: emitRes.droppedCriticalCount,
       deadLetter: emitRes.deadLetterCount,

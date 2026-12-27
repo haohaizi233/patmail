@@ -34,7 +34,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
@@ -634,7 +634,10 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
   assert.deepEqual(actualCounts, expectedCounts)
   assert.deepEqual(serverProjection, expectedCounts)
   const e05RunsResp = await apiJson(baseUrl, 'GET', `/api/v1/workflow-runs?workflowId=${wfId}&limit=50`, undefined, adminToken)
-  const e05Targets = buildTargetRunsFromItems(orgId, wfId, e05RunsResp.items || []).filter(t => t.runId === uiRunId)
+  const browserE05Targets = await readBrowserTargetRunsFromIdb(worker, orgId, wfId, { runIds: [uiRunId] })
+  const apiE05Targets = buildTargetRunsFromItems(orgId, wfId, e05RunsResp.items || []).filter(t => t.runId === uiRunId)
+  assert.deepEqual(browserE05Targets, apiE05Targets, `browser IDB targetRuns for ${uiRunId} must match server API`)
+  const e05Targets = browserE05Targets
   assert.equal(e05Targets.length, 1, `expected exact 1 single-run target for ${uiRunId}, got ${JSON.stringify(e05Targets)}`)
   const nextResults = existing.filter(e => e.scenarioId !== 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI')
   nextResults.push({

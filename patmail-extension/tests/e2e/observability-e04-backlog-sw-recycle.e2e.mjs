@@ -14,7 +14,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -510,7 +510,12 @@ try {
     } catch { /* overwrite */ }
   }
   const serverRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
-  const targetRuns = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', serverRunsResp.items || [])
+  const browserTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'patent-annuity-verification', {
+    runIds: ['run-e04-19999', 'run-e04-20000', 'run-e04-20001', 'run-e04-40001'],
+  })
+  const apiTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', serverRunsResp.items || [])
+  assert.deepEqual(browserTargets, apiTargets, 'browser IDB E04 targetRuns must match server API')
+  const targetRuns = browserTargets
   const serverRunIds = targetRuns.map(t => t.runId)
   const runId40k = 'run-e04-40001'
   assert.ok(serverRunIds.includes(runId40k), `server missing ${runId40k}`)

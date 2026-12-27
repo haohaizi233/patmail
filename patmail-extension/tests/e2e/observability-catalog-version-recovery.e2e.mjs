@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -287,7 +287,11 @@ try {
     } catch { existing = [] }
   }
   const catRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
-  const catTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', catRunsResp.items || [])
+  const browserCatTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'patent-annuity-verification')
+  const apiCatTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', catRunsResp.items || [])
+  assert.ok(browserCatTargets.length >= 1, 'expected browser IDB targetRuns for E2E-CATALOG-RECOVERY')
+  assert.deepEqual(browserCatTargets, apiCatTargets, 'browser IDB catalog-recovery targetRuns must match server API')
+  const catTargets = browserCatTargets
   const catTarget = catTargets.filter(t => t.runId === realRunIds[0])
   writeFileSync(
     reportPath,

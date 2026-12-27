@@ -125,9 +125,25 @@ def cmd_rebuild_projections(args: argparse.Namespace) -> int:
         "system_admin",
         "cli.rebuild_projections",
         args.org_id,
-        f"runs={stats['rebuiltRuns']},daily={stats['dailyMetricRows']}",
+        f"runs={stats['rebuiltRuns']},daily={stats['dailyMetricRows']},consistent={stats.get('consistent', True)}",
     )
-    print(f"rebuilt org={args.org_id}: {stats['rebuiltRuns']} runs, {stats['dailyMetricRows']} daily metric rows")
+    if not stats.get("consistent", True):
+        print(
+            json.dumps(
+                {
+                    "errorCode": "POST_REBUILD_DRIFT",
+                    "orgId": args.org_id,
+                    "rebuiltRuns": stats["rebuiltRuns"],
+                    "dailyMetricRows": stats["dailyMetricRows"],
+                    "driftCount": stats.get("driftCount", 1),
+                    "diagnostics": stats.get("diagnostics", []),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    print(f"rebuilt org={args.org_id}: {stats['rebuiltRuns']} runs, {stats['dailyMetricRows']} daily metric rows (consistent)")
     return 0
 
 

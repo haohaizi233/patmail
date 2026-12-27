@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
-import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
+import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 import { buildSyntheticPdfBytes } from './support/synthetic-pdf.mjs'
 
@@ -292,7 +292,11 @@ try {
     } catch { /* overwrite */ }
   }
   const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
-  const targetRuns = buildTargetRunsFromItems(orgId, 'qihu360Workspace', runsResp.items || [])
+  const browserTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'qihu360Workspace')
+  const apiTargets = buildTargetRunsFromItems(orgId, 'qihu360Workspace', runsResp.items || [])
+  assert.ok(browserTargets.length >= 1, 'expected browser IDB targetRuns for qihu360Workspace transfer')
+  assert.deepEqual(browserTargets, apiTargets, 'browser IDB qihu360 transfer targetRuns must match server API')
+  const targetRuns = browserTargets
   const realRunIds = targetRuns.map(t => t.runId)
   assert.ok(realRunIds.length >= 1, `expected real qihu360Workspace runId on server, got ${JSON.stringify(runsResp)}`)
   const actualCounts = {

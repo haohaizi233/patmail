@@ -12,11 +12,30 @@
  * - Rejects layer spoofing (e.g. browser-e2e with unit/mock/adapter executionMode)
  * - CLI supports --required-workflows-from-catalog <measurement-catalog.json> to avoid duplicating workflow lists
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const SHA40_RE = /^[0-9a-f]{40}$/i
+const DIGEST16_RE = /^[0-9a-f]{16}$/i
+
+function canonicalTargetDigest(tuples) {
+  const ordered = [...tuples]
+    .map(t => ({
+      installationId: t.inst,
+      organizationId: t.org,
+      runId: t.rid,
+      workflowId: t.wf,
+    }))
+    .sort((a, b) =>
+      a.organizationId.localeCompare(b.organizationId) ||
+      a.installationId.localeCompare(b.installationId) ||
+      a.workflowId.localeCompare(b.workflowId) ||
+      a.runId.localeCompare(b.runId),
+    )
+  return createHash('sha256').update(JSON.stringify(ordered), 'utf8').digest('hex').slice(0, 16)
+}
 const DEFAULT_ALLOWED_JOBS = Object.freeze([
   'extension-telemetry',
   'chromium-observability-e2e',
@@ -546,11 +565,14 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               return false
             }
 
-            const hasTargetRunsContract =
+            const requireCompositeTargets = Boolean(
+              contract.requiresCompositeTargets ||
+              (Array.isArray(contract.allowedScopeModes) && contract.allowedScopeModes.length > 0) ||
               Array.isArray(matchedIndep.targetRuns) ||
               Array.isArray(matchedIndep.observedTargetRuns) ||
-              Array.isArray(e.targetRuns)
-            if (hasTargetRunsContract) {
+              Array.isArray(e.targetRuns),
+            )
+            if (requireCompositeTargets) {
               const parseTargetSet = (rawList, label, expectedOrg, expectedWf) => {
                 if (!Array.isArray(rawList) || rawList.length === 0) {
                   violationReasons.push(`missing or empty ${label} for scenario=${cid}`)
@@ -590,6 +612,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 return { set, tuples }
               }
               const expOrg = typeof matchedIndep.organizationId === 'string' ? matchedIndep.organizationId.trim() : ''
+              if (!expOrg) {
+                violationReasons.push(`independent server observation missing organizationId for scenario=${cid}`)
+                return false
+              }
               const obsTargetRes = parseTargetSet(matchedIndep.targetRuns, 'server.targetRuns', expOrg, e.workflowId)
               const obsActualRes = parseTargetSet(
                 matchedIndep.observedTargetRuns,
@@ -597,15 +623,19 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 expOrg,
                 e.workflowId,
               )
-              const browserTargetRes = Array.isArray(e.targetRuns)
-                ? parseTargetSet(e.targetRuns, 'browser.targetRuns', expOrg, e.workflowId)
-                : obsTargetRes
+              // CR P1-3: NO fallback to server.targetRuns when browser.targetRuns is missing.
+              const browserTargetRes = parseTargetSet(e.targetRuns, 'browser.targetRuns', expOrg, e.workflowId)
               if (!obsTargetRes || !obsActualRes || !browserTargetRes) return false
 
-              if (obsScopeMode === 'single-run' && obsActualRes.tuples.length !== 1) {
-                violationReasons.push(`single-run scope requires exactly 1 observedTargetRun, got ${obsActualRes.tuples.length}`)
+              const expectedDigest = canonicalTargetDigest(obsTargetRes.tuples)
+              const actualDigest = typeof matchedIndep.targetDigest === 'string' ? matchedIndep.targetDigest.trim() : ''
+              if (!DIGEST16_RE.test(actualDigest) || actualDigest.toLowerCase() !== expectedDigest.toLowerCase()) {
+                violationReasons.push(
+                  `independent server targetDigest mismatch or missing for scenario=${cid}: expected=${expectedDigest} got=${actualDigest}`,
+                )
                 return false
               }
+
               const setsEqual = (a, b) => a.size === b.size && [...a].every(v => b.has(v))
               if (!setsEqual(obsTargetRes.set, obsActualRes.set)) {
                 violationReasons.push(`server observedTargetRuns does not match server targetRuns for scenario=${cid}`)
@@ -642,14 +672,26 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 violationReasons.push(`serverRuns projection mismatch against observedTargetRuns for scenario=${cid}`)
                 return false
               }
-              if (matchedIndep.observedRunIds !== undefined) {
-                if (!Array.isArray(matchedIndep.observedRunIds)) {
-                  violationReasons.push(`invalid observedRunIds type for scenario=${cid}`)
-                  return false
-                }
-                const obsRunProj = [...matchedIndep.observedRunIds.map(String)].sort()
-                if (obsRunProj.length !== expectedRunProj.length || obsRunProj.some((v, idx) => v !== expectedRunProj[idx])) {
-                  violationReasons.push(`observedRunIds projection mismatch against observedTargetRuns for scenario=${cid}`)
+              // CR P1-3: observedRunIds is mandatory in strict composite target mode.
+              if (!Array.isArray(matchedIndep.observedRunIds) || matchedIndep.observedRunIds.length === 0) {
+                violationReasons.push(`missing or empty observedRunIds on independent observation for scenario=${cid}`)
+                return false
+              }
+              const obsRunProj = [...matchedIndep.observedRunIds.map(String)].sort()
+              if (obsRunProj.length !== expectedRunProj.length || obsRunProj.some((v, idx) => v !== expectedRunProj[idx])) {
+                violationReasons.push(`observedRunIds projection mismatch against observedTargetRuns for scenario=${cid}`)
+                return false
+              }
+              if (obsScopeMode === 'single-run') {
+                if (
+                  obsActualRes.tuples.length !== 1 ||
+                  expectedInsts.length !== 1 ||
+                  actualInsts.length !== 1 ||
+                  obsRunProj.length !== 1
+                ) {
+                  violationReasons.push(
+                    `single-run scope requires exactly 1 observedTargetRun/installation/run, got targets=${obsActualRes.tuples.length} insts=${actualInsts.length} runs=${obsRunProj.length}`,
+                  )
                   return false
                 }
               }
