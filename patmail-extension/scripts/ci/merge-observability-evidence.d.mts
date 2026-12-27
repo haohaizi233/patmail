@@ -40,6 +40,21 @@ export interface ScenarioContractsDoc {
   scenarios: readonly ScenarioContract[]
 }
 
+export interface IndependentServerObservation {
+  scenarioId: string
+  workflowId: string
+  runId: string
+  gitSha: string
+  organizationId?: string
+  projection: Record<string, number>
+}
+
+export interface IndependentServerEvidenceDoc {
+  schemaVersion?: number
+  gitSha?: string
+  observations: readonly IndependentServerObservation[]
+}
+
 export interface MergeEvidenceOptions {
   expectedGitSha: string
   expectedWorkflowRunId?: string
@@ -48,6 +63,7 @@ export interface MergeEvidenceOptions {
   requiredScenarioIds?: readonly string[]
   requiredLayersByWorkflow?: Readonly<Record<string, readonly string[]>>
   scenarioContracts?: ScenarioContractsDoc | null
+  independentServerDocs?: readonly IndependentServerEvidenceDoc[] | null
   allowedJobs?: readonly string[] | null
   requireEntries?: boolean
 }

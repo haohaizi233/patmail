@@ -337,3 +337,116 @@ def test_c08_hundred_terminals_ten_thousand_events_scale(managed_db_url: str) ->
     assert rep["finalVerifiedItems"] == 10_001
     assert rep["reconciliationConsistent"] is True
     print(f"[c08-scale] {json.dumps(rep)}")
+
+
+def test_e08_dropped_ack_post_commit_retry_and_drift_control(managed_db_url: str) -> None:
+    """Simulate post-commit ACK drop (same batchId + new batchId retry) and negative reconciliation drift control."""
+    settings = Settings(
+        database_url=managed_db_url,
+        environment="test",
+        admin_api_key="e08-admin-key",
+        allow_dev_header_auth=True,
+        max_batch_events=500,
+        max_batch_bytes=2_048_000,
+        max_decompressed_bytes=4_096_000,
+        default_org_id="org-e08",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    admin = {"X-Admin-Key": "e08-admin-key", "X-Org-Id": "org-e08", "X-Role": "system_admin", "X-Actor-Id": "admin-e08"}
+    cat = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+    enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-e08"}, headers=admin)
+    assert enr.status_code == 200
+    inst_res = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": "inst-e08-ack", "enrollmentToken": enr.json()["enrollmentToken"], "extensionVersion": "2.0.0"},
+    )
+    assert inst_res.status_code == 200
+    inst_hdrs = {"Authorization": f"Bearer {inst_res.json()['token']}"}
+
+    events = [
+        {
+            "schemaVersion": 1,
+            "eventId": f"ev-e08-ack-{i}",
+            "installationId": "inst-e08-ack",
+            "sequence": i + 1,
+            "occurredAt": "2026-12-27T01:00:00Z",
+            "eventType": "business.item.verified",
+            "severity": "info",
+            "source": "extension",
+            "release": {"extensionVersion": "2.0.0"},
+            "workflow": {"workflowId": "patent-annuity-verification", "runId": "run-e08-ack"},
+            "trace": {"traceId": "trc-e08-ack"},
+            "outcome": {"status": "success", "certainty": "confirmed"},
+            "metrics": {"itemCount": 1},
+            "attributes": {
+                "metricId": "annuity_verified",
+                "businessUnit": "checked_record",
+                "measurementVersion": 2,
+                "operationId": f"op-e08-ack-{i}",
+                "businessItemId": f"op-e08-ack-{i}",
+            },
+        }
+        for i in range(10)
+    ]
+
+    base_payload = {
+        "protocolVersion": 1,
+        "batchId": "batch-e08-orig",
+        "installationId": "inst-e08-ack",
+        "firstSequence": 1,
+        "lastSequence": 10,
+        "catalogIdentityState": "known",
+        "catalogSchemaVersion": cat["schemaVersion"],
+        "catalogVersion": cat["catalogVersion"],
+        "catalogDigest": cat["contentDigest"],
+        "events": events,
+    }
+    # 1. Server commits batch, client simulates dropped ACK (discards response).
+    first = client.post("/api/v1/telemetry/events/batch", json=base_payload, headers=inst_hdrs)
+    assert first.status_code == 200
+    assert len(first.json()["acceptedEventIds"]) == 10
+
+    # 2. Retry with identical batchId.
+    retry_same = client.post("/api/v1/telemetry/events/batch", json=base_payload, headers=inst_hdrs)
+    assert retry_same.status_code == 200
+    assert len(retry_same.json()["acceptedEventIds"]) == 0
+    assert len(retry_same.json()["duplicateEventIds"]) == 10
+
+    # 3. Retry with NEW batchId carrying identical eventIds.
+    retry_new = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={**base_payload, "batchId": "batch-e08-retry-new"},
+        headers=inst_hdrs,
+    )
+    assert retry_new.status_code == 200
+    assert len(retry_new.json()["acceptedEventIds"]) == 0
+    assert len(retry_new.json()["duplicateEventIds"]) == 10
+
+    # Confirm exact conservation via independent SQL + reconciliation API.
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("SELECT COUNT(*) FROM telemetry_events WHERE organization_id = ?"),
+            ("org-e08",),
+        )
+        row = cur.fetchone()
+        unique_cnt = int(row[0] if not isinstance(row, dict) else next(iter(row.values())))
+        assert unique_cnt == 10
+
+    rec_ok = client.get("/api/v1/reconciliation", headers=admin)
+    assert rec_ok.status_code == 200
+    assert rec_ok.json()["consistent"] is True
+    assert rec_ok.json()["verifiedCount"] == 10
+
+    # 4. Negative drift control: delete 1 verified row from business_operation_states -> reconciliation MUST fail!
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("DELETE FROM business_operation_states WHERE organization_id = ? AND operation_id = ?"),
+            ("org-e08", "op-e08-ack-0"),
+        )
+    rec_drift = client.get("/api/v1/reconciliation", headers=admin)
+    assert rec_drift.status_code == 200
+    assert rec_drift.json()["consistent"] is False
+    assert rec_drift.json()["projectionDriftCount"] > 0

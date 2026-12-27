@@ -63,3 +63,28 @@ def test_d08_fixture_probe_without_app_sql_is_not_postgresql_verified() -> None:
         "databaseOperationObserved": False,
     }
     assert _classify_test(st, requires_db=True) == "backend_unverified"
+
+
+def test_e07_empty_transaction_is_not_verified_until_sql_executes(managed_db_url: str, request: object) -> None:
+    import sys
+
+    mod = sys.modules.get("conftest") or sys.modules.get("tests.conftest")
+    assert mod is not None
+    nodeid = request.node.nodeid  # type: ignore[attr-defined]
+    db = Database(managed_db_url)
+    # Empty transaction MUST NOT mark databaseOperationObserved or increment sqlExecuteCount.
+    with db.transaction():
+        pass
+    st_empty = mod._ensure_test_state(nodeid)
+    assert st_empty["databaseOperationObserved"] is False
+    assert st_empty["sqlExecuteCount"] == 0
+    assert mod._classify_test(st_empty, requires_db=True) == "backend_unverified"
+
+    # Executing real SQL flips databaseOperationObserved=True and increments sqlExecuteCount.
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        assert cur.fetchone() is not None
+    st_after = mod._ensure_test_state(nodeid)
+    assert st_after["databaseOperationObserved"] is True
+    assert st_after["sqlExecuteCount"] >= 1

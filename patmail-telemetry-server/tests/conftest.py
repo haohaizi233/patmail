@@ -46,6 +46,7 @@ def _ensure_test_state(nodeid: str) -> dict[str, Any]:
                 "observedBackends": set(),
                 "connectionVerified": False,
                 "databaseOperationObserved": False,
+                "sqlExecuteCount": 0,
                 "result": "unknown",
                 "durationMs": 0.0,
             }
@@ -67,22 +68,83 @@ def _classify_test(st: dict[str, Any], *, requires_db: bool) -> str:
         return "backend_unverified"
     if "sqlite" in observed and st["databaseOperationObserved"]:
         return "sqlite_verified"
-    return "database_independent"
+    return "backend_unverified" if requires_db else "database_independent"
+
+
+def _record_sql_execution(nodeid: str | None, is_postgres: bool) -> None:
+    if nodeid is None:
+        return
+    st = _ensure_test_state(nodeid)
+    backend_name = "postgresql" if is_postgres else "sqlite"
+    with _TRACKER_LOCK:
+        st["observedBackends"].add(backend_name)
+        st["databaseOperationObserved"] = True
+        st["sqlExecuteCount"] = int(st.get("sqlExecuteCount", 0)) + 1
+        if is_postgres:
+            st["connectionVerified"] = True
+
+
+class _TrackedCursor:
+    """Thin proxy recording actual SQL execute/executemany calls without logging SQL text or params (E07)."""
+
+    def __init__(self, inner: Any, nodeid: str | None, is_postgres: bool) -> None:
+        self._inner = inner
+        self._nodeid = nodeid
+        self._is_postgres = is_postgres
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        _record_sql_execution(self._nodeid, self._is_postgres)
+        return self._inner.execute(*args, **kwargs)
+
+    def executemany(self, *args: Any, **kwargs: Any) -> Any:
+        _record_sql_execution(self._nodeid, self._is_postgres)
+        return self._inner.executemany(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._inner)
+
+    def __enter__(self) -> _TrackedCursor:
+        if hasattr(self._inner, "__enter__"):
+            self._inner.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        if hasattr(self._inner, "__exit__"):
+            return self._inner.__exit__(*args)
+        return False
+
+
+class _TrackedConnection:
+    """Thin proxy wrapping DB connections to distinguish empty transactions from executed SQL (E07)."""
+
+    def __init__(self, inner: Any, nodeid: str | None, is_postgres: bool) -> None:
+        self._inner = inner
+        self._nodeid = nodeid
+        self._is_postgres = is_postgres
+
+    def cursor(self, *args: Any, **kwargs: Any) -> _TrackedCursor:
+        return _TrackedCursor(self._inner.cursor(*args, **kwargs), self._nodeid, self._is_postgres)
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        _record_sql_execution(self._nodeid, self._is_postgres)
+        return self._inner.execute(*args, **kwargs)
+
+    def executescript(self, *args: Any, **kwargs: Any) -> Any:
+        _record_sql_execution(self._nodeid, self._is_postgres)
+        return self._inner.executescript(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 @contextmanager
 def _instrumented_transaction(self: Database) -> Iterator[Any]:
     nodeid = _CURRENT_TEST_NODE
     with _ORIG_DB_TRANSACTION(self) as conn:
-        if nodeid is not None:
-            st = _ensure_test_state(nodeid)
-            backend_name = "postgresql" if self.is_postgres else "sqlite"
-            with _TRACKER_LOCK:
-                st["observedBackends"].add(backend_name)
-                st["databaseOperationObserved"] = True
-                if self.is_postgres:
-                    st["connectionVerified"] = True
-        yield conn
+        yield _TrackedConnection(conn, nodeid, self.is_postgres)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -196,6 +258,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                 "classification": cls,
                 "connectionVerified": bool(st["connectionVerified"]),
                 "databaseOperationObserved": bool(st["databaseOperationObserved"]),
+                "sqlExecuteCount": int(st.get("sqlExecuteCount", 0)),
                 "databaseIndependent": cls == "database_independent",
                 "result": st["result"],
                 "durationMs": float(st["durationMs"]),

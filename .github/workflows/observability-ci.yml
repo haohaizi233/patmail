@@ -110,6 +110,7 @@ jobs:
         env:
           TELEMETRY_TEST_BACKEND: postgresql
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
+          TELEMETRY_RUN_SCALE_LOAD: "1"
           TELEMETRY_PG_EVIDENCE_OUT: ../artifacts/observability/postgres-test-evidence.json
         run: |
           python -m app.cli rebuild-projections --org-id org-default --verify-only

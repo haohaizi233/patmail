@@ -36,6 +36,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     requiredScenarioIds = [],
     requiredLayersByWorkflow = {},
     scenarioContracts = null,
+    independentServerDocs = null,
     allowedJobs = null,
     requireEntries = true,
   } = options
@@ -394,6 +395,42 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                   `serverProjection mismatch key=${k}: actual=${e.actualCounts[k]} server=${e.serverProjection[k]}`,
                 )
                 return false
+              }
+            }
+          }
+          // E06: When independent server observation docs are provided, cross-check browser claims
+          // against the independent server-side observation (blocks self-reported fabrication).
+          if (needsServerVerification && Array.isArray(independentServerDocs)) {
+            const indepObs = independentServerDocs.flatMap(d => (Array.isArray(d?.observations) ? d.observations : []))
+            const matchedIndep = indepObs.find(
+              obs =>
+                obs &&
+                obs.scenarioId === cid &&
+                obs.workflowId === e.workflowId &&
+                obs.runId === e.runId &&
+                obs.gitSha === expectedGitSha,
+            )
+            if (!matchedIndep) {
+              violationReasons.push(
+                `independent server observation missing or mismatched for scenario=${cid}, runId=${e.runId}, sha=${expectedGitSha}`,
+              )
+              return false
+            }
+            if (!isPlainObject(matchedIndep.projection)) {
+              violationReasons.push(`independent server observation missing projection for scenario=${cid}`)
+              return false
+            }
+            if (needsActualCounts && isPlainObject(e.actualCounts)) {
+              for (const k of Object.keys(e.actualCounts)) {
+                if (
+                  !Object.prototype.hasOwnProperty.call(matchedIndep.projection, k) ||
+                  matchedIndep.projection[k] !== e.actualCounts[k]
+                ) {
+                  violationReasons.push(
+                    `independent server projection mismatch key=${k}: browser=${e.actualCounts[k]} server=${matchedIndep.projection[k]}`,
+                  )
+                  return false
+                }
               }
             }
           }
