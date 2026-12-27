@@ -4,7 +4,35 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off", ""})
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm in _TRUE_VALUES:
+        return True
+    if norm in _FALSE_VALUES:
+        return False
+    raise RuntimeError(f"INVALID_BOOLEAN_ENV: {name}={raw!r} (expected one of 1/0/true/false/yes/no/on/off)")
+
+
+def build_postgres_url_from_env() -> str | None:
+    host = os.getenv("POSTGRES_HOST", "").strip()
+    password = os.getenv("POSTGRES_PASSWORD", "")
+    if not host and not password:
+        return None
+    pg_host = host or "postgres"
+    pg_port = os.getenv("POSTGRES_PORT", "5432").strip() or "5432"
+    pg_db = os.getenv("POSTGRES_DB", "patmail_telemetry").strip() or "patmail_telemetry"
+    pg_user = os.getenv("POSTGRES_USER", "patmail").strip() or "patmail"
+    return f"postgresql://{quote_plus(pg_user)}:{quote_plus(password)}@{pg_host}:{pg_port}/{quote_plus(pg_db)}"
 
 
 @dataclass(frozen=True)
@@ -40,17 +68,19 @@ class Settings:
 
 def load_settings() -> Settings:
     env = os.getenv("TELEMETRY_ENV", "development").strip().lower()
+    explicit_db_url = os.getenv("TELEMETRY_DATABASE_URL", "").strip()
+    db_url = explicit_db_url or build_postgres_url_from_env() or "sqlite:///./data/telemetry.db"
     return Settings(
-        database_url=os.getenv("TELEMETRY_DATABASE_URL", "sqlite:///./data/telemetry.db"),
+        database_url=db_url,
         admin_api_key=os.getenv("TELEMETRY_ADMIN_KEY", ""),
         max_batch_events=int(os.getenv("TELEMETRY_MAX_BATCH_EVENTS", "500")),
         max_batch_bytes=int(os.getenv("TELEMETRY_MAX_BATCH_BYTES", str(2 * 1024 * 1024))),
         max_decompressed_bytes=int(os.getenv("TELEMETRY_MAX_DECOMPRESSED_BYTES", str(8 * 1024 * 1024))),
         default_org_id=os.getenv("TELEMETRY_DEFAULT_ORG_ID", "org-default"),
         environment=env,
-        allow_dev_header_auth=os.getenv("TELEMETRY_ALLOW_DEV_HEADER_AUTH", "0") == "1",
+        allow_dev_header_auth=_parse_bool_env("TELEMETRY_ALLOW_DEV_HEADER_AUTH", False),
         session_ttl_hours=int(os.getenv("TELEMETRY_SESSION_TTL_HOURS", "12")),
-        allow_public_enroll=os.getenv("TELEMETRY_ALLOW_PUBLIC_ENROLL", "0") == "1",
-        allow_auto_enroll=os.getenv("TELEMETRY_ALLOW_AUTO_ENROLL", "0") == "1",
+        allow_public_enroll=_parse_bool_env("TELEMETRY_ALLOW_PUBLIC_ENROLL", False),
+        allow_auto_enroll=_parse_bool_env("TELEMETRY_ALLOW_AUTO_ENROLL", False),
         report_timezone=os.getenv("TELEMETRY_REPORT_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
     )

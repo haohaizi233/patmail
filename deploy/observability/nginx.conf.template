@@ -1,30 +1,72 @@
-# Nginx HTTPS Reverse Proxy Template for PatMail Observability Center
+# Nginx HTTPS Reverse Proxy Template for PatMail Observability Center (Phase 11.1)
+# Rendered safely by: python deploy/observability/pilot.py render-nginx --topology <mode> ...
+# Topologies:
+#   - intranet-direct:       upstream is 127.0.0.1:8790 (or Docker service telemetry-server:8790)
+#   - controlled-cross-net:  upstream is 127.0.0.1:${FRP_REMOTE_PORT} (authorized FRP tunnel only)
+
 server {
     listen 443 ssl http2;
-    server_name telemetry.your-company.example;
+    server_name {{SERVER_NAME}};
 
-    ssl_certificate     /etc/nginx/ssl/fullchain.pem;
-    ssl_certificate_key /etc/nginx/ssl/privkey.pem;
+    ssl_certificate     {{SSL_CERT_PATH}};
+    ssl_certificate_key {{SSL_KEY_PATH}};
+    ssl_protocols       TLSv1.2 TLSv1.3;
 
+    # Match TELEMETRY_MAX_BATCH_BYTES (default 2 MiB) plus envelope overhead
     client_max_body_size 3m;
+    proxy_buffering off;
+    proxy_read_timeout 30s;
+    proxy_send_timeout 30s;
+
+    # --- Common proxy headers preserving auth, compression, ETag, and client origin ---
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Authorization     $http_authorization;
+    proxy_set_header Content-Encoding  $http_content_encoding;
+    proxy_set_header If-None-Match     $http_if_none_match;
+    proxy_pass_header ETag;
+
+    # --- Extension endpoint allowlist ---
+    location = /healthz {
+        proxy_pass http://{{UPSTREAM}}/healthz;
+    }
+
+    location = /api/v1/installations/enroll {
+        limit_except POST { deny all; }
+        proxy_pass http://{{UPSTREAM}};
+    }
 
     location /api/v1/telemetry/ {
-        proxy_pass http://127.0.0.1:18790;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_read_timeout 30s;
+        proxy_pass http://{{UPSTREAM}};
     }
 
-    location /healthz {
-        proxy_pass http://127.0.0.1:18790/healthz;
-    }
-
-    # Restrict management dashboard & admin APIs to internal IP ranges
-    location /api/ {
-        allow 10.0.0.0/8;
-        allow 192.168.0.0/16;
+    # --- Operations / internal readiness endpoint (restricted) ---
+    location = /readyz {
+{{ADMIN_ALLOW_DIRECTIVES}}
         deny all;
-        proxy_pass http://127.0.0.1:18790;
+        proxy_pass http://{{UPSTREAM}}/readyz;
+    }
+
+    # --- Management APIs (restricted; never fall back to HTML 200) ---
+    location /api/ {
+{{ADMIN_ALLOW_DIRECTIVES}}
+        deny all;
+        proxy_pass http://{{UPSTREAM}};
+        proxy_intercept_errors off;
+    }
+
+    # --- Management Web Console static assets & SPA shell (restricted) ---
+    location /assets/ {
+{{ADMIN_ALLOW_DIRECTIVES}}
+        deny all;
+        proxy_pass http://{{UPSTREAM}};
+    }
+
+    location / {
+{{ADMIN_ALLOW_DIRECTIVES}}
+        deny all;
+        proxy_pass http://{{UPSTREAM}};
     }
 }
