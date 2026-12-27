@@ -120,12 +120,12 @@ try {
   const runBoundary = async (badCount, withSwRecycle) => {
     const profileDir = join(tempRoot, `profile-${badCount}${withSwRecycle ? '-sw' : ''}`)
     mkdirSync(profileDir, { recursive: true })
-    let ctx = await chromium.launchPersistentContext(profileDir, {
+    const ctx = await chromium.launchPersistentContext(profileDir, {
       headless: true,
       channel: 'chromium',
       args: [`--disable-extensions-except=${distDir}`, `--load-extension=${distDir}`],
     })
-    let sw1 = await getWorker(ctx)
+    const sw1 = await getWorker(ctx)
     const healthyEventId = `ev-e04-healthy-${badCount}`
     const tStart = Date.now()
 
