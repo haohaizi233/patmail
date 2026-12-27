@@ -309,16 +309,86 @@ def _run_load_scenario(
         out_dir = Path(__file__).resolve().parent.parent.parent / "artifacts" / "observability"
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "r52c-lunch-window-load.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        # E08: Query real DB independently (NEVER derive from expected_unique arithmetic).
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                app.state.db.adapt_sql(
+                    "SELECT COUNT(*) AS total_unique, "
+                    "SUM(CASE WHEN COALESCE(measurement_eligible, 0) = 1 THEN 1 ELSE 0 END) AS eligible_cnt, "
+                    "SUM(CASE WHEN COALESCE(measurement_eligible, 0) = 0 THEN 1 ELSE 0 END) AS quarantined_cnt "
+                    "FROM telemetry_events WHERE organization_id = ?"
+                ),
+                ("org-c08",),
+            )
+            crow = cur.fetchone()
+            cd = (
+                dict(crow)
+                if hasattr(crow, "keys")
+                else {"total_unique": crow[0], "eligible_cnt": crow[1], "quarantined_cnt": crow[2]}
+            )
+            cur.execute(
+                app.state.db.adapt_sql(
+                    "SELECT catalog_identity_state, COUNT(*) AS cnt "
+                    "FROM telemetry_events WHERE organization_id = ? GROUP BY catalog_identity_state"
+                ),
+                ("org-c08",),
+            )
+            by_identity: dict[str, int] = {}
+            for r in cur.fetchall():
+                rd = dict(r) if hasattr(r, "keys") else {"catalog_identity_state": r[0], "cnt": r[1]}
+                by_identity[str(rd["catalog_identity_state"] or "unspecified")] = int(rd["cnt"])
+            cur.execute(
+                app.state.db.adapt_sql(
+                    "SELECT workflow_id, metric_id, business_unit, "
+                    "SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS verified_sum "
+                    "FROM business_operation_states WHERE organization_id = ? "
+                    "GROUP BY workflow_id, metric_id, business_unit"
+                ),
+                ("org-c08",),
+            )
+            by_dim: list[dict[str, Any]] = []
+            verified_total_sql = 0
+            for r in cur.fetchall():
+                rd = (
+                    dict(r)
+                    if hasattr(r, "keys")
+                    else {"workflow_id": r[0], "metric_id": r[1], "business_unit": r[2], "verified_sum": r[3]}
+                )
+                vsum = int(rd["verified_sum"] or 0)
+                verified_total_sql += vsum
+                by_dim.append(
+                    {
+                        "workflowId": str(rd["workflow_id"]),
+                        "metricId": str(rd["metric_id"]),
+                        "businessUnit": str(rd["business_unit"]),
+                        "verifiedSum": vsum,
+                    }
+                )
+        total_unique_sql = int(cd["total_unique"] or 0)
+        eligible_sql = int(cd["eligible_cnt"] or 0)
+        quarantined_sql = int(cd["quarantined_cnt"] or 0)
         conservation = {
+            "source": "independent-sql",
+            "backend": report["backend"],
             "generatedUniqueEvents": expected_unique + 2,
-            "serverStoredUniqueEvents": expected_unique + 2,
-            "projectionEligibleEvents": expected_unique + 1,
-            "serverQuarantinedEvents": 1,
+            "serverStoredUniqueEvents": total_unique_sql,
+            "projectionEligibleEvents": eligible_sql,
+            "serverQuarantinedEvents": quarantined_sql,
+            "byCatalogIdentityState": by_identity,
+            "byWorkflowMetricUnit": by_dim,
             "permanentRejectedEvents": 0,
             "localOutstandingEvents": 0,
-            "effectiveBusinessOperations": int(ov_after["verifiedItems"]),
-            "consistent": True,
+            "effectiveBusinessOperations": verified_total_sql,
+            "consistent": (
+                total_unique_sql == expected_unique + 2
+                and eligible_sql == expected_unique + 1
+                and quarantined_sql == 1
+                and verified_total_sql == int(ov_after["verifiedItems"])
+                and bool(rec["consistent"])
+            ),
         }
+        assert conservation["consistent"] is True, f"independent SQL conservation mismatch: {conservation}"
         (out_dir / "r52c-data-conservation.json").write_text(json.dumps(conservation, indent=2) + "\n", encoding="utf-8")
     return report
 
@@ -450,3 +520,258 @@ def test_e08_dropped_ack_post_commit_retry_and_drift_control(managed_db_url: str
     assert rec_drift.status_code == 200
     assert rec_drift.json()["consistent"] is False
     assert rec_drift.json()["projectionDriftCount"] > 0
+
+
+def test_e08_10x100_live_tcp_dropped_ack_retry(managed_db_url: str) -> None:
+    """E08: 10 terminals x 100 events = 1,000 events over real HTTP/TCP where first ACK is dropped post-commit."""
+    import socket
+    import urllib.error
+    import urllib.request
+
+    import uvicorn
+
+    org_id = "org-e08-tcp-ack"
+    settings = Settings(
+        database_url=managed_db_url,
+        environment="test",
+        admin_api_key="e08-tcp-admin-key",
+        allow_dev_header_auth=True,
+        max_batch_events=500,
+        max_batch_bytes=2_048_000,
+        max_decompressed_bytes=4_096_000,
+        default_org_id=org_id,
+    )
+    app = create_app(settings)
+    cat = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+
+    # Reserve free port for live uvicorn server.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        backend_port = s.getsockname()[1]
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=backend_port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started, "uvicorn failed to start for E08 live TCP dropped-ACK test"
+
+    # TCP proxy that forwards batch request completely to backend, waits for first response bytes
+    # (proving backend committed & started writing ACK), then forcibly resets the client socket.
+    drop_state_lock = threading.Lock()
+    dropped_once: set[str] = set()
+    stop_proxy = threading.Event()
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_port = proxy_sock.getsockname()[1]
+    proxy_sock.listen(64)
+    proxy_sock.settimeout(0.2)
+
+    def _handle_proxy(client_conn: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            upstream = socket.create_connection(("127.0.0.1", backend_port), timeout=10.0)
+            client_conn.settimeout(5.0)
+            upstream.settimeout(10.0)
+            req_buf = b""
+            while b"\r\n\r\n" not in req_buf:
+                chunk = client_conn.recv(65536)
+                if not chunk:
+                    return
+                req_buf += chunk
+            hdr_raw, body_rest = req_buf.split(b"\r\n\r\n", 1)
+            content_len = 0
+            header_tag = ""
+            for line in hdr_raw.decode("latin-1").split("\r\n")[1:]:
+                low = line.lower()
+                if low.startswith("content-length:"):
+                    content_len = int(line.split(":", 1)[1].strip())
+                elif low.startswith("x-e08-batch-key:"):
+                    header_tag = line.split(":", 1)[1].strip()
+            body = body_rest
+            while len(body) < content_len:
+                chunk = client_conn.recv(65536)
+                if not chunk:
+                    break
+                body += chunk
+            upstream.sendall(hdr_raw + b"\r\n\r\n" + body)
+            resp_first = upstream.recv(65536)
+            if not resp_first:
+                return
+            should_drop = False
+            if header_tag:
+                with drop_state_lock:
+                    if header_tag not in dropped_once:
+                        dropped_once.add(header_tag)
+                        should_drop = True
+            if should_drop:
+                # Drop ACK AFTER server committed & began sending HTTP response!
+                client_conn.close()
+                return
+            client_conn.sendall(resp_first)
+            while True:
+                more = upstream.recv(65536)
+                if not more:
+                    break
+                client_conn.sendall(more)
+        except OSError:
+            pass
+        finally:
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()
+            with contextlib.suppress(OSError):
+                client_conn.close()
+
+    def _proxy_loop() -> None:
+        while not stop_proxy.is_set():
+            try:
+                conn, _addr = proxy_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle_proxy, args=(conn,), daemon=True).start()
+
+    proxy_thread = threading.Thread(target=_proxy_loop, daemon=True)
+    proxy_thread.start()
+
+    try:
+        client = TestClient(app)
+        admin = {"X-Admin-Key": "e08-tcp-admin-key", "X-Org-Id": org_id, "X-Role": "system_admin", "X-Actor-Id": "admin-e08"}
+        tokens: list[tuple[str, str]] = []
+        for t in range(10):
+            inst_id = f"inst-e08-tcp-{t:02d}"
+            enr_t = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-e08"}, headers=admin)
+            assert enr_t.status_code == 200
+            ir = client.post(
+                "/api/v1/installations/enroll",
+                json={"installationId": inst_id, "enrollmentToken": enr_t.json()["enrollmentToken"], "extensionVersion": "2.0.0"},
+            )
+            assert ir.status_code == 200
+            tokens.append((inst_id, ir.json()["token"]))
+
+        url = f"http://127.0.0.1:{proxy_port}/api/v1/telemetry/events/batch"
+
+        def _send_with_drop_and_retry(item: tuple[int, tuple[str, str]]) -> tuple[int, bool]:
+            t_idx, (inst_id, bearer) = item
+            batch_id = f"b-e08-tcp-{t_idx:02d}"
+            events = [
+                {
+                    "schemaVersion": 1,
+                    "eventId": f"ev-e08-tcp-{t_idx:02d}-{i:03d}",
+                    "installationId": inst_id,
+                    "sequence": i + 1,
+                    "occurredAt": "2026-12-27T01:30:00Z",
+                    "eventType": "business.item.verified",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.0.0"},
+                    "workflow": {"workflowId": "patent-annuity-verification", "runId": f"run-e08-tcp-{t_idx:02d}"},
+                    "trace": {"traceId": f"trc-e08-tcp-{t_idx:02d}"},
+                    "outcome": {"status": "success", "certainty": "confirmed"},
+                    "metrics": {"itemCount": 1},
+                    "attributes": {
+                        "metricId": "annuity_verified",
+                        "businessUnit": "checked_record",
+                        "measurementVersion": 2,
+                        "operationId": f"op-e08-tcp-{t_idx:02d}-{i:03d}",
+                        "businessItemId": f"op-e08-tcp-{t_idx:02d}-{i:03d}",
+                    },
+                }
+                for i in range(100)
+            ]
+            raw = json.dumps(
+                {
+                    "protocolVersion": 1,
+                    "batchId": batch_id,
+                    "installationId": inst_id,
+                    "firstSequence": 1,
+                    "lastSequence": 100,
+                    "catalogIdentityState": "known",
+                    "catalogSchemaVersion": cat["schemaVersion"],
+                    "catalogVersion": cat["catalogVersion"],
+                    "catalogDigest": cat["contentDigest"],
+                    "events": events,
+                }
+            ).encode("utf-8")
+            req1 = urllib.request.Request(
+                url,
+                data=raw,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {bearer}",
+                    "X-E08-Batch-Key": batch_id,
+                },
+            )
+            saw_drop = False
+            try:
+                with urllib.request.urlopen(req1, timeout=15.0) as resp:
+                    resp.read()
+            except (urllib.error.URLError, OSError, http_client_exc):
+                saw_drop = True
+            assert saw_drop, f"expected dropped TCP ACK for {batch_id}"
+
+            # Retry exact same batchId & eventIds.
+            req2 = urllib.request.Request(
+                url,
+                data=raw,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {bearer}",
+                    "X-E08-Batch-Key": batch_id,
+                },
+            )
+            with urllib.request.urlopen(req2, timeout=15.0) as resp:
+                assert resp.status == 200
+                body = json.loads(resp.read().decode("utf-8"))
+            assert len(body["acceptedEventIds"]) == 0
+            assert len(body["duplicateEventIds"]) == 100
+            return len(body["duplicateEventIds"]), saw_drop
+
+        import http.client
+
+        http_client_exc = http.client.HTTPException
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(_send_with_drop_and_retry, enumerate(tokens)))
+
+        assert sum(r[0] for r in results) == 1000
+        assert all(r[1] for r in results)
+
+        # Independent SQL verification of zero duplication & exact conservation.
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                app.state.db.adapt_sql("SELECT COUNT(*) AS ev_cnt FROM telemetry_events WHERE organization_id = ?"),
+                (org_id,),
+            )
+            ev_row = cur.fetchone()
+            ev_cnt = int(ev_row["ev_cnt"] if isinstance(ev_row, dict) else ev_row[0])
+            cur.execute(
+                app.state.db.adapt_sql(
+                    "SELECT COUNT(*) AS op_cnt, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS verified_sum "
+                    "FROM business_operation_states WHERE organization_id = ?"
+                ),
+                (org_id,),
+            )
+            op_row = cur.fetchone()
+            if isinstance(op_row, dict):
+                op_cnt, verified_sum = int(op_row["op_cnt"]), int(op_row["verified_sum"] or 0)
+            else:
+                op_cnt, verified_sum = int(op_row[0]), int(op_row[1] or 0)
+        assert ev_cnt == 1000
+        assert op_cnt == 1000
+        assert verified_sum == 1000
+        rec = client.get("/api/v1/reconciliation", headers=admin)
+        assert rec.status_code == 200
+        assert rec.json()["consistent"] is True
+    finally:
+        stop_proxy.set()
+        proxy_sock.close()
+        server.should_exit = True
+        srv_thread.join(timeout=5.0)

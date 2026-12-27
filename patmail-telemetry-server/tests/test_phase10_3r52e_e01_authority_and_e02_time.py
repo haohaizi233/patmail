@@ -288,12 +288,12 @@ def test_e01_health_auto_converges_on_legit_refresh(managed_db_url: str) -> None
 
 
 def test_e01_multidim_delta_drift_detected(managed_db_url: str) -> None:
-    """Two metrics shift in opposite directions leaving total verified unchanged -> apply MUST return 409."""
-    client, _app, admin = _make_app(managed_db_url, "org-e01-dim")
+    """Two distinct metrics/units shift in opposite directions leaving total verified unchanged -> apply MUST return 409."""
+    client, app, admin = _make_app(managed_db_url, "org-e01-dim")
     inst_hdrs = _enroll(client, admin, "inst-e01-dim")
     cat = client.get("/api/v1/measurement-catalog", headers=admin).json()["catalog"]
 
-    # Seed one legacy event for metric A (annuity_verified) and one for metric B (hague_verified).
+    # Seed 06:00Z pending and 08:00Z verified events for two distinct workflows/metrics/units.
     r = client.post(
         "/api/v1/telemetry/events/batch",
         json={
@@ -301,11 +301,11 @@ def test_e01_multidim_delta_drift_detected(managed_db_url: str) -> None:
             "batchId": "b-e01-dim",
             "installationId": "inst-e01-dim",
             "firstSequence": 1,
-            "lastSequence": 2,
+            "lastSequence": 4,
             "catalogIdentityState": "legacy_unknown",
             "events": [
                 _legacy_event(
-                    "ev-dim-a",
+                    "ev-dim-a-pend",
                     "inst-e01-dim",
                     1,
                     "op-dim-a",
@@ -314,37 +314,156 @@ def test_e01_multidim_delta_drift_detected(managed_db_url: str) -> None:
                     metric_id="annuity_verified",
                     business_unit="checked_record",
                     measurement_version=2,
+                    event_type="business.item.pending",
+                    outcome_status="waiting_for_confirmation",
+                    certainty="unconfirmed",
                 ),
                 _legacy_event(
-                    "ev-dim-b",
+                    "ev-dim-b-pend",
                     "inst-e01-dim",
                     2,
                     "op-dim-b",
+                    "2026-12-26T06:00:00Z",
+                    workflow_id="hague",
+                    metric_id="hague_draft_save",
+                    business_unit="hague_draft",
+                    measurement_version=1,
+                    event_type="business.item.pending",
+                    outcome_status="waiting_for_confirmation",
+                    certainty="unconfirmed",
+                ),
+                _legacy_event(
+                    "ev-dim-a-ver",
+                    "inst-e01-dim",
+                    3,
+                    "op-dim-a",
                     "2026-12-26T08:00:00Z",
                     workflow_id="patent-annuity-verification",
                     metric_id="annuity_verified",
                     business_unit="checked_record",
                     measurement_version=2,
                 ),
+                _legacy_event(
+                    "ev-dim-b-ver",
+                    "inst-e01-dim",
+                    4,
+                    "op-dim-b",
+                    "2026-12-26T08:00:00Z",
+                    workflow_id="hague",
+                    metric_id="hague_draft_save",
+                    business_unit="hague_draft",
+                    measurement_version=1,
+                ),
             ],
         },
         headers=inst_hdrs,
     )
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
+
+    p_a = client.post(
+        "/api/v1/measurements/historical-resolution/preview",
+        json={
+            "historicalCatalogDigest": cat["contentDigest"],
+            "workflowId": "patent-annuity-verification",
+            "from": "2026-12-26T05:00:00Z",
+            "to": "2026-12-26T07:00:00Z",
+            "reason": "seed op-dim-a pending",
+        },
+        headers=admin,
+    )
+    assert p_a.status_code == 200, p_a.text
+    a_prev = p_a.json()
+    assert (
+        client.post(
+            "/api/v1/measurements/historical-resolution/apply",
+            json={
+                "resolutionId": a_prev["resolutionId"],
+                "expectedScopeDigest": a_prev["scopeDigest"],
+                "expectedCatalogRevision": a_prev["catalogRevision"],
+            },
+            headers={**admin, "Idempotency-Key": "idem-e01-dim-a"},
+        ).status_code
+        == 200
+    )
 
     p = client.post(
         "/api/v1/measurements/historical-resolution/preview",
         json={
             "historicalCatalogDigest": cat["contentDigest"],
             "reason": "dim baseline",
-            "from": "2026-12-26T05:00:00Z",
-            "to": "2026-12-26T07:00:00Z",
+            "from": "2026-12-26T07:30:00Z",
+            "to": "2026-12-26T08:30:00Z",
         },
         headers=admin,
     )
-    assert p.status_code == 200
+    assert p.status_code == 200, p.text
     preview = p.json()
-    assert "expectedDimensionDelta" in preview["estimatedDelta"]
+    assert preview["estimatedDelta"]["expectedOutcomeDelta"] == {"pending": -1, "verified": 2}
+    assert len(preview["estimatedDelta"]["expectedDimensionDelta"]) == 2
+
+    # Swap baseline: revoke annuity pending, apply hague pending -> aggregate delta identical, dimensions shifted.
+    assert (
+        client.post(
+            f"/api/v1/measurements/historical-resolution/{a_prev['resolutionId']}/revoke",
+            json={"reason": "swap baseline"},
+            headers=admin,
+        ).status_code
+        == 200
+    )
+    p_b = client.post(
+        "/api/v1/measurements/historical-resolution/preview",
+        json={
+            "historicalCatalogDigest": cat["contentDigest"],
+            "workflowId": "hague",
+            "from": "2026-12-26T05:00:00Z",
+            "to": "2026-12-26T07:00:00Z",
+            "reason": "seed op-dim-b pending",
+        },
+        headers=admin,
+    )
+    assert p_b.status_code == 200, p_b.text
+    b_prev = p_b.json()
+    assert (
+        client.post(
+            "/api/v1/measurements/historical-resolution/apply",
+            json={
+                "resolutionId": b_prev["resolutionId"],
+                "expectedScopeDigest": b_prev["scopeDigest"],
+                "expectedCatalogRevision": b_prev["catalogRevision"],
+            },
+            headers={**admin, "Idempotency-Key": "idem-e01-dim-b"},
+        ).status_code
+        == 200
+    )
+
+    ap_main = client.post(
+        "/api/v1/measurements/historical-resolution/apply",
+        json={
+            "resolutionId": preview["resolutionId"],
+            "expectedScopeDigest": preview["scopeDigest"],
+            "expectedCatalogRevision": preview["catalogRevision"],
+        },
+        headers={**admin, "Idempotency-Key": "idem-e01-dim-main"},
+    )
+    assert ap_main.status_code == 409, ap_main.text
+    assert ap_main.json()["detail"]["errorCode"] == "RESOLUTION_DELTA_MISMATCH"
+    assert _verified_total(client, admin) == 0
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql(
+                "SELECT event_id, measurement_eligible, resolution_id FROM telemetry_events "
+                "WHERE event_id IN ('ev-dim-a-ver', 'ev-dim-b-ver')"
+            )
+        )
+        for row in cur.fetchall():
+            d = (
+                dict(row)
+                if hasattr(row, "keys")
+                else {"event_id": row[0], "measurement_eligible": row[1], "resolution_id": row[2]}
+            )
+            assert int(d["measurement_eligible"] or 0) == 0
+            assert d["resolution_id"] is None
 
 
 # ---------------- E02 ----------------

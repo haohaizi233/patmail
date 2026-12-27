@@ -1385,6 +1385,8 @@ class TelemetryRepository:
                             mv = int(ev_attrs["measurementVersion"]) if ev_attrs.get("measurementVersion") is not None else None
                         except (TypeError, ValueError):
                             mv = None
+                    old_eligible = int(r.get("measurement_eligible") or 0)
+                    old_classification = str(r.get("measurement_classification") or "")
                     cur.execute(
                         self.db.adapt_sql(
                             "UPDATE telemetry_events SET measurement_classification = ?, measurement_eligible = 1, "
@@ -1392,6 +1394,27 @@ class TelemetryRepository:
                         ),
                         (res.classification, m_id, b_unit, mv, r["event_id"]),
                     )
+                    if old_eligible == 0:
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "INSERT INTO telemetry_catalog_identity_audit "
+                                "(id, organization_id, event_id, previous_state, new_state, "
+                                "resolved_catalog_version, resolved_catalog_digest, resolution_source, actor_id, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                            ),
+                            (
+                                f"ida_{uuid4().hex[:12]}",
+                                organization_id,
+                                str(r["event_id"]),
+                                old_classification or None,
+                                res.classification,
+                                str(r.get("original_catalog_version") or "") or None,
+                                str(r.get("original_catalog_digest") or "") or None,
+                                "measurements.reclassify",
+                                "system",
+                                now_ts,
+                            ),
+                        )
                     touched_ops.add((organization_id, str(r["installation_id"]), str(r["workflow_id"] or "unknown"), op_id, m_id))
             if not dry_run:
                 for org_id, inst_id, wf_id, op_id, m_id in sorted(touched_ops):

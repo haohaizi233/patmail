@@ -25,7 +25,7 @@ from uuid import uuid4
 from app.core.database import Database
 from app.domain.catalog_service import MeasurementCatalogService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog, validate_catalog_candidate
-from app.domain.timestamps import validate_filter_range
+from app.domain.timestamps import parse_rfc3339_utc, validate_filter_range
 from app.repositories.telemetry_repo import TelemetryRepository, _is_event_eligible, resolve_effective_operation_outcome
 
 
@@ -64,13 +64,11 @@ class HistoricalResolutionService:
     ) -> None:
         self.db = db
         self.repo = repo
-        self.catalog_service = catalog_service
+        self.catalog_service: MeasurementCatalogService = (
+            catalog_service if catalog_service is not None else MeasurementCatalogService(db, repo)
+        )
 
     def _ensure_catalog_authority_on_cursor(self, cur: Any) -> int:
-        if self.catalog_service is None:
-            cur.execute("SELECT revision FROM measurement_catalog_state WHERE id = 'singleton'")
-            row = cur.fetchone()
-            return int(_row_dict(row)["revision"]) if row is not None else 0
         auth = self.catalog_service.inspect_authority_on_cursor(cur)
         if auth.state != "consistent" or auth.db_rev is None:
             raise HistoricalResolutionError(
@@ -259,16 +257,17 @@ class HistoricalResolutionService:
             return False
         cand_dt: datetime | None = None
         if candidate_occurred_at:
-            raw = _parse_iso(candidate_occurred_at)
-            cand_dt = raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+            cand_dt, _c, _us = parse_rfc3339_utc(candidate_occurred_at)
         for row in rows:
             d = _row_dict(row)
             if str(d["event_type"]).lower() == "business.item.verified":
                 return True
             if cand_dt is None:
                 return True
-            ev_raw = _parse_iso(str(d["occurred_at"]))
-            ev_dt = ev_raw.replace(tzinfo=UTC) if ev_raw.tzinfo is None else ev_raw.astimezone(UTC)
+            try:
+                ev_dt, _ec, _eus = parse_rfc3339_utc(str(d["occurred_at"]))
+            except ValueError:
+                continue
             if ev_dt >= cand_dt:
                 return True
         return False
@@ -574,6 +573,8 @@ class HistoricalResolutionService:
         try:
             with self.db.transaction() as conn:
                 cur = conn.cursor()
+                # Re-verify authoritative DB catalog state before any idempotent replay or mutation (P0-1).
+                db_rev = self._ensure_catalog_authority_on_cursor(cur)
                 # Check org-scoped idempotency key collision across different batches first.
                 cur.execute(
                     self.db.adapt_sql(
@@ -643,8 +644,6 @@ class HistoricalResolutionService:
                         f"expectedCatalogRevision ({expected_catalog_revision}) != preview revision ({persisted_rev})",
                     )
 
-                # Re-verify authoritative DB catalog state & revision inside transaction (E01).
-                db_rev = self._ensure_catalog_authority_on_cursor(cur)
                 if db_rev != persisted_rev:
                     raise HistoricalResolutionError(
                         409,
@@ -929,6 +928,7 @@ class HistoricalResolutionService:
         now_iso = _iso(_utc_now())
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            self._ensure_catalog_authority_on_cursor(cur)
             lock_suffix = " FOR UPDATE" if self.db.is_postgres else ""
             cur.execute(
                 self.db.adapt_sql(
@@ -946,7 +946,6 @@ class HistoricalResolutionService:
                 return result
             if str(batch["status"]) != "applied":
                 raise HistoricalResolutionError(409, "INVALID_BATCH_STATUS", f"Cannot revoke batch in status '{batch['status']}'")
-            self._ensure_catalog_authority_on_cursor(cur)
 
             cur.execute(
                 self.db.adapt_sql(

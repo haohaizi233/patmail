@@ -40,6 +40,13 @@ def parse_rfc3339_utc(raw: str) -> tuple[datetime, str, int]:
     if match is None:
         raise ValueError(f"Invalid RFC3339 timestamp (requires explicit timezone offset or 'Z'): {raw!r}")
 
+    tz = match.group("tz")
+    if tz not in ("Z", "z"):
+        tz_h = int(tz[1:3])
+        tz_m = int(tz[4:6])
+        if tz_h > 23 or tz_m > 59:
+            raise ValueError(f"Invalid timezone offset in RFC3339 timestamp: {raw!r}")
+
     norm = text.replace("Z", "+00:00").replace("z", "+00:00").replace("t", "T")
     # Truncate nanoseconds to microseconds if >6 fractional digits while preserving syntax check above.
     frac = match.group("frac")
@@ -47,10 +54,13 @@ def parse_rfc3339_utc(raw: str) -> tuple[datetime, str, int]:
         dot_idx = norm.index(".")
         tz_start = dot_idx + 1 + len(frac)
         norm = f"{norm[:dot_idx]}.{frac[:6]}{norm[tz_start:]}"
-    dt = datetime.fromisoformat(norm)
-    if dt.tzinfo is None:
-        raise ValueError(f"Timestamp missing timezone offset: {raw!r}")
-    dt_utc = dt.astimezone(UTC)
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            raise ValueError(f"Timestamp missing timezone offset: {raw!r}")
+        dt_utc = dt.astimezone(UTC)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid or out-of-range RFC3339 timestamp: {raw!r}") from exc
     canonical = dt_utc.isoformat().replace("+00:00", "Z")
     return dt_utc, canonical, datetime_to_epoch_us(dt_utc)
 

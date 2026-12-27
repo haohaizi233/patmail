@@ -26,6 +26,7 @@ def _init_repo() -> TelemetryRepository:
     db.ensure_phase10_3r5_schema()
     db.ensure_phase10_3r51_schema()
     db.ensure_phase10_3r52a_schema()
+    db.ensure_phase10_3r52e_schema()
     return TelemetryRepository(db)
 
 
@@ -67,7 +68,26 @@ def cmd_bootstrap_admin(args: argparse.Namespace) -> int:
 
 
 def cmd_rebuild_projections(args: argparse.Namespace) -> int:
+    import json
+
+    from app.domain.catalog_service import MeasurementCatalogService
+
     repo = _init_repo()
+    if not args.dry_run and not args.verify_only:
+        cat_svc = MeasurementCatalogService(repo.db, repo)
+        auth = cat_svc.inspect_authority_atomic()
+        if auth.state == "inconsistent":
+            print(
+                json.dumps(
+                    {
+                        "errorCode": "CATALOG_UNAVAILABLE",
+                        "message": f"Authoritative measurement catalog inconsistent ({auth.error_code or auth.state})",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
     stats = repo.rebuild_org_projections(
         args.org_id,
         date_from=args.date_from or None,
@@ -118,10 +138,12 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 def cmd_historical_resolution(args: argparse.Namespace) -> int:
     import json
 
+    from app.domain.catalog_service import MeasurementCatalogService
     from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
 
     repo = _init_repo()
-    svc = HistoricalResolutionService(repo.db, repo)
+    cat_svc = MeasurementCatalogService(repo.db, repo)
+    svc = HistoricalResolutionService(repo.db, repo, catalog_service=cat_svc)
     try:
         if args.hr_action == "preview":
             inst_ids = list(args.installation_id) if args.installation_id else None

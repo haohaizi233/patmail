@@ -883,6 +883,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 idempotency_key=eff_idem,
                 reason=eff_reason,
             )
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "errorCode": "CATALOG_UNAVAILABLE",
+                    "reason": exc.reason,
+                    "message": "Measurement catalog authority inconsistent; controlled repair required",
+                },
+            ) from exc
         except CatalogConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except CatalogPublishError as exc:
@@ -907,6 +916,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 expected_revision=expected_revision,
                 idempotency_key=idempotency_key,
             )
+        except CatalogUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "errorCode": "CATALOG_UNAVAILABLE",
+                    "reason": exc.reason,
+                    "message": "Measurement catalog authority inconsistent; controlled repair required",
+                },
+            ) from exc
         except CatalogConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except CatalogPublishError as exc:
