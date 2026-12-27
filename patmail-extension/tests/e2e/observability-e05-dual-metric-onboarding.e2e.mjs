@@ -34,6 +34,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
@@ -632,6 +633,9 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
   }
   assert.deepEqual(actualCounts, expectedCounts)
   assert.deepEqual(serverProjection, expectedCounts)
+  const e05RunsResp = await apiJson(baseUrl, 'GET', `/api/v1/workflow-runs?workflowId=${wfId}&limit=50`, undefined, adminToken)
+  const e05Targets = buildTargetRunsFromItems(orgId, wfId, e05RunsResp.items || []).filter(t => t.runId === uiRunId)
+  assert.equal(e05Targets.length, 1, `expected exact 1 single-run target for ${uiRunId}, got ${JSON.stringify(e05Targets)}`)
   const nextResults = existing.filter(e => e.scenarioId !== 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI')
   nextResults.push({
     testId: 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI',
@@ -643,6 +647,9 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
     testFile: 'patmail-extension/tests/e2e/observability-e05-dual-metric-onboarding.e2e.mjs',
     executionMode: 'real-isolated-buildb-vue-ui-e2e',
     backend,
+    scopeMode: 'single-run',
+    organizationId: orgId,
+    targetRuns: e05Targets,
     runId: uiRunId,
     runIds: serverRunIds,
     serverRuns: serverRunIds,
@@ -679,6 +686,7 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
       '--workflow-id', wfId,
       '--run-id', uiRunId,
       '--scope-mode', 'single-run',
+      '--target-runs-json', JSON.stringify(e05Targets),
       '--git-sha', gitSha,
     ],
     { stdio: 'inherit' },

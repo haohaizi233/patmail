@@ -14,6 +14,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 import { distDir } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -509,7 +510,8 @@ try {
     } catch { /* overwrite */ }
   }
   const serverRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
-  const serverRunIds = (serverRunsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  const targetRuns = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', serverRunsResp.items || [])
+  const serverRunIds = targetRuns.map(t => t.runId)
   const runId40k = 'run-e04-40001'
   assert.ok(serverRunIds.includes(runId40k), `server missing ${runId40k}`)
 
@@ -524,6 +526,9 @@ try {
     testFile: 'patmail-extension/tests/e2e/observability-e04-backlog-sw-recycle.e2e.mjs',
     executionMode: 'real-production-idb-alarm-e2e',
     backend,
+    scopeMode: 'multi-run',
+    organizationId: orgId,
+    targetRuns,
     runId: runId40k,
     runIds: serverRunIds,
     serverRuns: serverRunIds,
@@ -562,6 +567,7 @@ try {
       '--run-id', runId40k,
       '--metric-id', 'annuity_verified',
       '--scope-mode', 'multi-run',
+      '--target-runs-json', JSON.stringify(targetRuns),
       '--git-sha', gitSha,
     ],
     { stdio: 'inherit' },

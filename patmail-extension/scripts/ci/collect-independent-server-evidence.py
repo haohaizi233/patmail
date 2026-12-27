@@ -1,17 +1,22 @@
-"""Independent database evidence collector for Phase 10.3-R5.2E E06.
+"""Independent database evidence collector for Phase 10.3-R5.2F (E06 + F2).
 
-Connects directly to the live test database (PostgreSQL or SQLite), reads
-`workflow_runs`, `telemetry_events`, and `business_operation_states` via
-independent SQL queries, and appends a verifiable observation entry to
-`artifacts/observability/independent-server-evidence.json`.
+Enforces exact composite target identity:
+  (organizationId, installationId, workflowId, runId)
 
-NEVER copies expected or browser-claimed counts; callers pass only scope
-identifiers (`--scenario-id`, `--workflow-id`, `--run-id`, `--org-id`, etc.).
+Guarantees:
+- Never mixes same-named `runId` across distinct installations.
+- Never silently truncates multi-run scenarios at `LIMIT 200`.
+- Rejects ambiguous `single-run` queries when zero or >= 2 installations match.
+- Uses chunked parameterized composite tuple matching (no Cartesian `IN` cross-product).
+- Executes target-scoped reconciliation inside the same read-only snapshot transaction
+  (keeping org-wide reconciliation separately as diagnostic only).
+- NEVER copies expected or browser-claimed counts.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -25,171 +30,302 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from app.core.database import Database  # noqa: E402
+from app.domain.reconciliation import reconcile_raw_vs_projections  # noqa: E402
 from app.repositories.telemetry_repo import TelemetryRepository  # noqa: E402
 from app.security.auth import TenantScope  # noqa: E402
 
+_TARGET_CHUNK_SIZE = 100
+
 
 def _row_dict(row: Any) -> dict[str, Any]:
-    return dict(row)
+    return dict(row) if hasattr(row, "keys") else {}
+
+
+def _get(row: Any, key: str, idx: int) -> Any:
+    return row[key] if hasattr(row, "keys") else row[idx]
+
+
+def _canonical_target_digest(targets: list[dict[str, str]]) -> str:
+    ordered = sorted(
+        targets,
+        key=lambda t: (t["organizationId"], t["installationId"], t["workflowId"], t["runId"]),
+    )
+    return hashlib.sha256(json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def _validate_target_tuple(raw: Any, *, expected_org: str, expected_wf: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("Each targetRun entry must be a JSON object")
+    org_id = str(raw.get("organizationId") or "").strip()
+    inst_id = str(raw.get("installationId") or "").strip()
+    wf_id = str(raw.get("workflowId") or "").strip()
+    run_id = str(raw.get("runId") or "").strip()
+    if not (org_id and inst_id and wf_id and run_id):
+        raise ValueError(f"targetRun contains empty identity field: {raw!r}")
+    if org_id != expected_org:
+        raise ValueError(f"targetRun organizationId={org_id!r} outside scenario org={expected_org!r}")
+    if wf_id != expected_wf:
+        raise ValueError(f"targetRun workflowId={wf_id!r} outside scenario workflow={expected_wf!r}")
+    return {
+        "organizationId": org_id,
+        "installationId": inst_id,
+        "workflowId": wf_id,
+        "runId": run_id,
+    }
+
+
+def _parse_targets(args: argparse.Namespace) -> list[dict[str, str]]:
+    parsed: list[dict[str, str]] = []
+    if args.target_runs_json:
+        raw_arg = str(args.target_runs_json).strip()
+        text = Path(raw_arg[1:]).read_text(encoding="utf-8") if raw_arg.startswith("@") else raw_arg
+        items = json.loads(text)
+        if not isinstance(items, list):
+            raise ValueError("--target-runs-json must be a JSON array")
+        for item in items:
+            parsed.append(_validate_target_tuple(item, expected_org=args.org_id, expected_wf=args.workflow_id))
+    for spec in args.target_run or []:
+        parts = spec.split("|")
+        if len(parts) != 4:
+            raise ValueError(f"--target-run must have 4 pipe-separated fields org|inst|wf|run, got: {spec!r}")
+        parsed.append(
+            _validate_target_tuple(
+                {
+                    "organizationId": parts[0],
+                    "installationId": parts[1],
+                    "workflowId": parts[2],
+                    "runId": parts[3],
+                },
+                expected_org=args.org_id,
+                expected_wf=args.workflow_id,
+            )
+        )
+    if not parsed and args.installation_id:
+        parsed.append(
+            _validate_target_tuple(
+                {
+                    "organizationId": args.org_id,
+                    "installationId": args.installation_id,
+                    "workflowId": args.workflow_id,
+                    "runId": args.run_id,
+                },
+                expected_org=args.org_id,
+                expected_wf=args.workflow_id,
+            )
+        )
+    seen: set[tuple[str, str, str, str]] = set()
+    for t in parsed:
+        key = (t["organizationId"], t["installationId"], t["workflowId"], t["runId"])
+        if key in seen:
+            raise ValueError(f"Duplicate targetRun tuple rejected: {key!r}")
+        seen.add(key)
+    return parsed
+
+
+def _fetch_by_pairs(
+    cur: Any,
+    db: Database,
+    base_sql: str,
+    base_params: tuple[Any, ...],
+    pairs: list[tuple[str, str]],
+    *,
+    inst_col: str = "installation_id",
+    run_col: str = "run_id",
+    suffix_sql: str = "",
+) -> list[Any]:
+    """Execute chunked composite (installation_id, run_id) tuple predicates (no Cartesian IN)."""
+    rows: list[Any] = []
+    for start in range(0, len(pairs), _TARGET_CHUNK_SIZE):
+        chunk = pairs[start : start + _TARGET_CHUNK_SIZE]
+        pred = " OR ".join(f"({inst_col} = ? AND {run_col} = ?)" for _ in chunk)
+        params: list[Any] = list(base_params)
+        for inst_id, run_id in chunk:
+            params.extend([inst_id, run_id])
+        sql = base_sql + f" AND ({pred})" + suffix_sql
+        cur.execute(db.adapt_sql(sql), tuple(params))
+        rows.extend(cur.fetchall())
+    return rows
 
 
 def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
     db = Database(args.db_url)
     repo = TelemetryRepository(db)
     scope_mode = str(args.scope_mode)
-    is_single_run = scope_mode == "single-run"
+    explicit_targets = _parse_targets(args)
 
     with db.transaction() as conn:
         cur = conn.cursor()
-        # Server runs and installations observed independently in workflow_runs_v2.
-        if is_single_run:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT run_id, installation_id FROM workflow_runs_v2 "
-                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
-                    "ORDER BY started_at DESC"
-                ),
-                (args.org_id, args.workflow_id, args.run_id),
-            )
-        else:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT run_id, installation_id FROM workflow_runs_v2 "
-                    "WHERE organization_id = ? AND workflow_id = ? "
-                    "ORDER BY started_at DESC LIMIT 200"
-                ),
-                (args.org_id, args.workflow_id),
-            )
-        run_rows = cur.fetchall()
-        server_runs = [str(r["run_id"] if isinstance(r, dict) else r[0]) for r in run_rows]
-        installation_ids = sorted({str(r["installation_id"] if isinstance(r, dict) else r[1]) for r in run_rows})
+        if db.is_postgres:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
 
-        # Aggregate business_operation_states strictly from SQL (static queries to avoid S608 interpolation).
-        if is_single_run and args.metric_id:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
-                    "FROM business_operation_states "
-                    "WHERE organization_id = ? AND workflow_id = ? AND metric_id = ? AND run_id = ? "
-                    "GROUP BY effective_outcome"
-                ),
-                (args.org_id, args.workflow_id, args.metric_id, args.run_id),
+        if explicit_targets:
+            if scope_mode == "single-run" and len(explicit_targets) != 1:
+                raise ValueError(f"single-run requires exactly 1 targetRun, got {len(explicit_targets)}")
+            if scope_mode == "multi-run" and len(explicit_targets) < 1:
+                raise ValueError("multi-run requires at least 1 targetRun")
+            target_runs = sorted(
+                explicit_targets,
+                key=lambda t: (t["organizationId"], t["installationId"], t["workflowId"], t["runId"]),
             )
-        elif args.metric_id:
+        elif scope_mode == "single-run":
+            # Legacy compatibility: ONLY accept if DB has EXACTLY 1 unambiguous installation for (org, wf, run).
             cur.execute(
                 db.adapt_sql(
-                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
-                    "FROM business_operation_states "
-                    "WHERE organization_id = ? AND workflow_id = ? AND metric_id = ? "
-                    "GROUP BY effective_outcome"
-                ),
-                (args.org_id, args.workflow_id, args.metric_id),
-            )
-        elif is_single_run:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
-                    "FROM business_operation_states "
-                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
-                    "GROUP BY effective_outcome"
+                    "SELECT DISTINCT installation_id FROM workflow_runs_v2 "
+                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ?"
                 ),
                 (args.org_id, args.workflow_id, args.run_id),
             )
+            candidates = sorted({str(_get(r, "installation_id", 0)) for r in cur.fetchall()})
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"Ambiguous or missing single-run target (org={args.org_id}, wf={args.workflow_id}, "
+                    f"run={args.run_id}): matched installations={candidates}; pass --installation-id or --target-runs-json"
+                )
+            target_runs = [
+                {
+                    "organizationId": args.org_id,
+                    "installationId": candidates[0],
+                    "workflowId": args.workflow_id,
+                    "runId": args.run_id,
+                }
+            ]
         else:
+            # Legacy multi-run without explicit target list: read ALL matching runs (no LIMIT 200 truncation!).
             cur.execute(
                 db.adapt_sql(
-                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
-                    "FROM business_operation_states "
+                    "SELECT installation_id, run_id FROM workflow_runs_v2 "
                     "WHERE organization_id = ? AND workflow_id = ? "
-                    "GROUP BY effective_outcome"
+                    "ORDER BY installation_id ASC, run_id ASC"
                 ),
                 (args.org_id, args.workflow_id),
             )
+            target_runs = [
+                {
+                    "organizationId": args.org_id,
+                    "installationId": str(_get(r, "installation_id", 0)),
+                    "workflowId": args.workflow_id,
+                    "runId": str(_get(r, "run_id", 1)),
+                }
+                for r in cur.fetchall()
+            ]
+            if not target_runs:
+                raise ValueError(f"No runs found for multi-run scope org={args.org_id}, wf={args.workflow_id}")
+
+        target_pairs = [(t["installationId"], t["runId"]) for t in target_runs]
+
+        # 1. Observed workflow_runs_v2 rows for exact target composite pairs.
+        run_rows = _fetch_by_pairs(
+            cur,
+            db,
+            "SELECT * FROM workflow_runs_v2 WHERE organization_id = ? AND workflow_id = ?",
+            (args.org_id, args.workflow_id),
+            target_pairs,
+        )
+        run_dicts = [dict(r) if hasattr(r, "keys") else {} for r in run_rows]
+        observed_target_runs = sorted(
+            [
+                {
+                    "organizationId": args.org_id,
+                    "installationId": str(r["installation_id"]),
+                    "workflowId": str(r["workflow_id"]),
+                    "runId": str(r["run_id"]),
+                }
+                for r in run_dicts
+            ],
+            key=lambda t: (t["organizationId"], t["installationId"], t["workflowId"], t["runId"]),
+        )
+        installation_ids = sorted({t["installationId"] for t in observed_target_runs})
+        server_runs = [t["runId"] for t in observed_target_runs]
+
+        # 2. Exact target business_operation_states rows (same snapshot, composite pairs).
+        op_rows = _fetch_by_pairs(
+            cur,
+            db,
+            "SELECT * FROM business_operation_states WHERE organization_id = ? AND workflow_id = ?",
+            (args.org_id, args.workflow_id),
+            target_pairs,
+        )
+        op_dicts = [dict(r) if hasattr(r, "keys") else {} for r in op_rows]
+
         outcome_totals: dict[str, int] = {}
-        for row in cur.fetchall():
-            out_k = str(row["effective_outcome"] if isinstance(row, dict) else row[0])
-            cnt = int((row["total_cnt"] if isinstance(row, dict) else row[1]) or 0)
-            outcome_totals[out_k] = cnt
-
-        # Also count per-metric verified sums when multiple metrics exist.
-        if is_single_run:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT metric_id, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS v_cnt "
-                    "FROM business_operation_states "
-                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
-                    "GROUP BY metric_id"
-                ),
-                (args.org_id, args.workflow_id, args.run_id),
-            )
-        else:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT metric_id, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS v_cnt "
-                    "FROM business_operation_states "
-                    "WHERE organization_id = ? AND workflow_id = ? "
-                    "GROUP BY metric_id"
-                ),
-                (args.org_id, args.workflow_id),
-            )
         metric_verified: dict[str, int] = {}
-        for row in cur.fetchall():
-            mk = str(row["metric_id"] if isinstance(row, dict) else row[0])
-            mv = int((row["v_cnt"] if isinstance(row, dict) else row[1]) or 0)
-            metric_verified[mk] = mv
+        unit_summary_map: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for od in op_dicts:
+            mk = str(od.get("metric_id") or "default")
+            uk = str(od.get("business_unit") or "unknown_unit")
+            mv = int(od.get("measurement_version") or 0)
+            out_k = str(od.get("effective_outcome") or "unknown")
+            cnt = int(od.get("item_count") or 0)
+            if not args.metric_id or mk == args.metric_id:
+                outcome_totals[out_k] = outcome_totals.get(out_k, 0) + cnt
+            if out_k == "verified":
+                metric_verified[mk] = metric_verified.get(mk, 0) + cnt
+            ukey = (mk, uk, mv)
+            bucket = unit_summary_map.setdefault(
+                ukey,
+                {"metricId": mk, "businessUnit": uk, "measurementVersion": mv, "verified": 0, "failed": 0, "skipped": 0, "pending": 0, "unknown": 0},
+            )
+            if out_k in bucket:
+                bucket[out_k] += cnt
 
-        # Event-level quarantine / promotion counts strictly from SQL + audit trail (no caller overrides).
-        if is_single_run:
+        # 3. Exact target telemetry_events rows (same snapshot, composite pairs).
+        ev_rows = _fetch_by_pairs(
+            cur,
+            db,
+            "SELECT * FROM telemetry_events WHERE organization_id = ? AND workflow_id = ?",
+            (args.org_id, args.workflow_id),
+            target_pairs,
+        )
+        ev_dicts = [dict(r) if hasattr(r, "keys") else {} for r in ev_rows]
+
+        # 4. Audit trail counts joined by (organization_id, event_id) for exact target events.
+        quarantine_states = {
+            "catalog_pending_approval",
+            "historical_contract_required",
+            "contract_unavailable",
+            "invalid_catalog_reference",
+        }
+        eligible_ids: set[str] = set()
+        quarantined_ids: set[str] = set()
+        promoted_ids: set[str] = set()
+        target_ev_ids = sorted({str(e["event_id"]) for e in ev_dicts})
+        for e in ev_dicts:
+            eid = str(e["event_id"])
+            elig = int(e.get("measurement_eligible") or 0)
+            cls = str(e.get("measurement_classification") or "")
+            if elig == 1:
+                eligible_ids.add(eid)
+            if elig == 0 and cls in quarantine_states:
+                quarantined_ids.add(eid)
+
+        for start in range(0, len(target_ev_ids), _TARGET_CHUNK_SIZE):
+            chunk = target_ev_ids[start : start + _TARGET_CHUNK_SIZE]
+            ph = ", ".join("?" for _ in chunk)
             cur.execute(
                 db.adapt_sql(
-                    "SELECT "
-                    "COUNT(DISTINCT CASE WHEN COALESCE(e.measurement_eligible, 0) = 1 THEN e.event_id END) AS eligible_cnt, "
-                    "COUNT(DISTINCT CASE WHEN "
-                    "(COALESCE(e.measurement_eligible, 0) = 0 AND e.measurement_classification IN "
-                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference')) "
-                    "OR a.previous_state IN "
-                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference') "
-                    "THEN e.event_id END) AS quarantined_cnt, "
-                    "COUNT(DISTINCT CASE WHEN a.resolution_source = 'measurements.reclassify' THEN a.event_id END) AS promoted_cnt "
-                    "FROM telemetry_events e "
-                    "LEFT JOIN telemetry_catalog_identity_audit a "
-                    "ON a.event_id = e.event_id AND a.organization_id = e.organization_id "
-                    "AND a.resolution_source = 'measurements.reclassify' "
-                    "WHERE e.organization_id = ? AND e.workflow_id = ? AND e.run_id = ?"
+                    "SELECT event_id, previous_state, resolution_source FROM telemetry_catalog_identity_audit "
+                    f"WHERE organization_id = ? AND event_id IN ({ph})"
                 ),
-                (args.org_id, args.workflow_id, args.run_id),
+                tuple([args.org_id, *chunk]),
             )
-        else:
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT "
-                    "COUNT(DISTINCT CASE WHEN COALESCE(e.measurement_eligible, 0) = 1 THEN e.event_id END) AS eligible_cnt, "
-                    "COUNT(DISTINCT CASE WHEN "
-                    "(COALESCE(e.measurement_eligible, 0) = 0 AND e.measurement_classification IN "
-                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference')) "
-                    "OR a.previous_state IN "
-                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference') "
-                    "THEN e.event_id END) AS quarantined_cnt, "
-                    "COUNT(DISTINCT CASE WHEN a.resolution_source = 'measurements.reclassify' THEN a.event_id END) AS promoted_cnt "
-                    "FROM telemetry_events e "
-                    "LEFT JOIN telemetry_catalog_identity_audit a "
-                    "ON a.event_id = e.event_id AND a.organization_id = e.organization_id "
-                    "AND a.resolution_source = 'measurements.reclassify' "
-                    "WHERE e.organization_id = ? AND e.workflow_id = ?"
-                ),
-                (args.org_id, args.workflow_id),
-            )
-        erow = cur.fetchone()
-        if isinstance(erow, dict):
-            eligible_cnt = int(erow["eligible_cnt"] or 0)
-            quarantined_cnt = int(erow["quarantined_cnt"] or 0)
-            promoted_cnt = int(erow["promoted_cnt"] or 0)
-        else:
-            eligible_cnt = int((erow[0] if erow else 0) or 0)
-            quarantined_cnt = int((erow[1] if erow else 0) or 0)
-            promoted_cnt = int((erow[2] if erow else 0) or 0)
+            for ar in cur.fetchall():
+                eid = str(_get(ar, "event_id", 0))
+                prev_st = str(_get(ar, "previous_state", 1) or "")
+                res_src = str(_get(ar, "resolution_source", 2) or "")
+                if prev_st in quarantine_states:
+                    quarantined_ids.add(eid)
+                if res_src == "measurements.reclassify":
+                    promoted_ids.add(eid)
 
-    rec = repo.get_reconciliation_report(TenantScope(organization_id=args.org_id))
+        # 5. Target-scoped reconciliation inside the SAME snapshot.
+        scoped_cmp = reconcile_raw_vs_projections(
+            ev_rows=ev_dicts,
+            run_rows=run_dicts,
+            op_rows=op_dicts,
+        )
+
+    org_rec = repo.get_reconciliation_report(TenantScope(organization_id=args.org_id))
 
     projection: dict[str, int] = {
         "verified": outcome_totals.get("verified", 0),
@@ -197,10 +333,10 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
         "failed": outcome_totals.get("failed", 0),
         "skipped": outcome_totals.get("skipped", 0),
         "unknown": outcome_totals.get("unknown", 0),
-        "totalRuns": len(server_runs),
-        "quarantined": quarantined_cnt,
-        "eligible": eligible_cnt,
-        "promoted": promoted_cnt,
+        "totalRuns": len(observed_target_runs),
+        "quarantined": len(quarantined_ids),
+        "eligible": len(eligible_ids),
+        "promoted": len(promoted_ids),
         **metric_verified,
     }
 
@@ -213,12 +349,18 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
         "source": "independent-server-db",
         "scopeMode": scope_mode,
         "organizationId": args.org_id,
+        "targetRuns": target_runs,
+        "observedTargetRuns": observed_target_runs,
+        "targetDigest": _canonical_target_digest(target_runs),
         "installationIds": installation_ids,
         "backend": "postgresql" if args.db_url.startswith(("postgresql://", "postgres://")) else "sqlite",
-        "reconciliationConsistent": bool(rec.get("consistent", False)),
+        "reconciliationConsistent": bool(scoped_cmp.get("consistent", False)),
+        "scopedReconciliationConsistent": bool(scoped_cmp.get("consistent", False)),
+        "orgReconciliationConsistent": bool(org_rec.get("consistent", False)),
         "serverRuns": server_runs,
         "observedRunIds": server_runs,
         "projection": projection,
+        "volumeByUnit": [unit_summary_map[k] for k in sorted(unit_summary_map)],
         "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
 
@@ -230,6 +372,9 @@ def main() -> int:
     parser.add_argument("--scenario-id", required=True)
     parser.add_argument("--workflow-id", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--installation-id", default="")
+    parser.add_argument("--target-run", action="append", default=[], help="Composite target org|inst|wf|run")
+    parser.add_argument("--target-runs-json", default="", help="JSON array or @path of targetRun objects")
     parser.add_argument("--metric-id", default="")
     parser.add_argument("--scope-mode", choices=("single-run", "multi-run"), default="multi-run")
     parser.add_argument("--git-sha", default=os.getenv("GITHUB_SHA", ""))
@@ -238,6 +383,12 @@ def main() -> int:
     parser.add_argument("--job-name", default=os.getenv("GITHUB_JOB_NAME", "chromium-observability-e2e"))
     parser.add_argument("--out", default=str(REPO_ROOT / "artifacts/observability/independent-server-evidence.json"))
     args = parser.parse_args()
+
+    try:
+        obs = collect_observation(args)
+    except ValueError as exc:
+        print(json.dumps({"errorCode": "INVALID_EVIDENCE_SCOPE", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,17 +402,16 @@ def main() -> int:
                     for o in doc["observations"]
                     if not (
                         o.get("scenarioId") == args.scenario_id
-                        and o.get("runId") == args.run_id
                         and o.get("workflowId") == args.workflow_id
+                        and (o.get("targetDigest") == obs["targetDigest"] or o.get("runId") == args.run_id)
                     )
                 ]
         except Exception:
             existing_obs = []
 
-    obs = collect_observation(args)
     existing_obs.append(obs)
     payload = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "evidenceKind": "independent-server-observation",
         "jobName": args.job_name,
         "workflowRunId": args.workflow_run_id,

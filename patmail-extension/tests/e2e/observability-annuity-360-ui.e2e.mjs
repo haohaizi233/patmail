@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -443,6 +444,10 @@ try {
   const q360Expected = { verified: 1, skipped: 1 }
   assert.deepEqual(q360Actual, q360Expected)
 
+  const annuityRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
+  const annuityTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', annuityRunsResp.items || [])
+  const q360RunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
+  const q360Targets = buildTargetRunsFromItems(orgId, 'qihu360Workspace', q360RunsResp.items || [])
   results.push(
     {
       testId: 'E2E-ANNUITY-UI',
@@ -454,6 +459,9 @@ try {
       testFile: 'patmail-extension/tests/e2e/observability-annuity-360-ui.e2e.mjs',
       executionMode: 'real-business-ui-e2e',
       backend,
+      scopeMode: 'multi-run',
+      organizationId: orgId,
+      targetRuns: annuityTargets,
       runId: annuityRunIds[0],
       runIds: annuityRunIds,
       serverRuns: annuityRunIds,
@@ -475,6 +483,9 @@ try {
       testFile: 'patmail-extension/tests/e2e/observability-annuity-360-ui.e2e.mjs',
       executionMode: 'real-business-ui-e2e',
       backend,
+      scopeMode: 'single-run',
+      organizationId: orgId,
+      targetRuns: q360Targets.slice(0, 1),
       runId: q360RunIds[0],
       runIds: q360RunIds,
       serverRuns: q360RunIds,
@@ -519,7 +530,7 @@ try {
     ) + '\n',
     'utf8',
   )
-  // E06: Record independent SQL-backed observations for annuity & qihu360 proposal UI scenarios.
+  // E06 + F2: Record independent SQL-backed observations with exact composite targetRuns.
   execFileSync(
     pythonCmd,
     [
@@ -529,6 +540,8 @@ try {
       '--scenario-id', 'E2E-ANNUITY-UI',
       '--workflow-id', 'patent-annuity-verification',
       '--run-id', annuityRunIds[0],
+      '--scope-mode', 'multi-run',
+      '--target-runs-json', JSON.stringify(annuityTargets),
       '--metric-id', 'annuity_verified',
       '--git-sha', gitSha,
     ],
@@ -543,6 +556,8 @@ try {
       '--scenario-id', 'E2E-QIHU360-PROPOSAL-UI',
       '--workflow-id', 'qihu360Workspace',
       '--run-id', q360RunIds[0],
+      '--scope-mode', 'single-run',
+      '--target-runs-json', JSON.stringify(q360Targets.slice(0, 1)),
       '--metric-id', 'proposal_submitted',
       '--git-sha', gitSha,
     ],

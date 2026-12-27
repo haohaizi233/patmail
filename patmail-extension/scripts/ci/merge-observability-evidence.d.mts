@@ -22,12 +22,20 @@ export interface MergeEvidenceDoc {
   [key: string]: unknown
 }
 
+export interface TargetRunKey {
+  organizationId: string
+  installationId: string
+  workflowId: string
+  runId: string
+}
+
 export interface ScenarioContract {
   scenarioId: string
   workflowId?: string
   metricId?: string
   requiredLayer?: string
   allowedBackends?: readonly string[]
+  allowedScopeModes?: readonly ('single-run' | 'multi-run')[]
   requiresRunId?: boolean
   requiresExpectedCounts?: boolean
   requiresActualCounts?: boolean
@@ -51,7 +59,12 @@ export interface IndependentServerObservation {
   scopeMode?: 'single-run' | 'multi-run'
   installationIds?: readonly string[]
   organizationId?: string
+  targetRuns?: readonly TargetRunKey[]
+  observedTargetRuns?: readonly TargetRunKey[]
+  observedRunIds?: readonly string[]
   reconciliationConsistent: boolean
+  scopedReconciliationConsistent?: boolean
+  orgReconciliationConsistent?: boolean
   serverRuns: readonly string[]
   projection: Record<string, number>
 }

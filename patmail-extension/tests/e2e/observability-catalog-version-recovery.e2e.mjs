@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -285,6 +286,9 @@ try {
       }
     } catch { existing = [] }
   }
+  const catRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
+  const catTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', catRunsResp.items || [])
+  const catTarget = catTargets.filter(t => t.runId === realRunIds[0])
   writeFileSync(
     reportPath,
     JSON.stringify(
@@ -308,6 +312,9 @@ try {
             testFile: 'patmail-extension/tests/e2e/observability-catalog-version-recovery.e2e.mjs',
             executionMode: 'real-business-ui-e2e',
             backend,
+            scopeMode: 'single-run',
+            organizationId: orgId,
+            targetRuns: catTarget.length === 1 ? catTarget : catTargets.slice(0, 1),
             runId: realRunIds[0],
             runIds: realRunIds,
             serverRuns: realRunIds,
@@ -335,6 +342,8 @@ try {
       '--scenario-id', 'E2E-CATALOG-RECOVERY',
       '--workflow-id', 'patent-annuity-verification',
       '--run-id', realRunIds[0],
+      '--scope-mode', 'single-run',
+      '--target-runs-json', JSON.stringify(catTarget.length === 1 ? catTarget : catTargets.slice(0, 1)),
       '--git-sha', gitSha,
     ],
     { stdio: 'inherit' },

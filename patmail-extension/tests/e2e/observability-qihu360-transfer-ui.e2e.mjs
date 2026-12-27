@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 import { buildSyntheticPdfBytes } from './support/synthetic-pdf.mjs'
 
@@ -291,7 +292,8 @@ try {
     } catch { /* overwrite */ }
   }
   const runsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=qihu360Workspace&limit=50', undefined, adminToken)
-  const realRunIds = (runsResp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  const targetRuns = buildTargetRunsFromItems(orgId, 'qihu360Workspace', runsResp.items || [])
+  const realRunIds = targetRuns.map(t => t.runId)
   assert.ok(realRunIds.length >= 1, `expected real qihu360Workspace runId on server, got ${JSON.stringify(runsResp)}`)
   const actualCounts = {
     verified: Number(unit.verified ?? 0),
@@ -308,6 +310,9 @@ try {
     layer: 'browser-e2e',
     metricIds: ['document_forwarded'],
     backend,
+    scopeMode: 'single-run',
+    organizationId: orgId,
+    targetRuns: targetRuns.slice(0, 1),
     runId: realRunIds[0],
     runIds: realRunIds,
     serverRuns: realRunIds,
@@ -346,6 +351,8 @@ try {
       '--scenario-id', 'E2E-QIHU360-TRANSFER-UI',
       '--workflow-id', 'qihu360Workspace',
       '--run-id', realRunIds[0],
+      '--scope-mode', 'single-run',
+      '--target-runs-json', JSON.stringify(targetRuns.slice(0, 1)),
       '--metric-id', 'document_forwarded',
       '--git-sha', gitSha,
     ],

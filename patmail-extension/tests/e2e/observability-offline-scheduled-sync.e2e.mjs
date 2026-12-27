@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext, waitForContentScript } from './support/browser.mjs'
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
+import { buildTargetRunsFromItems } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
@@ -404,7 +405,8 @@ try {
   assert.equal(ov1.totalRuns, 2)
 
   const runs1Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
-  const runIds1 = (runs1Resp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  const targets1 = buildTargetRunsFromItems(orgId, 'billing', runs1Resp.items || [])
+  const runIds1 = targets1.map(t => t.runId)
   assert.ok(runIds1.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs1Resp)}`)
   const unit1 = (ov1.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
   const actual1 = { totalRuns: Number(ov1.totalRuns ?? 0), verified: Number(unit1?.verified ?? 0) }
@@ -421,6 +423,9 @@ try {
     testFile: 'patmail-extension/tests/e2e/observability-offline-scheduled-sync.e2e.mjs',
     executionMode: 'real-business-ui-e2e',
     backend,
+    scopeMode: 'multi-run',
+    organizationId: orgId,
+    targetRuns: targets1,
     runId: runIds1[0],
     runIds: runIds1,
     serverRuns: runIds1,
@@ -433,7 +438,7 @@ try {
     detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${winStart}-${winEnd} Asia/Shanghai, billing_workbook=${actual1.verified}, totalRuns=${actual1.totalRuns}, no manual sync)`,
   })
 
-  // E06: Collect E2E-ALARM-IN-WINDOW right now BEFORE Scenario 2 adds a 3rd run.
+  // E06 + F2: Collect E2E-ALARM-IN-WINDOW right now BEFORE Scenario 2 adds a 3rd run.
   execFileSync(
     pythonCmd,
     [
@@ -443,6 +448,8 @@ try {
       '--scenario-id', 'E2E-ALARM-IN-WINDOW',
       '--workflow-id', 'billing',
       '--run-id', runIds1[0],
+      '--scope-mode', 'multi-run',
+      '--target-runs-json', JSON.stringify(targets1),
       '--metric-id', 'workbook_export',
       '--git-sha', gitSha,
     ],
@@ -504,7 +511,8 @@ try {
   const ov2 = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
   const unit2 = (ov2.volumeByUnit || []).find(u => u.workflowId === 'billing' && u.businessUnit === 'billing_workbook')
   const runs2Resp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=billing&limit=50', undefined, adminToken)
-  const runIds2 = (runs2Resp.items || []).map(r => String(r.runId || r.run_id || '')).filter(Boolean)
+  const targets2 = buildTargetRunsFromItems(orgId, 'billing', runs2Resp.items || [])
+  const runIds2 = targets2.map(t => t.runId)
   assert.ok(runIds2.length >= 1, `expected real billing runId on server, got ${JSON.stringify(runs2Resp)}`)
   const actual2 = { totalRuns: Number(ov2.totalRuns ?? 0), verified: Number(unit2?.verified ?? 0) }
   const expected2 = { totalRuns: 3, verified: 3 }
@@ -520,6 +528,9 @@ try {
     testFile: 'patmail-extension/tests/e2e/observability-offline-scheduled-sync.e2e.mjs',
     executionMode: 'real-business-ui-e2e',
     backend,
+    scopeMode: 'multi-run',
+    organizationId: orgId,
+    targetRuns: targets2,
     runId: runIds2[0],
     runIds: runIds2,
     serverRuns: runIds2,
@@ -574,6 +585,8 @@ try {
       '--scenario-id', 'E2E-ALARM-MISSED-WINDOW',
       '--workflow-id', 'billing',
       '--run-id', runIds2[0],
+      '--scope-mode', 'multi-run',
+      '--target-runs-json', JSON.stringify(targets2),
       '--metric-id', 'workbook_export',
       '--git-sha', gitSha,
     ],

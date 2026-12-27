@@ -480,13 +480,13 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               }
             }
           }
-          // E06: Cross-check browser claims against strictly validated independent server DB observations.
+          // E06 + F2: Cross-check browser claims against strictly validated independent server DB observations.
           if (needsServerVerification && mustCheckIndependent) {
             if (!Array.isArray(independentServerDocs) || independentServerDocs.length === 0) {
               violationReasons.push(`missing independent server observation docs for scenario=${cid}`)
               return false
             }
-            const matchedIndep = validatedIndependentObs.find(
+            const candidateIndeps = validatedIndependentObs.filter(
               obs =>
                 obs &&
                 obs.scenarioId === cid &&
@@ -496,12 +496,19 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 obs.runAttempt === e.runAttempt &&
                 obs.source === 'independent-server-db',
             )
-            if (!matchedIndep) {
+            if (candidateIndeps.length === 0) {
               violationReasons.push(
                 `independent server observation missing or mismatched for scenario=${cid}, runId=${e.runId}, attempt=${e.runAttempt}, sha=${expectedGitSha}`,
               )
               return false
             }
+            if (candidateIndeps.length > 1) {
+              violationReasons.push(
+                `duplicate or conflicting independent server observations (${candidateIndeps.length}) for scenario=${cid}, runId=${e.runId}`,
+              )
+              return false
+            }
+            const matchedIndep = candidateIndeps[0]
             if (matchedIndep.reconciliationConsistent !== true) {
               violationReasons.push(`independent server observation reconciliation not consistent for scenario=${cid}`)
               return false
@@ -519,6 +526,145 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               violationReasons.push(`independent server backend mismatch for scenario=${cid}: browser=${e.backend} server=${obsBackend}`)
               return false
             }
+
+            // F2: Composite (organizationId, installationId, workflowId, runId) exact set equality & scopeMode validation.
+            const obsScopeMode = typeof matchedIndep.scopeMode === 'string' ? matchedIndep.scopeMode.trim() : ''
+            const entryScopeMode = typeof e.scopeMode === 'string' ? e.scopeMode.trim() : ''
+            if (Array.isArray(contract.allowedScopeModes) && contract.allowedScopeModes.length > 0) {
+              if (!obsScopeMode || !contract.allowedScopeModes.includes(obsScopeMode)) {
+                violationReasons.push(
+                  `invalid or missing scopeMode='${obsScopeMode}' on independent observation (allowed=[${contract.allowedScopeModes.join('|')}])`,
+                )
+                return false
+              }
+              if (entryScopeMode && entryScopeMode !== obsScopeMode) {
+                violationReasons.push(`scopeMode mismatch: browser=${entryScopeMode} server=${obsScopeMode}`)
+                return false
+              }
+            } else if (entryScopeMode && obsScopeMode && entryScopeMode !== obsScopeMode) {
+              violationReasons.push(`scopeMode mismatch: browser=${entryScopeMode} server=${obsScopeMode}`)
+              return false
+            }
+
+            const hasTargetRunsContract =
+              Array.isArray(matchedIndep.targetRuns) ||
+              Array.isArray(matchedIndep.observedTargetRuns) ||
+              Array.isArray(e.targetRuns)
+            if (hasTargetRunsContract) {
+              const parseTargetSet = (rawList, label, expectedOrg, expectedWf) => {
+                if (!Array.isArray(rawList) || rawList.length === 0) {
+                  violationReasons.push(`missing or empty ${label} for scenario=${cid}`)
+                  return null
+                }
+                const set = new Set()
+                const tuples = []
+                for (const t of rawList) {
+                  if (!isPlainObject(t)) {
+                    violationReasons.push(`invalid ${label} entry (not object) for scenario=${cid}`)
+                    return null
+                  }
+                  const org = typeof t.organizationId === 'string' ? t.organizationId.trim() : ''
+                  const inst = typeof t.installationId === 'string' ? t.installationId.trim() : ''
+                  const wf = typeof t.workflowId === 'string' ? t.workflowId.trim() : ''
+                  const rid = typeof t.runId === 'string' ? t.runId.trim() : ''
+                  if (!org || !inst || !wf || !rid) {
+                    violationReasons.push(`empty identity field in ${label} for scenario=${cid}`)
+                    return null
+                  }
+                  if (expectedOrg && org !== expectedOrg) {
+                    violationReasons.push(`out-of-org target in ${label}: got=${org} expected=${expectedOrg}`)
+                    return null
+                  }
+                  if (expectedWf && wf !== expectedWf) {
+                    violationReasons.push(`out-of-workflow target in ${label}: got=${wf} expected=${expectedWf}`)
+                    return null
+                  }
+                  const k = `${org}::${inst}::${wf}::${rid}`
+                  if (set.has(k)) {
+                    violationReasons.push(`duplicate targetRun key in ${label}: ${k}`)
+                    return null
+                  }
+                  set.add(k)
+                  tuples.push({ org, inst, wf, rid, k })
+                }
+                return { set, tuples }
+              }
+              const expOrg = typeof matchedIndep.organizationId === 'string' ? matchedIndep.organizationId.trim() : ''
+              const obsTargetRes = parseTargetSet(matchedIndep.targetRuns, 'server.targetRuns', expOrg, e.workflowId)
+              const obsActualRes = parseTargetSet(
+                matchedIndep.observedTargetRuns,
+                'server.observedTargetRuns',
+                expOrg,
+                e.workflowId,
+              )
+              const browserTargetRes = Array.isArray(e.targetRuns)
+                ? parseTargetSet(e.targetRuns, 'browser.targetRuns', expOrg, e.workflowId)
+                : obsTargetRes
+              if (!obsTargetRes || !obsActualRes || !browserTargetRes) return false
+
+              if (obsScopeMode === 'single-run' && obsActualRes.tuples.length !== 1) {
+                violationReasons.push(`single-run scope requires exactly 1 observedTargetRun, got ${obsActualRes.tuples.length}`)
+                return false
+              }
+              const setsEqual = (a, b) => a.size === b.size && [...a].every(v => b.has(v))
+              if (!setsEqual(obsTargetRes.set, obsActualRes.set)) {
+                violationReasons.push(`server observedTargetRuns does not match server targetRuns for scenario=${cid}`)
+                return false
+              }
+              if (!setsEqual(browserTargetRes.set, obsActualRes.set)) {
+                violationReasons.push(
+                  `browser targetRuns does not match server observedTargetRuns (missing, extra, or cross-paired) for scenario=${cid}`,
+                )
+                return false
+              }
+              // Verify installationIds, serverRuns, and observedRunIds match exact projections of observedTargetRuns.
+              const expectedInsts = [...new Set(obsActualRes.tuples.map(t => t.inst))].sort()
+              const actualInsts = Array.isArray(matchedIndep.installationIds)
+                ? [...new Set(matchedIndep.installationIds.map(String))].sort()
+                : null
+              if (
+                actualInsts === null ||
+                actualInsts.length !== expectedInsts.length ||
+                actualInsts.some((v, idx) => v !== expectedInsts[idx]) ||
+                (Array.isArray(matchedIndep.installationIds) && matchedIndep.installationIds.length !== actualInsts.length)
+              ) {
+                violationReasons.push(
+                  `installationIds mismatch for scenario=${cid}: expected=[${expectedInsts.join(',')}] got=${JSON.stringify(matchedIndep.installationIds)}`,
+                )
+                return false
+              }
+              const expectedRunProj = obsActualRes.tuples.map(t => t.rid).sort()
+              const serverRunProj = [...matchedIndep.serverRuns.map(String)].sort()
+              if (
+                serverRunProj.length !== expectedRunProj.length ||
+                serverRunProj.some((v, idx) => v !== expectedRunProj[idx])
+              ) {
+                violationReasons.push(`serverRuns projection mismatch against observedTargetRuns for scenario=${cid}`)
+                return false
+              }
+              if (matchedIndep.observedRunIds !== undefined) {
+                if (!Array.isArray(matchedIndep.observedRunIds)) {
+                  violationReasons.push(`invalid observedRunIds type for scenario=${cid}`)
+                  return false
+                }
+                const obsRunProj = [...matchedIndep.observedRunIds.map(String)].sort()
+                if (obsRunProj.length !== expectedRunProj.length || obsRunProj.some((v, idx) => v !== expectedRunProj[idx])) {
+                  violationReasons.push(`observedRunIds projection mismatch against observedTargetRuns for scenario=${cid}`)
+                  return false
+                }
+              }
+              if (
+                isPlainObject(matchedIndep.projection) &&
+                Object.prototype.hasOwnProperty.call(matchedIndep.projection, 'totalRuns') &&
+                matchedIndep.projection.totalRuns !== obsActualRes.tuples.length
+              ) {
+                violationReasons.push(
+                  `projection.totalRuns=${matchedIndep.projection.totalRuns} != observedTargetRuns.length=${obsActualRes.tuples.length}`,
+                )
+                return false
+              }
+            }
+
             if (!isPlainObject(matchedIndep.projection)) {
               violationReasons.push(`independent server observation missing projection for scenario=${cid}`)
               return false
