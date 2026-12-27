@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "backend": "sqlite",
+  "installCount": 100,
+  "eventsPerInstallation": 100,
+  "generatedUniqueEvents": 10002,
+  "serverAcceptedKnownEvents": 10000,
+  "duplicateRetryEventsSuppressed": 1000,
+  "quarantinedPromotedAfterActivate": 1,
+  "legacyUnknownRemainedQuarantined": 1,
+  "peakInFlightRequests": 16,
+  "maxWorkers": 16,
+  "totalDrainMs": 4121.7,
+  "throughputEventsPerSec": 2426.2,
+  "latencyP50Ms": 141.43,
+  "latencyP95Ms": 2891.43,
+  "latencyP99Ms": 3522.96,
+  "finalVerifiedItems": 10001,
+  "reconciliationConsistent": true
+}

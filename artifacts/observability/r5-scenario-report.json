@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 3,
+  "jobName": "chromium-observability-e2e",
+  "gitSha": "2693630f71508832b248aa5eb967d4b9e7984107",
+  "workflowRunId": "",
+  "runAttempt": 1,
+  "results": [
+    {
+      "testId": "E2E-QIHU360-TRANSFER-UI",
+      "workflowId": "qihu360Workspace",
+      "scenarioId": "E2E-QIHU360-TRANSFER-UI",
+      "layer": "browser-e2e",
+      "metricIds": [
+        "document_forwarded"
+      ],
+      "backend": "sqlite",
+      "runId": "run_368b62ae-2b86-4908-b75c-5f638fa66b59",
+      "runIds": [
+        "run_368b62ae-2b86-4908-b75c-5f638fa66b59"
+      ],
+      "serverRuns": [
+        "run_368b62ae-2b86-4908-b75c-5f638fa66b59"
+      ],
+      "assertionCount": 7,
+      "expectedCounts": {
+        "verified": 2,
+        "skipped": 1,
+        "failed": 1
+      },
+      "actualCounts": {
+        "verified": 2,
+        "skipped": 1,
+        "failed": 1
+      },
+      "serverProjection": {
+        "verified": 2,
+        "skipped": 1,
+        "failed": 1
+      },
+      "gitSha": "2693630f71508832b248aa5eb967d4b9e7984107",
+      "result": "passed",
+      "executionMode": "real-business-ui-e2e",
+      "timestamp": "2026-12-26T20:05:17.393Z"
+    },
+    {
+      "testId": "E2E-HAGUE-DRAFT-5-3-2-UI",
+      "workflowId": "hague",
+      "scenarioId": "E2E-HAGUE-DRAFT-5-3-2-UI",
+      "layer": "browser-e2e",
+      "metricIds": [
+        "hague_draft_save"
+      ],
+      "backend": "sqlite",
+      "runId": "run_da0d517d-531c-4c5b-a4d3-dab9a06c87a2",
+      "runIds": [
+        "run_da0d517d-531c-4c5b-a4d3-dab9a06c87a2"
+      ],
+      "serverRuns": [
+        "run_da0d517d-531c-4c5b-a4d3-dab9a06c87a2"
+      ],
+      "assertionCount": 7,
+      "expectedCounts": {
+        "verified": 5,
+        "skipped": 3,
+        "failed": 2
+      },
+      "actualCounts": {
+        "verified": 5,
+        "skipped": 3,
+        "failed": 2
+      },
+      "serverProjection": {
+        "verified": 5,
+        "skipped": 3,
+        "failed": 2
+      },
+      "gitSha": "2693630f71508832b248aa5eb967d4b9e7984107",
+      "result": "passed",
+      "executionMode": "real-business-ui-e2e",
+      "timestamp": "2026-12-26T20:05:30.561Z"
+    }
+  ]
+}

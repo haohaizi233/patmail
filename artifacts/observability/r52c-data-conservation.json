@@ -1,0 +1,10 @@
+{
+  "generatedUniqueEvents": 10002,
+  "serverStoredUniqueEvents": 10002,
+  "projectionEligibleEvents": 10001,
+  "serverQuarantinedEvents": 1,
+  "permanentRejectedEvents": 0,
+  "localOutstandingEvents": 0,
+  "effectiveBusinessOperations": 10001,
+  "consistent": true
+}

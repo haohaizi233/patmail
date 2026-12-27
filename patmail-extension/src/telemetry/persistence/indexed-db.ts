@@ -73,6 +73,25 @@ function captureFallbackBinding(
   }
 }
 
+/** Raised when a write reuses an existing eventId with conflicting logical payload (E03). */
+export class EventIdConflictError extends Error {
+  readonly code = 'EVENT_ID_CONFLICT'
+  constructor(eventId: string) {
+    super(`EVENT_ID_CONFLICT: existing event ${eventId} has incompatible payload`)
+    this.name = 'EventIdConflictError'
+  }
+}
+
+function isSameLogicalEvent(existing: TelemetryEventV1, incoming: TelemetryEventV1): boolean {
+  return (
+    existing.eventType === incoming.eventType &&
+    (existing.workflow?.workflowId ?? '') === (incoming.workflow?.workflowId ?? '') &&
+    (existing.workflow?.runId ?? '') === (incoming.workflow?.runId ?? '') &&
+    (existing.attributes?.operationId ?? '') === (incoming.attributes?.operationId ?? '') &&
+    (existing.metrics?.itemCount ?? 1) === (incoming.metrics?.itemCount ?? 1)
+  )
+}
+
 const STORE_EVENTS = 'events'
 const STORE_BATCHES = 'sync_batches'
 const STORE_SYNC_STATE = 'sync_state'
@@ -261,17 +280,55 @@ export class TelemetryOutboxStore {
 
   /**
    * Atomically allocate the next monotonic sequence number and persist the sanitized event.
+   * Uses ONE single transaction (including dead-letter & storage health on oversized events)
+   * and enforces idempotent stable eventId checks with explicit conflict errors (E03).
    */
   async appendEvent(input: TelemetryEventInput): Promise<OutboxRecord | null> {
     const db = await this.open()
     const nowMs = this.now()
-    const storeNames = input.workflow?.runId
-      ? [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE]
-      : [STORE_INSTALLATIONS, STORE_EVENTS]
+    const explicitBinding = input.catalogBinding
+    let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
+    if (explicitBinding !== undefined) {
+      const { catalogBinding: _stripped, ...rest } = input
+      void _stripped
+      wireInput = rest
+    }
+    const stableEventId = wireInput.eventId || randomUuid()
+    const occurredAt = wireInput.occurredAt || new Date(nowMs).toISOString()
+
+    // Pre-sanitize to decide whether dead-letter stores must join the SINGLE atomic transaction.
+    const probeSanitized = sanitizeTelemetryEvent({
+      ...wireInput,
+      schemaVersion: 1,
+      eventId: stableEventId,
+      installationId: 'probe',
+      sequence: 0,
+      occurredAt,
+      release: { ...this.release, ...(wireInput.release ?? {}) },
+    })
+    const probeOversized = !validateEventSize(probeSanitized).ok
+
+    const storeNames = [
+      STORE_INSTALLATIONS,
+      STORE_EVENTS,
+      ...(input.workflow?.runId ? [STORE_RUN_STATE] : []),
+      ...(probeOversized ? [STORE_DEAD_LETTER, STORE_STORAGE_HEALTH] : []),
+    ]
     const tx = db.transaction(storeNames, 'readwrite')
     const instStore = tx.objectStore(STORE_INSTALLATIONS)
     const eventStore = tx.objectStore(STORE_EVENTS)
     const runStore = input.workflow?.runId ? tx.objectStore(STORE_RUN_STATE) : null
+
+    // Idempotency / conflict guard by stable eventId BEFORE mutating sequence or run state.
+    const existingRecord = await reqPromise(eventStore.get(stableEventId) as IDBRequest<OutboxRecord | undefined>)
+    if (existingRecord) {
+      if (!isSameLogicalEvent(existingRecord.event, probeSanitized)) {
+        tx.abort()
+        throw new EventIdConflictError(stableEventId)
+      }
+      await txDone(tx)
+      return existingRecord
+    }
 
     let inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
     if (!inst) {
@@ -291,20 +348,13 @@ export class TelemetryOutboxStore {
     if (this.release.compatibilityTarget) inst.compatibilityTarget = this.release.compatibilityTarget
     instStore.put(inst)
 
-    const explicitBinding = input.catalogBinding
-    let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
-    if (explicitBinding !== undefined) {
-      const { catalogBinding: _stripped, ...rest } = input
-      void _stripped
-      wireInput = rest
-    }
     const rawEvent: TelemetryEventV1 = {
       ...wireInput,
       schemaVersion: 1,
-      eventId: wireInput.eventId || randomUuid(),
+      eventId: stableEventId,
       installationId: inst.installationId,
       sequence,
-      occurredAt: wireInput.occurredAt || new Date(nowMs).toISOString(),
+      occurredAt,
       release: {
         ...this.release,
         ...(wireInput.release ?? {}),
@@ -314,10 +364,35 @@ export class TelemetryOutboxStore {
     const sanitized = sanitizeTelemetryEvent(rawEvent)
     const sizeCheck = validateEventSize(sanitized)
     if (!sizeCheck.ok) {
-      await txDone(tx)
-      const deadTx = db.transaction([STORE_DEAD_LETTER, STORE_STORAGE_HEALTH], 'readwrite')
-      const deadStore = deadTx.objectStore(STORE_DEAD_LETTER)
-      const healthStore = deadTx.objectStore(STORE_STORAGE_HEALTH)
+      if (!tx.objectStoreNames.contains(STORE_DEAD_LETTER)) {
+        tx.abort()
+        const deadTx = db.transaction([STORE_DEAD_LETTER, STORE_STORAGE_HEALTH], 'readwrite')
+        const deadStore = deadTx.objectStore(STORE_DEAD_LETTER)
+        const healthStore = deadTx.objectStore(STORE_STORAGE_HEALTH)
+        deadStore.put({
+          eventId: sanitized.eventId,
+          reason: sizeCheck.reason,
+          errorCode: 'EVENT_TOO_LARGE',
+          quarantinedAtMs: nowMs,
+          event: { ...sanitized, attributes: undefined, metrics: undefined },
+        } satisfies DeadLetterEventRecord)
+        const health = (await reqPromise(healthStore.get('singleton') as IDBRequest<StorageHealthRecord | undefined>)) ?? {
+          id: 'singleton',
+          dbVersion: TELEMETRY_DB_VERSION,
+          dataGapDetected: false,
+          droppedDebugCount: 0,
+          droppedCriticalCount: 0,
+          updatedAtMs: nowMs,
+        }
+        health.dataGapDetected = true
+        health.dataGapReason = sizeCheck.reason
+        health.updatedAtMs = nowMs
+        healthStore.put(health)
+        await txDone(deadTx)
+        return null
+      }
+      const deadStore = tx.objectStore(STORE_DEAD_LETTER)
+      const healthStore = tx.objectStore(STORE_STORAGE_HEALTH)
       const dead: DeadLetterEventRecord = {
         eventId: sanitized.eventId,
         reason: sizeCheck.reason,
@@ -342,7 +417,7 @@ export class TelemetryOutboxStore {
       health.dataGapReason = sizeCheck.reason
       health.updatedAtMs = nowMs
       healthStore.put(health)
-      await txDone(deadTx)
+      await txDone(tx)
       return null
     }
 
@@ -412,17 +487,44 @@ export class TelemetryOutboxStore {
 
   /**
    * High-throughput atomic batch append: allocates contiguous monotonic sequence numbers,
-   * sanitizes/validates every event, coalesces run-state updates, and commits in ONE readwrite transaction.
-   * Oversized events are isolated to STORE_DEAD_LETTER without aborting valid events.
+   * sanitizes/validates every event, coalesces run-state updates, isolates oversized events
+   * to STORE_DEAD_LETTER, and commits EVERYTHING in ONE single readwrite transaction (E03).
    */
   async appendEventsBatch(inputs: readonly TelemetryEventInput[]): Promise<OutboxRecord[]> {
     if (inputs.length === 0) return []
     const db = await this.open()
     const nowMs = this.now()
-    const hasRunId = inputs.some(i => Boolean(i.workflow?.runId))
-    const storeNames = hasRunId
-      ? [STORE_INSTALLATIONS, STORE_EVENTS, STORE_RUN_STATE]
-      : [STORE_INSTALLATIONS, STORE_EVENTS]
+    const prepared = inputs.map(input => {
+      const explicitBinding = input.catalogBinding
+      let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
+      if (explicitBinding !== undefined) {
+        const { catalogBinding: _stripped, ...rest } = input
+        void _stripped
+        wireInput = rest
+      }
+      const eventId = wireInput.eventId || randomUuid()
+      const occurredAt = wireInput.occurredAt || new Date(nowMs).toISOString()
+      const probe = sanitizeTelemetryEvent({
+        ...wireInput,
+        schemaVersion: 1,
+        eventId,
+        installationId: 'probe',
+        sequence: 0,
+        occurredAt,
+        release: { ...this.release, ...(wireInput.release ?? {}) },
+      })
+      const sizeCheck = validateEventSize(probe)
+      return { wireInput, explicitBinding, eventId, occurredAt, probe, isOversized: !sizeCheck.ok }
+    })
+
+    const hasRunId = prepared.some(p => Boolean(p.wireInput.workflow?.runId) && !p.isOversized)
+    const hasOversized = prepared.some(p => p.isOversized)
+    const storeNames = [
+      STORE_INSTALLATIONS,
+      STORE_EVENTS,
+      ...(hasRunId ? [STORE_RUN_STATE] : []),
+      ...(hasOversized ? [STORE_DEAD_LETTER, STORE_STORAGE_HEALTH] : []),
+    ]
     const tx = db.transaction(storeNames, 'readwrite')
     const instStore = tx.objectStore(STORE_INSTALLATIONS)
     const eventStore = tx.objectStore(STORE_EVENTS)
@@ -446,23 +548,26 @@ export class TelemetryOutboxStore {
     const oversized: Array<{ event: TelemetryEventV1; reason: string }> = []
     const runUpdates = new Map<string, TelemetryEventV1[]>()
 
-    for (const input of inputs) {
-      const sequence = inst.nextSequence
-      inst.nextSequence = sequence + 1
-      const explicitBinding = input.catalogBinding
-      let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
-      if (explicitBinding !== undefined) {
-        const { catalogBinding: _stripped, ...rest } = input
-        void _stripped
-        wireInput = rest
+    for (const item of prepared) {
+      const { wireInput, explicitBinding, eventId, occurredAt, probe } = item
+      const existingRecord = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
+      if (existingRecord) {
+        if (!isSameLogicalEvent(existingRecord.event, probe)) {
+          tx.abort()
+          throw new EventIdConflictError(eventId)
+        }
+        written.push(existingRecord)
+        continue
       }
+
+      const sequence = inst.nextSequence
       const rawEvent: TelemetryEventV1 = {
         ...wireInput,
         schemaVersion: 1,
-        eventId: wireInput.eventId || randomUuid(),
+        eventId,
         installationId: inst.installationId,
         sequence,
-        occurredAt: wireInput.occurredAt || new Date(nowMs).toISOString(),
+        occurredAt,
         release: {
           ...this.release,
           ...(wireInput.release ?? {}),
@@ -474,6 +579,7 @@ export class TelemetryOutboxStore {
         oversized.push({ event: sanitized, reason: sizeCheck.reason })
         continue
       }
+      inst.nextSequence = sequence + 1
       const catalogBinding: EventCatalogBinding =
         explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
       const catalogRef: EventCatalogRef | undefined =
@@ -550,12 +656,9 @@ export class TelemetryOutboxStore {
       }
     }
 
-    await txDone(tx)
-
     if (oversized.length > 0) {
-      const deadTx = db.transaction([STORE_DEAD_LETTER, STORE_STORAGE_HEALTH], 'readwrite')
-      const deadStore = deadTx.objectStore(STORE_DEAD_LETTER)
-      const healthStore = deadTx.objectStore(STORE_STORAGE_HEALTH)
+      const deadStore = tx.objectStore(STORE_DEAD_LETTER)
+      const healthStore = tx.objectStore(STORE_STORAGE_HEALTH)
       for (const item of oversized) {
         deadStore.put({
           eventId: item.event.eventId,
@@ -577,9 +680,9 @@ export class TelemetryOutboxStore {
       health.dataGapReason = oversized[oversized.length - 1].reason
       health.updatedAtMs = nowMs
       healthStore.put(health)
-      await txDone(deadTx)
     }
 
+    await txDone(tx)
     return written
   }
 

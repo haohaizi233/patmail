@@ -214,7 +214,12 @@ export class TelemetryClient {
 
   emit(input: TelemetryEventInput): void {
     if (this.internalErrorGuard) return
-    let eventToQueue = input
+    // E03: Freeze stable eventId & occurredAt upon enqueue so batch->single fallback retries stay idempotent.
+    let eventToQueue: TelemetryEventInput = {
+      ...input,
+      eventId: input.eventId || genId('ev'),
+      occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
+    }
     // R901.3: Freeze catalog binding at event creation time (unless explicitly inherited).
     if (eventToQueue.catalogBinding === undefined) {
       const activeRun = eventToQueue.workflow?.runId ? this.runs.get(eventToQueue.workflow.runId) : undefined
@@ -307,6 +312,10 @@ export class TelemetryClient {
     if (this.flushPromise) return this.flushPromise
     this.flushPromise = this.drainQueue().finally(() => {
       this.flushPromise = null
+      // E03: Drain any event emitted during the flush-end microtask without stranding it in memory.
+      if (this.pendingQueue.length > 0 && this.store.isAvailable && !this.internalErrorGuard) {
+        void this.flush()
+      }
     })
     return this.flushPromise
   }
