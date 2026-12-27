@@ -307,6 +307,7 @@ const serverProc = spawn(
 )
 
 const scenarios = []
+const collectedBrowserTargets = []
 try {
   await waitForReady(baseUrl)
   const boot = spawn(
@@ -465,6 +466,9 @@ try {
     const elapsedMs = Date.now() - tStart
     const badSample = await readOutboxRecord(worker, `ev-e04-bad-${badCount}-0`)
     assert.equal(badSample?.status, 'pending', 'invalid_reference head-of-line record must remain preserved locally')
+    collectedBrowserTargets.push(
+      ...(await readBrowserTargetRunsFromIdb(worker, orgId, 'patent-annuity-verification', { runIds: [runId] })),
+    )
     await ctx.close()
 
     scenarios.push({
@@ -510,9 +514,7 @@ try {
     } catch { /* overwrite */ }
   }
   const serverRunsResp = await apiJson(baseUrl, 'GET', '/api/v1/workflow-runs?workflowId=patent-annuity-verification&limit=50', undefined, adminToken)
-  const browserTargets = await readBrowserTargetRunsFromIdb(worker, orgId, 'patent-annuity-verification', {
-    runIds: ['run-e04-19999', 'run-e04-20000', 'run-e04-20001', 'run-e04-40001'],
-  })
+  const browserTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', collectedBrowserTargets)
   const apiTargets = buildTargetRunsFromItems(orgId, 'patent-annuity-verification', serverRunsResp.items || [])
   assert.deepEqual(browserTargets, apiTargets, 'browser IDB E04 targetRuns must match server API')
   const targetRuns = browserTargets

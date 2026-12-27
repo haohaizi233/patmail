@@ -11,7 +11,8 @@ const repoRoot = resolve(extRoot, '..')
 const serverRoot = resolve(repoRoot, 'patmail-telemetry-server')
 const collectorPath = resolve(extRoot, 'scripts/ci/collect-independent-server-evidence.py')
 const mergerPath = resolve(extRoot, 'scripts/ci/merge-observability-evidence.mjs')
-const pythonBin = process.env.PYTHON_BIN || process.env.PYTHON_CMD || (process.platform === 'win32' ? 'python' : 'python3')
+const pythonBin =
+  process.env.PYTHON_BIN || process.env.PYTHON_CMD || (process.platform === 'win32' ? 'python' : 'python3')
 const SHA = 'b'.repeat(40)
 const RUN_ID = '52999000001'
 
@@ -232,11 +233,27 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
         execFileSync(
           pythonBin,
           [
-            collectorPath, '--db-url', dbUrl, '--org-id', 'org-f2',
-            '--scenario-id', 'S-SHARED', '--workflow-id', 'patent-annuity-verification',
-            '--run-id', 'run-shared', '--scope-mode', 'single-run',
-            '--git-sha', SHA, '--workflow-run-id', RUN_ID, '--run-attempt', '1',
-            '--out', outPath,
+            collectorPath,
+            '--db-url',
+            dbUrl,
+            '--org-id',
+            'org-f2',
+            '--scenario-id',
+            'S-SHARED',
+            '--workflow-id',
+            'patent-annuity-verification',
+            '--run-id',
+            'run-shared',
+            '--scope-mode',
+            'single-run',
+            '--git-sha',
+            SHA,
+            '--workflow-run-id',
+            RUN_ID,
+            '--run-attempt',
+            '1',
+            '--out',
+            outPath,
           ],
           { cwd: repoRoot, stdio: 'pipe' },
         )
@@ -249,11 +266,29 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       execFileSync(
         pythonBin,
         [
-          collectorPath, '--db-url', dbUrl, '--org-id', 'org-f2',
-          '--scenario-id', 'S-ONE', '--workflow-id', 'patent-annuity-verification',
-          '--run-id', 'run-shared', '--installation-id', 'inst-one', '--scope-mode', 'single-run',
-          '--git-sha', SHA, '--workflow-run-id', RUN_ID, '--run-attempt', '1',
-          '--out', outPath,
+          collectorPath,
+          '--db-url',
+          dbUrl,
+          '--org-id',
+          'org-f2',
+          '--scenario-id',
+          'S-ONE',
+          '--workflow-id',
+          'patent-annuity-verification',
+          '--run-id',
+          'run-shared',
+          '--installation-id',
+          'inst-one',
+          '--scope-mode',
+          'single-run',
+          '--git-sha',
+          SHA,
+          '--workflow-run-id',
+          RUN_ID,
+          '--run-attempt',
+          '1',
+          '--out',
+          outPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },
       )
@@ -261,28 +296,73 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       execFileSync(
         pythonBin,
         [
-          collectorPath, '--db-url', dbUrl, '--org-id', 'org-f2',
-          '--scenario-id', 'S-TWO', '--workflow-id', 'patent-annuity-verification',
-          '--run-id', 'run-shared', '--installation-id', 'inst-two', '--scope-mode', 'single-run',
-          '--git-sha', SHA, '--workflow-run-id', RUN_ID, '--run-attempt', '1',
-          '--out', outPath,
+          collectorPath,
+          '--db-url',
+          dbUrl,
+          '--org-id',
+          'org-f2',
+          '--scenario-id',
+          'S-TWO',
+          '--workflow-id',
+          'patent-annuity-verification',
+          '--run-id',
+          'run-shared',
+          '--installation-id',
+          'inst-two',
+          '--scope-mode',
+          'single-run',
+          '--git-sha',
+          SHA,
+          '--workflow-run-id',
+          RUN_ID,
+          '--run-attempt',
+          '1',
+          '--out',
+          outPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },
       )
       // Combined multi-run -> verified=4, totalRuns=2
       const multiTargets = JSON.stringify([
-        { organizationId: 'org-f2', installationId: 'inst-one', workflowId: 'patent-annuity-verification', runId: 'run-shared' },
-        { organizationId: 'org-f2', installationId: 'inst-two', workflowId: 'patent-annuity-verification', runId: 'run-shared' },
+        {
+          organizationId: 'org-f2',
+          installationId: 'inst-one',
+          workflowId: 'patent-annuity-verification',
+          runId: 'run-shared',
+        },
+        {
+          organizationId: 'org-f2',
+          installationId: 'inst-two',
+          workflowId: 'patent-annuity-verification',
+          runId: 'run-shared',
+        },
       ])
       execFileSync(
         pythonBin,
         [
-          collectorPath, '--db-url', dbUrl, '--org-id', 'org-f2',
-          '--scenario-id', 'S-BOTH', '--workflow-id', 'patent-annuity-verification',
-          '--run-id', 'run-shared', '--scope-mode', 'multi-run',
-          '--target-runs-json', multiTargets,
-          '--git-sha', SHA, '--workflow-run-id', RUN_ID, '--run-attempt', '1',
-          '--out', outPath,
+          collectorPath,
+          '--db-url',
+          dbUrl,
+          '--org-id',
+          'org-f2',
+          '--scenario-id',
+          'S-BOTH',
+          '--workflow-id',
+          'patent-annuity-verification',
+          '--run-id',
+          'run-shared',
+          '--scope-mode',
+          'multi-run',
+          '--target-runs-json',
+          multiTargets,
+          '--git-sha',
+          SHA,
+          '--workflow-run-id',
+          RUN_ID,
+          '--run-attempt',
+          '1',
+          '--out',
+          outPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },
       )
@@ -315,12 +395,32 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
 
   it('merger rejects extra installation, mismatched observedRunIds, swapped (i1,r2)/(i2,r1) pairs, duplicates & conflicts', () => {
     const tA = [
-      { organizationId: 'org-f2', installationId: 'inst-one', workflowId: 'patent-annuity-verification', runId: 'run-a' },
-      { organizationId: 'org-f2', installationId: 'inst-two', workflowId: 'patent-annuity-verification', runId: 'run-b' },
+      {
+        organizationId: 'org-f2',
+        installationId: 'inst-one',
+        workflowId: 'patent-annuity-verification',
+        runId: 'run-a',
+      },
+      {
+        organizationId: 'org-f2',
+        installationId: 'inst-two',
+        workflowId: 'patent-annuity-verification',
+        runId: 'run-b',
+      },
     ]
     const tSwapped = [
-      { organizationId: 'org-f2', installationId: 'inst-one', workflowId: 'patent-annuity-verification', runId: 'run-b' },
-      { organizationId: 'org-f2', installationId: 'inst-two', workflowId: 'patent-annuity-verification', runId: 'run-a' },
+      {
+        organizationId: 'org-f2',
+        installationId: 'inst-one',
+        workflowId: 'patent-annuity-verification',
+        runId: 'run-b',
+      },
+      {
+        organizationId: 'org-f2',
+        installationId: 'inst-two',
+        workflowId: 'patent-annuity-verification',
+        runId: 'run-a',
+      },
     ]
     const contract = {
       schemaVersion: 2,
@@ -405,7 +505,9 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
     }
 
     // Valid
-    expect(mergeObservabilityEvidence([browserDoc], { ...baseOpts, independentServerDocs: [wrap([makeObs()])] }).ok).toBe(true)
+    expect(
+      mergeObservabilityEvidence([browserDoc], { ...baseOpts, independentServerDocs: [wrap([makeObs()])] }).ok,
+    ).toBe(true)
 
     // Swapped (inst-one, run-b) / (inst-two, run-a) MUST FAIL even though column sets & totals match!
     const swapRes = mergeObservabilityEvidence([browserDoc], {
@@ -450,7 +552,12 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
 
   it('CR P1-3: rejects missing browser targetRuns, missing both-side target lists/digests, missing observedRunIds, and bad targetDigest', () => {
     const tA = [
-      { organizationId: 'org-f2', installationId: 'inst-one', workflowId: 'patent-annuity-verification', runId: 'run-a' },
+      {
+        organizationId: 'org-f2',
+        installationId: 'inst-one',
+        workflowId: 'patent-annuity-verification',
+        runId: 'run-a',
+      },
     ]
     const contract = {
       schemaVersion: 2,
@@ -539,7 +646,9 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
     // 1. Missing browser-side targetRuns MUST FAIL (no fallback to SQL targetRuns).
     const noBrowserTarget = makeBrowser()
     delete (noBrowserTarget.results[0] as Record<string, unknown>).targetRuns
-    expect(mergeObservabilityEvidence([noBrowserTarget], { ...opts, independentServerDocs: [wrap(makeObs())] }).ok).toBe(false)
+    expect(
+      mergeObservabilityEvidence([noBrowserTarget], { ...opts, independentServerDocs: [wrap(makeObs())] }).ok,
+    ).toBe(false)
 
     // 2. Missing BOTH sides' targetRuns, observedTargetRuns, targetDigest + extra installation in single-run MUST FAIL.
     const noBothObs = makeObs({ installationIds: ['inst-one', 'inst-extra'] }) as Record<string, unknown>
@@ -565,7 +674,9 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
 
     // 4. Mismatched / missing targetDigest MUST FAIL.
     const badDigest = makeObs({ targetDigest: 'deadbeefdeadbeef' })
-    expect(mergeObservabilityEvidence([makeBrowser()], { ...opts, independentServerDocs: [wrap(badDigest)] }).ok).toBe(false)
+    expect(mergeObservabilityEvidence([makeBrowser()], { ...opts, independentServerDocs: [wrap(badDigest)] }).ok).toBe(
+      false,
+    )
   })
 
   it('handles 201 explicit targets without LIMIT 200 truncation via real collector -> merger CLI', () => {
@@ -589,12 +700,29 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
       execFileSync(
         pythonBin,
         [
-          collectorPath, '--db-url', dbUrl, '--org-id', 'org-f2-201',
-          '--scenario-id', 'S-201', '--workflow-id', 'patent-annuity-verification',
-          '--run-id', 'run-bulk-200', '--scope-mode', 'multi-run',
-          '--target-runs-json', `@${targetsPath}`,
-          '--git-sha', SHA, '--workflow-run-id', RUN_ID, '--run-attempt', '1',
-          '--out', outPath,
+          collectorPath,
+          '--db-url',
+          dbUrl,
+          '--org-id',
+          'org-f2-201',
+          '--scenario-id',
+          'S-201',
+          '--workflow-id',
+          'patent-annuity-verification',
+          '--run-id',
+          'run-bulk-200',
+          '--scope-mode',
+          'multi-run',
+          '--target-runs-json',
+          `@${targetsPath}`,
+          '--git-sha',
+          SHA,
+          '--workflow-run-id',
+          RUN_ID,
+          '--run-attempt',
+          '1',
+          '--out',
+          outPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },
       )
@@ -660,14 +788,20 @@ describe('Phase 10.3-R5.2F F2: exact composite (org, inst, wf, run) independent 
         process.execPath,
         [
           mergerPath,
-          '--sha', SHA,
-          '--run-id', RUN_ID,
-          '--required-scenarios', 'S-201',
-          '--scenario-contracts', contractPath,
+          '--sha',
+          SHA,
+          '--run-id',
+          RUN_ID,
+          '--required-scenarios',
+          'S-201',
+          '--scenario-contracts',
+          contractPath,
           '--require-independent-server-evidence',
-          '--server-evidence', outPath,
+          '--server-evidence',
+          outPath,
           '--enforce-allowed-jobs',
-          '--out', mergedPath,
+          '--out',
+          mergedPath,
           browserPath,
         ],
         { cwd: repoRoot, stdio: 'pipe' },

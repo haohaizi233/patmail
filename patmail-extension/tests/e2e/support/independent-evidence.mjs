@@ -22,11 +22,12 @@ export function buildTargetRunsFromItems(orgId, workflowId, items) {
       runId,
     })
   }
-  out.sort((a, b) =>
-    a.organizationId.localeCompare(b.organizationId) ||
-    a.installationId.localeCompare(b.installationId) ||
-    a.workflowId.localeCompare(b.workflowId) ||
-    a.runId.localeCompare(b.runId),
+  out.sort(
+    (a, b) =>
+      a.organizationId.localeCompare(b.organizationId) ||
+      a.installationId.localeCompare(b.installationId) ||
+      a.workflowId.localeCompare(b.workflowId) ||
+      a.runId.localeCompare(b.runId),
   )
   return out
 }

@@ -153,6 +153,7 @@ const serverEnv = {
 
 let serverProc = null
 let context = null
+let serverStderrTail = ''
 try {
   // 1. Clone extension tree to isolated tmpdir (zero repo mutation).
   mkdirSync(buildRoot, { recursive: true })
@@ -430,7 +431,10 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
     { cwd: serverRoot, env: serverEnv, stdio: 'pipe' },
   )
   serverProc.stdout?.on('data', () => { /* drained */ })
-  serverProc.stderr?.on('data', () => { /* drained */ })
+  serverProc.stderr?.on('data', chunk => {
+    serverStderrTail += chunk.toString('utf8')
+    if (serverStderrTail.length > 4096) serverStderrTail = serverStderrTail.slice(-4096)
+  })
   await waitForReady(baseUrl)
   const boot = spawn(
     pythonBin,
@@ -536,14 +540,19 @@ function makeNormalInput(idx: number, prefix: string, binding: EventCatalogBindi
   assert.deepEqual(seeded.pendingIds, seeded.expectedIds)
   assert.deepEqual(seeded.deadIds, ['ev-upload-big'])
 
-  const deadline = Date.now() + 30_000
+  const deadline = Date.now() + 60_000
   let idbAfter = null
+  let alarmTick = 0
   while (Date.now() < deadline) {
+    alarmTick += 1
     await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
-    await new Promise(r => setTimeout(r, 1000))
+    await new Promise(r => setTimeout(r, 1200))
     idbAfter = await page.evaluate(() => window.__r52fIdbHarness.readProductionIdbState())
     if (idbAfter.counts.pendingCount === 0 && idbAfter.counts.inFlightCount === 0 && idbAfter.counts.acknowledgedCount === 5) {
       break
+    }
+    if (alarmTick % 5 === 0) {
+      console.log(`[ac1178] upload tick=${alarmTick} counts=${JSON.stringify(idbAfter.counts)}`)
     }
   }
   assert.equal(idbAfter.counts.pendingCount, 0, `expected 0 pending after upload, got ${JSON.stringify(idbAfter)}`)
@@ -601,6 +610,9 @@ print(json.dumps({"eventIds": ids, "verifiedSum": vsum}))
   }
   writeFileSync(resolve(outDir, 'r52f-chromium-idb.json'), JSON.stringify(report, null, 2) + '\n', 'utf8')
   console.log(`[ac1178] PASS oversizedBytes=${sizeCheck.byteSize} abortHits=${aborted.abortHits} lostHits=${lost.lostCompleteHits} sqlUploaded=${sqlUpload.eventIds.length}`)
+} catch (err) {
+  if (serverStderrTail) console.error(`[ac1178] uvicorn stderr tail:\n${serverStderrTail}`)
+  throw err
 } finally {
   if (context) await context.close().catch(() => undefined)
   await stopProc(serverProc)

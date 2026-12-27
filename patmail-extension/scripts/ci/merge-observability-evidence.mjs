@@ -28,11 +28,12 @@ function canonicalTargetDigest(tuples) {
       runId: t.rid,
       workflowId: t.wf,
     }))
-    .sort((a, b) =>
-      a.organizationId.localeCompare(b.organizationId) ||
-      a.installationId.localeCompare(b.installationId) ||
-      a.workflowId.localeCompare(b.workflowId) ||
-      a.runId.localeCompare(b.runId),
+    .sort(
+      (a, b) =>
+        a.organizationId.localeCompare(b.organizationId) ||
+        a.installationId.localeCompare(b.installationId) ||
+        a.workflowId.localeCompare(b.workflowId) ||
+        a.runId.localeCompare(b.runId),
     )
   return createHash('sha256').update(JSON.stringify(ordered), 'utf8').digest('hex').slice(0, 16)
 }
@@ -109,14 +110,17 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     }
     const docRunId = String(doc.workflowRunId ?? '').trim()
     if (expectedWorkflowRunId && docRunId !== String(expectedWorkflowRunId)) {
-      errors.push(`workflowRunId mismatch in job=${jobName}: expected=${expectedWorkflowRunId} got=${doc.workflowRunId}`)
+      errors.push(
+        `workflowRunId mismatch in job=${jobName}: expected=${expectedWorkflowRunId} got=${doc.workflowRunId}`,
+      )
       continue
     }
     if (!Array.isArray(doc.results) || doc.results.length === 0) {
       errors.push(`empty results array in job=${jobName}`)
       continue
     }
-    const docAttempt = Number.isInteger(Number(doc.runAttempt)) && Number(doc.runAttempt) >= 1 ? Number(doc.runAttempt) : 1
+    const docAttempt =
+      Number.isInteger(Number(doc.runAttempt)) && Number(doc.runAttempt) >= 1 ? Number(doc.runAttempt) : 1
     sources.push({
       jobName,
       workflowRunId: docRunId,
@@ -152,12 +156,23 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         errors.push(`invalid result '${entry.result}' for ${entry.workflowId}/${entry.testId || 'unknown'}`)
         continue
       }
-      if (entry.layer === 'browser-e2e' && entry.executionMode && /mock|unit|adapter/i.test(String(entry.executionMode))) {
-        errors.push(`layer spoofing rejected for ${entry.workflowId}/${entry.testId || 'unknown'}: mode=${entry.executionMode}`)
+      if (
+        entry.layer === 'browser-e2e' &&
+        entry.executionMode &&
+        /mock|unit|adapter/i.test(String(entry.executionMode))
+      ) {
+        errors.push(
+          `layer spoofing rejected for ${entry.workflowId}/${entry.testId || 'unknown'}: mode=${entry.executionMode}`,
+        )
         continue
       }
-      if (entry.assertionCount !== undefined && (!Number.isFinite(Number(entry.assertionCount)) || Number(entry.assertionCount) <= 0)) {
-        errors.push(`invalid assertionCount (${entry.assertionCount}) for ${entry.workflowId}/${entry.testId || 'unknown'}`)
+      if (
+        entry.assertionCount !== undefined &&
+        (!Number.isFinite(Number(entry.assertionCount)) || Number(entry.assertionCount) <= 0)
+      ) {
+        errors.push(
+          `invalid assertionCount (${entry.assertionCount}) for ${entry.workflowId}/${entry.testId || 'unknown'}`,
+        )
         continue
       }
       if (
@@ -180,7 +195,9 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
       }
 
       const entryAttempt =
-        Number.isInteger(Number(entry.runAttempt)) && Number(entry.runAttempt) >= 1 ? Number(entry.runAttempt) : docAttempt
+        Number.isInteger(Number(entry.runAttempt)) && Number(entry.runAttempt) >= 1
+          ? Number(entry.runAttempt)
+          : docAttempt
       const enriched = {
         ...entry,
         gitSha: entry.gitSha,
@@ -217,7 +234,9 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     const latestList = byAttempt.get(latestAttempt)
     const statuses = new Set(latestList.map(e => e.result))
     if (statuses.has('failed')) {
-      errors.push(`conflict or failure recorded for ${key} (attempt=${latestAttempt}): statuses=${[...statuses].join(',')}`)
+      errors.push(
+        `conflict or failure recorded for ${key} (attempt=${latestAttempt}): statuses=${[...statuses].join(',')}`,
+      )
     }
     authoritativeEntries.push(...latestList)
   }
@@ -237,13 +256,17 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
   }
 
   for (const wfId of requiredWorkflowIds) {
-    const hasPassed = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer !== 'skipped')
+    const hasPassed = authoritativeEntries.some(
+      e => e.workflowId === wfId && e.result === 'passed' && e.layer !== 'skipped',
+    )
     if (!hasPassed) {
       errors.push(`missing passed evidence for required workflow: ${wfId}`)
     }
   }
   for (const wfId of requiredBrowserWorkflowIds) {
-    const hasE2e = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === 'browser-e2e')
+    const hasE2e = authoritativeEntries.some(
+      e => e.workflowId === wfId && e.result === 'passed' && e.layer === 'browser-e2e',
+    )
     if (!hasE2e) {
       errors.push(`missing browser-e2e evidence for workflow: ${wfId}`)
     }
@@ -258,7 +281,9 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
   }
   for (const [wfId, layers] of Object.entries(requiredLayersByWorkflow || {})) {
     for (const layer of layers || []) {
-      const hasLayer = authoritativeEntries.some(e => e.workflowId === wfId && e.result === 'passed' && e.layer === layer)
+      const hasLayer = authoritativeEntries.some(
+        e => e.workflowId === wfId && e.result === 'passed' && e.layer === layer,
+      )
       if (!hasLayer) {
         errors.push(`missing passed '${layer}' evidence for workflow: ${wfId}`)
       }
@@ -267,7 +292,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
   // E06: Validate independent server observation documents strictly (prevents self-reported / untrusted spoofing).
   const validatedIndependentObs = []
   const mustCheckIndependent = Boolean(requireIndependentServerEvidence) || Array.isArray(independentServerDocs)
-  if (requireIndependentServerEvidence && (!Array.isArray(independentServerDocs) || independentServerDocs.length === 0)) {
+  if (
+    requireIndependentServerEvidence &&
+    (!Array.isArray(independentServerDocs) || independentServerDocs.length === 0)
+  ) {
     errors.push('independent server evidence required but no independentServerDocs provided')
   }
   if (Array.isArray(independentServerDocs)) {
@@ -277,7 +305,9 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         continue
       }
       if (sdoc.evidenceKind !== 'independent-server-observation') {
-        errors.push(`invalid evidenceKind in independent server doc: expected=independent-server-observation got=${String(sdoc.evidenceKind)}`)
+        errors.push(
+          `invalid evidenceKind in independent server doc: expected=independent-server-observation got=${String(sdoc.evidenceKind)}`,
+        )
         continue
       }
       const sJob = String(sdoc.jobName || '').trim()
@@ -290,17 +320,23 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         continue
       }
       if (!SHA40_RE.test(String(sdoc.gitSha || '')) || sdoc.gitSha !== expectedGitSha) {
-        errors.push(`gitSha mismatch in independent server doc job=${sJob}: expected=${expectedGitSha} got=${String(sdoc.gitSha)}`)
+        errors.push(
+          `gitSha mismatch in independent server doc job=${sJob}: expected=${expectedGitSha} got=${String(sdoc.gitSha)}`,
+        )
         continue
       }
       const sRunId = String(sdoc.workflowRunId ?? '').trim()
       if (expectedWorkflowRunId && sRunId !== String(expectedWorkflowRunId)) {
-        errors.push(`workflowRunId mismatch in independent server doc job=${sJob}: expected=${expectedWorkflowRunId} got=${String(sdoc.workflowRunId)}`)
+        errors.push(
+          `workflowRunId mismatch in independent server doc job=${sJob}: expected=${expectedWorkflowRunId} got=${String(sdoc.workflowRunId)}`,
+        )
         continue
       }
       const sDocAttemptRaw = Number(sdoc.runAttempt)
       if (!Number.isInteger(sDocAttemptRaw) || sDocAttemptRaw < 1) {
-        errors.push(`invalid or missing runAttempt in independent server doc job=${sJob}: got=${String(sdoc.runAttempt)}`)
+        errors.push(
+          `invalid or missing runAttempt in independent server doc job=${sJob}: got=${String(sdoc.runAttempt)}`,
+        )
         continue
       }
       const sDocAttempt = sDocAttemptRaw
@@ -443,7 +479,10 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               violationReasons.push('missing or empty runId')
               return false
             }
-            if ((expectedWorkflowRunId && rid === String(expectedWorkflowRunId)) || (e.workflowRunId && rid === String(e.workflowRunId))) {
+            if (
+              (expectedWorkflowRunId && rid === String(expectedWorkflowRunId)) ||
+              (e.workflowRunId && rid === String(e.workflowRunId))
+            ) {
               violationReasons.push(`runId impersonates GitHub workflowRunId (${rid})`)
               return false
             }
@@ -480,18 +519,27 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
             const allKeys = new Set([...Object.keys(e.expectedCounts), ...Object.keys(e.actualCounts)])
             for (const k of allKeys) {
               if (e.expectedCounts[k] !== e.actualCounts[k]) {
-                violationReasons.push(`count mismatch key=${k}: expected=${e.expectedCounts[k]} actual=${e.actualCounts[k]}`)
+                violationReasons.push(
+                  `count mismatch key=${k}: expected=${e.expectedCounts[k]} actual=${e.actualCounts[k]}`,
+                )
                 return false
               }
             }
           }
-          if (needsActualCounts && needsServerVerification && !isValidCountMap(e.serverProjection, contract.requiredCountKeys)) {
+          if (
+            needsActualCounts &&
+            needsServerVerification &&
+            !isValidCountMap(e.serverProjection, contract.requiredCountKeys)
+          ) {
             violationReasons.push('missing or invalid serverProjection verification evidence')
             return false
           }
           if (needsActualCounts && isPlainObject(e.serverProjection)) {
             for (const k of Object.keys(e.actualCounts)) {
-              if (!Object.prototype.hasOwnProperty.call(e.serverProjection, k) || e.actualCounts[k] !== e.serverProjection[k]) {
+              if (
+                !Object.prototype.hasOwnProperty.call(e.serverProjection, k) ||
+                e.actualCounts[k] !== e.serverProjection[k]
+              ) {
                 violationReasons.push(
                   `serverProjection mismatch key=${k}: actual=${e.actualCounts[k]} server=${e.serverProjection[k]}`,
                 )
@@ -532,7 +580,11 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               violationReasons.push(`independent server observation reconciliation not consistent for scenario=${cid}`)
               return false
             }
-            if (!Array.isArray(matchedIndep.serverRuns) || matchedIndep.serverRuns.length === 0 || !matchedIndep.serverRuns.includes(e.runId)) {
+            if (
+              !Array.isArray(matchedIndep.serverRuns) ||
+              matchedIndep.serverRuns.length === 0 ||
+              !matchedIndep.serverRuns.includes(e.runId)
+            ) {
               violationReasons.push(`independent server observation missing or invalid serverRuns for runId=${e.runId}`)
               return false
             }
@@ -542,7 +594,9 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               return false
             }
             if (e.backend && obsBackend !== String(e.backend).trim()) {
-              violationReasons.push(`independent server backend mismatch for scenario=${cid}: browser=${e.backend} server=${obsBackend}`)
+              violationReasons.push(
+                `independent server backend mismatch for scenario=${cid}: browser=${e.backend} server=${obsBackend}`,
+              )
               return false
             }
 
@@ -656,7 +710,8 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 actualInsts === null ||
                 actualInsts.length !== expectedInsts.length ||
                 actualInsts.some((v, idx) => v !== expectedInsts[idx]) ||
-                (Array.isArray(matchedIndep.installationIds) && matchedIndep.installationIds.length !== actualInsts.length)
+                (Array.isArray(matchedIndep.installationIds) &&
+                  matchedIndep.installationIds.length !== actualInsts.length)
               ) {
                 violationReasons.push(
                   `installationIds mismatch for scenario=${cid}: expected=[${expectedInsts.join(',')}] got=${JSON.stringify(matchedIndep.installationIds)}`,
@@ -678,8 +733,13 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
                 return false
               }
               const obsRunProj = [...matchedIndep.observedRunIds.map(String)].sort()
-              if (obsRunProj.length !== expectedRunProj.length || obsRunProj.some((v, idx) => v !== expectedRunProj[idx])) {
-                violationReasons.push(`observedRunIds projection mismatch against observedTargetRuns for scenario=${cid}`)
+              if (
+                obsRunProj.length !== expectedRunProj.length ||
+                obsRunProj.some((v, idx) => v !== expectedRunProj[idx])
+              ) {
+                violationReasons.push(
+                  `observedRunIds projection mismatch against observedTargetRuns for scenario=${cid}`,
+                )
                 return false
               }
               if (obsScopeMode === 'single-run') {
@@ -774,7 +834,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = process.argv.slice(2)
   const expectedGitSha = getArgValue(args, '--sha') || process.env.GITHUB_SHA || ''
   const expectedWorkflowRunId = getArgValue(args, '--run-id') ?? process.env.GITHUB_RUN_ID ?? ''
-  const outPath = getArgValue(args, '--out') || resolve(process.cwd(), '../artifacts/observability/merged-evidence.json')
+  const outPath =
+    getArgValue(args, '--out') || resolve(process.cwd(), '../artifacts/observability/merged-evidence.json')
   const catalogPath = getArgValue(args, '--required-workflows-from-catalog')
   const requiredWorkflowsArg = getArgValue(args, '--required-workflows')
   const requiredBrowserArg = getArgValue(args, '--required-browser-workflows')
@@ -787,20 +848,37 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const flagValueIndices = new Set()
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--server-evidence' && i + 1 < args.length) {
-      for (const p of args[i + 1].split(',').map(s => s.trim()).filter(Boolean)) {
+      for (const p of args[i + 1]
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)) {
         serverEvidencePaths.push(p)
       }
       flagValueIndices.add(i + 1)
     }
   }
-  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--scenario-contracts', '--allowed-jobs', '--allowed-server-jobs']) {
+  for (const flag of [
+    '--sha',
+    '--run-id',
+    '--out',
+    '--required-workflows-from-catalog',
+    '--required-workflows',
+    '--required-browser-workflows',
+    '--required-scenarios',
+    '--scenario-contracts',
+    '--allowed-jobs',
+    '--allowed-server-jobs',
+  ]) {
     const idx = args.indexOf(flag)
     if (idx >= 0) flagValueIndices.add(idx + 1)
   }
   const fileArgs = args.filter((a, idx) => a.endsWith('.json') && !flagValueIndices.has(idx))
 
   let requiredWorkflowIds = requiredWorkflowsArg
-    ? requiredWorkflowsArg.split(',').map(s => s.trim()).filter(Boolean)
+    ? requiredWorkflowsArg
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
     : []
   if (catalogPath) {
     if (!existsSync(catalogPath)) {
@@ -812,18 +890,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     requiredWorkflowIds = [...new Set([...requiredWorkflowIds, ...fromCat])]
   }
   const requiredBrowserWorkflowIds = requiredBrowserArg
-    ? requiredBrowserArg.split(',').map(s => s.trim()).filter(Boolean)
+    ? requiredBrowserArg
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
     : []
   const requiredScenarioIds = requiredScenariosArg
-    ? requiredScenariosArg.split(',').map(s => s.trim()).filter(Boolean)
+    ? requiredScenariosArg
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
     : []
   const allowedJobs = allowedJobsArg
-    ? allowedJobsArg.split(',').map(s => s.trim()).filter(Boolean)
+    ? allowedJobsArg
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
     : args.includes('--enforce-allowed-jobs')
       ? [...DEFAULT_ALLOWED_JOBS]
       : null
   const allowedServerJobs = allowedServerJobsArg
-    ? allowedServerJobsArg.split(',').map(s => s.trim()).filter(Boolean)
+    ? allowedServerJobsArg
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
     : null
 
   const docs = []
@@ -862,7 +952,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   let scenarioContracts = null
   if (scenarioContractsPath) {
     if (!existsSync(scenarioContractsPath)) {
-      console.error(`Observability evidence merge gate FAILED: missing scenario contracts file ${scenarioContractsPath}`)
+      console.error(
+        `Observability evidence merge gate FAILED: missing scenario contracts file ${scenarioContractsPath}`,
+      )
       process.exit(1)
     }
     scenarioContracts = JSON.parse(readFileSync(scenarioContractsPath, 'utf8'))
