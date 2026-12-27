@@ -296,6 +296,15 @@ jobs:
           assert sum(x["runCount"] for x in dept["items"]) == ov["totalRuns"]
           print("Docker smoke persistence verified")
           PY
+      - name: Verify Phase 11.1 Compose config, Nginx template syntax (nginx -t), and lab CLI plan
+        run: |
+          docker compose -f deploy/observability/docker-compose.yml config --quiet
+          python3 deploy/observability/pilot.py plan --profile lab --env-file deploy/observability/env.example || true
+          python3 deploy/observability/pilot.py render-nginx --topology intranet-direct --server-name telemetry.lab.internal --upstream 127.0.0.1:8790 --out /tmp/patmail-intranet.conf
+          python3 deploy/observability/pilot.py render-nginx --topology controlled-cross-net --server-name telemetry.edge.internal --upstream 127.0.0.1:18790 --out /tmp/patmail-crossnet.conf
+          docker run --rm -v /tmp/patmail-intranet.conf:/etc/nginx/conf.d/default.conf:ro nginx:alpine sh -c "mkdir -p /etc/nginx/ssl && apk add --no-cache openssl >/dev/null 2>&1 && openssl req -x509 -nodes -days 1 -newkey rsa:2048 -keyout /etc/nginx/ssl/privkey.pem -out /etc/nginx/ssl/fullchain.pem -subj /CN=telemetry.lab.internal >/dev/null 2>&1 && nginx -t"
+          docker run --rm -v /tmp/patmail-crossnet.conf:/etc/nginx/conf.d/default.conf:ro nginx:alpine sh -c "mkdir -p /etc/nginx/ssl && apk add --no-cache openssl >/dev/null 2>&1 && openssl req -x509 -nodes -days 1 -newkey rsa:2048 -keyout /etc/nginx/ssl/privkey.pem -out /etc/nginx/ssl/fullchain.pem -subj /CN=telemetry.edge.internal >/dev/null 2>&1 && nginx -t"
+          rm -f /tmp/patmail-intranet.conf /tmp/patmail-crossnet.conf
       - name: Cleanup docker compose stack
         if: always()
         run: docker compose -f deploy/observability/docker-compose.yml down -v
@@ -411,6 +420,8 @@ jobs:
           xvfb-run -a node tests/e2e/observability-e04-backlog-sw-recycle.e2e.mjs
           xvfb-run -a node tests/e2e/observability-e05-dual-metric-onboarding.e2e.mjs
           xvfb-run -a node tests/e2e/observability-synthetic-22nd-workflow.e2e.mjs
+          node scripts/ci/estimate-lunch-capacity.mjs
+          xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -422,6 +433,7 @@ jobs:
             artifacts/observability/observability-test-results.json
             artifacts/observability/independent-server-evidence.json
             artifacts/observability/r52e-scheduled-drain.json
+            artifacts/observability/phase11-1/**
 
   r52f-chromium-idb-faults:
     name: R5.2F Chromium IDB Faults (AC1178)

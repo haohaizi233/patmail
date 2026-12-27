@@ -775,7 +775,7 @@ export class TelemetrySyncScheduler {
           retryAfterMs: lastDeferredRetryMs,
         }
       }
-      const fullyDrained = finalCounts.pendingCount === 0
+      const fullyDrained = finalCounts.pendingCount === 0 && finalCounts.inFlightCount === 0 && !lastDeferredError
       await this.store.updateSyncState({
         activeBatchId: undefined,
         consecutiveFailures: 0,
@@ -785,6 +785,15 @@ export class TelemetrySyncScheduler {
         ...(lastDeferredError ? { lastSyncErrorCode: lastDeferredError } : {}),
         ...(fullyDrained ? { lastSyncedWindowKey: win.dateKey, missedWindowDetected: false } : { missedWindowDetected: true }),
       })
+
+      // Bounded in-window continuation: if batches succeeded and pending backlog remains inside the lunch window,
+      // schedule a single conservative retry alarm (>= 60s later) without tight looping or leaving the window.
+      if (trigger !== 'manual' && win.inWindow && !fullyDrained && uploadedBatches > 0 && finalCounts.pendingCount > 0 && !lastDeferredError) {
+        const contMs = endMs + 60_000
+        if (isWithinSyncWindow(contMs, this.policy).inWindow) {
+          scheduleTelemetryRetryAlarm(contMs)
+        }
+      }
 
       return {
         status: uploadedBatches > 0 ? 'synced' : 'empty',
@@ -807,12 +816,32 @@ export const TELEMETRY_RETRY_ALARM = 'patmail.telemetry.retry'
 export function scheduleTelemetryRetryAlarm(whenMs: number, alarmsApi?: typeof chrome.alarms): void {
   const api = alarmsApi ?? (typeof chrome !== 'undefined' ? chrome.alarms : undefined)
   if (!api || !Number.isFinite(whenMs) || whenMs <= 0) return
-  try {
-    const maybe = api.create(TELEMETRY_RETRY_ALARM, { when: whenMs })
-    void Promise.resolve(maybe).catch(() => undefined)
-  } catch {
-    // Ignore on restricted environments
+  const createSafe = () => {
+    try {
+      const maybe = api.create(TELEMETRY_RETRY_ALARM, { when: whenMs })
+      void Promise.resolve(maybe).catch(() => undefined)
+    } catch {
+      // Ignore on restricted environments
+    }
   }
+  if (typeof api.get === 'function') {
+    try {
+      const maybeExisting = api.get(TELEMETRY_RETRY_ALARM)
+      void Promise.resolve(maybeExisting)
+        .then(existing => {
+          const scheduled = existing?.scheduledTime
+          if (typeof scheduled === 'number' && scheduled > Date.now() && scheduled <= whenMs) {
+            return
+          }
+          createSafe()
+        })
+        .catch(() => createSafe())
+      return
+    } catch {
+      // Fall through to direct create
+    }
+  }
+  createSafe()
 }
 
 export function ensureTelemetrySyncAlarm(alarmsApi?: typeof chrome.alarms): void {
