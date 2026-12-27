@@ -1,14 +1,14 @@
 import { chromium } from 'playwright'
 
 /** 带扩展的持久化上下文；viewport 不传时保持 Playwright 默认（1280×720）。 */
-export async function launchExtensionContext(dist, { viewport, acceptDownloads, userDataDir = '' } = {}) {
+export async function launchExtensionContext(dist, { viewport, acceptDownloads, userDataDir = '', extraArgs = [] } = {}) {
   // eslint-disable-next-line no-return-await -- 存量豁免：保留 await 以维持 try/finally 语义
   return await chromium.launchPersistentContext(userDataDir, {
     channel: 'chromium',
     headless: true,
     ...(viewport ? { viewport } : {}),
     ...(acceptDownloads === undefined ? {} : { acceptDownloads }),
-    args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`]
+    args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`, ...extraArgs]
   })
 }
 

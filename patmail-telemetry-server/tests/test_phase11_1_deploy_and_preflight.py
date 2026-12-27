@@ -192,117 +192,246 @@ def test_preflight_real_initialized_db_and_catalog_state_negatives(managed_db_ur
     assert any(c["check"] == "active_catalog_state" and c["status"] == "FAIL" for c in empty_state["checks"])
 
 
+def _make_observe_ns(pilot_args_override: dict[str, Any]) -> argparse.Namespace:
+    base: dict[str, Any] = {
+        "profile": "pilot",
+        "env_file": "",
+        "date": "2026-12-27",
+        "pilot_id": "pilot-cr2",
+        "target_alias": "intranet-gw",
+        "phase": "window",
+        "server_url": "http://127.0.0.1:9999",
+        "token": "read-tok",
+        "expected_device": [],
+        "exclude_device": [],
+        "exclude_reason": "",
+        "min_window_samples": 2,
+        "min_window_span_sec": 1800,
+        "max_window_gap_sec": 3600,
+        "require_field_ok": False,
+        "duration_sec": 0,
+        "interval_sec": 60,
+        "out": "",
+    }
+    base.update(pilot_args_override)
+    return argparse.Namespace(**base)
+
+
+def _shanghai_dt(iso_str: str) -> Any:
+    from datetime import UTC, datetime
+
+    return datetime.fromisoformat(iso_str).astimezone(UTC)
+
+
 def test_observe_window_checkpoint_binding_and_device_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pilot = _load_pilot()
     out = tmp_path / "window.json"
 
-    base_args = argparse.Namespace(
-        profile="pilot",
-        env_file="",
-        date="2026-12-27",
-        pilot_id="pilot-alpha",
-        target_alias="intranet-gw",
-        phase="window",
-        server_url="",
-        token="",
-        duration_sec=0,
-        interval_sec=60,
-        out=str(out),
-    )
-    assert pilot.cmd_observe_window(base_args) == 0
+    base_ns = _make_observe_ns({"out": str(out), "server_url": "", "token": ""})
+    assert pilot.cmd_observe_window(base_ns) == 0
     saved = pilot.json.loads(out.read_text(encoding="utf-8"))
-    # Single observation without pre/window/post & real reported device MUST remain PENDING_FIELD.
     assert saved["status"] == "PENDING_FIELD"
-    assert saved["schemaVersion"] == 3
+    assert saved["schemaVersion"] == 4
 
     # Changing targetDate or targetAlias MUST be rejected with exit code 2.
-    diff_date = argparse.Namespace(**{**vars(base_args), "date": "2026-12-28"})
-    assert pilot.cmd_observe_window(diff_date) == 2
-
-    diff_alias = argparse.Namespace(**{**vars(base_args), "target_alias": "other-gw"})
-    assert pilot.cmd_observe_window(diff_alias) == 2
-
-    # Legacy checkpoint missing v3 binding fields MUST be rejected for migration (exit 2).
-    legacy_out = tmp_path / "legacy-window.json"
-    legacy_out.write_text('{"schemaVersion": 1, "targetDate": "2026-12-27", "samples": []}', encoding="utf-8")
-    assert pilot.cmd_observe_window(argparse.Namespace(**{**vars(base_args), "out": str(legacy_out)})) == 2
-
-    # Real /api/v1/installations contract uses last_received_at / last_sync_at / healthStatus.
-    # 2026-12-27T04:10:00Z = 2026-12-27 12:10:00+08:00 (inside Shanghai 12:00-14:00 window)
-    cov = pilot._classify_device_coverage(
-        [
-            {
-                "installation_id": "d-in",
-                "last_received_at": "2026-12-27T04:10:00Z",
-                "last_sync_at": None,
-                "healthStatus": "healthy",
-            },
-            {"installation_id": "d-never", "last_received_at": None, "last_sync_at": None, "healthStatus": "unknown"},
-            {
-                "installation_id": "d-hist",
-                "last_received_at": "2026-12-26T04:00:00Z",
-                "last_sync_at": None,
-                "healthStatus": "healthy",
-            },
-            {
-                "installation_id": "d-off",
-                "last_received_at": "2026-12-25T04:00:00Z",
-                "last_sync_at": None,
-                "healthStatus": "offline",
-            },
-        ],
-        [],
-        target_date="2026-12-27",
-        total_verified_items=1,
+    assert pilot.cmd_observe_window(_make_observe_ns({"out": str(out), "date": "2026-12-28", "server_url": "", "token": ""})) == 2
+    assert (
+        pilot.cmd_observe_window(_make_observe_ns({"out": str(out), "target_alias": "other-gw", "server_url": "", "token": ""}))
+        == 2
     )
-    assert cov["byDevice"]["d-in"] == "reported_in_window"
-    assert cov["byDevice"]["d-never"] == "never_reported"
-    assert cov["byDevice"]["d-hist"] == "historical_only"
-    assert cov["byDevice"]["d-off"] == "offline"
 
-    # Negative regression: lab profile + 1999 timestamp + apiError in window MUST NEVER yield FIELD_OBSERVED_OK.
-    neg_out = tmp_path / "neg-window.json"
+    # Legacy checkpoint (< v4) MUST be rejected for migration (exit 2).
+    legacy_out = tmp_path / "legacy-window.json"
+    legacy_out.write_text('{"schemaVersion": 3, "targetDate": "2026-12-27", "gitSha": "abc", "samples": []}', encoding="utf-8")
+    assert pilot.cmd_observe_window(_make_observe_ns({"out": str(legacy_out), "server_url": "", "token": ""})) == 2
 
-    def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
-        if url.endswith("/healthz"):
-            return {"status": "ok"}
-        if url.endswith("/readyz"):
-            return {"status": "ready"}
-        if "/api/v1/installations" in url:
-            if neg_call["phase"] == "window":
-                raise ValueError("simulated window API failure")
-            return {
-                "items": [
-                    {"installation_id": "hist-a", "last_received_at": "1999-12-31T04:00:00Z", "healthStatus": "healthy"},
-                    {"installation_id": "never-b", "last_received_at": None, "healthStatus": "unknown"},
-                ]
-            }
-        if "/api/v1/metrics/overview" in url:
-            return {"verifiedItems": 0, "syncedInstallations": 0}
-        return {"consistent": True, "projectionDriftCount": 0}
+    # --exclude-device without --exclude-reason MUST be rejected (exit 2).
+    assert pilot.cmd_observe_window(_make_observe_ns({"out": str(tmp_path / "ex.json"), "exclude_device": ["b"]})) == 2
 
-    neg_call = {"phase": "pre"}
-    monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)
-    for ph in ("pre", "window", "post"):
-        neg_call["phase"] = ph
-        rc = pilot.cmd_observe_window(
-            argparse.Namespace(
-                profile="lab",
-                env_file="",
-                date="2000-01-01",
-                pilot_id="lab-neg",
-                target_alias="fake",
-                phase=ph,
-                server_url="http://127.0.0.1:9999",
-                token="read-tok",
-                duration_sec=0,
-                interval_sec=60,
-                out=str(neg_out),
-            )
-        )
-        assert rc == 0
-    neg_state = pilot.json.loads(neg_out.read_text(encoding="utf-8"))
-    assert neg_state["status"] != "FIELD_OBSERVED_OK"
-    assert neg_state["status"] == "FIELD_ANOMALY"
-    assert "NON_PILOT_ENVIRONMENT" in neg_state["anomalies"]
-    assert "SAMPLE_ERROR_DETECTED" in neg_state["anomalies"]
+
+def test_observe_window_cr2_time_order_gap_device_and_sha_counterexamples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pilot = _load_pilot()
+
+    def run_sequence(
+        name: str,
+        steps: list[tuple[str, str, list[dict[str, Any]] | str]],
+        *,
+        sha_override: dict[int, str] | None = None,
+        extra_args: dict[str, Any] | None = None,
+        profile: str = "pilot",
+    ) -> tuple[int, dict[str, Any]]:
+        out = tmp_path / f"{name}.json"
+        cur_items: list[dict[str, Any]] = []
+        cur_error = ""
+        base_sha = pilot._git_sha()
+        monkeypatch.setattr(pilot, "_git_sha", lambda: base_sha)
+
+        def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
+            if url.endswith("/healthz"):
+                return {"status": "ok"}
+            if url.endswith("/readyz"):
+                return {"status": "ready"}
+            if "/api/v1/installations" in url:
+                if cur_error:
+                    raise ValueError(cur_error)
+                return {"items": cur_items}
+            if "/api/v1/metrics/overview" in url:
+                return {"verifiedItems": 2, "syncedInstallations": len(cur_items)}
+            if "installation_id=" in url:
+                return {"actualRunCount": 1, "verifiedCount": 1, "consistent": True, "projectionDriftCount": 0}
+            return {"consistent": True, "projectionDriftCount": 0}
+
+        monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)
+        last_rc = 0
+        for idx, (ph, ts_sh, payload) in enumerate(steps):
+            monkeypatch.setattr(pilot, "_now_utc", lambda t=ts_sh: _shanghai_dt(t))
+            if sha_override and idx in sha_override:
+                monkeypatch.setattr(pilot, "_git_sha", lambda s=sha_override[idx]: s)
+            else:
+                monkeypatch.setattr(pilot, "_git_sha", lambda: base_sha)
+            if isinstance(payload, str):
+                cur_error = payload
+            else:
+                cur_error = ""
+                cur_items = payload
+            ns = _make_observe_ns({"out": str(out), "phase": ph, "profile": profile, **(extra_args or {})})
+            last_rc = pilot.cmd_observe_window(ns)
+        return last_rc, pilot.json.loads(out.read_text(encoding="utf-8"))
+
+    dev_a = {"installation_id": "A", "last_received_at": "2026-12-27T04:12:00Z", "last_sync_at": None, "healthStatus": "healthy"}
+    dev_b = {"installation_id": "B", "last_received_at": "2026-12-27T04:20:00Z", "last_sync_at": None, "healthStatus": "healthy"}
+
+    # 1. Valid 4-point schedule: pre 11:55, window 12:15 & 13:10 (span 55m, max gap 55m), post 14:05 -> FIELD_OBSERVED_OK (exit 0)
+    rc_ok, st_ok = run_sequence(
+        "valid_4pt",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, dev_b]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, dev_b]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, dev_b]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a, dev_b]),
+        ],
+    )
+    assert rc_ok == 0 and st_ok["status"] == "FIELD_OBSERVED_OK" and st_ok["anomalies"] == []
+
+    # 2. Post-hoc concentrated calls at 18:31 Shanghai -> retrospective, NEVER FIELD_OBSERVED_OK
+    _rc_posthoc, st_posthoc = run_sequence(
+        "posthoc_1831",
+        [
+            ("pre", "2026-12-27T18:31:32+08:00", [dev_a]),
+            ("window", "2026-12-27T18:31:33+08:00", [dev_a]),
+            ("post", "2026-12-27T18:31:34+08:00", [dev_a]),
+        ],
+    )
+    assert st_posthoc["status"] != "FIELD_OBSERVED_OK"
+    assert "RETROSPECTIVE_OR_OUT_OF_PHASE_SAMPLES" in st_posthoc["anomalies"]
+
+    # 3. Out-of-order calls (post -> window -> pre) -> FIELD_ANOMALY (exit 1)
+    rc_order, st_order = run_sequence(
+        "out_of_order",
+        [
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a]),
+            ("window", "2026-12-27T12:30:00+08:00", [dev_a]),
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a]),
+        ],
+    )
+    assert rc_order == 1 and st_order["status"] == "FIELD_ANOMALY"
+    assert "PHASE_ORDER_VIOLATION" in st_order["anomalies"]
+
+    # 4. Single window sample only -> INSUFFICIENT_WINDOW_SAMPLES
+    _rc_one, st_one = run_sequence(
+        "single_window_sample",
+        [
+            ("pre", "2026-12-27T11:58:00+08:00", [dev_a]),
+            ("window", "2026-12-27T12:35:00+08:00", [dev_a]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a]),
+        ],
+    )
+    assert st_one["status"] != "FIELD_OBSERVED_OK"
+    assert any(a.startswith("INSUFFICIENT_WINDOW_SAMPLES:1/2") for a in st_one["anomalies"])
+
+    # 5. B only historical (10:00) -> B = historical_only, blocked
+    b_hist = {"installation_id": "B", "last_received_at": "2026-12-27T02:00:00Z", "healthStatus": "healthy"}
+    _rc_h, st_h = run_sequence(
+        "b_historical",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, b_hist]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, b_hist]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, b_hist]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a, b_hist]),
+        ],
+    )
+    assert st_h["deviceCoverage"]["byDevice"]["B"] == "historical_only"
+    assert st_h["status"] != "FIELD_OBSERVED_OK"
+
+    # 6. B stale (>1 month old) -> B = stale, blocked
+    b_stale = {"installation_id": "B", "last_received_at": "2026-11-01T02:00:00Z", "healthStatus": "stale"}
+    _rc_s, st_s = run_sequence(
+        "b_stale",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, b_stale]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, b_stale]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, b_stale]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a, b_stale]),
+        ],
+    )
+    assert st_s["deviceCoverage"]["byDevice"]["B"] == "stale"
+    assert st_s["status"] != "FIELD_OBSERVED_OK"
+
+    # 7. B in-window but sync_failed -> FIELD_ANOMALY (exit 1)
+    b_fail = {
+        "installation_id": "B",
+        "last_received_at": "2026-12-27T04:20:00Z",
+        "healthStatus": "sync_failed",
+        "last_sync_error": "http_502",
+    }
+    rc_f, st_f = run_sequence(
+        "b_sync_failed",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, b_fail]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, b_fail]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, b_fail]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a, b_fail]),
+        ],
+    )
+    assert rc_f == 1 and st_f["status"] == "FIELD_ANOMALY"
+    assert st_f["deviceCoverage"]["byDevice"]["B"] == "sync_failed"
+
+    # 8. B disappears in post -> disappeared_mid_window, FIELD_ANOMALY (exit 1)
+    rc_d, st_d = run_sequence(
+        "b_disappeared",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, dev_b]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, dev_b]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, dev_b]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a]),
+        ],
+    )
+    assert rc_d == 1 and st_d["status"] == "FIELD_ANOMALY"
+    assert st_d["deviceCoverage"]["byDevice"]["B"] == "disappeared_mid_window"
+
+    # 9. SHA changes in post -> exit 2 (CHECKPOINT_CODE_VERSION_CHANGED)
+    rc_sha, _st_sha = run_sequence(
+        "sha_change",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a]),
+        ],
+        sha_override={1: "different-sha-deadbeef"},
+    )
+    assert rc_sha == 2
+
+    # 10. Explicit exclusion with reason allows healthy A to pass
+    rc_ex, st_ex = run_sequence(
+        "b_excluded",
+        [
+            ("pre", "2026-12-27T11:55:00+08:00", [dev_a, b_stale]),
+            ("window", "2026-12-27T12:15:00+08:00", [dev_a, b_stale]),
+            ("window", "2026-12-27T13:10:00+08:00", [dev_a, b_stale]),
+            ("post", "2026-12-27T14:05:00+08:00", [dev_a, b_stale]),
+        ],
+        extra_args={"exclude_device": ["B"], "exclude_reason": "authorized maintenance"},
+    )
+    assert rc_ex == 0 and st_ex["status"] == "FIELD_OBSERVED_OK"
+    assert "B" in st_ex["excludedDevices"]

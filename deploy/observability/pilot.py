@@ -51,8 +51,12 @@ _SAFE_CONFIG_KEYS = (
 )
 
 
+def _now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
 def _now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return _now_utc().isoformat().replace("+00:00", "Z")
 
 
 def _git_sha() -> str:
@@ -80,8 +84,9 @@ def _load_env_file(path: str) -> dict[str, str]:
     return vals
 
 
-def _compose_base(profile: str, env_file: str) -> list[str]:
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), "-p", f"patmail-obs-{profile}"]
+def _compose_base(profile: str, env_file: str, project_name: str = "") -> list[str]:
+    proj = project_name.strip() if project_name else f"patmail-obs-{profile}"
+    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), "-p", proj]
     if env_file:
         cmd.extend(["--env-file", str(Path(env_file).resolve())])
     return cmd
@@ -106,6 +111,7 @@ def render_nginx_config(
     topology: str,
     server_name: str,
     upstream: str,
+    listen_port: int = 443,
     ssl_cert: str = "/etc/nginx/ssl/fullchain.pem",
     ssl_key: str = "/etc/nginx/ssl/privkey.pem",
     admin_cidrs: list[str] | None = None,
@@ -116,7 +122,8 @@ def render_nginx_config(
     allow_lines = "\n".join(f"        allow {c};" for c in cidrs)
     tpl = NGINX_TEMPLATE.read_text(encoding="utf-8")
     return (
-        tpl.replace("{{SERVER_NAME}}", server_name)
+        tpl.replace("{{LISTEN_PORT}}", str(int(listen_port)))
+        .replace("{{SERVER_NAME}}", server_name)
         .replace("{{SSL_CERT_PATH}}", ssl_cert)
         .replace("{{SSL_KEY_PATH}}", ssl_key)
         .replace("{{UPSTREAM}}", upstream)
@@ -136,6 +143,7 @@ def cmd_render_nginx(args: argparse.Namespace) -> int:
         topology=args.topology,
         server_name=args.server_name,
         upstream=args.upstream,
+        listen_port=getattr(args, "listen_port", 443),
         ssl_cert=args.ssl_cert,
         ssl_key=args.ssl_key,
         admin_cidrs=cidrs,
@@ -438,31 +446,103 @@ def _is_valid_baseline(baseline: dict[str, Any] | None) -> tuple[bool, list[str]
     return len(missing) == 0, missing
 
 
+def _export_snapshot_and_baseline(
+    cbase: list[str], pg_user: str, pg_db: str
+) -> tuple[subprocess.Popen[str] | None, str | None, dict[str, Any] | None]:
+    """Open a REPEATABLE READ READ ONLY psql session, export an MVCC snapshot, and read baseline inside the same snapshot."""
+    baseline_sql = _pg_baseline_sql().removeprefix("SELECT ").rstrip(";")
+    sql_script = (
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+        "SELECT 'SNAP:' || pg_export_snapshot();\n"
+        f"SELECT 'BASE:' || ({baseline_sql});\n"
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        [*cbase, "exec", "-T", "postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", pg_user, "-d", pg_db, "-tA"],
+        cwd=REPO_ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.stdin is None or proc.stdout is None:
+        return None, None, None
+    proc.stdin.write(sql_script)
+    proc.stdin.flush()
+    snap_id: str | None = None
+    baseline: dict[str, Any] | None = None
+    for _ in range(10):
+        line = proc.stdout.readline()
+        if not line:
+            break
+        text = line.strip()
+        if text.startswith("SNAP:"):
+            snap_id = text.removeprefix("SNAP:").strip()
+        elif text.startswith("BASE:"):
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed = json.loads(text.removeprefix("BASE:").strip())
+                if isinstance(parsed, dict):
+                    baseline = parsed
+        if snap_id and baseline is not None:
+            break
+    if not snap_id or baseline is None:
+        with contextlib.suppress(Exception):
+            proc.stdin.write("ROLLBACK;\n")
+            proc.stdin.close()
+            proc.terminate()
+            proc.wait(timeout=5)
+        return None, None, None
+    return proc, snap_id, baseline
+
+
+def _close_snapshot_session(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None:
+        return
+    with contextlib.suppress(Exception):
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.write("COMMIT;\n")
+            proc.stdin.close()
+        proc.wait(timeout=10)
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     env_vals = _load_env_file(args.env_file) if args.env_file else {}
     pg_user = env_vals.get("POSTGRES_USER", "patmail")
     pg_db = env_vals.get("POSTGRES_DB", "patmail_telemetry")
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    backup_id = f"{args.profile}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+    backup_id = f"{args.profile}-{_now_utc().strftime('%Y%m%dT%H%M%SZ')}"
     dump_path = out_dir / f"{backup_id}.dump"
     meta_path = out_dir / f"{backup_id}.meta.json"
-    cbase = _compose_base(args.profile, args.env_file)
-    source_baseline = _read_pg_baseline(cbase, pg_user, pg_db)
-    baseline_ok, baseline_errs = _is_valid_baseline(source_baseline)
-    if not baseline_ok:
-        print(f"BACKUP_BASELINE_UNAVAILABLE: {','.join(baseline_errs)}", file=sys.stderr)
-        return 1
-    t0 = time.monotonic()
-    with dump_path.open("wb") as fh:
-        proc = subprocess.run(  # noqa: S603
-            [*cbase, "exec", "-T", "postgres", "pg_dump", "-Fc", "-U", pg_user, "-d", pg_db],
-            cwd=REPO_ROOT,
-            stdout=fh,
-            stderr=subprocess.PIPE,
-            timeout=300,
-            check=False,
-        )
+    cbase = _compose_base(args.profile, args.env_file, getattr(args, "project_name", ""))
+    snap_proc: subprocess.Popen[str] | None = None
+    snapshot_mode = "mvcc_exported_snapshot"
+    try:
+        # Try MVCC exported snapshot first; fall back to injected/mocked _read_pg_baseline only when explicitly overridden.
+        if _read_pg_baseline is not _DEFAULT_READ_PG_BASELINE:
+            source_baseline = _read_pg_baseline(cbase, pg_user, pg_db)
+            snap_id = None
+            snapshot_mode = "standalone_baseline"
+        else:
+            snap_proc, snap_id, source_baseline = _export_snapshot_and_baseline(cbase, pg_user, pg_db)
+        baseline_ok, baseline_errs = _is_valid_baseline(source_baseline)
+        if not baseline_ok:
+            print(f"BACKUP_BASELINE_UNAVAILABLE: {','.join(baseline_errs)}", file=sys.stderr)
+            return 1
+        t0 = time.monotonic()
+        dump_cmd = [*cbase, "exec", "-T", "postgres", "pg_dump", "-Fc", "-U", pg_user, "-d", pg_db]
+        if snap_id:
+            dump_cmd.extend(["--snapshot", snap_id])
+        with dump_path.open("wb") as fh:
+            proc = subprocess.run(  # noqa: S603
+                dump_cmd,
+                cwd=REPO_ROOT,
+                stdout=fh,
+                stderr=subprocess.PIPE,
+                timeout=300,
+                check=False,
+            )
+    finally:
+        _close_snapshot_session(snap_proc)
     if proc.returncode != 0:
         dump_path.unlink(missing_ok=True)
         print(proc.stderr.decode("utf-8", "ignore"), file=sys.stderr)
@@ -470,11 +550,12 @@ def cmd_backup(args: argparse.Namespace) -> int:
     duration_ms = round((time.monotonic() - t0) * 1000)
     sha256 = hashlib.sha256(dump_path.read_bytes()).hexdigest()
     meta = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "backupId": backup_id,
         "gitSha": _git_sha(),
         "profile": args.profile,
         "databaseName": pg_db,
+        "snapshotMode": snapshot_mode,
         "createdAt": _now_iso(),
         "sizeBytes": dump_path.stat().st_size,
         "sha256": sha256,
@@ -488,6 +569,9 @@ def cmd_backup(args: argparse.Namespace) -> int:
         meta_path.chmod(0o600)
     print(json.dumps(meta, indent=2))
     return 0
+
+
+_DEFAULT_READ_PG_BASELINE = _read_pg_baseline
 
 
 def cmd_restore_check(args: argparse.Namespace) -> int:
@@ -514,7 +598,7 @@ def cmd_restore_check(args: argparse.Namespace) -> int:
         print("REFUSE_OVERWRITE_SOURCE_DB: target_db must differ from source DB", file=sys.stderr)
         return 2
 
-    cbase = _compose_base(args.profile, args.env_file)
+    cbase = _compose_base(args.profile, args.env_file, getattr(args, "project_name", ""))
     t0 = time.monotonic()
     created = False
     try:
@@ -632,17 +716,58 @@ def _shanghai_window_bounds(target_date: str, window_start: str = "12:00", windo
     return start_dt, end_dt
 
 
+_PHASE_RANK = {"pre": 0, "window": 1, "post": 2}
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_COVERAGE_KEYS = (
+    "reported_in_window",
+    "historical_only",
+    "never_reported",
+    "stale",
+    "delayed",
+    "offline",
+    "sync_failed",
+    "disappeared_mid_window",
+    "revoked",
+    "device_drift",
+    "no_business",
+    "unobservable",
+)
+
+
+def _is_observed_in_phase(obs_dt: datetime, target_date: str, phase: str, win_start: datetime, win_end: datetime) -> bool:
+    obs_sh_date = obs_dt.astimezone(_SHANGHAI_TZ).date().isoformat()
+    if obs_sh_date != target_date:
+        return False
+    if phase == "pre":
+        return obs_dt < win_start
+    if phase == "window":
+        return win_start <= obs_dt < win_end
+    if phase == "post":
+        return obs_dt >= win_end
+    return False
+
+
 def _classify_device_coverage(
     installations: list[dict[str, Any]],
     samples: list[dict[str, Any]],
     *,
     target_date: str = "",
     has_api_error: bool = False,
+    expected_devices: list[str] | None = None,
+    excluded_devices: set[str] | None = None,
+    per_device_metrics: dict[str, dict[str, Any]] | None = None,
     total_verified_items: int | None = None,
 ) -> dict[str, Any]:
-    """Classify registered devices against real /api/v1/installations contract & Shanghai lunch window."""
+    """Classify every expected/observed device against real /api/v1/installations & analytics.py healthStatus."""
     statuses: dict[str, str] = {}
-    summary_keys = ("reported_in_window", "historical_only", "never_reported", "offline", "no_business", "unobservable")
+    excluded = excluded_devices or set()
+    latest_map: dict[str, dict[str, Any]] = {}
+    for item in installations:
+        inst_id = str(item.get("installation_id") or "")
+        if inst_id:
+            latest_map[inst_id] = item
+    target_ids = sorted(({*(expected_devices or []), *latest_map.keys()}) - excluded)
+
     win_start: datetime | None = None
     win_end: datetime | None = None
     if target_date:
@@ -651,19 +776,27 @@ def _classify_device_coverage(
 
     sample_in_window: set[str] = set()
     for sample in samples:
-        for dev_id in sample.get("inWindowInstallations") or []:
-            sample_in_window.add(str(dev_id))
+        if sample.get("observationMode") == "live" and not sample.get("orderViolation"):
+            for dev_id in sample.get("inWindowInstallations") or []:
+                sample_in_window.add(str(dev_id))
 
-    for item in installations:
-        inst_id = str(item.get("installation_id") or "")
-        if not inst_id:
-            continue
+    for inst_id in target_ids:
         if has_api_error:
             statuses[inst_id] = "unobservable"
             continue
+        item = latest_map.get(inst_id)
+        if item is None:
+            statuses[inst_id] = "disappeared_mid_window"
+            continue
+        if int(item.get("credential_revoked") or 0) != 0:
+            statuses[inst_id] = "revoked"
+            continue
+        health_status = str(item.get("healthStatus") or "").lower()
+        if health_status == "sync_failed" or bool(item.get("last_sync_error")):
+            statuses[inst_id] = "sync_failed"
+            continue
         raw_received = item.get("last_received_at")
         raw_sync = item.get("last_sync_at")
-        health_status = str(item.get("healthStatus") or "").lower()
         dt_received = _parse_iso_utc(raw_received)
         dt_sync = _parse_iso_utc(raw_sync)
         if (raw_received and dt_received is None) or (raw_sync and dt_sync is None):
@@ -672,16 +805,27 @@ def _classify_device_coverage(
         latest_dt = max((d for d in (dt_received, dt_sync) if d is not None), default=None)
         if latest_dt is None:
             statuses[inst_id] = "never_reported"
-        elif inst_id in sample_in_window or (win_start is not None and win_end is not None and win_start <= latest_dt < win_end):
-            if total_verified_items == 0:
+            continue
+        in_win = inst_id in sample_in_window or (win_start is not None and win_end is not None and win_start <= latest_dt < win_end)
+        if in_win:
+            dev_m = (per_device_metrics or {}).get(inst_id)
+            if dev_m is not None:
+                if not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0:
+                    statuses[inst_id] = "device_drift"
+                elif int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
+                    statuses[inst_id] = "no_business"
+                else:
+                    statuses[inst_id] = "reported_in_window"
+            elif total_verified_items == 0:
                 statuses[inst_id] = "no_business"
             else:
                 statuses[inst_id] = "reported_in_window"
-        elif health_status == "offline":
-            statuses[inst_id] = "offline"
+        elif health_status in {"stale", "delayed", "offline"}:
+            statuses[inst_id] = health_status
         else:
             statuses[inst_id] = "historical_only"
-    summary = {k: sum(1 for v in statuses.values() if v == k) for k in summary_keys}
+
+    summary = {k: sum(1 for v in statuses.values() if v == k) for k in _COVERAGE_KEYS}
     return {"byDevice": statuses, "summary": summary}
 
 
@@ -692,38 +836,100 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
     samples = state.get("samples") or []
     if any(s.get("apiError") or s.get("healthzError") or s.get("readyzError") for s in samples):
         anomalies.append("SAMPLE_ERROR_DETECTED")
-    clean_phases = set(state.get("phasesSeen") or [])
-    missing_phases = sorted({"pre", "window", "post"} - clean_phases)
+    if any(s.get("orderViolation") for s in samples):
+        anomalies.append("PHASE_ORDER_VIOLATION")
+    if any(s.get("observationMode") == "retrospective" for s in samples):
+        anomalies.append("RETROSPECTIVE_OR_OUT_OF_PHASE_SAMPLES")
+
+    live_phases = set(state.get("livePhasesSeen") or [])
+    missing_phases = sorted({"pre", "window", "post"} - live_phases)
     if missing_phases:
         anomalies.append(f"MISSING_CLEAN_PHASES:{','.join(missing_phases)}")
+
+    plan = state.get("samplingPlan") or {}
+    min_win_samples = int(plan.get("minWindowSamples") or 2)
+    min_win_span_sec = int(plan.get("minWindowSpanSec") or 1800)
+    max_win_gap_sec = int(plan.get("maxWindowGapSec") or 3600)
+    win_ts = sorted(
+        dt
+        for s in samples
+        if s.get("phase") == "window"
+        and s.get("observationMode") == "live"
+        and not s.get("orderViolation")
+        and not (s.get("apiError") or s.get("healthzError") or s.get("readyzError"))
+        and (dt := _parse_iso_utc(s.get("observedAt"))) is not None
+    )
+    if len(win_ts) < min_win_samples:
+        anomalies.append(f"INSUFFICIENT_WINDOW_SAMPLES:{len(win_ts)}/{min_win_samples}")
+    else:
+        span_sec = (win_ts[-1] - win_ts[0]).total_seconds()
+        if span_sec < min_win_span_sec:
+            anomalies.append(f"INSUFFICIENT_WINDOW_SPAN_SEC:{int(span_sec)}/{min_win_span_sec}")
+        win_start, win_end = _shanghai_window_bounds(str(state.get("targetDate")))
+        points = [win_start, *win_ts, win_end]
+        max_gap = max((points[i + 1] - points[i]).total_seconds() for i in range(len(points) - 1))
+        if max_gap > max_win_gap_sec:
+            anomalies.append(f"WINDOW_SAMPLE_GAP_EXCEEDED:{int(max_gap)}/{max_win_gap_sec}")
+
     api_samples = [s for s in samples if "reconciliationConsistent" in s]
     if not api_samples:
         anomalies.append("NO_API_SAMPLES")
     elif any(not bool(s.get("reconciliationConsistent")) or int(s.get("projectionDriftCount") or 0) > 0 for s in api_samples):
         anomalies.append("RECONCILIATION_DRIFT_OR_INCONSISTENT")
+
     cov_summary = (state.get("deviceCoverage") or {}).get("summary") or {}
+    blocking_keys = (
+        "never_reported",
+        "historical_only",
+        "stale",
+        "delayed",
+        "offline",
+        "sync_failed",
+        "disappeared_mid_window",
+        "revoked",
+        "device_drift",
+        "unobservable",
+    )
     anomalies.extend(
-        f"DEVICES_{bad_key.upper()}:{cov_summary[bad_key]}"
-        for bad_key in ("never_reported", "unobservable", "offline")
-        if int(cov_summary.get(bad_key) or 0) > 0
+        f"DEVICES_{bad_key.upper()}:{cov_summary[bad_key]}" for bad_key in blocking_keys if int(cov_summary.get(bad_key) or 0) > 0
     )
     if int(cov_summary.get("reported_in_window") or 0) < 1:
         anomalies.append("NO_DEVICE_REPORTED_IN_WINDOW")
+
     if not anomalies:
         return "FIELD_OBSERVED_OK", []
-    if any(a.startswith(("SAMPLE_ERROR", "RECONCILIATION_", "DEVICES_UNOBSERVABLE")) for a in anomalies):
+    hard_prefixes = (
+        "SAMPLE_ERROR",
+        "PHASE_ORDER_VIOLATION",
+        "RECONCILIATION_",
+        "DEVICES_UNOBSERVABLE",
+        "DEVICES_SYNC_FAILED",
+        "DEVICES_DISAPPEARED_MID_WINDOW",
+        "DEVICES_DEVICE_DRIFT",
+    )
+    if any(a.startswith(hard_prefixes) for a in anomalies):
         return "FIELD_ANOMALY", anomalies
     return "PENDING_FIELD", anomalies
 
 
 def cmd_observe_window(args: argparse.Namespace) -> int:
-    """Read-only field window observer with strict checkpoint binding & real-contract classification."""
+    """Read-only field window observer with strict clock/order/gap/device/SHA validation (schemaVersion 4)."""
     pilot_id = str(getattr(args, "pilot_id", "") or f"{args.profile}-default")
     target_alias = str(getattr(args, "target_alias", "") or (args.server_url or "unbound"))
     phase = str(getattr(args, "phase", "") or "window")
     token = str(getattr(args, "token", "") or os.getenv("PILOT_READ_TOKEN", ""))
     duration_sec = max(0, int(getattr(args, "duration_sec", 0) or 0))
     interval_sec = max(1, int(getattr(args, "interval_sec", 60) or 60))
+    req_expected = [str(x).strip() for x in (getattr(args, "expected_device", None) or []) if str(x).strip()]
+    req_excluded = [str(x).strip() for x in (getattr(args, "exclude_device", None) or []) if str(x).strip()]
+    exclude_reason = str(getattr(args, "exclude_reason", "") or "").strip()
+    if req_excluded and not exclude_reason:
+        print("EXCLUDE_REASON_REQUIRED: --exclude-device requires a non-empty --exclude-reason", file=sys.stderr)
+        return 2
+    min_win_samples = max(2, int(getattr(args, "min_window_samples", 2) or 2))
+    min_win_span_sec = max(0, int(getattr(args, "min_window_span_sec", 1800) or 1800))
+    max_win_gap_sec = max(1, int(getattr(args, "max_window_gap_sec", 3600) or 3600))
+    require_field_ok = bool(getattr(args, "require_field_ok", False))
 
     out = Path(args.out) if args.out else DEFAULT_EVIDENCE_DIR / f"window-observe-{args.date}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -736,8 +942,14 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     }
     if out.is_file():
         state = json.loads(out.read_text(encoding="utf-8"))
-        if int(state.get("schemaVersion") or 0) < 3 or any(k not in state for k in (*binding.keys(), "gitSha")):
-            print("CHECKPOINT_MIGRATION_REQUIRED: existing checkpoint lacks v3 binding fields", file=sys.stderr)
+        if int(state.get("schemaVersion") or 0) < 4 or any(k not in state for k in (*binding.keys(), "gitSha")):
+            print("CHECKPOINT_MIGRATION_REQUIRED: existing checkpoint lacks v4 binding fields", file=sys.stderr)
+            return 2
+        if state.get("gitSha") != current_sha:
+            print(
+                f"CHECKPOINT_CODE_VERSION_CHANGED: existing={state.get('gitSha')!r} current={current_sha!r}",
+                file=sys.stderr,
+            )
             return 2
         for k, expected in binding.items():
             if state.get(k) != expected:
@@ -747,39 +959,68 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                 )
                 return 2
         state.setdefault("samples", [])
-        state.setdefault("phasesSeen", [])
+        state.setdefault("livePhasesSeen", [])
+        state.setdefault("expectedDevices", [])
+        state.setdefault("excludedDevices", {})
+        state.setdefault("deviceTimeline", {})
+        state.setdefault(
+            "samplingPlan", {"minWindowSamples": min_win_samples, "minWindowSpanSec": min_win_span_sec, "maxWindowGapSec": max_win_gap_sec}
+        )
     else:
         state = {
-            "schemaVersion": 3,
+            "schemaVersion": 4,
             "gitSha": current_sha,
             **binding,
             "timezone": "Asia/Shanghai",
             "window": "12:00-14:00",
+            "samplingPlan": {
+                "minWindowSamples": min_win_samples,
+                "minWindowSpanSec": min_win_span_sec,
+                "maxWindowGapSec": max_win_gap_sec,
+            },
+            "expectedDevices": [],
+            "excludedDevices": {},
+            "deviceTimeline": {},
             "status": "PENDING_FIELD",
             "anomalies": [],
-            "phasesSeen": [],
+            "livePhasesSeen": [],
             "samples": [],
-            "deviceCoverage": {
-                "byDevice": {},
-                "summary": {
-                    "reported_in_window": 0,
-                    "historical_only": 0,
-                    "never_reported": 0,
-                    "offline": 0,
-                    "no_business": 0,
-                    "unobservable": 0,
-                },
-            },
+            "deviceCoverage": {"byDevice": {}, "summary": dict.fromkeys(_COVERAGE_KEYS, 0)},
             "updatedAt": _now_iso(),
         }
+
+    for dev_id in req_excluded:
+        state["excludedDevices"][dev_id] = exclude_reason
+    excluded_set = set(state["excludedDevices"].keys())
+    expected_set = (set(state["expectedDevices"]) | set(req_expected)) - excluded_set
+    state["expectedDevices"] = sorted(expected_set)
 
     win_start, win_end = _shanghai_window_bounds(args.date)
     deadline = time.monotonic() + duration_sec
     last_installations: list[dict[str, Any]] = []
+    last_per_device: dict[str, dict[str, Any]] = {}
     last_verified_items: int | None = None
     any_api_error = False
+
     while True:
-        sample: dict[str, Any] = {"observedAt": _now_iso(), "phase": phase}
+        obs_dt = _now_utc()
+        obs_iso = obs_dt.isoformat().replace("+00:00", "Z")
+        in_phase = _is_observed_in_phase(obs_dt, args.date, phase, win_start, win_end)
+        prev_samples = state["samples"]
+        order_violation = False
+        if prev_samples:
+            prev_dt = _parse_iso_utc(prev_samples[-1].get("observedAt"))
+            max_rank = max((_PHASE_RANK.get(str(s.get("phase")), -1) for s in prev_samples), default=-1)
+            if (prev_dt is not None and obs_dt < prev_dt) or _PHASE_RANK.get(phase, -1) < max_rank:
+                order_violation = True
+        sample: dict[str, Any] = {
+            "observedAt": obs_iso,
+            "observedAtShanghai": obs_dt.astimezone(_SHANGHAI_TZ).isoformat(),
+            "phase": phase,
+            "inPhaseTime": in_phase,
+            "observationMode": "live" if in_phase else "retrospective",
+            "orderViolation": order_violation,
+        }
         sample_ok = True
         if args.server_url:
             base = args.server_url.rstrip("/")
@@ -801,16 +1042,41 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                     rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}", token=token, timeout=10)
                     items = insts.get("items") or []
                     last_installations = items
-                    in_window_ids: list[str] = []
                     for i in items:
+                        iid = str(i.get("installation_id") or "")
+                        if iid and iid not in excluded_set:
+                            expected_set.add(iid)
+                    state["expectedDevices"] = sorted(expected_set)
+                    in_window_ids: list[str] = []
+                    per_device_metrics: dict[str, dict[str, Any]] = {}
+                    for i in items:
+                        iid = str(i.get("installation_id") or "")
+                        if not iid or iid in excluded_set:
+                            continue
                         dt_r = _parse_iso_utc(i.get("last_received_at"))
                         dt_s = _parse_iso_utc(i.get("last_sync_at"))
                         latest_dt = max((d for d in (dt_r, dt_s) if d is not None), default=None)
                         if latest_dt is not None and win_start <= latest_dt < win_end:
-                            in_window_ids.append(str(i.get("installation_id")))
+                            in_window_ids.append(iid)
+                        dev_rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}&installation_id={iid}", token=token, timeout=10)
+                        per_device_metrics[iid] = {
+                            "runCount": int(dev_rec.get("actualRunCount") or dev_rec.get("expectedRunCount") or 0),
+                            "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
+                            "consistent": bool(dev_rec.get("consistent", True)),
+                            "driftCount": int(dev_rec.get("projectionDriftCount") or 0),
+                            "healthStatus": str(i.get("healthStatus") or "unknown"),
+                            "lastSyncError": i.get("last_sync_error"),
+                        }
+                        tl = state["deviceTimeline"].setdefault(iid, {})
+                        tl[f"{phase}Latest"] = {
+                            "observedAt": obs_iso,
+                            **per_device_metrics[iid],
+                        }
+                    last_per_device = per_device_metrics
                     last_verified_items = int(ov.get("verifiedItems") or 0)
                     sample["registeredInstallations"] = len(items)
                     sample["inWindowInstallations"] = in_window_ids
+                    sample["perDeviceMetrics"] = per_device_metrics
                     sample["verifiedItems"] = last_verified_items
                     sample["syncedInstallations"] = ov.get("syncedInstallations", 0)
                     sample["reconciliationConsistent"] = bool(rec.get("consistent"))
@@ -824,14 +1090,17 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
         else:
             sample_ok = False
         state["samples"].append(sample)
-        if sample_ok and phase not in state["phasesSeen"]:
-            state["phasesSeen"].append(phase)
-        if last_installations:
+        if sample_ok and in_phase and not order_violation and phase not in state["livePhasesSeen"]:
+            state["livePhasesSeen"].append(phase)
+        if last_installations or expected_set:
             state["deviceCoverage"] = _classify_device_coverage(
                 last_installations,
                 state["samples"],
                 target_date=args.date,
                 has_api_error=any_api_error,
+                expected_devices=sorted(expected_set),
+                excluded_devices=excluded_set,
+                per_device_metrics=last_per_device,
                 total_verified_items=last_verified_items,
             )
         if time.monotonic() >= deadline:
@@ -844,6 +1113,10 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     state["updatedAt"] = _now_iso()
     out.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(state, indent=2, ensure_ascii=False))
+    if status == "FIELD_ANOMALY":
+        return 1
+    if require_field_ok and status != "FIELD_OBSERVED_OK":
+        return 1
     return 0
 
 
@@ -891,12 +1164,14 @@ def main() -> int:
     p_smk.add_argument("--admin-password", default="")
     p_smk.add_argument("--allow-synthetic-org", action="store_true")
 
-    p_bk = sub.add_parser("backup", help="Create pg_dump -Fc backup with SHA-256 metadata")
+    p_bk = sub.add_parser("backup", help="Create MVCC-consistent pg_dump -Fc backup with SHA-256 metadata")
     add_common(p_bk)
+    p_bk.add_argument("--project-name", default="")
     p_bk.add_argument("--out-dir", default=str(REPO_ROOT / "data" / "pilot-backups"))
 
     p_rc = sub.add_parser("restore-check", help="Verify backup restore into an isolated temporary DB")
     add_common(p_rc)
+    p_rc.add_argument("--project-name", default="")
     p_rc.add_argument("--backup-id", required=True)
     p_rc.add_argument("--backup-dir", default=str(REPO_ROOT / "data" / "pilot-backups"))
     p_rc.add_argument("--target-db", default="")
@@ -905,6 +1180,7 @@ def main() -> int:
     p_ng.add_argument("--topology", choices=("intranet-direct", "controlled-cross-net"), required=True)
     p_ng.add_argument("--server-name", required=True)
     p_ng.add_argument("--upstream", required=True)
+    p_ng.add_argument("--listen-port", type=int, default=443)
     p_ng.add_argument("--ssl-cert", default="/etc/nginx/ssl/fullchain.pem")
     p_ng.add_argument("--ssl-key", default="/etc/nginx/ssl/privkey.pem")
     p_ng.add_argument("--admin-cidr", action="append", default=[])
@@ -925,6 +1201,13 @@ def main() -> int:
     p_ow.add_argument("--phase", choices=("pre", "window", "post"), default="window")
     p_ow.add_argument("--server-url", default="")
     p_ow.add_argument("--token", default="")
+    p_ow.add_argument("--expected-device", action="append", default=[])
+    p_ow.add_argument("--exclude-device", action="append", default=[])
+    p_ow.add_argument("--exclude-reason", default="")
+    p_ow.add_argument("--min-window-samples", type=int, default=2)
+    p_ow.add_argument("--min-window-span-sec", type=int, default=1800)
+    p_ow.add_argument("--max-window-gap-sec", type=int, default=3600)
+    p_ow.add_argument("--require-field-ok", action="store_true")
     p_ow.add_argument("--duration-sec", type=int, default=0)
     p_ow.add_argument("--interval-sec", type=int, default=60)
     p_ow.add_argument("--out", default="")

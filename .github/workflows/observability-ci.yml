@@ -323,9 +323,24 @@ jobs:
           assert sum(x["runCount"] for x in dept["items"]) == ov["totalRuns"]
           print("Docker smoke persistence verified")
           PY
-      - name: Verify Phase 11.1 Compose config, Nginx template syntax (nginx -t), and lab CLI plan
+      - name: Verify Phase 11.1 Compose config, MVCC CLI backup/restore-check, Nginx template syntax (nginx -t), and lab CLI plan
         run: |
           docker compose -f deploy/observability/docker-compose.yml config --quiet
+          printf '%s\n' \
+            "POSTGRES_DB=patmail_telemetry_ci" \
+            "POSTGRES_USER=patmail_ci" \
+            "POSTGRES_PASSWORD=ci-smoke-pass-not-prod" \
+            "TELEMETRY_ADMIN_KEY=ci-smoke-admin-key-not-prod" \
+            "TELEMETRY_ENV=production" \
+            > /tmp/patmail-ci-smoke.env
+          PROJECT_NAME="$(basename "$PWD")"
+          BACKUP_JSON="$(python3 deploy/observability/pilot.py backup --profile lab --project-name "$PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --out-dir /tmp/patmail-ci-backups)"
+          echo "$BACKUP_JSON"
+          BACKUP_ID="$(printf '%s' "$BACKUP_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['snapshotMode']=='mvcc_exported_snapshot', d; assert d['sourceBaseline']['eventCount']==2, d; print(d['backupId'])")"
+          RESTORE_JSON="$(python3 deploy/observability/pilot.py restore-check --profile lab --project-name "$PROJECT_NAME" --env-file /tmp/patmail-ci-smoke.env --backup-id "$BACKUP_ID" --backup-dir /tmp/patmail-ci-backups)"
+          echo "$RESTORE_JSON"
+          printf '%s' "$RESTORE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['passed'] is True, d; assert d['baselineMatched'] is True, d; assert d['sourceBaseline']==d['restoredSummary'], d"
+          rm -rf /tmp/patmail-ci-smoke.env /tmp/patmail-ci-backups
           python3 deploy/observability/pilot.py plan --profile lab --env-file deploy/observability/env.example || true
           python3 deploy/observability/pilot.py render-nginx --topology intranet-direct --server-name telemetry.lab.internal --upstream 127.0.0.1:8790 --out /tmp/patmail-intranet.conf
           python3 deploy/observability/pilot.py render-nginx --topology controlled-cross-net --server-name telemetry.edge.internal --upstream 127.0.0.1:18790 --out /tmp/patmail-crossnet.conf

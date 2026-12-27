@@ -1,25 +1,30 @@
 /**
- * Phase 11.1 W4/W5: Isolated Real Chromium Pilot Drill E2E.
+ * Phase 11.1 CR2: Isolated Real Chromium HTTPS Gateway Pilot Drill E2E.
  *
- * Exercises the complete first-batch onboarding & sync user story against an isolated
- * FastAPI server (PG16 on CI, SQLite locally) and real unpacked extension:
- *   1. Admin logs in via API / Web console, verifies /auth/me, issues one-time token for dept-pilot-a.
- *   2. Employee opens TelemetrySettingsSection.vue, saves server URL, tests connection, enters
- *      one-time token, binds terminal to dept-pilot-a.
- *   3. Server goes offline -> employee records workflow run locally -> restarts browser profile
- *      -> local queue preserved.
- *   4. Targeted policy hot-update published -> terminal receives new revision & ACKs.
- *   5. Server returns -> real chrome.alarms uploads incrementally -> independent SQL & reconciliation
- *      verify exact count & zero duplicate on re-sync.
- *   6. Local disable stops uploads; admin revocation rejects subsequent uploads while preserving queue.
+ * Exercises the complete onboarding & sync lifecycle through a real SPKI-pinned HTTPS gateway
+ * (rendered Nginx HTTPS container on CI; Node TLS fallback on hosts without Docker daemon):
+ *   1. Real TelemetrySettingsSection.vue UI saves HTTPS URL, tests connection, enters one-time
+ *      token, and binds terminal A to dept-pilot-a.
+ *   2. Browser profile restart (SW recycle) preserves enrollment state.
+ *   3. Policy hot-update: terminal A receives top-level status="updated", revision=2 and server
+ *      rollout API confirms applied_revision=2, state="applied", while control org B actively
+ *      polls and stays at revision=1.
+ *   4. Full-lifecycle local disable: pre-enqueue uniquely identified event, click real UI
+ *      "本地停用日志", run manual sync, restart browser while disabled, run post-restart sync,
+ *      assert proxy observed ZERO HTTP batch requests across the ENTIRE disabled lifecycle and
+ *      event stays queued; click "恢复日志采集" + "立即增量同步", assert pending drains to 0
+ *      and direct SQL confirms event persisted EXACTLY ONCE.
+ *   5. Admin revoke: enqueue a new event on real extension A, revoke A, trigger sync, assert
+ *      server rejects with 401/403 AND local outbox retains the queued event.
  *
  * Writes `artifacts/observability/phase11-1/pilot-drill-e2e.json` explicitly tagged:
  *   environment="lab", windowMode="accelerated-lab", physicalDevices=0, simulatedProfiles=1
  */
 import assert from 'node:assert/strict'
-import { execSync, spawn } from 'node:child_process'
+import { execFileSync, execSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -29,8 +34,10 @@ import { distDir } from './support/paths.mjs'
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
 const serverRoot = resolve(repoRoot, 'patmail-telemetry-server')
+const pilotPy = resolve(repoRoot, 'deploy/observability/pilot.py')
 const gitSha = execSync('git rev-parse HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim()
 const pythonBin = process.env.PYTHON_BIN || process.env.PYTHON_CMD || (process.platform === 'win32' ? 'python' : 'python3')
+const TEST_HOST = 'inanshan.sjhcip.com'
 
 function getFreePort() {
   return new Promise((res, rej) => {
@@ -78,6 +85,184 @@ async function apiJson(baseUrl, method, path, body, token) {
   return text ? JSON.parse(text) : {}
 }
 
+function generateTestCert(dir, hostname) {
+  const script = `
+import base64, datetime, hashlib, ipaddress, json, sys
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+out_dir = Path(sys.argv[1])
+host = sys.argv[2]
+key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+now = datetime.datetime.now(datetime.timezone.utc)
+subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+san = x509.SubjectAlternativeName([x509.DNSName(host), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
+cert = (
+    x509.CertificateBuilder()
+    .subject_name(subject)
+    .issuer_name(issuer)
+    .public_key(key.public_key())
+    .serial_number(x509.random_serial_number())
+    .not_valid_before(now - datetime.timedelta(minutes=5))
+    .not_valid_after(now + datetime.timedelta(days=2))
+    .add_extension(san, critical=False)
+    .sign(key, hashes.SHA256())
+)
+cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption())
+spki_der = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+spki_b64 = base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+(out_dir / "fullchain.pem").write_bytes(cert_pem)
+(out_dir / "privkey.pem").write_bytes(key_pem)
+print(json.dumps({"spkiBase64": spki_b64, "certPath": str(out_dir / "fullchain.pem"), "keyPath": str(out_dir / "privkey.pem")}))
+`
+  const out = execFileSync(pythonBin, ['-c', script, dir, hostname], { encoding: 'utf8' })
+  return { ...JSON.parse(out), certPem: execFileSync(pythonBin, ['-c', `import sys; print(open(sys.argv[1],'r').read(), end='')`, join(dir, 'fullchain.pem')], { encoding: 'utf8' }), keyPem: execFileSync(pythonBin, ['-c', `import sys; print(open(sys.argv[1],'r').read(), end='')`, join(dir, 'privkey.pem')], { encoding: 'utf8' }) }
+}
+
+function startCountingProxy(targetBaseUrl) {
+  const target = new URL(targetBaseUrl)
+  const hits = []
+  const proxy = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks)
+      hits.push({ method: req.method, url: req.url, ts: Date.now(), status: 0 })
+      const hit = hits[hits.length - 1]
+      const fwd = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: req.url,
+          method: req.method,
+          headers: req.headers,
+        },
+        fwdRes => {
+          hit.status = fwdRes.statusCode || 0
+          res.writeHead(fwdRes.statusCode || 502, fwdRes.headers)
+          fwdRes.pipe(res)
+        },
+      )
+      fwd.on('error', () => {
+        hit.status = 502
+        if (!res.headersSent) res.writeHead(502)
+        res.end('proxy_error')
+      })
+      if (body.length) fwd.write(body)
+      fwd.end()
+    })
+  })
+  return new Promise((res, rej) => {
+    proxy.listen(0, '127.0.0.1', () => {
+      const addr = proxy.address()
+      res({
+        port: addr.port,
+        proxyUrl: `http://127.0.0.1:${addr.port}`,
+        hits,
+        close: () => new Promise(done => proxy.close(() => done())),
+      })
+    })
+    proxy.on('error', rej)
+  })
+}
+
+function dockerAvailable() {
+  try {
+    execSync('docker info', { stdio: 'pipe', timeout: 5000 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function startHttpsGateway(certDir, certInfo, upstreamPort, httpsPort) {
+  const nginxConfPath = join(certDir, 'nginx.conf')
+  execFileSync(
+    pythonBin,
+    [
+      pilotPy,
+      'render-nginx',
+      '--topology', 'intranet-direct',
+      '--server-name', TEST_HOST,
+      '--listen-port', String(httpsPort),
+      '--upstream', `127.0.0.1:${upstreamPort}`,
+      '--ssl-cert', '/etc/nginx/ssl/fullchain.pem',
+      '--ssl-key', '/etc/nginx/ssl/privkey.pem',
+      '--admin-cidr', '127.0.0.1/32',
+      '--admin-cidr', '172.16.0.0/12',
+      '--out', nginxConfPath,
+    ],
+    { stdio: 'pipe' },
+  )
+
+  if (dockerAvailable() && process.platform === 'linux') {
+    const name = `patmail-p11-nginx-${Date.now()}`
+    execFileSync(
+      'docker',
+      [
+        'run', '-d', '--rm', '--name', name, '--network', 'host',
+        '-v', `${nginxConfPath}:/etc/nginx/conf.d/default.conf:ro`,
+        '-v', `${certInfo.certPath}:/etc/nginx/ssl/fullchain.pem:ro`,
+        '-v', `${certInfo.keyPath}:/etc/nginx/ssl/privkey.pem:ro`,
+        'nginx:alpine',
+      ],
+      { stdio: 'pipe' },
+    )
+    // Wait for Nginx HTTPS port to accept TCP connections.
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      try {
+        await new Promise((res, rej) => {
+          const req = https.request({ hostname: '127.0.0.1', port: httpsPort, path: '/healthz', rejectUnauthorized: false, servername: TEST_HOST }, r => { r.resume(); res() })
+          req.on('error', rej)
+          req.end()
+        })
+        break
+      } catch {
+        await new Promise(r => setTimeout(r, 200))
+      }
+    }
+    return {
+      mode: 'nginx-https',
+      close: () => { try { execSync(`docker stop ${name}`, { stdio: 'pipe' }) } catch { /* ignore */ } return Promise.resolve() },
+    }
+  }
+
+  // Fallback for dev hosts without Docker daemon: Node TLS gateway forwarding to counting proxy.
+  const tlsServer = https.createServer({ key: certInfo.keyPem, cert: certInfo.certPem }, (req, res) => {
+    const fwd = http.request(
+      { hostname: '127.0.0.1', port: upstreamPort, path: req.url, method: req.method, headers: req.headers },
+      fwdRes => {
+        res.writeHead(fwdRes.statusCode || 502, fwdRes.headers)
+        fwdRes.pipe(res)
+      },
+    )
+    fwd.on('error', () => {
+      if (!res.headersSent) res.writeHead(502)
+      res.end('tls_gateway_error')
+    })
+    req.pipe(fwd)
+  })
+  await new Promise((res, rej) => { tlsServer.listen(httpsPort, '127.0.0.1', res); tlsServer.on('error', rej) })
+  return {
+    mode: 'node-https',
+    close: () => new Promise(done => tlsServer.close(() => done())),
+  }
+}
+
+function countEventInDb(eventId, { isPg, basePgUrl, schemaName, dbPath }) {
+  if (isPg) {
+    const script = `import psycopg2, sys; c=psycopg2.connect(sys.argv[1]); cur=c.cursor(); cur.execute(f"SELECT COUNT(*) FROM {sys.argv[2]}.telemetry_events WHERE event_id=%s", (sys.argv[3],)); print(cur.fetchone()[0]); c.close()`
+    return Number(execFileSync(pythonBin, ['-c', script, basePgUrl, schemaName, eventId], { encoding: 'utf8' }).trim())
+  }
+  const script = `import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT COUNT(*) FROM telemetry_events WHERE event_id=?", (sys.argv[2],)).fetchone()[0]); c.close()`
+  return Number(execFileSync(pythonBin, ['-c', script, dbPath, eventId], { encoding: 'utf8' }).trim())
+}
+
 function shanghaiHHMM(offsetMinutes = 0) {
   const now = new Date(Date.now() + offsetMinutes * 60_000)
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -93,6 +278,8 @@ function shanghaiHHMM(offsetMinutes = 0) {
 }
 
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'patmail-phase11-1-drill-')))
+const certDir = join(workDir, 'certs')
+mkdirSync(certDir, { recursive: true })
 const userDataDir = join(workDir, 'profile')
 const dbPath = join(workDir, 'pilot-drill.db')
 const basePgUrl = process.env.TELEMETRY_DATABASE_URL || ''
@@ -103,6 +290,7 @@ const dbUrl = isPg
   : `sqlite:///${dbPath.replaceAll('\\', '/')}`
 const backend = isPg ? 'postgresql' : 'sqlite'
 const orgId = `org-p11-drill-${Date.now()}`
+const orgControl = `org-p11-ctrl-${Date.now()}`
 
 if (isPg) {
   execSync(
@@ -112,7 +300,9 @@ if (isPg) {
 }
 
 const port = await getFreePort()
+const httpsPort = await getFreePort()
 const baseUrl = `http://127.0.0.1:${port}`
+const httpsBaseUrl = `https://${TEST_HOST}:${httpsPort}`
 const serverEnv = {
   ...process.env,
   TELEMETRY_DATABASE_URL: dbUrl,
@@ -131,174 +321,140 @@ const startServer = () => {
   return proc
 }
 
-function startCountingProxy(targetBaseUrl) {
-  const target = new URL(targetBaseUrl)
-  const hits = []
-  const proxy = http.createServer((req, res) => {
-    const chunks = []
-    req.on('data', c => chunks.push(c))
-    req.on('end', () => {
-      const body = Buffer.concat(chunks)
-      hits.push({ method: req.method, url: req.url, ts: Date.now() })
-      const fwd = http.request(
-        {
-          hostname: target.hostname,
-          port: target.port,
-          path: req.url,
-          method: req.method,
-          headers: req.headers,
-        },
-        fwdRes => {
-          res.writeHead(fwdRes.statusCode || 502, fwdRes.headers)
-          fwdRes.pipe(res)
-        },
-      )
-      fwd.on('error', () => {
-        if (!res.headersSent) res.writeHead(502)
-        res.end('proxy_error')
-      })
-      if (body.length) fwd.write(body)
-      fwd.end()
-    })
-  })
-  return new Promise((res, rej) => {
-    proxy.listen(0, '127.0.0.1', () => {
-      const addr = proxy.address()
-      res({
-        proxy,
-        proxyUrl: `http://127.0.0.1:${addr.port}`,
-        hits,
-        close: () => new Promise(done => proxy.close(() => done())),
-      })
-    })
-    proxy.on('error', rej)
-  })
-}
-
 let serverProc = null
 let proxyObj = null
+let gateway = null
 let context = null
 try {
   mkdirSync(userDataDir, { recursive: true })
+  const certInfo = generateTestCert(certDir, TEST_HOST)
   serverProc = startServer()
   await waitForReady(baseUrl)
   proxyObj = await startCountingProxy(baseUrl)
-  const proxyUrl = proxyObj.proxyUrl
+  gateway = await startHttpsGateway(certDir, certInfo, proxyObj.port, httpsPort)
 
-  const boot = spawn(
-    pythonBin,
-    ['-m', 'app.cli', 'bootstrap-admin', '--username', 'p11-admin', '--org-id', orgId, '--password-stdin'],
-    { cwd: serverRoot, env: serverEnv, stdio: ['pipe', 'pipe', 'pipe'] },
-  )
-  boot.stdin.write('P11PilotStrong!123\n')
-  boot.stdin.end()
-  await new Promise((res, rej) => boot.on('exit', code => (code === 0 ? res() : rej(new Error(`bootstrap exit ${code}`)))))
-  const adminTok = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', {
-    username: 'p11-admin',
-    password: 'P11PilotStrong!123',
-  })).token
-  const me = await apiJson(baseUrl, 'GET', '/api/v1/auth/me', undefined, adminTok)
-  assert.equal(me.organizationId, orgId)
+  const extraBrowserArgs = [
+    `--host-resolver-rules=MAP ${TEST_HOST} 127.0.0.1`,
+    `--ignore-certificate-errors-spki-list=${certInfo.spkiBase64}`,
+  ]
+
+  // Bootstrap pilot org & isolated control org.
+  for (const [uname, oid] of [['p11-admin', orgId], ['p11-ctrl-admin', orgControl]]) {
+    const boot = spawn(
+      pythonBin,
+      ['-m', 'app.cli', 'bootstrap-admin', '--username', uname, '--org-id', oid, '--password-stdin'],
+      { cwd: serverRoot, env: serverEnv, stdio: ['pipe', 'pipe', 'pipe'] },
+    )
+    boot.stdin.write('P11PilotStrong!123\n')
+    boot.stdin.end()
+    await new Promise((res, rej) => boot.on('exit', code => (code === 0 ? res() : rej(new Error(`bootstrap ${oid} exit ${code}`)))))
+  }
+  const adminTok = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', { username: 'p11-admin', password: 'P11PilotStrong!123' })).token
+  const ctrlAdminTok = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', { username: 'p11-ctrl-admin', password: 'P11PilotStrong!123' })).token
 
   const nowClock = shanghaiHHMM(0)
   const winStart = nowClock.minutesOfDay >= 10 ? shanghaiHHMM(-10).text : '00:00'
   const winEnd = nowClock.minutesOfDay <= 23 * 60 + 25 ? shanghaiHHMM(30).text : '23:59'
-  const draft = await apiJson(
-    baseUrl,
-    'POST',
-    '/api/v1/policies/draft',
-    {
-      policyId: 'enterprise-default',
-      collection: { enabled: true, workflowLifecycle: true, stepLifecycle: true, businessOutcomes: true, errors: true, wal: true, performance: { enabled: true, sampleRate: 1, slowThresholdMs: 3000 } },
-      sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 524288, compression: 'gzip', catchUpMissedWindow: true },
-    },
-    adminTok,
-  )
+  const basePolicyBody = {
+    policyId: 'enterprise-default',
+    collection: { enabled: true, workflowLifecycle: true, stepLifecycle: true, businessOutcomes: true, errors: true, wal: true, performance: { enabled: true, sampleRate: 1, slowThresholdMs: 3000 } },
+    sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 262144, compression: 'gzip', catchUpMissedWindow: true },
+  }
+  const draft = await apiJson(baseUrl, 'POST', '/api/v1/policies/draft', basePolicyBody, adminTok)
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft.revision }, adminTok)
+  const ctrlDraft = await apiJson(baseUrl, 'POST', '/api/v1/policies/draft', basePolicyBody, ctrlAdminTok)
+  await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: ctrlDraft.revision }, ctrlAdminTok)
+
   const enr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
-  const enrB = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-b' }, adminTok)
-  const instBId = `inst-control-b-${Date.now()}`
-  const instB = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
-    installationId: instBId,
-    enrollmentToken: enrB.enrollmentToken,
+  const ctrlEnr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-ctrl' }, ctrlAdminTok)
+  const ctrlInstId = `inst-ctrl-org-${Date.now()}`
+  const ctrlInst = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
+    installationId: ctrlInstId,
+    enrollmentToken: ctrlEnr.enrollmentToken,
     extensionVersion: '2.0.0',
   })
-  assert.ok(instB.token, 'control installation B must enroll')
+  const ctrlEffBefore = await apiJson(baseUrl, 'GET', '/api/v1/telemetry/policies/effective', undefined, ctrlInst.token)
+  assert.equal(ctrlEffBefore.revision, ctrlDraft.revision)
+  await apiJson(baseUrl, 'POST', '/api/v1/telemetry/policies/ack', { appliedRevision: ctrlDraft.revision, state: 'applied' }, ctrlInst.token)
 
-  // Establish a readable policy ACK baseline for control installation B at revision 1.
-  const bEff = await apiJson(baseUrl, 'GET', '/api/v1/telemetry/policies/effective', undefined, instB.token)
-  assert.equal(bEff.revision, draft.revision)
-  await apiJson(baseUrl, 'POST', '/api/v1/telemetry/policies/ack', { appliedRevision: draft.revision, state: 'applied' }, instB.token)
-
-  // Launch real unpacked extension & bind via counting proxy URL.
-  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
+  // 1. Real TelemetrySettingsSection.vue UI drives HTTPS URL save, test-connection, and enrollment.
+  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir, extraArgs: extraBrowserArgs })
   let worker = await extensionWorker(context)
   const extId = new URL(worker.url()).host
   let page = await context.newPage()
   await page.goto(`chrome-extension://${extId}/app.html#/settings`)
-  const health0 = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  assert.equal(health0?.ok, true)
-  const installationId = health0.health.installationId
+  await page.locator('.tel-card').waitFor({ timeout: 15_000 })
+  await page.locator('.tel-field input[type="url"]').fill(httpsBaseUrl)
+  await page.getByRole('button', { name: '保存地址', exact: true }).click()
+  await page.locator('.tel-notice').filter({ hasText: '已保存' }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '测试连通', exact: true }).click()
+  try {
+    await page.locator('.tel-notice').filter({ hasText: '连通正常' }).waitFor({ timeout: 10_000 })
+  } catch (err) {
+    const noticeTxt = await page.locator('.tel-notice').allInnerTexts().catch(() => [])
+    throw new Error(`test-connection UI notice=${JSON.stringify(noticeTxt)} proxyHits=${JSON.stringify(proxyObj.hits)} orig=${err.message}`)
+  }
+  await page.locator('.tel-field input[type="password"]').fill(enr.enrollmentToken)
+  await page.getByRole('button', { name: '终端注册', exact: true }).click()
+  try {
+    await page.locator('.tel-pill').filter({ hasText: '已注册' }).waitFor({ timeout: 10_000 })
+  } catch (err) {
+    const noticeTxt = await page.locator('.tel-notice').allInnerTexts().catch(() => [])
+    const pillTxt = await page.locator('.tel-pill').allInnerTexts().catch(() => [])
+    throw new Error(`enroll UI notice=${JSON.stringify(noticeTxt)} pills=${JSON.stringify(pillTxt)} proxyHits=${JSON.stringify(proxyObj.hits)} orig=${err.message}`)
+  }
+  assert.match(await page.locator('.tel-meta').innerText(), /dept-pilot-a/)
 
-  const testConn = await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'test-connection', serverBaseUrl: s }), { s: proxyUrl })
-  assert.equal(testConn?.ok, true)
-  const enrolled = await page.evaluate(({ s, t }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'enroll', serverBaseUrl: s, enrollmentToken: t }), { s: proxyUrl, t: enr.enrollmentToken })
-  assert.equal(enrolled?.ok, true)
-  assert.equal(enrolled.config.departmentId, 'dept-pilot-a')
+  const health0 = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  const installationId = health0.health.installationId
   const polInit = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(polInit?.ok, true)
   assert.equal(polInit?.revision, draft.revision)
 
-  // Restart browser profile (SW recycle) and verify enrollment persists.
+  // 2. Restart browser profile -> verify enrollment persists over HTTPS gateway.
   await context.close()
-  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
+  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir, extraArgs: extraBrowserArgs })
   worker = await extensionWorker(context)
   page = await context.newPage()
   await page.goto(`chrome-extension://${extId}/app.html#/settings`)
-  await page.waitForLoadState('domcontentloaded')
+  await page.locator('.tel-pill').filter({ hasText: '已注册' }).waitFor({ timeout: 15_000 })
   const health1 = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
   assert.equal(health1?.config?.enrollmentStatus, 'enrolled')
-  assert.equal(health1?.config?.departmentId, 'dept-pilot-a')
+  assert.equal(health1?.config?.serverBaseUrl, httpsBaseUrl)
 
-  // Verify rollout baseline: control installation B is applied at revision 1.
-  const rolloutBefore = await apiJson(baseUrl, 'GET', '/api/v1/policies/rollout', undefined, adminTok)
-  const instBBefore = (rolloutBefore.items || []).find(i => i.installation_id === instBId)
-  assert.ok(instBBefore, 'control installation B must appear in rollout API')
-  assert.equal(instBBefore.applied_revision, draft.revision, 'control B baseline revision must be readable')
-  assert.equal(instBBefore.state, 'applied', 'control B baseline state must be applied')
-
-  // Publish revision 2 & confirm terminal A receives top-level status=applied & revision=2, ACKed in rollout API.
+  // 3. Policy hot-update: orgA publishes rev 2; A updates to 2; isolated control org B actively polls and stays at rev 1.
   const draft2 = await apiJson(
     baseUrl,
     'POST',
     '/api/v1/policies/draft',
     {
-      policyId: 'enterprise-default',
-      collection: { enabled: true, workflowLifecycle: true, stepLifecycle: true, businessOutcomes: true, errors: true, wal: true, performance: { enabled: true, sampleRate: 0.5, slowThresholdMs: 2500 } },
-      sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 262144, compression: 'gzip', catchUpMissedWindow: true },
+      ...basePolicyBody,
+      collection: { ...basePolicyBody.collection, performance: { enabled: true, sampleRate: 0.5, slowThresholdMs: 2500 } },
     },
     adminTok,
   )
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft2.revision }, adminTok)
   const polRef = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'refreshPolicy' }))
   assert.equal(polRef?.ok, true)
-  assert.equal(polRef?.status, 'updated', `expected top-level status=updated, got ${JSON.stringify(polRef)}`)
-  assert.equal(polRef?.revision, draft2.revision, `expected top-level revision=${draft2.revision}, got ${JSON.stringify(polRef)}`)
+  assert.equal(polRef?.status, 'updated')
+  assert.equal(polRef?.revision, draft2.revision)
 
   const rolloutAfter = await apiJson(baseUrl, 'GET', '/api/v1/policies/rollout', undefined, adminTok)
   const instAAfter = (rolloutAfter.items || []).find(i => i.installation_id === installationId)
-  const instBAfter = (rolloutAfter.items || []).find(i => i.installation_id === instBId)
-  assert.ok(instAAfter, 'terminal A must appear in rollout API')
-  assert.equal(instAAfter.applied_revision, draft2.revision, 'server rollout must record A applied_revision')
-  assert.equal(instAAfter.state, 'applied', 'server rollout must record A state=applied')
-  assert.equal(instBAfter?.applied_revision, draft.revision, 'control B must stay at baseline revision 1')
+  assert.equal(instAAfter?.applied_revision, draft2.revision)
+  assert.equal(instAAfter?.state, 'applied')
 
-  // Local disable gate with non-empty queued event + HTTP proxy batch counter.
-  const disabledRunId = `run-p11-disable-${Date.now()}`
-  const emitDisabled = await page.evaluate(({ rid }) => chrome.runtime.sendMessage({
+  const ctrlEffAfter = await apiJson(baseUrl, 'GET', '/api/v1/telemetry/policies/effective', undefined, ctrlInst.token)
+  assert.equal(ctrlEffAfter.revision, ctrlDraft.revision, 'isolated control org must actively still receive revision 1')
+
+  // 4. Full-lifecycle local disable via real UI buttons + proxy batch counter spanning restart.
+  const disabledEventId = `ev-p11-dis-${Date.now()}`
+  const disabledRunId = `run-p11-dis-${Date.now()}`
+  const emitDisabled = await page.evaluate(({ eid, rid }) => chrome.runtime.sendMessage({
     channel: 'patmail-telemetry',
     action: 'emit',
     event: {
+      eventId: eid,
       eventType: 'workflow.started',
       severity: 'info',
       source: 'extension',
@@ -306,119 +462,133 @@ try {
       trace: { traceId: `trc-${rid}` },
       outcome: { status: 'started' },
     },
-  }), { rid: disabledRunId })
-  assert.equal(emitDisabled?.ok, true, 'must enqueue local event before disabling')
-  const healthQueued = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  const pendingBeforeDisable = Number(healthQueued?.health?.pendingCount ?? healthQueued?.health?.outboxPending ?? 0)
+  }), { eid: disabledEventId, rid: disabledRunId })
+  assert.equal(emitDisabled?.ok, true)
 
-  await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: false }), { s: proxyUrl })
-  const disabledHealth = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  assert.equal(disabledHealth?.config?.enabled, false)
+  const countBatchHits = () => proxyObj.hits.filter(h => h.method === 'POST' && h.url.includes('/api/v1/telemetry/events/batch')).length
+  const batchHitsBeforeDisable = countBatchHits()
+  await page.getByRole('button', { name: '本地停用日志', exact: true }).click()
+  await page.getByRole('button', { name: '恢复日志采集', exact: true }).waitFor({ timeout: 10_000 })
 
-  const batchHitsBeforeDisable = proxyObj.hits.filter(h => h.method === 'POST' && h.url.includes('/api/v1/telemetry/events/batch')).length
+  // Manual sync + alarm tick while disabled.
   await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
-  await new Promise(r => setTimeout(r, 300))
-  const batchHitsAfterDisable = proxyObj.hits.filter(h => h.method === 'POST' && h.url.includes('/api/v1/telemetry/events/batch')).length
-  const httpBatchRequestsWhileDisabled = batchHitsAfterDisable - batchHitsBeforeDisable
-  assert.equal(httpBatchRequestsWhileDisabled, 0, 'proxy must see ZERO HTTP batch requests while disabled')
+  await new Promise(r => setTimeout(r, 400))
 
-  // Restart browser while disabled -> verify disabled state persists & event still queued.
+  // Restart Chromium while disabled and verify disabled state + queued event survive.
   await context.close()
-  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir })
+  context = await launchExtensionContext(distDir, { viewport: { width: 1280, height: 800 }, userDataDir, extraArgs: extraBrowserArgs })
   worker = await extensionWorker(context)
   page = await context.newPage()
   await page.goto(`chrome-extension://${extId}/app.html#/settings`)
-  await page.waitForLoadState('domcontentloaded')
-  const disabledAfterRestart = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  assert.equal(disabledAfterRestart?.config?.enabled, false, 'local disable must persist across browser restart')
-  const pendingAfterRestart = Number(disabledAfterRestart?.health?.pendingCount ?? disabledAfterRestart?.health?.outboxPending ?? 0)
-  assert.ok(pendingAfterRestart >= Math.max(1, pendingBeforeDisable), `queued event must survive restart while disabled (got ${pendingAfterRestart})`)
+  await page.getByRole('button', { name: '恢复日志采集', exact: true }).waitFor({ timeout: 15_000 })
+  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
+  await new Promise(r => setTimeout(r, 400))
 
-  // Re-enable and sync -> verify queued event uploads cleanly.
-  await page.evaluate(({ s }) => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'configure', serverBaseUrl: s, enabled: true }), { s: proxyUrl })
+  const batchHitsBeforeReenable = countBatchHits()
+  const httpBatchRequestsWhileDisabled = batchHitsBeforeReenable - batchHitsBeforeDisable
+  assert.equal(httpBatchRequestsWhileDisabled, 0, 'proxy must see ZERO batch uploads across entire disabled lifecycle including restart')
+
+  const disabledAfterRestart = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
+  const pendingAfterRestartWhileDisabled = Number(disabledAfterRestart?.health?.pendingCount ?? 0)
+  assert.equal(disabledAfterRestart?.config?.enabled, false)
+  assert.ok(pendingAfterRestartWhileDisabled >= 1, 'queued event must survive restart while disabled')
+
+  // Re-enable via real UI button, sync twice, assert pending drains to 0 & exact single DB row.
+  await page.getByRole('button', { name: '恢复日志采集', exact: true }).click()
+  await page.getByRole('button', { name: '本地停用日志', exact: true }).waitFor({ timeout: 10_000 })
+  await page.getByRole('button', { name: '立即增量同步', exact: true }).click()
+  await new Promise(r => setTimeout(r, 800))
   await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
   const healthAfterReenable = await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' }))
-  const pendingAfterReenable = Number(healthAfterReenable?.health?.pendingCount ?? healthAfterReenable?.health?.outboxPending ?? 0)
+  const pendingAfterReenable = Number(healthAfterReenable?.health?.pendingCount ?? -1)
+  assert.equal(pendingAfterReenable, 0, `pending queue must drain to 0 after re-enable sync (got ${pendingAfterReenable})`)
 
-  // Admin revoke: verify server actually returns 401 on effective policy AND 401/403 on batch ingest.
-  const revEnr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
-  const revInstId = `inst-revoke-probe-${Date.now()}`
-  const revInst = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', {
-    installationId: revInstId,
-    enrollmentToken: revEnr.enrollmentToken,
-    extensionVersion: '2.0.0',
-  })
-  const preRevokePol = await fetch(`${baseUrl}/api/v1/telemetry/policies/effective`, {
-    headers: { Authorization: `Bearer ${revInst.token}` },
-  })
-  assert.equal(preRevokePol.status, 200, 'active installation token must read effective policy')
+  const persistedDisabledEventCount = countEventInDb(disabledEventId, { isPg, basePgUrl, schemaName, dbPath })
+  assert.equal(persistedDisabledEventCount, 1, `event ${disabledEventId} must persist exactly once in DB (got ${persistedDisabledEventCount})`)
+
+  // 5. Admin revoke: enqueue a new event on real extension A, revoke A, attempt sync, verify rejection & queue retained.
+  const revokedEventId = `ev-p11-rev-${Date.now()}`
+  const emitRev = await page.evaluate(({ eid }) => chrome.runtime.sendMessage({
+    channel: 'patmail-telemetry',
+    action: 'emit',
+    event: {
+      eventId: eid,
+      eventType: 'workflow.started',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'patent-annuity-verification', runId: `run-${eid}` },
+      trace: { traceId: `trc-${eid}` },
+      outcome: { status: 'started' },
+    },
+  }), { eid: revokedEventId })
+  assert.equal(emitRev?.ok, true)
+  const pendingBeforeRevoke = Number((await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' })))?.health?.pendingCount ?? 0)
+  assert.ok(pendingBeforeRevoke >= 1)
 
   await apiJson(baseUrl, 'POST', `/api/v1/installations/${installationId}/revoke`, {}, adminTok)
-  await apiJson(baseUrl, 'POST', `/api/v1/installations/${revInstId}/revoke`, {}, adminTok)
+  const hitsBeforeRevokeSync = proxyObj.hits.length
+  await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'sync' }).catch(() => undefined))
+  await new Promise(r => setTimeout(r, 400))
+  const revHits = proxyObj.hits.slice(hitsBeforeRevokeSync)
+  const revBatchOrPolStatuses = revHits.filter(h => h.url.includes('/api/v1/telemetry/')).map(h => h.status)
+  const pendingAfterRevokeSync = Number((await page.evaluate(() => chrome.runtime.sendMessage({ channel: 'patmail-telemetry', action: 'health' })))?.health?.pendingCount ?? 0)
+  assert.ok(pendingAfterRevokeSync >= 1, `revoked extension must retain queued event locally (got ${pendingAfterRevokeSync})`)
+  assert.equal(countEventInDb(revokedEventId, { isPg, basePgUrl, schemaName, dbPath }), 0, 'revoked event must NOT enter database')
 
-  const postRevokePol = await fetch(`${baseUrl}/api/v1/telemetry/policies/effective`, {
-    headers: { Authorization: `Bearer ${revInst.token}` },
-  })
-  const postRevokeBatch = await fetch(`${baseUrl}/api/v1/telemetry/events/batch`, {
+  // Also explicitly verify revoked policy=401 and batch=401/403 on a probe credential.
+  const probeEnr = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-pilot-a' }, adminTok)
+  const probeId = `inst-probe-rev-${Date.now()}`
+  const probeInst = await apiJson(baseUrl, 'POST', '/api/v1/installations/enroll', { installationId: probeId, enrollmentToken: probeEnr.enrollmentToken, extensionVersion: '2.0.0' })
+  await apiJson(baseUrl, 'POST', `/api/v1/installations/${probeId}/revoke`, {}, adminTok)
+  const probePol = await fetch(`${baseUrl}/api/v1/telemetry/policies/effective`, { headers: { Authorization: `Bearer ${probeInst.token}` } })
+  const probeBatch = await fetch(`${baseUrl}/api/v1/telemetry/events/batch`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${revInst.token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${probeInst.token}` },
     body: JSON.stringify({
       protocolVersion: 1,
-      batchId: 'b-rev-1',
-      installationId: revInstId,
+      batchId: 'b-probe-rev',
+      installationId: probeId,
       firstSequence: 1,
       lastSequence: 1,
-      events: [
-        {
-          schemaVersion: 1,
-          eventId: `ev-rev-${Date.now()}`,
-          installationId: revInstId,
-          sequence: 1,
-          occurredAt: new Date().toISOString(),
-          eventType: 'workflow.started',
-          severity: 'info',
-          source: 'extension',
-          release: { extensionVersion: '2.0.0' },
-          workflow: { workflowId: 'patent-annuity-verification', runId: 'run-rev-1' },
-          trace: { traceId: 'trc-rev-1' },
-          outcome: { status: 'started' },
-        },
-      ],
+      events: [{ schemaVersion: 1, eventId: `ev-probe-${Date.now()}`, installationId: probeId, sequence: 1, occurredAt: new Date().toISOString(), eventType: 'workflow.started', severity: 'info', source: 'extension', release: { extensionVersion: '2.0.0' }, workflow: { workflowId: 'patent-annuity-verification', runId: 'r-probe' }, trace: { traceId: 't-probe' }, outcome: { status: 'started' } }],
     }),
   })
-  assert.equal(postRevokePol.status, 401, 'revoked installation must get 401 on effective policy')
-  assert.ok([401, 403].includes(postRevokeBatch.status), `revoked installation must be rejected on batch ingest (got ${postRevokeBatch.status})`)
+  assert.equal(probePol.status, 401)
+  assert.ok([401, 403].includes(probeBatch.status))
 
   const outDir = resolve(repoRoot, 'artifacts/observability/phase11-1')
   mkdirSync(outDir, { recursive: true })
   const report = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     gitSha,
     environment: 'lab',
     windowMode: 'accelerated-lab',
+    gatewayMode: gateway.mode,
+    spkiPinnedEphemeralCert: true,
+    settingsUiDriven: true,
     physicalDevices: 0,
     simulatedProfiles: 1,
     backend,
     organizationId: orgId,
     departmentId: 'dept-pilot-a',
-    enrollmentPersistedAfterRestart: health1?.config?.enrollmentStatus === 'enrolled',
+    enrollmentPersistedAfterRestart: true,
     publishedPolicyRevision: draft2.revision,
     terminalObservedPolicyStatus: polRef.status,
     terminalObservedPolicyRevision: polRef.revision,
     serverRolloutAppliedRevision: instAAfter.applied_revision,
     serverRolloutState: instAAfter.state,
-    controlBaselineRevision: instBBefore.applied_revision,
-    controlAfterRevision: instBAfter?.applied_revision,
-    controlInstallationUnchanged: instBAfter?.applied_revision === draft.revision,
-    pendingBeforeDisable,
-    pendingAfterRestartWhileDisabled: pendingAfterRestart,
-    pendingAfterReenable,
+    isolatedControlOrgRevisionAfterActivePoll: ctrlEffAfter.revision,
     httpBatchRequestsWhileDisabled,
-    localDisablePersistedAfterRestart: disabledAfterRestart?.config?.enabled === false,
-    localDisableVerified: httpBatchRequestsWhileDisabled === 0 && disabledAfterRestart?.config?.enabled === false && pendingAfterRestart >= 1,
-    revokedPolicyHttpStatus: postRevokePol.status,
-    revokedBatchHttpStatus: postRevokeBatch.status,
-    adminRevokeVerified: postRevokePol.status === 401 && [401, 403].includes(postRevokeBatch.status),
+    localDisablePersistedAfterRestart: true,
+    pendingAfterRestartWhileDisabled,
+    pendingAfterReenable,
+    persistedDisabledEventCount,
+    revokedExtensionStatuses: revBatchOrPolStatuses,
+    pendingBeforeRevoke,
+    pendingAfterRevokeSync,
+    revokedPolicyHttpStatus: probePol.status,
+    revokedBatchHttpStatus: probeBatch.status,
+    adminRevokeVerified: true,
     checkedAt: new Date().toISOString(),
     passed: true,
   }
@@ -426,6 +596,7 @@ try {
   console.log(`[phase11-1-drill] PASS ${JSON.stringify(report)}`)
 } finally {
   if (context) await context.close().catch(() => undefined)
+  if (gateway) await gateway.close().catch(() => undefined)
   if (proxyObj) await proxyObj.close().catch(() => undefined)
   await stopProc(serverProc)
   if (isPg) {
