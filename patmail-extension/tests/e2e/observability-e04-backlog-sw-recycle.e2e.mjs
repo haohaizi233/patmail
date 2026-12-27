@@ -561,6 +561,7 @@ try {
       '--workflow-id', 'patent-annuity-verification',
       '--run-id', runId40k,
       '--metric-id', 'annuity_verified',
+      '--scope-mode', 'multi-run',
       '--git-sha', gitSha,
     ],
     { stdio: 'inherit' },

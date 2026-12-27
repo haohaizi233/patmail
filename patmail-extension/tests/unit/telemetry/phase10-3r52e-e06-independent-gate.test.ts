@@ -66,6 +66,7 @@ function makeServerDoc(docOverrides: Record<string, unknown> = {}, obsOverrides:
         gitSha: SHA,
         runAttempt: 1,
         source: 'independent-server-db' as const,
+        backend: 'postgresql',
         reconciliationConsistent: true,
         serverRuns: ['run-real-annuity-1'],
         projection: { verified: 18, pending: 1, failed: 1 },
@@ -129,6 +130,39 @@ describe('Phase 10.3-R5.2E E06: mandatory independent server evidence gate', () 
     const res = mergeObservabilityEvidence([makeBrowserDoc()], { ...BASE_OPTS, independentServerDocs: [bad] })
     expect(res.ok).toBe(false)
     expect(res.errors.join('\n')).toMatch(/evidenceKind/i)
+  })
+
+  it('rejects independent observation missing serverRuns', () => {
+    const bad = makeServerDoc()
+    const { serverRuns: _removed, ...obsWithoutRuns } = bad.observations[0]
+    void _removed
+    const res = mergeObservabilityEvidence([makeBrowserDoc()], {
+      ...BASE_OPTS,
+      independentServerDocs: [{ ...bad, observations: [obsWithoutRuns as typeof bad.observations[0]] }],
+    })
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toMatch(/serverRuns/i)
+  })
+
+  it('rejects outer doc runAttempt=99 diverging from inner obs/browser runAttempt=1', () => {
+    const bad = makeServerDoc({ runAttempt: 99 }, { runAttempt: 1 })
+    const res = mergeObservabilityEvidence([makeBrowserDoc()], { ...BASE_OPTS, independentServerDocs: [bad] })
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toMatch(/runAttempt/i)
+  })
+
+  it('rejects non-server allowed job extension-telemetry impersonating independent server doc', () => {
+    const bad = makeServerDoc({ jobName: 'extension-telemetry' })
+    const res = mergeObservabilityEvidence([makeBrowserDoc()], { ...BASE_OPTS, independentServerDocs: [bad] })
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toMatch(/disallowed jobName/i)
+  })
+
+  it('rejects independent observation backend sqlite when browser evidence claims postgresql', () => {
+    const bad = makeServerDoc({}, { backend: 'sqlite' })
+    const res = mergeObservabilityEvidence([makeBrowserDoc()], { ...BASE_OPTS, independentServerDocs: [bad] })
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toMatch(/backend mismatch/i)
   })
 
   it('passes when browser claim and independent DB observation strictly match across all bindings', () => {

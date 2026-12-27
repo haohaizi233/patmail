@@ -618,7 +618,20 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
       existing = Array.isArray(parsed.results) ? parsed.results : []
     } catch { /* overwrite */ }
   }
-  const actual = { synthetic_records_processed: 3, synthetic_files_verified: 2 }
+  const ovCheck = await apiJson(baseUrl, 'GET', '/api/v1/metrics/overview', undefined, adminToken)
+  const recUnitCheck = (ovCheck.volumeByUnit || []).find(u => u.workflowId === wfId && u.metricId === 'synthetic_records_processed')
+  const fileUnitCheck = (ovCheck.volumeByUnit || []).find(u => u.workflowId === wfId && u.metricId === 'synthetic_files_verified')
+  const expectedCounts = { synthetic_records_processed: 3, synthetic_files_verified: 2 }
+  const actualCounts = {
+    synthetic_records_processed: Number(recUnit?.verified ?? 0),
+    synthetic_files_verified: Number(fileUnit?.verified ?? 0),
+  }
+  const serverProjection = {
+    synthetic_records_processed: Number(recUnitCheck?.verified ?? 0),
+    synthetic_files_verified: Number(fileUnitCheck?.verified ?? 0),
+  }
+  assert.deepEqual(actualCounts, expectedCounts)
+  assert.deepEqual(serverProjection, expectedCounts)
   const nextResults = existing.filter(e => e.scenarioId !== 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI')
   nextResults.push({
     testId: 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI',
@@ -634,10 +647,10 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
     runIds: serverRunIds,
     serverRuns: serverRunIds,
     assertionCount: 10,
-    expectedCounts: actual,
-    actualCounts: actual,
-    serverProjection: actual,
-    detail: `Isolated Build B (catalogDigest=${catB1.contentDigest.slice(0, 12)}) -> real Vue click offline -> restart -> chrome.alarms sync to Catalog A (quarantined) -> activate Catalog B -> reclassify -> 3 records + 2 files`,
+    expectedCounts,
+    actualCounts,
+    serverProjection,
+    detail: `Isolated Build B (catalogDigest=${catB1.contentDigest.slice(0, 12)}) -> real Vue click offline -> restart -> chrome.alarms sync to Catalog A (quarantined) -> activate Catalog B -> reclassify -> ${actualCounts.synthetic_records_processed} records + ${actualCounts.synthetic_files_verified} files`,
   })
   writeFileSync(
     reportPath,
@@ -665,6 +678,7 @@ const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./
       '--scenario-id', 'E2E-SYNTHETIC-22ND-DUAL-METRIC-UI',
       '--workflow-id', wfId,
       '--run-id', uiRunId,
+      '--scope-mode', 'single-run',
       '--git-sha', gitSha,
     ],
     { stdio: 'inherit' },

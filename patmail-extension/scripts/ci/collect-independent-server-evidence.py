@@ -36,20 +36,46 @@ def _row_dict(row: Any) -> dict[str, Any]:
 def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
     db = Database(args.db_url)
     repo = TelemetryRepository(db)
+    scope_mode = str(args.scope_mode)
+    is_single_run = scope_mode == "single-run"
 
     with db.transaction() as conn:
         cur = conn.cursor()
-        # Server runs observed independently in workflow_runs_v2 for this workflow + org.
-        cur.execute(
-            db.adapt_sql(
-                "SELECT run_id FROM workflow_runs_v2 WHERE organization_id = ? AND workflow_id = ? ORDER BY started_at DESC LIMIT 200"
-            ),
-            (args.org_id, args.workflow_id),
-        )
-        server_runs = [str(r["run_id"] if isinstance(r, dict) else r[0]) for r in cur.fetchall()]
+        # Server runs and installations observed independently in workflow_runs_v2.
+        if is_single_run:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT run_id, installation_id FROM workflow_runs_v2 "
+                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
+                    "ORDER BY started_at DESC"
+                ),
+                (args.org_id, args.workflow_id, args.run_id),
+            )
+        else:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT run_id, installation_id FROM workflow_runs_v2 "
+                    "WHERE organization_id = ? AND workflow_id = ? "
+                    "ORDER BY started_at DESC LIMIT 200"
+                ),
+                (args.org_id, args.workflow_id),
+            )
+        run_rows = cur.fetchall()
+        server_runs = [str(r["run_id"] if isinstance(r, dict) else r[0]) for r in run_rows]
+        installation_ids = sorted({str(r["installation_id"] if isinstance(r, dict) else r[1]) for r in run_rows})
 
-        # Aggregate business_operation_states strictly from SQL.
-        if args.metric_id:
+        # Aggregate business_operation_states strictly from SQL (static queries to avoid S608 interpolation).
+        if is_single_run and args.metric_id:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
+                    "FROM business_operation_states "
+                    "WHERE organization_id = ? AND workflow_id = ? AND metric_id = ? AND run_id = ? "
+                    "GROUP BY effective_outcome"
+                ),
+                (args.org_id, args.workflow_id, args.metric_id, args.run_id),
+            )
+        elif args.metric_id:
             cur.execute(
                 db.adapt_sql(
                     "SELECT effective_outcome, SUM(item_count) AS total_cnt "
@@ -58,6 +84,16 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
                     "GROUP BY effective_outcome"
                 ),
                 (args.org_id, args.workflow_id, args.metric_id),
+            )
+        elif is_single_run:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT effective_outcome, SUM(item_count) AS total_cnt "
+                    "FROM business_operation_states "
+                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
+                    "GROUP BY effective_outcome"
+                ),
+                (args.org_id, args.workflow_id, args.run_id),
             )
         else:
             cur.execute(
@@ -76,15 +112,26 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
             outcome_totals[out_k] = cnt
 
         # Also count per-metric verified sums when multiple metrics exist.
-        cur.execute(
-            db.adapt_sql(
-                "SELECT metric_id, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS v_cnt "
-                "FROM business_operation_states "
-                "WHERE organization_id = ? AND workflow_id = ? "
-                "GROUP BY metric_id"
-            ),
-            (args.org_id, args.workflow_id),
-        )
+        if is_single_run:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT metric_id, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS v_cnt "
+                    "FROM business_operation_states "
+                    "WHERE organization_id = ? AND workflow_id = ? AND run_id = ? "
+                    "GROUP BY metric_id"
+                ),
+                (args.org_id, args.workflow_id, args.run_id),
+            )
+        else:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT metric_id, SUM(CASE WHEN effective_outcome = 'verified' THEN item_count ELSE 0 END) AS v_cnt "
+                    "FROM business_operation_states "
+                    "WHERE organization_id = ? AND workflow_id = ? "
+                    "GROUP BY metric_id"
+                ),
+                (args.org_id, args.workflow_id),
+            )
         metric_verified: dict[str, int] = {}
         for row in cur.fetchall():
             mk = str(row["metric_id"] if isinstance(row, dict) else row[0])
@@ -92,25 +139,46 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
             metric_verified[mk] = mv
 
         # Event-level quarantine / promotion counts strictly from SQL + audit trail (no caller overrides).
-        cur.execute(
-            db.adapt_sql(
-                "SELECT "
-                "COUNT(DISTINCT CASE WHEN COALESCE(e.measurement_eligible, 0) = 1 THEN e.event_id END) AS eligible_cnt, "
-                "COUNT(DISTINCT CASE WHEN "
-                "(COALESCE(e.measurement_eligible, 0) = 0 AND e.measurement_classification IN "
-                "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference')) "
-                "OR a.previous_state IN "
-                "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference') "
-                "THEN e.event_id END) AS quarantined_cnt, "
-                "COUNT(DISTINCT CASE WHEN a.resolution_source = 'measurements.reclassify' THEN a.event_id END) AS promoted_cnt "
-                "FROM telemetry_events e "
-                "LEFT JOIN telemetry_catalog_identity_audit a "
-                "ON a.event_id = e.event_id AND a.organization_id = e.organization_id "
-                "AND a.resolution_source = 'measurements.reclassify' "
-                "WHERE e.organization_id = ? AND e.workflow_id = ?"
-            ),
-            (args.org_id, args.workflow_id),
-        )
+        if is_single_run:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT "
+                    "COUNT(DISTINCT CASE WHEN COALESCE(e.measurement_eligible, 0) = 1 THEN e.event_id END) AS eligible_cnt, "
+                    "COUNT(DISTINCT CASE WHEN "
+                    "(COALESCE(e.measurement_eligible, 0) = 0 AND e.measurement_classification IN "
+                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference')) "
+                    "OR a.previous_state IN "
+                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference') "
+                    "THEN e.event_id END) AS quarantined_cnt, "
+                    "COUNT(DISTINCT CASE WHEN a.resolution_source = 'measurements.reclassify' THEN a.event_id END) AS promoted_cnt "
+                    "FROM telemetry_events e "
+                    "LEFT JOIN telemetry_catalog_identity_audit a "
+                    "ON a.event_id = e.event_id AND a.organization_id = e.organization_id "
+                    "AND a.resolution_source = 'measurements.reclassify' "
+                    "WHERE e.organization_id = ? AND e.workflow_id = ? AND e.run_id = ?"
+                ),
+                (args.org_id, args.workflow_id, args.run_id),
+            )
+        else:
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT "
+                    "COUNT(DISTINCT CASE WHEN COALESCE(e.measurement_eligible, 0) = 1 THEN e.event_id END) AS eligible_cnt, "
+                    "COUNT(DISTINCT CASE WHEN "
+                    "(COALESCE(e.measurement_eligible, 0) = 0 AND e.measurement_classification IN "
+                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference')) "
+                    "OR a.previous_state IN "
+                    "('catalog_pending_approval','historical_contract_required','contract_unavailable','invalid_catalog_reference') "
+                    "THEN e.event_id END) AS quarantined_cnt, "
+                    "COUNT(DISTINCT CASE WHEN a.resolution_source = 'measurements.reclassify' THEN a.event_id END) AS promoted_cnt "
+                    "FROM telemetry_events e "
+                    "LEFT JOIN telemetry_catalog_identity_audit a "
+                    "ON a.event_id = e.event_id AND a.organization_id = e.organization_id "
+                    "AND a.resolution_source = 'measurements.reclassify' "
+                    "WHERE e.organization_id = ? AND e.workflow_id = ?"
+                ),
+                (args.org_id, args.workflow_id),
+            )
         erow = cur.fetchone()
         if isinstance(erow, dict):
             eligible_cnt = int(erow["eligible_cnt"] or 0)
@@ -143,10 +211,13 @@ def collect_observation(args: argparse.Namespace) -> dict[str, Any]:
         "gitSha": args.git_sha,
         "runAttempt": args.run_attempt,
         "source": "independent-server-db",
+        "scopeMode": scope_mode,
         "organizationId": args.org_id,
+        "installationIds": installation_ids,
         "backend": "postgresql" if args.db_url.startswith(("postgresql://", "postgres://")) else "sqlite",
         "reconciliationConsistent": bool(rec.get("consistent", False)),
         "serverRuns": server_runs,
+        "observedRunIds": server_runs,
         "projection": projection,
         "observedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
@@ -160,6 +231,7 @@ def main() -> int:
     parser.add_argument("--workflow-id", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--metric-id", default="")
+    parser.add_argument("--scope-mode", choices=("single-run", "multi-run"), default="multi-run")
     parser.add_argument("--git-sha", default=os.getenv("GITHUB_SHA", ""))
     parser.add_argument("--workflow-run-id", default=os.getenv("GITHUB_RUN_ID", ""))
     parser.add_argument("--run-attempt", type=int, default=int(os.getenv("GITHUB_RUN_ATTEMPT", "1") or "1"))

@@ -47,9 +47,12 @@ export interface IndependentServerObservation {
   gitSha: string
   runAttempt?: number
   source: 'independent-server-db'
+  backend: string
+  scopeMode?: 'single-run' | 'multi-run'
+  installationIds?: readonly string[]
   organizationId?: string
   reconciliationConsistent: boolean
-  serverRuns?: readonly string[]
+  serverRuns: readonly string[]
   projection: Record<string, number>
 }
 
@@ -74,6 +77,7 @@ export interface MergeEvidenceOptions {
   independentServerDocs?: readonly IndependentServerEvidenceDoc[] | null
   requireIndependentServerEvidence?: boolean
   allowedJobs?: readonly string[] | null
+  allowedServerJobs?: readonly string[] | null
   requireEntries?: boolean
 }
 

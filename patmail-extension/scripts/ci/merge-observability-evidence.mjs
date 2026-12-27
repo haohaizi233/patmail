@@ -27,6 +27,12 @@ const DEFAULT_ALLOWED_JOBS = Object.freeze([
   'contract-compatibility',
 ])
 
+const DEFAULT_ALLOWED_SERVER_JOBS = Object.freeze([
+  'chromium-observability-e2e',
+  'telemetry-server',
+  'telemetry-server-postgres',
+])
+
 export function mergeObservabilityEvidence(inputs, options = {}) {
   const {
     expectedGitSha,
@@ -39,10 +45,17 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
     independentServerDocs = null,
     requireIndependentServerEvidence = false,
     allowedJobs = null,
+    allowedServerJobs = null,
     requireEntries = true,
   } = options
   const errors = []
   const allowJobSet = Array.isArray(allowedJobs) && allowedJobs.length > 0 ? new Set(allowedJobs) : null
+  const allowServerJobSet =
+    Array.isArray(allowedServerJobs) && allowedServerJobs.length > 0
+      ? new Set(allowedServerJobs)
+      : allowJobSet
+        ? new Set(DEFAULT_ALLOWED_SERVER_JOBS.filter(j => allowJobSet.has(j)))
+        : new Set(DEFAULT_ALLOWED_SERVER_JOBS)
 
   if (!SHA40_RE.test(String(expectedGitSha || ''))) {
     errors.push(`invalid expectedGitSha: ${expectedGitSha}`)
@@ -253,7 +266,7 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         errors.push('missing jobName in independent server evidence doc')
         continue
       }
-      if (allowJobSet && !allowJobSet.has(sJob)) {
+      if (allowServerJobSet && !allowServerJobSet.has(sJob)) {
         errors.push(`disallowed jobName in independent server evidence doc: ${sJob}`)
         continue
       }
@@ -266,8 +279,12 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
         errors.push(`workflowRunId mismatch in independent server doc job=${sJob}: expected=${expectedWorkflowRunId} got=${String(sdoc.workflowRunId)}`)
         continue
       }
-      const sDocAttempt =
-        Number.isInteger(Number(sdoc.runAttempt)) && Number(sdoc.runAttempt) >= 1 ? Number(sdoc.runAttempt) : 1
+      const sDocAttemptRaw = Number(sdoc.runAttempt)
+      if (!Number.isInteger(sDocAttemptRaw) || sDocAttemptRaw < 1) {
+        errors.push(`invalid or missing runAttempt in independent server doc job=${sJob}: got=${String(sdoc.runAttempt)}`)
+        continue
+      }
+      const sDocAttempt = sDocAttemptRaw
       if (!Array.isArray(sdoc.observations) || sdoc.observations.length === 0) {
         errors.push(`empty observations array in independent server doc job=${sJob}`)
         continue
@@ -277,13 +294,20 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
           errors.push(`invalid observation entry in independent server doc job=${sJob}`)
           continue
         }
-        const obsAttempt =
-          Number.isInteger(Number(obs.runAttempt)) && Number(obs.runAttempt) >= 1 ? Number(obs.runAttempt) : sDocAttempt
+        if (obs.runAttempt !== undefined) {
+          const obsAttemptRaw = Number(obs.runAttempt)
+          if (!Number.isInteger(obsAttemptRaw) || obsAttemptRaw < 1 || obsAttemptRaw !== sDocAttempt) {
+            errors.push(
+              `runAttempt mismatch in independent server doc job=${sJob}: doc=${sDocAttempt} obs=${String(obs.runAttempt)}`,
+            )
+            continue
+          }
+        }
         validatedIndependentObs.push({
           ...obs,
           sourceJob: sJob,
           workflowRunId: sRunId,
-          runAttempt: obsAttempt,
+          runAttempt: sDocAttempt,
         })
       }
     }
@@ -482,8 +506,17 @@ export function mergeObservabilityEvidence(inputs, options = {}) {
               violationReasons.push(`independent server observation reconciliation not consistent for scenario=${cid}`)
               return false
             }
-            if (Array.isArray(matchedIndep.serverRuns) && !matchedIndep.serverRuns.includes(e.runId)) {
-              violationReasons.push(`independent server observation serverRuns does not contain runId=${e.runId}`)
+            if (!Array.isArray(matchedIndep.serverRuns) || matchedIndep.serverRuns.length === 0 || !matchedIndep.serverRuns.includes(e.runId)) {
+              violationReasons.push(`independent server observation missing or invalid serverRuns for runId=${e.runId}`)
+              return false
+            }
+            const obsBackend = typeof matchedIndep.backend === 'string' ? matchedIndep.backend.trim() : ''
+            if (!obsBackend) {
+              violationReasons.push(`independent server observation missing backend for scenario=${cid}`)
+              return false
+            }
+            if (e.backend && obsBackend !== String(e.backend).trim()) {
+              violationReasons.push(`independent server backend mismatch for scenario=${cid}: browser=${e.backend} server=${obsBackend}`)
               return false
             }
             if (!isPlainObject(matchedIndep.projection)) {
@@ -560,6 +593,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const requiredScenariosArg = getArgValue(args, '--required-scenarios')
   const scenarioContractsPath = getArgValue(args, '--scenario-contracts')
   const allowedJobsArg = getArgValue(args, '--allowed-jobs')
+  const allowedServerJobsArg = getArgValue(args, '--allowed-server-jobs')
   const requireIndependent = args.includes('--require-independent-server-evidence')
   const serverEvidencePaths = []
   const flagValueIndices = new Set()
@@ -571,7 +605,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       flagValueIndices.add(i + 1)
     }
   }
-  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--scenario-contracts', '--allowed-jobs']) {
+  for (const flag of ['--sha', '--run-id', '--out', '--required-workflows-from-catalog', '--required-workflows', '--required-browser-workflows', '--required-scenarios', '--scenario-contracts', '--allowed-jobs', '--allowed-server-jobs']) {
     const idx = args.indexOf(flag)
     if (idx >= 0) flagValueIndices.add(idx + 1)
   }
@@ -600,6 +634,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     : args.includes('--enforce-allowed-jobs')
       ? [...DEFAULT_ALLOWED_JOBS]
       : null
+  const allowedServerJobs = allowedServerJobsArg
+    ? allowedServerJobsArg.split(',').map(s => s.trim()).filter(Boolean)
+    : null
 
   const docs = []
   const parseErrors = []
@@ -653,6 +690,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     independentServerDocs,
     requireIndependentServerEvidence: requireIndependent,
     allowedJobs,
+    allowedServerJobs,
   })
   if (res.merged) {
     mkdirSync(resolve(outPath, '..'), { recursive: true })
