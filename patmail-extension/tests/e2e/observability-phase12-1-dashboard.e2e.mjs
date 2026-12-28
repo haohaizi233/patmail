@@ -633,10 +633,16 @@ try {
   // Partial API failure resilience check
   allowSimulated500 = true
   await page.route('**/api/v1/analytics/activity-heatmap**', r => r.fulfill({ status: 500, json: { detail: 'simulated_failure' } }))
+  const sim500Promise = page.waitForResponse(
+    r => r.url().includes('/api/v1/analytics/activity-heatmap') && r.status() === 500,
+    { timeout: 5000 },
+  ).catch(() => null)
   await page.goto(`${baseUrl}/#/overview`, { waitUntil: 'networkidle' })
+  await sim500Promise
   await page.getByTestId('kpi-effective-runs').waitFor({ state: 'visible' })
-  allowSimulated500 = false
+  await page.waitForTimeout(100)
   await ctx.close()
+  allowSimulated500 = false
 
   // Part 2: Real-API Full-Stack E2E (real FastAPI server + isolated SQLite/PG16 DB + built frontend)
   const tmpDb = join(tmpdir(), `patmail_phase12_1_e2e_${Date.now()}.db`)
