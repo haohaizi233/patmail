@@ -677,6 +677,7 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
         "unattributedHistoricalRejections": 0,
         "receivedBatchEvents": 2,
         "windowSyncEvidence": {
+            "windowScoped": True,
             "batchCount": 1,
             "scheduledBatchCount": 1,
             "manualBatchCount": 0,
@@ -740,6 +741,7 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
     rec_man = {
         **rec_ok,
         "windowSyncEvidence": {
+            "windowScoped": True,
             "batchCount": 1,
             "scheduledBatchCount": 0,
             "manualBatchCount": 1,
@@ -801,13 +803,18 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
             assert res.status_code == 200, res.text
         with app.state.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                app.state.db.adapt_sql("UPDATE telemetry_batches SET received_at = ?, received_at_us = ?"),
-                (seq_ts, ts_us),
-            )
+            latest_recv_ts = seq_ts
+            for b in batches:
+                b_recv = str(b.get("receivedAt") or seq_ts)
+                _, _, b_us = parse_rfc3339_utc(b_recv)
+                cur.execute(
+                    app.state.db.adapt_sql("UPDATE telemetry_batches SET received_at = ?, received_at_us = ? WHERE batch_id = ?"),
+                    (b_recv, b_us, b["batchId"]),
+                )
+                latest_recv_ts = max(latest_recv_ts, b_recv) if len(batches) > 1 and "receivedAt" in b else b_recv
             cur.execute(
                 app.state.db.adapt_sql("UPDATE installations SET last_received_at = ?, last_sync_at = ?"),
-                (seq_ts, seq_ts),
+                (latest_recv_ts, latest_recv_ts),
             )
 
         def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
@@ -929,6 +936,112 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
     assert rc_bl == 1 and st_bl["status"] != "FIELD_OBSERVED_OK"
     assert st_bl["deviceCoverage"]["byDevice"]["inst-1"] == "queue_backlog_remaining"
 
+    # 7. R2 counterexample: scheduled at 10:12 Shanghai + manual at 12:12 Shanghai -> window sees ONLY manual
+    rc_am, st_am = _run_api_case(
+        "api-am-sched-pm-man",
+        [
+            {
+                "batchId": "b-am-s",
+                "receivedAt": "2026-12-27T02:12:00Z",
+                "syncTrigger": "scheduled",
+                "queueRemaining": 0,
+                "events": _run_events("r-am-s", 1, "scheduled"),
+            },
+            {
+                "batchId": "b-pm-m",
+                "receivedAt": "2026-12-27T04:12:00Z",
+                "syncTrigger": "manual",
+                "queueRemaining": 0,
+                "events": _run_events("r-pm-m", 3, "manual"),
+            },
+        ],
+    )
+    assert rc_am == 1 and st_am["status"] != "FIELD_OBSERVED_OK"
+    assert st_am["deviceCoverage"]["byDevice"]["inst-1"] == "manual_only"
+
+    # 8. R2 counterexample: manual at 12:12 + scheduled at 14:00 (end-exclusive boundary) -> window sees ONLY manual
+    rc_post_s, st_post_s = _run_api_case(
+        "api-pm-man-after-s",
+        [
+            {
+                "batchId": "b-in-m",
+                "receivedAt": "2026-12-27T04:12:00Z",
+                "syncTrigger": "manual",
+                "queueRemaining": 0,
+                "events": _run_events("r-in-m", 1, "manual"),
+            },
+            {
+                "batchId": "b-14-s",
+                "receivedAt": "2026-12-27T06:00:00Z",
+                "syncTrigger": "scheduled",
+                "queueRemaining": 0,
+                "events": _run_events("r-14-s", 3, "scheduled"),
+            },
+        ],
+    )
+    assert rc_post_s == 1 and st_post_s["status"] != "FIELD_OBSERVED_OK"
+    assert st_post_s["deviceCoverage"]["byDevice"]["inst-1"] == "manual_only"
+
+    # 9. R2 counterexample: scheduled in window with queueRemaining=None -> queue_state_unknown (serverReceived=True)
+    rc_qu, st_qu = _run_api_case(
+        "api-queue-unknown",
+        [{"batchId": "b-qu", "syncTrigger": "scheduled", "events": _run_events("r-qu", 1, "scheduled")}],
+    )
+    assert rc_qu == 1 and st_qu["status"] != "FIELD_OBSERVED_OK"
+    assert st_qu["deviceCoverage"]["byDevice"]["inst-1"] == "queue_state_unknown"
+    assert st_qu["deviceTimeline"]["inst-1"]["postLatest"]["serverReceived"] is True
+
+    # 10. R2 counterexample: stale queue 0 at 12:05 followed by NULL at 12:15 -> MUST NOT reuse stale 0
+    rc_stale_q, st_stale_q = _run_api_case(
+        "api-stale-queue-zero",
+        [
+            {
+                "batchId": "b-q0",
+                "receivedAt": "2026-12-27T04:05:00Z",
+                "syncTrigger": "scheduled",
+                "queueRemaining": 0,
+                "events": _run_events("r-q0", 1, "scheduled"),
+            },
+            {
+                "batchId": "b-qnull",
+                "receivedAt": "2026-12-27T04:15:00Z",
+                "syncTrigger": "scheduled",
+                "events": _run_events("r-qnull", 3, "scheduled"),
+            },
+        ],
+    )
+    assert rc_stale_q == 1 and st_stale_q["status"] != "FIELD_OBSERVED_OK"
+    assert st_stale_q["deviceCoverage"]["byDevice"]["inst-1"] == "queue_state_unknown"
+
+    # 11. Exact half-open window boundaries [12:00:00, 14:00:00): 11:59:59 excluded, 12:00:00 & 13:59:59 included
+    rc_bnd, st_bnd = _run_api_case(
+        "api-window-boundaries",
+        [
+            {
+                "batchId": "b-115959",
+                "receivedAt": "2026-12-27T03:59:59Z",
+                "syncTrigger": "manual",
+                "queueRemaining": 0,
+                "events": _run_events("r-b1", 1, "manual"),
+            },
+            {
+                "batchId": "b-120000",
+                "receivedAt": "2026-12-27T04:00:00Z",
+                "syncTrigger": "scheduled",
+                "queueRemaining": 1,
+                "events": _run_events("r-b2", 3, "scheduled"),
+            },
+            {
+                "batchId": "b-135959",
+                "receivedAt": "2026-12-27T05:59:59Z",
+                "syncTrigger": "scheduled",
+                "queueRemaining": 0,
+                "events": _run_events("r-b3", 5, "scheduled"),
+            },
+        ],
+    )
+    assert rc_bnd == 0 and st_bnd["status"] == "FIELD_OBSERVED_OK"
+
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     (EVIDENCE_DIR / "window-sync-trigger.json").write_text(
         json.dumps(
@@ -943,6 +1056,11 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
                     "manualThenScheduled": st_ms["status"],
                     "ackLostReplay": st_dup["status"],
                     "backlogRemaining": st_bl["deviceCoverage"]["byDevice"]["inst-1"],
+                    "morningScheduledLunchManual": st_am["deviceCoverage"]["byDevice"]["inst-1"],
+                    "lunchManualPostScheduled": st_post_s["deviceCoverage"]["byDevice"]["inst-1"],
+                    "queueUnknown": st_qu["deviceCoverage"]["byDevice"]["inst-1"],
+                    "staleQueueZeroFollowedByNull": st_stale_q["deviceCoverage"]["byDevice"]["inst-1"],
+                    "exactHalfOpenBoundaries": st_bnd["status"],
                 },
                 "passed": True,
             },

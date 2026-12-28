@@ -108,7 +108,7 @@ class BatchRequest(BaseModel):
     catalogDigest: str | None = Field(default=None, max_length=128)
     extensionVersion: str | None = Field(default=None, max_length=32)
     catalogIdentityState: Literal["known", "legacy_unknown", "capture_unavailable", "invalid_reference"] | None = None
-    syncTrigger: Literal["scheduled", "alarm", "auto", "manual", "unknown"] | None = None
+    syncTrigger: Literal["scheduled", "alarm", "auto", "retry", "catchup", "manual", "unknown"] | None = None
     queueRemaining: int | None = Field(default=None, ge=0)
     events: list[dict[str, Any]] = Field(min_length=1, max_length=500)
 

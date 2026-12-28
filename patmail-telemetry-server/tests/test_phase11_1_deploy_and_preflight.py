@@ -286,6 +286,19 @@ def test_observe_window_cr2_time_order_gap_device_and_sha_counterexamples(
                     "verifiedCount": 1,
                     "consistent": True,
                     "projectionDriftCount": 0,
+                    "windowSyncEvidence": {
+                        "windowScoped": True,
+                        "batchCount": 1,
+                        "scheduledBatchCount": 1,
+                        "catchupBatchCount": 0,
+                        "manualBatchCount": 0,
+                        "unknownTriggerBatchCount": 0,
+                        "hasScheduledSync": True,
+                        "manualOnly": False,
+                        "triggerEvidenceStatus": "scheduled_verified",
+                        "latestQueueRemaining": 0,
+                        "queueState": "drained",
+                    },
                 }
             return {"consistent": True, "projectionDriftCount": 0}
 

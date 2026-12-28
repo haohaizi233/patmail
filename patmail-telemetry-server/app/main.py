@@ -496,8 +496,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             norm_trig = batch.syncTrigger.strip().lower()
             if norm_trig in _auto_triggers:
                 batch_sync_trigger = "scheduled"
-            elif norm_trig == "manual":
-                batch_sync_trigger = "manual"
+            elif norm_trig in {"retry", "catchup", "manual"}:
+                batch_sync_trigger = norm_trig
             else:
                 batch_sync_trigger = "unknown"
         else:
@@ -514,6 +514,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 batch_sync_trigger = "manual"
             elif has_auto:
                 batch_sync_trigger = "scheduled"
+            elif "retry" in ev_triggers:
+                batch_sync_trigger = "retry"
+            elif "catchup" in ev_triggers:
+                batch_sync_trigger = "catchup"
             elif ev_triggers:
                 batch_sync_trigger = "unknown"
 
@@ -779,6 +783,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "measurement_version": "measurementVersion",
         "business_unit": "businessUnit",
         "run_group": "runGroup",
+        "window_from": "windowFrom",
+        "window_to": "windowTo",
     }
 
     def _reject_snake_case_params(request: Request) -> None:
@@ -804,8 +810,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         measurement_version: int | None = Query(default=None, alias="measurementVersion"),
         metric_id: str | None = Query(default=None, alias="metricId"),
         business_unit: str | None = Query(default=None, alias="businessUnit"),
+        window_from: str | None = Query(default=None, alias="windowFrom"),
+        window_to: str | None = Query(default=None, alias="windowTo"),
     ) -> dict[str, Any]:
         _reject_snake_case_params(request)
+        if bool(window_from) != bool(window_to):
+            raise HTTPException(
+                status_code=400,
+                detail={"errorCode": "INVALID_TIME_RANGE", "message": "windowFrom and windowTo must be provided together"},
+            )
+        if window_from and window_to:
+            try:
+                _wf_dt, _wf_c, wf_us = parse_rfc3339_utc(window_from)
+                _wt_dt, _wt_c, wt_us = parse_rfc3339_utc(window_to)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"errorCode": "INVALID_TIME_RANGE", "message": "windowFrom/windowTo must be valid RFC3339 timestamps"},
+                ) from exc
+            if wf_us >= wt_us:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"errorCode": "INVALID_TIME_RANGE", "message": "windowFrom must be strictly earlier than windowTo"},
+                )
         try:
             report = repo.get_reconciliation_report(
                 principal.tenant_scope(),
@@ -816,6 +843,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 measurement_version=measurement_version,
                 metric_id=metric_id,
                 business_unit=business_unit,
+                window_from=window_from,
+                window_to=window_to,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc

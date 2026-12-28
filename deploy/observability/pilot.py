@@ -740,6 +740,7 @@ _COVERAGE_KEYS = (
     "manual_only",
     "trigger_evidence_missing",
     "queue_backlog_remaining",
+    "queue_state_unknown",
     "no_business",
     "unobservable",
 )
@@ -840,6 +841,8 @@ def _classify_device_coverage(
                 statuses[inst_id] = "trigger_evidence_missing"
             elif dev_m.get("queueState") == "backlog_remaining":
                 statuses[inst_id] = "queue_backlog_remaining"
+            elif dev_m.get("queueState") in (None, "", "unknown"):
+                statuses[inst_id] = "queue_state_unknown"
             elif in_win:
                 if int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
                     statuses[inst_id] = "no_business"
@@ -921,6 +924,7 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "manual_only",
         "trigger_evidence_missing",
         "queue_backlog_remaining",
+        "queue_state_unknown",
         "unobservable",
     )
     anomalies.extend(
@@ -1109,7 +1113,15 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                         latest_dt = max((d for d in (dt_r, dt_s) if d is not None), default=None)
                         if latest_dt is not None and win_start <= latest_dt < win_end:
                             in_window_ids.append(iid)
-                        dev_qs = urllib.parse.urlencode({"from": args.date, "to": args.date, "installationId": iid})
+                        dev_qs = urllib.parse.urlencode(
+                            {
+                                "from": args.date,
+                                "to": args.date,
+                                "installationId": iid,
+                                "windowFrom": win_start.isoformat().replace("+00:00", "Z"),
+                                "windowTo": win_end.isoformat().replace("+00:00", "Z"),
+                            }
+                        )
                         dev_rec = _fetch_json(f"{base}/api/v1/reconciliation?{dev_qs}", token=token, timeout=10)
                         eff = dev_rec.get("effectiveFilter")
                         scope_verified = isinstance(eff, dict) and eff.get("installationId") == iid
@@ -1130,25 +1142,22 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                             unattr_rej = int(dev_rec.get("unattributedHistoricalRejections") or 0)
                             critical_rej = perm_rej + unattr_rej
                             wse = dev_rec.get("windowSyncEvidence") if isinstance(dev_rec.get("windowSyncEvidence"), dict) else {}
+                            window_scoped = bool(wse.get("windowScoped", False)) if wse else False
                             raw_inst_trig = str(i.get("last_sync_trigger") or i.get("last_sync_source") or "").strip().lower()
                             trig_status = str(wse.get("triggerEvidenceStatus") or "")
                             if not trig_status:
-                                if raw_inst_trig in {"scheduled", "alarm", "auto"}:
-                                    trig_status = "scheduled_verified"
-                                elif raw_inst_trig == "manual":
-                                    trig_status = "manual_only"
-                                elif int(dev_rec.get("receivedBatchEvents") or 0) > 0:
-                                    trig_status = "trigger_missing"
-                                else:
-                                    trig_status = "no_batches"
+                                trig_status = "trigger_missing" if int(dev_rec.get("receivedBatchEvents") or 0) > 0 else "no_batches"
                             manual_only = bool(wse.get("manualOnly")) or trig_status == "manual_only"
-                            has_sched = bool(wse.get("hasScheduledSync")) or trig_status == "scheduled_verified"
-                            q_rem = wse.get("latestQueueRemaining") if "latestQueueRemaining" in wse else i.get("last_queue_remaining")
+                            has_sched = bool(wse.get("hasScheduledSync")) and trig_status == "scheduled_verified" and window_scoped
+                            if wse and not window_scoped:
+                                trig_status = "trigger_missing"
+                                has_sched = False
+                            q_rem = wse.get("latestQueueRemaining") if "latestQueueRemaining" in wse else None
                             q_state = str(
                                 wse.get("queueState")
                                 or ("unknown" if q_rem is None else ("drained" if int(q_rem) == 0 else "backlog_remaining"))
                             )
-                            sync_trigger = raw_inst_trig or ("scheduled" if has_sched else ("manual" if manual_only else None))
+                            sync_trigger = "scheduled" if has_sched else ("manual" if manual_only else (raw_inst_trig or None))
                             per_device_metrics[iid] = {
                                 "runCount": int(dev_rec.get("runCount") or 0),
                                 "verifiedCount": int(dev_rec.get("verifiedCount") or 0),

@@ -75,6 +75,12 @@ jobs:
         run: mypy app
       - name: pytest (SQLite + Phase 9.1-R regressions)
         run: pytest -v
+      - name: Upload Phase 12.0 SQLite evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: observability-phase12-0-sqlite-evidence
+          path: artifacts/observability/phase12-0/**
 
   telemetry-server-postgres:
     name: Telemetry Server (PostgreSQL 16 Smoke)

@@ -2248,6 +2248,8 @@ class TelemetryRepository:
         measurement_version: int | None = None,
         metric_id: str | None = None,
         business_unit: str | None = None,
+        window_from: str | None = None,
+        window_to: str | None = None,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
         tr = self._resolve_report_range(date_from, date_to)
@@ -2322,24 +2324,34 @@ class TelemetryRepository:
             ]
             attributed_rej = sum(int(x["count"]) for x in rej_breakdown)
             unattributed_rej = max(0, rej_batch_events - attributed_rej)
+            window_scoped = bool(window_from and window_to)
+            if window_scoped:
+                _wfs, _wfc, wf_us = parse_rfc3339_utc(str(window_from))
+                _wts, _wtc, wt_us = parse_rfc3339_utc(str(window_to))
+                win_sql = " AND received_at_us >= ? AND received_at_us < ?"
+                win_params: list[Any] = [wf_us, wt_us]
+            else:
+                win_sql = bt_sql
+                win_params = list(bt_params)
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT sync_trigger, queue_remaining, received_at_us "
-                    "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + bt_sql + " "
+                    "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + win_sql + " "
                     "ORDER BY received_at_us DESC, batch_id DESC"
                 ),
-                tuple([*batch_params, *bt_params]),
+                tuple([*batch_params, *win_params]),
             )
             w_batches = [_row_to_dict(r) for r in cur.fetchall()]
             b_total = len(w_batches)
-            b_sched = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() in {"scheduled", "alarm", "auto"})
+            b_sched = sum(
+                1 for b in w_batches if str(b.get("sync_trigger") or "").lower() in {"scheduled", "alarm", "auto", "retry"}
+            )
+            b_catchup = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() == "catchup")
             b_manual = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() == "manual")
-            b_unknown = max(0, b_total - b_sched - b_manual)
-            latest_q: int | None = None
-            for b in w_batches:
-                if b.get("queue_remaining") is not None:
-                    latest_q = int(b["queue_remaining"])
-                    break
+            b_unknown = max(0, b_total - b_sched - b_catchup - b_manual)
+            # Strictly inspect ONLY the latest batch in window; never skip NULL to reuse a stale prior reading.
+            raw_latest_q = w_batches[0].get("queue_remaining") if w_batches else None
+            latest_q: int | None = int(raw_latest_q) if raw_latest_q is not None else None
             if b_total == 0:
                 trig_status = "no_batches"
             elif b_sched > 0:
@@ -2349,8 +2361,12 @@ class TelemetryRepository:
             else:
                 trig_status = "trigger_missing"
             window_sync_evidence: dict[str, Any] = {
+                "windowScoped": window_scoped,
+                "windowFrom": window_from,
+                "windowTo": window_to,
                 "batchCount": b_total,
                 "scheduledBatchCount": b_sched,
+                "catchupBatchCount": b_catchup,
                 "manualBatchCount": b_manual,
                 "unknownTriggerBatchCount": b_unknown,
                 "hasScheduledSync": b_sched > 0,
@@ -2368,8 +2384,12 @@ class TelemetryRepository:
             rej_breakdown = []
             unattributed_rej = 0
             window_sync_evidence = {
+                "windowScoped": bool(window_from and window_to),
+                "windowFrom": window_from,
+                "windowTo": window_to,
                 "batchCount": 0,
                 "scheduledBatchCount": 0,
+                "catchupBatchCount": 0,
                 "manualBatchCount": 0,
                 "unknownTriggerBatchCount": 0,
                 "hasScheduledSync": False,
@@ -2627,6 +2647,8 @@ class TelemetryRepository:
         measurement_version: int | None = None,
         metric_id: str | None = None,
         business_unit: str | None = None,
+        window_from: str | None = None,
+        window_to: str | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only tenant-scoped independent raw-event vs projection reconciliation report."""
         with self.db.transaction() as conn:
@@ -2643,6 +2665,8 @@ class TelemetryRepository:
                 measurement_version=measurement_version,
                 metric_id=metric_id,
                 business_unit=business_unit,
+                window_from=window_from,
+                window_to=window_to,
             )
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
