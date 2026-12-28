@@ -6,8 +6,9 @@ import {
   apiLogout,
   apiPatch,
   apiPost,
+  clearCatalogCache,
+  fetchWorkflowCatalog,
   formatSavedHoursDisplay,
-  setDynamicWorkflowCatalog,
   workflowLabel,
   type BaselineItem,
   type DepartmentMetric,
@@ -18,7 +19,6 @@ import {
   type RegressionItem,
   type SessionAuth,
   type SpanItem,
-  type WorkflowCatalogEntry,
   type WorkflowMetric,
   type WorkflowRunItem,
 } from './services/api'
@@ -245,6 +245,7 @@ async function doLogin(): Promise<void> {
 function logout(): void {
   const tok = session.value?.token
   clearIssuedEnrollToken()
+  clearCatalogCache()
   enrollIssueMsg.value = ''
   if (tok) void apiLogout(tok)
   session.value = null
@@ -319,10 +320,8 @@ async function loadCurrentPage(): Promise<void> {
       reconciliation.value = rec
       if (rec.reportTimezone) reportTimezone.value = rec.reportTimezone
     }
-    // Best-effort refresh of dynamic workflow catalog (never blocks main view)
-    void apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', tok, controller.signal)
-      .then(cat => { if (cat?.items) setDynamicWorkflowCatalog(cat.items) })
-      .catch(() => undefined)
+    // Unified cached fetch of dynamic workflow catalog (never swallows errors into [])
+    void fetchWorkflowCatalog(tok, { signal: controller.signal })
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     const msg = err instanceof Error ? err.message : '请求失败'

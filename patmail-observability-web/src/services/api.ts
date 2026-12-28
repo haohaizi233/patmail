@@ -16,11 +16,27 @@ export interface VolumeByUnitItem {
 export interface ReconciliationReport {
   organizationId: string
   reportTimezone?: string
+  effectiveFilter?: Record<string, unknown>
+  batchScopeSupported?: boolean
+  batchConservationConsistent?: boolean
   receivedEvents: number
+  receivedBatchEvents?: number
+  acceptedBatchEvents?: number
+  occurredUniqueEvents?: number
+  crossDayBackfillEvents?: number
   uniqueEvents: number
   duplicateEvents: number
   rejectedEvents: number
+  rejectionBreakdown?: Array<{
+    reasonCode: string
+    permanent: boolean
+    extensionVersion?: string | null
+    workflowId?: string | null
+    count: number
+  }>
+  unattributedHistoricalRejections?: number
   runCount: number
+  integrityCheckRunCount?: number
   operationCount: number
   verifiedCount: number
   pendingCount: number
@@ -354,4 +370,65 @@ export function unitLabel(unit: string): string {
 export function formatSavedHoursDisplay(hours: number | null | undefined): string {
   if (hours === null || hours === undefined) return '暂未配置人工处理基线'
   return `${hours} h`
+}
+
+export type CatalogLoadStatus = 'idle' | 'loading' | 'loaded' | 'empty' | 'forbidden' | 'error'
+
+let cachedCatalogItems: WorkflowCatalogEntry[] = []
+let catalogSeq = 0
+let inflightCatalog: Promise<WorkflowCatalogEntry[]> | null = null
+let inflightCatalogToken = ''
+
+export function clearCatalogCache(): void {
+  cachedCatalogItems = []
+  inflightCatalog = null
+  inflightCatalogToken = ''
+  catalogSeq += 1
+  dynamicWorkflowNames.clear()
+  dynamicUnitLabels.clear()
+}
+
+export function getCachedWorkflowCatalog(): WorkflowCatalogEntry[] {
+  return [...cachedCatalogItems]
+}
+
+export async function fetchWorkflowCatalog(
+  token: string,
+  options: { force?: boolean; signal?: AbortSignal } = {},
+): Promise<{ status: Exclude<CatalogLoadStatus, 'idle' | 'loading'>; items: WorkflowCatalogEntry[]; error?: string }> {
+  if (!options.force && cachedCatalogItems.length > 0 && inflightCatalogToken === token) {
+    return { status: 'loaded', items: [...cachedCatalogItems] }
+  }
+  const mySeq = ++catalogSeq
+  if (!options.force && inflightCatalog && inflightCatalogToken === token) {
+    try {
+      const items = await inflightCatalog
+      return { status: items.length > 0 ? 'loaded' : 'empty', items: [...items] }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'CATALOG_FETCH_FAILED'
+      return { status: msg.includes('403') ? 'forbidden' : 'error', items: [...cachedCatalogItems], error: msg }
+    }
+  }
+  inflightCatalogToken = token
+  const req = apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', token, options.signal).then(res => {
+    if (!Array.isArray(res?.items)) {
+      throw new Error('INVALID_CATALOG_RESPONSE')
+    }
+    return res.items
+  })
+  inflightCatalog = req
+  try {
+    const items = await req
+    if (mySeq !== catalogSeq) {
+      return { status: cachedCatalogItems.length > 0 ? 'loaded' : 'empty', items: [...cachedCatalogItems] }
+    }
+    cachedCatalogItems = [...items]
+    setDynamicWorkflowCatalog(cachedCatalogItems)
+    return { status: items.length > 0 ? 'loaded' : 'empty', items: [...items] }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'CATALOG_FETCH_FAILED'
+    return { status: msg.includes('403') ? 'forbidden' : 'error', items: [...cachedCatalogItems], error: msg }
+  } finally {
+    if (inflightCatalog === req) inflightCatalog = null
+  }
 }

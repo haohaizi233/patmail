@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import {
   apiGet,
   apiPost,
-  setDynamicWorkflowCatalog,
+  fetchWorkflowCatalog,
+  type CatalogLoadStatus,
   type DiagnosticSessionItem,
   type PolicyRolloutItem,
   type PolicyVersionItem,
@@ -250,25 +251,37 @@ function getWorkflowOverride(workflowId: string): OverrideMode {
   return draft.value.workflowOverrides[workflowId] ?? 'inherit'
 }
 
+const catalogStatus = ref<CatalogLoadStatus>('idle')
+const catalogErrorMsg = ref('')
+
 async function loadAll(preserveDraft = false): Promise<void> {
   errorMsg.value = ''
+  catalogStatus.value = 'loading'
+  catalogErrorMsg.value = ''
   try {
     const [polRes, rollRes, diagRes, catRes] = await Promise.all([
       apiGet<{ versions: PolicyVersionItem[] }>('/api/v1/policies', props.token),
       apiGet<{ items: PolicyRolloutItem[] }>('/api/v1/policies/rollout', props.token),
       apiGet<{ items: DiagnosticSessionItem[] }>('/api/v1/diagnostics/sessions', props.token),
-      apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/workflows/catalog', props.token).catch(() => ({ items: [] })),
+      fetchWorkflowCatalog(props.token, { force: true }),
     ])
     versions.value = polRes.versions ?? []
     rollout.value = rollRes.items ?? []
     diagnostics.value = diagRes.items ?? []
-    catalog.value = catRes.items ?? []
-    setDynamicWorkflowCatalog(catalog.value)
+    catalogStatus.value = catRes.status
+    if (catRes.status === 'loaded' || catRes.status === 'empty') {
+      catalog.value = catRes.items
+    } else {
+      // Preserve last known catalog on error/forbidden; never overwrite unsaved overrides with empty list.
+      catalogErrorMsg.value = catRes.error || (catRes.status === 'forbidden' ? '无目录查看权限 (403)' : '目录加载失败')
+    }
     if (!preserveDraft) {
       hydrateDraftFromPolicy(versions.value.find(v => v.status === 'published'))
     }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载策略中心失败'
+    catalogStatus.value = 'error'
+    catalogErrorMsg.value = errorMsg.value
   }
 }
 
@@ -551,7 +564,18 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
-      <div v-else class="empty pc-empty-compact">暂无已上报工作流目录（终端上报后自动展示）</div>
+      <div v-else-if="catalogStatus === 'loading'" class="empty pc-empty-compact">正在加载工作流目录…</div>
+      <div v-else-if="catalogStatus === 'forbidden'" class="alert-banner warn">
+        无权查看工作流目录（HTTP 403），已保留现有编辑草稿。
+      </div>
+      <div v-else-if="catalogStatus === 'error'" class="alert-banner err">
+        工作流目录加载失败：{{ catalogErrorMsg || '请求异常' }}，已保留原有策略规则与草稿。
+        <button type="button" class="btn sm" style="margin-left: 8px;" @click="loadAll(true)">重试</button>
+      </div>
+      <div v-else-if="uniqueCatalog.length > 0 && filteredCatalog.length === 0" class="empty pc-empty-compact">
+        当前搜索无匹配工作流（已上报 {{ uniqueCatalog.length }} 项）
+      </div>
+      <div v-else class="empty pc-empty-compact">暂无已上报工作流目录（合法空目录，终端上报后自动展示）</div>
     </div>
 
     <!-- 待发布变更预览与发布栏 -->

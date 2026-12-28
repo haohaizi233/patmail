@@ -27,12 +27,21 @@ defineProps<{
     <div v-if="reconciliation" class="recon-body">
       <div class="kpi-grid">
         <div class="kpi recon-kpi">
-          <span>接收 / 唯一 / 重复 / 拒绝</span>
+          <span>发生唯一 / 批次接收 / 重复 / 拒绝</span>
           <strong>
-            {{ reconciliation.receivedEvents }} / {{ reconciliation.uniqueEvents }} /
+            {{ reconciliation.occurredUniqueEvents ?? reconciliation.uniqueEvents }} /
+            {{ reconciliation.receivedBatchEvents ?? reconciliation.receivedEvents }} /
             {{ reconciliation.duplicateEvents }} / {{ reconciliation.rejectedEvents }}
           </strong>
-          <small>全链路事件守恒校验</small>
+          <small>
+            {{
+              reconciliation.batchScopeSupported === false
+                ? '当前筛选维度不支持批次级汇总'
+                : reconciliation.batchConservationConsistent === false
+                  ? '批次守恒存在差异'
+                  : '发生时间轴与接收时间轴已分离'
+            }}
+          </small>
         </div>
         <div class="kpi recon-kpi">
           <span>运行数 / 业务操作数</span>
@@ -60,6 +69,36 @@ defineProps<{
             <span style="margin-left: 6px;">{{ d.message }}</span>
           </li>
         </ul>
+      </div>
+
+      <div v-if="reconciliation.unattributedHistoricalRejections && reconciliation.unattributedHistoricalRejections > 0" class="alert-banner warn">
+        历史拒收 {{ reconciliation.unattributedHistoricalRejections }} 条，缺少逐条原因（EVIDENCE_MISSING）
+      </div>
+
+      <div v-if="reconciliation.rejectionBreakdown?.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>拒收原因码</th>
+              <th>永久拒收</th>
+              <th>扩展版本</th>
+              <th>工作流</th>
+              <th>数量</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(rej, idx) in reconciliation.rejectionBreakdown"
+              :key="`${rej.reasonCode}:${rej.permanent}:${rej.extensionVersion || 'none'}:${rej.workflowId || 'none'}:${idx}`"
+            >
+              <td><code>{{ rej.reasonCode }}</code></td>
+              <td>{{ rej.permanent ? '永久' : '可重试' }}</td>
+              <td>{{ rej.extensionVersion || '未知' }}</td>
+              <td>{{ rej.workflowId ? workflowLabel(rej.workflowId) : '未归属' }}</td>
+              <td class="tabular"><strong>{{ rej.count }}</strong></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div v-if="reconciliation.volumeByUnit.length" class="table-wrap">
