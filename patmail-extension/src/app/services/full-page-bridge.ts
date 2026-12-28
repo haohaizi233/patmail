@@ -1,4 +1,4 @@
-import { MessageType, type ContentRequest, type ContentResponse, type DualSystemStatusSnapshot, type MessageBridge } from '../../shared/message'
+import { MessageType, type BridgeTelemetryContext, type ContentRequest, type ContentResponse, type DualSystemStatusSnapshot, type ForwardTelemetryContext, type MessageBridge } from '../../shared/message'
 import type { CustomerMode } from '../../settings/customer-mode'
 import { fileSearchTimeoutMs } from '../../api/file-search-params'
 import { sendToBackground } from '../../utils/runtime'
@@ -94,21 +94,24 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
       const canonicalWorkflowId = resolveCanonicalWorkflowId(workflowId)
       const reqStartMs = Date.now()
       const requestId = generateTelemetryId('req')
-      const spanId = telemetryContext?.spanId || generateTelemetryId('spn')
-      const activeRun = telemetryContext ? undefined : getActiveRunContext(canonicalWorkflowId)
+      const explicitUnscoped = telemetryContext === 'unscoped'
+      const explicitCtx: ForwardTelemetryContext | undefined = explicitUnscoped ? undefined : telemetryContext
+      const spanId = explicitCtx?.spanId || generateTelemetryId('spn')
+      // Only fall back to stack-top when caller did not supply explicit run context AND did not opt into 'unscoped'.
+      const activeRun = explicitUnscoped || explicitCtx ? undefined : getActiveRunContext(canonicalWorkflowId)
       // Unscoped requests (preload/init/dict) keep diagnostic traceId/spanId/requestId WITHOUT fabricating a synthetic runId.
-      const bridgeRunId = telemetryContext?.runId || activeRun?.runId
-      const traceId = telemetryContext?.traceId || activeRun?.traceId || requestId
-      const attemptId = telemetryContext?.attemptId || activeRun?.attemptId
-      const contextSource = telemetryContext ? 'explicit' : activeRun ? 'fallback' : 'unscoped'
-      const safeForwardedCtx = telemetryContext
+      const bridgeRunId = explicitCtx?.runId || activeRun?.runId
+      const traceId = explicitCtx?.traceId || activeRun?.traceId || requestId
+      const attemptId = explicitCtx?.attemptId || activeRun?.attemptId
+      const contextSource = explicitUnscoped ? 'unscoped' : explicitCtx ? 'explicit' : activeRun ? 'fallback' : 'unscoped'
+      const safeForwardedCtx = explicitCtx
         ? {
-            runId: telemetryContext.runId.slice(0, 96),
-            traceId: telemetryContext.traceId.slice(0, 96),
-            ...(telemetryContext.attemptId ? { attemptId: telemetryContext.attemptId.slice(0, 96) } : {}),
+            runId: explicitCtx.runId.slice(0, 96),
+            traceId: explicitCtx.traceId.slice(0, 96),
+            ...(explicitCtx.attemptId ? { attemptId: explicitCtx.attemptId.slice(0, 96) } : {}),
             spanId: spanId.slice(0, 96),
-            ...(telemetryContext.parentSpanId ? { parentSpanId: telemetryContext.parentSpanId.slice(0, 96) } : {}),
-            ...(telemetryContext.operationId ? { operationId: telemetryContext.operationId.slice(0, 96) } : {}),
+            ...(explicitCtx.parentSpanId ? { parentSpanId: explicitCtx.parentSpanId.slice(0, 96) } : {}),
+            ...(explicitCtx.operationId ? { operationId: explicitCtx.operationId.slice(0, 96) } : {}),
           }
         : undefined
       if (canonicalWorkflowId) {
@@ -122,7 +125,7 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
             ...(bridgeRunId ? { runId: bridgeRunId } : {}),
             ...(attemptId ? { attemptId } : {}),
           },
-          trace: { traceId, spanId, requestId, ...(telemetryContext?.parentSpanId ? { parentSpanId: telemetryContext.parentSpanId } : {}) },
+          trace: { traceId, spanId, requestId, ...(explicitCtx?.parentSpanId ? { parentSpanId: explicitCtx.parentSpanId } : {}) },
           attributes: {
             module: 'full-page-bridge',
             messageType: message.type,
@@ -241,6 +244,15 @@ export function createFullPageBridge(): MessageBridge {
 export function createWorkflowBridge(workflowId: string, targetMode?: CustomerMode): MessageBridge {
   if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(workflowId)) throw new Error('工作流标识无效。')
   return buildBridge(targetMode, workflowId)
+}
+
+/** 绑定固定执行上下文（或显式 'unscoped'）的桥接包装，避免并发运行或预加载串链到栈顶运行。 */
+export function createScopedBridge(baseBridge: MessageBridge, defaultContext: BridgeTelemetryContext): MessageBridge {
+  return {
+    request(message, signal, telemetryContext) {
+      return baseBridge.request(message, signal, telemetryContext ?? defaultContext)
+    },
+  }
 }
 
 /** 后台静默检测大客户与中小客户双系统在线状态及写开关。 */

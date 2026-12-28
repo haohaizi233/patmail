@@ -1917,8 +1917,11 @@ export interface ForwardTelemetryContext {
   operationId?: string
 }
 
+/** Explicit opt-out marker so page-level preload/init/dict calls never attach to an active run stack top. */
+export type BridgeTelemetryContext = ForwardTelemetryContext | 'unscoped'
+
 /** 浮窗和 Content Script 同处隔离环境，通过依赖注入收发消息。 */
 export interface MessageBridge {
-  request(message: ContentRequest, signal?: AbortSignal, telemetryContext?: ForwardTelemetryContext): Promise<ContentResponse>
+  request(message: ContentRequest, signal?: AbortSignal, telemetryContext?: BridgeTelemetryContext): Promise<ContentResponse>
 }
 

@@ -1304,13 +1304,15 @@ function appendStreamFiles(items: readonly PatentFile[], token: number): void {
 }
 
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
+import { createScopedBridge } from '../services/full-page-bridge'
+import type { ForwardTelemetryContext } from '../../shared/message'
 
 async function startFetch(): Promise<void> {
   await executeWorkflowAction({
     workflowId: 'cmbTransfer',
     completionMode: 'explicit',
     action: async handle => {
-      await startFetchInner()
+      await startFetchInner(handle.context)
       if (cancelled.value) {
         handle.cancel('user_cancelled')
       } else if (errorMessage.value) {
@@ -1323,8 +1325,9 @@ async function startFetch(): Promise<void> {
   })
 }
 
-async function startFetchInner(): Promise<void> {
+async function startFetchInner(runContext?: ForwardTelemetryContext): Promise<void> {
   if (!canStart.value) return
+  const scopedBridge = runContext ? createScopedBridge(bridge, runContext) : bridge
   errorMessage.value = ''
   statusMessage.value = ''
   cancelled.value = false
@@ -1363,7 +1366,7 @@ async function startFetchInner(): Promise<void> {
   const pool = new PermitPool(CONCURRENCY)
 
   try {
-    const firstRes = await pool.run(() => bridge.request({
+    const firstRes = await pool.run(() => scopedBridge.request({
       type: MessageType.SearchFiles,
       payload: {
         query: {
@@ -1409,7 +1412,7 @@ async function startFetchInner(): Promise<void> {
         if (disposed || token !== runToken || controller.signal.aborted) {
           return { ok: false, session: false }
         }
-        const res = await pool.run(() => bridge.request({
+        const res = await pool.run(() => scopedBridge.request({
           type: MessageType.SearchFiles,
           payload: {
             query: {
