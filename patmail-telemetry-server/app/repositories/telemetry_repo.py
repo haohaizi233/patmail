@@ -448,6 +448,15 @@ class TelemetryRepository:
         rejection_meta: dict[str, dict[str, str | None]] | None = None,
         sync_trigger: str | None = None,
         queue_remaining: int | None = None,
+        sync_session_id: str | None = None,
+        root_trigger: str | None = None,
+        parent_sync_session_id: str | None = None,
+        retry_of_session_id: str | None = None,
+        policy_revision: int | None = None,
+        effective_window_start: str | None = None,
+        effective_window_end: str | None = None,
+        effective_timezone: str | None = None,
+        cohort_high_water_seq: int | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
         now_us = parse_rfc3339_utc(now)[2]
@@ -637,8 +646,11 @@ class TelemetryRepository:
                 self.db.adapt_sql(
                     "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
                     "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, "
-                    "received_at_us, sync_trigger, queue_remaining) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
+                    "received_at_us, sync_trigger, queue_remaining, sync_session_id, root_trigger, "
+                    "parent_sync_session_id, retry_of_session_id, policy_revision, effective_window_start, "
+                    "effective_window_end, effective_timezone, cohort_high_water_seq) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (batch_id) DO NOTHING"
                 ),
                 (
                     batch_id,
@@ -654,6 +666,15 @@ class TelemetryRepository:
                     now_us,
                     sync_trigger,
                     queue_remaining,
+                    sync_session_id,
+                    root_trigger,
+                    parent_sync_session_id,
+                    retry_of_session_id,
+                    policy_revision,
+                    effective_window_start,
+                    effective_window_end,
+                    effective_timezone,
+                    cohort_high_water_seq,
                 ),
             )
             is_new_batch = cur.rowcount > 0
@@ -1676,7 +1697,15 @@ class TelemetryRepository:
         timezone: str | None = None,
         weekday: int | None = None,
         hour: int | None = None,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
+        import base64
+        import hashlib
+        from datetime import UTC, datetime
+        from zoneinfo import ZoneInfo
+
+        from app.domain.timestamps import epoch_us_to_datetime_utc
+
         valid_groups = {"all", "counted", "subflow", "orphan", "uncounted"}
         if run_group not in valid_groups:
             raise ReportTimeRangeError("INVALID_RUN_GROUP", f"Unsupported runGroup: {run_group!r}")
@@ -1704,28 +1733,120 @@ class TelemetryRepository:
         if category:
             clauses.append("category_id = ?")
             params.append(category)
-        base_where = " AND ".join(clauses) + dept_sql + time_sql
-        base_params = [*params, *dept_params, *time_params]
+
+        # Push weekday/hour filter directly into SQL when timezone has fixed offset (or PG AT TIME ZONE).
+        tz_time_sql = ""
+        tz_time_params: list[Any] = []
+        python_time_filter = False
+        if weekday is not None or hour is not None:
+            if self.db.is_postgres:
+                if weekday is not None:
+                    tz_time_sql += " AND started_at_us IS NOT NULL AND (EXTRACT(ISODOW FROM (to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?))::int - 1) = ?"
+                    tz_time_params.extend([tr.timezone, int(weekday)])
+                if hour is not None:
+                    tz_time_sql += " AND started_at_us IS NOT NULL AND EXTRACT(HOUR FROM (to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?))::int = ?"
+                    tz_time_params.extend([tr.timezone, int(hour)])
+            else:
+                tz = ZoneInfo(tr.timezone)
+                samples = [datetime(2026, 1, 15, tzinfo=UTC), datetime(2026, 7, 15, tzinfo=UTC)]
+                if tr.from_us is not None:
+                    samples.append(epoch_us_to_datetime_utc(tr.from_us))
+                if tr.to_us is not None:
+                    samples.append(epoch_us_to_datetime_utc(tr.to_us))
+                offsets = {s.astimezone(tz).utcoffset() for s in samples}
+                if len(offsets) == 1:
+                    off = next(iter(offsets))
+                    off_sec = int(off.total_seconds()) if off is not None else 0
+                    non_neg = tr.from_us is not None and tr.from_us >= 0
+                    if weekday is not None:
+                        if non_neg:
+                            tz_time_sql += (
+                                " AND started_at_us IS NOT NULL AND ((((started_at_us / 1000000) + ?) / 86400) + 3) % 7 = ?"
+                            )
+                        else:
+                            tz_time_sql += " AND started_at_us IS NOT NULL AND ((CAST(strftime('%w', (started_at_us / 1000000) + ?, 'unixepoch') AS INTEGER) + 6) % 7) = ?"
+                        tz_time_params.extend([off_sec, int(weekday)])
+                    if hour is not None:
+                        if non_neg:
+                            tz_time_sql += " AND started_at_us IS NOT NULL AND (((started_at_us / 1000000) + ?) / 3600) % 24 = ?"
+                        else:
+                            tz_time_sql += " AND started_at_us IS NOT NULL AND CAST(strftime('%H', (started_at_us / 1000000) + ?, 'unixepoch') AS INTEGER) = ?"
+                        tz_time_params.extend([off_sec, int(hour)])
+                else:
+                    python_time_filter = True
+
+        # Exact SQL mirror of RunEligibilityPolicy.is_counted_run / is_child_run / missing_start
+        valid_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.VALID_STATUSES))
+        term_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.TERMINAL_STATUSES))
+        is_child_expr = "(parent_run_id IS NOT NULL AND TRIM(parent_run_id) != '')"
+        is_counted_expr = (
+            f"NOT {is_child_expr} "
+            "AND LOWER(TRIM(COALESCE(status, ''))) != 'visit_only' "
+            f"AND (TRIM(COALESCE(status, '')) = '' OR LOWER(TRIM(status)) IN ({valid_list})) "
+            "AND LOWER(TRIM(COALESCE(status, ''))) != 'missing_start' "
+            "AND ("
+            "  COALESCE(has_wal_pending, 0) = 1 "
+            "  OR LOWER(TRIM(COALESCE(completeness_status, ''))) != 'missing_start' "
+            f"  OR LOWER(TRIM(COALESCE(status, ''))) IN ({term_list})"
+            ")"
+        )
+        grp_case = (
+            f"CASE WHEN {is_counted_expr} THEN 'counted' "
+            f"WHEN {is_child_expr} THEN 'subflow' "
+            "WHEN LOWER(TRIM(COALESCE(completeness_status, ''))) = 'missing_start' THEN 'orphan' "
+            "ELSE 'uncounted' END"
+        )
+
+        base_where = " AND ".join(clauses) + dept_sql + time_sql + tz_time_sql
+        base_params = [*params, *dept_params, *time_params, *tz_time_params]
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
         valid_group = run_group
-        with self.db.transaction() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(
-                    f"SELECT * FROM workflow_runs_v2 WHERE {base_where} ORDER BY started_at_us DESC, started_at DESC"
-                ),
-                tuple(base_params),
-            )
-            all_rows = [_row_to_dict(r) for r in cur.fetchall()]
 
-        if weekday is not None or hour is not None:
-            from zoneinfo import ZoneInfo
+        filter_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "org": scope.organization_id,
+                    "dept": sorted(scope.department_ids) if scope.restrict_departments else None,
+                    "wf": workflow_id,
+                    "inst": installation_id,
+                    "st": status,
+                    "ver": version,
+                    "cat": category,
+                    "grp": valid_group,
+                    "from": date_from,
+                    "to": date_to,
+                    "tz": tr.timezone,
+                    "wd": weekday,
+                    "hr": hour,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
 
-            from app.domain.timestamps import epoch_us_to_datetime_utc
+        cursor_tuple: tuple[int, str, str] | None = None
+        if cursor:
+            try:
+                raw_c = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
+                if raw_c.get("org") != scope.organization_id or raw_c.get("fd") != filter_digest:
+                    raise ValueError("cursor_scope_mismatch")
+                cursor_tuple = (int(raw_c["ts"]), str(raw_c["inst"]), str(raw_c["rid"]))
+            except Exception as exc:
+                raise ReportTimeRangeError("INVALID_CURSOR", "Malformed or mismatched pagination cursor") from exc
 
+        if python_time_filter:
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT *, ({grp_case}) AS run_group FROM workflow_runs_v2 WHERE {base_where} "
+                        "ORDER BY started_at_us DESC, installation_id DESC, run_id DESC"
+                    ),
+                    tuple(base_params),
+                )
+                all_rows = [_row_to_dict(r) for r in cur.fetchall()]
             tz = ZoneInfo(tr.timezone)
-            filtered_time_rows: list[dict[str, Any]] = []
+            kept: list[dict[str, Any]] = []
             for rd in all_rows:
                 raw_us = rd.get("started_at_us")
                 if raw_us is None:
@@ -1735,28 +1856,92 @@ class TelemetryRepository:
                     continue
                 if hour is not None and local_dt.hour != int(hour):
                     continue
-                filtered_time_rows.append(rd)
-            all_rows = filtered_time_rows
+                kept.append(rd)
+            group_counts = {"counted": 0, "subflow": 0, "orphan": 0, "uncounted": 0}
+            for rd in kept:
+                group_counts[str(rd["run_group"])] += 1
+            all_total = len(kept)
+            filtered = kept if valid_group == "all" else [r for r in kept if r["run_group"] == valid_group]
+            total = len(filtered)
+            items = filtered[safe_offset : safe_offset + safe_limit]
+            return {
+                "total": total,
+                "allTotal": all_total,
+                "runGroup": valid_group,
+                "groupCounts": group_counts,
+                "limit": safe_limit,
+                "offset": safe_offset,
+                "nextCursor": None,
+                "items": items,
+            }
 
-        group_counts = {"counted": 0, "subflow": 0, "orphan": 0, "uncounted": 0}
-        classified: list[dict[str, Any]] = []
-        for rd in all_rows:
-            if RunEligibilityPolicy.is_counted_run(rd):
-                grp = "counted"
-            elif RunEligibilityPolicy.is_child_run(rd):
-                grp = "subflow"
-            elif str(rd.get("completeness_status") or "") == "missing_start":
-                grp = "orphan"
-            else:
-                grp = "uncounted"
-            group_counts[grp] += 1
-            rd["run_group"] = grp
-            classified.append(rd)
+        page_where = base_where
+        page_params = list(base_params)
+        if valid_group == "counted":
+            page_where += f" AND ({is_counted_expr})"
+        elif valid_group == "subflow":
+            page_where += f" AND ({is_child_expr}) AND NOT ({is_counted_expr})"
+        elif valid_group == "orphan":
+            page_where += f" AND NOT ({is_child_expr}) AND NOT ({is_counted_expr}) AND LOWER(TRIM(COALESCE(completeness_status, ''))) = 'missing_start'"
+        elif valid_group == "uncounted":
+            page_where += f" AND NOT ({is_child_expr}) AND NOT ({is_counted_expr}) AND LOWER(TRIM(COALESCE(completeness_status, ''))) != 'missing_start'"
 
-        all_total = len(classified)
-        filtered = classified if valid_group == "all" else [r for r in classified if r["run_group"] == valid_group]
-        total = len(filtered)
-        items = filtered[safe_offset : safe_offset + safe_limit]
+        if cursor_tuple is not None:
+            c_ts, c_inst, c_rid = cursor_tuple
+            page_where += (
+                " AND (started_at_us < ? OR (started_at_us = ? AND installation_id < ?) "
+                "OR (started_at_us = ? AND installation_id = ? AND run_id < ?))"
+            )
+            page_params.extend([c_ts, c_ts, c_inst, c_ts, c_inst, c_rid])
+            limit_clause = "LIMIT ?"
+            page_params.append(safe_limit + 1)
+        else:
+            limit_clause = "LIMIT ? OFFSET ?"
+            page_params.extend([safe_limit + 1, safe_offset])
+
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT ({grp_case}) AS rg, COUNT(*) AS cnt FROM workflow_runs_v2 WHERE {base_where} GROUP BY rg"
+                ),
+                tuple(base_params),
+            )
+            group_counts = {"counted": 0, "subflow": 0, "orphan": 0, "uncounted": 0}
+            for gr in cur.fetchall():
+                gd = _row_to_dict(gr)
+                rg_key = str(gd.get("rg") or "uncounted")
+                if rg_key in group_counts:
+                    group_counts[rg_key] = int(gd.get("cnt") or 0)
+
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT *, ({grp_case}) AS run_group FROM workflow_runs_v2 WHERE {page_where} "
+                    f"ORDER BY started_at_us DESC, installation_id DESC, run_id DESC {limit_clause}"
+                ),
+                tuple(page_params),
+            )
+            page_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+        has_more = len(page_rows) > safe_limit
+        items = page_rows[:safe_limit]
+        next_cursor: str | None = None
+        if has_more and items and items[-1].get("started_at_us") is not None:
+            last = items[-1]
+            c_payload = json.dumps(
+                {
+                    "org": scope.organization_id,
+                    "fd": filter_digest,
+                    "ts": int(last["started_at_us"]),
+                    "inst": str(last.get("installation_id") or ""),
+                    "rid": str(last.get("run_id") or ""),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            next_cursor = base64.urlsafe_b64encode(c_payload).decode("ascii")
+
+        all_total = sum(group_counts.values())
+        total = all_total if valid_group == "all" else group_counts[valid_group]
         return {
             "total": total,
             "allTotal": all_total,
@@ -1764,6 +1949,7 @@ class TelemetryRepository:
             "groupCounts": group_counts,
             "limit": safe_limit,
             "offset": safe_offset,
+            "nextCursor": next_cursor,
             "items": items,
         }
 
@@ -2385,7 +2571,7 @@ class TelemetryRepository:
                 win_params = list(bt_params)
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT sync_trigger, queue_remaining, received_at_us "
+                    "SELECT sync_trigger, root_trigger, queue_remaining, policy_revision, received_at_us "
                     "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + win_sql + " "
                     "ORDER BY received_at_us DESC, batch_id DESC"
                 ),
@@ -2393,21 +2579,68 @@ class TelemetryRepository:
             )
             w_batches = [_row_to_dict(r) for r in cur.fetchall()]
             b_total = len(w_batches)
-            b_sched = sum(
-                1 for b in w_batches if str(b.get("sync_trigger") or "").lower() in {"scheduled", "alarm", "auto", "retry"}
-            )
-            b_catchup = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() == "catchup")
-            b_manual = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() == "manual")
-            b_unknown = max(0, b_total - b_sched - b_catchup - b_manual)
+
+            def _effective_trigger(b: dict[str, Any]) -> str:
+                raw_root = str(b.get("root_trigger") or "").strip().lower()
+                raw_trig = str(b.get("sync_trigger") or "").strip().lower()
+                if raw_trig == "retry" and raw_root in {"scheduled", "manual", "catchup"}:
+                    return raw_root
+                return raw_trig or raw_root
+
+            b_sched = sum(1 for b in w_batches if _effective_trigger(b) in {"scheduled", "alarm", "auto"})
+            b_retry_unknown = sum(1 for b in w_batches if _effective_trigger(b) == "retry")
+            b_catchup = sum(1 for b in w_batches if _effective_trigger(b) == "catchup")
+            b_manual = sum(1 for b in w_batches if _effective_trigger(b) == "manual")
+            b_unknown = max(0, b_total - b_sched - b_retry_unknown - b_catchup - b_manual)
             # Strictly inspect ONLY the latest batch in window; never skip NULL to reuse a stale prior reading.
             raw_latest_q = w_batches[0].get("queue_remaining") if w_batches else None
             latest_q: int | None = int(raw_latest_q) if raw_latest_q is not None else None
+
+            # Inspect post-ACK sync session receipts (distinct from pre-send batch snapshot!)
+            sess_clauses = ["organization_id = ?"]
+            sess_params: list[Any] = [scope.organization_id]
+            if installation_id:
+                sess_clauses.append("installation_id = ?")
+                sess_params.append(installation_id)
+            if window_scoped and wf_us is not None and wt_us is not None:
+                sess_win_sql = " AND received_at_us >= ? AND received_at_us < ?"
+                sess_win_params: list[Any] = [wf_us, wt_us]
+            else:
+                sess_win_sql = ""
+                sess_win_params = []
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT sync_session_id, policy_revision, trigger, root_trigger, queue_state, "
+                    "pending_count, cohort_high_water_seq, cohort_pending_count, queue_snapshot_at, "
+                    "queue_snapshot_stage, result "
+                    "FROM telemetry_sync_sessions WHERE " + " AND ".join(sess_clauses) + sess_win_sql + " "
+                    "ORDER BY received_at_us DESC LIMIT 1"
+                ),
+                tuple([*sess_params, *sess_win_params]),
+            )
+            latest_sess_raw = cur.fetchone()
+            latest_sess = _row_to_dict(latest_sess_raw) if latest_sess_raw else None
+            post_ack_verified = latest_sess is not None and latest_sess.get("queue_snapshot_stage") == "after_ack_commit"
+            post_ack_state = str(latest_sess["queue_state"]) if latest_sess else "unknown"
+            post_ack_pending = (
+                int(latest_sess["pending_count"]) if (latest_sess and latest_sess.get("pending_count") is not None) else None
+            )
+            post_ack_cohort_drained = (
+                (int(latest_sess["cohort_pending_count"]) == 0)
+                if (latest_sess and latest_sess.get("cohort_pending_count") is not None)
+                else None
+            )
+
             if b_total == 0:
                 trig_status = "no_batches"
             elif b_sched > 0:
                 trig_status = "scheduled_verified"
             elif b_manual > 0:
                 trig_status = "manual_only"
+            elif b_catchup > 0:
+                trig_status = "catchup_only"
+            elif b_retry_unknown > 0:
+                trig_status = "retry_origin_unknown"
             else:
                 trig_status = "trigger_missing"
             window_sync_evidence: dict[str, Any] = {
@@ -2418,12 +2651,25 @@ class TelemetryRepository:
                 "scheduledBatchCount": b_sched,
                 "catchupBatchCount": b_catchup,
                 "manualBatchCount": b_manual,
-                "unknownTriggerBatchCount": b_unknown,
+                "unknownTriggerBatchCount": b_unknown + b_retry_unknown,
                 "hasScheduledSync": b_sched > 0,
                 "manualOnly": b_total > 0 and b_manual > 0 and b_sched == 0,
                 "triggerEvidenceStatus": trig_status,
                 "latestQueueRemaining": latest_q,
+                "preSendQueueRemaining": latest_q,
                 "queueState": "unknown" if latest_q is None else ("drained" if latest_q == 0 else "backlog_remaining"),
+                "postAckReceiptVerified": post_ack_verified,
+                "postAckQueueState": post_ack_state,
+                "postAckPendingCount": post_ack_pending,
+                "postAckCohortDrained": post_ack_cohort_drained,
+                "postAckSnapshotAt": latest_sess.get("queue_snapshot_at") if latest_sess else None,
+                "latestPolicyRevision": int(latest_sess["policy_revision"])
+                if (latest_sess and latest_sess.get("policy_revision") is not None)
+                else (
+                    int(w_batches[0]["policy_revision"])
+                    if (w_batches and w_batches[0].get("policy_revision") is not None)
+                    else None
+                ),
             }
         else:
             recv_batch_events = 0
@@ -2830,6 +3076,103 @@ class TelemetryRepository:
                 (status, scope.organization_id, fingerprint),
             )
             return bool(cur.rowcount)
+
+    def upsert_sync_session_receipt(
+        self,
+        organization_id: str,
+        installation_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Idempotently record a post-ACK sync session receipt without touching business metrics."""
+        now_iso = utc_now_iso()
+        now_us = int(datetime.now(UTC).timestamp() * 1_000_000)
+        sync_session_id = str(payload["syncSessionId"])
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "INSERT INTO telemetry_sync_sessions ("
+                    "organization_id, installation_id, sync_session_id, policy_id, policy_revision, "
+                    "trigger, root_trigger, parent_sync_session_id, retry_of_session_id, window_date, "
+                    "window_start, window_end, window_timezone, started_at, completed_at, "
+                    "cohort_high_water_seq, cohort_target_count, cohort_acked_count, cohort_pending_count, "
+                    "cohort_quarantined_count, claimed_count, accepted_count, duplicate_count, "
+                    "permanently_rejected_count, retryable_rejected_count, pending_count, in_flight_count, "
+                    "quarantined_count, dead_letter_count, locally_acknowledged_count, queue_snapshot_stage, "
+                    "queue_snapshot_at, queue_state, result, error_code, received_at, received_at_us"
+                    ") VALUES (" + ", ".join(["?"] * 37) + ") "
+                    "ON CONFLICT (organization_id, installation_id, sync_session_id) DO NOTHING"
+                ),
+                (
+                    organization_id,
+                    installation_id,
+                    sync_session_id,
+                    payload.get("policyId"),
+                    payload.get("policyRevision"),
+                    str(payload.get("trigger") or "unknown"),
+                    payload.get("rootTrigger"),
+                    payload.get("parentSyncSessionId"),
+                    payload.get("retryOfSessionId"),
+                    payload.get("windowDate"),
+                    payload.get("windowStart"),
+                    payload.get("windowEnd"),
+                    payload.get("windowTimezone"),
+                    payload.get("startedAt"),
+                    payload.get("completedAt"),
+                    payload.get("cohortHighWaterSeq"),
+                    payload.get("cohortTargetCount"),
+                    payload.get("cohortAckedCount"),
+                    payload.get("cohortPendingCount"),
+                    payload.get("cohortQuarantinedCount"),
+                    int(payload.get("claimedCount") or 0),
+                    int(payload.get("acceptedCount") or 0),
+                    int(payload.get("duplicateCount") or 0),
+                    int(payload.get("permanentlyRejectedCount") or 0),
+                    int(payload.get("retryableRejectedCount") or 0),
+                    payload.get("pendingCount"),
+                    payload.get("inFlightCount"),
+                    payload.get("quarantinedCount"),
+                    payload.get("deadLetterCount"),
+                    payload.get("locallyAcknowledgedCount"),
+                    str(payload.get("queueSnapshotStage") or "after_ack_commit"),
+                    payload.get("queueSnapshotAt"),
+                    str(payload.get("queueState") or "unknown"),
+                    str(payload.get("result") or "unknown"),
+                    payload.get("errorCode"),
+                    now_iso,
+                    now_us,
+                ),
+            )
+            inserted = cur.rowcount > 0
+        return {"ok": True, "syncSessionId": sync_session_id, "duplicate": not inserted, "receivedAt": now_iso}
+
+    def list_sync_sessions(
+        self,
+        scope: TenantScope,
+        installation_id: str | None = None,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        safe_lim = max(1, min(limit, 100))
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if installation_id:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT * FROM telemetry_sync_sessions "
+                        "WHERE organization_id = ? AND installation_id = ? "
+                        "ORDER BY received_at_us DESC LIMIT ?"
+                    ),
+                    (scope.organization_id, installation_id, safe_lim),
+                )
+            else:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT * FROM telemetry_sync_sessions WHERE organization_id = ? ORDER BY received_at_us DESC LIMIT ?"
+                    ),
+                    (scope.organization_id, safe_lim),
+                )
+            return [_row_to_dict(r) for r in cur.fetchall()]
 
     def list_installations(self, scope: TenantScope) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:

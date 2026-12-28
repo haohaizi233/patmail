@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,9 +12,13 @@ from typing import Any
 
 
 class Database:
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, pool_min: int = 1, pool_max: int = 20) -> None:
         self.database_url = database_url
         self.is_postgres = database_url.startswith(("postgres://", "postgresql://"))
+        self._pool_min = max(1, int(pool_min))
+        self._pool_max = max(self._pool_min, int(pool_max))
+        self._pool_lock = threading.Lock()
+        self._pg_pool: Any = None
         if not self.is_postgres:
             raw_path = database_url.removeprefix("sqlite:///")
             self.sqlite_path = Path(raw_path)
@@ -22,15 +27,59 @@ class Database:
         else:
             self.sqlite_path = Path(":memory:")
 
+    def _ensure_pg_pool(self) -> Any:
+        if self._pg_pool is not None:
+            return self._pg_pool
+        with self._pool_lock:
+            if self._pg_pool is None:
+                from psycopg2.extras import RealDictCursor
+                from psycopg2.pool import ThreadedConnectionPool
+
+                self._pg_pool = ThreadedConnectionPool(
+                    self._pool_min,
+                    self._pool_max,
+                    self.database_url,
+                    cursor_factory=RealDictCursor,
+                )
+        return self._pg_pool
+
+    def close_pool(self) -> None:
+        with self._pool_lock:
+            if self._pg_pool is not None:
+                self._pg_pool.closeall()
+                self._pg_pool = None
+
+    def pool_stats(self) -> dict[str, Any]:
+        if not self.is_postgres:
+            return {"backend": "sqlite", "pooled": False}
+        pool = self._pg_pool
+        if pool is None:
+            return {
+                "backend": "postgresql",
+                "pooled": True,
+                "initialized": False,
+                "minConn": self._pool_min,
+                "maxConn": self._pool_max,
+            }
+        return {
+            "backend": "postgresql",
+            "pooled": True,
+            "initialized": True,
+            "minConn": self._pool_min,
+            "maxConn": self._pool_max,
+            "inUse": len(getattr(pool, "_used", {})),
+            "idle": len(getattr(pool, "_pool", [])),
+        }
+
     def _connect(self) -> Any:
         if self.is_postgres:
-            import psycopg2
-            from psycopg2.extras import RealDictCursor
-
-            return psycopg2.connect(self.database_url, cursor_factory=RealDictCursor)
+            return self._ensure_pg_pool().getconn()
         conn = sqlite3.connect(str(self.sqlite_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-32000;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
@@ -42,14 +91,31 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[Any]:
         conn = self._connect()
+        discard = False
         try:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            if self.is_postgres:
+                try:
+                    if getattr(conn, "closed", 0) == 0:
+                        conn.rollback()
+                    else:
+                        discard = True
+                except Exception:
+                    discard = True
+            else:
+                conn.rollback()
             raise
         finally:
-            conn.close()
+            if self.is_postgres:
+                pool = self._pg_pool
+                if pool is not None:
+                    pool.putconn(conn, close=discard or bool(getattr(conn, "closed", 0)))
+                else:
+                    conn.close()
+            else:
+                conn.close()
 
     def init_schema(self, migration_path: Path) -> None:
         ddl = migration_path.read_text(encoding="utf-8")
@@ -901,6 +967,206 @@ class Database:
                     "pseudonymous_user_id, duration_ms"
                     ")"
                 )
+
+    def ensure_phase12_2_schema(self) -> None:
+        """Idempotently add Phase 12.2 dimension indexes, sync session receipts, ops alerts, and retention tables."""
+        batch_cols = [
+            ("sync_session_id", "TEXT"),
+            ("root_trigger", "TEXT"),
+            ("parent_sync_session_id", "TEXT"),
+            ("retry_of_session_id", "TEXT"),
+            ("policy_revision", "INTEGER"),
+            ("effective_window_start", "TEXT"),
+            ("effective_window_end", "TEXT"),
+            ("effective_timezone", "TEXT"),
+            ("cohort_high_water_seq", "BIGINT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in batch_cols:
+                    cur.execute(f"ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_batches)")
+                existing = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for name, col_type in batch_cols:
+                    if name not in existing:
+                        cur.execute(f"ALTER TABLE telemetry_batches ADD COLUMN {name} {col_type}")
+
+            # Dimension-specific analytics indexes (keep idx_runs_v2_org_started_us uncontested on PG16)
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_wf_started_us "
+                "ON workflow_runs_v2 (organization_id, workflow_id, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_dept_started_us "
+                "ON workflow_runs_v2 (organization_id, department_id, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_ver_started_us "
+                "ON workflow_runs_v2 (organization_id, extension_version, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_inst_started_us "
+                "ON workflow_runs_v2 (organization_id, installation_id, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_last_wf_outcome "
+                "ON business_operation_states (organization_id, last_occurred_at_us, workflow_id, effective_outcome)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_biz_ops_org_inst_run "
+                "ON business_operation_states (organization_id, installation_id, run_id)"
+            )
+            if not self.is_postgres:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_v2_p122_analytics "
+                    "ON workflow_runs_v2 ("
+                    "organization_id, started_at_us, workflow_id, department_id, extension_version, category_id, "
+                    "status, parent_run_id, completeness_status, has_wal_pending, installation_id, "
+                    "pseudonymous_user_id, duration_ms, error_count"
+                    ")"
+                )
+                cur.execute("DROP INDEX IF EXISTS idx_biz_ops_p122_cover")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_biz_ops_p122_cover "
+                    "ON business_operation_states ("
+                    "organization_id, installation_id, run_id, last_occurred_at_us, workflow_id, department_id, "
+                    "operation_id, metric_id, business_unit, measurement_version, effective_outcome, "
+                    "certainty, item_count, failure_attempt_count, first_occurred_at"
+                    ")"
+                )
+
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS telemetry_sync_sessions ("
+                "organization_id TEXT NOT NULL, "
+                "installation_id TEXT NOT NULL, "
+                "sync_session_id TEXT NOT NULL, "
+                "policy_id TEXT, "
+                "policy_revision INTEGER, "
+                "trigger TEXT NOT NULL, "
+                "root_trigger TEXT, "
+                "parent_sync_session_id TEXT, "
+                "retry_of_session_id TEXT, "
+                "window_date TEXT, "
+                "window_start TEXT, "
+                "window_end TEXT, "
+                "window_timezone TEXT, "
+                "started_at TEXT, "
+                "completed_at TEXT, "
+                "cohort_high_water_seq BIGINT, "
+                "cohort_target_count INTEGER, "
+                "cohort_acked_count INTEGER, "
+                "cohort_pending_count INTEGER, "
+                "cohort_quarantined_count INTEGER, "
+                "claimed_count INTEGER NOT NULL DEFAULT 0, "
+                "accepted_count INTEGER NOT NULL DEFAULT 0, "
+                "duplicate_count INTEGER NOT NULL DEFAULT 0, "
+                "permanently_rejected_count INTEGER NOT NULL DEFAULT 0, "
+                "retryable_rejected_count INTEGER NOT NULL DEFAULT 0, "
+                "pending_count INTEGER, "
+                "in_flight_count INTEGER, "
+                "quarantined_count INTEGER, "
+                "dead_letter_count INTEGER, "
+                "locally_acknowledged_count INTEGER, "
+                "queue_snapshot_stage TEXT NOT NULL DEFAULT 'after_ack_commit', "
+                "queue_snapshot_at TEXT, "
+                "queue_state TEXT NOT NULL DEFAULT 'unknown', "
+                "result TEXT NOT NULL DEFAULT 'unknown', "
+                "error_code TEXT, "
+                "received_at TEXT NOT NULL, "
+                "received_at_us BIGINT NOT NULL, "
+                "PRIMARY KEY (organization_id, installation_id, sync_session_id))"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_sessions_org_inst_received "
+                "ON telemetry_sync_sessions (organization_id, installation_id, received_at_us DESC)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS operational_alerts ("
+                "alert_id TEXT PRIMARY KEY, "
+                "organization_id TEXT NOT NULL, "
+                "rule_id TEXT NOT NULL, "
+                "dedup_key TEXT NOT NULL, "
+                "severity TEXT NOT NULL, "
+                "scope TEXT NOT NULL, "
+                "status TEXT NOT NULL, "
+                "title TEXT NOT NULL, "
+                "detail TEXT NOT NULL, "
+                "observed_value DOUBLE PRECISION, "
+                "threshold_value DOUBLE PRECISION, "
+                "sample_size INTEGER NOT NULL DEFAULT 0, "
+                "consecutive_failures INTEGER NOT NULL DEFAULT 0, "
+                "consecutive_ok INTEGER NOT NULL DEFAULT 0, "
+                "remediation TEXT, "
+                "first_triggered_at TEXT NOT NULL, "
+                "last_evaluated_at TEXT NOT NULL, "
+                "last_notified_at TEXT, "
+                "resolved_at TEXT, "
+                "acknowledged_by TEXT, "
+                "acknowledged_at TEXT, "
+                "silenced_until TEXT, "
+                "updated_at TEXT NOT NULL)"
+            )
+            cur.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_ops_alerts_org_dedup ON operational_alerts (organization_id, dedup_key)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ops_alerts_org_status ON operational_alerts (organization_id, status, severity)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS operational_alert_events ("
+                "event_id TEXT PRIMARY KEY, "
+                "organization_id TEXT NOT NULL, "
+                "alert_id TEXT NOT NULL, "
+                "action TEXT NOT NULL, "
+                "actor_id TEXT, "
+                "note TEXT, "
+                "created_at TEXT NOT NULL)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ops_alert_events_alert "
+                "ON operational_alert_events (organization_id, alert_id, created_at DESC)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS retention_archive_manifests ("
+                "manifest_id TEXT PRIMARY KEY, "
+                "organization_id TEXT NOT NULL, "
+                "table_name TEXT NOT NULL, "
+                "range_from_us BIGINT NOT NULL, "
+                "range_to_us BIGINT NOT NULL, "
+                "row_count BIGINT NOT NULL, "
+                "watermark TEXT, "
+                "content_digest TEXT NOT NULL, "
+                "archived_at TEXT NOT NULL, "
+                "archived_by TEXT NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'active')"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_retention_manifests_org_range "
+                "ON retention_archive_manifests (organization_id, table_name, range_from_us, range_to_us)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS backup_verification_records ("
+                "record_id TEXT PRIMARY KEY, "
+                "organization_id TEXT NOT NULL, "
+                "backup_id TEXT NOT NULL, "
+                "verified_at TEXT NOT NULL, "
+                "duration_ms INTEGER, "
+                "size_bytes BIGINT, "
+                "baseline_matched INTEGER NOT NULL DEFAULT 0, "
+                "details_json TEXT)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_backup_verif_org_time "
+                "ON backup_verification_records (organization_id, verified_at DESC)"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS org_cache_watermarks ("
+                "organization_id TEXT PRIMARY KEY, "
+                "version BIGINT NOT NULL DEFAULT 1, "
+                "updated_at TEXT NOT NULL)"
+            )
 
     def health_check(self) -> bool:
         try:

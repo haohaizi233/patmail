@@ -49,6 +49,11 @@ class Settings:
     allow_public_enroll: bool = False
     allow_auto_enroll: bool = False
     report_timezone: str = "Asia/Shanghai"
+    db_pool_min: int = 1
+    db_pool_max: int = 20
+    analytics_cache_enabled: bool = True
+    analytics_cache_max_entries: int = 256
+    analytics_cache_ttl_seconds: float = 30.0
 
     def validate_startup(self) -> None:
         try:
@@ -83,4 +88,9 @@ def load_settings() -> Settings:
         allow_public_enroll=_parse_bool_env("TELEMETRY_ALLOW_PUBLIC_ENROLL", False),
         allow_auto_enroll=_parse_bool_env("TELEMETRY_ALLOW_AUTO_ENROLL", False),
         report_timezone=os.getenv("TELEMETRY_REPORT_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
+        db_pool_min=max(1, int(os.getenv("TELEMETRY_DB_POOL_MIN", "1"))),
+        db_pool_max=max(2, int(os.getenv("TELEMETRY_DB_POOL_MAX", "20"))),
+        analytics_cache_enabled=_parse_bool_env("TELEMETRY_ANALYTICS_CACHE_ENABLED", True),
+        analytics_cache_max_entries=max(1, int(os.getenv("TELEMETRY_ANALYTICS_CACHE_MAX_ENTRIES", "256"))),
+        analytics_cache_ttl_seconds=max(0.0, float(os.getenv("TELEMETRY_ANALYTICS_CACHE_TTL_SECONDS", "30"))),
     )

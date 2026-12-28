@@ -248,19 +248,20 @@ def _bucket_bounds(
     }
 
 
-def _counted_run_sql_predicate() -> str:
+def _counted_run_sql_predicate(alias: str = "") -> str:
     """SQL equivalent of RunEligibilityPolicy.is_counted_run(run, include_children=False)."""
+    pfx = f"{alias}." if alias else ""
     valid_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.VALID_STATUSES))
     term_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.TERMINAL_STATUSES))
     return (
-        "(parent_run_id IS NULL OR TRIM(parent_run_id) = '') "
-        "AND LOWER(TRIM(COALESCE(status, ''))) != 'visit_only' "
-        f"AND (TRIM(COALESCE(status, '')) = '' OR LOWER(TRIM(status)) IN ({valid_list})) "
-        "AND LOWER(TRIM(COALESCE(status, ''))) != 'missing_start' "
+        f"({pfx}parent_run_id IS NULL OR TRIM({pfx}parent_run_id) = '') "
+        f"AND LOWER(TRIM(COALESCE({pfx}status, ''))) != 'visit_only' "
+        f"AND (TRIM(COALESCE({pfx}status, '')) = '' OR LOWER(TRIM({pfx}status)) IN ({valid_list})) "
+        f"AND LOWER(TRIM(COALESCE({pfx}status, ''))) != 'missing_start' "
         "AND ("
-        "  COALESCE(has_wal_pending, 0) = 1 "
-        "  OR LOWER(TRIM(COALESCE(completeness_status, ''))) != 'missing_start' "
-        f"  OR LOWER(TRIM(COALESCE(status, ''))) IN ({term_list})"
+        f"  COALESCE({pfx}has_wal_pending, 0) = 1 "
+        f"  OR LOWER(TRIM(COALESCE({pfx}completeness_status, ''))) != 'missing_start' "
+        f"  OR LOWER(TRIM(COALESCE({pfx}status, ''))) IN ({term_list})"
         ")"
     )
 
@@ -312,6 +313,86 @@ def _compute_comparison_dates(
         return prev_start.isoformat(), prev_end.isoformat()
 
     return None
+
+
+def _aliased_time_sql(tr: ReportTimeRange, column_key: str, alias: str = "") -> tuple[str, list[Any]]:
+    sql, params = tr.sql_clause(column_key)
+    if alias and sql:
+        sql = sql.replace(column_key, f"{alias}.{column_key}")
+    return sql, params
+
+
+def _is_child_sql_predicate() -> str:
+    return "(parent_run_id IS NOT NULL AND TRIM(parent_run_id) != '')"
+
+
+def _interpolate_from_indexed_rows(rows: list[tuple[int, int, float]]) -> tuple[float, float]:
+    """Exact linear interpolation matching app.domain.analytics.percentile() from (rn, cnt, val) rows."""
+    if not rows:
+        return 0.0, 0.0
+    cnt = rows[0][1]
+    by_rn = {rn: val for rn, _c, val in rows}
+    if cnt == 1:
+        v = next(iter(by_rn.values()))
+        return float(v), float(v)
+
+    def _pct(p: float) -> float:
+        rank = (cnt - 1) * (p / 100.0)
+        lo = int(rank)
+        hi = lo if float(lo) == rank else lo + 1
+        v_lo = by_rn.get(lo + 1, by_rn.get(hi + 1, 0.0))
+        if lo == hi:
+            return float(v_lo)
+        v_hi = by_rn.get(hi + 1, v_lo)
+        w = rank - lo
+        return float(v_lo * (1.0 - w) + v_hi * w)
+
+    return _pct(50.0), _pct(95.0)
+
+
+def _baseline_applies_date(baseline: dict[str, Any], op_date: str) -> bool:
+    eff_from = str(baseline.get("effective_from") or "")[:10]
+    eff_until = str(baseline.get("effective_until") or "")[:10]
+    if eff_from and op_date < eff_from:
+        return False
+    return not (eff_until and op_date > eff_until)
+
+
+def _compute_volume_by_unit_from_agg(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate SQL-grouped business_operation_states rows into exact summarize_volume_by_unit() output."""
+    from app.domain.reconciliation import VALID_OUTCOME_KINDS
+
+    buckets: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    for row in rows:
+        unit = str(row.get("business_unit") or "unknown_unit")
+        ver = int(row.get("measurement_version") or 0)
+        wf_id = str(row.get("workflow_id") or "unknown")
+        metric_id = str(row.get("metric_id") or "default")
+        key = (unit, ver, wf_id, metric_id)
+        if key not in buckets:
+            buckets[key] = {
+                "businessUnit": unit,
+                "measurementVersion": ver,
+                "workflowId": wf_id,
+                "metricId": metric_id,
+                "verified": 0,
+                "failed": 0,
+                "pending": 0,
+                "skipped": 0,
+                "detected": 0,
+                "processed": 0,
+                "unknown": 0,
+                "failureAttempts": 0,
+            }
+        b = buckets[key]
+        outcome = str(row.get("effective_outcome") or "unknown").lower()
+        cnt = int(row.get("item_sum") or 0)
+        if outcome in VALID_OUTCOME_KINDS:
+            b[outcome] += cnt
+        else:
+            b["unknown"] += cnt
+        b["failureAttempts"] += int(row.get("failure_sum") or 0)
+    return [buckets[k] for k in sorted(buckets)]
 
 
 def _group_identity_mode(runs: list[dict[str, Any]]) -> tuple[str, int, int]:
@@ -494,6 +575,309 @@ class AnalyticsRepository:
         counted = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         return all_runs, counted, op_rows
 
+    def _build_run_base_filter_sql(
+        self,
+        scope: TenantScope,
+        tr: ReportTimeRange,
+        *,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        extension_version: str | None = None,
+        category: str | None = None,
+        alias: str = "",
+    ) -> tuple[str, list[Any]]:
+        pfx = f"{alias}." if alias else ""
+        dept_sql, dept_params = _dept_clause(scope, f"{pfx}department_id")
+        time_sql, time_params = _aliased_time_sql(tr, "started_at_us", alias)
+        extra = ""
+        extra_params: list[Any] = []
+        if workflow_id:
+            extra += f" AND {pfx}workflow_id = ?"
+            extra_params.append(workflow_id)
+        if installation_id:
+            extra += f" AND {pfx}installation_id = ?"
+            extra_params.append(installation_id)
+        if extension_version:
+            extra += f" AND {pfx}extension_version = ?"
+            extra_params.append(extension_version)
+        if category:
+            extra += f" AND {pfx}category_id = ?"
+            extra_params.append(category)
+        where = f"{pfx}organization_id = ?{dept_sql}{extra}{time_sql}"
+        return where, [scope.organization_id, *dept_params, *extra_params, *time_params]
+
+    def _query_group_percentiles_sql(
+        self,
+        where: str,
+        where_params: list[Any],
+        group_exprs: list[str],
+    ) -> dict[tuple[Any, ...], tuple[float, float]]:
+        """Compute exact P50/P95 duration_ms per group directly in SQL (PG PERCENTILE_CONT / SQLite window CTE)."""
+        sel_cols = ", ".join(f"{expr} AS g{i}" for i, expr in enumerate(group_exprs))
+        grp_cols = ", ".join(f"g{i}" for i in range(len(group_exprs)))
+        part_cols = ", ".join(group_exprs)
+        out: dict[tuple[Any, ...], tuple[float, float]] = {}
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if self.db.is_postgres:
+                sql = (
+                    f"SELECT {sel_cols}, "
+                    "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50, "
+                    "PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95 "
+                    f"FROM workflow_runs_v2 WHERE {where} AND duration_ms IS NOT NULL "
+                    f"GROUP BY {grp_cols}"
+                )
+                cur.execute(self.db.adapt_sql(sql), tuple(where_params))
+                for raw in cur.fetchall():
+                    d = _row_to_dict(raw)
+                    key = tuple(d[f"g{i}"] for i in range(len(group_exprs)))
+                    out[key] = (float(d["p50"]), float(d["p95"]))
+            else:
+                sql = (
+                    "WITH ranked AS ("
+                    f"  SELECT {sel_cols}, CAST(duration_ms AS REAL) AS dur, "
+                    f"  ROW_NUMBER() OVER (PARTITION BY {part_cols} ORDER BY duration_ms ASC) AS rn, "
+                    f"  COUNT(*) OVER (PARTITION BY {part_cols}) AS cnt "
+                    f"  FROM workflow_runs_v2 WHERE {where} AND duration_ms IS NOT NULL"
+                    ") "
+                    f"SELECT {grp_cols}, rn, cnt, dur FROM ranked "
+                    "WHERE rn = 1 OR rn = cnt "
+                    "OR rn IN ("
+                    "  CAST(((cnt - 1) * 0.5) AS INTEGER) + 1, "
+                    "  CAST(((cnt - 1) * 0.5) AS INTEGER) + 2, "
+                    "  CAST(((cnt - 1) * 0.95) AS INTEGER) + 1, "
+                    "  CAST(((cnt - 1) * 0.95) AS INTEGER) + 2"
+                    ")"
+                )
+                cur.execute(sql, tuple(where_params))
+                grouped: dict[tuple[Any, ...], list[tuple[int, int, float]]] = defaultdict(list)
+                for raw in cur.fetchall():
+                    d = _row_to_dict(raw)
+                    key = tuple(d[f"g{i}"] for i in range(len(group_exprs)))
+                    grouped[key].append((int(d["rn"]), int(d["cnt"]), float(d["dur"])))
+                for key, rows in grouped.items():
+                    out[key] = _interpolate_from_indexed_rows(rows)
+        return out
+
+    def _compute_period_core_sql(
+        self,
+        scope: TenantScope,
+        tr: ReportTimeRange,
+        baselines: list[dict[str, Any]],
+        *,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        extension_version: str | None = None,
+        category: str | None = None,
+        include_volume_details: bool = True,
+    ) -> dict[str, Any]:
+        """Pure SQL GROUP BY implementation of _compute_period_core (zero full-table Python dicts)."""
+        counted_pred = _counted_run_sql_predicate()
+        child_pred = _is_child_sql_predicate()
+        base_where, base_params = self._build_run_base_filter_sql(
+            scope,
+            tr,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+        )
+        valid_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.VALID_STATUSES))
+        term_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.TERMINAL_STATUSES))
+        child_counted_pred = (
+            "LOWER(TRIM(COALESCE(status, ''))) != 'visit_only' "
+            f"AND (TRIM(COALESCE(status, '')) = '' OR LOWER(TRIM(status)) IN ({valid_list})) "
+            "AND LOWER(TRIM(COALESCE(status, ''))) != 'missing_start' "
+            "AND ("
+            "  COALESCE(has_wal_pending, 0) = 1 "
+            "  OR LOWER(TRIM(COALESCE(completeness_status, ''))) != 'missing_start' "
+            f"  OR LOWER(TRIM(COALESCE(status, ''))) IN ({term_list})"
+            ")"
+        )
+        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
+        op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
+        op_extra = ""
+        op_extra_params: list[Any] = []
+        if workflow_id:
+            op_extra += " AND o.workflow_id = ?"
+            op_extra_params.append(workflow_id)
+        if installation_id:
+            op_extra += " AND o.installation_id = ?"
+            op_extra_params.append(installation_id)
+        if extension_version or category:
+            op_from = (
+                "business_operation_states o "
+                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+            )
+            r_where, r_params = self._build_run_base_filter_sql(
+                scope,
+                tr,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+                alias="r",
+            )
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
+            op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
+        else:
+            op_from = "business_operation_states o"
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
+            op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
+
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT "
+                    f"SUM(CASE WHEN {counted_pred} THEN 1 ELSE 0 END) AS total_runs, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS wf_completed, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS wf_partial, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS wf_failed, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'cancelled' THEN 1 ELSE 0 END) AS wf_cancelled, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'blocked' THEN 1 ELSE 0 END) AS wf_blocked, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'interrupted' THEN 1 ELSE 0 END) AS wf_interrupted, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'no_op' THEN 1 ELSE 0 END) AS wf_no_op, "
+                    f"SUM(CASE WHEN {counted_pred} AND LOWER(COALESCE(status,'')) = 'unknown' THEN 1 ELSE 0 END) AS wf_unknown, "
+                    f"SUM(CASE WHEN {child_pred} AND {child_counted_pred} THEN 1 ELSE 0 END) AS sub_count, "
+                    f"SUM(CASE WHEN NOT {child_pred} AND NOT ({counted_pred}) THEN 1 ELSE 0 END) AS incomplete_count, "
+                    f"SUM(CASE WHEN {counted_pred} AND COALESCE(completeness_status,'') = 'missing_terminal' THEN 1 ELSE 0 END) AS missing_term, "
+                    f"COUNT(DISTINCT CASE WHEN {counted_pred} THEN installation_id END) AS active_terminals, "
+                    f"COUNT(DISTINCT CASE WHEN {counted_pred} AND pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                    f"SUM(CASE WHEN {counted_pred} AND pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                    f"SUM(CASE WHEN {counted_pred} THEN COALESCE(duration_ms, 0) ELSE 0 END) AS wall_ms "
+                    f"FROM workflow_runs_v2 WHERE {base_where}"
+                ),
+                tuple(base_params),
+            )
+            rr = _row_to_dict(cur.fetchone())
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, COUNT(*) AS cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS fail_cnt "
+                    f"FROM workflow_runs_v2 WHERE {base_where} AND {counted_pred} GROUP BY workflow_id"
+                ),
+                tuple(base_params),
+            )
+            wf_stats = [_row_to_dict(r) for r in cur.fetchall()]
+
+            if include_volume_details:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, "
+                        "o.effective_outcome, o.certainty, "
+                        "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum, "
+                        "SUM(COALESCE(o.failure_attempt_count, 0)) AS failure_sum "
+                        f"FROM {op_from} WHERE {op_where} "
+                        "GROUP BY o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, o.effective_outcome, o.certainty"
+                    ),
+                    tuple(op_params),
+                )
+                op_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(DISTINCT CASE WHEN LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
+                        "THEN o.installation_id || ':' || o.workflow_id || ':' || o.operation_id END) AS conf_ops "
+                        f"FROM {op_from} WHERE {op_where}"
+                    ),
+                    tuple(op_params),
+                )
+                conf_ops = int(_row_to_dict(cur.fetchone()).get("conf_ops") or 0)
+            else:
+                op_agg_rows = []
+                conf_ops = 0
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT o.workflow_id, "
+                    "SUBSTR(COALESCE(NULLIF(o.first_occurred_at, ''), o.last_occurred_at), 1, 10) AS op_day, "
+                    "SUM(COALESCE(o.item_count, 0)) AS item_sum "
+                    f"FROM {op_from} WHERE {op_where} AND LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
+                    "GROUP BY o.workflow_id, op_day"
+                ),
+                tuple(op_params),
+            )
+            bl_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+        total = int(rr.get("total_runs") or 0)
+        wf_completed = int(rr.get("wf_completed") or 0)
+        wf_partial = int(rr.get("wf_partial") or 0)
+        wf_failed = int(rr.get("wf_failed") or 0)
+        active_users = int(rr.get("active_users") or 0)
+        user_run_count = int(rr.get("user_run_count") or 0)
+        active_terminals = int(rr.get("active_terminals") or 0)
+        if total == 0:
+            identity_mode = "none"
+        elif active_users == 0:
+            identity_mode = "terminal_only"
+        elif user_run_count < total:
+            identity_mode = "mixed"
+        else:
+            identity_mode = "pseudonymous_user"
+
+        active_wfs = {str(w["workflow_id"]) for w in wf_stats if w.get("workflow_id")}
+        vol_by_unit = _compute_volume_by_unit_from_agg(op_agg_rows)
+        verified_items = sum(int(v["verified"]) for v in vol_by_unit)
+        failed_items = sum(int(v["failed"]) for v in vol_by_unit)
+        pending_items = sum(int(v["pending"]) for v in vol_by_unit)
+        skipped_items = sum(int(v["skipped"]) for v in vol_by_unit)
+        unknown_items = sum(int(v["unknown"]) for v in vol_by_unit)
+        fact_count = sum(int(r.get("op_cnt") or 0) for r in op_agg_rows)
+
+        baseline_sec = 0.0
+        matched_any = False
+        bl_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for b in baselines:
+            bl_by_wf[str(b["workflow_id"])].append(b)
+        for br in bl_rows:
+            wid = str(br.get("workflow_id") or "")
+            op_day = str(br.get("op_day") or "")
+            wf_bl = [b for b in bl_by_wf.get(wid, []) if _baseline_applies_date(b, op_day)]
+            if wf_bl:
+                matched_any = True
+                chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
+                baseline_sec += int(br.get("item_sum") or 0) * float(chosen["baseline_seconds_per_unit"])
+
+        return {
+            "totalRuns": total,
+            "workflowCompletedCount": wf_completed,
+            "workflowPartialCount": wf_partial,
+            "workflowFailedCount": wf_failed,
+            "workflowCancelledCount": int(rr.get("wf_cancelled") or 0),
+            "workflowBlockedCount": int(rr.get("wf_blocked") or 0),
+            "workflowInterruptedCount": int(rr.get("wf_interrupted") or 0),
+            "noOpRunCount": int(rr.get("wf_no_op") or 0),
+            "unknownOutcomeRunCount": int(rr.get("wf_unknown") or 0),
+            "incompleteRunCount": int(rr.get("incomplete_count") or 0),
+            "subWorkflowRunCount": int(rr.get("sub_count") or 0),
+            "missingTerminalRuns": int(rr.get("missing_term") or 0),
+            "identityMode": identity_mode,
+            "activeUsers": active_users,
+            "activeTerminals": active_terminals,
+            "activeWorkflowIds": active_wfs,
+            "activeWorkflowCount": len(active_wfs),
+            "confirmedOperationCount": conf_ops,
+            "measurementFactCount": fact_count,
+            "verifiedItems": verified_items,
+            "failedItems": failed_items,
+            "pendingItems": pending_items,
+            "skippedItems": skipped_items,
+            "unknownItems": unknown_items,
+            "volumeByUnit": vol_by_unit,
+            "automationWallClockHours": round(int(rr.get("wall_ms") or 0) / 3_600_000.0, 3),
+            "baselineWorkloadHours": round(baseline_sec / 3600.0, 2) if matched_any else None,
+            "humanInterventionHours": None,
+            "estimatedNetLaborSavedHours": None,
+            "estimatedSavedHours": None,
+            "completedRate": round(wf_completed / total, 4) if total > 0 else None,
+            "partialRate": round(wf_partial / total, 4) if total > 0 else None,
+            "failedRate": round(wf_failed / total, 4) if total > 0 else None,
+            "_wfStats": wf_stats,
+        }
+
     def _build_run_filter_sql(
         self,
         scope: TenantScope,
@@ -503,25 +887,21 @@ class AnalyticsRepository:
         installation_id: str | None = None,
         extension_version: str | None = None,
         category: str | None = None,
+        alias: str = "",
     ) -> tuple[str, list[Any]]:
-        dept_sql, dept_params = _dept_clause(scope)
-        time_sql, time_params = tr.sql_clause("started_at_us")
-        extra = ""
-        extra_params: list[Any] = []
-        if workflow_id:
-            extra += " AND workflow_id = ?"
-            extra_params.append(workflow_id)
-        if installation_id:
-            extra += " AND installation_id = ?"
-            extra_params.append(installation_id)
-        if extension_version:
-            extra += " AND extension_version = ?"
-            extra_params.append(extension_version)
-        if category:
-            extra += " AND category_id = ?"
-            extra_params.append(category)
-        where = f"organization_id = ?{dept_sql}{extra}{time_sql} AND {_counted_run_sql_predicate()} AND started_at_us IS NOT NULL"
-        return where, [scope.organization_id, *dept_params, *extra_params, *time_params]
+        pfx = f"{alias}." if alias else ""
+        base_where, params = self._build_run_base_filter_sql(
+            scope,
+            tr,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+            alias=alias,
+        )
+        counted = _counted_run_sql_predicate(alias)
+        where = f"{base_where} AND {counted} AND {pfx}started_at_us IS NOT NULL"
+        return where, params
 
     def _query_trends_sql(
         self,
@@ -1097,15 +1477,6 @@ class AnalyticsRepository:
         dept_sql, dept_params = _dept_clause(scope)
         visit_time_sql, visit_time_params = tr.sql_clause("occurred_at_us")
 
-        all_runs, counted, op_rows = self._fetch_runs_and_ops(
-            scope,
-            tr,
-            workflow_id=workflow_id,
-            installation_id=installation_id,
-            extension_version=extension_version,
-            category=category,
-        )
-
         extra_ev = ""
         extra_ev_params: list[Any] = []
         if workflow_id:
@@ -1144,13 +1515,16 @@ class AnalyticsRepository:
                 d = _row_to_dict(row)
                 inelig[str(d.get("measurement_classification") or "legacy_unclassified")] = int(d.get("cnt") or 0)
             cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
+                self.db.adapt_sql(
+                    f"SELECT installation_id, last_received_at, last_sync_error FROM installations WHERE organization_id = ?{dept_sql}"
+                ),
                 tuple([scope.organization_id, *dept_params]),
             )
             installations = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
+                    "SELECT workflow_id, baseline_seconds_per_unit, effective_from, effective_until "
+                    "FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
                 ),
                 (scope.organization_id,),
             )
@@ -1176,9 +1550,19 @@ class AnalyticsRepository:
                 )
             open_errors = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
 
-        current = self._compute_period_core(counted, all_runs, op_rows, baselines, tr.timezone)
+        current = self._compute_period_core_sql(
+            scope,
+            tr,
+            baselines,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+        )
         current["pageVisitCount"] = page_visits
         active_wfs: set[str] = current.pop("activeWorkflowIds")
+        missing_term = int(current.pop("missingTerminalRuns", 0))
+        wf_stats_cur: list[dict[str, Any]] = current.pop("_wfStats", [])
 
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
         all_known_wf_ids = set(catalog_map.keys()) | active_wfs
@@ -1186,23 +1570,26 @@ class AnalyticsRepository:
         measured_count = sum(1 for wf_id, m in catalog_map.items() if m.get("metrics"))
         baselined_wfs = {str(b["workflow_id"]) for b in baselines}
 
-        # Comparison period
+        # Comparison period (SQL GROUP BY pushdown)
         comp_dates = _compute_comparison_dates(tr, comp_mode)
         comp_range_meta = None
         deltas = None
         new_wf_count = 0
         if comp_dates:
             comp_tr = self._resolve_range(comp_dates[0], comp_dates[1], tr.timezone)
-            p_all, p_counted, p_ops = self._fetch_runs_and_ops(
+            prev = self._compute_period_core_sql(
                 scope,
                 comp_tr,
+                baselines,
                 workflow_id=workflow_id,
                 installation_id=installation_id,
                 extension_version=extension_version,
                 category=category,
+                include_volume_details=False,
             )
-            prev = self._compute_period_core(p_counted, p_all, p_ops, baselines, tr.timezone)
             prev_wfs: set[str] = prev.pop("activeWorkflowIds")
+            prev.pop("missingTerminalRuns", None)
+            prev.pop("_wfStats", None)
             new_wf_count = len(active_wfs - prev_wfs)
             comp_range_meta = {"from": comp_dates[0], "to": comp_dates[1], "mode": comp_mode}
             deltas = {
@@ -1218,13 +1605,17 @@ class AnalyticsRepository:
                 "baselineWorkloadHours": _compute_delta(current["baselineWorkloadHours"], prev["baselineWorkloadHours"]),
             }
 
-        # Sparkline buckets (daily within range)
-        spark_buckets: dict[str, int] = defaultdict(int)
-        for r in counted:
-            us = r.get("started_at_us")
-            if us is not None:
-                spark_buckets[epoch_us_to_business_date(int(us), tr.timezone)] += 1
-        sparkline = [{"bucket": k, "totalRuns": v} for k, v in sorted(spark_buckets.items())[-14:]]
+        # Sparkline buckets (reuses SQL GROUP BY daily trends)
+        spark_rows = self._query_trends_sql(
+            scope,
+            tr,
+            "day",
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+        )
+        sparkline = [{"bucket": s["bucket"], "totalRuns": s["totalRuns"] or 0} for s in spark_rows[-14:]]
 
         # Installation health
         healthy = 0
@@ -1239,7 +1630,6 @@ class AnalyticsRepository:
             else:
                 offline += 1
         latest_sync = max((i["last_received_at"] for i in installations if i.get("last_received_at")), default=None)
-        missing_term = sum(1 for r in counted if str(r.get("completeness_status") or "") == "missing_terminal")
 
         cat_health = catalog_health or {}
         cat_consistent = bool(cat_health.get("snapshotConsistent", True))
@@ -1258,13 +1648,13 @@ class AnalyticsRepository:
         elif offline > 0 or missing_term > 0 or inelig.get("legacy_unclassified", 0) > 0:
             dq_status = "warning"
 
-        # Deterministic explainable attention items
+        # Deterministic explainable attention items (from SQL GROUP BY workflow_id rows)
         attention: list[dict[str, Any]] = []
-        wf_fail_counts: dict[str, tuple[int, int]] = defaultdict(lambda: (0, 0))
-        for r in counted:
-            wid = str(r["workflow_id"])
-            f_c, t_c = wf_fail_counts[wid]
-            wf_fail_counts[wid] = (f_c + (1 if r.get("status") == "failed" else 0), t_c + 1)
+        wf_fail_counts = {
+            str(w["workflow_id"]): (int(w.get("fail_cnt") or 0), int(w.get("cnt") or 0))
+            for w in wf_stats_cur
+            if w.get("workflow_id")
+        }
         for wid, (f_c, t_c) in sorted(wf_fail_counts.items(), key=lambda kv: -kv[1][0]):
             if t_c >= 5 and f_c > 0 and (f_c / t_c) >= 0.15:
                 name = catalog_map.get(wid, {}).get("display_name", wid)
@@ -1324,7 +1714,7 @@ class AnalyticsRepository:
                     "title": f"{missing_term} 次运行缺少终态事件",
                     "detail": "可能是中断、页面关闭或后续补传尚未到达。",
                     "evidence": "completeness_status = missing_terminal",
-                    "sampleSize": len(counted),
+                    "sampleSize": current["totalRuns"],
                     "drilldown": {"path": "/runs", "query": {"runGroup": "counted"}},
                 }
             )
@@ -1517,34 +1907,137 @@ class AnalyticsRepository:
         category: str | None = None,
         include_unused: bool = True,
         trusted_catalog: Any | None = None,
+        sort_by: str = "runCount",
+        sort_order: str = "desc",
+        limit: int | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         comp_mode = self._validate_comparison(comparison)
-        _all, counted, op_rows = self._fetch_runs_and_ops(
+        run_where, run_params = self._build_run_filter_sql(
             scope,
             tr,
             installation_id=installation_id,
             extension_version=extension_version,
             category=category,
         )
+
+        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
+        op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
+        op_extra = ""
+        op_extra_params: list[Any] = []
+        if installation_id:
+            op_extra += " AND o.installation_id = ?"
+            op_extra_params.append(installation_id)
+        if extension_version or category:
+            op_from = (
+                "business_operation_states o "
+                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+            )
+            r_where, r_params = self._build_run_base_filter_sql(
+                scope,
+                tr,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+                alias="r",
+            )
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
+            op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
+        else:
+            op_from = "business_operation_states o"
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
+            op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
+
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            pg_pct_cols = (
+                ", PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS p50_dur"
+                ", PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS p95_dur "
+                if self.db.is_postgres
+                else " "
+            )
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
+                    "SELECT workflow_id, MAX(category_id) AS category_id, "
+                    "COUNT(*) AS run_count, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS partial_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt, "
+                    "COUNT(DISTINCT installation_id) AS active_terms, "
+                    "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                    "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_cnt, "
+                    "AVG(CASE WHEN duration_ms IS NOT NULL THEN duration_ms END) AS avg_dur_ms, "
+                    "SUM(CASE WHEN COALESCE(error_count, 0) > 0 THEN 1 ELSE 0 END) AS err_affected, "
+                    f"SUM(COALESCE(error_count, 0)) AS err_total{pg_pct_cols}"
+                    f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY workflow_id"
+                ),
+                tuple(run_params),
+            )
+            wf_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, "
+                    "o.effective_outcome, o.certainty, "
+                    "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum, "
+                    "SUM(COALESCE(o.failure_attempt_count, 0)) AS failure_sum "
+                    f"FROM {op_from} WHERE {op_where} "
+                    "GROUP BY o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, o.effective_outcome, o.certainty"
+                ),
+                tuple(op_params),
+            )
+            op_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT o.workflow_id, "
+                    "SUBSTR(COALESCE(NULLIF(o.first_occurred_at, ''), o.last_occurred_at), 1, 10) AS op_day, "
+                    "SUM(COALESCE(o.item_count, 0)) AS item_sum "
+                    f"FROM {op_from} WHERE {op_where} AND LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
+                    "GROUP BY o.workflow_id, op_day"
+                ),
+                tuple(op_params),
+            )
+            bl_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, baseline_seconds_per_unit, effective_from, effective_until "
+                    "FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
                 ),
                 (scope.organization_id,),
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
+
+        if self.db.is_postgres:
+            pcts_by_wf = {
+                (str(r["workflow_id"]),): (float(r["p50_dur"]), float(r["p95_dur"]))
+                for r in wf_agg_rows
+                if r.get("workflow_id") and r.get("p50_dur") is not None and r.get("p95_dur") is not None
+            }
+        else:
+            pcts_by_wf = self._query_group_percentiles_sql(run_where, run_params, ["workflow_id"])
         bl_wfs = {str(b["workflow_id"]) for b in baselines}
+        bl_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for b in baselines:
+            bl_by_wf[str(b["workflow_id"])].append(b)
+        bl_sec_by_wf: dict[str, float] = defaultdict(float)
+        for br in bl_agg_rows:
+            wid = str(br.get("workflow_id") or "")
+            op_day = str(br.get("op_day") or "")
+            wf_bl = [b for b in bl_by_wf.get(wid, []) if _baseline_applies_date(b, op_day)]
+            if wf_bl:
+                chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
+                bl_sec_by_wf[wid] += int(br.get("item_sum") or 0) * float(chosen["baseline_seconds_per_unit"])
 
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
-        runs_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for r in counted:
-            runs_by_wf[str(r["workflow_id"])].append(r)
+        wf_agg_map = {str(r["workflow_id"]): r for r in wf_agg_rows if r.get("workflow_id")}
         ops_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for op in op_rows:
-            ops_by_wf[str(op["workflow_id"])].append(op)
+        for op in op_agg_rows:
+            if op.get("workflow_id"):
+                ops_by_wf[str(op["workflow_id"])].append(op)
 
         # Previous period counts for delta (pushed down to SQL GROUP BY)
         prev_counts: dict[str, int] = {}
@@ -1571,7 +2064,7 @@ class AnalyticsRepository:
                     if rd.get("workflow_id"):
                         prev_counts[str(rd["workflow_id"])] = int(rd["cnt"] or 0)
 
-        all_ids = sorted(set(catalog_map.keys()) | set(runs_by_wf.keys()) | set(ops_by_wf.keys()))
+        all_ids = sorted(set(catalog_map.keys()) | set(wf_agg_map.keys()) | set(ops_by_wf.keys()))
         items: list[dict[str, Any]] = []
         active_count = 0
         measured_count = 0
@@ -1581,19 +2074,15 @@ class AnalyticsRepository:
 
         for wf_id in all_ids:
             meta = catalog_map.get(wf_id)
-            cat_id = (
-                meta["category_id"]
-                if meta
-                else (runs_by_wf[wf_id][0].get("category_id") if runs_by_wf[wf_id] else "uncategorized")
-            )
+            agg = wf_agg_map.get(wf_id)
+            cat_id = meta["category_id"] if meta else (agg.get("category_id") if agg else "uncategorized")
             if category and cat_id != category:
                 continue
-            rows = runs_by_wf.get(wf_id, [])
-            w_ops = ops_by_wf.get(wf_id, [])
-            if not include_unused and not rows and not w_ops:
+            w_op_aggs = ops_by_wf.get(wf_id, [])
+            run_count = int(agg.get("run_count") or 0) if agg else 0
+            if not include_unused and run_count == 0 and not w_op_aggs:
                 continue
-            run_count = len(rows)
-            has_meas = bool(meta and meta.get("metrics")) or bool(w_ops)
+            has_meas = bool(meta and meta.get("metrics")) or bool(w_op_aggs)
             has_bl = wf_id in bl_wfs
             if meta and meta.get("status") == "archived":
                 usage_status = "archived"
@@ -1611,30 +2100,29 @@ class AnalyticsRepository:
             if has_bl:
                 baselined_count += 1
 
-            completed = sum(1 for r in rows if r.get("status") in {"success", "completed"})
-            partial = sum(1 for r in rows if r.get("status") == "partial_success")
-            failed = sum(1 for r in rows if r.get("status") == "failed")
+            completed = int(agg.get("completed_cnt") or 0) if agg else 0
+            partial = int(agg.get("partial_cnt") or 0) if agg else 0
+            failed = int(agg.get("failed_cnt") or 0) if agg else 0
             other = max(0, run_count - completed - partial - failed)
-            durations = [float(r["duration_ms"]) for r in rows if r.get("duration_ms") is not None]
-            id_mode, active_users, active_terms = _group_identity_mode(rows)
-            err_affected = sum(1 for r in rows if int(r.get("error_count") or 0) > 0)
-            err_total = sum(int(r.get("error_count") or 0) for r in rows)
+            active_terms = int(agg.get("active_terms") or 0) if agg else 0
+            active_users = int(agg.get("active_users") or 0) if agg else 0
+            user_run_cnt = int(agg.get("user_run_cnt") or 0) if agg else 0
+            if run_count == 0:
+                id_mode = "none"
+            elif active_users == 0:
+                id_mode = "terminal_only"
+            elif user_run_cnt < run_count:
+                id_mode = "mixed"
+            else:
+                id_mode = "pseudonymous_user"
+            avg_dur = float(agg["avg_dur_ms"]) if agg and agg.get("avg_dur_ms") is not None else None
+            pct_pair = pcts_by_wf.get((wf_id,))
+            err_affected = int(agg.get("err_affected") or 0) if agg else 0
+            err_total = int(agg.get("err_total") or 0) if agg else 0
+            op_count = sum(int(o.get("op_cnt") or 0) for o in w_op_aggs)
 
             if run_count >= 5 and failed > 0 and (failed / run_count) >= 0.15:
                 anomalous_count += 1
-
-            # Baseline workload
-            bl_sec = 0.0
-            matched_bl = False
-            for op in w_ops:
-                if str(op.get("effective_outcome") or "").lower() != "verified":
-                    continue
-                op_time = str(op.get("first_occurred_at") or op.get("last_occurred_at") or "")
-                wf_bl = [b for b in baselines if b["workflow_id"] == wf_id and _baseline_applies(b, op_time, tr.timezone)]
-                if wf_bl:
-                    matched_bl = True
-                    chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
-                    bl_sec += int(op.get("item_count") or 0) * float(chosen["baseline_seconds_per_unit"])
 
             items.append(
                 {
@@ -1653,28 +2141,58 @@ class AnalyticsRepository:
                     "completedRate": round(completed / run_count, 4) if run_count > 0 else None,
                     "partialRate": round(partial / run_count, 4) if run_count > 0 else None,
                     "failedRate": round(failed / run_count, 4) if run_count > 0 else None,
-                    "avgDurationMs": round(sum(durations) / len(durations), 1) if durations else None,
-                    "p50DurationMs": round(percentile(durations, 50), 1) if durations else None,
-                    "p95DurationMs": round(percentile(durations, 95), 1) if durations else None,
+                    "avgDurationMs": round(avg_dur, 1) if avg_dur is not None else None,
+                    "p50DurationMs": round(pct_pair[0], 1) if pct_pair is not None else None,
+                    "p95DurationMs": round(pct_pair[1], 1) if pct_pair is not None else None,
                     "errorAffectedRuns": err_affected,
                     "errorCount": err_total,
-                    "operationCount": len(w_ops),
-                    "volumeByUnit": summarize_volume_by_unit(w_ops),
+                    "operationCount": op_count,
+                    "volumeByUnit": _compute_volume_by_unit_from_agg(w_op_aggs),
                     "hasMeasurementConfig": has_meas,
                     "hasApprovedBaseline": has_bl,
-                    "baselineWorkloadHours": round(bl_sec / 3600.0, 2) if matched_bl else None,
+                    "baselineWorkloadHours": round(bl_sec_by_wf[wf_id] / 3600.0, 2) if wf_id in bl_sec_by_wf else None,
                     "estimatedSavedHours": None,
                     "comparisonDelta": _compute_delta(run_count, prev_counts.get(wf_id, 0)) if comp_dates else None,
                     "sufficientSample": run_count >= MIN_SAMPLE_THRESHOLD,
                 }
             )
 
-        items.sort(key=lambda x: (-x["runCount"], x["displayName"]))
+        allowed_sorts = {
+            "runCount",
+            "activeTerminals",
+            "activeUsers",
+            "completedRate",
+            "failedCount",
+            "avgDurationMs",
+            "p95DurationMs",
+            "baselineWorkloadHours",
+            "displayName",
+        }
+        eff_sort = sort_by if sort_by in allowed_sorts else "runCount"
+        reverse = sort_order.lower() != "asc"
+        if eff_sort == "displayName":
+            items.sort(key=lambda x: str(x["displayName"]), reverse=reverse)
+        else:
+            items.sort(
+                key=lambda x: (
+                    x.get(eff_sort) is None,
+                    -(float(x.get(eff_sort) or 0.0)) if reverse else float(x.get(eff_sort) or 0.0),
+                    str(x["displayName"]),
+                )
+            )
+        total_items = len(items)
+        if limit is not None:
+            safe_lim = max(1, min(int(limit), 200))
+            safe_off = max(0, int(offset))
+            paged_items = items[safe_off : safe_off + safe_lim]
+        else:
+            paged_items = items
         return {
             "organizationId": scope.organization_id,
             "reportTimezone": tr.timezone,
             "generatedAt": utc_now_iso(),
             "dataAsOf": None,
+            "total": total_items,
             "summary": {
                 "catalogCount": len(all_ids),
                 "activeCount": active_count,
@@ -1683,7 +2201,7 @@ class AnalyticsRepository:
                 "anomalousCount": anomalous_count,
                 "pendingConfigCount": pending_config_count,
             },
-            "items": items,
+            "items": paged_items,
         }
 
     def get_workflow_detail(
@@ -1913,62 +2431,182 @@ class AnalyticsRepository:
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         dept_sql, dept_params = _dept_clause(scope)
-        _all, counted, op_rows = self._fetch_runs_and_ops(scope, tr, workflow_id=workflow_id, extension_version=extension_version)
+        run_where, run_params = self._build_run_filter_sql(
+            scope,
+            tr,
+            workflow_id=workflow_id,
+            extension_version=extension_version,
+        )
+        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
+        op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
+        op_extra = " AND o.workflow_id = ?" if workflow_id else ""
+        op_extra_params = [workflow_id] if workflow_id else []
+        if extension_version:
+            op_from = (
+                "business_operation_states o "
+                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+            )
+            r_where, r_params = self._build_run_base_filter_sql(
+                scope, tr, workflow_id=workflow_id, extension_version=extension_version, alias="r"
+            )
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
+            op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
+        else:
+            op_from = "business_operation_states o"
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
+            op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
+
+        offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM installations WHERE organization_id = ?{dept_sql}"),
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, COUNT(*) AS cnt "
+                    f"FROM installations WHERE organization_id = ?{dept_sql} GROUP BY dept_id"
+                ),
                 tuple([scope.organization_id, *dept_params]),
             )
-            installations = [_row_to_dict(r) for r in cur.fetchall()]
+            inst_by_dept = {str(r["dept_id"]): int(r["cnt"] or 0) for r in (_row_to_dict(x) for x in cur.fetchall())}
+
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
+                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                    "COUNT(*) AS run_count, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS partial_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt, "
+                    "COUNT(DISTINCT installation_id) AS active_terms, "
+                    "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                    "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_cnt, "
+                    "COUNT(DISTINCT workflow_id) AS wf_cnt, "
+                    "SUM(CASE WHEN COALESCE(completeness_status,'') IN ('missing_terminal','missing_start') THEN 1 ELSE 0 END) AS incomplete_cnt "
+                    f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY dept_id"
+                ),
+                tuple(run_params),
+            )
+            dept_agg_map = {str(r["dept_id"]): r for r in (_row_to_dict(x) for x in cur.fetchall())}
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, workflow_id, "
+                    "COUNT(*) AS run_count, "
+                    "SUM(CASE WHEN LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS ok_cnt "
+                    f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY dept_id, workflow_id"
+                ),
+                tuple(run_params),
+            )
+            matrix_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            if self.db.is_postgres:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD') AS bkey, "
+                        "COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                        "COUNT(DISTINCT installation_id) AS active_terms "
+                        f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY bkey, dept_id ORDER BY bkey ASC"
+                    ),
+                    tuple([tr.timezone, *run_params]),
+                )
+                trend_rows = [_row_to_dict(r) for r in cur.fetchall()]
+            elif offset_sec is not None and tr.from_us is not None and tr.from_us >= 0:
+                cur.execute(
+                    "SELECT ((started_at_us / 1000000) + ?) / 86400 AS bnum, "
+                    "COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                    "COUNT(DISTINCT installation_id) AS active_terms "
+                    f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY bnum, dept_id ORDER BY bnum ASC",
+                    tuple([offset_sec, *run_params]),
+                )
+                trend_rows = [
+                    {
+                        "bkey": (date(1970, 1, 1) + timedelta(days=int(d["bnum"]))).isoformat(),
+                        "dept_id": d["dept_id"],
+                        "active_terms": d["active_terms"],
+                    }
+                    for d in (_row_to_dict(r) for r in cur.fetchall())
+                ]
+            else:
+                trend_rows = []
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(o.department_id, ''), 'unassigned') AS dept_id, "
+                    "o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, "
+                    "o.effective_outcome, o.certainty, "
+                    "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum, "
+                    "SUM(COALESCE(o.failure_attempt_count, 0)) AS failure_sum "
+                    f"FROM {op_from} WHERE {op_where} "
+                    "GROUP BY dept_id, o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, o.effective_outcome, o.certainty"
+                ),
+                tuple(op_params),
+            )
+            op_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(o.department_id, ''), 'unassigned') AS dept_id, o.workflow_id, "
+                    "SUBSTR(COALESCE(NULLIF(o.first_occurred_at, ''), o.last_occurred_at), 1, 10) AS op_day, "
+                    "SUM(COALESCE(o.item_count, 0)) AS item_sum "
+                    f"FROM {op_from} WHERE {op_where} AND LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
+                    "GROUP BY dept_id, o.workflow_id, op_day"
+                ),
+                tuple(op_params),
+            )
+            bl_agg_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, baseline_seconds_per_unit, effective_from, effective_until "
+                    "FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
                 ),
                 (scope.organization_id,),
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
+
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
-
-        inst_by_dept: dict[str, int] = defaultdict(int)
-        for i in installations:
-            inst_by_dept[str(i.get("department_id") or "unassigned")] += 1
-
-        runs_by_dept: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for r in counted:
-            runs_by_dept[str(r.get("department_id") or "unassigned")].append(r)
+        bl_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for b in baselines:
+            bl_by_wf[str(b["workflow_id"])].append(b)
+        bl_sec_by_dept: dict[str, float] = defaultdict(float)
+        for br in bl_agg_rows:
+            did = str(br.get("dept_id") or "unassigned")
+            wid = str(br.get("workflow_id") or "")
+            op_day = str(br.get("op_day") or "")
+            wf_bl = [b for b in bl_by_wf.get(wid, []) if _baseline_applies_date(b, op_day)]
+            if wf_bl:
+                chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
+                bl_sec_by_dept[did] += int(br.get("item_sum") or 0) * float(chosen["baseline_seconds_per_unit"])
 
         ops_by_dept: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for op in op_rows:
-            ops_by_dept[str(op.get("department_id") or "unassigned")].append(op)
+        for op in op_agg_rows:
+            ops_by_dept[str(op.get("dept_id") or "unassigned")].append(op)
 
-        all_depts = sorted(set(inst_by_dept.keys()) | set(runs_by_dept.keys()))
+        all_depts = sorted(set(inst_by_dept.keys()) | set(dept_agg_map.keys()))
         items: list[dict[str, Any]] = []
-        matrix: list[dict[str, Any]] = []
-        trend_map: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-
+        total_runs_all = 0
+        total_user_runs_all = 0
+        total_users_seen = 0
         for d_id in all_depts:
-            rows = runs_by_dept.get(d_id, [])
-            d_ops = ops_by_dept.get(d_id, [])
-            id_mode, active_users, active_terms = _group_identity_mode(rows)
-            completed = sum(1 for r in rows if r.get("status") in {"success", "completed"})
-            partial = sum(1 for r in rows if r.get("status") == "partial_success")
-            failed = sum(1 for r in rows if r.get("status") == "failed")
-            wfs = sorted({str(r["workflow_id"]) for r in rows if r.get("workflow_id")})
-            has_incomplete = any(str(r.get("completeness_status") or "") in {"missing_terminal", "missing_start"} for r in rows)
-            bl_sec = 0.0
-            matched_bl = False
-            for op in d_ops:
-                if str(op.get("effective_outcome") or "").lower() != "verified":
-                    continue
-                wid = str(op["workflow_id"])
-                op_time = str(op.get("first_occurred_at") or op.get("last_occurred_at") or "")
-                wf_bl = [b for b in baselines if b["workflow_id"] == wid and _baseline_applies(b, op_time, tr.timezone)]
-                if wf_bl:
-                    matched_bl = True
-                    chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
-                    bl_sec += int(op.get("item_count") or 0) * float(chosen["baseline_seconds_per_unit"])
-
+            agg = dept_agg_map.get(d_id)
+            run_count = int(agg.get("run_count") or 0) if agg else 0
+            completed = int(agg.get("completed_cnt") or 0) if agg else 0
+            partial = int(agg.get("partial_cnt") or 0) if agg else 0
+            failed = int(agg.get("failed_cnt") or 0) if agg else 0
+            active_terms = int(agg.get("active_terms") or 0) if agg else 0
+            active_users = int(agg.get("active_users") or 0) if agg else 0
+            user_run_cnt = int(agg.get("user_run_cnt") or 0) if agg else 0
+            total_runs_all += run_count
+            total_user_runs_all += user_run_cnt
+            total_users_seen += active_users
+            if run_count == 0:
+                id_mode = "none"
+            elif active_users == 0:
+                id_mode = "terminal_only"
+            elif user_run_cnt < run_count:
+                id_mode = "mixed"
+            else:
+                id_mode = "pseudonymous_user"
+            has_incomplete = int(agg.get("incomplete_cnt") or 0) > 0 if agg else False
             items.append(
                 {
                     "departmentId": d_id,
@@ -1977,40 +2615,46 @@ class AnalyticsRepository:
                     "activeTerminals": active_terms,
                     "activeUsers": active_users,
                     "groupIdentityMode": id_mode,
-                    "workflowCount": len(wfs),
-                    "runCount": len(rows),
+                    "workflowCount": int(agg.get("wf_cnt") or 0) if agg else 0,
+                    "runCount": run_count,
                     "completedCount": completed,
                     "partialCount": partial,
                     "failedCount": failed,
-                    "completedRate": round(completed / len(rows), 4) if rows else None,
-                    "volumeByUnit": summarize_volume_by_unit(d_ops),
-                    "baselineWorkloadHours": round(bl_sec / 3600.0, 2) if matched_bl else None,
+                    "completedRate": round(completed / run_count, 4) if run_count > 0 else None,
+                    "volumeByUnit": _compute_volume_by_unit_from_agg(ops_by_dept.get(d_id, [])),
+                    "baselineWorkloadHours": round(bl_sec_by_dept[d_id] / 3600.0, 2) if d_id in bl_sec_by_dept else None,
                     "estimatedSavedHours": None,
-                    "dataCompleteness": "none" if not rows else ("partial" if has_incomplete else "complete"),
+                    "dataCompleteness": "none" if run_count == 0 else ("partial" if has_incomplete else "complete"),
                 }
             )
-            for wf_id in wfs:
-                w_rows = [r for r in rows if r.get("workflow_id") == wf_id]
-                w_ok = sum(1 for r in w_rows if r.get("status") in {"success", "completed"})
-                matrix.append(
-                    {
-                        "departmentId": d_id,
-                        "workflowId": wf_id,
-                        "displayName": catalog_map.get(wf_id, {}).get("display_name", wf_id),
-                        "runCount": len(w_rows),
-                        "completedRate": round(w_ok / len(w_rows), 4) if w_rows else None,
-                    }
-                )
-            for r in rows:
-                us = r.get("started_at_us")
-                if us is not None and r.get("installation_id"):
-                    b = epoch_us_to_business_date(int(us), tr.timezone)
-                    trend_map[b][d_id].add(str(r["installation_id"]))
 
-        total_inst = len(installations)
+        matrix = [
+            {
+                "departmentId": str(m["dept_id"]),
+                "workflowId": str(m["workflow_id"]),
+                "displayName": catalog_map.get(str(m["workflow_id"]), {}).get("display_name", str(m["workflow_id"])),
+                "runCount": int(m.get("run_count") or 0),
+                "completedRate": round(int(m.get("ok_cnt") or 0) / int(m["run_count"]), 4)
+                if int(m.get("run_count") or 0) > 0
+                else None,
+            }
+            for m in matrix_rows
+        ]
+        trend_map: dict[str, dict[str, int]] = defaultdict(dict)
+        for tr_r in trend_rows:
+            trend_map[str(tr_r["bkey"])][str(tr_r["dept_id"])] = int(tr_r["active_terms"] or 0)
+
+        total_inst = sum(inst_by_dept.values())
         unassigned_inst = inst_by_dept.get("unassigned", 0)
         assigned_inst = max(0, total_inst - unassigned_inst)
-        overall_id, _u, _t = _group_identity_mode(counted)
+        if total_runs_all == 0:
+            overall_id = "none"
+        elif total_users_seen == 0:
+            overall_id = "terminal_only"
+        elif total_user_runs_all < total_runs_all:
+            overall_id = "mixed"
+        else:
+            overall_id = "pseudonymous_user"
 
         return {
             "organizationId": scope.organization_id,
@@ -2027,10 +2671,7 @@ class AnalyticsRepository:
             },
             "items": items,
             "workflowMatrix": matrix,
-            "terminalTrend": [
-                {"bucket": b, "label": b[5:], "departments": {d: len(ts) for d, ts in dmap.items()}}
-                for b, dmap in sorted(trend_map.items())
-            ],
+            "terminalTrend": [{"bucket": b, "label": b[5:], "departments": dmap} for b, dmap in sorted(trend_map.items())],
         }
 
     def get_efficiency_analytics(
@@ -2044,61 +2685,94 @@ class AnalyticsRepository:
         trusted_catalog: Any | None = None,
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
-        _all, counted, op_rows = self._fetch_runs_and_ops(scope, tr, workflow_id=workflow_id)
+        run_where, run_params = self._build_run_filter_sql(scope, tr, workflow_id=workflow_id)
+        op_dept_sql, op_dept_params = _dept_clause(scope, "department_id")
+        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
+        op_wf_sql = " AND workflow_id = ?" if workflow_id else ""
+        op_wf_params = [workflow_id] if workflow_id else []
+        op_where = f"organization_id = ?{op_dept_sql}{op_wf_sql}{op_time_sql}"
+        op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_wf_params, *op_time_params]
+
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
+                    "SELECT workflow_id, COUNT(*) AS run_cnt, SUM(COALESCE(duration_ms, 0)) AS wall_ms "
+                    f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY workflow_id"
+                ),
+                tuple(run_params),
+            )
+            wf_run_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, MAX(business_unit) AS business_unit, "
+                    "SUBSTR(COALESCE(NULLIF(first_occurred_at, ''), last_occurred_at), 1, 10) AS op_day, "
+                    "COUNT(*) AS op_cnt, SUM(COALESCE(item_count, 0)) AS item_sum "
+                    f"FROM business_operation_states WHERE {op_where} AND LOWER(COALESCE(effective_outcome,'')) = 'verified' "
+                    "GROUP BY workflow_id, op_day"
+                ),
+                tuple(op_params),
+            )
+            op_day_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, baseline_seconds_per_unit, effective_from, effective_until "
+                    "FROM manual_efficiency_baselines WHERE organization_id = ? AND review_status = 'approved'"
                 ),
                 (scope.organization_id,),
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
+
+        daily_trend_sql = self._query_trends_sql(scope, tr, "day", workflow_id=workflow_id)
+        daily_auto = {
+            str(s["bucket"]): float(s.get("automationDurationMs") or 0) / 3_600_000.0
+            for s in daily_trend_sql
+            if (s.get("totalRuns") or 0) > 0
+        }
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
+
+        wall_by_wf = {
+            str(r["workflow_id"]): float(r.get("wall_ms") or 0) / 3_600_000.0 for r in wf_run_rows if r.get("workflow_id")
+        }
+        run_counts = {str(r["workflow_id"]): int(r.get("run_cnt") or 0) for r in wf_run_rows if r.get("workflow_id")}
+
+        bl_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for b in baselines:
+            bl_by_wf[str(b["workflow_id"])].append(b)
 
         by_wf_sec: dict[str, float] = defaultdict(float)
         by_wf_cnt: dict[str, int] = defaultdict(int)
         by_wf_unit: dict[str, str] = {}
         by_wf_bsec: dict[str, float | None] = {}
         daily_bl: dict[str, float] = defaultdict(float)
-        daily_auto: dict[str, float] = defaultdict(float)
         verified_ops = 0
         baselined_ops = 0
         total_bl_sec = 0.0
         matched_any = False
 
-        for r in counted:
-            us = r.get("started_at_us")
-            if us is not None:
-                b = epoch_us_to_business_date(int(us), tr.timezone)
-                daily_auto[b] += float(r.get("duration_ms") or 0) / 3_600_000.0
-
-        wall_by_wf: dict[str, float] = defaultdict(float)
-        for r in counted:
-            wall_by_wf[str(r["workflow_id"])] += float(r.get("duration_ms") or 0) / 3_600_000.0
-
-        for op in op_rows:
-            if str(op.get("effective_outcome") or "").lower() != "verified":
-                continue
-            verified_ops += 1
-            wid = str(op["workflow_id"])
-            cnt = int(op.get("item_count") or 0)
-            by_wf_cnt[wid] += cnt
-            by_wf_unit[wid] = str(op.get("business_unit") or "—")
-            op_time = str(op.get("first_occurred_at") or op.get("last_occurred_at") or "")
-            wf_bl = [b for b in baselines if b["workflow_id"] == wid and _baseline_applies(b, op_time, tr.timezone)]
+        for op in op_day_rows:
+            wid = str(op.get("workflow_id") or "")
+            op_day = str(op.get("op_day") or "")
+            op_cnt = int(op.get("op_cnt") or 0)
+            item_sum = int(op.get("item_sum") or 0)
+            verified_ops += op_cnt
+            by_wf_cnt[wid] += item_sum
+            if op.get("business_unit"):
+                by_wf_unit[wid] = str(op["business_unit"])
+            wf_bl = [b for b in bl_by_wf.get(wid, []) if _baseline_applies_date(b, op_day)]
             if wf_bl:
                 matched_any = True
-                baselined_ops += 1
+                baselined_ops += op_cnt
                 chosen = max(wf_bl, key=lambda b: str(b["effective_from"]))
                 sec = float(chosen["baseline_seconds_per_unit"])
                 by_wf_bsec[wid] = sec
-                add_sec = cnt * sec
+                add_sec = item_sum * sec
                 by_wf_sec[wid] += add_sec
                 total_bl_sec += add_sec
-                us = op.get("last_occurred_at_us")
-                if us is not None:
-                    daily_bl[epoch_us_to_business_date(int(us), tr.timezone)] += add_sec / 3600.0
+                if op_day:
+                    daily_bl[op_day] += add_sec / 3600.0
             else:
                 by_wf_bsec.setdefault(wid, None)
 
@@ -2118,10 +2792,7 @@ class AnalyticsRepository:
             for wid in all_wfs
         ]
         all_days = sorted(set(daily_bl.keys()) | set(daily_auto.keys()))
-        bl_wfs = {str(b["workflow_id"]) for b in baselines}
-        run_counts: dict[str, int] = defaultdict(int)
-        for r in counted:
-            run_counts[str(r["workflow_id"])] += 1
+        bl_wfs = set(bl_by_wf.keys())
         missing = [
             {
                 "workflowId": wid,
@@ -2313,54 +2984,156 @@ class AnalyticsRepository:
         trusted_catalog: Any | None = None,
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
-        _all, counted, op_rows = self._fetch_runs_and_ops(scope, tr, workflow_id=workflow_id)
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
         dept_sql, dept_params = _dept_clause(scope)
         ev_time_sql, ev_time_params = tr.sql_clause("occurred_at_us")
+        ev_wf_sql = " AND workflow_id = ?" if workflow_id else ""
+        ev_wf_params = [workflow_id] if workflow_id else []
+
+        r_where, r_params = self._build_run_filter_sql(scope, tr, workflow_id=workflow_id, alias="r")
+
+        if compatibility_target:
+            join_clause = (
+                "workflow_runs_v2 r LEFT JOIN installations i ON i.organization_id = r.organization_id "
+                "AND i.installation_id = r.installation_id"
+            )
+            full_where = f"{r_where} AND i.compatibility_target = ?"
+            full_params = [*r_params, compatibility_target]
+        else:
+            join_clause = "workflow_runs_v2 r"
+            full_where = r_where
+            full_params = list(r_params)
+
+        pg_pct_ver = (
+            ", PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL) AS p50_dur"
+            ", PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL) AS p95_dur "
+            if self.db.is_postgres
+            else " "
+        )
+        pg_pct_wf_ver = (
+            ", PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY r.duration_ms) FILTER (WHERE r.duration_ms IS NOT NULL) AS p95_dur "
+            if self.db.is_postgres
+            else " "
+        )
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    f"SELECT installation_id, compatibility_target FROM installations WHERE organization_id = ?{dept_sql}"
+                    f"SELECT DISTINCT compatibility_target FROM installations WHERE organization_id = ?{dept_sql} "
+                    "AND compatibility_target IS NOT NULL"
                 ),
                 tuple([scope.organization_id, *dept_params]),
             )
-            inst_targets = {
-                str(r["installation_id"]): str(r["compatibility_target"])
-                for r in (_row_to_dict(x) for x in cur.fetchall())
-                if r.get("compatibility_target")
-            }
+            available_targets = sorted(str(_row_to_dict(x)["compatibility_target"]) for x in cur.fetchall())
+
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT extension_version, error_fingerprint, workflow_id, error_category, error_code "
+                    "SELECT COALESCE(NULLIF(r.extension_version, ''), 'unknown') AS ver, "
+                    "COUNT(*) AS n, "
+                    "SUM(CASE WHEN LOWER(COALESCE(r.status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(r.status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS partial_cnt, "
+                    "SUM(CASE WHEN LOWER(COALESCE(r.status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt, "
+                    "SUM(CASE WHEN COALESCE(r.has_wal_pending, 0) = 1 THEN 1 ELSE 0 END) AS wal_pending, "
+                    f"COUNT(DISTINCT r.installation_id) AS affected_terms{pg_pct_ver}"
+                    f"FROM {join_clause} WHERE {full_where} GROUP BY ver"
+                ),
+                tuple(full_params),
+            )
+            ver_aggs = {str(r["ver"]): r for r in (_row_to_dict(x) for x in cur.fetchall())}
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(r.extension_version, ''), 'unknown') AS ver, "
+                    "i.compatibility_target AS tgt "
+                    "FROM workflow_runs_v2 r LEFT JOIN installations i "
+                    "ON i.organization_id = r.organization_id AND i.installation_id = r.installation_id "
+                    f"WHERE {full_where} AND i.compatibility_target IS NOT NULL "
+                    "GROUP BY ver, tgt"
+                ),
+                tuple(full_params),
+            )
+            ver_targets_map: dict[str, set[str]] = defaultdict(set)
+            for row in cur.fetchall():
+                d = _row_to_dict(row)
+                ver_targets_map[str(d["ver"])].add(str(d["tgt"]))
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT r.workflow_id, COALESCE(NULLIF(r.extension_version, ''), 'unknown') AS ver, "
+                    "COUNT(*) AS n, "
+                    f"SUM(CASE WHEN LOWER(COALESCE(r.status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt{pg_pct_wf_ver}"
+                    f"FROM {join_clause} WHERE {full_where} GROUP BY r.workflow_id, ver"
+                ),
+                tuple(full_params),
+            )
+            wf_ver_rows = [_row_to_dict(x) for x in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(extension_version, ''), 'unknown') AS ver, "
+                    "COUNT(DISTINCT COALESCE(NULLIF(error_fingerprint, ''), "
+                    "COALESCE(workflow_id,'') || '|' || COALESCE(error_category,'') || '|' || COALESCE(error_code,''))) AS fp_cnt "
                     "FROM telemetry_events "
                     "WHERE organization_id = ? AND (error_code IS NOT NULL OR error_fingerprint IS NOT NULL)"
-                    f"{dept_sql}{ev_time_sql}"
+                    f"{dept_sql}{ev_wf_sql}{ev_time_sql} GROUP BY ver"
                 ),
-                tuple([scope.organization_id, *dept_params, *ev_time_params]),
+                tuple([scope.organization_id, *dept_params, *ev_wf_params, *ev_time_params]),
             )
-            ev_fp_by_ver: dict[str, set[str]] = defaultdict(set)
-            for er in cur.fetchall():
-                ed = _row_to_dict(er)
-                if workflow_id and ed.get("workflow_id") != workflow_id:
-                    continue
-                v = str(ed.get("extension_version") or "unknown")
-                fp = ed.get("error_fingerprint") or f"{ed.get('workflow_id')}|{ed.get('error_category')}|{ed.get('error_code')}"
-                ev_fp_by_ver[v].add(str(fp))
+            ev_fp_cnt_by_ver = {str(r["ver"]): int(r["fp_cnt"] or 0) for r in (_row_to_dict(x) for x in cur.fetchall())}
 
-        available_targets = sorted(set(inst_targets.values()))
-        if compatibility_target:
-            counted = [r for r in counted if inst_targets.get(str(r.get("installation_id") or "")) == compatibility_target]
+            # Per-version business volume aggregated directly in SQL via composite PK join (no 1:N fanout!)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(NULLIF(r.extension_version, ''), 'unknown') AS ver, "
+                    "o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, "
+                    "o.effective_outcome, o.certainty, "
+                    "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum, "
+                    "SUM(COALESCE(o.failure_attempt_count, 0)) AS failure_sum "
+                    "FROM workflow_runs_v2 r "
+                    "JOIN business_operation_states o ON o.organization_id = r.organization_id "
+                    "AND o.installation_id = r.installation_id AND o.run_id = r.run_id "
+                    f"{'LEFT JOIN installations i ON i.organization_id = r.organization_id AND i.installation_id = r.installation_id ' if compatibility_target else ''}"
+                    f"WHERE {full_where} "
+                    "GROUP BY ver, o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, o.effective_outcome, o.certainty"
+                ),
+                tuple(full_params),
+            )
+            ops_by_ver: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in cur.fetchall():
+                d = _row_to_dict(row)
+                ops_by_ver[str(d["ver"])].append(d)
 
-        by_ver: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for r in counted:
-            by_ver[str(r.get("extension_version") or "unknown")].append(r)
+        # Exact SQL percentiles per version and per (workflow_id, version)
+        if self.db.is_postgres:
+            ver_pcts = {
+                (ver,): (float(agg["p50_dur"]), float(agg["p95_dur"]))
+                for ver, agg in ver_aggs.items()
+                if agg.get("p50_dur") is not None and agg.get("p95_dur") is not None
+            }
+            wf_ver_pcts = {
+                (str(r["workflow_id"]), str(r["ver"])): (float(r["p95_dur"]), float(r["p95_dur"]))
+                for r in wf_ver_rows
+                if r.get("workflow_id") and r.get("p95_dur") is not None
+            }
+        else:
+            pct_where = r_where
+            pct_params = list(r_params)
+            if compatibility_target:
+                pct_where += " AND r.installation_id IN (SELECT installation_id FROM installations WHERE organization_id = ? AND compatibility_target = ?)"
+                pct_params.extend([scope.organization_id, compatibility_target])
+            pct_where_plain = pct_where.replace("r.", "")
+            ver_pcts = self._query_group_percentiles_sql(
+                pct_where_plain, pct_params, ["COALESCE(NULLIF(extension_version, ''), 'unknown')"]
+            )
+            wf_ver_pcts = self._query_group_percentiles_sql(
+                pct_where_plain, pct_params, ["workflow_id", "COALESCE(NULLIF(extension_version, ''), 'unknown')"]
+            )
 
-        available_versions = sorted(by_ver.keys(), reverse=True)
+        available_versions = sorted(ver_aggs.keys(), reverse=True)
         single_only = len(available_versions) <= 1
-        eff_target = target_version if target_version in by_ver else (available_versions[0] if available_versions else None)
-        eff_base = base_version if base_version in by_ver else (available_versions[1] if len(available_versions) >= 2 else None)
+        eff_target = target_version if target_version in ver_aggs else (available_versions[0] if available_versions else None)
+        eff_base = base_version if base_version in ver_aggs else (available_versions[1] if len(available_versions) >= 2 else None)
 
         caveats: list[str] = []
         if single_only:
@@ -2369,48 +3142,47 @@ class AnalyticsRepository:
 
         versions_out: list[dict[str, Any]] = []
         for ver in available_versions:
-            rows = by_ver[ver]
-            n = len(rows)
-            durs = [float(r["duration_ms"]) for r in rows if r.get("duration_ms") is not None]
-            completed = sum(1 for r in rows if r.get("status") in {"success", "completed"})
-            partial = sum(1 for r in rows if r.get("status") == "partial_success")
-            failed = sum(1 for r in rows if r.get("status") == "failed")
-            wal_pending = sum(1 for r in rows if int(r.get("has_wal_pending") or 0) == 1)
-            run_keys = {(str(r["installation_id"]), str(r["run_id"])) for r in rows}
-            v_ops = [op for op in op_rows if (str(op["installation_id"]), str(op["run_id"])) in run_keys]
-            ver_targets = sorted(
-                {inst_targets[str(r["installation_id"])] for r in rows if str(r.get("installation_id") or "") in inst_targets}
-            )
+            agg = ver_aggs[ver]
+            n = int(agg.get("n") or 0)
+            completed = int(agg.get("completed_cnt") or 0)
+            partial = int(agg.get("partial_cnt") or 0)
+            failed = int(agg.get("failed_cnt") or 0)
+            wal_pending = int(agg.get("wal_pending") or 0)
+            ppair = ver_pcts.get((ver,))
             versions_out.append(
                 {
                     "extensionVersion": ver,
-                    "compatibilityTargets": ver_targets,
+                    "compatibilityTargets": sorted(ver_targets_map.get(ver, set())),
                     "sampleSize": n,
                     "sufficientSample": n >= MIN_SAMPLE_THRESHOLD,
                     "completedRate": round(completed / n, 4) if n > 0 else None,
                     "partialRate": round(partial / n, 4) if n > 0 else None,
                     "failedRunRate": round(failed / n, 4) if n > 0 else None,
-                    "p50DurationMs": round(percentile(durs, 50), 1) if durs else None,
-                    "p95DurationMs": round(percentile(durs, 95), 1) if durs else None,
-                    "errorFingerprintCount": len(ev_fp_by_ver.get(ver, set())),
+                    "p50DurationMs": round(ppair[0], 1) if ppair is not None else None,
+                    "p95DurationMs": round(ppair[1], 1) if ppair is not None else None,
+                    "errorFingerprintCount": ev_fp_cnt_by_ver.get(ver, 0),
                     "newErrorCount": 0,
-                    "affectedTerminals": len({r["installation_id"] for r in rows if r.get("installation_id")}),
+                    "affectedTerminals": int(agg.get("affected_terms") or 0),
                     "walPendingCount": wal_pending,
                     "syncErrorRate": None,
-                    "totalVolumeByUnit": summarize_volume_by_unit(v_ops),
+                    "totalVolumeByUnit": _compute_volume_by_unit_from_agg(ops_by_ver.get(ver, [])),
                 }
             )
 
+        wf_ver_map: dict[tuple[str, str], dict[str, Any]] = {
+            (str(r["workflow_id"]), str(r["ver"])): r for r in wf_ver_rows if r.get("workflow_id")
+        }
+        wf_ids = sorted({str(r["workflow_id"]) for r in wf_ver_rows if r.get("workflow_id")})
         matrix: list[dict[str, Any]] = []
-        wf_ids = sorted({str(r["workflow_id"]) for r in counted if r.get("workflow_id")})
         for wid in wf_ids:
-            b_rows = [r for r in by_ver.get(eff_base or "", []) if r.get("workflow_id") == wid]
-            t_rows = [r for r in by_ver.get(eff_target or "", []) if r.get("workflow_id") == wid]
-            b_n, t_n = len(b_rows), len(t_rows)
-            b_fr = round(sum(1 for r in b_rows if r.get("status") == "failed") / b_n, 4) if b_n > 0 else None
-            t_fr = round(sum(1 for r in t_rows if r.get("status") == "failed") / t_n, 4) if t_n > 0 else None
-            b_d = [float(r["duration_ms"]) for r in b_rows if r.get("duration_ms") is not None]
-            t_d = [float(r["duration_ms"]) for r in t_rows if r.get("duration_ms") is not None]
+            b_agg = wf_ver_map.get((wid, eff_base or ""))
+            t_agg = wf_ver_map.get((wid, eff_target or ""))
+            b_n = int(b_agg.get("n") or 0) if b_agg else 0
+            t_n = int(t_agg.get("n") or 0) if t_agg else 0
+            b_fr = round(int(b_agg.get("failed_cnt") or 0) / b_n, 4) if b_agg and b_n > 0 else None
+            t_fr = round(int(t_agg.get("failed_cnt") or 0) / t_n, 4) if t_agg and t_n > 0 else None
+            b_pp = wf_ver_pcts.get((wid, eff_base or ""))
+            t_pp = wf_ver_pcts.get((wid, eff_target or ""))
             if single_only or not eff_base:
                 st = "single_version"
             elif b_n < MIN_SAMPLE_THRESHOLD or t_n < MIN_SAMPLE_THRESHOLD:
@@ -2429,8 +3201,8 @@ class AnalyticsRepository:
                     "targetSampleSize": t_n,
                     "baseFailedRate": b_fr,
                     "targetFailedRate": t_fr,
-                    "baseP95Ms": round(percentile(b_d, 95), 1) if b_d else None,
-                    "targetP95Ms": round(percentile(t_d, 95), 1) if t_d else None,
+                    "baseP95Ms": round(b_pp[1], 1) if b_pp is not None else None,
+                    "targetP95Ms": round(t_pp[1], 1) if t_pp is not None else None,
                     "status": st,
                 }
             )
@@ -2530,12 +3302,28 @@ class AnalyticsRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT batch_id, event_count, accepted_count, duplicate_count, rejected_count, "
-                    "received_at, sync_trigger, queue_remaining FROM telemetry_batches "
+                    "received_at, sync_trigger, root_trigger, policy_revision, queue_remaining, "
+                    "sync_session_id, cohort_high_water_seq FROM telemetry_batches "
                     "WHERE organization_id = ? AND installation_id = ? ORDER BY received_at DESC LIMIT 20"
                 ),
                 (scope.organization_id, installation_id),
             )
             batches = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT sync_session_id, policy_id, policy_revision, trigger, root_trigger, "
+                    "parent_sync_session_id, retry_of_session_id, window_date, window_start, window_end, "
+                    "window_timezone, cohort_high_water_seq, cohort_target_count, cohort_acked_count, "
+                    "cohort_pending_count, cohort_quarantined_count, pending_count, in_flight_count, "
+                    "quarantined_count, dead_letter_count, locally_acknowledged_count, queue_snapshot_stage, "
+                    "queue_snapshot_at, queue_state, result, error_code, received_at "
+                    "FROM telemetry_sync_sessions "
+                    "WHERE organization_id = ? AND installation_id = ? ORDER BY received_at_us DESC LIMIT 15"
+                ),
+                (scope.organization_id, installation_id),
+            )
+            sync_sessions = [_row_to_dict(r) for r in cur.fetchall()]
 
             cur.execute(
                 self.db.adapt_sql(
@@ -2561,7 +3349,7 @@ class AnalyticsRepository:
 
         return {
             "installation": inst,
-            "queueEvidenceNote": "此处展示的队列数量仅代表服务端在批次接收时获得的客户端上报快照（发送前或 ACK 后快照），未上报显示为未知，不代表经过服务端独立验证的终端实时队列。",
+            "queueEvidenceNote": "严格区分发送前队列快照（telemetry_batches.queue_remaining）与 ACK 提交后同步会话回执（telemetry_sync_sessions.queue_state）；未收到 post-ACK 回执时显示为未知。",
             "policyState": {
                 "appliedRevision": p_state.get("applied_revision") if p_state else None,
                 "targetRevision": p_state.get("target_revision") if p_state else None,
@@ -2571,6 +3359,7 @@ class AnalyticsRepository:
                 "lastError": p_state.get("last_error") if p_state else None,
             },
             "recentBatches": batches,
+            "recentSyncSessions": sync_sessions,
             "executionTrend": [{"bucket": b, "label": b[5:], **v} for b, v in sorted(trend_buckets.items())],
             "recentRuns": [
                 {
