@@ -888,7 +888,7 @@ class Database:
                 for name, col_type in baseline_cols:
                     if name not in existing:
                         cur.execute(f"ALTER TABLE manual_efficiency_baselines ADD COLUMN {name} {col_type}")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_runs_org_started_us ON workflow_runs_v2 (organization_id, started_at_us)")
+            cur.execute("DROP INDEX IF EXISTS idx_runs_org_started_us")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_batches_org_received_at ON telemetry_batches (organization_id, received_at)"
             )
