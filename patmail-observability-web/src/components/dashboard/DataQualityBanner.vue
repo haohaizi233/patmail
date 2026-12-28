@@ -7,6 +7,7 @@ const props = defineProps<{
   dataAsOf: string | null
   quality: DataQualityMeta | null
   timezone?: string
+  effectiveRangeText?: string
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +44,10 @@ const hasWarning = computed(() => {
           :class="{ err: hasCatalogIssue, warn: hasWarning && !hasCatalogIssue, ok: !hasWarning && !hasCatalogIssue }"
           aria-hidden="true"
         />
+        <span v-if="effectiveRangeText">
+          <strong>{{ effectiveRangeText }}</strong>
+        </span>
+        <span v-if="effectiveRangeText" class="dq-sep">·</span>
         <span>
           数据截至：<strong>{{ dataAsOf ? formatDateTimeInTz(dataAsOf, timezone) : '尚未上报' }}</strong>
         </span>

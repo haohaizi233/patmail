@@ -892,6 +892,15 @@ class Database:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_batches_org_received_at ON telemetry_batches (organization_id, received_at)"
             )
+            if not self.is_postgres:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_v2_analytics_cover "
+                    "ON workflow_runs_v2 ("
+                    "organization_id, started_at_us, status, parent_run_id, "
+                    "completeness_status, has_wal_pending, installation_id, "
+                    "pseudonymous_user_id, duration_ms"
+                    ")"
+                )
 
     def health_check(self) -> bool:
         try:

@@ -83,6 +83,10 @@ export interface AnalyticsOverviewResponse {
 export interface TrendPoint {
   bucket: string
   label: string
+  bucketStart?: string
+  bucketEnd?: string
+  drilldownFrom?: string
+  drilldownTo?: string
   totalRuns: number | null
   completedRuns: number | null
   partialRuns: number | null

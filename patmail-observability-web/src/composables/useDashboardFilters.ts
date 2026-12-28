@@ -32,6 +32,8 @@ export function useDashboardFilters() {
     const rawComp = String(q.comparison ?? DEFAULT_FILTER_STATE.comparison) as ComparisonMode
     const rawGran = String(q.granularity ?? DEFAULT_FILTER_STATE.granularity) as Granularity
     const rawGroup = String(q.runGroup ?? DEFAULT_FILTER_STATE.runGroup) as RunGroup
+    const rawWd = typeof q.weekday === 'string' && /^[0-6]$/.test(q.weekday) ? q.weekday : ''
+    const rawHr = typeof q.hour === 'string' && /^(?:[0-9]|1[0-9]|2[0-3])$/.test(q.hour) ? q.hour : ''
     return {
       from: typeof q.from === 'string' ? q.from : '',
       to: typeof q.to === 'string' ? q.to : '',
@@ -45,6 +47,8 @@ export function useDashboardFilters() {
       category: typeof q.category === 'string' ? q.category : '',
       status: typeof q.status === 'string' ? q.status : '',
       completeness: typeof q.completeness === 'string' ? q.completeness : '',
+      weekday: rawWd,
+      hour: rawHr,
       runGroup: VALID_RUN_GROUPS.has(rawGroup) ? rawGroup : 'counted',
       search: typeof q.search === 'string' ? q.search : '',
     }
@@ -61,6 +65,7 @@ export function useDashboardFilters() {
     if (f.category) count += 1
     if (f.status) count += 1
     if (f.completeness) count += 1
+    if (f.weekday !== '' || f.hour !== '') count += 1
     return count
   })
 

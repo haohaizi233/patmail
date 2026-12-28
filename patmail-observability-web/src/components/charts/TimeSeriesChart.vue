@@ -65,11 +65,11 @@ const option = computed<ChartOption | null>(() => {
     grid: {
       left: 44,
       right: 18,
-      top: 34,
-      bottom: props.showZoom ? 54 : 28,
+      top: 32,
+      bottom: props.showZoom ? 42 : 24,
     },
     dataZoom: props.showZoom
-      ? [{ type: 'inside' }, { type: 'slider', height: 18, bottom: 8 }]
+      ? [{ type: 'inside' }, { type: 'slider', height: 14, bottom: 4 }]
       : undefined,
     xAxis: {
       type: 'category',

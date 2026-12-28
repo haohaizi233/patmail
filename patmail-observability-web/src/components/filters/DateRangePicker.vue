@@ -52,17 +52,17 @@ function onToInput(e: Event, currentFrom: string): void {
       <input
         type="date"
         class="field-input compact"
-        :value="from"
+        :value="from.slice(0, 10)"
         aria-label="开始日期"
-        @change="onFromInput($event, to)"
+        @change="onFromInput($event, to.slice(0, 10))"
       />
       <span class="muted" style="font-size: 12px">至</span>
       <input
         type="date"
         class="field-input compact"
-        :value="to"
+        :value="to.slice(0, 10)"
         aria-label="截止日期"
-        @change="onToInput($event, from)"
+        @change="onToInput($event, from.slice(0, 10))"
       />
       <button v-if="from || to" type="button" class="btn sm ghost" @click="emit('clear')">
         清空

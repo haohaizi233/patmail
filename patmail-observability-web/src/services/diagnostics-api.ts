@@ -6,11 +6,15 @@ import { buildQueryString, requestJson } from './api-client'
 export interface RunsQueryParams {
   from?: string
   to?: string
+  timezone?: string
   workflowId?: string
   departmentId?: string
+  category?: string
   installationId?: string
   extensionVersion?: string
   status?: string
+  weekday?: number
+  hour?: number
   runGroup?: string
   limit?: number
   offset?: number
@@ -34,10 +38,15 @@ export function fetchWorkflowRuns(
   const qs = buildQueryString({
     from: params.from,
     to: params.to,
+    timezone: params.timezone,
     workflowId: params.workflowId,
+    departmentId: params.departmentId,
+    category: params.category,
     installationId: params.installationId,
     extensionVersion: params.extensionVersion,
     status: params.status,
+    weekday: params.weekday,
+    hour: params.hour,
     runGroup: params.runGroup ?? 'counted',
     limit: params.limit ?? 25,
     offset: params.offset ?? 0,

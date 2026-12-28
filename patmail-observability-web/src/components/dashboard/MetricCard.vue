@@ -138,10 +138,12 @@ const emit = defineEmits<{ click: [] }>()
 
 .mc-value {
   font-size: 24px;
-  line-height: 1.2;
+  line-height: 1.25;
   font-weight: 700;
   color: var(--text-primary);
   letter-spacing: -0.02em;
+  text-wrap: balance;
+  word-break: keep-all;
 }
 
 .mc-sub {

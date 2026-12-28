@@ -28,6 +28,7 @@ from app.domain.reconciliation import (
 from app.domain.timestamps import (
     DEFAULT_REPORT_TIMEZONE,
     ReportTimeRange,
+    ReportTimeRangeError,
     epoch_us_to_business_date,
     parse_report_time_range,
     parse_rfc3339_utc,
@@ -55,8 +56,18 @@ def _dept_clause(scope: TenantScope, column: str = "department_id") -> tuple[str
         return "", []
     if not scope.department_ids:
         return " AND 1 = 0", []
-    placeholders = ", ".join(["?"] * len(scope.department_ids))
-    return f" AND {column} IN ({placeholders})", list(scope.department_ids)
+    has_unassigned = "unassigned" in scope.department_ids
+    named = [d for d in scope.department_ids if d != "unassigned"]
+    parts: list[str] = []
+    params: list[Any] = []
+    if has_unassigned:
+        parts.append(f"({column} IS NULL OR TRIM({column}) = '' OR {column} = ?)")
+        params.append("unassigned")
+    if named:
+        placeholders = ", ".join(["?"] * len(named))
+        parts.append(f"{column} IN ({placeholders})")
+        params.extend(named)
+    return f" AND ({' OR '.join(parts)})", params
 
 
 def _time_clause(
@@ -111,8 +122,14 @@ class TelemetryRepository:
         self.db = db
         self.report_timezone = report_timezone
 
-    def _resolve_report_range(self, date_from: str | None, date_to: str | None) -> ReportTimeRange:
-        return parse_report_time_range(date_from, date_to, timezone=self.report_timezone)
+    def _resolve_report_range(
+        self,
+        date_from: str | None,
+        date_to: str | None,
+        *,
+        timezone: str | None = None,
+    ) -> ReportTimeRange:
+        return parse_report_time_range(date_from, date_to, timezone=timezone or self.report_timezone)
 
     def ensure_org(self, org_id: str, name: str | None = None) -> None:
         with self.db.transaction() as conn:
@@ -1655,9 +1672,20 @@ class TelemetryRepository:
         offset: int = 0,
         installation_id: str | None = None,
         run_group: str = "all",
+        category: str | None = None,
+        timezone: str | None = None,
+        weekday: int | None = None,
+        hour: int | None = None,
     ) -> dict[str, Any]:
+        valid_groups = {"all", "counted", "subflow", "orphan", "uncounted"}
+        if run_group not in valid_groups:
+            raise ReportTimeRangeError("INVALID_RUN_GROUP", f"Unsupported runGroup: {run_group!r}")
+        if weekday is not None and not (0 <= int(weekday) <= 6):
+            raise ReportTimeRangeError("INVALID_TIME_FILTER", f"weekday must be between 0 and 6, got {weekday!r}")
+        if hour is not None and not (0 <= int(hour) <= 23):
+            raise ReportTimeRangeError("INVALID_TIME_FILTER", f"hour must be between 0 and 23, got {hour!r}")
         dept_sql, dept_params = _dept_clause(scope)
-        tr = self._resolve_report_range(date_from, date_to)
+        tr = self._resolve_report_range(date_from, date_to, timezone=timezone)
         time_sql, time_params = tr.sql_clause("started_at_us")
         clauses = ["organization_id = ?"]
         params: list[Any] = [scope.organization_id]
@@ -1673,11 +1701,14 @@ class TelemetryRepository:
         if version:
             clauses.append("extension_version = ?")
             params.append(version)
+        if category:
+            clauses.append("category_id = ?")
+            params.append(category)
         base_where = " AND ".join(clauses) + dept_sql + time_sql
         base_params = [*params, *dept_params, *time_params]
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
-        valid_group = run_group if run_group in {"all", "counted", "subflow", "orphan", "uncounted"} else "all"
+        valid_group = run_group
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -1687,6 +1718,25 @@ class TelemetryRepository:
                 tuple(base_params),
             )
             all_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+        if weekday is not None or hour is not None:
+            from zoneinfo import ZoneInfo
+
+            from app.domain.timestamps import epoch_us_to_datetime_utc
+
+            tz = ZoneInfo(tr.timezone)
+            filtered_time_rows: list[dict[str, Any]] = []
+            for rd in all_rows:
+                raw_us = rd.get("started_at_us")
+                if raw_us is None:
+                    continue
+                local_dt = epoch_us_to_datetime_utc(int(raw_us)).astimezone(tz)
+                if weekday is not None and local_dt.weekday() != int(weekday):
+                    continue
+                if hour is not None and local_dt.hour != int(hour):
+                    continue
+                filtered_time_rows.append(rd)
+            all_rows = filtered_time_rows
 
         group_counts = {"counted": 0, "subflow": 0, "orphan": 0, "uncounted": 0}
         classified: list[dict[str, Any]] = []

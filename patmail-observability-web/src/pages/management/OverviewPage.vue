@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
-import { useDrilldown } from '../../composables/useDrilldown'
+import { CLEAR_FILTER, useDrilldown } from '../../composables/useDrilldown'
 import { usePermissions } from '../../composables/usePermissions'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
@@ -14,6 +14,7 @@ import type {
   WorkflowRankingResponse,
 } from '../../models/analytics'
 import { apiGet, unitLabel, type OverviewMetrics } from '../../services/api'
+import { buildQueryString } from '../../services/api-client'
 import { fetchWorkflowRanking } from '../../services/analytics-api'
 import { fetchActivityHeatmap, fetchAnalyticsOverview, fetchAnalyticsTrends } from '../../services/overview-api'
 import { CHART_COLORS } from '../../utils/chart-format'
@@ -86,7 +87,12 @@ async function loadOverview(): Promise<void> {
       return
     }
     // Backward-compatible fallback for Phase 12.0 servers/mocks returning /metrics/overview shape
-    const legacy = await apiGet<OverviewMetrics>('/api/v1/metrics/overview', token.value, req.signal)
+    const legacyQs = buildQueryString({
+      from: filters.value.from || undefined,
+      to: filters.value.to || undefined,
+      departmentId: filters.value.departmentId || undefined,
+    })
+    const legacy = await apiGet<OverviewMetrics>(`/api/v1/metrics/overview${legacyQs}`, token.value, req.signal)
     if (!req.isCurrent()) return
     const total = Math.max(0, Number(legacy.totalRuns) || 0)
     const completed = Math.max(0, Number(legacy.workflowCompletedCount) || 0)
@@ -208,7 +214,12 @@ async function loadRanking(): Promise<void> {
       ranking.value = res
       return
     }
-    const wfLegacy = await apiGet<{ items: Array<{ workflowId: string; categoryId: string; runCount: number; activeUsers: number; confirmedSuccessRate: number | null; avgDurationMs: number; p50DurationMs: number; p95DurationMs: number; errorCount: number }> }>('/api/v1/metrics/workflows', token.value, req.signal)
+    const legacyWfQs = buildQueryString({
+      from: filters.value.from || undefined,
+      to: filters.value.to || undefined,
+      departmentId: filters.value.departmentId || undefined,
+    })
+    const wfLegacy = await apiGet<{ items: Array<{ workflowId: string; categoryId: string; runCount: number; activeUsers: number; confirmedSuccessRate: number | null; avgDurationMs: number; p50DurationMs: number; p95DurationMs: number; errorCount: number }> }>(`/api/v1/metrics/workflows${legacyWfQs}`, token.value, req.signal)
     if (!req.isCurrent()) return
     ranking.value = {
       organizationId: '',
@@ -323,11 +334,27 @@ const verificationSummary = computed(() =>
   summarizeMultiUnitVerification(cur.value?.volumeByUnit ?? [], unitLabel),
 )
 
+const effectiveRangeText = computed(() => {
+  const f = filters.value
+  if (f.from && f.to) return `统计范围：${f.from} 至 ${f.to}`
+  if (f.from) return `统计范围：自 ${f.from} 起`
+  if (f.to) return `统计范围：截至 ${f.to}`
+  return '统计范围：全部已上报数据'
+})
+
+const savingsTitle = computed(() => {
+  const c = cur.value
+  if (c && c.estimatedNetLaborSavedHours === null && c.baselineWorkloadHours !== null) {
+    return '人工等效工作量'
+  }
+  return '预计节省工时'
+})
+
 const savingsDisplay = computed(() => {
   const c = cur.value
   if (!c) return '—'
   if (c.estimatedNetLaborSavedHours !== null) return formatHours(c.estimatedNetLaborSavedHours)
-  if (c.baselineWorkloadHours !== null) return `${formatHours(c.baselineWorkloadHours)} 等效`
+  if (c.baselineWorkloadHours !== null) return formatHours(c.baselineWorkloadHours)
   return '暂未配置基线'
 })
 
@@ -400,9 +427,25 @@ const distributionSlices = computed<DistributionSlice[]>(() => {
 function onTrendPointClick(_label: string, idx: number): void {
   const pt = trends.value?.series[idx]
   if (!pt) return
-  if (pt.bucket.length === 10) {
-    goToRuns({ from: pt.bucket, to: pt.bucket, runGroup: 'counted' })
-  }
+  const from = pt.drilldownFrom ?? pt.bucketStart ?? (pt.bucket.length === 10 ? pt.bucket : undefined)
+  const to = pt.drilldownTo ?? pt.bucketEnd ?? (pt.bucket.length === 10 ? pt.bucket : undefined)
+  if (!from || !to) return
+  goToRuns({
+    from,
+    to,
+    preset: CLEAR_FILTER,
+    weekday: CLEAR_FILTER,
+    hour: CLEAR_FILTER,
+    runGroup: 'counted',
+  })
+}
+
+function onHeatmapCellClick(weekday: number, hour: number): void {
+  goToRuns({
+    runGroup: 'counted',
+    weekday: String(weekday),
+    hour: String(hour),
+  })
 }
 
 function onDistributionClick(key: string): void {
@@ -444,6 +487,7 @@ function onInsightNavigate(item: AttentionItem): void {
       :data-as-of="overview?.dataAsOf ?? null"
       :quality="overview?.dataQuality ?? null"
       :timezone="overview?.reportTimezone"
+      :effective-range-text="effectiveRangeText"
       @open-installations="goTo('/installations')"
       @open-reconciliation="goTo('/reconciliation')"
     />
@@ -519,12 +563,13 @@ function onInsightNavigate(item: AttentionItem): void {
       />
 
       <MetricCard
-        title="预计节省工时"
+        :title="savingsTitle"
         :value="savingsDisplay"
         :subtext="savingsSub"
         :accent-color="CHART_COLORS.warn"
         :loading="overviewLoading && !overview"
         clickable
+        test-id="kpi-savings"
         definition="仅在存在已审批且时间有效的人工基线与可比口径时核算节省工时。"
         note="未配置基线时显示暂未配置，不展示虚假 0 小时。"
         @click="goTo('/baselines')"
@@ -574,7 +619,7 @@ function onInsightNavigate(item: AttentionItem): void {
           :labels="trendLabels"
           :series="trendSeriesDefs"
           :unit="trendMetric === 'automationDurationMs' ? 's' : ''"
-          height="290px"
+          height="250px"
           show-zoom
           @point-click="onTrendPointClick"
         />
@@ -645,7 +690,8 @@ function onInsightNavigate(item: AttentionItem): void {
           v-else-if="heatmap && heatmap.cells?.length"
           :cells="heatmap.cells"
           :max-count="heatmap.maxCount"
-          height="260px"
+          height="250px"
+          @cell-click="(wd, hr) => onHeatmapCellClick(wd, hr)"
         />
         <div v-else class="empty">暂无足够的时间分布数据</div>
       </section>

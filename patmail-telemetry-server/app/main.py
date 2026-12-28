@@ -655,19 +655,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        category: str | None = Query(default=None),
         installation_id: str | None = Query(default=None, alias="installationId"),
         run_group: str = Query(default="all", alias="runGroup"),
         status: str | None = Query(default=None),
         version: str | None = Query(default=None, alias="extensionVersion"),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
+        timezone: str | None = Query(default=None),
+        weekday: int | None = Query(default=None),
+        hour: int | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "workflowId",
+                    "departmentId",
+                    "category",
+                    "installationId",
+                    "runGroup",
+                    "status",
+                    "extensionVersion",
+                    "from",
+                    "to",
+                    "timezone",
+                    "weekday",
+                    "hour",
+                    "limit",
+                    "offset",
+                }
+            ),
+        )
         try:
             return repo.list_runs(
-                principal.tenant_scope(),
+                principal.tenant_scope(department_id),
                 workflow_id,
                 status,
                 version,
@@ -677,6 +702,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 offset,
                 installation_id=installation_id,
                 run_group=run_group,
+                category=category,
+                timezone=timezone,
+                weekday=weekday,
+                hour=hour,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -801,6 +830,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "errorCode": "INVALID_QUERY_PARAM",
                     "message": "Use canonical camelCase query parameters",
                     "invalidParams": bad,
+                },
+            )
+
+    def _validate_query_params(request: Request, allowed: frozenset[str]) -> None:
+        _reject_snake_case_params(request)
+        unknown = sorted(set(request.query_params.keys()) - allowed)
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "errorCode": "UNSUPPORTED_QUERY_PARAM",
+                    "message": f"Unsupported query parameter(s): {', '.join(unknown)}",
+                    "unsupportedParams": unknown,
                 },
             )
 
@@ -1240,7 +1282,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "workflowId",
+                    "installationId",
+                    "extensionVersion",
+                    "category",
+                    "comparison",
+                    "timezone",
+                    "from",
+                    "to",
+                }
+            ),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1277,7 +1334,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "workflowId",
+                    "installationId",
+                    "extensionVersion",
+                    "category",
+                    "granularity",
+                    "comparison",
+                    "timezone",
+                    "from",
+                    "to",
+                }
+            ),
+        )
         try:
             return analytics_repo.get_trends(
                 principal.tenant_scope(department_id),
@@ -1307,7 +1380,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "workflowId",
+                    "installationId",
+                    "extensionVersion",
+                    "category",
+                    "timezone",
+                    "from",
+                    "to",
+                }
+            ),
+        )
         try:
             return analytics_repo.get_activity_heatmap(
                 principal.tenant_scope(department_id),
@@ -1336,7 +1423,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "installationId",
+                    "extensionVersion",
+                    "category",
+                    "comparison",
+                    "includeUnused",
+                    "timezone",
+                    "from",
+                    "to",
+                }
+            ),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1368,7 +1470,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset({"departmentId", "extensionVersion", "timezone", "from", "to"}),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1396,7 +1501,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset({"workflowId", "extensionVersion", "timezone", "from", "to"}),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1424,7 +1532,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset({"departmentId", "workflowId", "timezone", "from", "to"}),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1452,7 +1563,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset({"departmentId", "workflowId", "extensionVersion", "timezone", "from", "to"}),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1483,7 +1597,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
     ) -> dict[str, Any]:
-        _reject_snake_case_params(request)
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "workflowId",
+                    "baseVersion",
+                    "targetVersion",
+                    "compatibilityTarget",
+                    "timezone",
+                    "from",
+                    "to",
+                }
+            ),
+        )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:

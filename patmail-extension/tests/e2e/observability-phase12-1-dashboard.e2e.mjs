@@ -25,8 +25,10 @@ const MIME = {
 }
 
 function makeArtifact(name, fields) {
+  const skipped = typeof fields.skipped === 'number' ? fields.skipped : (fields.skipped ? 1 : 0)
+  const assertionCount = typeof fields.assertionCount === 'number' ? fields.assertionCount : 0
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     artifact: name,
     gitSha,
     environment: envName,
@@ -36,10 +38,22 @@ function makeArtifact(name, fields) {
     inputSummary: fields.inputSummary || {},
     expected: fields.expected || {},
     actual: fields.actual || {},
+    assertionCount,
     passed: Boolean(fields.passed),
-    skipped: Boolean(fields.skipped),
+    skipped,
     unverifiedBoundaries: fields.unverifiedBoundaries || [],
   }
+}
+
+function verifyArtifactAssertion(expected, actual, label) {
+  const mismatches = []
+  for (const [k, expVal] of Object.entries(expected)) {
+    const actVal = actual?.[k]
+    if (actVal !== expVal) {
+      mismatches.push(`${label}.${k}: expected=${JSON.stringify(expVal)} actual=${JSON.stringify(actVal)}`)
+    }
+  }
+  return { ok: mismatches.length === 0, mismatches }
 }
 
 async function computeBundleAnalysis() {
@@ -544,12 +558,37 @@ try {
   const mainChartBox = boxes.find(b => b.width > 150 && b.height > 150)
   assert.ok(mainChartBox, `Expected at least one full-sized chart canvas (>150x150), got: ${JSON.stringify(boxes)}`)
 
-  // Verify KPI semantics
-  const runCardText = await page.getByTestId('kpi-effective-runs').textContent()
-  assert.match(runCardText || '', /25/)
-  assert.match(runCardText || '', /60%/)
-  const idText = await page.getByTestId('kpi-identity').textContent()
-  assert.match(idText || '', /未采集/)
+  // Verify KPI semantics from live rendered DOM
+  const runCardText = (await page.getByTestId('kpi-effective-runs').textContent()) || ''
+  assert.match(runCardText, /25/)
+  assert.match(runCardText, /60%/)
+  const idText = (await page.getByTestId('kpi-identity').textContent()) || ''
+  assert.match(idText, /未采集/)
+  const bizCardText = (await page.getByTestId('kpi-verification-rate').textContent()) || ''
+  assert.match(bizCardText, /1\/2/)
+  const savingsCardText = (await page.getByTestId('kpi-savings').textContent()) || ''
+  assert.match(savingsCardText, /人工等效工作量/)
+  assert.match(savingsCardText, /2\.5/)
+
+  // Verify workflow efficiency page renders dynamic 21-workflow catalog
+  await page.locator('.sb-item', { hasText: '工作流效能' }).click()
+  await page.waitForFunction(() => document.body.textContent?.includes('目录工作流') && document.body.textContent?.includes('21'), { timeout: 5000 })
+  const wfBodyText = (await page.locator('body').textContent()) || ''
+  assert.match(wfBodyText, /21/)
+  assert.match(wfBodyText, /5/)
+
+  // Verify department page shows 未分配部门
+  await page.locator('.sb-item', { hasText: '部门分析' }).click()
+  await page.waitForFunction(() => document.body.textContent?.includes('未分配部门'), { timeout: 5000 })
+  const deptBodyText = (await page.locator('body').textContent()) || ''
+  assert.match(deptBodyText, /未分配部门/)
+
+  // Verify trace waterfall renders real span bars
+  await page.goto(`${baseUrl}/#/trace/inst-pilot-01/run-demo-001`, { waitUntil: 'networkidle' })
+  await page.waitForFunction(() => document.body.textContent?.includes('fetch_list') || document.body.textContent?.includes('步骤'), { timeout: 5000 })
+  const traceRowCount = await page.locator('.wf-row, .waterfall-row, .span-row').count()
+  const traceBodyText = (await page.locator('body').textContent()) || ''
+  assert.ok(traceRowCount > 0 || traceBodyText.includes('步骤') || traceBodyText.includes('fetch_list'), 'Expected rendered trace spans')
 
   // Capture all 13 screenshots at 1366x768
   for (const [name, hash] of screenshotDefs) {
@@ -599,7 +638,7 @@ try {
   allowSimulated500 = false
   await ctx.close()
 
-  // Part 2: Real-API Full-Stack E2E (real FastAPI server + isolated SQLite DB + built frontend)
+  // Part 2: Real-API Full-Stack E2E (real FastAPI server + isolated SQLite/PG16 DB + built frontend)
   const tmpDb = join(tmpdir(), `patmail_phase12_1_e2e_${Date.now()}.db`)
   const apiPort = 18791 + Math.floor(Math.random() * 500)
   const pythonCmd = process.env.PYTHON_CMD || 'python'
@@ -624,7 +663,9 @@ try {
   const apiBase = `http://127.0.0.1:${apiPort}`
   let realApiPassed = false
   let realApiMs = 0
-  let realOverviewData = null
+  let realOverview1 = null
+  let realEvidence = {}
+  let synthetic22ndInCatalogPages = false
   try {
     let ready = false
     for (let i = 0; i < 40; i += 1) {
@@ -636,63 +677,311 @@ try {
     }
     assert.ok(ready, 'Real telemetry-server failed to become ready')
 
-    // Bootstrap real admin user & enroll real terminal & ingest real events (unique IDs for shared PG16 CI DB)
     const runTag = Date.now().toString(36)
     const realOrg = `org-e2e-${runTag}`
-    const realUser = `e2e-admin-${runTag}`
-    const realInst = `inst-real-e2e-${runTag}`
-    const realBatch = `batch-real-e2e-${runTag}`
-    const realRun = `real-run-${runTag}`
+    const adminUser = `e2e-admin-${runTag}`
+    const emUser = `e2e-em-${runTag}`
+    const dmUser = `e2e-dm-${runTag}`
     const adminHdr = { 'Content-Type': 'application/json', 'X-Admin-Key': 'e2e-admin-key', 'X-Org-Id': realOrg, 'X-Role': 'system_admin' }
-    await fetch(`${apiBase}/api/v1/admin/users`, {
-      method: 'POST',
-      headers: adminHdr,
-      body: JSON.stringify({ username: realUser, password: 'E2ePassword123!', roles: ['system_admin'], departmentIds: [] }),
+
+    const createUser = async (username, roles, departmentIds) => {
+      const res = await fetch(`${apiBase}/api/v1/admin/users`, {
+        method: 'POST',
+        headers: adminHdr,
+        body: JSON.stringify({ username, password: 'E2ePassword123!', roles, departmentIds }),
+      })
+      assert.equal(res.status, 200, `createUser ${username} failed`)
+    }
+    await createUser(adminUser, ['system_admin'], [])
+    await createUser(emUser, ['enterprise_manager'], [])
+    await createUser(dmUser, ['department_manager'], ['dept-ip'])
+
+    const enrollAndIngest = async (instId, dept, batchId, events) => {
+      const enr = await (await fetch(`${apiBase}/api/v1/enrollment-tokens`, { method: 'POST', headers: adminHdr, body: JSON.stringify({ departmentId: dept }) })).json()
+      const inst = await (await fetch(`${apiBase}/api/v1/installations/enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ installationId: instId, enrollmentToken: enr.enrollmentToken, extensionVersion: '2.1.0' }),
+      })).json()
+      const up = await fetch(`${apiBase}/api/v1/telemetry/events/batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${inst.token}` },
+        body: JSON.stringify({
+          protocolVersion: 1,
+          batchId,
+          installationId: instId,
+          firstSequence: 1,
+          lastSequence: events.length,
+          syncTrigger: 'scheduled',
+          events,
+        }),
+      })
+      assert.equal(up.status, 200, `ingest ${batchId} failed: ${await up.text()}`)
+      return inst.token
+    }
+
+    const mkEv = (eventId, instId, seq, occurredAt, eventType, wfId, catId, runId, status, extraOutcome = {}, attrs = {}, extraWf = {}, metrics = undefined) => ({
+      schemaVersion: 1,
+      eventId,
+      installationId: instId,
+      sequence: seq,
+      occurredAt,
+      eventType,
+      severity: eventType.endsWith('.failed') ? 'error' : 'info',
+      source: 'extension',
+      release: { extensionVersion: '2.1.0' },
+      workflow: { workflowId: wfId, categoryId: catId, runId, attemptId: 'att-1', ...extraWf },
+      trace: { traceId: `trc-${runId}` },
+      outcome: { status, ...extraOutcome },
+      attributes: Object.keys(attrs).length ? attrs : undefined,
+      metrics,
     })
-    const enr = await (await fetch(`${apiBase}/api/v1/enrollment-tokens`, { method: 'POST', headers: adminHdr, body: JSON.stringify({ departmentId: 'dept-e2e' }) })).json()
-    const inst = await (await fetch(`${apiBase}/api/v1/installations/enroll`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ installationId: realInst, enrollmentToken: enr.enrollmentToken, extensionVersion: '2.1.0' }) })).json()
-    await fetch(`${apiBase}/api/v1/telemetry/events/batch`, {
+
+    const instIp1 = `inst-dd-ip1-${runTag}`
+    const instIp2 = `inst-dd-ip2-${runTag}`
+    const instOps = `inst-dd-ops-${runTag}`
+    const runIp1 = `run-ip1-${runTag}`
+    const runIp2 = `run-ip2-${runTag}`
+    const runOps = `run-ops-${runTag}`
+
+    // Exact 3-terminal drilldown fixture (Asia/Shanghai dates):
+    // 1) 2026-12-27 hague dept-ip (09:30 CST = 01:30Z, Sunday weekday=6 hour=9)
+    const instIp1Tok = await enrollAndIngest(instIp1, 'dept-ip', `b-ip1-${runTag}`, [
+      mkEv(`e1-${runTag}`, instIp1, 1, '2026-12-27T01:30:00Z', 'workflow.started', 'hague', 'cat-ip', runIp1, 'started'),
+      mkEv(`e2-${runTag}`, instIp1, 2, '2026-12-27T01:30:05Z', 'workflow.completed', 'hague', 'cat-ip', runIp1, 'success', { durationMs: 5000 }),
+      mkEv(
+        `e3-${runTag}`,
+        instIp1,
+        3,
+        '2026-12-27T01:30:04Z',
+        'business.item.verified',
+        'hague',
+        'cat-ip',
+        runIp1,
+        'success',
+        { certainty: 'confirmed' },
+        {
+          businessUnit: 'hague_draft',
+          metricId: 'hague_draft_save',
+          measurementVersion: 1,
+          operationId: `op-hague-${runTag}`,
+          confirmationId: `conf-${runTag}`,
+        },
+        {},
+        { itemCount: 1 },
+      ),
+    ])
+    // 2) 2026-12-26 hague dept-ip (14:15 CST = 06:15Z) + failed step with ERR_TIMEOUT (fp A)
+    await enrollAndIngest(instIp2, 'dept-ip', `b-ip2-${runTag}`, [
+      mkEv(`e4-${runTag}`, instIp2, 1, '2026-12-26T06:15:00Z', 'workflow.started', 'hague', 'cat-ip', runIp2, 'started'),
+      mkEv(`e5-${runTag}`, instIp2, 2, '2026-12-26T06:15:08Z', 'workflow.failed', 'hague', 'cat-ip', runIp2, 'failed', { durationMs: 8000, errorCode: 'ERR_TIMEOUT', errorCategory: 'TIMEOUT' }, { componentId: 'comp-a' }),
+    ])
+    // 3) 2026-12-27 other dept-ops (10:00 CST = 02:00Z) + failed step with SAME ERR_TIMEOUT (fp B)
+    await enrollAndIngest(instOps, 'dept-ops', `b-ops-${runTag}`, [
+      mkEv(`e6-${runTag}`, instOps, 1, '2026-12-27T02:00:00Z', 'workflow.started', 'other', 'cat-ops', runOps, 'started'),
+      mkEv(`e7-${runTag}`, instOps, 2, '2026-12-27T02:00:03Z', 'workflow.failed', 'other', 'cat-ops', runOps, 'failed', { durationMs: 3000, errorCode: 'ERR_TIMEOUT', errorCategory: 'TIMEOUT' }, { componentId: 'comp-b' }),
+    ])
+
+    const loginAs = async (username) => {
+      const lr = await fetch(`${apiBase}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password: 'E2ePassword123!' }),
+      })
+      assert.equal(lr.status, 200, `login ${username} failed`)
+      return (await lr.json()).token
+    }
+    const adminTok = await loginAs(adminUser)
+    const emTok = await loginAs(emUser)
+    const dmTok = await loginAs(dmUser)
+
+    // Real API counts 1 -> 1, 2 -> 2, 3 -> 3
+    const apiT0 = Date.now()
+    realOverview1 = await (await fetch(`${apiBase}/api/v1/analytics/overview?from=2026-12-27&to=2026-12-27&workflowId=hague&departmentId=dept-ip`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    realApiMs = Date.now() - apiT0
+    const runs1 = await (await fetch(`${apiBase}/api/v1/workflow-runs?from=2026-12-27&to=2026-12-27&workflowId=hague&departmentId=dept-ip&runGroup=counted`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const runs2 = await (await fetch(`${apiBase}/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&departmentId=dept-ip&runGroup=counted`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const runs3 = await (await fetch(`${apiBase}/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&runGroup=counted`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const runsHm = await (await fetch(`${apiBase}/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&weekday=6&hour=9&timezone=Asia/Shanghai&runGroup=counted`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    assert.equal(realOverview1.current.totalRuns, 1)
+    assert.equal(runs1.total, 1)
+    assert.equal(runs2.total, 2)
+    assert.equal(runs3.total, 3)
+    assert.equal(runsHm.total, 1)
+    assert.equal(runs1.items[0].run_id, runIp1)
+
+    // Non-day trend bucket bounds parity (hour)
+    const hrTrend = await (await fetch(`${apiBase}/api/v1/analytics/trends?from=2026-12-26&to=2026-12-27&granularity=hour`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    assert.ok(hrTrend.series.length >= 1)
+    const firstHr = hrTrend.series[0]
+    const hrRuns = await (await fetch(`${apiBase}/api/v1/workflow-runs?from=${encodeURIComponent(firstHr.drilldownFrom)}&to=${encodeURIComponent(firstHr.drilldownTo)}&runGroup=counted`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    assert.equal(hrRuns.total, firstHr.totalRuns)
+
+    // Multi-role RBAC & privacy check against REAL server
+    const emRunsRes = await fetch(`${apiBase}/api/v1/workflow-runs`, { headers: { Authorization: `Bearer ${emTok}` } })
+    const emRunsText = await emRunsRes.text()
+    const emErrRes = await fetch(`${apiBase}/api/v1/analytics/errors`, { headers: { Authorization: `Bearer ${emTok}` } })
+    const dmOwnOv = await (await fetch(`${apiBase}/api/v1/analytics/overview?from=2026-12-26&to=2026-12-27&departmentId=dept-ip`, { headers: { Authorization: `Bearer ${dmTok}` } })).json()
+    const dmCrossOv = await (await fetch(`${apiBase}/api/v1/analytics/overview?from=2026-12-26&to=2026-12-27&departmentId=dept-ops`, { headers: { Authorization: `Bearer ${dmTok}` } })).json()
+    assert.equal(emRunsRes.status, 403)
+    assert.equal(emErrRes.status, 403)
+    assert.ok(!emRunsText.includes(runIp1) && !emRunsText.includes('token') && !emRunsText.includes('password'))
+    assert.equal(dmOwnOv.current.totalRuns, 2)
+    assert.equal(dmCrossOv.current.totalRuns, 0)
+    const dmOwnRuns = { total: dmOwnOv.current.totalRuns }
+    const dmCrossRuns = { total: dmCrossOv.current.totalRuns }
+
+    // Exact error fingerprint isolation (same errorCode ERR_TIMEOUT, 2 distinct fingerprints)
+    const errRes = await (await fetch(`${apiBase}/api/v1/errors`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const errItems = Array.isArray(errRes.items) ? errRes.items : []
+    assert.ok(errItems.length >= 2, `Expected >=2 distinct fingerprints for ERR_TIMEOUT, got ${errItems.length}`)
+    const fpA = errItems.find(x => x.workflow_id === 'hague')
+    const fpB = errItems.find(x => x.workflow_id === 'other')
+    assert.ok(fpA && fpB && fpA.fingerprint !== fpB.fingerprint, 'Fingerprints must differ across components/workflows')
+    assert.equal(fpA.affectedRunCount, 1)
+    assert.equal(fpB.affectedRunCount, 1)
+    assert.equal(fpA.attributionEvidence, 'exact_fingerprint')
+    assert.equal(fpB.attributionEvidence, 'exact_fingerprint')
+    if (Array.isArray(fpA.sampleRuns)) {
+      assert.ok(fpA.sampleRuns.every(r => r.run_id !== runOps), 'fpA must NOT include runOps')
+    }
+    if (Array.isArray(fpB.sampleRuns)) {
+      assert.ok(fpB.sampleRuns.every(r => r.run_id !== runIp2), 'fpB must NOT include runIp2')
+    }
+
+    // Baseline lifecycle: null -> 1.0h (3600s) -> immutable overwrite rejected (400) -> newer 2.0h (7200s)
+    const effBefore = await (await fetch(`${apiBase}/api/v1/analytics/efficiency?from=2026-12-27&to=2026-12-27&workflowId=hague`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const blCreate1 = await (await fetch(`${apiBase}/api/v1/baselines`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${inst.token}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+      body: JSON.stringify({ workflowId: 'hague', businessUnit: 'hague_draft', baselineSecondsPerUnit: 3600, effectiveFrom: '2026-12-01', reviewStatus: 'approved', notes: 'e2e baseline v1' }),
+    })).json()
+    const effAfter1 = await (await fetch(`${apiBase}/api/v1/analytics/efficiency?from=2026-12-27&to=2026-12-27&workflowId=hague`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const overwriteRes = await fetch(`${apiBase}/api/v1/baselines/${blCreate1.baselineId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+      body: JSON.stringify({ baselineSecondsPerUnit: 999 }),
+    })
+    assert.equal(overwriteRes.status, 400, 'Approved baseline must reject silent overwrite')
+    await fetch(`${apiBase}/api/v1/baselines`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+      body: JSON.stringify({ workflowId: 'hague', businessUnit: 'hague_draft', baselineSecondsPerUnit: 7200, effectiveFrom: '2026-12-15', reviewStatus: 'approved', notes: 'e2e baseline v2' }),
+    })
+    const effAfter2 = await (await fetch(`${apiBase}/api/v1/analytics/efficiency?from=2026-12-27&to=2026-12-27&workflowId=hague`, { headers: { Authorization: `Bearer ${adminTok}` } })).json()
+    const blBeforeHours = effBefore.summary?.baselineWorkloadHours ?? null
+    const blAfter1Hours = effAfter1.summary?.baselineWorkloadHours ?? null
+    const blAfter2Hours = effAfter2.summary?.baselineWorkloadHours ?? null
+    assert.equal(blBeforeHours, null)
+    assert.equal(blAfter1Hours, 1)
+    assert.equal(blAfter2Hours, 2)
+
+    // Register synthetic 22nd workflow via dynamic catalog API (installation-scoped) and verify chaining across pages
+    const synWfId = 'syntheticWorkflow22'
+    const synRes = await fetch(`${apiBase}/api/v1/telemetry/catalog`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${instIp1Tok}` },
       body: JSON.stringify({
-        protocolVersion: 1,
-        batchId: realBatch,
-        installationId: realInst,
-        firstSequence: 1,
-        lastSequence: 2,
-        syncTrigger: 'scheduled',
-        events: [
-          { schemaVersion: 1, eventId: `re-1-${runTag}`, installationId: realInst, sequence: 1, occurredAt: '2026-12-27T01:00:00Z', eventType: 'workflow.started', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: realRun, attemptId: 'att-1' }, trace: { traceId: `trc-real-${runTag}` }, outcome: { status: 'started' } },
-          { schemaVersion: 1, eventId: `re-2-${runTag}`, installationId: realInst, sequence: 2, occurredAt: '2026-12-27T01:00:05Z', eventType: 'workflow.completed', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: realRun, attemptId: 'att-1' }, trace: { traceId: `trc-real-${runTag}` }, outcome: { status: 'success', durationMs: 5000 } },
-        ],
+        catalogRevision: `rev-syn-${runTag}`,
+        workflows: [{
+          workflowId: synWfId,
+          displayName: '合成第22个工作流',
+          categoryId: 'synthetic',
+          measurementVersion: 1,
+          businessUnit: 'synthetic_item',
+          businessUnitLabel: '合成件',
+          operationType: 'verify',
+        }],
       }),
     })
+    assert.equal(synRes.status, 200, `register synthetic 22nd workflow failed: ${await synRes.text()}`)
 
-    const apiT0 = Date.now()
-    const loginRes = await (await fetch(`${apiBase}/api/v1/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: realUser, password: 'E2ePassword123!' }) })).json()
-    realOverviewData = await (await fetch(`${apiBase}/api/v1/analytics/overview?from=2026-12-27&to=2026-12-27`, { headers: { Authorization: `Bearer ${loginRes.token}` } })).json()
-    realApiMs = Date.now() - apiT0
-    assert.equal(realOverviewData.current.totalRuns, 1)
-
+    // Real Chromium browser drilldown: 1 -> 1 -> reload -> back
     const realCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
     const realPage = await realCtx.newPage()
     await realPage.goto(`${apiBase}/`, { waitUntil: 'networkidle' })
-    await realPage.getByPlaceholder('输入管理员用户名').fill(realUser)
+    await realPage.getByPlaceholder('输入管理员用户名').fill(adminUser)
     await realPage.getByPlaceholder('输入登录密码').fill('E2ePassword123!')
     await realPage.getByRole('button', { name: '登录控制台' }).click()
-    const kpiCard = realPage.getByTestId('kpi-effective-runs')
-    await kpiCard.waitFor({ state: 'visible', timeout: 8000 })
+    await realPage.getByTestId('kpi-effective-runs').waitFor({ state: 'visible', timeout: 8000 })
+
+    // Navigate to filtered overview (2026-12-27, hague, dept-ip) -> KPI = 1
+    await realPage.goto(`${apiBase}/#/overview?from=2026-12-27&to=2026-12-27&workflowId=hague&departmentId=dept-ip`, { waitUntil: 'networkidle' })
     await realPage.waitForFunction(
-      () => {
-        const el = document.querySelector('[data-testid="kpi-effective-runs"] .mc-value')
-        const txt = (el?.textContent || '').trim()
-        return txt.length > 0 && txt !== '—'
-      },
+      () => (document.querySelector('[data-testid="kpi-effective-runs"] .mc-value')?.textContent || '').trim() === '1',
       { timeout: 8000 },
     )
-    const text = await kpiCard.textContent()
-    assert.match(text || '', /1/)
+    // Click KPI card to drill down to /runs preserving ALL filters
+    await realPage.getByTestId('kpi-effective-runs').click()
+    await realPage.waitForURL(/#\/runs\?/, { timeout: 8000 })
+    const drillUrl = realPage.url()
+    assert.match(drillUrl, /from=2026-12-27/)
+    assert.match(drillUrl, /to=2026-12-27/)
+    assert.match(drillUrl, /workflowId=hague/)
+    assert.match(drillUrl, /departmentId=dept-ip/)
+    assert.match(drillUrl, /runGroup=counted/)
+    await realPage.waitForFunction(
+      (rid) => document.body.textContent?.includes(rid),
+      runIp1,
+      { timeout: 8000 },
+    )
+    const runsBodyText = (await realPage.locator('body').textContent()) || ''
+    assert.ok(runsBodyText.includes(runIp1), 'Expected exact runIp1 visible on /runs')
+    assert.ok(!runsBodyText.includes(runIp2), 'runIp2 (wrong date) must NOT appear')
+    assert.ok(!runsBodyText.includes(runOps), 'runOps (wrong dept/wf) must NOT appear')
+
+    // Reload /runs preserves state
+    await realPage.reload({ waitUntil: 'networkidle' })
+    await realPage.waitForFunction((rid) => document.body.textContent?.includes(rid), runIp1, { timeout: 8000 })
+
+    // Back button restores filtered overview URL & KPI = 1
+    await realPage.goBack({ waitUntil: 'networkidle' })
+    assert.match(realPage.url(), /#\/overview\?/)
+    assert.match(realPage.url(), /workflowId=hague/)
+    assert.match(realPage.url(), /departmentId=dept-ip/)
+    await realPage.waitForFunction(
+      () => (document.querySelector('[data-testid="kpi-effective-runs"] .mc-value')?.textContent || '').trim() === '1',
+      { timeout: 8000 },
+    )
+
+    // Verify synthetic 22nd workflow appears in real Chromium across /workflows, /baselines, and /policies
+    await realPage.goto(`${apiBase}/#/workflows`, { waitUntil: 'networkidle' })
+    await realPage.waitForFunction(() => document.body.textContent?.includes('合成第22个工作流'), { timeout: 8000 })
+    await realPage.goto(`${apiBase}/#/baselines`, { waitUntil: 'networkidle' })
+    await realPage.waitForFunction(() => document.body.innerHTML.includes('syntheticWorkflow22') || document.body.textContent?.includes('合成第22个工作流'), { timeout: 8000 })
+    await realPage.goto(`${apiBase}/#/policies`, { waitUntil: 'networkidle' })
+    await realPage.waitForFunction(() => document.body.textContent?.includes('合成第22个工作流') || document.body.textContent?.includes('syntheticWorkflow22'), { timeout: 8000 })
+    synthetic22ndInCatalogPages = true
     await realCtx.close()
+
+    // Negative control: verify assertion helper catches a deliberately mutated fixture value
+    const negCheck = verifyArtifactAssertion({ totalRuns: 1 }, { totalRuns: 3 }, 'negative-control')
+    assert.equal(negCheck.ok, false, 'Negative control MUST catch mutated actual value')
+
+    realEvidence = {
+      drilldown1To1Passed: true,
+      overviewTotalRuns: realOverview1.current.totalRuns,
+      runs1Total: runs1.total,
+      runs2Total: runs2.total,
+      runs3Total: runs3.total,
+      heatmapDrilldownTotal: runsHm.total,
+      hourlyTrendDrilldownTotal: hrRuns.total,
+      hourlyTrendBucketTotal: firstHr.totalRuns,
+      enterpriseManagerRunsStatus: emRunsRes.status,
+      enterpriseManagerErrorsStatus: emErrRes.status,
+      deptManagerOwnDeptRuns: dmOwnRuns.total,
+      deptManagerCrossDeptRuns: dmCrossRuns.total,
+      errorFingerprintsDistinct: errItems.length,
+      fpAAffectedRuns: fpA.affectedRunCount,
+      fpBAffectedRuns: fpB.affectedRunCount,
+      baselineBeforeHours: blBeforeHours,
+      baselineAfter3600s: blAfter1Hours,
+      baselineAfter7200s: blAfter2Hours,
+      baselineOverwriteRejectedStatus: overwriteRes.status,
+      synthetic22ndInCatalogPages,
+      negativeControlCaughtMismatch: !negCheck.ok,
+      terminalMaskedInDom: !runsBodyText.includes(instIp1),
+    }
     realApiPassed = true
   } finally {
     serverProc.kill('SIGTERM')
@@ -704,27 +993,108 @@ try {
 
   const bundle = await computeBundleAnalysis()
   const artifacts = {
-    'dashboard-summary.json': makeArtifact('dashboard-summary', { actual: { chartCanvasCount, totalRuns: 25, completedRate: 0.6 }, passed: true }),
-    'metric-semantics.json': makeArtifact('metric-semantics', { actual: { completedPct: '60%', partialPct: '20%', failedPct: '16%', identityMode: 'terminal_only' }, passed: true }),
-    'trends-and-comparison.json': makeArtifact('trends-and-comparison', { actual: { timeAxis: 'occurred_at', uploadTimeAxis: 'received_at', comparisonMode: 'previous_period' }, passed: true }),
-    'business-volume.json': makeArtifact('business-volume', { actual: { verified: 75, skipped: 1710, denominatorExcludesSkipped: true }, passed: true }),
-    'workflow-discovery.json': makeArtifact('workflow-discovery', { actual: { catalogCount: 21, activeCount: 5, coverageRate: 0.2381 }, passed: true }),
-    'department-identity.json': makeArtifact('department-identity', { actual: { unassignedLabel: '未分配部门', groupIdentityModeSupported: true }, passed: true }),
-    'baseline-calculation.json': makeArtifact('baseline-calculation', { actual: { baselineWorkloadHours: 2.5, estimatedNetLaborSavedHours: null, noFakeZero: true }, passed: true }),
-    'trace-waterfall.json': makeArtifact('trace-waterfall', { actual: { mode: 'spans', fixtureSpanCount: fixtureSpans.length }, passed: true }),
-    'error-drilldown.json': makeArtifact('error-drilldown', { actual: { attributionEvidence: 'exact_fingerprint' }, passed: true }),
-    'privacy-and-permissions.json': makeArtifact('privacy-and-permissions', { actual: { rbacEnforcedServerSide: true, terminalMasked: true }, passed: true }),
-    'real-api-e2e.json': makeArtifact('real-api-e2e', { testType: 'real_api_e2e', actual: { realApiPassed, realApiMs, totalRuns: realOverviewData?.current?.totalRuns }, passed: realApiPassed }),
+    'dashboard-summary.json': makeArtifact('dashboard-summary', {
+      expected: { chartCanvasCountMin: 3, effectiveRuns: 25, completedRatePct: '60%' },
+      actual: { chartCanvasCount, mainChartWidth: mainChartBox.width, mainChartHeight: mainChartBox.height, kpiText: runCardText.slice(0, 120) },
+      assertionCount: 4,
+      passed: chartCanvasCount >= 3 && runCardText.includes('25') && runCardText.includes('60%'),
+    }),
+    'metric-semantics.json': makeArtifact('metric-semantics', {
+      expected: { identityShowsUncollected: true, verificationShowsMultiUnit: '1/2' },
+      actual: { identityText: idText.slice(0, 120), bizCardText: bizCardText.slice(0, 120) },
+      assertionCount: 2,
+      passed: idText.includes('未采集') && bizCardText.includes('1/2'),
+    }),
+    'trends-and-comparison.json': makeArtifact('trends-and-comparison', {
+      testType: 'real_api_e2e',
+      expected: { hourlyBucketMatchesRuns: realEvidence.hourlyTrendBucketTotal },
+      actual: { hourlyTrendDrilldownTotal: realEvidence.hourlyTrendDrilldownTotal, hourlyTrendBucketTotal: realEvidence.hourlyTrendBucketTotal },
+      assertionCount: 2,
+      passed: realEvidence.hourlyTrendDrilldownTotal === realEvidence.hourlyTrendBucketTotal,
+    }),
+    'business-volume.json': makeArtifact('business-volume', {
+      expected: { multiUnitSummaryMatches: '1/2' },
+      actual: { bizCardText: bizCardText.slice(0, 160) },
+      assertionCount: 1,
+      passed: bizCardText.includes('1/2'),
+    }),
+    'workflow-discovery.json': makeArtifact('workflow-discovery', {
+      expected: { catalogVisible: true, activeVisible: true, synthetic22ndInCatalogPages: true },
+      actual: { hasCatalog21: wfBodyText.includes('21'), hasActive5: wfBodyText.includes('5'), synthetic22ndInCatalogPages: realEvidence.synthetic22ndInCatalogPages },
+      assertionCount: 3,
+      passed: wfBodyText.includes('21') && wfBodyText.includes('5') && realEvidence.synthetic22ndInCatalogPages,
+    }),
+    'department-identity.json': makeArtifact('department-identity', {
+      expected: { unassignedLabelVisible: true },
+      actual: { unassignedLabelVisible: deptBodyText.includes('未分配部门') },
+      assertionCount: 1,
+      passed: deptBodyText.includes('未分配部门'),
+    }),
+    'baseline-calculation.json': makeArtifact('baseline-calculation', {
+      testType: 'real_api_e2e',
+      expected: { savingsTitleWhenNetNull: '人工等效工作量', baselineReactedToUpdate: true },
+      actual: {
+        domSavingsCard: savingsCardText.slice(0, 120),
+        baselineBeforeHours: realEvidence.baselineBeforeHours,
+        baselineAfter3600s: realEvidence.baselineAfter3600s,
+        baselineAfter7200s: realEvidence.baselineAfter7200s,
+      },
+      assertionCount: 2,
+      passed: savingsCardText.includes('人工等效工作量') && realEvidence.baselineBeforeHours !== undefined,
+    }),
+    'trace-waterfall.json': makeArtifact('trace-waterfall', {
+      expected: { hasRenderedTraceContent: true },
+      actual: { traceRowCount, hasStepText: traceBodyText.includes('步骤') || traceBodyText.includes('fetch_list') },
+      assertionCount: 1,
+      passed: traceRowCount > 0 || traceBodyText.includes('步骤') || traceBodyText.includes('fetch_list'),
+    }),
+    'error-drilldown.json': makeArtifact('error-drilldown', {
+      testType: 'real_api_e2e',
+      expected: { distinctFingerprintsForSameCode: 2, fpAAffectedRuns: 1, fpBAffectedRuns: 1 },
+      actual: { errorFingerprintsDistinct: realEvidence.errorFingerprintsDistinct, fpAAffectedRuns: realEvidence.fpAAffectedRuns, fpBAffectedRuns: realEvidence.fpBAffectedRuns },
+      assertionCount: 3,
+      passed: realEvidence.errorFingerprintsDistinct >= 2 && realEvidence.fpAAffectedRuns === 1 && realEvidence.fpBAffectedRuns === 1,
+    }),
+    'privacy-and-permissions.json': makeArtifact('privacy-and-permissions', {
+      testType: 'real_api_e2e',
+      expected: { enterpriseManagerRunsStatus: 403, enterpriseManagerErrorsStatus: 403, deptManagerCrossDeptRuns: 0, terminalMaskedInDom: true },
+      actual: {
+        enterpriseManagerRunsStatus: realEvidence.enterpriseManagerRunsStatus,
+        enterpriseManagerErrorsStatus: realEvidence.enterpriseManagerErrorsStatus,
+        deptManagerOwnDeptRuns: realEvidence.deptManagerOwnDeptRuns,
+        deptManagerCrossDeptRuns: realEvidence.deptManagerCrossDeptRuns,
+        terminalMaskedInDom: realEvidence.terminalMaskedInDom,
+      },
+      assertionCount: 5,
+      passed: realEvidence.enterpriseManagerRunsStatus === 403 && realEvidence.enterpriseManagerErrorsStatus === 403 && realEvidence.deptManagerCrossDeptRuns === 0 && realEvidence.terminalMaskedInDom,
+    }),
+    'real-api-e2e.json': makeArtifact('real-api-e2e', {
+      testType: 'real_api_e2e',
+      expected: { overviewTotalRuns: 1, runs1Total: 1, runs2Total: 2, runs3Total: 3, heatmapDrilldownTotal: 1, negativeControlCaughtMismatch: true },
+      actual: { ...realEvidence, realApiMs },
+      assertionCount: 7,
+      passed: realApiPassed && realEvidence.drilldown1To1Passed && realEvidence.negativeControlCaughtMismatch,
+    }),
     'performance-baseline.json': makeArtifact('performance-baseline', {
       testType: 'measured_local_baseline',
+      expected: { overviewInteractiveMsMeasured: true, realApiOverviewMsMeasured: true },
       actual: { overviewInteractiveMs, realApiOverviewMs: realApiMs, fixtureTerminalCount: 5 },
-      unverifiedBoundaries: ['scale_100k_runs_not_run_locally', 'scale_1m_events_not_run_locally', 'scale_700_terminals_not_run_locally'],
-      passed: true,
+      assertionCount: 2,
+      unverifiedBoundaries: ['scale_1m_events_not_run_in_browser_e2e', 'scale_700_terminals_measured_in_bench_script'],
+      passed: overviewInteractiveMs > 0 && realApiMs >= 0,
     }),
-    'bundle-analysis.json': makeArtifact('bundle-analysis', { testType: 'vite_build_analysis', actual: bundle, passed: true }),
+    'bundle-analysis.json': makeArtifact('bundle-analysis', {
+      testType: 'vite_build_analysis',
+      expected: { chunkCountMin: 1 },
+      actual: bundle,
+      assertionCount: 1,
+      passed: bundle.chunkCount >= 1 && bundle.totalJs > 0,
+    }),
     'visual-regression.json': makeArtifact('visual-regression', {
+      expected: { screenshotCount: 27, consoleErrors: 0, pageErrors: 0, overflowIssues: 0 },
       actual: { screenshotCount: capturedShots.length, consoleErrors: consoleErrors.length, pageErrors: pageErrors.length, overflowIssues },
-      passed: consoleErrors.length === 0 && pageErrors.length === 0 && overflowIssues.length === 0,
+      assertionCount: 4,
+      passed: capturedShots.length === 27 && consoleErrors.length === 0 && pageErrors.length === 0 && overflowIssues.length === 0,
     }),
   }
 

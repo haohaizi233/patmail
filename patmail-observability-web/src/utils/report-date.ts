@@ -1,6 +1,7 @@
 export const DEFAULT_REPORT_TIMEZONE = 'Asia/Shanghai'
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$/
 
 export type QuickDatePreset =
   | 'today'
@@ -114,20 +115,35 @@ export function isValidCalendarDate(raw: string): boolean {
   return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day
 }
 
+export function isValidRfc3339Timestamp(raw: string): boolean {
+  const clean = raw.trim()
+  if (!RFC3339_RE.test(clean)) return false
+  return Number.isFinite(Date.parse(clean.replace(' ', 'T')))
+}
+
 export function validateDateRangeInput(
   from: string,
   to: string,
 ): { ok: true; from: string; to: string } | { ok: false; message: string } {
   const cleanFrom = from.trim()
   const cleanTo = to.trim()
-  if (cleanFrom && !isValidCalendarDate(cleanFrom)) {
+  const fromIsDate = isValidCalendarDate(cleanFrom)
+  const fromIsTs = isValidRfc3339Timestamp(cleanFrom)
+  const toIsDate = isValidCalendarDate(cleanTo)
+  const toIsTs = isValidRfc3339Timestamp(cleanTo)
+  if (cleanFrom && !fromIsDate && !fromIsTs) {
     return { ok: false, message: `开始日期无效（应为 YYYY-MM-DD）：${cleanFrom}` }
   }
-  if (cleanTo && !isValidCalendarDate(cleanTo)) {
+  if (cleanTo && !toIsDate && !toIsTs) {
     return { ok: false, message: `截止日期无效（应为 YYYY-MM-DD）：${cleanTo}` }
   }
-  if (cleanFrom && cleanTo && cleanFrom > cleanTo) {
-    return { ok: false, message: '开始日期不能晚于截止日期，请调整后重试' }
+  if (cleanFrom && cleanTo) {
+    if (fromIsDate && toIsDate && cleanFrom > cleanTo) {
+      return { ok: false, message: '开始日期不能晚于截止日期，请调整后重试' }
+    }
+    if ((fromIsTs || toIsTs) && Date.parse(cleanFrom.replace(' ', 'T')) > Date.parse(cleanTo.replace(' ', 'T'))) {
+      return { ok: false, message: '开始时间不能晚于截止时间，请调整后重试' }
+    }
   }
   return { ok: true, from: cleanFrom, to: cleanTo }
 }

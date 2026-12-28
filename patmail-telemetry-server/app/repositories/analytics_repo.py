@@ -164,6 +164,122 @@ def _bucket_key(epoch_us: int, granularity: str, timezone: str) -> tuple[str, st
     return key, local_dt.strftime("%m-%d")
 
 
+def _bucket_bounds(
+    bkey: str,
+    granularity: str,
+    timezone: str,
+    tr: ReportTimeRange | None = None,
+) -> dict[str, str]:
+    """Return exact UTC RFC3339 [bucketStart, bucketEnd] and optimal drilldownFrom/drilldownTo."""
+    from app.domain.timestamps import datetime_to_epoch_us
+
+    tz = ZoneInfo(timezone)
+    if granularity == "hour":
+        # bkey like YYYY-MM-DDTHH:00
+        d_part = bkey[:10]
+        h_part = int(bkey[11:13])
+        dt_local = datetime.fromisoformat(f"{d_part}T{h_part:02d}:00:00").replace(tzinfo=tz)
+        end_local = dt_local + timedelta(hours=1)
+        start_us = datetime_to_epoch_us(dt_local.astimezone(UTC))
+        end_excl_us = datetime_to_epoch_us(end_local.astimezone(UTC))
+    elif granularity == "week":
+        mon = date.fromisoformat(bkey)
+        dt_local = datetime(mon.year, mon.month, mon.day, 0, 0, 0, tzinfo=tz)
+        end_local = dt_local + timedelta(days=7)
+        start_us = datetime_to_epoch_us(dt_local.astimezone(UTC))
+        end_excl_us = datetime_to_epoch_us(end_local.astimezone(UTC))
+    elif granularity == "month":
+        year = int(bkey[:4])
+        month = int(bkey[5:7])
+        dt_local = datetime(year, month, 1, 0, 0, 0, tzinfo=tz)
+        next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+        end_local = datetime(next_y, next_m, 1, 0, 0, 0, tzinfo=tz)
+        start_us = datetime_to_epoch_us(dt_local.astimezone(UTC))
+        end_excl_us = datetime_to_epoch_us(end_local.astimezone(UTC))
+    else:
+        d = date.fromisoformat(bkey[:10])
+        dt_local = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz)
+        end_local = dt_local + timedelta(days=1)
+        start_us = datetime_to_epoch_us(dt_local.astimezone(UTC))
+        end_excl_us = datetime_to_epoch_us(end_local.astimezone(UTC))
+
+    # Clamp to active range bounds so clicking boundary week/month buckets matches chart counts exactly.
+    if tr is not None and tr.is_bounded:
+        if tr.from_us is not None and start_us < tr.from_us:
+            start_us = tr.from_us
+        if tr.to_us is not None:
+            tr_end_excl = tr.to_us + 1 if tr.to_inclusive else tr.to_us
+            if end_excl_us > tr_end_excl:
+                end_excl_us = tr_end_excl
+
+    if end_excl_us <= start_us:
+        end_excl_us = start_us + 1
+
+    start_utc = epoch_us_to_datetime_utc(start_us)
+    end_incl_utc = epoch_us_to_datetime_utc(end_excl_us - 1)
+    start_iso = start_utc.isoformat().replace("+00:00", "Z")
+    end_iso = end_incl_utc.isoformat().replace("+00:00", "Z")
+
+    start_loc = start_utc.astimezone(tz)
+    end_excl_loc = epoch_us_to_datetime_utc(end_excl_us).astimezone(tz)
+    whole_day_aligned = (
+        granularity != "hour"
+        and start_loc.hour == 0
+        and start_loc.minute == 0
+        and start_loc.second == 0
+        and start_loc.microsecond == 0
+        and end_excl_loc.hour == 0
+        and end_excl_loc.minute == 0
+        and end_excl_loc.second == 0
+        and end_excl_loc.microsecond == 0
+    )
+    if whole_day_aligned:
+        d_from = start_loc.date().isoformat()
+        d_to = (end_excl_loc.date() - timedelta(days=1)).isoformat()
+    else:
+        d_from = start_iso
+        d_to = end_iso
+
+    return {
+        "bucketStart": start_iso,
+        "bucketEnd": end_iso,
+        "drilldownFrom": d_from,
+        "drilldownTo": d_to,
+    }
+
+
+def _counted_run_sql_predicate() -> str:
+    """SQL equivalent of RunEligibilityPolicy.is_counted_run(run, include_children=False)."""
+    valid_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.VALID_STATUSES))
+    term_list = ", ".join(f"'{s}'" for s in sorted(RunEligibilityPolicy.TERMINAL_STATUSES))
+    return (
+        "(parent_run_id IS NULL OR TRIM(parent_run_id) = '') "
+        "AND LOWER(TRIM(COALESCE(status, ''))) != 'visit_only' "
+        f"AND (TRIM(COALESCE(status, '')) = '' OR LOWER(TRIM(status)) IN ({valid_list})) "
+        "AND LOWER(TRIM(COALESCE(status, ''))) != 'missing_start' "
+        "AND ("
+        "  COALESCE(has_wal_pending, 0) = 1 "
+        "  OR LOWER(TRIM(COALESCE(completeness_status, ''))) != 'missing_start' "
+        f"  OR LOWER(TRIM(COALESCE(status, ''))) IN ({term_list})"
+        ")"
+    )
+
+
+def _fixed_tz_offset_seconds(tz_name: str, tr: ReportTimeRange) -> int | None:
+    """Return constant UTC offset in seconds if timezone has no DST transitions in range, else None."""
+    tz = ZoneInfo(tz_name)
+    samples: list[datetime] = [datetime(2026, 1, 15, tzinfo=UTC), datetime(2026, 7, 15, tzinfo=UTC)]
+    if tr.from_us is not None:
+        samples.append(epoch_us_to_datetime_utc(tr.from_us))
+    if tr.to_us is not None:
+        samples.append(epoch_us_to_datetime_utc(tr.to_us))
+    offsets = {s.astimezone(tz).utcoffset() for s in samples}
+    if len(offsets) != 1:
+        return None
+    off = next(iter(offsets))
+    return int(off.total_seconds()) if off is not None else 0
+
+
 def _compute_comparison_dates(
     tr: ReportTimeRange,
     mode: str,
@@ -377,6 +493,505 @@ class AnalyticsRepository:
 
         counted = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         return all_runs, counted, op_rows
+
+    def _build_run_filter_sql(
+        self,
+        scope: TenantScope,
+        tr: ReportTimeRange,
+        *,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        extension_version: str | None = None,
+        category: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        dept_sql, dept_params = _dept_clause(scope)
+        time_sql, time_params = tr.sql_clause("started_at_us")
+        extra = ""
+        extra_params: list[Any] = []
+        if workflow_id:
+            extra += " AND workflow_id = ?"
+            extra_params.append(workflow_id)
+        if installation_id:
+            extra += " AND installation_id = ?"
+            extra_params.append(installation_id)
+        if extension_version:
+            extra += " AND extension_version = ?"
+            extra_params.append(extension_version)
+        if category:
+            extra += " AND category_id = ?"
+            extra_params.append(category)
+        where = f"organization_id = ?{dept_sql}{extra}{time_sql} AND {_counted_run_sql_predicate()} AND started_at_us IS NOT NULL"
+        return where, [scope.organization_id, *dept_params, *extra_params, *time_params]
+
+    def _query_trends_sql(
+        self,
+        scope: TenantScope,
+        tr: ReportTimeRange,
+        granularity: str,
+        *,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        extension_version: str | None = None,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate counted workflow runs directly in SQL GROUP BY (SQLite + PostgreSQL 16)."""
+        where, where_params = self._build_run_filter_sql(
+            scope,
+            tr,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+        )
+        buckets: dict[str, dict[str, Any]] = {}
+
+        if self.db.is_postgres:
+            if granularity == "hour":
+                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD\"T\"HH24:00')"
+            elif granularity == "week":
+                b_expr = "to_char(date_trunc('week', to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?), 'YYYY-MM-DD')"
+            elif granularity == "month":
+                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM')"
+            else:
+                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD')"
+            sql = (
+                f"SELECT {b_expr} AS bkey, "
+                "COUNT(*) AS total_runs, "
+                "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                "COUNT(DISTINCT installation_id) AS active_terminals, "
+                "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                f"FROM workflow_runs_v2 WHERE {where} "
+                "GROUP BY bkey ORDER BY bkey ASC"
+            )
+            params: tuple[Any, ...] = tuple([tr.timezone, *where_params])
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(self.db.adapt_sql(sql), params)
+                rows = [_row_to_dict(r) for r in cur.fetchall()]
+            for row in rows:
+                bkey = str(row["bkey"])
+                total = int(row["total_runs"] or 0)
+                comp = int(row["completed_runs"] or 0)
+                part = int(row["partial_runs"] or 0)
+                fail = int(row["failed_runs"] or 0)
+                has_u = int(row["user_run_count"] or 0) > 0
+                buckets[bkey] = {
+                    "bucket": bkey,
+                    "totalRuns": total,
+                    "completedRuns": comp,
+                    "partialRuns": part,
+                    "failedRuns": fail,
+                    "otherRuns": max(0, total - comp - part - fail),
+                    "activeTerminals": int(row["active_terminals"] or 0),
+                    "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                    "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                }
+        else:
+            offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
+            if offset_sec is not None:
+                # SQLite: group by day (or hour/month) in SQL; for week roll up <=366 daily buckets to Monday.
+                if granularity == "hour":
+                    fmt = "%Y-%m-%dT%H:00"
+                elif granularity == "month":
+                    fmt = "%Y-%m"
+                else:
+                    fmt = "%Y-%m-%d"
+                # Note: for week granularity on SQLite, COUNT(DISTINCT installation_id) across days of a week
+                # would overcount if summed, so group by (week_monday, installation_id) or fall back to Python
+                # when exact distinct terminals per week are needed; daily/hourly/monthly stay pure SQL GROUP BY.
+                sql_b_expr = f"strftime('{fmt}', (started_at_us / 1000000) + ?, 'unixepoch')"
+                if granularity == "week":
+                    sql = (
+                        f"SELECT {sql_b_expr} AS bkey, "
+                        "COUNT(*) AS total_runs, "
+                        "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                        "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                        "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                        "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                        "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                        f"FROM workflow_runs_v2 WHERE {where} "
+                        "GROUP BY bkey ORDER BY bkey ASC"
+                    )
+                    term_sql = (
+                        f"SELECT {sql_b_expr} AS bkey, installation_id, pseudonymous_user_id "
+                        f"FROM workflow_runs_v2 WHERE {where} "
+                        "GROUP BY bkey, installation_id, pseudonymous_user_id"
+                    )
+                    with self.db.transaction() as conn:
+                        cur = conn.cursor()
+                        cur.execute(sql, tuple([offset_sec, *where_params]))
+                        rows = [_row_to_dict(r) for r in cur.fetchall()]
+                        cur.execute(term_sql, tuple([offset_sec, *where_params]))
+                        id_rows = [_row_to_dict(r) for r in cur.fetchall()]
+                    week_terms: dict[str, set[str]] = defaultdict(set)
+                    week_users: dict[str, set[str]] = defaultdict(set)
+                    for ir in id_rows:
+                        d = date.fromisoformat(str(ir["bkey"]))
+                        mon = (d - timedelta(days=d.weekday())).isoformat()
+                        if ir.get("installation_id"):
+                            week_terms[mon].add(str(ir["installation_id"]))
+                        if ir.get("pseudonymous_user_id"):
+                            week_users[mon].add(str(ir["pseudonymous_user_id"]))
+                    for row in rows:
+                        d = date.fromisoformat(str(row["bkey"]))
+                        mon = (d - timedelta(days=d.weekday())).isoformat()
+                        cur_b = buckets.setdefault(
+                            mon,
+                            {
+                                "bucket": mon,
+                                "totalRuns": 0,
+                                "completedRuns": 0,
+                                "partialRuns": 0,
+                                "failedRuns": 0,
+                                "otherRuns": 0,
+                                "activeTerminals": len(week_terms.get(mon, set())),
+                                "activeUsers": None,
+                                "automationDurationMs": 0,
+                                "_hasUser": False,
+                            },
+                        )
+                        total = int(row["total_runs"] or 0)
+                        comp = int(row["completed_runs"] or 0)
+                        part = int(row["partial_runs"] or 0)
+                        fail = int(row["failed_runs"] or 0)
+                        cur_b["totalRuns"] += total
+                        cur_b["completedRuns"] += comp
+                        cur_b["partialRuns"] += part
+                        cur_b["failedRuns"] += fail
+                        cur_b["otherRuns"] += max(0, total - comp - part - fail)
+                        cur_b["automationDurationMs"] += int(row["automation_duration_ms"] or 0)
+                        if int(row["user_run_count"] or 0) > 0:
+                            cur_b["_hasUser"] = True
+                    for mon, cur_b in buckets.items():
+                        has_u = bool(cur_b.pop("_hasUser", False))
+                        cur_b["activeUsers"] = len(week_users.get(mon, set())) if has_u else None
+                else:
+                    # Pure integer-bucket arithmetic avoids per-row strftime() overhead in SQLite.
+                    non_neg = tr.from_us is not None and tr.from_us >= 0
+                    if non_neg and granularity == "day":
+                        int_b_expr = "((started_at_us / 1000000) + ?) / 86400"
+                        sql = (
+                            f"SELECT {int_b_expr} AS bnum, "
+                            "COUNT(*) AS total_runs, "
+                            "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                            "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                            "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                            "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                            f"FROM workflow_runs_v2 WHERE {where} "
+                            "GROUP BY bnum ORDER BY bnum ASC"
+                        )
+                        with self.db.transaction() as conn:
+                            cur = conn.cursor()
+                            cur.execute(sql, tuple([offset_sec, *where_params]))
+                            rows = [_row_to_dict(r) for r in cur.fetchall()]
+                        for row in rows:
+                            bkey = (date(1970, 1, 1) + timedelta(days=int(row["bnum"]))).isoformat()
+                            total = int(row["total_runs"] or 0)
+                            comp = int(row["completed_runs"] or 0)
+                            part = int(row["partial_runs"] or 0)
+                            fail = int(row["failed_runs"] or 0)
+                            has_u = int(row["user_run_count"] or 0) > 0
+                            buckets[bkey] = {
+                                "bucket": bkey,
+                                "totalRuns": total,
+                                "completedRuns": comp,
+                                "partialRuns": part,
+                                "failedRuns": fail,
+                                "otherRuns": max(0, total - comp - part - fail),
+                                "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                                "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                            }
+                    elif non_neg and granularity == "hour":
+                        int_b_expr = "((started_at_us / 1000000) + ?) / 3600"
+                        sql = (
+                            f"SELECT {int_b_expr} AS bnum, "
+                            "COUNT(*) AS total_runs, "
+                            "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                            "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                            "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                            "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                            f"FROM workflow_runs_v2 WHERE {where} "
+                            "GROUP BY bnum ORDER BY bnum ASC"
+                        )
+                        with self.db.transaction() as conn:
+                            cur = conn.cursor()
+                            cur.execute(sql, tuple([offset_sec, *where_params]))
+                            rows = [_row_to_dict(r) for r in cur.fetchall()]
+                        for row in rows:
+                            dt_loc = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(hours=int(row["bnum"]))
+                            bkey = dt_loc.strftime("%Y-%m-%dT%H:00")
+                            total = int(row["total_runs"] or 0)
+                            comp = int(row["completed_runs"] or 0)
+                            part = int(row["partial_runs"] or 0)
+                            fail = int(row["failed_runs"] or 0)
+                            has_u = int(row["user_run_count"] or 0) > 0
+                            buckets[bkey] = {
+                                "bucket": bkey,
+                                "totalRuns": total,
+                                "completedRuns": comp,
+                                "partialRuns": part,
+                                "failedRuns": fail,
+                                "otherRuns": max(0, total - comp - part - fail),
+                                "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                                "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                            }
+                    else:
+                        sql = (
+                            f"SELECT {sql_b_expr} AS bkey, "
+                            "COUNT(*) AS total_runs, "
+                            "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                            "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                            "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                            "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                            "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                            f"FROM workflow_runs_v2 WHERE {where} "
+                            "GROUP BY bkey ORDER BY bkey ASC"
+                        )
+                        with self.db.transaction() as conn:
+                            cur = conn.cursor()
+                            cur.execute(sql, tuple([offset_sec, *where_params]))
+                            rows = [_row_to_dict(r) for r in cur.fetchall()]
+                        for row in rows:
+                            bkey = str(row["bkey"])
+                            total = int(row["total_runs"] or 0)
+                            comp = int(row["completed_runs"] or 0)
+                            part = int(row["partial_runs"] or 0)
+                            fail = int(row["failed_runs"] or 0)
+                            has_u = int(row["user_run_count"] or 0) > 0
+                            buckets[bkey] = {
+                                "bucket": bkey,
+                                "totalRuns": total,
+                                "completedRuns": comp,
+                                "partialRuns": part,
+                                "failedRuns": fail,
+                                "otherRuns": max(0, total - comp - part - fail),
+                                "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                                "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                            }
+            else:
+                # Fallback for DST timezones on SQLite only
+                _all, counted, _ops = self._fetch_runs_and_ops(
+                    scope,
+                    tr,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                    include_ops=False,
+                )
+                py_buckets: dict[str, dict[str, Any]] = {}
+                for r in counted:
+                    us = r.get("started_at_us")
+                    if us is None:
+                        continue
+                    bkey, _blabel = _bucket_key(int(us), granularity, tr.timezone)
+                    b = py_buckets.setdefault(
+                        bkey,
+                        {
+                            "bucket": bkey,
+                            "totalRuns": 0,
+                            "completedRuns": 0,
+                            "partialRuns": 0,
+                            "failedRuns": 0,
+                            "otherRuns": 0,
+                            "terminals": set(),
+                            "users": set(),
+                            "hasUser": False,
+                            "automationDurationMs": 0,
+                        },
+                    )
+                    b["totalRuns"] += 1
+                    st = str(r.get("status") or "").lower()
+                    if st in {"success", "completed"}:
+                        b["completedRuns"] += 1
+                    elif st == "partial_success":
+                        b["partialRuns"] += 1
+                    elif st == "failed":
+                        b["failedRuns"] += 1
+                    else:
+                        b["otherRuns"] += 1
+                    if r.get("installation_id"):
+                        b["terminals"].add(str(r["installation_id"]))
+                    if r.get("pseudonymous_user_id"):
+                        b["users"].add(str(r["pseudonymous_user_id"]))
+                        b["hasUser"] = True
+                    b["automationDurationMs"] += int(r.get("duration_ms") or 0)
+                for bkey, b in py_buckets.items():
+                    buckets[bkey] = {
+                        "bucket": bkey,
+                        "totalRuns": b["totalRuns"],
+                        "completedRuns": b["completedRuns"],
+                        "partialRuns": b["partialRuns"],
+                        "failedRuns": b["failedRuns"],
+                        "otherRuns": b["otherRuns"],
+                        "activeTerminals": len(b["terminals"]),
+                        "activeUsers": len(b["users"]) if b["hasUser"] else None,
+                        "automationDurationMs": b["automationDurationMs"],
+                    }
+
+        now_key, _ = _bucket_key(int(datetime.now(UTC).timestamp() * 1_000_000), granularity, tr.timezone)
+        if granularity == "day" and tr.is_bounded and tr.from_us is not None and tr.to_us is not None:
+            tz = ZoneInfo(tr.timezone)
+            start_d = epoch_us_to_datetime_utc(tr.from_us).astimezone(tz).date()
+            end_d = epoch_us_to_datetime_utc(tr.to_us - (1 if not tr.to_inclusive else 0)).astimezone(tz).date()
+            span = (end_d - start_d).days + 1
+            if 1 <= span <= MAX_RANGE_DAYS:
+                keys = [(start_d + timedelta(days=i)).isoformat() for i in range(span)]
+            else:
+                keys = sorted(buckets.keys())
+        else:
+            keys = sorted(buckets.keys())
+
+        def _format_label(k: str) -> str:
+            if granularity == "hour" and len(k) >= 16:
+                return f"{k[5:10]} {k[11:16]}"
+            if granularity == "week" and len(k) == 10:
+                return f"{k[5:10]} 周"
+            if granularity == "day" and len(k) == 10:
+                return k[5:]
+            return k
+
+        out: list[dict[str, Any]] = []
+        for k in keys:
+            bounds = _bucket_bounds(k, granularity, tr.timezone, tr)
+            b_opt = buckets.get(k)
+            is_future = k > now_key
+            label = _format_label(k)
+            if b_opt is None:
+                out.append(
+                    {
+                        "bucket": k,
+                        "label": label,
+                        **bounds,
+                        "totalRuns": None if is_future else 0,
+                        "completedRuns": None if is_future else 0,
+                        "partialRuns": None if is_future else 0,
+                        "failedRuns": None if is_future else 0,
+                        "otherRuns": None if is_future else 0,
+                        "activeTerminals": None if is_future else 0,
+                        "activeUsers": None,
+                        "automationDurationMs": None if is_future else 0,
+                        "estimatedSavedHours": None,
+                        "isComplete": k < now_key,
+                        "isFuture": is_future,
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        **b_opt,
+                        "label": label,
+                        **bounds,
+                        "estimatedSavedHours": None,
+                        "isComplete": k < now_key,
+                        "isFuture": is_future,
+                    }
+                )
+        return out
+
+    def _query_heatmap_sql(
+        self,
+        scope: TenantScope,
+        tr: ReportTimeRange,
+        *,
+        workflow_id: str | None = None,
+        installation_id: str | None = None,
+        extension_version: str | None = None,
+        category: str | None = None,
+    ) -> tuple[dict[tuple[int, int], int], int]:
+        """Aggregate (weekday 0=Mon..6=Sun, hour 0..23) counts directly in SQL GROUP BY."""
+        where, where_params = self._build_run_filter_sql(
+            scope,
+            tr,
+            workflow_id=workflow_id,
+            installation_id=installation_id,
+            extension_version=extension_version,
+            category=category,
+        )
+        grid: dict[tuple[int, int], int] = {(w, h): 0 for w in range(7) for h in range(24)}
+        if self.db.is_postgres:
+            sql = (
+                "SELECT "
+                "EXTRACT(ISODOW FROM (to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?))::int - 1 AS wd, "
+                "EXTRACT(HOUR FROM (to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?))::int AS hr, "
+                "COUNT(*) AS cnt "
+                f"FROM workflow_runs_v2 WHERE {where} "
+                "GROUP BY wd, hr"
+            )
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(self.db.adapt_sql(sql), tuple([tr.timezone, tr.timezone, *where_params]))
+                rows = [_row_to_dict(r) for r in cur.fetchall()]
+        else:
+            offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
+            if offset_sec is not None:
+                non_neg = tr.from_us is not None and tr.from_us >= 0
+                if non_neg:
+                    # 1970-01-01 was Thursday (weekday=3 in 0=Mon..6=Sun).
+                    sql = (
+                        "SELECT "
+                        "((((started_at_us / 1000000) + ?) / 86400) + 3) % 7 AS wd, "
+                        "(((started_at_us / 1000000) + ?) / 3600) % 24 AS hr, "
+                        "COUNT(*) AS cnt "
+                        f"FROM workflow_runs_v2 WHERE {where} "
+                        "GROUP BY wd, hr"
+                    )
+                else:
+                    sql = (
+                        "SELECT "
+                        "((CAST(strftime('%w', (started_at_us / 1000000) + ?, 'unixepoch') AS INTEGER) + 6) % 7) AS wd, "
+                        "CAST(strftime('%H', (started_at_us / 1000000) + ?, 'unixepoch') AS INTEGER) AS hr, "
+                        "COUNT(*) AS cnt "
+                        f"FROM workflow_runs_v2 WHERE {where} "
+                        "GROUP BY wd, hr"
+                    )
+                with self.db.transaction() as conn:
+                    cur = conn.cursor()
+                    cur.execute(sql, tuple([offset_sec, offset_sec, *where_params]))
+                    rows = [_row_to_dict(r) for r in cur.fetchall()]
+            else:
+                _all, counted, _ops = self._fetch_runs_and_ops(
+                    scope,
+                    tr,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                    include_ops=False,
+                )
+                tz = ZoneInfo(tr.timezone)
+                for r in counted:
+                    us = r.get("started_at_us")
+                    if us is None:
+                        continue
+                    local_dt = epoch_us_to_datetime_utc(int(us)).astimezone(tz)
+                    grid[(local_dt.weekday(), local_dt.hour)] += 1
+                return grid, sum(grid.values())
+
+        total = 0
+        for row in rows:
+            wd = int(row["wd"])
+            hr = int(row["hr"])
+            cnt = int(row["cnt"] or 0)
+            if 0 <= wd <= 6 and 0 <= hr <= 23:
+                grid[(wd, hr)] = cnt
+                total += cnt
+        return grid, total
 
     def _compute_period_core(
         self,
@@ -781,126 +1396,25 @@ class AnalyticsRepository:
         eff_g = _auto_granularity(tr) if raw_g == "auto" else raw_g
         comp_mode = self._validate_comparison(comparison)
 
-        _all, counted, _ops = self._fetch_runs_and_ops(
+        series = self._query_trends_sql(
             scope,
             tr,
+            eff_g,
             workflow_id=workflow_id,
             installation_id=installation_id,
             extension_version=extension_version,
             category=category,
-            include_ops=False,
         )
 
-        def _aggregate_series(rows: list[dict[str, Any]], target_tr: ReportTimeRange) -> list[dict[str, Any]]:
-            buckets: dict[str, dict[str, Any]] = {}
-            for r in rows:
-                us = r.get("started_at_us")
-                if us is None:
-                    continue
-                bkey, blabel = _bucket_key(int(us), eff_g, target_tr.timezone)
-                if bkey not in buckets:
-                    buckets[bkey] = {
-                        "bucket": bkey,
-                        "label": blabel,
-                        "totalRuns": 0,
-                        "completedRuns": 0,
-                        "partialRuns": 0,
-                        "failedRuns": 0,
-                        "otherRuns": 0,
-                        "terminals": set(),
-                        "users": set(),
-                        "automationDurationMs": 0,
-                        "hasUser": False,
-                    }
-                b = buckets[bkey]
-                b["totalRuns"] += 1
-                st = str(r.get("status") or "")
-                if st in {"success", "completed"}:
-                    b["completedRuns"] += 1
-                elif st == "partial_success":
-                    b["partialRuns"] += 1
-                elif st == "failed":
-                    b["failedRuns"] += 1
-                else:
-                    b["otherRuns"] += 1
-                if r.get("installation_id"):
-                    b["terminals"].add(str(r["installation_id"]))
-                if r.get("pseudonymous_user_id"):
-                    b["users"].add(str(r["pseudonymous_user_id"]))
-                    b["hasUser"] = True
-                b["automationDurationMs"] += int(r.get("duration_ms") or 0)
-
-            now_key, _ = _bucket_key(int(datetime.now(UTC).timestamp() * 1_000_000), eff_g, target_tr.timezone)
-
-            # For bounded daily series, emit confirmed 0 for empty past/today days and None for future days
-            # so comparisonSeries[idx] aligns 1:1 with series[idx] without cross-day drift.
-            keys: list[str]
-            if eff_g == "day" and target_tr.is_bounded and target_tr.from_us is not None and target_tr.to_us is not None:
-                tz = ZoneInfo(target_tr.timezone)
-                start_d = epoch_us_to_datetime_utc(target_tr.from_us).astimezone(tz).date()
-                end_d = epoch_us_to_datetime_utc(target_tr.to_us - (1 if not target_tr.to_inclusive else 0)).astimezone(tz).date()
-                span = (end_d - start_d).days + 1
-                if 1 <= span <= MAX_RANGE_DAYS:
-                    keys = [(start_d + timedelta(days=i)).isoformat() for i in range(span)]
-                else:
-                    keys = sorted(buckets.keys())
-            else:
-                keys = sorted(buckets.keys())
-
-            out: list[dict[str, Any]] = []
-            for k in keys:
-                b_opt = buckets.get(k)
-                is_future = k > now_key
-                label = b_opt["label"] if b_opt else (k[5:] if eff_g == "day" and len(k) == 10 else k)
-                if b_opt is None:
-                    out.append(
-                        {
-                            "bucket": k,
-                            "label": label,
-                            "totalRuns": None if is_future else 0,
-                            "completedRuns": None if is_future else 0,
-                            "partialRuns": None if is_future else 0,
-                            "failedRuns": None if is_future else 0,
-                            "otherRuns": None if is_future else 0,
-                            "activeTerminals": None if is_future else 0,
-                            "activeUsers": None,
-                            "automationDurationMs": None if is_future else 0,
-                            "estimatedSavedHours": None,
-                            "isComplete": k < now_key,
-                            "isFuture": is_future,
-                        }
-                    )
-                    continue
-                out.append(
-                    {
-                        "bucket": b_opt["bucket"],
-                        "label": b_opt["label"],
-                        "totalRuns": b_opt["totalRuns"],
-                        "completedRuns": b_opt["completedRuns"],
-                        "partialRuns": b_opt["partialRuns"],
-                        "failedRuns": b_opt["failedRuns"],
-                        "otherRuns": b_opt["otherRuns"],
-                        "activeTerminals": len(b_opt["terminals"]),
-                        "activeUsers": len(b_opt["users"]) if b_opt["hasUser"] else None,
-                        "automationDurationMs": b_opt["automationDurationMs"],
-                        "estimatedSavedHours": None,
-                        "isComplete": b_opt["bucket"] < now_key,
-                        "isFuture": is_future,
-                    }
-                )
-            return out
-
-        series = _aggregate_series(counted, tr)
-
         # Separate upload series strictly by server received_at (never mixed with occurred_at!)
-        dept_sql, dept_params = _dept_clause(scope)
+        dept_sql, dept_params = _dept_clause(scope, "i.department_id")
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT b.received_at, b.event_count FROM telemetry_batches b "
                     "JOIN installations i ON i.installation_id = b.installation_id "
-                    f"WHERE b.organization_id = ?{dept_sql.replace('department_id', 'i.department_id')} "
+                    f"WHERE b.organization_id = ?{dept_sql} "
                     "ORDER BY b.received_at ASC"
                 ),
                 tuple([scope.organization_id, *dept_params]),
@@ -925,22 +1439,21 @@ class AnalyticsRepository:
             upload_buckets[bkey]["batchCount"] += 1
         upload_series = [upload_buckets[k] for k in sorted(upload_buckets.keys())]
 
-        # Comparison series
+        # Comparison series (pushed down to SQL GROUP BY)
         comp_dates = _compute_comparison_dates(tr, comp_mode)
         comp_series: list[dict[str, Any]] = []
         comp_meta = None
         if comp_dates:
             comp_tr = self._resolve_range(comp_dates[0], comp_dates[1], tr.timezone)
-            _ca, comp_counted, _co = self._fetch_runs_and_ops(
+            comp_series = self._query_trends_sql(
                 scope,
                 comp_tr,
+                eff_g,
                 workflow_id=workflow_id,
                 installation_id=installation_id,
                 extension_version=extension_version,
                 category=category,
-                include_ops=False,
             )
-            comp_series = _aggregate_series(comp_counted, comp_tr)
             comp_meta = {"from": comp_dates[0], "to": comp_dates[1], "mode": comp_mode}
 
         return {
@@ -971,24 +1484,14 @@ class AnalyticsRepository:
         category: str | None = None,
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
-        _all, counted, _ops = self._fetch_runs_and_ops(
+        grid, total_runs = self._query_heatmap_sql(
             scope,
             tr,
             workflow_id=workflow_id,
             installation_id=installation_id,
             extension_version=extension_version,
             category=category,
-            include_ops=False,
         )
-        tz = ZoneInfo(tr.timezone)
-        grid: dict[tuple[int, int], int] = {(w, h): 0 for w in range(7) for h in range(24)}
-        for r in counted:
-            us = r.get("started_at_us")
-            if us is None:
-                continue
-            local_dt = epoch_us_to_datetime_utc(int(us)).astimezone(tz)
-            grid[(local_dt.weekday(), local_dt.hour)] += 1
-
         max_count = max(grid.values()) if grid else 0
         cells = [{"weekday": w, "hour": h, "count": cnt} for (w, h), cnt in sorted(grid.items())]
         return {
@@ -996,7 +1499,7 @@ class AnalyticsRepository:
             "reportTimezone": tr.timezone,
             "timeAxis": "occurred_at",
             "generatedAt": utc_now_iso(),
-            "totalRuns": len(counted),
+            "totalRuns": total_runs,
             "maxCount": max_count,
             "cells": cells,
         }
@@ -1043,22 +1546,30 @@ class AnalyticsRepository:
         for op in op_rows:
             ops_by_wf[str(op["workflow_id"])].append(op)
 
-        # Previous period counts for delta
+        # Previous period counts for delta (pushed down to SQL GROUP BY)
         prev_counts: dict[str, int] = {}
         comp_dates = _compute_comparison_dates(tr, comp_mode)
         if comp_dates:
             comp_tr = self._resolve_range(comp_dates[0], comp_dates[1], tr.timezone)
-            _pa, p_counted, _po = self._fetch_runs_and_ops(
+            p_where, p_params = self._build_run_filter_sql(
                 scope,
                 comp_tr,
                 installation_id=installation_id,
                 extension_version=extension_version,
                 category=category,
-                include_ops=False,
             )
-            for r in p_counted:
-                wid = str(r["workflow_id"])
-                prev_counts[wid] = prev_counts.get(wid, 0) + 1
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT workflow_id, COUNT(*) AS cnt FROM workflow_runs_v2 WHERE {p_where} GROUP BY workflow_id"
+                    ),
+                    tuple(p_params),
+                )
+                for row in cur.fetchall():
+                    rd = _row_to_dict(row)
+                    if rd.get("workflow_id"):
+                        prev_counts[str(rd["workflow_id"])] = int(rd["cnt"] or 0)
 
         all_ids = sorted(set(catalog_map.keys()) | set(runs_by_wf.keys()) | set(ops_by_wf.keys()))
         items: list[dict[str, Any]] = []

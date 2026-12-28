@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { workflowLabel } from '../../services/api'
+import { WEEKDAY_LABELS_ZH } from '../../utils/chart-format'
 import type { DashboardFilterState } from '../../models/filters'
 
 defineProps<{
@@ -14,10 +15,22 @@ const emit = defineEmits<{
 
 <template>
   <div
-    v-if="filters.workflowId || filters.departmentId || filters.extensionVersion || filters.installationId || filters.category || filters.status || filters.completeness"
+    v-if="filters.workflowId || filters.departmentId || filters.extensionVersion || filters.installationId || filters.category || filters.status || filters.completeness || filters.weekday !== '' || filters.hour !== '' || filters.from.includes('T') || filters.to.includes('T')"
     class="chips-bar"
   >
     <span class="chips-label">当前筛选：</span>
+    <span v-if="filters.from.includes('T') || filters.to.includes('T')" class="chip">
+      精确时段：{{ filters.from || '—' }} ~ {{ filters.to || '—' }}
+      <button type="button" aria-label="移除精确时段筛选" @click="emit('remove', 'from'); emit('remove', 'to')">×</button>
+    </span>
+    <span v-if="filters.weekday !== ''" class="chip">
+      星期：{{ WEEKDAY_LABELS_ZH[Number(filters.weekday)] ?? filters.weekday }}
+      <button type="button" aria-label="移除星期筛选" @click="emit('remove', 'weekday')">×</button>
+    </span>
+    <span v-if="filters.hour !== ''" class="chip">
+      时段：{{ String(filters.hour).padStart(2, '0') }}:00–{{ String(Number(filters.hour) + 1).padStart(2, '0') }}:00
+      <button type="button" aria-label="移除小时筛选" @click="emit('remove', 'hour')">×</button>
+    </span>
     <span v-if="filters.workflowId" class="chip">
       工作流：{{ workflowLabel(filters.workflowId) }}
       <button type="button" aria-label="移除工作流筛选" @click="emit('remove', 'workflowId')">×</button>

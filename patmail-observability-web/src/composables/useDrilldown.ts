@@ -1,6 +1,12 @@
 import { useRouter } from 'vue-router'
-import type { DashboardFilterState } from '../models/filters'
+import {
+  CLEAR_FILTER,
+  mergeInheritedQuery,
+  type QueryOverrideValue,
+} from '../utils/drilldown-query'
 import { useDashboardFilters } from './useDashboardFilters'
+
+export { CLEAR_FILTER, mergeInheritedQuery, type QueryOverrideValue }
 
 /**
  * Drilldown helper preserving relevant active filters in URL query
@@ -10,51 +16,34 @@ export function useDrilldown() {
   const router = useRouter()
   const { filters } = useDashboardFilters()
 
-  function buildInheritedQuery(extra: Record<string, string | undefined> = {}): Record<string, string> {
-    const q: Record<string, string> = {}
-    const f = filters.value
-    const inheritable: Array<keyof DashboardFilterState> = [
-      'from',
-      'to',
-      'preset',
-      'departmentId',
-      'workflowId',
-      'installationId',
-      'extensionVersion',
-      'category',
-      'comparison',
-    ]
-    for (const key of inheritable) {
-      const val = f[key]
-      if (val) q[key] = String(val)
-    }
-    for (const [k, v] of Object.entries(extra)) {
-      if (v === undefined || v === '') delete q[k]
-      else q[k] = v
-    }
-    return q
-  }
-
-  function goTo(path: string, extraQuery: Record<string, string | undefined> = {}): void {
-    void router.push({ path, query: buildInheritedQuery(extraQuery) })
+  function goTo(path: string, extraQuery: Record<string, QueryOverrideValue> = {}): void {
+    void router.push({
+      path,
+      query: mergeInheritedQuery(filters.value as unknown as Record<string, unknown>, extraQuery),
+    })
   }
 
   function goToRuns(extra: {
     runGroup?: string
-    workflowId?: string
-    status?: string
-    completeness?: string
-    from?: string
-    to?: string
+    workflowId?: QueryOverrideValue
+    departmentId?: QueryOverrideValue
+    category?: QueryOverrideValue
+    status?: QueryOverrideValue
+    completeness?: QueryOverrideValue
+    from?: QueryOverrideValue
+    to?: QueryOverrideValue
+    preset?: QueryOverrideValue
+    weekday?: QueryOverrideValue
+    hour?: QueryOverrideValue
   } = {}): void {
-    goTo('/runs', {
+    const patch: Record<string, QueryOverrideValue> = {
       runGroup: extra.runGroup ?? 'counted',
-      workflowId: extra.workflowId,
-      status: extra.status,
-      completeness: extra.completeness,
-      from: extra.from,
-      to: extra.to,
-    })
+    }
+    for (const [k, v] of Object.entries(extra)) {
+      if (k === 'runGroup' || v === undefined) continue
+      patch[k] = v
+    }
+    goTo('/runs', patch)
   }
 
   function goToWorkflowDetail(workflowId: string): void {

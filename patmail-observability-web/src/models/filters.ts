@@ -27,6 +27,8 @@ export interface DashboardFilterState {
   category: string
   status: string
   completeness: string
+  weekday: string
+  hour: string
   runGroup: RunGroup
   search: string
 }
@@ -44,6 +46,8 @@ export const DEFAULT_FILTER_STATE: DashboardFilterState = {
   category: '',
   status: '',
   completeness: '',
+  weekday: '',
+  hour: '',
   runGroup: 'counted',
   search: '',
 }

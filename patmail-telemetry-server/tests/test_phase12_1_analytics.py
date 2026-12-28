@@ -433,3 +433,272 @@ def test_cr_regressions_baseline_notes_error_runs_and_trend_zero_fill(managed_db
     assert "chrome-latest" in vc_data["availableTargets"]
     assert vc_data["versions"][0]["compatibilityTargets"] == ["chrome-latest"]
     assert vc_data["versions"][0]["errorFingerprintCount"] == 1
+
+
+@pytest.mark.dual_backend
+def test_p1_drilldown_filter_parity_rbac_and_strict_query_validation(managed_db_url: str) -> None:
+    """Acceptance regression test for 1->1, 2->2, 3->3 drilldown parity, RBAC, and strict query params."""
+    client, _app = _make_client(managed_db_url)
+    t_ip_1 = _enroll(client, "inst-dd-ip-1", dept="dept-ip")
+    t_ip_2 = _enroll(client, "inst-dd-ip-2", dept="dept-ip")
+    t_ops = _enroll(client, "inst-dd-ops", dept="dept-ops")
+    t_un = _enroll(client, "inst-dd-un", dept=None)
+
+    _ingest_batch(
+        client,
+        "inst-dd-ip-1",
+        t_ip_1,
+        "b-dd-1",
+        1,
+        [
+            _ev(
+                "dd-e1",
+                "inst-dd-ip-1",
+                1,
+                "2026-12-27T01:30:00Z",  # 2026-12-27 09:30 Asia/Shanghai (Sunday, weekday=6, hour=9)
+                "workflow.started",
+                "hague",
+                "run-dd-1",
+                status="started",
+                category_id="cat-ip",
+            ),
+            _ev(
+                "dd-e2",
+                "inst-dd-ip-1",
+                2,
+                "2026-12-27T01:30:05Z",
+                "workflow.completed",
+                "hague",
+                "run-dd-1",
+                status="success",
+                duration_ms=5000,
+                category_id="cat-ip",
+            ),
+        ],
+    )
+    _ingest_batch(
+        client,
+        "inst-dd-ip-2",
+        t_ip_2,
+        "b-dd-2",
+        1,
+        [
+            _ev(
+                "dd-e3",
+                "inst-dd-ip-2",
+                1,
+                "2026-12-26T06:15:00Z",  # 2026-12-26 14:15 Asia/Shanghai (Saturday, weekday=5, hour=14)
+                "workflow.started",
+                "hague",
+                "run-dd-2",
+                status="started",
+                category_id="cat-ip",
+            ),
+            _ev(
+                "dd-e4",
+                "inst-dd-ip-2",
+                2,
+                "2026-12-26T06:15:08Z",
+                "workflow.completed",
+                "hague",
+                "run-dd-2",
+                status="success",
+                duration_ms=8000,
+                category_id="cat-ip",
+            ),
+        ],
+    )
+    _ingest_batch(
+        client,
+        "inst-dd-ops",
+        t_ops,
+        "b-dd-3",
+        1,
+        [
+            _ev(
+                "dd-e5",
+                "inst-dd-ops",
+                1,
+                "2026-12-27T02:00:00Z",  # 2026-12-27 10:00 Asia/Shanghai (Sunday, weekday=6, hour=10)
+                "workflow.started",
+                "other",
+                "run-dd-3",
+                status="started",
+                category_id="cat-ops",
+            ),
+            _ev(
+                "dd-e6",
+                "inst-dd-ops",
+                2,
+                "2026-12-27T02:00:03Z",
+                "workflow.completed",
+                "other",
+                "run-dd-3",
+                status="success",
+                duration_ms=3000,
+                category_id="cat-ops",
+            ),
+        ],
+    )
+    _ingest_batch(
+        client,
+        "inst-dd-un",
+        t_un,
+        "b-dd-4",
+        1,
+        [
+            _ev(
+                "dd-e7",
+                "inst-dd-un",
+                1,
+                "2026-12-27T03:00:00Z",  # 2026-12-27 11:00 Asia/Shanghai (Sunday, weekday=6, hour=11)
+                "workflow.started",
+                "other",
+                "run-dd-un",
+                status="started",
+                category_id="cat-ops",
+            ),
+            _ev(
+                "dd-e8",
+                "inst-dd-un",
+                2,
+                "2026-12-27T03:00:02Z",
+                "workflow.completed",
+                "other",
+                "run-dd-un",
+                status="success",
+                duration_ms=2000,
+                category_id="cat-ops",
+            ),
+        ],
+    )
+
+    # 1 -> 1 exact match (date + workflow + department)
+    ov1 = client.get(
+        "/api/v1/analytics/overview?from=2026-12-27&to=2026-12-27&workflowId=hague&departmentId=dept-ip",
+        headers=_headers(),
+    )
+    assert ov1.status_code == 200
+    assert ov1.json()["current"]["totalRuns"] == 1
+    r1 = client.get(
+        "/api/v1/workflow-runs?from=2026-12-27&to=2026-12-27&workflowId=hague&departmentId=dept-ip&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r1.status_code == 200
+    assert r1.json()["total"] == 1
+    assert [i["run_id"] for i in r1.json()["items"]] == ["run-dd-1"]
+
+    # 2 -> 2 department scope
+    r2 = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&departmentId=dept-ip&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r2.status_code == 200
+    assert r2.json()["total"] == 2
+
+    # 4 -> 4 full org (including unassigned)
+    r_all = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["total"] == 4
+
+    # category filter
+    r_cat = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&category=cat-ip&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r_cat.status_code == 200
+    assert r_cat.json()["total"] == 2
+
+    # unassigned department filter
+    r_un = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&departmentId=unassigned&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r_un.status_code == 200
+    assert r_un.json()["total"] == 1
+    assert [i["run_id"] for i in r_un.json()["items"]] == ["run-dd-un"]
+
+    # heatmap cell (Sunday 09:00 Asia/Shanghai) drilldown matches 1
+    hm = client.get("/api/v1/analytics/activity-heatmap?from=2026-12-26&to=2026-12-27", headers=_headers())
+    assert hm.status_code == 200
+    sun9 = [c for c in hm.json()["cells"] if c["weekday"] == 6 and c["hour"] == 9]
+    assert sun9 and sun9[0]["count"] == 1
+    r_hm = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&weekday=6&hour=9&timezone=Asia/Shanghai&runGroup=counted",
+        headers=_headers(),
+    )
+    assert r_hm.status_code == 200
+    assert r_hm.json()["total"] == 1
+    assert [i["run_id"] for i in r_hm.json()["items"]] == ["run-dd-1"]
+
+    # Non-day trend bucket bounds (hour, week, month) drilldown parity
+    for gran in ("hour", "week", "month"):
+        tr_res = client.get(
+            f"/api/v1/analytics/trends?from=2026-12-26&to=2026-12-27&granularity={gran}",
+            headers=_headers(),
+        )
+        assert tr_res.status_code == 200, tr_res.text
+        pts = tr_res.json()["series"]
+        assert len(pts) >= 1
+        for pt in pts:
+            assert pt.get("bucketStart") and pt.get("bucketEnd")
+            assert pt.get("drilldownFrom") and pt.get("drilldownTo")
+            rr = client.get(
+                f"/api/v1/workflow-runs?from={pt['drilldownFrom']}&to={pt['drilldownTo']}&runGroup=counted",
+                headers=_headers(),
+            )
+            assert rr.status_code == 200, rr.text
+            assert rr.json()["total"] == pt["totalRuns"], f"gran={gran} pt={pt} got={rr.json()['total']}"
+
+    # Strict query parameter rejection (unsupported param, invalid runGroup, invalid weekday/hour)
+    bad_param = client.get("/api/v1/workflow-runs?unknownFilter=1", headers=_headers())
+    assert bad_param.status_code == 400
+    assert bad_param.json()["detail"]["errorCode"] == "UNSUPPORTED_QUERY_PARAM"
+
+    bad_ov = client.get("/api/v1/analytics/overview?unknownFilter=1", headers=_headers())
+    assert bad_ov.status_code == 400
+    assert bad_ov.json()["detail"]["errorCode"] == "UNSUPPORTED_QUERY_PARAM"
+
+    bad_grp = client.get("/api/v1/workflow-runs?runGroup=bogus", headers=_headers())
+    assert bad_grp.status_code == 400
+    assert bad_grp.json()["detail"]["errorCode"] == "INVALID_RUN_GROUP"
+
+    bad_wd = client.get("/api/v1/workflow-runs?weekday=7", headers=_headers())
+    assert bad_wd.status_code == 400
+    assert bad_wd.json()["detail"]["errorCode"] == "INVALID_TIME_FILTER"
+
+    bad_hr = client.get("/api/v1/workflow-runs?hour=24", headers=_headers())
+    assert bad_hr.status_code == 400
+    assert bad_hr.json()["detail"]["errorCode"] == "INVALID_TIME_FILTER"
+
+    # RBAC: enterprise_manager cannot access runs or errors; department_manager scoped to dept-ip on overview
+    em_runs = client.get("/api/v1/workflow-runs", headers=_headers(role="enterprise_manager"))
+    assert em_runs.status_code == 403
+    assert "run-dd-" not in em_runs.text
+    assert "inst-dd-" not in em_runs.text
+
+    em_errs = client.get("/api/v1/analytics/errors", headers=_headers(role="enterprise_manager"))
+    assert em_errs.status_code == 403
+
+    dm_ip_runs = client.get(
+        "/api/v1/workflow-runs?from=2026-12-26&to=2026-12-27&departmentId=dept-ip&runGroup=counted",
+        headers=_headers(role="department_manager", dept="dept-ip"),
+    )
+    assert dm_ip_runs.status_code == 403
+
+    dm_ip_own = client.get(
+        "/api/v1/analytics/overview?from=2026-12-26&to=2026-12-27&departmentId=dept-ip",
+        headers=_headers(role="department_manager", dept="dept-ip"),
+    )
+    assert dm_ip_own.status_code == 200
+    assert dm_ip_own.json()["current"]["totalRuns"] == 2
+
+    dm_ip_cross = client.get(
+        "/api/v1/analytics/overview?from=2026-12-26&to=2026-12-27&departmentId=dept-ops",
+        headers=_headers(role="department_manager", dept="dept-ip"),
+    )
+    assert dm_ip_cross.status_code == 200
+    assert dm_ip_cross.json()["current"]["totalRuns"] == 0

@@ -48,6 +48,8 @@ test('midnight, leap day, clear omit, and invalid reversed range', () => {
       cleared: rd.buildDateQueryParams('', '').toString(),
       reversed: rd.validateDateRangeInput('2026-12-27', '2026-12-26'),
       badDate: rd.validateDateRangeInput('2026-02-29', ''),
+      validTs: rd.validateDateRangeInput('2026-12-27T01:00:00Z', '2026-12-27T01:59:59.999999Z'),
+      reversedTs: rd.validateDateRangeInput('2026-12-27T02:00:00Z', '2026-12-27T01:00:00Z'),
     }`,
   )
   assert.deepEqual(res.midnight, { from: '2026-12-26', to: '2026-12-26' })
@@ -57,4 +59,6 @@ test('midnight, leap day, clear omit, and invalid reversed range', () => {
   assert.equal(res.cleared, '')
   assert.equal(res.reversed.ok, false)
   assert.equal(res.badDate.ok, false)
+  assert.equal(res.validTs.ok, true)
+  assert.equal(res.reversedTs.ok, false)
 })

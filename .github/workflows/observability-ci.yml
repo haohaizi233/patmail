@@ -691,10 +691,39 @@ jobs:
               const doc = JSON.parse(fs.readFileSync(f, "utf8"));
               if (doc.gitSha !== sha) throw new Error("SHA mismatch in " + f);
               if (doc.passed !== true) throw new Error("Artifact did not pass: " + f);
+              if (doc.skipped !== 0) throw new Error("Artifact has skipped checks in " + f + ": " + doc.skipped);
+              if (typeof doc.assertionCount !== "number" || doc.assertionCount <= 0) {
+                throw new Error("Artifact missing positive assertionCount in " + f);
+              }
+              if (!doc.testType || !doc.actual || typeof doc.actual !== "object") {
+                throw new Error("Artifact missing testType or actual object in " + f);
+              }
             }
-            const shot = "ci-artifacts/e2e/phase12-1/screenshots/01-overview-1366x768.png";
-            if (!fs.existsSync(shot)) throw new Error("Missing Phase 12.1 overview screenshot: " + shot);
-            console.log("All 14 Phase 12.1 artifacts verified for SHA " + sha.slice(0, 8));
+            const realDoc = JSON.parse(fs.readFileSync("ci-artifacts/e2e/phase12-1/real-api-e2e.json", "utf8"));
+            if (realDoc.testType !== "real_api_e2e") throw new Error("real-api-e2e must have testType real_api_e2e");
+            if (realDoc.actual.drilldown1To1Passed !== true) throw new Error("real-api-e2e missing drilldown1To1Passed");
+            if (realDoc.actual.negativeControlCaughtMismatch !== true) throw new Error("real-api-e2e negative control did not catch mismatch");
+            const privDoc = JSON.parse(fs.readFileSync("ci-artifacts/e2e/phase12-1/privacy-and-permissions.json", "utf8"));
+            if (privDoc.actual.enterpriseManagerRunsStatus !== 403) throw new Error("RBAC check failed: enterprise_manager runs != 403");
+            if (privDoc.actual.deptManagerCrossDeptRuns !== 0) throw new Error("RBAC check failed: cross-dept runs != 0");
+            const pages = [
+              "01-overview", "02-workflow-efficiency", "03-workflow-detail", "04-department-analytics",
+              "05-efficiency-baselines", "06-workflow-runs", "07-run-waterfall", "08-error-analytics",
+              "09-error-detail", "10-version-regression", "11-installation-health", "12-reconciliation",
+              "13-telemetry-policy",
+            ];
+            let shotCount = 0;
+            for (const p of pages) {
+              for (const vp of ["1366x768", "1920x1080"]) {
+                const sf = `ci-artifacts/e2e/phase12-1/screenshots/${p}-${vp}.png`;
+                if (!fs.existsSync(sf) || fs.statSync(sf).size < 5000) throw new Error("Missing or empty screenshot: " + sf);
+                shotCount += 1;
+              }
+            }
+            const ov1440 = "ci-artifacts/e2e/phase12-1/screenshots/01-overview-1440x900.png";
+            if (!fs.existsSync(ov1440) || fs.statSync(ov1440).size < 5000) throw new Error("Missing or empty screenshot: " + ov1440);
+            shotCount += 1;
+            console.log("All 14 Phase 12.1 artifacts & " + shotCount + " screenshots strictly verified for SHA " + sha.slice(0, 8));
           '
       - name: Merge current-run evidence (schemaVersion 3)
         run: >-

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -50,8 +51,9 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="patmail_p121_bench_") as td:
         db_path = Path(td) / "bench.db"
+        db_url = os.getenv("BENCH_DATABASE_URL", f"sqlite:///{db_path}").strip()
         cfg = Settings(
-            database_url=f"sqlite:///{db_path}",
+            database_url=db_url,
             environment="test",
             allow_dev_header_auth=True,
             admin_api_key="bench-key",
@@ -234,20 +236,58 @@ def main() -> None:
             for _ in range(5):
                 t0 = time.perf_counter()
                 r = client.get(url, headers=hdrs)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 assert r.status_code == 200
-                timings_ms.append((time.perf_counter() - t0) * 1000.0)
+                timings_ms.append(elapsed_ms)
+            # Measure peak memory in a separate untraced-latency pass so tracemalloc does not skew timings
+            tracemalloc.start()
+            rm = client.get(url, headers=hdrs)
+            _cur, peak_mem_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            assert rm.status_code == 200
             results[name] = {
                 "p50Ms": round(percentile(timings_ms, 50), 1),
                 "p95Ms": round(percentile(timings_ms, 95), 1),
                 "maxMs": round(max(timings_ms), 1),
+                "peakMemoryMb": round(peak_mem_bytes / (1024 * 1024), 2),
                 "samples": len(timings_ms),
             }
             print(
-                f"{name:24s} p50={results[name]['p50Ms']:7.1f}ms  p95={results[name]['p95Ms']:7.1f}ms  max={results[name]['maxMs']:7.1f}ms"
+                f"{name:24s} p50={results[name]['p50Ms']:7.1f}ms  p95={results[name]['p95Ms']:7.1f}ms  "
+                f"max={results[name]['maxMs']:7.1f}ms  peakMem={results[name]['peakMemoryMb']:5.2f}MB"
             )
+
+        query_plans: dict[str, list[dict[str, object]]] = {}
+        if not db.is_postgres:
+            from app.repositories.analytics_repo import _counted_run_sql_predicate
+
+            pred = _counted_run_sql_predicate()
+            with db.transaction() as conn:
+                cur = conn.cursor()
+                for qname, qsql in [
+                    (
+                        "trends_28d",
+                        "EXPLAIN QUERY PLAN SELECT ((started_at_us / 1000000) + 28800) / 86400 AS bnum, "
+                        "COUNT(*), COUNT(DISTINCT installation_id), SUM(COALESCE(duration_ms, 0)) "
+                        f"FROM workflow_runs_v2 WHERE organization_id = 'org-bench' AND started_at_us >= 1796054400000000 "
+                        f"AND started_at_us < 1798473600000000 AND {pred} GROUP BY bnum",
+                    ),
+                    (
+                        "heatmap_28d",
+                        "EXPLAIN QUERY PLAN SELECT ((((started_at_us / 1000000) + 28800) / 86400) + 3) % 7 AS wd, "
+                        "(((started_at_us / 1000000) + 28800) / 3600) % 24 AS hr, COUNT(*) "
+                        f"FROM workflow_runs_v2 WHERE organization_id = 'org-bench' AND started_at_us >= 1796054400000000 "
+                        f"AND started_at_us < 1798473600000000 AND {pred} GROUP BY wd, hr",
+                    ),
+                ]:
+                    cur.execute(qsql)
+                    query_plans[qname] = [dict(row) for row in cur.fetchall()]
 
         out_path = REPO_ROOT / "artifacts/observability/phase12-1/performance-baseline.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        trends_p95 = results["trends_28d"]["p95Ms"]
+        heatmap_p95 = results["heatmap_28d"]["p95Ms"]
+        passed = trends_p95 < 800.0 and heatmap_p95 < 800.0
         doc = {
             "schemaVersion": 1,
             "artifact": "performance-baseline",
@@ -257,7 +297,7 @@ def main() -> None:
             "testType": "isolated_scale_benchmark",
             "fixture": f"seed={seed},terminals={n_terminals},workflows={n_workflows},runs={n_runs},ops={n_runs}",
             "inputSummary": {
-                "backend": "sqlite",
+                "backend": "postgresql" if db.is_postgres else "sqlite",
                 "seedSeconds": seed_sec,
                 "terminals": n_terminals,
                 "departments": n_departments,
@@ -265,17 +305,18 @@ def main() -> None:
                 "runs": n_runs,
                 "businessOperations": n_runs,
             },
-            "expected": {"allEndpointsHttp200": True},
-            "actual": {"endpoints": results},
-            "passed": True,
-            "skipped": False,
+            "expected": {"allEndpointsHttp200": True, "trendsP95Under800ms": True, "heatmapP95Under800ms": True},
+            "actual": {"endpoints": results, "trendsP95Ms": trends_p95, "heatmapP95Ms": heatmap_p95, "queryPlans": query_plans},
+            "assertionCount": len(endpoints) + 2,
+            "passed": passed,
+            "skipped": 0,
             "unverifiedBoundaries": [
                 "scale_1m_raw_telemetry_events_not_run_locally",
                 "postgresql_16_100k_scale_benchmark_pending_ci_or_dedicated_pg",
             ],
         }
         out_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"Wrote {out_path} (seed={seed_sec}s)")
+        print(f"Wrote {out_path} (seed={seed_sec}s, passed={passed})")
 
 
 if __name__ == "__main__":

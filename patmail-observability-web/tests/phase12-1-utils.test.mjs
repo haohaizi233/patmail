@@ -17,6 +17,7 @@ const { computeQuickDateRange } = await loadTs('src/utils/report-date.ts')
 const { formatDuration } = await loadTs('src/utils/duration-format.ts')
 const { formatHours, formatPercent, maskInstallationId } = await loadTs('src/utils/number-format.ts')
 const { setDynamicWorkflowCatalog, workflowLabel, unitLabel } = await loadTs('src/services/api.ts')
+const { CLEAR_FILTER, mergeInheritedQuery } = await loadTs('src/utils/drilldown-query.ts')
 
 test('computeComparisonDelta handles zero denominator, new items, and pp vs % cleanly', () => {
   const zeroBoth = computeComparisonDelta(0, 0)
@@ -86,4 +87,50 @@ test('synthetic 22nd workflow integrates dynamically via catalog without code ed
   ])
   assert.equal(workflowLabel('synthetic-workflow-22'), '测试第22个工作流')
   assert.equal(unitLabel('synthetic_unit'), '测试单位')
+})
+
+test('mergeInheritedQuery preserves omitted/undefined filters and clears only on CLEAR_FILTER', () => {
+  const base = {
+    from: '2026-12-27',
+    to: '2026-12-27',
+    preset: 'custom',
+    workflowId: 'hague',
+    departmentId: 'dept-ip',
+    category: 'cat-ip',
+    weekday: '6',
+    hour: '9',
+  }
+  const preserved = mergeInheritedQuery(base, {
+    runGroup: 'counted',
+    workflowId: undefined,
+    from: undefined,
+    to: undefined,
+  })
+  assert.deepEqual(preserved, {
+    from: '2026-12-27',
+    to: '2026-12-27',
+    preset: 'custom',
+    workflowId: 'hague',
+    departmentId: 'dept-ip',
+    category: 'cat-ip',
+    weekday: '6',
+    hour: '9',
+    runGroup: 'counted',
+  })
+
+  const cleared = mergeInheritedQuery(base, {
+    runGroup: 'counted',
+    preset: CLEAR_FILTER,
+    weekday: CLEAR_FILTER,
+    hour: '',
+    from: '2026-12-27T01:00:00Z',
+    to: '2026-12-27T01:59:59Z',
+  })
+  assert.equal(cleared.preset, undefined)
+  assert.equal(cleared.weekday, undefined)
+  assert.equal(cleared.hour, undefined)
+  assert.equal(cleared.workflowId, 'hague')
+  assert.equal(cleared.departmentId, 'dept-ip')
+  assert.equal(cleared.from, '2026-12-27T01:00:00Z')
+  assert.equal(cleared.to, '2026-12-27T01:59:59Z')
 })
