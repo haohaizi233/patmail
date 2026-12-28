@@ -2889,12 +2889,53 @@ tr:last-child td { border-bottom: none; }
 .mod-diff-row { display: grid; grid-template-columns: minmax(90px, 128px) minmax(60px, 1fr) 150px; gap: 10px; align-items: center; font-size: 12.5px; }
 .mod-diff-name { color: #5a3a4a; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mod-diff-nums { display: flex; justify-content: flex-end; gap: 8px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.rhythm-chart { display: flex; align-items: flex-end; gap: 4px; height: 148px; padding: 14px 4px 4px; }
-.rhythm-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; cursor: default; }
-.rhythm-bar { width: 100%; max-width: 28px; min-height: 3px; border-radius: 6px 6px 3px 3px; background: linear-gradient(180deg, #ffb4c8, #ffd6e7); transition: background 0.12s ease; }
+.rhythm-meta-top { display: flex; justify-content: flex-start; padding-left: 2px; margin-bottom: 10px; }
+.rhythm-yunit { font-size: 11px; color: #9c7388; font-weight: 600; line-height: 1; }
+.rhythm-wrap { display: flex; align-items: flex-start; gap: 8px; }
+.rhythm-yaxis {
+    position: relative; width: 38px; flex: 0 0 38px; height: 210px;
+    color: #9c7388; font-size: 10.5px; text-align: right; font-variant-numeric: tabular-nums;
+}
+.rhythm-ytick { position: absolute; right: 2px; transform: translateY(-50%); line-height: 1; white-space: nowrap; }
+.rhythm-main { flex: 1; min-width: 0; }
+.rhythm-plot { position: relative; height: 210px; }
+.rhythm-grid { position: absolute; inset: 0; pointer-events: none; }
+.rhythm-grid-line { position: absolute; left: 0; right: 0; border-top: 1px dashed #f5d8e5; }
+.rhythm-grid-line.is-zero { border-top-style: solid; border-top-color: #f0cde0; }
+.rhythm-bars { position: relative; z-index: 1; display: flex; align-items: flex-end; gap: 4px; height: 100%; padding: 0 4px; }
+.rhythm-col { flex: 1; min-width: 0; height: 100%; display: flex; align-items: flex-end; justify-content: center; cursor: pointer; }
+.rhythm-bar {
+    width: 100%; max-width: 26px; min-height: 2px; border-radius: 6px 6px 2px 2px;
+    background: linear-gradient(180deg, #ffb4c8, #ffd6e7);
+    transition: background 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+}
+.rhythm-col.is-empty .rhythm-bar { background: #f8e4ee; min-height: 2px; }
 .rhythm-col.is-peak .rhythm-bar { background: linear-gradient(180deg, #ff5c9a, #ff9ec8); box-shadow: 0 4px 10px rgba(255, 92, 154, 0.28); }
-.rhythm-col:hover .rhythm-bar { background: linear-gradient(180deg, #7eb6ff, #b8e0ff); }
-.rhythm-label { color: var(--muted); font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rhythm-col:hover .rhythm-bar {
+    background: linear-gradient(180deg, #ff6fa8, #ffb3d2);
+    box-shadow: 0 5px 12px rgba(255, 111, 168, 0.30);
+    transform: translateY(-2px);
+}
+.rhythm-col.is-empty:hover .rhythm-bar { background: #f1cadc; box-shadow: none; transform: none; }
+.rhythm-col.is-peak:hover .rhythm-bar {
+    background: linear-gradient(180deg, #e83e82, #ff7db3);
+    box-shadow: 0 6px 16px rgba(232, 62, 130, 0.36);
+    transform: translateY(-2px);
+}
+.rhythm-xaxis { display: flex; gap: 4px; padding: 6px 4px 0; }
+.rhythm-xlabel {
+    flex: 1; min-width: 0; text-align: center; color: var(--muted);
+    font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
+    transition: color 0.12s ease;
+}
+.rhythm-xlabel.is-active { color: #d63b6a; font-weight: 700; }
+.rhythm-summary {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    margin-top: 14px; padding: 10px 14px; border-radius: 14px;
+    background: #fff5f9; border: 1px solid #ffe0ec;
+    font-size: 12px; color: #7a5266; font-variant-numeric: tabular-nums;
+}
+.rhythm-stat strong { color: #d63b6a; font-weight: 700; }
 .type-stack { display: flex; width: 100%; height: 16px; border-radius: 999px; overflow: hidden; background: #fff0f6; margin-bottom: 12px; }
 .type-seg { height: 100%; }
 .type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
@@ -3565,6 +3606,30 @@ def render_daily_changes_section(result: dict) -> str:
     }).join('') + '</div>';
   }
 
+  function niceRhythmScale(maxVal) {
+    if (maxVal <= 4) {
+      var top = Math.max(maxVal, 2);
+      var mid = Math.round(top / 2);
+      var smallTicks = top === 2 ? [2, 1, 0] : [top, mid, 0];
+      return { yMax: top, ticks: smallTicks.filter(function (v, i, a) { return a.indexOf(v) === i; }) };
+    }
+    var rawStep = maxVal / 4;
+    var pow10 = Math.pow(10, Math.floor(Math.log(rawStep) / Math.LN10));
+    var norm = rawStep / pow10;
+    var cands = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+    var niceNorm = 10;
+    for (var ci = 0; ci < cands.length; ci += 1) {
+      if (norm <= cands[ci]) {
+        niceNorm = cands[ci];
+        break;
+      }
+    }
+    var step = Math.ceil(niceNorm * pow10);
+    if (step * 4 < maxVal) step += 1;
+    var yMax = step * 4;
+    return { yMax: yMax, ticks: [yMax, step * 3, step * 2, step, 0] };
+  }
+
   function renderRhythm(commits) {
     if (!rhythmEl) return;
     var isHour = state.rhythmMode === 'hour';
@@ -3573,11 +3638,13 @@ def render_daily_changes_section(result: dict) -> str:
     for (var i = 0; i < count; i += 1) {
       buckets.push({ label: isHour ? String(i).padStart(2, '0') : WEEKDAY_LABELS[i], commits: 0, churn: 0 });
     }
+    var totalCommits = 0;
     commits.forEach(function (c) {
       var idx = isHour ? Number(c.hr || 0) : Number(c.wd || 0);
       if (idx >= 0 && idx < count) {
         buckets[idx].commits += 1;
         buckets[idx].churn += Number(c.add || 0) + Number(c.del || 0);
+        totalCommits += 1;
       }
     });
     var maxCommits = Math.max.apply(null, buckets.map(function (b) { return b.commits; })) || 0;
@@ -3585,15 +3652,68 @@ def render_daily_changes_section(result: dict) -> str:
       rhythmEl.innerHTML = '<div class="empty-note">当前范围内无提交时段数据。</div>';
       return;
     }
-    rhythmEl.innerHTML = '<div class="rhythm-chart">' + buckets.map(function (b, idx) {
-      var hPct = b.commits > 0 ? Math.max(b.commits / maxCommits * 100, 6) : 2;
+    var scale = niceRhythmScale(maxCommits);
+    var topUnitHtml = '<div class="rhythm-meta-top"><span class="rhythm-yunit">单位：次</span></div>';
+    var yAxisHtml = '<div class="rhythm-yaxis">' +
+      scale.ticks.map(function (t) {
+        var topPct = (1 - t / scale.yMax) * 100;
+        return '<span class="rhythm-ytick" style="top:' + topPct.toFixed(2) + '%">' + fmt(t) + '</span>';
+      }).join('') + '</div>';
+    var gridHtml = '<div class="rhythm-grid">' +
+      scale.ticks.map(function (t) {
+        var topPct = (1 - t / scale.yMax) * 100;
+        return '<div class="rhythm-grid-line' + (t === 0 ? ' is-zero' : '') + '" style="top:' + topPct.toFixed(2) + '%"></div>';
+      }).join('') + '</div>';
+    var barsHtml = '<div class="rhythm-bars">' + buckets.map(function (b, idx) {
+      var hPct = b.commits > 0 ? Math.max(b.commits / scale.yMax * 100, 3) : 1.5;
       var peak = b.commits > 0 && b.commits === maxCommits;
-      var showLabel = isHour ? (idx % 2 === 0) : true;
-      return '<div class="rhythm-col' + (peak ? ' is-peak' : '') + '" title="' +
-        esc(b.label + (isHour ? ':00' : '')) + ' · ' + b.commits + ' 次提交 · 变更 ' + fmt(b.churn) + ' 行">' +
-        '<div class="rhythm-bar" style="height:' + hPct.toFixed(1) + '%"></div>' +
-        '<div class="rhythm-label">' + (showLabel ? esc(b.label) : '&nbsp;') + '</div></div>';
+      var cls = 'rhythm-col' + (peak ? ' is-peak' : '') + (b.commits === 0 ? ' is-empty' : '');
+      return '<div class="' + cls + '" data-ridx="' + idx + '">' +
+        '<div class="rhythm-bar" style="height:' + hPct.toFixed(2) + '%"></div></div>';
     }).join('') + '</div>';
+    var xAxisHtml = '<div class="rhythm-xaxis">' + buckets.map(function (b, idx) {
+      var showLabel = isHour ? (idx % 2 === 0) : true;
+      return '<div class="rhythm-xlabel" data-xidx="' + idx + '">' + (showLabel ? esc(b.label) : '&nbsp;') + '</div>';
+    }).join('') + '</div>';
+    var activeSlots = buckets.filter(function (b) { return b.commits > 0; }).length;
+    var peakLabels = buckets.filter(function (b) { return b.commits === maxCommits; }).map(function (b) {
+      return isHour ? (b.label + ':00') : b.label;
+    }).join(' / ');
+    var summaryHtml = '<div class="rhythm-summary">' +
+      '<span class="rhythm-stat">峰值时段：<strong>' + esc(peakLabels) + '</strong>（' + fmt(maxCommits) + ' 次）</span>' +
+      '<span class="rhythm-stat">活跃时段：<strong>' + activeSlots + '/' + count + '</strong></span>' +
+      '<span class="rhythm-stat">合计：<strong>' + fmt(totalCommits) + '</strong> 次提交</span>' +
+      '</div>';
+    rhythmEl.innerHTML = topUnitHtml + '<div class="rhythm-wrap">' + yAxisHtml +
+      '<div class="rhythm-main"><div class="rhythm-plot">' + gridHtml + barsHtml + '</div>' + xAxisHtml + '</div></div>' +
+      summaryHtml;
+    var cols = rhythmEl.querySelectorAll('.rhythm-col');
+    var xLabels = rhythmEl.querySelectorAll('.rhythm-xlabel');
+    Array.prototype.forEach.call(cols, function (col) {
+      var idx = Number(col.getAttribute('data-ridx'));
+      var b = buckets[idx];
+      if (!b) return;
+      var titleText = isHour ? (b.label + ':00 – ' + b.label + ':59') : b.label;
+      var peak = b.commits > 0 && b.commits === maxCommits;
+      var pct = totalCommits > 0 ? (b.commits / totalCommits * 100).toFixed(1) : '0.0';
+      var tipHtml = '<strong>' + esc(titleText) + '</strong>' +
+        (peak ? ' <span style="display:inline-block;padding:0 6px;border-radius:999px;background:#ff5c9a;color:#fff;font-size:10px;font-weight:700;vertical-align:middle">峰值</span>' : '') +
+        '<br>提交：<strong>' + fmt(b.commits) + ' 次</strong>（占比 ' + pct + '%）' +
+        '<br>代码变更：' + fmt(b.churn) + ' 行';
+      col.addEventListener('mouseenter', function (ev) {
+        if (xLabels[idx]) xLabels[idx].classList.add('is-active');
+        showTooltip(ev, tipHtml);
+      });
+      col.addEventListener('mousemove', function (ev) {
+        if (tooltipEl && tooltipEl.classList.contains('is-visible')) {
+          showTooltip(ev, tipHtml);
+        }
+      });
+      col.addEventListener('mouseleave', function () {
+        if (xLabels[idx]) xLabels[idx].classList.remove('is-active');
+        hideTooltip();
+      });
+    });
   }
 
   function renderCommitTypes(commits) {
