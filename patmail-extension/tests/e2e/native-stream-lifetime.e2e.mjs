@@ -68,11 +68,29 @@ try {
   })
   worker.on('console', m => report.errors.push(m.text()))
   await app.goto(base + '/app.html')
+  await app.evaluate(() => navigator.serviceWorker.ready)
   await worker.evaluate(async () => {
+    const sw = self.serviceWorker
+    if (sw && sw.state !== 'activated') {
+      await new Promise(resolve => {
+        sw.addEventListener('statechange', () => {
+          if (sw.state === 'activated') resolve()
+        })
+      })
+    }
     if (self.clients?.claim) await self.clients.claim()
   })
   await app.reload()
+  await app.evaluate(() => navigator.serviceWorker.ready)
   await worker.evaluate(async () => {
+    const sw = self.serviceWorker
+    if (sw && sw.state !== 'activated') {
+      await new Promise(resolve => {
+        sw.addEventListener('statechange', () => {
+          if (sw.state === 'activated') resolve()
+        })
+      })
+    }
     if (self.clients?.claim) await self.clients.claim()
   })
   console.log('stage app')
