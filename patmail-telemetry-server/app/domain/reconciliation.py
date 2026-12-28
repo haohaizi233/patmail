@@ -269,6 +269,7 @@ def reconcile_raw_vs_projections(
     metric_id_filter: str | None = None,
     business_unit_filter: str | None = None,
     max_diagnostics: int = 100,
+    archived_windows: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Independently reconstruct expected runs & eligible operations from raw events and compare to projections.
 
@@ -420,7 +421,26 @@ def reconcile_raw_vs_projections(
             diagnostics.append(item)
 
     missing_runs = sorted(set(expected_runs) - set(actual_runs))
-    extra_runs = sorted(set(actual_runs) - set(expected_runs))
+    raw_extra_runs = sorted(set(actual_runs) - set(expected_runs))
+    extra_runs: list[tuple[str, str]] = []
+    archived_extra_runs: list[tuple[str, str]] = []
+    if archived_windows:
+        for rk in raw_extra_runs:
+            run_row = actual_runs.get(rk) or {}
+            s_us = run_row.get("started_at_us")
+            is_archived = False
+            if s_us is not None:
+                try:
+                    s_int = int(s_us)
+                    is_archived = any(lo <= s_int <= hi for lo, hi in archived_windows)
+                except (TypeError, ValueError):
+                    is_archived = False
+            if is_archived:
+                archived_extra_runs.append(rk)
+            else:
+                extra_runs.append(rk)
+    else:
+        extra_runs = raw_extra_runs
     run_status_mismatch = 0
     run_completeness_mismatch = 0
     run_workflow_mismatch = 0
@@ -447,6 +467,16 @@ def reconcile_raw_vs_projections(
             expected="missing",
             actual="present",
             category="workflow_run",
+            ref={"installationId": inst_id, "runId": run_id},
+        )
+    for inst_id, run_id in archived_extra_runs:
+        add_diag(
+            "ARCHIVED_RAW_EVENTS_RUN",
+            "INFO",
+            f"Workflow run {run_id} falls inside a verified raw-event archive manifest",
+            expected="archived",
+            actual="present",
+            category="retention_archive",
             ref={"installationId": inst_id, "runId": run_id},
         )
 
@@ -673,6 +703,7 @@ def reconcile_raw_vs_projections(
         "actualOperationCount": len(actual_ops),
         "missingRunCount": len(missing_runs),
         "extraRunCount": len(extra_runs),
+        "archivedExtraRunCount": len(archived_extra_runs),
         "duplicateRunProjectionCount": duplicate_run_projections,
         "runStatusMismatchCount": run_status_mismatch,
         "runCompletenessMismatchCount": run_completeness_mismatch,

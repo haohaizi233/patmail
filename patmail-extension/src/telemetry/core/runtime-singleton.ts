@@ -536,12 +536,18 @@ export async function refreshTelemetrySchedulerConfig(): Promise<void> {
   if (!perms.canUpload) {
     scheduler.abortActiveSync('permission_revoked')
   }
-  scheduler.updatePolicy({
-    ...cfg.syncPolicy,
-    ...policyPatch,
-    enabled: perms.canUpload,
-    endpointUrl: cfg.syncPolicy.endpointUrl,
-  })
+  scheduler.updatePolicy(
+    {
+      ...cfg.syncPolicy,
+      ...policyPatch,
+      enabled: perms.canUpload,
+      endpointUrl: cfg.syncPolicy.endpointUrl,
+    },
+    {
+      policyId: remote.policyId,
+      policyRevision: remote.revision,
+    }
+  )
 }
 
 export async function reportWorkflowCatalogIfChanged(): Promise<boolean> {

@@ -50,15 +50,6 @@ export interface SyncSchedulerOptions {
   onProgress?: (progress: { accepted: number; remaining: number; batchIndex: number }) => void
 }
 
-function parseMinutes(hhmm: string, fallback: number): number {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim())
-  if (!m) return fallback
-  const h = Number(m[1])
-  const min = Number(m[2])
-  if (h < 0 || h > 23 || min < 0 || min > 59) return fallback
-  return h * 60 + min
-}
-
 export function getZonedClock(nowMs: number, timezone: string): { dateKey: string; minutesOfDay: number } {
   try {
     const dtf = new Intl.DateTimeFormat('en-CA', {
@@ -381,6 +372,10 @@ export class TelemetrySyncScheduler {
               : 'scheduled'
       const parentSyncSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
       const retryOfSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
+      const retryOriginPatch =
+        resolvedRootTrigger !== 'unknown'
+          ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId }
+          : {}
       const hasCohortApi = typeof (this.store as { captureCohortWatermark?: unknown }).captureCohortWatermark === 'function'
       const cohortWatermark = hasCohortApi
         ? await this.store.captureCohortWatermark().catch(() => ({ highWaterSeq: 0, targetCount: 0 }))
@@ -605,7 +600,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: msg.slice(0, 160),
-            ...(resolvedRootTrigger !== 'unknown' ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId } : {}),
+            ...retryOriginPatch,
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -653,6 +648,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: `HTTP ${response.status}`,
+            ...retryOriginPatch,
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -676,6 +672,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs: errNow + retryAfterMs,
             lastSyncError: 'HTTP 409',
+            ...retryOriginPatch,
           })
           return {
             status: 'failed',
@@ -761,6 +758,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: `HTTP ${response.status}`,
+            ...retryOriginPatch,
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -788,6 +786,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: 'invalid_json_response',
+            ...retryOriginPatch,
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -812,6 +811,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: validated.reason,
+            ...retryOriginPatch,
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -882,6 +882,7 @@ export class TelemetrySyncScheduler {
           nextRetryAtMs,
           lastSyncError: lastDeferredError,
           lastSyncErrorCode: lastDeferredError,
+          ...retryOriginPatch,
         })
         if (nextRetryAtMs !== undefined) {
           scheduleTelemetryRetryAlarm(nextRetryAtMs)

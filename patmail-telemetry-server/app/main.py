@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import time
 import zlib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -153,14 +155,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.ops_metrics = ops_metrics
     app.state.alert_engine = alert_engine
 
-    def _cached_analytics(
+    def _cached_analytics_with_etag(
         endpoint: str,
         scope: TenantScope,
         params: dict[str, Any],
         loader: Any,
         *,
         catalog_snapshot: Any = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], str]:
         scope_sig = f"{int(scope.restrict_departments)}:{','.join(sorted(scope.department_ids))}"
         cat_rev = int(getattr(catalog_snapshot, "revision", 0) or 0) if catalog_snapshot is not None else 0
         key = analytics_cache.make_key(
@@ -172,10 +174,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         cached = analytics_cache.get(key)
         if cached is not None:
-            return cached[0]
+            return cached[0], cached[1]
         result: dict[str, Any] = loader()
-        analytics_cache.set(key, result)
-        return result
+        etag = analytics_cache.set(key, result)
+        return result, etag
+
+    def _cached_analytics(
+        endpoint: str,
+        scope: TenantScope,
+        params: dict[str, Any],
+        loader: Any,
+        *,
+        catalog_snapshot: Any = None,
+    ) -> dict[str, Any]:
+        payload, _etag = _cached_analytics_with_etag(endpoint, scope, params, loader, catalog_snapshot=catalog_snapshot)
+        return payload
 
     @app.middleware("http")
     async def _ops_metrics_middleware(request: Request, call_next: Any) -> Response:
@@ -326,6 +339,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 409 if cred_or_err == "installation_already_enrolled" else 403 if cred_or_err == "installation_revoked" else 401
             )
             raise HTTPException(status_code=status_code, detail=cred_or_err)
+        analytics_cache.bump_org(org_id)
         return EnrollResponse(
             installationId=payload.installationId,
             organizationId=org_id,
@@ -866,6 +880,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ok = repo.update_error_status(principal.tenant_scope(), fingerprint, payload.status)
         if not ok:
             raise HTTPException(status_code=404, detail="error_not_found")
+        analytics_cache.bump_org(principal.organization_id)
         return {"ok": True, "fingerprint": fingerprint, "status": payload.status}
 
     @app.get("/api/v1/releases/regressions")
@@ -1335,7 +1350,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         eff_idem = idempotency_key or payload.idempotencyKey or ""
         try:
-            return historical_resolution.apply(
+            res = historical_resolution.apply(
                 resolution_id=payload.resolutionId,
                 organization_id=principal.organization_id,
                 actor_id=principal.actor_id,
@@ -1345,6 +1360,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 expected_catalog_revision=payload.expectedCatalogRevision,
                 reason=payload.reason,
             )
+            analytics_cache.bump_org(principal.organization_id)
+            return res
         except HistoricalResolutionError as exc:
             raise HTTPException(
                 status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
@@ -1370,13 +1387,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         body = payload or HistoricalResolutionRevokeRequest()
         try:
-            return historical_resolution.revoke(
+            res = historical_resolution.revoke(
                 resolution_id=resolution_id,
                 organization_id=principal.organization_id,
                 actor_id=principal.actor_id,
                 actor_role=principal.primary_role,
                 reason=body.reason,
             )
+            analytics_cache.bump_org(principal.organization_id)
+            return res
         except HistoricalResolutionError as exc:
             raise HTTPException(
                 status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
@@ -1384,9 +1403,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- Phase 12.1: Enterprise Automation Intelligence Analytics APIs ---
 
-    @app.get("/api/v1/analytics/overview")
+    @app.get("/api/v1/analytics/overview", response_model=None)
     def analytics_overview(
         request: Request,
+        response: Response,
         principal: AuthPrincipal = Depends(require_permission("metrics:read")),
         department_id: str | None = Query(default=None, alias="departmentId"),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
@@ -1397,7 +1417,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timezone: str | None = Query(default=None),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
-    ) -> dict[str, Any]:
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    ) -> Any:
         _validate_query_params(
             request,
             frozenset(
@@ -1420,7 +1441,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             snap = None
         try:
             scope = principal.tenant_scope(department_id)
-            return _cached_analytics(
+            data, etag = _cached_analytics_with_etag(
                 "overview",
                 scope,
                 {
@@ -1448,6 +1469,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 catalog_snapshot=snap,
             )
+            response.headers["ETag"] = etag
+            if if_none_match and if_none_match.strip() == etag:
+                return Response(status_code=304, headers={"ETag": etag})
+            return data
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
 
@@ -1581,6 +1606,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         category: str | None = Query(default=None),
         comparison: str = Query(default="previous_period"),
         include_unused: bool = Query(default=True, alias="includeUnused"),
+        sort_by: str = Query(default="runCount", alias="sortBy"),
+        sort_order: str = Query(default="desc", alias="sortOrder"),
+        limit: int | None = Query(default=None, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         timezone: str | None = Query(default=None),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
@@ -1595,12 +1624,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "category",
                     "comparison",
                     "includeUnused",
+                    "sortBy",
+                    "sortOrder",
+                    "limit",
+                    "offset",
                     "timezone",
                     "from",
                     "to",
                 }
             ),
         )
+        allowed_sort = {
+            "runCount",
+            "activeTerminals",
+            "activeUsers",
+            "completedRate",
+            "failedCount",
+            "avgDurationMs",
+            "p95DurationMs",
+            "baselineWorkloadHours",
+            "displayName",
+        }
+        if sort_by not in allowed_sort:
+            raise HTTPException(
+                status_code=400, detail={"errorCode": "INVALID_SORT_BY", "message": f"Unsupported sortBy: {sort_by}"}
+            )
+        if sort_order not in {"asc", "desc"}:
+            raise HTTPException(
+                status_code=400,
+                detail={"errorCode": "INVALID_SORT_ORDER", "message": f"Unsupported sortOrder: {sort_order}"},
+            )
         try:
             snap = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError:
@@ -1619,6 +1672,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "extension_version": extension_version,
                     "category": category,
                     "include_unused": include_unused,
+                    "sort_by": sort_by,
+                    "sort_order": sort_order,
+                    "limit": limit,
+                    "offset": offset,
                 },
                 lambda: analytics_repo.get_workflow_ranking(
                     scope,
@@ -1631,6 +1688,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     category=category,
                     include_unused=include_unused,
                     trusted_catalog=snap,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    limit=limit,
+                    offset=offset,
                 ),
                 catalog_snapshot=snap,
             )
@@ -1949,10 +2010,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         scope = principal.tenant_scope()
         rec = repo.get_reconciliation_report(scope)
-        dq = evaluate_layered_data_quality(db, scope, reconciliation_report=rec)
+        _ = evaluate_layered_data_quality(db, scope, reconciliation_report=rec)
         snap = ops_metrics.snapshot()
         total_req = max(1, int(snap["http"]["totalRequests"]))
         ev_recv = int(snap["ingestion"]["eventsReceived"])
+        now_dt = datetime.now(UTC)
+        cutoff_24h = (now_dt - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT installation_id, last_sync_at, estimated_queue_size "
+                    "FROM installations WHERE organization_id = ? AND credential_revoked = 0"
+                ),
+                (principal.organization_id,),
+            )
+            active_insts = [dict(r) for r in cur.fetchall()]
+            total_active = len(active_insts)
+            synced_24h = 0
+            backlog_count = 0
+            max_missed_windows = 0
+            for inst in active_insts:
+                last_sync = str(inst.get("last_sync_at") or "")
+                if last_sync and last_sync >= cutoff_24h:
+                    synced_24h += 1
+                elif last_sync:
+                    try:
+                        parsed = datetime.fromisoformat(last_sync.replace("Z", "+00:00"))
+                        age_days = int(max(0.0, (now_dt - parsed).total_seconds()) // 86400)
+                        if age_days > max_missed_windows:
+                            max_missed_windows = age_days
+                    except ValueError:
+                        pass
+                if int(inst.get("estimated_queue_size") or 0) > 0:
+                    backlog_count += 1
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT COUNT(*) AS cnt FROM installation_policy_states WHERE organization_id = ? AND state = 'failed'"
+                ),
+                (principal.organization_id,),
+            )
+            policy_failed_count = int((cur.fetchone() or {"cnt": 0})["cnt"] or 0)
+            cur.execute(
+                db.adapt_sql("SELECT COUNT(*) AS cnt FROM error_fingerprints_v2 WHERE organization_id = ? AND status = 'open'"),
+                (principal.organization_id,),
+            )
+            open_err_fps = int((cur.fetchone() or {"cnt": 0})["cnt"] or 0)
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT verified_at FROM backup_verification_records "
+                    "WHERE organization_id = ? ORDER BY verified_at DESC LIMIT 1"
+                ),
+                (principal.organization_id,),
+            )
+            bv = cur.fetchone()
+            hours_since_backup: float | None = None
+            backup_sample = 0
+            if bv and bv["verified_at"]:
+                try:
+                    bv_dt = datetime.fromisoformat(str(bv["verified_at"]).replace("Z", "+00:00"))
+                    hours_since_backup = round(max(0.0, (now_dt - bv_dt).total_seconds()) / 3600.0, 2)
+                    backup_sample = 1
+                except ValueError:
+                    hours_since_backup = None
+        cat_health = catalog_service.health_snapshot()
+        try:
+            du = shutil.disk_usage(str(Path.cwd()))
+            disk_free_pct: float | None = round((du.free / du.total) * 100.0, 2) if du.total > 0 else None
+        except OSError:
+            disk_free_pct = None
         metrics_map: dict[str, tuple[float | None, int]] = {
             "service_available": (1.0, 1),
             "db_connected": (1.0 if db.health_check() else 0.0, 1),
@@ -1961,16 +2087,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 snap["ingestion"]["eventsRejected"] / ev_recv if ev_recv > 0 else 0.0,
                 ev_recv,
             ),
-            "projection_drift_count": (float(rec.get("projectionDriftCount") or 0), 1),
+            "sync_window_coverage_rate": (
+                round(synced_24h / total_active, 4) if total_active > 0 else None,
+                total_active,
+            ),
+            "backlog_terminal_count": (float(backlog_count), total_active),
+            "max_consecutive_missed_windows": (float(max_missed_windows), total_active),
+            "policy_failed_terminals": (float(policy_failed_count), max(1, total_active)),
+            "catalog_inconsistent": (0.0 if cat_health.get("consistent", True) else 1.0, 1),
+            "open_error_fingerprints": (float(open_err_fps), 1),
             "missing_terminal_ratio": (
                 float(rec.get("missingTerminalRuns") or 0) / max(1, int(rec.get("runCount") or 0)),
                 int(rec.get("runCount") or 0),
             ),
-            "open_error_fingerprints": (
-                float(sum(i["count"] for i in dq["issues"] if i["code"] == "DQ_UNKNOWN_ERROR_CATEGORY")),
-                1,
-            ),
+            "projection_drift_count": (float(rec.get("projectionDriftCount") or 0), 1),
+            "hours_since_last_backup": (hours_since_backup, backup_sample),
             "api_p95_ms": (snap["http"]["p95Ms"], int(snap["http"]["totalRequests"])),
+            "disk_free_pct": (disk_free_pct, 1 if disk_free_pct is not None else 0),
         }
         return alert_engine.evaluate(principal.organization_id, metrics_map)
 

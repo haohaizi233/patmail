@@ -2833,6 +2833,19 @@ class TelemetryRepository:
                             check_op_rows.append(extra_op)
                             existing_op_keys.add(okey)
 
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT range_from_us, range_to_us FROM retention_archive_manifests "
+                "WHERE organization_id = ? AND table_name = 'telemetry_events' AND status = 'active'"
+            ),
+            (scope.organization_id,),
+        )
+        archived_windows: list[tuple[int, int]] = []
+        for am_raw in cur.fetchall():
+            am = _row_to_dict(am_raw)
+            if am.get("range_from_us") is not None and am.get("range_to_us") is not None:
+                archived_windows.append((int(am["range_from_us"]), int(am["range_to_us"])))
+
         cmp = reconcile_raw_vs_projections(
             ev_rows=check_ev_rows,
             run_rows=check_run_rows,
@@ -2840,6 +2853,7 @@ class TelemetryRepository:
             measurement_version=measurement_version,
             metric_id_filter=metric_id,
             business_unit_filter=business_unit,
+            archived_windows=archived_windows,
         )
         missing_terminal = sum(1 for r in check_run_rows if r.get("completeness_status") == "missing_terminal")
         op_totals = aggregate_effective_operations(scoped_op_rows)
@@ -2921,6 +2935,7 @@ class TelemetryRepository:
             "windowSyncEvidence": window_sync_evidence,
             "runCount": len(run_rows),
             "integrityCheckRunCount": len(check_run_rows),
+            "archivedExtraRunCount": int(cmp.get("archivedExtraRunCount") or 0),
             "operationCount": len(scoped_op_rows),
             "verifiedCount": op_totals["verified"],
             "pendingCount": op_totals["pending"],
