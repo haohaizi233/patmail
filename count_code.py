@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import sys
@@ -1142,10 +1143,7 @@ def _normalize_git_numstat_path(raw_path: str) -> str:
     """将 git --numstat 中的重命名路径规范化为目标相对路径。"""
     path = raw_path.strip().replace("\\", "/")
     if "=>" in path:
-        if "{" in path and "}" in path:
-            path = re.sub(r"\{[^{}]*?=>\s*([^{}]*)\}", r"\1", path)
-        else:
-            path = path.split("=>", 1)[1].strip()
+        path = re.sub(r"\{[^{}]*?=>\s*([^{}]*)\}", r"\1", path) if "{" in path and "}" in path else path.split("=>", 1)[1].strip()
     path = re.sub(r"/+", "/", path).lstrip("/")
     return path
 
@@ -1165,9 +1163,12 @@ def _should_include_git_path(root: Path, rel_path: str) -> bool:
 
 
 def _run_git_command(root: Path, args: list[str], *, timeout: int = 20) -> str | None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
     try:
-        completed = subprocess.run(
-            ["git", *args],
+        completed = subprocess.run(  # noqa: S603
+            [git_bin, *args],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -1370,10 +1371,7 @@ def collect_daily_git_changes(
         return rows
 
     all_days = _finalize_buckets(all_daily_map)
-    by_author: dict[str, list[dict]] = {
-        name: _finalize_buckets(day_map)
-        for name, day_map in author_daily_map.items()
-    }
+    by_author: dict[str, list[dict]] = {name: _finalize_buckets(day_map) for name, day_map in author_daily_map.items()}
     authors = sorted(
         ({"name": name, "commits": len(commits)} for name, commits in author_commits.items()),
         key=lambda item: (-item["commits"], item["name"].lower()),
@@ -3075,14 +3073,17 @@ def render_daily_changes_section(result: dict) -> str:
                 "</tr>"
             )
         wt_table = (
-            '<div class="wt-files-wrap is-collapsed" id="wt-files-wrap">'
-            '<table><thead><tr>'
-            '<th style="text-align:left">文件路径</th><th>模块</th><th>类型</th><th>新增</th><th>删除</th><th>净增</th>'
-            f'</tr></thead><tbody>{"".join(wt_rows)}</tbody></table></div>'
-        ) if wt_rows else ""
+            (
+                '<div class="wt-files-wrap is-collapsed" id="wt-files-wrap">'
+                '<table><thead><tr>'
+                '<th style="text-align:left">文件路径</th><th>模块</th><th>类型</th><th>新增</th><th>删除</th><th>净增</th>'
+                f'</tr></thead><tbody>{"".join(wt_rows)}</tbody></table></div>'
+            )
+            if wt_rows
+            else ""
+        )
         wt_toggle = (
-            f'<button type="button" class="wt-toggle-btn" id="wt-toggle-btn">展开 {len(wt_rows)} 个改动文件</button>'
-            if wt_rows else ""
+            f'<button type="button" class="wt-toggle-btn" id="wt-toggle-btn">展开 {len(wt_rows)} 个改动文件</button>' if wt_rows else ""
         )
         wt_html = (
             '<div class="wt-box" id="daily-wt-box">'
@@ -3116,11 +3117,7 @@ def render_daily_changes_section(result: dict) -> str:
         "modules": daily.get("modules") or [],
         "commits": daily.get("commits") or [],
     }
-    payload_json = (
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
-    )
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "<\\!--")
 
     interactive_script = r"""
 <script>
@@ -4329,6 +4326,7 @@ def render_daily_changes_section(result: dict) -> str:
 {interactive_script}
 """
 
+
 def render_gates_banner(result: dict) -> str:
     gates = result.get("gates") or {}
     if not gates.get("enabled"):
@@ -4432,7 +4430,6 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
 })();
 </script>
 """
-
 
     html = f"""<!doctype html>
 <html lang="zh-CN">
