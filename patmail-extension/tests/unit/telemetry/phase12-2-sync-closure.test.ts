@@ -1,3 +1,4 @@
+import { IDBFactory } from 'fake-indexeddb'
 import { describe, expect, it, vi } from 'vitest'
 import { isWithinWindowHalfOpen, validateWindowDefinition } from '../../../src/telemetry/sync/window'
 import { TelemetrySyncScheduler } from '../../../src/telemetry/sync/scheduler'
@@ -92,19 +93,41 @@ function createMockStore() {
       compatibilityTarget: 'chrome-latest',
       enrolled: true,
     })),
-    captureCohortWatermark: vi.fn(async () => ({ highWaterSeq: 1, targetCount: 1 })),
-    getCohortSummary: vi.fn(async (hw: number) => {
-      const pending = events.filter(e => e.sequence <= hw && e.status === 'pending').length
-      const acked = events.filter(e => e.sequence <= hw && e.status === 'acknowledged').length
+    captureCohortWatermark: vi.fn(async () => {
+      const targetIds = events.filter(e => e.status === 'pending' || e.status === 'in_flight').map(e => e.eventId)
+      const highWaterSeq = events.reduce((m, e) => Math.max(m, e.sequence), 0)
+      return { highWaterSeq, targetCount: targetIds.length, targetEventIds: targetIds }
+    }),
+    getCohortSummary: vi.fn(async (cohort: number | { highWaterSeq: number; targetCount: number; targetEventIds?: string[] }) => {
+      if (typeof cohort === 'number') {
+        const pending = events.filter(e => e.sequence <= cohort && e.status === 'pending').length
+        const acked = events.filter(e => e.sequence <= cohort && e.status === 'acknowledged').length
+        return {
+          highWaterSeq: cohort,
+          targetCount: pending + acked,
+          ackedCount: acked,
+          pendingCount: pending,
+          inFlightCount: 0,
+          quarantinedCount: 0,
+          deadLetterCount: 0,
+          cohortDrained: pending === 0,
+        }
+      }
+      const targetIds = cohort.targetEventIds ?? []
+      const targetSet = new Set(targetIds)
+      const scoped = events.filter(e => targetSet.has(e.eventId))
+      const pending = scoped.filter(e => e.status === 'pending').length
+      const inFlight = scoped.filter(e => e.status === 'in_flight').length
+      const acked = scoped.filter(e => e.status === 'acknowledged').length
       return {
-        highWaterSeq: hw,
-        targetCount: 1,
+        highWaterSeq: cohort.highWaterSeq,
+        targetCount: targetIds.length,
         ackedCount: acked,
         pendingCount: pending,
-        inFlightCount: 0,
+        inFlightCount: inFlight,
         quarantinedCount: 0,
         deadLetterCount: 0,
-        cohortDrained: pending === 0,
+        cohortDrained: pending === 0 && inFlight === 0,
       }
     }),
     claimPendingBatch: vi.fn(async () => {
@@ -299,5 +322,137 @@ describe('Phase 12.2 retry origin & post-ACK sync session receipt', () => {
     expect(sentBodies[receiptIdx].policyId).toBe('pol-9')
     expect(sentBodies[receiptIdx].policyRevision).toBe(9)
     expect(sentBodies[receiptIdx].rootTrigger).toBe('manual')
+  })
+
+  it('P1-02: fixed cohort targetCount stays invariant with historical ACKed, dead-letter, gap, and new mid-sync events', async () => {
+    const { TelemetryOutboxStore } = await import('../../../src/telemetry/persistence/indexed-db')
+    const store = new TelemetryOutboxStore({
+      indexedDB: new IDBFactory(),
+      dbName: `p122-cohort-${Date.now()}-${Math.random()}`,
+      release: { extensionVersion: '2.2.0' },
+    })
+    const makeEv = (id: string) => ({
+      eventType: 'workflow.started' as const,
+      eventClass: 'audit' as const,
+      severity: 'info' as const,
+      source: 'extension' as const,
+      workflow: { workflowId: 'hague', runId: `run-${id}` },
+    })
+
+    // Seed 3 events: historical ACK (ev-1), quarantined/dead-letter (ev-dlq), and target (ev-target)
+    const r1 = await store.appendEvent(makeEv('ev-1'))
+    const rDlq = await store.appendEvent(makeEv('ev-dlq'))
+    const rTarget = await store.appendEvent(makeEv('ev-target'))
+    if (!r1 || !rDlq || !rTarget) {
+      throw new Error('Expected appendEvent to return persisted records')
+    }
+    // Settle ev-1 as acknowledged BEFORE cohort capture
+    const claimed1 = await store.claimPendingBatch({ maxEvents: 1, maxBytes: 100_000, nowMs: 1 })
+    expect(claimed1?.events[0].eventId).toBe(r1.eventId)
+    await store.settleBatch(
+      claimed1!.batch.batchId,
+      { acceptedEventIds: [r1.eventId], duplicateEventIds: [], rejectedEvents: [] },
+      2
+    )
+    // Permanently reject ev-dlq (dead-letter / quarantined distractor) BEFORE cohort capture
+    const claimedDlq = await store.claimPendingBatch({ maxEvents: 1, maxBytes: 100_000, nowMs: 3 })
+    expect(claimedDlq?.events[0].eventId).toBe(rDlq.eventId)
+    await store.settleBatch(
+      claimedDlq!.batch.batchId,
+      {
+        acceptedEventIds: [],
+        duplicateEventIds: [],
+        rejectedEvents: [{ eventId: rDlq.eventId, errorCode: 'SCHEMA_INVALID', reason: 'distractor', permanent: true }],
+      },
+      4
+    )
+
+    // Capture cohort: ONLY ev-target is pending -> targetCount MUST be 1
+    const cohort = await store.captureCohortWatermark()
+    expect(cohort.targetCount).toBe(1)
+    expect(cohort.targetEventIds).toEqual([rTarget.eventId])
+
+    // Acknowledge ev-target AND append a brand-new ev-new during sync
+    const claimed2 = await store.claimPendingBatch({ maxEvents: 1, maxBytes: 100_000, nowMs: 5 })
+    await store.settleBatch(
+      claimed2!.batch.batchId,
+      { acceptedEventIds: [rTarget.eventId], duplicateEventIds: [], rejectedEvents: [] },
+      6
+    )
+    await store.appendEvent(makeEv('ev-new'))
+
+    const summary = await store.getCohortSummary(cohort)
+    expect(summary.targetCount).toBe(1)
+    expect(summary.ackedCount).toBe(1)
+    expect(summary.pendingCount).toBe(0)
+    expect(summary.inFlightCount).toBe(0)
+    expect(summary.quarantinedCount).toBe(0)
+    expect(summary.deadLetterCount).toBe(0)
+    expect(summary.cohortDrained).toBe(true)
+    await store.close()
+  })
+
+  it('P1-01: retries failed HTTP 503 sync-session receipt without re-uploading ACKed business events', async () => {
+    const { store, getSyncState } = createMockStore()
+    let failReceipt = true
+    const batchCalls: string[] = []
+    const receiptCalls: string[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const bodyText = typeof init?.body === 'string' ? init.body : '{}'
+      const body = JSON.parse(bodyText) as Record<string, unknown>
+      if (url.endsWith('/sync-sessions')) {
+        receiptCalls.push(String(body.syncSessionId))
+        if (failReceipt) {
+          failReceipt = false
+          return new Response('temp error', { status: 503 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      batchCalls.push(String(body.batchId))
+      return new Response(
+        JSON.stringify({
+          protocolVersion: 1,
+          batchId: String(body.batchId),
+          acceptedEventIds: ['ev-1'],
+          duplicateEventIds: [],
+          rejectedEvents: [],
+          serverTime: '2026-12-28T04:20:00Z',
+        }),
+        { status: 200 }
+      )
+    })
+
+    let currentNow = Date.parse('2026-12-28T12:25:00+08:00')
+    const scheduler = new TelemetrySyncScheduler({
+      store: store as never,
+      policy: {
+        enabled: true,
+        endpointUrl: 'https://telemetry.local/api/v1/telemetry/events/batch',
+        timezone: 'Asia/Shanghai',
+        windowStart: '12:00',
+        windowEnd: '14:00',
+        jitterMinutes: 0,
+        enableCompression: false,
+      },
+      enableSessionReceipt: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => currentNow,
+    })
+
+    const r1 = await scheduler.runSync('scheduled')
+    expect(r1.status).toBe('synced')
+    expect(batchCalls).toHaveLength(1)
+    expect(receiptCalls).toHaveLength(1)
+    const pending = getSyncState().pendingSyncReceipts as Array<{ nextRetryAtMs: number; receipt: { syncSessionId: string } }>
+    expect(pending).toHaveLength(1)
+
+    // Advance past receipt backoff -> next runSync flushes ONLY the receipt (zero extra batch uploads!)
+    currentNow = pending[0].nextRetryAtMs + 1000
+    const r2 = await scheduler.runSync('retry')
+    expect(r2.status).toBe('empty')
+    expect(batchCalls).toHaveLength(1)
+    expect(receiptCalls).toHaveLength(2)
+    expect(receiptCalls[1]).toBe(receiptCalls[0])
+    expect(getSyncState().pendingSyncReceipts).toHaveLength(0)
   })
 })

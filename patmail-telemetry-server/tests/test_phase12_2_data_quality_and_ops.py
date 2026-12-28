@@ -296,3 +296,69 @@ def test_archive_aware_reconciliation_and_all_15_alert_metrics(tmp_path: Path) -
     assert ev.status_code == 200
     assert "policy_apply_failure" in ev.json()["triggered"]
     assert "projection_drift_detected" in ev.json()["triggered"]
+
+
+def test_ops_alerts_honest_window_coverage_and_ingest_5xx(tmp_path: Path) -> None:
+    """P1-04: manual sync does NOT count as scheduled window coverage; service_available is NOT self-certified."""
+    app, client, hdrs = _make_app(tmp_path)
+    enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=hdrs).json()
+    inst = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": "inst-honest-1", "enrollmentToken": enr["enrollmentToken"], "extensionVersion": "2.2.0"},
+    ).json()
+    inst_hdrs = {"Authorization": f"Bearer {inst['token']}"}
+
+    # Backdate installation created_at so it belongs to the completed window roster
+    with app.state.db.transaction() as conn:
+        conn.cursor().execute(
+            "UPDATE installations SET created_at = '2026-12-01T00:00:00Z', last_sync_at = ? WHERE installation_id = 'inst-honest-1'",
+            (datetime.now(UTC).isoformat().replace("+00:00", "Z"),),
+        )
+
+    # First evaluate with NO scheduled post-ACK receipt -> verifiedScheduledWindowCount MUST be 0 (even though active 24h = 1!)
+    ev1 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
+    assert ev1.status_code == 200
+    d1 = ev1.json()["diagnostics"]
+    assert d1["serviceAvailabilityStatus"] == "external_probe_required"
+    assert d1["terminalActive24hCount"] == 1
+    assert d1["verifiedScheduledWindowCount"] == 0
+    assert d1["fixedRosterCount"] == 1
+
+    # Submit a MANUAL post-ACK receipt for the latest completed window date -> STILL 0 scheduled coverage!
+    latest_date = d1["latestCompletedWindowDate"]
+    r_man = client.post(
+        "/api/v1/telemetry/sync-sessions",
+        json={
+            "syncSessionId": "sess-man-honest",
+            "installationId": "inst-honest-1",
+            "trigger": "manual",
+            "rootTrigger": "manual",
+            "windowDate": latest_date,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueState": "drained",
+            "result": "synced",
+        },
+        headers=inst_hdrs,
+    )
+    assert r_man.status_code == 200
+    ev2 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
+    assert ev2.json()["diagnostics"]["verifiedScheduledWindowCount"] == 0
+
+    # Submit a SCHEDULED post-ACK drained receipt -> coverage becomes 1/1!
+    r_sch = client.post(
+        "/api/v1/telemetry/sync-sessions",
+        json={
+            "syncSessionId": "sess-sch-honest",
+            "installationId": "inst-honest-1",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "windowDate": latest_date,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueState": "drained",
+            "result": "synced",
+        },
+        headers=inst_hdrs,
+    )
+    assert r_sch.status_code == 200
+    ev3 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
+    assert ev3.json()["diagnostics"]["verifiedScheduledWindowCount"] == 1

@@ -102,3 +102,62 @@ def test_isolated_backup_restore_parity_and_ack_loss_replay(tmp_path: Path) -> N
         conn.cursor().execute("DELETE FROM workflow_runs_v2 WHERE run_id = 'run-dr-1'")
     res_after_corrupt = client_r.get("/api/v1/reconciliation?from=2026-12-27&to=2026-12-27", headers=hdrs).json()
     assert res_after_corrupt["consistent"] is False
+
+
+def test_ack_loss_replay_and_transient_fault_isolation(tmp_path: Path) -> None:
+    db_path = tmp_path / "fault.db"
+    app = create_app(_make_cfg(db_path))
+    client = TestClient(app)
+    hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-dr", "X-Role": "system_admin"}
+
+    enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-dr"}, headers=hdrs).json()
+    inst = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": "inst-fault-1", "enrollmentToken": enr["enrollmentToken"], "extensionVersion": "2.2.0"},
+    ).json()
+    inst_hdrs = {"Authorization": f"Bearer {inst['token']}"}
+
+    batch = {
+        "protocolVersion": 1,
+        "batchId": "b-fault-1",
+        "installationId": "inst-fault-1",
+        "firstSequence": 1,
+        "lastSequence": 2,
+        "events": [
+            {
+                "schemaVersion": 1,
+                "eventId": "ev-f-1",
+                "installationId": "inst-fault-1",
+                "sequence": 1,
+                "occurredAt": "2026-12-27T04:00:00Z",
+                "eventType": "workflow.started",
+                "severity": "info",
+                "source": "extension",
+                "release": {"extensionVersion": "2.2.0"},
+                "workflow": {"workflowId": "hague", "runId": "run-fault-1"},
+                "trace": {"traceId": "trc-fault-1"},
+                "outcome": {"status": "started"},
+            },
+            {
+                "schemaVersion": 1,
+                "eventId": "ev-f-2",
+                "installationId": "inst-fault-1",
+                "sequence": 2,
+                "occurredAt": "2026-12-27T04:00:02Z",
+                "eventType": "workflow.completed",
+                "severity": "info",
+                "source": "extension",
+                "release": {"extensionVersion": "2.2.0"},
+                "workflow": {"workflowId": "hague", "runId": "run-fault-1"},
+                "trace": {"traceId": "trc-fault-1"},
+                "outcome": {"status": "success", "durationMs": 2000},
+            },
+        ],
+    }
+    first = client.post("/api/v1/telemetry/events/batch", json=batch, headers=inst_hdrs)
+    assert first.status_code == 200 and len(first.json()["acceptedEventIds"]) == 2
+    replay = client.post("/api/v1/telemetry/events/batch", json=batch, headers=inst_hdrs)
+    assert replay.status_code == 200 and len(replay.json()["duplicateEventIds"]) == 2
+    assert len(replay.json()["acceptedEventIds"]) == 0
+    rec = client.get("/api/v1/reconciliation?from=2026-12-27&to=2026-12-27", headers=hdrs).json()
+    assert rec["consistent"] is True and rec["runCount"] == 1

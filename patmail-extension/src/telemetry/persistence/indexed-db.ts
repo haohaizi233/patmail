@@ -1180,29 +1180,36 @@ export class TelemetryOutboxStore {
   }
 
   /**
-   * Capture an immutable event sequence watermark at the start of a sync session (Phase 12.2).
-   * New events appended with `sequence > highWaterSeq` during the sync will NOT pollute cohort drain verification.
+   * Capture an immutable fixed-cohort snapshot of pending/in-flight event IDs at sync start (Phase 12.2).
+   * Uses the `by_status` index so historical acknowledged/quarantined/dead-letter rows are NOT scanned
+   * and can never alter the cohort denominator (`targetCount`) later.
    */
-  async captureCohortWatermark(): Promise<{ highWaterSeq: number; targetCount: number }> {
+  async captureCohortWatermark(): Promise<{ highWaterSeq: number; targetCount: number; targetEventIds: string[] }> {
     const db = await this.open()
     const tx = db.transaction([STORE_EVENTS], 'readonly')
-    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    const store = tx.objectStore(STORE_EVENTS)
+    const statusIdx = store.index('by_status')
+    const pending = await reqPromise(statusIdx.getAll('pending') as IDBRequest<OutboxRecord[]>)
+    const inFlight = await reqPromise(statusIdx.getAll('in_flight') as IDBRequest<OutboxRecord[]>)
     await txDone(tx)
     let highWaterSeq = 0
-    let targetCount = 0
-    for (const rec of all) {
+    const seen = new Set<string>()
+    const targetEventIds: string[] = []
+    for (const rec of [...pending, ...inFlight]) {
       if (rec.sequence > highWaterSeq) highWaterSeq = rec.sequence
-      if (rec.status === 'pending' || rec.status === 'in_flight') {
-        targetCount += 1
+      if (!seen.has(rec.eventId)) {
+        seen.add(rec.eventId)
+        targetEventIds.push(rec.eventId)
       }
     }
-    return { highWaterSeq, targetCount }
+    return { highWaterSeq, targetCount: targetEventIds.length, targetEventIds }
   }
 
   /**
-   * Compute mutually exclusive post-ACK status counts for the fixed cohort `sequence <= highWaterSeq`.
+   * Compute mutually exclusive post-ACK status counts strictly for the immutable captured cohort.
+   * Accepts a snapshot `{ highWaterSeq, targetCount, targetEventIds }` (preferred) or a legacy numeric watermark.
    */
-  async getCohortSummary(highWaterSeq: number): Promise<{
+  async getCohortSummary(cohort: number | { highWaterSeq: number; targetCount?: number; targetEventIds?: readonly string[] }): Promise<{
     highWaterSeq: number
     targetCount: number
     ackedCount: number
@@ -1214,13 +1221,55 @@ export class TelemetryOutboxStore {
   }> {
     const db = await this.open()
     const tx = db.transaction([STORE_EVENTS, STORE_DEAD_LETTER], 'readonly')
-    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
-    const deadAll = await reqPromise(tx.objectStore(STORE_DEAD_LETTER).getAll() as IDBRequest<DeadLetterEventRecord[]>)
-    await txDone(tx)
+    const evStore = tx.objectStore(STORE_EVENTS)
+    const dlStore = tx.objectStore(STORE_DEAD_LETTER)
     let ackedCount = 0
     let pendingCount = 0
     let inFlightCount = 0
     let quarantinedCount = 0
+    let deadLetterCount = 0
+    const highWaterSeq = typeof cohort === 'number' ? cohort : cohort.highWaterSeq
+    if (typeof cohort === 'object' && Array.isArray(cohort.targetEventIds)) {
+      const ids: readonly string[] = cohort.targetEventIds
+      const evRecords = await Promise.all(
+        ids.map(id => reqPromise(evStore.get(id) as IDBRequest<OutboxRecord | undefined>))
+      )
+      const missingIds: string[] = []
+      for (let i = 0; i < ids.length; i += 1) {
+        const rec = evRecords[i]
+        if (!rec) {
+          missingIds.push(ids[i])
+          continue
+        }
+        if (rec.status === 'acknowledged') ackedCount += 1
+        else if (rec.status === 'pending') pendingCount += 1
+        else if (rec.status === 'in_flight') inFlightCount += 1
+        else if (rec.status === 'quarantined') quarantinedCount += 1
+      }
+      if (missingIds.length > 0) {
+        const dlRecords = await Promise.all(
+          missingIds.map(id => reqPromise(dlStore.get(id) as IDBRequest<DeadLetterEventRecord | undefined>))
+        )
+        for (const dl of dlRecords) {
+          if (dl) deadLetterCount += 1
+        }
+      }
+      await txDone(tx)
+      return {
+        highWaterSeq,
+        targetCount: ids.length,
+        ackedCount,
+        pendingCount,
+        inFlightCount,
+        quarantinedCount,
+        deadLetterCount,
+        cohortDrained: pendingCount === 0 && inFlightCount === 0,
+      }
+    }
+    // Legacy numeric watermark fallback (kept for backwards compatibility)
+    const all = await reqPromise(evStore.getAll() as IDBRequest<OutboxRecord[]>)
+    const deadAll = await reqPromise(dlStore.getAll() as IDBRequest<DeadLetterEventRecord[]>)
+    await txDone(tx)
     let targetCount = 0
     for (const rec of all) {
       if (rec.sequence > highWaterSeq) continue

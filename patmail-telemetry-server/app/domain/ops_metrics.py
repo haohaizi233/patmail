@@ -28,6 +28,8 @@ class OpsMetricsCollector:
         self._route_durations: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self._max_samples))
         self._route_counts: dict[str, int] = defaultdict(int)
         self._ingest_batches = 0
+        self._ingest_http_requests = 0
+        self._ingest_http_5xx = 0
         self._ingest_events_received = 0
         self._ingest_events_accepted = 0
         self._ingest_events_duplicate = 0
@@ -55,6 +57,10 @@ class OpsMetricsCollector:
                 self._timeout_count += 1
             self._route_counts[safe_route] += 1
             self._route_durations[safe_route].append(duration_ms)
+            if safe_route == "/api/v1/telemetry/events/batch":
+                self._ingest_http_requests += 1
+                if status_code >= 500:
+                    self._ingest_http_5xx += 1
 
     def record_ingest_batch(
         self,
@@ -121,6 +127,8 @@ class OpsMetricsCollector:
                     "slowestRoutes": top_routes[:10],
                 },
                 "ingestion": {
+                    "httpRequests": self._ingest_http_requests,
+                    "http5xxCount": self._ingest_http_5xx,
                     "batchesReceived": self._ingest_batches,
                     "eventsReceived": self._ingest_events_received,
                     "eventsAccepted": self._ingest_events_accepted,

@@ -384,6 +384,13 @@ export interface StorageHealthRecord {
   updatedAtMs: number
 }
 
+export interface PendingSyncSessionReceipt {
+  receipt: TelemetrySyncSessionReceipt
+  attempts: number
+  nextRetryAtMs: number
+  lastError?: string
+}
+
 export interface SyncStateRecord {
   id: 'singleton'
   lastSyncAttemptAtMs?: number
@@ -407,6 +414,7 @@ export interface SyncStateRecord {
   pendingRetryParentSessionId?: string
   lastSyncSessionId?: string
   lastAppliedPolicyRevision?: number
+  pendingSyncReceipts?: PendingSyncSessionReceipt[]
 }
 
 export interface InstallationRecord {

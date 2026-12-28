@@ -11,6 +11,7 @@ import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -2012,38 +2013,127 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rec = repo.get_reconciliation_report(scope)
         _ = evaluate_layered_data_quality(db, scope, reconciliation_report=rec)
         snap = ops_metrics.snapshot()
-        total_req = max(1, int(snap["http"]["totalRequests"]))
         ev_recv = int(snap["ingestion"]["eventsReceived"])
+        ingest_http_reqs = int(snap["ingestion"].get("httpRequests") or 0)
+        ingest_http_5xx = int(snap["ingestion"].get("http5xxCount") or 0)
         now_dt = datetime.now(UTC)
         cutoff_24h = (now_dt - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+
+        published_policy: dict[str, Any] | None = None
+        try:
+            policies_res = p10.list_policies(principal.organization_id)
+            pol_items = policies_res.get("items") if isinstance(policies_res, dict) else policies_res
+            if isinstance(pol_items, list):
+                published_policy = next(
+                    (p for p in pol_items if isinstance(p, dict) and p.get("status") == "published"),
+                    None,
+                )
+        except Exception:
+            published_policy = None
+        eff_win = resolve_effective_window(
+            published_policy,
+            default_timezone=cfg.report_timezone,
+            default_batch_limit=cfg.max_batch_events,
+            default_max_batch_bytes=cfg.max_batch_bytes,
+        )
+        win_tz = ZoneInfo(eff_win.timezone)
+        local_now = now_dt.astimezone(win_tz)
+        today_local = local_now.date()
+        end_h, end_m = (int(x) for x in eff_win.window_end.split(":", 1))
+        today_win_end_local = datetime(today_local.year, today_local.month, today_local.day, end_h, end_m, tzinfo=win_tz)
+        latest_completed_date = today_local if local_now >= today_win_end_local else (today_local - timedelta(days=1))
+        completed_window_dates = [(latest_completed_date - timedelta(days=d)).isoformat() for d in range(7)]
+        latest_win_date_str = completed_window_dates[0]
+        latest_win_end_utc = (
+            datetime(
+                latest_completed_date.year,
+                latest_completed_date.month,
+                latest_completed_date.day,
+                end_h,
+                end_m,
+                tzinfo=win_tz,
+            )
+            .astimezone(UTC)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
         with db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 db.adapt_sql(
-                    "SELECT installation_id, last_sync_at, estimated_queue_size "
+                    "SELECT installation_id, created_at, last_sync_at, estimated_queue_size "
                     "FROM installations WHERE organization_id = ? AND credential_revoked = 0"
                 ),
                 (principal.organization_id,),
             )
             active_insts = [dict(r) for r in cur.fetchall()]
             total_active = len(active_insts)
-            synced_24h = 0
+            active_24h_count = 0
             backlog_count = 0
-            max_missed_windows = 0
+            roster_ids: list[str] = []
+            inst_created_dates: dict[str, str] = {}
             for inst in active_insts:
+                iid = str(inst.get("installation_id") or "")
                 last_sync = str(inst.get("last_sync_at") or "")
                 if last_sync and last_sync >= cutoff_24h:
-                    synced_24h += 1
-                elif last_sync:
-                    try:
-                        parsed = datetime.fromisoformat(last_sync.replace("Z", "+00:00"))
-                        age_days = int(max(0.0, (now_dt - parsed).total_seconds()) // 86400)
-                        if age_days > max_missed_windows:
-                            max_missed_windows = age_days
-                    except ValueError:
-                        pass
+                    active_24h_count += 1
                 if int(inst.get("estimated_queue_size") or 0) > 0:
                     backlog_count += 1
+                created_raw = str(inst.get("created_at") or "")
+                if created_raw:
+                    try:
+                        c_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00")).astimezone(win_tz)
+                        inst_created_dates[iid] = c_dt.date().isoformat()
+                    except ValueError:
+                        inst_created_dates[iid] = ""
+                else:
+                    inst_created_dates[iid] = ""
+                if not created_raw or created_raw <= latest_win_end_utc:
+                    roster_ids.append(iid)
+
+            placeholders = ", ".join(["?"] * len(completed_window_dates))
+            cur.execute(
+                db.adapt_sql(
+                    f"SELECT installation_id, window_date FROM telemetry_sync_sessions "
+                    f"WHERE organization_id = ? AND window_date IN ({placeholders}) "
+                    f"AND root_trigger = 'scheduled' AND queue_snapshot_stage = 'after_ack_commit' "
+                    f"AND queue_state IN ('drained', 'cohort_drained') "
+                    f"AND COALESCE(cohort_pending_count, 0) = 0 "
+                    f"AND COALESCE(in_flight_count, 0) = 0 "
+                    f"AND COALESCE(permanently_rejected_count, 0) = 0 "
+                    f"AND (window_start IS NULL OR window_start = ?) "
+                    f"AND (window_end IS NULL OR window_end = ?)"
+                ),
+                tuple([principal.organization_id, *completed_window_dates, eff_win.window_start, eff_win.window_end]),
+            )
+            verified_sessions_by_inst: dict[str, set[str]] = {}
+            for sr in cur.fetchall():
+                s_row = dict(sr)
+                verified_sessions_by_inst.setdefault(str(s_row["installation_id"]), set()).add(str(s_row["window_date"]))
+
+            roster_set = set(roster_ids)
+            window_covered_count = sum(
+                1 for iid in roster_set if latest_win_date_str in verified_sessions_by_inst.get(iid, set())
+            )
+            max_missed_windows = 0
+            missed_sample = 0
+            for iid in roster_ids:
+                c_date = inst_created_dates.get(iid, "")
+                # Count consecutive missed completed windows strictly after enrollment date.
+                eligible_dates = [d for d in completed_window_dates if (not c_date or d >= c_date)]
+                if not eligible_dates:
+                    continue
+                missed_sample += 1
+                seen = verified_sessions_by_inst.get(iid, set())
+                streak = 0
+                for d in eligible_dates:
+                    if d in seen:
+                        break
+                    streak += 1
+                if streak > max_missed_windows:
+                    max_missed_windows = streak
+
             cur.execute(
                 db.adapt_sql(
                     "SELECT COUNT(*) AS cnt FROM installation_policy_states WHERE organization_id = ? AND state = 'failed'"
@@ -2080,19 +2170,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except OSError:
             disk_free_pct = None
         metrics_map: dict[str, tuple[float | None, int]] = {
-            "service_available": (1.0, 1),
+            # External availability cannot be self-certified by the server process itself.
+            "service_available": (None, 0),
             "db_connected": (1.0 if db.health_check() else 0.0, 1),
-            "ingest_5xx_rate": (snap["http"]["error5xxCount"] / total_req, int(snap["http"]["totalRequests"])),
+            "ingest_5xx_rate": (
+                round(ingest_http_5xx / ingest_http_reqs, 4) if ingest_http_reqs > 0 else None,
+                ingest_http_reqs,
+            ),
             "event_rejection_rate": (
-                snap["ingestion"]["eventsRejected"] / ev_recv if ev_recv > 0 else 0.0,
+                snap["ingestion"]["eventsRejected"] / ev_recv if ev_recv > 0 else None,
                 ev_recv,
             ),
             "sync_window_coverage_rate": (
-                round(synced_24h / total_active, 4) if total_active > 0 else None,
-                total_active,
+                round(window_covered_count / len(roster_ids), 4) if roster_ids else None,
+                len(roster_ids),
             ),
             "backlog_terminal_count": (float(backlog_count), total_active),
-            "max_consecutive_missed_windows": (float(max_missed_windows), total_active),
+            "max_consecutive_missed_windows": (
+                float(max_missed_windows) if missed_sample > 0 else None,
+                missed_sample,
+            ),
             "policy_failed_terminals": (float(policy_failed_count), max(1, total_active)),
             "catalog_inconsistent": (0.0 if cat_health.get("consistent", True) else 1.0, 1),
             "open_error_fingerprints": (float(open_err_fps), 1),
@@ -2105,7 +2202,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "api_p95_ms": (snap["http"]["p95Ms"], int(snap["http"]["totalRequests"])),
             "disk_free_pct": (disk_free_pct, 1 if disk_free_pct is not None else 0),
         }
-        return alert_engine.evaluate(principal.organization_id, metrics_map)
+        result = alert_engine.evaluate(principal.organization_id, metrics_map)
+        result["diagnostics"] = {
+            "latestCompletedWindowDate": latest_win_date_str,
+            "windowTimezone": eff_win.timezone,
+            "windowInterval": f"[{eff_win.window_start}, {eff_win.window_end})",
+            "fixedRosterCount": len(roster_ids),
+            "verifiedScheduledWindowCount": window_covered_count,
+            "terminalActive24hCount": active_24h_count,
+            "ingestHttpRequests": ingest_http_reqs,
+            "ingestHttp5xxCount": ingest_http_5xx,
+            "serviceAvailabilityStatus": "external_probe_required",
+        }
+        return result
 
     @app.patch("/api/v1/ops/alerts/{alert_id}")
     def ops_alert_action(

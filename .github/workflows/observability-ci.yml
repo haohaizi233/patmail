@@ -794,10 +794,12 @@ jobs:
             --samples 30 \
             --warmup 3 \
             --no-cache \
+            --fail-on-miss \
             --database-url postgresql://patmail:ci-bench-password@127.0.0.1:5432/patmail_telemetry_bench \
             --label ci-pg16-enterprise-1m-uncached \
             --out ../artifacts/observability/phase12-2/07-postgres-scale.json \
             --plan-out ../artifacts/observability/phase12-2/04-query-plans-pg16.json
+          node ../patmail-extension/scripts/ci/verify-phase12-2-evidence.mjs --mode pg-scale --dir ../artifacts/observability/phase12-2 --sha "${{ github.sha }}"
       - name: Upload Tier-2 PG16 scale evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

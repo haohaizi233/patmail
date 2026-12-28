@@ -56,7 +56,12 @@ def _env_meta(db: Any) -> dict[str, Any]:
             cur = conn.cursor()
             cur.execute("SELECT version()" if db.is_postgres else "SELECT sqlite_version()")
             row = cur.fetchone()
-            db_version = str(row[0] if isinstance(row, tuple) else next(iter(row.values())))
+            if isinstance(row, dict):
+                db_version = str(next(iter(row.values())))
+            elif hasattr(row, "keys"):
+                db_version = str(row[0])
+            else:
+                db_version = str(row[0])
     except Exception:
         pass
     return {
@@ -302,6 +307,7 @@ def main() -> None:
     parser.add_argument("--database-url", default="")
     parser.add_argument("--http-check", action="store_true")
     parser.add_argument("--no-cache", action="store_true", help="Disable analytics cache to measure raw SQL performance")
+    parser.add_argument("--fail-on-miss", action="store_true", help="Exit non-zero if any endpoint misses its P95 target")
     parser.add_argument("--out", required=True)
     parser.add_argument("--plan-out", default="")
     parser.add_argument("--label", default="benchmark")
@@ -432,6 +438,8 @@ def main() -> None:
             encoding="utf-8",
         )
     print(f"Wrote {out_path} (targetsMet={doc['actual']['targetsMet']}/{doc['actual']['targetsTotal']})")
+    if args.fail_on_miss and not doc["passed"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

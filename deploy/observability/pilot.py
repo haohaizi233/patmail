@@ -745,8 +745,11 @@ _COVERAGE_KEYS = (
     "critical_rejection",
     "post_window_backfill",
     "manual_only",
+    "catchup_only",
+    "retry_origin_unknown",
     "trigger_evidence_missing",
     "policy_version_mismatch",
+    "receipt_session_mismatch",
     "server_received_only",
     "queue_backlog_remaining",
     "queue_state_unknown",
@@ -755,9 +758,28 @@ _COVERAGE_KEYS = (
 )
 
 
-def _is_observed_in_phase(obs_dt: datetime, target_date: str, phase: str, win_start: datetime, win_end: datetime) -> bool:
-    obs_sh_date = obs_dt.astimezone(_SHANGHAI_TZ).date().isoformat()
-    if obs_sh_date != target_date:
+def _resolve_state_window_bounds(state: dict[str, Any]) -> tuple[datetime, datetime]:
+    target_date = str(state.get("targetDate") or "")
+    tz = str(state.get("timezone") or "Asia/Shanghai")
+    ws = str(state.get("windowStart") or "").strip()
+    we = str(state.get("windowEnd") or "").strip()
+    if (not ws or not we) and isinstance(state.get("window"), str) and "-" in state["window"]:
+        parts = state["window"].split("-", 1)
+        ws = ws or parts[0].strip()
+        we = we or parts[1].strip()
+    return _shanghai_window_bounds(target_date, ws or "12:00", we or "14:00", tz)
+
+
+def _is_observed_in_phase(
+    obs_dt: datetime,
+    target_date: str,
+    phase: str,
+    win_start: datetime,
+    win_end: datetime,
+    timezone: str = "Asia/Shanghai",
+) -> bool:
+    obs_local_date = obs_dt.astimezone(ZoneInfo(timezone)).date().isoformat()
+    if obs_local_date != target_date:
         return False
     if phase == "pre":
         return obs_dt < win_start
@@ -779,8 +801,11 @@ def _classify_device_coverage(
     per_device_metrics: dict[str, dict[str, Any]] | None = None,
     total_verified_items: int | None = None,
     strict_expected_only: bool = False,
+    window_start: str = "12:00",
+    window_end: str = "14:00",
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
-    """Classify every expected/observed device against real /api/v1/installations & analytics.py healthStatus."""
+    """Classify every expected/observed device using strict fail-closed post-ACK evidence."""
     statuses: dict[str, str] = {}
     excluded = excluded_devices or set()
     latest_map: dict[str, dict[str, Any]] = {}
@@ -797,7 +822,7 @@ def _classify_device_coverage(
     win_end: datetime | None = None
     if target_date:
         with contextlib.suppress(ValueError):
-            win_start, win_end = _shanghai_window_bounds(target_date)
+            win_start, win_end = _shanghai_window_bounds(target_date, window_start, window_end, timezone)
 
     sample_in_window: set[str] = set()
     for sample in samples:
@@ -836,28 +861,53 @@ def _classify_device_coverage(
         if in_win or (win_start is not None and win_end is not None and latest_dt >= win_start):
             if dev_m is None or dev_m.get("scopeVerified") is False:
                 statuses[inst_id] = "unobservable"
-            elif not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0:
+                continue
+            trig_status = str(dev_m.get("triggerEvidenceStatus") or "")
+            post_ack_verified = dev_m.get("postAckReceiptVerified") is True
+            post_ack_state = str(dev_m.get("postAckQueueState") or dev_m.get("queueState") or "unknown")
+            post_ack_pending = dev_m.get("postAckPendingCount")
+            post_ack_in_flight = dev_m.get("postAckInFlightCount")
+            post_ack_cohort_drained = dev_m.get("postAckCohortDrained")
+            post_ack_perm_rej = int(dev_m.get("postAckPermanentRejections") or 0)
+            post_ack_root_trig = str(dev_m.get("postAckRootTrigger") or "").strip().lower()
+            batch_cons = bool(dev_m.get("batchConservationConsistent", True))
+            if not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0 or not batch_cons:
                 statuses[inst_id] = "device_drift"
             elif int(dev_m.get("missingTerminalRuns") or 0) > 0:
                 statuses[inst_id] = "missing_terminal"
-            elif int(dev_m.get("criticalRejectedEvents") or 0) > 0:
+            elif int(dev_m.get("criticalRejectedEvents") or 0) > 0 or post_ack_perm_rej > 0:
                 statuses[inst_id] = "critical_rejection"
-            elif dev_m.get("manualOnly") or (
-                not bool(dev_m.get("hasScheduledSync")) and str(dev_m.get("syncTrigger") or "").lower() == "manual"
-            ):
+            elif dev_m.get("manualOnly") or trig_status == "manual_only":
                 statuses[inst_id] = "manual_only"
-            elif dev_m.get("triggerEvidenceStatus") == "trigger_missing":
-                statuses[inst_id] = "trigger_evidence_missing"
+            elif trig_status == "catchup_only":
+                statuses[inst_id] = "catchup_only"
+            elif trig_status == "retry_origin_unknown":
+                statuses[inst_id] = "retry_origin_unknown"
+            elif trig_status in ("trigger_missing", "no_batches", "") or not bool(dev_m.get("hasScheduledSync")):
+                statuses[inst_id] = "trigger_evidence_missing" if in_win else "post_window_backfill"
             elif dev_m.get("policyVersionMismatch"):
                 statuses[inst_id] = "policy_version_mismatch"
-            elif dev_m.get("queueState") == "backlog_remaining":
+            elif dev_m.get("sessionReceiptMismatch"):
+                statuses[inst_id] = "receipt_session_mismatch"
+            elif not post_ack_verified:
+                statuses[inst_id] = "server_received_only" if dev_m.get("serverReceived") else "queue_state_unknown"
+            elif post_ack_root_trig and post_ack_root_trig not in ("scheduled", "alarm", "auto"):
+                if post_ack_root_trig == "manual":
+                    statuses[inst_id] = "manual_only"
+                elif post_ack_root_trig == "catchup":
+                    statuses[inst_id] = "catchup_only"
+                else:
+                    statuses[inst_id] = "receipt_session_mismatch"
+            elif (
+                post_ack_state == "backlog_remaining"
+                or post_ack_cohort_drained is False
+                or (post_ack_in_flight is not None and int(post_ack_in_flight) > 0)
+                or (post_ack_state == "cohort_drained" and post_ack_cohort_drained is not True)
+                or (post_ack_state != "cohort_drained" and post_ack_pending is not None and int(post_ack_pending) > 0)
+            ):
                 statuses[inst_id] = "queue_backlog_remaining"
-            elif dev_m.get("queueState") in (None, "", "unknown"):
-                statuses[inst_id] = (
-                    "server_received_only"
-                    if dev_m.get("serverReceived") and dev_m.get("postAckReceiptVerified") is False
-                    else "queue_state_unknown"
-                )
+            elif post_ack_state not in ("drained", "cohort_drained"):
+                statuses[inst_id] = "queue_state_unknown"
             elif in_win:
                 if int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
                     statuses[inst_id] = "no_business"
@@ -910,7 +960,7 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         span_sec = (win_ts[-1] - win_ts[0]).total_seconds()
         if span_sec < min_win_span_sec:
             anomalies.append(f"INSUFFICIENT_WINDOW_SPAN_SEC:{int(span_sec)}/{min_win_span_sec}")
-        win_start, win_end = _shanghai_window_bounds(str(state.get("targetDate")))
+        win_start, win_end = _resolve_state_window_bounds(state)
         points = [win_start, *win_ts, win_end]
         max_gap = max((points[i + 1] - points[i]).total_seconds() for i in range(len(points) - 1))
         if max_gap > max_win_gap_sec:
@@ -937,8 +987,11 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "critical_rejection",
         "post_window_backfill",
         "manual_only",
+        "catchup_only",
+        "retry_origin_unknown",
         "trigger_evidence_missing",
         "policy_version_mismatch",
+        "receipt_session_mismatch",
         "server_received_only",
         "queue_backlog_remaining",
         "queue_state_unknown",
@@ -1075,6 +1128,8 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     eff_tz = eff_tz or "Asia/Shanghai"
     win_start, win_end = _shanghai_window_bounds(args.date, eff_win_start, eff_win_end, eff_tz)
     state["window"] = f"{eff_win_start}-{eff_win_end}"
+    state["windowStart"] = eff_win_start
+    state["windowEnd"] = eff_win_end
     state["timezone"] = eff_tz
     if active_policy_rev is not None:
         state["activePolicyRevision"] = active_policy_rev
@@ -1087,7 +1142,7 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     while True:
         obs_dt = _now_utc()
         obs_iso = obs_dt.isoformat().replace("+00:00", "Z")
-        in_phase = _is_observed_in_phase(obs_dt, args.date, phase, win_start, win_end)
+        in_phase = _is_observed_in_phase(obs_dt, args.date, phase, win_start, win_end, timezone=eff_tz)
         prev_samples = state["samples"]
         order_violation = False
         if prev_samples:
@@ -1188,16 +1243,30 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                             if wse and not window_scoped:
                                 trig_status = "trigger_missing"
                                 has_sched = False
-                            q_rem = wse.get("latestQueueRemaining") if "latestQueueRemaining" in wse else None
-                            q_state = str(
-                                wse.get("queueState")
-                                or ("unknown" if q_rem is None else ("drained" if int(q_rem) == 0 else "backlog_remaining"))
+                            pre_send_q = wse.get("preSendQueueRemaining")
+                            if pre_send_q is None and "latestQueueRemaining" in wse:
+                                pre_send_q = wse.get("latestQueueRemaining")
+                            post_ack_verified = bool(wse.get("postAckReceiptVerified"))
+                            session_matched = bool(wse.get("sessionReceiptMatched"))
+                            session_mismatch = bool(wse.get("sessionReceiptMismatch"))
+                            post_ack_state = str(wse.get("postAckQueueState") or "unknown") if post_ack_verified else "unknown"
+                            post_ack_pending = wse.get("postAckPendingCount") if post_ack_verified else None
+                            post_ack_in_flight = wse.get("postAckInFlightCount") if post_ack_verified else None
+                            post_ack_cohort_drained = wse.get("postAckCohortDrained") if post_ack_verified else None
+                            post_ack_perm_rej = int(wse.get("postAckPermanentRejections") or 0) if post_ack_verified else 0
+                            post_ack_root_trig = wse.get("postAckRootTrigger") if post_ack_verified else None
+                            latest_pol_rev = wse.get("latestPolicyRevision")
+                            pol_mismatch = (
+                                active_policy_rev is not None
+                                and active_policy_rev > 0
+                                and (latest_pol_rev is None or int(latest_pol_rev) != int(active_policy_rev))
                             )
                             sync_trigger = "scheduled" if has_sched else ("manual" if manual_only else (raw_inst_trig or None))
                             per_device_metrics[iid] = {
                                 "runCount": int(dev_rec.get("runCount") or 0),
                                 "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
                                 "consistent": bool(dev_rec.get("consistent", True)),
+                                "batchConservationConsistent": bool(dev_rec.get("batchConservationConsistent", True)),
                                 "driftCount": int(dev_rec.get("projectionDriftCount") or 0),
                                 "rejectedEvents": int(dev_rec.get("rejectedEvents") or 0),
                                 "criticalRejectedEvents": critical_rej,
@@ -1206,8 +1275,20 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                                 "triggerEvidenceStatus": trig_status,
                                 "hasScheduledSync": has_sched,
                                 "manualOnly": manual_only,
-                                "queueState": q_state,
-                                "latestQueueRemaining": q_rem,
+                                "preSendQueueRemaining": pre_send_q,
+                                "latestQueueRemaining": pre_send_q,
+                                "queueState": post_ack_state,
+                                "postAckReceiptVerified": post_ack_verified,
+                                "sessionReceiptMatched": session_matched,
+                                "sessionReceiptMismatch": session_mismatch,
+                                "postAckQueueState": post_ack_state,
+                                "postAckPendingCount": post_ack_pending,
+                                "postAckInFlightCount": post_ack_in_flight,
+                                "postAckCohortDrained": post_ack_cohort_drained,
+                                "postAckPermanentRejections": post_ack_perm_rej,
+                                "postAckRootTrigger": post_ack_root_trig,
+                                "latestPolicyRevision": latest_pol_rev,
+                                "policyVersionMismatch": pol_mismatch,
                                 "serverReceived": int(dev_rec.get("receivedBatchEvents") or 0) > 0,
                                 "scopeVerified": True,
                                 "healthStatus": str(i.get("healthStatus") or "unknown"),
@@ -1249,6 +1330,9 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                 per_device_metrics=last_per_device,
                 total_verified_items=last_verified_items,
                 strict_expected_only=explicit_target_list,
+                window_start=eff_win_start,
+                window_end=eff_win_end,
+                timezone=eff_tz,
             )
         if time.monotonic() >= deadline:
             break

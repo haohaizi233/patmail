@@ -3,6 +3,7 @@ import {
   TELEMETRY_PROTOCOL_VERSION,
   catalogBindingKey,
   resolveEventCatalogBinding,
+  type PendingSyncSessionReceipt,
   type TelemetryBatchRequest,
   type TelemetryBatchResponse,
   type TelemetrySyncPolicy,
@@ -250,9 +251,11 @@ export class TelemetrySyncScheduler {
     }
   }
 
-  private async postSyncSessionReceipt(receipt: TelemetrySyncSessionReceipt): Promise<void> {
+  private async sendSyncSessionReceiptOnce(
+    receipt: TelemetrySyncSessionReceipt
+  ): Promise<{ ok: boolean; retryable: boolean; error?: string }> {
     const url = deriveSyncSessionEndpointUrl(this.policy.endpointUrl, this.syncSessionEndpointUrl)
-    if (!url) return
+    if (!url) return { ok: true, retryable: false }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-PatMail-Installation-Id': receipt.installationId,
@@ -262,16 +265,78 @@ export class TelemetrySyncScheduler {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 5000)
     try {
-      await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(receipt),
         signal: controller.signal,
       })
-    } catch {
-      // Non-fatal: receipt delivery failure MUST NEVER un-ACK committed business events or enter the event outbox.
+      if (response && response.ok) {
+        return { ok: true, retryable: false }
+      }
+      const status = response?.status ?? 0
+      const retryable = status === 0 || status === 408 || status === 429 || status >= 500
+      return { ok: false, retryable, error: `HTTP_${status}` }
+    } catch (err) {
+      return { ok: false, retryable: true, error: err instanceof Error ? err.message : 'network_error' }
     } finally {
       clearTimeout(timer)
+    }
+  }
+
+  private async enqueuePendingSyncReceipt(receipt: TelemetrySyncSessionReceipt, error: string | undefined, nowMs: number): Promise<void> {
+    const state = await this.store.getSyncState()
+    const existing = Array.isArray(state.pendingSyncReceipts) ? state.pendingSyncReceipts : []
+    const prev = existing.find(p => p.receipt.syncSessionId === receipt.syncSessionId)
+    const attempts = (prev?.attempts ?? 0) + 1
+    const rest = existing.filter(p => p.receipt.syncSessionId !== receipt.syncSessionId)
+    if (attempts >= 5) {
+      await this.store.updateSyncState({ pendingSyncReceipts: rest })
+      return
+    }
+    const delayMs = computeBackoffDelayMs(attempts, this.policy.retryPolicy, this.random())
+    const entry: PendingSyncSessionReceipt = {
+      receipt,
+      attempts,
+      nextRetryAtMs: nowMs + delayMs,
+      lastError: error ? error.slice(0, 120) : undefined,
+    }
+    const nextList = [...rest, entry].slice(-10)
+    await this.store.updateSyncState({ pendingSyncReceipts: nextList })
+    scheduleTelemetryRetryAlarm(entry.nextRetryAtMs)
+  }
+
+  private async flushPendingSyncReceipts(nowMs: number): Promise<void> {
+    const state = await this.store.getSyncState()
+    const existing = Array.isArray(state.pendingSyncReceipts) ? state.pendingSyncReceipts : []
+    if (existing.length === 0) return
+    const kept: PendingSyncSessionReceipt[] = []
+    for (const item of existing) {
+      if (item.nextRetryAtMs > nowMs) {
+        kept.push(item)
+        continue
+      }
+      const res = await this.sendSyncSessionReceiptOnce(item.receipt)
+      if (res.ok || !res.retryable || item.attempts + 1 >= 5) {
+        continue
+      }
+      const nextAttempts = item.attempts + 1
+      const delayMs = computeBackoffDelayMs(nextAttempts, this.policy.retryPolicy, this.random())
+      kept.push({
+        receipt: item.receipt,
+        attempts: nextAttempts,
+        nextRetryAtMs: nowMs + delayMs,
+        lastError: res.error ? res.error.slice(0, 120) : item.lastError,
+      })
+    }
+    await this.store.updateSyncState({ pendingSyncReceipts: kept.slice(-10) })
+  }
+
+  private async postSyncSessionReceipt(receipt: TelemetrySyncSessionReceipt): Promise<void> {
+    // Non-fatal: receipt delivery failure MUST NEVER un-ACK committed business events or enter the event outbox.
+    const res = await this.sendSyncSessionReceiptOnce(receipt)
+    if (!res.ok && res.retryable) {
+      await this.enqueuePendingSyncReceipt(receipt, res.error, this.now()).catch(() => undefined)
     }
   }
 
@@ -372,14 +437,18 @@ export class TelemetrySyncScheduler {
               : 'scheduled'
       const parentSyncSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
       const retryOfSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
+      const hasPendingReceipts = Array.isArray(syncState.pendingSyncReceipts) && syncState.pendingSyncReceipts.length > 0
+      if (this.enableSessionReceipt && hasPendingReceipts) {
+        await this.flushPendingSyncReceipts(nowMs).catch(() => undefined)
+      }
       const retryOriginPatch =
         resolvedRootTrigger !== 'unknown'
           ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId }
           : {}
       const hasCohortApi = typeof (this.store as { captureCohortWatermark?: unknown }).captureCohortWatermark === 'function'
       const cohortWatermark = hasCohortApi
-        ? await this.store.captureCohortWatermark().catch(() => ({ highWaterSeq: 0, targetCount: 0 }))
-        : { highWaterSeq: 0, targetCount: 0 }
+        ? await this.store.captureCohortWatermark().catch(() => ({ highWaterSeq: 0, targetCount: 0, targetEventIds: [] as string[] }))
+        : { highWaterSeq: 0, targetCount: 0, targetEventIds: [] as string[] }
       const startedAtIso = new Date(nowMs).toISOString()
       let claimedTotal = 0
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
@@ -871,9 +940,9 @@ export class TelemetrySyncScheduler {
       }
 
       const endMs = this.now()
-      await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
       const finalCounts = await this.store.getCounts()
       if (uploadedBatches === 0 && lastDeferredError) {
+        await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
         const failures = syncState.consecutiveFailures + 1
         const nextRetryAtMs = lastDeferredRetryMs !== undefined ? endMs + lastDeferredRetryMs : undefined
         await this.store.updateSyncState({
@@ -898,9 +967,10 @@ export class TelemetrySyncScheduler {
         }
       }
       const fullyDrained = finalCounts.pendingCount === 0 && finalCounts.inFlightCount === 0 && !lastDeferredError
+      // Compute fixed-cohort summary BEFORE pruneAcknowledged() so ackRetentionMs=0 cannot drop freshly ACKed cohort rows.
       const cohortSummary =
         typeof (this.store as { getCohortSummary?: unknown }).getCohortSummary === 'function'
-          ? await this.store.getCohortSummary(cohortWatermark.highWaterSeq)
+          ? await this.store.getCohortSummary(cohortWatermark)
           : {
               highWaterSeq: cohortWatermark.highWaterSeq,
               targetCount: cohortWatermark.targetCount,
@@ -911,6 +981,7 @@ export class TelemetrySyncScheduler {
               deadLetterCount: 0,
               cohortDrained: fullyDrained,
             }
+      await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
       const needMoreInWindow =
         trigger !== 'manual' && win.inWindow && !cohortSummary.cohortDrained && uploadedBatches > 0 && finalCounts.pendingCount > 0 && !lastDeferredError
       await this.store.updateSyncState({
