@@ -16,7 +16,8 @@
 | Phase 12.1 Real-API Full-Stack E2E | **PASS** | Real uvicorn + isolated SQLite DB + built frontend; `realApiMs=31ms`, `overviewInteractiveMs=1537ms` |
 | Phase 12.0 Web UI E2E (`observability-phase12-0-web-ui.e2e.mjs`) | **PASS** | All original assertions pass after null-safe fallback for legacy `/metrics/overview`, `/metrics/workflows`, and `/errors` payloads |
 | Remote Test-Server Deploy (`remote-deploy.py deploy`) | **PASS** | `/healthz`, `/readyz`, `/api/v1/telemetry/config`, static index verified live |
-| Scale Benchmarks (100k runs / 1M events / 700 terminals) | **NOT_RUN** | Marked in `artifacts/observability/phase12-1/performance-baseline.json` `unverifiedBoundaries` |
+| Scale Benchmark (700 terminals / 50 workflows / 100k runs / 100k ops) | **PASS** | Isolated temp SQLite DB via `scripts/bench_phase12_1_scale.py`; `trends_28d` P50 dropped `3079.9→1290.4ms`, `heatmap_28d` `2781.0→1071.5ms` after column projection & `include_ops=False` |
+| 1M Raw Telemetry Events & PG16 100k Scale Benchmark | **NOT_RUN** | Marked in `artifacts/observability/phase12-1/performance-baseline.json` `unverifiedBoundaries` |
 | Field Employee Terminals Verification | **PENDING_FIELD** | Requires real employee pilot rollout |
 
 ## Artifacts

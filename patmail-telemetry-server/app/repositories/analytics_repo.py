@@ -318,6 +318,7 @@ class AnalyticsRepository:
         installation_id: str | None = None,
         extension_version: str | None = None,
         category: str | None = None,
+        include_ops: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         dept_sql, dept_params = _dept_clause(scope)
         time_sql, time_params = tr.sql_clause("started_at_us")
@@ -348,18 +349,29 @@ class AnalyticsRepository:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{extra_run}{time_sql}"),
+                self.db.adapt_sql(
+                    "SELECT installation_id, run_id, department_id, workflow_id, category_id, "
+                    "extension_version, pseudonymous_user_id, status, started_at, started_at_us, "
+                    "duration_ms, error_count, has_wal_pending, completeness_status, parent_run_id "
+                    f"FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{extra_run}{time_sql}"
+                ),
                 tuple([scope.organization_id, *dept_params, *extra_run_params, *time_params]),
             )
             all_runs = [_row_to_dict(r) for r in cur.fetchall()]
-            cur.execute(
-                self.db.adapt_sql(
-                    f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{extra_op}{op_time_sql}"
-                ),
-                tuple([scope.organization_id, *dept_params, *extra_op_params, *op_time_params]),
-            )
-            op_rows = [_row_to_dict(r) for r in cur.fetchall()]
-        if extension_version or category:
+            if include_ops:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT installation_id, workflow_id, operation_id, run_id, department_id, "
+                        "metric_id, business_unit, measurement_version, effective_outcome, certainty, "
+                        "item_count, failure_attempt_count, first_occurred_at, last_occurred_at, last_occurred_at_us "
+                        f"FROM business_operation_states WHERE organization_id = ?{dept_sql}{extra_op}{op_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *dept_params, *extra_op_params, *op_time_params]),
+                )
+                op_rows = [_row_to_dict(r) for r in cur.fetchall()]
+            else:
+                op_rows = []
+        if include_ops and (extension_version or category):
             allowed_keys = {(str(r["installation_id"]), str(r["run_id"])) for r in all_runs}
             op_rows = [op for op in op_rows if (str(op["installation_id"]), str(op["run_id"])) in allowed_keys]
 
@@ -746,6 +758,7 @@ class AnalyticsRepository:
             installation_id=installation_id,
             extension_version=extension_version,
             category=category,
+            include_ops=False,
         )
 
         def _aggregate_series(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -897,6 +910,7 @@ class AnalyticsRepository:
             installation_id=installation_id,
             extension_version=extension_version,
             category=category,
+            include_ops=False,
         )
         tz = ZoneInfo(tr.timezone)
         grid: dict[tuple[int, int], int] = {(w, h): 0 for w in range(7) for h in range(24)}
