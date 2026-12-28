@@ -475,6 +475,8 @@ export interface TelemetryBatchRequest {
   catalogDigest?: string
   extensionVersion?: string
   catalogIdentityState?: CatalogIdentityState
+  syncTrigger?: 'scheduled' | 'alarm' | 'auto' | 'retry' | 'catchup' | 'manual' | 'unknown'
+  queueRemaining?: number
   events: TelemetryEventV1[]
 }
 

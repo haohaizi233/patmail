@@ -18,6 +18,12 @@ export interface SyncRunResult {
   rejectedCount: number
   error?: string
   retryAfterMs?: number
+  queueSnapshot?: {
+    pendingCount: number
+    inFlightCount: number
+    quarantinedCount: number
+    acknowledgedCount: number
+  }
 }
 
 export interface SyncSchedulerOptions {
@@ -400,6 +406,19 @@ export class TelemetrySyncScheduler {
           continue
         }
         const catalogMeta = binding.state === 'known' ? binding.ref : undefined
+        const effectiveBatchTrigger: NonNullable<TelemetryBatchRequest['syncTrigger']> =
+          trigger === 'manual'
+            ? 'manual'
+            : trigger === 'catchup' || (trigger === 'scheduled' && !win.inWindow)
+              ? 'catchup'
+              : trigger === 'retry'
+                ? 'retry'
+                : 'scheduled'
+        const preCounts = await this.store.getCounts()
+        const queueRemaining =
+          preCounts.pendingCount +
+          Math.max(0, preCounts.inFlightCount - claimed.events.length) +
+          preCounts.quarantinedCount
         const payload: TelemetryBatchRequest = {
           protocolVersion: TELEMETRY_PROTOCOL_VERSION,
           batchId: claimed.batch.batchId,
@@ -407,6 +426,8 @@ export class TelemetrySyncScheduler {
           firstSequence: claimed.batch.firstSequence,
           lastSequence: claimed.batch.lastSequence,
           catalogIdentityState: binding.state,
+          syncTrigger: effectiveBatchTrigger,
+          queueRemaining,
           ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
           ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
           ...(catalogMeta?.catalogDigest ? { catalogDigest: catalogMeta.catalogDigest } : {}),
@@ -801,6 +822,12 @@ export class TelemetrySyncScheduler {
         acceptedCount,
         duplicateCount,
         rejectedCount,
+        queueSnapshot: {
+          pendingCount: finalCounts.pendingCount,
+          inFlightCount: finalCounts.inFlightCount,
+          quarantinedCount: finalCounts.quarantinedCount,
+          acknowledgedCount: finalCounts.acknowledgedCount,
+        },
         ...(lastDeferredError ? { error: lastDeferredError } : {}),
       }
     } finally {
