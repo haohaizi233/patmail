@@ -22,8 +22,6 @@ export const MERMAID_THEME: MermaidConfig = {
     loopTextColor: '#604264', noteBkgColor: '#fff6df', noteBorderColor: '#ebcea0', noteTextColor: '#795c70',
     activationBkgColor: '#f1edff', activationBorderColor: '#bcade5', sequenceNumberColor: '#fffafd'
   },
-  themeCSS: '.node rect, .actor, .labelBox { rx: 12px; ry: 12px; } .cluster rect { rx: 16px; ry: 16px; } .edgeLabel { color: #604264; }',
-  htmlLabels: false,
   flowchart: { useMaxWidth: false, curve: 'basis' },
   maxTextSize: 100000,
   maxEdges: 2000

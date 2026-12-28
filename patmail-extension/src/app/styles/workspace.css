@@ -628,6 +628,11 @@
 .mermaid-viewport.dragging { cursor: grabbing; }
 .mermaid-content { position: absolute; top: 0; left: 0; transform-origin: 0 0; user-select: none; pointer-events: none; }
 .mermaid-content > svg { display: block; }
+.mermaid-content > svg .node rect,
+.mermaid-content > svg .actor,
+.mermaid-content > svg .labelBox { rx: 12px; ry: 12px; }
+.mermaid-content > svg .cluster rect { rx: 16px; ry: 16px; }
+.mermaid-content > svg .edgeLabel { color: #604264; }
 .mermaid-source { padding: 8px 14px; border-top: 1px solid #eed1e3; font-size: 12px; }
 .mermaid-source summary { cursor: pointer; color: #7a6f94; }
 .mermaid-error, .mermaid-figure > .docs-loading { padding: 16px; margin: 0; }

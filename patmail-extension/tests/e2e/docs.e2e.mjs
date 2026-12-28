@@ -187,9 +187,14 @@ try {
     )
     const blankNodes = await docs.locator('.mermaid-content svg g.node').evaluateAll(nodes =>
       nodes
-        // State diagrams intentionally use unlabelled start/end circles.
-        .filter(node => !/-state-root_(?:start|end)-/.test(node.id) && !node.textContent.trim())
-        .map(node => node.id),
+        // State diagrams intentionally use unlabelled start/end circles (Mermaid 12 uses id, Mermaid 13 uses data-id).
+        .filter(node => {
+          const isStateBoundary =
+            /-state-root_(?:start|end)-/.test(node.id) ||
+            /^root_(?:start|end)-/.test(node.getAttribute('data-id') ?? '')
+          return !isStateBoundary && !node.textContent.trim()
+        })
+        .map(node => node.id || node.getAttribute('data-id') || ''),
     )
     assert.deepEqual(blankNodes, [], `${file}: diagram node labels must survive SVG sanitization`)
     for (const [role, color] of [
