@@ -20,8 +20,8 @@ function getGitSha() {
   }
 }
 
-async function getFreePort() {
-  return await new Promise((res, rej) => {
+function getFreePort() {
+  return new Promise((res, rej) => {
     const s = createServer()
     s.on('error', rej)
     s.listen(0, '127.0.0.1', () => {

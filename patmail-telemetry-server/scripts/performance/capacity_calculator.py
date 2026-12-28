@@ -9,10 +9,26 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+
+def _git_sha() -> str:
+    env_sha = os.getenv("GITHUB_SHA", "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            text=True,
+        ).strip()
+    except Exception:
+        return "unknown"
 
 
 @dataclass(frozen=True)
@@ -136,7 +152,7 @@ def main() -> None:
     res = calculate_capacity(inp, data_source="assumed")
     doc = {
         **res,
-        "gitSha": "local",
+        "gitSha": _git_sha(),
         "environment": "local-estimator",
         "testType": "capacity_model",
         "dataset": {"terminals": inp.terminals},

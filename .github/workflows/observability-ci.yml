@@ -77,7 +77,7 @@ jobs:
         run: pytest -v
       - name: Generate and verify Phase 12.2 Tier-1 CI evidence
         run: |
-          python scripts/performance/run_phase12_2_evidence.py --mode ci --out-dir ../artifacts/observability/phase12-2
+          python -m scripts.performance.run_phase12_2_evidence --mode ci --out-dir ../artifacts/observability/phase12-2
           node ../patmail-extension/scripts/ci/verify-phase12-2-evidence.mjs --mode ci --dir ../artifacts/observability/phase12-2 --sha "${{ github.sha }}"
       - name: Upload Phase 12.0 & 12.2 SQLite evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -788,7 +788,7 @@ jobs:
           pip install -e ".[dev]" psycopg2-binary
       - name: Run Enterprise 100k-run / 1M-event uncached PG16 benchmark
         run: |
-          python scripts/performance/benchmark_queries.py \
+          python -m scripts.performance.benchmark_queries \
             --profile enterprise \
             --max-raw-events 1000000 \
             --samples 30 \
