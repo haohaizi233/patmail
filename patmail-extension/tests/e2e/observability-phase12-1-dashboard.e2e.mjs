@@ -680,8 +680,17 @@ try {
     await realPage.getByPlaceholder('输入管理员用户名').fill(realUser)
     await realPage.getByPlaceholder('输入登录密码').fill('E2ePassword123!')
     await realPage.getByRole('button', { name: '登录控制台' }).click()
-    await realPage.getByTestId('kpi-effective-runs').waitFor({ state: 'visible', timeout: 8000 })
-    const text = await realPage.getByTestId('kpi-effective-runs').textContent()
+    const kpiCard = realPage.getByTestId('kpi-effective-runs')
+    await kpiCard.waitFor({ state: 'visible', timeout: 8000 })
+    await realPage.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="kpi-effective-runs"] .mc-value')
+        const txt = (el?.textContent || '').trim()
+        return txt.length > 0 && txt !== '—'
+      },
+      { timeout: 8000 },
+    )
+    const text = await kpiCard.textContent()
     assert.match(text || '', /1/)
     await realCtx.close()
     realApiPassed = true
