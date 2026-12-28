@@ -27,6 +27,7 @@ from app.domain.catalog_service import (
 from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
+from app.repositories.analytics_repo import AnalyticsRepository
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
@@ -110,18 +111,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r52e_schema()
     db.ensure_phase10_3r52f_schema()
     db.ensure_phase12_0_schema()
+    db.ensure_phase12_1_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     p10 = Phase10Repository(db)
+    analytics_repo = AnalyticsRepository(db, p10, report_timezone=cfg.report_timezone)
     measurement_catalog = TrustedMeasurementCatalog()
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
     catalog_service.bootstrap()
     historical_resolution = HistoricalResolutionService(db, repo, catalog_service=catalog_service)
 
-    app = FastAPI(title="PatMail Telemetry Server", version="2.0.0")
+    app = FastAPI(title="PatMail Telemetry Server", version="2.1.0")
     app.state.settings = cfg
     app.state.db = db
     app.state.repo = repo
     app.state.p10 = p10
+    app.state.analytics_repo = analytics_repo
     app.state.measurement_catalog = measurement_catalog
     app.state.catalog_service = catalog_service
     app.state.historical_resolution = historical_resolution
@@ -1218,6 +1222,317 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=exc.status_code, detail={"errorCode": exc.error_code, "message": exc.message}
             ) from exc
+
+    # --- Phase 12.1: Enterprise Automation Intelligence Analytics APIs ---
+
+    @app.get("/api/v1/analytics/overview")
+    def analytics_overview(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        category: str | None = Query(default=None),
+        comparison: str = Query(default="previous_period"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_analytics_overview(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                comparison=comparison,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+                trusted_catalog=snap,
+                catalog_health=catalog_service.health_snapshot(),
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/trends")
+    def analytics_trends(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        category: str | None = Query(default=None),
+        granularity: str = Query(default="auto"),
+        comparison: str = Query(default="none"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            return analytics_repo.get_trends(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                granularity=granularity,
+                comparison=comparison,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/activity-heatmap")
+    def analytics_activity_heatmap(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        category: str | None = Query(default=None),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            return analytics_repo.get_activity_heatmap(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                workflow_id=workflow_id,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/workflow-ranking")
+    def analytics_workflow_ranking(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        category: str | None = Query(default=None),
+        comparison: str = Query(default="previous_period"),
+        include_unused: bool = Query(default=True, alias="includeUnused"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_workflow_ranking(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                comparison=comparison,
+                installation_id=installation_id,
+                extension_version=extension_version,
+                category=category,
+                include_unused=include_unused,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/workflows/{workflow_id}")
+    def analytics_workflow_detail(
+        workflow_id: str,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_workflow_detail(
+                principal.tenant_scope(department_id),
+                workflow_id,
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                extension_version=extension_version,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/departments")
+    def analytics_departments(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_department_analytics(
+                principal.tenant_scope(),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                workflow_id=workflow_id,
+                extension_version=extension_version,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/efficiency")
+    def analytics_efficiency(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("efficiency:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_efficiency_analytics(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                workflow_id=workflow_id,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/errors")
+    def analytics_errors(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("errors:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_error_analytics(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                workflow_id=workflow_id,
+                extension_version=extension_version,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.get("/api/v1/analytics/versions")
+    def analytics_versions(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_permission("releases:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        base_version: str | None = Query(default=None, alias="baseVersion"),
+        target_version: str | None = Query(default=None, alias="targetVersion"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
+        try:
+            snap = catalog_service.acquire_active_snapshot()
+        except CatalogUnavailableError:
+            snap = None
+        try:
+            return analytics_repo.get_version_comparison(
+                principal.tenant_scope(department_id),
+                date_from=date_from,
+                date_to=date_to,
+                timezone=timezone,
+                base_version=base_version,
+                target_version=target_version,
+                workflow_id=workflow_id,
+                trusted_catalog=snap,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
+
+    @app.patch("/api/v1/baselines/{baseline_id}")
+    def update_baseline(
+        baseline_id: str,
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_permission("baselines:write")),
+    ) -> dict[str, Any]:
+        try:
+            updated = analytics_repo.update_baseline_lifecycle(
+                principal.organization_id, baseline_id, payload, principal.actor_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="baseline_not_found")
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            "baseline.update",
+            baseline_id,
+            str(updated.get("review_status") or "ok"),
+        )
+        return updated
+
+    @app.get("/api/v1/installations/{installation_id}")
+    def installation_detail(
+        installation_id: str,
+        principal: AuthPrincipal = Depends(require_permission("installations:read")),
+    ) -> dict[str, Any]:
+        detail = analytics_repo.get_installation_detail(principal.tenant_scope(), installation_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="installation_not_found")
+        return detail
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

@@ -868,6 +868,31 @@ class Database:
                     break
         return {"batchesBackfilled": batches_backfilled, "eventsBackfilled": events_backfilled}
 
+    def ensure_phase12_1_schema(self) -> None:
+        """Idempotently add Phase 12.1 baseline metadata columns and analytics indexes."""
+        baseline_cols = [
+            ("notes", "TEXT"),
+            ("source_description", "TEXT"),
+            ("scope_type", "TEXT DEFAULT 'organization'"),
+            ("previous_baseline_id", "TEXT"),
+            ("updated_by", "TEXT"),
+        ]
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for name, col_type in baseline_cols:
+                    cur.execute(f"ALTER TABLE manual_efficiency_baselines ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(manual_efficiency_baselines)")
+                existing = {str(row[1]) for row in cur.fetchall()}
+                for name, col_type in baseline_cols:
+                    if name not in existing:
+                        cur.execute(f"ALTER TABLE manual_efficiency_baselines ADD COLUMN {name} {col_type}")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_runs_org_started_us ON workflow_runs_v2 (organization_id, started_at_us)")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_batches_org_received_at ON telemetry_batches (organization_id, received_at)"
+            )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:
