@@ -636,34 +636,40 @@ try {
     }
     assert.ok(ready, 'Real telemetry-server failed to become ready')
 
-    // Bootstrap real admin user & enroll real terminal & ingest real events
-    const adminHdr = { 'Content-Type': 'application/json', 'X-Admin-Key': 'e2e-admin-key', 'X-Org-Id': 'org-e2e', 'X-Role': 'system_admin' }
+    // Bootstrap real admin user & enroll real terminal & ingest real events (unique IDs for shared PG16 CI DB)
+    const runTag = Date.now().toString(36)
+    const realOrg = `org-e2e-${runTag}`
+    const realUser = `e2e-admin-${runTag}`
+    const realInst = `inst-real-e2e-${runTag}`
+    const realBatch = `batch-real-e2e-${runTag}`
+    const realRun = `real-run-${runTag}`
+    const adminHdr = { 'Content-Type': 'application/json', 'X-Admin-Key': 'e2e-admin-key', 'X-Org-Id': realOrg, 'X-Role': 'system_admin' }
     await fetch(`${apiBase}/api/v1/admin/users`, {
       method: 'POST',
       headers: adminHdr,
-      body: JSON.stringify({ username: 'e2e-admin', password: 'E2ePassword123!', roles: ['system_admin'], departmentIds: [] }),
+      body: JSON.stringify({ username: realUser, password: 'E2ePassword123!', roles: ['system_admin'], departmentIds: [] }),
     })
     const enr = await (await fetch(`${apiBase}/api/v1/enrollment-tokens`, { method: 'POST', headers: adminHdr, body: JSON.stringify({ departmentId: 'dept-e2e' }) })).json()
-    const inst = await (await fetch(`${apiBase}/api/v1/installations/enroll`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ installationId: 'inst-real-e2e-1', enrollmentToken: enr.enrollmentToken, extensionVersion: '2.1.0' }) })).json()
+    const inst = await (await fetch(`${apiBase}/api/v1/installations/enroll`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ installationId: realInst, enrollmentToken: enr.enrollmentToken, extensionVersion: '2.1.0' }) })).json()
     await fetch(`${apiBase}/api/v1/telemetry/events/batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${inst.token}` },
       body: JSON.stringify({
         protocolVersion: 1,
-        batchId: 'batch-real-e2e-1',
-        installationId: 'inst-real-e2e-1',
+        batchId: realBatch,
+        installationId: realInst,
         firstSequence: 1,
         lastSequence: 2,
         syncTrigger: 'scheduled',
         events: [
-          { schemaVersion: 1, eventId: 're-1', installationId: 'inst-real-e2e-1', sequence: 1, occurredAt: '2026-12-27T01:00:00Z', eventType: 'workflow.started', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: 'real-run-1', attemptId: 'att-1' }, trace: { traceId: 'trc-real-1' }, outcome: { status: 'started' } },
-          { schemaVersion: 1, eventId: 're-2', installationId: 'inst-real-e2e-1', sequence: 2, occurredAt: '2026-12-27T01:00:05Z', eventType: 'workflow.completed', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: 'real-run-1', attemptId: 'att-1' }, trace: { traceId: 'trc-real-1' }, outcome: { status: 'success', durationMs: 5000 } },
+          { schemaVersion: 1, eventId: `re-1-${runTag}`, installationId: realInst, sequence: 1, occurredAt: '2026-12-27T01:00:00Z', eventType: 'workflow.started', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: realRun, attemptId: 'att-1' }, trace: { traceId: `trc-real-${runTag}` }, outcome: { status: 'started' } },
+          { schemaVersion: 1, eventId: `re-2-${runTag}`, installationId: realInst, sequence: 2, occurredAt: '2026-12-27T01:00:05Z', eventType: 'workflow.completed', severity: 'info', source: 'extension', release: { extensionVersion: '2.1.0' }, workflow: { workflowId: 'hague', categoryId: 'filing', runId: realRun, attemptId: 'att-1' }, trace: { traceId: `trc-real-${runTag}` }, outcome: { status: 'success', durationMs: 5000 } },
         ],
       }),
     })
 
     const apiT0 = Date.now()
-    const loginRes = await (await fetch(`${apiBase}/api/v1/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'e2e-admin', password: 'E2ePassword123!' }) })).json()
+    const loginRes = await (await fetch(`${apiBase}/api/v1/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: realUser, password: 'E2ePassword123!' }) })).json()
     realOverviewData = await (await fetch(`${apiBase}/api/v1/analytics/overview?from=2026-12-27&to=2026-12-27`, { headers: { Authorization: `Bearer ${loginRes.token}` } })).json()
     realApiMs = Date.now() - apiT0
     assert.equal(realOverviewData.current.totalRuns, 1)
@@ -671,7 +677,7 @@ try {
     const realCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
     const realPage = await realCtx.newPage()
     await realPage.goto(`${apiBase}/`, { waitUntil: 'networkidle' })
-    await realPage.getByPlaceholder('输入管理员用户名').fill('e2e-admin')
+    await realPage.getByPlaceholder('输入管理员用户名').fill(realUser)
     await realPage.getByPlaceholder('输入登录密码').fill('E2ePassword123!')
     await realPage.getByRole('button', { name: '登录控制台' }).click()
     await realPage.getByTestId('kpi-effective-runs').waitFor({ state: 'visible', timeout: 8000 })
