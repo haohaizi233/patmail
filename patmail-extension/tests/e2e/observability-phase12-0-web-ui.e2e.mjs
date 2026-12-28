@@ -233,16 +233,25 @@ try {
   assert.match(wfTableText || '', /未采集/)
 
   // Click effective runs card -> defaults to runGroup=counted (25)
+  const countedRes = page.waitForResponse(
+    res => res.url().includes('/api/v1/workflow-runs') && res.url().includes('runGroup=counted'),
+    { timeout: 5000 },
+  )
   await runCard.click()
-  await page.getByTestId('run-group-counted').waitFor({ state: 'visible' })
+  await countedRes
+  await page.getByTestId('run-group-counted').filter({ hasText: '25' }).waitFor({ state: 'visible', timeout: 5000 })
   assert.ok(requestedRunGroups.includes('counted'), `expected counted runGroup, got ${requestedRunGroups}`)
   assert.match((await page.getByTestId('run-group-counted').textContent()) || '', /25/)
   assert.match((await page.getByTestId('run-group-all').textContent()) || '', /64/)
   assert.match((await page.getByTestId('run-group-orphan').textContent()) || '', /39/)
 
   // Switch to all diagnostics -> requests runGroup=all
+  const allRes = page.waitForResponse(
+    res => res.url().includes('/api/v1/workflow-runs') && res.url().includes('runGroup=all'),
+    { timeout: 5000 },
+  )
   await page.getByTestId('run-group-all').click()
-  await page.waitForTimeout(150)
+  await allRes
   assert.ok(requestedRunGroups.includes('all'), `expected all runGroup, got ${requestedRunGroups}`)
 
   // Navigate to errors -> verify distinct fingerprints & exact (installationId, runId) drilldown
@@ -255,8 +264,12 @@ try {
   assert.doesNotMatch((await feeRow.textContent()) || '', /run-notice-2/)
   assert.match((await noticeRow.textContent()) || '', /run-notice-2/)
 
+  const traceRes = page.waitForResponse(
+    res => res.url().includes('/api/v1/installations/inst-notice/workflow-runs/run-notice-2/spans'),
+    { timeout: 5000 },
+  )
   await noticeRow.getByRole('button', { name: 'run-notice-2' }).click()
-  await page.waitForTimeout(150)
+  await traceRes
   assert.ok(
     requestedTracePaths.includes('/api/v1/installations/inst-notice/workflow-runs/run-notice-2/spans'),
     `unexpected trace paths: ${requestedTracePaths.join(', ')}`,
