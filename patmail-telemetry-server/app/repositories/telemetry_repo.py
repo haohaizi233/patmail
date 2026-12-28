@@ -407,6 +407,16 @@ class TelemetryRepository:
 
     # --- Atomic idempotent ingestion with conflict detection & order-independent projection (P0-06/07/08) ---
 
+    @staticmethod
+    def _compute_event_error_fingerprint(ev: TelemetryEventV1) -> str | None:
+        if ev.severity not in {"error", "critical"} or not ev.outcome or ev.outcome.errorCategory == "USER_CANCELLED":
+            return None
+        attrs = ev.attributes or {}
+        wf_id = ev.workflow.workflowId if ev.workflow else "global"
+        comp = str(attrs.get("componentId") or (ev.trace.capabilityId if ev.trace else None) or "unknown")
+        stack_sig = str(attrs.get("stackSignature") or "none")
+        return compute_error_fingerprint(wf_id, ev.outcome.errorCategory, ev.outcome.errorCode, comp, stack_sig)
+
     def ingest_events_atomic(
         self,
         batch_id: str,
@@ -418,11 +428,14 @@ class TelemetryRepository:
         events: list[tuple[TelemetryEventV1, dict[str, Any]]],
         pre_rejected: list[RejectedEvent],
         event_eligibility: dict[str, dict[str, Any]] | None = None,
+        rejection_meta: dict[str, dict[str, str | None]] | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
+        now_us = parse_rfc3339_utc(now)[2]
         accepted: list[str] = []
         duplicates: list[str] = []
         rejected: list[RejectedEvent] = list(pre_rejected)
+        rej_meta_map: dict[str, dict[str, str | None]] = dict(rejection_meta or {})
         touched_runs: set[tuple[str, str, str]] = set()
         touched_ops: set[tuple[str, str, str, str, str]] = set()
 
@@ -462,6 +475,11 @@ class TelemetryRepository:
                                 permanent=True,
                             )
                         )
+                        rej_meta_map[ev.eventId] = {
+                            "event_type": ev.eventType,
+                            "extension_version": ev.release.extensionVersion,
+                            "workflow_id": ev.workflow.workflowId if ev.workflow else None,
+                        }
                     continue
 
                 # Also guard sequence conflict under same installation
@@ -479,6 +497,11 @@ class TelemetryRepository:
                             permanent=True,
                         )
                     )
+                    rej_meta_map[ev.eventId] = {
+                        "event_type": ev.eventType,
+                        "extension_version": ev.release.extensionVersion,
+                        "workflow_id": ev.workflow.workflowId if ev.workflow else None,
+                    }
                     cur.execute(self.db.adapt_sql("DELETE FROM telemetry_event_digests WHERE event_id = ?"), (ev.eventId,))
                     continue
 
@@ -510,20 +533,21 @@ class TelemetryRepository:
                 b_item_id_col = str(ev_attrs["businessItemId"]) if ev_attrs.get("businessItemId") else None
                 conf_id_col = str(ev_attrs["confirmationId"]) if ev_attrs.get("confirmationId") else None
 
+                err_fp = self._compute_event_error_fingerprint(ev)
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO telemetry_events ("
                         "event_id, organization_id, department_id, installation_id, sequence, schema_version, "
-                        "event_type, event_class, severity, source, occurred_at, received_at, "
+                        "event_type, event_class, severity, source, occurred_at, received_at, received_at_us, "
                         "extension_version, compatibility_target, pseudonymous_user_id, workflow_id, category_id, "
                         "run_id, attempt_id, trace_id, span_id, parent_span_id, step_id, capability_id, "
-                        "outcome_status, duration_ms, error_code, error_category, certainty, side_effect_state, "
+                        "outcome_status, duration_ms, error_code, error_category, error_fingerprint, certainty, side_effect_state, "
                         "metrics_json, attributes_json, "
                         "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
                         "measurement_classification, measurement_eligible, "
                         "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason, "
                         "occurred_at_us, timestamp_quality"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -538,6 +562,7 @@ class TelemetryRepository:
                         ev.source,
                         ev.occurredAt,
                         now,
+                        now_us,
                         ev.release.extensionVersion,
                         ev.release.compatibilityTarget,
                         ev.actor.pseudonymousUserId if ev.actor else None,
@@ -554,6 +579,7 @@ class TelemetryRepository:
                         ev.outcome.durationMs if ev.outcome else None,
                         ev.outcome.errorCode if ev.outcome else None,
                         ev.outcome.errorCategory if ev.outcome else None,
+                        err_fp,
                         ev.outcome.certainty if ev.outcome else None,
                         ev.outcome.sideEffectState if ev.outcome else None,
                         json.dumps(ev.metrics) if ev.metrics else None,
@@ -580,8 +606,8 @@ class TelemetryRepository:
                 if is_biz and meas_elig == 1 and op_id_col is not None and metric_id_col is not None:
                     wf_id = ev.workflow.workflowId if ev.workflow else "unknown"
                     touched_ops.add((organization_id, installation_id, wf_id, op_id_col, metric_id_col))
-                if ev.severity in {"error", "critical"} and ev.outcome and ev.outcome.errorCategory != "USER_CANCELLED":
-                    self._project_error(cur, ev, organization_id, installation_id)
+                if err_fp is not None:
+                    self._project_error(cur, ev, organization_id, installation_id, fingerprint=err_fp)
 
             for org_id, inst_id, wf_id, op_id, metric_id in touched_ops:
                 self._rebuild_operation_projection(cur, org_id, inst_id, wf_id, op_id, metric_id, now)
@@ -613,9 +639,9 @@ class TelemetryRepository:
                 for rj in rejected:
                     rcode = str(getattr(rj, "errorCode", None) or getattr(rj, "reason", None) or "UNKNOWN")[:64]
                     perm = 1 if bool(getattr(rj, "permanent", True)) else 0
-                    key = (rcode, perm, None, None, None)
+                    rm = rej_meta_map.get(str(getattr(rj, "eventId", ""))) or {}
+                    key = (rcode, perm, rm.get("event_type"), rm.get("extension_version"), rm.get("workflow_id"))
                     rej_groups[key] = rej_groups.get(key, 0) + 1
-                recv_us = parse_rfc3339_utc(now)[2]
                 for (rcode, perm, ev_type, ext_ver, _wf_id_rej), cnt in rej_groups.items():
                     cur.execute(
                         self.db.adapt_sql(
@@ -629,7 +655,7 @@ class TelemetryRepository:
                             installation_id,
                             batch_id,
                             now,
-                            recv_us,
+                            now_us,
                             rcode,
                             perm,
                             ev_type,
@@ -985,13 +1011,15 @@ class TelemetryRepository:
         ev: TelemetryEventV1,
         organization_id: str,
         installation_id: str,
+        *,
+        fingerprint: str | None = None,
     ) -> None:
         attrs = ev.attributes or {}
         wf_id = ev.workflow.workflowId if ev.workflow else "global"
         comp = str(attrs.get("componentId") or (ev.trace.capabilityId if ev.trace else None) or "unknown")
         stack_sig = str(attrs.get("stackSignature") or "none")
         assert ev.outcome is not None
-        fp = compute_error_fingerprint(wf_id, ev.outcome.errorCategory, ev.outcome.errorCode, comp, stack_sig)
+        fp = fingerprint or compute_error_fingerprint(wf_id, ev.outcome.errorCategory, ev.outcome.errorCode, comp, stack_sig)
 
         cur.execute(
             self.db.adapt_sql("SELECT * FROM error_fingerprints_v2 WHERE organization_id = ? AND fingerprint = ?"),
@@ -2436,6 +2464,33 @@ class TelemetryRepository:
         missing_terminal = sum(1 for r in check_run_rows if r.get("completeness_status") == "missing_terminal")
         op_totals = aggregate_effective_operations(scoped_op_rows)
 
+        # Compute deduplicated cross-day backfill events received in the queried window whose business occurrence date differs.
+        bf_clauses = ["organization_id = ?", "occurred_at_us IS NOT NULL", "received_at_us IS NOT NULL"]
+        bf_params: list[Any] = [scope.organization_id]
+        if workflow_id:
+            bf_clauses.append("workflow_id = ?")
+            bf_params.append(workflow_id)
+        if installation_id:
+            bf_clauses.append("installation_id = ?")
+            bf_params.append(installation_id)
+        bf_t_sql, bf_t_params = tr.sql_clause("received_at_us")
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT occurred_at_us, received_at_us FROM telemetry_events WHERE "
+                + " AND ".join(bf_clauses)
+                + dept_sql
+                + bf_t_sql
+            ),
+            tuple([*bf_params, *dept_params, *bf_t_params]),
+        )
+        cross_day_backfill = 0
+        for bf_raw in cur.fetchall():
+            bf_row = _row_to_dict(bf_raw)
+            occ_date = epoch_us_to_business_date(int(bf_row["occurred_at_us"]), self.report_timezone)
+            recv_date = epoch_us_to_business_date(int(bf_row["received_at_us"]), self.report_timezone)
+            if occ_date != recv_date:
+                cross_day_backfill += 1
+
         return {
             "scope": {
                 "organizationId": scope.organization_id,
@@ -2476,7 +2531,9 @@ class TelemetryRepository:
             "acceptedBatchEvents": acc_batch_events,
             "occurredUniqueEvents": len(ev_rows),
             "uniqueEvents": len(ev_rows),
-            "crossDayBackfillEvents": max(0, len(check_ev_rows) - len(ev_rows)),
+            "verificationExpansionEvents": max(0, len(check_ev_rows) - len(ev_rows)),
+            "crossDayBackfillEvents": cross_day_backfill,
+            "crossDayBackfillDateBasis": "received_date",
             "duplicateEvents": dup_batch_events,
             "rejectedEvents": rej_batch_events,
             "rejectionBreakdown": rej_breakdown,
@@ -2543,51 +2600,87 @@ class TelemetryRepository:
                 )
             rows = [_row_to_dict(r) for r in cur.fetchall()]
             for row in rows:
+                fp = str(row.get("fingerprint") or "")
                 wf_id = str(row.get("workflow_id") or "")
-                err_code = row.get("error_code")
-                err_cat = row.get("error_category")
-                ev_clauses = ["organization_id = ?", "severity IN ('error', 'critical')", "run_id IS NOT NULL"]
-                ev_params: list[Any] = [scope.organization_id]
-                if wf_id:
-                    ev_clauses.append("workflow_id = ?")
-                    ev_params.append(wf_id)
-                if err_code is not None:
-                    ev_clauses.append("error_code = ?")
-                    ev_params.append(err_code)
-                else:
-                    ev_clauses.append("error_code IS NULL")
-                if err_cat is not None:
-                    ev_clauses.append("error_category = ?")
-                    ev_params.append(err_cat)
-                else:
-                    ev_clauses.append("error_category IS NULL")
                 cur.execute(
                     self.db.adapt_sql(
-                        "SELECT COUNT(*) AS ev_cnt, COUNT(DISTINCT installation_id || ':' || run_id) AS run_cnt "
-                        f"FROM telemetry_events WHERE {' AND '.join(ev_clauses)}{dept_sql}"
+                        "SELECT COUNT(*) AS ev_cnt, "
+                        "COUNT(DISTINCT CASE WHEN run_id IS NOT NULL AND run_id != '' THEN installation_id || ':' || run_id END) AS run_cnt "
+                        f"FROM telemetry_events WHERE organization_id = ? AND error_fingerprint = ?{dept_sql}"
                     ),
-                    tuple([*ev_params, *dept_params]),
+                    tuple([scope.organization_id, fp, *dept_params]),
                 )
                 cnt_row = _row_to_dict(cur.fetchone())
-                row["eventCount"] = int(cnt_row.get("ev_cnt") or row.get("occurrence_count") or 0)
-                row["affectedRunCount"] = int(cnt_row.get("run_cnt") or 0)
-                cur.execute(
-                    self.db.adapt_sql(
-                        "SELECT installation_id, run_id, workflow_id, MAX(occurred_at) AS occurred_at "
-                        f"FROM telemetry_events WHERE {' AND '.join(ev_clauses)}{dept_sql} "
-                        "GROUP BY installation_id, run_id, workflow_id ORDER BY occurred_at DESC LIMIT 5"
-                    ),
-                    tuple([*ev_params, *dept_params]),
-                )
-                row["sampleRuns"] = [
-                    {
-                        "installationId": str(sr["installation_id"]),
-                        "runId": str(sr["run_id"]),
-                        "workflowId": str(sr["workflow_id"]),
-                        "occurredAt": str(sr["occurred_at"]),
-                    }
-                    for sr in (_row_to_dict(x) for x in cur.fetchall())
-                ]
+                ev_cnt = int(cnt_row.get("ev_cnt") or 0)
+                run_cnt = int(cnt_row.get("run_cnt") or 0)
+                if ev_cnt > 0:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT installation_id, run_id, workflow_id, MAX(occurred_at) AS occurred_at "
+                            f"FROM telemetry_events WHERE organization_id = ? AND error_fingerprint = ? "
+                            f"AND run_id IS NOT NULL AND run_id != ''{dept_sql} "
+                            "GROUP BY installation_id, run_id, workflow_id ORDER BY occurred_at DESC LIMIT 5"
+                        ),
+                        tuple([scope.organization_id, fp, *dept_params]),
+                    )
+                    row["eventCount"] = ev_cnt
+                    row["affectedRunCount"] = run_cnt
+                    row["attributionEvidence"] = "exact_fingerprint"
+                    row["sampleRuns"] = [
+                        {
+                            "installationId": str(sr["installation_id"]),
+                            "runId": str(sr["run_id"]),
+                            "workflowId": str(sr["workflow_id"]),
+                            "occurredAt": str(sr["occurred_at"]),
+                        }
+                        for sr in (_row_to_dict(x) for x in cur.fetchall())
+                    ]
+                else:
+                    # Fallback strictly for legacy rows ingested before migration 014 (error_fingerprint IS NULL).
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT installation_id, run_id, workflow_id, error_category, error_code, "
+                            "capability_id, attributes_json, occurred_at "
+                            "FROM telemetry_events WHERE organization_id = ? AND error_fingerprint IS NULL "
+                            "AND severity IN ('error', 'critical') AND workflow_id = ? "
+                            f"AND (error_category IS NULL OR error_category != 'USER_CANCELLED'){dept_sql}"
+                        ),
+                        tuple([scope.organization_id, wf_id, *dept_params]),
+                    )
+                    matched_legacy: list[dict[str, Any]] = []
+                    for leg_raw in cur.fetchall():
+                        leg = _row_to_dict(leg_raw)
+                        attrs = json.loads(str(leg["attributes_json"])) if leg.get("attributes_json") else {}
+                        comp = str(attrs.get("componentId") or leg.get("capability_id") or "unknown")
+                        stack_sig = str(attrs.get("stackSignature") or "none")
+                        recomp_fp = compute_error_fingerprint(
+                            wf_id, leg.get("error_category"), leg.get("error_code"), comp, stack_sig
+                        )
+                        if recomp_fp == fp:
+                            matched_legacy.append(leg)
+                    if matched_legacy:
+                        run_latest: dict[tuple[str, str, str], str] = {}
+                        for leg in matched_legacy:
+                            rid = str(leg.get("run_id") or "")
+                            if not rid:
+                                continue
+                            rk = (str(leg["installation_id"]), rid, str(leg["workflow_id"]))
+                            occ = str(leg["occurred_at"])
+                            if rk not in run_latest or occ > run_latest[rk]:
+                                run_latest[rk] = occ
+                        top_runs = sorted(run_latest.items(), key=lambda kv: kv[1], reverse=True)[:5]
+                        row["eventCount"] = len(matched_legacy)
+                        row["affectedRunCount"] = len(run_latest)
+                        row["attributionEvidence"] = "recomputed_exact"
+                        row["sampleRuns"] = [
+                            {"installationId": rk[0], "runId": rk[1], "workflowId": rk[2], "occurredAt": occ}
+                            for rk, occ in top_runs
+                        ]
+                    else:
+                        row["eventCount"] = 0
+                        row["affectedRunCount"] = 0
+                        row["attributionEvidence"] = "EVIDENCE_MISSING"
+                        row["sampleRuns"] = []
             return rows
 
     def update_error_status(self, scope: TenantScope, fingerprint: str, status: str) -> bool:

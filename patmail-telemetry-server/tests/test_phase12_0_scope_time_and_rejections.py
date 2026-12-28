@@ -347,3 +347,391 @@ def test_phase12_0_f07_f08_run_groups_and_error_drilldown(managed_db_url: str) -
         + "\n",
         encoding="utf-8",
     )
+
+
+def test_p12_0_error_fingerprint_isolation_and_unknown_category(tmp_path: Path) -> None:
+    """P1-2: distinct fingerprints (component/stack) never cross-contaminate; unknown errors & no-runId & RBAC are exact."""
+    app, client, hdr = _make_app(f"sqlite:///{tmp_path / 'p12_err_fp.db'}", "org-p12-fp")
+    inst_a = _enroll(client, hdr, "inst-fp-a", dept="dept-a")
+    inst_b = _enroll(client, hdr, "inst-fp-b", dept="dept-b")
+
+    _post_batch(
+        client,
+        inst_a,
+        "inst-fp-a",
+        "b-fp-1",
+        [
+            # Same RATE_LIMITED code, different componentId -> 2 distinct fingerprints
+            _event(
+                "fp-1",
+                "inst-fp-a",
+                1,
+                "2026-12-27T04:00:00Z",
+                "workflow.failed",
+                run_id="run-fee",
+                status="failed",
+                severity="error",
+                error_code="RATE_LIMITED",
+                error_category="RATE_LIMITED",
+                attributes={"componentId": "fee-lookup"},
+            ),
+            _event(
+                "fp-2",
+                "inst-fp-a",
+                2,
+                "2026-12-27T04:01:00Z",
+                "workflow.failed",
+                run_id="run-notice",
+                status="failed",
+                severity="error",
+                error_code="RATE_LIMITED",
+                error_category="RATE_LIMITED",
+                attributes={"componentId": "notice-parse"},
+            ),
+            # Same componentId, different stackSignature -> 2 distinct fingerprints, 2 events in run-stack-1
+            _event(
+                "fp-3",
+                "inst-fp-a",
+                3,
+                "2026-12-27T04:02:00Z",
+                "workflow.failed",
+                run_id="run-stack-1",
+                status="failed",
+                severity="error",
+                error_code="PARSE_FAIL",
+                error_category="PARSE_ERROR",
+                attributes={"componentId": "parser", "stackSignature": "sig-alpha"},
+            ),
+            _event(
+                "fp-4",
+                "inst-fp-a",
+                4,
+                "2026-12-27T04:02:01Z",
+                "workflow.failed",
+                run_id="run-stack-1",
+                status="failed",
+                severity="error",
+                error_code="PARSE_FAIL",
+                error_category="PARSE_ERROR",
+                attributes={"componentId": "parser", "stackSignature": "sig-alpha"},
+            ),
+            _event(
+                "fp-5",
+                "inst-fp-a",
+                5,
+                "2026-12-27T04:02:02Z",
+                "workflow.failed",
+                run_id="run-stack-2",
+                status="failed",
+                severity="error",
+                error_code="PARSE_FAIL",
+                error_category="PARSE_ERROR",
+                attributes={"componentId": "parser", "stackSignature": "sig-beta"},
+            ),
+            # Error without runId -> eventCount=1, affectedRunCount=0, sampleRuns=[]
+            _event(
+                "fp-6",
+                "inst-fp-a",
+                6,
+                "2026-12-27T04:03:00Z",
+                "api.request.failed",
+                run_id=None,
+                status="failed",
+                severity="error",
+                error_code="NO_RUN_ERR",
+                error_category="NETWORK",
+                attributes={"componentId": "bridge"},
+            ),
+            # Unknown error (no errorCode / no errorCategory) -> eventCount=1, affectedRunCount=1, sampleRuns populated
+            _event(
+                "fp-7",
+                "inst-fp-a",
+                7,
+                "2026-12-27T04:04:00Z",
+                "workflow.failed",
+                run_id="run-unk",
+                status="failed",
+                severity="error",
+                attributes={"componentId": "annuity-core"},
+            ),
+        ],
+    )
+    # Cross-department error in dept-b
+    _post_batch(
+        client,
+        inst_b,
+        "inst-fp-b",
+        "b-fp-b",
+        [
+            _event(
+                "fp-b1",
+                "inst-fp-b",
+                1,
+                "2026-12-27T04:05:00Z",
+                "workflow.failed",
+                run_id="run-dept-b",
+                status="failed",
+                severity="error",
+                error_code="DEPT_B_ERR",
+                error_category="UNKNOWN",
+                attributes={"componentId": "dept-b-comp"},
+            ),
+        ],
+    )
+
+    errs = client.get("/api/v1/errors", headers=hdr).json()["items"]
+    by_comp = {e["component_id"]: e for e in errs if e["error_code"] == "RATE_LIMITED"}
+    assert set(by_comp.keys()) == {"fee-lookup", "notice-parse"}
+    assert by_comp["fee-lookup"]["eventCount"] == 1
+    assert by_comp["fee-lookup"]["affectedRunCount"] == 1
+    assert [sr["runId"] for sr in by_comp["fee-lookup"]["sampleRuns"]] == ["run-fee"]
+    assert by_comp["notice-parse"]["eventCount"] == 1
+    assert by_comp["notice-parse"]["affectedRunCount"] == 1
+    assert [sr["runId"] for sr in by_comp["notice-parse"]["sampleRuns"]] == ["run-notice"]
+
+    parse_errs = [e for e in errs if e["error_code"] == "PARSE_FAIL"]
+    assert len(parse_errs) == 2
+    pe_multi = next(e for e in parse_errs if e["eventCount"] == 2)
+    pe_single = next(e for e in parse_errs if e["eventCount"] == 1)
+    assert pe_multi["affectedRunCount"] == 1
+    assert [sr["runId"] for sr in pe_multi["sampleRuns"]] == ["run-stack-1"]
+    assert pe_single["affectedRunCount"] == 1
+    assert [sr["runId"] for sr in pe_single["sampleRuns"]] == ["run-stack-2"]
+
+    no_run_err = next(e for e in errs if e["error_code"] == "NO_RUN_ERR")
+    assert no_run_err["eventCount"] == 1
+    assert no_run_err["affectedRunCount"] == 0
+    assert no_run_err["sampleRuns"] == []
+
+    unk_err = next(e for e in errs if e["component_id"] == "annuity-core")
+    assert unk_err["eventCount"] == 1
+    assert unk_err["affectedRunCount"] == 1
+    assert unk_err["attributionEvidence"] == "exact_fingerprint"
+    assert [sr["runId"] for sr in unk_err["sampleRuns"]] == ["run-unk"]
+
+    # Cross-department isolation: a dept-b restricted TenantScope cannot see dept-a sampleRuns or counts
+    from app.security.auth import TenantScope
+
+    errs_b = app.state.repo.list_errors(
+        TenantScope(organization_id="org-p12-fp", department_ids=("dept-b",), restrict_departments=True)
+    )
+    fee_b = next(e for e in errs_b if e["component_id"] == "fee-lookup")
+    assert fee_b["eventCount"] == 0
+    assert fee_b["affectedRunCount"] == 0
+    assert fee_b["sampleRuns"] == []
+    assert fee_b["attributionEvidence"] == "EVIDENCE_MISSING"
+
+
+def test_p12_0_cross_day_backfill_and_trusted_rejection_metadata(tmp_path: Path) -> None:
+    """W3: crossDayBackfillEvents counts deduplicated events received on a different business day; rejection meta is trusted-only."""
+    app, client, hdr = _make_app(f"sqlite:///{tmp_path / 'p12_backfill.db'}", "org-p12-bf")
+    inst = _enroll(client, hdr, "inst-bf")
+
+    # Occurred Shanghai 2026-12-27 12:00 (04:00Z), received on 2026-12-28 (we adjust received_at_us after ingest to simulate cross-day upload)
+    batch = [
+        _event("bf-1", "inst-bf", 1, "2026-12-27T04:00:00Z", "workflow.started", run_id="r-bf", status="started"),
+        _event("bf-2", "inst-bf", 2, "2026-12-27T04:00:10Z", "workflow.completed", run_id="r-bf", status="success"),
+    ]
+    _post_batch(client, inst, "inst-bf", "b-bf-1", batch)
+    # Resend same batch (ACK lost retry) -> must NOT double-count backfill
+    _post_batch(client, inst, "inst-bf", "b-bf-1", batch)
+
+    from app.domain.timestamps import parse_rfc3339_utc
+
+    _, _, recv_28_us = parse_rfc3339_utc("2026-12-28T04:15:00Z")
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql(
+                "UPDATE telemetry_events SET received_at = ?, received_at_us = ? WHERE event_id IN ('bf-1', 'bf-2')"
+            ),
+            ("2026-12-28T04:15:00Z", recv_28_us),
+        )
+
+    rec_27 = client.get("/api/v1/reconciliation", params={"from": "2026-12-27", "to": "2026-12-27"}, headers=hdr).json()
+    rec_28 = client.get("/api/v1/reconciliation", params={"from": "2026-12-28", "to": "2026-12-28"}, headers=hdr).json()
+    assert rec_27["crossDayBackfillEvents"] == 0
+    assert rec_28["crossDayBackfillEvents"] == 2
+    assert rec_28["crossDayBackfillDateBasis"] == "received_date"
+    assert "verificationExpansionEvents" in rec_28
+
+    # Reject event with unsupported schemaVersion: trusted workflowId/eventType/extensionVersion kept, untrusted workflowId dropped.
+    bad_trusted = _event("rej-t", "inst-bf", 3, "2026-12-28T04:20:00Z", "workflow.completed", run_id="r-rej", status="success")
+    bad_trusted["schemaVersion"] = 99
+    bad_untrusted = _event(
+        "rej-u",
+        "inst-bf",
+        4,
+        "2026-12-28T04:20:01Z",
+        "evil.custom.type",
+        run_id="r-rej2",
+        wf_id="raw-secret-wf-id",
+        status="success",
+    )
+    bad_untrusted["schemaVersion"] = 99
+    _post_batch(client, inst, "inst-bf", "b-rej-meta", [bad_trusted, bad_untrusted])
+
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT event_type, extension_version, workflow_id, reason_code FROM telemetry_rejected_events")
+        rows = [dict(r) for r in cur.fetchall()]
+    assert any(
+        r["workflow_id"] == "patent-annuity-verification"
+        and r["event_type"] == "workflow.completed"
+        and r["extension_version"] == "2.0.0"
+        for r in rows
+    )
+    assert all(r["workflow_id"] != "raw-secret-wf-id" for r in rows)
+    assert all(r["event_type"] != "evil.custom.type" for r in rows)
+
+
+def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-1: rejected terminal fails strict observe; explicit targets do not expand; 5 positive/negative cases."""
+    import argparse
+    import importlib.util
+    from datetime import UTC, datetime
+
+    spec = importlib.util.spec_from_file_location("pilot_mod_p12", REPO_ROOT / "deploy" / "observability" / "pilot.py")
+    assert spec and spec.loader
+    pilot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pilot)
+
+    def _run_case(
+        case_name: str,
+        installations: list[dict[str, Any]],
+        dev_recs: dict[str, dict[str, Any]],
+        *,
+        expected: list[str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        out = tmp_path / f"{case_name}.json"
+        org_rec = {
+            "consistent": True,
+            "projectionDriftCount": 0,
+            "runCount": sum(int(v.get("runCount") or 0) for v in dev_recs.values()),
+            "verifiedCount": sum(int(v.get("verifiedCount") or 0) for v in dev_recs.values()),
+        }
+
+        def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
+            if url.endswith("/healthz"):
+                return {"status": "ok"}
+            if url.endswith("/readyz"):
+                return {"status": "ready"}
+            if url.endswith("/api/v1/installations"):
+                return {"items": installations}
+            if "/api/v1/metrics/overview" in url:
+                return {"verifiedItems": org_rec["verifiedCount"], "syncedInstallations": len(installations)}
+            if "/api/v1/reconciliation" in url:
+                for iid, dr in dev_recs.items():
+                    if f"installationId={iid}" in url:
+                        return {**dr, "effectiveFilter": {"installationId": iid}}
+                return org_rec
+            return {}
+
+        monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)
+        monkeypatch.setattr(pilot, "_git_sha", lambda: "abc123")
+        rc = 0
+        for phase, ts_iso in (
+            ("pre", "2026-12-27T03:55:00Z"),
+            ("window", "2026-12-27T04:15:00Z"),
+            ("window", "2026-12-27T05:10:00Z"),
+            ("post", "2026-12-27T06:05:00Z"),
+        ):
+            dt = datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).astimezone(UTC)
+            monkeypatch.setattr(pilot, "_now_utc", lambda d=dt: d)
+            args = argparse.Namespace(
+                profile="pilot",
+                pilot_id=f"p-{case_name}",
+                target_alias="gw",
+                date="2026-12-27",
+                phase=phase,
+                server_url="https://telemetry.test",
+                token="tok",
+                duration_sec=0,
+                interval_sec=60,
+                expected_device=expected or [],
+                exclude_device=[],
+                exclude_reason="",
+                min_window_samples=2,
+                min_window_span_sec=1800,
+                max_window_gap_sec=3600,
+                require_field_ok=(phase == "post"),
+                out=str(out),
+            )
+            rc = pilot.cmd_observe_window(args)
+        return rc, json.loads(out.read_text(encoding="utf-8"))
+
+    inst_ok = {
+        "installation_id": "dev-a",
+        "last_received_at": "2026-12-27T04:12:00Z",
+        "last_sync_at": "2026-12-27T04:12:00Z",
+        "healthStatus": "healthy",
+    }
+    rec_ok = {
+        "consistent": True,
+        "projectionDriftCount": 0,
+        "runCount": 1,
+        "verifiedCount": 1,
+        "missingTerminalRuns": 0,
+        "rejectedEvents": 0,
+        "rejectionBreakdown": [],
+        "unattributedHistoricalRejections": 0,
+    }
+
+    # 1. Rejected terminal -> FIELD_ANOMALY, exit 1
+    rc_rej, st_rej = _run_case(
+        "rejected-terminal",
+        [inst_ok],
+        {
+            "dev-a": {
+                **rec_ok,
+                "verifiedCount": 0,
+                "missingTerminalRuns": 1,
+                "rejectedEvents": 1,
+                "rejectionBreakdown": [{"reasonCode": "SCHEMA_VERSION", "permanent": True, "count": 1}],
+            }
+        },
+    )
+    assert rc_rej == 1 and st_rej["status"] == "FIELD_ANOMALY"
+    assert st_rej["deviceCoverage"]["byDevice"]["dev-a"] == "missing_terminal"
+
+    # 2. Clean window (prior-day rejection excluded by date filter) -> FIELD_OBSERVED_OK, exit 0
+    rc_ok, st_ok = _run_case("clean-repaired", [inst_ok], {"dev-a": rec_ok})
+    assert rc_ok == 0 and st_ok["status"] == "FIELD_OBSERVED_OK"
+
+    # 3. Legitimate no_business alongside reported device -> FIELD_OBSERVED_OK; alone -> PENDING_FIELD
+    inst_nb = {
+        "installation_id": "dev-nb",
+        "last_received_at": "2026-12-27T04:12:00Z",
+        "last_sync_at": "2026-12-27T04:12:00Z",
+        "healthStatus": "healthy",
+    }
+    rec_nb = {**rec_ok, "runCount": 0, "verifiedCount": 0}
+    rc_mix_nb, st_mix_nb = _run_case("mix-no-biz", [inst_ok, inst_nb], {"dev-a": rec_ok, "dev-nb": rec_nb})
+    assert rc_mix_nb == 0 and st_mix_nb["status"] == "FIELD_OBSERVED_OK"
+    assert st_mix_nb["deviceCoverage"]["byDevice"]["dev-nb"] == "no_business"
+    rc_only_nb, st_only_nb = _run_case("only-no-biz", [inst_nb], {"dev-nb": rec_nb})
+    assert rc_only_nb == 1 and st_only_nb["status"] == "PENDING_FIELD"
+
+    # 4. Post-window backfill (14:05 Shanghai = 06:05Z) -> NOT FIELD_OBSERVED_OK
+    inst_pw = {
+        "installation_id": "dev-pw",
+        "last_received_at": "2026-12-27T06:05:00Z",
+        "last_sync_at": "2026-12-27T06:05:00Z",
+        "healthStatus": "healthy",
+    }
+    rc_pw, st_pw = _run_case("post-window", [inst_pw], {"dev-pw": rec_ok})
+    assert rc_pw == 1 and st_pw["status"] != "FIELD_OBSERVED_OK"
+    assert st_pw["deviceCoverage"]["byDevice"]["dev-pw"] == "post_window_backfill"
+
+    # 5. Manual-only sync -> NOT FIELD_OBSERVED_OK
+    inst_man = {**inst_ok, "last_sync_trigger": "manual"}
+    rc_man, st_man = _run_case("manual-only", [inst_man], {"dev-a": rec_ok})
+    assert rc_man == 1 and st_man["status"] != "FIELD_OBSERVED_OK"
+    assert st_man["deviceCoverage"]["byDevice"]["dev-a"] == "manual_only"
+
+    # 6. Explicit target list must NOT expand to include unrelated org devices
+    inst_extra = {"installation_id": "dev-extra", "last_received_at": None, "last_sync_at": None, "healthStatus": "stale"}
+    rc_exp, st_exp = _run_case("explicit-targets", [inst_ok, inst_extra], {"dev-a": rec_ok}, expected=["dev-a"])
+    assert rc_exp == 0 and st_exp["status"] == "FIELD_OBSERVED_OK"
+    assert st_exp["expectedDevices"] == ["dev-a"]
+    assert st_exp["untrackedOrgInstallations"] == ["dev-extra"]

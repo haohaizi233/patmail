@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import zlib
 from pathlib import Path
 from typing import Any
@@ -372,15 +373,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         valid_events: list[tuple[TelemetryEventV1, dict[str, Any]]] = []
         event_eligibility: dict[str, dict[str, Any]] = {}
         pre_rejected: list[RejectedEvent] = []
+        rejection_meta: dict[str, dict[str, str | None]] = {}
         quarantined_ids: list[str] = []
         cat_summary = active_snapshot.summary()
         catalog_status = active_snapshot.compare_client_catalog(batch.catalogVersion, batch.catalogDigest)
+        _ver_re = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+        _ev_type_re = re.compile(r"^[a-z0-9._-]{1,64}$")
+        _allowed_ev_prefixes = ("workflow.", "business.item.", "api.", "wal.", "step.", "telemetry.")
+        inner_cat = getattr(active_snapshot, "catalog", active_snapshot)
+        trusted_wf_ids = set(getattr(inner_cat, "_workflows", {}).keys())
+        raw_inst_ver = inst.get("extension_version")
+        trusted_ext_ver = str(raw_inst_ver) if raw_inst_ver and _ver_re.match(str(raw_inst_ver)) else None
+
+        def _safe_rej_meta(raw_ev_obj: dict[str, Any]) -> dict[str, str | None]:
+            raw_type = raw_ev_obj.get("eventType")
+            ev_type_safe = (
+                str(raw_type)
+                if isinstance(raw_type, str) and raw_type.startswith(_allowed_ev_prefixes) and _ev_type_re.match(raw_type)
+                else None
+            )
+            wf_obj = raw_ev_obj.get("workflow")
+            raw_wf_id = wf_obj.get("workflowId") if isinstance(wf_obj, dict) else None
+            wf_safe = str(raw_wf_id) if isinstance(raw_wf_id, str) and raw_wf_id in trusted_wf_ids else None
+            rel_obj = raw_ev_obj.get("release")
+            raw_rel_ver = rel_obj.get("extensionVersion") if isinstance(rel_obj, dict) else None
+            ext_safe = str(raw_rel_ver) if isinstance(raw_rel_ver, str) and _ver_re.match(raw_rel_ver) else trusted_ext_ver
+            return {"event_type": ev_type_safe, "extension_version": ext_safe, "workflow_id": wf_safe}
+
         for raw_ev in batch.events:
             ev_id = str(raw_ev.get("eventId") or "unknown")
             if raw_ev.get("schemaVersion") != 1:
                 pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason="unsupported_schema_version", errorCode="SCHEMA_VERSION", permanent=True)
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             if raw_ev.get("installationId") != batch.installationId:
                 pre_rejected.append(
@@ -391,12 +417,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         permanent=True,
                     )
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             sensitive = detect_sensitive_event(raw_ev)
             if sensitive:
                 pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason=sensitive, errorCode="SENSITIVE_DATA_REJECTED", permanent=True)
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             try:
                 ev = TelemetryEventV1.model_validate(raw_ev)
@@ -404,6 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pre_rejected.append(
                     RejectedEvent(eventId=ev_id, reason="event_validation_failed", errorCode="SCHEMA_INVALID", permanent=True)
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             try:
                 _ev_dt, _ev_canon, ev_us = parse_rfc3339_utc(ev.occurredAt)
@@ -416,6 +445,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         permanent=True,
                     )
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             contract_res = active_snapshot.validate_business_event(
                 event_type=ev.eventType,
@@ -435,6 +465,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         permanent=True,
                     )
                 )
+                rejection_meta[ev_id] = _safe_rej_meta(raw_ev)
                 continue
             if contract_res.classification in {
                 "catalog_pending_approval",
@@ -468,6 +499,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             events=valid_events,
             pre_rejected=pre_rejected,
             event_eligibility=event_eligibility,
+            rejection_meta=rejection_meta,
         )
         return BatchResponse(
             protocolVersion=1,

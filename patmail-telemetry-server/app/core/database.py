@@ -720,7 +720,7 @@ class Database:
         }
 
     def ensure_phase12_0_schema(self, *, backfill_chunk_size: int = 1000) -> dict[str, int]:
-        """Idempotently add telemetry_batches.received_at_us and telemetry_rejected_events (Phase 12.0 W3)."""
+        """Idempotently add telemetry_batches.received_at_us, telemetry_events.{error_fingerprint,received_at_us}, and telemetry_rejected_events (Phase 12.0 W3/P1-2)."""
         from app.domain.timestamps import parse_rfc3339_utc
 
         chunk = max(1, min(backfill_chunk_size, 5000))
@@ -728,6 +728,8 @@ class Database:
             cur = conn.cursor()
             if self.is_postgres:
                 cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS received_at_us BIGINT")
+                cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS error_fingerprint TEXT")
+                cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS received_at_us BIGINT")
                 cur.execute(
                     "CREATE TABLE IF NOT EXISTS telemetry_rejected_events ("
                     "id SERIAL PRIMARY KEY, "
@@ -748,6 +750,12 @@ class Database:
                 batch_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
                 if "received_at_us" not in batch_cols:
                     cur.execute("ALTER TABLE telemetry_batches ADD COLUMN received_at_us BIGINT")
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                ev_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                if "error_fingerprint" not in ev_cols:
+                    cur.execute("ALTER TABLE telemetry_events ADD COLUMN error_fingerprint TEXT")
+                if "received_at_us" not in ev_cols:
+                    cur.execute("ALTER TABLE telemetry_events ADD COLUMN received_at_us BIGINT")
                 cur.execute(
                     "CREATE TABLE IF NOT EXISTS telemetry_rejected_events ("
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -765,6 +773,14 @@ class Database:
                 )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_batches_org_received_us ON telemetry_batches (organization_id, received_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_events_org_err_fp "
+                "ON telemetry_events (organization_id, error_fingerprint, occurred_at_us DESC)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_events_org_received_us "
+                "ON telemetry_events (organization_id, received_at_us)"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rejected_events_org_received_us "
@@ -805,7 +821,38 @@ class Database:
                     updated_any = True
                 if not updated_any:
                     break
-        return {"batchesBackfilled": batches_backfilled}
+
+        events_backfilled = 0
+        while True:
+            with self.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.adapt_sql(
+                        "SELECT event_id, received_at FROM telemetry_events WHERE received_at_us IS NULL "
+                        "ORDER BY event_id ASC LIMIT ?"
+                    ),
+                    (chunk,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    break
+                updated_any = False
+                for r in rows:
+                    eid = str(r["event_id"] if hasattr(r, "keys") else r[0])
+                    recv_raw = r["received_at"] if hasattr(r, "keys") else r[1]
+                    try:
+                        _d, _c, recv_us = parse_rfc3339_utc(str(recv_raw))
+                    except ValueError:
+                        recv_us = 0
+                    cur.execute(
+                        self.adapt_sql("UPDATE telemetry_events SET received_at_us = ? WHERE event_id = ?"),
+                        (recv_us, eid),
+                    )
+                    events_backfilled += 1
+                    updated_any = True
+                if not updated_any:
+                    break
+        return {"batchesBackfilled": batches_backfilled, "eventsBackfilled": events_backfilled}
 
     def health_check(self) -> bool:
         try:

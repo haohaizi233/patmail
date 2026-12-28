@@ -734,6 +734,10 @@ _COVERAGE_KEYS = (
     "disappeared_mid_window",
     "revoked",
     "device_drift",
+    "missing_terminal",
+    "critical_rejection",
+    "post_window_backfill",
+    "manual_only",
     "no_business",
     "unobservable",
 )
@@ -762,6 +766,7 @@ def _classify_device_coverage(
     excluded_devices: set[str] | None = None,
     per_device_metrics: dict[str, dict[str, Any]] | None = None,
     total_verified_items: int | None = None,
+    strict_expected_only: bool = False,
 ) -> dict[str, Any]:
     """Classify every expected/observed device against real /api/v1/installations & analytics.py healthStatus."""
     statuses: dict[str, str] = {}
@@ -771,7 +776,10 @@ def _classify_device_coverage(
         inst_id = str(item.get("installation_id") or "")
         if inst_id:
             latest_map[inst_id] = item
-    target_ids = sorted(({*(expected_devices or []), *latest_map.keys()}) - excluded)
+    if strict_expected_only and expected_devices is not None:
+        target_ids = sorted(set(expected_devices) - excluded)
+    else:
+        target_ids = sorted(({*(expected_devices or []), *latest_map.keys()}) - excluded)
 
     win_start: datetime | None = None
     win_end: datetime | None = None
@@ -812,16 +820,25 @@ def _classify_device_coverage(
             statuses[inst_id] = "never_reported"
             continue
         in_win = inst_id in sample_in_window or (win_start is not None and win_end is not None and win_start <= latest_dt < win_end)
-        if in_win:
-            dev_m = (per_device_metrics or {}).get(inst_id)
+        dev_m = (per_device_metrics or {}).get(inst_id)
+        if in_win or (win_start is not None and win_end is not None and latest_dt >= win_start):
             if dev_m is None or dev_m.get("scopeVerified") is False:
                 statuses[inst_id] = "unobservable"
             elif not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0:
                 statuses[inst_id] = "device_drift"
-            elif int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
-                statuses[inst_id] = "no_business"
+            elif int(dev_m.get("missingTerminalRuns") or 0) > 0:
+                statuses[inst_id] = "missing_terminal"
+            elif int(dev_m.get("criticalRejectedEvents") or 0) > 0:
+                statuses[inst_id] = "critical_rejection"
+            elif str(dev_m.get("syncTrigger") or "").lower() == "manual":
+                statuses[inst_id] = "manual_only"
+            elif in_win:
+                if int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
+                    statuses[inst_id] = "no_business"
+                else:
+                    statuses[inst_id] = "reported_in_window"
             else:
-                statuses[inst_id] = "reported_in_window"
+                statuses[inst_id] = "post_window_backfill"
         elif health_status in {"stale", "delayed", "offline"}:
             statuses[inst_id] = health_status
         else:
@@ -890,6 +907,10 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "disappeared_mid_window",
         "revoked",
         "device_drift",
+        "missing_terminal",
+        "critical_rejection",
+        "post_window_backfill",
+        "manual_only",
         "unobservable",
     )
     anomalies.extend(
@@ -908,6 +929,8 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "DEVICES_SYNC_FAILED",
         "DEVICES_DISAPPEARED_MID_WINDOW",
         "DEVICES_DEVICE_DRIFT",
+        "DEVICES_MISSING_TERMINAL",
+        "DEVICES_CRITICAL_REJECTION",
     )
     if any(a.startswith(hard_prefixes) for a in anomalies):
         return "FIELD_ANOMALY", anomalies
@@ -963,6 +986,8 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
         state.setdefault("samples", [])
         state.setdefault("livePhasesSeen", [])
         state.setdefault("expectedDevices", [])
+        state.setdefault("explicitTargetList", False)
+        state.setdefault("untrackedOrgInstallations", [])
         state.setdefault("excludedDevices", {})
         state.setdefault("deviceTimeline", {})
         state.setdefault(
@@ -981,6 +1006,8 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                 "maxWindowGapSec": max_win_gap_sec,
             },
             "expectedDevices": [],
+            "explicitTargetList": False,
+            "untrackedOrgInstallations": [],
             "excludedDevices": {},
             "deviceTimeline": {},
             "status": "PENDING_FIELD",
@@ -991,6 +1018,9 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
             "updatedAt": _now_iso(),
         }
 
+    if req_expected:
+        state["explicitTargetList"] = True
+    explicit_target_list = bool(state.get("explicitTargetList"))
     for dev_id in req_excluded:
         state["excludedDevices"][dev_id] = exclude_reason
     excluded_set = set(state["excludedDevices"].keys())
@@ -1044,16 +1074,25 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                     rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}", token=token, timeout=10)
                     items = insts.get("items") or []
                     last_installations = items
+                    untracked_ids: list[str] = []
                     for i in items:
                         iid = str(i.get("installation_id") or "")
-                        if iid and iid not in excluded_set:
+                        if not iid or iid in excluded_set:
+                            continue
+                        if explicit_target_list:
+                            if iid not in expected_set:
+                                untracked_ids.append(iid)
+                        else:
                             expected_set.add(iid)
                     state["expectedDevices"] = sorted(expected_set)
+                    state["untrackedOrgInstallations"] = sorted(set(untracked_ids))
                     in_window_ids: list[str] = []
                     per_device_metrics: dict[str, dict[str, Any]] = {}
                     for i in items:
                         iid = str(i.get("installation_id") or "")
                         if not iid or iid in excluded_set:
+                            continue
+                        if explicit_target_list and iid not in expected_set:
                             continue
                         dt_r = _parse_iso_utc(i.get("last_received_at"))
                         dt_s = _parse_iso_utc(i.get("last_sync_at"))
@@ -1070,18 +1109,26 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                                 "verifiedCount": 0,
                                 "consistent": False,
                                 "driftCount": 0,
+                                "criticalRejectedEvents": 0,
                                 "scopeVerified": False,
                                 "healthStatus": str(i.get("healthStatus") or "unknown"),
                                 "lastSyncError": i.get("last_sync_error") or "SCOPE_UNVERIFIED",
                             }
                         else:
+                            rej_breakdown = dev_rec.get("rejectionBreakdown") or []
+                            perm_rej = sum(int(x.get("count") or 0) for x in rej_breakdown if isinstance(x, dict) and x.get("permanent"))
+                            unattr_rej = int(dev_rec.get("unattributedHistoricalRejections") or 0)
+                            critical_rej = perm_rej + unattr_rej
+                            sync_trigger = str(i.get("last_sync_trigger") or i.get("last_sync_source") or "").strip() or None
                             per_device_metrics[iid] = {
                                 "runCount": int(dev_rec.get("runCount") or 0),
                                 "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
                                 "consistent": bool(dev_rec.get("consistent", True)),
                                 "driftCount": int(dev_rec.get("projectionDriftCount") or 0),
                                 "rejectedEvents": int(dev_rec.get("rejectedEvents") or 0),
+                                "criticalRejectedEvents": critical_rej,
                                 "missingTerminalRuns": int(dev_rec.get("missingTerminalRuns") or 0),
+                                "syncTrigger": sync_trigger,
                                 "scopeVerified": True,
                                 "healthStatus": str(i.get("healthStatus") or "unknown"),
                                 "lastSyncError": i.get("last_sync_error"),
@@ -1121,6 +1168,7 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                 excluded_devices=excluded_set,
                 per_device_metrics=last_per_device,
                 total_verified_items=last_verified_items,
+                strict_expected_only=explicit_target_list,
             )
         if time.monotonic() >= deadline:
             break
