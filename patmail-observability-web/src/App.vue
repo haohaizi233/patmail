@@ -33,6 +33,13 @@ import {
   formatDateInTimeZone,
   validateDateRangeInput,
 } from './utils/report-date'
+import {
+  completenessLabelZh,
+  computeRunShareBreakdown,
+  computeVerificationPassRate,
+  formatIdentityCount,
+  runGroupLabelZh,
+} from './utils/metric-semantics'
 
 type PageId =
   | 'overview'
@@ -69,6 +76,14 @@ const departmentMetrics = ref<DepartmentMetric[]>([])
 const baselines = ref<BaselineItem[]>([])
 const runs = ref<WorkflowRunItem[]>([])
 const runsTotal = ref(0)
+const runsAllTotal = ref(0)
+const runFilterGroup = ref<'counted' | 'all' | 'subflow' | 'orphan' | 'uncounted'>('counted')
+const runGroupCounts = ref<Record<'counted' | 'subflow' | 'orphan' | 'uncounted', number>>({
+  counted: 0,
+  subflow: 0,
+  orphan: 0,
+  uncounted: 0,
+})
 const runsOffset = ref(0)
 const runsLimit = 25
 const selectedRunId = ref('')
@@ -294,12 +309,22 @@ async function loadCurrentPage(): Promise<void> {
       const params = buildDateQueryParams(dateFrom.value, dateTo.value, {
         ...(runFilterWorkflow.value ? { workflowId: runFilterWorkflow.value } : {}),
         ...(runFilterStatus.value ? { status: runFilterStatus.value } : {}),
+        runGroup: runFilterGroup.value,
         limit: String(runsLimit),
         offset: String(runsOffset.value),
       })
-      const res = await apiGet<{ total: number; items: WorkflowRunItem[] }>(`/api/v1/workflow-runs?${params.toString()}`, tok, controller.signal)
+      const res = await apiGet<{
+        total: number
+        allTotal?: number
+        groupCounts?: Record<'counted' | 'subflow' | 'orphan' | 'uncounted', number>
+        items: WorkflowRunItem[]
+      }>(`/api/v1/workflow-runs?${params.toString()}`, tok, controller.signal)
       runs.value = res.items
       runsTotal.value = res.total
+      runsAllTotal.value = res.allTotal ?? res.total
+      if (res.groupCounts) {
+        runGroupCounts.value = res.groupCounts
+      }
     } else if (activePage.value === 'trace' && selectedRunId.value) {
       const traceUrl = selectedInstallationId.value
         ? `/api/v1/installations/${encodeURIComponent(selectedInstallationId.value)}/workflow-runs/${encodeURIComponent(selectedRunId.value)}/spans`
@@ -353,9 +378,63 @@ async function createBaseline(): Promise<void> {
 
 function drillToWorkflow(workflowId: string): void {
   runFilterWorkflow.value = workflowId
+  runFilterGroup.value = 'counted'
   runsOffset.value = 0
   activePage.value = 'runs'
 }
+
+function drillToCountedRuns(): void {
+  runFilterWorkflow.value = ''
+  runFilterStatus.value = ''
+  runFilterGroup.value = 'counted'
+  runsOffset.value = 0
+  if (activePage.value === 'runs') {
+    void loadCurrentPage()
+  } else {
+    activePage.value = 'runs'
+  }
+}
+
+function selectRunGroup(group: 'counted' | 'all' | 'subflow' | 'orphan' | 'uncounted'): void {
+  runFilterGroup.value = group
+  runsOffset.value = 0
+  void loadCurrentPage()
+}
+
+const overviewRunShares = computed(() =>
+  overview.value
+    ? computeRunShareBreakdown(overview.value)
+    : { completedPct: '暂无可核验结果', partialPct: '暂无可核验结果', failedPct: '暂无可核验结果', remainingCount: 0 },
+)
+
+const overviewUnitPassSummary = computed(() => {
+  const units = overview.value?.volumeByUnit ?? []
+  if (!units.length) return { primary: '暂无可核验结果', detail: '暂无分单位业务核验记录' }
+  const first = units[0]
+  const r = computeVerificationPassRate(first.verified, first.failed)
+  const detail = units
+    .slice(0, 3)
+    .map(u => {
+      const ur = computeVerificationPassRate(u.verified, u.failed)
+      return ur.denominator > 0 ? `${u.verified}/${ur.denominator} (${ur.label})` : ur.label
+    })
+    .join(' · ')
+  return {
+    primary: r.denominator > 0 ? `${first.verified}/${r.denominator} · ${r.label}` : r.label,
+    detail: units.length > 1 ? `按单位分列：${detail}` : `跳过 ${first.skipped} 项不计入分母`,
+  }
+})
+
+const overviewQualityHint = computed(() => {
+  const ov = overview.value
+  if (!ov) return ''
+  const parts: string[] = []
+  if (ov.catalogSnapshotConsistent === false) parts.push('计量目录快照待同步')
+  if ((ov.unknownOutcomeRunCount ?? 0) > 0) parts.push(`未知结果 ${ov.unknownOutcomeRunCount} 次`)
+  if ((ov.workflowPartialCount ?? 0) > 0) parts.push(`部分完成 ${ov.workflowPartialCount} 次`)
+  if (ov.unsyncedInstallations > 0) parts.push(`未同步终端 ${ov.unsyncedInstallations} 台`)
+  return parts.join(' · ')
+})
 
 function applyQuickDate(preset: 'today' | 'yesterday' | '7d' | '30d'): void {
   activeQuickDate.value = preset
@@ -532,31 +611,37 @@ onBeforeUnmount(() => {
           :catalog-recovery-pending="overview?.catalogRecoveryPending"
         />
         <div v-if="overview" class="kpi-grid">
-          <div class="kpi kpi-clickable" @click="activePage = 'runs'">
-            <span>工作流执行 / 页面访问</span>
+          <div class="kpi kpi-clickable" data-testid="kpi-effective-runs" @click="drillToCountedRuns">
+            <span>有效执行 / 页面访问</span>
             <strong>{{ overview.totalRuns }} / {{ overview.pageVisitCount ?? 0 }}</strong>
-            <small>完成 {{ overview.workflowCompletedCount ?? 0 }} · 部分 {{ overview.workflowPartialCount ?? 0 }} · 失败 {{ overview.workflowFailedCount ?? 0 }} · 无增量 {{ overview.noOpRunCount ?? 0 }}</small>
+            <small>
+              完成 {{ overviewRunShares.completedPct }} · 部分 {{ overviewRunShares.partialPct }} · 失败 {{ overviewRunShares.failedPct }}
+              <template v-if="overviewRunShares.remainingCount > 0"> · 其他 {{ overviewRunShares.remainingCount }} 次</template>
+            </small>
           </div>
-          <div class="kpi">
-            <span>活跃终端 / 已识别用户</span>
-            <strong>{{ overview.activeTerminals ?? 0 }} / {{ overview.activeUsers }}</strong>
-            <small>{{ overview.identityMode === 'terminal_only' ? '仅终端标识（未上报员工身份）' : '终端与假名化用户分离统计' }}</small>
+          <div class="kpi" data-testid="kpi-identity">
+            <span>活跃终端 / 员工身份</span>
+            <strong>{{ overview.activeTerminals ?? 0 }} 台</strong>
+            <small>{{ formatIdentityCount(overview.identityMode, overview.activeUsers, overview.activeTerminals) }}</small>
           </div>
           <div class="kpi kpi-clickable" @click="activePage = 'workflows'">
             <span>已确认业务操作 / 指标事实</span>
             <strong>{{ overview.confirmedOperationCount ?? 0 }} / {{ overview.measurementFactCount ?? 0 }}</strong>
             <small>按唯一逻辑操作去重 · 分单位产量见下方分组卡片</small>
           </div>
-          <div class="kpi">
-            <span>已确认成功率</span>
-            <strong>{{ formatRate(overview.confirmedSuccessRate) }}</strong>
-            <small>unknown {{ overview.unknownOutcomeRunCount ?? 0 }} 笔旁路明示，不计入成功</small>
+          <div class="kpi" data-testid="kpi-verification-rate">
+            <span>业务核验率（按单位分列）</span>
+            <strong>{{ overviewUnitPassSummary.primary }}</strong>
+            <small>{{ overviewUnitPassSummary.detail }}</small>
           </div>
           <div class="kpi kpi-clickable" @click="activePage = 'baselines'">
             <span>节省工时估算</span>
             <strong>{{ formatSavedHoursDisplay(overview.estimatedSavedHours) }}</strong>
             <small>人工基准 {{ overview.baselineWorkloadHours ?? '未配置' }} · 自动化耗时 {{ overview.automationWallClockHours ?? 0 }}h</small>
           </div>
+        </div>
+        <div v-if="overviewQualityHint" class="alert-banner warn" data-testid="overview-quality-hint">
+          数据质量提示：{{ overviewQualityHint }}
         </div>
         <BusinessVolumeGrid v-if="overview?.volumeByUnit?.length" :items="overview.volumeByUnit" />
       </template>
@@ -741,6 +826,48 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="filter-bar">
+          <div class="quick-date-group" role="group" aria-label="运行诊断分组">
+            <button
+              class="quick-date-btn"
+              :class="{ active: runFilterGroup === 'counted' }"
+              data-testid="run-group-counted"
+              @click="selectRunGroup('counted')"
+            >
+              {{ runGroupLabelZh('counted') }} {{ runGroupCounts.counted }}
+            </button>
+            <button
+              class="quick-date-btn"
+              :class="{ active: runFilterGroup === 'all' }"
+              data-testid="run-group-all"
+              @click="selectRunGroup('all')"
+            >
+              {{ runGroupLabelZh('all') }} {{ runsAllTotal }}
+            </button>
+            <button
+              class="quick-date-btn"
+              :class="{ active: runFilterGroup === 'orphan' }"
+              data-testid="run-group-orphan"
+              @click="selectRunGroup('orphan')"
+            >
+              {{ runGroupLabelZh('orphan') }} {{ runGroupCounts.orphan }}
+            </button>
+            <button
+              class="quick-date-btn"
+              :class="{ active: runFilterGroup === 'subflow' }"
+              data-testid="run-group-subflow"
+              @click="selectRunGroup('subflow')"
+            >
+              {{ runGroupLabelZh('subflow') }} {{ runGroupCounts.subflow }}
+            </button>
+            <button
+              class="quick-date-btn"
+              :class="{ active: runFilterGroup === 'uncounted' }"
+              data-testid="run-group-uncounted"
+              @click="selectRunGroup('uncounted')"
+            >
+              {{ runGroupLabelZh('uncounted') }} {{ runGroupCounts.uncounted }}
+            </button>
+          </div>
           <input v-model="runFilterWorkflow" class="field-input" style="min-width: 220px;" placeholder="按 workflowId 筛选" />
           <select v-model="runFilterStatus" class="field-select">
             <option value="">全部状态</option>
@@ -780,8 +907,9 @@ onBeforeUnmount(() => {
                 <td class="tabular">{{ r.item_verified }} / {{ r.item_failed }} / {{ r.item_unknown }}</td>
                 <td>
                   <span class="badge" :class="(r.completeness_status || (r.data_complete ? 'complete' : 'partial')) === 'complete' ? 'ok' : 'warn'">
-                    {{ r.completeness_status || (r.data_complete ? 'complete' : 'partial') }}
+                    {{ completenessLabelZh(r.completeness_status || (r.data_complete ? 'complete' : 'partial')) }}
                   </span>
+                  <small v-if="r.run_group" class="muted" style="margin-left: 6px;">{{ runGroupLabelZh(r.run_group) }}</small>
                 </td>
                 <td><button class="btn sm" @click="openTrace(r.run_id, r.installation_id ?? '')">查看链路</button></td>
               </tr>
@@ -844,21 +972,44 @@ onBeforeUnmount(() => {
           <table>
             <thead>
               <tr>
-                <th>指纹</th>
+                <th>指纹 / 组件</th>
                 <th>工作流</th>
                 <th>分类 / 错误码</th>
-                <th>次数</th>
+                <th>事件数 / 影响运行</th>
+                <th>样本运行</th>
                 <th>主版本</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="er in errors" :key="er.fingerprint">
-                <td><code>{{ er.fingerprint }}</code></td>
+              <tr v-for="er in errors" :key="er.fingerprint" :data-testid="`error-row-${er.component_id || er.fingerprint}`">
+                <td>
+                  <div class="wf-cell">
+                    <code>{{ er.fingerprint }}</code>
+                    <small>{{ er.component_id || 'unknown' }}</small>
+                  </div>
+                </td>
                 <td><strong>{{ workflowLabel(er.workflow_id) }}</strong></td>
                 <td class="mono">{{ er.error_category }} / {{ er.error_code }}</td>
-                <td class="tabular"><strong>{{ er.occurrence_count }}</strong></td>
+                <td class="tabular">
+                  <strong>{{ er.eventCount ?? er.occurrence_count }}</strong> / {{ er.affectedRunCount ?? 0 }}
+                  <span v-if="er.attributionEvidence === 'EVIDENCE_MISSING'" class="badge warn" style="margin-left: 6px;">证据不足</span>
+                </td>
+                <td>
+                  <div v-if="er.sampleRuns?.length" class="unit-badges">
+                    <button
+                      v-for="sr in er.sampleRuns"
+                      :key="`${sr.installationId}:${sr.runId}`"
+                      class="btn sm"
+                      type="button"
+                      @click="openTrace(sr.runId, sr.installationId)"
+                    >
+                      {{ sr.runId }}
+                    </button>
+                  </div>
+                  <small v-else class="muted">无可用样本</small>
+                </td>
                 <td class="mono">{{ er.primary_version || '-' }}</td>
                 <td><span :class="statusBadgeClass(er.status)">{{ er.status }}</span></td>
                 <td>

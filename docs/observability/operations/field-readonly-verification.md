@@ -31,7 +31,7 @@ curl -sS -H "Authorization: Bearer $PILOT_READ_TOKEN" \
 - **25 / 64 差额核查**：调用 `GET /api/v1/workflow-runs?from=${TARGET_DATE}&to=${TARGET_DATE}`，检查 `groupCounts`（`counted + subflow + orphan + uncounted == allTotal`）。
 - **3 条 `open_` 多余投影与 1 条缺失终态**：在隔离副本上运行只读校验：
   ```bash
-  python -m app.cli rebuild-projections --org-id <org-id> --from "${TARGET_DATE}" --to "${TARGET_DATE}" --verify-only
+  python -m app.cli rebuild-projections --org-id <org-id> --date-from "${TARGET_DATE}" --date-to "${TARGET_DATE}" --verify-only
   ```
   不得仅根据 `open_` 前缀删除记录；缺失原始事件的投影需结合留存期证据判断。
 - **年费 4 条错误**：调用 `GET /api/v1/errors`，对照 `eventCount` 与 `affectedRunCount`，通过 `sampleRuns` 中的 `(installationId, runId)` 下钻到具体步骤。历史无结构化原因的条目保留未知，不倒填原因码。

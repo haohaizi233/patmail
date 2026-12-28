@@ -158,6 +158,7 @@ export interface WorkflowRunItem {
   has_wal_pending: number
   data_complete: number
   completeness_status?: string
+  run_group?: string
 }
 
 export interface SpanItem {
@@ -188,6 +189,15 @@ export interface ErrorItem {
   primary_version: string | null
   sample_run_id: string | null
   recoverable: number
+  eventCount?: number
+  affectedRunCount?: number
+  attributionEvidence?: string
+  sampleRuns?: Array<{
+    installationId: string
+    runId: string
+    workflowId: string
+    occurredAt: string
+  }>
 }
 
 export interface InstallationItem {
@@ -399,7 +409,6 @@ export async function fetchWorkflowCatalog(
   if (!options.force && cachedCatalogItems.length > 0 && inflightCatalogToken === token) {
     return { status: 'loaded', items: [...cachedCatalogItems] }
   }
-  const mySeq = ++catalogSeq
   if (!options.force && inflightCatalog && inflightCatalogToken === token) {
     try {
       const items = await inflightCatalog
@@ -409,6 +418,8 @@ export async function fetchWorkflowCatalog(
       return { status: msg.includes('403') ? 'forbidden' : 'error', items: [...cachedCatalogItems], error: msg }
     }
   }
+  // Increment sequence ONLY when starting a new physical network request so concurrent callers share the in-flight promise cleanly.
+  const mySeq = ++catalogSeq
   inflightCatalogToken = token
   const req = apiGet<{ items: WorkflowCatalogEntry[] }>('/api/v1/catalog/workflows', token, options.signal).then(res => {
     if (!Array.isArray(res?.items)) {
