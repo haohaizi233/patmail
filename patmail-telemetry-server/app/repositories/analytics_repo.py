@@ -1680,10 +1680,10 @@ class AnalyticsRepository:
                     "SELECT event_id, installation_id, run_id, workflow_id, extension_version, "
                     "error_category, error_code, error_fingerprint, occurred_at_us "
                     "FROM telemetry_events "
-                    "WHERE organization_id = ? AND (error_code IS NOT NULL OR event_type LIKE '%.failed')"
+                    "WHERE organization_id = ? AND (error_code IS NOT NULL OR event_type LIKE ?)"
                     f"{dept_sql}{ev_extra}{ev_time_sql}"
                 ),
-                tuple([scope.organization_id, *dept_params, *ev_extra_params, *ev_time_params]),
+                tuple([scope.organization_id, "%.failed", *dept_params, *ev_extra_params, *ev_time_params]),
             )
             err_events = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
