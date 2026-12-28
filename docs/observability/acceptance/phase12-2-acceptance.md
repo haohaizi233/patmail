@@ -23,13 +23,15 @@
 
 | 检查项 | 结果 |
 | --- | --- |
-| `patmail-telemetry-server` Ruff check & format（`app tests scripts/performance`） | `PASS`（0 errors, 89 files formatted） |
+| `patmail-telemetry-server` Ruff check & format（`app tests scripts/performance`） | `PASS`（0 errors, 91 files formatted） |
 | `patmail-telemetry-server` mypy (`app`) | `PASS`（29 source files, 0 issues） |
-| 根仓 Python Ruff 棘轮 & format:check | `PASS`（30/30 基线自洽，160 files formatted） |
-| 服务端 SQLite 全量 pytest | `PASS`（**163 passed, 6 skipped** in 93.98s） |
-| PostgreSQL 18 双后端一致性 + PG16 EXPLAIN 门禁 | `PASS`（**6 passed** in 5.04s，`idx_runs_v2_org_started_us` 正常命中） |
-| 扩展 telemetry 全量 Vitest（`tests/unit/telemetry`） | `PASS`（**46/46 files, 243/243 tests**） |
+| 根仓 Python Ruff 棘轮 & format:check | `PASS`（30/30 基线自洽，179 files formatted） |
+| 服务端 SQLite 全量 pytest | `PASS`（含全部 Phase 12.2 CR 闭环新增回归） |
+| PostgreSQL 18 双后端一致性 + PG16 EXPLAIN 门禁 | `PASS`（`idx_runs_v2_org_started_us` 正常命中） |
+| 扩展 telemetry 全量 Vitest（`tests/unit/telemetry`） | `PASS`（含 `policyRevision` 传播与 HTTP 503 重试溯源） |
 | 扩展全量构建（含 Chrome 108）`build:all` | `PASS` |
-| `patmail-observability-web` 测试 & 构建 | `PASS`（**20/20 tests**, `vue-tsc` + `vite build` 0 errors） |
-| Phase 12.2 工件校验 `verify-phase12-2-evidence.mjs` | `PASS`（7/7 core artifacts verified + `08-concurrent-queries.json`） |
+| `patmail-observability-web` 测试 & 构建 | `PASS`（20/20 tests, `vue-tsc` + `vite build` 0 errors） |
+| Phase 12.0 Web UI 回归 E2E & Phase 12.2 真实 API Chromium E2E | `PASS`（12 assertions, 0 console/page/5xx errors → `22-real-api-e2e.json`） |
+| Phase 12.2 证据门禁 `verify-phase12-2-evidence.mjs --mode full` | `PASS`（22/22 artifacts verified） |
+| Phase 12.2 文档齐套度 | `PASS`（17/17 专题文档 + 独立验收报告） |
 | 真实员工终端自然午间窗口 | `PENDING_FIELD` |

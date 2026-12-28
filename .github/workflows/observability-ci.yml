@@ -75,12 +75,18 @@ jobs:
         run: mypy app
       - name: pytest (SQLite + Phase 9.1-R regressions)
         run: pytest -v
-      - name: Upload Phase 12.0 SQLite evidence
+      - name: Generate and verify Phase 12.2 Tier-1 CI evidence
+        run: |
+          python scripts/performance/run_phase12_2_evidence.py --mode ci --out-dir ../artifacts/observability/phase12-2
+          node ../patmail-extension/scripts/ci/verify-phase12-2-evidence.mjs --mode ci --dir ../artifacts/observability/phase12-2 --sha "${{ github.sha }}"
+      - name: Upload Phase 12.0 & 12.2 SQLite evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: observability-phase12-0-sqlite-evidence
-          path: artifacts/observability/phase12-0/**
+          path: |
+            artifacts/observability/phase12-0/**
+            artifacts/observability/phase12-2/**
 
   telemetry-server-postgres:
     name: Telemetry Server (PostgreSQL 16 Smoke)
@@ -473,6 +479,7 @@ jobs:
           xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-2-ops.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -487,6 +494,7 @@ jobs:
             artifacts/observability/phase11-1/**
             artifacts/observability/phase12-0/**
             artifacts/observability/phase12-1/**
+            artifacts/observability/phase12-2/**
 
   r52f-chromium-idb-faults:
     name: R5.2F Chromium IDB Faults (AC1178)
@@ -746,3 +754,53 @@ jobs:
         with:
           name: observability-merged-evidence
           path: artifacts/observability/merged-evidence.json
+
+  phase12-2-postgres-scale:
+    name: Phase 12.2 PG16 Scale Benchmark (Tier-2)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: patmail_telemetry_bench
+          POSTGRES_USER: patmail
+          POSTGRES_PASSWORD: ci-bench-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U patmail -d patmail_telemetry_bench"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: patmail-telemetry-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" psycopg2-binary
+      - name: Run Enterprise 100k-run / 1M-event uncached PG16 benchmark
+        run: |
+          python scripts/performance/benchmark_queries.py \
+            --profile enterprise \
+            --max-raw-events 1000000 \
+            --samples 30 \
+            --warmup 3 \
+            --no-cache \
+            --database-url postgresql://patmail:ci-bench-password@127.0.0.1:5432/patmail_telemetry_bench \
+            --label ci-pg16-enterprise-1m-uncached \
+            --out ../artifacts/observability/phase12-2/07-postgres-scale.json \
+            --plan-out ../artifacts/observability/phase12-2/04-query-plans-pg16.json
+      - name: Upload Tier-2 PG16 scale evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: observability-phase12-2-pg-scale
+          path: artifacts/observability/phase12-2/**

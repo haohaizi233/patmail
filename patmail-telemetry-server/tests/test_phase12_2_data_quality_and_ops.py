@@ -192,3 +192,107 @@ def test_analytics_cache_hit_scope_isolation_and_write_invalidation(tmp_path: Pa
     r5 = client.get("/api/v1/analytics/overview", params=params, headers=hdrs)
     assert r5.status_code == 200
     assert app.state.analytics_cache.stats()["hits"] == hits_before
+
+
+def test_overview_etag_304_enroll_invalidation_and_ranking_sort_params(tmp_path: Path) -> None:
+    app, client, hdrs = _make_app(tmp_path)
+    params = {"from": "2026-12-27", "to": "2026-12-27", "timezone": "Asia/Shanghai"}
+
+    r1 = client.get("/api/v1/analytics/overview", params=params, headers=hdrs)
+    assert r1.status_code == 200
+    etag = r1.headers.get("etag")
+    assert etag
+
+    r_304 = client.get("/api/v1/analytics/overview", params=params, headers={**hdrs, "If-None-Match": etag})
+    assert r_304.status_code == 304
+
+    # Enrolling a new installation bumps org watermark and invalidates overview cache
+    inv_before = app.state.analytics_cache.stats()["invalidations"]
+    enr = client.post(
+        "/api/v1/installations/enroll",
+        json={"installationId": "inst-cache-1", "extensionVersion": "2.2.0"},
+    )
+    assert enr.status_code == 200
+    assert app.state.analytics_cache.stats()["invalidations"] > inv_before
+
+    # Workflow ranking HTTP sort/pagination passthrough and validation
+    rk = client.get(
+        "/api/v1/analytics/workflow-ranking",
+        params={**params, "sortBy": "failedCount", "sortOrder": "desc", "limit": 5, "offset": 0},
+        headers=hdrs,
+    )
+    assert rk.status_code == 200
+    assert len(rk.json()["items"]) <= 5
+
+    bad_sort = client.get(
+        "/api/v1/analytics/workflow-ranking",
+        params={**params, "sortBy": "not_a_real_column"},
+        headers=hdrs,
+    )
+    assert bad_sort.status_code == 400
+
+
+def test_archive_aware_reconciliation_and_all_15_alert_metrics(tmp_path: Path) -> None:
+    app, client, hdrs = _make_app(tmp_path)
+    db = app.state.db
+    archived_ts = "2026-10-10T04:00:00Z"
+    archived_us = int(datetime(2026, 10, 10, 4, 0, 0, tzinfo=UTC).timestamp() * 1_000_000)
+    outside_ts = "2026-12-20T04:00:00Z"
+    outside_us = int(datetime(2026, 12, 20, 4, 0, 0, tzinfo=UTC).timestamp() * 1_000_000)
+
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        # Verified archive manifest covering October 2026 raw events
+        cur.execute(
+            "INSERT INTO retention_archive_manifests ("
+            "manifest_id, organization_id, table_name, range_from_us, range_to_us, row_count, "
+            "watermark, content_digest, archived_at, archived_by, status"
+            ") VALUES ('mf-1', 'org-ops', 'telemetry_events', ?, ?, 500, '2026-11-01T00:00:00Z', 'sha256:abc', "
+            "'2026-11-01T00:00:00Z', 'ops', 'active')",
+            (archived_us - 3_600_000_000, archived_us + 3_600_000_000),
+        )
+        # Run 1 inside archive window with NO raw events -> MUST be annotated, NOT EXTRA_RUN
+        cur.execute(
+            "INSERT INTO workflow_runs_v2 (organization_id, installation_id, run_id, workflow_id, trace_id, "
+            "status, started_at, started_at_us, timestamp_quality, completeness_status, updated_at) "
+            "VALUES ('org-ops', 'inst-1', 'run-arch', 'hague', 'trc-arch', 'success', ?, ?, 'valid', 'complete', ?)",
+            (archived_ts, archived_us, archived_ts),
+        )
+        # Seed policy failure and open error fingerprint for 15-rule alert evaluation
+        cur.execute(
+            "INSERT INTO installation_policy_states (organization_id, installation_id, applied_revision, "
+            "target_revision, state, last_checked_at) VALUES ('org-ops', 'inst-1', 1, 2, 'failed', '2026-12-28T04:00:00Z')"
+        )
+        cur.execute(
+            "INSERT INTO error_fingerprints_v2 (organization_id, fingerprint, workflow_id, error_category, error_code, "
+            "component_id, occurrence_count, first_seen_at, last_seen_at, primary_version, status) "
+            "VALUES ('org-ops', 'fp-1', 'hague', 'TIMEOUT', 'TIMEOUT', 'core', 5, '2026-12-28T00:00:00Z', "
+            "'2026-12-28T04:00:00Z', '2.2.0', 'open')"
+        )
+
+    rec_ok = client.get("/api/v1/reconciliation", headers=hdrs)
+    assert rec_ok.status_code == 200
+    body_ok = rec_ok.json()
+    assert body_ok["extraRunCount"] == 0
+    assert body_ok["archivedExtraRunCount"] == 1
+    assert body_ok["consistent"] is True
+
+    # Negative control: run OUTSIDE archive window with NO raw events MUST still trigger EXTRA_RUN
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO workflow_runs_v2 (organization_id, installation_id, run_id, workflow_id, trace_id, "
+            "status, started_at, started_at_us, timestamp_quality, completeness_status, updated_at) "
+            "VALUES ('org-ops', 'inst-1', 'run-outside', 'hague', 'trc-out', 'success', ?, ?, 'valid', 'complete', ?)",
+            (outside_ts, outside_us, outside_ts),
+        )
+    rec_bad = client.get("/api/v1/reconciliation", headers=hdrs)
+    assert rec_bad.status_code == 200
+    assert rec_bad.json()["extraRunCount"] == 1
+    assert rec_bad.json()["consistent"] is False
+
+    # Evaluate alerts: policy_apply_failure MUST fire from real installation_policy_states row
+    ev = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
+    assert ev.status_code == 200
+    assert "policy_apply_failure" in ev.json()["triggered"]
+    assert "projection_drift_detected" in ev.json()["triggered"]

@@ -158,7 +158,7 @@ describe('Phase 12.2 retry origin & post-ACK sync session receipt', () => {
     const sentBodies: Record<string, unknown>[] = []
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       sentUrls.push(url)
-      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
       sentBodies.push(body)
       if (url.endsWith('/sync-sessions')) {
         return new Response(JSON.stringify({ ok: true }), { status: 200 })
@@ -227,5 +227,77 @@ describe('Phase 12.2 retry origin & post-ACK sync session receipt', () => {
     expect(receipt.rootTrigger).toBe('manual')
     expect(receipt.queueState).toBe('drained')
     expect(receipt.cohortHighWaterSeq).toBe(1)
+  })
+
+  it('preserves manual rootTrigger across HTTP 503 retry and propagates updatePolicy revision', async () => {
+    const { store, getSyncState } = createMockStore()
+    let statusCode = 503
+    const sentUrls: string[] = []
+    const sentBodies: Record<string, unknown>[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      sentUrls.push(url)
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      sentBodies.push(body)
+      if (url.endsWith('/sync-sessions')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (statusCode !== 200) {
+        const sc = statusCode
+        statusCode = 200
+        return new Response('unavailable', { status: sc })
+      }
+      return new Response(
+        JSON.stringify({
+          protocolVersion: 1,
+          batchId: String(body.batchId),
+          acceptedEventIds: ['ev-1'],
+          duplicateEventIds: [],
+          rejectedEvents: [],
+          serverTime: '2026-12-28T04:20:00Z',
+        }),
+        { status: 200 }
+      )
+    })
+
+    let currentNow = Date.parse('2026-12-28T12:20:00+08:00')
+    const scheduler = new TelemetrySyncScheduler({
+      store: store as never,
+      policy: {
+        enabled: true,
+        endpointUrl: 'https://telemetry.local/api/v1/telemetry/events/batch',
+        timezone: 'Asia/Shanghai',
+        windowStart: '12:00',
+        windowEnd: '14:00',
+        jitterMinutes: 0,
+        enableCompression: false,
+      },
+      enableSessionReceipt: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => currentNow,
+    })
+
+    scheduler.updatePolicy({ enabled: true }, { policyId: 'pol-9', policyRevision: 9 })
+
+    const first = await scheduler.runSync('manual')
+    expect(first.status).toBe('failed')
+    expect(first.error).toBe('HTTP_503')
+    expect(getSyncState().pendingRetryRootTrigger).toBe('manual')
+    const parentId = getSyncState().pendingRetryParentSessionId
+
+    currentNow += (first.retryAfterMs ?? 60_000) + 1000
+    const retryRes = await scheduler.runSync('retry')
+    expect(retryRes.status).toBe('synced')
+    expect(retryRes.rootTrigger).toBe('manual')
+
+    const retryBatch = sentBodies[1]
+    expect(retryBatch.rootTrigger).toBe('manual')
+    expect(retryBatch.parentSyncSessionId).toBe(parentId)
+    expect(retryBatch.policyRevision).toBe(9)
+
+    const receiptIdx = sentUrls.findIndex(u => u.endsWith('/sync-sessions'))
+    expect(receiptIdx).toBe(2)
+    expect(sentBodies[receiptIdx].policyId).toBe('pol-9')
+    expect(sentBodies[receiptIdx].policyRevision).toBe(9)
+    expect(sentBodies[receiptIdx].rootTrigger).toBe('manual')
   })
 })
