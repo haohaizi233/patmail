@@ -11,7 +11,10 @@ const { get, put, request } = vi.hoisted(() => ({
 }))
 
 vi.mock('../../../src/recovery/client', () => ({ createRecoveryClient: () => ({ get, put }) }))
-vi.mock('../../../src/app/services/full-page-bridge', () => ({ createWorkflowBridge: () => ({ request }) }))
+vi.mock('../../../src/app/services/full-page-bridge', () => ({
+  createWorkflowBridge: () => ({ request }),
+  createScopedBridge: (b: { request: typeof request }) => b,
+}))
 vi.mock('../../../src/app/services/cmb-automation-client', () => ({
   syncCmbWalStates: vi.fn(async () => ({ ok: true, fnReceipts: {}, sendReceipts: {} })),
 }))

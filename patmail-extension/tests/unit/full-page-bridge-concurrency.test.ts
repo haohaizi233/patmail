@@ -85,7 +85,7 @@ describe('full-page-bridge scoped concurrency (Phase 12.0 W4)', () => {
     const { sendToBackground } = await import('../../src/utils/runtime')
     vi.mocked(sendToBackground).mockImplementationOnce(
       () => new Promise(resolve => {
-        setTimeout(() => resolve({ type: MessageType.Error, payload: { message: 'late' } } as never), 200)
+        setTimeout(() => resolve({ type: MessageType.Error, payload: { message: 'late' } }), 200)
       }),
     )
 

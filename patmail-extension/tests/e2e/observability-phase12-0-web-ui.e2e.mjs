@@ -46,7 +46,7 @@ try {
     }))
   })
 
-  await page.route('**/api/v1/**', async route => {
+  await page.route('**/api/v1/**', route => {
     const url = new URL(route.request().url())
     const p = url.pathname
     if (p === '/api/v1/catalog/workflows') {
