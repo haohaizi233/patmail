@@ -728,6 +728,10 @@ class Database:
             cur = conn.cursor()
             if self.is_postgres:
                 cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS received_at_us BIGINT")
+                cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS sync_trigger TEXT")
+                cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS queue_remaining INTEGER")
+                cur.execute("ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_sync_trigger TEXT")
+                cur.execute("ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_queue_remaining INTEGER")
                 cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS error_fingerprint TEXT")
                 cur.execute("ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS received_at_us BIGINT")
                 cur.execute(
@@ -750,6 +754,16 @@ class Database:
                 batch_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
                 if "received_at_us" not in batch_cols:
                     cur.execute("ALTER TABLE telemetry_batches ADD COLUMN received_at_us BIGINT")
+                if "sync_trigger" not in batch_cols:
+                    cur.execute("ALTER TABLE telemetry_batches ADD COLUMN sync_trigger TEXT")
+                if "queue_remaining" not in batch_cols:
+                    cur.execute("ALTER TABLE telemetry_batches ADD COLUMN queue_remaining INTEGER")
+                cur.execute("PRAGMA table_info(installations)")
+                inst_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                if "last_sync_trigger" not in inst_cols:
+                    cur.execute("ALTER TABLE installations ADD COLUMN last_sync_trigger TEXT")
+                if "last_queue_remaining" not in inst_cols:
+                    cur.execute("ALTER TABLE installations ADD COLUMN last_queue_remaining INTEGER")
                 cur.execute("PRAGMA table_info(telemetry_events)")
                 ev_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
                 if "error_fingerprint" not in ev_cols:

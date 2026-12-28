@@ -429,6 +429,8 @@ class TelemetryRepository:
         pre_rejected: list[RejectedEvent],
         event_eligibility: dict[str, dict[str, Any]] | None = None,
         rejection_meta: dict[str, dict[str, str | None]] | None = None,
+        sync_trigger: str | None = None,
+        queue_remaining: int | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
         now_us = parse_rfc3339_utc(now)[2]
@@ -617,8 +619,9 @@ class TelemetryRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
-                    "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, received_at_us) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
+                    "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, "
+                    "received_at_us, sync_trigger, queue_remaining) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
                 ),
                 (
                     batch_id,
@@ -631,10 +634,13 @@ class TelemetryRepository:
                     len(duplicates),
                     len(rejected),
                     now,
-                    parse_rfc3339_utc(now)[2],
+                    now_us,
+                    sync_trigger,
+                    queue_remaining,
                 ),
             )
-            if cur.rowcount > 0 and rejected:
+            is_new_batch = cur.rowcount > 0
+            if is_new_batch and rejected:
                 rej_groups: dict[tuple[str, int, str | None, str | None, str | None], int] = {}
                 for rj in rejected:
                     rcode = str(getattr(rj, "errorCode", None) or getattr(rj, "reason", None) or "UNKNOWN")[:64]
@@ -664,12 +670,22 @@ class TelemetryRepository:
                             cnt,
                         ),
                     )
-            cur.execute(
-                self.db.adapt_sql(
-                    "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL WHERE installation_id = ?"
-                ),
-                (now, now, installation_id),
-            )
+            if is_new_batch:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL, "
+                        "last_sync_trigger = ?, last_queue_remaining = ? WHERE installation_id = ?"
+                    ),
+                    (now, now, sync_trigger, queue_remaining, installation_id),
+                )
+            else:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL "
+                        "WHERE installation_id = ?"
+                    ),
+                    (now, now, installation_id),
+                )
         return accepted, duplicates, rejected
 
     def _rebuild_operation_projection(
@@ -2306,6 +2322,43 @@ class TelemetryRepository:
             ]
             attributed_rej = sum(int(x["count"]) for x in rej_breakdown)
             unattributed_rej = max(0, rej_batch_events - attributed_rej)
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT sync_trigger, queue_remaining, received_at_us "
+                    "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + bt_sql + " "
+                    "ORDER BY received_at_us DESC, batch_id DESC"
+                ),
+                tuple([*batch_params, *bt_params]),
+            )
+            w_batches = [_row_to_dict(r) for r in cur.fetchall()]
+            b_total = len(w_batches)
+            b_sched = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() in {"scheduled", "alarm", "auto"})
+            b_manual = sum(1 for b in w_batches if str(b.get("sync_trigger") or "").lower() == "manual")
+            b_unknown = max(0, b_total - b_sched - b_manual)
+            latest_q: int | None = None
+            for b in w_batches:
+                if b.get("queue_remaining") is not None:
+                    latest_q = int(b["queue_remaining"])
+                    break
+            if b_total == 0:
+                trig_status = "no_batches"
+            elif b_sched > 0:
+                trig_status = "scheduled_verified"
+            elif b_manual > 0:
+                trig_status = "manual_only"
+            else:
+                trig_status = "trigger_missing"
+            window_sync_evidence: dict[str, Any] = {
+                "batchCount": b_total,
+                "scheduledBatchCount": b_sched,
+                "manualBatchCount": b_manual,
+                "unknownTriggerBatchCount": b_unknown,
+                "hasScheduledSync": b_sched > 0,
+                "manualOnly": b_total > 0 and b_manual > 0 and b_sched == 0,
+                "triggerEvidenceStatus": trig_status,
+                "latestQueueRemaining": latest_q,
+                "queueState": "unknown" if latest_q is None else ("drained" if latest_q == 0 else "backlog_remaining"),
+            }
         else:
             recv_batch_events = 0
             acc_batch_events = 0
@@ -2314,6 +2367,17 @@ class TelemetryRepository:
             batch_conservation_ok = True
             rej_breakdown = []
             unattributed_rej = 0
+            window_sync_evidence = {
+                "batchCount": 0,
+                "scheduledBatchCount": 0,
+                "manualBatchCount": 0,
+                "unknownTriggerBatchCount": 0,
+                "hasScheduledSync": False,
+                "manualOnly": False,
+                "triggerEvidenceStatus": "scope_unsupported",
+                "latestQueueRemaining": None,
+                "queueState": "unknown",
+            }
 
         run_clauses = ["organization_id = ?"]
         run_params: list[Any] = [scope.organization_id]
@@ -2538,6 +2602,7 @@ class TelemetryRepository:
             "rejectedEvents": rej_batch_events,
             "rejectionBreakdown": rej_breakdown,
             "unattributedHistoricalRejections": unattributed_rej,
+            "windowSyncEvidence": window_sync_evidence,
             "runCount": len(run_rows),
             "integrityCheckRunCount": len(check_run_rows),
             "operationCount": len(scoped_op_rows),

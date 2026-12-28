@@ -738,6 +738,8 @@ _COVERAGE_KEYS = (
     "critical_rejection",
     "post_window_backfill",
     "manual_only",
+    "trigger_evidence_missing",
+    "queue_backlog_remaining",
     "no_business",
     "unobservable",
 )
@@ -830,8 +832,14 @@ def _classify_device_coverage(
                 statuses[inst_id] = "missing_terminal"
             elif int(dev_m.get("criticalRejectedEvents") or 0) > 0:
                 statuses[inst_id] = "critical_rejection"
-            elif str(dev_m.get("syncTrigger") or "").lower() == "manual":
+            elif dev_m.get("manualOnly") or (
+                not bool(dev_m.get("hasScheduledSync")) and str(dev_m.get("syncTrigger") or "").lower() == "manual"
+            ):
                 statuses[inst_id] = "manual_only"
+            elif dev_m.get("triggerEvidenceStatus") == "trigger_missing":
+                statuses[inst_id] = "trigger_evidence_missing"
+            elif dev_m.get("queueState") == "backlog_remaining":
+                statuses[inst_id] = "queue_backlog_remaining"
             elif in_win:
                 if int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
                     statuses[inst_id] = "no_business"
@@ -911,6 +919,8 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "critical_rejection",
         "post_window_backfill",
         "manual_only",
+        "trigger_evidence_missing",
+        "queue_backlog_remaining",
         "unobservable",
     )
     anomalies.extend(
@@ -1119,7 +1129,26 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                             perm_rej = sum(int(x.get("count") or 0) for x in rej_breakdown if isinstance(x, dict) and x.get("permanent"))
                             unattr_rej = int(dev_rec.get("unattributedHistoricalRejections") or 0)
                             critical_rej = perm_rej + unattr_rej
-                            sync_trigger = str(i.get("last_sync_trigger") or i.get("last_sync_source") or "").strip() or None
+                            wse = dev_rec.get("windowSyncEvidence") if isinstance(dev_rec.get("windowSyncEvidence"), dict) else {}
+                            raw_inst_trig = str(i.get("last_sync_trigger") or i.get("last_sync_source") or "").strip().lower()
+                            trig_status = str(wse.get("triggerEvidenceStatus") or "")
+                            if not trig_status:
+                                if raw_inst_trig in {"scheduled", "alarm", "auto"}:
+                                    trig_status = "scheduled_verified"
+                                elif raw_inst_trig == "manual":
+                                    trig_status = "manual_only"
+                                elif int(dev_rec.get("receivedBatchEvents") or 0) > 0:
+                                    trig_status = "trigger_missing"
+                                else:
+                                    trig_status = "no_batches"
+                            manual_only = bool(wse.get("manualOnly")) or trig_status == "manual_only"
+                            has_sched = bool(wse.get("hasScheduledSync")) or trig_status == "scheduled_verified"
+                            q_rem = wse.get("latestQueueRemaining") if "latestQueueRemaining" in wse else i.get("last_queue_remaining")
+                            q_state = str(
+                                wse.get("queueState")
+                                or ("unknown" if q_rem is None else ("drained" if int(q_rem) == 0 else "backlog_remaining"))
+                            )
+                            sync_trigger = raw_inst_trig or ("scheduled" if has_sched else ("manual" if manual_only else None))
                             per_device_metrics[iid] = {
                                 "runCount": int(dev_rec.get("runCount") or 0),
                                 "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
@@ -1129,6 +1158,12 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                                 "criticalRejectedEvents": critical_rej,
                                 "missingTerminalRuns": int(dev_rec.get("missingTerminalRuns") or 0),
                                 "syncTrigger": sync_trigger,
+                                "triggerEvidenceStatus": trig_status,
+                                "hasScheduledSync": has_sched,
+                                "manualOnly": manual_only,
+                                "queueState": q_state,
+                                "latestQueueRemaining": q_rem,
+                                "serverReceived": int(dev_rec.get("receivedBatchEvents") or 0) > 0,
                                 "scopeVerified": True,
                                 "healthStatus": str(i.get("healthStatus") or "unknown"),
                                 "lastSyncError": i.get("last_sync_error"),

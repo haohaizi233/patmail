@@ -675,6 +675,18 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
         "rejectedEvents": 0,
         "rejectionBreakdown": [],
         "unattributedHistoricalRejections": 0,
+        "receivedBatchEvents": 2,
+        "windowSyncEvidence": {
+            "batchCount": 1,
+            "scheduledBatchCount": 1,
+            "manualBatchCount": 0,
+            "unknownTriggerBatchCount": 0,
+            "hasScheduledSync": True,
+            "manualOnly": False,
+            "triggerEvidenceStatus": "scheduled_verified",
+            "latestQueueRemaining": 0,
+            "queueState": "drained",
+        },
     }
 
     # 1. Rejected terminal -> FIELD_ANOMALY, exit 1
@@ -725,7 +737,21 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
 
     # 5. Manual-only sync -> NOT FIELD_OBSERVED_OK
     inst_man = {**inst_ok, "last_sync_trigger": "manual"}
-    rc_man, st_man = _run_case("manual-only", [inst_man], {"dev-a": rec_ok})
+    rec_man = {
+        **rec_ok,
+        "windowSyncEvidence": {
+            "batchCount": 1,
+            "scheduledBatchCount": 0,
+            "manualBatchCount": 1,
+            "unknownTriggerBatchCount": 0,
+            "hasScheduledSync": False,
+            "manualOnly": True,
+            "triggerEvidenceStatus": "manual_only",
+            "latestQueueRemaining": 0,
+            "queueState": "drained",
+        },
+    }
+    rc_man, st_man = _run_case("manual-only", [inst_man], {"dev-a": rec_man})
     assert rc_man == 1 and st_man["status"] != "FIELD_OBSERVED_OK"
     assert st_man["deviceCoverage"]["byDevice"]["dev-a"] == "manual_only"
 
@@ -735,3 +761,209 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
     assert rc_exp == 0 and st_exp["status"] == "FIELD_OBSERVED_OK"
     assert st_exp["expectedDevices"] == ["dev-a"]
     assert st_exp["untrackedOrgInstallations"] == ["dev-extra"]
+
+
+def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 P1-1: Real FastAPI batch ingestion -> reconciliation.windowSyncEvidence -> pilot.cmd_observe_window."""
+    import argparse
+    import importlib.util
+    from datetime import UTC, datetime
+
+    from app.domain.timestamps import parse_rfc3339_utc
+
+    spec = importlib.util.spec_from_file_location("pilot_mod_p12_e2e", REPO_ROOT / "deploy" / "observability" / "pilot.py")
+    assert spec and spec.loader
+    pilot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pilot)
+
+    def _run_api_case(case_name: str, batches: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+        app, client, hdr = _make_app(f"sqlite:///{tmp_path / f'{case_name}.db'}", f"org-{case_name}")
+        inst_hdr = _enroll(client, hdr, "inst-1")
+        cat = _cat_meta()
+        seq_ts = "2026-12-27T04:12:00Z"
+        _, _, ts_us = parse_rfc3339_utc(seq_ts)
+        for b in batches:
+            payload: dict[str, Any] = {
+                "protocolVersion": 1,
+                "batchId": b["batchId"],
+                "installationId": "inst-1",
+                "firstSequence": b["events"][0]["sequence"],
+                "lastSequence": b["events"][-1]["sequence"],
+                "catalogVersion": cat["catalogVersion"],
+                "catalogDigest": cat["contentDigest"],
+                "events": b["events"],
+            }
+            if "syncTrigger" in b:
+                payload["syncTrigger"] = b["syncTrigger"]
+            if "queueRemaining" in b:
+                payload["queueRemaining"] = b["queueRemaining"]
+            res = client.post("/api/v1/telemetry/events/batch", json=payload, headers=inst_hdr)
+            assert res.status_code == 200, res.text
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                app.state.db.adapt_sql("UPDATE telemetry_batches SET received_at = ?, received_at_us = ?"),
+                (seq_ts, ts_us),
+            )
+            cur.execute(
+                app.state.db.adapt_sql("UPDATE installations SET last_received_at = ?, last_sync_at = ?"),
+                (seq_ts, seq_ts),
+            )
+
+        def fake_fetch(url: str, token: str = "", timeout: int = 10) -> dict[str, Any]:
+            path = url.replace("https://telemetry.test", "")
+            h = {"Authorization": f"Bearer {token}"} if token else {}
+            r = client.get(path, headers=h)
+            assert r.status_code == 200, f"{path} -> {r.status_code}: {r.text}"
+            return r.json()
+
+        monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)
+        monkeypatch.setattr(pilot, "_git_sha", lambda: "abc123")
+        out = tmp_path / f"obs-{case_name}.json"
+        rc = 0
+        for phase, ts_iso in (
+            ("pre", "2026-12-27T03:55:00Z"),
+            ("window", "2026-12-27T04:15:00Z"),
+            ("window", "2026-12-27T05:10:00Z"),
+            ("post", "2026-12-27T06:05:00Z"),
+        ):
+            dt = datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).astimezone(UTC)
+            monkeypatch.setattr(pilot, "_now_utc", lambda d=dt: d)
+            args = argparse.Namespace(
+                profile="pilot",
+                pilot_id=f"e2e-{case_name}",
+                target_alias="gw",
+                date="2026-12-27",
+                phase=phase,
+                server_url="https://telemetry.test",
+                token=hdr["Authorization"].split(" ", 1)[1],
+                duration_sec=0,
+                interval_sec=60,
+                expected_device=["inst-1"],
+                exclude_device=[],
+                exclude_reason="",
+                min_window_samples=2,
+                min_window_span_sec=1800,
+                max_window_gap_sec=3600,
+                require_field_ok=(phase == "post"),
+                out=str(out),
+            )
+            rc = pilot.cmd_observe_window(args)
+        return rc, json.loads(out.read_text(encoding="utf-8"))
+
+    def _run_events(run_id: str, seq_start: int, trigger: str | None = None) -> list[dict[str, Any]]:
+        attrs = {"syncTrigger": trigger} if trigger is not None else None
+        return [
+            _event(
+                f"{run_id}-s",
+                "inst-1",
+                seq_start,
+                "2026-12-27T04:00:00Z",
+                "workflow.started",
+                run_id=run_id,
+                status="started",
+                attributes=attrs,
+            ),
+            _event(
+                f"{run_id}-c",
+                "inst-1",
+                seq_start + 1,
+                "2026-12-27T04:00:10Z",
+                "workflow.completed",
+                run_id=run_id,
+                status="success",
+                attributes=attrs,
+            ),
+        ]
+
+    # 1. Manual-only via event attributes -> blocked as manual_only
+    rc_man, st_man = _run_api_case(
+        "api-manual-only", [{"batchId": "b-man", "queueRemaining": 0, "events": _run_events("r-man", 1, "manual")}]
+    )
+    assert rc_man == 1 and st_man["status"] != "FIELD_OBSERVED_OK"
+    assert st_man["deviceCoverage"]["byDevice"]["inst-1"] == "manual_only"
+
+    # 2. Trigger missing (legacy client) -> blocked as trigger_evidence_missing, serverReceived=True, queueState=unknown
+    rc_miss, st_miss = _run_api_case("api-trigger-missing", [{"batchId": "b-miss", "events": _run_events("r-miss", 1, None)}])
+    assert rc_miss == 1 and st_miss["status"] != "FIELD_OBSERVED_OK"
+    assert st_miss["deviceCoverage"]["byDevice"]["inst-1"] == "trigger_evidence_missing"
+    dev_miss = st_miss["deviceTimeline"]["inst-1"]["postLatest"]
+    assert dev_miss["serverReceived"] is True and dev_miss["queueState"] == "unknown"
+
+    # 3. Scheduled then manual -> passes
+    rc_sm, st_sm = _run_api_case(
+        "api-sched-then-manual",
+        [
+            {"batchId": "b-s1", "syncTrigger": "scheduled", "queueRemaining": 0, "events": _run_events("r-s1", 1, "scheduled")},
+            {"batchId": "b-m1", "syncTrigger": "manual", "queueRemaining": 0, "events": _run_events("r-m1", 3, "manual")},
+        ],
+    )
+    assert rc_sm == 0 and st_sm["status"] == "FIELD_OBSERVED_OK"
+
+    # 4. Manual then scheduled -> passes
+    rc_ms, st_ms = _run_api_case(
+        "api-manual-then-sched",
+        [
+            {"batchId": "b-m2", "syncTrigger": "manual", "queueRemaining": 0, "events": _run_events("r-m2", 1, "manual")},
+            {"batchId": "b-s2", "syncTrigger": "alarm", "queueRemaining": 0, "events": _run_events("r-s2", 3, "alarm")},
+        ],
+    )
+    assert rc_ms == 0 and st_ms["status"] == "FIELD_OBSERVED_OK"
+
+    # 5. ACK-lost replay preserves original batch trigger and passes without double-counting
+    dup_batch = {
+        "batchId": "b-dup",
+        "syncTrigger": "scheduled",
+        "queueRemaining": 0,
+        "events": _run_events("r-dup", 1, "scheduled"),
+    }
+    rc_dup, st_dup = _run_api_case("api-ack-replay", [dup_batch, dup_batch])
+    assert rc_dup == 0 and st_dup["status"] == "FIELD_OBSERVED_OK"
+    assert st_dup["deviceTimeline"]["inst-1"]["postLatest"]["runCount"] == 1
+
+    # 6. Un-drained queue -> blocked as queue_backlog_remaining
+    rc_bl, st_bl = _run_api_case(
+        "api-backlog",
+        [{"batchId": "b-bl", "syncTrigger": "scheduled", "queueRemaining": 5, "events": _run_events("r-bl", 1, "scheduled")}],
+    )
+    assert rc_bl == 1 and st_bl["status"] != "FIELD_OBSERVED_OK"
+    assert st_bl["deviceCoverage"]["byDevice"]["inst-1"] == "queue_backlog_remaining"
+
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    (EVIDENCE_DIR / "window-sync-trigger.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "gitSha": os.getenv("GITHUB_SHA", "local"),
+                "environment": "ci" if os.getenv("CI") else "local",
+                "cases": {
+                    "manualOnly": st_man["deviceCoverage"]["byDevice"]["inst-1"],
+                    "triggerMissing": st_miss["deviceCoverage"]["byDevice"]["inst-1"],
+                    "scheduledThenManual": st_sm["status"],
+                    "manualThenScheduled": st_ms["status"],
+                    "ackLostReplay": st_dup["status"],
+                    "backlogRemaining": st_bl["deviceCoverage"]["byDevice"]["inst-1"],
+                },
+                "passed": True,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (EVIDENCE_DIR / "catalog-policy-reconcile.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "gitSha": os.getenv("GITHUB_SHA", "local"),
+                "environment": "ci" if os.getenv("CI") else "local",
+                "workflowCount": len(_cat_meta().get("workflows") or []),
+                "ackReplayRunCount": st_dup["deviceTimeline"]["inst-1"]["postLatest"]["runCount"],
+                "unverifiedBoundaries": ["real_field_lunch_window_pending", "historical_12_rejections_raw_data_not_connected"],
+                "passed": True,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )

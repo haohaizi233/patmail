@@ -489,6 +489,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "timestamp_quality": "valid",
             }
 
+        # Resolve batch sync trigger strictly from explicit field or event attributes (never fabricate 'scheduled').
+        _auto_triggers = {"scheduled", "alarm", "auto"}
+        batch_sync_trigger: str | None = None
+        if batch.syncTrigger is not None:
+            norm_trig = batch.syncTrigger.strip().lower()
+            if norm_trig in _auto_triggers:
+                batch_sync_trigger = "scheduled"
+            elif norm_trig == "manual":
+                batch_sync_trigger = "manual"
+            else:
+                batch_sync_trigger = "unknown"
+        else:
+            ev_triggers: set[str] = set()
+            for ev_obj, _raw in valid_events:
+                raw_t = (ev_obj.attributes or {}).get("syncTrigger")
+                if isinstance(raw_t, str) and raw_t.strip():
+                    ev_triggers.add(raw_t.strip().lower())
+            has_auto = bool(ev_triggers & _auto_triggers)
+            has_manual = "manual" in ev_triggers
+            if has_auto and has_manual:
+                batch_sync_trigger = "mixed"
+            elif has_manual:
+                batch_sync_trigger = "manual"
+            elif has_auto:
+                batch_sync_trigger = "scheduled"
+            elif ev_triggers:
+                batch_sync_trigger = "unknown"
+
         accepted, duplicates, rejected = repo.ingest_events_atomic(
             batch_id=batch.batchId,
             installation_id=batch.installationId,
@@ -500,6 +528,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pre_rejected=pre_rejected,
             event_eligibility=event_eligibility,
             rejection_meta=rejection_meta,
+            sync_trigger=batch_sync_trigger,
+            queue_remaining=batch.queueRemaining,
         )
         return BatchResponse(
             protocolVersion=1,
