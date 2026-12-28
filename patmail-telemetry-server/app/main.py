@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
+from app.core.analytics_cache import AnalyticsCache
 from app.core.config import Settings, load_settings
 from app.core.database import Database
+from app.domain.alerting import DEFAULT_ALERT_RULES, AlertEngine
 from app.domain.analytics import utc_now_iso
 from app.domain.catalog_service import (
     CatalogConflictError,
@@ -24,14 +27,20 @@ from app.domain.catalog_service import (
     CatalogUnavailableError,
     MeasurementCatalogService,
 )
+from app.domain.data_quality import evaluate_layered_data_quality
 from app.domain.historical_resolution_service import HistoricalResolutionError, HistoricalResolutionService
+from app.domain.history_inspector import inspect_history
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
+from app.domain.ops_metrics import OpsMetricsCollector
+from app.domain.retention import evaluate_retention_dry_run
+from app.domain.sync_window import resolve_effective_window
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
 from app.repositories.analytics_repo import AnalyticsRepository
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
     AdminUserCreate,
+    AlertActionRequest,
     BaselineLifecycleUpdate,
     BaselineUpsert,
     BatchRequest,
@@ -52,11 +61,13 @@ from app.schemas.telemetry import (
     PolicyPublishRequest,
     PolicyRollbackRequest,
     RejectedEvent,
+    SyncSessionReceiptRequest,
     TelemetryEventV1,
     WorkflowCatalogReportRequest,
 )
 from app.security.auth import (
     AuthPrincipal,
+    TenantScope,
     detect_sensitive_event,
     verify_credential,
 )
@@ -99,7 +110,7 @@ def decompress_gzip_bounded(raw: bytes, max_bytes: int) -> bytes:
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     cfg.validate_startup()
-    db = Database(cfg.database_url)
+    db = Database(cfg.database_url, pool_min=cfg.db_pool_min, pool_max=cfg.db_pool_max)
     for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
         db.init_schema(migration)
     db.ensure_phase10_columns()
@@ -113,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r52f_schema()
     db.ensure_phase12_0_schema()
     db.ensure_phase12_1_schema()
+    db.ensure_phase12_2_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     p10 = Phase10Repository(db)
     analytics_repo = AnalyticsRepository(db, p10, report_timezone=cfg.report_timezone)
@@ -120,8 +132,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
     catalog_service.bootstrap()
     historical_resolution = HistoricalResolutionService(db, repo, catalog_service=catalog_service)
+    analytics_cache = AnalyticsCache(
+        enabled=cfg.analytics_cache_enabled,
+        max_entries=cfg.analytics_cache_max_entries,
+        ttl_seconds=cfg.analytics_cache_ttl_seconds,
+    )
+    ops_metrics = OpsMetricsCollector()
+    alert_engine = AlertEngine(db)
 
-    app = FastAPI(title="PatMail Telemetry Server", version="2.1.0")
+    app = FastAPI(title="PatMail Telemetry Server", version="2.2.0")
     app.state.settings = cfg
     app.state.db = db
     app.state.repo = repo
@@ -130,6 +149,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.measurement_catalog = measurement_catalog
     app.state.catalog_service = catalog_service
     app.state.historical_resolution = historical_resolution
+    app.state.analytics_cache = analytics_cache
+    app.state.ops_metrics = ops_metrics
+    app.state.alert_engine = alert_engine
+
+    def _cached_analytics(
+        endpoint: str,
+        scope: TenantScope,
+        params: dict[str, Any],
+        loader: Any,
+        *,
+        catalog_snapshot: Any = None,
+    ) -> dict[str, Any]:
+        scope_sig = f"{int(scope.restrict_departments)}:{','.join(sorted(scope.department_ids))}"
+        cat_rev = int(getattr(catalog_snapshot, "revision", 0) or 0) if catalog_snapshot is not None else 0
+        key = analytics_cache.make_key(
+            organization_id=scope.organization_id,
+            scope_signature=scope_sig,
+            endpoint=endpoint,
+            params=params,
+            catalog_revision=cat_rev,
+        )
+        cached = analytics_cache.get(key)
+        if cached is not None:
+            return cached[0]
+        result: dict[str, Any] = loader()
+        analytics_cache.set(key, result)
+        return result
+
+    @app.middleware("http")
+    async def _ops_metrics_middleware(request: Request, call_next: Any) -> Response:
+        ops_metrics.enter_request()
+        t0 = time.perf_counter()
+        status_code = 500
+        try:
+            response: Response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            dur_ms = (time.perf_counter() - t0) * 1000.0
+            route = request.scope.get("route")
+            tmpl = getattr(route, "path", None) or "unmatched"
+            ops_metrics.exit_request(str(tmpl), status_code, dur_ms)
 
     def resolve_principal(
         authorization: str | None = Header(default=None),
@@ -307,6 +368,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if not ok:
             raise HTTPException(status_code=404, detail="installation_not_found")
+        analytics_cache.bump_org(principal.organization_id)
         return {"ok": True, "installationId": installation_id}
 
     @app.get("/api/v1/telemetry/config")
@@ -319,12 +381,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
             ) from exc
         cat_summary = snapshot.summary()
+        published_policy: dict[str, Any] | None = None
+        try:
+            policies_res = p10.list_policies(cfg.default_org_id)
+            pol_items = policies_res.get("items") if isinstance(policies_res, dict) else policies_res
+            if isinstance(pol_items, list):
+                published_policy = next(
+                    (p for p in pol_items if isinstance(p, dict) and p.get("status") == "published"),
+                    None,
+                )
+        except Exception:
+            published_policy = None
+        eff_win = resolve_effective_window(
+            published_policy,
+            default_timezone=cfg.report_timezone,
+            default_batch_limit=cfg.max_batch_events,
+            default_max_batch_bytes=cfg.max_batch_bytes,
+        )
         return {
             "protocolVersion": 1,
-            "timezone": "Asia/Shanghai",
+            "timezone": eff_win.timezone,
             "reportTimezone": cfg.report_timezone,
-            "windowStart": "12:00",
-            "windowEnd": "14:00",
+            "windowStart": eff_win.window_start,
+            "windowEnd": eff_win.window_end,
+            "policyId": eff_win.policy_id,
+            "policyRevision": eff_win.policy_revision,
+            "effectiveWindow": eff_win.to_dict(),
             "maxBatchEvents": cfg.max_batch_events,
             "maxBatchBytes": cfg.max_batch_bytes,
             "catalogSchemaVersion": cat_summary.get("schemaVersion"),
@@ -335,6 +417,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "metricCount": cat_summary.get("metricCount", 0),
             "legacyWorkflowCount": cat_summary.get("legacyWorkflowCount", 0),
             "supportsCatalogQuarantine": True,
+            "supportsSyncSessionReceipts": True,
         }
 
     # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
@@ -526,6 +609,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif ev_triggers:
                 batch_sync_trigger = "unknown"
 
+        ingest_t0 = time.perf_counter()
+        eff_win_doc = batch.effectiveWindow or {}
         accepted, duplicates, rejected = repo.ingest_events_atomic(
             batch_id=batch.batchId,
             installation_id=batch.installationId,
@@ -539,7 +624,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rejection_meta=rejection_meta,
             sync_trigger=batch_sync_trigger,
             queue_remaining=batch.queueRemaining,
+            sync_session_id=batch.syncSessionId,
+            root_trigger=batch.rootTrigger,
+            parent_sync_session_id=batch.parentSyncSessionId,
+            retry_of_session_id=batch.retryOfSessionId,
+            policy_revision=batch.policyRevision,
+            effective_window_start=eff_win_doc.get("windowStart"),
+            effective_window_end=eff_win_doc.get("windowEnd"),
+            effective_timezone=eff_win_doc.get("timezone"),
+            cohort_high_water_seq=batch.cohortHighWaterSeq,
         )
+        ops_metrics.record_ingest_batch(
+            received=len(batch.events),
+            accepted=len(accepted),
+            duplicate=len(duplicates),
+            rejected=len(rejected),
+            duration_ms=(time.perf_counter() - ingest_t0) * 1000.0,
+        )
+        analytics_cache.bump_org(str(inst["organization_id"]))
         return BatchResponse(
             protocolVersion=1,
             batchId=batch.batchId,
@@ -648,6 +750,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             payload.workflowId,
             "ok",
         )
+        analytics_cache.bump_org(principal.organization_id)
         return created
 
     @app.get("/api/v1/workflow-runs")
@@ -666,6 +769,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timezone: str | None = Query(default=None),
         weekday: int | None = Query(default=None),
         hour: int | None = Query(default=None),
+        cursor: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -685,6 +789,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "timezone",
                     "weekday",
                     "hour",
+                    "cursor",
                     "limit",
                     "offset",
                 }
@@ -706,6 +811,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 timezone=timezone,
                 weekday=weekday,
                 hour=hour,
+                cursor=cursor,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -778,7 +884,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def rebuild_agg(
         principal: AuthPrincipal = Depends(require_permission("installations:write")),
     ) -> dict[str, Any]:
-        return {"ok": True, "buckets": repo.rebuild_daily_metrics(principal.organization_id)}
+        buckets = repo.rebuild_daily_metrics(principal.organization_id)
+        analytics_cache.bump_org(principal.organization_id)
+        return {"ok": True, "buckets": buckets}
 
     @app.post("/api/v1/projections/rebuild")
     def rebuild_projections_endpoint(
@@ -808,6 +916,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             workflow_id or "all",
             f"consistent={res.get('consistent')}",
         )
+        if not dry_run and not verify_only:
+            analytics_cache.bump_org(principal.organization_id)
         return res
 
     _SNAKE_TO_CAMEL_PARAMS = {
@@ -946,6 +1056,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if not published:
             raise HTTPException(status_code=404, detail="policy_version_not_found")
+        analytics_cache.bump_org(principal.organization_id)
         return published
 
     @app.post("/api/v1/policies/{policy_id}/rollback")
@@ -964,6 +1075,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if not rolled:
             raise HTTPException(status_code=404, detail="policy_version_not_found")
+        analytics_cache.bump_org(principal.organization_id)
         return rolled
 
     @app.get("/api/v1/policies/rollout")
@@ -1100,6 +1212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        analytics_cache.bump_org(principal.organization_id)
         return {"ok": True, "summary": summary, "health": catalog_service.health_snapshot()}
 
     @app.post("/api/v1/measurement-catalog/rollback")
@@ -1140,6 +1253,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if summary is None:
             raise HTTPException(status_code=409, detail="no_previous_catalog_version")
+        analytics_cache.bump_org(principal.organization_id)
         return {"ok": True, "summary": summary, "health": catalog_service.health_snapshot()}
 
     @app.post("/api/v1/measurements/reclassify")
@@ -1163,6 +1277,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"dryRun={dry_run}",
             "ok",
         )
+        if not dry_run:
+            analytics_cache.bump_org(principal.organization_id)
         return result
 
     @app.get("/api/v1/diagnostics/catalog")
@@ -1303,18 +1419,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except CatalogUnavailableError:
             snap = None
         try:
-            return analytics_repo.get_analytics_overview(
-                principal.tenant_scope(department_id),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                comparison=comparison,
-                workflow_id=workflow_id,
-                installation_id=installation_id,
-                extension_version=extension_version,
-                category=category,
-                trusted_catalog=snap,
-                catalog_health=catalog_service.health_snapshot(),
+            scope = principal.tenant_scope(department_id)
+            return _cached_analytics(
+                "overview",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "comparison": comparison,
+                    "workflow_id": workflow_id,
+                    "installation_id": installation_id,
+                    "extension_version": extension_version,
+                    "category": category,
+                },
+                lambda: analytics_repo.get_analytics_overview(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    comparison=comparison,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                    trusted_catalog=snap,
+                    catalog_health=catalog_service.health_snapshot(),
+                ),
+                catalog_snapshot=snap,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1352,17 +1484,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
         try:
-            return analytics_repo.get_trends(
-                principal.tenant_scope(department_id),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                granularity=granularity,
-                comparison=comparison,
-                workflow_id=workflow_id,
-                installation_id=installation_id,
-                extension_version=extension_version,
-                category=category,
+            scope = principal.tenant_scope(department_id)
+            return _cached_analytics(
+                "trends",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "granularity": granularity,
+                    "comparison": comparison,
+                    "workflow_id": workflow_id,
+                    "installation_id": installation_id,
+                    "extension_version": extension_version,
+                    "category": category,
+                },
+                lambda: analytics_repo.get_trends(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    granularity=granularity,
+                    comparison=comparison,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                ),
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1396,15 +1544,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
         try:
-            return analytics_repo.get_activity_heatmap(
-                principal.tenant_scope(department_id),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                workflow_id=workflow_id,
-                installation_id=installation_id,
-                extension_version=extension_version,
-                category=category,
+            scope = principal.tenant_scope(department_id)
+            return _cached_analytics(
+                "activity-heatmap",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "workflow_id": workflow_id,
+                    "installation_id": installation_id,
+                    "extension_version": extension_version,
+                    "category": category,
+                },
+                lambda: analytics_repo.get_activity_heatmap(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    workflow_id=workflow_id,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                ),
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1444,17 +1606,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except CatalogUnavailableError:
             snap = None
         try:
-            return analytics_repo.get_workflow_ranking(
-                principal.tenant_scope(department_id),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                comparison=comparison,
-                installation_id=installation_id,
-                extension_version=extension_version,
-                category=category,
-                include_unused=include_unused,
-                trusted_catalog=snap,
+            scope = principal.tenant_scope(department_id)
+            return _cached_analytics(
+                "workflow-ranking",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "comparison": comparison,
+                    "installation_id": installation_id,
+                    "extension_version": extension_version,
+                    "category": category,
+                    "include_unused": include_unused,
+                },
+                lambda: analytics_repo.get_workflow_ranking(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    comparison=comparison,
+                    installation_id=installation_id,
+                    extension_version=extension_version,
+                    category=category,
+                    include_unused=include_unused,
+                    trusted_catalog=snap,
+                ),
+                catalog_snapshot=snap,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1510,14 +1688,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except CatalogUnavailableError:
             snap = None
         try:
-            return analytics_repo.get_department_analytics(
-                principal.tenant_scope(),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                workflow_id=workflow_id,
-                extension_version=extension_version,
-                trusted_catalog=snap,
+            scope = principal.tenant_scope()
+            return _cached_analytics(
+                "departments",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "workflow_id": workflow_id,
+                    "extension_version": extension_version,
+                },
+                lambda: analytics_repo.get_department_analytics(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    workflow_id=workflow_id,
+                    extension_version=extension_version,
+                    trusted_catalog=snap,
+                ),
+                catalog_snapshot=snap,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1617,16 +1808,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except CatalogUnavailableError:
             snap = None
         try:
-            return analytics_repo.get_version_comparison(
-                principal.tenant_scope(department_id),
-                date_from=date_from,
-                date_to=date_to,
-                timezone=timezone,
-                base_version=base_version,
-                target_version=target_version,
-                workflow_id=workflow_id,
-                compatibility_target=compatibility_target,
-                trusted_catalog=snap,
+            scope = principal.tenant_scope(department_id)
+            return _cached_analytics(
+                "versions",
+                scope,
+                {
+                    "date_from": date_from,
+                    "date_to": date_to,
+                    "timezone": timezone,
+                    "base_version": base_version,
+                    "target_version": target_version,
+                    "workflow_id": workflow_id,
+                    "compatibility_target": compatibility_target,
+                },
+                lambda: analytics_repo.get_version_comparison(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    base_version=base_version,
+                    target_version=target_version,
+                    workflow_id=workflow_id,
+                    compatibility_target=compatibility_target,
+                    trusted_catalog=snap,
+                ),
+                catalog_snapshot=snap,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1652,6 +1858,145 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "baseline.update",
             baseline_id,
             str(updated.get("review_status") or "ok"),
+        )
+        analytics_cache.bump_org(principal.organization_id)
+        return updated
+
+    @app.post("/api/v1/telemetry/sync-sessions")
+    def submit_sync_session_receipt(
+        payload: SyncSessionReceiptRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Idempotent lightweight post-ACK sync session receipt endpoint (Phase 12.2)."""
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="missing_bearer_token")
+        raw_token = authorization.split(" ", 1)[1].strip()
+        inst = repo.get_installation(payload.installationId)
+        if not inst or int(inst.get("credential_revoked") or 0) == 1:
+            raise HTTPException(status_code=403, detail="installation_revoked_or_unknown")
+        if not verify_credential(raw_token, str(inst["credential_hash"])):
+            raise HTTPException(status_code=401, detail="invalid_installation_credential")
+        res = repo.upsert_sync_session_receipt(
+            str(inst["organization_id"]),
+            payload.installationId,
+            payload.model_dump(),
+        )
+        analytics_cache.bump_org(str(inst["organization_id"]))
+        return res
+
+    @app.get("/api/v1/analytics/data-quality")
+    def analytics_data_quality(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        scope = principal.tenant_scope()
+        rec = repo.get_reconciliation_report(scope)
+        return evaluate_layered_data_quality(db, scope, reconciliation_report=rec)
+
+    @app.get("/api/v1/admin/retention/dry-run")
+    def retention_dry_run(
+        principal: AuthPrincipal = Depends(require_permission("reconciliation:read")),
+    ) -> dict[str, Any]:
+        return evaluate_retention_dry_run(db, principal.organization_id)
+
+    @app.get("/api/v1/admin/history/inspect")
+    def admin_history_inspect(
+        principal: AuthPrincipal = Depends(require_permission("reconciliation:read")),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return inspect_history(db, principal.organization_id, limit=limit)
+
+    @app.get("/api/v1/ops/health")
+    def ops_health(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        snap = ops_metrics.snapshot()
+        snap["cache"] = analytics_cache.stats()
+        snap["database"]["pool"] = db.pool_stats()
+        snap["database"]["connected"] = db.health_check()
+        snap["organizationId"] = principal.organization_id
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT backup_id, verified_at, duration_ms, size_bytes, baseline_matched "
+                    "FROM backup_verification_records WHERE organization_id = ? "
+                    "ORDER BY verified_at DESC LIMIT 1"
+                ),
+                (principal.organization_id,),
+            )
+            bv_row = cur.fetchone()
+        snap["lastBackupVerification"] = dict(bv_row) if bv_row else None
+        return snap
+
+    @app.get("/api/v1/ops/alerts/rules")
+    def ops_alert_rules(
+        _principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        return {"rules": [r.to_dict() for r in DEFAULT_ALERT_RULES]}
+
+    @app.get("/api/v1/ops/alerts")
+    def ops_alerts_list(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        status: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        items = alert_engine.list_alerts(principal.organization_id, status=status)
+        firing = sum(1 for a in items if a.get("status") == "firing")
+        return {"items": items, "firingCount": firing, "total": len(items)}
+
+    @app.post("/api/v1/ops/alerts/evaluate")
+    def ops_alerts_evaluate(
+        principal: AuthPrincipal = Depends(require_permission("reconciliation:read")),
+    ) -> dict[str, Any]:
+        scope = principal.tenant_scope()
+        rec = repo.get_reconciliation_report(scope)
+        dq = evaluate_layered_data_quality(db, scope, reconciliation_report=rec)
+        snap = ops_metrics.snapshot()
+        total_req = max(1, int(snap["http"]["totalRequests"]))
+        ev_recv = int(snap["ingestion"]["eventsReceived"])
+        metrics_map: dict[str, tuple[float | None, int]] = {
+            "service_available": (1.0, 1),
+            "db_connected": (1.0 if db.health_check() else 0.0, 1),
+            "ingest_5xx_rate": (snap["http"]["error5xxCount"] / total_req, int(snap["http"]["totalRequests"])),
+            "event_rejection_rate": (
+                snap["ingestion"]["eventsRejected"] / ev_recv if ev_recv > 0 else 0.0,
+                ev_recv,
+            ),
+            "projection_drift_count": (float(rec.get("projectionDriftCount") or 0), 1),
+            "missing_terminal_ratio": (
+                float(rec.get("missingTerminalRuns") or 0) / max(1, int(rec.get("runCount") or 0)),
+                int(rec.get("runCount") or 0),
+            ),
+            "open_error_fingerprints": (
+                float(sum(i["count"] for i in dq["issues"] if i["code"] == "DQ_UNKNOWN_ERROR_CATEGORY")),
+                1,
+            ),
+            "api_p95_ms": (snap["http"]["p95Ms"], int(snap["http"]["totalRequests"])),
+        }
+        return alert_engine.evaluate(principal.organization_id, metrics_map)
+
+    @app.patch("/api/v1/ops/alerts/{alert_id}")
+    def ops_alert_action(
+        alert_id: str,
+        payload: AlertActionRequest,
+        principal: AuthPrincipal = Depends(require_permission("installations:write")),
+    ) -> dict[str, Any]:
+        updated = alert_engine.update_alert_action(
+            principal.organization_id,
+            alert_id,
+            payload.action,
+            principal.actor_id,
+            note=payload.note,
+            silence_minutes=payload.silenceMinutes,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="alert_not_found")
+        repo.write_audit_log(
+            principal.organization_id,
+            principal.actor_id,
+            principal.primary_role,
+            f"alert.{payload.action}",
+            alert_id,
+            payload.note or "ok",
         )
         return updated
 

@@ -1,17 +1,27 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
+import { usePermissions } from '../../composables/usePermissions'
 import { useSession } from '../../composables/useSession'
 import type { ReconciliationReport } from '../../services/api'
-import { fetchReconciliation } from '../../services/administration-api'
+import {
+  fetchLayeredDataQuality,
+  fetchReconciliation,
+  fetchRetentionDryRun,
+  type LayeredDataQualityResponse,
+  type RetentionDryRunResponse,
+} from '../../services/administration-api'
 import ReconciliationSummary from '../../components/ReconciliationSummary.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 
 const { token } = useSession()
+const { hasPermission } = usePermissions()
 const { filters, queryParamsKey } = useDashboardFilters()
 
 const report = ref<ReconciliationReport | null>(null)
+const quality = ref<LayeredDataQualityResponse | null>(null)
+const retention = ref<RetentionDryRunResponse | null>(null)
 const loading = ref(false)
 const error = ref('')
 
@@ -26,6 +36,12 @@ async function load(): Promise<void> {
       workflowId: filters.value.workflowId || undefined,
       installationId: filters.value.installationId || undefined,
     })
+    const [dq, ret] = await Promise.allSettled([
+      fetchLayeredDataQuality(token.value),
+      hasPermission('reconciliation:read') ? fetchRetentionDryRun(token.value) : Promise.resolve(null),
+    ])
+    quality.value = dq.status === 'fulfilled' ? dq.value : null
+    retention.value = ret.status === 'fulfilled' ? ret.value : null
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载数据对账失败'
   } finally {
@@ -81,12 +97,67 @@ onMounted(() => load())
       </section>
 
       <ReconciliationSummary :reconciliation="report" />
+
+      <section v-if="quality" class="card" data-testid="layered-data-quality-card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">分层数据质量检查</h3>
+            <span class="card-sub">{{ quality.note }}</span>
+          </div>
+          <span class="badge" :class="quality.overallStatus === 'good' ? 'ok' : 'warn'">
+            {{ quality.totalIssueCount }} 项发现
+          </span>
+        </div>
+        <div class="dq-grid">
+          <div v-for="(layer, key) in quality.layers" :key="key" class="dq-layer">
+            <div class="dq-layer-head">
+              <strong>{{ layer.label }}</strong>
+              <span class="badge neutral">{{ layer.issueCount }}</span>
+            </div>
+            <div v-if="layer.issues.length === 0" class="muted dq-empty">当前无异常证据</div>
+            <div v-for="iss in layer.issues" :key="iss.code" class="dq-issue">
+              <div class="dq-issue-title">{{ iss.title }}（{{ iss.count }}）</div>
+              <small class="muted">{{ iss.evidence }}</small>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="retention" class="card" data-testid="retention-dry-run-card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">数据保留预演（只读 dry-run）</h3>
+            <span class="card-sub">预计可归档/回收 {{ retention.estimatedReclaimableMb }} MB · 已删除 0 行 · 归档清单 {{ retention.activeArchiveManifests }} 份</span>
+          </div>
+          <span class="badge neutral">仅预演</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>数据表</th><th>总行数</th><th>超期候选</th><th>保留天数</th><th>保护状态</th></tr></thead>
+            <tbody>
+              <tr v-for="t in retention.tables" :key="t.table">
+                <td class="mono">{{ t.table }}</td>
+                <td class="tabular">{{ t.totalRows }}</td>
+                <td class="tabular">{{ t.eligibleForArchiveOrPrune }}</td>
+                <td class="tabular">{{ t.retentionDays ?? '永久' }}</td>
+                <td><span class="badge" :class="t.protected ? 'ok' : 'neutral'">{{ t.protected ? '永久保护' : '可评估归档' }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
     </template>
   </div>
 </template>
 
 <style scoped>
 .page-stack { display: flex; flex-direction: column; gap: var(--space-4); }
+.dq-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.dq-layer { border: 1px solid var(--border-default); border-radius: var(--radius-md); padding: 12px; background: var(--bg-subtle); }
+.dq-layer-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.dq-issue { border-top: 1px dashed var(--border-default); padding-top: 6px; margin-top: 6px; font-size: 12px; }
+.dq-issue-title { font-weight: 600; color: var(--text-primary); }
+.dq-empty { font-size: 12px; }
 .flow-strip {
   display: flex;
   align-items: center;

@@ -109,7 +109,28 @@ export interface InstallationDetailResponse {
     rejected_count: number
     received_at: string
     sync_trigger?: string | null
+    root_trigger?: string | null
+    policy_revision?: number | null
     queue_remaining?: number | null
+    sync_session_id?: string | null
+    cohort_high_water_seq?: number | null
+  }>
+  recentSyncSessions?: Array<{
+    sync_session_id: string
+    policy_revision: number | null
+    trigger: string
+    root_trigger: string | null
+    window_start: string | null
+    window_end: string | null
+    window_timezone: string | null
+    cohort_high_water_seq: number | null
+    cohort_pending_count: number | null
+    pending_count: number | null
+    queue_snapshot_stage: string
+    queue_snapshot_at: string | null
+    queue_state: string
+    result: string
+    received_at: string
   }>
   executionTrend: Array<{ bucket: string; label: string; runCount: number; failedCount: number }>
   recentRuns: Array<{

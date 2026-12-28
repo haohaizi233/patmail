@@ -28,6 +28,9 @@ def _init_repo() -> TelemetryRepository:
     db.ensure_phase10_3r52a_schema()
     db.ensure_phase10_3r52e_schema()
     db.ensure_phase10_3r52f_schema()
+    db.ensure_phase12_0_schema()
+    db.ensure_phase12_1_schema()
+    db.ensure_phase12_2_schema()
     return TelemetryRepository(db, report_timezone=cfg.report_timezone)
 
 
@@ -228,6 +231,43 @@ def cmd_historical_resolution(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inspect_history(args: argparse.Namespace) -> int:
+    import json
+
+    from app.domain.history_inspector import inspect_history
+
+    repo = _init_repo()
+    out = inspect_history(repo.db, args.org_id, limit=args.limit)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_plan_repair(args: argparse.Namespace) -> int:
+    import json
+
+    from app.domain.history_inspector import build_repair_plan
+
+    repo = _init_repo()
+    out = build_repair_plan(repo.db, args.org_id, date_from=args.date_from, date_to=args.date_to)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_retention_dry_run(args: argparse.Namespace) -> int:
+    import json
+
+    from app.domain.retention import RetentionPolicyConfig, evaluate_retention_dry_run
+
+    repo = _init_repo()
+    cfg = RetentionPolicyConfig(
+        raw_events_days=args.raw_events_days,
+        workflow_runs_days=args.workflow_runs_days,
+    )
+    out = evaluate_retention_dry_run(repo.db, args.org_id, cfg)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="PatMail Telemetry Server CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -295,6 +335,23 @@ def main(argv: list[str] | None = None) -> int:
     p_hr_rev.add_argument("--reason", required=True)
     p_hr_rev.add_argument("--actor-id", default="cli")
     p_hr_rev.set_defaults(func=cmd_historical_resolution)
+
+    p_ih = sub.add_parser("inspect-history", help="Strictly read-only historical anomaly inspection")
+    p_ih.add_argument("--org-id", required=True)
+    p_ih.add_argument("--limit", type=int, default=100)
+    p_ih.set_defaults(func=cmd_inspect_history)
+
+    p_pr = sub.add_parser("plan-repair", help="Generate structured non-destructive repair plan")
+    p_pr.add_argument("--org-id", required=True)
+    p_pr.add_argument("--date-from", default=None)
+    p_pr.add_argument("--date-to", default=None)
+    p_pr.set_defaults(func=cmd_plan_repair)
+
+    p_rt = sub.add_parser("retention-dry-run", help="Read-only retention policy & storage dry-run")
+    p_rt.add_argument("--org-id", required=True)
+    p_rt.add_argument("--raw-events-days", type=int, default=90)
+    p_rt.add_argument("--workflow-runs-days", type=int, default=365)
+    p_rt.set_defaults(func=cmd_retention_dry_run)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
