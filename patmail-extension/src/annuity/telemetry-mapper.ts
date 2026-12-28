@@ -31,6 +31,15 @@ export interface AnnuityMappedMeasurementItem {
   readonly reasonCode?: string
 }
 
+export interface AnnuityDiagnosticSummary {
+  readonly primaryErrorCode: string | null
+  readonly primaryErrorCategory: string | null
+  readonly stepId: string | null
+  readonly recoverable: boolean
+  readonly failureReasonCounts: Readonly<Record<string, number>>
+  readonly evidenceGap?: 'missing_error_details'
+}
+
 export interface AnnuityMappedRunSummary {
   readonly terminalStatus: 'success' | 'partial_success' | 'blocked' | 'interrupted' | 'cancelled' | 'no_op' | 'failed'
   readonly items: readonly AnnuityMappedMeasurementItem[]
@@ -42,6 +51,7 @@ export interface AnnuityMappedRunSummary {
     readonly skippedPreexisting: number
   }
   readonly metrics: Record<string, number>
+  readonly diagnostics: AnnuityDiagnosticSummary
 }
 
 export function opaqueAnnuityId(prefix: string, seed: string): string {
@@ -173,6 +183,74 @@ export function mapAnnuityRunResults(
     terminalStatus = 'failed'
   }
 
+  const failureReasonCounts: Record<string, number> = {}
+  for (const item of items) {
+    if (item.status === 'failed' || item.status === 'pending') {
+      const code = item.reasonCode || 'UNKNOWN'
+      failureReasonCounts[code] = (failureReasonCounts[code] ?? 0) + 1
+    }
+  }
+  const topReasonEntry = Object.entries(failureReasonCounts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]
+  let diagnostics: AnnuityDiagnosticSummary
+  if (terminalStatus === 'cancelled') {
+    diagnostics = {
+      primaryErrorCode: 'USER_CANCELLED',
+      primaryErrorCategory: 'USER_CANCELLED',
+      stepId: 'annuity.verify',
+      recoverable: true,
+      failureReasonCounts,
+    }
+  } else if (terminalStatus === 'blocked') {
+    diagnostics = {
+      primaryErrorCode: 'AUTH_REQUIRED',
+      primaryErrorCategory: 'AUTH_EXPIRED',
+      stepId: 'annuity.auth',
+      recoverable: true,
+      failureReasonCounts,
+    }
+  } else if (terminalStatus === 'interrupted') {
+    const hasRateLimit = Boolean(failureReasonCounts.rate_limited || failureReasonCounts.RATE_LIMITED)
+    diagnostics = {
+      primaryErrorCode: hasRateLimit ? 'RATE_LIMITED' : 'PAUSED',
+      primaryErrorCategory: hasRateLimit ? 'RATE_LIMITED' : 'INTERRUPTED',
+      stepId: 'annuity.verify',
+      recoverable: true,
+      failureReasonCounts,
+    }
+  } else if (terminalStatus === 'failed' || terminalStatus === 'partial_success') {
+    const rawCode = topReasonEntry?.[0] ?? null
+    const lower = (rawCode || '').toLowerCase()
+    const mappedCategory = !rawCode
+      ? 'UNKNOWN'
+      : lower.includes('timeout')
+        ? 'NETWORK_TIMEOUT'
+        : lower.includes('rate')
+          ? 'RATE_LIMITED'
+          : lower.includes('auth') || lower.includes('login')
+            ? 'AUTH_EXPIRED'
+            : lower.includes('parse')
+              ? 'PARSE_ERROR'
+              : lower.includes('network')
+                ? 'NETWORK_ERROR'
+                : 'BUSINESS_FAILED'
+    diagnostics = {
+      primaryErrorCode: rawCode ? rawCode.toUpperCase() : 'UNKNOWN',
+      primaryErrorCategory: mappedCategory,
+      stepId: 'annuity.verify',
+      recoverable: mappedCategory === 'NETWORK_TIMEOUT' || mappedCategory === 'RATE_LIMITED' || mappedCategory === 'AUTH_EXPIRED',
+      failureReasonCounts,
+      ...(!rawCode ? { evidenceGap: 'missing_error_details' as const } : {}),
+    }
+  } else {
+    diagnostics = {
+      primaryErrorCode: null,
+      primaryErrorCategory: null,
+      stepId: null,
+      recoverable: true,
+      failureReasonCounts,
+    }
+  }
+
   return {
     terminalStatus,
     items,
@@ -192,5 +270,6 @@ export function mapAnnuityRunResults(
       riskDetected,
       requests: task.telemetry.requestCount,
     },
+    diagnostics,
   }
 }

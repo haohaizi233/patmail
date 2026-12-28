@@ -1,6 +1,6 @@
 import { getDiscoverySnapshot } from '../discovery/plan-builder'
 import { classifyTelemetryError } from '../core/sdk'
-import type { TelemetryEventInput } from '../contracts/events'
+import type { TelemetryErrorCategory, TelemetryEventInput } from '../contracts/events'
 import { MeasurementSnapshotStore, resolveMeasurementForResult } from '../measurement/contract-resolver'
 import { getMeasurementProfile } from '../profiles/registry'
 import type { WorkflowDomainEvent, WorkflowObserver } from '../../workflow/runtime/lifecycle-events'
@@ -127,6 +127,12 @@ export function createTelemetryWorkflowObserver(options: {
         event.type === 'workflow.partially_completed'
       ) {
         const classified = event.error !== undefined ? classifyTelemetryError(event.error) : undefined
+        const evAttrs = (event.attributes ?? {}) as Record<string, unknown>
+        const attrErrorCode = typeof evAttrs.errorCode === 'string' && evAttrs.errorCode.trim() ? evAttrs.errorCode.trim() : undefined
+        const attrErrorCategory = typeof evAttrs.errorCategory === 'string' && evAttrs.errorCategory.trim() ? (evAttrs.errorCategory.trim() as TelemetryErrorCategory) : undefined
+        const attrStepId = typeof evAttrs.stepId === 'string' && evAttrs.stepId.trim() ? evAttrs.stepId.trim() : undefined
+        const resolvedErrorCode = attrErrorCode ?? classified?.errorCode
+        const resolvedErrorCategory = attrErrorCategory ?? classified?.errorCategory
         const status = event.status
         const severity =
           status === 'failed'
@@ -146,11 +152,15 @@ export function createTelemetryWorkflowObserver(options: {
             attemptId: ctx.attemptId,
             ...(ctx.parentRunId ? { parentRunId: ctx.parentRunId } : {}),
           },
-          trace: { traceId: ctx.traceId },
+          trace: {
+            traceId: ctx.traceId,
+            ...(attrStepId ? { stepId: attrStepId } : {}),
+          },
           outcome: {
             status,
             ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-            ...(classified ? { errorCode: classified.errorCode, errorCategory: classified.errorCategory } : {}),
+            ...(resolvedErrorCode ? { errorCode: resolvedErrorCode } : {}),
+            ...(resolvedErrorCategory ? { errorCategory: resolvedErrorCategory } : {}),
             certainty: status === 'unknown' ? 'unconfirmed' : 'confirmed',
           },
           metrics: event.metrics,
@@ -166,6 +176,7 @@ export function createTelemetryWorkflowObserver(options: {
               : {}),
             ...(classified ? { stackSignature: classified.stackSignature, recoverable: classified.recoverable } : {}),
             ...(policyRevision !== undefined ? { policyRevision } : {}),
+            ...(status === 'failed' && !resolvedErrorCode && !resolvedErrorCategory ? { evidenceGap: 'missing_error_details' } : {}),
             ...(event.attributes ?? {}),
           },
         })

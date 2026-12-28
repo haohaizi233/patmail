@@ -5,6 +5,17 @@ import { sendToBackground } from '../../utils/runtime'
 import { waitForDownloadJob } from '../../utils/download-job'
 import { PCT_NOTICE_WRITE_TIMEOUT_MS } from '../../shared/pct-notice-run'
 import { emitTelemetryEvent, generateTelemetryId, getActiveRunContext } from '../../telemetry'
+import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
+
+function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
+  if (!rawId) return undefined
+  const norm = rawId.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const matched = getRuntimeWorkflowRegistry().getSnapshot().workflows.find(wf => {
+    const defIdNorm = String(wf.metadata.id).toLowerCase().replace(/[^a-z0-9]/g, '')
+    return defIdNorm === norm
+  })
+  return matched ? matched.metadata.id : rawId
+}
 
 function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number {
   if (workflowId === 'pct-notice' && message.type === MessageType.NoticeAction && message.pctRun &&
@@ -80,14 +91,16 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
           ...message, payload: { ...message.payload, detached: true }
         }), signal)
       }
+      const canonicalWorkflowId = resolveCanonicalWorkflowId(workflowId)
       const reqStartMs = Date.now()
       const requestId = generateTelemetryId('req')
       const spanId = telemetryContext?.spanId || generateTelemetryId('spn')
-      const activeRun = telemetryContext ? undefined : getActiveRunContext(workflowId)
-      const bridgeRunId = telemetryContext?.runId || activeRun?.runId || generateTelemetryId('run')
+      const activeRun = telemetryContext ? undefined : getActiveRunContext(canonicalWorkflowId)
+      // Unscoped requests (preload/init/dict) keep diagnostic traceId/spanId/requestId WITHOUT fabricating a synthetic runId.
+      const bridgeRunId = telemetryContext?.runId || activeRun?.runId
       const traceId = telemetryContext?.traceId || activeRun?.traceId || requestId
       const attemptId = telemetryContext?.attemptId || activeRun?.attemptId
-      const contextSource = telemetryContext ? 'explicit' : activeRun ? 'fallback' : 'generated'
+      const contextSource = telemetryContext ? 'explicit' : activeRun ? 'fallback' : 'unscoped'
       const safeForwardedCtx = telemetryContext
         ? {
             runId: telemetryContext.runId.slice(0, 96),
@@ -98,18 +111,23 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
             ...(telemetryContext.operationId ? { operationId: telemetryContext.operationId.slice(0, 96) } : {}),
           }
         : undefined
-      if (workflowId) {
+      if (canonicalWorkflowId) {
         emitTelemetryEvent({
           eventType: 'api.request.started',
           eventClass: 'performance',
           severity: 'debug',
           source: 'extension',
-          workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+          workflow: {
+            workflowId: canonicalWorkflowId,
+            ...(bridgeRunId ? { runId: bridgeRunId } : {}),
+            ...(attemptId ? { attemptId } : {}),
+          },
           trace: { traceId, spanId, requestId, ...(telemetryContext?.parentSpanId ? { parentSpanId: telemetryContext.parentSpanId } : {}) },
           attributes: {
             module: 'full-page-bridge',
             messageType: message.type,
             contextSource,
+            ...(workflowId && workflowId !== canonicalWorkflowId ? { bridgeKey: workflowId } : {}),
             ...(targetMode ? { platform: targetMode } : {}),
           },
           outcome: { status: 'started' },
@@ -132,15 +150,15 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
         signal
       )
       if (raced === ABORTED_SENTINEL) {
-        if (workflowId) {
+        if (canonicalWorkflowId) {
           emitTelemetryEvent({
             eventType: 'api.request.failed',
             eventClass: 'performance',
             severity: 'info',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            workflow: { workflowId: canonicalWorkflowId, ...(bridgeRunId ? { runId: bridgeRunId } : {}), ...(attemptId ? { attemptId } : {}) },
             trace: { traceId, spanId, requestId },
-            attributes: { module: 'full-page-bridge', messageType: message.type },
+            attributes: { module: 'full-page-bridge', messageType: message.type, contextSource },
             outcome: { status: 'cancelled', durationMs: Math.max(0, Date.now() - reqStartMs), errorCategory: 'USER_CANCELLED', errorCode: 'ABORTED' },
           })
         }
@@ -149,16 +167,16 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
       const response = raced
       const feeSubmit = message.type === MessageType.SubmitFeeReduceFiling
       if (response?.type === MessageType.Error) {
-        if (workflowId) {
+        if (canonicalWorkflowId) {
           const isTimeout = /超时|timeout/i.test(response.payload.message || '')
           emitTelemetryEvent({
             eventType: isTimeout ? 'api.request.timeout' : 'api.request.failed',
             eventClass: 'performance',
             severity: 'error',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            workflow: { workflowId: canonicalWorkflowId, ...(bridgeRunId ? { runId: bridgeRunId } : {}), ...(attemptId ? { attemptId } : {}) },
             trace: { traceId, spanId, requestId },
-            attributes: { module: 'full-page-bridge', messageType: message.type },
+            attributes: { module: 'full-page-bridge', messageType: message.type, contextSource },
             outcome: {
               status: 'failed',
               durationMs: Math.max(0, Date.now() - reqStartMs),
@@ -172,15 +190,15 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
       }
       const forwarded = response?.type === MessageType.WorkspaceResult ? response.payload.forwarded : null
       if (forwarded && forwarded.type === MessageType.Error) {
-        if (workflowId) {
+        if (canonicalWorkflowId) {
           emitTelemetryEvent({
             eventType: 'api.request.failed',
             eventClass: 'performance',
             severity: 'warning',
             source: 'extension',
-            workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+            workflow: { workflowId: canonicalWorkflowId, ...(bridgeRunId ? { runId: bridgeRunId } : {}), ...(attemptId ? { attemptId } : {}) },
             trace: { traceId, spanId, requestId },
-            attributes: { module: 'full-page-bridge', messageType: message.type },
+            attributes: { module: 'full-page-bridge', messageType: message.type, contextSource },
             outcome: {
               status: 'failed',
               durationMs: Math.max(0, Date.now() - reqStartMs),
@@ -196,15 +214,15 @@ function buildBridge(targetMode?: CustomerMode, workflowId?: string): MessageBri
         const feeBatchPause = feeSubmit ? response?.type === MessageType.WorkspaceResult ? response.payload.feeBatchPause : 'verify' : undefined
         return { type: MessageType.Error, payload: { message: text || 'EASY 通道没有返回结果。', ...(feeBatchPause ? { feeBatchPause } : {}) } }
       }
-      if (workflowId) {
+      if (canonicalWorkflowId) {
         emitTelemetryEvent({
           eventType: 'api.request.completed',
           eventClass: 'performance',
           severity: 'info',
           source: 'extension',
-          workflow: { workflowId, runId: bridgeRunId, ...(attemptId ? { attemptId } : {}) },
+          workflow: { workflowId: canonicalWorkflowId, ...(bridgeRunId ? { runId: bridgeRunId } : {}), ...(attemptId ? { attemptId } : {}) },
           trace: { traceId, spanId, requestId },
-          attributes: { module: 'full-page-bridge', messageType: message.type },
+          attributes: { module: 'full-page-bridge', messageType: message.type, contextSource },
           outcome: { status: 'success', durationMs: Math.max(0, Date.now() - reqStartMs) },
         })
       }

@@ -631,26 +631,40 @@ async function startVerification(resume = false): Promise<void> {
         }
         return res
       },
-      classifyResult: result => ({
-        status: latestTelemetrySummary?.terminalStatus ?? (
-          result.status === 'CANCELLED'
-            ? 'cancelled'
-            : result.status === 'AUTH_REQUIRED'
-              ? 'blocked'
-              : result.status === 'PAUSED'
-                ? 'interrupted'
-                : result.status === 'PARTIAL'
-                  ? 'partial_success'
-                  : result.status === 'SUCCEEDED'
-                    ? 'success'
-                    : 'failed'
-        ),
-        metrics: latestTelemetrySummary?.metrics ?? {
-          completed: result.completedAppNos.length,
-          pending: result.pendingAppNos.length,
-          requests: result.telemetry.requestCount,
-        },
-      }),
+      classifyResult: result => {
+        const diag = latestTelemetrySummary?.diagnostics
+        return {
+          status: latestTelemetrySummary?.terminalStatus ?? (
+            result.status === 'CANCELLED'
+              ? 'cancelled'
+              : result.status === 'AUTH_REQUIRED'
+                ? 'blocked'
+                : result.status === 'PAUSED'
+                  ? 'interrupted'
+                  : result.status === 'PARTIAL'
+                    ? 'partial_success'
+                    : result.status === 'SUCCEEDED'
+                      ? 'success'
+                      : 'failed'
+          ),
+          metrics: latestTelemetrySummary?.metrics ?? {
+            completed: result.completedAppNos.length,
+            pending: result.pendingAppNos.length,
+            requests: result.telemetry.requestCount,
+          },
+          ...(diag?.primaryErrorCode || diag?.primaryErrorCategory
+            ? {
+                attributes: {
+                  ...(diag.primaryErrorCode ? { errorCode: diag.primaryErrorCode } : {}),
+                  ...(diag.primaryErrorCategory ? { errorCategory: diag.primaryErrorCategory } : {}),
+                  ...(diag.stepId ? { stepId: diag.stepId } : {}),
+                  recoverable: diag.recoverable,
+                  ...(diag.evidenceGap ? { evidenceGap: diag.evidenceGap } : {}),
+                },
+              }
+            : {}),
+        }
+      },
     })
     currentTask.value = { ...updated }
     if (updated.status === 'AUTH_REQUIRED') {
