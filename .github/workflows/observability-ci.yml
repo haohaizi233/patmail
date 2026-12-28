@@ -183,6 +183,7 @@ jobs:
             artifacts/observability/r52f-pg16-explain.json
             artifacts/observability/r52f-child-sql.json
             artifacts/observability/phase11-1/restore-check.json
+            artifacts/observability/phase12-0/**
 
   observability-docker-smoke:
     name: Docker Compose Deploy & Restart Persistence Smoke

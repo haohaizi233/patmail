@@ -59,3 +59,11 @@ hs_err_pid*.log
 code_report.html
 code_report.json
 
+# 本地测试数据库与可观测性临时验收产物，仅保留本机
+/data/
+artifacts/observability/independent-server-evidence.json
+artifacts/observability/phase11-1/
+artifacts/observability/phase12-0/
+artifacts/observability/r5-*.json
+artifacts/observability/r52*.json
+
