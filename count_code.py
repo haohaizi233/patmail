@@ -15,6 +15,7 @@ import warnings
 import webbrowser
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import date, timedelta
 from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -1137,6 +1138,368 @@ def _stat_mapping(raw: dict) -> dict:
     return {key: dict(value) for key, value in raw.items()}
 
 
+def _normalize_git_numstat_path(raw_path: str) -> str:
+    """将 git --numstat 中的重命名路径规范化为目标相对路径。"""
+    path = raw_path.strip().replace("\\", "/")
+    if "=>" in path:
+        if "{" in path and "}" in path:
+            path = re.sub(r"\{[^{}]*?=>\s*([^{}]*)\}", r"\1", path)
+        else:
+            path = path.split("=>", 1)[1].strip()
+    path = re.sub(r"/+", "/", path).lstrip("/")
+    return path
+
+
+def _should_include_git_path(root: Path, rel_path: str) -> bool:
+    if not rel_path:
+        return False
+    file_path = root / rel_path
+    if not is_code_file(file_path) or should_skip_file(file_path):
+        return False
+    parent = file_path.parent
+    while parent != root and root in parent.parents:
+        if should_skip_dir(parent, root):
+            return False
+        parent = parent.parent
+    return True
+
+
+def _run_git_command(root: Path, args: list[str], *, timeout: int = 20) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+_CONVENTIONAL_COMMIT_RE = re.compile(
+    r"^\s*(feat|fix|refactor|test|docs|chore|ci|build|perf|style)(?:\([^)]*\))?!?:",
+    re.IGNORECASE,
+)
+
+
+def _classify_commit_type(subject: str) -> str:
+    match = _CONVENTIONAL_COMMIT_RE.match(subject or "")
+    if not match:
+        return "other"
+    kind = match.group(1).lower()
+    if kind in {"ci", "build"}:
+        return "ci/build"
+    if kind in {"perf", "style"}:
+        return "refactor"
+    return kind
+
+
+def collect_daily_git_changes(
+    root: Path,
+    *,
+    days: int = 30,
+    author: str | None = None,
+) -> dict | None:
+    """按日期统计 Git 代码变更（diff +/-、净增长、提交数、生产/测试净增、全量 commit/文件下钻）及未提交工作区变更。"""
+    if _run_git_command(root, ["rev-parse", "--is-inside-work-tree"], timeout=10) is None:
+        return None
+
+    today_date = date.today()
+    today_str = today_date.isoformat()
+    cmd = ["log", "--no-merges", "--numstat", "--date=iso-strict", "--format=__COMMIT__%x09%ad%x09%H%x09%an%x09%s"]
+    output = _run_git_command(root, cmd, timeout=60)
+    if output is None:
+        return None
+
+    def _new_bucket(day_key: str) -> dict:
+        return {
+            "date": day_key,
+            "commits": set(),
+            "files": set(),
+            "added": 0,
+            "deleted": 0,
+            "prod_net": 0,
+            "test_net": 0,
+        }
+
+    all_daily_map: dict[str, dict] = {}
+    author_daily_map: dict[str, dict[str, dict]] = defaultdict(dict)
+    author_commits: dict[str, set[str]] = defaultdict(set)
+
+    # 字符串驻留字典，大幅压缩 HTML 内嵌全量 commit + 文件明细体积
+    paths_list: list[str] = []
+    path_index: dict[str, int] = {}
+    modules_list: list[str] = []
+    module_index: dict[str, int] = {}
+    author_names: list[str] = []
+    author_index: dict[str, int] = {}
+
+    def _intern(val: str, store: list[str], index: dict[str, int]) -> int:
+        idx = index.get(val)
+        if idx is None:
+            idx = len(store)
+            store.append(val)
+            index[val] = idx
+        return idx
+
+    commits_list: list[dict] = []
+    current_commit_obj: dict | None = None
+    current_date: str | None = None
+    current_author: str = "Unknown"
+
+    def _flush_commit() -> None:
+        nonlocal current_commit_obj
+        if current_commit_obj is not None and current_commit_obj["f"]:
+            commits_list.append(current_commit_obj)
+        current_commit_obj = None
+
+    for line in output.splitlines():
+        if line.startswith("__COMMIT__\t"):
+            _flush_commit()
+            parts = line.split("\t", 4)
+            if len(parts) >= 3:
+                raw_iso = parts[1].strip()
+                current_date = raw_iso[:10]
+                current_sha = parts[2].strip()
+                current_author = (parts[3].strip() if len(parts) >= 4 else "") or "Unknown"
+                subject = (parts[4].strip() if len(parts) >= 5 else "")[:160]
+                time_str = raw_iso[11:16] if len(raw_iso) >= 16 else "00:00"
+                try:
+                    hour_val = int(raw_iso[11:13]) if len(raw_iso) >= 13 else 0
+                except ValueError:
+                    hour_val = 0
+                try:
+                    weekday_val = date.fromisoformat(current_date).weekday()
+                except ValueError:
+                    weekday_val = 0
+                author_idx = _intern(current_author, author_names, author_index)
+                current_commit_obj = {
+                    "h": current_sha[:8],
+                    "d": current_date,
+                    "t": time_str,
+                    "hr": hour_val,
+                    "wd": weekday_val,
+                    "a": author_idx,
+                    "tp": _classify_commit_type(subject),
+                    "s": subject,
+                    "add": 0,
+                    "del": 0,
+                    "pn": 0,
+                    "tn": 0,
+                    "f": [],
+                }
+                all_bucket = all_daily_map.setdefault(current_date, _new_bucket(current_date))
+                author_bucket = author_daily_map[current_author].setdefault(current_date, _new_bucket(current_date))
+                if current_sha:
+                    all_bucket["commits"].add(current_sha)
+                    author_bucket["commits"].add(current_sha)
+                    author_commits[current_author].add(current_sha)
+            else:
+                current_date = None
+                current_author = "Unknown"
+            continue
+
+        if not current_date or current_commit_obj is None or not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        raw_added, raw_deleted, raw_path = parts[0], parts[1], parts[2]
+        if raw_added == "-" or raw_deleted == "-":
+            continue
+        rel_path = _normalize_git_numstat_path(raw_path)
+        if not _should_include_git_path(root, rel_path):
+            continue
+        try:
+            added = int(raw_added)
+            deleted = int(raw_deleted)
+        except ValueError:
+            continue
+
+        net = added - deleted
+        is_test = is_test_file(root / rel_path, root)
+        mod_name = classify_module(rel_path)
+        p_idx = _intern(rel_path, paths_list, path_index)
+        m_idx = _intern(mod_name, modules_list, module_index)
+
+        current_commit_obj["add"] += added
+        current_commit_obj["del"] += deleted
+        if is_test:
+            current_commit_obj["tn"] += net
+        else:
+            current_commit_obj["pn"] += net
+        current_commit_obj["f"].append([p_idx, m_idx, added, deleted, 1 if is_test else 0])
+
+        for bucket in (all_daily_map[current_date], author_daily_map[current_author][current_date]):
+            bucket["files"].add(rel_path)
+            bucket["added"] += added
+            bucket["deleted"] += deleted
+            if is_test:
+                bucket["test_net"] += net
+            else:
+                bucket["prod_net"] += net
+
+    _flush_commit()
+
+    def _finalize_buckets(bucket_map: dict[str, dict]) -> list[dict]:
+        rows: list[dict] = []
+        for day_key in sorted(bucket_map.keys(), reverse=True):
+            bucket = bucket_map[day_key]
+            added = int(bucket["added"])
+            deleted = int(bucket["deleted"])
+            rows.append(
+                {
+                    "date": day_key,
+                    "commits": len(bucket["commits"]),
+                    "files_changed": len(bucket["files"]),
+                    "added": added,
+                    "deleted": deleted,
+                    "net": added - deleted,
+                    "churn": added + deleted,
+                    "prod_net": int(bucket["prod_net"]),
+                    "test_net": int(bucket["test_net"]),
+                }
+            )
+        return rows
+
+    all_days = _finalize_buckets(all_daily_map)
+    by_author: dict[str, list[dict]] = {
+        name: _finalize_buckets(day_map)
+        for name, day_map in author_daily_map.items()
+    }
+    authors = sorted(
+        ({"name": name, "commits": len(commits)} for name, commits in author_commits.items()),
+        key=lambda item: (-item["commits"], item["name"].lower()),
+    )
+
+    working_tree: dict = {"files_changed": 0, "added": 0, "deleted": 0, "net": 0, "files": []}
+    wt_output = _run_git_command(root, ["diff", "HEAD", "--numstat"], timeout=20)
+    if wt_output:
+        wt_files: set[str] = set()
+        wt_file_rows: dict[str, dict] = {}
+        for line in wt_output.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            raw_added, raw_deleted, raw_path = parts[0], parts[1], parts[2]
+            if raw_added == "-" or raw_deleted == "-":
+                continue
+            rel_path = _normalize_git_numstat_path(raw_path)
+            if not _should_include_git_path(root, rel_path):
+                continue
+            try:
+                added = int(raw_added)
+                deleted = int(raw_deleted)
+            except ValueError:
+                continue
+            wt_files.add(rel_path)
+            working_tree["added"] += added
+            working_tree["deleted"] += deleted
+            entry = wt_file_rows.setdefault(
+                rel_path,
+                {
+                    "path": rel_path,
+                    "module": classify_module(rel_path),
+                    "added": 0,
+                    "deleted": 0,
+                    "net": 0,
+                    "is_test": is_test_file(root / rel_path, root),
+                },
+            )
+            entry["added"] += added
+            entry["deleted"] += deleted
+            entry["net"] = entry["added"] - entry["deleted"]
+        working_tree["files_changed"] = len(wt_files)
+        working_tree["net"] = working_tree["added"] - working_tree["deleted"]
+        working_tree["files"] = sorted(
+            wt_file_rows.values(),
+            key=lambda item: (-(item["added"] + item["deleted"]), item["path"]),
+        )
+
+    # 按 CLI 参数生成默认汇总（终端输出与 JSON 顶层字段保持一致）
+    selected_author = author.strip() if author else None
+    if selected_author:
+        matched_authors = [name for name in author_daily_map if selected_author.lower() in name.lower()]
+        if len(matched_authors) == 1:
+            source_days = by_author[matched_authors[0]]
+        else:
+            merged: dict[str, dict] = {}
+            for name in matched_authors:
+                for day_key, bucket in author_daily_map[name].items():
+                    target = merged.setdefault(day_key, _new_bucket(day_key))
+                    target["commits"].update(bucket["commits"])
+                    target["files"].update(bucket["files"])
+                    target["added"] += bucket["added"]
+                    target["deleted"] += bucket["deleted"]
+                    target["prod_net"] += bucket["prod_net"]
+                    target["test_net"] += bucket["test_net"]
+            source_days = _finalize_buckets(merged)
+    else:
+        source_days = all_days
+
+    if days > 0:
+        cutoff = (today_date - timedelta(days=days - 1)).isoformat()
+        days_list = [item for item in source_days if item["date"] >= cutoff]
+    else:
+        days_list = list(source_days)
+
+    today_entry = next(
+        (item for item in source_days if item["date"] == today_str),
+        {
+            "date": today_str,
+            "commits": 0,
+            "files_changed": 0,
+            "added": 0,
+            "deleted": 0,
+            "net": 0,
+            "churn": 0,
+            "prod_net": 0,
+            "test_net": 0,
+        },
+    )
+
+    last_7d_cutoff = (today_date - timedelta(days=6)).isoformat()
+    last_7d_items = [item for item in source_days if item["date"] >= last_7d_cutoff]
+    last_7d = {
+        "commits": sum(item["commits"] for item in last_7d_items),
+        "added": sum(item["added"] for item in last_7d_items),
+        "deleted": sum(item["deleted"] for item in last_7d_items),
+        "net": sum(item["net"] for item in last_7d_items),
+    }
+
+    total_added = sum(item["added"] for item in days_list)
+    total_deleted = sum(item["deleted"] for item in days_list)
+    return {
+        "days": days,
+        "author": selected_author,
+        "today_date": today_str,
+        "active_days": len(days_list),
+        "total_commits": sum(item["commits"] for item in days_list),
+        "total_added": total_added,
+        "total_deleted": total_deleted,
+        "total_net": total_added - total_deleted,
+        "total_churn": total_added + total_deleted,
+        "today": today_entry,
+        "last_7d": last_7d,
+        "days_list": days_list,
+        "all_days": all_days,
+        "by_author": by_author,
+        "authors": authors,
+        "working_tree": working_tree,
+        "commits": commits_list,
+        "paths": paths_list,
+        "modules": modules_list,
+        "author_names": author_names,
+    }
+
+
 def ensure_report_result(result: dict) -> dict:
     """补齐扩展字段，兼容旧测试夹具与历史 JSON。"""
     enriched = dict(result)
@@ -1167,6 +1530,7 @@ def ensure_report_result(result: dict) -> dict:
         },
     )
     enriched.setdefault("history_delta", None)
+    enriched.setdefault("daily_changes", None)
     enriched.setdefault("gates", {"enabled": False, "passed": True, "failures": []})
     enriched.setdefault("test_cases", 0)
     enriched.setdefault("code_files", 0)
@@ -1347,6 +1711,7 @@ def scan_project(
         "complexity_hotspots": complexity_hotspots[:COMPLEXITY_HOTSPOT_LIMIT],
         "project_surface": collect_project_surface(root),
         "history_delta": None,
+        "daily_changes": None,
         "gates": {"enabled": False, "passed": True, "failures": []},
     }
 
@@ -1488,6 +1853,59 @@ def print_delta_report(result: dict) -> None:
             print(f"  - {path}")
 
 
+def print_daily_changes_report(result: dict) -> None:
+    daily = result.get("daily_changes")
+    if not daily:
+        return
+    days_window = int(daily.get("days") or 0)
+    window_label = f"最近 {days_window} 天" if days_window > 0 else "全部历史"
+    author = daily.get("author")
+    author_label = f" | 作者: {author}" if author else ""
+    today = daily.get("today") or {}
+    last_7d = daily.get("last_7d") or {}
+    wt = daily.get("working_tree") or {}
+    print()
+    print(f"每日代码变更（Git Diff）：{window_label}{author_label}")
+    print(
+        f"汇总: 活跃 {daily.get('active_days', 0)} 天 | 提交 {daily.get('total_commits', 0)} 次 | "
+        f"+{format_num(int(daily.get('total_added', 0)))} / "
+        f"-{format_num(int(daily.get('total_deleted', 0)))} | "
+        f"净增长 {format_signed_num(int(daily.get('total_net', 0)))}"
+    )
+    print(
+        f"今日({today.get('date', '-')}) : "
+        f"+{format_num(int(today.get('added', 0)))} / -{format_num(int(today.get('deleted', 0)))} "
+        f"(净增 {format_signed_num(int(today.get('net', 0)))}) | "
+        f"近7天: +{format_num(int(last_7d.get('added', 0)))} / -{format_num(int(last_7d.get('deleted', 0)))} "
+        f"(净增 {format_signed_num(int(last_7d.get('net', 0)))})"
+    )
+    if wt.get("files_changed"):
+        print(
+            f"工作区未提交变更: {wt.get('files_changed', 0)} 文件 | "
+            f"+{format_num(int(wt.get('added', 0)))} / -{format_num(int(wt.get('deleted', 0)))} | "
+            f"净增 {format_signed_num(int(wt.get('net', 0)))}"
+        )
+    rows = [row[:8] for row in build_daily_change_rows(result)]
+    if rows:
+        print()
+        _print_table(
+            "每日变更明细（新增 / 删除 / 净增长）",
+            [
+                ("日期", "center"),
+                ("提交", "center"),
+                ("文件", "center"),
+                ("新增", "center"),
+                ("删除", "center"),
+                ("净增", "center"),
+                ("生产", "center"),
+                ("测试", "center"),
+            ],
+            rows,
+        )
+    else:
+        print("（当前时间窗口内无符合源码过滤规则的 Git 提交记录）")
+
+
 def print_gates_report(result: dict) -> None:
     gates = result.get("gates") or {}
     if not gates.get("enabled"):
@@ -1501,6 +1919,14 @@ def print_gates_report(result: dict) -> None:
 
 def format_num(value: int) -> str:
     return f"{value:,}"
+
+
+def format_signed_num(value: int) -> str:
+    if value > 0:
+        return f"+{value:,}"
+    if value < 0:
+        return f"{value:,}"
+    return "0"
 
 
 def percent(part: int, total: int) -> float:
@@ -1650,6 +2076,25 @@ def build_delta_rows(result: dict) -> list[list[object]]:
     return [[item["label"], item["previous"], item["current"], item["delta"], item["delta_ratio"]] for item in metrics]
 
 
+def build_daily_change_rows(result: dict) -> list[list[object]]:
+    daily = result.get("daily_changes") or {}
+    days_list = daily.get("days_list") or []
+    return [
+        [
+            item["date"],
+            item["commits"],
+            item["files_changed"],
+            f"+{format_num(int(item['added']))}",
+            f"-{format_num(int(item['deleted']))}",
+            format_signed_num(int(item["net"])),
+            format_signed_num(int(item["prod_net"])),
+            format_signed_num(int(item["test_net"])),
+            format_num(int(item["churn"])),
+        ]
+        for item in days_list
+    ]
+
+
 def compute_history_delta(current: dict, previous: dict) -> dict:
     """对比两份报告快照，生成规模与结构变化摘要。"""
     cur_totals = current.get("totals") or {}
@@ -1735,6 +2180,11 @@ def save_report_json(result: dict, output_path: str | Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     serializable = ensure_report_result(result)
     serializable["largest_files"] = serializable["largest_files"][:LARGEST_FILES_LIMIT]
+    if isinstance(serializable.get("daily_changes"), dict):
+        dc_copy = dict(serializable["daily_changes"])
+        for heavy_key in ("commits", "paths", "modules", "author_names"):
+            dc_copy.pop(heavy_key, None)
+        serializable["daily_changes"] = dc_copy
     path.write_text(
         json.dumps(serializable, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -2239,13 +2689,313 @@ tr:last-child td { border-bottom: none; }
 .gate-banner ul { margin: 0; padding-left: 18px; }
 .gate-banner li { margin: 4px 0; color: #334155; }
 .empty-note { padding: 14px; color: var(--muted); background: #f8fafc; border: 1px dashed var(--line); border-radius: 12px; }
+.daily-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 14px 0 18px; }
+.daily-stat-card {
+    padding: 14px 16px; border-radius: 18px; border: 2px solid #ffd6e7;
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.96), rgba(255, 248, 252, 0.94));
+}
+.daily-stat-label { color: var(--muted); font-size: 13px; font-weight: 650; }
+.daily-stat-value { margin-top: 6px; font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.daily-stat-note { margin-top: 6px; color: var(--muted); font-size: 12px; }
+.daily-stat-add { border-color: #b8efd4; background: linear-gradient(165deg, #f3fff8, #e8fbf1); }
+.daily-stat-del { border-color: #ffc1d9; background: linear-gradient(165deg, #fff5f8, #ffe4ef); }
+.daily-stat-net { border-color: #b9e0ff; background: linear-gradient(165deg, #f5fbff, #e8f5ff); }
+.daily-bars { display: grid; gap: 10px; margin-bottom: 18px; }
+.daily-bar-row { display: grid; grid-template-columns: 108px minmax(140px, 1fr) 210px; gap: 12px; align-items: center; }
+.daily-date { color: #5a3a4a; font-weight: 700; font-variant-numeric: tabular-nums; }
+.daily-tracks { display: grid; gap: 4px; }
+.daily-track { height: 8px; overflow: hidden; border-radius: 999px; background: #fff0f6; }
+.daily-bar-add { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #7dd3b0, #48bb78); }
+.daily-bar-del { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #ffb4c8, #e85a8c); }
+.daily-nums { display: flex; justify-content: flex-end; gap: 10px; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.diff-pos { color: #1f8a5b; }
+.diff-neg { color: #d63b6a; }
+.diff-zero { color: var(--muted); }
+.daily-note { margin: 0 0 14px; padding: 10px 14px; border-radius: 14px; background: #fff8f1; border: 1px solid #ffd2b5; color: #7a4a2a; font-size: 13px; }
+.daily-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+.daily-chip-group { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.daily-chip, .daily-toggle-btn, .daily-more-btn {
+    padding: 6px 12px; border-radius: 999px; border: 1px solid #f3c4d9; background: #fffafc;
+    color: #6b4356; font-size: 13px; font-weight: 600; cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.daily-chip:hover, .daily-toggle-btn:hover, .daily-more-btn:hover { background: #ffeef6; border-color: #ff9ec8; }
+.daily-chip.active { background: linear-gradient(135deg, #ff9ec8, #ff7eb3); border-color: #ff7eb3; color: #ffffff; }
+.daily-select, .daily-date-input {
+    padding: 6px 10px; border-radius: 12px; border: 1px solid #f3c4d9; background: #ffffff;
+    color: #4a3040; font-size: 13px; font-family: inherit;
+}
+.daily-control-label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.daily-body.is-collapsed { display: none; }
+.daily-more-wrap { display: flex; justify-content: center; margin: -6px 0 16px; }
+/* 复刻 patmail-extension WDatePicker 卡哇伊粉色日历组件 */
+.w-date-picker { display: inline-flex; align-items: center; min-width: 0; }
+.w-date-picker .Wdate {
+    width: 128px; min-width: 0; padding: 5px 26px 5px 10px;
+    border: 1px solid #ffd0e4; border-radius: 10px;
+    background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Crect x='2' y='3.2' width='12' height='11' rx='3.2' fill='%23fff0f6' stroke='%23ff7fb0' stroke-width='1.3'/%3E%3Cpath d='M2.4 6.6h11.2' stroke='%23ff7fb0' stroke-width='1.3' stroke-linecap='round'/%3E%3Cpath d='M5.4 1.8v2.4M10.6 1.8v2.4' stroke='%23ff7fb0' stroke-width='1.3' stroke-linecap='round'/%3E%3Ccircle cx='5.6' cy='9.6' r='1' fill='%23ff7fb0'/%3E%3Ccircle cx='8.2' cy='9.6' r='1' fill='%23ff7fb0'/%3E%3Ccircle cx='10.8' cy='9.6' r='1' fill='%23ff7fb0'/%3E%3Ccircle cx='5.6' cy='12' r='1' fill='%23ffc0da'/%3E%3Ccircle cx='8.2' cy='12' r='1' fill='%23ffc0da'/%3E%3C/svg%3E") no-repeat right 8px center;
+    font-size: 12.5px; line-height: 1.6; color: #4a3346; outline: none; font-family: inherit;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.w-date-picker .Wdate::placeholder { color: #e792b4; }
+.w-date-picker .Wdate:hover { border-color: #ffb3d1; }
+.w-date-picker .Wdate:focus { border-color: #ff7fb0; box-shadow: 0 0 0 3px rgba(255, 127, 176, 0.16); }
+.wdate-panel {
+    position: fixed; z-index: 1200; width: 224px; box-sizing: border-box;
+    background: #fff; border: 1px solid #ffd0e4; border-radius: 14px;
+    box-shadow: 0 10px 26px rgba(255, 105, 168, 0.22);
+    font-size: 12px; color: #4a3346; user-select: none; overflow: hidden;
+}
+.wdate-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 2px;
+    padding: 7px 8px; background: linear-gradient(180deg, #fff0f6, #ffe4ef);
+    border-bottom: 1px solid #ffd6e8;
+}
+.wdate-title { flex: 1; text-align: center; font-weight: 700; color: #e24b84; letter-spacing: 0.5px; }
+.wdate-btn {
+    width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 999px; color: #e24b84; cursor: pointer; text-decoration: none;
+    font-weight: 700; transition: background 0.15s ease;
+}
+.wdate-btn:hover { background: #ffd6e8; }
+.wdate-grid { width: 100%; border-collapse: collapse; table-layout: fixed; padding: 2px 6px 4px; }
+.wdate-grid tbody tr:hover { background: transparent; }
+.wdate-grid th {
+    padding: 5px 0 3px; font-weight: 600; color: #e792b4;
+    background: transparent; border-bottom: none;
+}
+.wdate-grid td { padding: 1px 0; text-align: center; border-bottom: none; background: transparent; }
+.wdate-grid td a {
+    display: block; margin: 1px 3px; padding: 4px 0; border-radius: 999px;
+    color: #4a3346; cursor: pointer; text-decoration: none;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.wdate-grid td a:hover { background: #fff0f6; color: #e24b84; }
+.wdate-grid td a.is-weekend { color: #ff8fb6; }
+.wdate-grid td a.is-other { color: #e9c3d3; }
+.wdate-grid td a.is-today { color: #e24b84; font-weight: 700; box-shadow: inset 0 0 0 1px #ffb3d1; }
+.wdate-grid td a.is-selected { background: #ff7fb0; color: #fff; box-shadow: 0 3px 8px rgba(255, 127, 176, 0.4); }
+.wdate-grid td a.is-disabled { color: #ecd7e1; cursor: not-allowed; background: none; box-shadow: none; }
+.wdate-foot {
+    display: flex; justify-content: space-between; gap: 6px;
+    padding: 7px 10px 9px; background: #fff7fa; border-top: 1px solid #ffe4ef;
+}
+.wdate-foot a {
+    padding: 3px 12px; border: 1px solid #ffd0e4; border-radius: 999px;
+    background: #fff; color: #e24b84; cursor: pointer; text-decoration: none;
+    font-weight: 600; transition: background 0.15s ease, color 0.15s ease;
+}
+.wdate-foot a:hover { background: #fff0f6; }
+.wdate-foot a:last-child { background: #ff7fb0; border-color: #ff7fb0; color: #fff; }
+.wdate-foot a:last-child:hover { background: #ff5c9a; }
+/* 复刻 patmail-extension ThemeSelect 卡哇伊粉色下拉组件 */
+.theme-select { display: inline-block; max-width: 100%; vertical-align: middle; }
+.theme-select-trigger {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-width: 136px; height: 32px;
+    border: 1px solid #ffd0e4; border-radius: 10px; background: #fff; color: #4a3346;
+    padding: 0 10px; text-align: left; font-family: inherit; font-size: 12.5px; cursor: pointer;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.theme-select-trigger:hover { border-color: #ffb3d0; background: #fff; }
+.theme-select-trigger.is-open { border-color: #ff4f93; box-shadow: 0 0 0 3px #ffe4ef; }
+.theme-select-trigger:focus-visible { outline: 2px solid #9b3060; outline-offset: 1px; }
+.theme-select-trigger:active { background: #fff7fb; }
+.theme-select-value { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+.theme-select-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.theme-select-chevron { width: 12px; height: 12px; flex: none; color: #c9a0b4; transition: transform 0.15s ease; }
+.theme-select-trigger.is-open .theme-select-chevron { transform: rotate(180deg); color: #ff4f93; }
+.theme-select-menu {
+    position: fixed; z-index: 1200; margin: 0; padding: 6px; overflow-x: hidden; overflow-y: auto; list-style: none;
+    max-height: 260px; border: 1px solid #ffd0e4; border-radius: 12px; background: #fff; color: #4a3346;
+    box-shadow: 0 12px 32px rgba(255, 160, 198, 0.35);
+    font: 12.5px/1.4 "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+.theme-select-menu [role="option"] {
+    display: flex; align-items: center; gap: 8px; min-height: 32px; border-radius: 8px;
+    padding: 6px 10px; cursor: pointer; white-space: nowrap; transition: background 0.12s ease, color 0.12s ease;
+}
+.theme-select-menu [role="option"].is-active { background: #fff0f6; color: #e24b84; }
+.theme-select-menu [role="option"].is-selected { background: #ffe4ef; color: #ff3f86; font-weight: 700; }
+/* 顶部卡哇伊分段 Tab 栏 */
+.report-tabs {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    margin-top: 18px; padding: 8px;
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.94), rgba(255, 245, 250, 0.92));
+    border: 2px solid #ffd6e7; border-radius: 22px; box-shadow: var(--shadow-soft);
+}
+.report-tab {
+    display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px;
+    border: 1px solid transparent; border-radius: 16px; background: transparent;
+    color: #6b4356; font-family: inherit; font-size: 14px; font-weight: 700;
+    cursor: pointer; transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.report-tab:hover { background: #fff0f6; color: #d63b6a; border-color: #ffd0e4; }
+.report-tab.is-active {
+    background: linear-gradient(135deg, #ff9ec8, #ff7eb3); color: #ffffff;
+    border-color: #ff7eb3; box-shadow: 0 8px 18px rgba(255, 126, 179, 0.32);
+}
+.report-tab-badge {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    background: #ffe4ef; color: #d63b6a; font-size: 11.5px; font-weight: 800; font-variant-numeric: tabular-nums;
+}
+.report-tab.is-active .report-tab-badge { background: rgba(255, 255, 255, 0.26); color: #ffffff; }
+.tab-panel.is-hidden { display: none; }
+/* 工作区未提交可展开面板 */
+.wt-box { margin: 0 0 16px; border: 1.5px solid #ffd2b5; border-radius: 16px; background: linear-gradient(165deg, #fffaf5, #fff3e8); overflow: hidden; }
+.wt-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; color: #7a4a2a; font-size: 13px; }
+.wt-toggle-btn {
+    padding: 4px 12px; border: 1px solid #ffc9a3; border-radius: 999px; background: #fff;
+    color: #c45c2a; font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+}
+.wt-toggle-btn:hover { background: #ffe8d6; }
+.wt-files-wrap { padding: 0 12px 12px; }
+.wt-files-wrap.is-collapsed { display: none; }
+.wt-files-wrap table { background: #fff; border-radius: 12px; overflow: hidden; font-size: 12.5px; }
+.wt-files-wrap th, .wt-files-wrap td { padding: 7px 10px; }
+/* 每日开发复盘可视化卡片网格 */
+.daily-viz-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 16px 0 20px; }
+.viz-card {
+    padding: 16px 18px; border: 2px solid #ffe0ec; border-radius: 22px;
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.98), rgba(255, 249, 252, 0.95));
+    box-shadow: 0 6px 18px rgba(255, 182, 193, 0.14); min-width: 0;
+}
+.viz-card-full { grid-column: 1 / -1; }
+.viz-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.viz-head h3 { margin: 0; font-size: 15.5px; color: #5a3a4a; }
+.viz-sub { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+.viz-tabs { display: inline-flex; gap: 4px; padding: 3px; border-radius: 999px; background: #fff0f6; border: 1px solid #ffd6e7; }
+.viz-tab {
+    padding: 4px 10px; border: none; border-radius: 999px; background: transparent;
+    color: #8b5a70; font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+}
+.viz-tab.is-active { background: #ff8fbf; color: #fff; }
+/* 热力图 & 累计曲线 SVG */
+.heatmap-scroll { overflow-x: auto; padding-bottom: 4px; }
+.heatmap-svg { display: block; min-width: 420px; height: auto; }
+.hm-cell { cursor: pointer; transition: opacity 0.12s ease, stroke 0.12s ease; }
+.hm-cell:hover { stroke: #d63b6a; stroke-width: 1.5; }
+.heatmap-legend { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
+.hm-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+.cum-svg { display: block; width: 100%; height: auto; }
+.cum-dot { cursor: pointer; transition: r 0.12s ease; }
+.cum-dot:hover { r: 6; }
+.svg-tooltip {
+    position: fixed; z-index: 1400; pointer-events: none; max-width: 280px;
+    padding: 8px 11px; border-radius: 10px; background: rgba(74, 48, 64, 0.94);
+    color: #fff; font-size: 12px; line-height: 1.5; box-shadow: 0 8px 24px rgba(74, 48, 64, 0.25);
+    opacity: 0; transition: opacity 0.1s ease; font-variant-numeric: tabular-nums;
+}
+.svg-tooltip.is-visible { opacity: 1; }
+/* 模块分布 / 高产时段 / 提交类型 */
+.mod-diff-list { display: grid; gap: 9px; }
+.mod-diff-row { display: grid; grid-template-columns: minmax(90px, 128px) minmax(60px, 1fr) 150px; gap: 10px; align-items: center; font-size: 12.5px; }
+.mod-diff-name { color: #5a3a4a; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-diff-nums { display: flex; justify-content: flex-end; gap: 8px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.rhythm-chart { display: flex; align-items: flex-end; gap: 4px; height: 148px; padding: 14px 4px 4px; }
+.rhythm-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; cursor: default; }
+.rhythm-bar { width: 100%; max-width: 28px; min-height: 3px; border-radius: 6px 6px 3px 3px; background: linear-gradient(180deg, #ffb4c8, #ffd6e7); transition: background 0.12s ease; }
+.rhythm-col.is-peak .rhythm-bar { background: linear-gradient(180deg, #ff5c9a, #ff9ec8); box-shadow: 0 4px 10px rgba(255, 92, 154, 0.28); }
+.rhythm-col:hover .rhythm-bar { background: linear-gradient(180deg, #7eb6ff, #b8e0ff); }
+.rhythm-label { color: var(--muted); font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.type-stack { display: flex; width: 100%; height: 16px; border-radius: 999px; overflow: hidden; background: #fff0f6; margin-bottom: 12px; }
+.type-seg { height: 100%; }
+.type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.type-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; border: 1px solid #ffe0ec; border-radius: 14px; background: #fff;
+    font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.type-pill {
+    display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 800; line-height: 1.4; white-space: nowrap;
+}
+.type-feat { background: #e3f8ee; color: #1f8a5b; }
+.type-fix { background: #ffe4ef; color: #d63b6a; }
+.type-refactor { background: #efe4ff; color: #6d41b8; }
+.type-test { background: #dff0ff; color: #2d6eb0; }
+.type-docs { background: #fff3db; color: #b56f18; }
+.type-chore { background: #f1f5f9; color: #475569; }
+.type-ci-build { background: #e0f2fe; color: #0369a1; }
+.type-other { background: #fae8ff; color: #9333ea; }
+/* 可点击下钻的每日条形图与表格行 */
+.daily-bar-row.is-clickable { cursor: pointer; padding: 4px 8px; margin: 0 -8px; border-radius: 12px; transition: background 0.12s ease; }
+.daily-bar-row.is-clickable:hover { background: #fff0f6; }
+#daily-table-wrap tbody tr { cursor: pointer; transition: background 0.12s ease; }
+#daily-table-wrap tbody tr:hover { background: #ffeef6; }
+.daily-click-hint { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+/* 右侧单日下钻抽屉 */
+.drawer-backdrop {
+    position: fixed; inset: 0; z-index: 1300; background: rgba(74, 48, 64, 0.34);
+    backdrop-filter: blur(2px); opacity: 0; pointer-events: none; transition: opacity 0.18s ease;
+}
+.drawer-backdrop.is-open { opacity: 1; pointer-events: auto; }
+.day-drawer {
+    position: fixed; top: 0; right: 0; z-index: 1310; height: 100vh; width: min(680px, 95vw);
+    display: flex; flex-direction: column; background: #fffafc; border-left: 2px solid #ffd6e7;
+    box-shadow: -12px 0 36px rgba(255, 130, 185, 0.24);
+    transform: translateX(100%); transition: transform 0.22s ease;
+}
+.day-drawer.is-open { transform: translateX(0); }
+.drawer-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    padding: 18px 20px; border-bottom: 1.5px solid #ffe0ec;
+    background: linear-gradient(180deg, #fff0f6, #fffafc);
+}
+.drawer-head h3 { margin: 0; font-size: 19px; color: #5a3a4a; }
+.drawer-sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+.drawer-close {
+    width: 34px; height: 34px; flex: none; border: 1px solid #ffd0e4; border-radius: 999px;
+    background: #fff; color: #d63b6a; font-size: 18px; line-height: 1; cursor: pointer;
+}
+.drawer-close:hover { background: #ffe4ef; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px 28px; }
+.drawer-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.drawer-kpi { padding: 10px 12px; border: 1px solid #ffe0ec; border-radius: 14px; background: #fff; text-align: center; }
+.drawer-kpi-label { font-size: 11.5px; color: var(--muted); }
+.drawer-kpi-val { margin-top: 4px; font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.drawer-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 10px; }
+.drawer-section-head h4 { margin: 0; font-size: 14px; color: #5a3a4a; }
+.drawer-commit-list { display: grid; gap: 10px; }
+.drawer-commit { border: 1.5px solid #ffe0ec; border-radius: 14px; background: #fff; overflow: hidden; }
+.drawer-commit-head {
+    width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px;
+    border: none; background: transparent; color: #4a3040; font-family: inherit; font-size: 13px;
+    text-align: left; cursor: pointer; transition: background 0.12s ease;
+}
+.drawer-commit-head:hover { background: #fff5f9; }
+.drawer-commit-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.drawer-commit-sha { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; padding: 1px 6px; border-radius: 6px; background: #fff0f6; color: #c44b7e; }
+.drawer-commit-subj { flex: 1; min-width: 160px; font-weight: 600; color: #4a3040; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-commit-meta { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.drawer-commit-files { display: none; border-top: 1px solid #ffeaf2; background: #fffafd; padding: 6px 10px; }
+.drawer-commit.is-expanded .drawer-commit-files { display: block; }
+.drawer-file-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto 108px; gap: 8px; align-items: center;
+    padding: 5px 4px; border-bottom: 1px dashed #ffe4ef; font-size: 12px;
+}
+.drawer-file-row:last-child { border-bottom: none; }
+.drawer-file-path { overflow-wrap: anywhere; color: #5a3a4a; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
+.drawer-file-mod { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.drawer-file-nums { display: flex; justify-content: flex-end; gap: 8px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 960px) {
+    .daily-viz-grid { grid-template-columns: 1fr; }
+    .mod-diff-row { grid-template-columns: 100px 1fr 130px; }
+}
+@media (max-width: 600px) {
+    .drawer-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .drawer-file-row { grid-template-columns: 1fr auto; }
+    .drawer-file-mod { display: none; }
+}
 @media (max-width: 1100px) {
-    .hero, .dashboard-grid, .metrics, .insight-grid { grid-template-columns: 1fr 1fr; }
+    .hero, .dashboard-grid, .metrics, .insight-grid, .daily-summary-grid { grid-template-columns: 1fr 1fr; }
     .hero-stat { align-self: stretch; }
 }
 @media (max-width: 720px) {
     .page { width: min(100% - 28px, 1280px); margin: 0 auto; padding: 20px 0 32px; }
-    .hero, .dashboard-grid, .metrics, .insight-grid { grid-template-columns: 1fr; }
+    .hero, .dashboard-grid, .metrics, .insight-grid, .daily-summary-grid { grid-template-columns: 1fr; }
+    .daily-bar-row { grid-template-columns: 1fr; gap: 6px; }
+    .daily-nums { justify-content: flex-start; }
+    .daily-toolbar { align-items: stretch; }
     .hero { padding: 24px; }
     .hero-path, .hero-repository { width: 100%; border-radius: 14px; }
     .bar-row, .file-bar-row { grid-template-columns: 1fr; gap: 7px; }
@@ -2258,6 +3008,1326 @@ tr:last-child td { border-bottom: none; }
 }
 """
 
+
+def render_daily_changes_section(result: dict) -> str:
+    daily = result.get("daily_changes")
+    if not daily:
+        return ""
+    days_window = int(daily.get("days") or 0)
+    window_label = f"最近 {days_window} 天" if days_window > 0 else "全部历史"
+    author = daily.get("author")
+    subtitle = f"{window_label} Git diff +/- 与净增长趋势" + (f"（作者：{author}）" if author else "")
+    today = daily.get("today") or {}
+    last_7d = daily.get("last_7d") or {}
+    wt = daily.get("working_tree") or {}
+    total_net = int(daily.get("total_net", 0))
+    today_net = int(today.get("net", 0))
+
+    def _tone_cls(val: int) -> str:
+        if val > 0:
+            return "diff-pos"
+        if val < 0:
+            return "diff-neg"
+        return "diff-zero"
+
+    summary_html = f"""
+<div class="daily-summary-grid" id="daily-summary">
+<article class="daily-stat-card daily-stat-add">
+<div class="daily-stat-label">累计新增 (+)</div>
+<div class="daily-stat-value diff-pos">+{format_num(int(daily.get('total_added', 0)))}</div>
+<div class="daily-stat-note">活跃 {daily.get('active_days', 0)} 天 · {daily.get('total_commits', 0)} 次提交</div>
+</article>
+<article class="daily-stat-card daily-stat-del">
+<div class="daily-stat-label">累计删除 (-)</div>
+<div class="daily-stat-value diff-neg">-{format_num(int(daily.get('total_deleted', 0)))}</div>
+<div class="daily-stat-note">总变更 {format_num(int(daily.get('total_churn', 0)))} 行</div>
+</article>
+<article class="daily-stat-card daily-stat-net">
+<div class="daily-stat-label">净增长 (新增 - 删除)</div>
+<div class="daily-stat-value {_tone_cls(total_net)}">{format_signed_num(total_net)}</div>
+<div class="daily-stat-note">近 7 天净增 {format_signed_num(int(last_7d.get('net', 0)))}</div>
+</article>
+<article class="daily-stat-card">
+<div class="daily-stat-label">今日变更 ({escape(str(today.get('date', '-')))})</div>
+<div class="daily-stat-value {_tone_cls(today_net)}">{format_signed_num(today_net)}</div>
+<div class="daily-stat-note">+{format_num(int(today.get('added', 0)))} / -{format_num(int(today.get('deleted', 0)))}</div>
+</article>
+</div>
+"""
+
+    wt_html = ""
+    if wt.get("files_changed"):
+        wt_net = int(wt.get("net", 0))
+        wt_files = wt.get("files") or []
+        wt_rows = []
+        for wf in wt_files:
+            wnet = int(wf.get("net", 0))
+            badge_cls = "badge-test" if wf.get("is_test") else "badge-prod"
+            badge_txt = "TEST" if wf.get("is_test") else "PROD"
+            wt_rows.append(
+                "<tr>"
+                f'<td class="drawer-file-path" style="text-align:left">{escape(str(wf.get("path", "")))}</td>'
+                f'<td>{escape(str(wf.get("module", "")))}</td>'
+                f'<td><span class="badge {badge_cls}">{badge_txt}</span></td>'
+                f'<td class="diff-pos">+{format_num(int(wf.get("added", 0)))}</td>'
+                f'<td class="diff-neg">-{format_num(int(wf.get("deleted", 0)))}</td>'
+                f'<td class="{_tone_cls(wnet)}"><strong>{format_signed_num(wnet)}</strong></td>'
+                "</tr>"
+            )
+        wt_table = (
+            '<div class="wt-files-wrap is-collapsed" id="wt-files-wrap">'
+            '<table><thead><tr>'
+            '<th style="text-align:left">文件路径</th><th>模块</th><th>类型</th><th>新增</th><th>删除</th><th>净增</th>'
+            f'</tr></thead><tbody>{"".join(wt_rows)}</tbody></table></div>'
+        ) if wt_rows else ""
+        wt_toggle = (
+            f'<button type="button" class="wt-toggle-btn" id="wt-toggle-btn">展开 {len(wt_rows)} 个改动文件</button>'
+            if wt_rows else ""
+        )
+        wt_html = (
+            '<div class="wt-box" id="daily-wt-box">'
+            '<div class="wt-header">'
+            f'<span>当前工作区未提交变更：<strong>{wt.get("files_changed", 0)}</strong> 个源码文件，'
+            f'<span class="diff-pos">+{format_num(int(wt.get("added", 0)))}</span> / '
+            f'<span class="diff-neg">-{format_num(int(wt.get("deleted", 0)))}</span>，'
+            f'净增 <span class="{_tone_cls(wt_net)}"><strong>{format_signed_num(wt_net)}</strong></span>（不计入下方历史提交统计）。</span>'
+            f'{wt_toggle}</div>{wt_table}</div>'
+        )
+
+    quick_buttons = [
+        (7, "近 7 天"),
+        (14, "近 14 天"),
+        (30, "近 30 天"),
+        (90, "近 90 天"),
+        (0, "全部历史"),
+    ]
+    chip_html = "".join(
+        f'<button type="button" class="daily-chip{" active" if days_window == val else ""}" data-days="{val}">{label}</button>'
+        for val, label in quick_buttons
+    )
+
+    payload = {
+        "default_days": days_window,
+        "default_author": author or "",
+        "today_date": str(daily.get("today_date") or today.get("date") or date.today().isoformat()),
+        "authors": daily.get("authors") or [],
+        "author_names": daily.get("author_names") or [],
+        "paths": daily.get("paths") or [],
+        "modules": daily.get("modules") or [],
+        "commits": daily.get("commits") or [],
+    }
+    payload_json = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+    )
+
+    interactive_script = r"""
+<script>
+(function () {
+  var dataEl = document.getElementById('daily-changes-data');
+  if (!dataEl) return;
+  var payload;
+  try {
+    payload = JSON.parse(dataEl.textContent || '{}');
+  } catch (e) {
+    return;
+  }
+
+  var allCommits = Array.isArray(payload.commits) ? payload.commits : [];
+  var paths = Array.isArray(payload.paths) ? payload.paths : [];
+  var modules = Array.isArray(payload.modules) ? payload.modules : [];
+  var authorNames = Array.isArray(payload.author_names) ? payload.author_names : [];
+
+  var TYPE_META = {
+    'feat': { label: 'feat 新功能', cls: 'type-feat', color: '#48bb78' },
+    'fix': { label: 'fix 修复', cls: 'type-fix', color: '#ff6b9d' },
+    'refactor': { label: 'refactor 重构', cls: 'type-refactor', color: '#9f7aea' },
+    'test': { label: 'test 测试', cls: 'type-test', color: '#5aa9e6' },
+    'docs': { label: 'docs 文档', cls: 'type-docs', color: '#f6ad55' },
+    'chore': { label: 'chore 杂项', cls: 'type-chore', color: '#94a3b8' },
+    'ci/build': { label: 'ci/build 工程', cls: 'type-ci-build', color: '#38bdf8' },
+    'other': { label: 'other 其他', cls: 'type-other', color: '#c084fc' }
+  };
+  var TYPE_ORDER = ['feat', 'fix', 'refactor', 'test', 'docs', 'ci/build', 'chore', 'other'];
+  var WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  var HM_COLORS = ['#fff1f6', '#ffd6e7', '#ffaccf', '#ff7fb0', '#e83e7b'];
+
+  var state = {
+    days: Number(payload.default_days),
+    from: '',
+    to: '',
+    author: payload.default_author || '',
+    sort: 'date_desc',
+    rhythmMode: 'hour',
+    showAllBars: false,
+    drawerDate: '',
+    drawerExpandedAll: false
+  };
+  if (Number.isNaN(state.days) || state.days < 0) state.days = 30;
+
+  var subtitleEl = document.getElementById('daily-subtitle');
+  var summaryEl = document.getElementById('daily-summary');
+  var heatmapEl = document.getElementById('daily-heatmap');
+  var cumEl = document.getElementById('daily-cum-chart');
+  var modDiffEl = document.getElementById('daily-module-diff');
+  var rhythmEl = document.getElementById('daily-rhythm');
+  var typesEl = document.getElementById('daily-commit-types');
+  var barsEl = document.getElementById('daily-bars');
+  var moreWrapEl = document.getElementById('daily-more-wrap');
+  var tableWrapEl = document.getElementById('daily-table-wrap');
+  var authorSel = document.getElementById('daily-author-select');
+  var sortSel = document.getElementById('daily-sort-select');
+  var fromInput = document.getElementById('daily-from');
+  var toInput = document.getElementById('daily-to');
+  var wtToggleBtn = document.getElementById('wt-toggle-btn');
+  var wtFilesWrap = document.getElementById('wt-files-wrap');
+  var tooltipEl = document.getElementById('daily-svg-tooltip');
+  var drawerBackdrop = document.getElementById('daily-drawer-backdrop');
+  var drawerEl = document.getElementById('daily-drawer');
+  var drawerTitle = document.getElementById('daily-drawer-title');
+  var drawerSub = document.getElementById('daily-drawer-sub');
+  var drawerBody = document.getElementById('daily-drawer-body');
+  var drawerCloseBtn = document.getElementById('daily-drawer-close');
+  var chips = Array.prototype.slice.call(document.querySelectorAll('.daily-chip[data-days]'));
+  var rhythmTabs = Array.prototype.slice.call(document.querySelectorAll('.viz-tab[data-rhythm]'));
+
+  function esc(v) {
+    return String(v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  function fmt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function fmtSigned(n) {
+    var num = Number(n || 0);
+    if (num > 0) return '+' + fmt(num);
+    if (num < 0) return '-' + fmt(Math.abs(num));
+    return '0';
+  }
+  function tone(n) {
+    var num = Number(n || 0);
+    if (num > 0) return 'diff-pos';
+    if (num < 0) return 'diff-neg';
+    return 'diff-zero';
+  }
+  function shiftIsoDate(iso, deltaDays) {
+    var parts = String(iso).split('-');
+    var dt = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+    dt.setUTCDate(dt.getUTCDate() + deltaDays);
+    return dt.getUTCFullYear() + '-' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '-' + String(dt.getUTCDate()).padStart(2, '0');
+  }
+  function isoWeekday(iso) {
+    var parts = String(iso).split('-');
+    var dt = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+    return (dt.getUTCDay() + 6) % 7;
+  }
+  function authorName(idx) {
+    return authorNames[idx] || 'Unknown';
+  }
+  function matchesAuthor(c) {
+    if (!state.author) return true;
+    var name = authorName(c.a);
+    return name === state.author || name.toLowerCase().indexOf(state.author.toLowerCase()) !== -1;
+  }
+  function getAuthorCommits() {
+    if (!state.author) return allCommits;
+    return allCommits.filter(matchesAuthor);
+  }
+  function getFilteredCommits(authorCommits) {
+    var today = payload.today_date || '';
+    return authorCommits.filter(function (c) {
+      if (state.from || state.to) {
+        if (state.from && c.d < state.from) return false;
+        if (state.to && c.d > state.to) return false;
+        return true;
+      }
+      if (state.days > 0 && today) {
+        return c.d >= shiftIsoDate(today, -(state.days - 1));
+      }
+      return true;
+    });
+  }
+  function aggregateDaily(commits) {
+    var map = {};
+    commits.forEach(function (c) {
+      var b = map[c.d];
+      if (!b) {
+        b = { date: c.d, commits: 0, fileSet: {}, added: 0, deleted: 0, prod_net: 0, test_net: 0 };
+        map[c.d] = b;
+      }
+      b.commits += 1;
+      b.added += Number(c.add || 0);
+      b.deleted += Number(c.del || 0);
+      b.prod_net += Number(c.pn || 0);
+      b.test_net += Number(c.tn || 0);
+      var fl = c.f || [];
+      for (var i = 0; i < fl.length; i += 1) {
+        b.fileSet[fl[i][0]] = 1;
+      }
+    });
+    return Object.keys(map).sort().reverse().map(function (d) {
+      var b = map[d];
+      return {
+        date: d,
+        commits: b.commits,
+        files_changed: Object.keys(b.fileSet).length,
+        added: b.added,
+        deleted: b.deleted,
+        net: b.added - b.deleted,
+        churn: b.added + b.deleted,
+        prod_net: b.prod_net,
+        test_net: b.test_net
+      };
+    });
+  }
+  function sortDailyRows(rows) {
+    var out = rows.slice();
+    out.sort(function (a, b) {
+      switch (state.sort) {
+        case 'date_asc': return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+        case 'net_desc': return (b.net - a.net) || (a.date < b.date ? 1 : -1);
+        case 'added_desc': return (b.added - a.added) || (a.date < b.date ? 1 : -1);
+        case 'deleted_desc': return (b.deleted - a.deleted) || (a.date < b.date ? 1 : -1);
+        case 'churn_desc': return (b.churn - a.churn) || (a.date < b.date ? 1 : -1);
+        default: return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0);
+      }
+    });
+    return out;
+  }
+
+  function showTooltip(ev, html) {
+    if (!tooltipEl) return;
+    tooltipEl.innerHTML = html;
+    tooltipEl.classList.add('is-visible');
+    var x = ev.clientX + 12;
+    var y = ev.clientY - 12;
+    var rect = tooltipEl.getBoundingClientRect();
+    if (x + rect.width > window.innerWidth - 10) x = ev.clientX - rect.width - 12;
+    if (y + rect.height > window.innerHeight - 10) y = window.innerHeight - rect.height - 10;
+    if (y < 10) y = 10;
+    tooltipEl.style.left = x + 'px';
+    tooltipEl.style.top = y + 'px';
+  }
+  function hideTooltip() {
+    if (tooltipEl) tooltipEl.classList.remove('is-visible');
+  }
+
+  function renderHeatmap(rows, allAuthorRows) {
+    if (!heatmapEl) return;
+    var byDate = {};
+    allAuthorRows.forEach(function (r) { byDate[r.date] = r; });
+    var today = payload.today_date || '';
+    var endDate = state.to || today;
+    if (!endDate) {
+      heatmapEl.innerHTML = '<div class="empty-note">暂无日期数据。</div>';
+      return;
+    }
+    var startDate = state.from;
+    if (!startDate) {
+      if (state.days > 0) {
+        startDate = shiftIsoDate(endDate, -(Math.max(state.days, 112) - 1));
+      } else if (rows.length) {
+        startDate = rows[rows.length - 1].date;
+        var minSpan = shiftIsoDate(endDate, -111);
+        if (startDate > minSpan) startDate = minSpan;
+      } else {
+        startDate = shiftIsoDate(endDate, -111);
+      }
+    }
+    var maxStart = shiftIsoDate(endDate, -370);
+    if (startDate < maxStart) startDate = maxStart;
+    var alignStart = shiftIsoDate(startDate, -isoWeekday(startDate));
+    var endAlign = shiftIsoDate(endDate, 6 - isoWeekday(endDate));
+
+    var maxChurn = 1;
+    var activeDates = [];
+    for (var cur = alignStart; cur <= endAlign; cur = shiftIsoDate(cur, 1)) {
+      if (cur > endDate) break;
+      var rec = byDate[cur];
+      if (rec && rec.churn > maxChurn) maxChurn = rec.churn;
+      activeDates.push(cur);
+    }
+
+    var cellSize = 13;
+    var gap = 3;
+    var step = cellSize + gap;
+    var padLeft = 28;
+    var padTop = 20;
+    var numWeeks = Math.max(1, Math.ceil(activeDates.length / 7));
+    var svgW = padLeft + numWeeks * step + 8;
+    var svgH = padTop + 7 * step + 6;
+
+    var dayLabels = '';
+    [['一', 0], ['三', 2], ['五', 4], ['日', 6]].forEach(function (pair) {
+      dayLabels += '<text x="2" y="' + (padTop + pair[1] * step + 10) + '" fill="#8b7380" font-size="10">' + pair[0] + '</text>';
+    });
+
+    var monthLabels = '';
+    var lastMonth = '';
+    var cells = '';
+    var idx = 0;
+    for (var w = 0; w < numWeeks; w += 1) {
+      for (var d = 0; d < 7; d += 1) {
+        if (idx >= activeDates.length) break;
+        var iso = activeDates[idx];
+        idx += 1;
+        var x = padLeft + w * step;
+        var y = padTop + d * step;
+        if (d === 0) {
+          var ym = iso.slice(0, 7);
+          if (ym !== lastMonth && iso.slice(8, 10) <= '07') {
+            lastMonth = ym;
+            monthLabels += '<text x="' + x + '" y="12" fill="#8b7380" font-size="10">' + ym.slice(5) + '月</text>';
+          } else if (!lastMonth) {
+            lastMonth = ym;
+            monthLabels += '<text x="' + x + '" y="12" fill="#8b7380" font-size="10">' + ym.slice(5) + '月</text>';
+          }
+        }
+        var item = byDate[iso];
+        var level = 0;
+        if (item && item.churn > 0) {
+          var ratio = Math.sqrt(item.churn / maxChurn);
+          level = ratio >= 0.78 ? 4 : (ratio >= 0.52 ? 3 : (ratio >= 0.28 ? 2 : 1));
+        }
+        cells += '<rect class="hm-cell" data-date="' + iso + '" data-has="' + (item ? '1' : '0') +
+          '" x="' + x + '" y="' + y + '" width="' + cellSize + '" height="' + cellSize +
+          '" rx="3" fill="' + HM_COLORS[level] + '" stroke="' + (item ? 'rgba(232,62,123,0.12)' : 'rgba(255,182,213,0.22)') + '" stroke-width="0.6"></rect>';
+      }
+    }
+
+    var legend = '<div class="heatmap-legend"><span>少</span>' +
+      HM_COLORS.map(function (c) { return '<span class="hm-swatch" style="background:' + c + '"></span>'; }).join('') +
+      '<span>多</span></div>';
+    heatmapEl.innerHTML =
+      '<div class="heatmap-scroll"><svg class="heatmap-svg" viewBox="0 0 ' + svgW + ' ' + svgH + '" width="' + svgW + '" height="' + svgH + '">' +
+      monthLabels + dayLabels + cells + '</svg></div>' + legend;
+
+    Array.prototype.slice.call(heatmapEl.querySelectorAll('.hm-cell')).forEach(function (rect) {
+      var iso = rect.getAttribute('data-date');
+      var item = byDate[iso];
+      rect.addEventListener('mouseenter', function (ev) {
+        if (item) {
+          showTooltip(ev,
+            '<strong>' + esc(iso) + '</strong><br>' +
+            item.commits + ' 次提交 · ' + item.files_changed + ' 文件<br>' +
+            '<span style="color:#7ef0b5">+' + fmt(item.added) + '</span> / ' +
+            '<span style="color:#ff94b8">-' + fmt(item.deleted) + '</span> · 净增 ' + fmtSigned(item.net) +
+            '<br><span style="opacity:.8">点击查看当日提交与文件明细</span>'
+          );
+        } else {
+          showTooltip(ev, '<strong>' + esc(iso) + '</strong><br>当日无代码变更提交');
+        }
+      });
+      rect.addEventListener('mousemove', function (ev) {
+        if (tooltipEl && tooltipEl.classList.contains('is-visible')) {
+          showTooltip(ev, tooltipEl.innerHTML);
+        }
+      });
+      rect.addEventListener('mouseleave', hideTooltip);
+      rect.addEventListener('click', function () {
+        if (item) openDayDrawer(iso);
+      });
+    });
+  }
+
+  function renderCumulativeChart(chronRows) {
+    if (!cumEl) return;
+    if (!chronRows.length) {
+      cumEl.innerHTML = '<div class="empty-note">当前筛选范围内暂无提交记录，无法绘制累计净增曲线。</div>';
+      return;
+    }
+    var cum = 0;
+    var pts = chronRows.map(function (r) {
+      cum += Number(r.net || 0);
+      return { date: r.date, daily: Number(r.net || 0), cum: cum, commits: r.commits };
+    });
+    var minY = 0;
+    var maxY = 0;
+    pts.forEach(function (p) {
+      if (p.cum < minY) minY = p.cum;
+      if (p.cum > maxY) maxY = p.cum;
+    });
+    if (maxY === minY) maxY = minY + 100;
+    var padTop = 18;
+    var padBottom = 28;
+    var padLeft = 58;
+    var padRight = 20;
+    var W = 860;
+    var H = 220;
+    var plotW = W - padLeft - padRight;
+    var plotH = H - padTop - padBottom;
+
+    function xPos(i) {
+      if (pts.length === 1) return padLeft + plotW / 2;
+      return padLeft + (i / (pts.length - 1)) * plotW;
+    }
+    function yPos(v) {
+      return padTop + (1 - (v - minY) / (maxY - minY)) * plotH;
+    }
+
+    var lineD = pts.map(function (p, i) {
+      return (i === 0 ? 'M' : 'L') + xPos(i).toFixed(1) + ',' + yPos(p.cum).toFixed(1);
+    }).join(' ');
+    var zeroY = yPos(0);
+    var areaD = lineD + ' L' + xPos(pts.length - 1).toFixed(1) + ',' + zeroY.toFixed(1) +
+      ' L' + xPos(0).toFixed(1) + ',' + zeroY.toFixed(1) + ' Z';
+
+    var grid = '';
+    for (var g = 0; g <= 4; g += 1) {
+      var val = minY + (maxY - minY) * (g / 4);
+      var gy = yPos(val);
+      grid += '<line x1="' + padLeft + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padRight) + '" y2="' + gy.toFixed(1) +
+        '" stroke="#f5d9e6" stroke-dasharray="' + (g === 0 ? 'none' : '3,3') + '"/>' +
+        '<text x="' + (padLeft - 8) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" fill="#8b7380" font-size="11">' + fmtSigned(Math.round(val)) + '</text>';
+    }
+
+    var xLabels = '';
+    var labelCount = Math.min(pts.length, 6);
+    var used = {};
+    for (var k = 0; k < labelCount; k += 1) {
+      var li = labelCount === 1 ? 0 : Math.round((k / (labelCount - 1)) * (pts.length - 1));
+      if (used[li]) continue;
+      used[li] = 1;
+      xLabels += '<text x="' + xPos(li).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#8b7380" font-size="10.5">' + pts[li].date.slice(5) + '</text>';
+    }
+
+    var dots = '';
+    var dotStep = pts.length > 90 ? Math.ceil(pts.length / 90) : 1;
+    pts.forEach(function (p, i) {
+      if (i !== 0 && i !== pts.length - 1 && i % dotStep !== 0) return;
+      dots += '<circle class="cum-dot" data-idx="' + i + '" cx="' + xPos(i).toFixed(1) + '" cy="' + yPos(p.cum).toFixed(1) +
+        '" r="3.6" fill="#ff5c9a" stroke="#fff" stroke-width="1.6"></circle>';
+    });
+
+    cumEl.innerHTML =
+      '<svg class="cum-svg" viewBox="0 0 ' + W + ' ' + H + '">' +
+      '<defs><linearGradient id="cumAreaGrad" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#ff8fbf" stop-opacity="0.42"/>' +
+      '<stop offset="100%" stop-color="#ff8fbf" stop-opacity="0.03"/>' +
+      '</linearGradient></defs>' +
+      grid +
+      '<path d="' + areaD + '" fill="url(#cumAreaGrad)"/>' +
+      '<path d="' + lineD + '" fill="none" stroke="#ff5c9a" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>' +
+      xLabels + dots + '</svg>';
+
+    Array.prototype.slice.call(cumEl.querySelectorAll('.cum-dot')).forEach(function (dot) {
+      var p = pts[Number(dot.getAttribute('data-idx'))];
+      if (!p) return;
+      dot.addEventListener('mouseenter', function (ev) {
+        showTooltip(ev,
+          '<strong>' + esc(p.date) + '</strong><br>' +
+          '当日净增: ' + fmtSigned(p.daily) + '（' + p.commits + ' 次提交）<br>' +
+          '累计净增: <strong>' + fmtSigned(p.cum) + '</strong>'
+        );
+      });
+      dot.addEventListener('mouseleave', hideTooltip);
+      dot.addEventListener('click', function () { openDayDrawer(p.date); });
+    });
+  }
+
+  function renderModuleDiff(commits) {
+    if (!modDiffEl) return;
+    var map = {};
+    commits.forEach(function (c) {
+      var fl = c.f || [];
+      for (var i = 0; i < fl.length; i += 1) {
+        var mod = modules[fl[i][1]] || 'other';
+        var b = map[mod];
+        if (!b) { b = { mod: mod, added: 0, deleted: 0, days: {} }; map[mod] = b; }
+        b.added += Number(fl[i][2] || 0);
+        b.deleted += Number(fl[i][3] || 0);
+        b.days[c.d] = 1;
+      }
+    });
+    var list = Object.keys(map).map(function (k) {
+      var b = map[k];
+      return { mod: b.mod, added: b.added, deleted: b.deleted, net: b.added - b.deleted, churn: b.added + b.deleted, days: Object.keys(b.days).length };
+    }).sort(function (a, b) { return b.churn - a.churn; }).slice(0, 10);
+    if (!list.length) {
+      modDiffEl.innerHTML = '<div class="empty-note">当前范围内无模块变更记录。</div>';
+      return;
+    }
+    var maxMag = Math.max.apply(null, list.map(function (x) { return Math.max(x.added, x.deleted); })) || 1;
+    modDiffEl.innerHTML = '<div class="mod-diff-list">' + list.map(function (item) {
+      var addW = item.added > 0 ? Math.max(item.added / maxMag * 100, 2) : 0;
+      var delW = item.deleted > 0 ? Math.max(item.deleted / maxMag * 100, 2) : 0;
+      return '<div class="mod-diff-row" title="' + esc(item.mod) + ' · 活跃 ' + item.days + ' 天">' +
+        '<div class="mod-diff-name">' + esc(item.mod) + '</div>' +
+        '<div class="daily-tracks">' +
+        '<div class="daily-track"><div class="daily-bar-add" style="width:' + addW.toFixed(1) + '%"></div></div>' +
+        '<div class="daily-track"><div class="daily-bar-del" style="width:' + delW.toFixed(1) + '%"></div></div>' +
+        '</div>' +
+        '<div class="mod-diff-nums">' +
+        '<span class="diff-pos">+' + fmt(item.added) + '</span>' +
+        '<span class="diff-neg">-' + fmt(item.deleted) + '</span>' +
+        '<span class="' + tone(item.net) + '">' + fmtSigned(item.net) + '</span>' +
+        '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  function renderRhythm(commits) {
+    if (!rhythmEl) return;
+    var isHour = state.rhythmMode === 'hour';
+    var count = isHour ? 24 : 7;
+    var buckets = [];
+    for (var i = 0; i < count; i += 1) {
+      buckets.push({ label: isHour ? String(i).padStart(2, '0') : WEEKDAY_LABELS[i], commits: 0, churn: 0 });
+    }
+    commits.forEach(function (c) {
+      var idx = isHour ? Number(c.hr || 0) : Number(c.wd || 0);
+      if (idx >= 0 && idx < count) {
+        buckets[idx].commits += 1;
+        buckets[idx].churn += Number(c.add || 0) + Number(c.del || 0);
+      }
+    });
+    var maxCommits = Math.max.apply(null, buckets.map(function (b) { return b.commits; })) || 0;
+    if (!maxCommits) {
+      rhythmEl.innerHTML = '<div class="empty-note">当前范围内无提交时段数据。</div>';
+      return;
+    }
+    rhythmEl.innerHTML = '<div class="rhythm-chart">' + buckets.map(function (b, idx) {
+      var hPct = b.commits > 0 ? Math.max(b.commits / maxCommits * 100, 6) : 2;
+      var peak = b.commits > 0 && b.commits === maxCommits;
+      var showLabel = isHour ? (idx % 2 === 0) : true;
+      return '<div class="rhythm-col' + (peak ? ' is-peak' : '') + '" title="' +
+        esc(b.label + (isHour ? ':00' : '')) + ' · ' + b.commits + ' 次提交 · 变更 ' + fmt(b.churn) + ' 行">' +
+        '<div class="rhythm-bar" style="height:' + hPct.toFixed(1) + '%"></div>' +
+        '<div class="rhythm-label">' + (showLabel ? esc(b.label) : '&nbsp;') + '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  function renderCommitTypes(commits) {
+    if (!typesEl) return;
+    var map = {};
+    TYPE_ORDER.forEach(function (k) { map[k] = { type: k, commits: 0, added: 0, deleted: 0 }; });
+    commits.forEach(function (c) {
+      var k = TYPE_META[c.tp] ? c.tp : 'other';
+      map[k].commits += 1;
+      map[k].added += Number(c.add || 0);
+      map[k].deleted += Number(c.del || 0);
+    });
+    var total = commits.length || 1;
+    var list = TYPE_ORDER.map(function (k) { return map[k]; }).filter(function (x) { return x.commits > 0; });
+    if (!list.length) {
+      typesEl.innerHTML = '<div class="empty-note">当前范围内无提交类型数据。</div>';
+      return;
+    }
+    var stack = '<div class="type-stack">' + list.map(function (x) {
+      var meta = TYPE_META[x.type];
+      var pct = x.commits / total * 100;
+      return '<div class="type-seg" style="width:' + pct.toFixed(2) + '%;background:' + meta.color +
+        '" title="' + esc(meta.label) + ': ' + x.commits + ' 次 (' + pct.toFixed(1) + '%)"></div>';
+    }).join('') + '</div>';
+    var cards = '<div class="type-grid">' + list.map(function (x) {
+      var meta = TYPE_META[x.type];
+      var pct = x.commits / total * 100;
+      var net = x.added - x.deleted;
+      return '<div class="type-card">' +
+        '<div><span class="type-pill ' + meta.cls + '">' + esc(meta.label) + '</span>' +
+        '<div style="margin-top:4px;font-size:11.5px;color:#8b7380">' + x.commits + ' 次 · ' + pct.toFixed(1) + '%</div></div>' +
+        '<div style="text-align:right;font-weight:700">' +
+        '<div class="diff-pos">+' + fmt(x.added) + '</div>' +
+        '<div class="diff-neg">-' + fmt(x.deleted) + '</div>' +
+        '<div class="' + tone(net) + '" style="font-size:11px">净 ' + fmtSigned(net) + '</div></div></div>';
+    }).join('') + '</div>';
+    typesEl.innerHTML = stack + cards;
+  }
+
+  function renderDrawerContent(dateStr) {
+    var dayCommits = getAuthorCommits().filter(function (c) { return c.d === dateStr; });
+    var totalAdd = 0, totalDel = 0, prodNet = 0, testNet = 0;
+    var fileSet = {};
+    var modMap = {};
+    dayCommits.forEach(function (c) {
+      totalAdd += Number(c.add || 0);
+      totalDel += Number(c.del || 0);
+      prodNet += Number(c.pn || 0);
+      testNet += Number(c.tn || 0);
+      (c.f || []).forEach(function (f) {
+        fileSet[f[0]] = 1;
+        var mod = modules[f[1]] || 'other';
+        var b = modMap[mod] || { mod: mod, added: 0, deleted: 0 };
+        b.added += Number(f[2] || 0);
+        b.deleted += Number(f[3] || 0);
+        modMap[mod] = b;
+      });
+    });
+    var net = totalAdd - totalDel;
+    if (drawerTitle) drawerTitle.textContent = dateStr + ' 开发明细';
+    if (drawerSub) {
+      drawerSub.textContent = (state.author ? '作者：' + state.author + ' · ' : '全部作者 · ') +
+        dayCommits.length + ' 次提交 · ' + Object.keys(fileSet).length + ' 个变更文件';
+    }
+    if (!drawerBody) return;
+
+    var kpis = '<div class="drawer-kpis">' +
+      '<div class="drawer-kpi"><div class="drawer-kpi-label">提交数</div><div class="drawer-kpi-val">' + dayCommits.length + '</div></div>' +
+      '<div class="drawer-kpi"><div class="drawer-kpi-label">新增 (+)</div><div class="drawer-kpi-val diff-pos">+' + fmt(totalAdd) + '</div></div>' +
+      '<div class="drawer-kpi"><div class="drawer-kpi-label">删除 (-)</div><div class="drawer-kpi-val diff-neg">-' + fmt(totalDel) + '</div></div>' +
+      '<div class="drawer-kpi"><div class="drawer-kpi-label">净增长</div><div class="drawer-kpi-val ' + tone(net) + '">' + fmtSigned(net) + '</div></div>' +
+      '</div>';
+
+    var modList = Object.keys(modMap).map(function (k) { return modMap[k]; })
+      .sort(function (a, b) { return (b.added + b.deleted) - (a.added + a.deleted); });
+    var modHtml = '';
+    if (modList.length) {
+      var modMax = Math.max.apply(null, modList.map(function (m) { return Math.max(m.added, m.deleted); })) || 1;
+      modHtml = '<div class="drawer-section-head"><h4>当日涉及模块（' + modList.length + '）</h4>' +
+        '<span style="font-size:12px;color:#8b7380">生产 ' + fmtSigned(prodNet) + ' · 测试 ' + fmtSigned(testNet) + '</span></div>' +
+        '<div class="mod-diff-list">' + modList.map(function (m) {
+          var mnet = m.added - m.deleted;
+          var aw = m.added > 0 ? Math.max(m.added / modMax * 100, 2) : 0;
+          var dw = m.deleted > 0 ? Math.max(m.deleted / modMax * 100, 2) : 0;
+          return '<div class="mod-diff-row">' +
+            '<div class="mod-diff-name">' + esc(m.mod) + '</div>' +
+            '<div class="daily-tracks">' +
+            '<div class="daily-track"><div class="daily-bar-add" style="width:' + aw.toFixed(1) + '%"></div></div>' +
+            '<div class="daily-track"><div class="daily-bar-del" style="width:' + dw.toFixed(1) + '%"></div></div>' +
+            '</div>' +
+            '<div class="mod-diff-nums">' +
+            '<span class="diff-pos">+' + fmt(m.added) + '</span>' +
+            '<span class="diff-neg">-' + fmt(m.deleted) + '</span>' +
+            '<span class="' + tone(mnet) + '">' + fmtSigned(mnet) + '</span>' +
+            '</div></div>';
+        }).join('') + '</div>';
+    }
+
+    var commitsHtml = '';
+    if (dayCommits.length) {
+      commitsHtml = '<div class="drawer-section-head"><h4>当日提交明细（点击展开全部改动文件）</h4>' +
+        '<button type="button" class="wt-toggle-btn" id="drawer-expand-all">' +
+        (state.drawerExpandedAll ? '全部收起文件' : '全部展开文件') + '</button></div>' +
+        '<div class="drawer-commit-list">' + dayCommits.map(function (c, ci) {
+          var meta = TYPE_META[c.tp] || TYPE_META['other'];
+          var fl = c.f || [];
+          var filesHtml = fl.map(function (f) {
+            var badgeCls = f[4] ? 'badge-test' : 'badge-prod';
+            return '<div class="drawer-file-row">' +
+              '<span class="drawer-file-path">' + esc(paths[f[0]] || '') + '</span>' +
+              '<span class="drawer-file-mod">' + esc(modules[f[1]] || '') + ' <span class="badge ' + badgeCls + '" style="min-width:38px;padding:1px 6px;font-size:10px">' + (f[4] ? 'TEST' : 'PROD') + '</span></span>' +
+              '<span class="drawer-file-nums"><span class="diff-pos">+' + fmt(f[2]) + '</span><span class="diff-neg">-' + fmt(f[3]) + '</span></span>' +
+              '</div>';
+          }).join('');
+          return '<div class="drawer-commit' + (state.drawerExpandedAll ? ' is-expanded' : '') + '" data-cidx="' + ci + '">' +
+            '<button type="button" class="drawer-commit-head">' +
+            '<span class="drawer-commit-time">' + esc(c.t || '') + '</span>' +
+            '<span class="drawer-commit-sha">' + esc(c.h || '') + '</span>' +
+            '<span class="type-pill ' + meta.cls + '">' + esc(c.tp || 'other') + '</span>' +
+            '<span class="drawer-commit-subj" title="' + esc(c.s || '') + '">' + esc(c.s || '(无提交说明)') + '</span>' +
+            '<span class="drawer-commit-meta">' +
+            '<span style="color:#8b7380;font-weight:500">' + fl.length + ' 文件</span>' +
+            '<span class="diff-pos">+' + fmt(c.add) + '</span>' +
+            '<span class="diff-neg">-' + fmt(c.del) + '</span>' +
+            '</span></button>' +
+            '<div class="drawer-commit-files">' + filesHtml + '</div></div>';
+        }).join('') + '</div>';
+    } else {
+      commitsHtml = '<div class="empty-note">当日在当前作者筛选下无提交记录。</div>';
+    }
+
+    drawerBody.innerHTML = kpis + modHtml + commitsHtml;
+    Array.prototype.slice.call(drawerBody.querySelectorAll('.drawer-commit-head')).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        btn.parentNode.classList.toggle('is-expanded');
+      });
+    });
+    var expBtn = document.getElementById('drawer-expand-all');
+    if (expBtn) {
+      expBtn.addEventListener('click', function () {
+        state.drawerExpandedAll = !state.drawerExpandedAll;
+        Array.prototype.slice.call(drawerBody.querySelectorAll('.drawer-commit')).forEach(function (card) {
+          card.classList.toggle('is-expanded', state.drawerExpandedAll);
+        });
+        expBtn.textContent = state.drawerExpandedAll ? '全部收起文件' : '全部展开文件';
+      });
+    }
+  }
+
+  function openDayDrawer(dateStr) {
+    state.drawerDate = dateStr;
+    state.drawerExpandedAll = false;
+    renderDrawerContent(dateStr);
+    if (drawerBackdrop) drawerBackdrop.classList.add('is-open');
+    if (drawerEl) drawerEl.classList.add('is-open');
+  }
+  function closeDayDrawer() {
+    state.drawerDate = '';
+    if (drawerBackdrop) drawerBackdrop.classList.remove('is-open');
+    if (drawerEl) drawerEl.classList.remove('is-open');
+  }
+
+  function render() {
+    var authorCommits = getAuthorCommits();
+    var filteredCommits = getFilteredCommits(authorCommits);
+    var allAuthorRows = aggregateDaily(authorCommits);
+    var dailyRows = aggregateDaily(filteredCommits);
+    var chronRows = dailyRows.slice().reverse();
+    var sortedRows = sortDailyRows(dailyRows);
+
+    var today = payload.today_date || '-';
+    var todayRow = allAuthorRows.find(function (r) { return r.date === today; }) || { added: 0, deleted: 0, net: 0 };
+    var last7Cutoff = today !== '-' ? shiftIsoDate(today, -6) : '';
+    var last7Net = allAuthorRows.reduce(function (acc, r) {
+      return (last7Cutoff && r.date >= last7Cutoff) ? acc + Number(r.net || 0) : acc;
+    }, 0);
+
+    var totalAdded = 0, totalDeleted = 0, totalCommits = 0;
+    dailyRows.forEach(function (r) {
+      totalAdded += r.added;
+      totalDeleted += r.deleted;
+      totalCommits += r.commits;
+    });
+    var totalNet = totalAdded - totalDeleted;
+    var totalChurn = totalAdded + totalDeleted;
+
+    var rangeLabel = (state.from || state.to)
+      ? ((state.from || '最早') + ' ~ ' + (state.to || '最新'))
+      : (state.days > 0 ? ('最近 ' + state.days + ' 天') : '全部历史');
+    if (subtitleEl) {
+      subtitleEl.textContent = rangeLabel + ' Git diff +/- 与净增长趋势' + (state.author ? '（作者：' + state.author + '）' : '');
+    }
+
+    chips.forEach(function (btn) {
+      var val = Number(btn.getAttribute('data-days'));
+      btn.classList.toggle('active', !state.from && !state.to && val === state.days);
+    });
+
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        '<article class="daily-stat-card daily-stat-add">' +
+        '<div class="daily-stat-label">累计新增 (+)</div>' +
+        '<div class="daily-stat-value diff-pos">+' + fmt(totalAdded) + '</div>' +
+        '<div class="daily-stat-note">活跃 ' + dailyRows.length + ' 天 · ' + fmt(totalCommits) + ' 次提交</div>' +
+        '</article>' +
+        '<article class="daily-stat-card daily-stat-del">' +
+        '<div class="daily-stat-label">累计删除 (-)</div>' +
+        '<div class="daily-stat-value diff-neg">-' + fmt(totalDeleted) + '</div>' +
+        '<div class="daily-stat-note">总变更 ' + fmt(totalChurn) + ' 行</div>' +
+        '</article>' +
+        '<article class="daily-stat-card daily-stat-net">' +
+        '<div class="daily-stat-label">净增长 (新增 - 删除)</div>' +
+        '<div class="daily-stat-value ' + tone(totalNet) + '">' + fmtSigned(totalNet) + '</div>' +
+        '<div class="daily-stat-note">近 7 天净增 ' + fmtSigned(last7Net) + '</div>' +
+        '</article>' +
+        '<article class="daily-stat-card">' +
+        '<div class="daily-stat-label">今日变更 (' + esc(today) + ')</div>' +
+        '<div class="daily-stat-value ' + tone(todayRow.net) + '">' + fmtSigned(todayRow.net) + '</div>' +
+        '<div class="daily-stat-note">+' + fmt(todayRow.added) + ' / -' + fmt(todayRow.deleted) + '</div>' +
+        '</article>';
+    }
+
+    renderHeatmap(chronRows, allAuthorRows);
+    renderCumulativeChart(chronRows);
+    renderModuleDiff(filteredCommits);
+    renderRhythm(filteredCommits);
+    renderCommitTypes(filteredCommits);
+
+    if (!sortedRows.length) {
+      if (barsEl) barsEl.innerHTML = '<div class="empty-note">当前筛选条件下无符合源码过滤规则的 Git 提交记录。</div>';
+      if (moreWrapEl) moreWrapEl.innerHTML = '';
+      if (tableWrapEl) { tableWrapEl.innerHTML = ''; tableWrapEl.style.display = 'none'; }
+      return;
+    }
+
+    var maxMag = 1;
+    sortedRows.forEach(function (r) { maxMag = Math.max(maxMag, r.added, r.deleted); });
+    var visibleBars = state.showAllBars ? sortedRows : sortedRows.slice(0, 30);
+    if (barsEl) {
+      barsEl.innerHTML = visibleBars.map(function (item) {
+        var addW = item.added > 0 ? Math.max(item.added / maxMag * 100, 2) : 0;
+        var delW = item.deleted > 0 ? Math.max(item.deleted / maxMag * 100, 2) : 0;
+        return '<div class="daily-bar-row is-clickable" data-date="' + esc(item.date) + '" title="点击查看 ' + esc(item.date) + ' 提交与文件明细">' +
+          '<div class="daily-date">' + esc(item.date) + '</div>' +
+          '<div class="daily-tracks">' +
+          '<div class="daily-track"><div class="daily-bar-add" style="width:' + addW.toFixed(2) + '%"></div></div>' +
+          '<div class="daily-track"><div class="daily-bar-del" style="width:' + delW.toFixed(2) + '%"></div></div>' +
+          '</div>' +
+          '<div class="daily-nums">' +
+          '<span class="diff-pos">+' + fmt(item.added) + '</span>' +
+          '<span class="diff-neg">-' + fmt(item.deleted) + '</span>' +
+          '<span class="' + tone(item.net) + '">' + fmtSigned(item.net) + '</span>' +
+          '</div></div>';
+      }).join('');
+      Array.prototype.slice.call(barsEl.querySelectorAll('.daily-bar-row[data-date]')).forEach(function (rowEl) {
+        rowEl.addEventListener('click', function () {
+          openDayDrawer(rowEl.getAttribute('data-date'));
+        });
+      });
+    }
+    if (moreWrapEl) {
+      if (sortedRows.length > 30) {
+        moreWrapEl.innerHTML = '<button type="button" class="daily-more-btn" id="daily-more-btn">' +
+          (state.showAllBars ? '收起条形图（仅显示前 30 行）' : '展开全部 ' + sortedRows.length + ' 天条形图') +
+          '</button>';
+        var moreBtn = document.getElementById('daily-more-btn');
+        if (moreBtn) {
+          moreBtn.addEventListener('click', function () {
+            state.showAllBars = !state.showAllBars;
+            render();
+          });
+        }
+      } else {
+        moreWrapEl.innerHTML = '';
+      }
+    }
+
+    if (tableWrapEl) {
+      tableWrapEl.style.display = '';
+      var trs = sortedRows.map(function (item) {
+        return '<tr data-date="' + esc(item.date) + '" title="点击查看 ' + esc(item.date) + ' 提交与文件明细">' +
+          '<td><strong>' + esc(item.date) + '</strong></td>' +
+          '<td>' + fmt(item.commits) + '</td>' +
+          '<td>' + fmt(item.files_changed) + '</td>' +
+          '<td class="diff-pos">+' + fmt(item.added) + '</td>' +
+          '<td class="diff-neg">-' + fmt(item.deleted) + '</td>' +
+          '<td class="' + tone(item.net) + '"><strong>' + fmtSigned(item.net) + '</strong></td>' +
+          '<td class="' + tone(item.prod_net) + '">' + fmtSigned(item.prod_net) + '</td>' +
+          '<td class="' + tone(item.test_net) + '">' + fmtSigned(item.test_net) + '</td>' +
+          '<td>' + fmt(item.churn) + '</td>' +
+          '</tr>';
+      }).join('');
+      tableWrapEl.innerHTML =
+        '<table><thead><tr>' +
+        '<th>日期</th><th>提交数</th><th>变更文件</th><th>新增 (+)</th><th>删除 (-)</th>' +
+        '<th>净增长</th><th>生产净增</th><th>测试净增</th><th>总变更</th>' +
+        '</tr></thead><tbody>' + trs + '</tbody></table>';
+      Array.prototype.slice.call(tableWrapEl.querySelectorAll('tbody tr[data-date]')).forEach(function (tr) {
+        tr.addEventListener('click', function () {
+          openDayDrawer(tr.getAttribute('data-date'));
+        });
+      });
+    }
+  }
+
+  function attachWDatePicker(inputEl, opts) {
+    if (!inputEl) return null;
+    var FULL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+    var WEEK_TITLES = ['日', '一', '二', '三', '四', '五', '六'];
+    var MONTH_TITLES = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'];
+    var today = new Date();
+    var opened = false;
+    var panel = null;
+    var viewYear = today.getFullYear();
+    var viewMonth = today.getMonth();
+    var picked = null;
+    var lastValid = inputEl.value || '';
+
+    function pad(n) { return String(n).padStart(2, '0'); }
+    function parseDate(text) {
+      var v = String(text || '').trim();
+      if (!FULL_DATE.test(v)) return null;
+      var parts = v.split('-').map(Number);
+      var d = new Date(parts[0], parts[1] - 1, parts[2]);
+      if (d.getFullYear() !== parts[0] || d.getMonth() !== parts[1] - 1 || d.getDate() !== parts[2]) return null;
+      return d;
+    }
+    function formatDate(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+    function dayStart(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); }
+    function outOfRange(d) {
+      var t = dayStart(d);
+      var minD = opts.getMin ? parseDate(opts.getMin()) : null;
+      var maxD = opts.getMax ? parseDate(opts.getMax()) : null;
+      if (minD && t < dayStart(minD)) return true;
+      if (maxD && t > dayStart(maxD)) return true;
+      return false;
+    }
+    function positionPanel() {
+      if (!panel) return;
+      var rect = inputEl.getBoundingClientRect();
+      var vw = window.innerWidth;
+      var vh = window.innerHeight;
+      var pw = 224;
+      var ph = panel.offsetHeight || 260;
+      var top = rect.bottom + 4;
+      if (top + ph > vh - 8 && rect.top - ph - 4 >= 8) top = rect.top - ph - 4;
+      var left = Math.min(Math.max(8, rect.left), Math.max(8, vw - pw - 8));
+      panel.style.top = top + 'px';
+      panel.style.left = left + 'px';
+      panel.style.width = pw + 'px';
+    }
+    function renderPanel() {
+      if (!panel) return;
+      var first = new Date(viewYear, viewMonth, 1);
+      var lead = first.getDay();
+      var curVal = parseDate(inputEl.value);
+      var todayTime = dayStart(today);
+      var curTime = curVal ? dayStart(curVal) : null;
+      var rowsHtml = [];
+      for (var r = 0; r < 6; r += 1) {
+        var tds = [];
+        for (var c = 0; c < 7; c += 1) {
+          var d = new Date(viewYear, viewMonth, 1 - lead + r * 7 + c);
+          var cls = [];
+          if (d.getMonth() !== viewMonth) cls.push('is-other');
+          if (d.getDay() === 0 || d.getDay() === 6) cls.push('is-weekend');
+          if (dayStart(d) === todayTime) cls.push('is-today');
+          if (curTime !== null && dayStart(d) === curTime) cls.push('is-selected');
+          if (outOfRange(d)) cls.push('is-disabled');
+          tds.push('<td><a data-date="' + formatDate(d) + '" class="' + cls.join(' ') + '">' + d.getDate() + '</a></td>');
+        }
+        rowsHtml.push('<tr>' + tds.join('') + '</tr>');
+      }
+      var ths = WEEK_TITLES.map(function (t) { return '<th>' + t + '</th>'; }).join('');
+      panel.innerHTML =
+        '<div class="wdate-head">' +
+        '<a class="wdate-btn" data-act="prev-y" title="上一年">«</a>' +
+        '<a class="wdate-btn" data-act="prev-m" title="上一月">‹</a>' +
+        '<span class="wdate-title">' + MONTH_TITLES[viewMonth] + ' ' + viewYear + '</span>' +
+        '<a class="wdate-btn" data-act="next-m" title="下一月">›</a>' +
+        '<a class="wdate-btn" data-act="next-y" title="下一年">»</a>' +
+        '</div>' +
+        '<table class="wdate-grid"><thead><tr>' + ths + '</tr></thead><tbody>' + rowsHtml.join('') + '</tbody></table>' +
+        '<div class="wdate-foot"><a data-act="clear">清空</a><a data-act="today">今天</a><a data-act="confirm">确定</a></div>';
+      positionPanel();
+    }
+    function close() {
+      if (!opened) return;
+      opened = false;
+      if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
+      panel = null;
+      document.removeEventListener('pointerdown', onOutside, true);
+      window.removeEventListener('resize', positionPanel);
+      window.removeEventListener('scroll', positionPanel, true);
+    }
+    function commit(val) {
+      inputEl.value = val;
+      lastValid = val;
+      close();
+      if (opts.onChange) opts.onChange(val);
+    }
+    function onOutside(ev) {
+      if (!opened) return;
+      if (ev.target === inputEl || (panel && panel.contains(ev.target))) return;
+      close();
+    }
+    function open() {
+      if (opened) return;
+      var cur = parseDate(inputEl.value) || today;
+      viewYear = cur.getFullYear();
+      viewMonth = cur.getMonth();
+      picked = parseDate(inputEl.value);
+      panel = document.createElement('div');
+      panel.className = 'wdate-panel';
+      panel.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+      panel.addEventListener('click', function (ev) {
+        var el = ev.target.closest('a');
+        if (!el) return;
+        var act = el.getAttribute('data-act');
+        if (act === 'prev-y') { viewYear -= 1; renderPanel(); return; }
+        if (act === 'next-y') { viewYear += 1; renderPanel(); return; }
+        if (act === 'prev-m') { var pm = new Date(viewYear, viewMonth - 1, 1); viewYear = pm.getFullYear(); viewMonth = pm.getMonth(); renderPanel(); return; }
+        if (act === 'next-m') { var nm = new Date(viewYear, viewMonth + 1, 1); viewYear = nm.getFullYear(); viewMonth = nm.getMonth(); renderPanel(); return; }
+        if (act === 'clear') { picked = null; commit(''); return; }
+        if (act === 'today') {
+          if (outOfRange(today)) { viewYear = today.getFullYear(); viewMonth = today.getMonth(); renderPanel(); return; }
+          commit(formatDate(today)); return;
+        }
+        if (act === 'confirm') {
+          var cd = picked || parseDate(inputEl.value) || today;
+          if (!outOfRange(cd)) commit(formatDate(cd));
+          return;
+        }
+        var ds = el.getAttribute('data-date');
+        if (ds) { var d = parseDate(ds); if (d && !outOfRange(d)) { picked = d; commit(formatDate(d)); } }
+      });
+      document.body.appendChild(panel);
+      opened = true;
+      renderPanel();
+      document.addEventListener('pointerdown', onOutside, true);
+      window.addEventListener('resize', positionPanel);
+      window.addEventListener('scroll', positionPanel, true);
+    }
+    inputEl.addEventListener('click', open);
+    inputEl.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && opened) { ev.preventDefault(); close(); } });
+    inputEl.addEventListener('blur', function () {
+      var text = String(inputEl.value || '').trim();
+      if (!text) { if (lastValid !== '') { lastValid = ''; if (opts.onChange) opts.onChange(''); } return; }
+      var d = parseDate(text);
+      if (!d || outOfRange(d)) { inputEl.value = lastValid; return; }
+      var norm = formatDate(d);
+      inputEl.value = norm;
+      if (norm !== lastValid) { lastValid = norm; if (opts.onChange) opts.onChange(norm); }
+    });
+    return { clear: function () { inputEl.value = ''; lastValid = ''; picked = null; close(); } };
+  }
+
+  function attachThemeSelect(rootEl, opts) {
+    if (!rootEl) return null;
+    var trigger = rootEl.querySelector('.theme-select-trigger');
+    var labelEl = rootEl.querySelector('.theme-select-label');
+    if (!trigger || !labelEl) return null;
+    var options = Array.isArray(opts.options) ? opts.options : [];
+    var value = opts.value !== undefined ? String(opts.value) : (options[0] ? String(options[0].value) : '');
+    var opened = false;
+    var highlight = -1;
+    var menu = null;
+    var owner = {};
+    var listId = 'ts-menu-' + Math.random().toString(36).slice(2, 9);
+
+    function syncTrigger() {
+      var found = options.find(function (o) { return String(o.value) === value; });
+      labelEl.textContent = found ? found.label : (options[0] ? options[0].label : '请选择');
+    }
+    function positionMenu() {
+      if (!menu) return;
+      var rect = trigger.getBoundingClientRect();
+      var vw = window.innerWidth;
+      var vh = window.innerHeight;
+      var mw = Math.max(rect.width, 168);
+      menu.style.minWidth = mw + 'px';
+      var mh = Math.min(menu.scrollHeight || 200, 260);
+      var top = rect.bottom + 4;
+      if (top + mh > vh - 8 && rect.top - mh - 4 >= 8) top = rect.top - mh - 4;
+      var left = Math.min(Math.max(8, rect.left), Math.max(8, vw - mw - 8));
+      menu.style.top = top + 'px';
+      menu.style.left = left + 'px';
+      menu.style.maxHeight = Math.max(120, Math.min(260, vh - 16)) + 'px';
+    }
+    function renderOptions() {
+      if (!menu) return;
+      menu.innerHTML = options.map(function (opt, idx) {
+        var cls = [];
+        if (idx === highlight) cls.push('is-active');
+        if (String(opt.value) === value) cls.push('is-selected');
+        return '<li role="option" id="' + listId + '-' + idx + '" data-idx="' + idx + '" aria-selected="' +
+          (String(opt.value) === value ? 'true' : 'false') + '" class="' + cls.join(' ') + '">' + esc(opt.label) + '</li>';
+      }).join('');
+    }
+    function scrollActive() {
+      if (!menu || highlight < 0) return;
+      var row = menu.querySelector('[data-idx="' + highlight + '"]');
+      if (!row) return;
+      if (row.offsetTop < menu.scrollTop) menu.scrollTop = row.offsetTop;
+      else if (row.offsetTop + row.offsetHeight > menu.scrollTop + menu.clientHeight) {
+        menu.scrollTop = row.offsetTop + row.offsetHeight - menu.clientHeight;
+      }
+    }
+    function close() {
+      if (!opened) return;
+      opened = false;
+      trigger.classList.remove('is-open');
+      trigger.setAttribute('aria-expanded', 'false');
+      if (menu && menu.parentNode) menu.parentNode.removeChild(menu);
+      menu = null;
+      document.removeEventListener('pointerdown', onOutside, true);
+      window.removeEventListener('resize', positionMenu);
+      window.removeEventListener('scroll', positionMenu, true);
+      window.removeEventListener('theme-select-open', onAnother);
+    }
+    function choose(idx) {
+      var opt = options[idx];
+      if (!opt) return;
+      value = String(opt.value);
+      syncTrigger();
+      close();
+      trigger.focus({ preventScroll: true });
+      if (opts.onChange) opts.onChange(value);
+    }
+    function onOutside(ev) {
+      if (!opened) return;
+      if (rootEl.contains(ev.target) || (menu && menu.contains(ev.target))) return;
+      close();
+    }
+    function onAnother(ev) { if (ev.detail !== owner) close(); }
+    function open() {
+      if (opened || !options.length) return;
+      window.dispatchEvent(new CustomEvent('theme-select-open', { detail: owner }));
+      var idx = options.findIndex(function (o) { return String(o.value) === value; });
+      highlight = idx >= 0 ? idx : 0;
+      menu = document.createElement('ul');
+      menu.className = 'theme-select-menu';
+      menu.id = listId;
+      menu.setAttribute('role', 'listbox');
+      menu.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+      menu.addEventListener('mousemove', function (ev) {
+        var li = ev.target.closest('[role="option"]');
+        if (!li) return;
+        var i = Number(li.getAttribute('data-idx'));
+        if (i !== highlight) { highlight = i; renderOptions(); }
+      });
+      menu.addEventListener('click', function (ev) {
+        var li = ev.target.closest('[role="option"]');
+        if (!li) return;
+        choose(Number(li.getAttribute('data-idx')));
+      });
+      document.body.appendChild(menu);
+      opened = true;
+      trigger.classList.add('is-open');
+      trigger.setAttribute('aria-expanded', 'true');
+      trigger.setAttribute('aria-controls', listId);
+      renderOptions();
+      positionMenu();
+      scrollActive();
+      document.addEventListener('pointerdown', onOutside, true);
+      window.addEventListener('resize', positionMenu);
+      window.addEventListener('scroll', positionMenu, true);
+      window.addEventListener('theme-select-open', onAnother);
+    }
+    trigger.addEventListener('click', function () { if (opened) close(); else open(); });
+    trigger.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && opened) { ev.preventDefault(); close(); return; }
+      if (!opened && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); open(); return; }
+      if (!opened) return;
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); highlight = (highlight + 1) % options.length; renderOptions(); scrollActive(); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); highlight = (highlight - 1 + options.length) % options.length; renderOptions(); scrollActive(); }
+      else if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); choose(highlight >= 0 ? highlight : 0); }
+    });
+    syncTrigger();
+    return { setValue: function (v) { value = String(v); syncTrigger(); } };
+  }
+
+  var fromPicker = attachWDatePicker(fromInput, {
+    getMax: function () { return state.to; },
+    onChange: function (v) { state.from = v; render(); }
+  });
+  var toPicker = attachWDatePicker(toInput, {
+    getMin: function () { return state.from; },
+    onChange: function (v) { state.to = v; render(); }
+  });
+  attachThemeSelect(authorSel, {
+    options: [{ value: '', label: '全部作者' }].concat(
+      (Array.isArray(payload.authors) ? payload.authors : []).map(function (a) {
+        return { value: String(a.name || ''), label: String(a.name || '') + ' (' + Number(a.commits || 0) + ' 次提交)' };
+      })
+    ),
+    value: state.author,
+    onChange: function (v) { state.author = v || ''; state.showAllBars = false; render(); }
+  });
+  attachThemeSelect(sortSel, {
+    options: [
+      { value: 'date_desc', label: '按日期（最新）' },
+      { value: 'date_asc', label: '按日期（最早）' },
+      { value: 'net_desc', label: '按净增长（高→低）' },
+      { value: 'added_desc', label: '按新增（高→低）' },
+      { value: 'deleted_desc', label: '按删除（高→低）' },
+      { value: 'churn_desc', label: '按总变更（高→低）' }
+    ],
+    value: state.sort,
+    onChange: function (v) { state.sort = v || 'date_desc'; render(); }
+  });
+
+  chips.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      state.days = Number(btn.getAttribute('data-days'));
+      state.from = '';
+      state.to = '';
+      if (fromPicker) fromPicker.clear();
+      if (toPicker) toPicker.clear();
+      state.showAllBars = false;
+      render();
+    });
+  });
+  rhythmTabs.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      state.rhythmMode = btn.getAttribute('data-rhythm') || 'hour';
+      rhythmTabs.forEach(function (t) { t.classList.toggle('is-active', t === btn); });
+      renderRhythm(getFilteredCommits(getAuthorCommits()));
+    });
+  });
+  if (wtToggleBtn && wtFilesWrap) {
+    wtToggleBtn.addEventListener('click', function () {
+      var collapsed = wtFilesWrap.classList.toggle('is-collapsed');
+      wtToggleBtn.textContent = collapsed
+        ? ('展开 ' + wtFilesWrap.querySelectorAll('tbody tr').length + ' 个改动文件')
+        : '收起工作区文件明细';
+    });
+  }
+  if (drawerBackdrop) drawerBackdrop.addEventListener('click', closeDayDrawer);
+  if (drawerCloseBtn) drawerCloseBtn.addEventListener('click', closeDayDrawer);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && state.drawerDate) closeDayDrawer();
+  });
+
+  render();
+})();
+</script>
+"""
+
+    return f"""
+<section class="report-section" id="daily-section">
+<div class="section-title">
+<div>
+<h2>每日开发复盘（diff +/- 与净增长）</h2>
+<p id="daily-subtitle">{escape(subtitle)}</p>
+</div>
+</div>
+<div class="daily-toolbar" role="group" aria-label="每日代码变更筛选">
+<div class="daily-chip-group">{chip_html}</div>
+<label class="daily-control-label">日期
+<span class="w-date-picker"><input type="text" class="Wdate" id="daily-from" autocomplete="off" placeholder="起始日期" aria-label="起始日期"></span>
+<span>~</span>
+<span class="w-date-picker"><input type="text" class="Wdate" id="daily-to" autocomplete="off" placeholder="结束日期" aria-label="结束日期"></span>
+</label>
+<label class="daily-control-label">作者
+<span class="theme-select" id="daily-author-select">
+<button type="button" class="theme-select-trigger" role="combobox" aria-label="筛选作者" aria-expanded="false" aria-haspopup="listbox">
+<span class="theme-select-value"><span class="theme-select-label">{escape(author if author else '全部作者')}</span></span>
+<svg class="theme-select-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+</button>
+</span>
+</label>
+<label class="daily-control-label">排序
+<span class="theme-select" id="daily-sort-select">
+<button type="button" class="theme-select-trigger" role="combobox" aria-label="排序方式" aria-expanded="false" aria-haspopup="listbox">
+<span class="theme-select-value"><span class="theme-select-label">按日期（最新）</span></span>
+<svg class="theme-select-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+</button>
+</span>
+</label>
+</div>
+{summary_html}
+{wt_html}
+<div class="daily-viz-grid">
+<article class="viz-card viz-card-full">
+<div class="viz-head"><div><h3>开发活跃日历热力图</h3><p class="viz-sub">按日总变更行数着色，悬浮看概要，点击任意活跃格子打开当日提交与文件明细</p></div></div>
+<div id="daily-heatmap"></div>
+</article>
+<article class="viz-card viz-card-full">
+<div class="viz-head"><div><h3>累计代码净增曲线</h3><p class="viz-sub">按时间顺序累计（新增 - 删除）爬坡趋势，点击圆点可下钻查看当天明细</p></div></div>
+<div id="daily-cum-chart"></div>
+</article>
+<article class="viz-card">
+<div class="viz-head"><div><h3>按模块变更分布</h3><p class="viz-sub">当前区间 Top 10 模块的新增 / 删除 / 净增长</p></div></div>
+<div id="daily-module-diff"></div>
+</article>
+<article class="viz-card">
+<div class="viz-head">
+<div><h3>高产开发时段</h3><p class="viz-sub">提交数量按小时 / 星期分布，亮粉色为峰值时段</p></div>
+<div class="viz-tabs" role="tablist">
+<button type="button" class="viz-tab is-active" data-rhythm="hour">24 小时</button>
+<button type="button" class="viz-tab" data-rhythm="weekday">星期</button>
+</div>
+</div>
+<div id="daily-rhythm"></div>
+</article>
+<article class="viz-card viz-card-full">
+<div class="viz-head"><div><h3>提交类型分析</h3><p class="viz-sub">自动识别 feat / fix / refactor / test / docs / ci/build / chore 前缀</p></div></div>
+<div id="daily-commit-types"></div>
+</article>
+</div>
+<p class="daily-click-hint">点击下方任意日期行或条形图，可滑出右侧抽屉查看当天全部 commit 与改动文件明细。</p>
+<div class="daily-bars" id="daily-bars"></div>
+<div class="daily-more-wrap" id="daily-more-wrap"></div>
+<div class="table-wrap" id="daily-table-wrap"></div>
+</section>
+<div class="svg-tooltip" id="daily-svg-tooltip"></div>
+<div class="drawer-backdrop" id="daily-drawer-backdrop"></div>
+<aside class="day-drawer" id="daily-drawer" aria-label="单日提交与文件明细">
+<div class="drawer-head">
+<div>
+<h3 id="daily-drawer-title">单日开发明细</h3>
+<p class="drawer-sub" id="daily-drawer-sub"></p>
+</div>
+<button type="button" class="drawer-close" id="daily-drawer-close" aria-label="关闭抽屉">×</button>
+</div>
+<div class="drawer-body" id="daily-drawer-body"></div>
+</aside>
+<script type="application/json" id="daily-changes-data">{payload_json}</script>
+{interactive_script}
+"""
 
 def render_gates_banner(result: dict) -> str:
     gates = result.get("gates") or {}
@@ -2310,6 +4380,59 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
             "lavender",
         ),
     ]
+    daily_data = result.get("daily_changes")
+    daily_tab_html = ""
+    if daily_data:
+        today_net_val = int((daily_data.get("today") or {}).get("net", 0))
+        daily_tab_html = (
+            f'<button type="button" class="report-tab" role="tab" data-tab="daily" aria-selected="false">'
+            f'每日开发复盘 <span class="report-tab-badge">今日 {escape(format_signed_num(today_net_val))}</span>'
+            f'</button>'
+        )
+    tab_bar_html = (
+        '<nav class="report-tabs" role="tablist" aria-label="报告视图切换">'
+        '<button type="button" class="report-tab is-active" role="tab" data-tab="overview" aria-selected="true">代码规模总览</button>'
+        f'{daily_tab_html}'
+        '<button type="button" class="report-tab" role="tab" data-tab="quality" aria-selected="false">工程质量与明细</button>'
+        '</nav>'
+    )
+    tab_script = """
+<script>
+(function () {
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('.report-tab[data-tab]'));
+  var panels = Array.prototype.slice.call(document.querySelectorAll('.tab-panel[data-panel]'));
+  if (!tabs.length || !panels.length) return;
+  var valid = {};
+  tabs.forEach(function (t) { valid[t.getAttribute('data-tab')] = true; });
+  function activate(name, syncHash) {
+    if (!valid[name]) name = 'overview';
+    tabs.forEach(function (t) {
+      var on = t.getAttribute('data-tab') === name;
+      t.classList.toggle('is-active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    panels.forEach(function (p) {
+      p.classList.toggle('is-hidden', p.getAttribute('data-panel') !== name);
+    });
+    if (syncHash && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', '#' + name);
+    }
+  }
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () {
+      activate(t.getAttribute('data-tab'), true);
+    });
+  });
+  function fromHash() {
+    var h = String(window.location.hash || '').replace(/^#/, '');
+    activate(valid[h] ? h : 'overview', false);
+  }
+  window.addEventListener('hashchange', fromHash);
+  fromHash();
+})();
+</script>
+"""
+
 
     html = f"""<!doctype html>
 <html lang="zh-CN">
@@ -2340,6 +4463,8 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
 <div class="hero-stat-note">有效代码行数</div>
 </aside>
 </section>
+{tab_bar_html}
+<div class="tab-panel" data-panel="overview">
 <section class="metrics">
 {''.join(kpi_cards)}
 </section>
@@ -2349,7 +4474,6 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
 {render_largest_files_chart(build_largest_chart_rows(result))}
 </section>
 {render_insights(result)}
-{render_gates_banner(result)}
 {
         render_table(
             "总览：含测试 / 排除测试 / 仅测试",
@@ -2392,6 +4516,12 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
             build_module_rows(result),
         )
     }
+</div>
+<div class="tab-panel is-hidden" data-panel="daily">
+{render_daily_changes_section(result)}
+</div>
+<div class="tab-panel is-hidden" data-panel="quality">
+{render_gates_banner(result)}
 {
         render_optional_table(
             "测试套件分布",
@@ -2441,7 +4571,9 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
             build_delta_rows(result),
         )
     }
+</div>
 </main>
+{tab_script}
 </body>
 </html>
 """
@@ -2463,6 +4595,7 @@ def print_report(result: dict) -> None:
     print_complexity_report(result)
     print_surface_report(result)
     print_delta_report(result)
+    print_daily_changes_report(result)
     print_gates_report(result)
 
 
@@ -2531,11 +4664,31 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="测试有效代码占比下限（百分比）；低于则门禁失败",
     )
     parser.add_argument(
+        "--days",
+        type=int,
+        default=30,
+        metavar="N",
+        help="统计最近 N 天的每日 Git diff（默认 30；0 表示全部历史）",
+    )
+    parser.add_argument(
+        "--author",
+        default=None,
+        metavar="PATTERN",
+        help="仅统计匹配指定作者的每日 Git diff（透传给 git log --author）",
+    )
+    parser.add_argument(
+        "--no-git-daily",
+        action="store_true",
+        help="跳过每日 Git diff 变更统计",
+    )
+    parser.add_argument(
         "--open",
         action="store_true",
         help="生成报告后立即使用默认浏览器打开 HTML",
     )
     args = parser.parse_args(argv)
+    if args.days < 0:
+        parser.error("--days 必须大于或等于 0")
     if args.gate_prod_max_lines is not None and args.gate_prod_max_lines < 0:
         parser.error("--gate-prod-max-lines 必须大于或等于 0")
     if args.gate_test_ratio_min is not None and not 0 <= args.gate_test_ratio_min <= 100:
@@ -2563,6 +4716,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         analyze_complexity=not args.no_complexity,
         excluded_paths=frozenset(path for path in (html_path, json_path, history_path) if path is not None),
     )
+    if not args.no_git_daily:
+        result["daily_changes"] = collect_daily_git_changes(
+            project_root,
+            days=args.days,
+            author=args.author,
+        )
     if history_path is not None:
         previous = load_history_report(history_path)
         try:
