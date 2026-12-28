@@ -45,6 +45,12 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
   return new ApiError(resp.status, message, code, detail)
 }
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
 export async function requestJson<T>(
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
   path: string,
@@ -58,6 +64,9 @@ export async function requestJson<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   })
   if (!resp.ok) {
+    if (resp.status === 401 && token && unauthorizedHandler) {
+      unauthorizedHandler()
+    }
     throw await parseErrorResponse(resp)
   }
   return (await resp.json()) as T

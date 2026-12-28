@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { apiLogin, apiLogout, clearCatalogCache, type SessionAuth } from '../services/api'
+import { setUnauthorizedHandler } from '../services/api-client'
 
 const SESSION_KEY = 'patmail_obs_session_v1'
 
@@ -19,6 +20,13 @@ function hydrateSession(): void {
   } catch {
     session.value = null
   }
+  setUnauthorizedHandler(() => {
+    if (!session.value) return
+    clearCatalogCache()
+    session.value = null
+    localStorage.removeItem(SESSION_KEY)
+    loginError.value = '登录态已过期，请重新登录'
+  })
 }
 
 export function useSession() {

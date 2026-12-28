@@ -1,4 +1,6 @@
-# PatMail Observability Center 部署指南
+# PatMail Observability Center 部署指南（历史归档 Phase 7）
+
+> **历史归档提示**：本文件为早期 Phase 7 部署初稿，当前 CI Docker 构建、远程部署与最新验收状态请以 [phase12-1-acceptance.md](file:///d:/Users/Administrator/Desktop/插件/docs/observability/acceptance/phase12-1-acceptance.md) 和 `deploy/observability/remote-deploy.py` 为准。
 
 ## 1. 服务端口与拓扑
 

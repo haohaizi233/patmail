@@ -1,4 +1,6 @@
-# PatMail Observability Center 验收报告
+# PatMail Observability Center 验收报告（历史归档 Phase 0–7）
+
+> **历史归档提示**：本文件记录的是早期 Phase 0–7（基准提交 `c740b536`）的阶段状态，后续 Docker CI、PostgreSQL 16 双后端验证、测试机部署与驾驶舱重构请以最新验收报告为准：[phase12-1-acceptance.md](file:///d:/Users/Administrator/Desktop/插件/docs/observability/acceptance/phase12-1-acceptance.md)。
 
 基准提交：`c740b536ec4e05bd72da0437a059a2178e1e1227`
 

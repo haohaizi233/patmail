@@ -2794,7 +2794,7 @@ class TelemetryRepository:
             row["healthStatus"] = classify_installation_status(row.get("last_received_at"), row.get("last_sync_error"))
         return rows
 
-    def upsert_baseline(self, organization_id: str, payload: BaselineUpsert) -> dict[str, Any]:
+    def upsert_baseline(self, organization_id: str, payload: BaselineUpsert, actor_id: str | None = None) -> dict[str, Any]:
         baseline_id = f"bl_{uuid4().hex[:12]}"
         now = utc_now_iso()
         with self.db.transaction() as conn:
@@ -2803,8 +2803,9 @@ class TelemetryRepository:
                 self.db.adapt_sql(
                     "INSERT INTO manual_efficiency_baselines (baseline_id, organization_id, workflow_id, business_unit, "
                     "baseline_seconds_per_unit, hourly_cost_cny, sample_size, measurement_method, confidence_level, "
-                    "review_status, effective_from, effective_until, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    "review_status, effective_from, effective_until, notes, source_description, scope_type, "
+                    "previous_baseline_id, updated_by, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 (
                     baseline_id,
@@ -2819,6 +2820,11 @@ class TelemetryRepository:
                     payload.reviewStatus,
                     payload.effectiveFrom,
                     payload.effectiveUntil,
+                    payload.notes,
+                    payload.sourceDescription,
+                    payload.scopeType,
+                    payload.previousBaselineId,
+                    actor_id,
                     now,
                 ),
             )

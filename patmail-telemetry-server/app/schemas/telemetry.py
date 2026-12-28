@@ -197,9 +197,23 @@ class BaselineUpsert(BaseModel):
     sampleSize: int = Field(default=0, ge=0)
     measurementMethod: str = Field(default="manual_sampling", max_length=64)
     confidenceLevel: Literal["low", "medium", "high"] = "medium"
-    reviewStatus: Literal["draft", "approved", "deprecated"] = "draft"
+    reviewStatus: Literal["draft", "pending_review", "approved", "deprecated"] = "draft"
     effectiveFrom: str = Field(min_length=10, max_length=32)
     effectiveUntil: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=500)
+    sourceDescription: str | None = Field(default=None, max_length=300)
+    scopeType: Literal["organization", "department"] = "organization"
+    previousBaselineId: str | None = Field(default=None, max_length=80)
+
+
+class BaselineLifecycleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reviewStatus: Literal["draft", "pending_review", "approved", "rejected", "deprecated"] | None = None
+    notes: str | None = Field(default=None, max_length=500)
+    effectiveUntil: str | None = Field(default=None, max_length=32)
+    baselineSecondsPerUnit: float | None = Field(default=None, gt=0)
+    sampleSize: int | None = Field(default=None, ge=0)
+    sourceDescription: str | None = Field(default=None, max_length=300)
 
 
 class ErrorLifecycleUpdate(BaseModel):

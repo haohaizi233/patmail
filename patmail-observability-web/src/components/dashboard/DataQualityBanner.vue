@@ -28,7 +28,7 @@ const hasWarning = computed(() => {
     q.status === 'degraded' ||
     q.syncFailedInstallations > 0 ||
     q.missingTerminalRuns > 0 ||
-    q.projectionDriftCount > 0 ||
+    (q.projectionDriftCount !== null && q.projectionDriftCount > 0) ||
     q.unclassifiedEventCount > 0
   )
 })
@@ -82,7 +82,7 @@ const hasWarning = computed(() => {
     <div v-if="expanded && quality" class="dq-detail">
       <div class="dq-kv">
         <span>缺失终态运行：<strong>{{ quality.missingTerminalRuns }}</strong></span>
-        <span>投影差异数：<strong>{{ quality.projectionDriftCount }}</strong></span>
+        <span>投影差异数：<strong>{{ quality.projectionDriftCount === null ? '待对账' : quality.projectionDriftCount }}</strong></span>
         <span>未分类历史事件：<strong>{{ quality.unclassifiedEventCount }}</strong></span>
         <span>契约不完整事件：<strong>{{ quality.incompleteContractEventCount }}</strong></span>
         <span>待目录恢复事件：<strong>{{ quality.unavailableContractEventCount }}</strong></span>

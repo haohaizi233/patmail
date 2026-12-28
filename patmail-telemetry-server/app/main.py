@@ -32,6 +32,7 @@ from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import (
     AdminUserCreate,
+    BaselineLifecycleUpdate,
     BaselineUpsert,
     BatchRequest,
     BatchResponse,
@@ -638,7 +639,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload: BaselineUpsert,
         principal: AuthPrincipal = Depends(require_permission("baselines:write")),
     ) -> dict[str, Any]:
-        created = repo.upsert_baseline(principal.organization_id, payload)
+        created = repo.upsert_baseline(principal.organization_id, payload, actor_id=principal.actor_id)
         repo.write_audit_log(
             principal.organization_id,
             principal.actor_id,
@@ -1477,6 +1478,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workflow_id: str | None = Query(default=None, alias="workflowId"),
         base_version: str | None = Query(default=None, alias="baseVersion"),
         target_version: str | None = Query(default=None, alias="targetVersion"),
+        compatibility_target: str | None = Query(default=None, alias="compatibilityTarget"),
         timezone: str | None = Query(default=None),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
@@ -1495,6 +1497,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 base_version=base_version,
                 target_version=target_version,
                 workflow_id=workflow_id,
+                compatibility_target=compatibility_target,
                 trusted_catalog=snap,
             )
         except ReportTimeRangeError as exc:
@@ -1503,12 +1506,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.patch("/api/v1/baselines/{baseline_id}")
     def update_baseline(
         baseline_id: str,
-        payload: dict[str, Any],
+        payload: BaselineLifecycleUpdate,
         principal: AuthPrincipal = Depends(require_permission("baselines:write")),
     ) -> dict[str, Any]:
         try:
             updated = analytics_repo.update_baseline_lifecycle(
-                principal.organization_id, baseline_id, payload, principal.actor_id
+                principal.organization_id, baseline_id, payload.model_dump(exclude_unset=True), principal.actor_id
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

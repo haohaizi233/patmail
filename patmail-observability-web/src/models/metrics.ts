@@ -64,7 +64,7 @@ export interface DataQualityMeta {
   catalogSnapshotConsistent: boolean
   catalogRecoveryPending: boolean
   missingTerminalRuns: number
-  projectionDriftCount: number
+  projectionDriftCount: number | null
   syncedInstallations: number
   totalInstallations: number
   unsyncedInstallations: number

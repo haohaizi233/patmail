@@ -140,7 +140,10 @@ def test_fixture_c_empty_org_never_fabricates_zeros_or_savings(managed_db_url: s
 
     trends = client.get("/api/v1/analytics/trends?from=2026-12-01&to=2026-12-28", headers=_headers())
     assert trends.status_code == 200
-    assert trends.json()["series"] == []
+    t_series = trends.json()["series"]
+    assert len(t_series) == 28
+    assert all(p["totalRuns"] == 0 for p in t_series)
+    assert all(p["activeUsers"] is None for p in t_series)
 
     hm = client.get("/api/v1/analytics/activity-heatmap?from=2026-12-01&to=2026-12-28", headers=_headers())
     assert hm.status_code == 200
@@ -342,3 +345,91 @@ def test_synthetic_22nd_workflow_auto_appears_in_analytics(managed_db_url: str) 
     det = client.get("/api/v1/analytics/workflows/synthetic-workflow-22", headers=_headers())
     assert det.status_code == 200
     assert det.json()["workflow"]["displayName"] == "合成测试第22工作流"
+
+
+@pytest.mark.dual_backend
+def test_cr_regressions_baseline_notes_error_runs_and_trend_zero_fill(managed_db_url: str) -> None:
+    client, _app = _make_client(managed_db_url)
+    tok = _enroll(client, "inst-cr-1", dept="dept-cr", ext_ver="2.1.0")
+
+    # CR #1 & #8: POST /api/v1/baselines accepts notes & sourceDescription; invalid PATCH returns 422
+    bl = client.post(
+        "/api/v1/baselines",
+        json={
+            "workflowId": "hague",
+            "businessUnit": "hague_draft",
+            "baselineSecondsPerUnit": 150,
+            "sampleSize": 20,
+            "effectiveFrom": "2026-12-01",
+            "reviewStatus": "draft",
+            "notes": "CR regression note",
+            "sourceDescription": "manual stopwatch",
+        },
+        headers=_headers(),
+    )
+    assert bl.status_code == 200, bl.text
+    bl_id = bl.json()["baselineId"]
+    assert bl.json()["notes"] == "CR regression note"
+    assert bl.json()["sourceDescription"] == "manual stopwatch"
+
+    bad_patch = client.patch(
+        f"/api/v1/baselines/{bl_id}",
+        json={"baselineSecondsPerUnit": -10},
+        headers=_headers(),
+    )
+    assert bad_patch.status_code == 422
+
+    # CR #2: 2 error events inside 1 run -> totalErrorEvents == 2, affectedRuns == 1 (never conflated!)
+    # CR #6: Events only on 2026-12-20 in a 3-day range 2026-12-20..2026-12-22 -> zero-fill emits 3 daily buckets
+    events = [
+        _ev("cr-e1", "inst-cr-1", 1, "2026-12-20T01:00:00Z", "workflow.started", "hague", "cr-run-1", status="started"),
+        _ev(
+            "cr-e2",
+            "inst-cr-1",
+            2,
+            "2026-12-20T01:00:01Z",
+            "step.failed",
+            "hague",
+            "cr-run-1",
+            status="failed",
+            error_code="TIMEOUT",
+            error_cat="TIMEOUT",
+        ),
+        _ev(
+            "cr-e3",
+            "inst-cr-1",
+            3,
+            "2026-12-20T01:00:03Z",
+            "workflow.failed",
+            "hague",
+            "cr-run-1",
+            status="failed",
+            duration_ms=3000,
+            error_code="TIMEOUT",
+            error_cat="TIMEOUT",
+        ),
+    ]
+    _ingest_batch(client, "inst-cr-1", tok, "batch-cr-1", 1, events)
+
+    err_an = client.get("/api/v1/analytics/errors?from=2026-12-20&to=2026-12-22", headers=_headers())
+    assert err_an.status_code == 200
+    err_sum = err_an.json()["summary"]
+    assert err_sum["totalErrorEvents"] == 2
+    assert err_sum["affectedRuns"] == 1
+    assert err_sum["affectedTerminals"] == 1
+
+    tr = client.get("/api/v1/analytics/trends?from=2026-12-20&to=2026-12-22&granularity=day", headers=_headers())
+    assert tr.status_code == 200
+    series = tr.json()["series"]
+    assert [p["bucket"] for p in series] == ["2026-12-20", "2026-12-21", "2026-12-22"]
+    assert series[0]["totalRuns"] == 1
+    assert series[1]["totalRuns"] == 0
+    assert series[2]["totalRuns"] == 0
+
+    # CR #5: Version comparison populates compatibilityTargets & distinct errorFingerprintCount
+    vc = client.get("/api/v1/analytics/versions?from=2026-12-20&to=2026-12-22", headers=_headers())
+    assert vc.status_code == 200
+    vc_data = vc.json()
+    assert "chrome-latest" in vc_data["availableTargets"]
+    assert vc_data["versions"][0]["compatibilityTargets"] == ["chrome-latest"]
+    assert vc_data["versions"][0]["errorFingerprintCount"] == 1

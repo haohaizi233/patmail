@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useDrilldown } from '../../composables/useDrilldown'
+import { usePermissions } from '../../composables/usePermissions'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type {
@@ -35,6 +36,7 @@ type TrendStyle = 'line' | 'area' | 'bar'
 
 const router = useRouter()
 const { token } = useSession()
+const { canReadErrors, canReadInstallations, canReadRuns, canReadEfficiency } = usePermissions()
 const { filters, filterError, queryParamsKey, setReportTimezone, updateFilters } = useDashboardFilters()
 const { goTo, goToRuns, goToWorkflowDetail } = useDrilldown()
 const { begin } = useRequestCancellation()
@@ -417,6 +419,19 @@ function onDistributionClick(key: string): void {
   goToRuns({ status: map[key] ?? '', runGroup: 'counted' })
 }
 
+const visibleAttentionItems = computed(() => {
+  const raw = overview.value?.attentionItems ?? []
+  return raw.map(item => {
+    const path = item.drilldown?.path ?? ''
+    let allowed = true
+    if (path.startsWith('/errors') && !canReadErrors.value) allowed = false
+    else if (path.startsWith('/installations') && !canReadInstallations.value) allowed = false
+    else if (path.startsWith('/runs') && !canReadRuns.value) allowed = false
+    else if (path.startsWith('/baselines') && !canReadEfficiency.value) allowed = false
+    return allowed ? item : { ...item, drilldown: undefined }
+  })
+})
+
 function onInsightNavigate(item: AttentionItem): void {
   if (!item.drilldown) return
   void router.push({ path: item.drilldown.path, query: item.drilldown.query })
@@ -636,7 +651,7 @@ function onInsightNavigate(item: AttentionItem): void {
       </section>
 
       <div class="col-span-5">
-        <InsightPanel :items="overview?.attentionItems ?? []" @navigate="onInsightNavigate" />
+        <InsightPanel :items="visibleAttentionItems" @navigate="onInsightNavigate" />
       </div>
     </div>
   </div>

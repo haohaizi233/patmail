@@ -1,4 +1,6 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
+import { usePermissions } from '../composables/usePermissions'
+import { useSession } from '../composables/useSession'
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/overview' },
@@ -86,4 +88,17 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHashHistory(),
   routes,
+})
+
+router.beforeEach(to => {
+  const { isAuthenticated } = useSession()
+  if (!isAuthenticated.value) return true
+  const reqPerm = to.meta?.permission
+  if (typeof reqPerm === 'string' && reqPerm) {
+    const { hasPermission } = usePermissions()
+    if (!hasPermission(reqPerm) && to.path !== '/overview') {
+      return { path: '/overview', query: { ...to.query, denied: '1' } }
+    }
+  }
+  return true
 })
