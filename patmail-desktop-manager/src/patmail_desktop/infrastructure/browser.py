@@ -105,7 +105,11 @@ class NamedPipeServer:
         try:
             sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
         finally:
-            token.Close()
+            close_fn = getattr(token, "Close", None)
+            if callable(close_fn):
+                close_fn()
+            else:
+                win32api.CloseHandle(int(token))
         descriptor = win32security.SECURITY_DESCRIPTOR()
         acl = win32security.ACL()
         acl.AddAccessAllowedAce(win32security.ACL_REVISION, 0x001F01FF, sid)
