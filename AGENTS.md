@@ -23,3 +23,9 @@
 
 - 360 相关功能（360 立案、360 转发/OA、IPMS 传输与会话检测等）运行在 Chrome 108 兼容版本。
 - 以后只要修改任何 360 相关代码，必须执行 `pnpm --dir patmail-extension build:chrome108`（或 `pnpm --dir patmail-extension build:360` / `pnpm --dir patmail-extension build:all`）编译 108 版本产物，不能只运行普通 `pnpm build`。
+
+## 测试机部署与可复用 SSH 信道
+
+- 每次完成 `patmail-telemetry-server`、`patmail-observability-web` 或可观测性迁移/部署相关改动并验证通过后，必须执行 `python deploy/observability/remote-deploy.py deploy` 部署到测试机，并确认 `/healthz`、`/readyz`、`/api/v1/telemetry/config` 与静态页校验通过。
+- 测试机 SSH 与 `5433 -> 127.0.0.1:5432` 端口转发配置统一存放在仓库根目录本机 `.env`（已被 `.gitignore` 忽略，禁止提交、禁止在代码/日志/回复中回显密码）。
+- 可复用 SSH 信道管理命令：`python deploy/observability/remote-deploy.py tunnel start` / `status` / `stop`（状态文件位于 `log/ssh-tunnel/`，仅留本机）。
