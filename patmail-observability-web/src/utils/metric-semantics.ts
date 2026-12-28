@@ -166,3 +166,81 @@ export function summarizeMultiUnitVerification(
     .join(' · ')
   return { primary, detail, entries }
 }
+
+export function computeComparisonDelta(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+  options: { isRatio?: boolean } = {},
+): {
+  previous: number | null
+  current: number | null
+  absoluteDelta: number | null
+  relativePct: number | null
+  percentagePoints: number | null
+  status: 'up' | 'down' | 'flat' | 'new' | 'unavailable'
+  label: string
+} {
+  if (current === null || current === undefined || !Number.isFinite(current)) {
+    return {
+      previous: previous ?? null,
+      current: null,
+      absoluteDelta: null,
+      relativePct: null,
+      percentagePoints: null,
+      status: 'unavailable',
+      label: '无可比较数据',
+    }
+  }
+  if (previous === null || previous === undefined || !Number.isFinite(previous)) {
+    return {
+      previous: null,
+      current,
+      absoluteDelta: null,
+      relativePct: null,
+      percentagePoints: null,
+      status: 'unavailable',
+      label: '上周期无数据',
+    }
+  }
+
+  if (options.isRatio) {
+    const pp = (current - previous) * 100
+    const rounded = Math.round(pp * 10) / 10
+    if (rounded === 0) {
+      return { previous, current, absoluteDelta: 0, relativePct: null, percentagePoints: 0, status: 'flat', label: '持平 (0 pp)' }
+    }
+    const sign = rounded > 0 ? '+' : ''
+    return {
+      previous,
+      current,
+      absoluteDelta: current - previous,
+      relativePct: null,
+      percentagePoints: rounded,
+      status: rounded > 0 ? 'up' : 'down',
+      label: `${sign}${rounded} pp`,
+    }
+  }
+
+  const absDelta = current - previous
+  if (previous === 0) {
+    if (current === 0) {
+      return { previous, current, absoluteDelta: 0, relativePct: null, percentagePoints: null, status: 'flat', label: '无变化' }
+    }
+    return { previous, current, absoluteDelta: absDelta, relativePct: null, percentagePoints: null, status: 'new', label: '新增' }
+  }
+  const rel = ((current - previous) / Math.abs(previous)) * 100
+  const roundedRel = Math.round(rel * 10) / 10
+  if (roundedRel === 0) {
+    return { previous, current, absoluteDelta: absDelta, relativePct: 0, percentagePoints: null, status: 'flat', label: '持平' }
+  }
+  const sign = roundedRel > 0 ? '+' : ''
+  return {
+    previous,
+    current,
+    absoluteDelta: absDelta,
+    relativePct: roundedRel,
+    percentagePoints: null,
+    status: roundedRel > 0 ? 'up' : 'down',
+    label: `${sign}${roundedRel}%`,
+  }
+}

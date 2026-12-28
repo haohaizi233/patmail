@@ -1,0 +1,71 @@
+/* Chart containers & visualization helpers */
+
+.chart-host {
+  width: 100%;
+  min-width: 0;
+  position: relative;
+}
+
+.chart-canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+}
+
+.chart-tooltip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.chart-legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+
+.sparkline-wrap {
+  width: 100%;
+  height: 36px;
+  min-width: 60px;
+}
+
+/* Data freshness strip (legacy compatible) */
+.freshness {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-card);
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.freshness-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-success);
+  flex-shrink: 0;
+}
+
+.freshness-items {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.freshness-items strong {
+  color: var(--text-primary);
+}
+
+.freshness-note {
+  color: var(--text-muted);
+}

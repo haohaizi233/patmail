@@ -1,0 +1,255 @@
+import type { SpanRecord, WaterfallLayoutResult, WaterfallNode } from '../models/diagnostics'
+
+/**
+ * Pure waterfall layout engine (Phase 12.1).
+ * Handles:
+ * - Parent-child span trees
+ * - Concurrent / overlapping spans (never serialized artificially)
+ * - Out-of-order events
+ * - Missing parent spans (orphan promoted to root with flag)
+ * - Missing end / in-progress spans (explicit flag, never fabricated duration)
+ * - Zero-duration point events (rendered as markers, never faked as wide bars)
+ * - Duplicate event_id deduplication
+ * - Retries & WAL recovery events
+ * - Clock skew detection (relative offsets < 0 clamped safely with warning flag)
+ */
+
+interface InternalEntry {
+  raw: SpanRecord
+  startMs: number
+  durationMs: number | null
+  hasExplicitDuration: boolean
+  isPointEvent: boolean
+  isMissingEnd: boolean
+  isRetry: boolean
+  isWalEvent: boolean
+  isError: boolean
+  duplicateCount: number
+}
+
+function parseMs(iso: string): number {
+  const ts = Date.parse(iso)
+  return Number.isFinite(ts) ? ts : 0
+}
+
+function isErrorRecord(s: SpanRecord): boolean {
+  return (
+    s.outcome_status === 'failed' ||
+    s.severity === 'error' ||
+    s.severity === 'critical' ||
+    s.event_type.endsWith('.failed') ||
+    s.event_type.endsWith('.timeout') ||
+    Boolean(s.error_code)
+  )
+}
+
+function isWalRecord(s: SpanRecord): boolean {
+  return s.event_type.startsWith('wal.') || s.event_type.startsWith('recovery.')
+}
+
+function isRetryRecord(s: SpanRecord): boolean {
+  return s.event_type === 'step.retried' || s.event_type.includes('retry')
+}
+
+export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallLayoutResult {
+  if (!records.length) {
+    return {
+      nodes: [],
+      totalDurationMs: 0,
+      originMs: 0,
+      hasClockSkew: false,
+      duplicateEventsDropped: 0,
+      missingParentCount: 0,
+      missingEndCount: 0,
+      pointEventCount: 0,
+      firstFailureKey: null,
+      slowestKey: null,
+      mode: 'empty',
+    }
+  }
+
+  // 1. Deduplicate by event_id while keeping duplicate counts transparent.
+  const seen = new Map<string, InternalEntry>()
+  let duplicateEventsDropped = 0
+
+  for (const raw of records) {
+    const existing = seen.get(raw.event_id)
+    if (existing) {
+      existing.duplicateCount += 1
+      duplicateEventsDropped += 1
+      continue
+    }
+    const startMs = parseMs(raw.occurred_at)
+    const hasExplicitDuration = raw.duration_ms !== null && raw.duration_ms !== undefined && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0
+    const isStartedOnly = raw.event_type.endsWith('.started') && !hasExplicitDuration
+    const isPointEvent = !hasExplicitDuration && !isStartedOnly
+    seen.set(raw.event_id, {
+      raw,
+      startMs,
+      durationMs: hasExplicitDuration ? Number(raw.duration_ms) : null,
+      hasExplicitDuration,
+      isPointEvent,
+      isMissingEnd: isStartedOnly,
+      isRetry: isRetryRecord(raw),
+      isWalEvent: isWalRecord(raw),
+      isError: isErrorRecord(raw),
+      duplicateCount: 0,
+    })
+  }
+
+  const entries = Array.from(seen.values()).sort((a, b) => {
+    if (a.startMs !== b.startMs) return a.startMs - b.startMs
+    return a.raw.event_id.localeCompare(b.raw.event_id)
+  })
+
+  // Detect whether any genuine spans exist
+  const hasAnySpanId = entries.some(e => Boolean(e.raw.span_id))
+  const mode: 'spans' | 'events_only' = hasAnySpanId ? 'spans' : 'events_only'
+
+  // Determine run origin timestamp (prefer workflow.started if present, else earliest valid timestamp)
+  const validStarts = entries.map(e => e.startMs).filter(t => t > 0)
+  const minValidMs = validStarts.length ? Math.min(...validStarts) : 0
+  const workflowStartEntry = entries.find(e => e.raw.event_type === 'workflow.started' && e.startMs > 0)
+  const originMs = workflowStartEntry ? workflowStartEntry.startMs : minValidMs
+
+  // Build span_id -> entry lookup (first occurrence wins if multiple events share a span_id)
+  const bySpanId = new Map<string, InternalEntry>()
+  for (const entry of entries) {
+    if (entry.raw.span_id && !bySpanId.has(entry.raw.span_id)) {
+      bySpanId.set(entry.raw.span_id, entry)
+    }
+  }
+
+  // Build parent -> children map
+  const childrenMap = new Map<string, InternalEntry[]>()
+  const roots: InternalEntry[] = []
+  const missingParentSet = new Set<string>()
+
+  for (const entry of entries) {
+    const parentId = entry.raw.parent_span_id
+    if (parentId && parentId !== entry.raw.span_id) {
+      const parentEntry = bySpanId.get(parentId)
+      if (parentEntry) {
+        const list = childrenMap.get(parentEntry.raw.event_id) ?? []
+        list.push(entry)
+        childrenMap.set(parentEntry.raw.event_id, list)
+        continue
+      }
+      missingParentSet.add(entry.raw.event_id)
+    }
+    roots.push(entry)
+  }
+
+  // Compute global time span (strictly from real timestamps & real durations)
+  let hasClockSkew = false
+  let maxEndOffsetMs = 0
+  for (const entry of entries) {
+    const rawOffset = entry.startMs > 0 ? entry.startMs - originMs : 0
+    if (rawOffset < 0) {
+      hasClockSkew = true
+    }
+    const clampedStart = Math.max(0, rawOffset)
+    const endOffset = clampedStart + (entry.durationMs ?? 0)
+    if (endOffset > maxEndOffsetMs) maxEndOffsetMs = endOffset
+  }
+  const totalDurationMs = Math.max(maxEndOffsetMs, 1)
+
+  // Depth-first traversal preserving start-time order among siblings
+  const orderedNodes: Array<{ entry: InternalEntry; depth: number; childrenCount: number }> = []
+  const visited = new Set<string>()
+
+  const visit = (entry: InternalEntry, depth: number): void => {
+    if (visited.has(entry.raw.event_id)) return
+    visited.add(entry.raw.event_id)
+    const children = (childrenMap.get(entry.raw.event_id) ?? []).sort((a, b) => a.startMs - b.startMs)
+    orderedNodes.push({ entry, depth, childrenCount: children.length })
+    for (const child of children) {
+      visit(child, depth + 1)
+    }
+  }
+
+  for (const root of roots) {
+    visit(root, 0)
+  }
+  // Cycle safety: append any unvisited nodes at root depth
+  for (const entry of entries) {
+    if (!visited.has(entry.raw.event_id)) {
+      visit(entry, 0)
+    }
+  }
+
+  let firstFailureKey: string | null = null
+  let slowestKey: string | null = null
+  let slowestDuration = -1
+  let missingEndCount = 0
+  let pointEventCount = 0
+
+  const nodes: WaterfallNode[] = orderedNodes.map(({ entry, depth, childrenCount }) => {
+    const rawOffset = entry.startMs > 0 ? entry.startMs - originMs : 0
+    const isClockSkewed = rawOffset < 0
+    const startOffset = Math.max(0, rawOffset)
+    const dur = entry.durationMs
+    const endOffset = startOffset + (dur ?? 0)
+
+    const startPct = Math.min(99, (startOffset / totalDurationMs) * 100)
+    const widthPct =
+      dur !== null && dur > 0 ? Math.min(100 - startPct, Math.max(0.8, (dur / totalDurationMs) * 100)) : 0
+
+    if (entry.isMissingEnd) missingEndCount += 1
+    if (entry.isPointEvent) pointEventCount += 1
+    if (entry.isError && firstFailureKey === null) firstFailureKey = entry.raw.event_id
+    if (dur !== null && dur > slowestDuration) {
+      slowestDuration = dur
+      slowestKey = entry.raw.event_id
+    }
+
+    const label = entry.raw.step_id || entry.raw.capability_id || entry.raw.event_type
+
+    return {
+      key: entry.raw.event_id,
+      eventId: entry.raw.event_id,
+      spanId: entry.raw.span_id,
+      parentSpanId: entry.raw.parent_span_id,
+      label,
+      eventType: entry.raw.event_type,
+      capabilityId: entry.raw.capability_id,
+      outcomeStatus: entry.raw.outcome_status,
+      severity: entry.raw.severity,
+      errorCode: entry.raw.error_code,
+      errorCategory: entry.raw.error_category ?? null,
+      sideEffectState: entry.raw.side_effect_state,
+      depth,
+      startMs: startOffset,
+      durationMs: dur,
+      endMs: endOffset,
+      startPct,
+      widthPct,
+      isPointEvent: entry.isPointEvent,
+      isMissingEnd: entry.isMissingEnd,
+      isMissingParent: missingParentSet.has(entry.raw.event_id),
+      isRetry: entry.isRetry,
+      isWalEvent: entry.isWalEvent,
+      isError: entry.isError,
+      isClockSkewed,
+      duplicateCount: entry.duplicateCount,
+      occurredAt: entry.raw.occurred_at,
+      childrenCount,
+      hasChildren: childrenCount > 0,
+      raw: entry.raw,
+    }
+  })
+
+  return {
+    nodes,
+    totalDurationMs: maxEndOffsetMs,
+    originMs,
+    hasClockSkew,
+    duplicateEventsDropped,
+    missingParentCount: missingParentSet.size,
+    missingEndCount,
+    pointEventCount,
+    firstFailureKey,
+    slowestKey,
+    mode,
+  }
+}

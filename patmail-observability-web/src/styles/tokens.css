@@ -1,0 +1,127 @@
+/* PatMail Enterprise Automation Intelligence Dashboard — Design Tokens (Phase 12.1) */
+
+:root {
+  color-scheme: light;
+
+  /* Surface & Canvas */
+  --bg-canvas: #f6f7fb;
+  --bg-card: #ffffff;
+  --bg-subtle: #f1f4f9;
+  --bg-hover: #f8fafd;
+  --bg-sidebar: #ffffff;
+  --bg-header: rgba(255, 255, 255, 0.94);
+
+  /* Backward-compatible aliases for legacy panels */
+  --panel: var(--bg-card);
+  --panel-subtle: var(--bg-subtle);
+
+  /* Typography colors */
+  --text-primary: #172033;
+  --text-secondary: #64748b;
+  --text-muted: #94a3b8;
+  --text-inverse: #ffffff;
+
+  /* Borders */
+  --border-default: #e5e9f0;
+  --border-strong: #cfd6e3;
+  --border-subtle: #edf0f5;
+  --border: var(--border-default);
+
+  /* Brand — PatMail Rose */
+  --brand-primary: #c9367b;
+  --brand-hover: #b52b6c;
+  --brand-soft: #fdf0f6;
+  --brand-border: #f5c9de;
+  --brand-text: #a1235f;
+
+  /* Semantic & Data Visualization Palette */
+  --data-blue: #4779ed;
+  --data-blue-soft: #eef3fe;
+  --data-cyan: #14a6a6;
+  --data-cyan-soft: #e9f8f8;
+  --data-purple: #8564e8;
+  --data-purple-soft: #f2eefc;
+
+  --status-success: #16a36a;
+  --status-success-soft: #e8f8f1;
+  --status-success-border: #b8e8d3;
+  --status-success-text: #0f764c;
+
+  --status-warn: #e79822;
+  --status-warn-soft: #fef6e7;
+  --status-warn-border: #f8dda8;
+  --status-warn-text: #9c620a;
+
+  --status-error: #e24a5a;
+  --status-error-soft: #fdeeef;
+  --status-error-border: #f8c4c9;
+  --status-error-text: #b42636;
+
+  --status-neutral: #64748b;
+  --status-neutral-soft: #f1f5f9;
+  --status-neutral-border: #e2e8f0;
+  --status-neutral-text: #475569;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(23, 32, 51, 0.04);
+  --shadow-sm: 0 1px 3px rgba(23, 32, 51, 0.05), 0 1px 2px rgba(23, 32, 51, 0.03);
+  --shadow-md: 0 8px 24px rgba(23, 32, 51, 0.08);
+  --shadow-drawer: -12px 0 36px rgba(23, 32, 51, 0.14);
+
+  /* Layout dimensions */
+  --sidebar-width: 228px;
+  --sidebar-collapsed-width: 68px;
+  --header-height: 64px;
+
+  /* Motion */
+  --motion-fast: 150ms;
+  --motion-normal: 200ms;
+  --motion-slow: 250ms;
+  --motion-chart: 380ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Font families */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+
+  /* Z-index layers */
+  --z-header: 20;
+  --z-sidebar: 30;
+  --z-popover: 40;
+  --z-drawer: 60;
+  --z-toast: 80;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-normal: 0ms;
+    --motion-slow: 0ms;
+    --motion-chart: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

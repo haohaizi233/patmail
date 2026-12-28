@@ -7,11 +7,13 @@
     "dev": "vite --port 5178",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
-    "test": "node --test tests/api-contract.test.mjs tests/report-date.test.mjs tests/metric-semantics.test.mjs tests/catalog-fetch.test.mjs",
+    "test": "node --test tests/api-contract.test.mjs tests/report-date.test.mjs tests/metric-semantics.test.mjs tests/catalog-fetch.test.mjs tests/waterfall-layout.test.mjs tests/phase12-1-utils.test.mjs",
     "preview": "vite preview --port 4178"
   },
   "dependencies": {
-    "vue": "^3.5.0"
+    "echarts": "^6.1.0",
+    "vue": "^3.5.0",
+    "vue-router": "^5.7.7"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.0",

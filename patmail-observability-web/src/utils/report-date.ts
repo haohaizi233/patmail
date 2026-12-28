@@ -2,7 +2,16 @@ export const DEFAULT_REPORT_TIMEZONE = 'Asia/Shanghai'
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 
-export type QuickDatePreset = 'today' | 'yesterday' | '7d' | '30d'
+export type QuickDatePreset =
+  | 'today'
+  | 'yesterday'
+  | '7d'
+  | '14d'
+  | '30d'
+  | 'this_week'
+  | 'last_week'
+  | 'this_month'
+  | 'last_month'
 
 /**
  * Format an instant as YYYY-MM-DD in the configured IANA report timezone
@@ -40,6 +49,15 @@ export function addCalendarDays(dateKey: string, deltaDays: number): string {
   return `${y}-${m}-${dd}`
 }
 
+export function daysBetweenInclusive(from: string, to: string): number {
+  const mf = DATE_ONLY_RE.exec(from.trim())
+  const mt = DATE_ONLY_RE.exec(to.trim())
+  if (!mf || !mt) return 0
+  const df = Date.UTC(Number(mf[1]), Number(mf[2]) - 1, Number(mf[3]))
+  const dt = Date.UTC(Number(mt[1]), Number(mt[2]) - 1, Number(mt[3]))
+  return Math.floor((dt - df) / 86_400_000) + 1
+}
+
 export function computeQuickDateRange(
   preset: QuickDatePreset,
   now: Date = new Date(),
@@ -55,6 +73,33 @@ export function computeQuickDateRange(
   }
   if (preset === '7d') {
     return { from: addCalendarDays(today, -6), to: today }
+  }
+  if (preset === '14d') {
+    return { from: addCalendarDays(today, -13), to: today }
+  }
+  if (preset === 'this_week') {
+    const [y, m, d] = today.split('-').map(Number)
+    const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay() // 0=Sun..6=Sat
+    const mondayOffset = dow === 0 ? -6 : 1 - dow
+    return { from: addCalendarDays(today, mondayOffset), to: today }
+  }
+  if (preset === 'last_week') {
+    const [y, m, d] = today.split('-').map(Number)
+    const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay()
+    const mondayOffset = dow === 0 ? -6 : 1 - dow
+    const thisMonday = addCalendarDays(today, mondayOffset)
+    return { from: addCalendarDays(thisMonday, -7), to: addCalendarDays(thisMonday, -1) }
+  }
+  if (preset === 'this_month') {
+    return { from: `${today.slice(0, 7)}-01`, to: today }
+  }
+  if (preset === 'last_month') {
+    const [y, m] = today.split('-').map(Number)
+    const prevLast = new Date(Date.UTC(y, m - 1, 0))
+    const py = String(prevLast.getUTCFullYear()).padStart(4, '0')
+    const pm = String(prevLast.getUTCMonth() + 1).padStart(2, '0')
+    const pd = String(prevLast.getUTCDate()).padStart(2, '0')
+    return { from: `${py}-${pm}-01`, to: `${py}-${pm}-${pd}` }
   }
   return { from: addCalendarDays(today, -29), to: today }
 }

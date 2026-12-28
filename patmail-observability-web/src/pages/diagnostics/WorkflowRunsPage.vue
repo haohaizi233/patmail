@@ -1,0 +1,255 @@
+<script setup lang="ts">
+import { onMounted, ref, watch } from 'vue'
+import { useDashboardFilters } from '../../composables/useDashboardFilters'
+import { useDrilldown } from '../../composables/useDrilldown'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
+import { useSession } from '../../composables/useSession'
+import type { RunGroup } from '../../models/metrics'
+import { workflowLabel, type WorkflowRunItem } from '../../services/api'
+import { fetchWorkflowRuns } from '../../services/diagnostics-api'
+import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
+import { completenessLabelZh, runGroupLabelZh } from '../../utils/metric-semantics'
+import { maskInstallationId } from '../../utils/number-format'
+import CopyButton from '../../components/common/CopyButton.vue'
+import EmptyState from '../../components/common/EmptyState.vue'
+import ErrorState from '../../components/common/ErrorState.vue'
+import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import Pagination from '../../components/common/Pagination.vue'
+import StatusBadge from '../../components/common/StatusBadge.vue'
+
+const { token } = useSession()
+const { filters, queryParamsKey, reportTimezone, updateFilters } = useDashboardFilters()
+const { goToTrace } = useDrilldown()
+const { begin } = useRequestCancellation()
+
+const runs = ref<WorkflowRunItem[]>([])
+const total = ref(0)
+const allTotal = ref(0)
+const groupCounts = ref<Record<'counted' | 'subflow' | 'orphan' | 'uncounted', number>>({
+  counted: 0,
+  subflow: 0,
+  orphan: 0,
+  uncounted: 0,
+})
+const offset = ref(0)
+const limit = 25
+const loading = ref(false)
+const error = ref('')
+
+const statusInput = ref(filters.value.status)
+
+async function load(): Promise<void> {
+  if (!token.value) return
+  const req = begin('runs')
+  loading.value = true
+  error.value = ''
+  try {
+    const f = filters.value
+    const res = await fetchWorkflowRuns(
+      token.value,
+      {
+        from: f.from || undefined,
+        to: f.to || undefined,
+        workflowId: f.workflowId || undefined,
+        installationId: f.installationId || undefined,
+        extensionVersion: f.extensionVersion || undefined,
+        status: statusInput.value || f.status || undefined,
+        runGroup: f.runGroup || 'counted',
+        limit,
+        offset: offset.value,
+      },
+      req.signal,
+    )
+    if (!req.isCurrent()) return
+    runs.value = res.items
+    total.value = res.total
+    allTotal.value = res.allTotal ?? res.total
+    if (res.groupCounts) groupCounts.value = res.groupCounts
+  } catch (err) {
+    if (!req.isCurrent()) return
+    error.value = err instanceof Error ? err.message : '加载运行记录失败'
+  } finally {
+    if (req.isCurrent()) loading.value = false
+  }
+}
+
+function selectGroup(grp: RunGroup): void {
+  offset.value = 0
+  updateFilters({ runGroup: grp })
+}
+
+function onPageChange(nextOffset: number): void {
+  offset.value = nextOffset
+  void load()
+}
+
+watch(queryParamsKey, () => {
+  statusInput.value = filters.value.status
+  offset.value = 0
+  void load()
+})
+
+onMounted(() => load())
+</script>
+
+<template>
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h3 class="card-title">
+          工作流运行记录
+          <span class="badge neutral tabular">{{ total }}</span>
+        </h3>
+        <span class="card-sub">互斥运行分组与可重叠异常标签分开展示；点击任意行进入 (installationId, runId) 复合链路追踪</span>
+      </div>
+    </div>
+
+    <div class="group-bar">
+      <div class="segmented" role="tablist" aria-label="互斥运行分组">
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: filters.runGroup === 'counted' }"
+          data-testid="run-group-counted"
+          @click="selectGroup('counted')"
+        >
+          {{ runGroupLabelZh('counted') }} ({{ groupCounts.counted }})
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: filters.runGroup === 'all' }"
+          data-testid="run-group-all"
+          @click="selectGroup('all')"
+        >
+          {{ runGroupLabelZh('all') }} ({{ allTotal }})
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: filters.runGroup === 'subflow' }"
+          data-testid="run-group-subflow"
+          @click="selectGroup('subflow')"
+        >
+          {{ runGroupLabelZh('subflow') }} ({{ groupCounts.subflow }})
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: filters.runGroup === 'orphan' }"
+          data-testid="run-group-orphan"
+          @click="selectGroup('orphan')"
+        >
+          {{ runGroupLabelZh('orphan') }} ({{ groupCounts.orphan }})
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: filters.runGroup === 'uncounted' }"
+          data-testid="run-group-uncounted"
+          @click="selectGroup('uncounted')"
+        >
+          {{ runGroupLabelZh('uncounted') }} ({{ groupCounts.uncounted }})
+        </button>
+      </div>
+
+      <select
+        v-model="statusInput"
+        class="field-select compact"
+        aria-label="运行状态筛选"
+        @change="updateFilters({ status: statusInput })"
+      >
+        <option value="">全部状态</option>
+        <option value="success">完整完成</option>
+        <option value="partial_success">部分完成</option>
+        <option value="failed">失败</option>
+        <option value="cancelled">已取消</option>
+        <option value="blocked">已阻塞</option>
+        <option value="interrupted">已中断</option>
+        <option value="unknown">未知</option>
+      </select>
+    </div>
+
+    <ErrorState v-if="error && !runs.length" :message="error" @retry="load" />
+    <LoadingSkeleton v-else-if="loading && !runs.length" :rows="8" />
+    <div v-else-if="runs.length" class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>工作流</th>
+            <th>Run ID</th>
+            <th>终端</th>
+            <th>状态</th>
+            <th>完整性</th>
+            <th>开始时间</th>
+            <th>耗时</th>
+            <th>核验 / 失败</th>
+            <th>错误</th>
+            <th>版本</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="r in runs"
+            :key="`${r.installation_id || 'unknown'}:${r.run_id}`"
+            class="row-clickable"
+            @click="goToTrace(r.installation_id, r.run_id)"
+          >
+            <td>
+              <div class="wf-cell">
+                <strong>{{ workflowLabel(r.workflow_id) }}</strong>
+                <small>{{ r.workflow_id }}</small>
+              </div>
+            </td>
+            <td class="mono nowrap">
+              {{ r.run_id }}
+              <CopyButton :value="r.run_id" label="复制" />
+            </td>
+            <td class="mono muted">{{ maskInstallationId(r.installation_id) }}</td>
+            <td><StatusBadge :status="r.status" /></td>
+            <td>
+              <StatusBadge
+                :status="r.completeness_status || (r.data_complete ? 'complete' : 'missing_terminal')"
+                :label="completenessLabelZh(r.completeness_status || (r.data_complete ? 'complete' : 'missing_terminal'))"
+              />
+            </td>
+            <td class="mono nowrap">{{ formatDateTimeInTz(r.started_at, reportTimezone) }}</td>
+            <td class="tabular mono nowrap">{{ formatDuration(r.duration_ms) }}</td>
+            <td class="tabular nowrap">
+              <span class="text-success">{{ r.item_verified }}</span> /
+              <span :class="r.item_failed > 0 ? 'text-error' : 'muted'">{{ r.item_failed }}</span>
+            </td>
+            <td>
+              <span class="badge tabular" :class="r.error_count > 0 ? 'err' : 'neutral'">{{ r.error_count }}</span>
+            </td>
+            <td class="mono">{{ r.extension_version || '—' }}</td>
+            <td>
+              <button
+                type="button"
+                class="btn sm ghost"
+                @click.stop="goToTrace(r.installation_id, r.run_id)"
+              >
+                查看链路
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <EmptyState v-else title="暂无匹配的运行记录" description="尝试切换运行分组或调整筛选时间范围。" />
+
+    <Pagination :total="total" :limit="limit" :offset="offset" @change="onPageChange" />
+  </section>
+</template>
+
+<style scoped>
+.group-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+</style>
