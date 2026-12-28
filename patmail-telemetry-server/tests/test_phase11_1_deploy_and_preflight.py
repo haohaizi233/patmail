@@ -279,8 +279,14 @@ def test_observe_window_cr2_time_order_gap_device_and_sha_counterexamples(
                 return {"items": cur_items}
             if "/api/v1/metrics/overview" in url:
                 return {"verifiedItems": 2, "syncedInstallations": len(cur_items)}
-            if "installation_id=" in url:
-                return {"actualRunCount": 1, "verifiedCount": 1, "consistent": True, "projectionDriftCount": 0}
+            if "installationId=" in url:
+                return {
+                    "effectiveFilter": {"installationId": url.split("installationId=", 1)[1].split("&", 1)[0]},
+                    "runCount": 1,
+                    "verifiedCount": 1,
+                    "consistent": True,
+                    "projectionDriftCount": 0,
+                }
             return {"consistent": True, "projectionDriftCount": 0}
 
         monkeypatch.setattr(pilot, "_fetch_json", fake_fetch)

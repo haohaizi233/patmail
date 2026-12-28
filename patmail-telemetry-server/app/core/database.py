@@ -62,6 +62,9 @@ class Database:
                         if stmt:
                             cur.execute(stmt)
             else:
+                if "ADD COLUMN IF NOT EXISTS" in ddl or "SERIAL PRIMARY KEY" in ddl:
+                    # Handled idempotently by ensure_phase12_0_schema() for SQLite compatibility.
+                    return
                 conn.executescript(ddl)
 
     def ensure_phase10_columns(self) -> None:
@@ -715,6 +718,94 @@ class Database:
             "opsValid": ops_valid,
             "opsInvalid": ops_invalid,
         }
+
+    def ensure_phase12_0_schema(self, *, backfill_chunk_size: int = 1000) -> dict[str, int]:
+        """Idempotently add telemetry_batches.received_at_us and telemetry_rejected_events (Phase 12.0 W3)."""
+        from app.domain.timestamps import parse_rfc3339_utc
+
+        chunk = max(1, min(backfill_chunk_size, 5000))
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS received_at_us BIGINT")
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS telemetry_rejected_events ("
+                    "id SERIAL PRIMARY KEY, "
+                    "organization_id TEXT NOT NULL, "
+                    "installation_id TEXT NOT NULL, "
+                    "batch_id TEXT NOT NULL, "
+                    "received_at TEXT NOT NULL, "
+                    "received_at_us BIGINT, "
+                    "reason_code TEXT NOT NULL, "
+                    "permanent INTEGER NOT NULL DEFAULT 1, "
+                    "event_type TEXT, "
+                    "extension_version TEXT, "
+                    "workflow_id TEXT, "
+                    "rejected_count INTEGER NOT NULL DEFAULT 1)"
+                )
+            else:
+                cur.execute("PRAGMA table_info(telemetry_batches)")
+                batch_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                if "received_at_us" not in batch_cols:
+                    cur.execute("ALTER TABLE telemetry_batches ADD COLUMN received_at_us BIGINT")
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS telemetry_rejected_events ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "organization_id TEXT NOT NULL, "
+                    "installation_id TEXT NOT NULL, "
+                    "batch_id TEXT NOT NULL, "
+                    "received_at TEXT NOT NULL, "
+                    "received_at_us BIGINT, "
+                    "reason_code TEXT NOT NULL, "
+                    "permanent INTEGER NOT NULL DEFAULT 1, "
+                    "event_type TEXT, "
+                    "extension_version TEXT, "
+                    "workflow_id TEXT, "
+                    "rejected_count INTEGER NOT NULL DEFAULT 1)"
+                )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_batches_org_received_us ON telemetry_batches (organization_id, received_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rejected_events_org_received_us "
+                "ON telemetry_rejected_events (organization_id, received_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rejected_events_org_inst_received_us "
+                "ON telemetry_rejected_events (organization_id, installation_id, received_at_us)"
+            )
+
+        batches_backfilled = 0
+        while True:
+            with self.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.adapt_sql(
+                        "SELECT batch_id, received_at FROM telemetry_batches WHERE received_at_us IS NULL "
+                        "ORDER BY batch_id ASC LIMIT ?"
+                    ),
+                    (chunk,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    break
+                updated_any = False
+                for r in rows:
+                    bid = str(r["batch_id"] if hasattr(r, "keys") else r[0])
+                    recv_raw = r["received_at"] if hasattr(r, "keys") else r[1]
+                    try:
+                        _d, _c, recv_us = parse_rfc3339_utc(str(recv_raw))
+                    except ValueError:
+                        recv_us = 0
+                    cur.execute(
+                        self.adapt_sql("UPDATE telemetry_batches SET received_at_us = ? WHERE batch_id = ?"),
+                        (recv_us, bid),
+                    )
+                    batches_backfilled += 1
+                    updated_any = True
+                if not updated_any:
+                    break
+        return {"batchesBackfilled": batches_backfilled}
 
     def health_check(self) -> bool:
         try:

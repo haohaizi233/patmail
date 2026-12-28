@@ -591,8 +591,8 @@ class TelemetryRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
-                    "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
+                    "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, received_at_us) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (batch_id) DO NOTHING"
                 ),
                 (
                     batch_id,
@@ -605,8 +605,39 @@ class TelemetryRepository:
                     len(duplicates),
                     len(rejected),
                     now,
+                    parse_rfc3339_utc(now)[2],
                 ),
             )
+            if cur.rowcount > 0 and rejected:
+                rej_groups: dict[tuple[str, int, str | None, str | None, str | None], int] = {}
+                for rj in rejected:
+                    rcode = str(getattr(rj, "errorCode", None) or getattr(rj, "reason", None) or "UNKNOWN")[:64]
+                    perm = 1 if bool(getattr(rj, "permanent", True)) else 0
+                    key = (rcode, perm, None, None, None)
+                    rej_groups[key] = rej_groups.get(key, 0) + 1
+                recv_us = parse_rfc3339_utc(now)[2]
+                for (rcode, perm, ev_type, ext_ver, _wf_id_rej), cnt in rej_groups.items():
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "INSERT INTO telemetry_rejected_events ("
+                            "organization_id, installation_id, batch_id, received_at, received_at_us, "
+                            "reason_code, permanent, event_type, extension_version, workflow_id, rejected_count"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (
+                            organization_id,
+                            installation_id,
+                            batch_id,
+                            now,
+                            recv_us,
+                            rcode,
+                            perm,
+                            ev_type,
+                            ext_ver,
+                            _wf_id_rej,
+                            cnt,
+                        ),
+                    )
             cur.execute(
                 self.db.adapt_sql(
                     "UPDATE installations SET last_received_at = ?, last_sync_at = ?, last_sync_error = NULL WHERE installation_id = ?"
@@ -1578,6 +1609,8 @@ class TelemetryRepository:
         date_to: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        installation_id: str | None = None,
+        run_group: str = "all",
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
         tr = self._resolve_report_range(date_from, date_to)
@@ -1587,28 +1620,58 @@ class TelemetryRepository:
         if workflow_id:
             clauses.append("workflow_id = ?")
             params.append(workflow_id)
+        if installation_id:
+            clauses.append("installation_id = ?")
+            params.append(installation_id)
         if status:
             clauses.append("status = ?")
             params.append(status)
         if version:
             clauses.append("extension_version = ?")
             params.append(version)
-        where = " AND ".join(clauses) + dept_sql + time_sql
-        all_params = [*params, *dept_params, *time_params]
+        base_where = " AND ".join(clauses) + dept_sql + time_sql
+        base_params = [*params, *dept_params, *time_params]
         safe_limit = max(1, min(limit, 200))
         safe_offset = max(0, offset)
+        valid_group = run_group if run_group in {"all", "counted", "subflow", "orphan", "uncounted"} else "all"
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM workflow_runs_v2 WHERE {where}"), tuple(all_params))
-            total = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
             cur.execute(
                 self.db.adapt_sql(
-                    f"SELECT * FROM workflow_runs_v2 WHERE {where} ORDER BY started_at_us DESC, started_at DESC LIMIT ? OFFSET ?"
+                    f"SELECT * FROM workflow_runs_v2 WHERE {base_where} ORDER BY started_at_us DESC, started_at DESC"
                 ),
-                tuple([*all_params, safe_limit, safe_offset]),
+                tuple(base_params),
             )
-            items = [_row_to_dict(r) for r in cur.fetchall()]
-        return {"total": total, "limit": safe_limit, "offset": safe_offset, "items": items}
+            all_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+        group_counts = {"counted": 0, "subflow": 0, "orphan": 0, "uncounted": 0}
+        classified: list[dict[str, Any]] = []
+        for rd in all_rows:
+            if RunEligibilityPolicy.is_counted_run(rd):
+                grp = "counted"
+            elif RunEligibilityPolicy.is_child_run(rd):
+                grp = "subflow"
+            elif str(rd.get("completeness_status") or "") == "missing_start":
+                grp = "orphan"
+            else:
+                grp = "uncounted"
+            group_counts[grp] += 1
+            rd["run_group"] = grp
+            classified.append(rd)
+
+        all_total = len(classified)
+        filtered = classified if valid_group == "all" else [r for r in classified if r["run_group"] == valid_group]
+        total = len(filtered)
+        items = filtered[safe_offset : safe_offset + safe_limit]
+        return {
+            "total": total,
+            "allTotal": all_total,
+            "runGroup": valid_group,
+            "groupCounts": group_counts,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": items,
+        }
 
     def get_run_detail(self, scope: TenantScope, installation_id: str, run_id: str) -> dict[str, Any] | None:
         dept_sql, dept_params = _dept_clause(scope)
@@ -2171,19 +2234,58 @@ class TelemetryRepository:
         if watermark:
             ev_rows = [r for r in ev_rows if str(r.get("received_at") or "") <= watermark]
 
+        batch_scope_supported = not (
+            workflow_id or metric_id or business_unit or measurement_version is not None or scope.restrict_departments
+        )
         batch_clauses = ["organization_id = ?"]
         batch_params: list[Any] = [scope.organization_id]
         if installation_id:
             batch_clauses.append("installation_id = ?")
             batch_params.append(installation_id)
-        cur.execute(
-            self.db.adapt_sql(
-                "SELECT COALESCE(SUM(event_count), 0) AS recv, COALESCE(SUM(duplicate_count), 0) AS dups, "
-                "COALESCE(SUM(rejected_count), 0) AS rej FROM telemetry_batches WHERE " + " AND ".join(batch_clauses)
-            ),
-            tuple(batch_params),
-        )
-        batch_stats = _row_to_dict(cur.fetchone())
+        bt_sql, bt_params = tr.sql_clause("received_at_us")
+        if batch_scope_supported:
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COALESCE(SUM(event_count), 0) AS recv, COALESCE(SUM(accepted_count), 0) AS acc, "
+                    "COALESCE(SUM(duplicate_count), 0) AS dups, COALESCE(SUM(rejected_count), 0) AS rej "
+                    "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + bt_sql
+                ),
+                tuple([*batch_params, *bt_params]),
+            )
+            batch_stats = _row_to_dict(cur.fetchone())
+            recv_batch_events = int(batch_stats.get("recv") or 0)
+            acc_batch_events = int(batch_stats.get("acc") or 0)
+            dup_batch_events = int(batch_stats.get("dups") or 0)
+            rej_batch_events = int(batch_stats.get("rej") or 0)
+            batch_conservation_ok = recv_batch_events == acc_batch_events + dup_batch_events + rej_batch_events
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT reason_code, permanent, extension_version, workflow_id, COALESCE(SUM(rejected_count), 0) AS cnt "
+                    "FROM telemetry_rejected_events WHERE " + " AND ".join(batch_clauses) + bt_sql + " "
+                    "GROUP BY reason_code, permanent, extension_version, workflow_id ORDER BY cnt DESC"
+                ),
+                tuple([*batch_params, *bt_params]),
+            )
+            rej_breakdown: list[dict[str, Any]] = [
+                {
+                    "reasonCode": str(rd["reason_code"]),
+                    "permanent": bool(int(rd.get("permanent") or 0)),
+                    "extensionVersion": rd.get("extension_version"),
+                    "workflowId": rd.get("workflow_id"),
+                    "count": int(rd.get("cnt") or 0),
+                }
+                for rd in (_row_to_dict(r) for r in cur.fetchall())
+            ]
+            attributed_rej = sum(int(x["count"]) for x in rej_breakdown)
+            unattributed_rej = max(0, rej_batch_events - attributed_rej)
+        else:
+            recv_batch_events = 0
+            acc_batch_events = 0
+            dup_batch_events = 0
+            rej_batch_events = 0
+            batch_conservation_ok = True
+            rej_breakdown = []
+            unattributed_rej = 0
 
         run_clauses = ["organization_id = ?"]
         run_params: list[Any] = [scope.organization_id]
@@ -2346,6 +2448,18 @@ class TelemetryRepository:
                 "dateTo": date_to,
                 "timezone": self.report_timezone,
             },
+            "effectiveFilter": {
+                "organizationId": scope.organization_id,
+                "departmentIds": list(scope.department_ids) if scope.restrict_departments else None,
+                "installationId": installation_id,
+                "workflowId": workflow_id,
+                "measurementVersion": measurement_version,
+                "metricId": metric_id,
+                "businessUnit": business_unit,
+                "from": date_from,
+                "to": date_to,
+                "reportTimezone": self.report_timezone,
+            },
             "reportTimezone": self.report_timezone,
             "timeRange": tr.audit_dict(),
             "status": "consistent" if cmp["consistent"] else "inconsistent",
@@ -2355,11 +2469,20 @@ class TelemetryRepository:
             "watermark": watermark,
             "rawEventCount": len(check_ev_rows),
             "organizationId": scope.organization_id,
-            "receivedEvents": int(batch_stats.get("recv") or 0),
-            "uniqueEvents": len(check_ev_rows),
-            "duplicateEvents": int(batch_stats.get("dups") or 0),
-            "rejectedEvents": int(batch_stats.get("rej") or 0),
-            "runCount": len(check_run_rows),
+            "batchScopeSupported": batch_scope_supported,
+            "batchConservationConsistent": batch_conservation_ok,
+            "receivedEvents": recv_batch_events,
+            "receivedBatchEvents": recv_batch_events,
+            "acceptedBatchEvents": acc_batch_events,
+            "occurredUniqueEvents": len(ev_rows),
+            "uniqueEvents": len(ev_rows),
+            "crossDayBackfillEvents": max(0, len(check_ev_rows) - len(ev_rows)),
+            "duplicateEvents": dup_batch_events,
+            "rejectedEvents": rej_batch_events,
+            "rejectionBreakdown": rej_breakdown,
+            "unattributedHistoricalRejections": unattributed_rej,
+            "runCount": len(run_rows),
+            "integrityCheckRunCount": len(check_run_rows),
             "operationCount": len(scoped_op_rows),
             "verifiedCount": op_totals["verified"],
             "pendingCount": op_totals["pending"],
@@ -2401,6 +2524,7 @@ class TelemetryRepository:
             )
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
+        dept_sql, dept_params = _dept_clause(scope)
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if status:
@@ -2417,7 +2541,54 @@ class TelemetryRepository:
                     ),
                     (scope.organization_id,),
                 )
-            return [_row_to_dict(r) for r in cur.fetchall()]
+            rows = [_row_to_dict(r) for r in cur.fetchall()]
+            for row in rows:
+                wf_id = str(row.get("workflow_id") or "")
+                err_code = row.get("error_code")
+                err_cat = row.get("error_category")
+                ev_clauses = ["organization_id = ?", "severity IN ('error', 'critical')", "run_id IS NOT NULL"]
+                ev_params: list[Any] = [scope.organization_id]
+                if wf_id:
+                    ev_clauses.append("workflow_id = ?")
+                    ev_params.append(wf_id)
+                if err_code is not None:
+                    ev_clauses.append("error_code = ?")
+                    ev_params.append(err_code)
+                else:
+                    ev_clauses.append("error_code IS NULL")
+                if err_cat is not None:
+                    ev_clauses.append("error_category = ?")
+                    ev_params.append(err_cat)
+                else:
+                    ev_clauses.append("error_category IS NULL")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(*) AS ev_cnt, COUNT(DISTINCT installation_id || ':' || run_id) AS run_cnt "
+                        f"FROM telemetry_events WHERE {' AND '.join(ev_clauses)}{dept_sql}"
+                    ),
+                    tuple([*ev_params, *dept_params]),
+                )
+                cnt_row = _row_to_dict(cur.fetchone())
+                row["eventCount"] = int(cnt_row.get("ev_cnt") or row.get("occurrence_count") or 0)
+                row["affectedRunCount"] = int(cnt_row.get("run_cnt") or 0)
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT installation_id, run_id, workflow_id, MAX(occurred_at) AS occurred_at "
+                        f"FROM telemetry_events WHERE {' AND '.join(ev_clauses)}{dept_sql} "
+                        "GROUP BY installation_id, run_id, workflow_id ORDER BY occurred_at DESC LIMIT 5"
+                    ),
+                    tuple([*ev_params, *dept_params]),
+                )
+                row["sampleRuns"] = [
+                    {
+                        "installationId": str(sr["installation_id"]),
+                        "runId": str(sr["run_id"]),
+                        "workflowId": str(sr["workflow_id"]),
+                        "occurredAt": str(sr["occurred_at"]),
+                    }
+                    for sr in (_row_to_dict(x) for x in cur.fetchall())
+                ]
+            return rows
 
     def update_error_status(self, scope: TenantScope, fingerprint: str, status: str) -> bool:
         with self.db.transaction() as conn:

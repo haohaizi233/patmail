@@ -108,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase10_3r52a_schema()
     db.ensure_phase10_3r52e_schema()
     db.ensure_phase10_3r52f_schema()
+    db.ensure_phase12_0_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     p10 = Phase10Repository(db)
     measurement_catalog = TrustedMeasurementCatalog()
@@ -580,8 +581,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/workflow-runs")
     def workflow_runs(
+        request: Request,
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        run_group: str = Query(default="all", alias="runGroup"),
         status: str | None = Query(default=None),
         version: str | None = Query(default=None, alias="extensionVersion"),
         date_from: str | None = Query(default=None, alias="from"),
@@ -589,8 +593,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
         try:
-            return repo.list_runs(principal.tenant_scope(), workflow_id, status, version, date_from, date_to, limit, offset)
+            return repo.list_runs(
+                principal.tenant_scope(),
+                workflow_id,
+                status,
+                version,
+                date_from,
+                date_to,
+                limit,
+                offset,
+                installation_id=installation_id,
+                run_group=run_group,
+            )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
 
@@ -694,8 +710,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return res
 
+    _SNAKE_TO_CAMEL_PARAMS = {
+        "installation_id": "installationId",
+        "workflow_id": "workflowId",
+        "metric_id": "metricId",
+        "measurement_version": "measurementVersion",
+        "business_unit": "businessUnit",
+        "run_group": "runGroup",
+    }
+
+    def _reject_snake_case_params(request: Request) -> None:
+        bad = {k: v for k, v in _SNAKE_TO_CAMEL_PARAMS.items() if k in request.query_params}
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "errorCode": "INVALID_QUERY_PARAM",
+                    "message": "Use canonical camelCase query parameters",
+                    "invalidParams": bad,
+                },
+            )
+
     @app.get("/api/v1/reconciliation")
     def reconciliation_report(
+        request: Request,
         principal: AuthPrincipal = Depends(require_permission("reconciliation:read")),
         date_from: str | None = Query(default=None, alias="from"),
         date_to: str | None = Query(default=None, alias="to"),
@@ -705,6 +743,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         metric_id: str | None = Query(default=None, alias="metricId"),
         business_unit: str | None = Query(default=None, alias="businessUnit"),
     ) -> dict[str, Any]:
+        _reject_snake_case_params(request)
         try:
             report = repo.get_reconciliation_report(
                 principal.tenant_scope(),

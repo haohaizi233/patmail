@@ -22,7 +22,7 @@ _RFC3339_RE = re.compile(
 )
 _DATE_ONLY_RE = re.compile(r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})$")
 _ALIAS_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-_ALLOWED_TIME_COLUMNS = frozenset({"occurred_at_us", "started_at_us", "last_occurred_at_us"})
+_ALLOWED_TIME_COLUMNS = frozenset({"occurred_at_us", "started_at_us", "last_occurred_at_us", "received_at_us"})
 DEFAULT_REPORT_TIMEZONE = "Asia/Shanghai"
 
 

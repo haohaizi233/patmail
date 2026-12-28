@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -813,14 +814,11 @@ def _classify_device_coverage(
         in_win = inst_id in sample_in_window or (win_start is not None and win_end is not None and win_start <= latest_dt < win_end)
         if in_win:
             dev_m = (per_device_metrics or {}).get(inst_id)
-            if dev_m is not None:
-                if not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0:
-                    statuses[inst_id] = "device_drift"
-                elif int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
-                    statuses[inst_id] = "no_business"
-                else:
-                    statuses[inst_id] = "reported_in_window"
-            elif total_verified_items == 0:
+            if dev_m is None or dev_m.get("scopeVerified") is False:
+                statuses[inst_id] = "unobservable"
+            elif not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0:
+                statuses[inst_id] = "device_drift"
+            elif int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
                 statuses[inst_id] = "no_business"
             else:
                 statuses[inst_id] = "reported_in_window"
@@ -1062,15 +1060,32 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                         latest_dt = max((d for d in (dt_r, dt_s) if d is not None), default=None)
                         if latest_dt is not None and win_start <= latest_dt < win_end:
                             in_window_ids.append(iid)
-                        dev_rec = _fetch_json(f"{base}/api/v1/reconciliation{qs}&installation_id={iid}", token=token, timeout=10)
-                        per_device_metrics[iid] = {
-                            "runCount": int(dev_rec.get("actualRunCount") or dev_rec.get("expectedRunCount") or 0),
-                            "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
-                            "consistent": bool(dev_rec.get("consistent", True)),
-                            "driftCount": int(dev_rec.get("projectionDriftCount") or 0),
-                            "healthStatus": str(i.get("healthStatus") or "unknown"),
-                            "lastSyncError": i.get("last_sync_error"),
-                        }
+                        dev_qs = urllib.parse.urlencode({"from": args.date, "to": args.date, "installationId": iid})
+                        dev_rec = _fetch_json(f"{base}/api/v1/reconciliation?{dev_qs}", token=token, timeout=10)
+                        eff = dev_rec.get("effectiveFilter")
+                        scope_verified = isinstance(eff, dict) and eff.get("installationId") == iid
+                        if not scope_verified:
+                            per_device_metrics[iid] = {
+                                "runCount": 0,
+                                "verifiedCount": 0,
+                                "consistent": False,
+                                "driftCount": 0,
+                                "scopeVerified": False,
+                                "healthStatus": str(i.get("healthStatus") or "unknown"),
+                                "lastSyncError": i.get("last_sync_error") or "SCOPE_UNVERIFIED",
+                            }
+                        else:
+                            per_device_metrics[iid] = {
+                                "runCount": int(dev_rec.get("runCount") or 0),
+                                "verifiedCount": int(dev_rec.get("verifiedCount") or 0),
+                                "consistent": bool(dev_rec.get("consistent", True)),
+                                "driftCount": int(dev_rec.get("projectionDriftCount") or 0),
+                                "rejectedEvents": int(dev_rec.get("rejectedEvents") or 0),
+                                "missingTerminalRuns": int(dev_rec.get("missingTerminalRuns") or 0),
+                                "scopeVerified": True,
+                                "healthStatus": str(i.get("healthStatus") or "unknown"),
+                                "lastSyncError": i.get("last_sync_error"),
+                            }
                         tl = state["deviceTimeline"].setdefault(iid, {})
                         tl[f"{phase}Latest"] = {
                             "observedAt": obs_iso,
