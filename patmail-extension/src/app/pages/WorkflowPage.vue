@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { defineResilientAsyncComponent } from '../utils/async-component'
 import Bunny from '../../shell/components/Bunny.vue'
 import MailTypeTreeSelect from '../../shell/components/MailTypeTreeSelect.vue'
 import PageHead from '../../shell/components/PageHead.vue'
@@ -100,24 +101,24 @@ import { useWorkflowViewMemory } from '../composables/useWorkflowViewMemory'
 import { resolveWorkflowView, sanitizeWorkflowDeskState, type WorkflowViewTab } from './workflow-desk-state'
 import { recordWorkflowVisit } from '../../workflow/runtime/execution-runtime'
 
-const JihuaUploadPage = defineAsyncComponent(() => import('./JihuaUploadPage.vue').then(module => module.default))
-const HaguePage = defineAsyncComponent(() => import('./HaguePage.vue').then(module => module.default))
-const BillingWorkflowPage = defineAsyncComponent(() => import('./BillingWorkflowPage.vue').then(module => module.default))
-const PctNoticeWorkflowPage = defineAsyncComponent(() => import('./PctNoticeWorkflowPage.vue').then(module => module.default))
-const FeeReduceWorkflowPage = defineAsyncComponent(() => import('./FeeReduceWorkflowPage.vue').then(module => module.default))
-const MismatchCheckWorkflowPage = defineAsyncComponent(() => import('./MismatchCheckWorkflowPage.vue').then(module => module.default))
-const GeelyProposalWorkflowPage = defineAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
-const CmbTransferWorkflowPage = defineAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
-const TclTransferWorkflowPage = defineAsyncComponent(() => import('./TclTransferWorkflowPage.vue').then(module => module.default))
-const Qihu360WorkspacePage = defineAsyncComponent(() => import('./Qihu360WorkspacePage.vue').then(module => module.default))
+const JihuaUploadPage = defineResilientAsyncComponent(() => import('./JihuaUploadPage.vue').then(module => module.default))
+const HaguePage = defineResilientAsyncComponent(() => import('./HaguePage.vue').then(module => module.default))
+const BillingWorkflowPage = defineResilientAsyncComponent(() => import('./BillingWorkflowPage.vue').then(module => module.default))
+const PctNoticeWorkflowPage = defineResilientAsyncComponent(() => import('./PctNoticeWorkflowPage.vue').then(module => module.default))
+const FeeReduceWorkflowPage = defineResilientAsyncComponent(() => import('./FeeReduceWorkflowPage.vue').then(module => module.default))
+const MismatchCheckWorkflowPage = defineResilientAsyncComponent(() => import('./MismatchCheckWorkflowPage.vue').then(module => module.default))
+const GeelyProposalWorkflowPage = defineResilientAsyncComponent(() => import('./GeelyProposalWorkflowPage.vue').then(module => module.default))
+const CmbTransferWorkflowPage = defineResilientAsyncComponent(() => import('./CmbTransferWorkflowPage.vue').then(module => module.default))
+const TclTransferWorkflowPage = defineResilientAsyncComponent(() => import('./TclTransferWorkflowPage.vue').then(module => module.default))
+const Qihu360WorkspacePage = defineResilientAsyncComponent(() => import('./Qihu360WorkspacePage.vue').then(module => module.default))
 import type { Qihu360WorkspaceMode } from './Qihu360WorkspacePage.vue'
-const YunnanGridProposalWorkflowPage = defineAsyncComponent(() => import('./YunnanGridProposalWorkflowPage.vue').then(module => module.default))
-const LawRemarksWorkflowPage = defineAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
-const AgentQuotaWorkflowPage = defineAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
-const MonthlyReportWorkflowPage = defineAsyncComponent(() => import('./MonthlyReportWorkflowPage.vue'))
-const PublicationIntakeWorkflowPage = defineAsyncComponent(() => import('./PublicationIntakeWorkflowPage.vue'))
-const PatentAnnuityWorkflowPage = defineAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))
-const MideaOaFeedbackWorkflowPage = defineAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
+const YunnanGridProposalWorkflowPage = defineResilientAsyncComponent(() => import('./YunnanGridProposalWorkflowPage.vue').then(module => module.default))
+const LawRemarksWorkflowPage = defineResilientAsyncComponent(() => import('./LawRemarksWorkflowPage.vue'))
+const AgentQuotaWorkflowPage = defineResilientAsyncComponent(() => import('./AgentQuotaWorkflowPage.vue'))
+const MonthlyReportWorkflowPage = defineResilientAsyncComponent(() => import('./MonthlyReportWorkflowPage.vue'))
+const PublicationIntakeWorkflowPage = defineResilientAsyncComponent(() => import('./PublicationIntakeWorkflowPage.vue'))
+const PatentAnnuityWorkflowPage = defineResilientAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))
+const MideaOaFeedbackWorkflowPage = defineResilientAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
 
 type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
 

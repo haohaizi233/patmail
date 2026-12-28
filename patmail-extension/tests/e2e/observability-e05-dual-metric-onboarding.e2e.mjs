@@ -366,9 +366,9 @@ async function runDualMetric(): Promise<void> {
   let wfPageSrc = readFileSync(wfPageFile, 'utf8')
   wfPageSrc = replaceOrThrow(
     wfPageSrc,
-    "const PatentAnnuityWorkflowPage = defineAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))",
-    `const PatentAnnuityWorkflowPage = defineAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))
-const SyntheticObservabilityWorkflowPage = defineAsyncComponent(() => import('./SyntheticObservabilityWorkflowPage.vue'))`,
+    "const PatentAnnuityWorkflowPage = defineResilientAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))",
+    `const PatentAnnuityWorkflowPage = defineResilientAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))
+const SyntheticObservabilityWorkflowPage = defineResilientAsyncComponent(() => import('./SyntheticObservabilityWorkflowPage.vue'))`,
     'WorkflowPage import',
   )
   wfPageSrc = replaceOrThrow(

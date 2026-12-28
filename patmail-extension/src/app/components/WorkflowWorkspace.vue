@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, provide, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onErrorCaptured, provide, ref, useId, watch } from 'vue'
 import PageHead from '../../shell/components/PageHead.vue'
+import AsyncLoadError from './AsyncLoadError.vue'
 import DocsMarkdown from './DocsMarkdown.vue'
 import { useWorkflowViewMemory } from '../composables/useWorkflowViewMemory'
+import { isStaleChunkError } from '../utils/async-component'
 import type { WorkflowViewTab } from '../pages/workflow-desk-state'
 
 const props = withDefaults(defineProps<{
@@ -51,6 +53,33 @@ const availableTabs = computed<Array<{ id: WorkflowViewTab; label: string }>>(()
 
 const guideSeen = ref(props.active && view.value === 'guide')
 const useSeen = ref(!props.lazyUse || (props.active && view.value === 'use'))
+const slotError = ref<unknown>(null)
+const slotRetryKey = ref(0)
+
+const slotErrorStale = computed(() => isStaleChunkError(slotError.value))
+const slotErrorMessage = computed(() => {
+  const err = slotError.value
+  if (slotErrorStale.value) {
+    return '检测到插件版本已更新或旧页面脚本已失效。刷新工作台即可恢复正常显示。'
+  }
+  if (err instanceof Error) return err.message || '当前模块渲染失败。'
+  if (typeof err === 'string') return err
+  return '当前模块渲染失败。'
+})
+
+onErrorCaptured(error => {
+  slotError.value = error
+  return false
+})
+
+function retrySlot(): void {
+  slotError.value = null
+  slotRetryKey.value += 1
+}
+
+function reloadWorkspace(): void {
+  if (typeof window !== 'undefined') window.location.reload()
+}
 
 watch(
   [() => props.active, () => props.workflowId, view, availableTabs] as const,
@@ -69,6 +98,7 @@ watch(
     if (prevId !== workflowId) {
       guideSeen.value = normalized === 'guide'
       if (props.lazyUse) useSeen.value = normalized === 'use'
+      slotError.value = null
     } else {
       if (normalized === 'guide') guideSeen.value = true
       if (normalized === 'use') useSeen.value = true
@@ -181,7 +211,17 @@ function navigateTabs(event: KeyboardEvent): void {
       :aria-labelledby="availableTabs.length > 1 ? `${id}-use-tab` : undefined"
       tabindex="0"
     >
-      <slot v-if="useSeen" />
+      <AsyncLoadError
+        v-if="slotError"
+        :stale="slotErrorStale"
+        :message="slotErrorMessage"
+        can-retry
+        @reload="reloadWorkspace"
+        @retry="retrySlot"
+      />
+      <div v-else-if="useSeen" :key="slotRetryKey">
+        <slot />
+      </div>
     </section>
   </div>
 </template>

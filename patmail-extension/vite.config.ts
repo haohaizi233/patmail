@@ -37,7 +37,7 @@ export default defineConfig(({ mode }) => {
         },
         output: {
           entryFileNames: '[name].js',
-          chunkFileNames: 'chunks/[name].js',
+          chunkFileNames: 'chunks/[name]-[hash].js',
           assetFileNames: 'assets/[name][extname]'
         }
       }

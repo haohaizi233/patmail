@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { defineResilientAsyncComponent } from '../utils/async-component'
 
 export type Qihu360WorkspaceMode = 'proposal' | 'transfer'
 
@@ -27,10 +28,10 @@ const MODES: readonly ModeDefinition[] = [
   },
 ]
 
-const Qihu360ProposalWorkflowPage = defineAsyncComponent(() =>
+const Qihu360ProposalWorkflowPage = defineResilientAsyncComponent(() =>
   import('./Qihu360ProposalWorkflowPage.vue').then(module => module.default)
 )
-const Qihu360TransferWorkflowPage = defineAsyncComponent(() =>
+const Qihu360TransferWorkflowPage = defineResilientAsyncComponent(() =>
   import('./Qihu360TransferWorkflowPage.vue').then(module => module.default)
 )
 
