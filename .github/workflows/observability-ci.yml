@@ -69,8 +69,8 @@ jobs:
           pip install -e ".[dev]"
       - name: Ruff check & format
         run: |
-          ruff check app tests
-          ruff format --check app tests
+          ruff check app tests scripts/performance
+          ruff format --check app tests scripts/performance
       - name: mypy
         run: mypy app
       - name: pytest (SQLite + Phase 9.1-R regressions)

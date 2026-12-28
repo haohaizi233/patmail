@@ -1,0 +1,194 @@
+"""Phase 12.2 tests: 4-layer data quality, historical read-only inspection, retention dry-run & alert lifecycle."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.domain.alerting import AlertEngine, InAppNotificationChannel
+from app.domain.history_inspector import build_repair_plan, inspect_history
+from app.domain.retention import RetentionPolicyConfig, evaluate_retention_dry_run
+from app.main import create_app
+
+
+def _make_app(tmp_path: Path) -> tuple[Any, TestClient, dict[str, str]]:
+    cfg = Settings(
+        database_url=f"sqlite:///{tmp_path / 'ops.db'}",
+        environment="test",
+        allow_dev_header_auth=True,
+        admin_api_key="test-key",
+        allow_public_enroll=True,
+        default_org_id="org-ops",
+        max_batch_events=500,
+        max_batch_bytes=2 * 1024 * 1024,
+        max_decompressed_bytes=4 * 1024 * 1024,
+        report_timezone="Asia/Shanghai",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-ops", "X-Role": "system_admin"}
+    return app, client, hdrs
+
+
+def test_layered_data_quality_and_history_inspector(tmp_path: Path) -> None:
+    app, client, hdrs = _make_app(tmp_path)
+    db = app.state.db
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        # Insert an open_* run with NO raw events -> MUST be classified EVIDENCE_MISSING and safeToAutoDelete=False
+        cur.execute(
+            "INSERT INTO workflow_runs_v2 (organization_id, installation_id, run_id, workflow_id, trace_id, "
+            "status, started_at, started_at_us, timestamp_quality, completeness_status, updated_at) "
+            "VALUES ('org-ops', 'inst-1', 'open_legacy_001', 'hague', 'trc-1', 'started', '2026-12-01T01:00:00Z', "
+            "1796086800000000, 'valid', 'missing_terminal', '2026-12-01T01:00:00Z')"
+        )
+        cur.execute(
+            "INSERT INTO installations (installation_id, organization_id, extension_version, credential_hash, "
+            "credential_revoked, created_at) VALUES ('inst-1', 'org-ops', '2.1.0', 'hash', 0, '2026-12-01T01:00:00Z')"
+        )
+
+    dq_res = client.get("/api/v1/analytics/data-quality", headers=hdrs)
+    assert dq_res.status_code == 200
+    dq = dq_res.json()
+    assert set(dq["layers"].keys()) == {"collection", "transport", "projection", "management"}
+    codes = {i["code"] for i in dq["issues"]}
+    assert "DQ_MISSING_TERMINAL" in codes
+    assert "DQ_USER_IDENTITY_NOT_COLLECTED" in codes
+    assert "DQ_POST_ACK_RECEIPT_MISSING" in codes
+
+    insp = inspect_history(db, "org-ops")
+    assert insp["mode"] == "read_only"
+    assert insp["openPrefixRunCount"] == 1
+    assert insp["openPrefixRuns"][0]["classification"] == "EVIDENCE_MISSING"
+    assert insp["openPrefixRuns"][0]["safeToAutoDelete"] is False
+
+    plan = build_repair_plan(db, "org-ops")
+    assert plan["mode"] == "dry_run_plan"
+    assert plan["authorizationRequired"] is True
+    assert len(plan["steps"]) >= 1
+
+    # Verify ops health endpoint exposes low-cardinality metrics + cache stats
+    oh = client.get("/api/v1/ops/health", headers=hdrs)
+    assert oh.status_code == 200
+    assert "http" in oh.json() and "cache" in oh.json() and "database" in oh.json()
+
+
+def test_retention_dry_run_never_deletes_and_protects_audit(tmp_path: Path) -> None:
+    app, client, hdrs = _make_app(tmp_path)
+    db = app.state.db
+    old_us = int((datetime.now(UTC) - timedelta(days=200)).timestamp() * 1_000_000)
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO telemetry_events (event_id, organization_id, installation_id, sequence, schema_version, "
+            "event_type, severity, source, occurred_at, occurred_at_us, received_at, received_at_us, timestamp_quality) "
+            "VALUES ('ev-old-1', 'org-ops', 'inst-1', 1, 1, 'workflow.started', 'info', 'extension', "
+            "'2026-06-01T00:00:00Z', ?, '2026-06-01T00:00:00Z', ?, 'valid')",
+            (old_us, old_us),
+        )
+        cur.execute(
+            "INSERT INTO policy_audit_logs (audit_id, organization_id, actor_id, actor_role, action, target_id, detail_json, created_at) "
+            "VALUES ('aud-1', 'org-ops', 'admin', 'system_admin', 'test', 't1', '{}', '2026-06-01T00:00:00Z')"
+        )
+
+    res = evaluate_retention_dry_run(db, "org-ops", RetentionPolicyConfig(raw_events_days=90))
+    assert res["mode"] == "dry_run"
+    assert res["destructiveDeletedRows"] == 0
+    ev_tbl = next(t for t in res["tables"] if t["table"] == "telemetry_events")
+    aud_tbl = next(t for t in res["tables"] if t["table"] == "policy_audit_logs")
+    assert ev_tbl["eligibleForArchiveOrPrune"] == 1
+    assert aud_tbl["protected"] is True
+    assert aud_tbl["eligibleForArchiveOrPrune"] == 0
+
+    api_res = client.get("/api/v1/admin/retention/dry-run", headers=hdrs)
+    assert api_res.status_code == 200
+    assert api_res.json()["destructiveDeletedRows"] == 0
+
+
+def test_alert_engine_dedup_min_sample_cooldown_silence_and_recovery(tmp_path: Path) -> None:
+    app, _client, _hdrs = _make_app(tmp_path)
+    channel = InAppNotificationChannel()
+    engine = AlertEngine(app.state.db, channel=channel)
+    t0 = datetime(2026, 12, 28, 4, 0, 0, tzinfo=UTC)
+
+    # 1. Sample below minimum_sample_size MUST be suppressed
+    r0 = engine.evaluate("org-ops", {"missing_terminal_ratio": (0.9, 2)}, now=t0)
+    assert "missing_terminal_ratio_high" in r0["suppressed"]
+    assert "missing_terminal_ratio_high" not in r0["triggered"]
+
+    # 2. Sufficient sample fires once
+    r1 = engine.evaluate("org-ops", {"missing_terminal_ratio": (0.5, 20)}, now=t0 + timedelta(minutes=1))
+    assert "missing_terminal_ratio_high" in r1["triggered"]
+    assert len(channel.sent) == 1
+
+    # 3. Within cooldown window: MUST NOT re-notify (no alert storm!)
+    r2 = engine.evaluate("org-ops", {"missing_terminal_ratio": (0.6, 25)}, now=t0 + timedelta(minutes=10))
+    assert "missing_terminal_ratio_high" not in r2["triggered"]
+    assert len(channel.sent) == 1
+
+    # 4. Acknowledge & silence
+    alerts = engine.list_alerts("org-ops")
+    assert len(alerts) == 1
+    aid = alerts[0]["alert_id"]
+    acked = engine.update_alert_action("org-ops", aid, "acknowledge", "admin-1", note="investigating")
+    assert acked is not None and acked["status"] == "acknowledged"
+
+    # 5. Metric recovers -> auto_resolved
+    r3 = engine.evaluate("org-ops", {"missing_terminal_ratio": (0.01, 30)}, now=t0 + timedelta(minutes=15))
+    assert "missing_terminal_ratio_high" in r3["resolved"]
+    alerts_after = engine.list_alerts("org-ops", status="resolved")
+    assert len(alerts_after) == 1
+
+
+def test_analytics_cache_hit_scope_isolation_and_write_invalidation(tmp_path: Path) -> None:
+    app, client, hdrs = _make_app(tmp_path)
+    params = {"from": "2026-12-27", "to": "2026-12-27", "timezone": "Asia/Shanghai"}
+
+    # First call populates cache (miss)
+    r1 = client.get("/api/v1/analytics/overview", params=params, headers=hdrs)
+    assert r1.status_code == 200
+    assert r1.json()["current"]["totalRuns"] == 0
+
+    # Second identical call hits cache
+    r2 = client.get("/api/v1/analytics/overview", params=params, headers=hdrs)
+    assert r2.status_code == 200
+    assert r2.json() == r1.json()
+    assert app.state.analytics_cache.stats()["hits"] >= 1
+
+    # Different department scope must NOT reuse cached entry
+    dept_hdrs = {**hdrs, "X-Role": "department_manager", "X-Department-Ids": "dept-a"}
+    r3 = client.get("/api/v1/analytics/overview", params={**params, "departmentId": "dept-a"}, headers=dept_hdrs)
+    assert r3.status_code == 200
+    assert app.state.analytics_cache.stats()["misses"] >= 2
+
+    # Different organization must NOT reuse cached entry
+    other_org_hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-other", "X-Role": "system_admin"}
+    r4 = client.get("/api/v1/analytics/overview", params=params, headers=other_org_hdrs)
+    assert r4.status_code == 200
+    assert app.state.analytics_cache.stats()["misses"] >= 3
+
+    # Creating a baseline bumps org watermark and invalidates org-ops cache
+    before_inv = app.state.analytics_cache.stats()["invalidations"]
+    b = client.post(
+        "/api/v1/baselines",
+        json={
+            "workflowId": "hague",
+            "businessUnit": "case",
+            "baselineSecondsPerUnit": 300.0,
+            "effectiveFrom": "2026-12-01",
+            "notes": "cache-test",
+        },
+        headers=hdrs,
+    )
+    assert b.status_code == 200
+    assert app.state.analytics_cache.stats()["invalidations"] > before_inv
+
+    # Subsequent query is a fresh miss and sees the updated org watermark
+    hits_before = app.state.analytics_cache.stats()["hits"]
+    r5 = client.get("/api/v1/analytics/overview", params=params, headers=hdrs)
+    assert r5.status_code == 200
+    assert app.state.analytics_cache.stats()["hits"] == hits_before
