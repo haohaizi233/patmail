@@ -229,8 +229,11 @@ try {
   assert.match(verText || '', /跳过 1710/)
 
   // Workflow table should show 未采集 instead of raw 0 when identityMode is terminal_only
+  await page.getByRole('button', { name: '工作流效能' }).click()
   const wfTableText = await page.locator('table').first().textContent()
   assert.match(wfTableText || '', /未采集/)
+  await page.getByRole('button', { name: '企业自动化总览' }).click()
+  await runCard.waitFor({ state: 'visible' })
 
   // Click effective runs card -> defaults to runGroup=counted (25)
   const countedRes = page.waitForResponse(

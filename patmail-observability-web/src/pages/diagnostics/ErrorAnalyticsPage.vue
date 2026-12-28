@@ -44,8 +44,8 @@ async function load(): Promise<void> {
       }),
       fetchErrors(token.value, statusFilter.value || undefined),
     ])
-    analytics.value = an
-    items.value = list.items
+    analytics.value = an && an.summary ? an : null
+    items.value = Array.isArray(list?.items) ? list.items : []
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载错误分析失败'
   } finally {
@@ -86,7 +86,7 @@ const sum = computed(() => analytics.value?.summary ?? null)
       <section class="card col-span-7">
         <div class="card-head"><h3 class="card-title">错误发生趋势</h3></div>
         <TimeSeriesChart
-          v-if="analytics && analytics.trend.length"
+          v-if="analytics?.trend?.length"
           :labels="analytics.trend.map(t => t.label)"
           :series="[{ name: '错误事件', data: analytics.trend.map(t => t.errorEvents), color: CHART_COLORS.error, type: 'bar' }]"
           height="220px"
@@ -97,7 +97,7 @@ const sum = computed(() => analytics.value?.summary ?? null)
       <section class="card col-span-5">
         <div class="card-head"><h3 class="card-title">错误类别分布</h3></div>
         <StackedBarChart
-          v-if="analytics && analytics.byCategory.length"
+          v-if="analytics?.byCategory?.length"
           :labels="analytics.byCategory.slice(0, 8).map(c => c.category)"
           :series="[{ name: '发生次数', data: analytics.byCategory.slice(0, 8).map(c => c.count), color: CHART_COLORS.warn }]"
           horizontal

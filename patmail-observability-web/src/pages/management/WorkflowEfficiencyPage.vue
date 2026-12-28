@@ -5,6 +5,7 @@ import { useDrilldown } from '../../composables/useDrilldown'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { WorkflowRankingItem, WorkflowRankingResponse } from '../../models/analytics'
+import { apiGet } from '../../services/api'
 import { fetchWorkflowRanking } from '../../services/analytics-api'
 import { categoryColor, CHART_COLORS } from '../../utils/chart-format'
 import { formatDuration } from '../../utils/duration-format'
@@ -54,7 +55,50 @@ async function load(): Promise<void> {
       req.signal,
     )
     if (!req.isCurrent()) return
-    data.value = res
+    const items = Array.isArray(res?.items) ? res.items : []
+    if (items.length > 0 && 'displayName' in items[0]) {
+      data.value = res
+      return
+    }
+    const wfLegacy = await apiGet<{ items: Array<{ workflowId: string; categoryId: string; runCount: number; activeUsers: number; confirmedSuccessRate: number | null; avgDurationMs: number; p50DurationMs: number; p95DurationMs: number; errorCount: number }> }>('/api/v1/metrics/workflows', token.value, req.signal)
+    if (!req.isCurrent()) return
+    data.value = {
+      organizationId: '',
+      reportTimezone: 'Asia/Shanghai',
+      generatedAt: new Date().toISOString(),
+      dataAsOf: null,
+      summary: { catalogCount: wfLegacy.items.length, activeCount: wfLegacy.items.filter(w => w.runCount > 0).length, measuredCount: 0, baselinedCount: 0, anomalousCount: 0, pendingConfigCount: 0 },
+      items: (wfLegacy.items ?? []).map(w => ({
+        workflowId: w.workflowId,
+        displayName: w.workflowId,
+        categoryId: w.categoryId,
+        status: w.runCount > 0 ? 'active_used' : 'registered_unused',
+        runCount: w.runCount,
+        activeTerminals: 0,
+        activeUsers: w.activeUsers,
+        groupIdentityMode: w.activeUsers > 0 ? 'pseudonymous_user' : 'terminal_only',
+        completedCount: 0,
+        partialCount: 0,
+        failedCount: 0,
+        otherCount: w.runCount,
+        completedRate: w.confirmedSuccessRate,
+        partialRate: null,
+        failedRate: null,
+        avgDurationMs: w.avgDurationMs,
+        p50DurationMs: w.p50DurationMs,
+        p95DurationMs: w.p95DurationMs,
+        errorAffectedRuns: w.errorCount,
+        errorCount: w.errorCount,
+        operationCount: 0,
+        volumeByUnit: [],
+        hasMeasurementConfig: false,
+        hasApprovedBaseline: false,
+        baselineWorkloadHours: null,
+        estimatedSavedHours: null,
+        comparisonDelta: null,
+        sufficientSample: w.runCount >= 10,
+      })),
+    }
   } catch (err) {
     if (!req.isCurrent()) return
     error.value = err instanceof Error ? err.message : '加载工作流效能失败'

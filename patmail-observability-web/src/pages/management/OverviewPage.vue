@@ -181,7 +181,11 @@ async function loadTrends(): Promise<void> {
       req.signal,
     )
     if (!req.isCurrent()) return
-    trends.value = res
+    if (res && Array.isArray(res.series)) {
+      trends.value = res
+    } else {
+      trends.value = null
+    }
   } catch (err) {
     if (!req.isCurrent()) return
     trendsErr.value = err instanceof Error ? err.message : '趋势数据加载失败'
@@ -197,7 +201,50 @@ async function loadRanking(): Promise<void> {
   try {
     const res = await fetchWorkflowRanking(token.value, commonParams(), req.signal)
     if (!req.isCurrent()) return
-    ranking.value = res
+    const items = Array.isArray(res?.items) ? res.items : []
+    if (items.length > 0 && 'displayName' in items[0]) {
+      ranking.value = res
+      return
+    }
+    const wfLegacy = await apiGet<{ items: Array<{ workflowId: string; categoryId: string; runCount: number; activeUsers: number; confirmedSuccessRate: number | null; avgDurationMs: number; p50DurationMs: number; p95DurationMs: number; errorCount: number }> }>('/api/v1/metrics/workflows', token.value, req.signal)
+    if (!req.isCurrent()) return
+    ranking.value = {
+      organizationId: '',
+      reportTimezone: 'Asia/Shanghai',
+      generatedAt: new Date().toISOString(),
+      dataAsOf: null,
+      summary: { catalogCount: wfLegacy.items.length, activeCount: wfLegacy.items.filter(w => w.runCount > 0).length, measuredCount: 0, baselinedCount: 0, anomalousCount: 0, pendingConfigCount: 0 },
+      items: (wfLegacy.items ?? []).map(w => ({
+        workflowId: w.workflowId,
+        displayName: w.workflowId,
+        categoryId: w.categoryId,
+        status: w.runCount > 0 ? 'active_used' : 'registered_unused',
+        runCount: w.runCount,
+        activeTerminals: 0,
+        activeUsers: w.activeUsers,
+        groupIdentityMode: w.activeUsers > 0 ? 'pseudonymous_user' : 'terminal_only',
+        completedCount: 0,
+        partialCount: 0,
+        failedCount: 0,
+        otherCount: w.runCount,
+        completedRate: w.confirmedSuccessRate,
+        partialRate: null,
+        failedRate: null,
+        avgDurationMs: w.avgDurationMs,
+        p50DurationMs: w.p50DurationMs,
+        p95DurationMs: w.p95DurationMs,
+        errorAffectedRuns: w.errorCount,
+        errorCount: w.errorCount,
+        operationCount: 0,
+        volumeByUnit: [],
+        hasMeasurementConfig: false,
+        hasApprovedBaseline: false,
+        baselineWorkloadHours: null,
+        estimatedSavedHours: null,
+        comparisonDelta: null,
+        sufficientSample: w.runCount >= 10,
+      })),
+    }
   } catch (err) {
     if (!req.isCurrent()) return
     rankingErr.value = err instanceof Error ? err.message : '工作流排行加载失败'
@@ -211,7 +258,11 @@ async function loadHeatmap(): Promise<void> {
   try {
     const res = await fetchActivityHeatmap(token.value, commonParams(), req.signal)
     if (!req.isCurrent()) return
-    heatmap.value = res
+    if (res && Array.isArray(res.cells)) {
+      heatmap.value = res
+    } else {
+      heatmap.value = null
+    }
   } catch (err) {
     if (!req.isCurrent()) return
     heatmapErr.value = err instanceof Error ? err.message : '热力图加载失败'
@@ -576,7 +627,7 @@ function onInsightNavigate(item: AttentionItem): void {
         </div>
         <ErrorState v-if="heatmapErr && !heatmap" :message="heatmapErr" @retry="loadHeatmap" />
         <HeatmapChart
-          v-else-if="heatmap && heatmap.cells.length"
+          v-else-if="heatmap && heatmap.cells?.length"
           :cells="heatmap.cells"
           :max-count="heatmap.maxCount"
           height="260px"

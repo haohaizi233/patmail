@@ -818,11 +818,6 @@ class AnalyticsRepository:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT received_at, event_count FROM telemetry_batches "
-                    f"WHERE organization_id = ?{dept_sql} ORDER BY received_at ASC"
-                )
-                if False
-                else self.db.adapt_sql(
                     "SELECT b.received_at, b.event_count FROM telemetry_batches b "
                     "JOIN installations i ON i.installation_id = b.installation_id "
                     f"WHERE b.organization_id = ?{dept_sql.replace('department_id', 'i.department_id')} "
