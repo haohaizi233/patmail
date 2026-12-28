@@ -472,6 +472,7 @@ jobs:
           node scripts/ci/estimate-lunch-capacity.mjs
           xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -485,6 +486,7 @@ jobs:
             artifacts/observability/r52e-scheduled-drain.json
             artifacts/observability/phase11-1/**
             artifacts/observability/phase12-0/**
+            artifacts/observability/phase12-1/**
 
   r52f-chromium-idb-faults:
     name: R5.2F Chromium IDB Faults (AC1178)
@@ -659,6 +661,40 @@ jobs:
               if (doc.passed !== true) throw new Error("Artifact did not pass: " + f);
             }
             console.log("All 10 R5.2F artifacts verified for SHA " + sha.slice(0, 8));
+          '
+      - name: Verify Phase 12.1 dashboard artifacts and screenshots match candidate SHA
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const sha = process.env.EXPECTED_SHA;
+            const required = [
+              "dashboard-summary.json",
+              "metric-semantics.json",
+              "trends-and-comparison.json",
+              "business-volume.json",
+              "workflow-discovery.json",
+              "department-identity.json",
+              "baseline-calculation.json",
+              "trace-waterfall.json",
+              "error-drilldown.json",
+              "privacy-and-permissions.json",
+              "real-api-e2e.json",
+              "performance-baseline.json",
+              "bundle-analysis.json",
+              "visual-regression.json",
+            ];
+            for (const name of required) {
+              const f = "ci-artifacts/e2e/phase12-1/" + name;
+              if (!fs.existsSync(f)) throw new Error("Missing Phase 12.1 artifact: " + f);
+              const doc = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (doc.gitSha !== sha) throw new Error("SHA mismatch in " + f);
+              if (doc.passed !== true) throw new Error("Artifact did not pass: " + f);
+            }
+            const shot = "ci-artifacts/e2e/phase12-1/screenshots/01-overview-1366x768.png";
+            if (!fs.existsSync(shot)) throw new Error("Missing Phase 12.1 overview screenshot: " + shot);
+            console.log("All 14 Phase 12.1 artifacts verified for SHA " + sha.slice(0, 8));
           '
       - name: Merge current-run evidence (schemaVersion 3)
         run: >-

@@ -255,7 +255,7 @@ try {
   assert.ok(requestedRunGroups.includes('all'), `expected all runGroup, got ${requestedRunGroups}`)
 
   // Navigate to errors -> verify distinct fingerprints & exact (installationId, runId) drilldown
-  await page.getByRole('button', { name: '错误聚类分析' }).click()
+  await page.getByRole('button', { name: /错误(聚类)?分析/ }).click()
   const feeRow = page.getByTestId('error-row-fee-lookup')
   const noticeRow = page.getByTestId('error-row-notice-parse')
   await feeRow.waitFor({ state: 'visible' })
