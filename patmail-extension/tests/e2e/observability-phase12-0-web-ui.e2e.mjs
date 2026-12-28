@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { extname, join, resolve } from 'node:path'
 import { chromium } from 'playwright'
+
+const evidenceDir = resolve(import.meta.dirname, '../../../artifacts/observability/phase12-0')
 
 const webDist = resolve(import.meta.dirname, '../../../patmail-observability-web/dist')
 const MIME = {
@@ -71,17 +73,30 @@ try {
           failedItems: 0,
           unknownItems: 0,
           confirmedSuccessRate: 1,
-          volumeByUnit: [{
-            workflowId: 'publicationIntake',
-            businessUnit: 'publication_notice',
-            measurementVersion: 1,
-            metricId: 'pub_verified',
-            verified: 75,
-            failed: 0,
-            skipped: 1710,
-            pending: 0,
-            unknown: 0,
-          }],
+          volumeByUnit: [
+            {
+              workflowId: 'annuityCheck',
+              businessUnit: 'annuity_item',
+              measurementVersion: 1,
+              metricId: 'annuity_verified',
+              verified: 0,
+              failed: 0,
+              skipped: 10,
+              pending: 0,
+              unknown: 0,
+            },
+            {
+              workflowId: 'publicationIntake',
+              businessUnit: 'publication_notice',
+              measurementVersion: 1,
+              metricId: 'pub_verified',
+              verified: 75,
+              failed: 0,
+              skipped: 1710,
+              pending: 0,
+              unknown: 0,
+            },
+          ],
           baselineWorkloadHours: null,
           estimatedSavedHours: null,
           totalInstallations: 5,
@@ -93,7 +108,25 @@ try {
       })
     }
     if (p === '/api/v1/metrics/workflows') {
-      return route.fulfill({ json: { items: [] } })
+      return route.fulfill({
+        json: {
+          items: [{
+            workflowId: 'patent-annuity-verification',
+            categoryId: 'annuity',
+            runCount: 25,
+            activeUsers: 0,
+            verifiedItems: 0,
+            failedItems: 0,
+            unknownItems: 0,
+            volumeByUnit: [],
+            confirmedSuccessRate: null,
+            avgDurationMs: 1000,
+            p50DurationMs: 900,
+            p95DurationMs: 1500,
+            errorCount: 1,
+          }],
+        },
+      })
     }
     if (p === '/api/v1/workflow-runs') {
       const grp = url.searchParams.get('runGroup') || 'all'
@@ -191,7 +224,13 @@ try {
   assert.match(idText || '', /未采集/)
 
   const verText = await page.getByTestId('kpi-verification-rate').textContent()
+  assert.match(verText || '', /共 1\/2 组有可核验结果/)
   assert.match(verText || '', /75\/75/)
+  assert.match(verText || '', /跳过 1710/)
+
+  // Workflow table should show 未采集 instead of raw 0 when identityMode is terminal_only
+  const wfTableText = await page.locator('table').first().textContent()
+  assert.match(wfTableText || '', /未采集/)
 
   // Click effective runs card -> defaults to runGroup=counted (25)
   await runCard.click()
@@ -221,6 +260,29 @@ try {
   assert.ok(
     requestedTracePaths.includes('/api/v1/installations/inst-notice/workflow-runs/run-notice-2/spans'),
     `unexpected trace paths: ${requestedTracePaths.join(', ')}`,
+  )
+  await mkdir(evidenceDir, { recursive: true })
+  await writeFile(
+    join(evidenceDir, 'web-ui-dashboard.json'),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        gitSha: process.env.GITHUB_SHA || 'local',
+        environment: process.env.CI ? 'ci' : 'local',
+        assertions: {
+          overviewShareBreakdown: true,
+          multiUnitOrderInvariantSummary: true,
+          workflowIdentityUncollectedLabel: true,
+          runGroupDrilldown: requestedRunGroups,
+          errorFingerprintTracePaths: requestedTracePaths,
+        },
+        unverifiedBoundaries: ['uses_mocked_api_routes_for_deterministic_ui_assertions'],
+        passed: true,
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
   )
   console.log('Phase 12.0 Web UI DOM/click E2E PASSED:', { requestedRunGroups, requestedTracePaths })
 } finally {

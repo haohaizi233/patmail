@@ -9,6 +9,7 @@ import {
   clearCatalogCache,
   fetchWorkflowCatalog,
   formatSavedHoursDisplay,
+  unitLabel,
   workflowLabel,
   type BaselineItem,
   type DepartmentMetric,
@@ -36,9 +37,10 @@ import {
 import {
   completenessLabelZh,
   computeRunShareBreakdown,
-  computeVerificationPassRate,
+  formatGroupIdentityLabel,
   formatIdentityCount,
   runGroupLabelZh,
+  summarizeMultiUnitVerification,
 } from './utils/metric-semantics'
 
 type PageId =
@@ -407,23 +409,9 @@ const overviewRunShares = computed(() =>
     : { completedPct: '暂无可核验结果', partialPct: '暂无可核验结果', failedPct: '暂无可核验结果', remainingCount: 0 },
 )
 
-const overviewUnitPassSummary = computed(() => {
-  const units = overview.value?.volumeByUnit ?? []
-  if (!units.length) return { primary: '暂无可核验结果', detail: '暂无分单位业务核验记录' }
-  const first = units[0]
-  const r = computeVerificationPassRate(first.verified, first.failed)
-  const detail = units
-    .slice(0, 3)
-    .map(u => {
-      const ur = computeVerificationPassRate(u.verified, u.failed)
-      return ur.denominator > 0 ? `${u.verified}/${ur.denominator} (${ur.label})` : ur.label
-    })
-    .join(' · ')
-  return {
-    primary: r.denominator > 0 ? `${first.verified}/${r.denominator} · ${r.label}` : r.label,
-    detail: units.length > 1 ? `按单位分列：${detail}` : `跳过 ${first.skipped} 项不计入分母`,
-  }
-})
+const overviewUnitPassSummary = computed(() =>
+  summarizeMultiUnitVerification(overview.value?.volumeByUnit ?? [], unitLabel),
+)
 
 const overviewQualityHint = computed(() => {
   const ov = overview.value
@@ -680,7 +668,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td><span class="badge neutral">{{ wf.categoryId }}</span></td>
                 <td class="tabular"><strong>{{ wf.runCount }}</strong></td>
-                <td class="tabular">{{ wf.activeUsers }}</td>
+                <td class="tabular">{{ formatGroupIdentityLabel(overview?.identityMode, wf.activeUsers) }}</td>
                 <td>
                   <div v-if="wf.volumeByUnit?.length" class="unit-badges">
                     <span
@@ -733,7 +721,7 @@ onBeforeUnmount(() => {
               <tr v-for="dm in departmentMetrics" :key="dm.departmentId">
                 <td><code>{{ dm.departmentId }}</code></td>
                 <td class="tabular">{{ dm.workflowCount }}</td>
-                <td class="tabular">{{ dm.activeUsers }}</td>
+                <td class="tabular">{{ formatGroupIdentityLabel(overview?.identityMode, dm.activeUsers) }}</td>
                 <td class="tabular"><strong>{{ dm.runCount }}</strong></td>
                 <td>
                   <div v-if="dm.volumeByUnit?.length" class="unit-badges">

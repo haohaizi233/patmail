@@ -465,6 +465,7 @@ jobs:
           xvfb-run -a node tests/e2e/observability-synthetic-22nd-workflow.e2e.mjs
           node scripts/ci/estimate-lunch-capacity.mjs
           xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -477,6 +478,7 @@ jobs:
             artifacts/observability/independent-server-evidence.json
             artifacts/observability/r52e-scheduled-drain.json
             artifacts/observability/phase11-1/**
+            artifacts/observability/phase12-0/**
 
   r52f-chromium-idb-faults:
     name: R5.2F Chromium IDB Faults (AC1178)

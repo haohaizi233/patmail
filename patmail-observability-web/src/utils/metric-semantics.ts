@@ -78,3 +78,91 @@ export function formatIdentityCount(identityMode: string | undefined, activeUser
   }
   return `${activeUsers} 人`
 }
+
+export function formatGroupIdentityLabel(
+  identityMode: string | undefined,
+  activeUsers: number,
+  activeTerminals?: number,
+): string {
+  if (identityMode === 'terminal_only' || (!identityMode && activeUsers === 0)) {
+    return activeTerminals !== undefined ? `未采集（活跃终端 ${activeTerminals} 台）` : '未采集'
+  }
+  if (identityMode === 'mixed') {
+    return `已识别 ${activeUsers} 人（部分终端未上报）`
+  }
+  return `${activeUsers} 人`
+}
+
+export interface UnitVerificationEntry {
+  key: string
+  businessUnit: string
+  label: string
+  measurementVersion: number
+  verified: number
+  failed: number
+  skipped: number
+  denominator: number
+  passRateLabel: string
+}
+
+export function summarizeMultiUnitVerification(
+  units: ReadonlyArray<{
+    workflowId?: string
+    businessUnit: string
+    measurementVersion: number
+    metricId?: string
+    verified: number
+    failed: number
+    skipped?: number
+  }>,
+  unitLabelFn: (unit: string) => string = unit => unit,
+): {
+  primary: string
+  detail: string
+  entries: UnitVerificationEntry[]
+} {
+  if (!units.length) {
+    return { primary: '暂无可核验结果', detail: '暂无分单位业务核验记录', entries: [] }
+  }
+  // Canonical deterministic sort guarantees summary never depends on API array ordering.
+  const sorted = [...units].sort((a, b) => {
+    const ka = `${a.workflowId ?? ''}|${a.businessUnit}|${a.measurementVersion}|${a.metricId ?? ''}`
+    const kb = `${b.workflowId ?? ''}|${b.businessUnit}|${b.measurementVersion}|${b.metricId ?? ''}`
+    return ka.localeCompare(kb)
+  })
+  const entries: UnitVerificationEntry[] = sorted.map(u => {
+    const r = computeVerificationPassRate(u.verified, u.failed)
+    const label = unitLabelFn(u.businessUnit)
+    return {
+      key: `${u.workflowId ?? ''}:${u.businessUnit}:v${u.measurementVersion}:${u.metricId ?? ''}`,
+      businessUnit: u.businessUnit,
+      label,
+      measurementVersion: u.measurementVersion,
+      verified: Math.max(0, Number(u.verified) || 0),
+      failed: Math.max(0, Number(u.failed) || 0),
+      skipped: Math.max(0, Number(u.skipped) || 0),
+      denominator: r.denominator,
+      passRateLabel: r.label,
+    }
+  })
+  if (entries.length === 1) {
+    const only = entries[0]
+    return {
+      primary: only.denominator > 0 ? `${only.verified}/${only.denominator} · ${only.passRateLabel}` : only.passRateLabel,
+      detail: `${only.label} v${only.measurementVersion}（跳过 ${only.skipped} 项不计入分母）`,
+      entries,
+    }
+  }
+  const withData = entries.filter(e => e.denominator > 0).length
+  const primary =
+    withData > 0
+      ? `共 ${withData}/${entries.length} 组有可核验结果`
+      : `0/${entries.length} 组有可核验结果（暂无可核验结果）`
+  const detail = entries
+    .map(e => {
+      const ratePart = e.denominator > 0 ? `${e.verified}/${e.denominator} (${e.passRateLabel})` : '暂无可核验结果'
+      return `${e.label} v${e.measurementVersion}: ${ratePart}${e.skipped > 0 ? `，跳过 ${e.skipped}` : ''}`
+    })
+    .join(' · ')
+  return { primary, detail, entries }
+}
