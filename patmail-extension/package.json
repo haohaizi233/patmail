@@ -83,7 +83,7 @@
     "@zip.js/zip.js": "2.25.1",
     "dompurify": "^3.5.1",
     "marked": "^18.2.0",
-    "mermaid": "^12",
+    "mermaid": "^13",
     "pdfjs-dist": "6.5.438",
     "saxes": "6.0.0",
     "sql.js": "^1.17.0",
