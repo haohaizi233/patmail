@@ -403,6 +403,10 @@ export interface SyncStateRecord {
   lastCatalogStatus?: string
   lastReceiptRecoveryAtMs?: number
   scanResumeAfterSequence?: number
+  pendingRetryRootTrigger?: 'scheduled' | 'manual' | 'catchup'
+  pendingRetryParentSessionId?: string
+  lastSyncSessionId?: string
+  lastAppliedPolicyRevision?: number
 }
 
 export interface InstallationRecord {
@@ -477,7 +481,55 @@ export interface TelemetryBatchRequest {
   catalogIdentityState?: CatalogIdentityState
   syncTrigger?: 'scheduled' | 'alarm' | 'auto' | 'retry' | 'catchup' | 'manual' | 'unknown'
   queueRemaining?: number
+  syncSessionId?: string
+  rootTrigger?: 'scheduled' | 'manual' | 'catchup' | 'unknown'
+  parentSyncSessionId?: string
+  retryOfSessionId?: string
+  policyRevision?: number
+  effectiveWindow?: {
+    timezone: string
+    windowStart: string
+    windowEnd: string
+  }
+  cohortHighWaterSeq?: number
   events: TelemetryEventV1[]
+}
+
+export interface TelemetrySyncSessionReceipt {
+  syncSessionId: string
+  installationId: string
+  policyId?: string
+  policyRevision?: number
+  trigger: 'scheduled' | 'manual' | 'retry' | 'catchup' | 'unknown'
+  rootTrigger: 'scheduled' | 'manual' | 'catchup' | 'unknown'
+  parentSyncSessionId?: string
+  retryOfSessionId?: string
+  windowDate?: string
+  windowStart?: string
+  windowEnd?: string
+  windowTimezone?: string
+  startedAt: string
+  completedAt: string
+  cohortHighWaterSeq: number
+  cohortTargetCount: number
+  cohortAckedCount: number
+  cohortPendingCount: number
+  cohortQuarantinedCount: number
+  claimedCount: number
+  acceptedCount: number
+  duplicateCount: number
+  permanentlyRejectedCount: number
+  retryableRejectedCount: number
+  pendingCount: number
+  inFlightCount: number
+  quarantinedCount: number
+  deadLetterCount: number
+  locallyAcknowledgedCount: number
+  queueSnapshotStage: 'after_ack_commit'
+  queueSnapshotAt: string
+  queueState: 'drained' | 'cohort_drained' | 'backlog_remaining' | 'unknown'
+  result: string
+  errorCode?: string
 }
 
 export interface TelemetryRejectedEvent {

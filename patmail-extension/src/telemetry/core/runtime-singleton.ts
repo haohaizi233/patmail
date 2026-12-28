@@ -462,6 +462,7 @@ export function getTelemetryScheduler(): TelemetrySyncScheduler {
       getAuthToken: () => loadTelemetryCredential(),
       getCatalogIdentity: () => getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion),
       requireCatalogIdentity: true,
+      enableSessionReceipt: true,
       canUpload: async () => {
         const cfg = await loadTelemetryConfig()
         if (localConfigStatus !== 'invalid' && localConfigStatus !== 'storage_unavailable') {

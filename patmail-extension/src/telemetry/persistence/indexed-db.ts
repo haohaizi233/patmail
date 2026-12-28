@@ -1180,6 +1180,69 @@ export class TelemetryOutboxStore {
   }
 
   /**
+   * Capture an immutable event sequence watermark at the start of a sync session (Phase 12.2).
+   * New events appended with `sequence > highWaterSeq` during the sync will NOT pollute cohort drain verification.
+   */
+  async captureCohortWatermark(): Promise<{ highWaterSeq: number; targetCount: number }> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    await txDone(tx)
+    let highWaterSeq = 0
+    let targetCount = 0
+    for (const rec of all) {
+      if (rec.sequence > highWaterSeq) highWaterSeq = rec.sequence
+      if (rec.status === 'pending' || rec.status === 'in_flight') {
+        targetCount += 1
+      }
+    }
+    return { highWaterSeq, targetCount }
+  }
+
+  /**
+   * Compute mutually exclusive post-ACK status counts for the fixed cohort `sequence <= highWaterSeq`.
+   */
+  async getCohortSummary(highWaterSeq: number): Promise<{
+    highWaterSeq: number
+    targetCount: number
+    ackedCount: number
+    pendingCount: number
+    inFlightCount: number
+    quarantinedCount: number
+    deadLetterCount: number
+    cohortDrained: boolean
+  }> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_DEAD_LETTER], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_EVENTS).getAll() as IDBRequest<OutboxRecord[]>)
+    const deadAll = await reqPromise(tx.objectStore(STORE_DEAD_LETTER).getAll() as IDBRequest<DeadLetterEventRecord[]>)
+    await txDone(tx)
+    let ackedCount = 0
+    let pendingCount = 0
+    let inFlightCount = 0
+    let quarantinedCount = 0
+    let targetCount = 0
+    for (const rec of all) {
+      if (rec.sequence > highWaterSeq) continue
+      targetCount += 1
+      if (rec.status === 'acknowledged') ackedCount += 1
+      else if (rec.status === 'pending') pendingCount += 1
+      else if (rec.status === 'in_flight') inFlightCount += 1
+      else if (rec.status === 'quarantined') quarantinedCount += 1
+    }
+    return {
+      highWaterSeq,
+      targetCount,
+      ackedCount,
+      pendingCount,
+      inFlightCount,
+      quarantinedCount,
+      deadLetterCount: deadAll.length,
+      cohortDrained: pendingCount === 0 && inFlightCount === 0,
+    }
+  }
+
+  /**
    * Prune ONLY acknowledged events older than retentionMs. Unacknowledged events are NEVER deleted silently.
    */
   async pruneAcknowledged(retentionMs: number, nowMs = this.now()): Promise<number> {

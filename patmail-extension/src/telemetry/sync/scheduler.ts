@@ -6,9 +6,11 @@ import {
   type TelemetryBatchRequest,
   type TelemetryBatchResponse,
   type TelemetrySyncPolicy,
+  type TelemetrySyncSessionReceipt,
 } from '../contracts/events'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { sanitizeTelemetryEvent } from '../redaction/sanitizer'
+import { isWithinWindowHalfOpen } from './window'
 
 export interface SyncRunResult {
   status: 'synced' | 'empty' | 'skipped_window' | 'skipped_busy' | 'skipped_local_disabled' | 'paused_auth' | 'offline' | 'failed'
@@ -18,6 +20,9 @@ export interface SyncRunResult {
   rejectedCount: number
   error?: string
   retryAfterMs?: number
+  syncSessionId?: string
+  rootTrigger?: 'scheduled' | 'manual' | 'catchup' | 'unknown'
+  cohortDrained?: boolean
   queueSnapshot?: {
     pendingCount: number
     inFlightCount: number
@@ -29,6 +34,10 @@ export interface SyncRunResult {
 export interface SyncSchedulerOptions {
   store: TelemetryOutboxStore
   policy?: Partial<TelemetrySyncPolicy>
+  policyId?: string
+  policyRevision?: number
+  syncSessionEndpointUrl?: string
+  enableSessionReceipt?: boolean
   fetchImpl?: typeof fetch
   getAuthToken?: () => Promise<string | null>
   getCatalogIdentity?: () => { schemaVersion?: number; catalogVersion?: string; catalogDigest?: string; extensionVersion?: string } | null
@@ -93,17 +102,30 @@ export function parseRetryAfterMs(headerValue: string | null, nowMs: number, max
 }
 
 export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): { inWindow: boolean; dateKey: string; minutesOfDay: number; startMin: number; endMin: number; afterWindow: boolean } {
-  const { dateKey, minutesOfDay } = getZonedClock(nowMs, policy.timezone)
-  const startMin = parseMinutes(policy.windowStart, 12 * 60)
-  const endMin = parseMinutes(policy.windowEnd, 14 * 60)
+  const res = isWithinWindowHalfOpen(nowMs, policy.windowStart, policy.windowEnd, policy.timezone)
   return {
-    inWindow: minutesOfDay >= startMin && minutesOfDay < endMin,
-    dateKey,
-    minutesOfDay,
-    startMin,
-    endMin,
-    afterWindow: minutesOfDay >= endMin,
+    inWindow: res.inWindow,
+    dateKey: res.dateKey,
+    minutesOfDay: res.minutesOfDay,
+    startMin: res.startMin,
+    endMin: res.endMin,
+    afterWindow: res.afterWindow,
   }
+}
+
+function deriveSyncSessionEndpointUrl(batchEndpointUrl: string, explicit?: string): string {
+  if (explicit && explicit.trim()) return explicit.trim()
+  const trimmed = batchEndpointUrl.trim()
+  if (!trimmed) return ''
+  if (trimmed.includes('/api/v1/telemetry/events/batch')) {
+    return trimmed.replace('/api/v1/telemetry/events/batch', '/api/v1/telemetry/sync-sessions')
+  }
+  return ''
+}
+
+function makeSyncSessionId(nowMs: number): string {
+  const rnd = Math.random().toString(36).slice(2, 10)
+  return `sync_${nowMs}_${rnd}`
 }
 
 export function computeStableJitterMinutes(installationId: string, dateKey: string, jitterMinutes: number): number {
@@ -179,6 +201,10 @@ async function tryCompressGzip(jsonText: string): Promise<{ body: BodyInit; enco
 export class TelemetrySyncScheduler {
   private readonly store: TelemetryOutboxStore
   private readonly policy: TelemetrySyncPolicy
+  private policyId: string
+  private policyRevision: number
+  private readonly syncSessionEndpointUrl?: string
+  private readonly enableSessionReceipt: boolean
   private readonly fetchImpl: typeof fetch
   private readonly getAuthToken?: () => Promise<string | null>
   private readonly getCatalogIdentity?: SyncSchedulerOptions['getCatalogIdentity']
@@ -197,6 +223,10 @@ export class TelemetrySyncScheduler {
   constructor(options: SyncSchedulerOptions) {
     this.store = options.store
     this.policy = { ...DEFAULT_TELEMETRY_SYNC_POLICY, ...(options.policy ?? {}) }
+    this.policyId = options.policyId ?? 'enterprise-default'
+    this.policyRevision = options.policyRevision ?? 0
+    this.syncSessionEndpointUrl = options.syncSessionEndpointUrl
+    this.enableSessionReceipt = Boolean(options.enableSessionReceipt)
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.getAuthToken = options.getAuthToken
     this.getCatalogIdentity = options.getCatalogIdentity
@@ -216,14 +246,41 @@ export class TelemetrySyncScheduler {
     return { ...this.policy, maxBatchEvents: effectiveMax, retryPolicy: { ...this.policy.retryPolicy } }
   }
 
-  updatePolicy(patch: Partial<TelemetrySyncPolicy>): void {
+  updatePolicy(patch: Partial<TelemetrySyncPolicy>, meta?: { policyId?: string; policyRevision?: number }): void {
     Object.assign(this.policy, patch)
+    if (meta?.policyId) this.policyId = meta.policyId
+    if (meta?.policyRevision !== undefined) this.policyRevision = meta.policyRevision
     if (patch.enabled === false) {
       this.abortActiveSync('permission_revoked')
     }
     // Preserve HTTP 413 adaptive batch cap unless new policy is already smaller or equal.
     if (this.runtimeBatchCap !== null && patch.maxBatchEvents !== undefined && patch.maxBatchEvents <= this.runtimeBatchCap) {
       this.runtimeBatchCap = null
+    }
+  }
+
+  private async postSyncSessionReceipt(receipt: TelemetrySyncSessionReceipt): Promise<void> {
+    const url = deriveSyncSessionEndpointUrl(this.policy.endpointUrl, this.syncSessionEndpointUrl)
+    if (!url) return
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-PatMail-Installation-Id': receipt.installationId,
+    }
+    const token = await this.getAuthToken?.().catch(() => null)
+    if (token) headers.Authorization = `Bearer ${token}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    try {
+      await this.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(receipt),
+        signal: controller.signal,
+      })
+    } catch {
+      // Non-fatal: receipt delivery failure MUST NEVER un-ACK committed business events or enter the event outbox.
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -266,6 +323,14 @@ export class TelemetrySyncScheduler {
 
       const nowMs = this.now()
       const syncState = await this.store.getSyncState()
+      const syncSessionId = makeSyncSessionId(nowMs)
+      const sessionPolicySnapshot = {
+        policyId: this.policyId,
+        policyRevision: this.policyRevision,
+        timezone: this.policy.timezone,
+        windowStart: this.policy.windowStart,
+        windowEnd: this.policy.windowEnd,
+      }
       if (syncState.authPaused && trigger !== 'manual') {
         return { status: 'paused_auth', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
       }
@@ -304,7 +369,24 @@ export class TelemetrySyncScheduler {
         }
       }
 
-      await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false })
+      await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false, lastSyncSessionId: syncSessionId })
+      let sessionInstallationId: string | undefined
+      const resolvedRootTrigger: 'scheduled' | 'manual' | 'catchup' | 'unknown' =
+        trigger === 'retry'
+          ? (syncState.pendingRetryRootTrigger ?? 'unknown')
+          : trigger === 'manual'
+            ? 'manual'
+            : trigger === 'catchup' || (trigger === 'scheduled' && !win.inWindow)
+              ? 'catchup'
+              : 'scheduled'
+      const parentSyncSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
+      const retryOfSessionId = trigger === 'retry' ? syncState.pendingRetryParentSessionId : undefined
+      const hasCohortApi = typeof (this.store as { captureCohortWatermark?: unknown }).captureCohortWatermark === 'function'
+      const cohortWatermark = hasCohortApi
+        ? await this.store.captureCohortWatermark().catch(() => ({ highWaterSeq: 0, targetCount: 0 }))
+        : { highWaterSeq: 0, targetCount: 0 }
+      const startedAtIso = new Date(nowMs).toISOString()
+      let claimedTotal = 0
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
       const maxDeferredGroups = 20
       const skippedBindingKeys = new Set<string>()
@@ -414,6 +496,10 @@ export class TelemetrySyncScheduler {
               : trigger === 'retry'
                 ? 'retry'
                 : 'scheduled'
+        claimedTotal += claimed.events.length
+        if (!sessionInstallationId && claimed.batch.installationId) {
+          sessionInstallationId = claimed.batch.installationId
+        }
         const preCounts = await this.store.getCounts().catch(() => null)
         const queueRemaining =
           preCounts !== null
@@ -429,6 +515,17 @@ export class TelemetrySyncScheduler {
           lastSequence: claimed.batch.lastSequence,
           catalogIdentityState: binding.state,
           syncTrigger: effectiveBatchTrigger,
+          syncSessionId,
+          rootTrigger: resolvedRootTrigger,
+          ...(parentSyncSessionId ? { parentSyncSessionId } : {}),
+          ...(retryOfSessionId ? { retryOfSessionId } : {}),
+          policyRevision: sessionPolicySnapshot.policyRevision,
+          effectiveWindow: {
+            timezone: sessionPolicySnapshot.timezone,
+            windowStart: sessionPolicySnapshot.windowStart,
+            windowEnd: sessionPolicySnapshot.windowEnd,
+          },
+          cohortHighWaterSeq: cohortWatermark.highWaterSeq,
           ...(queueRemaining !== undefined ? { queueRemaining } : {}),
           ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
           ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
@@ -508,6 +605,7 @@ export class TelemetrySyncScheduler {
             consecutiveFailures: failures,
             nextRetryAtMs,
             lastSyncError: msg.slice(0, 160),
+            ...(resolvedRootTrigger !== 'unknown' ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId } : {}),
           })
           scheduleTelemetryRetryAlarm(nextRetryAtMs)
           return {
@@ -799,19 +897,89 @@ export class TelemetrySyncScheduler {
         }
       }
       const fullyDrained = finalCounts.pendingCount === 0 && finalCounts.inFlightCount === 0 && !lastDeferredError
+      const cohortSummary =
+        typeof (this.store as { getCohortSummary?: unknown }).getCohortSummary === 'function'
+          ? await this.store.getCohortSummary(cohortWatermark.highWaterSeq)
+          : {
+              highWaterSeq: cohortWatermark.highWaterSeq,
+              targetCount: cohortWatermark.targetCount,
+              ackedCount: acceptedCount + duplicateCount,
+              pendingCount: finalCounts.pendingCount,
+              inFlightCount: finalCounts.inFlightCount,
+              quarantinedCount: finalCounts.quarantinedCount,
+              deadLetterCount: 0,
+              cohortDrained: fullyDrained,
+            }
+      const needMoreInWindow =
+        trigger !== 'manual' && win.inWindow && !cohortSummary.cohortDrained && uploadedBatches > 0 && finalCounts.pendingCount > 0 && !lastDeferredError
       await this.store.updateSyncState({
         activeBatchId: undefined,
         consecutiveFailures: 0,
         nextRetryAtMs: undefined,
         lastSuccessfulSyncAtMs: uploadedBatches > 0 ? endMs : syncState.lastSuccessfulSyncAtMs,
         lastSyncError: lastDeferredError,
+        lastAppliedPolicyRevision: sessionPolicySnapshot.policyRevision,
         ...(lastDeferredError ? { lastSyncErrorCode: lastDeferredError } : {}),
         ...(fullyDrained ? { lastSyncedWindowKey: win.dateKey, missedWindowDetected: false } : { missedWindowDetected: true }),
+        ...(needMoreInWindow && resolvedRootTrigger !== 'unknown'
+          ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId }
+          : { pendingRetryRootTrigger: undefined, pendingRetryParentSessionId: undefined }),
       })
+
+      // Emit lightweight idempotent post-ACK sync session receipt AFTER settleBatch() commits to IndexedDB.
+      const queueState: TelemetrySyncSessionReceipt['queueState'] = fullyDrained
+        ? 'drained'
+        : cohortSummary.cohortDrained
+          ? 'cohort_drained'
+          : 'backlog_remaining'
+      if (this.enableSessionReceipt && (uploadedBatches > 0 || cohortSummary.targetCount > 0)) {
+        const resolvedInstallationId =
+          sessionInstallationId ??
+          (await this.store.getOrCreateInstallation().catch(() => null))?.installationId ??
+          ''
+        if (resolvedInstallationId) {
+          await this.postSyncSessionReceipt({
+            syncSessionId,
+            installationId: resolvedInstallationId,
+            policyId: sessionPolicySnapshot.policyId,
+            policyRevision: sessionPolicySnapshot.policyRevision,
+            trigger: trigger === 'retry' ? 'retry' : trigger === 'manual' ? 'manual' : trigger === 'catchup' ? 'catchup' : 'scheduled',
+            rootTrigger: resolvedRootTrigger,
+            ...(parentSyncSessionId ? { parentSyncSessionId } : {}),
+            ...(retryOfSessionId ? { retryOfSessionId } : {}),
+            windowDate: win.dateKey,
+            windowStart: sessionPolicySnapshot.windowStart,
+            windowEnd: sessionPolicySnapshot.windowEnd,
+            windowTimezone: sessionPolicySnapshot.timezone,
+            startedAt: startedAtIso,
+            completedAt: new Date(endMs).toISOString(),
+            cohortHighWaterSeq: cohortSummary.highWaterSeq,
+            cohortTargetCount: cohortSummary.targetCount,
+            cohortAckedCount: cohortSummary.ackedCount,
+            cohortPendingCount: cohortSummary.pendingCount,
+            cohortQuarantinedCount: cohortSummary.quarantinedCount,
+            claimedCount: claimedTotal,
+            acceptedCount,
+            duplicateCount,
+            permanentlyRejectedCount: rejectedCount,
+            retryableRejectedCount: 0,
+            pendingCount: finalCounts.pendingCount,
+            inFlightCount: finalCounts.inFlightCount,
+            quarantinedCount: finalCounts.quarantinedCount,
+            deadLetterCount: cohortSummary.deadLetterCount,
+            locallyAcknowledgedCount: finalCounts.acknowledgedCount,
+            queueSnapshotStage: 'after_ack_commit',
+            queueSnapshotAt: new Date(endMs).toISOString(),
+            queueState,
+            result: uploadedBatches > 0 ? 'synced' : 'empty',
+            ...(lastDeferredError ? { errorCode: lastDeferredError } : {}),
+          })
+        }
+      }
 
       // Bounded in-window continuation: if batches succeeded and pending backlog remains inside the lunch window,
       // schedule a single conservative retry alarm (>= 60s later) without tight looping or leaving the window.
-      if (trigger !== 'manual' && win.inWindow && !fullyDrained && uploadedBatches > 0 && finalCounts.pendingCount > 0 && !lastDeferredError) {
+      if (needMoreInWindow) {
         const contMs = endMs + 60_000
         if (isWithinSyncWindow(contMs, this.policy).inWindow) {
           scheduleTelemetryRetryAlarm(contMs)
@@ -824,6 +992,9 @@ export class TelemetrySyncScheduler {
         acceptedCount,
         duplicateCount,
         rejectedCount,
+        syncSessionId,
+        rootTrigger: resolvedRootTrigger,
+        cohortDrained: cohortSummary.cohortDrained,
         queueSnapshot: {
           pendingCount: finalCounts.pendingCount,
           inFlightCount: finalCounts.inFlightCount,

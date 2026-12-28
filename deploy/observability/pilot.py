@@ -714,10 +714,17 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _shanghai_window_bounds(target_date: str, window_start: str = "12:00", window_end: str = "14:00") -> tuple[datetime, datetime]:
-    tz = ZoneInfo("Asia/Shanghai")
+def _shanghai_window_bounds(
+    target_date: str,
+    window_start: str = "12:00",
+    window_end: str = "14:00",
+    timezone: str = "Asia/Shanghai",
+) -> tuple[datetime, datetime]:
+    tz = ZoneInfo(timezone)
     start_dt = datetime.fromisoformat(f"{target_date}T{window_start}:00").replace(tzinfo=tz).astimezone(UTC)
     end_dt = datetime.fromisoformat(f"{target_date}T{window_end}:00").replace(tzinfo=tz).astimezone(UTC)
+    if end_dt <= start_dt:
+        raise ValueError(f"CROSS_MIDNIGHT_OR_EMPTY_WINDOW_UNSUPPORTED: [{window_start}, {window_end})")
     return start_dt, end_dt
 
 
@@ -739,6 +746,8 @@ _COVERAGE_KEYS = (
     "post_window_backfill",
     "manual_only",
     "trigger_evidence_missing",
+    "policy_version_mismatch",
+    "server_received_only",
     "queue_backlog_remaining",
     "queue_state_unknown",
     "no_business",
@@ -839,10 +848,16 @@ def _classify_device_coverage(
                 statuses[inst_id] = "manual_only"
             elif dev_m.get("triggerEvidenceStatus") == "trigger_missing":
                 statuses[inst_id] = "trigger_evidence_missing"
+            elif dev_m.get("policyVersionMismatch"):
+                statuses[inst_id] = "policy_version_mismatch"
             elif dev_m.get("queueState") == "backlog_remaining":
                 statuses[inst_id] = "queue_backlog_remaining"
             elif dev_m.get("queueState") in (None, "", "unknown"):
-                statuses[inst_id] = "queue_state_unknown"
+                statuses[inst_id] = (
+                    "server_received_only"
+                    if dev_m.get("serverReceived") and dev_m.get("postAckReceiptVerified") is False
+                    else "queue_state_unknown"
+                )
             elif in_win:
                 if int(dev_m.get("runCount") or 0) == 0 and int(dev_m.get("verifiedCount") or 0) == 0:
                     statuses[inst_id] = "no_business"
@@ -923,6 +938,8 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "post_window_backfill",
         "manual_only",
         "trigger_evidence_missing",
+        "policy_version_mismatch",
+        "server_received_only",
         "queue_backlog_remaining",
         "queue_state_unknown",
         "unobservable",
@@ -1041,7 +1058,26 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     expected_set = (set(state["expectedDevices"]) | set(req_expected)) - excluded_set
     state["expectedDevices"] = sorted(expected_set)
 
-    win_start, win_end = _shanghai_window_bounds(args.date)
+    eff_win_start = str(getattr(args, "window_start", "") or "").strip()
+    eff_win_end = str(getattr(args, "window_end", "") or "").strip()
+    eff_tz = str(getattr(args, "timezone", "") or "").strip()
+    active_policy_rev: int | None = None
+    if args.server_url and (not eff_win_start or not eff_win_end or not eff_tz):
+        with contextlib.suppress(Exception):
+            live_cfg = _fetch_json(f"{args.server_url.rstrip('/')}/api/v1/telemetry/config", timeout=5)
+            eff_win_start = eff_win_start or str(live_cfg.get("windowStart") or "")
+            eff_win_end = eff_win_end or str(live_cfg.get("windowEnd") or "")
+            eff_tz = eff_tz or str(live_cfg.get("timezone") or "")
+            if live_cfg.get("policyRevision") is not None:
+                active_policy_rev = int(live_cfg["policyRevision"])
+    eff_win_start = eff_win_start or "12:00"
+    eff_win_end = eff_win_end or "14:00"
+    eff_tz = eff_tz or "Asia/Shanghai"
+    win_start, win_end = _shanghai_window_bounds(args.date, eff_win_start, eff_win_end, eff_tz)
+    state["window"] = f"{eff_win_start}-{eff_win_end}"
+    state["timezone"] = eff_tz
+    if active_policy_rev is not None:
+        state["activePolicyRevision"] = active_policy_rev
     deadline = time.monotonic() + duration_sec
     last_installations: list[dict[str, Any]] = []
     last_per_device: dict[str, dict[str, Any]] = {}
@@ -1310,6 +1346,9 @@ def main() -> int:
     p_ow.add_argument("--pilot-id", default="")
     p_ow.add_argument("--target-alias", default="")
     p_ow.add_argument("--phase", choices=("pre", "window", "post"), default="window")
+    p_ow.add_argument("--window-start", default="")
+    p_ow.add_argument("--window-end", default="")
+    p_ow.add_argument("--timezone", default="")
     p_ow.add_argument("--server-url", default="")
     p_ow.add_argument("--token", default="")
     p_ow.add_argument("--expected-device", action="append", default=[])

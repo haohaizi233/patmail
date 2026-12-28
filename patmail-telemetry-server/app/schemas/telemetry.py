@@ -110,7 +110,59 @@ class BatchRequest(BaseModel):
     catalogIdentityState: Literal["known", "legacy_unknown", "capture_unavailable", "invalid_reference"] | None = None
     syncTrigger: Literal["scheduled", "alarm", "auto", "retry", "catchup", "manual", "unknown"] | None = None
     queueRemaining: int | None = Field(default=None, ge=0)
+    syncSessionId: str | None = Field(default=None, max_length=96)
+    rootTrigger: Literal["scheduled", "manual", "catchup", "unknown"] | None = None
+    parentSyncSessionId: str | None = Field(default=None, max_length=96)
+    retryOfSessionId: str | None = Field(default=None, max_length=96)
+    policyRevision: int | None = Field(default=None, ge=0)
+    effectiveWindow: dict[str, str] | None = None
+    cohortHighWaterSeq: int | None = Field(default=None, ge=0)
     events: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+
+
+class SyncSessionReceiptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    syncSessionId: str = Field(min_length=1, max_length=96)
+    installationId: str = Field(min_length=1, max_length=96)
+    policyId: str | None = Field(default=None, max_length=80)
+    policyRevision: int | None = Field(default=None, ge=0)
+    trigger: Literal["scheduled", "manual", "retry", "catchup", "unknown"] = "unknown"
+    rootTrigger: Literal["scheduled", "manual", "catchup", "unknown"] | None = None
+    parentSyncSessionId: str | None = Field(default=None, max_length=96)
+    retryOfSessionId: str | None = Field(default=None, max_length=96)
+    windowDate: str | None = Field(default=None, max_length=16)
+    windowStart: str | None = Field(default=None, max_length=16)
+    windowEnd: str | None = Field(default=None, max_length=16)
+    windowTimezone: str | None = Field(default=None, max_length=64)
+    startedAt: str | None = Field(default=None, max_length=64)
+    completedAt: str | None = Field(default=None, max_length=64)
+    cohortHighWaterSeq: int | None = Field(default=None, ge=0)
+    cohortTargetCount: int | None = Field(default=None, ge=0)
+    cohortAckedCount: int | None = Field(default=None, ge=0)
+    cohortPendingCount: int | None = Field(default=None, ge=0)
+    cohortQuarantinedCount: int | None = Field(default=None, ge=0)
+    claimedCount: int = Field(default=0, ge=0)
+    acceptedCount: int = Field(default=0, ge=0)
+    duplicateCount: int = Field(default=0, ge=0)
+    permanentlyRejectedCount: int = Field(default=0, ge=0)
+    retryableRejectedCount: int = Field(default=0, ge=0)
+    pendingCount: int | None = Field(default=None, ge=0)
+    inFlightCount: int | None = Field(default=None, ge=0)
+    quarantinedCount: int | None = Field(default=None, ge=0)
+    deadLetterCount: int | None = Field(default=None, ge=0)
+    locallyAcknowledgedCount: int | None = Field(default=None, ge=0)
+    queueSnapshotStage: Literal["before_claim", "after_claim", "after_ack_commit"] = "after_ack_commit"
+    queueSnapshotAt: str | None = Field(default=None, max_length=64)
+    queueState: Literal["drained", "cohort_drained", "backlog_remaining", "unknown"] = "unknown"
+    result: str = Field(default="unknown", max_length=40)
+    errorCode: str | None = Field(default=None, max_length=80)
+
+
+class AlertActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["acknowledge", "silence", "resolve", "reopen"]
+    note: str = Field(default="", max_length=240)
+    silenceMinutes: int = Field(default=60, ge=5, le=10080)
 
 
 class RejectedEvent(BaseModel):
