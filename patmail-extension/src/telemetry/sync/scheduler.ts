@@ -414,11 +414,13 @@ export class TelemetrySyncScheduler {
               : trigger === 'retry'
                 ? 'retry'
                 : 'scheduled'
-        const preCounts = await this.store.getCounts()
+        const preCounts = await this.store.getCounts().catch(() => null)
         const queueRemaining =
-          preCounts.pendingCount +
-          Math.max(0, preCounts.inFlightCount - claimed.events.length) +
-          preCounts.quarantinedCount
+          preCounts !== null
+            ? preCounts.pendingCount +
+              Math.max(0, preCounts.inFlightCount - claimed.events.length) +
+              preCounts.quarantinedCount
+            : undefined
         const payload: TelemetryBatchRequest = {
           protocolVersion: TELEMETRY_PROTOCOL_VERSION,
           batchId: claimed.batch.batchId,
@@ -427,7 +429,7 @@ export class TelemetrySyncScheduler {
           lastSequence: claimed.batch.lastSequence,
           catalogIdentityState: binding.state,
           syncTrigger: effectiveBatchTrigger,
-          queueRemaining,
+          ...(queueRemaining !== undefined ? { queueRemaining } : {}),
           ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
           ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
           ...(catalogMeta?.catalogDigest ? { catalogDigest: catalogMeta.catalogDigest } : {}),
