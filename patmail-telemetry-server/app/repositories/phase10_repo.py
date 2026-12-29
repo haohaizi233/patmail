@@ -35,6 +35,13 @@ def _default_policy_body(policy_id: str = "enterprise-default") -> dict[str, Any
             "errors": True,
             "wal": True,
             "performance": {"enabled": True, "sampleRate": 0.25, "slowThresholdMs": 3000},
+            "networkRequests": {
+                "enabled": True,
+                "sampleRate": 1.0,
+                "recordUnscoped": True,
+                "slowThresholdMs": 3000,
+                "excludeHosts": [],
+            },
         },
         "sync": {
             "enabled": True,

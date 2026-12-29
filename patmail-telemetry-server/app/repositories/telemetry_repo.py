@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from app.core.database import Database
+from app.core.database import Database, extract_network_columns
 from app.domain.analytics import (
     RunEligibilityPolicy,
     classify_installation_status,
@@ -888,6 +888,9 @@ class TelemetryRepository:
                 conf_id_col = str(ev_attrs["confirmationId"]) if ev_attrs.get("confirmationId") else None
 
                 err_fp = self._compute_event_error_fingerprint(ev)
+                api_host_col, api_path_col, api_action_col, http_method_col, http_status_col, transport_col = (
+                    extract_network_columns(ev.eventType, ev_attrs)
+                )
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO telemetry_events ("
@@ -900,8 +903,9 @@ class TelemetryRepository:
                         "operation_id, metric_id, business_unit, measurement_version, business_item_id, confirmation_id, "
                         "measurement_classification, measurement_eligible, "
                         "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason, "
-                        "occurred_at_us, timestamp_quality"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "occurred_at_us, timestamp_quality, "
+                        "api_host, api_path, api_action, http_method, http_status, transport"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -952,6 +956,12 @@ class TelemetryRepository:
                         elig_info.get("classification_reason"),
                         elig_info.get("occurred_at_us"),
                         elig_info.get("timestamp_quality") or "valid",
+                        api_host_col,
+                        api_path_col,
+                        api_action_col,
+                        http_method_col,
+                        http_status_col,
+                        transport_col,
                     ),
                 )
                 accepted.append(ev.eventId)
@@ -2587,7 +2597,8 @@ class TelemetryRepository:
                 self.db.adapt_sql(
                     "SELECT event_id, event_type, severity, occurred_at, installation_id, trace_id, span_id, parent_span_id, "
                     "step_id, capability_id, outcome_status, duration_ms, error_code, error_category, "
-                    "side_effect_state, attributes_json FROM telemetry_events "
+                    "side_effect_state, attributes_json, "
+                    "api_host, api_path, api_action, http_method, http_status, transport FROM telemetry_events "
                     f"WHERE organization_id = ? AND run_id = ?{inst_sql}{dept_sql} ORDER BY occurred_at ASC, sequence ASC"
                 ),
                 tuple([scope.organization_id, run_id, *inst_params, *dept_params]),

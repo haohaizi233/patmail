@@ -146,6 +146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.ensure_phase12_1_schema()
         db.ensure_phase12_2_schema()
         db.ensure_phase12_4_schema()
+        db.ensure_phase13_network_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     identity_repo = IdentityRepository(db)
     account_analytics_repo = AccountAnalyticsRepository(db)
@@ -1278,6 +1279,93 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not installation_id and repo.count_run_installations(scope, run_id) > 1:
             raise HTTPException(status_code=409, detail="ambiguous_run_id_installation_required")
         return {"runId": run_id, "items": repo.get_run_spans(scope, run_id, installation_id)}
+
+    @app.get("/api/v1/analytics/network-apis")
+    def analytics_network_apis(
+        request: Request,
+        response: Response,
+        principal: AuthPrincipal = Depends(require_permission("runs:read")),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        api_host: str | None = Query(default=None, alias="apiHost"),
+        transport: str | None = Query(default=None),
+        status_class: str | None = Query(default=None, alias="statusClass"),
+        search: str | None = Query(default=None),
+        only_errors: bool = Query(default=False, alias="onlyErrors"),
+        include_unscoped: bool = Query(default=True, alias="includeUnscoped"),
+        include_bridge_rpc: bool = Query(default=False, alias="includeBridgeRpc"),
+        sort_by: str = Query(default="errors", alias="sortBy"),
+        timezone: str | None = Query(default=None),
+        date_from: str | None = Query(default=None, alias="from"),
+        date_to: str | None = Query(default=None, alias="to"),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        _validate_query_params(
+            request,
+            frozenset(
+                {
+                    "departmentId",
+                    "workflowId",
+                    "apiHost",
+                    "transport",
+                    "statusClass",
+                    "search",
+                    "onlyErrors",
+                    "includeUnscoped",
+                    "includeBridgeRpc",
+                    "sortBy",
+                    "timezone",
+                    "from",
+                    "to",
+                    "limit",
+                    "offset",
+                }
+            ),
+        )
+        scope = principal.tenant_scope(department_id)
+        try:
+            payload, etag = _cached_analytics_with_etag(
+                "network-apis",
+                scope,
+                {
+                    "workflowId": workflow_id,
+                    "apiHost": api_host,
+                    "transport": transport,
+                    "statusClass": status_class,
+                    "search": search,
+                    "onlyErrors": only_errors,
+                    "includeUnscoped": include_unscoped,
+                    "includeBridgeRpc": include_bridge_rpc,
+                    "sortBy": sort_by,
+                    "timezone": timezone,
+                    "from": date_from,
+                    "to": date_to,
+                    "limit": limit,
+                    "offset": offset,
+                },
+                lambda: analytics_repo.get_network_apis(
+                    scope,
+                    date_from=date_from,
+                    date_to=date_to,
+                    timezone=timezone,
+                    workflow_id=workflow_id,
+                    api_host=api_host,
+                    transport=transport,
+                    status_class=status_class,
+                    search=search,
+                    only_errors=only_errors,
+                    include_unscoped=include_unscoped,
+                    include_bridge_rpc=include_bridge_rpc,
+                    sort_by=sort_by,
+                    limit=limit,
+                    offset=offset,
+                ),
+            )
+            response.headers["ETag"] = etag
+            return payload
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
 
     @app.get("/api/v1/errors")
     def errors_list(

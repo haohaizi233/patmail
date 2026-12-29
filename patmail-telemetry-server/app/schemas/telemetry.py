@@ -296,6 +296,15 @@ class PolicyPerformanceConfig(BaseModel):
     slowThresholdMs: int = Field(default=3000, ge=100, le=300_000)
 
 
+class PolicyNetworkRequestsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    sampleRate: float = Field(default=1.0, ge=0.0, le=1.0)
+    recordUnscoped: bool = True
+    slowThresholdMs: int = Field(default=3000, ge=100, le=300_000)
+    excludeHosts: list[str] = Field(default_factory=list, max_length=64)
+
+
 class PolicyCollectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = True
@@ -305,6 +314,7 @@ class PolicyCollectionConfig(BaseModel):
     errors: bool = True
     wal: bool = True
     performance: PolicyPerformanceConfig = Field(default_factory=PolicyPerformanceConfig)
+    networkRequests: PolicyNetworkRequestsConfig = Field(default_factory=PolicyNetworkRequestsConfig)
 
 
 class PolicySyncConfig(BaseModel):

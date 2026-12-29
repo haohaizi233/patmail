@@ -38,6 +38,17 @@ METRIC_DEFINITIONS_VERSION = "2026.12.phase12-1"
 MIN_SAMPLE_THRESHOLD = 10
 MAX_RANGE_DAYS = 366
 
+NETWORK_TERMINAL_EVENT_TYPES: tuple[str, ...] = (
+    "api.request.completed",
+    "api.request.failed",
+    "api.request.timeout",
+    "agent.request.completed",
+    "agent.request.failed",
+    "download.completed",
+    "download.failed",
+    "download.interrupted",
+)
+
 VALID_COMPARISONS = frozenset({"none", "previous_period", "previous_month", "same_days_last_month"})
 VALID_GRANULARITIES = frozenset({"auto", "hour", "day", "week", "month"})
 
@@ -2660,6 +2671,16 @@ class AnalyticsRepository:
             for ver, vrows in sorted(ver_groups.items(), key=lambda kv: -len(kv[1]))
         ]
         meta_metrics = catalog_map.get(workflow_id, {}).get("metrics", [])
+        network_apis = self.get_network_apis(
+            scope,
+            date_from=date_from,
+            date_to=date_to,
+            timezone=timezone,
+            workflow_id=workflow_id,
+            include_unscoped=False,
+            include_bridge_rpc=False,
+            limit=30,
+        )["items"]
         return {
             "organizationId": scope.organization_id,
             "reportTimezone": tr.timezone,
@@ -2671,6 +2692,7 @@ class AnalyticsRepository:
             "versionDistribution": ver_dist,
             "baselines": baselines,
             "topErrors": top_errors,
+            "networkApis": network_apis,
             "recentRuns": [
                 {
                     "installation_id": str(r.get("installation_id") or ""),
@@ -2684,6 +2706,354 @@ class AnalyticsRepository:
                 }
                 for r in recent_runs
             ],
+        }
+
+    def get_network_apis(
+        self,
+        scope: TenantScope,
+        *,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        timezone: str | None = None,
+        workflow_id: str | None = None,
+        api_host: str | None = None,
+        transport: str | None = None,
+        status_class: str | None = None,
+        search: str | None = None,
+        only_errors: bool = False,
+        include_unscoped: bool = True,
+        include_bridge_rpc: bool = False,
+        sort_by: str = "errors",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Dynamically auto-discover and aggregate all observed network APIs across workflows (zero hardcoding)."""
+        import json as _json
+
+        from app.core.database import extract_network_columns
+
+        tr = self._resolve_range(date_from, date_to, timezone)
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        ph = ", ".join(["?"] * len(NETWORK_TERMINAL_EVENT_TYPES))
+        time_sql, time_params = _aliased_time_sql(tr, "occurred_at_us", "te")
+
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if scope.restrict_departments:
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                dept_sql, dept_params = _dept_expr_clause(
+                    exp_depts, _effective_event_dept_expr("te", "ea", strict_business_only=strict_biz)
+                )
+            else:
+                dept_sql, dept_params = "", []
+
+            extra_sql = ""
+            extra_params: list[Any] = []
+            if workflow_id:
+                if workflow_id == "__unscoped__":
+                    extra_sql += " AND (te.workflow_id IS NULL OR TRIM(te.workflow_id) = '')"
+                else:
+                    extra_sql += " AND te.workflow_id = ?"
+                    extra_params.append(workflow_id)
+            elif not include_unscoped:
+                extra_sql += " AND te.workflow_id IS NOT NULL AND TRIM(te.workflow_id) != ''"
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT te.event_id, te.event_type, te.severity, te.occurred_at, te.installation_id, "
+                    "te.workflow_id, te.run_id, te.outcome_status, te.duration_ms, te.error_code, te.error_category, "
+                    "te.api_host, te.api_path, te.api_action, te.http_method, te.http_status, te.transport, "
+                    "te.attributes_json "
+                    "FROM telemetry_events te "
+                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    f"WHERE te.organization_id = ? AND te.event_type IN ({ph}){dept_sql}{extra_sql}{time_sql} "
+                    "ORDER BY te.occurred_at_us DESC LIMIT 20000"
+                ),
+                tuple([scope.organization_id, *NETWORK_TERMINAL_EVENT_TYPES, *dept_params, *extra_params, *time_params]),
+            )
+            raw_rows = [_row_to_dict(r) for r in cur.fetchall()]
+
+        norm_host_filter = api_host.strip().lower() if api_host and api_host.strip() else None
+        norm_transport_filter = transport.strip().lower() if transport and transport.strip() else None
+        norm_status_class = status_class.strip().lower() if status_class and status_class.strip() else None
+        norm_search = search.strip().lower() if search and search.strip() else None
+
+        host_facets: dict[str, dict[str, Any]] = {}
+        transport_facets: dict[str, int] = defaultdict(int)
+        workflow_facets: dict[str, dict[str, Any]] = {}
+
+        groups: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        total_requests = 0
+        total_success = 0
+        total_failed = 0
+        total_timeout = 0
+        total_slow = 0
+        all_durations: list[float] = []
+        unique_hosts: set[str] = set()
+        unique_workflows: set[str] = set()
+        data_as_of: str | None = None
+
+        for r in raw_rows:
+            ev_type = str(r.get("event_type") or "")
+            attrs: dict[str, Any] = {}
+            raw_attrs = r.get("attributes_json")
+            if raw_attrs:
+                try:
+                    parsed = _json.loads(str(raw_attrs)) if isinstance(raw_attrs, str) else raw_attrs
+                    if isinstance(parsed, dict):
+                        attrs = parsed
+                except Exception:
+                    attrs = {}
+
+            host_val = r.get("api_host")
+            path_val = r.get("api_path")
+            action_val = r.get("api_action")
+            method_val = r.get("http_method")
+            status_val = r.get("http_status")
+            transport_val = r.get("transport")
+            if host_val is None and path_val is None and transport_val is None:
+                host_val, path_val, action_val, method_val, status_val, transport_val = extract_network_columns(
+                    ev_type, attrs
+                )
+
+            eff_transport = str(transport_val or "unknown").strip()
+            if not include_bridge_rpc and eff_transport == "extension-bridge":
+                continue
+
+            eff_host = str(host_val or "unknown").strip().lower()
+            eff_path = str(path_val or "/").strip()
+            eff_action = str(action_val or "").strip()
+            eff_method = str(method_val or ("GET" if eff_transport == "chrome-download" else "POST")).upper()
+            eff_status: int | None = int(status_val) if isinstance(status_val, (int, float)) and not isinstance(status_val, bool) else None
+            eff_req_kind = str(attrs.get("requestKind") or "").strip() or None
+
+            wf_raw = str(r.get("workflow_id") or "").strip()
+            wf_key = wf_raw if wf_raw else "__unscoped__"
+
+            is_timeout = ev_type.endswith(".timeout") or str(r.get("error_category") or "") == "TIMEOUT"
+            is_failed = (
+                is_timeout
+                or ev_type.endswith(".failed")
+                or ev_type.endswith(".interrupted")
+                or str(r.get("outcome_status") or "") == "failed"
+                or (eff_status is not None and eff_status >= 400)
+            )
+
+            # Populate dynamic facets before applying host/transport/status/search filters
+            hf = host_facets.setdefault(eff_host, {"host": eff_host, "count": 0, "errorCount": 0})
+            hf["count"] += 1
+            if is_failed:
+                hf["errorCount"] += 1
+            transport_facets[eff_transport] += 1
+            wff = workflow_facets.setdefault(wf_key, {"workflowId": wf_key, "count": 0, "errorCount": 0})
+            wff["count"] += 1
+            if is_failed:
+                wff["errorCount"] += 1
+
+            # Apply filters
+            if norm_host_filter and eff_host != norm_host_filter:
+                continue
+            if norm_transport_filter and eff_transport.lower() != norm_transport_filter:
+                continue
+            if norm_status_class:
+                if norm_status_class == "2xx" and not (eff_status is not None and 200 <= eff_status < 300):
+                    continue
+                if norm_status_class == "3xx" and not (eff_status is not None and 300 <= eff_status < 400):
+                    continue
+                if norm_status_class == "4xx" and not (eff_status is not None and 400 <= eff_status < 500):
+                    continue
+                if norm_status_class == "5xx" and not (eff_status is not None and 500 <= eff_status < 600):
+                    continue
+                if norm_status_class == "timeout" and not is_timeout:
+                    continue
+                if norm_status_class == "error" and not is_failed:
+                    continue
+            if only_errors and not is_failed:
+                continue
+            if norm_search:
+                hay = f"{eff_host} {eff_method} {eff_path} {eff_action} {wf_key} {eff_transport}".lower()
+                if norm_search not in hay:
+                    continue
+
+            occ_at = str(r.get("occurred_at") or "")
+            if occ_at and (data_as_of is None or occ_at > data_as_of):
+                data_as_of = occ_at
+            dur_raw = r.get("duration_ms")
+            dur_val: float | None = float(dur_raw) if dur_raw is not None else None
+            if dur_val is not None:
+                all_durations.append(dur_val)
+                if dur_val >= 3000:
+                    total_slow += 1
+
+            total_requests += 1
+            if is_timeout:
+                total_timeout += 1
+            if is_failed:
+                total_failed += 1
+            else:
+                total_success += 1
+            unique_hosts.add(eff_host)
+            unique_workflows.add(wf_key)
+
+            gkey = (eff_host, eff_method, eff_path, eff_action, eff_transport)
+            g = groups.get(gkey)
+            if g is None:
+                g = {
+                    "endpointKey": f"{eff_host}|{eff_method}|{eff_path}|{eff_action}|{eff_transport}",
+                    "apiHost": eff_host,
+                    "httpMethod": eff_method,
+                    "apiPath": eff_path,
+                    "apiAction": eff_action or None,
+                    "transport": eff_transport,
+                    "requestKind": eff_req_kind,
+                    "totalCount": 0,
+                    "successCount": 0,
+                    "failedCount": 0,
+                    "timeoutCount": 0,
+                    "durations": [],
+                    "statusCodes": defaultdict(int),
+                    "workflows": {},
+                    "lastSeenAt": occ_at,
+                    "lastErrorCode": None,
+                    "lastErrorCategory": None,
+                    "sampleRun": None,
+                    "sampleErrorRun": None,
+                }
+                groups[gkey] = g
+
+            g["totalCount"] += 1
+            if is_timeout:
+                g["timeoutCount"] += 1
+            if is_failed:
+                g["failedCount"] += 1
+                if g["lastErrorCode"] is None and r.get("error_code"):
+                    g["lastErrorCode"] = str(r["error_code"])
+                    g["lastErrorCategory"] = str(r["error_category"]) if r.get("error_category") else None
+            else:
+                g["successCount"] += 1
+
+            if occ_at > g["lastSeenAt"]:
+                g["lastSeenAt"] = occ_at
+            if dur_val is not None:
+                g["durations"].append(dur_val)
+            sc_key = str(eff_status) if eff_status is not None else ("timeout" if is_timeout else ("err" if is_failed else "ok"))
+            g["statusCodes"][sc_key] += 1
+
+            wg = g["workflows"].setdefault(wf_key, {"workflowId": wf_key, "count": 0, "errorCount": 0})
+            wg["count"] += 1
+            if is_failed:
+                wg["errorCount"] += 1
+
+            run_id = str(r.get("run_id") or "").strip()
+            inst_id = str(r.get("installation_id") or "").strip()
+            if run_id and inst_id:
+                sample_obj = {
+                    "installationId": inst_id,
+                    "runId": run_id,
+                    "workflowId": wf_raw or None,
+                    "occurredAt": occ_at,
+                }
+                if g["sampleRun"] is None:
+                    g["sampleRun"] = sample_obj
+                if is_failed and g["sampleErrorRun"] is None:
+                    g["sampleErrorRun"] = sample_obj
+
+        items: list[dict[str, Any]] = []
+        for g in groups.values():
+            durs: list[float] = g["durations"]
+            wf_list = sorted(g["workflows"].values(), key=lambda x: (-x["count"], x["workflowId"]))
+            total_c = int(g["totalCount"])
+            succ_c = int(g["successCount"])
+            fail_c = int(g["failedCount"])
+            items.append(
+                {
+                    "endpointKey": g["endpointKey"],
+                    "apiHost": g["apiHost"],
+                    "httpMethod": g["httpMethod"],
+                    "apiPath": g["apiPath"],
+                    "apiAction": g["apiAction"],
+                    "transport": g["transport"],
+                    "requestKind": g["requestKind"],
+                    "workflows": wf_list,
+                    "primaryWorkflowId": wf_list[0]["workflowId"] if wf_list else "__unscoped__",
+                    "totalCount": total_c,
+                    "successCount": succ_c,
+                    "failedCount": fail_c,
+                    "timeoutCount": int(g["timeoutCount"]),
+                    "successRate": round(succ_c / total_c, 4) if total_c > 0 else None,
+                    "errorRate": round(fail_c / total_c, 4) if total_c > 0 else None,
+                    "avgDurationMs": round(sum(durs) / len(durs), 1) if durs else None,
+                    "p50DurationMs": round(percentile(durs, 50), 1) if durs else None,
+                    "p95DurationMs": round(percentile(durs, 95), 1) if durs else None,
+                    "maxDurationMs": round(max(durs), 1) if durs else None,
+                    "statusCodes": dict(g["statusCodes"]),
+                    "lastSeenAt": g["lastSeenAt"] or None,
+                    "lastErrorCode": g["lastErrorCode"],
+                    "lastErrorCategory": g["lastErrorCategory"],
+                    "sampleRun": g["sampleErrorRun"] or g["sampleRun"],
+                }
+            )
+
+        sort_key = (sort_by or "errors").strip().lower()
+        if sort_key == "count":
+            items.sort(key=lambda x: (-x["totalCount"], -x["failedCount"], x["apiHost"], x["apiPath"]))
+        elif sort_key == "errorrate":
+            items.sort(key=lambda x: (-(x["errorRate"] or 0.0), -x["failedCount"], -x["totalCount"]))
+        elif sort_key == "p95":
+            items.sort(key=lambda x: (-(x["p95DurationMs"] or -1.0), -x["totalCount"]))
+        elif sort_key == "lastseen":
+            items.sort(key=lambda x: (x["lastSeenAt"] or ""), reverse=True)
+        else:
+            items.sort(key=lambda x: (-x["failedCount"], -x["totalCount"], x["apiHost"], x["apiPath"]))
+
+        total_endpoints = len(items)
+        paged = items[safe_offset : safe_offset + safe_limit]
+
+        return {
+            "organizationId": scope.organization_id,
+            "reportTimezone": tr.timezone,
+            "generatedAt": utc_now_iso(),
+            "dataAsOf": data_as_of,
+            "effectiveFilter": {
+                "from": date_from,
+                "to": date_to,
+                "workflowId": workflow_id,
+                "apiHost": norm_host_filter,
+                "transport": norm_transport_filter,
+                "statusClass": norm_status_class,
+                "search": norm_search,
+                "onlyErrors": bool(only_errors),
+                "includeUnscoped": bool(include_unscoped),
+                "includeBridgeRpc": bool(include_bridge_rpc),
+            },
+            "summary": {
+                "totalRequests": total_requests,
+                "successCount": total_success,
+                "failedCount": total_failed,
+                "timeoutCount": total_timeout,
+                "successRate": round(total_success / total_requests, 4) if total_requests > 0 else None,
+                "errorRate": round(total_failed / total_requests, 4) if total_requests > 0 else None,
+                "uniqueHosts": len(unique_hosts),
+                "uniqueEndpoints": total_endpoints,
+                "uniqueWorkflows": len(unique_workflows),
+                "p50DurationMs": round(percentile(all_durations, 50), 1) if all_durations else None,
+                "p95DurationMs": round(percentile(all_durations, 95), 1) if all_durations else None,
+                "slowCount": total_slow,
+            },
+            "facets": {
+                "hosts": sorted(host_facets.values(), key=lambda x: (-x["count"], x["host"]))[:100],
+                "transports": [
+                    {"transport": k, "count": v}
+                    for k, v in sorted(transport_facets.items(), key=lambda kv: (-kv[1], kv[0]))
+                ],
+                "workflows": sorted(workflow_facets.values(), key=lambda x: (-x["count"], x["workflowId"]))[:100],
+            },
+            "total": total_endpoints,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": paged,
         }
 
     def get_department_analytics(

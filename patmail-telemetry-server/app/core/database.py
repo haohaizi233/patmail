@@ -1783,6 +1783,86 @@ class Database:
             # CR-05: Idempotently backfill business_outcome_facts.item_count from raw telemetry_events.metrics_json.
             backfill_outcome_item_counts_in_tx(cur, self)
 
+    def ensure_phase13_network_schema(self) -> None:
+        """Idempotently add indexed network observability columns to telemetry_events and backfill legacy rows."""
+        net_cols: list[tuple[str, str]] = [
+            ("api_host", "TEXT"),
+            ("api_path", "TEXT"),
+            ("api_action", "TEXT"),
+            ("http_method", "TEXT"),
+            ("http_status", "INTEGER"),
+            ("transport", "TEXT"),
+        ]
+        network_event_types = (
+            "api.request.completed",
+            "api.request.failed",
+            "api.request.timeout",
+            "agent.request.completed",
+            "agent.request.failed",
+            "download.completed",
+            "download.failed",
+            "download.interrupted",
+        )
+        with self.transaction() as conn:
+            cur = conn.cursor()
+            if self.is_postgres:
+                for col_name, col_type in net_cols:
+                    cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_events)")
+                existing = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                if not existing:
+                    return
+                for col_name, col_type in net_cols:
+                    if col_name not in existing:
+                        cur.execute(f"ALTER TABLE telemetry_events ADD COLUMN {col_name} {col_type}")
+
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_events_net_org_type_time "
+                "ON telemetry_events (organization_id, event_type, occurred_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_events_net_host_path "
+                "ON telemetry_events (organization_id, api_host, api_path, occurred_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_events_net_wf "
+                "ON telemetry_events (organization_id, workflow_id, api_host, occurred_at_us)"
+            )
+
+            ph = ", ".join(["?"] * len(network_event_types))
+            cur.execute(
+                self.adapt_sql(
+                    f"SELECT event_id, event_type, attributes_json FROM telemetry_events "
+                    f"WHERE event_type IN ({ph}) AND api_host IS NULL AND attributes_json IS NOT NULL"
+                ),
+                network_event_types,
+            )
+            rows = cur.fetchall()
+            for row in rows:
+                ev_id = str(row["event_id"] if hasattr(row, "keys") else row[0])
+                ev_type = str(row["event_type"] if hasattr(row, "keys") else row[1])
+                raw_attrs = row["attributes_json"] if hasattr(row, "keys") else row[2]
+                if not raw_attrs:
+                    continue
+                try:
+                    attrs = json.loads(str(raw_attrs)) if isinstance(raw_attrs, str) else raw_attrs
+                except Exception:
+                    continue
+                if not isinstance(attrs, dict):
+                    continue
+                api_host, api_path, api_action, http_method, http_status, transport = extract_network_columns(
+                    ev_type, attrs
+                )
+                if any(v is not None for v in (api_host, api_path, api_action, http_method, http_status, transport)):
+                    cur.execute(
+                        self.adapt_sql(
+                            "UPDATE telemetry_events SET api_host = ?, api_path = ?, api_action = ?, "
+                            "http_method = ?, http_status = ?, transport = ? WHERE event_id = ?"
+                        ),
+                        (api_host, api_path, api_action, http_method, http_status, transport, ev_id),
+                    )
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:
@@ -1792,6 +1872,76 @@ class Database:
             return True
         except Exception:
             return False
+
+
+def extract_network_columns(
+    event_type: str,
+    attrs: dict[str, Any] | None,
+) -> tuple[str | None, str | None, str | None, str | None, int | None, str | None]:
+    """Extract normalized indexed network columns from event type + sanitized attributes."""
+    if not attrs:
+        attrs = {}
+    is_bridge = attrs.get("module") == "full-page-bridge"
+    is_agent = event_type.startswith("agent.request.")
+    is_download = event_type.startswith("download.")
+
+    raw_host = attrs.get("apiHost")
+    if isinstance(raw_host, str) and raw_host.strip():
+        api_host: str | None = raw_host.strip().lower()[:128]
+    elif is_agent and isinstance(attrs.get("provider"), str) and str(attrs["provider"]).strip():
+        api_host = str(attrs["provider"]).strip().lower()[:128]
+    elif is_bridge:
+        api_host = "extension-bridge"
+    else:
+        api_host = None
+
+    raw_path = attrs.get("apiPath")
+    if isinstance(raw_path, str) and raw_path.strip():
+        api_path: str | None = raw_path.strip()[:160]
+    elif is_bridge and isinstance(attrs.get("messageType"), str) and str(attrs["messageType"]).strip():
+        api_path = f"/bridge/{str(attrs['messageType']).strip()}"[:160]
+    else:
+        api_path = None
+
+    raw_action = attrs.get("apiAction") or attrs.get("messageType") or attrs.get("action")
+    if isinstance(raw_action, str) and raw_action.strip():
+        api_action: str | None = raw_action.strip()[:120]
+    elif is_agent and isinstance(attrs.get("model"), str) and str(attrs["model"]).strip():
+        api_action = str(attrs["model"]).strip()[:120]
+    else:
+        api_action = None
+
+    raw_method = attrs.get("httpMethod")
+    http_method: str | None = (
+        raw_method.strip().upper()[:16] if isinstance(raw_method, str) and raw_method.strip() else None
+    )
+
+    raw_status = attrs.get("httpStatus")
+    http_status: int | None = None
+    if isinstance(raw_status, bool):
+        http_status = None
+    elif isinstance(raw_status, (int, float)):
+        s_int = int(raw_status)
+        if 0 <= s_int <= 999:
+            http_status = s_int
+    elif isinstance(raw_status, str) and raw_status.strip().isdigit():
+        s_int = int(raw_status.strip())
+        if 0 <= s_int <= 999:
+            http_status = s_int
+
+    raw_transport = attrs.get("transport")
+    if isinstance(raw_transport, str) and raw_transport.strip():
+        transport: str | None = raw_transport.strip()[:48]
+    elif is_bridge:
+        transport = "extension-bridge"
+    elif is_agent:
+        transport = "llm-fetch"
+    elif is_download:
+        transport = "chrome-download"
+    else:
+        transport = None
+
+    return api_host, api_path, api_action, http_method, http_status, transport
 
 
 def backfill_outcome_item_counts_in_tx(
