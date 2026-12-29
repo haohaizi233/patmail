@@ -1,5 +1,5 @@
 -- Phase 12.4: Remote Sync Command Center, Leasing, Previews, Audits & Multi-Process Concurrency Slots
--- Idempotent PostgreSQL DDL; SQLite equivalent is applied by Database.ensure_phase12_4_schema().
+-- Idempotent PostgreSQL DDL. SQLite equivalent is applied by Database.ensure_phase12_4_schema().
 
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS device_alias TEXT;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS remote_sync_protocol_version INTEGER;
@@ -150,12 +150,7 @@ CREATE TABLE IF NOT EXISTS sync_global_leases (
 CREATE INDEX IF NOT EXISTS idx_sync_global_leases_exp
     ON sync_global_leases (expires_at_us);
 
--- Phase 12.4 W11 partial & composite analytics indexes (PG16 + SQLite)
-CREATE INDEX IF NOT EXISTS idx_events_org_opened_occurred_us
-    ON telemetry_events (organization_id, occurred_at_us)
-    WHERE event_type = 'workflow.opened';
-CREATE INDEX IF NOT EXISTS idx_events_org_inelig_occurred_us
-    ON telemetry_events (organization_id, occurred_at_us)
-    WHERE measurement_eligible = 0;
-CREATE INDEX IF NOT EXISTS idx_batches_org_inst_received_us
-    ON telemetry_batches (organization_id, installation_id, received_at_us);
+-- Phase 12.4 W11 partial & composite analytics indexes (idx_events_org_opened_occurred_us,
+-- idx_events_org_inelig_occurred_us, idx_batches_org_inst_received_us) are created idempotently
+-- by Database.ensure_phase12_4_schema() AFTER ensure_phase10_3r2_schema() and
+-- ensure_phase10_3r52e_schema() ensure measurement_eligible / occurred_at_us columns exist.

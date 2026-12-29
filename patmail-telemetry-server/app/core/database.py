@@ -122,9 +122,9 @@ class Database:
         with self.transaction() as conn:
             if self.is_postgres:
                 with conn.cursor() as cur:
-                    for raw_stmt in ddl.split(";"):
-                        lines = [ln for ln in raw_stmt.splitlines() if not ln.strip().startswith("--")]
-                        stmt = "\n".join(lines).strip()
+                    cleaned = "\n".join(ln for ln in ddl.splitlines() if not ln.strip().startswith("--"))
+                    for raw_stmt in cleaned.split(";"):
+                        stmt = raw_stmt.strip()
                         if stmt:
                             cur.execute(stmt)
             else:
@@ -1269,8 +1269,7 @@ class Database:
                 "created_at_us BIGINT NOT NULL)"
             )
             cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_sync_commands_org_created "
-                "ON sync_commands (organization_id, created_at_us DESC)"
+                "CREATE INDEX IF NOT EXISTS idx_sync_commands_org_created ON sync_commands (organization_id, created_at_us DESC)"
             )
             cur.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_commands_org_idem "
@@ -1322,10 +1321,7 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_sync_targets_cmd_status "
                 "ON sync_command_targets (organization_id, command_id, status)"
             )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_sync_targets_lease "
-                "ON sync_command_targets (status, lease_until_us)"
-            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sync_targets_lease ON sync_command_targets (status, lease_until_us)")
             cur.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_targets_active_device "
                 "ON sync_command_targets (organization_id, installation_id) "
@@ -1362,10 +1358,7 @@ class Database:
                 "lease_generation INTEGER NOT NULL, "
                 "expires_at_us BIGINT NOT NULL)"
             )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_sync_global_leases_exp "
-                "ON sync_global_leases (expires_at_us)"
-            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sync_global_leases_exp ON sync_global_leases (expires_at_us)")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_org_opened_occurred_us "
                 "ON telemetry_events (organization_id, occurred_at_us) "
