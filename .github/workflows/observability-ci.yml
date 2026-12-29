@@ -89,6 +89,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-phase12-0-sqlite-evidence
           path: |
             artifacts/observability/phase12-0/**
@@ -196,6 +197,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-postgres-evidence
           path: |
             artifacts/observability/postgres-test-evidence.json
@@ -421,6 +423,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-dynamic-coverage
           path: |
             artifacts/observability/workflow-coverage.json
@@ -495,6 +498,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-browser-e2e
           path: |
             artifacts/observability/browser-e2e-report.json
@@ -562,6 +566,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-console-e2e
           path: |
             artifacts/observability/phase11-1/**
@@ -620,6 +625,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: r52f-chromium-idb-evidence
           path: artifacts/observability/r52f-chromium-idb.json
 
@@ -674,6 +680,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: r52f-sdk-fast
           path: |
             artifacts/observability/r52f-sdk-1000.json
@@ -730,6 +737,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: r52f-sdk-50000
           path: artifacts/observability/r52f-sdk-50000.json
 
@@ -902,6 +910,7 @@ jobs:
       - name: Upload merged observability evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: observability-merged-evidence
           path: artifacts/observability/merged-evidence.json
 
@@ -954,5 +963,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: observability-phase12-2-pg-scale
           path: artifacts/observability/phase12-2/**
