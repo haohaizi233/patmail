@@ -459,9 +459,36 @@ class TelemetryRepository:
         cohort_high_water_seq: int | None = None,
         command_id: str | None = None,
         lease_generation: int | None = None,
+        is_remote_command: bool = False,
+        remote_command_validator: Any | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
+        from app.domain.remote_sync import RemoteSyncError, sha256_digest
+
         now = utc_now_iso()
         now_us = parse_rfc3339_utc(now)[2]
+        remote_mode = bool(
+            is_remote_command
+            or command_id
+            or lease_generation is not None
+            or (sync_trigger or "").strip().lower() == "remote_command"
+            or (root_trigger or "").strip().lower() == "remote_command"
+        )
+        batch_request_digest: str | None = None
+        if remote_mode:
+            if not command_id or lease_generation is None:
+                raise RemoteSyncError(400, "MISSING_COMMAND_CONTEXT", "远程同步批次必须同时提供 commandId 和 leaseGeneration")
+            batch_request_digest = sha256_digest(
+                {
+                    "installationId": installation_id,
+                    "commandId": command_id,
+                    "leaseGeneration": int(lease_generation),
+                    "firstSequence": int(first_sequence),
+                    "lastSequence": int(last_sequence),
+                    "events": sorted((ev.eventId, canonical_event_digest(raw_ev)) for ev, raw_ev in events),
+                    "preRejected": sorted((r.eventId, r.errorCode) for r in pre_rejected),
+                }
+            )
+
         accepted: list[str] = []
         duplicates: list[str] = []
         rejected: list[RejectedEvent] = list(pre_rejected)
@@ -469,8 +496,54 @@ class TelemetryRepository:
         touched_runs: set[tuple[str, str, str]] = set()
         touched_ops: set[tuple[str, str, str, str, str]] = set()
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(immediate=remote_mode) as conn:
             cur = conn.cursor()
+            if remote_mode:
+                # 1. Exact replay of an already-committed remote batch returns the original immutable facts.
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT organization_id, installation_id, command_id, lease_generation, "
+                        "request_digest, response_snapshot_json FROM telemetry_batches WHERE batch_id = ?"
+                    ),
+                    (batch_id,),
+                )
+                existing_batch_row = cur.fetchone()
+                if existing_batch_row is not None:
+                    eb = _row_to_dict(existing_batch_row)
+                    same_context = (
+                        str(eb.get("organization_id") or "") == organization_id
+                        and str(eb.get("installation_id") or "") == installation_id
+                        and str(eb.get("command_id") or "") == str(command_id)
+                        and eb.get("lease_generation") is not None
+                        and int(eb["lease_generation"]) == int(lease_generation)  # type: ignore[arg-type]
+                        and eb.get("request_digest") == batch_request_digest
+                        and bool(eb.get("response_snapshot_json"))
+                    )
+                    if same_context:
+                        snap = json.loads(str(eb["response_snapshot_json"]))
+                        snap_accepted = [str(x) for x in (snap.get("acceptedEventIds") or [])]
+                        snap_duplicates = [str(x) for x in (snap.get("duplicateEventIds") or [])]
+                        snap_rejected = [
+                            RejectedEvent.model_validate(r) if isinstance(r, dict) else r
+                            for r in (snap.get("rejectedEvents") or [])
+                        ]
+                        return snap_accepted, snap_duplicates, snap_rejected
+                    raise RemoteSyncError(409, "BATCH_ID_CONFLICT", "批次编号已被不同内容或命令上下文占用")
+
+                # 2. New remote batch must pass shared transactional command admission check BEFORE writing any event.
+                if remote_command_validator is not None:
+                    remote_command_validator(
+                        cur,
+                        org_id=organization_id,
+                        inst_id=installation_id,
+                        command_id=str(command_id),
+                        lease_generation=int(lease_generation),  # type: ignore[arg-type]
+                        operation="ingest_batch",
+                        now_us=now_us,
+                        now_iso=now,
+                        events=events,
+                    )
+
             for ev, raw_ev in events:
                 digest = canonical_event_digest(raw_ev)
 
@@ -644,14 +717,27 @@ class TelemetryRepository:
             for org_id, inst_id, run_id in touched_runs:
                 self._rebuild_run_projection(cur, org_id, inst_id, run_id, now)
 
+            response_snapshot_json = (
+                json.dumps(
+                    {
+                        "acceptedEventIds": accepted,
+                        "duplicateEventIds": duplicates,
+                        "rejectedEvents": [r.model_dump() for r in rejected],
+                    },
+                    ensure_ascii=False,
+                )
+                if remote_mode
+                else None
+            )
             cur.execute(
                 self.db.adapt_sql(
                     "INSERT INTO telemetry_batches (batch_id, organization_id, installation_id, first_sequence, "
                     "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, "
                     "received_at_us, sync_trigger, queue_remaining, sync_session_id, root_trigger, "
                     "parent_sync_session_id, retry_of_session_id, policy_revision, effective_window_start, "
-                    "effective_window_end, effective_timezone, cohort_high_water_seq, command_id, lease_generation) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "effective_window_end, effective_timezone, cohort_high_water_seq, command_id, lease_generation, "
+                    "request_digest, response_snapshot_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (batch_id) DO NOTHING"
                 ),
                 (
@@ -679,9 +765,32 @@ class TelemetryRepository:
                     cohort_high_water_seq,
                     command_id,
                     lease_generation,
+                    batch_request_digest,
+                    response_snapshot_json,
                 ),
             )
             is_new_batch = cur.rowcount > 0
+            if remote_mode and is_new_batch and command_id and lease_generation is not None:
+                for eid in accepted:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "INSERT INTO sync_command_target_events ("
+                            "organization_id, command_id, installation_id, event_id, source_kind, lease_generation, recorded_at_us"
+                            ") VALUES (?, ?, ?, ?, 'batch_accepted', ?, ?) "
+                            "ON CONFLICT (organization_id, command_id, installation_id, event_id, source_kind) DO NOTHING"
+                        ),
+                        (organization_id, str(command_id), installation_id, eid, int(lease_generation), now_us),
+                    )
+                for eid in duplicates:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "INSERT INTO sync_command_target_events ("
+                            "organization_id, command_id, installation_id, event_id, source_kind, lease_generation, recorded_at_us"
+                            ") VALUES (?, ?, ?, ?, 'batch_duplicate', ?, ?) "
+                            "ON CONFLICT (organization_id, command_id, installation_id, event_id, source_kind) DO NOTHING"
+                        ),
+                        (organization_id, str(command_id), installation_id, eid, int(lease_generation), now_us),
+                    )
             if is_new_batch and rejected:
                 rej_groups: dict[tuple[str, int, str | None, str | None, str | None], int] = {}
                 for rj in rejected:

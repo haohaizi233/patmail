@@ -158,9 +158,9 @@ class _TrackedConnection:
 
 
 @contextmanager
-def _instrumented_transaction(self: Database) -> Iterator[Any]:
+def _instrumented_transaction(self: Database, *, immediate: bool = False) -> Iterator[Any]:
     nodeid = _CURRENT_TEST_NODE
-    with _ORIG_DB_TRANSACTION(self) as conn:
+    with _ORIG_DB_TRANSACTION(self, immediate=immediate) as conn:
         yield _TrackedConnection(conn, nodeid, self.is_postgres)
 
 

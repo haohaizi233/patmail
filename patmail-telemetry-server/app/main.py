@@ -1010,31 +1010,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         ingest_t0 = time.perf_counter()
         eff_win_doc = batch.effectiveWindow or {}
-        accepted, duplicates, rejected = repo.ingest_events_atomic(
-            batch_id=batch.batchId,
-            installation_id=batch.installationId,
-            organization_id=str(inst["organization_id"]),
-            department_id=inst.get("department_id"),
-            first_sequence=batch.firstSequence,
-            last_sequence=batch.lastSequence,
-            events=valid_events,
-            pre_rejected=pre_rejected,
-            event_eligibility=event_eligibility,
-            rejection_meta=rejection_meta,
-            sync_trigger=batch_sync_trigger,
-            queue_remaining=batch.queueRemaining,
-            sync_session_id=batch.syncSessionId,
-            root_trigger=batch.rootTrigger,
-            parent_sync_session_id=batch.parentSyncSessionId,
-            retry_of_session_id=batch.retryOfSessionId,
-            policy_revision=batch.policyRevision,
-            effective_window_start=eff_win_doc.get("windowStart"),
-            effective_window_end=eff_win_doc.get("windowEnd"),
-            effective_timezone=eff_win_doc.get("timezone"),
-            cohort_high_water_seq=batch.cohortHighWaterSeq,
-            command_id=batch.commandId,
-            lease_generation=batch.leaseGeneration,
+        is_remote_batch = bool(
+            batch.commandId
+            or batch.leaseGeneration is not None
+            or batch_sync_trigger == "remote_command"
+            or (batch.rootTrigger or "").strip().lower() == "remote_command"
         )
+        try:
+            accepted, duplicates, rejected = repo.ingest_events_atomic(
+                batch_id=batch.batchId,
+                installation_id=batch.installationId,
+                organization_id=str(inst["organization_id"]),
+                department_id=inst.get("department_id"),
+                first_sequence=batch.firstSequence,
+                last_sequence=batch.lastSequence,
+                events=valid_events,
+                pre_rejected=pre_rejected,
+                event_eligibility=event_eligibility,
+                rejection_meta=rejection_meta,
+                sync_trigger=batch_sync_trigger,
+                queue_remaining=batch.queueRemaining,
+                sync_session_id=batch.syncSessionId,
+                root_trigger=batch.rootTrigger,
+                parent_sync_session_id=batch.parentSyncSessionId,
+                retry_of_session_id=batch.retryOfSessionId,
+                policy_revision=batch.policyRevision,
+                effective_window_start=eff_win_doc.get("windowStart"),
+                effective_window_end=eff_win_doc.get("windowEnd"),
+                effective_timezone=eff_win_doc.get("timezone"),
+                cohort_high_water_seq=batch.cohortHighWaterSeq,
+                command_id=batch.commandId,
+                lease_generation=batch.leaseGeneration,
+                is_remote_command=is_remote_batch,
+                remote_command_validator=remote_sync_repo.validate_command_access_in_tx if is_remote_batch else None,
+            )
+        except RemoteSyncError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"errorCode": exc.error_code, "message": exc.message, **exc.extra},
+            ) from exc
         ops_metrics.record_ingest_batch(
             received=len(batch.events),
             accepted=len(accepted),

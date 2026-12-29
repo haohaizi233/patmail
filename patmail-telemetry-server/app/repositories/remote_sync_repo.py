@@ -807,6 +807,199 @@ class RemoteSyncRepository:
             "policyRevision": policy_rev,
         }
 
+    def validate_command_access_in_tx(
+        self,
+        cur: Any,
+        *,
+        org_id: str,
+        inst_id: str,
+        command_id: str,
+        lease_generation: int | None,
+        operation: str,
+        now_us: int,
+        now_iso: str,
+        events: list[tuple[Any, dict[str, Any]]] | None = None,
+        finish_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Shared transactional admission check for batch ingest, reconcile, progress, and finish.
+
+        Locks sync_commands BEFORE sync_command_targets on PostgreSQL to match cancel_command
+        and eliminate AB-BA deadlocks across concurrent workers.
+        """
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT organization_id, credential_revoked FROM installations WHERE installation_id = ?"
+            ),
+            (inst_id,),
+        )
+        inst_row = cur.fetchone()
+        if not inst_row:
+            raise RemoteSyncError(403, "DEVICE_REVOKED", "终端不存在或凭证已撤销")
+        inst_d = _row_dict(inst_row)
+        if str(inst_d.get("organization_id") or "") != org_id:
+            raise RemoteSyncError(403, "COMMAND_ORG_MISMATCH", "终端组织与命令组织不一致")
+        if int(inst_d.get("credential_revoked") or 0) == 1:
+            raise RemoteSyncError(403, "DEVICE_REVOKED", "终端凭证已被撤销，拒绝远程同步操作")
+
+        for_update = " FOR UPDATE" if self.db.is_postgres else ""
+        cur.execute(
+            self.db.adapt_sql(
+                f"SELECT * FROM sync_commands WHERE organization_id = ? AND command_id = ?{for_update}"
+            ),
+            (org_id, command_id),
+        )
+        cmd_row = cur.fetchone()
+        if not cmd_row:
+            raise RemoteSyncError(404, "COMMAND_NOT_FOUND", "命令不存在或无权访问")
+        cmd = _row_dict(cmd_row)
+
+        cur.execute(
+            self.db.adapt_sql(
+                f"SELECT * FROM sync_command_targets "
+                f"WHERE organization_id = ? AND command_id = ? AND installation_id = ?{for_update}"
+            ),
+            (org_id, command_id, inst_id),
+        )
+        tgt_row = cur.fetchone()
+        if not tgt_row:
+            raise RemoteSyncError(404, "COMMAND_TARGET_NOT_FOUND", "命令目标不存在或无权访问")
+        target = _row_dict(tgt_row)
+
+        policy, _pol_rev = self._get_org_remote_sync_policy(cur, org_id)
+        cmd_type = str(cmd.get("command_type") or "")
+        allowed_types = set(policy.get("allowedCommandTypes") or [])
+        policy_enabled = bool(policy.get("enabled", False)) and cmd_type in allowed_types
+
+        if lease_generation is None or int(lease_generation) < 1:
+            raise RemoteSyncError(400, "MISSING_LEASE_GENERATION", "必须提供合法的 leaseGeneration")
+        gen = int(lease_generation)
+
+        if operation == "finish":
+            if target.get("finish_digest"):
+                if finish_digest is not None and str(target["finish_digest"]) == finish_digest:
+                    if int(target.get("lease_generation") or 0) == gen:
+                        return {
+                            "command": cmd,
+                            "target": target,
+                            "policy": policy,
+                            "policyEnabled": policy_enabled,
+                            "filter": json.loads(str(cmd.get("filter_snapshot_json") or "{}")),
+                            "idempotentReplay": True,
+                        }
+                    raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期，拒绝覆盖终态")
+                raise RemoteSyncError(409, "FINISH_CONTENT_CONFLICT", "同命令终态回执内容与已提交事实冲突")
+            if int(target.get("lease_generation") or 0) != gen:
+                raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期，拒绝覆盖终态")
+            t_status = str(target.get("status") or "")
+            if t_status in TERMINAL_TARGET_STATUSES:
+                raise RemoteSyncError(409, "TARGET_ALREADY_TERMINAL", "目标已处于终态")
+            if t_status not in ("leased", "running", "paused_busy"):
+                raise RemoteSyncError(409, "TARGET_NOT_LEASED", "目标当前未持有有效租约")
+            lease_until_us = target.get("lease_until_us")
+            if lease_until_us is not None and int(lease_until_us) <= now_us:
+                raise RemoteSyncError(409, "LEASE_EXPIRED", "当前租约已过期，请重新领取")
+            return {
+                "command": cmd,
+                "target": target,
+                "policy": policy,
+                "policyEnabled": policy_enabled,
+                "filter": json.loads(str(cmd.get("filter_snapshot_json") or "{}")),
+                "idempotentReplay": False,
+            }
+
+        if int(target.get("lease_generation") or 0) != gen:
+            raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期，请停止继续发送")
+
+        t_status = str(target.get("status") or "")
+        if operation == "progress":
+            if t_status in TERMINAL_TARGET_STATUSES:
+                raise RemoteSyncError(409, "TARGET_ALREADY_TERMINAL", "目标已处于终态，拒绝旧进度回退")
+            if t_status not in ("leased", "running"):
+                raise RemoteSyncError(409, "TARGET_NOT_LEASED", "目标当前未处于可执行租约状态")
+            lease_until_us = target.get("lease_until_us")
+            if lease_until_us is not None and int(lease_until_us) <= now_us:
+                raise RemoteSyncError(409, "LEASE_EXPIRED", "当前租约已过期，请停止继续发送")
+            return {
+                "command": cmd,
+                "target": target,
+                "policy": policy,
+                "policyEnabled": policy_enabled,
+                "filter": json.loads(str(cmd.get("filter_snapshot_json") or "{}")),
+                "idempotentReplay": False,
+            }
+
+        # Strict admission gates for ingest_batch & reconcile_page
+        if cmd.get("cancelled_at") or t_status == "cancelled":
+            raise RemoteSyncError(409, "COMMAND_CANCELLED", "命令已取消，拒绝接收新批次或对账请求")
+        if t_status == "revoked":
+            raise RemoteSyncError(403, "DEVICE_REVOKED", "目标终端已撤销")
+        if t_status in TERMINAL_TARGET_STATUSES:
+            raise RemoteSyncError(409, "TARGET_ALREADY_TERMINAL", "目标已处于终态，拒绝继续写入")
+        if t_status not in ("leased", "running"):
+            raise RemoteSyncError(409, "TARGET_NOT_LEASED", "目标当前未持有有效租约")
+        if not policy_enabled:
+            raise RemoteSyncError(409, "REMOTE_SYNC_POLICY_DISABLED", "远程同步策略已关闭或不允许该命令类型")
+        if int(cmd["expires_at_us"]) <= now_us:
+            raise RemoteSyncError(409, "COMMAND_EXPIRED", "命令已过期，拒绝继续写入")
+        lease_until_us = target.get("lease_until_us")
+        if lease_until_us is None or int(lease_until_us) <= now_us:
+            raise RemoteSyncError(409, "LEASE_EXPIRED", "租约已过期，请重新领取后重试")
+        if operation == "reconcile_page" and cmd_type != "RECONCILE_RETAINED":
+            raise RemoteSyncError(400, "COMMAND_TYPE_MISMATCH", "仅 RECONCILE_RETAINED 命令支持对账接口")
+
+        flt = json.loads(str(cmd.get("filter_snapshot_json") or "{}"))
+        if operation == "ingest_batch" and events:
+            f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
+            f_to_us = parse_rfc3339_utc(str(flt["occurredTo"]))[2] if flt.get("occurredTo") else None
+            allowed_wfs = set(flt.get("workflowIds") or [])
+            for ev_obj, _raw in events:
+                try:
+                    _d, _c, ev_us = parse_rfc3339_utc(str(ev_obj.occurredAt))
+                except ValueError as exc:
+                    raise RemoteSyncError(
+                        400, "COMMAND_FILTER_SCOPE_VIOLATION", "事件时间无效，超出冻结过滤范围"
+                    ) from exc
+                if (f_from_us is not None and ev_us < f_from_us) or (f_to_us is not None and ev_us >= f_to_us):
+                    raise RemoteSyncError(
+                        400, "COMMAND_FILTER_SCOPE_VIOLATION", f"事件 {ev_obj.eventId} 时间超出命令冻结过滤范围"
+                    )
+                ev_wf = ev_obj.workflow.workflowId if ev_obj.workflow else None
+                if allowed_wfs and (not ev_wf or ev_wf not in allowed_wfs):
+                    raise RemoteSyncError(
+                        400, "COMMAND_FILTER_SCOPE_VIOLATION", f"事件 {ev_obj.eventId} 工作流超出命令冻结过滤范围"
+                    )
+
+        return {
+            "command": cmd,
+            "target": target,
+            "policy": policy,
+            "policyEnabled": policy_enabled,
+            "filter": flt,
+            "idempotentReplay": False,
+        }
+
+    def record_target_event_proof_in_tx(
+        self,
+        cur: Any,
+        *,
+        org_id: str,
+        command_id: str,
+        inst_id: str,
+        event_id: str,
+        source_kind: str,
+        lease_generation: int,
+        now_us: int,
+    ) -> None:
+        cur.execute(
+            self.db.adapt_sql(
+                "INSERT INTO sync_command_target_events ("
+                "organization_id, command_id, installation_id, event_id, source_kind, lease_generation, recorded_at_us"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (organization_id, command_id, installation_id, event_id, source_kind) DO NOTHING"
+            ),
+            (org_id, command_id, inst_id, event_id, source_kind, int(lease_generation), int(now_us)),
+        )
+
     def report_progress(self, inst: dict[str, Any], command_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         org_id = str(inst["organization_id"])
         inst_id = str(inst["installation_id"])
@@ -816,40 +1009,38 @@ class RemoteSyncRepository:
         status = str(payload.get("status") or "running")
         now_dt, now_iso, now_us = _now_utc()
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(immediate=True) as conn:
             cur = conn.cursor()
             self._update_installation_activity(cur, org_id, inst_id, now_iso, now_us, None, payload.get("activity"))
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT t.*, c.cancelled_at, c.expires_at_us FROM sync_command_targets t "
-                    "JOIN sync_commands c ON c.command_id = t.command_id AND c.organization_id = t.organization_id "
-                    "WHERE t.organization_id = ? AND t.command_id = ? AND t.installation_id = ?"
-                ),
-                (org_id, command_id, inst_id),
+            checked = self.validate_command_access_in_tx(
+                cur,
+                org_id=org_id,
+                inst_id=inst_id,
+                command_id=command_id,
+                lease_generation=gen,
+                operation="progress",
+                now_us=now_us,
+                now_iso=now_iso,
             )
-            row = cur.fetchone()
-            if not row:
-                raise RemoteSyncError(404, "COMMAND_TARGET_NOT_FOUND", "命令目标不存在或无权访问")
-            cur_t = _row_dict(row)
-            policy, _pol_rev = self._get_org_remote_sync_policy(cur, org_id)
-            if str(cur_t["status"]) in TERMINAL_TARGET_STATUSES:
-                raise RemoteSyncError(409, "TARGET_ALREADY_TERMINAL", "目标已处于终态，拒绝旧进度回退")
-            if int(cur_t["lease_generation"]) != gen:
-                raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期，请停止继续发送")
+            cur_t = checked["target"]
+            cmd = checked["command"]
+            policy_enabled = bool(checked["policyEnabled"])
+            cancelled = bool(cmd.get("cancelled_at"))
             if attempt < int(cur_t["attempt"]) or (attempt == int(cur_t["attempt"]) and seq <= int(cur_t["last_progress_seq"])):
                 return {
                     "ok": True,
                     "duplicate": True,
-                    "cancelRequested": bool(cur_t.get("cancelled_at")),
-                    "policyDisabled": not bool(policy.get("enabled", False)),
+                    "cancelRequested": cancelled,
+                    "policyDisabled": not policy_enabled,
+                    "expired": int(cmd["expires_at_us"]) <= now_us,
                     "leaseUntil": cur_t.get("lease_until"),
                 }
 
-            cmd_exp_us = int(cur_t["expires_at_us"])
+            cmd_exp_us = int(cmd["expires_at_us"])
             expired = cmd_exp_us <= now_us
             lease_exp_iso = cur_t.get("lease_until")
             lease_exp_us = int(cur_t.get("lease_until_us") or now_us)
-            if payload.get("renewLease") and not expired and not cur_t.get("cancelled_at") and status == "running":
+            if payload.get("renewLease") and not expired and not cancelled and policy_enabled and status == "running":
                 lease_exp_us = min(now_us + REMOTE_SYNC_LEASE_SECONDS * 1_000_000, cmd_exp_us)
                 lease_exp_iso = datetime.fromtimestamp(lease_exp_us / 1_000_000, tz=UTC).isoformat().replace("+00:00", "Z")
                 cur.execute(
@@ -917,8 +1108,8 @@ class RemoteSyncRepository:
         return {
             "ok": True,
             "duplicate": False,
-            "cancelRequested": bool(cur_t.get("cancelled_at")),
-            "policyDisabled": not bool(policy.get("enabled", False)),
+            "cancelRequested": cancelled,
+            "policyDisabled": not policy_enabled,
             "expired": expired,
             "leaseUntil": lease_exp_iso,
         }
@@ -928,6 +1119,7 @@ class RemoteSyncRepository:
         inst_id = str(inst["installation_id"])
         gen = int(payload["leaseGeneration"])
         result_status = str(payload["resultStatus"])
+        reconcile_summary_in = payload.get("reconcileSummary") if isinstance(payload.get("reconcileSummary"), dict) else None
         finish_digest = sha256_digest(
             {
                 "resultStatus": result_status,
@@ -940,33 +1132,39 @@ class RemoteSyncRepository:
                 "deadLetterCount": int(payload.get("deadLetterCount") or 0),
                 "missingCount": int(payload.get("missingCount") or 0),
                 "syncSessionId": payload.get("syncSessionId"),
+                "errorCode": payload.get("errorCode"),
+                "waitReason": payload.get("waitReason"),
+                "reconcileSummary": reconcile_summary_in,
             }
         )
         now_dt, now_iso, now_us = _now_utc()
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(immediate=True) as conn:
             cur = conn.cursor()
             self._update_installation_activity(cur, org_id, inst_id, now_iso, now_us, None, payload.get("activity"))
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT t.*, c.command_type FROM sync_command_targets t "
-                    "JOIN sync_commands c ON c.command_id = t.command_id AND c.organization_id = t.organization_id "
-                    "WHERE t.organization_id = ? AND t.command_id = ? AND t.installation_id = ?"
-                ),
-                (org_id, command_id, inst_id),
+            checked = self.validate_command_access_in_tx(
+                cur,
+                org_id=org_id,
+                inst_id=inst_id,
+                command_id=command_id,
+                lease_generation=gen,
+                operation="finish",
+                now_us=now_us,
+                now_iso=now_iso,
+                finish_digest=finish_digest,
             )
-            row = cur.fetchone()
-            if not row:
-                raise RemoteSyncError(404, "COMMAND_TARGET_NOT_FOUND", "命令目标不存在或无权访问")
-            cur_t = _row_dict(row)
-            if cur_t.get("finish_digest"):
-                if str(cur_t["finish_digest"]) == finish_digest:
-                    return {"ok": True, "duplicate": True, "status": str(cur_t["status"]), "commandId": command_id}
-                raise RemoteSyncError(409, "FINISH_CONTENT_CONFLICT", "同命令终态回执内容与已提交事实冲突")
-            if int(cur_t["lease_generation"]) != gen:
-                raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期，拒绝覆盖终态")
+            cur_t = checked["target"]
+            cmd = checked["command"]
+            if checked.get("idempotentReplay"):
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "status": str(cur_t["status"]),
+                    "commandId": command_id,
+                    "errorCode": cur_t.get("last_error_code"),
+                }
 
-            # Server-side proof cross-check for FLUSH_PENDING claiming succeeded
+            cmd_type = str(cmd.get("command_type") or "")
             target_count = int(payload.get("targetCount") or 0)
             accepted_count = int(payload.get("acceptedCount") or 0)
             duplicate_count = int(payload.get("duplicateCount") or 0)
@@ -976,33 +1174,158 @@ class RemoteSyncRepository:
             dead_letter_count = int(payload.get("deadLetterCount") or 0)
             missing_count = int(payload.get("missingCount") or 0)
             error_code = payload.get("errorCode")
+            reconcile_summary_out: dict[str, Any] | None = dict(reconcile_summary_in) if reconcile_summary_in is not None else None
 
-            if result_status == "succeeded" and target_count > 0:
-                if str(cur_t.get("command_type")) == "FLUSH_PENDING":
-                    cur.execute(
-                        self.db.adapt_sql(
-                            "SELECT COALESCE(SUM(accepted_count), 0) AS acc, COALESCE(SUM(duplicate_count), 0) AS dup "
-                            "FROM telemetry_batches WHERE organization_id = ? AND installation_id = ? AND command_id = ?"
-                        ),
-                        (org_id, inst_id, command_id),
-                    )
-                    b_sum = _row_dict(cur.fetchone())
-                    provable = int(b_sum.get("acc") or 0) + int(b_sum.get("dup") or 0)
-                    if provable == 0:
-                        result_status = "failed"
-                        error_code = "SERVER_BATCH_ZERO_ACCEPTED"
-                parts_sum = (
-                    accepted_count
-                    + duplicate_count
-                    + pending_count
-                    + in_flight_count
-                    + quarantined_count
-                    + dead_letter_count
-                    + missing_count
+            # Cancellation and expiration strictly override optimistic terminal claims
+            if cmd.get("cancelled_at") and result_status in ("succeeded", "empty"):
+                result_status = "cancelled"
+                error_code = error_code or "COMMAND_CANCELLED"
+            elif int(cmd["expires_at_us"]) <= now_us and result_status in ("succeeded", "empty"):
+                result_status = "expired"
+                error_code = error_code or "COMMAND_EXPIRED"
+
+            if cmd_type == "FLUSH_PENDING":
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(DISTINCT event_id) AS cnt FROM sync_command_target_events "
+                        "WHERE organization_id = ? AND command_id = ? AND installation_id = ? "
+                        "AND source_kind IN ('batch_accepted', 'batch_duplicate')"
+                    ),
+                    (org_id, command_id, inst_id),
                 )
-                if result_status == "succeeded" and parts_sum != target_count:
+                verified_unique = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+                confirmed = accepted_count + duplicate_count
+                unresolved = pending_count + in_flight_count + quarantined_count + dead_letter_count + missing_count
+
+                if result_status == "succeeded":
+                    if target_count == 0:
+                        if unresolved == 0 and verified_unique == 0 and confirmed == 0:
+                            result_status = "empty"
+                            error_code = error_code or "EMPTY_TARGET_DECLARED_SUCCEEDED"
+                        else:
+                            result_status = "partial"
+                            error_code = error_code or "NON_EMPTY_TARGET_ZERO_MISMATCH"
+                    elif verified_unique == 0:
+                        result_status = "failed"
+                        error_code = error_code or "SERVER_BATCH_ZERO_ACCEPTED"
+                    elif unresolved > 0:
+                        result_status = "partial"
+                        error_code = error_code or "INCOMPLETE_TARGETS_REMAINING"
+                    elif confirmed != target_count:
+                        result_status = "partial"
+                        error_code = error_code or "COUNT_CONSERVATION_MISMATCH"
+                    elif confirmed > verified_unique:
+                        result_status = "failed"
+                        error_code = error_code or "UNVERIFIED_COMPLETION_COUNT"
+                elif result_status == "empty" and (
+                    target_count > 0
+                    or confirmed > 0
+                    or pending_count > 0
+                    or in_flight_count > 0
+                    or dead_letter_count > 0
+                    or missing_count > 0
+                ):
                     result_status = "partial"
-                    error_code = error_code or "COUNT_CONSERVATION_MISMATCH"
+                    error_code = error_code or "NON_EMPTY_DECLARED_EMPTY"
+
+            elif cmd_type == "RECONCILE_RETAINED":
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT source_kind, event_id FROM sync_command_target_events "
+                        "WHERE organization_id = ? AND command_id = ? AND installation_id = ?"
+                    ),
+                    (org_id, command_id, inst_id),
+                )
+                by_kind: dict[str, set[str]] = {}
+                for pr in cur.fetchall():
+                    pd = _row_dict(pr)
+                    by_kind.setdefault(str(pd["source_kind"]), set()).add(str(pd["event_id"]))
+                srv_existing_ids = by_kind.get("reconcile_existing", set())
+                srv_missing_ids = by_kind.get("reconcile_missing", set())
+                srv_unrec_ids = by_kind.get("reconcile_unrecoverable", set())
+                srv_excl_ids = by_kind.get("reconcile_excluded", set())
+                srv_batch_ids = by_kind.get("batch_accepted", set()) | by_kind.get("batch_duplicate", set())
+                srv_recovered_ids = srv_missing_ids & srv_batch_ids
+                srv_remaining_missing = len(srv_missing_ids - srv_recovered_ids)
+                srv_scanned = len(srv_existing_ids | srv_missing_ids | srv_unrec_ids | srv_excl_ids)
+                srv_existing = len(srv_existing_ids)
+                srv_initial_missing = len(srv_missing_ids)
+                srv_recovered = len(srv_recovered_ids)
+                srv_unrecoverable = len(srv_unrec_ids)
+                srv_excluded = len(srv_excl_ids)
+
+                rec = reconcile_summary_in or {}
+                claimed_scanned = int(rec.get("scannedCount") or target_count or 0)
+                claimed_existing = int(rec.get("existingCount") or 0)
+                claimed_initial_missing = int(
+                    rec["initialMissingCount"]
+                    if "initialMissingCount" in rec and rec["initialMissingCount"] is not None
+                    else rec.get("missingRecoverableCount") or 0
+                )
+                claimed_recovered = int(
+                    rec["recoveredCount"]
+                    if "recoveredCount" in rec and rec["recoveredCount"] is not None
+                    else int(rec.get("backfilledAcceptedCount") or 0) + int(rec.get("backfilledDuplicateCount") or 0)
+                )
+                claimed_remaining_missing = int(
+                    rec["remainingMissingCount"]
+                    if "remainingMissingCount" in rec and rec["remainingMissingCount"] is not None
+                    else max(0, claimed_initial_missing - claimed_recovered, missing_count)
+                )
+                claimed_unrecoverable = int(
+                    rec["unrecoverableCount"]
+                    if "unrecoverableCount" in rec and rec["unrecoverableCount"] is not None
+                    else int(rec.get("contentConflictCount") or 0)
+                    + int(rec.get("evidenceInsufficientCount") or 0)
+                    + int(rec.get("incompatibleVersionCount") or 0)
+                )
+                missing_count = max(missing_count, srv_remaining_missing)
+
+                if result_status == "succeeded":
+                    if srv_scanned == 0 and claimed_scanned == 0:
+                        if rec.get("limitedRetentionNotice"):
+                            result_status = "partial"
+                            error_code = error_code or "ack_retention_zero_limited_scope"
+                        else:
+                            result_status = "empty"
+                            error_code = error_code or "EMPTY_RECONCILE_DECLARED_SUCCEEDED"
+                    elif (
+                        srv_scanned == 0
+                        or claimed_scanned > srv_scanned
+                        or claimed_existing > srv_existing
+                        or claimed_recovered > srv_recovered
+                    ):
+                        result_status = "failed"
+                        error_code = error_code or "UNVERIFIED_RECONCILE_SUMMARY"
+                    elif (
+                        srv_remaining_missing > 0
+                        or claimed_remaining_missing > 0
+                        or missing_count > 0
+                        or pending_count > 0
+                        or in_flight_count > 0
+                        or quarantined_count > 0
+                        or dead_letter_count > 0
+                    ):
+                        result_status = "partial"
+                        error_code = error_code or "RECONCILE_MISSING_REMAINING"
+                    elif srv_unrecoverable > 0 or claimed_unrecoverable > 0:
+                        result_status = "partial"
+                        error_code = error_code or "RECONCILE_UNRECOVERABLE_ITEMS"
+                    elif claimed_existing + claimed_recovered + srv_excluded < claimed_scanned:
+                        result_status = "partial"
+                        error_code = error_code or "COUNT_CONSERVATION_MISMATCH"
+
+                if reconcile_summary_out is None:
+                    reconcile_summary_out = {}
+                reconcile_summary_out["serverVerified"] = {
+                    "scannedCount": srv_scanned,
+                    "existingCount": srv_existing,
+                    "initialMissingCount": srv_initial_missing,
+                    "recoveredCount": srv_recovered,
+                    "remainingMissingCount": srv_remaining_missing,
+                    "unrecoverableCount": srv_unrecoverable,
+                    "excludedCount": srv_excluded,
+                }
 
             cur.execute(
                 self.db.adapt_sql("DELETE FROM sync_global_leases WHERE slot_key = ? AND lease_generation = ?"),
@@ -1033,7 +1356,7 @@ class RemoteSyncRepository:
                     quarantined_count,
                     dead_letter_count,
                     missing_count,
-                    json.dumps(payload.get("reconcileSummary"), ensure_ascii=False) if payload.get("reconcileSummary") else None,
+                    json.dumps(reconcile_summary_out, ensure_ascii=False) if reconcile_summary_out else None,
                     payload.get("syncSessionId"),
                     error_code,
                     finish_digest if is_terminal else None,
@@ -1074,29 +1397,21 @@ class RemoteSyncRepository:
         refs: list[dict[str, Any]] = list(payload.get("eventRefs") or [])
         now_dt, now_iso, now_us = _now_utc()
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(immediate=True) as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT t.*, c.command_type, c.filter_snapshot_json, c.cancelled_at, c.expires_at_us "
-                    "FROM sync_command_targets t "
-                    "JOIN sync_commands c ON c.command_id = t.command_id AND c.organization_id = t.organization_id "
-                    "WHERE t.organization_id = ? AND t.command_id = ? AND t.installation_id = ?"
-                ),
-                (org_id, command_id, inst_id),
+            checked = self.validate_command_access_in_tx(
+                cur,
+                org_id=org_id,
+                inst_id=inst_id,
+                command_id=command_id,
+                lease_generation=gen,
+                operation="reconcile_page",
+                now_us=now_us,
+                now_iso=now_iso,
             )
-            row = cur.fetchone()
-            if not row:
-                raise RemoteSyncError(404, "COMMAND_TARGET_NOT_FOUND", "命令目标不存在或无权访问")
-            cur_t = _row_dict(row)
-            if str(cur_t.get("command_type")) != "RECONCILE_RETAINED":
-                raise RemoteSyncError(400, "COMMAND_TYPE_MISMATCH", "仅 RECONCILE_RETAINED 命令支持对账接口")
-            if int(cur_t["lease_generation"]) != gen:
-                raise RemoteSyncError(409, "STALE_LEASE_GENERATION", "租约代次已过期")
-            if str(cur_t["status"]) in TERMINAL_TARGET_STATUSES:
-                raise RemoteSyncError(409, "TARGET_ALREADY_TERMINAL", "目标已处于终态")
-
-            flt = json.loads(str(cur_t.get("filter_snapshot_json") or "{}"))
+            cur_t = checked["target"]
+            cmd = checked["command"]
+            flt = checked["filter"]
             f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
             f_to_us = parse_rfc3339_utc(str(flt["occurredTo"]))[2] if flt.get("occurredTo") else None
             allowed_wfs = set(flt.get("workflowIds") or [])
@@ -1239,6 +1554,31 @@ class RemoteSyncRepository:
                 recoverable.append(eid)
                 counts["missingRecoverable"] += 1
 
+            # Persist server-side reconciliation event proofs for finish_command verification.
+            for cls_item in classifications:
+                c_eid = cls_item["eventId"]
+                c_st = cls_item["status"]
+                if not c_eid:
+                    continue
+                if c_st == "existing":
+                    src_kind = "reconcile_existing"
+                elif c_st == "missing_recoverable":
+                    src_kind = "reconcile_missing"
+                elif c_st in ("content_conflict", "incompatible_version", "evidence_insufficient"):
+                    src_kind = "reconcile_unrecoverable"
+                else:
+                    src_kind = "reconcile_excluded"
+                self.record_target_event_proof_in_tx(
+                    cur,
+                    org_id=org_id,
+                    command_id=command_id,
+                    inst_id=inst_id,
+                    event_id=c_eid,
+                    source_kind=src_kind,
+                    lease_generation=gen,
+                    now_us=now_us,
+                )
+
             self._audit(
                 cur,
                 org_id=org_id,
@@ -1256,18 +1596,19 @@ class RemoteSyncRepository:
                 "counts": counts,
                 "recoverableMissingEventIds": recoverable,
                 "classifications": classifications,
-                "cancelRequested": bool(cur_t.get("cancelled_at")),
-                "expired": int(cur_t["expires_at_us"]) <= now_us,
+                "cancelRequested": bool(cmd.get("cancelled_at")),
+                "expired": int(cmd["expires_at_us"]) <= now_us,
                 "leaseUntil": cur_t.get("lease_until"),
             }
 
     def cancel_command(self, principal: AuthPrincipal, command_id: str, reason: str) -> dict[str, Any]:
         clean_reason = validate_safe_reason(reason)
         _dt, now_iso, now_us = _now_utc()
-        with self.db.transaction() as conn:
+        for_update = " FOR UPDATE" if self.db.is_postgres else ""
+        with self.db.transaction(immediate=True) as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql("SELECT * FROM sync_commands WHERE organization_id = ? AND command_id = ?"),
+                self.db.adapt_sql(f"SELECT * FROM sync_commands WHERE organization_id = ? AND command_id = ?{for_update}"),
                 (principal.organization_id, command_id),
             )
             cmd_row = cur.fetchone()

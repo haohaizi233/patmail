@@ -89,10 +89,12 @@ class Database:
         return sql
 
     @contextmanager
-    def transaction(self) -> Iterator[Any]:
+    def transaction(self, *, immediate: bool = False) -> Iterator[Any]:
         conn = self._connect()
         discard = False
         try:
+            if immediate and not self.is_postgres and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:
@@ -1399,6 +1401,32 @@ class Database:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_batches_org_inst_received_us "
                 "ON telemetry_batches (organization_id, installation_id, received_at_us)"
+            )
+            # Phase 12.4-R: immutable batch replay snapshots & server-side event proof ledger.
+            if self.is_postgres:
+                cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS request_digest TEXT")
+                cur.execute("ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS response_snapshot_json TEXT")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_batches)")
+                ex_batches = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                if "request_digest" not in ex_batches:
+                    cur.execute("ALTER TABLE telemetry_batches ADD COLUMN request_digest TEXT")
+                if "response_snapshot_json" not in ex_batches:
+                    cur.execute("ALTER TABLE telemetry_batches ADD COLUMN response_snapshot_json TEXT")
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS sync_command_target_events ("
+                "organization_id TEXT NOT NULL, "
+                "command_id TEXT NOT NULL, "
+                "installation_id TEXT NOT NULL, "
+                "event_id TEXT NOT NULL, "
+                "source_kind TEXT NOT NULL, "
+                "lease_generation INTEGER NOT NULL, "
+                "recorded_at_us BIGINT NOT NULL, "
+                "PRIMARY KEY (organization_id, command_id, installation_id, event_id, source_kind))"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_cmd_target_events_lookup "
+                "ON sync_command_target_events (organization_id, command_id, installation_id, source_kind)"
             )
 
     def health_check(self) -> bool:
