@@ -11,7 +11,6 @@ import { applyIdentityResolution, fetchDepartmentTree, fetchIdentityIssues } fro
 import { CHART_COLORS } from '../../utils/chart-format'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
 import IdentityIssueTables from '../../components/identity/IdentityIssueTables.vue'
@@ -170,8 +169,6 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(issues)" />
-
     <KpiGrid columns="auto">
       <MetricCard title="异常归属分组" :value="issues ? issues.attributionSummary.length : '—'" subtext="按账号/部门解析状态分组" :accent-color="CHART_COLORS.warn" :loading="loading && !issues" />
       <MetricCard title="待核验事件总数" :value="issues ? totalPendingEvents : '—'" subtext="需核对或补录归属的事件" :accent-color="CHART_COLORS.blue" :loading="loading && !issues" />

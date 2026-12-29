@@ -1,3 +1,4 @@
+import type { NetworkApiEndpointItem } from './diagnostics'
 import type { ComparisonDelta, DataQualityMeta, IdentityMode, VolumeByUnitItem } from './metrics'
 
 export type Granularity = 'auto' | 'hour' | 'day' | 'week' | 'month'
@@ -227,6 +228,7 @@ export interface WorkflowDetailResponse {
     last_seen_at: string
     status: string
   }>
+  networkApis?: NetworkApiEndpointItem[]
   recentRuns: Array<{
     installation_id: string
     run_id: string

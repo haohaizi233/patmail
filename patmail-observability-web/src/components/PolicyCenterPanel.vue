@@ -16,15 +16,20 @@ import {
   type PolicyVersionItem,
   type WorkflowCatalogEntry,
 } from '../services/api'
-import RefreshingBar from './common/RefreshingBar.vue'
 import PolicyCollectionCard, { type PolicyCollectionDraft } from './policy/PolicyCollectionCard.vue'
 import PolicyDiagnosticsCard from './policy/PolicyDiagnosticsCard.vue'
 import PolicyHistoryCard from './policy/PolicyHistoryCard.vue'
 import PolicyRolloutCard from './policy/PolicyRolloutCard.vue'
 import PolicySyncCard, { type PolicySyncDraft } from './policy/PolicySyncCard.vue'
 import PolicyWorkflowOverridesCard from './policy/PolicyWorkflowOverridesCard.vue'
-
-type OverrideMode = 'inherit' | 'enabled' | 'disabled'
+import {
+  buildPolicyDraftPayload,
+  computePolicyChangeSummary,
+  createDefaultCollectionDraft,
+  createDefaultSyncDraft,
+  hydratePolicyDraft,
+  type OverrideMode,
+} from './policy/policy-draft-mapper'
 
 const props = defineProps<{ token: string }>()
 
@@ -52,95 +57,23 @@ const catalogErrorMsg = ref('')
 const notes = ref('')
 const workflowOverrides = ref<Record<string, OverrideMode>>({})
 
-const collectionDraft = ref<PolicyCollectionDraft>({
-  enabled: true,
-  workflowLifecycle: true,
-  stepLifecycle: true,
-  businessOutcomes: true,
-  errors: true,
-  wal: true,
-  sampleRate: 0.25,
-  slowThresholdMs: 3000,
-})
+const collectionDraft = ref<PolicyCollectionDraft>(createDefaultCollectionDraft())
 
-const syncDraft = ref<PolicySyncDraft>({
-  syncEnabled: true,
-  timezone: reportTimezone.value,
-  windowStart: '12:00',
-  windowEnd: '14:00',
-  jitterMinutes: 90,
-  maxBatchEvents: 250,
-  maxBatchBytes: 262144,
-  compression: 'gzip',
-  catchUpMissedWindow: true,
-  acknowledgedDays: 7,
-  diagnosticDays: 7,
-  retryInitialDelayMs: 30000,
-  retryMaxDelayMs: 3600000,
-  retryMultiplier: 2,
-  retryJitterRatio: 0.2,
-  remoteSyncEnabled: false,
-  remoteSyncPollMinutes: 30,
-  remoteSyncIdleGraceSeconds: 120,
-})
+const syncDraft = ref<PolicySyncDraft>(createDefaultSyncDraft(reportTimezone.value))
 
 function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void {
-  if (!published) {
+  const hydrated = hydratePolicyDraft(published, reportTimezone.value)
+  if (!hydrated) {
     baselineRevision.value = 0
     baselineSnapshot.value = null
     return
   }
-  const p = published.policy ?? {}
-  const col = (p.collection ?? {}) as Record<string, unknown>
-  const perf = (col.performance ?? {}) as Record<string, unknown>
-  const sync = (p.sync ?? {}) as Record<string, unknown>
-  const ret = (p.retention ?? {}) as Record<string, unknown>
-  const retry = (p.retry ?? {}) as Record<string, unknown>
-  const rs = (p.remoteSync ?? {}) as Record<string, unknown>
-  const rawOverrides = (p.workflowOverrides ?? {}) as Record<string, { enabled?: boolean | null }>
-
-  const nextOverrides: Record<string, OverrideMode> = {}
-  for (const [wfId, val] of Object.entries(rawOverrides)) {
-    if (val?.enabled === true) nextOverrides[wfId] = 'enabled'
-    else if (val?.enabled === false) nextOverrides[wfId] = 'disabled'
-  }
-  workflowOverrides.value = nextOverrides
-
-  collectionDraft.value = {
-    enabled: typeof col.enabled === 'boolean' ? col.enabled : true,
-    workflowLifecycle: typeof col.workflowLifecycle === 'boolean' ? col.workflowLifecycle : true,
-    stepLifecycle: typeof col.stepLifecycle === 'boolean' ? col.stepLifecycle : true,
-    businessOutcomes: typeof col.businessOutcomes === 'boolean' ? col.businessOutcomes : true,
-    errors: typeof col.errors === 'boolean' ? col.errors : true,
-    wal: typeof col.wal === 'boolean' ? col.wal : true,
-    sampleRate: typeof perf.sampleRate === 'number' ? perf.sampleRate : 0.25,
-    slowThresholdMs: typeof perf.slowThresholdMs === 'number' ? perf.slowThresholdMs : 3000,
-  }
-
-  syncDraft.value = {
-    syncEnabled: typeof sync.enabled === 'boolean' ? sync.enabled : true,
-    timezone: typeof sync.timezone === 'string' ? sync.timezone : reportTimezone.value,
-    windowStart: typeof sync.windowStart === 'string' ? sync.windowStart : '12:00',
-    windowEnd: typeof sync.windowEnd === 'string' ? sync.windowEnd : '14:00',
-    jitterMinutes: typeof sync.jitterMinutes === 'number' ? sync.jitterMinutes : 90,
-    maxBatchEvents: typeof sync.maxBatchEvents === 'number' ? sync.maxBatchEvents : 250,
-    maxBatchBytes: typeof sync.maxBatchBytes === 'number' ? sync.maxBatchBytes : 262144,
-    compression: sync.compression === 'none' ? 'none' : 'gzip',
-    catchUpMissedWindow: typeof sync.catchUpMissedWindow === 'boolean' ? sync.catchUpMissedWindow : true,
-    acknowledgedDays: typeof ret.acknowledgedDays === 'number' ? ret.acknowledgedDays : 7,
-    diagnosticDays: typeof ret.diagnosticDays === 'number' ? ret.diagnosticDays : 7,
-    retryInitialDelayMs: typeof retry.initialDelayMs === 'number' ? retry.initialDelayMs : 30000,
-    retryMaxDelayMs: typeof retry.maxDelayMs === 'number' ? retry.maxDelayMs : 3600000,
-    retryMultiplier: typeof retry.multiplier === 'number' ? retry.multiplier : 2,
-    retryJitterRatio: typeof retry.jitterRatio === 'number' ? retry.jitterRatio : 0.2,
-    remoteSyncEnabled: typeof rs.enabled === 'boolean' ? rs.enabled : false,
-    remoteSyncPollMinutes: typeof rs.pollIntervalMinutes === 'number' ? rs.pollIntervalMinutes : 30,
-    remoteSyncIdleGraceSeconds: typeof rs.idleGraceSeconds === 'number' ? rs.idleGraceSeconds : 120,
-  }
-
+  workflowOverrides.value = hydrated.workflowOverrides
+  collectionDraft.value = hydrated.collectionDraft
+  syncDraft.value = hydrated.syncDraft
   notes.value = ''
-  baselineRevision.value = published.revision
-  baselineSnapshot.value = JSON.parse(JSON.stringify(p)) as Record<string, unknown>
+  baselineRevision.value = hydrated.baselineRevision
+  baselineSnapshot.value = hydrated.baselineSnapshot
 }
 
 const uniqueCatalog = computed(() => {
@@ -151,42 +84,9 @@ const uniqueCatalog = computed(() => {
   return [...seen.values()]
 })
 
-const changeSummary = computed(() => {
-  const base = baselineSnapshot.value
-  if (!base) return ['首次发布企业策略']
-  const diffs: string[] = []
-  const col = (base.collection ?? {}) as Record<string, unknown>
-  const sync = (base.sync ?? {}) as Record<string, unknown>
-  const rs = (base.remoteSync ?? {}) as Record<string, unknown>
-  const ret = (base.retention ?? {}) as Record<string, unknown>
-  if (col.enabled !== collectionDraft.value.enabled) {
-    diffs.push(`全局采集: ${String(col.enabled)} → ${collectionDraft.value.enabled}`)
-  }
-  if (sync.enabled !== syncDraft.value.syncEnabled) {
-    diffs.push(`上传开关: ${String(sync.enabled)} → ${syncDraft.value.syncEnabled}`)
-  }
-  if (sync.windowStart !== syncDraft.value.windowStart || sync.windowEnd !== syncDraft.value.windowEnd) {
-    diffs.push(`上传窗口: ${String(sync.windowStart)}-${String(sync.windowEnd)} → ${syncDraft.value.windowStart}-${syncDraft.value.windowEnd}`)
-  }
-  if (sync.maxBatchEvents !== syncDraft.value.maxBatchEvents) {
-    diffs.push(`每批事件数: ${String(sync.maxBatchEvents)} → ${syncDraft.value.maxBatchEvents}`)
-  }
-  if (ret.acknowledgedDays !== syncDraft.value.acknowledgedDays) {
-    diffs.push(`保留天数: ${String(ret.acknowledgedDays)} → ${syncDraft.value.acknowledgedDays}`)
-  }
-  if (Boolean(rs.enabled) !== Boolean(syncDraft.value.remoteSyncEnabled)) {
-    diffs.push(`远程强制获取: ${String(Boolean(rs.enabled))} → ${syncDraft.value.remoteSyncEnabled}`)
-  }
-  const baseOv = (base.workflowOverrides ?? {}) as Record<string, { enabled?: boolean }>
-  for (const [id, mode] of Object.entries(workflowOverrides.value)) {
-    const prev = baseOv[id]?.enabled === true ? 'enabled' : baseOv[id]?.enabled === false ? 'disabled' : 'inherit'
-    if (prev !== mode) diffs.push(`工作流 ${id}: ${prev} → ${mode}`)
-  }
-  for (const id of Object.keys(baseOv)) {
-    if (!(id in workflowOverrides.value)) diffs.push(`工作流 ${id}: 移除覆盖 → inherit`)
-  }
-  return diffs
-})
+const changeSummary = computed(() =>
+  computePolicyChangeSummary(baselineSnapshot.value, collectionDraft.value, syncDraft.value, workflowOverrides.value),
+)
 
 function setWorkflowOverride(workflowId: string, mode: OverrideMode): void {
   const next = { ...workflowOverrides.value }
@@ -245,63 +145,9 @@ async function saveAndPublish(): Promise<void> {
       return
     }
 
-    const overridesPayload: Record<string, { enabled: boolean }> = {}
-    for (const [id, mode] of Object.entries(workflowOverrides.value)) {
-      if (mode === 'enabled') overridesPayload[id] = { enabled: true }
-      else if (mode === 'disabled') overridesPayload[id] = { enabled: false }
-    }
-
     const created = await apiPost<{ revision: number }>(
       '/api/v1/policies/draft',
-      {
-        policyId: 'enterprise-default',
-        scopeType: 'organization',
-        scopeTarget: '*',
-        collection: {
-          enabled: collectionDraft.value.enabled,
-          workflowLifecycle: collectionDraft.value.workflowLifecycle,
-          stepLifecycle: collectionDraft.value.stepLifecycle,
-          businessOutcomes: collectionDraft.value.businessOutcomes,
-          errors: collectionDraft.value.errors,
-          wal: collectionDraft.value.wal,
-          performance: {
-            enabled: true,
-            sampleRate: Number(collectionDraft.value.sampleRate),
-            slowThresholdMs: Number(collectionDraft.value.slowThresholdMs),
-          },
-        },
-        sync: {
-          enabled: syncDraft.value.syncEnabled,
-          timezone: syncDraft.value.timezone,
-          windowStart: syncDraft.value.windowStart,
-          windowEnd: syncDraft.value.windowEnd,
-          jitterMinutes: Number(syncDraft.value.jitterMinutes),
-          maxBatchEvents: Number(syncDraft.value.maxBatchEvents),
-          maxBatchBytes: Number(syncDraft.value.maxBatchBytes),
-          compression: syncDraft.value.compression,
-          catchUpMissedWindow: syncDraft.value.catchUpMissedWindow,
-        },
-        retry: {
-          initialDelayMs: Number(syncDraft.value.retryInitialDelayMs),
-          maxDelayMs: Number(syncDraft.value.retryMaxDelayMs),
-          multiplier: Number(syncDraft.value.retryMultiplier),
-          jitterRatio: Number(syncDraft.value.retryJitterRatio),
-        },
-        retention: {
-          acknowledgedDays: Number(syncDraft.value.acknowledgedDays),
-          diagnosticDays: Number(syncDraft.value.diagnosticDays),
-        },
-        remoteSync: {
-          enabled: Boolean(syncDraft.value.remoteSyncEnabled),
-          pollIntervalMinutes: Number(syncDraft.value.remoteSyncPollMinutes),
-          idleGraceSeconds: Number(syncDraft.value.remoteSyncIdleGraceSeconds),
-          allowedCommandTypes: syncDraft.value.remoteSyncEnabled
-            ? ['FLUSH_PENDING', 'RECONCILE_RETAINED']
-            : ['FLUSH_PENDING'],
-        },
-        workflowOverrides: overridesPayload,
-        notes: notes.value || undefined,
-      },
+      buildPolicyDraftPayload(collectionDraft.value, syncDraft.value, workflowOverrides.value, notes.value),
       props.token,
     )
     await apiPost('/api/v1/policies/enterprise-default/publish', { revision: created.revision }, props.token)
@@ -386,8 +232,6 @@ onMounted(() => {
 
 <template>
   <section class="page-stack">
-    <RefreshingBar :active="loading && versions.length > 0" />
-
     <header class="card pc-header">
       <div class="pc-header-left">
         <h2 class="section-title">遥测策略中心</h2>

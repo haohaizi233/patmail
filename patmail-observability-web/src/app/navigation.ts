@@ -12,6 +12,7 @@ export interface NavItem {
     | 'baselines'
     | 'runs'
     | 'trace'
+    | 'network'
     | 'errors'
     | 'releases'
     | 'installations'
@@ -93,6 +94,14 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: '运行链路',
         subtitle: '基于真实 Span 与结构化事件的交互式执行瀑布图',
         icon: 'trace',
+        requiredPermission: 'runs:read',
+      },
+      {
+        id: 'network-apis',
+        path: '/network-apis',
+        label: '接口观测',
+        subtitle: '全工作流自动发现的真实网络接口调用、状态码与耗时分布',
+        icon: 'network',
         requiredPermission: 'runs:read',
       },
       {

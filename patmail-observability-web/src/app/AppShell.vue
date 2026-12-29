@@ -9,12 +9,14 @@ import { useToast } from '../composables/useToast'
 import ConfirmDialog from '../components/common/ConfirmDialog.vue'
 import ErrorBoundary from '../components/common/ErrorBoundary.vue'
 import ToastHost from '../components/common/ToastHost.vue'
+import CommandPalette from '../components/layout/CommandPalette.vue'
 import AppHeader from './AppHeader.vue'
 import AppSidebar from './AppSidebar.vue'
 
 const SIDEBAR_KEY = 'patmail_obs_sidebar_collapsed_v1'
 const collapsed = ref(false)
 const mobileNavOpen = ref(false)
+const paletteOpen = ref(false)
 
 const route = useRoute()
 const router = useRouter()
@@ -35,13 +37,18 @@ function toggleCollapse(): void {
 
 function triggerRefresh(): void {
   if (token.value) {
+    // Only hot-reload catalog when runtimeConfig detects digest/revision drift to avoid double-fetching.
     void loadRuntimeConfig(token.value, { force: true })
-    void loadCatalog(token.value, true)
   }
   emitRefresh('all')
 }
 
 function onGlobalKeyDown(e: KeyboardEvent): void {
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+    e.preventDefault()
+    paletteOpen.value = !paletteOpen.value
+    return
+  }
   if (e.key !== 'r' && e.key !== 'R') return
   if (e.ctrlKey || e.metaKey || e.altKey) return
   const target = e.target as HTMLElement | null
@@ -100,7 +107,11 @@ onBeforeUnmount(() => {
       @navigated="mobileNavOpen = false"
     />
     <div class="app-main">
-      <AppHeader @refresh="triggerRefresh" @toggle-mobile-nav="mobileNavOpen = !mobileNavOpen" />
+      <AppHeader
+        @refresh="triggerRefresh"
+        @toggle-mobile-nav="mobileNavOpen = !mobileNavOpen"
+        @open-palette="paletteOpen = true"
+      />
       <main class="app-content">
         <ErrorBoundary>
           <RouterView v-slot="{ Component, route: currentRoute }">
@@ -111,6 +122,12 @@ onBeforeUnmount(() => {
         </ErrorBoundary>
       </main>
     </div>
+    <CommandPalette
+      :open="paletteOpen"
+      @close="paletteOpen = false"
+      @refresh="triggerRefresh"
+      @toggle-sidebar="toggleCollapse"
+    />
     <ToastHost />
     <ConfirmDialog />
   </div>

@@ -20,7 +20,6 @@ import CopyButton from '../../components/common/CopyButton.vue'
 import DetailDrawer from '../../components/common/DetailDrawer.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import SortableTh from '../../components/common/SortableTh.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
@@ -106,7 +105,6 @@ const sum = computed(() => analytics.value?.summary ?? null)
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(analytics)" />
     <ErrorState v-if="error && !analytics" :message="error" @retry="load" />
 
     <KpiGrid :columns="6">

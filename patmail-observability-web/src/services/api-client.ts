@@ -46,9 +46,14 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
 }
 
 let unauthorizedHandler: (() => void) | null = null
+let requestActivityHooks: { onStart?: () => void; onEnd?: () => void } | null = null
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
+}
+
+export function setRequestActivityHooks(hooks: { onStart?: () => void; onEnd?: () => void } | null): void {
+  requestActivityHooks = hooks
 }
 
 export async function requestJson<T>(
@@ -57,19 +62,24 @@ export async function requestJson<T>(
   token: string,
   options: { body?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
-  const resp = await fetch(path, {
-    method,
-    headers: buildHeaders(token),
-    signal: options.signal,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  })
-  if (!resp.ok) {
-    if (resp.status === 401 && token && unauthorizedHandler) {
-      unauthorizedHandler()
+  requestActivityHooks?.onStart?.()
+  try {
+    const resp = await fetch(path, {
+      method,
+      headers: buildHeaders(token),
+      signal: options.signal,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    })
+    if (!resp.ok) {
+      if (resp.status === 401 && token && unauthorizedHandler) {
+        unauthorizedHandler()
+      }
+      throw await parseErrorResponse(resp)
     }
-    throw await parseErrorResponse(resp)
+    return (await resp.json()) as T
+  } finally {
+    requestActivityHooks?.onEnd?.()
   }
-  return (await resp.json()) as T
 }
 
 export function buildQueryString(params: Record<string, string | number | boolean | null | undefined>): string {

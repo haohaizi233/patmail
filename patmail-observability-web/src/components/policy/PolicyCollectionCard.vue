@@ -8,6 +8,11 @@ export interface PolicyCollectionDraft {
   wal: boolean
   sampleRate: number
   slowThresholdMs: number
+  networkEnabled: boolean
+  networkSampleRate: number
+  networkRecordUnscoped: boolean
+  networkSlowThresholdMs: number
+  networkExcludeHosts: string
 }
 
 const model = defineModel<PolicyCollectionDraft>({ required: true })
@@ -68,6 +73,42 @@ defineProps<{
         <input v-model.number="model.slowThresholdMs" type="number" min="100" class="field-input" :disabled="readonly" />
       </label>
     </div>
+
+    <div class="pc-subhead">
+      <strong>网络接口自动观测（热加载，无需硬编码清单）</strong>
+    </div>
+    <div class="pc-switch-grid">
+      <label class="pc-switch pc-switch-compact" :class="{ disabled: readonly }">
+        <span>网络接口采集</span>
+        <input v-model="model.networkEnabled" type="checkbox" class="pc-switch-input" :disabled="readonly" />
+        <span class="pc-switch-track" aria-hidden="true" />
+      </label>
+      <label class="pc-switch pc-switch-compact" :class="{ disabled: readonly }">
+        <span>含未绑定工作流请求</span>
+        <input v-model="model.networkRecordUnscoped" type="checkbox" class="pc-switch-input" :disabled="readonly" />
+        <span class="pc-switch-track" aria-hidden="true" />
+      </label>
+    </div>
+    <div class="pc-form-grid">
+      <label class="field-label">
+        <span>接口终态采样 (0-1)</span>
+        <input v-model.number="model.networkSampleRate" type="number" step="0.05" min="0" max="1" class="field-input" :disabled="readonly" />
+      </label>
+      <label class="field-label">
+        <span>慢接口强采阈值 (ms)</span>
+        <input v-model.number="model.networkSlowThresholdMs" type="number" min="100" class="field-input" :disabled="readonly" />
+      </label>
+    </div>
+    <label class="field-label">
+      <span>排除域名（逗号分隔，支持 *.suffix）</span>
+      <input
+        v-model="model.networkExcludeHosts"
+        type="text"
+        class="field-input mono"
+        placeholder="例如: static.example.com, *.cdn.local"
+        :disabled="readonly"
+      />
+    </label>
   </div>
 </template>
 

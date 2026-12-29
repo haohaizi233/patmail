@@ -211,11 +211,11 @@
 /* Page transition */
 .page-fade-enter-active,
 .page-fade-leave-active {
-  transition: opacity var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
+  transition: opacity 110ms var(--ease-standard), transform 110ms var(--ease-standard);
 }
 
 .page-fade-enter-from,
 .page-fade-leave-to {
   opacity: 0;
-  transform: translateY(4px);
+  transform: translateY(2px);
 }

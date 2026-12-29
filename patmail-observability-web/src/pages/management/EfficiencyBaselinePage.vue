@@ -23,7 +23,6 @@ import { DEFAULT_REPORT_TIMEZONE, formatDateInTimeZone } from '../../utils/repor
 import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -149,7 +148,6 @@ const sum = computed(() => efficiency.value?.summary ?? null)
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(efficiency)" />
     <ErrorState v-if="error && !efficiency" :message="error" @retry="load" />
     <div v-if="error && efficiency" class="alert-banner err">{{ error }}</div>
     <div v-if="msg" class="alert-banner info">{{ msg }}</div>

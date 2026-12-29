@@ -299,45 +299,66 @@ export async function apiLogout(token: string): Promise<void> {
   }
 }
 
-export async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
-  const resp = await fetch(path, { headers: buildHeaders(token), signal })
-  if (!resp.ok) {
-    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
-      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
-    }
-    throw new Error(`HTTP ${resp.status}`)
+function emitReqEvent(name: 'patmail:req-start' | 'patmail:req-end'): void {
+  if (typeof globalThis.window !== 'undefined') {
+    globalThis.window.dispatchEvent(new CustomEvent(name))
   }
-  return (await resp.json()) as T
+}
+
+export async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
+  emitReqEvent('patmail:req-start')
+  try {
+    const resp = await fetch(path, { headers: buildHeaders(token), signal })
+    if (!resp.ok) {
+      if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+        globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+      }
+      throw new Error(`HTTP ${resp.status}`)
+    }
+    return (await resp.json()) as T
+  } finally {
+    emitReqEvent('patmail:req-end')
+  }
 }
 
 export async function apiPost<T>(path: string, body: unknown, token: string): Promise<T> {
-  const resp = await fetch(path, {
-    method: 'POST',
-    headers: buildHeaders(token),
-    body: JSON.stringify(body),
-  })
-  if (!resp.ok) {
-    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
-      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+  emitReqEvent('patmail:req-start')
+  try {
+    const resp = await fetch(path, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify(body),
+    })
+    if (!resp.ok) {
+      if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+        globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+      }
+      throw new Error(`HTTP ${resp.status}`)
     }
-    throw new Error(`HTTP ${resp.status}`)
+    return (await resp.json()) as T
+  } finally {
+    emitReqEvent('patmail:req-end')
   }
-  return (await resp.json()) as T
 }
 
 export async function apiPatch<T>(path: string, body: unknown, token: string): Promise<T> {
-  const resp = await fetch(path, {
-    method: 'PATCH',
-    headers: buildHeaders(token),
-    body: JSON.stringify(body),
-  })
-  if (!resp.ok) {
-    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
-      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+  emitReqEvent('patmail:req-start')
+  try {
+    const resp = await fetch(path, {
+      method: 'PATCH',
+      headers: buildHeaders(token),
+      body: JSON.stringify(body),
+    })
+    if (!resp.ok) {
+      if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+        globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+      }
+      throw new Error(`HTTP ${resp.status}`)
     }
-    throw new Error(`HTTP ${resp.status}`)
+    return (await resp.json()) as T
+  } finally {
+    emitReqEvent('patmail:req-end')
   }
-  return (await resp.json()) as T
 }
 
 export interface WorkflowCatalogEntry {

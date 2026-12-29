@@ -26,7 +26,6 @@ import { formatHours, formatPercent } from '../../utils/number-format'
 import BusinessVolumeGrid from '../../components/BusinessVolumeGrid.vue'
 import HeatmapChart from '../../components/charts/HeatmapChart.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import DataQualityBanner from '../../components/dashboard/DataQualityBanner.vue'
 import InsightPanel from '../../components/dashboard/InsightPanel.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
@@ -322,8 +321,6 @@ function onInsightNavigate(item: AttentionItem): void {
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="overviewLoading && Boolean(overview)" />
-
     <DataQualityBanner
       :data-as-of="overview?.dataAsOf ?? null"
       :quality="overview?.dataQuality ?? null"

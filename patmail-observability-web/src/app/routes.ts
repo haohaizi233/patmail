@@ -125,6 +125,17 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: '/network-apis',
+    name: 'network-apis',
+    component: () => import('../pages/diagnostics/NetworkApisPage.vue'),
+    meta: {
+      title: '接口观测',
+      subtitle: '全工作流自动发现的真实网络接口调用、状态码与耗时分布',
+      permission: 'runs:read',
+      filterBar: { visible: true, comparison: false, workflow: true } satisfies FilterBarMeta,
+    },
+  },
+  {
     path: '/trace/:installationId/:runId',
     name: 'trace-detail',
     component: () => import('../pages/diagnostics/RunTracePage.vue'),

@@ -73,6 +73,10 @@
   border-color: var(--border-strong);
 }
 
+.btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
 .btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -464,7 +468,26 @@ th.sticky-col {
   white-space: nowrap;
 }
 
-/* Inline refreshing bar (stale-while-revalidate) */
+/* Custom refined scrollbars */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.48);
+}
+
+/* Inline refreshing bar (legacy fallback) */
 .inline-refresh-bar {
   position: relative;
   height: 2px;

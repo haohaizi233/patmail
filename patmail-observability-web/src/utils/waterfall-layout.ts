@@ -51,6 +51,69 @@ function isRetryRecord(s: SpanRecord): boolean {
   return s.event_type === 'step.retried' || s.event_type.includes('retry')
 }
 
+function isNetworkRecord(s: SpanRecord): boolean {
+  return (
+    s.event_type.startsWith('api.request.') ||
+    s.event_type.startsWith('agent.request.') ||
+    s.event_type.startsWith('download.')
+  )
+}
+
+function parseAttributesJson(raw?: string | null): Record<string, unknown> | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function asCleanStr(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function asCleanInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value)
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return null
+}
+
+function extractNetworkMeta(s: SpanRecord, attrs: Record<string, unknown> | null) {
+  const apiHost = asCleanStr(s.api_host) ?? asCleanStr(attrs?.apiHost) ?? asCleanStr(attrs?.provider)
+  const apiPath = asCleanStr(s.api_path) ?? asCleanStr(attrs?.apiPath)
+  const apiAction =
+    asCleanStr(s.api_action) ??
+    asCleanStr(attrs?.apiAction) ??
+    asCleanStr(attrs?.messageType) ??
+    asCleanStr(attrs?.action) ??
+    asCleanStr(attrs?.model)
+  const httpMethod = asCleanStr(s.http_method) ?? asCleanStr(attrs?.httpMethod)
+  const httpStatus = asCleanInt(s.http_status) ?? asCleanInt(attrs?.httpStatus)
+  const transport =
+    asCleanStr(s.transport) ??
+    asCleanStr(attrs?.transport) ??
+    (attrs?.module === 'full-page-bridge' ? 'extension-bridge' : null)
+  return { apiHost, apiPath, apiAction, httpMethod, httpStatus, transport }
+}
+
+function formatNodeLabel(s: SpanRecord, net: ReturnType<typeof extractNetworkMeta>): string {
+  if (s.step_id) return s.step_id
+  if (isNetworkRecord(s)) {
+    const pathPart = net.apiPath || (net.apiAction ? `/${net.apiAction}` : '')
+    if (pathPart) {
+      const m = net.httpMethod ? `${net.httpMethod} ` : ''
+      const act = net.apiAction && net.apiAction !== pathPart.replace(/^\/bridge\//, '') ? ` · ${net.apiAction}` : ''
+      const st = net.httpStatus !== null ? ` [${net.httpStatus}]` : ''
+      return `${m}${pathPart}${act}${st}`
+    }
+    if (net.apiHost) return `${net.apiHost}${net.apiAction ? ` · ${net.apiAction}` : ''}`
+  }
+  return s.capability_id || s.event_type
+}
+
 export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallLayoutResult {
   if (!records.length) {
     return {
@@ -203,7 +266,9 @@ export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallL
       slowestKey = entry.raw.event_id
     }
 
-    const label = entry.raw.step_id || entry.raw.capability_id || entry.raw.event_type
+    const parsedAttrs = parseAttributesJson(entry.raw.attributes_json)
+    const net = extractNetworkMeta(entry.raw, parsedAttrs)
+    const label = formatNodeLabel(entry.raw, net)
 
     return {
       key: entry.raw.event_id,
@@ -230,11 +295,19 @@ export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallL
       isRetry: entry.isRetry,
       isWalEvent: entry.isWalEvent,
       isError: entry.isError,
+      isNetworkEvent: isNetworkRecord(entry.raw),
       isClockSkewed,
       duplicateCount: entry.duplicateCount,
       occurredAt: entry.raw.occurred_at,
       childrenCount,
       hasChildren: childrenCount > 0,
+      httpMethod: net.httpMethod,
+      httpStatus: net.httpStatus,
+      apiHost: net.apiHost,
+      apiPath: net.apiPath,
+      apiAction: net.apiAction,
+      transport: net.transport,
+      parsedAttributes: parsedAttrs,
       raw: entry.raw,
     }
   })

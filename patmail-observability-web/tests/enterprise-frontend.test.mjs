@@ -115,3 +115,34 @@ test('large cockpit components are decoupled into focused subcomponents', () => 
   assert.ok(lineCount('src/components/CreateRemoteSyncModal.vue') < 850, 'CreateRemoteSyncModal.vue should stay compact')
   assert.ok(lineCount('src/pages/administration/IdentityGovernancePage.vue') < 400, 'IdentityGovernancePage.vue should stay compact')
 })
+
+test('number-tween parses single numeric strings cleanly and skips composite labels', async () => {
+  const { parseAnimatableValue, formatTweenedValue } = await loadTs('src/utils/number-tween.ts')
+  const pct = parseAnimatableValue('81.9%')
+  assert.ok(pct)
+  assert.equal(pct.target, 81.9)
+  assert.equal(formatTweenedValue(pct, 40.5), '40.5%')
+
+  const grouped = parseAnimatableValue('12,456')
+  assert.ok(grouped)
+  assert.equal(grouped.useGrouping, true)
+  assert.equal(formatTweenedValue(grouped, 6228), '6,228')
+
+  const hours = parseAnimatableValue('42.5 h')
+  assert.ok(hours)
+  assert.equal(formatTweenedValue(hours, 10), '10.0 h')
+
+  assert.equal(parseAnimatableValue('12 / 14'), null)
+  assert.equal(parseAnimatableValue('暂未配置基线'), null)
+  assert.equal(parseAnimatableValue('—'), null)
+})
+
+test('zero-CLS global RefreshingBar lives only in AppHeader, not inside page stacks', () => {
+  const headerSrc = readFileSync(resolve(webRoot, 'src/app/AppHeader.vue'), 'utf8')
+  assert.ok(headerSrc.includes('<RefreshingBar'), 'AppHeader must host the global RefreshingBar')
+  const pageFiles = walkFiles(resolve(webRoot, 'src/pages'), ['.vue'])
+  const offenders = pageFiles
+    .filter(f => readFileSync(f, 'utf8').includes('<RefreshingBar'))
+    .map(f => f.replace(webRoot, ''))
+  assert.deepEqual(offenders, [], `Found in-flow RefreshingBar inside pages: ${offenders.join(', ')}`)
+})

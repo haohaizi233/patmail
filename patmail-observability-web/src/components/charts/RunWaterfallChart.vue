@@ -11,6 +11,7 @@ const props = defineProps<{
 }>()
 
 const onlyErrors = ref(false)
+const onlyNetwork = ref(false)
 const zoom = ref(1)
 const collapsedKeys = ref<Set<string>>(new Set())
 const selectedNode = ref<WaterfallNode | null>(null)
@@ -28,6 +29,7 @@ const visibleNodes = computed(() => {
       skipBelowDepth = null
     }
     if (onlyErrors.value && !node.isError && !node.isRetry && !node.isWalEvent) continue
+    if (onlyNetwork.value && !node.isNetworkEvent) continue
     result.push(node)
     if (collapsedKeys.value.has(node.key)) {
       skipBelowDepth = node.depth
@@ -66,6 +68,7 @@ function barColorClass(node: WaterfallNode): string {
   if (node.isRetry) return 'bar-retry'
   if (node.isWalEvent) return 'bar-wal'
   if (node.isMissingEnd) return 'bar-pending'
+  if (node.isNetworkEvent) return 'bar-net'
   return 'bar-ok'
 }
 </script>
@@ -104,6 +107,14 @@ function barColorClass(node: WaterfallNode): string {
           @click="focusSlowest"
         >
           定位最慢步骤
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ primary: onlyNetwork }"
+          @click="onlyNetwork = !onlyNetwork"
+        >
+          {{ onlyNetwork ? '全部事件' : '仅看网络接口' }}
         </button>
         <button
           type="button"
@@ -218,6 +229,21 @@ function barColorClass(node: WaterfallNode): string {
         <div><span class="muted">Span ID：</span><span class="mono">{{ selectedNode.spanId || '—' }}</span></div>
         <div><span class="muted">父 Span：</span><span class="mono">{{ selectedNode.parentSpanId || '—' }}</span></div>
         <div><span class="muted">副作用状态：</span><span class="mono">{{ selectedNode.sideEffectState || '—' }}</span></div>
+        <div v-if="selectedNode.apiHost">
+          <span class="muted">目标域名：</span><span class="mono">{{ selectedNode.apiHost }}</span>
+        </div>
+        <div v-if="selectedNode.apiPath">
+          <span class="muted">接口路径：</span><span class="mono">{{ selectedNode.httpMethod ? `${selectedNode.httpMethod} ` : '' }}{{ selectedNode.apiPath }}</span>
+        </div>
+        <div v-if="selectedNode.apiAction">
+          <span class="muted">动作/Call：</span><span class="mono">{{ selectedNode.apiAction }}</span>
+        </div>
+        <div v-if="selectedNode.httpStatus !== null">
+          <span class="muted">HTTP 状态：</span><span class="badge mini mono" :class="selectedNode.httpStatus >= 400 ? 'err' : 'ok'">{{ selectedNode.httpStatus }}</span>
+        </div>
+        <div v-if="selectedNode.transport">
+          <span class="muted">传输通道：</span><span class="mono">{{ selectedNode.transport }}</span>
+        </div>
         <div v-if="selectedNode.errorCode">
           <span class="muted">错误码：</span><span class="badge err mono">{{ selectedNode.errorCode }}</span>
         </div>
@@ -388,6 +414,7 @@ function barColorClass(node: WaterfallNode): string {
 }
 
 .bar-ok { background: var(--data-blue); }
+.bar-net { background: var(--data-teal, #0ea5e9); }
 .bar-error { background: var(--status-error); }
 .bar-retry { background: var(--status-warn); }
 .bar-wal { background: var(--data-purple); }

@@ -6,7 +6,6 @@ import DistributionChart, { type DistributionSlice } from '../charts/Distributio
 import TimeSeriesChart, { type TimeSeriesDef } from '../charts/TimeSeriesChart.vue'
 import ErrorState from '../common/ErrorState.vue'
 import LoadingSkeleton from '../common/LoadingSkeleton.vue'
-import RefreshingBar from '../common/RefreshingBar.vue'
 
 type TrendMetric = 'totalRuns' | 'completedRuns' | 'partialRuns' | 'failedRuns' | 'activeTerminals' | 'automationDurationMs'
 type TrendStyle = 'line' | 'area' | 'bar'
@@ -91,7 +90,6 @@ const distributionSlices = computed<DistributionSlice[]>(() => {
 <template>
   <div class="grid-12">
     <section class="card col-span-8">
-      <RefreshingBar :active="trendsLoading && Boolean(trends)" style="margin-bottom: 8px" />
       <div class="card-head">
         <div class="card-title-group">
           <h3 class="card-title">自动化执行趋势</h3>

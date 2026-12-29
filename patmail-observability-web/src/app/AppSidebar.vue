@@ -101,6 +101,7 @@ function navigate(path: string): void {
               <path v-else-if="item.icon === 'baselines'" d="M4 15l4-5 3 3 5-7M4 17h12" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'runs'" d="M4 6h12M4 10h12M4 14h8" stroke-linecap="round" />
               <path v-else-if="item.icon === 'trace'" d="M3 6h6M7 10h10M5 14h8" stroke-linecap="round" />
+              <path v-else-if="item.icon === 'network'" d="M4 10h12M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm0 0c2 2 2 10 0 12m0-12c-2 2-2 10 0 12" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'errors'" d="M10 3l8 14H2L10 3zM10 8.5v3.5M10 14.5h.01" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'releases'" d="M6 4v12M14 4v12M6 8h8M6 12h8" stroke-linecap="round" />
               <path v-else-if="item.icon === 'installations'" d="M3 5h14v9H3zM7 17h6M10 14v3" stroke-linecap="round" stroke-linejoin="round" />
@@ -215,6 +216,7 @@ function navigate(path: string): void {
 }
 
 .sb-item {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
@@ -230,6 +232,17 @@ function navigate(path: string): void {
   cursor: pointer;
   text-align: left;
   transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.sb-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--brand-primary);
 }
 
 .app-sidebar.collapsed .sb-item {

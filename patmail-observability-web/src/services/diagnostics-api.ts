@@ -1,5 +1,5 @@
 import type { ErrorAnalyticsResponse, VersionComparisonResponse } from '../models/analytics'
-import type { SpanRecord } from '../models/diagnostics'
+import type { NetworkApisResponse, SpanRecord } from '../models/diagnostics'
 import type { ErrorItem, WorkflowRunItem } from './api'
 import { buildQueryString, requestJson } from './api-client'
 
@@ -78,6 +78,49 @@ export function fetchRunSpans(
     ? `/api/v1/installations/${encodeURIComponent(installationId)}/workflow-runs/${encodeURIComponent(runId)}/spans`
     : `/api/v1/workflow-runs/${encodeURIComponent(runId)}/spans`
   return requestJson('GET', url, token, { signal })
+}
+
+export interface NetworkApisQueryParams {
+  from?: string
+  to?: string
+  timezone?: string
+  departmentId?: string
+  workflowId?: string
+  apiHost?: string
+  transport?: string
+  statusClass?: string
+  search?: string
+  onlyErrors?: boolean
+  includeUnscoped?: boolean
+  includeBridgeRpc?: boolean
+  sortBy?: 'errors' | 'count' | 'errorRate' | 'p95' | 'lastSeen'
+  limit?: number
+  offset?: number
+}
+
+export function fetchNetworkApis(
+  token: string,
+  params: NetworkApisQueryParams,
+  signal?: AbortSignal,
+): Promise<NetworkApisResponse> {
+  const qs = buildQueryString({
+    from: params.from,
+    to: params.to,
+    timezone: params.timezone,
+    departmentId: params.departmentId,
+    workflowId: params.workflowId,
+    apiHost: params.apiHost,
+    transport: params.transport,
+    statusClass: params.statusClass,
+    search: params.search,
+    onlyErrors: params.onlyErrors ? 'true' : undefined,
+    includeUnscoped: params.includeUnscoped === false ? 'false' : 'true',
+    includeBridgeRpc: params.includeBridgeRpc ? 'true' : undefined,
+    sortBy: params.sortBy ?? 'errors',
+    limit: params.limit ?? 100,
+    offset: params.offset ?? 0,
+  })
+  return requestJson<NetworkApisResponse>('GET', `/api/v1/analytics/network-apis${qs}`, token, { signal })
 }
 
 export function fetchErrorAnalytics(

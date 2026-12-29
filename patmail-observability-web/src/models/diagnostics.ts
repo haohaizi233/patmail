@@ -13,6 +13,87 @@ export interface SpanRecord {
   error_category?: string | null
   side_effect_state: string | null
   attributes_json?: string | null
+  api_host?: string | null
+  api_path?: string | null
+  api_action?: string | null
+  http_method?: string | null
+  http_status?: number | null
+  transport?: string | null
+}
+
+export interface NetworkApiWorkflowRef {
+  workflowId: string
+  count: number
+  errorCount: number
+}
+
+export interface NetworkApiSampleRun {
+  installationId: string
+  runId: string
+  workflowId: string | null
+  occurredAt: string
+}
+
+export interface NetworkApiEndpointItem {
+  endpointKey: string
+  apiHost: string
+  httpMethod: string
+  apiPath: string
+  apiAction: string | null
+  transport: string
+  requestKind: string | null
+  workflows: NetworkApiWorkflowRef[]
+  primaryWorkflowId: string
+  totalCount: number
+  successCount: number
+  failedCount: number
+  timeoutCount: number
+  successRate: number | null
+  errorRate: number | null
+  avgDurationMs: number | null
+  p50DurationMs: number | null
+  p95DurationMs: number | null
+  maxDurationMs: number | null
+  statusCodes: Record<string, number>
+  lastSeenAt: string | null
+  lastErrorCode: string | null
+  lastErrorCategory: string | null
+  sampleRun: NetworkApiSampleRun | null
+}
+
+export interface NetworkApisSummary {
+  totalRequests: number
+  successCount: number
+  failedCount: number
+  timeoutCount: number
+  successRate: number | null
+  errorRate: number | null
+  uniqueHosts: number
+  uniqueEndpoints: number
+  uniqueWorkflows: number
+  p50DurationMs: number | null
+  p95DurationMs: number | null
+  slowCount: number
+}
+
+export interface NetworkApisFacets {
+  hosts: Array<{ host: string; count: number; errorCount: number }>
+  transports: Array<{ transport: string; count: number }>
+  workflows: Array<{ workflowId: string; count: number; errorCount: number }>
+}
+
+export interface NetworkApisResponse {
+  organizationId: string
+  reportTimezone: string
+  generatedAt: string
+  dataAsOf: string | null
+  effectiveFilter: Record<string, unknown>
+  summary: NetworkApisSummary
+  facets: NetworkApisFacets
+  total: number
+  limit: number
+  offset: number
+  items: NetworkApiEndpointItem[]
 }
 
 export interface WaterfallNode {
@@ -40,11 +121,19 @@ export interface WaterfallNode {
   isRetry: boolean
   isWalEvent: boolean
   isError: boolean
+  isNetworkEvent: boolean
   isClockSkewed: boolean
   duplicateCount: number
   occurredAt: string
   childrenCount: number
   hasChildren: boolean
+  httpMethod: string | null
+  httpStatus: number | null
+  apiHost: string | null
+  apiPath: string | null
+  apiAction: string | null
+  transport: string | null
+  parsedAttributes: Record<string, unknown> | null
   raw: SpanRecord
 }
 

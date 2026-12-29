@@ -19,7 +19,6 @@ import BaseChart from '../../components/charts/BaseChart.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -183,7 +182,6 @@ function statusLabel(st: string): string {
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(data)" />
     <ErrorState v-if="error && !data" :message="error" @retry="load" />
 
     <KpiGrid :columns="6">

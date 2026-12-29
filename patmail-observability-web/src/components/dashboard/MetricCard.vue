@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { onBeforeUnmount, ref, watch } from 'vue'
 import type { ComparisonDelta } from '../../models/metrics'
+import AnimatedNumber from '../common/AnimatedNumber.vue'
 import MetricDefinition from '../common/MetricDefinition.vue'
 import SparklineChart from '../charts/SparklineChart.vue'
 import MetricTrend from './MetricTrend.vue'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     title: string
     value: string | number
@@ -38,12 +40,35 @@ withDefaults(
 )
 
 const emit = defineEmits<{ click: [] }>()
+
+const flash = ref(false)
+let flashTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(
+  () => props.value,
+  (next, prev) => {
+    if (prev === undefined || prev === '—' || next === prev) return
+    flash.value = false
+    requestAnimationFrame(() => {
+      flash.value = true
+      if (flashTimer) clearTimeout(flashTimer)
+      flashTimer = setTimeout(() => {
+        flash.value = false
+        flashTimer = null
+      }, 680)
+    })
+  },
+)
+
+onBeforeUnmount(() => {
+  if (flashTimer) clearTimeout(flashTimer)
+})
 </script>
 
 <template>
   <article
     class="metric-card"
-    :class="{ clickable }"
+    :class="{ clickable, 'mc-updated': flash }"
     :data-testid="testId"
     :tabindex="clickable ? 0 : undefined"
     :role="clickable ? 'button' : undefined"
@@ -70,7 +95,9 @@ const emit = defineEmits<{ click: [] }>()
     </div>
     <template v-else>
       <div class="mc-value-row">
-        <strong class="mc-value tabular" :title="String(value)">{{ value }}</strong>
+        <strong class="mc-value tabular" :title="String(value)">
+          <AnimatedNumber :value="value" />
+        </strong>
         <MetricTrend v-if="delta" :delta="delta" :invert-color="invertDelta" />
       </div>
       <div v-if="subtext" class="mc-sub line-clamp-2" :title="subtext">{{ subtext }}</div>
@@ -104,6 +131,21 @@ const emit = defineEmits<{ click: [] }>()
   border-color: var(--brand-border);
   box-shadow: var(--shadow-sm);
   transform: translateY(-1px);
+}
+
+.metric-card.mc-updated {
+  animation: mc-pulse 650ms ease-out;
+}
+
+@keyframes mc-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(201, 54, 123, 0.24), var(--shadow-xs);
+    border-color: var(--brand-border);
+  }
+  100% {
+    box-shadow: 0 0 0 6px rgba(201, 54, 123, 0), var(--shadow-xs);
+    border-color: var(--border-default);
+  }
 }
 
 .mc-head {

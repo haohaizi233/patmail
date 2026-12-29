@@ -3,7 +3,9 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useCatalog } from '../composables/useCatalog'
 import { useDashboardFilters } from '../composables/useDashboardFilters'
+import { useRefreshBus } from '../composables/useRefreshBus'
 import type { FilterBarMeta } from './routes'
+import RefreshingBar from '../components/common/RefreshingBar.vue'
 import ActiveFilterChips from '../components/filters/ActiveFilterChips.vue'
 import GlobalFilterBar from '../components/filters/GlobalFilterBar.vue'
 import Breadcrumbs from '../components/layout/Breadcrumbs.vue'
@@ -17,9 +19,11 @@ defineProps<{
 const emit = defineEmits<{
   refresh: []
   toggleMobileNav: []
+  openPalette: []
 }>()
 
 const route = useRoute()
+const { isRefreshing } = useRefreshBus()
 const {
   filters,
   filterError,
@@ -68,6 +72,16 @@ function onRemoveFilterKeys(keys: Array<keyof typeof filters.value>): void {
       </div>
 
       <div class="hd-actions">
+        <button
+          type="button"
+          class="cmd-trigger-btn"
+          aria-label="打开快速搜索命令面板"
+          data-testid="cmd-palette-trigger"
+          @click="emit('openPalette')"
+        >
+          <span>快速跳转…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
         <OpsAlertsDrawer />
         <LiveRefreshControl :loading="loading" :timezone="reportTimezone" @refresh="emit('refresh')" />
       </div>
@@ -100,6 +114,8 @@ function onRemoveFilterKeys(keys: Array<keyof typeof filters.value>): void {
         @clear-all="clearAllFilters"
       />
     </div>
+
+    <RefreshingBar :active="isRefreshing" />
   </header>
 </template>
 
@@ -134,6 +150,45 @@ function onRemoveFilterKeys(keys: Array<keyof typeof filters.value>): void {
   flex-shrink: 0;
   font-size: 16px;
   padding: 0 8px;
+}
+
+.cmd-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.cmd-trigger-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.cmd-trigger-btn kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-card);
+  color: var(--text-muted);
+}
+
+@media (max-width: 1120px) {
+  .cmd-trigger-btn {
+    display: none;
+  }
 }
 
 @media (max-width: 960px) {

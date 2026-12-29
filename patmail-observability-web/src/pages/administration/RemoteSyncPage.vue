@@ -24,7 +24,6 @@ import { offsetDateInTimeZone } from '../../utils/report-date'
 import CreateRemoteSyncModal, { type RemoteSyncPresetInput } from '../../components/CreateRemoteSyncModal.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 
 const router = useRouter()
@@ -229,8 +228,6 @@ onMounted(() => void load())
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && items.length > 0" />
-
     <section
       v-if="policyStatus"
       class="policy-banner"

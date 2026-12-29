@@ -15,7 +15,6 @@ import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import Pagination from '../../components/common/Pagination.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -153,7 +152,6 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && items.length > 0" />
     <ErrorState v-if="error && !coverage && !items.length" :message="error" @retry="load" />
 
     <KpiGrid :columns="6">

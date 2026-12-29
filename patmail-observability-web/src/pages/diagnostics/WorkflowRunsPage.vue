@@ -16,7 +16,6 @@ import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import Pagination from '../../components/common/Pagination.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import TruncatedText from '../../components/common/TruncatedText.vue'
 
@@ -118,7 +117,6 @@ onMounted(() => load())
 
 <template>
   <section class="card">
-    <RefreshingBar :active="loading && runs.length > 0" style="margin-bottom: 8px" />
     <div class="card-head">
       <div class="card-title-group">
         <h3 class="card-title">

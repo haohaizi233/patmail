@@ -29,7 +29,6 @@ import { remoteSyncStatusLabel } from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -163,7 +162,6 @@ onMounted(() => void load())
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(command)" />
     <ErrorState v-if="error && !command" :message="error" @retry="load" />
 
     <section v-if="command" class="card">

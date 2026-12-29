@@ -17,7 +17,6 @@ import DistributionChart from '../../components/charts/DistributionChart.vue'
 import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -64,7 +63,6 @@ const wf = computed(() => detail.value?.workflow ?? null)
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && Boolean(detail)" />
     <div class="detail-nav">
       <button type="button" class="btn sm ghost" @click="router.push('/workflows')">← 返回工作流列表</button>
       <div v-if="wf" class="detail-head-meta">
@@ -156,6 +154,58 @@ const wf = computed(() => detail.value?.workflow ?? null)
           <div v-else class="empty">暂未配置人工基线，可前往「效能基线」页新增。</div>
         </section>
       </div>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">关联网络接口（自动发现）</h3>
+            <span class="card-sub">汇总该工作流实际调用的真实 HTTP / XHR / 页内注入 / 模型接口</span>
+          </div>
+          <button
+            type="button"
+            class="btn sm ghost"
+            @click="router.push({ path: '/network-apis', query: { workflowId: wf.workflowId } })"
+          >
+            在接口观测中查看全部 →
+          </button>
+        </div>
+        <div v-if="detail.networkApis && detail.networkApis.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>方法 & 路径</th>
+                <th>目标域名</th>
+                <th>通道</th>
+                <th>调用量</th>
+                <th>失败</th>
+                <th>成功率</th>
+                <th>P95 耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="api in detail.networkApis"
+                :key="api.endpointKey"
+                class="row-clickable"
+                @click="api.sampleRun && goToTrace(api.sampleRun.installationId, api.sampleRun.runId)"
+              >
+                <td class="mono">
+                  <span class="badge neutral">{{ api.httpMethod }}</span>
+                  {{ api.apiPath }}
+                  <span v-if="api.apiAction" class="muted"> · {{ api.apiAction }}</span>
+                </td>
+                <td class="mono">{{ api.apiHost }}</td>
+                <td class="mono muted">{{ api.transport }}</td>
+                <td class="tabular">{{ api.totalCount }}</td>
+                <td class="tabular" :class="api.failedCount > 0 ? 'text-error' : 'muted'">{{ api.failedCount }}</td>
+                <td class="tabular">{{ formatPercent(api.successRate) }}</td>
+                <td class="tabular mono">{{ formatDuration(api.p95DurationMs) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty">当前时间范围内暂无该工作流的真实网络接口记录</div>
+      </section>
 
       <section class="card">
         <div class="card-head">

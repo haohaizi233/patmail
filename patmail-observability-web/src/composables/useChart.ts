@@ -30,9 +30,21 @@ echarts.use([
 
 export type ChartOption = EChartsCoreOption
 
+function computeStructuralSignature(opt: ChartOption): string {
+  const s = opt as Record<string, unknown>
+  const series = Array.isArray(s.series) ? s.series : []
+  const types = series.map(item => String((item as Record<string, unknown>)?.type ?? '')).join(',')
+  const hasZoom = Boolean(s.dataZoom)
+  const hasVMap = Boolean(s.visualMap)
+  const xType = String(((s.xAxis as Record<string, unknown> | undefined)?.type) ?? '')
+  const yType = String(((s.yAxis as Record<string, unknown> | undefined)?.type) ?? '')
+  return `${types}|z:${hasZoom}|v:${hasVMap}|x:${xType}|y:${yType}`
+}
+
 /**
  * Tree-shaken ECharts composable with unified ResizeObserver,
- * reduced-motion handling, click callback, and leak-free dispose().
+ * smooth morphing updates (replaceMerge on series), reduced-motion handling,
+ * click callback, and leak-free dispose().
  */
 export function useChart(
   elRef: Ref<HTMLElement | null>,
@@ -45,6 +57,8 @@ export function useChart(
   let instance: echarts.ECharts | null = null
   let resizeObserver: ResizeObserver | null = null
   let resizeRaf: number | null = null
+  let lastStructSig = ''
+  let hasRendered = false
 
   function init(): void {
     const el = elRef.value
@@ -73,17 +87,26 @@ export function useChart(
   function applyOption(): void {
     if (!instance || !optionRef.value) return
     const reduced = prefersReducedMotion()
+    const nextSig = computeStructuralSignature(optionRef.value)
+    const needsFullReplace = !hasRendered || nextSig !== lastStructSig
     const base: ChartOption = {
       animation: !reduced,
       animationDuration: reduced ? 0 : 380,
-      animationDurationUpdate: reduced ? 0 : 200,
+      animationDurationUpdate: reduced ? 0 : 420,
+      animationEasingUpdate: 'cubicOut',
       textStyle: {
         fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
         color: CHART_COLORS.textPrimary,
       },
       ...optionRef.value,
     }
-    instance.setOption(base, { notMerge: true, lazyUpdate: false })
+    if (needsFullReplace) {
+      instance.setOption(base, { notMerge: true, lazyUpdate: false })
+    } else {
+      instance.setOption(base, { notMerge: false, replaceMerge: ['series'], lazyUpdate: true })
+    }
+    lastStructSig = nextSig
+    hasRendered = true
   }
 
   function dispose(): void {
@@ -99,6 +122,8 @@ export function useChart(
       instance.dispose()
       instance = null
     }
+    hasRendered = false
+    lastStructSig = ''
     ready.value = false
   }
 

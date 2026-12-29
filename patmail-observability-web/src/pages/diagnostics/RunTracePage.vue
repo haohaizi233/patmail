@@ -18,7 +18,7 @@ import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 
-type TraceTab = 'waterfall' | 'timeline' | 'business' | 'errors' | 'perf' | 'raw'
+type TraceTab = 'waterfall' | 'network' | 'timeline' | 'business' | 'errors' | 'perf' | 'raw'
 
 const route = useRoute()
 const router = useRouter()
@@ -41,6 +41,39 @@ const error = ref('')
 
 const diagnosticSummary = computed(() =>
   buildDiagnosticSummary(spans.value, runDetail.value?.extension_version ?? null),
+)
+
+const networkSpans = computed(() =>
+  spans.value
+    .filter(
+      s =>
+        s.event_type.startsWith('api.request.') ||
+        s.event_type.startsWith('agent.request.') ||
+        s.event_type.startsWith('download.'),
+    )
+    .map(s => {
+      let attrs: Record<string, unknown> = {}
+      if (s.attributes_json) {
+        try {
+          const parsed = JSON.parse(s.attributes_json)
+          if (parsed && typeof parsed === 'object') attrs = parsed as Record<string, unknown>
+        } catch {
+          attrs = {}
+        }
+      }
+      const apiHost = s.api_host || String(attrs.apiHost ?? attrs.provider ?? '') || '—'
+      const apiPath = s.api_path || String(attrs.apiPath ?? '') || '—'
+      const apiAction = s.api_action || String(attrs.apiAction ?? attrs.messageType ?? attrs.model ?? '') || ''
+      const httpMethod = s.http_method || String(attrs.httpMethod ?? '') || '—'
+      const httpStatus =
+        s.http_status !== null && s.http_status !== undefined
+          ? s.http_status
+          : typeof attrs.httpStatus === 'number'
+            ? attrs.httpStatus
+            : null
+      const transport = s.transport || String(attrs.transport ?? (attrs.module === 'full-page-bridge' ? 'extension-bridge' : '')) || '—'
+      return { raw: s, apiHost, apiPath, apiAction, httpMethod, httpStatus, transport }
+    }),
 )
 
 const sanitizedPayload = computed(() =>
@@ -167,6 +200,7 @@ onMounted(() => loadTrace())
           <div class="tab-bar">
             <div class="segmented">
               <button type="button" class="seg-btn" :class="{ active: activeTab === 'waterfall' }" @click="activeTab = 'waterfall'">执行链路</button>
+              <button type="button" class="seg-btn" :class="{ active: activeTab === 'network' }" @click="activeTab = 'network'">网络接口 ({{ networkSpans.length }})</button>
               <button type="button" class="seg-btn" :class="{ active: activeTab === 'timeline' }" @click="activeTab = 'timeline'">事件时间线</button>
               <button type="button" class="seg-btn" :class="{ active: activeTab === 'business' }" @click="activeTab = 'business'">业务结果</button>
               <button type="button" class="seg-btn" :class="{ active: activeTab === 'errors' }" @click="activeTab = 'errors'">异常信息</button>
@@ -183,14 +217,52 @@ onMounted(() => loadTrace())
             />
           </div>
 
+          <div v-else-if="activeTab === 'network'" class="table-wrap">
+            <table v-if="networkSpans.length">
+              <thead>
+                <tr>
+                  <th>发生时间</th>
+                  <th>方法</th>
+                  <th>目标域名</th>
+                  <th>接口路径 / 动作</th>
+                  <th>通道</th>
+                  <th>状态码</th>
+                  <th>耗时</th>
+                  <th>错误码</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="n in networkSpans" :key="n.raw.event_id">
+                  <td class="mono nowrap">{{ n.raw.occurred_at }}</td>
+                  <td><span class="badge neutral mono">{{ n.httpMethod }}</span></td>
+                  <td class="mono">{{ n.apiHost }}</td>
+                  <td class="mono">
+                    {{ n.apiPath }}
+                    <span v-if="n.apiAction" class="muted"> · {{ n.apiAction }}</span>
+                  </td>
+                  <td class="mono muted">{{ n.transport }}</td>
+                  <td>
+                    <span v-if="n.httpStatus !== null" class="badge mono" :class="n.httpStatus >= 400 ? 'err' : 'ok'">
+                      {{ n.httpStatus }}
+                    </span>
+                    <span v-else class="muted">—</span>
+                  </td>
+                  <td class="tabular mono">{{ formatDuration(n.raw.duration_ms) }}</td>
+                  <td><span v-if="n.raw.error_code" class="badge err mono">{{ n.raw.error_code }}</span><span v-else class="muted">—</span></td>
+                </tr>
+              </tbody>
+            </table>
+            <EmptyState v-else title="本次运行未记录网络接口调用" description="可能为旧版本终端上报或策略关闭了网络接口采集。" />
+          </div>
+
           <div v-else-if="activeTab === 'timeline'" class="table-wrap">
             <table v-if="spans.length">
-              <thead><tr><th>发生时间</th><th>事件类型</th><th>步骤/能力</th><th>结果</th><th>耗时</th><th>错误码</th></tr></thead>
+              <thead><tr><th>发生时间</th><th>事件类型</th><th>步骤 / 接口</th><th>结果</th><th>耗时</th><th>错误码</th></tr></thead>
               <tbody>
                 <tr v-for="s in spans" :key="s.event_id">
                   <td class="mono nowrap">{{ s.occurred_at }}</td>
                   <td class="mono">{{ s.event_type }}</td>
-                  <td>{{ s.step_id || s.capability_id || '—' }}</td>
+                  <td class="mono">{{ s.step_id || s.capability_id || (s.api_path ? `${s.http_method || ''} ${s.api_path}${s.api_action ? ' · ' + s.api_action : ''}` : '—') }}</td>
                   <td><StatusBadge v-if="s.outcome_status" :status="s.outcome_status" /><span v-else class="muted">—</span></td>
                   <td class="tabular mono">{{ formatDuration(s.duration_ms) }}</td>
                   <td><span v-if="s.error_code" class="badge err mono">{{ s.error_code }}</span><span v-else class="muted">—</span></td>

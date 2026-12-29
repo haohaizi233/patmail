@@ -30,7 +30,6 @@ import CreateRemoteSyncModal from '../../components/CreateRemoteSyncModal.vue'
 import CopyButton from '../../components/common/CopyButton.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
-import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import SortableTh from '../../components/common/SortableTh.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
@@ -254,7 +253,6 @@ const stats = computed(() => {
 
 <template>
   <div class="page-stack">
-    <RefreshingBar :active="loading && items.length > 0" />
     <ErrorState v-if="error && !items.length" :message="error" @retry="load" />
 
     <KpiGrid :columns="5">
