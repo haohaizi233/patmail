@@ -9,8 +9,8 @@
 | 保留期对账与补传（W5） | **PASS** | 双端实现分页分类与仅补传 `missingRecoverable` |
 | 管理台与扩展状态 UI（W6/W7） | **PASS** | 终端健康页批量/单台入口、任务中心 4 步向导、互斥 5 分组详情页通过构建与测试 |
 | 权限、隔离与兼容（W8） | **PASS** | RBAC、跨租户隔离、CSV 转义、热更新、旧服务端 404 退避、标准与 Chrome 108 双构建通过 |
-| 真实浏览器演示（W9） | **PASS（LAB）** | Playwright Chromium + 真实 FastAPI + 构建后管理台（`artifacts/observability/phase12-4/browser/`） |
-| 容量演练（W10，隔离 SQLite） | **PASS（LAB）** | 5 / 100 / 700 台合成设备零越权、零虚假成功、零差额（`remote-sync-capacity.json`） |
+| 真实浏览器演示（W9） | **PASS（LAB）** | 真实打包 MV3 扩展（`dist/`）+ 真实 SW + 真实 IDB + 重启恢复 + 忙时 0 请求 + 管理台（20 assertions，Demo 3 命中 `server_batch_zero_accepted`） |
+| 容量演练（W10，隔离 SQLite） | **PASS（LAB）** | 5 / 100 / 700 台合成设备 + 204 轮询波 + 重启保留校验 + `tracemalloc` 峰值内存，零越权、零虚假成功、零差额（`remote-sync-capacity.json`） |
 | PG16 规模基准（Tier-2 1M） | **PENDING_SCALE** | 当前开发机未配置 `ISOLATED_PG16_URL`；已落地索引与查询下推优化，待 CI/PG16 实跑 |
 | 自然午间现场窗口（5×3） | **PENDING_FIELD** | 未在真实员工终端执行 5×3 自然午间观察，不得以 LAB 替代 |
 | 是否可扩至 100 台 | **暂不放行** | 待补齐 PG16 Tier-2 实测与 5×3 自然午间现场证据后再评估 |

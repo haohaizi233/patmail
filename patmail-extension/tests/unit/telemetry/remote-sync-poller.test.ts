@@ -214,4 +214,340 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     expect(res2.acceptedCount).toBe(4)
     expect(res2.pendingCount).toBe(0)
   })
+
+  it('T09: coalesces missed sleep cycles into a single claim and skips offline without retry burn', async () => {
+    let nowMs = Date.parse('2026-12-29T03:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-t09-${Math.random()}` })
+    stores.push(store)
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => false,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    nowMs += 125_000
+    let claims = 0
+    const fetchMock: typeof fetch = async () => {
+      claims += 1
+      return new Response(null, { status: 204 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+    // Simulate waking up after 3 hours offline: 0 network claims
+    nowMs += 3 * 3600_000
+    const offRes = await poller.tick()
+    expect(offRes.action).toBe('skipped_busy')
+    expect(claims).toBe(0)
+    expect((await store.getRemoteCommandState()).consecutivePollFailures).toBe(0)
+
+    // Now come online after sleep: coalesced into EXACTLY 1 claim
+    coord.configure({ isOnline: () => true })
+    const onRes = await poller.tick()
+    expect(onRes.action).toBe('no_command')
+    expect(claims).toBe(1)
+  })
+
+  it('T12: business starting during /claim fetch prevents batch 1 from starting and preserves activeCommand', async () => {
+    let nowMs = Date.parse('2026-12-29T04:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-t12-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent(makeEvent(1))
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    nowMs += 125_000
+
+    let batchCalls = 0
+    let endWf: (() => void) | null = null
+    const fetchMock: typeof fetch = async input => {
+      const url = String(input)
+      if (url.endsWith('/claim')) {
+        // Business starts while claim is in flight
+        endWf = coord.beginBackgroundOperation('workflow_run', 'wf-during-claim')
+        return new Response(
+          JSON.stringify({
+            commandId: 'cmd-t12',
+            type: 'FLUSH_PENDING',
+            protocolVersion: 1,
+            filter: { workflowIds: [] },
+            issuedAt: new Date(nowMs).toISOString(),
+            expiresAt: new Date(nowMs + 3600_000).toISOString(),
+            leaseGeneration: 1,
+            leaseUntil: new Date(nowMs + 300_000).toISOString(),
+            attempt: 1,
+            policyRevision: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/events/batch')) batchCalls += 1
+      return new Response('{}', { status: 200 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+    const res = await poller.tick()
+    expect(res.action).toBe('skipped_busy')
+    expect(res.status).toBe('paused_busy')
+    expect(batchCalls).toBe(0)
+    expect((await store.getRemoteCommandState()).activeCommand?.commandId).toBe('cmd-t12')
+    endWf!()
+  })
+
+  it('T14/T18: concurrent manual+remote stay mutex <=1 and new events after high water stay in normal queue', async () => {
+    let nowMs = Date.parse('2026-12-29T05:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-t14-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent(makeEvent(1))
+    await store.appendEvent(makeEvent(2))
+    let maxInFlight = 0
+    let inFlight = 0
+    let appendedNew = false
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/events/batch')) {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        if (!appendedNew) {
+          appendedNew = true
+          await store.appendEvent(makeEvent(3))
+        }
+        await new Promise(r => setTimeout(r, 10))
+        inFlight -= 1
+        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        return new Response(
+          JSON.stringify({
+            protocolVersion: 1,
+            batchId: body.batchId,
+            acceptedEventIds: body.events.map(e => e.eventId),
+            duplicateEventIds: [],
+            rejectedEvents: [],
+            serverTime: new Date(nowMs).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 1 },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const [rRemote, rManual] = await Promise.all([
+      scheduler.runRemoteFlushCommand({
+        command: {
+          commandId: 'cmd-t18',
+          type: 'FLUSH_PENDING',
+          protocolVersion: 1,
+          filter: { workflowIds: [] },
+          issuedAt: new Date(nowMs).toISOString(),
+          expiresAt: new Date(nowMs + 3600_000).toISOString(),
+          leaseGeneration: 1,
+          leaseUntil: new Date(nowMs + 300_000).toISOString(),
+          attempt: 1,
+          policyRevision: 1,
+        },
+        syncSessionId: 'rs-t18',
+        maxBatchEvents: 1,
+        maxBatchBytes: 256 * 1024,
+        shouldContinue: () => true,
+      }),
+      scheduler.runSync('manual'),
+    ])
+    expect(maxInFlight).toBe(1)
+    expect(rRemote.status).toBe('succeeded')
+    expect(rRemote.targetCount).toBe(2)
+    expect(rManual.status).toBe('skipped_busy')
+    const counts = await store.getCounts()
+    expect(counts.pendingCount).toBe(1)
+  })
+
+  it('T20: replays persisted pendingFinish idempotently and clears terminal 409 conflict without infinite loop', async () => {
+    let nowMs = Date.parse('2026-12-29T06:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-t20-${Math.random()}` })
+    stores.push(store)
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    nowMs += 125_000
+
+    await store.updateRemoteCommandState({
+      pendingFinish: {
+        commandId: 'cmd-t20',
+        leaseGeneration: 1,
+        attempt: 1,
+        resultStatus: 'succeeded',
+        highWaterSeq: 2,
+        targetCount: 2,
+        acceptedCount: 2,
+        duplicateCount: 0,
+        pendingCount: 0,
+        inFlightCount: 0,
+        quarantinedCount: 0,
+        deadLetterCount: 0,
+        missingCount: 0,
+      },
+      nextPollAtMs: nowMs + 30 * 60_000,
+    })
+
+    let finishCalls = 0
+    const fetchMock: typeof fetch = async input => {
+      if (String(input).endsWith('/finish')) {
+        finishCalls += 1
+        return new Response(
+          JSON.stringify({ detail: { errorCode: 'FINISH_CONTENT_CONFLICT' } }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(null, { status: 204 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+    await poller.tick()
+    expect(finishCalls).toBe(1)
+    const after = await store.getRemoteCommandState()
+    expect(after.pendingFinish).toBeNull()
+    expect(after.lastErrorCode).toBe('finish_conflict_or_stale_lease')
+  })
+
+  it('T21: handles 401, 403, 409, 413, 429, 503, and truncated JSON without false success', async () => {
+    const store = new TelemetryOutboxStore({ dbName: `rs-t21-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent(makeEvent(1))
+    await store.appendEvent(makeEvent(2))
+    const cases: Array<{ status: number; body: string; expectedStatus: string; expectedCode?: string }> = [
+      { status: 401, body: '{}', expectedStatus: 'paused_auth', expectedCode: 'HTTP_401' },
+      { status: 403, body: '{}', expectedStatus: 'paused_auth', expectedCode: 'HTTP_403' },
+      { status: 409, body: JSON.stringify({ detail: { errorCode: 'STALE_LEASE_GENERATION' } }), expectedStatus: 'failed', expectedCode: 'STALE_LEASE_GENERATION' },
+      { status: 429, body: '{}', expectedStatus: 'failed', expectedCode: 'HTTP_429' },
+      { status: 503, body: '{}', expectedStatus: 'failed', expectedCode: 'HTTP_503' },
+      { status: 200, body: '{"truncated":', expectedStatus: 'failed', expectedCode: 'invalid_json_response' },
+    ]
+    for (const c of cases) {
+      const scheduler = new TelemetrySyncScheduler({
+        store,
+        policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 2 },
+        fetchImpl: async () => new Response(c.body, { status: c.status, headers: { 'Retry-After': '12' } }),
+      })
+      const res = await scheduler.runRemoteFlushCommand({
+        command: {
+          commandId: `cmd-t21-${c.status}-${Math.random()}`,
+          type: 'FLUSH_PENDING',
+          protocolVersion: 1,
+          filter: { workflowIds: [] },
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          leaseGeneration: 1,
+          leaseUntil: new Date(Date.now() + 300_000).toISOString(),
+          attempt: 1,
+          policyRevision: 1,
+        },
+        syncSessionId: 'rs-t21',
+        maxBatchEvents: 2,
+        maxBatchBytes: 256 * 1024,
+        shouldContinue: () => true,
+      })
+      expect(res.status).toBe(c.expectedStatus)
+      if (c.expectedCode) expect(res.errorCode).toBe(c.expectedCode)
+    }
+
+    // 413 splits batch from 2 -> 1 and retries cleanly
+    let batchSizes: number[] = []
+    const scheduler413 = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 2 },
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        batchSizes.push(body.events.length)
+        if (body.events.length > 1) return new Response('too large', { status: 413 })
+        return new Response(
+          JSON.stringify({
+            protocolVersion: 1,
+            batchId: body.batchId,
+            acceptedEventIds: body.events.map(e => e.eventId),
+            duplicateEventIds: [],
+            rejectedEvents: [],
+            serverTime: new Date().toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      },
+    })
+    const res413 = await scheduler413.runRemoteFlushCommand({
+      command: {
+        commandId: 'cmd-t21-413',
+        type: 'FLUSH_PENDING',
+        protocolVersion: 1,
+        filter: { workflowIds: [] },
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        leaseGeneration: 1,
+        leaseUntil: new Date(Date.now() + 300_000).toISOString(),
+        attempt: 1,
+        policyRevision: 1,
+      },
+      syncSessionId: 'rs-t21-413',
+      maxBatchEvents: 2,
+      maxBatchBytes: 256 * 1024,
+      shouldContinue: () => true,
+    })
+    expect(batchSizes[0]).toBe(2)
+    expect(batchSizes.slice(1)).toEqual([1, 1])
+    expect(res413.status).toBe('succeeded')
+  })
 })

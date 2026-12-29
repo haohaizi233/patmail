@@ -1,4 +1,5 @@
 import type {
+  RemoteSyncCommandEventItem,
   RemoteSyncCommandSummary,
   RemoteSyncCommandTargetItem,
   RemoteSyncCommandType,
@@ -54,11 +55,35 @@ export async function createRemoteSyncCommand(
 
 export function fetchRemoteSyncCommands(
   token: string,
-  params: { type?: string; targetKind?: string; createdBy?: string; limit?: number; offset?: number } = {},
+  params: {
+    type?: string
+    targetKind?: string
+    status?: string
+    dateFrom?: string
+    dateTo?: string
+    createdBy?: string
+    limit?: number
+    offset?: number
+  } = {},
   signal?: AbortSignal,
 ): Promise<{ items: RemoteSyncCommandSummary[]; total: number; limit: number; offset: number }> {
   const qs = buildQueryString(params)
   return requestJson('GET', `/api/v1/admin/sync-commands${qs}`, token, { signal })
+}
+
+export function fetchRemoteSyncCommandEvents(
+  token: string,
+  commandId: string,
+  params: { installationId?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ items: RemoteSyncCommandEventItem[]; total: number }> {
+  const qs = buildQueryString(params)
+  return requestJson(
+    'GET',
+    `/api/v1/admin/sync-commands/${encodeURIComponent(commandId)}/events${qs}`,
+    token,
+    { signal },
+  )
 }
 
 export function fetchRemoteSyncCommandDetail(

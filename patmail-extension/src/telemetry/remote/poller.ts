@@ -10,6 +10,7 @@
 import type { PluginActivityCoordinator } from '../../activity/coordinator'
 import type { TelemetryOutboxStore } from '../persistence/indexed-db'
 import type { TelemetryPolicyRemoteSync } from '../policy/contracts'
+import type { TelemetryPolicyManager } from '../policy/manager'
 import type { TelemetrySyncScheduler } from '../sync/scheduler'
 import {
   REMOTE_SYNC_POLL_ALARM,
@@ -105,7 +106,7 @@ export class RemoteSyncCommandPoller {
     this.scheduleAlarm(REMOTE_SYNC_RECHECK_ALARM, nowMs + Math.max(5_000, delayMs))
   }
 
-  private async sendFinish(baseUrl: string, pending: RemoteCommandPendingFinish): Promise<boolean> {
+  private async sendFinish(baseUrl: string, pending: RemoteCommandPendingFinish): Promise<'ok' | 'terminal_error' | 'retry'> {
     const token = await this.getAuthToken().catch(() => null)
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (token) headers.Authorization = `Bearer ${token}`
@@ -134,7 +135,71 @@ export class RemoteSyncCommandPoller {
         }),
       },
     )
-    return resp.ok
+    if (resp.ok) return 'ok'
+    if (resp.status === 409) {
+      try {
+        const body = (await resp.json()) as { detail?: { errorCode?: string } }
+        const code = String(body?.detail?.errorCode ?? '')
+        if (
+          code === 'FINISH_CONTENT_CONFLICT' ||
+          code === 'STALE_LEASE_GENERATION' ||
+          code === 'TARGET_ALREADY_TERMINAL'
+        ) {
+          return 'terminal_error'
+        }
+      } catch {
+        // fall through to retry
+      }
+    }
+    return 'retry'
+  }
+
+  /**
+   * Subscribe to activity idle transitions (to wake overdue polls/commands immediately after grace)
+   * and policy updates (to abort in-flight remote sync immediately when disabled).
+   */
+  attachToActivityAndPolicy(policyManager?: TelemetryPolicyManager): () => void {
+    const cleanups: Array<() => void> = []
+    cleanups.push(
+      this.activity.subscribe(snap => {
+        if (snap.businessState !== 'IDLE' || snap.idleSince === null) return
+        const policy = this.getRemotePolicy()
+        if (!policy.enabled) return
+        const nowMs = this.now()
+        void this.store
+          .getRemoteCommandState()
+          .then(state => {
+            const overdue = Boolean(state.activeCommand) || Boolean(state.pendingFinish) || (state.nextPollAtMs > 0 && state.nextPollAtMs <= nowMs)
+            if (!overdue) return
+            const wakeAt = Math.max(nowMs + 1000, snap.idleSince! + policy.idleGraceSeconds * 1000)
+            this.scheduleAlarm(REMOTE_SYNC_RECHECK_ALARM, wakeAt)
+          })
+          .catch(() => undefined)
+      }),
+    )
+    if (policyManager) {
+      cleanups.push(
+        policyManager.subscribe(nextPolicy => {
+          const rs = nextPolicy.remoteSync
+          if (rs) {
+            this.activity.updateParams({ idleGraceSeconds: rs.idleGraceSeconds })
+          }
+          if (rs && rs.enabled === false) {
+            this.activity.setSyncState('DISABLED')
+            this.scheduler.abortActiveSync('remote_sync_policy_disabled')
+            if (typeof chrome !== 'undefined' && chrome.alarms?.clear) {
+              void Promise.resolve(chrome.alarms.clear(REMOTE_SYNC_POLL_ALARM)).catch(() => undefined)
+              void Promise.resolve(chrome.alarms.clear(REMOTE_SYNC_RECHECK_ALARM)).catch(() => undefined)
+            }
+          } else if (rs && rs.enabled === true && this.activity.getSnapshot().syncState === 'DISABLED') {
+            this.activity.setSyncState('IDLE')
+          }
+        }),
+      )
+    }
+    return () => {
+      for (const fn of cleanups) fn()
+    }
   }
 
   private async sendProgress(
@@ -192,7 +257,11 @@ export class RemoteSyncCommandPoller {
         this.activity.setSyncState('DISABLED')
         return { action: 'skipped_disabled', httpClaimRequests: 0 }
       }
+      if (this.activity.getSnapshot().syncState === 'DISABLED') {
+        this.activity.setSyncState('IDLE')
+      }
       this.activity.updateParams({ idleGraceSeconds: policy.idleGraceSeconds })
+      await this.activity.refreshPersistedUnresolvedCount()
 
       const state = await this.store.getRemoteCommandState()
       if (state.unsupportedBackoffUntilMs && nowMs < state.unsupportedBackoffUntilMs) {
@@ -222,8 +291,8 @@ export class RemoteSyncCommandPoller {
       // Replay pendingFinish idempotently first (lost finish response recovery, T20)
       if (state.pendingFinish) {
         try {
-          const ok = await this.sendFinish(baseUrl, state.pendingFinish)
-          if (ok) {
+          const finishRes = await this.sendFinish(baseUrl, state.pendingFinish)
+          if (finishRes === 'ok') {
             await this.store.updateRemoteCommandState({
               pendingFinish: null,
               activeCommand: null,
@@ -236,6 +305,12 @@ export class RemoteSyncCommandPoller {
                 remainingCount: state.pendingFinish.pendingCount,
                 completedAtMs: nowMs,
               },
+            })
+          } else if (finishRes === 'terminal_error') {
+            await this.store.updateRemoteCommandState({
+              pendingFinish: null,
+              activeCommand: null,
+              lastErrorCode: 'finish_conflict_or_stale_lease',
             })
           }
         } catch {
@@ -471,8 +546,8 @@ export class RemoteSyncCommandPoller {
 
         // Persist pendingFinish BEFORE network send so lost finish responses always replay (T20)
         await this.store.updateRemoteCommandState({ pendingFinish })
-        const finishOk = await this.sendFinish(baseUrl, pendingFinish).catch(() => false)
-        if (finishOk) {
+        const finishRes = await this.sendFinish(baseUrl, pendingFinish).catch(() => 'retry' as const)
+        if (finishRes === 'ok') {
           await this.store.updateRemoteCommandState({
             pendingFinish: null,
             activeCommand: null,
@@ -485,6 +560,12 @@ export class RemoteSyncCommandPoller {
               remainingCount: pendingFinish.pendingCount,
               completedAtMs: this.now(),
             },
+          })
+        } else if (finishRes === 'terminal_error') {
+          await this.store.updateRemoteCommandState({
+            pendingFinish: null,
+            activeCommand: null,
+            lastErrorCode: 'finish_conflict_or_stale_lease',
           })
         }
         return { action: 'executed', httpClaimRequests, commandId: activeCmd.commandId, status: pendingFinish.resultStatus }

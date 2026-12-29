@@ -13,6 +13,7 @@ import math
 import subprocess
 import tempfile
 import time
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,6 +223,23 @@ def _run_tier(device_count: int) -> dict[str, Any]:
         target_sum = sum(sc.values())
         unexplained_diff = abs(detail["frozenTargetCount"] - target_sum)
 
+        # Extra wave: 204 no-task poll check after completion
+        no_task_204 = 0
+        for _iid, auth_h in tokens[: min(5, len(tokens))]:
+            r204 = client.post(
+                "/api/v1/telemetry/sync-commands/claim",
+                json={"claimRequestId": f"cr-empty-{_iid}", "protocolVersion": 1, "supportedCommandTypes": ["FLUSH_PENDING"]},
+                headers=auth_h,
+            )
+            if r204.status_code == 204:
+                no_task_204 += 1
+
+        # Simulate server restart by creating a fresh app over the same SQLite DB
+        restarted_app = create_app(cfg)
+        restarted_client = TestClient(restarted_app)
+        restart_detail = restarted_client.get(f"/api/v1/admin/sync-commands/{cmd_id}", headers=hdrs).json()
+        restart_preserved = restart_detail["frozenTargetCount"] == detail["frozenTargetCount"]
+
         return {
             "deviceCount": device_count,
             "busyDevices": busy_count,
@@ -229,7 +247,9 @@ def _run_tier(device_count: int) -> dict[str, Any]:
             "elapsedSeconds": elapsed_s,
             "uploadedBytes": total_bytes,
             "status204Count": status_204,
+            "noTaskWave204Count": no_task_204,
             "status429Count": status_429,
+            "restartPreservedTargets": restart_preserved,
             "controlPlaneClaimMs": {
                 "p50": _pct(claim_lat, 50),
                 "p95": _pct(claim_lat, 95),
@@ -265,7 +285,11 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
+    tracemalloc.start()
     tiers = [_run_tier(5), _run_tier(100), _run_tier(700)]
+    _cur_mem, peak_mem = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    peak_rss_mb = round(peak_mem / (1024 * 1024), 2)
     all_ok = all(
         t["invariants"]["unauthorizedSuccess"] == 0
         and t["invariants"]["duplicateBusinessVolume"] == 0
@@ -273,17 +297,24 @@ def main() -> int:
         and t["invariants"]["falseSuccess"] == 0
         and t["invariants"]["unexplainedTargetDiff"] == 0
         and t["invariants"]["postPauseExtraBatches"] == 0
+        and t["restartPreservedTargets"] is True
         for t in tiers
     )
     report = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "gitSha": _git_sha(),
         "clockMode": "LAB",
+        "isLabSimulation": True,
         "backend": "sqlite_isolated",
         "generatedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "passed": all_ok,
-        "assertionCount": len(tiers) * 6,
-        "actual": {"tiersTested": [t["deviceCount"] for t in tiers], "allInvariantsPassed": all_ok},
+        "assertionCount": len(tiers) * 7,
+        "actual": {
+            "tiersTested": [t["deviceCount"] for t in tiers],
+            "allInvariantsPassed": all_ok,
+            "peakPythonMemoryMb": peak_rss_mb,
+            "restartVerified": all(t["restartPreservedTargets"] for t in tiers),
+        },
         "tiers": tiers,
     }
     out_path = Path(args.out)

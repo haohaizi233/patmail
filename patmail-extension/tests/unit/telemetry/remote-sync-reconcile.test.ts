@@ -186,4 +186,50 @@ describe('W5 Retained reconciliation & targeted backfill (T27, T28, T29, T30)', 
     expect(res.limitedRetentionNotice).toBe(true)
     expect(res.errorCode).toBe('ack_retention_zero_limited_scope')
   })
+
+  it('T17: empty queue or non-matching workflow filter returns empty with zero uploads and zero recursion', async () => {
+    const store = new TelemetryOutboxStore({ dbName: `rs-t17-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent({
+      eventId: 'ev-other-wf-t17',
+      eventType: 'workflow.started',
+      severity: 'info',
+      source: 'extension',
+      occurredAt: '2026-12-29T02:00:00Z',
+      workflow: { workflowId: 'billing', runId: 'r-t17' },
+      trace: { traceId: 't-t17' },
+      outcome: { status: 'started' },
+    })
+    let httpCalls = 0
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: async () => {
+        httpCalls += 1
+        return new Response('{}', { status: 200 })
+      },
+    })
+    const res = await scheduler.runRemoteFlushCommand({
+      command: {
+        commandId: 'cmd-t17',
+        type: 'FLUSH_PENDING',
+        protocolVersion: 1,
+        filter: { workflowIds: ['hague'] },
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        leaseGeneration: 1,
+        leaseUntil: new Date(Date.now() + 300_000).toISOString(),
+        attempt: 1,
+        policyRevision: 1,
+      },
+      syncSessionId: 'rs-t17',
+      maxBatchEvents: 50,
+      maxBatchBytes: 256 * 1024,
+      shouldContinue: () => true,
+    })
+    expect(res.status).toBe('empty')
+    expect(res.targetCount).toBe(0)
+    expect(httpCalls).toBe(0)
+    expect((await store.getCounts()).pendingCount).toBe(1)
+  })
 })

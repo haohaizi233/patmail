@@ -8,6 +8,8 @@ import { useSession } from '../../composables/useSession'
 import {
   buildMutuallyExclusiveBreakdown,
   formatFreshnessLabel,
+  getRetryableTargetCount,
+  type RemoteSyncCommandEventItem,
   type RemoteSyncCommandSummary,
   type RemoteSyncCommandTargetItem,
 } from '../../models/remote-sync'
@@ -15,6 +17,7 @@ import {
   cancelRemoteSyncCommand,
   downloadRemoteSyncCsv,
   fetchRemoteSyncCommandDetail,
+  fetchRemoteSyncCommandEvents,
   fetchRemoteSyncCommandTargets,
   retryFailedRemoteSyncCommand,
 } from '../../services/remote-sync-api'
@@ -39,10 +42,32 @@ const targets = ref<RemoteSyncCommandTargetItem[]>([])
 const loading = ref(false)
 const error = ref('')
 const statusFilter = ref('')
+const errorCodeFilter = ref('')
 const actionMsg = ref('')
 const selectedTarget = ref<RemoteSyncCommandTargetItem | null>(null)
+const targetEvents = ref<RemoteSyncCommandEventItem[]>([])
+const targetEventsLoading = ref(false)
 
 const breakdown = computed(() => (command.value ? buildMutuallyExclusiveBreakdown(command.value) : null))
+const retryableCount = computed(() => (command.value ? getRetryableTargetCount(command.value) : 0))
+
+async function openTargetDrawer(item: RemoteSyncCommandTargetItem): Promise<void> {
+  selectedTarget.value = item
+  targetEvents.value = []
+  if (!token.value || !commandId.value) return
+  targetEventsLoading.value = true
+  try {
+    const res = await fetchRemoteSyncCommandEvents(token.value, commandId.value, {
+      installationId: item.installationId,
+      limit: 50,
+    })
+    targetEvents.value = res.items
+  } catch {
+    targetEvents.value = []
+  } finally {
+    targetEventsLoading.value = false
+  }
+}
 
 async function load(): Promise<void> {
   if (!token.value || !commandId.value) return
@@ -56,7 +81,11 @@ async function load(): Promise<void> {
       const tRes = await fetchRemoteSyncCommandTargets(
         token.value,
         commandId.value,
-        { status: statusFilter.value || undefined, limit: 200 },
+        {
+          status: statusFilter.value || undefined,
+          errorCode: errorCodeFilter.value.trim() || undefined,
+          limit: 200,
+        },
         signal,
       )
       targets.value = tRes.items
@@ -124,7 +153,16 @@ onMounted(() => void load())
           <button type="button" class="btn sm ghost" @click="router.push('/remote-sync')">返回列表</button>
           <button type="button" class="btn sm ghost" :disabled="loading" @click="load">刷新</button>
           <button v-if="canExportRemoteSync" type="button" class="btn sm ghost" @click="onExportCsv">导出脱敏 CSV</button>
-          <button v-if="canRetryRemoteSync" type="button" class="btn sm ghost" @click="onRetryFailed">重试失败项</button>
+          <button
+            v-if="canRetryRemoteSync"
+            type="button"
+            class="btn sm ghost"
+            :disabled="retryableCount === 0"
+            :title="retryableCount === 0 ? '当前没有可重试的失败/部分/过期目标' : `仅重试 ${retryableCount} 台失败目标`"
+            @click="onRetryFailed"
+          >
+            重试失败项 ({{ retryableCount }})
+          </button>
           <button v-if="canCancelRemoteSync && !command.cancelledAt" type="button" class="btn sm ghost text-error" @click="onCancel">取消任务</button>
         </div>
       </div>
@@ -162,7 +200,16 @@ onMounted(() => void load())
             <option value="failed">失败</option>
             <option value="cancelled">已取消</option>
             <option value="expired">已过期</option>
+            <option value="unsupported">版本不支持</option>
           </select>
+          <input
+            v-model="errorCodeFilter"
+            class="field-input compact"
+            placeholder="按错误码筛选"
+            style="width: 150px"
+            @keyup.enter="load"
+          />
+          <button type="button" class="btn sm ghost" @click="load">筛选</button>
         </div>
       </div>
 
@@ -181,7 +228,7 @@ onMounted(() => void load())
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in targets" :key="t.installationId" class="row-clickable" @click="selectedTarget = t">
+            <tr v-for="t in targets" :key="t.installationId" class="row-clickable" @click="openTargetDrawer(t)">
               <td class="mono">{{ t.deviceAlias || t.maskedInstallationId }}</td>
               <td>{{ t.departmentId }}</td>
               <td><StatusBadge :status="t.status" :label="t.statusLabelZh" /></td>
@@ -189,7 +236,7 @@ onMounted(() => void load())
               <td class="tabular">{{ t.attempt }}</td>
               <td class="tabular">{{ t.targetCount ?? '未知' }} / {{ t.acceptedCount }} / {{ t.duplicateCount }} / {{ t.pendingCount ?? '未知' }}</td>
               <td class="text-error">{{ t.lastErrorCode || '—' }}</td>
-              <td><button type="button" class="btn sm ghost" @click.stop="selectedTarget = t">详情</button></td>
+              <td><button type="button" class="btn sm ghost" @click.stop="openTargetDrawer(t)">详情</button></td>
             </tr>
           </tbody>
         </table>
@@ -213,6 +260,27 @@ onMounted(() => void load())
         <div v-if="selectedTarget.reconcileSummary" class="alert-banner info">
           对账摘要：扫描 {{ selectedTarget.reconcileSummary.scannedCount ?? 0 }} / 已存在 {{ selectedTarget.reconcileSummary.existingCount ?? 0 }} / 缺失可补 {{ selectedTarget.reconcileSummary.missingRecoverableCount ?? 0 }} / 已补 {{ selectedTarget.reconcileSummary.backfilledAcceptedCount ?? 0 }}
         </div>
+        <div class="drawer-actions">
+          <button type="button" class="btn sm ghost" @click="router.push({ path: '/runs', query: { installationId: selectedTarget.installationId } })">
+            查看关联运行
+          </button>
+          <button type="button" class="btn sm ghost" @click="router.push({ path: '/trace' })">
+            打开链路追踪
+          </button>
+        </div>
+        <div class="timeline-section">
+          <h4 style="margin: 8px 0 4px; font-size: 13px">审计时间线（脱敏）</h4>
+          <p v-if="targetEventsLoading" class="muted" style="font-size: 12px">加载时间线中…</p>
+          <ul v-else-if="targetEvents.length" class="timeline-list">
+            <li v-for="ev in targetEvents" :key="ev.eventId">
+              <span class="mono">{{ formatDateTimeInTz(ev.createdAt, reportTimezone) }}</span>
+              <strong>{{ ev.eventKind }}</strong>
+              <span v-if="ev.fromStatus || ev.toStatus" class="muted">({{ ev.fromStatus || '—' }} → {{ ev.toStatus || '—' }})</span>
+              <span v-if="ev.reasonCode" class="muted">· {{ ev.reasonCode }}</span>
+            </li>
+          </ul>
+          <p v-else class="muted" style="font-size: 12px">暂无设备审计记录</p>
+        </div>
       </div>
     </DetailDrawer>
   </div>
@@ -221,4 +289,7 @@ onMounted(() => void load())
 <style scoped>
 .page-stack { display: flex; flex-direction: column; gap: var(--space-4); }
 .kv-grid { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.drawer-actions { display: flex; gap: 8px; margin-top: 4px; }
+.timeline-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.timeline-list li { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 8px; border-radius: 6px; background: var(--surface-subtle, #f8fafc); }
 </style>

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
@@ -389,3 +391,194 @@ def test_t29_reconcile_retained_classifies_existing_missing_archived_and_out_of_
     assert rbody["counts"]["prunedByPolicy"] == 1
     assert rbody["counts"]["outOfFilter"] == 1
     assert rbody["recoverableMissingEventIds"] == ["ev-missing"]
+
+
+def test_t10_concurrent_threads_single_winner(tmp_path: Path) -> None:
+    """T10: Concurrent threads racing to claim the same device command yield exactly 1 active winner."""
+    app, client, hdrs = _make_app(tmp_path, org_id="org-t10-mt")
+    _enable_remote_sync_policy(client, hdrs)
+    _enroll_device(client, hdrs, "dev-mt-1")
+    cmd = _create_cmd(client, hdrs, {"kind": "single", "installationIds": ["dev-mt-1"]}, idem_key="idem-mt-1")
+    inst_row = {"organization_id": "org-t10-mt", "installation_id": "dev-mt-1"}
+
+    def _race(idx: int) -> dict[str, Any] | None:
+        return app.state.remote_sync_repo.claim_command(
+            inst_row,
+            {"claimRequestId": f"cr-mt-{idx}", "protocolVersion": 1, "supportedCommandTypes": ["FLUSH_PENDING"]},
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_race, range(4)))
+    winners = [r for r in results if r is not None]
+    assert len(winners) == 1
+    assert winners[0]["commandId"] == cmd["commandId"]
+    assert winners[0]["attempt"] == 1
+
+
+@pytest.mark.dual_backend
+def test_t10_dual_backend_claim_and_events_timeline(managed_db_url: str) -> None:
+    """Dual-backend (SQLite / PG) verification for atomic claim, events timeline, and cross-tenant isolation."""
+    cfg = Settings(
+        database_url=managed_db_url,
+        environment="test",
+        allow_dev_header_auth=True,
+        admin_api_key="test-key",
+        allow_public_enroll=True,
+        default_org_id="org-dual-rs",
+        max_batch_events=500,
+        max_batch_bytes=2 * 1024 * 1024,
+        max_decompressed_bytes=4 * 1024 * 1024,
+        report_timezone="Asia/Shanghai",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-dual-rs", "X-Role": "system_admin"}
+    other_hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-dual-other", "X-Role": "system_admin"}
+    _enable_remote_sync_policy(client, hdrs)
+    ih = _enroll_device(client, hdrs, "dev-dual-1")
+    cmd = _create_cmd(client, hdrs, {"kind": "single", "installationIds": ["dev-dual-1"]}, idem_key="idem-dual-1")
+    cmd_id = cmd["commandId"]
+
+    cl = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={"claimRequestId": "cr-dual-1", "protocolVersion": 1, "supportedCommandTypes": ["FLUSH_PENDING"]},
+        headers=ih,
+    )
+    assert cl.status_code == 200
+    ev = client.get(f"/api/v1/admin/sync-commands/{cmd_id}/events?installationId=dev-dual-1", headers=hdrs)
+    assert ev.status_code == 200
+    kinds = [i["eventKind"] for i in ev.json()["items"]]
+    assert "target_leased" in kinds
+
+    cross = client.get(f"/api/v1/admin/sync-commands/{cmd_id}/events", headers=other_hdrs)
+    assert cross.status_code == 404
+
+
+def test_claim_marks_unsupported_command_type_explicitly(tmp_path: Path) -> None:
+    """When device only supports FLUSH_PENDING, a queued RECONCILE_RETAINED target is marked unsupported."""
+    _app, client, hdrs = _make_app(tmp_path, org_id="org-unsup")
+    _enable_remote_sync_policy(client, hdrs, allowed=["FLUSH_PENDING", "RECONCILE_RETAINED"])
+    ih = _enroll_device(client, hdrs, "dev-legacy")
+    cmd = _create_cmd(
+        client,
+        hdrs,
+        {"kind": "single", "installationIds": ["dev-legacy"]},
+        cmd_type="RECONCILE_RETAINED",
+        idem_key="idem-unsup-1",
+    )
+    cmd_id = cmd["commandId"]
+
+    cl = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={"claimRequestId": "cr-unsup-1", "protocolVersion": 1, "supportedCommandTypes": ["FLUSH_PENDING"]},
+        headers=ih,
+    )
+    assert cl.status_code == 204
+    t_resp = client.get(f"/api/v1/admin/sync-commands/{cmd_id}/targets", headers=hdrs).json()
+    assert t_resp["items"][0]["status"] == "unsupported"
+    ev_resp = client.get(f"/api/v1/admin/sync-commands/{cmd_id}/events?installationId=dev-legacy", headers=hdrs).json()
+    assert any(i["eventKind"] == "target_unsupported" for i in ev_resp["items"])
+
+
+def test_reconcile_checks_permanent_rejected_events_and_schema_version(tmp_path: Path) -> None:
+    """Reconcile marks previously rejected events and incompatible schema versions as non-recoverable."""
+    app, client, hdrs = _make_app(tmp_path, org_id="org-rej")
+    _enable_remote_sync_policy(client, hdrs, allowed=["FLUSH_PENDING", "RECONCILE_RETAINED"])
+    ih = _enroll_device(client, hdrs, "dev-rej-1")
+    now = datetime.now(UTC)
+    occ_iso = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    rej_iso = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    rej_us = int((now - timedelta(hours=1)).timestamp() * 1_000_000)
+
+    with app.state.db.transaction() as conn:
+        conn.cursor().execute(
+            "INSERT INTO telemetry_rejected_events "
+            "(organization_id, installation_id, batch_id, received_at, received_at_us, reason_code, permanent, workflow_id, rejected_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1)",
+            ("org-rej", "dev-rej-1", "b-rej-1", rej_iso, rej_us, "schema_invalid", "rejected_wf"),
+        )
+
+    cmd = _create_cmd(
+        client,
+        hdrs,
+        {"kind": "single", "installationIds": ["dev-rej-1"]},
+        cmd_type="RECONCILE_RETAINED",
+        idem_key="idem-rej-1",
+    )
+    cl = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={
+            "claimRequestId": "cr-rej-1",
+            "protocolVersion": 1,
+            "supportedCommandTypes": ["FLUSH_PENDING", "RECONCILE_RETAINED"],
+        },
+        headers=ih,
+    ).json()
+    rec = client.post(
+        f"/api/v1/telemetry/sync-commands/{cmd['commandId']}/reconcile",
+        json={
+            "leaseGeneration": cl["leaseGeneration"],
+            "pageIndex": 0,
+            "eventRefs": [
+                {"eventId": "ev-prev-rej", "occurredAt": occ_iso, "workflowId": "rejected_wf", "sequence": 1, "schemaVersion": 1},
+                {"eventId": "ev-bad-ver", "occurredAt": occ_iso, "workflowId": "hague", "sequence": 2, "schemaVersion": 99},
+                {"eventId": "ev-ok-miss", "occurredAt": occ_iso, "workflowId": "hague", "sequence": 3, "schemaVersion": 1},
+            ],
+        },
+        headers=ih,
+    ).json()
+    assert rec["counts"]["previouslyRejected"] == 1
+    assert rec["counts"]["incompatibleVersion"] == 1
+    assert rec["counts"]["missingRecoverable"] == 1
+    assert rec["recoverableMissingEventIds"] == ["ev-ok-miss"]
+
+
+def test_create_rate_limit_and_list_status_date_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforce per-org creation rate limit (429) and support status/dateFrom/dateTo list filters."""
+    import app.repositories.remote_sync_repo as rs_repo_mod
+
+    _app, client, hdrs = _make_app(tmp_path, org_id="org-rl")
+    _enable_remote_sync_policy(client, hdrs)
+    _enroll_device(client, hdrs, "dev-rl-1")
+
+    monkeypatch.setattr(rs_repo_mod, "REMOTE_SYNC_MAX_CREATE_PER_MINUTE", 2)
+    _create_cmd(client, hdrs, {"kind": "single", "installationIds": ["dev-rl-1"]}, idem_key="rl-1")
+    _create_cmd(client, hdrs, {"kind": "single", "installationIds": ["dev-rl-1"]}, idem_key="rl-2")
+    prv = client.post(
+        "/api/v1/admin/sync-commands/preview",
+        json={
+            "type": "FLUSH_PENDING",
+            "protocolVersion": 1,
+            "target": {"kind": "single", "installationIds": ["dev-rl-1"]},
+            "filter": {"workflowIds": []},
+            "reason": "限流测试 3",
+            "ttlMinutes": 60,
+        },
+        headers=hdrs,
+    ).json()
+    r3 = client.post(
+        "/api/v1/admin/sync-commands",
+        json={
+            "type": "FLUSH_PENDING",
+            "protocolVersion": 1,
+            "target": {"kind": "single", "installationIds": ["dev-rl-1"]},
+            "filter": {"workflowIds": []},
+            "reason": "限流测试 3",
+            "ttlMinutes": 60,
+            "previewVersion": prv["previewVersion"],
+        },
+        headers={**hdrs, "Idempotency-Key": "rl-3"},
+    )
+    assert r3.status_code == 429
+    assert r3.json()["detail"]["errorCode"] == "COMMAND_CREATE_RATE_LIMIT"
+
+    # List filter check
+    now = datetime.now(UTC)
+    d_from = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    d_to = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    lst = client.get(f"/api/v1/admin/sync-commands?status=pending&dateFrom={d_from}&dateTo={d_to}", headers=hdrs)
+    assert lst.status_code == 200
+    assert lst.json()["total"] == 2
+    empty_lst = client.get("/api/v1/admin/sync-commands?status=succeeded", headers=hdrs)
+    assert empty_lst.status_code == 200
+    assert empty_lst.json()["total"] == 0

@@ -2654,18 +2654,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(require_permission("remote_sync:summary:read")),
         command_type: str | None = Query(default=None, alias="type"),
         target_kind: str | None = Query(default=None, alias="targetKind"),
+        status_filter: str | None = Query(default=None, alias="status"),
+        date_from: str | None = Query(default=None, alias="dateFrom"),
+        date_to: str | None = Query(default=None, alias="dateTo"),
         created_by: str | None = Query(default=None, alias="createdBy"),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return remote_sync_repo.list_commands(
-            principal,
-            command_type=command_type,
-            target_kind=target_kind,
-            created_by=created_by,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            return remote_sync_repo.list_commands(
+                principal,
+                command_type=command_type,
+                target_kind=target_kind,
+                status_filter=status_filter,
+                date_from=date_from,
+                date_to=date_to,
+                created_by=created_by,
+                limit=limit,
+                offset=offset,
+            )
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
 
     @app.get("/api/v1/admin/sync-commands/{command_id}")
     def admin_sync_command_detail(
@@ -2694,6 +2703,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             limit=limit,
             offset=offset,
         )
+
+    @app.get("/api/v1/admin/sync-commands/{command_id}/events")
+    def admin_sync_command_events(
+        command_id: str,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:devices:read")),
+        installation_id: str | None = Query(default=None, alias="installationId"),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.list_command_events(
+                principal,
+                command_id,
+                installation_id=installation_id,
+                limit=limit,
+            )
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
 
     @app.post("/api/v1/admin/sync-commands/{command_id}/cancel")
     def admin_sync_command_cancel(

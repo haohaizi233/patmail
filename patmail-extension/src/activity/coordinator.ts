@@ -39,10 +39,10 @@ export class PluginActivityCoordinator {
   private readonly storage: ActivityStorageAdapter
   private readonly now: () => number
   private params: ActivityPolicyParams
-  private readonly getUnresolvedCount?: () => Promise<number>
-  private readonly isOnline: () => boolean
-  private readonly isPolicyEligible: () => boolean
-  private readonly isAuthPaused: () => boolean
+  private getUnresolvedCount?: () => Promise<number>
+  private isOnline: () => boolean
+  private isPolicyEligible: () => boolean
+  private isAuthPaused: () => boolean
   private readonly listeners = new Set<ActivityChangeListener>()
   private readonly portToContext = new Map<unknown, string>()
   private persistTimer: ReturnType<typeof setTimeout> | null = null
@@ -61,6 +61,15 @@ export class PluginActivityCoordinator {
 
   updateParams(patch: Partial<ActivityPolicyParams>): void {
     this.params = { ...this.params, ...patch }
+  }
+
+  /** Allow singleton consumers (e.g. background/index.ts) to attach live runtime callbacks after creation. */
+  configure(options: Partial<Pick<PluginActivityCoordinatorOptions, 'getUnresolvedCount' | 'isOnline' | 'isPolicyEligible' | 'isAuthPaused' | 'params'>>): void {
+    if (options.getUnresolvedCount) this.getUnresolvedCount = options.getUnresolvedCount
+    if (options.isOnline) this.isOnline = options.isOnline
+    if (options.isPolicyEligible) this.isPolicyEligible = options.isPolicyEligible
+    if (options.isAuthPaused) this.isAuthPaused = options.isAuthPaused
+    if (options.params) this.params = { ...this.params, ...options.params }
   }
 
   getParams(): Readonly<ActivityPolicyParams> {
@@ -183,6 +192,13 @@ export class PluginActivityCoordinator {
 
   setPersistedUnresolvedCount(count: number): void {
     this.dispatch({ type: 'set_persisted_unresolved', count, nowMs: this.now() }, false)
+  }
+
+  async refreshPersistedUnresolvedCount(): Promise<number> {
+    if (!this.getUnresolvedCount) return this.state.persistedUnresolvedCount
+    const count = await this.getUnresolvedCount().catch(() => this.state.persistedUnresolvedCount)
+    this.setPersistedUnresolvedCount(count)
+    return count
   }
 
   setSyncState(syncState: SyncActivityState, holderId?: string | null): void {

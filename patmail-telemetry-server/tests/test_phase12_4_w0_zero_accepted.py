@@ -580,3 +580,64 @@ def test_w0_distinguishes_zero_missing_conflict_and_blocks_duplicate_inflation()
     assert v_remote_only["scheduledBusinessUploadVerified"] is False
     assert v_remote_only["scheduledEmptyVerified"] is False
     assert v_remote_only["receiptVerificationReason"] == "remote_command_only"
+
+
+def test_t16_scheduled_failure_not_washed_green_by_later_remote_backfill() -> None:
+    """T16: A failed scheduled lunch upload stays failed even after a later remote_command backfill succeeds."""
+    v = verify_window_sync_closure(
+        batches=[
+            {
+                "batch_id": "b-sched-bad",
+                "sync_session_id": "s-sched-fail",
+                "sync_trigger": "scheduled",
+                "root_trigger": "scheduled",
+                "accepted_count": 0,
+                "duplicate_count": 0,
+                "rejected_count": 2,
+                "received_at_us": 1000,
+            },
+            {
+                "batch_id": "b-remote-ok",
+                "sync_session_id": "s-remote-ok",
+                "sync_trigger": "remote_command",
+                "root_trigger": "remote_command",
+                "accepted_count": 2,
+                "duplicate_count": 0,
+                "rejected_count": 0,
+                "received_at_us": 5000,
+            },
+        ],
+        sessions=[
+            {
+                "sync_session_id": "s-sched-fail",
+                "trigger": "scheduled",
+                "root_trigger": "scheduled",
+                "result": "failed",
+                "queue_snapshot_stage": "after_ack_commit",
+                "queue_state": "backlog_remaining",
+                "cohort_target_count": 2,
+                "cohort_acked_count": 0,
+                "cohort_pending_count": 2,
+                "pending_count": 2,
+                "in_flight_count": 0,
+                "received_at_us": 1200,
+            },
+            {
+                "sync_session_id": "s-remote-ok",
+                "trigger": "remote_command",
+                "root_trigger": "remote_command",
+                "result": "synced",
+                "queue_snapshot_stage": "after_ack_commit",
+                "queue_state": "drained",
+                "cohort_target_count": 2,
+                "cohort_acked_count": 2,
+                "cohort_pending_count": 0,
+                "pending_count": 0,
+                "in_flight_count": 0,
+                "received_at_us": 5200,
+            },
+        ],
+    )
+    assert v["scheduledBusinessUploadVerified"] is False
+    assert v["scheduledEmptyVerified"] is False
+    assert v["scheduledCheckVerified"] is False

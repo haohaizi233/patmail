@@ -926,50 +926,94 @@ class AnalyticsRepository:
         buckets: dict[str, dict[str, Any]] = {}
 
         if self.db.is_postgres:
-            if granularity == "hour":
-                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD\"T\"HH24:00')"
-            elif granularity == "week":
-                b_expr = "to_char(date_trunc('week', to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?), 'YYYY-MM-DD')"
-            elif granularity == "month":
-                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM')"
+            offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
+            non_neg = tr.from_us is not None and tr.from_us >= 0
+            if offset_sec is not None and non_neg and granularity in ("day", "hour"):
+                divisor = 86400 if granularity == "day" else 3600
+                sql = (
+                    f"SELECT ((started_at_us / 1000000) + ?) / {divisor} AS bnum, "
+                    "COUNT(*) AS total_runs, "
+                    "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                    "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                    "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                    "COUNT(DISTINCT installation_id) AS active_terminals, "
+                    "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                    "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                    "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                    f"FROM workflow_runs_v2 WHERE {where} "
+                    "GROUP BY bnum ORDER BY bnum ASC"
+                )
+                with self.db.transaction() as conn:
+                    cur = conn.cursor()
+                    cur.execute(self.db.adapt_sql(sql), tuple([offset_sec, *where_params]))
+                    rows = [_row_to_dict(r) for r in cur.fetchall()]
+                for row in rows:
+                    if granularity == "day":
+                        bkey = (date(1970, 1, 1) + timedelta(days=int(row["bnum"]))).isoformat()
+                    else:
+                        dt_loc = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(hours=int(row["bnum"]))
+                        bkey = dt_loc.strftime("%Y-%m-%dT%H:00")
+                    total = int(row["total_runs"] or 0)
+                    comp = int(row["completed_runs"] or 0)
+                    part = int(row["partial_runs"] or 0)
+                    fail = int(row["failed_runs"] or 0)
+                    has_u = int(row["user_run_count"] or 0) > 0
+                    buckets[bkey] = {
+                        "bucket": bkey,
+                        "totalRuns": total,
+                        "completedRuns": comp,
+                        "partialRuns": part,
+                        "failedRuns": fail,
+                        "otherRuns": max(0, total - comp - part - fail),
+                        "activeTerminals": int(row["active_terminals"] or 0),
+                        "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                        "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                    }
             else:
-                b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD')"
-            sql = (
-                f"SELECT {b_expr} AS bkey, "
-                "COUNT(*) AS total_runs, "
-                "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
-                "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
-                "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
-                "COUNT(DISTINCT installation_id) AS active_terminals, "
-                "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
-                "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
-                "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
-                f"FROM workflow_runs_v2 WHERE {where} "
-                "GROUP BY bkey ORDER BY bkey ASC"
-            )
-            params: tuple[Any, ...] = tuple([tr.timezone, *where_params])
-            with self.db.transaction() as conn:
-                cur = conn.cursor()
-                cur.execute(self.db.adapt_sql(sql), params)
-                rows = [_row_to_dict(r) for r in cur.fetchall()]
-            for row in rows:
-                bkey = str(row["bkey"])
-                total = int(row["total_runs"] or 0)
-                comp = int(row["completed_runs"] or 0)
-                part = int(row["partial_runs"] or 0)
-                fail = int(row["failed_runs"] or 0)
-                has_u = int(row["user_run_count"] or 0) > 0
-                buckets[bkey] = {
-                    "bucket": bkey,
-                    "totalRuns": total,
-                    "completedRuns": comp,
-                    "partialRuns": part,
-                    "failedRuns": fail,
-                    "otherRuns": max(0, total - comp - part - fail),
-                    "activeTerminals": int(row["active_terminals"] or 0),
-                    "activeUsers": int(row["active_users"] or 0) if has_u else None,
-                    "automationDurationMs": int(row["automation_duration_ms"] or 0),
-                }
+                if granularity == "hour":
+                    b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD\"T\"HH24:00')"
+                elif granularity == "week":
+                    b_expr = "to_char(date_trunc('week', to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?), 'YYYY-MM-DD')"
+                elif granularity == "month":
+                    b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM')"
+                else:
+                    b_expr = "to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD')"
+                sql = (
+                    f"SELECT {b_expr} AS bkey, "
+                    "COUNT(*) AS total_runs, "
+                    "SUM(CASE WHEN LOWER(status) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_runs, "
+                    "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
+                    "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
+                    "COUNT(DISTINCT installation_id) AS active_terminals, "
+                    "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
+                    "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
+                    "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
+                    f"FROM workflow_runs_v2 WHERE {where} "
+                    "GROUP BY bkey ORDER BY bkey ASC"
+                )
+                params: tuple[Any, ...] = tuple([tr.timezone, *where_params])
+                with self.db.transaction() as conn:
+                    cur = conn.cursor()
+                    cur.execute(self.db.adapt_sql(sql), params)
+                    rows = [_row_to_dict(r) for r in cur.fetchall()]
+                for row in rows:
+                    bkey = str(row["bkey"])
+                    total = int(row["total_runs"] or 0)
+                    comp = int(row["completed_runs"] or 0)
+                    part = int(row["partial_runs"] or 0)
+                    fail = int(row["failed_runs"] or 0)
+                    has_u = int(row["user_run_count"] or 0) > 0
+                    buckets[bkey] = {
+                        "bucket": bkey,
+                        "totalRuns": total,
+                        "completedRuns": comp,
+                        "partialRuns": part,
+                        "failedRuns": fail,
+                        "otherRuns": max(0, total - comp - part - fail),
+                        "activeTerminals": int(row["active_terminals"] or 0),
+                        "activeUsers": int(row["active_users"] or 0) if has_u else None,
+                        "automationDurationMs": int(row["automation_duration_ms"] or 0),
+                    }
         else:
             offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
             if offset_sec is not None:

@@ -157,6 +157,23 @@ let activityRevision = 0
 const tasks = globalThis.indexedDB ? new IndexedTaskStore(globalThis.indexedDB) : null
 const evidence = globalThis.indexedDB ? new IndexedEvidenceStore(globalThis.indexedDB) : new MemoryEvidenceStore()
 const activityCoordinator = getPluginActivityCoordinator()
+let telemetryAuthPausedFlag = false
+activityCoordinator.configure({
+  getUnresolvedCount: async () => {
+    const unresolved = ledger ? await ledger.unresolvedCount().catch(() => 0) : 0
+    return (
+      unresolved +
+      browserDownloads.activeCount() +
+      documentDownloads.activeCount() +
+      streamDownloads.activeCount()
+    )
+  },
+  isPolicyEligible: () => {
+    const pol = getTelemetryPolicyManager().current()
+    return Boolean(pol.remoteSync?.enabled && pol.sync.enabled)
+  },
+  isAuthPaused: () => telemetryAuthPausedFlag,
+})
 void activityCoordinator.hydrateAndRecover()
 const connection = new EasyConnectionController()
 const handleGeelyAutomation = createGeelyAutomationHandler({
@@ -885,6 +902,7 @@ if (chrome.alarms) {
         }
         await refreshTelemetrySchedulerConfig()
         const syncResult = await getTelemetryScheduler().runCoordinatedSync(trigger)
+        telemetryAuthPausedFlag = syncResult.status === 'paused_auth'
         if (syncResult.status === 'paused_auth' && cfg.serverBaseUrl && refreshedPerms.canAutoEnroll) {
           await saveTelemetryCredential(null)
           const reEnrolled = await autoEnrollInstallation({
@@ -895,7 +913,8 @@ if (chrome.alarms) {
           })
           if (reEnrolled.ok) {
             await refreshTelemetrySchedulerConfig()
-            await getTelemetryScheduler().runCoordinatedSync(trigger)
+            const retryRes = await getTelemetryScheduler().runCoordinatedSync(trigger)
+            telemetryAuthPausedFlag = retryRes.status === 'paused_auth'
           }
         }
       } finally {
@@ -934,6 +953,7 @@ if (chrome.alarms) {
     },
     isNaturalWindowActive: () => isWithinSyncWindow(Date.now(), getTelemetryScheduler().getPolicy()).inWindow,
   })
+  remoteSyncPoller.attachToActivityAndPolicy(getTelemetryPolicyManager())
   const handleTelemetryAlarm = createTelemetryAlarmCoordinator({
     onPolicyRefreshAlarm: () => runControlPlanePolicyRefresh(),
     onSyncAlarm: trigger => runCoordinatedTelemetryAlarm(trigger),
@@ -941,8 +961,16 @@ if (chrome.alarms) {
       await downloadReceiptCoordinator.hydrate()
       await downloadReceiptCoordinator.reconcilePending()
     },
-    onRemoteSyncPollAlarm: () => remoteSyncPoller.tick().then(() => undefined),
-    onRemoteSyncRecheckAlarm: () => remoteSyncPoller.tick().then(() => undefined),
+    onRemoteSyncPollAlarm: async () => {
+      await bootstrapTelemetryRuntime().catch(() => undefined)
+      await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      await remoteSyncPoller.tick()
+    },
+    onRemoteSyncRecheckAlarm: async () => {
+      await bootstrapTelemetryRuntime().catch(() => undefined)
+      await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      await remoteSyncPoller.tick()
+    },
   })
   chrome.alarms.onAlarm.addListener(alarm => {
     if (
@@ -989,9 +1017,12 @@ chrome.runtime.onConnect.addListener(port => {
     port.disconnect()
     return
   }
-  if (port.name === ACTIVITY_PORT_NAME) {
-    const portId = `port_${Math.random().toString(36).slice(2, 10)}`
-    activityCoordinator.trackPort(port, portId, port.sender?.tab?.id)
+  if (port.name === ACTIVITY_PORT_NAME || port.name.startsWith(`${ACTIVITY_PORT_NAME}:`)) {
+    const suffix = port.name.startsWith(`${ACTIVITY_PORT_NAME}:`)
+      ? port.name.slice(ACTIVITY_PORT_NAME.length + 1).trim()
+      : ''
+    const portContextId = suffix || `tab_${port.sender?.tab?.id ?? 'unknown'}_${Math.random().toString(36).slice(2, 8)}`
+    activityCoordinator.trackPort(port, portContextId, port.sender?.tab?.id)
     port.onDisconnect.addListener(() => {
       void chrome.runtime.lastError
       activityCoordinator.handlePortDisconnect(port)

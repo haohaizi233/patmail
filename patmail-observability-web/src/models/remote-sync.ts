@@ -125,6 +125,52 @@ export function buildMutuallyExclusiveBreakdown(cmd: RemoteSyncCommandSummary): 
   }
 }
 
+export interface RemoteSyncCommandEventItem {
+  eventId: string
+  installationId: string | null
+  maskedInstallationId: string | null
+  eventKind: string
+  actorType: string
+  actorId: string | null
+  fromStatus: string | null
+  toStatus: string | null
+  leaseGeneration: number | null
+  syncSessionId: string | null
+  reasonCode: string | null
+  detail: Record<string, unknown> | null
+  createdAt: string
+}
+
+/**
+ * Convert YYYY-MM-DD local dates into strict half-open [occurredFrom, occurredTo) RFC3339 intervals.
+ * End date maps to next day 00:00:00 in the target offset (default +08:00 for Asia/Shanghai).
+ */
+export function buildHalfOpenDateRange(
+  dateFrom: string,
+  dateTo: string,
+  timezone = 'Asia/Shanghai',
+): { occurredFrom: string | null; occurredTo: string | null; timezone: string } {
+  const offset = timezone === 'UTC' ? 'Z' : '+08:00'
+  const occurredFrom = dateFrom ? `${dateFrom}T00:00:00${offset}` : null
+  let occurredTo: string | null = null
+  if (dateTo) {
+    const parts = dateTo.split('-').map(Number)
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      const nextDay = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + 1))
+      const yyyy = nextDay.getUTCFullYear()
+      const mm = String(nextDay.getUTCMonth() + 1).padStart(2, '0')
+      const dd = String(nextDay.getUTCDate()).padStart(2, '0')
+      occurredTo = `${yyyy}-${mm}-${dd}T00:00:00${offset}`
+    }
+  }
+  return { occurredFrom, occurredTo, timezone }
+}
+
+export function getRetryableTargetCount(cmd: RemoteSyncCommandSummary): number {
+  const sc = cmd.statusCounts || {}
+  return (sc.failed ?? 0) + (sc.partial ?? 0) + (sc.expired ?? 0)
+}
+
 export function formatFreshnessLabel(iso: string | null | undefined, state: string | null | undefined, nowMs = Date.now()): string {
   if (!iso) return '等待终端联系'
   const ts = Date.parse(iso)

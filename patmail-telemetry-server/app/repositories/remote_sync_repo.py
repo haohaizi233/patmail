@@ -14,6 +14,7 @@ from app.domain.remote_sync import (
     REMOTE_SYNC_DEFAULT_ORG_CONCURRENCY,
     REMOTE_SYNC_LARGE_SCOPE_THRESHOLD,
     REMOTE_SYNC_LEASE_SECONDS,
+    REMOTE_SYNC_MAX_CREATE_PER_MINUTE,
     REMOTE_SYNC_MAX_OPEN_COMMANDS_PER_DEVICE,
     REMOTE_SYNC_MAX_TARGETS,
     REMOTE_SYNC_PREVIEW_TTL_SECONDS,
@@ -348,6 +349,20 @@ class RemoteSyncRepository:
                     raise RemoteSyncError(409, "IDEMPOTENCY_KEY_CONFLICT", "相同 Idempotency-Key 携带了不同请求内容")
                 return self._get_command_detail_in_tx(cur, principal.organization_id, str(ex["command_id"]), replayed=True)
 
+            # 1b. Organization-level command creation rate limit (per minute)
+            cur.execute(
+                self.db.adapt_sql("SELECT COUNT(*) AS cnt FROM sync_commands WHERE organization_id = ? AND created_at_us >= ?"),
+                (principal.organization_id, now_us - 60_000_000),
+            )
+            recent_created = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+            if recent_created >= REMOTE_SYNC_MAX_CREATE_PER_MINUTE:
+                raise RemoteSyncError(
+                    429,
+                    "COMMAND_CREATE_RATE_LIMIT",
+                    f"创建任务过于频繁，每分钟最多允许 {REMOTE_SYNC_MAX_CREATE_PER_MINUTE} 次",
+                    {"retryAfterSeconds": 60},
+                )
+
             # 2. Verify preview snapshot & target drift
             cur.execute(
                 self.db.adapt_sql("SELECT * FROM sync_command_previews WHERE preview_version = ? AND organization_id = ?"),
@@ -650,6 +665,48 @@ class RemoteSyncRepository:
 
             # Pick oldest highest-priority claimable command
             allowed_by_policy = set(policy.get("allowedCommandTypes") or ["FLUSH_PENDING"])
+
+            # Mark queued targets explicitly unsupported when client lacks command type or protocol version
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT t.command_id, t.status, c.command_type, c.protocol_version AS cmd_proto "
+                    "FROM sync_command_targets t "
+                    "JOIN sync_commands c ON c.command_id = t.command_id AND c.organization_id = t.organization_id "
+                    "WHERE t.organization_id = ? AND t.installation_id = ? "
+                    "AND t.status = 'queued' AND c.cancelled_at IS NULL AND c.expires_at_us > ?"
+                ),
+                (org_id, inst_id, now_us),
+            )
+            for raw_q in cur.fetchall():
+                q_row = _row_dict(raw_q)
+                q_type = str(q_row.get("command_type") or "")
+                q_proto = int(q_row.get("cmd_proto") or 1)
+                if q_type in allowed_by_policy and (q_type not in supported_types or q_proto > proto_ver):
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE sync_command_targets SET status = 'unsupported', "
+                            "wait_reason = 'client_unsupported_command_or_protocol', "
+                            "last_contact_at = ?, last_contact_at_us = ?, "
+                            "updated_at = ?, updated_at_us = ?, terminal_at = ? "
+                            "WHERE organization_id = ? AND command_id = ? AND installation_id = ? AND status = 'queued'"
+                        ),
+                        (now_iso, now_us, now_iso, now_us, now_iso, org_id, q_row["command_id"], inst_id),
+                    )
+                    if cur.rowcount > 0:
+                        self._audit(
+                            cur,
+                            org_id=org_id,
+                            command_id=str(q_row["command_id"]),
+                            installation_id=inst_id,
+                            event_kind="target_unsupported",
+                            actor_type="device",
+                            actor_id=inst_id,
+                            from_status="queued",
+                            to_status="unsupported",
+                            reason_code="client_unsupported_command_or_protocol",
+                            detail={"commandType": q_type, "requiredProtocol": q_proto, "clientProtocol": proto_ver},
+                        )
+
             effective_types = [t for t in supported_types if t in allowed_by_policy]
             if not effective_types:
                 return None
@@ -1093,7 +1150,22 @@ class RemoteSyncRepository:
                     d = _row_dict(er)
                     existing_map[str(d["event_id"])] = d
 
-            # Also check permanent rejection table (heuristic by workflow & window when event_id not stored)
+            # Load permanent rejection records for this device to avoid treating permanently rejected items as recoverable
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT workflow_id, reason_code, received_at_us FROM telemetry_rejected_events "
+                    "WHERE organization_id = ? AND installation_id = ? AND permanent = 1"
+                ),
+                (org_id, inst_id),
+            )
+            rejected_by_wf: dict[str, list[int]] = {}
+            for rej_row in cur.fetchall():
+                rr = _row_dict(rej_row)
+                r_wf = str(rr.get("workflow_id") or "")
+                r_ts = rr.get("received_at_us")
+                if r_ts is not None:
+                    rejected_by_wf.setdefault(r_wf, []).append(int(r_ts))
+
             classifications: list[dict[str, str]] = []
             recoverable: list[str] = []
             counts: dict[str, int] = {
@@ -1103,15 +1175,22 @@ class RemoteSyncRepository:
                 "archived": 0,
                 "prunedByPolicy": 0,
                 "previouslyRejected": 0,
+                "incompatibleVersion": 0,
                 "evidenceInsufficient": 0,
                 "outOfFilter": 0,
             }
 
+            seven_days_us = 7 * 86_400 * 1_000_000
             for item in refs:
                 eid = str(item.get("eventId") or "")
                 occ_raw = str(item.get("occurredAt") or "")
                 wf_id = item.get("workflowId")
                 digest = item.get("payloadDigest")
+                schema_ver = item.get("schemaVersion")
+                if schema_ver is not None and int(schema_ver) != 1:
+                    classifications.append({"eventId": eid, "status": "incompatible_version"})
+                    counts["incompatibleVersion"] += 1
+                    continue
                 try:
                     _d, _c, occ_us = parse_rfc3339_utc(occ_raw)
                 except ValueError:
@@ -1149,7 +1228,13 @@ class RemoteSyncRepository:
                     counts["prunedByPolicy"] += 1
                     continue
 
-                # Proven absent inside active retention window with no archive covering it -> recoverable
+                wf_rej_times = rejected_by_wf.get(str(wf_id or ""), [])
+                if any(occ_us <= rt <= occ_us + seven_days_us for rt in wf_rej_times):
+                    classifications.append({"eventId": eid, "status": "previously_rejected"})
+                    counts["previouslyRejected"] += 1
+                    continue
+
+                # Proven absent inside active retention window with no archive/rejection covering it -> recoverable
                 classifications.append({"eventId": eid, "status": "missing_recoverable"})
                 recoverable.append(eid)
                 counts["missingRecoverable"] += 1
@@ -1414,6 +1499,9 @@ class RemoteSyncRepository:
         *,
         command_type: str | None = None,
         target_kind: str | None = None,
+        status_filter: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
         created_by: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -1428,25 +1516,126 @@ class RemoteSyncRepository:
         if created_by:
             clauses.append("created_by = ?")
             params.append(created_by)
+        if date_from:
+            try:
+                _d, _iso, from_us = parse_rfc3339_utc(date_from)
+                clauses.append("created_at_us >= ?")
+                params.append(from_us)
+            except ValueError as exc:
+                raise RemoteSyncError(400, "INVALID_DATE_FROM", "dateFrom 必须是合法 RFC3339 时间") from exc
+        if date_to:
+            try:
+                _d, _iso, to_us = parse_rfc3339_utc(date_to)
+                clauses.append("created_at_us < ?")
+                params.append(to_us)
+            except ValueError as exc:
+                raise RemoteSyncError(400, "INVALID_DATE_TO", "dateTo 必须是合法 RFC3339 时间") from exc
+        with self.db.transaction() as conn:
+            cur = conn.cursor()
+            if status_filter or target_kind:
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT command_id FROM sync_commands WHERE {' AND '.join(clauses)} ORDER BY created_at_us DESC LIMIT 500"
+                    ),
+                    tuple(params),
+                )
+                all_ids = [str(r["command_id"]) for r in cur.fetchall()]
+                matched = [self._get_command_detail_in_tx(cur, principal.organization_id, cid) for cid in all_ids]
+                if target_kind:
+                    matched = [i for i in matched if i["target"].get("kind") == target_kind]
+                if status_filter:
+                    matched = [i for i in matched if i["status"] == status_filter]
+                total = len(matched)
+                items = matched[safe_off : safe_off + safe_lim]
+            else:
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT command_id FROM sync_commands WHERE {' AND '.join(clauses)} "
+                        "ORDER BY created_at_us DESC LIMIT ? OFFSET ?"
+                    ),
+                    tuple([*params, safe_lim, safe_off]),
+                )
+                cmd_ids = [str(r["command_id"]) for r in cur.fetchall()]
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM sync_commands WHERE {' AND '.join(clauses)}"),
+                    tuple(params),
+                )
+                total = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+                items = [self._get_command_detail_in_tx(cur, principal.organization_id, cid) for cid in cmd_ids]
+        return {"items": items, "total": total, "limit": safe_lim, "offset": safe_off}
+
+    def list_command_events(
+        self,
+        principal: AuthPrincipal,
+        command_id: str,
+        *,
+        installation_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        safe_lim = max(1, min(limit, 500))
+        scope = principal.tenant_scope()
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
-                self.db.adapt_sql(
-                    f"SELECT command_id FROM sync_commands WHERE {' AND '.join(clauses)} "
-                    "ORDER BY created_at_us DESC LIMIT ? OFFSET ?"
-                ),
-                tuple([*params, safe_lim, safe_off]),
+                self.db.adapt_sql("SELECT command_id FROM sync_commands WHERE organization_id = ? AND command_id = ?"),
+                (principal.organization_id, command_id),
             )
-            cmd_ids = [str(r["command_id"]) for r in cur.fetchall()]
+            if not cur.fetchone():
+                raise RemoteSyncError(404, "COMMAND_NOT_FOUND", "命令不存在")
+            if scope.restrict_departments and installation_id:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT department_id FROM sync_command_targets "
+                        "WHERE organization_id = ? AND command_id = ? AND installation_id = ?"
+                    ),
+                    (principal.organization_id, command_id, installation_id),
+                )
+                t_row = cur.fetchone()
+                if not t_row or str(_row_dict(t_row).get("department_id") or "") not in scope.department_ids:
+                    return {"items": [], "total": 0}
+            clauses = ["e.organization_id = ?", "e.command_id = ?"]
+            params: list[Any] = [principal.organization_id, command_id]
+            if installation_id:
+                clauses.append("e.installation_id = ?")
+                params.append(installation_id)
+            if scope.restrict_departments:
+                if scope.department_ids:
+                    dp = ", ".join(["?"] * len(scope.department_ids))
+                    clauses.append(
+                        "(e.installation_id IS NULL OR EXISTS ("
+                        "SELECT 1 FROM sync_command_targets t "
+                        "WHERE t.organization_id = e.organization_id AND t.command_id = e.command_id "
+                        f"AND t.installation_id = e.installation_id AND t.department_id IN ({dp})))"
+                    )
+                    params.extend(scope.department_ids)
+                else:
+                    clauses.append("1 = 0")
             cur.execute(
-                self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM sync_commands WHERE {' AND '.join(clauses)}"),
-                tuple(params),
+                self.db.adapt_sql(
+                    f"SELECT e.* FROM sync_command_events e WHERE {' AND '.join(clauses)} ORDER BY e.created_at_us DESC LIMIT ?"
+                ),
+                tuple([*params, safe_lim]),
             )
-            total = int(_row_dict(cur.fetchone()).get("cnt") or 0)
-            items = [self._get_command_detail_in_tx(cur, principal.organization_id, cid) for cid in cmd_ids]
-            if target_kind:
-                items = [i for i in items if i["target"].get("kind") == target_kind]
-        return {"items": items, "total": total, "limit": safe_lim, "offset": safe_off}
+            rows = [_row_dict(r) for r in cur.fetchall()]
+        items = [
+            {
+                "eventId": str(r["event_id"]),
+                "installationId": str(r["installation_id"]) if r.get("installation_id") else None,
+                "maskedInstallationId": mask_device_id(str(r["installation_id"])) if r.get("installation_id") else None,
+                "eventKind": str(r["event_kind"]),
+                "actorType": str(r["actor_type"]),
+                "actorId": r.get("actor_id"),
+                "fromStatus": r.get("from_status"),
+                "toStatus": r.get("to_status"),
+                "leaseGeneration": int(r["lease_generation"]) if r.get("lease_generation") is not None else None,
+                "syncSessionId": r.get("sync_session_id"),
+                "reasonCode": r.get("reason_code"),
+                "detail": json.loads(str(r["detail_json"])) if r.get("detail_json") else None,
+                "createdAt": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+        return {"items": items, "total": len(items)}
 
     def list_command_targets(
         self,

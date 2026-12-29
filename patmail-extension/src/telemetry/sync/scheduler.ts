@@ -653,9 +653,22 @@ export class TelemetrySyncScheduler {
           break
         }
         if (!response.ok) {
-          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          let errCode = `HTTP_${response.status}`
+          if (response.status === 409) {
+            try {
+              const errBody = (await response.json()) as { detail?: { errorCode?: string } | string }
+              if (errBody && typeof errBody.detail === 'object' && errBody.detail?.errorCode) {
+                errCode = String(errBody.detail.errorCode)
+              } else if (typeof errBody?.detail === 'string') {
+                errCode = errBody.detail.slice(0, 80)
+              }
+            } catch {
+              // keep HTTP_409
+            }
+          }
+          await this.store.releaseBatchToPending(claimed.batch.batchId, errCode, this.now())
           stopReason = 'failed'
-          lastErrCode = `HTTP_${response.status}`
+          lastErrCode = errCode
           break
         }
 

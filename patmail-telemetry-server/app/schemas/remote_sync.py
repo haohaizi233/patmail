@@ -160,6 +160,7 @@ class RetainedEventRefItem(BaseModel):
     occurredAt: str = Field(min_length=10, max_length=64)
     workflowId: str | None = Field(default=None, max_length=80)
     sequence: int | None = Field(default=None, ge=0)
+    schemaVersion: int | None = Field(default=None, ge=1)
     payloadDigest: str | None = Field(default=None, max_length=128)
 
 

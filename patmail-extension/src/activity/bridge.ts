@@ -51,7 +51,8 @@ function defaultSend(msg: ActivityBridgeMessage): void {
 function ensurePort(): void {
   if (pagePort || typeof chrome === 'undefined' || !chrome.runtime?.connect) return
   try {
-    const port = chrome.runtime.connect({ name: ACTIVITY_PORT_NAME })
+    const portName = `${ACTIVITY_PORT_NAME}:${getActivityContextInstanceId()}`
+    const port = chrome.runtime.connect({ name: portName })
     pagePort = port
     port.onDisconnect.addListener(() => {
       void chrome.runtime.lastError

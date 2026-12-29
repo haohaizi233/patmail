@@ -3,13 +3,14 @@ import { computed, ref, watch } from 'vue'
 import { useCatalog } from '../composables/useCatalog'
 import { usePermissions } from '../composables/usePermissions'
 import { useSession } from '../composables/useSession'
-import type {
-  RemoteSyncCommandSummary,
-  RemoteSyncCommandType,
-  RemoteSyncPreviewResponse,
-  RemoteSyncTargetKind,
+import {
+  buildHalfOpenDateRange,
+  type RemoteSyncCommandSummary,
+  type RemoteSyncCommandType,
+  type RemoteSyncPreviewResponse,
+  type RemoteSyncTargetKind,
 } from '../models/remote-sync'
-import { createRemoteSyncCommand, previewRemoteSyncCommand } from '../services/remote-sync-api'
+import { createRemoteSyncCommand, fetchRemoteSyncCommands, previewRemoteSyncCommand } from '../services/remote-sync-api'
 
 const props = defineProps<{
   open: boolean
@@ -94,10 +95,23 @@ function buildTarget() {
 
 function buildFilter() {
   return {
-    occurredFrom: dateFrom.value ? `${dateFrom.value}T00:00:00+08:00` : null,
-    occurredTo: dateTo.value ? `${dateTo.value}T23:59:59+08:00` : null,
-    timezone: 'Asia/Shanghai',
+    ...buildHalfOpenDateRange(dateFrom.value, dateTo.value, 'Asia/Shanghai'),
     workflowIds: [...selectedWorkflowIds.value],
+  }
+}
+
+async function checkRecentCreated(): Promise<void> {
+  if (!token.value) return
+  try {
+    const res = await fetchRemoteSyncCommands(token.value, { limit: 10 })
+    const match = res.items.find(i => i.reason === reason.value.trim() && i.type === commandType.value)
+    if (match) {
+      emit('created', match)
+      return
+    }
+    error.value = '暂未在最近任务中找到同原因记录，可安全重试提交。'
+  } catch {
+    error.value = '查询失败，请稍后在列表页核对后再重试。'
   }
 }
 
@@ -288,6 +302,7 @@ function toggleWorkflow(wfId: string): void {
         <p class="muted" style="margin: 0; font-size: 12px">幂等键：<code>{{ idempotencyKey }}</code>（提交防重，超时请先查列表）</p>
         <div class="modal-foot">
           <button type="button" class="btn ghost" :disabled="busy" @click="step = 3">上一步</button>
+          <button v-if="error" type="button" class="btn ghost" :disabled="busy" @click="checkRecentCreated">核查任务是否已创建</button>
           <button type="button" class="btn primary" :disabled="busy" data-testid="confirm-create-remote-sync" @click="submitCreate">
             {{ busy ? '创建中…' : '确认创建任务' }}
           </button>

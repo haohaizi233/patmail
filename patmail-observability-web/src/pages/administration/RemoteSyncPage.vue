@@ -5,7 +5,7 @@ import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
-import type { RemoteSyncCommandSummary } from '../../models/remote-sync'
+import { buildHalfOpenDateRange, type RemoteSyncCommandSummary } from '../../models/remote-sync'
 import { fetchRemoteSyncCommands } from '../../services/remote-sync-api'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import CreateRemoteSyncModal from '../../components/CreateRemoteSyncModal.vue'
@@ -25,6 +25,9 @@ const loading = ref(false)
 const error = ref('')
 const filterType = ref('')
 const filterKind = ref('')
+const filterStatus = ref('')
+const filterDateFrom = ref('')
+const filterDateTo = ref('')
 const filterCreator = ref('')
 const createOpen = ref(false)
 
@@ -33,12 +36,16 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   const { signal, isCurrent } = begin('list')
+  const range = buildHalfOpenDateRange(filterDateFrom.value, filterDateTo.value, reportTimezone.value)
   try {
     const res = await fetchRemoteSyncCommands(
       token.value,
       {
         type: filterType.value || undefined,
         targetKind: filterKind.value || undefined,
+        status: filterStatus.value || undefined,
+        dateFrom: range.occurredFrom || undefined,
+        dateTo: range.occurredTo || undefined,
         createdBy: filterCreator.value.trim() || undefined,
         limit: 50,
       },
@@ -99,7 +106,20 @@ onMounted(() => void load())
           <option value="extension_version">版本</option>
           <option value="all_authorized">全组织</option>
         </select>
-        <input v-model="filterCreator" class="field-input compact" placeholder="发起人" style="width: 150px" @keyup.enter="load" />
+        <select v-model="filterStatus" class="field-input compact" @change="load">
+          <option value="">全部状态</option>
+          <option value="pending">待领取/等待</option>
+          <option value="running">执行中</option>
+          <option value="succeeded">已完成</option>
+          <option value="empty">空队列</option>
+          <option value="partial">部分完成</option>
+          <option value="failed">失败</option>
+          <option value="cancelled">已取消</option>
+          <option value="expired">已过期</option>
+        </select>
+        <input v-model="filterDateFrom" type="date" class="field-input compact" aria-label="开始日期" @change="load" />
+        <input v-model="filterDateTo" type="date" class="field-input compact" aria-label="结束日期" @change="load" />
+        <input v-model="filterCreator" class="field-input compact" placeholder="发起人" style="width: 140px" @keyup.enter="load" />
         <button type="button" class="btn sm ghost" @click="load">筛选</button>
       </div>
 
