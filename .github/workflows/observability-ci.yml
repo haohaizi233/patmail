@@ -613,7 +613,7 @@ jobs:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs
+          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
           npx playwright install --with-deps chromium
           xvfb-run -a node tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs
       - name: Upload AC1178 Chromium IDB evidence
@@ -665,7 +665,7 @@ jobs:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs
+          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
           npx playwright install --with-deps chromium
           for tier in 1000 10000 overload recovery; do
             xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier "$tier"
@@ -723,7 +723,7 @@ jobs:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs
+          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
           npx playwright install --with-deps chromium
           xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 50000
       - name: Upload AC1203 SDK tier=50000 evidence
