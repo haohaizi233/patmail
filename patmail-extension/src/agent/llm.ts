@@ -1,5 +1,10 @@
 import { agentConnectionIssue, agentEndpointIssue, effectiveAgentApiKey, resolveFallbackConfig, type AgentConfig } from './config'
-import { emitTelemetryEvent } from '../telemetry'
+import {
+  buildNetworkTelemetryEvent,
+  emitTelemetryEvent,
+  normalizeNetworkObservation,
+  runWithBypassedNetworkObserver,
+} from '../telemetry'
 
 export type ChatContentPart =
   | { type: 'text'; text: string }
@@ -353,51 +358,16 @@ async function runWithFallback(
     onFallback?: (notice: FailoverNotice) => void
   }
 ): Promise<ChatWithFallbackOutcome> {
-  const startMs = Date.now()
   try {
     const outcome = await runChatCompletion(config, options)
-    emitTelemetryEvent({
-      eventType: 'agent.request.completed',
-      eventClass: 'performance',
-      severity: 'info',
-      source: 'background',
-      attributes: { module: 'agent-llm', model: config.model },
-      outcome: { status: 'success', durationMs: Math.max(0, Date.now() - startMs) },
-    })
     return { ...outcome, activeConfig: config, usedFallback: false }
   } catch (error) {
     if (!(error instanceof LlmError)) throw error
     if (options.signal?.aborted || !isFailoverEligible(error)) {
-      emitTelemetryEvent({
-        eventType: 'agent.request.failed',
-        eventClass: 'diagnostic',
-        severity: options.signal?.aborted ? 'info' : 'error',
-        source: 'background',
-        attributes: { module: 'agent-llm', model: config.model },
-        outcome: {
-          status: options.signal?.aborted ? 'cancelled' : 'failed',
-          durationMs: Math.max(0, Date.now() - startMs),
-          errorCategory: options.signal?.aborted ? 'USER_CANCELLED' : 'MODEL_ERROR',
-          errorCode: error.code,
-        },
-      })
       throw error
     }
     const fallback = resolveFallbackConfig(config)
     if (!fallback) {
-      emitTelemetryEvent({
-        eventType: 'agent.request.failed',
-        eventClass: 'diagnostic',
-        severity: 'error',
-        source: 'background',
-        attributes: { module: 'agent-llm', model: config.model },
-        outcome: {
-          status: 'failed',
-          durationMs: Math.max(0, Date.now() - startMs),
-          errorCategory: 'MODEL_ERROR',
-          errorCode: error.code,
-        },
-      })
       throw error
     }
     emitTelemetryEvent({
@@ -411,29 +381,8 @@ async function runWithFallback(
     options.onFallback?.({ from: config, to: fallback, error })
     try {
       const outcome = await runChatCompletion(fallback, options)
-      emitTelemetryEvent({
-        eventType: 'agent.request.completed',
-        eventClass: 'performance',
-        severity: 'info',
-        source: 'background',
-        attributes: { module: 'agent-llm', model: fallback.model },
-        outcome: { status: 'success', durationMs: Math.max(0, Date.now() - startMs) },
-      })
       return { ...outcome, activeConfig: fallback, usedFallback: true, fallbackReason: error.message }
     } catch (fallbackError) {
-      emitTelemetryEvent({
-        eventType: 'agent.request.failed',
-        eventClass: 'diagnostic',
-        severity: 'error',
-        source: 'background',
-        attributes: { module: 'agent-llm', model: fallback.model },
-        outcome: {
-          status: options.signal?.aborted ? 'cancelled' : 'failed',
-          durationMs: Math.max(0, Date.now() - startMs),
-          errorCategory: options.signal?.aborted ? 'USER_CANCELLED' : 'MODEL_ERROR',
-          errorCode: fallbackError instanceof LlmError ? fallbackError.code : 'MODEL_ERROR',
-        },
-      })
       if (fallbackError instanceof LlmError) {
         if (options.signal?.aborted || fallbackError.message === '已停下。') throw fallbackError
         throw new LlmError(
@@ -489,19 +438,29 @@ export async function listModels(
     timedOut = true
     controller.abort()
   }, options.timeoutMs ?? 10_000)
+  const reqUrl = `${baseUrl}/models`
+  const reqStartMs = Date.now()
+  let reqStatus: number | null = null
+  let reqErrKind: 'timeout' | 'aborted' | 'network' | 'http_error' | null = null
+  let reqErrCode: string | undefined
   try {
-    const response = await fetcher(`${baseUrl}/models`, {
-      method: 'GET',
-      headers: {
-        ...requestHeaders({ baseUrl }, apiKey),
-        Accept: 'application/json'
-      },
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      signal: controller.signal
-    })
+    const response = await runWithBypassedNetworkObserver(() =>
+      fetcher(reqUrl, {
+        method: 'GET',
+        headers: {
+          ...requestHeaders({ baseUrl }, apiKey),
+          Accept: 'application/json'
+        },
+        credentials: 'omit',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal
+      }),
+    )
+    reqStatus = response.status
     if (!response.ok) {
+      reqErrKind = 'http_error'
+      reqErrCode = `HTTP_${response.status}`
       throw new LlmError('HTTP_ERROR', `模型列表服务返回 HTTP ${response.status}。`, response.status)
     }
     const body = await response.text()
@@ -509,18 +468,52 @@ export async function listModels(
     try {
       parsed = JSON.parse(body)
     } catch {
+      reqErrKind = 'http_error'
+      reqErrCode = 'INVALID_RESPONSE'
       throw new LlmError('INVALID_RESPONSE', '模型列表响应不是有效 JSON。')
     }
     return extractModelIds(parsed).map(id => redactModelCredentials(id, apiKey))
   } catch (error) {
-    if (error instanceof LlmError) throw error
-    if (options.signal?.aborted && !timedOut) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
-    if (timedOut) throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表超时。')
-    if (controller.signal.aborted) throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表已取消。')
+    if (error instanceof LlmError) {
+      if (!reqErrKind) {
+        reqErrKind = error.code === 'REQUEST_TIMEOUT' ? 'timeout' : error.code === 'NETWORK_ERROR' ? 'network' : 'http_error'
+        reqErrCode = error.code
+      }
+      throw error
+    }
+    if (options.signal?.aborted && !timedOut) {
+      reqErrKind = 'aborted'
+      reqErrCode = 'USER_CANCELLED'
+      throw new LlmError('REQUEST_TIMEOUT', '已停下。')
+    }
+    if (timedOut) {
+      reqErrKind = 'timeout'
+      reqErrCode = 'REQUEST_TIMEOUT'
+      throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表超时。')
+    }
+    if (controller.signal.aborted) {
+      reqErrKind = 'aborted'
+      reqErrCode = 'ABORTED'
+      throw new LlmError('REQUEST_TIMEOUT', '拉取模型列表已取消。')
+    }
+    reqErrKind = 'network'
+    reqErrCode = 'NETWORK_ERROR'
     throw new LlmError('NETWORK_ERROR', '无法连接模型列表接口，请检查地址、密钥和网络。')
   } finally {
     clearTimeout(timer)
     options.signal?.removeEventListener('abort', onExternalAbort)
+    const norm = normalizeNetworkObservation({
+      method: 'GET',
+      url: reqUrl,
+      status: reqStatus,
+      durationMs: Math.max(0, Date.now() - reqStartMs),
+      errorKind: reqErrKind,
+      errorCode: reqErrCode,
+      transport: 'llm-fetch',
+      provider: modelDialect({ baseUrl }),
+      model: config.model,
+    })
+    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background'))
   }
 }
 
@@ -541,38 +534,48 @@ async function runChatCompletion(
     timedOut = true
     controller.abort()
   }, options.timeoutMs ?? 120_000)
+  const reqUrl = endpointOf(config.baseUrl)
+  const reqStartMs = Date.now()
+  let reqStatus: number | null = null
+  let reqErrKind: 'timeout' | 'aborted' | 'network' | 'http_error' | null = null
+  let reqErrCode: string | undefined
   try {
-    const response = await fetcher(endpointOf(config.baseUrl), {
-      method: 'POST',
-      headers: requestHeaders(config, apiKey),
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      body: JSON.stringify({
-        model: redactModelCredentials(config.model, apiKey),
-        messages: options.messages.map(message => ({
-          role: message.role,
-          content: redactMessageContent(message.content, apiKey),
-          ...(message.toolCallId === undefined ? {} : { tool_call_id: message.toolCallId }),
-          ...(message.toolCalls === undefined || message.toolCalls.length === 0 ? {} : {
-            tool_calls: redactToolCalls(message.toolCalls, apiKey).map(call => ({
-              id: call.id, type: call.type,
-              function: call.function,
-            }))
-          })
-        })),
-        ...(options.tools === undefined || options.tools.length === 0 ? {} : { tools: options.tools }),
-        ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
-        ...(options.responseFormat ? { response_format: options.responseFormat } : {}),
-        ...completionLimit(config),
-        ...thinkingBody(config),
-        ...(options.onDelta ? { stream: true } : {})
+    const response = await runWithBypassedNetworkObserver(() =>
+      fetcher(reqUrl, {
+        method: 'POST',
+        headers: requestHeaders(config, apiKey),
+        credentials: 'omit',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        body: JSON.stringify({
+          model: redactModelCredentials(config.model, apiKey),
+          messages: options.messages.map(message => ({
+            role: message.role,
+            content: redactMessageContent(message.content, apiKey),
+            ...(message.toolCallId === undefined ? {} : { tool_call_id: message.toolCallId }),
+            ...(message.toolCalls === undefined || message.toolCalls.length === 0 ? {} : {
+              tool_calls: redactToolCalls(message.toolCalls, apiKey).map(call => ({
+                id: call.id, type: call.type,
+                function: call.function,
+              }))
+            })
+          })),
+          ...(options.tools === undefined || options.tools.length === 0 ? {} : { tools: options.tools }),
+          ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+          ...(options.responseFormat ? { response_format: options.responseFormat } : {}),
+          ...completionLimit(config),
+          ...thinkingBody(config),
+          ...(options.onDelta ? { stream: true } : {})
+        }),
+        signal: controller.signal
       }),
-      signal: controller.signal
-    })
+    )
+    reqStatus = response.status
     if (!response.ok) {
       const body = await response.text().catch(() => '')
       const contextLimit = response.status === 400 && /context length|maximum context|too many tokens|context_length_exceeded/i.test(body)
+      reqErrKind = 'http_error'
+      reqErrCode = contextLimit ? 'HTTP_413' : `HTTP_${response.status}`
       throw new LlmError('HTTP_ERROR', `模型服务返回 HTTP ${response.status}。`, contextLimit ? 413 : response.status)
     }
     if (options.onDelta && response.body) {
@@ -584,10 +587,14 @@ async function runChatCompletion(
     try {
       parsed = JSON.parse(body)
     } catch {
+      reqErrKind = 'http_error'
+      reqErrCode = 'INVALID_RESPONSE'
       throw new LlmError('INVALID_RESPONSE', '模型服务响应不是有效 JSON。')
     }
     const record = typeof parsed === 'object' && parsed !== null ? parsed as Record<string, unknown> : {}
     if (!Array.isArray(record.choices) || record.choices.length === 0) {
+      reqErrKind = 'http_error'
+      reqErrCode = 'INVALID_RESPONSE'
       throw new LlmError('INVALID_RESPONSE', '模型服务响应里没有 choices。')
     }
     const usageRaw = record.usage
@@ -609,13 +616,45 @@ async function runChatCompletion(
     })
     return { choices, usage, raw: { model: typeof record.model === 'string' ? redactModelCredentials(record.model, apiKey) : undefined } }
   } catch (error) {
-    if (error instanceof LlmError) throw error
-    if (options.signal?.aborted && !timedOut) throw new LlmError('REQUEST_TIMEOUT', '已停下。')
-    if (timedOut) throw new LlmError('REQUEST_TIMEOUT', '模型服务请求超时。')
-    if (controller.signal.aborted) throw new LlmError('REQUEST_TIMEOUT', '模型服务请求已取消。')
+    if (error instanceof LlmError) {
+      if (!reqErrKind) {
+        reqErrKind = error.code === 'REQUEST_TIMEOUT' ? 'timeout' : error.code === 'NETWORK_ERROR' ? 'network' : 'http_error'
+        reqErrCode = error.code
+      }
+      throw error
+    }
+    if (options.signal?.aborted && !timedOut) {
+      reqErrKind = 'aborted'
+      reqErrCode = 'USER_CANCELLED'
+      throw new LlmError('REQUEST_TIMEOUT', '已停下。')
+    }
+    if (timedOut) {
+      reqErrKind = 'timeout'
+      reqErrCode = 'REQUEST_TIMEOUT'
+      throw new LlmError('REQUEST_TIMEOUT', '模型服务请求超时。')
+    }
+    if (controller.signal.aborted) {
+      reqErrKind = 'aborted'
+      reqErrCode = 'ABORTED'
+      throw new LlmError('REQUEST_TIMEOUT', '模型服务请求已取消。')
+    }
+    reqErrKind = 'network'
+    reqErrCode = 'NETWORK_ERROR'
     throw new LlmError('NETWORK_ERROR', '无法连接模型服务，请检查地址、密钥和网络。')
   } finally {
     clearTimeout(timer)
     options.signal?.removeEventListener('abort', onExternalAbort)
+    const norm = normalizeNetworkObservation({
+      method: 'POST',
+      url: reqUrl,
+      status: reqStatus,
+      durationMs: Math.max(0, Date.now() - reqStartMs),
+      errorKind: reqErrKind,
+      errorCode: reqErrCode,
+      transport: 'llm-fetch',
+      provider: modelDialect(config),
+      model: config.model,
+    })
+    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background'))
   }
 }

@@ -1,4 +1,7 @@
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
+
 export const JIHUA_CHANNEL = 'PATMAIL_JIHUA'
+const jihuaExec = createSwObservedExecuteScript(JIHUA_CHANNEL)
 
 const OA_ORIGIN = 'https://oa.jihualab.net'
 const APP_PATH = '/app.html'
@@ -608,6 +611,6 @@ export async function handleJihuaMessage(message: unknown, sender: chrome.runtim
     extensionId: chrome.runtime.id,
     queryTabs: () => chrome.tabs.query({}),
     getTab: tabId => chrome.tabs.get(tabId),
-    executeScript: injection => chrome.scripting.executeScript(injection),
+    executeScript: injection => jihuaExec(injection),
   })(message, sender)
 }

@@ -1,5 +1,6 @@
 import { getDiscoverySnapshot } from '../discovery/plan-builder'
 import { classifyTelemetryError } from '../core/sdk'
+import { popActiveRunContext, pushActiveRunContext } from '../core/run-context'
 import type { TelemetryActorInfo, TelemetryErrorCategory, TelemetryEventInput } from '../contracts/events'
 import { MeasurementSnapshotStore, resolveMeasurementForResult } from '../measurement/contract-resolver'
 import { getMeasurementProfile } from '../profiles/registry'
@@ -93,6 +94,18 @@ export function createTelemetryWorkflowObserver(options: {
       const policyRevision = ctx.policyRevision ?? snapshot?.policyRevision ?? options?.getPolicyRevision?.()
 
       if (event.type === 'workflow.started') {
+        pushActiveRunContext({
+          schemaVersion: 1,
+          runId: ctx.runId,
+          traceId: ctx.traceId,
+          workflowId: ctx.workflowId,
+          categoryId: ctx.categoryId ?? plan?.categoryId,
+          attemptId: ctx.attemptId,
+          ...(ctx.parentRunId ? { parentRunId: ctx.parentRunId } : {}),
+          rootRunId: ctx.rootRunId,
+          ...(policyRevision !== undefined ? { policyRevision } : {}),
+          startedAt: ctx.startedAt,
+        })
         if (plan) {
           snapshots.bind(ctx.runId, {
             workflowId: ctx.workflowId,
@@ -204,6 +217,7 @@ export function createTelemetryWorkflowObserver(options: {
           },
         })
         snapshots.release(ctx.runId)
+        popActiveRunContext(ctx.workflowId, ctx.runId)
         return
       }
 

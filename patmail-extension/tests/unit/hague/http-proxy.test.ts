@@ -19,6 +19,11 @@ it('allows only the confirmed Summary Back action on the summary POST route',asy
  try{
   expect(await handleHagueHttp({tabId:7,request},sender)).toMatchObject({ok:true})
   expect(await handleHagueHttp({tabId:7,request:{...request,params:[['javax.faces.source','otherAction']]}},sender)).toMatchObject({ok:false})
-  expect(executeScript).toHaveBeenCalledOnce()
+  const calls = executeScript.mock.calls as unknown[][]
+  const businessCalls = calls.filter(call => {
+    const first = call[0] as { args?: unknown[] } | undefined
+    return Boolean(first && 'args' in first)
+  })
+  expect(businessCalls).toHaveLength(1)
  }finally{vi.unstubAllGlobals()}
 })

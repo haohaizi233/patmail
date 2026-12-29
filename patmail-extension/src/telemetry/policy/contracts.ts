@@ -15,6 +15,22 @@ export interface ActiveDiagnosticPolicy {
   retries: boolean
 }
 
+export interface TelemetryPolicyNetworkRequests {
+  enabled: boolean
+  sampleRate: number
+  recordUnscoped: boolean
+  slowThresholdMs: number
+  excludeHosts: string[]
+}
+
+export const DEFAULT_NETWORK_REQUESTS_POLICY: Readonly<TelemetryPolicyNetworkRequests> = Object.freeze({
+  enabled: true,
+  sampleRate: 1.0,
+  recordUnscoped: true,
+  slowThresholdMs: 3000,
+  excludeHosts: [] as string[],
+})
+
 export interface TelemetryPolicyCollection {
   enabled: boolean
   workflowLifecycle: boolean
@@ -27,6 +43,7 @@ export interface TelemetryPolicyCollection {
     sampleRate: number
     slowThresholdMs: number
   }
+  networkRequests?: TelemetryPolicyNetworkRequests
 }
 
 export interface TelemetryPolicySync {
@@ -118,6 +135,7 @@ export const DEFAULT_RUNTIME_POLICY: Readonly<TelemetryPolicyV1> = Object.freeze
       sampleRate: 0.25,
       slowThresholdMs: 3000,
     }),
+    networkRequests: DEFAULT_NETWORK_REQUESTS_POLICY,
   }),
   sync: Object.freeze({
     enabled: true,

@@ -22,6 +22,9 @@ import { LiveEasyAcceptanceRunner } from '../automation/acceptance-runner'
 import { hydrateCustomerMode, watchCustomerMode } from '../settings/customer-mode'
 import { hydrateWriteSwitch, watchWriteSwitch } from '../settings/write-switch'
 import { openEasyPageTab, readEasyPageMenu } from './easy-page-world'
+import { installContentNetworkRelay } from '../telemetry/network/fetch-observer-content'
+
+installContentNetworkRelay()
 
 watchWriteSwitch()
 void hydrateWriteSwitch()

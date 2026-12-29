@@ -1,6 +1,6 @@
 import type { TelemetryEventInput } from '../contracts/events'
 import type { ActiveDiagnosticPolicy, TelemetryPolicyV1 } from '../policy/contracts'
-import { DEFAULT_RUNTIME_POLICY } from '../policy/contracts'
+import { DEFAULT_NETWORK_REQUESTS_POLICY, DEFAULT_RUNTIME_POLICY } from '../policy/contracts'
 import { detectContainsSensitiveContent } from '../redaction/sanitizer'
 
 export type CollectionDecisionReason =
@@ -220,6 +220,62 @@ export class DefaultCollectionGate implements CollectionGate {
       }
       this.blockedByEventCount += 1
       return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+    }
+
+    // 7b. Dedicated hot-loaded policy for network/agent/download terminal events
+    const isNetworkEvent =
+      event.eventType.startsWith('api.request.') ||
+      event.eventType.startsWith('agent.request.') ||
+      event.eventType.startsWith('download.')
+    if (isNetworkEvent) {
+      const netPolicy = policy.collection.networkRequests ?? DEFAULT_NETWORK_REQUESTS_POLICY
+      if (!netPolicy.enabled) {
+        this.blockedByEventCount += 1
+        return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+      }
+      if (!netPolicy.recordUnscoped && !event.workflow?.workflowId && !event.workflow?.runId) {
+        this.blockedByEventCount += 1
+        return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+      }
+      const apiHost = typeof event.attributes?.apiHost === 'string' ? event.attributes.apiHost.toLowerCase() : ''
+      if (apiHost && netPolicy.excludeHosts.length > 0) {
+        const excluded = netPolicy.excludeHosts.some(pattern => {
+          const p = pattern.trim().toLowerCase()
+          if (!p) return false
+          if (p.startsWith('*.')) return apiHost === p.slice(2) || apiHost.endsWith(p.slice(1))
+          return apiHost === p
+        })
+        if (excluded) {
+          this.blockedByEventCount += 1
+          return { allowed: false, reason: 'event-disabled', policyRevision: revision }
+        }
+      }
+      const isSlow =
+        typeof event.outcome?.durationMs === 'number' &&
+        event.outcome.durationMs >= netPolicy.slowThresholdMs
+      const isError =
+        event.severity === 'error' ||
+        event.severity === 'critical' ||
+        event.eventType.endsWith('.failed') ||
+        event.eventType.endsWith('.timeout') ||
+        event.eventType.endsWith('.interrupted')
+      if (!isSlow && !isError && !(diag.state === 'active' && diag.policy?.httpStatus)) {
+        const rate = wfOverride?.sampleRate ?? netPolicy.sampleRate
+        if (rate < 1) {
+          const roll = context.sampleRoll ?? deterministicRoll(event, this.random)
+          if (rate <= 0 || roll >= rate) {
+            this.blockedBySamplingCount += 1
+            return { allowed: false, reason: 'sampled-out', policyRevision: revision }
+          }
+        }
+      }
+      this.allowedCount += 1
+      return {
+        allowed: true,
+        reason: 'allowed',
+        policyRevision: revision,
+        ...(diag.state === 'active' && diag.policy ? { diagnosticSessionId: diag.policy.sessionId } : {}),
+      }
     }
 
     // 8. Performance sampling (diagnostic session overrides sampling for target workflow)

@@ -1,5 +1,7 @@
 import { HAGUE_HOME, HAGUE_ORIGIN, HAGUE_SESSION_CHANNEL } from '../hague/session-contract'
 import {hagueBusinessActive,withIdleHagueProbe,waitForHagueIdle} from './hague-activity'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
+const hagueSessionExec = createSwObservedExecuteScript(HAGUE_SESSION_CHANNEL)
 
 interface LoginProbe {authenticated:boolean;message?:string;reason?:'unavailable'|'unauthenticated'|'target_changed'|'login_required'}
 /** Self-contained, read-only probe. It never reads credential values. */
@@ -94,7 +96,7 @@ async function navigateAndWait(tabId:number,url:string):Promise<void>{
 }
 let productionHandler:ReturnType<typeof createHagueSessionHandler>|undefined
 export async function handleHagueSessionMessage(message:unknown,sender:chrome.runtime.MessageSender):Promise<unknown>{
- productionHandler??=createHagueSessionHandler({extensionId:chrome.runtime.id,queryTabs:()=>chrome.tabs.query({}),getTab:id=>chrome.tabs.get(id),getDocumentId:async tabId=>(await chrome.webNavigation.getFrame({tabId,frameId:0}))?.documentId,createTab:async url=>{await chrome.tabs.create({url})},navigateTab:navigateAndWait,executeScript:injection=>chrome.scripting.executeScript(injection)})
+ productionHandler??=createHagueSessionHandler({extensionId:chrome.runtime.id,queryTabs:()=>chrome.tabs.query({}),getTab:id=>chrome.tabs.get(id),getDocumentId:async tabId=>(await chrome.webNavigation.getFrame({tabId,frameId:0}))?.documentId,createTab:async url=>{await chrome.tabs.create({url})},navigateTab:navigateAndWait,executeScript:injection=>hagueSessionExec(injection)})
  if(record(message)&&message.action==='verify')return await withIdleHagueProbe(()=>productionHandler!(message,sender))??{ok:false,code:'busy',error:'原站任务或检测正在进行，空闲后自动复核。'}
  return productionHandler(message,sender)
 }

@@ -4,8 +4,10 @@ import { PermitPool } from '../utils/permit-pool'
 import { printOfflineHague } from './hague-offline-pdf'
 import {withHagueBusinessActivity,waitForHagueIdle} from './hague-activity'
 import {hagueRequestTimeoutMs} from '../hague/request-timeout'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
 const network=new PermitPool(6)
 export const HAGUE_HTTP_CHANNEL='PATMAIL_HAGUE_HTTP'
+const hagueExec = createSwObservedExecuteScript(HAGUE_HTTP_CHANNEL)
 export interface HttpRequest {diagnosticsEnabled?:boolean;trace?:TraceContext;requestId?:string;timeoutMs?:number;url:string;method:'GET'|'POST';params?:[string,string][];headers?:Record<string,string>;file?:{field:string;name:string;mime:string;base64:string}}
 /** Executed only on the bound official tab, in an isolated world. No UI manipulation. */
 export async function fetchHague(request:HttpRequest):Promise<{status:number|null;url:string;mime:string;base64:string;diagnosticError?:DiagnosticErrorData}>{
@@ -65,7 +67,7 @@ export async function handleHagueHttp(message:unknown,sender:chrome.runtime.Mess
    if(!Number.isSafeInteger(m.tabId)||Number(m.tabId)<0||!/^\d+$/.test(m.reference??''))throw new Error('图纸案件参数无效。')
    const tabId=Number(m.tabId),frame=await chrome.webNavigation.getFrame({tabId,frameId:0})
    if(!frame?.documentId||m.documentId&&frame.documentId!==m.documentId||new URL(frame.url).origin!=='https://hague.wipo.int'||!new URL(frame.url).pathname.endsWith('/protected/page/application.xhtml'))throw new Error('图纸页面已变化。')
-   const result=(await chrome.scripting.executeScript({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:snapshotReproductionForm,args:[m.reference!]}))[0]?.result
+   const result=(await hagueExec({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:snapshotReproductionForm,args:[m.reference!]}))[0]?.result
    if(!result)throw new Error('图纸表单未返回。')
    return{ok:true,...result}
   }
@@ -83,7 +85,7 @@ export async function handleHagueHttp(message:unknown,sender:chrome.runtime.Mess
   const normalizedRequest:HttpRequest={...r,timeoutMs:hagueRequestTimeoutMs(r.timeoutMs)}
   return await withHagueBusinessActivity(()=>network.run(async()=>{
    const frame=await chrome.webNavigation.getFrame({tabId,frameId:0});if(!frame?.documentId)throw new Error('无法确认接口宿主文档。')
-   const result=(await chrome.scripting.executeScript({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:fetchHague,args:[normalizedRequest]}))[0]?.result
+   const result=(await hagueExec({target:{tabId,documentIds:[frame.documentId]},world:'ISOLATED',func:fetchHague,args:[normalizedRequest]}))[0]?.result
    if(!result)throw new Error('接口未返回回执，结果待核对。')
    if(result.diagnosticError)return{ok:false,error:result.diagnosticError.message,diagnosticError:result.diagnosticError}
    return{ok:true,...result}

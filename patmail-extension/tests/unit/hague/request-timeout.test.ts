@@ -60,9 +60,11 @@ it('normalizes timeoutMs in handleHagueHttp before injecting fetchHague', async 
   const sender = { id: 'ext', url: 'chrome-extension://ext/app.html' }
   const request = { url: 'https://hague.wipo.int/HagueEFilingWeb/protected/page/application.xhtml', method: 'GET' as const }
   expect(await handleHagueHttp({ tabId: 7, request: { ...request, timeoutMs: 300_000 } }, sender)).toMatchObject({ ok: true })
-  expect(executeScript.mock.calls[0]?.[0]).toMatchObject({ args: [{ ...request, timeoutMs: 300_000 }] })
+  const firstBusiness = executeScript.mock.calls.filter(c => Array.isArray(c[0]?.args))
+  expect(firstBusiness[0]?.[0]).toMatchObject({ args: [{ ...request, timeoutMs: 300_000 }] })
   expect(await handleHagueHttp({ tabId: 7, request: { ...request, timeoutMs: 5_000 } }, sender)).toMatchObject({ ok: true })
-  expect(executeScript.mock.calls[1]?.[0]).toMatchObject({ args: [{ ...request, timeoutMs: 60_000 }] })
+  const allBusiness = executeScript.mock.calls.filter(c => Array.isArray(c[0]?.args))
+  expect(allBusiness[1]?.[0]).toMatchObject({ args: [{ ...request, timeoutMs: 60_000 }] })
 })
 
 it('keeps callDraftPage RPC timeout above the configured request timeout', async () => {

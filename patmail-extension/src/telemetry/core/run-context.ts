@@ -106,9 +106,32 @@ export function popActiveRunContext(workflowId: string, runId?: string): RunCont
 
 export function getActiveRunContext(workflowId?: string): RunContext | undefined {
   if (!workflowId) return undefined
-  const stack = activeStacksByWorkflow.get(workflowId)
-  if (!stack || stack.length === 0) return undefined
-  return stack[stack.length - 1]
+  const exact = activeStacksByWorkflow.get(workflowId)
+  if (exact && exact.length > 0) return exact[exact.length - 1]
+  // Normalized fallback so kebab-case bridge IDs (e.g. 'pct-notice', 'tcl-ipms-transfer', 'law-remarks')
+  // correlate with camelCase registry IDs (e.g. 'pctNotice', 'tclTransfer', 'lawArticleRemarks').
+  const norm = workflowId.toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (!norm) return undefined
+  for (const [key, stack] of activeStacksByWorkflow.entries()) {
+    if (stack.length === 0) continue
+    const keyNorm = key.toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (keyNorm === norm) return stack[stack.length - 1]
+  }
+  return undefined
+}
+
+/**
+ * Returns the active RunContext ONLY when exactly one workflow is currently executing.
+ * Prevents cross-contamination when multiple workflows run concurrently.
+ */
+export function getUnambiguousActiveRunContext(): RunContext | undefined {
+  let found: RunContext | undefined
+  for (const stack of activeStacksByWorkflow.values()) {
+    if (stack.length === 0) continue
+    if (found) return undefined
+    found = stack[stack.length - 1]
+  }
+  return found
 }
 
 export function clearActiveRunContextsForTests(): void {

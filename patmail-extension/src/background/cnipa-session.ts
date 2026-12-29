@@ -9,6 +9,9 @@ import {
   type CnipaTabInfo,
 } from '../cnipa/session-contract'
 import { isRecord } from '../shared/guards'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
+
+const cnipaSessionExec = createSwObservedExecuteScript(CNIPA_SESSION_CHANNEL)
 
 interface ProbeResult {
   authenticated: boolean
@@ -187,8 +190,7 @@ export async function handleCnipaSessionMessage(
       const cpqueryTab = cnipaTabs.find(t => t.subsystem === 'cpquery' && t.url.startsWith(CNIPA_CPQUERY_ORIGIN))
 
       const interactive: CnipaSessionState = interactiveTab
-        ? await chrome.scripting
-            .executeScript({
+        ? await cnipaSessionExec({
               target: { tabId: interactiveTab.id, frameIds: [0] },
               world: 'MAIN',
               func: probeInteractiveSessionInPage,
@@ -212,8 +214,7 @@ export async function handleCnipaSessionMessage(
         : emptySession('interactive', '未检测到已打开的专利缴费服务标签页（interactive.cponline.cnipa.gov.cn）。')
 
       const cpquery: CnipaSessionState = cpqueryTab
-        ? await chrome.scripting
-            .executeScript({
+        ? await cnipaSessionExec({
               target: { tabId: cpqueryTab.id, frameIds: [0] },
               world: 'MAIN',
               func: probeCpquerySessionInPage,

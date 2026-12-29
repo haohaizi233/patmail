@@ -4,8 +4,10 @@ import {
   CNIPA_INTERACTIVE_ORIGIN,
 } from '../cnipa/session-contract'
 import { isRecord } from '../shared/guards'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
 
 const MAX_BATCH_SIZE = 50
+const cnipaHttpExec = createSwObservedExecuteScript(CNIPA_HTTP_CHANNEL)
 
 interface InPageFetchResult {
   ok: boolean
@@ -223,7 +225,7 @@ export async function handleCnipaHttpMessage(
       }
       for (const tabId of candidates) {
         try {
-          const results = await chrome.scripting.executeScript({
+          const results = await cnipaHttpExec({
             target: { tabId, frameIds: [0] },
             world: 'MAIN',
             func: executeCpqueryFeeDetailInPage,
@@ -288,7 +290,7 @@ export async function handleCnipaHttpMessage(
     }
     for (const tabId of candidates) {
       try {
-        const results = await chrome.scripting.executeScript({
+        const results = await cnipaHttpExec({
           target: { tabId, frameIds: [0] },
           world: 'MAIN',
           func: executeBatchPayableQueryInPage,

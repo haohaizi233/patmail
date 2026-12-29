@@ -17,6 +17,8 @@ vi.mock('../../src/utils/runtime', () => ({
 vi.mock('../../src/telemetry', () => ({
   emitTelemetryEvent: vi.fn((ev: Record<string, unknown>) => { emitted.push(ev) }),
   generateTelemetryId: (prefix: string) => `${prefix}_test_1`,
+  getTelemetryClient: () => ({ isDiagnosticModeActive: () => true }),
+  getUnambiguousActiveRunContext: () => undefined,
   getActiveRunContext: (wfId?: string) => {
     for (let i = activeStack.length - 1; i >= 0; i -= 1) {
       if (!wfId || activeStack[i].workflowId === wfId) return activeStack[i]

@@ -1,0 +1,191 @@
+import { getUnambiguousActiveRunContext } from '../core/run-context'
+import type { NetworkCorrelationContext } from './normalizer'
+
+export const INTERNAL_TELEMETRY_CONTEXT_KEY = '_telemetryContext'
+const SKIP_CHANNELS = new Set(['patmail-telemetry', 'patmail-activity'])
+
+export interface WireTelemetryContext {
+  workflowId?: string
+  runId?: string
+  traceId?: string
+  attemptId?: string
+  parentSpanId?: string
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function parseWireContext(raw: unknown): NetworkCorrelationContext | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const workflowId = typeof raw.workflowId === 'string' && raw.workflowId.trim() ? raw.workflowId.trim().slice(0, 80) : undefined
+  const runId = typeof raw.runId === 'string' && raw.runId.trim() ? raw.runId.trim().slice(0, 96) : undefined
+  const traceId = typeof raw.traceId === 'string' && raw.traceId.trim() ? raw.traceId.trim().slice(0, 96) : undefined
+  const attemptId = typeof raw.attemptId === 'string' && raw.attemptId.trim() ? raw.attemptId.trim().slice(0, 96) : undefined
+  const parentSpanId = typeof raw.parentSpanId === 'string' && raw.parentSpanId.trim() ? raw.parentSpanId.trim().slice(0, 96) : undefined
+  if (!workflowId && !runId && !traceId) return undefined
+  return {
+    ...(workflowId ? { workflowId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(traceId ? { traceId } : {}),
+    ...(attemptId ? { attemptId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {}),
+    contextSource: 'explicit',
+  }
+}
+
+/**
+ * Strips `_telemetryContext` cleanly before passing messages to strict schema validators or channel handlers.
+ */
+export function extractAndStripTelemetryContext(message: unknown): {
+  cleanedMessage: unknown
+  context?: NetworkCorrelationContext
+  channel?: string
+} {
+  if (!isPlainObject(message)) return { cleanedMessage: message }
+  const channel = typeof message.channel === 'string' ? message.channel : undefined
+  if (!(INTERNAL_TELEMETRY_CONTEXT_KEY in message)) {
+    return { cleanedMessage: message, channel }
+  }
+  const context = parseWireContext(message[INTERNAL_TELEMETRY_CONTEXT_KEY])
+  const cleaned: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(message)) {
+    if (k === INTERNAL_TELEMETRY_CONTEXT_KEY) continue
+    cleaned[k] = v
+  }
+  return { cleanedMessage: cleaned, context, channel }
+}
+
+const BRIDGE_INSTALLED_KEY = '__patmailMsgCtxBridgeInstalledV1'
+
+/**
+ * Extension-page wrapper around chrome.runtime.sendMessage.
+ * Automatically attaches unambiguous active RunContext metadata without modifying business call sites.
+ */
+export function installExtensionMessageContextBridge(): void {
+  const g = globalThis as Record<string, unknown>
+  if (g[BRIDGE_INSTALLED_KEY]) return
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') return
+  g[BRIDGE_INSTALLED_KEY] = true
+
+  const origSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime) as (...args: unknown[]) => unknown
+  chrome.runtime.sendMessage = function observedSendMessage(...args: unknown[]): unknown {
+    try {
+      const msg = args[0]
+      if (isPlainObject(msg) && !(INTERNAL_TELEMETRY_CONTEXT_KEY in msg)) {
+        const ch = typeof msg.channel === 'string' ? msg.channel : ''
+        if (!SKIP_CHANNELS.has(ch)) {
+          const active = getUnambiguousActiveRunContext()
+          if (active) {
+            const wireCtx: WireTelemetryContext = {
+              workflowId: active.workflowId,
+              runId: active.runId,
+              traceId: active.traceId,
+              attemptId: active.attemptId,
+            }
+            const nextArgs = [...args]
+            nextArgs[0] = { ...msg, [INTERNAL_TELEMETRY_CONTEXT_KEY]: wireCtx }
+            return origSendMessage(...nextArgs)
+          }
+        }
+      }
+    } catch {
+      // Never block business IPC
+    }
+    return origSendMessage(...args)
+  } as typeof chrome.runtime.sendMessage
+}
+
+interface TimedContextEntry {
+  ctx: NetworkCorrelationContext
+  startedAtMs: number
+  endedAtMs: number | null
+}
+
+/**
+ * Service Worker correlation tracker mapping active channel messages and tab forward windows
+ * to their originating workflow RunContext without mutating business message payloads.
+ */
+export class BackgroundNetworkContextTracker {
+  private readonly channelActive = new Map<string, Array<{ ctx: NetworkCorrelationContext; id: number }>>()
+  private readonly channelRecent = new Map<string, TimedContextEntry>()
+  private readonly tabWindows = new Map<number, TimedContextEntry[]>()
+  private readonly globalActive: Array<{ ctx: NetworkCorrelationContext; id: number }> = []
+  private nextId = 1
+
+  trackChannelMessage(channel: string | undefined, ctx: NetworkCorrelationContext | undefined): () => void {
+    if (!ctx) return () => undefined
+    const id = this.nextId++
+    const now = Date.now()
+    const key = channel || '__app__'
+    const list = this.channelActive.get(key) ?? []
+    list.push({ ctx, id })
+    this.channelActive.set(key, list)
+    this.channelRecent.set(key, { ctx, startedAtMs: now, endedAtMs: null })
+    this.globalActive.push({ ctx, id })
+
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const cur = this.channelActive.get(key)
+      if (cur) {
+        const idx = cur.findIndex(item => item.id === id)
+        if (idx >= 0) cur.splice(idx, 1)
+        if (cur.length === 0) this.channelActive.delete(key)
+      }
+      const gIdx = this.globalActive.findIndex(item => item.id === id)
+      if (gIdx >= 0) this.globalActive.splice(gIdx, 1)
+      this.channelRecent.set(key, { ctx, startedAtMs: now, endedAtMs: Date.now() })
+    }
+  }
+
+  resolveChannelContext(channel?: string): NetworkCorrelationContext | undefined {
+    const key = channel || '__app__'
+    const list = this.channelActive.get(key)
+    if (list && list.length > 0) {
+      return { ...list[list.length - 1].ctx, contextSource: 'channel-window' }
+    }
+    const recent = this.channelRecent.get(key)
+    if (recent && Date.now() - (recent.endedAtMs ?? recent.startedAtMs) <= 5000) {
+      return { ...recent.ctx, contextSource: 'channel-window' }
+    }
+    return this.getUnambiguousSwContext()
+  }
+
+  getUnambiguousSwContext(): NetworkCorrelationContext | undefined {
+    if (this.globalActive.length === 0) return undefined
+    const firstRun = this.globalActive[0].ctx.runId
+    for (let i = 1; i < this.globalActive.length; i += 1) {
+      if (this.globalActive[i].ctx.runId !== firstRun) return undefined
+    }
+    return this.globalActive[this.globalActive.length - 1].ctx
+  }
+
+  trackTabForward(tabId: number, ctx: NetworkCorrelationContext | undefined): () => void {
+    if (!ctx || !Number.isFinite(tabId)) return () => undefined
+    const entry: TimedContextEntry = { ctx, startedAtMs: Date.now(), endedAtMs: null }
+    const list = this.tabWindows.get(tabId) ?? []
+    list.push(entry)
+    if (list.length > 40) list.shift()
+    this.tabWindows.set(tabId, list)
+    return () => {
+      entry.endedAtMs = Date.now()
+    }
+  }
+
+  matchTabContext(tabId: number | undefined, eventStartedAtMs?: number): NetworkCorrelationContext | undefined {
+    if (tabId === undefined) return this.getUnambiguousSwContext()
+    const list = this.tabWindows.get(tabId)
+    if (!list || list.length === 0) return undefined
+    const ts = eventStartedAtMs ?? Date.now()
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const entry = list[i]
+      const endBound = entry.endedAtMs !== null ? entry.endedAtMs + 2000 : Date.now() + 2000
+      if (ts >= entry.startedAtMs - 1000 && ts <= endBound) {
+        return { ...entry.ctx, contextSource: 'tab-window' }
+      }
+    }
+    return undefined
+  }
+}

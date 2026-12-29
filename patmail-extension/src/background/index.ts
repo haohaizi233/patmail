@@ -55,32 +55,42 @@ import {
   REMOTE_SYNC_POLL_ALARM,
   REMOTE_SYNC_RECHECK_ALARM,
   RemoteSyncCommandPoller,
+  TELEMETRY_CONFIG_STORAGE_KEY,
   TELEMETRY_RECEIPT_CHECK_ALARM,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
   TELEMETRY_SYNC_ALARM,
   autoEnrollInstallation,
+  bgNetContext,
   bootstrapTelemetryRuntime,
+  buildNetworkTelemetryEvent,
+  createSwObservedExecuteScript,
   createTelemetryAlarmCoordinator,
+  emitSwNetworkObservations,
   enrollInstallation,
   ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
+  extractAndStripTelemetryContext,
   getEffectiveTelemetryPermissions,
   getTelemetryClient,
   getTelemetryPolicyManager,
   getTelemetryScheduler,
   getTelemetryHealthSnapshot,
   getTelemetryStore,
+  installNetworkTelemetryObserver,
   isWithinSyncWindow,
   loadTelemetryConfig,
   loadTelemetryCredential,
+  normalizeNetworkObservation,
   refreshTelemetrySchedulerConfig,
   reportWorkflowCatalogIfChanged,
   saveTelemetryConfig,
   saveTelemetryCredential,
   scheduleTelemetryRetryAlarm,
+  setSwExcludedOriginsProvider,
   stopTelemetryForOrgSwitch,
   testTelemetryConnection,
+  type RawNetworkObservation,
   type TelemetryEventInput,
 } from '../telemetry'
 
@@ -151,6 +161,43 @@ void hydrateWriteSwitch()
 void hydrateCustomerMode()
 void prepareApiDocs()
 
+const swExcludedTelemetryOrigins = new Set<string>()
+const registerSwExcludedOrigin = (raw?: string): void => {
+  if (!raw) return
+  try {
+    swExcludedTelemetryOrigins.add(new URL(raw).origin.toLowerCase())
+  } catch {
+    // Ignore invalid URL
+  }
+}
+registerSwExcludedOrigin(DEFAULT_TELEMETRY_SERVER_URL)
+registerSwExcludedOrigin(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL)
+setSwExcludedOriginsProvider(() => swExcludedTelemetryOrigins)
+void loadTelemetryConfig().then(cfg => registerSwExcludedOrigin(cfg.serverBaseUrl)).catch(() => undefined)
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !(TELEMETRY_CONFIG_STORAGE_KEY in changes)) return
+    const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as { serverBaseUrl?: string } | undefined
+    registerSwExcludedOrigin(next?.serverBaseUrl)
+  })
+}
+installNetworkTelemetryObserver({
+  transportPrefix: 'sw',
+  getExcludedOrigins: () => swExcludedTelemetryOrigins,
+  getContext: () => bgNetContext.getUnambiguousSwContext(),
+  onRecord: (obs, ctx) => emitSwNetworkObservations([obs], ctx),
+})
+
+const geelyExec = createSwObservedExecuteScript('PATMAIL_GEELY_AUTOMATION')
+const cmbExec = createSwObservedExecuteScript('PATMAIL_CMB_AUTOMATION')
+const tclExec = createSwObservedExecuteScript('PATMAIL_TCL_AUTOMATION')
+const pubIntakeExec = createSwObservedExecuteScript('PATMAIL_PUBLICATION_INTAKE')
+const easyFileStatusExec = createSwObservedExecuteScript('PATMAIL_EASY_FILE_STATUS')
+const mideaExec = createSwObservedExecuteScript('PATMAIL_MIDEA_AUTOMATION')
+const qihu360ProposalExec = createSwObservedExecuteScript('PATMAIL_QIHU360_PROPOSAL')
+const yunnanGridExec = createSwObservedExecuteScript('PATMAIL_YUNNAN_GRID_PROPOSAL')
+const easyPageWorldExec = createSwObservedExecuteScript('PATMAIL_EASY_PAGE_WORLD')
+
 const ownerId = globalThis.crypto.randomUUID()
 const transactions = indexedTransactionStore()
 const ledger = transactions ? new ExecutionLedger(transactions, ownerId) : null
@@ -193,7 +240,7 @@ const handleGeelyAutomation = createGeelyAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => geelyExec(injection),
 })
 const handleCmbAutomation = createCmbAutomationHandler({
   extensionId: chrome.runtime.id,
@@ -208,7 +255,7 @@ const handleCmbAutomation = createCmbAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => cmbExec(injection),
 })
 const handleTclAutomation = createTclAutomationHandler({
   extensionId: chrome.runtime.id,
@@ -225,13 +272,13 @@ const handleTclAutomation = createTclAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => tclExec(injection),
 })
 const handlePublicationIntakeExmail = createPublicationIntakeHandler({
   extensionId: chrome.runtime.id,
   queryTabs: () => chrome.tabs.query({}),
   getTab: tabId => chrome.tabs.get(tabId),
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => pubIntakeExec(injection),
 })
 const handlePublicationIntakeEasy = createPublicationEasyHandler({
   extensionId: chrome.runtime.id,
@@ -239,7 +286,7 @@ const handlePublicationIntakeEasy = createPublicationEasyHandler({
   isWriteSwitchOpen,
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)),
   queryTabs: () => chrome.tabs.query({}),
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => pubIntakeExec(injection),
 })
 const handleEasyFileStatus = createEasyFileStatusHandler({
   extensionId: chrome.runtime.id,
@@ -248,7 +295,7 @@ const handleEasyFileStatus = createEasyFileStatusHandler({
   isWriteSwitchOpen,
   allowsEasyOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
   warmEasySession,
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => easyFileStatusExec(injection),
 })
 const handleMideaAutomation = createMideaAutomationHandler({
   extensionId: chrome.runtime.id,
@@ -264,7 +311,7 @@ const handleMideaAutomation = createMideaAutomationHandler({
       await chrome.windows.update(updated.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => mideaExec(injection),
 })
 const handleQihu360Automation = createQihu360AutomationHandler({
   extensionId: chrome.runtime.id,
@@ -285,7 +332,7 @@ const handleQihu360ProposalAutomation = createQihu360ProposalAutomationHandler({
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => qihu360ProposalExec(injection),
 })
 const handleYunnanGridProposalAutomation = createYunnanGridProposalAutomationHandler({
   extensionId: chrome.runtime.id,
@@ -300,7 +347,7 @@ const handleYunnanGridProposalAutomation = createYunnanGridProposalAutomationHan
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
     }
   },
-  executeScript: injection => chrome.scripting.executeScript(injection),
+  executeScript: injection => yunnanGridExec(injection),
 })
 const CONNECTION_SNAPSHOT = 'patmail.connection.snapshot.v1'
 let persistedSnapshot: ConnectionSnapshot | null = null
@@ -330,6 +377,7 @@ const reinjected = new Map<number,Promise<void>>()
 
 async function sendToTab(tabId: number, message: AppMessage): Promise<unknown> {
   const version=connection.context.connectionVersion
+  const endTabWindow = bgNetContext.trackTabForward(tabId, bgNetContext.getUnambiguousSwContext())
   try {
     return await chrome.tabs.sendMessage(tabId, message)
   } catch (error) {
@@ -341,6 +389,8 @@ async function sendToTab(tabId: number, message: AppMessage): Promise<unknown> {
     try{await injection}finally{if(reinjected.get(tabId)===injection)reinjected.delete(tabId)}
     if(connection.context.connectionVersion!==version)throw new Error('重连期间账号或页面已变化，请按当前账号重新发起操作。')
     return chrome.tabs.sendMessage(tabId, message)
+  } finally {
+    endTabWindow()
   }
 }
 
@@ -535,9 +585,45 @@ const downloadReceiptCoordinator = new DownloadReceiptCoordinator({
     void chrome.alarms.create(TELEMETRY_RECEIPT_CHECK_ALARM, { when })
   },
 })
+const trackedDownloads = new Map<number, { url: string; startedAtMs: number; ctx?: ReturnType<typeof bgNetContext.getUnambiguousSwContext> }>()
+if (typeof chrome !== 'undefined' && chrome.downloads?.onCreated) {
+  chrome.downloads.onCreated.addListener(item => {
+    try {
+      const url = typeof item.finalUrl === 'string' && item.finalUrl ? item.finalUrl : typeof item.url === 'string' ? item.url : ''
+      if (!url || !/^https?:\/\//i.test(url)) return
+      const ctx = bgNetContext.getUnambiguousSwContext()
+      if (trackedDownloads.size >= 500) {
+        const oldest = trackedDownloads.keys().next().value
+        if (oldest !== undefined) trackedDownloads.delete(oldest)
+      }
+      trackedDownloads.set(item.id, { url, startedAtMs: Date.now(), ctx })
+    } catch {
+      // Ignore
+    }
+  })
+}
 if (typeof chrome !== 'undefined' && chrome.downloads?.onChanged) {
   chrome.downloads.onChanged.addListener(delta => {
     const nextState = delta.state?.current
+    if (nextState === 'complete' || nextState === 'interrupted') {
+      const info = trackedDownloads.get(delta.id)
+      if (info) {
+        trackedDownloads.delete(delta.id)
+        const norm = normalizeNetworkObservation(
+          {
+            method: 'GET',
+            url: info.url,
+            status: nextState === 'complete' ? 200 : null,
+            durationMs: Math.max(0, Date.now() - info.startedAtMs),
+            errorKind: nextState === 'interrupted' ? 'aborted' : null,
+            errorCode: nextState === 'interrupted' ? delta.error?.current || 'DOWNLOAD_INTERRUPTED' : undefined,
+            transport: 'chrome-download',
+          },
+          swExcludedTelemetryOrigins,
+        )
+        if (norm) getTelemetryClient('background').emit(buildNetworkTelemetryEvent(norm, 'background', info.ctx))
+      }
+    }
     if (nextState === 'complete') {
       void downloadReceiptCoordinator.applyByDownloadId(delta.id, 'download_completed')
     } else if (nextState === 'interrupted') {
@@ -835,6 +921,31 @@ const messageRegistry = createBackgroundMessageRegistry({
       const result = await store.reevaluateQuarantinedEvents({ dryRun, workflowIds, errorCodes })
       return { ok: true, ...result }
     }
+    if (action === 'emit-network-batch' && Array.isArray(message.records)) {
+      const tabId = sender.tab?.id
+      for (const item of message.records.slice(0, 100)) {
+        if (!isRecord(item) || typeof item.url !== 'string') continue
+        const startedAtMs = typeof item.startedAtMs === 'number' ? item.startedAtMs : undefined
+        const ctx = bgNetContext.matchTabContext(tabId, startedAtMs)
+        const obs: RawNetworkObservation = {
+          method: typeof item.method === 'string' ? item.method : 'GET',
+          url: item.url,
+          ...(typeof item.bodyAction === 'string' ? { bodyAction: item.bodyAction } : {}),
+          status: typeof item.status === 'number' ? item.status : null,
+          durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0,
+          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+          errorKind:
+            item.errorKind === 'timeout' || item.errorKind === 'aborted' || item.errorKind === 'network'
+              ? item.errorKind
+              : null,
+          transport: item.transport === 'content-xhr' ? 'content-xhr' : 'content-fetch',
+          ...(typeof item.responseBytes === 'number' ? { responseBytes: item.responseBytes } : {}),
+        }
+        const norm = normalizeNetworkObservation(obs, swExcludedTelemetryOrigins)
+        if (norm) client.emit(buildNetworkTelemetryEvent(norm, 'background', ctx))
+      }
+      return { ok: true }
+    }
     if (action === 'emit' && isRecord(message.event)) {
       client.emit(message.event as unknown as TelemetryEventInput)
       return { ok: true }
@@ -846,7 +957,7 @@ const messageRegistry = createBackgroundMessageRegistry({
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
-    executeScript: injection => chrome.scripting.executeScript(injection)
+    executeScript: injection => easyPageWorldExec(injection)
   })
 })
 
@@ -1062,13 +1173,16 @@ chrome.runtime.onConnect.addListener(port => {
 })
 
 /** MV3 Service Worker 是租约、任务和证据的唯一写入方。 */
-chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((rawMessage: unknown, sender, sendResponse) => {
+  const { cleanedMessage: message, context: wireCtx, channel: wireChannel } = extractAndStripTelemetryContext(rawMessage)
+  const releaseNetCtx = bgNetContext.trackChannelMessage(wireChannel, wireCtx)
   activeRequests += 1
   let finished = false
   const finish = () => {
     if (!finished) {
       finished = true
       activeRequests -= 1
+      releaseNetCtx()
     }
   }
   const trackedResponse = (response: unknown) => {

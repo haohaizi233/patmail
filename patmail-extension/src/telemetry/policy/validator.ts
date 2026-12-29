@@ -1,4 +1,11 @@
-import { DEFAULT_REMOTE_SYNC_POLICY, type RemoteSyncCommandType, type TelemetryPolicyRemoteSync, type TelemetryPolicyV1 } from './contracts'
+import {
+  DEFAULT_NETWORK_REQUESTS_POLICY,
+  DEFAULT_REMOTE_SYNC_POLICY,
+  type RemoteSyncCommandType,
+  type TelemetryPolicyNetworkRequests,
+  type TelemetryPolicyRemoteSync,
+  type TelemetryPolicyV1,
+} from './contracts'
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
 const FORBIDDEN_POLICY_KEYS = new Set([
@@ -72,6 +79,42 @@ export function validateTelemetryPolicy(raw: unknown, nowMs = Date.now()): Polic
   }
   if (typeof c.performance.slowThresholdMs !== 'number' || c.performance.slowThresholdMs < 100 || c.performance.slowThresholdMs > 300_000) {
     return { ok: false, reason: 'invalid_slow_threshold' }
+  }
+
+  let networkRequests: TelemetryPolicyNetworkRequests = {
+    ...DEFAULT_NETWORK_REQUESTS_POLICY,
+    excludeHosts: [...DEFAULT_NETWORK_REQUESTS_POLICY.excludeHosts],
+  }
+  if (c.networkRequests !== undefined && c.networkRequests !== null) {
+    if (typeof c.networkRequests !== 'object' || Array.isArray(c.networkRequests)) {
+      return { ok: false, reason: 'invalid_network_requests_policy' }
+    }
+    const nr = c.networkRequests as Partial<TelemetryPolicyNetworkRequests>
+    const nrSample = nr.sampleRate ?? DEFAULT_NETWORK_REQUESTS_POLICY.sampleRate
+    if (typeof nrSample !== 'number' || !Number.isFinite(nrSample) || nrSample < 0 || nrSample > 1) {
+      return { ok: false, reason: 'invalid_network_sample_rate' }
+    }
+    const nrSlow = nr.slowThresholdMs ?? DEFAULT_NETWORK_REQUESTS_POLICY.slowThresholdMs
+    if (typeof nrSlow !== 'number' || !Number.isFinite(nrSlow) || nrSlow < 100 || nrSlow > 300_000) {
+      return { ok: false, reason: 'invalid_network_slow_threshold' }
+    }
+    const nrExclude: string[] = []
+    if (Array.isArray(nr.excludeHosts)) {
+      for (const h of nr.excludeHosts.slice(0, 64)) {
+        if (typeof h === 'string') {
+          const clean = h.trim().toLowerCase().slice(0, 128)
+          if (clean && /^[a-z0-9*.:-]+$/.test(clean)) nrExclude.push(clean)
+        }
+      }
+    }
+    networkRequests = {
+      enabled: nr.enabled !== undefined ? Boolean(nr.enabled) : DEFAULT_NETWORK_REQUESTS_POLICY.enabled,
+      sampleRate: nrSample,
+      recordUnscoped:
+        nr.recordUnscoped !== undefined ? Boolean(nr.recordUnscoped) : DEFAULT_NETWORK_REQUESTS_POLICY.recordUnscoped,
+      slowThresholdMs: Math.round(nrSlow),
+      excludeHosts: nrExclude,
+    }
   }
 
   const s = p.sync
@@ -187,6 +230,7 @@ export function validateTelemetryPolicy(raw: unknown, nowMs = Date.now()): Polic
         sampleRate: c.performance.sampleRate,
         slowThresholdMs: Math.round(c.performance.slowThresholdMs),
       },
+      networkRequests,
     },
     sync: {
       enabled: Boolean(s.enabled),
