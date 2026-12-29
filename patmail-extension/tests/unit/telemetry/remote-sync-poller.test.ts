@@ -22,6 +22,16 @@ function makeEvent(i: number, workflowId = 'hague', occurredAt = '2026-12-29T01:
   }
 }
 
+function reqUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input
+  if (input instanceof URL) return input.href
+  return input.url
+}
+
+function bodyText(body: BodyInit | null | undefined): string {
+  return typeof body === 'string' ? body : ''
+}
+
 describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T20)', () => {
   const stores: TelemetryOutboxStore[] = []
   afterEach(async () => {
@@ -44,9 +54,9 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     await coord.hydrateAndRecover()
     const claims: string[] = []
     const fetchMock: typeof fetch = async (input, init) => {
-      const url = String(input)
+      const url = reqUrl(input)
       if (url.endsWith('/claim')) {
-        claims.push(String(init?.body ?? ''))
+        claims.push(bodyText(init?.body))
         return new Response(null, { status: 204 })
       }
       return new Response('{}', { status: 200 })
@@ -125,10 +135,10 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     const uploadedTriggers: string[] = []
     let finishBusy: (() => void) | null = null
     const fetchMock: typeof fetch = async (input, init) => {
-      const url = String(input)
+      const url = reqUrl(input)
       if (url.endsWith('/events/batch')) {
         batchCalls += 1
-        const body = JSON.parse(String(init?.body)) as { batchId: string; syncTrigger: string; events: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; syncTrigger: string; events: Array<{ eventId: string }> }
         uploadedTriggers.push(body.syncTrigger)
         if (batchCalls === 1) {
           // User starts business workflow DURING batch 1!
@@ -280,7 +290,7 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     let batchCalls = 0
     let endWf: (() => void) | null = null
     const fetchMock: typeof fetch = async input => {
-      const url = String(input)
+      const url = reqUrl(input)
       if (url.endsWith('/claim')) {
         // Business starts while claim is in flight
         endWf = coord.beginBackgroundOperation('workflow_run', 'wf-during-claim')
@@ -329,7 +339,7 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
   })
 
   it('T14/T18: concurrent manual+remote stay mutex <=1 and new events after high water stay in normal queue', async () => {
-    let nowMs = Date.parse('2026-12-29T05:00:00Z')
+    const nowMs = Date.parse('2026-12-29T05:00:00Z')
     const store = new TelemetryOutboxStore({ dbName: `rs-t14-${Math.random()}` })
     stores.push(store)
     await store.appendEvent(makeEvent(1))
@@ -338,7 +348,7 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     let inFlight = 0
     let appendedNew = false
     const fetchMock: typeof fetch = async (input, init) => {
-      const url = String(input)
+      const url = reqUrl(input)
       if (url.endsWith('/events/batch')) {
         inFlight += 1
         maxInFlight = Math.max(maxInFlight, inFlight)
@@ -348,7 +358,7 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
         }
         await new Promise(r => setTimeout(r, 10))
         inFlight -= 1
-        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
         return new Response(
           JSON.stringify({
             protocolVersion: 1,
@@ -432,7 +442,7 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
 
     let finishCalls = 0
     const fetchMock: typeof fetch = async input => {
-      if (String(input).endsWith('/finish')) {
+      if (reqUrl(input).endsWith('/finish')) {
         finishCalls += 1
         return new Response(
           JSON.stringify({ detail: { errorCode: 'FINISH_CONTENT_CONFLICT' } }),
@@ -507,12 +517,12 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     }
 
     // 413 splits batch from 2 -> 1 and retries cleanly
-    let batchSizes: number[] = []
+    const batchSizes: number[] = []
     const scheduler413 = new TelemetrySyncScheduler({
       store,
       policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 2 },
       fetchImpl: async (_input, init) => {
-        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
         batchSizes.push(body.events.length)
         if (body.events.length > 1) return new Response('too large', { status: 413 })
         return new Response(

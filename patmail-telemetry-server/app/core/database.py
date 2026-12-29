@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +114,33 @@ class Database:
                     pool.putconn(conn, close=discard or bool(getattr(conn, "closed", 0)))
                 else:
                     conn.close()
+            else:
+                conn.close()
+
+    @contextmanager
+    def schema_bootstrap_lock(self) -> Iterator[None]:
+        """Serialize PostgreSQL schema bootstrap/migrations across concurrent threads and processes."""
+        if not self.is_postgres:
+            yield
+            return
+        lock_id = 748291041
+        conn = self._connect()
+        locked = False
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
+            locked = True
+            yield
+        finally:
+            if locked:
+                with suppress(Exception), conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+            with suppress(Exception):
+                conn.autocommit = False
+            pool = self._pg_pool
+            if pool is not None:
+                pool.putconn(conn, close=bool(getattr(conn, "closed", 0)))
             else:
                 conn.close()
 

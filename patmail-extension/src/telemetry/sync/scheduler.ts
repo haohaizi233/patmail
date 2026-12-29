@@ -820,7 +820,7 @@ export class TelemetrySyncScheduler {
     if (!resp.ok) {
       return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: `HTTP_${resp.status}` }
     }
-    const raw = await resp.json()
+    const raw: unknown = await resp.json()
     const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, raw)
     if (!validated.ok) {
       return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: validated.reason }

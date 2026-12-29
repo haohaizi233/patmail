@@ -496,20 +496,21 @@ try {
     synthTokens['synth-p124-01'],
   )
 
-  if (backend === 'sqlite_isolated') {
-    execFileSync(
-      pythonCmd,
-      ['-c', `import sqlite3; c=sqlite3.connect(${JSON.stringify(dbPath)}); c.execute("UPDATE installations SET created_at='2026-12-01T00:00:00Z'"); c.commit(); c.close()`],
-    )
-    execFileSync(
-      pythonCmd,
-      [
-        '-c',
-        `import sqlite3; from app.domain.timestamps import parse_rfc3339_utc; bu=parse_rfc3339_utc(${JSON.stringify(winIso)})[2]; ru=parse_rfc3339_utc(${JSON.stringify(rcptIso)})[2]; c=sqlite3.connect(${JSON.stringify(dbPath)}); c.execute("UPDATE telemetry_batches SET received_at=?, received_at_us=? WHERE batch_id='b-e2e-bad-1'", (${JSON.stringify(winIso)}, bu)); c.execute("UPDATE telemetry_sync_sessions SET received_at=?, received_at_us=? WHERE sync_session_id='sess-e2e-bad-1'", (${JSON.stringify(rcptIso)}, ru)); c.commit(); c.close()`,
-      ],
-      { cwd: serverDir },
-    )
-  }
+  // Backdate synthetic installations and Demo 3 bad batch/receipt into completed window (SQLite + PostgreSQL 16)
+  execFileSync(
+    pythonCmd,
+    [
+      '-c',
+      `from app.core.database import Database; from app.domain.timestamps import parse_rfc3339_utc; db = Database(${JSON.stringify(dbUrl)}); bu = parse_rfc3339_utc(${JSON.stringify(winIso)})[2]; ru = parse_rfc3339_utc(${JSON.stringify(rcptIso)})[2];
+with db.transaction() as conn:
+    cur = conn.cursor()
+    cur.execute(db.adapt_sql("UPDATE installations SET created_at = '2026-12-01T00:00:00Z'"))
+    cur.execute(db.adapt_sql("UPDATE telemetry_batches SET received_at = ?, received_at_us = ? WHERE batch_id = 'b-e2e-bad-1'"), (${JSON.stringify(winIso)}, bu))
+    cur.execute(db.adapt_sql("UPDATE telemetry_sync_sessions SET received_at = ?, received_at_us = ? WHERE sync_session_id = 'sess-e2e-bad-1'"), (${JSON.stringify(rcptIso)}, ru))
+`,
+    ],
+    { cwd: serverDir },
+  )
 
   const cov = await api(baseUrl, 'GET', `/api/v1/analytics/window-coverage?date=${winDate}`, undefined, adminToken)
   const dev1Cov = cov.devices.find(d => d.installationId === 'synth-p124-01')

@@ -1,5 +1,15 @@
 import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it } from 'vitest'
+
+function reqUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input
+  if (input instanceof URL) return input.href
+  return input.url
+}
+
+function bodyText(body: BodyInit | null | undefined): string {
+  return typeof body === 'string' ? body : ''
+}
 import { MemoryActivityStorageAdapter, PluginActivityCoordinator, installActivityPageBridge, uninstallActivityPageBridge } from '../../src/activity'
 import { workflowLifecycleBus } from '../../src/workflow/runtime/lifecycle-bus'
 import { executeWorkflowAction } from '../../src/workflow/runtime/execution-runtime'
@@ -52,7 +62,7 @@ describe('W8 Security, Compatibility, Dynamic Workflows & Hot Reload (T23, T26, 
   })
 
   it('T23: hot-reload disabling remoteSync.enabled immediately halts next batch without waiting 30m', async () => {
-    let nowMs = Date.parse('2026-12-29T03:00:00Z')
+    const nowMs = Date.parse('2026-12-29T03:00:00Z')
     const store = new TelemetryOutboxStore({ dbName: `rs-hot-${Math.random()}` })
     stores.push(store)
     for (let i = 1; i <= 4; i += 1) {
@@ -70,9 +80,9 @@ describe('W8 Security, Compatibility, Dynamic Workflows & Hot Reload (T23, T26, 
     let remoteEnabled = true
     let batchCount = 0
     const fetchMock: typeof fetch = async (input, init) => {
-      if (String(input).endsWith('/events/batch')) {
+      if (reqUrl(input).endsWith('/events/batch')) {
         batchCount += 1
-        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
         if (batchCount === 1) {
           // Admin flips remoteSync.enabled = false mid-command!
           remoteEnabled = false

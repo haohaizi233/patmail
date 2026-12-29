@@ -1,6 +1,12 @@
 -- Phase 12.4: Remote Sync Command Center, Leasing, Previews, Audits & Multi-Process Concurrency Slots
 -- Idempotent PostgreSQL DDL. SQLite equivalent is applied by Database.ensure_phase12_4_schema().
 
+ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS command_id TEXT;
+ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS lease_generation INTEGER;
+
+ALTER TABLE telemetry_sync_sessions ADD COLUMN IF NOT EXISTS command_id TEXT;
+ALTER TABLE telemetry_sync_sessions ADD COLUMN IF NOT EXISTS lease_generation INTEGER;
+
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS device_alias TEXT;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS remote_sync_protocol_version INTEGER;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_activity_state TEXT;
@@ -12,12 +18,6 @@ ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_poll_at_us BIGINT;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_pending_count INTEGER;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS last_pending_sampled_at TEXT;
 ALTER TABLE installations ADD COLUMN IF NOT EXISTS ack_retention_ms BIGINT;
-
-ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS command_id TEXT;
-ALTER TABLE telemetry_batches ADD COLUMN IF NOT EXISTS lease_generation INTEGER;
-
-ALTER TABLE telemetry_sync_sessions ADD COLUMN IF NOT EXISTS command_id TEXT;
-ALTER TABLE telemetry_sync_sessions ADD COLUMN IF NOT EXISTS lease_generation INTEGER;
 
 CREATE TABLE IF NOT EXISTS sync_command_previews (
     preview_version TEXT PRIMARY KEY,

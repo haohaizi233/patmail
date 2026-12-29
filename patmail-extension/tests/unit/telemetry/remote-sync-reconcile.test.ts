@@ -1,5 +1,15 @@
 import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it } from 'vitest'
+
+function reqUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input
+  if (input instanceof URL) return input.href
+  return input.url
+}
+
+function bodyText(body: BodyInit | null | undefined): string {
+  return typeof body === 'string' ? body : ''
+}
 import {
   TelemetryOutboxStore,
   TelemetrySyncScheduler,
@@ -61,9 +71,9 @@ describe('W5 Retained reconciliation & targeted backfill (T27, T28, T29, T30)', 
     // T27/T28: FLUSH_PENDING filtered to hague ONLY uploads ev-pending-hague (never ack, never billing!)
     const uploadedIds: string[] = []
     const fetchFlush: typeof fetch = async (input, init) => {
-      const url = String(input)
+      const url = reqUrl(input)
       if (url.endsWith('/events/batch')) {
-        const body = JSON.parse(String(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
         uploadedIds.push(...body.events.map(e => e.eventId))
         return new Response(
           JSON.stringify({
@@ -78,7 +88,7 @@ describe('W5 Retained reconciliation & targeted backfill (T27, T28, T29, T30)', 
         )
       }
       if (url.endsWith('/reconcile')) {
-        const body = JSON.parse(String(init?.body)) as { eventRefs: Array<{ eventId: string }> }
+        const body = JSON.parse(bodyText(init?.body)) as { eventRefs: Array<{ eventId: string }> }
         const ids = body.eventRefs.map(r => r.eventId)
         expect(ids).not.toContain('ev-pending-billing')
         const missing = ids.filter(id => id === 'ev-ack-missing')
