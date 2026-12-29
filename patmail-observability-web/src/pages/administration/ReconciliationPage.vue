@@ -2,6 +2,8 @@
 import { onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { ReconciliationReport } from '../../services/api'
 import {
@@ -18,6 +20,8 @@ import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 const { token } = useSession()
 const { hasPermission } = usePermissions()
 const { filters, queryParamsKey } = useDashboardFilters()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const report = ref<ReconciliationReport | null>(null)
 const quality = ref<LayeredDataQualityResponse | null>(null)
@@ -27,29 +31,34 @@ const error = ref('')
 
 async function load(): Promise<void> {
   if (!token.value) return
+  const req = begin('reconciliation')
   loading.value = true
   error.value = ''
   try {
-    report.value = await fetchReconciliation(token.value, {
+    const rep = await fetchReconciliation(token.value, {
       from: filters.value.from || undefined,
       to: filters.value.to || undefined,
       workflowId: filters.value.workflowId || undefined,
       installationId: filters.value.installationId || undefined,
-    })
+    }, req.signal)
+    if (!req.isCurrent()) return
+    report.value = rep
     const [dq, ret] = await Promise.allSettled([
-      fetchLayeredDataQuality(token.value),
-      hasPermission('reconciliation:read') ? fetchRetentionDryRun(token.value) : Promise.resolve(null),
+      fetchLayeredDataQuality(token.value, req.signal),
+      hasPermission('reconciliation:read') ? fetchRetentionDryRun(token.value, req.signal) : Promise.resolve(null),
     ])
+    if (!req.isCurrent()) return
     quality.value = dq.status === 'fulfilled' ? dq.value : null
     retention.value = ret.status === 'fulfilled' ? ret.value : null
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载数据对账失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载数据对账失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
-watch(queryParamsKey, () => load())
+watch([queryParamsKey, globalVersion], () => load())
 onMounted(() => load())
 </script>
 
@@ -98,21 +107,21 @@ onMounted(() => load())
 
       <ReconciliationSummary :reconciliation="report" />
 
-      <section v-if="(report as any).windowSyncEvidence" class="card" data-testid="reconciliation-window-evidence">
+      <section v-if="report.windowSyncEvidence" class="card" data-testid="reconciliation-window-evidence">
         <div class="card-head">
           <div class="card-title-group">
             <h3 class="card-title">午间同步证据核验</h3>
             <span class="card-sub">与管理总览、终端健康和告警共享同一服务端验证器</span>
           </div>
-          <span class="badge" :class="(report as any).windowSyncEvidence.scheduledBusinessUploadVerified || (report as any).windowSyncEvidence.scheduledEmptyVerified ? 'ok' : 'warn'">
-            {{ (report as any).windowSyncEvidence.receiptVerificationLabelZh || (report as any).windowSyncEvidence.receiptVerificationReason || '待核实' }}
+          <span class="badge" :class="report.windowSyncEvidence.scheduledBusinessUploadVerified || report.windowSyncEvidence.scheduledEmptyVerified ? 'ok' : 'warn'">
+            {{ report.windowSyncEvidence.receiptVerificationLabelZh || report.windowSyncEvidence.receiptVerificationReason || '待核实' }}
           </span>
         </div>
         <div class="kv-inline">
-          <span>原因码：<code class="mono">{{ (report as any).windowSyncEvidence.receiptVerificationReason || '—' }}</code></span>
-          <span>闭合类型：<code class="mono">{{ (report as any).windowSyncEvidence.closureKind || 'none' }}</code></span>
-          <span>匹配会话：<code class="mono">{{ (report as any).windowSyncEvidence.matchedSessionId || '—' }}</code></span>
-          <span>服务端可证上界：<strong class="tabular">{{ (report as any).windowSyncEvidence.provableBatchEventBound ?? '—' }}</strong></span>
+          <span>原因码：<code class="mono">{{ report.windowSyncEvidence.receiptVerificationReason || '—' }}</code></span>
+          <span>闭合类型：<code class="mono">{{ report.windowSyncEvidence.closureKind || 'none' }}</code></span>
+          <span>匹配会话：<code class="mono">{{ report.windowSyncEvidence.matchedSessionId || '—' }}</code></span>
+          <span>服务端可证上界：<strong class="tabular">{{ report.windowSyncEvidence.provableBatchEventBound ?? '—' }}</strong></span>
         </div>
       </section>
 
@@ -198,4 +207,12 @@ onMounted(() => load())
 .flow-node strong { font-size: 24px; font-weight: 700; color: var(--text-primary); }
 .flow-node small { font-size: 11px; color: var(--text-muted); }
 .flow-arrow { font-size: 20px; color: var(--text-muted); font-weight: 600; }
+@media (max-width: 900px) {
+  .flow-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .flow-node { min-width: 0; }
+  .flow-arrow { display: none; }
+}
+@media (max-width: 560px) {
+  .flow-strip { grid-template-columns: 1fr; }
+}
 </style>

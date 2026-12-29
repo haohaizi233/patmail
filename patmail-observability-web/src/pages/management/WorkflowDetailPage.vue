@@ -3,6 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useDrilldown } from '../../composables/useDrilldown'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { WorkflowDetailResponse } from '../../models/analytics'
 import { fetchWorkflowDetail } from '../../services/analytics-api'
@@ -15,6 +17,7 @@ import DistributionChart from '../../components/charts/DistributionChart.vue'
 import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -24,6 +27,8 @@ const router = useRouter()
 const { token } = useSession()
 const { filters, queryParamsKey } = useDashboardFilters()
 const { goToRuns, goToTrace } = useDrilldown()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const workflowId = computed(() => String(route.params.workflowId ?? ''))
 const detail = ref<WorkflowDetailResponse | null>(null)
@@ -32,23 +37,26 @@ const error = ref('')
 
 async function load(): Promise<void> {
   if (!token.value || !workflowId.value) return
+  const req = begin('workflow-detail')
   loading.value = true
   error.value = ''
   try {
-    detail.value = await fetchWorkflowDetail(token.value, workflowId.value, {
+    const res = await fetchWorkflowDetail(token.value, workflowId.value, {
       from: filters.value.from || undefined,
       to: filters.value.to || undefined,
       departmentId: filters.value.departmentId || undefined,
       extensionVersion: filters.value.extensionVersion || undefined,
-    })
+    }, req.signal)
+    if (req.isCurrent()) detail.value = res
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载工作流详情失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载工作流详情失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
-watch([workflowId, queryParamsKey], () => load())
+watch([workflowId, queryParamsKey, globalVersion], () => load())
 onMounted(() => load())
 
 const wf = computed(() => detail.value?.workflow ?? null)
@@ -56,6 +64,7 @@ const wf = computed(() => detail.value?.workflow ?? null)
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && Boolean(detail)" />
     <div class="detail-nav">
       <button type="button" class="btn sm ghost" @click="router.push('/workflows')">← 返回工作流列表</button>
       <div v-if="wf" class="detail-head-meta">

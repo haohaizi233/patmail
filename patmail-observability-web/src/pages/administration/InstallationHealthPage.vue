@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useConfirm } from '../../composables/useConfirm'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
+import { useTableSort } from '../../composables/useTableSort'
+import { useToast } from '../../composables/useToast'
 import type { InstallationDetailResponse } from '../../models/diagnostics'
+import { formatFreshnessLabel } from '../../models/remote-sync'
 import type { InstallationItem } from '../../services/api'
 import {
   fetchInstallationDetail,
@@ -16,28 +22,38 @@ import {
   type WindowCoverageResponse,
 } from '../../services/administration-api'
 import { CHART_COLORS } from '../../utils/chart-format'
-import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
+import { exportRowsToCsv } from '../../utils/csv-export'
+import { installationHealthLabel, windowReasonLabel } from '../../utils/domain-labels'
+import { formatDateTimeInTz } from '../../utils/duration-format'
 import { maskInstallationId } from '../../utils/number-format'
-import { formatFreshnessLabel } from '../../models/remote-sync'
 import CreateRemoteSyncModal from '../../components/CreateRemoteSyncModal.vue'
 import CopyButton from '../../components/common/CopyButton.vue'
-import DetailDrawer from '../../components/common/DetailDrawer.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
+import SortableTh from '../../components/common/SortableTh.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
+import InstallationDetailDrawer from '../../components/installations/InstallationDetailDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
 const { token } = useSession()
 const { canIssueEnrollment, canWriteInstallations, canCreateSingleRemoteSync, canCreateBatchRemoteSync } = usePermissions()
 const { reportTimezone } = useDashboardFilters()
+const { begin } = useRequestCancellation()
+const { globalVersion, topicVersion } = useRefreshBus()
+const { confirm } = useConfirm()
+const toast = useToast()
+
+const instRefreshVer = topicVersion('installations')
 
 const items = ref<InstallationItem[]>([])
 const windowCoverage = ref<WindowCoverageResponse | null>(null)
 const activeCategory = ref<'all' | 'business_upload_verified' | 'empty_check_verified' | 'unverified'>('all')
 const activeReason = ref(typeof route.query.windowReason === 'string' ? route.query.windowReason : '')
+const searchText = ref('')
 const loading = ref(false)
 const error = ref('')
 const selectedIds = ref<string[]>([])
@@ -64,20 +80,23 @@ function clearToken(): void {
 
 async function load(): Promise<void> {
   if (!token.value) return
+  const req = begin('installations')
   loading.value = true
   error.value = ''
   try {
     const [res, cov] = await Promise.all([
-      fetchInstallations(token.value),
-      fetchWindowCoverage(token.value).catch(() => null),
+      fetchInstallations(token.value, req.signal),
+      fetchWindowCoverage(token.value, {}, req.signal).catch(() => null),
     ])
+    if (!req.isCurrent()) return
     items.value = res.items
     windowCoverage.value =
       cov && typeof cov.rosterCount === 'number' && Array.isArray(cov.devices) ? cov : null
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载终端列表失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载终端列表失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
@@ -90,17 +109,30 @@ const coverageByInst = computed(() => {
 })
 
 const filteredItems = computed(() => {
+  const q = searchText.value.trim().toLowerCase()
   return items.value.filter(inst => {
     const cov = coverageByInst.value.get(inst.installation_id)
-    if (activeReason.value) {
-      return cov?.reasonCode === activeReason.value
-    }
-    if (activeCategory.value !== 'all') {
-      return cov?.category === activeCategory.value
+    if (activeReason.value && cov?.reasonCode !== activeReason.value) return false
+    if (activeCategory.value !== 'all' && cov?.category !== activeCategory.value) return false
+    if (q) {
+      const hay = `${inst.installation_id} ${inst.device_alias || ''} ${inst.department_id || ''} ${inst.extension_version || ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
     }
     return true
   })
 })
+
+const { sortKey, sortDir, toggleSort, sortedItems } = useTableSort(
+  filteredItems,
+  {
+    alias: i => i.device_alias || i.installation_id,
+    department: i => i.department_id || '',
+    version: i => i.extension_version || '',
+    pending: i => i.last_pending_count,
+    lastReceived: i => i.last_received_at,
+    health: i => i.healthStatus,
+  },
+)
 
 const selectedCoverage = computed(() => {
   const id = selectedDetail.value?.installation.installation_id
@@ -125,7 +157,7 @@ function toggleSelect(instId: string): void {
 }
 
 function selectAllFiltered(): void {
-  selectedIds.value = filteredItems.value.map(i => i.installation_id)
+  selectedIds.value = sortedItems.value.map(i => i.installation_id)
 }
 
 function clearSelection(): void {
@@ -140,7 +172,20 @@ function openSyncForDevices(ids: string[]): void {
 function onRemoteSyncCreated(cmd: { commandId: string }): void {
   syncModalOpen.value = false
   selectedIds.value = []
+  toast.success('已下发远程同步任务')
   void router.push(`/remote-sync/${encodeURIComponent(cmd.commandId)}`)
+}
+
+function onExportCsv(): void {
+  exportRowsToCsv('patmail-installations', sortedItems.value, [
+    { label: '设备别名', value: r => r.device_alias || '' },
+    { label: '终端ID', value: r => r.installation_id },
+    { label: '设备登记部门', value: r => r.department_id || '未分配部门' },
+    { label: '扩展版本', value: r => r.extension_version },
+    { label: '待传量', value: r => r.last_pending_count ?? '未报告' },
+    { label: '最近业务上报', value: r => r.last_received_at || '从未上报' },
+    { label: '健康状态', value: r => installationHealthLabel(r.healthStatus) },
+  ])
 }
 
 async function onIssue(): Promise<void> {
@@ -152,6 +197,7 @@ async function onIssue(): Promise<void> {
     issuedToken.value = res.enrollmentToken
     issuedExpires.value = res.expiresAt
     issuedMsg.value = '已签发一次性注册凭证（仅显示一次，5 分钟或离开本页后自动清除）'
+    toast.success('已签发一次性注册凭证')
     clearTimer = setTimeout(() => {
       clearToken()
       issuedMsg.value = '凭证已因超时自动清除显示'
@@ -174,15 +220,24 @@ async function openDetail(instId: string): Promise<void> {
 
 async function onRevoke(instId: string): Promise<void> {
   if (!token.value) return
+  const ok = await confirm({
+    title: '确认撤销终端凭证',
+    message: `撤销后终端 ${maskInstallationId(instId)} 将无法继续上报遥测数据，且需要重新签发凭证才能恢复接入。`,
+    confirmText: '确认撤销',
+    variant: 'danger',
+  })
+  if (!ok) return
   try {
     await revokeInstallation(token.value, instId)
+    toast.success('已撤销终端凭证')
     await load()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '撤销终端失败'
   }
 }
 
-onMounted(() => load())
+watch([globalVersion, instRefreshVer], () => void load())
+onMounted(() => void load())
 onBeforeUnmount(() => clearToken())
 
 const stats = computed(() => {
@@ -199,6 +254,7 @@ const stats = computed(() => {
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && items.length > 0" />
     <ErrorState v-if="error && !items.length" :message="error" @retry="load" />
 
     <KpiGrid :columns="5">
@@ -230,21 +286,29 @@ const stats = computed(() => {
 
     <section class="card">
       <div class="card-head">
-        <h3 class="card-title">
-          终端健康清单
-          <span class="badge neutral">{{ filteredItems.length }}</span>
-        </h3>
-        <span class="card-sub">队列数量仅展示服务端已接收到的上报快照，未上报显示为未知</span>
+        <div class="card-title-group">
+          <h3 class="card-title">
+            终端健康清单
+            <span class="badge neutral tabular">{{ sortedItems.length }}</span>
+          </h3>
+          <span class="card-sub">队列数量仅展示服务端已接收到的上报快照，未上报显示为未知</span>
+        </div>
+        <div class="card-actions">
+          <input v-model="searchText" class="field-input compact" placeholder="搜索别名 / ID / 部门 / 版本" style="width: 220px" />
+          <button v-if="sortedItems.length" type="button" class="btn sm ghost" @click="onExportCsv">导出 CSV</button>
+        </div>
       </div>
+
       <div v-if="windowCoverage" class="filter-bar" style="margin-bottom: 10px" data-testid="window-filter-chips">
         <button type="button" class="btn sm" :class="activeCategory === 'all' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'all'; activeReason = ''">全部 ({{ items.length }})</button>
         <button type="button" class="btn sm" :class="activeCategory === 'business_upload_verified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'business_upload_verified'; activeReason = ''">业务已验证 ({{ windowCoverage.businessUploadVerifiedCount }})</button>
         <button type="button" class="btn sm" :class="activeCategory === 'empty_check_verified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'empty_check_verified'; activeReason = ''">无业务检查 ({{ windowCoverage.emptyCheckVerifiedCount }})</button>
         <button type="button" class="btn sm" :class="activeCategory === 'unverified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'unverified'; activeReason = ''">待核实 ({{ windowCoverage.unverifiedCount }})</button>
-        <button v-if="activeReason" type="button" class="btn sm primary" @click="activeReason = ''">清除原因：{{ activeReason }} ×</button>
+        <button v-if="activeReason" type="button" class="btn sm primary" @click="activeReason = ''">清除原因：{{ windowReasonLabel(activeReason) }} ×</button>
       </div>
-      <div v-if="canCreateBatchRemoteSync && filteredItems.length" class="filter-bar" style="margin-bottom: 10px" data-testid="installation-selection-bar">
-        <button type="button" class="btn sm ghost" @click="selectAllFiltered">全选当前筛选 ({{ filteredItems.length }})</button>
+
+      <div v-if="canCreateBatchRemoteSync && sortedItems.length" class="filter-bar" style="margin-bottom: 10px" data-testid="installation-selection-bar">
+        <button type="button" class="btn sm ghost" @click="selectAllFiltered">全选当前筛选 ({{ sortedItems.length }})</button>
         <button v-if="selectedIds.length" type="button" class="btn sm ghost" @click="clearSelection">撤销选择</button>
         <button
           v-if="selectedIds.length"
@@ -256,35 +320,44 @@ const stats = computed(() => {
           批量同步待传 ({{ selectedIds.length }} 台)
         </button>
       </div>
-      <div v-if="filteredItems.length" class="table-wrap">
+
+      <div v-if="sortedItems.length" class="table-wrap table-scroll-y">
         <table>
           <thead>
             <tr>
               <th v-if="canCreateBatchRemoteSync" style="width: 34px">选</th>
-              <th>设备别名 / ID</th>
-              <th>设备登记部门（非业务部门）</th>
-              <th class="col-hide-sm">扩展版本</th>
+              <SortableTh label="设备别名 / ID" sort-key="alias" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="设备登记部门（非业务部门）" sort-key="department" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh class="col-hide-sm" label="扩展版本" sort-key="version" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th class="col-hide-sm">上次报告业务状态</th>
-              <th>待传量</th>
+              <SortableTh label="待传量" sort-key="pending" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th class="col-hide-sm">窗口判定</th>
               <th class="col-hide-sm">当前任务</th>
-              <th>最近业务上报</th>
-              <th>健康状态</th>
+              <SortableTh label="最近业务上报" sort-key="lastReceived" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="健康状态" sort-key="health" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="inst in filteredItems" :key="inst.installation_id" class="row-clickable" @click="openDetail(inst.installation_id)">
+            <tr v-for="inst in sortedItems" :key="inst.installation_id" class="row-clickable" @click="openDetail(inst.installation_id)">
               <td v-if="canCreateBatchRemoteSync" @click.stop>
                 <input type="checkbox" :checked="selectedIds.includes(inst.installation_id)" @change="toggleSelect(inst.installation_id)" />
               </td>
-              <td class="mono" :title="inst.installation_id">{{ inst.device_alias || maskInstallationId(inst.installation_id) }}</td>
+              <td class="mono" :title="inst.installation_id">
+                <span class="truncate" style="display: inline-block; max-width: 180px; vertical-align: middle;">
+                  {{ inst.device_alias || maskInstallationId(inst.installation_id) }}
+                </span>
+              </td>
               <td>{{ inst.department_id || '未分配部门' }}</td>
               <td class="mono col-hide-sm">{{ inst.extension_version }}</td>
               <td class="col-hide-sm nowrap">{{ formatFreshnessLabel(inst.last_activity_reported_at, inst.last_activity_state) }}</td>
               <td class="tabular">{{ inst.last_pending_count !== null && inst.last_pending_count !== undefined ? inst.last_pending_count : '未报告' }}</td>
               <td class="col-hide-sm">
-                <span v-if="coverageByInst.get(inst.installation_id)" class="badge" :class="coverageByInst.get(inst.installation_id)?.category === 'business_upload_verified' ? 'ok' : coverageByInst.get(inst.installation_id)?.category === 'empty_check_verified' ? 'info' : 'warn'">
+                <span
+                  v-if="coverageByInst.get(inst.installation_id)"
+                  class="badge"
+                  :class="coverageByInst.get(inst.installation_id)?.category === 'business_upload_verified' ? 'ok' : coverageByInst.get(inst.installation_id)?.category === 'empty_check_verified' ? 'info' : 'warn'"
+                >
                   {{ coverageByInst.get(inst.installation_id)?.reasonLabelZh }}
                 </span>
                 <span v-else class="muted">—</span>
@@ -294,7 +367,7 @@ const stats = computed(() => {
                 <span v-else class="muted">无</span>
               </td>
               <td class="mono nowrap">{{ formatDateTimeInTz(inst.last_received_at, reportTimezone, '从未上报') }}</td>
-              <td><StatusBadge :status="inst.healthStatus" :label="inst.healthStatus === 'healthy' ? '健康' : inst.healthStatus === 'delayed' ? '延迟' : inst.healthStatus === 'stale' ? '久未上报' : inst.healthStatus === 'sync_failed' ? '同步失败' : '未知'" /></td>
+              <td><StatusBadge :status="inst.healthStatus" :label="installationHealthLabel(inst.healthStatus)" /></td>
               <td class="nowrap">
                 <button v-if="canCreateSingleRemoteSync" type="button" class="btn sm ghost" @click.stop="openSyncForDevices([inst.installation_id])">同步待传</button>
                 <button type="button" class="btn sm ghost" @click.stop="openDetail(inst.installation_id)">详情</button>
@@ -304,82 +377,17 @@ const stats = computed(() => {
           </tbody>
         </table>
       </div>
-      <EmptyState v-else title="尚未接入任何终端" description="签发一次性注册凭证后，在 PatMail 扩展中完成终端注册。" />
+      <EmptyState v-else title="尚未匹配到终端" description="签发一次性注册凭证后，在 PatMail 扩展中完成终端注册，或尝试清空筛选条件。" />
     </section>
 
-    <DetailDrawer
+    <InstallationDetailDrawer
       :open="drawerOpen"
-      :title="selectedDetail ? maskInstallationId(selectedDetail.installation.installation_id) : '终端详情'"
-      subtitle="同步批次、策略状态与最近执行记录"
+      :detail="selectedDetail"
+      :coverage="selectedCoverage"
+      :timezone="reportTimezone"
       @close="drawerOpen = false"
-    >
-      <div v-if="selectedDetail" class="drawer-stack">
-        <div class="alert-banner info">{{ selectedDetail.queueEvidenceNote }}</div>
-        <div class="kv-grid">
-          <div><span class="muted">完整终端 ID：</span><code class="mono">{{ selectedDetail.installation.installation_id }}</code></div>
-          <div><span class="muted">策略应用：</span><StatusBadge :status="selectedDetail.policyState.state" :label="`${selectedDetail.policyState.state} (rev ${selectedDetail.policyState.appliedRevision ?? '—'} / ${selectedDetail.policyState.targetRevision ?? '—'})`" /></div>
-          <div><span class="muted">已知队列快照：</span><strong>{{ selectedDetail.installation.estimated_queue_size ?? '未知' }}</strong></div>
-          <template v-if="selectedCoverage">
-            <div><span class="muted">窗口结论：</span><strong>{{ selectedCoverage.reasonLabelZh }}</strong>（<code class="mono">{{ selectedCoverage.reasonCode }}</code>）</div>
-            <div><span class="muted">会话 ID / 策略：</span><code class="mono">{{ selectedCoverage.matchedSessionId || '—' }}</code> · rev {{ selectedCoverage.policyRevision ?? '—' }}</div>
-            <div><span class="muted">期初目标 / 已确认 / 待传 / 在途：</span><span class="tabular">{{ selectedCoverage.cohortTargetCount ?? '—' }} / {{ selectedCoverage.cohortAckedCount ?? '—' }} / {{ selectedCoverage.pendingCount ?? '—' }} / {{ selectedCoverage.inFlightCount ?? '—' }}</span></div>
-            <div v-if="selectedCoverage.category === 'empty_check_verified'" class="muted" style="font-size: 12px">本次为空检查，无运行记录。</div>
-            <div v-else-if="selectedCoverage.runCount > 0">
-              <button type="button" class="btn sm ghost" @click="goToDeviceRuns(selectedDetail.installation.installation_id)">查看关联运行记录 →</button>
-            </div>
-          </template>
-        </div>
-        <h4>最近上报批次（发送前队列快照）</h4>
-        <div v-if="selectedDetail.recentBatches.length" class="table-wrap">
-          <table>
-            <thead><tr><th>接收时间</th><th>事件数</th><th>接收/重复/拒收</th><th>触发 / 原始来源</th><th>发送前队列</th></tr></thead>
-            <tbody>
-              <tr v-for="b in selectedDetail.recentBatches" :key="b.batch_id">
-                <td class="mono nowrap">{{ formatDateTimeInTz(b.received_at, reportTimezone) }}</td>
-                <td class="tabular">{{ b.event_count }}</td>
-                <td class="tabular">{{ b.accepted_count }} / {{ b.duplicate_count }} / {{ b.rejected_count }}</td>
-                <td>
-                  <span class="badge neutral">{{ b.sync_trigger || '未知' }}</span>
-                  <span v-if="b.root_trigger && b.root_trigger !== b.sync_trigger" class="muted"> ← {{ b.root_trigger }}</span>
-                </td>
-                <td class="tabular">{{ b.queue_remaining ?? '未知' }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <EmptyState v-else title="暂无上报批次" />
-        <h4>ACK 提交后同步会话回执（最终队列证据）</h4>
-        <div v-if="selectedDetail.recentSyncSessions?.length" class="table-wrap">
-          <table>
-            <thead><tr><th>回执时间</th><th>策略/窗口</th><th>原始来源</th><th>Cohort</th><th>最终队列状态</th></tr></thead>
-            <tbody>
-              <tr v-for="s in selectedDetail.recentSyncSessions" :key="s.sync_session_id">
-                <td class="mono nowrap">{{ formatDateTimeInTz(s.queue_snapshot_at || s.received_at, reportTimezone) }}</td>
-                <td class="mono">rev {{ s.policy_revision ?? '—' }} · {{ s.window_start || '12:00' }}-{{ s.window_end || '14:00' }}</td>
-                <td><span class="badge neutral">{{ s.root_trigger || s.trigger }}</span></td>
-                <td class="tabular">hw={{ s.cohort_high_water_seq ?? '—' }} / 待传={{ s.cohort_pending_count ?? '—' }}</td>
-                <td><StatusBadge :status="s.queue_state === 'drained' || s.queue_state === 'cohort_drained' ? 'healthy' : 'delayed'" :label="s.queue_state" /></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <EmptyState v-else title="暂无 ACK 后同步会话回执" description="旧版终端仅上报发送前快照，升级后可核验 ACK 提交后最终队列状态。" />
-        <h4>最近执行记录</h4>
-        <div v-if="selectedDetail.recentRuns.length" class="table-wrap">
-          <table>
-            <thead><tr><th>Run ID</th><th>状态</th><th>耗时</th></tr></thead>
-            <tbody>
-              <tr v-for="r in selectedDetail.recentRuns" :key="r.run_id">
-                <td class="mono">{{ r.run_id }}</td>
-                <td><StatusBadge :status="r.status" /></td>
-                <td class="tabular mono">{{ formatDuration(r.duration_ms) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <div v-else class="empty">加载终端详情中…</div>
-    </DetailDrawer>
+      @view-runs="goToDeviceRuns"
+    />
 
     <CreateRemoteSyncModal
       :open="syncModalOpen"
@@ -391,11 +399,7 @@ const stats = computed(() => {
 </template>
 
 <style scoped>
-.page-stack { display: flex; flex-direction: column; gap: var(--space-4); }
 .token-box { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .token-val { word-break: break-all; }
-.drawer-stack { display: flex; flex-direction: column; gap: 12px; }
-.drawer-stack h4 { margin: 6px 0 0; font-size: 13px; color: var(--text-secondary); }
-.kv-grid { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 @media (max-width: 1180px) { .col-hide-sm { display: none; } }
 </style>

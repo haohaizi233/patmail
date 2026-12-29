@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { useConfirm } from '../../composables/useConfirm'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
+import { useRefreshBus } from '../../composables/useRefreshBus'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
+import { useRuntimeConfig } from '../../composables/useRuntimeConfig'
 import { useSession } from '../../composables/useSession'
+import { useToast } from '../../composables/useToast'
 import { buildHalfOpenDateRange, type RemoteSyncCommandSummary } from '../../models/remote-sync'
 import type { InstallationItem } from '../../services/api'
 import { fetchInstallations } from '../../services/administration-api'
@@ -14,15 +18,19 @@ import {
   setOrgRemoteSyncEnabled,
   type RemoteSyncPolicyStatus,
 } from '../../services/remote-sync-api'
+import { remoteSyncStatusLabel, remoteSyncTargetKindLabel } from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
+import { offsetDateInTimeZone } from '../../utils/report-date'
 import CreateRemoteSyncModal, { type RemoteSyncPresetInput } from '../../components/CreateRemoteSyncModal.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 
 const router = useRouter()
 const { token } = useSession()
 const { reportTimezone } = useDashboardFilters()
+const { loadRuntimeConfig } = useRuntimeConfig()
 const {
   canCreateSingleRemoteSync,
   canCreateBatchRemoteSync,
@@ -31,6 +39,12 @@ const {
   canWritePolicy,
 } = usePermissions()
 const { begin } = useRequestCancellation()
+const { globalVersion, topicVersion } = useRefreshBus()
+const { confirm } = useConfirm()
+const toast = useToast()
+
+const syncVer = topicVersion('remote-sync')
+const policyVer = topicVersion('policy')
 
 const items = ref<RemoteSyncCommandSummary[]>([])
 const installations = ref<InstallationItem[]>([])
@@ -48,11 +62,6 @@ const filterCreator = ref('')
 const createOpen = ref(false)
 const activePreset = ref<RemoteSyncPresetInput | null>(null)
 
-function shanghaiDateOffset(daysOffset = 0): string {
-  const nowSh = new Date(Date.now() + 8 * 3600_000 + daysOffset * 86_400_000)
-  return nowSh.toISOString().slice(0, 10)
-}
-
 const backlogDeviceIds = computed(() =>
   installations.value
     .filter(d => d.healthStatus !== 'healthy' || (d.last_pending_count ?? 0) > 0)
@@ -60,8 +69,9 @@ const backlogDeviceIds = computed(() =>
 )
 
 const quickPresets = computed<Array<RemoteSyncPresetInput & { desc: string; countLabel: string; visible: boolean }>>(() => {
-  const today = shanghaiDateOffset(0)
-  const sevenAgo = shanghaiDateOffset(-6)
+  const tz = reportTimezone.value
+  const today = offsetDateInTimeZone(0, tz)
+  const sevenAgo = offsetDateInTimeZone(-6, tz)
   const list: Array<RemoteSyncPresetInput & { desc: string; countLabel: string; visible: boolean }> = [
     {
       id: 'flush-all',
@@ -78,7 +88,7 @@ const quickPresets = computed<Array<RemoteSyncPresetInput & { desc: string; coun
     {
       id: 'flush-today',
       label: '拉取今日业务日志',
-      desc: '仅同步今天（Asia/Shanghai）产生的待传记录',
+      desc: `仅同步今天（${tz}）产生的待传记录`,
       countLabel: today,
       commandType: 'FLUSH_PENDING',
       targetKind: canCreateOrgRemoteSync.value ? 'all_authorized' : 'selected',
@@ -118,7 +128,7 @@ const quickPresets = computed<Array<RemoteSyncPresetInput & { desc: string; coun
     {
       id: 'custom',
       label: '自定义终端 / 部门 / 工作流',
-      desc: '可视化勾选指定设备、按部门或扩展版本精准下发',
+      desc: '可视化勾选指定设备、按部门、账号或扩展版本精准下发',
       countLabel: '灵活筛选',
       commandType: 'FLUSH_PENDING',
       targetKind: canCreateBatchRemoteSync.value ? 'selected' : 'single',
@@ -161,18 +171,29 @@ async function load(): Promise<void> {
     installations.value = instRes.items ?? []
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') return
-    error.value = err instanceof Error ? err.message : '加载任务列表失败'
+    if (isCurrent()) error.value = err instanceof Error ? err.message : '加载任务列表失败'
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 async function onTogglePolicy(nextEnabled: boolean): Promise<void> {
   if (!token.value || policyBusy.value) return
+  if (!nextEnabled) {
+    const ok = await confirm({
+      title: '关闭强制远程获取总开关',
+      message: '关闭后，已下发但尚未被领取的远程同步任务将暂停领取，已提交数据不受影响。确定关闭吗？',
+      confirmText: '确认关闭',
+      variant: 'danger',
+    })
+    if (!ok) return
+  }
   policyBusy.value = true
   error.value = ''
   try {
     policyStatus.value = await setOrgRemoteSyncEnabled(token.value, nextEnabled)
+    toast.success(nextEnabled ? '已开启强制远程获取总开关' : '已关闭强制远程获取总开关')
+    void loadRuntimeConfig(token.value, { force: true, silent: true })
   } catch (err) {
     error.value = err instanceof Error ? err.message : '更新远程获取开关失败'
   } finally {
@@ -193,6 +214,7 @@ function openNewCustom(): void {
 function onCreated(cmd: RemoteSyncCommandSummary): void {
   createOpen.value = false
   activePreset.value = null
+  toast.success('已创建远程同步任务')
   void router.push(`/remote-sync/${encodeURIComponent(cmd.commandId)}`)
 }
 
@@ -201,12 +223,14 @@ function onPolicyChanged(enabled: boolean): void {
   else void load()
 }
 
+watch([globalVersion, syncVer, policyVer], () => void load())
 onMounted(() => void load())
 </script>
 
 <template>
   <div class="page-stack">
-    <!-- Top Remote Sync Master Switch Banner -->
+    <RefreshingBar :active="loading && items.length > 0" />
+
     <section
       v-if="policyStatus"
       class="policy-banner"
@@ -214,9 +238,7 @@ onMounted(() => void load())
       data-testid="remote-sync-policy-banner"
     >
       <div class="policy-banner-info">
-        <strong>
-          {{ policyStatus.enabled ? '强制远程获取已开启' : '强制远程获取总开关未开启' }}
-        </strong>
+        <strong>{{ policyStatus.enabled ? '强制远程获取已开启' : '强制远程获取总开关未开启' }}</strong>
         <span class="muted">
           无需员工点击授权：已接入本组织的插件在空闲满 {{ policyStatus.idleGraceSeconds }} 秒时自动静默拉取并上传（每 {{ policyStatus.pollIntervalMinutes }} 分钟检查，不阻塞业务）。
         </span>
@@ -244,7 +266,6 @@ onMounted(() => void load())
       </div>
     </section>
 
-    <!-- Ready-to-use Preset Task Cards -->
     <section class="card" data-testid="remote-sync-presets">
       <div class="card-head">
         <div class="card-title-group">
@@ -279,33 +300,35 @@ onMounted(() => void load())
       </div>
     </section>
 
-    <!-- Task History & Filters -->
     <section class="card">
       <div class="card-head">
         <div class="card-title-group">
-          <h3 class="card-title">任务记录 <span class="badge neutral">{{ total }}</span></h3>
+          <h3 class="card-title">任务记录 <span class="badge neutral tabular">{{ total }}</span></h3>
           <span class="card-sub">强制同步不改变自然午间覆盖率统计</span>
         </div>
         <button type="button" class="btn ghost sm" :disabled="loading" @click="load">刷新</button>
       </div>
 
-      <div class="filter-bar" style="margin-bottom: 12px">
-        <select v-model="filterType" class="field-input compact" @change="load">
+      <div class="filter-bar">
+        <select v-model="filterType" class="field-select compact" @change="load">
           <option value="">全部类型</option>
           <option value="FLUSH_PENDING">强制清空待传日志</option>
           <option value="RECONCILE_RETAINED">保留期对账并补传</option>
         </select>
-        <select v-model="filterKind" class="field-input compact" @change="load">
+        <select v-model="filterKind" class="field-select compact" @change="load">
           <option value="">全部范围</option>
-          <option value="single">单台</option>
-          <option value="selected">多选</option>
-          <option value="department">部门</option>
-          <option value="extension_version">版本</option>
+          <option value="single">单台终端</option>
+          <option value="selected">勾选多台</option>
+          <option value="department">设备登记部门</option>
+          <option value="extension_version">扩展版本</option>
+          <option value="account">单账号</option>
+          <option value="accounts">多账号</option>
+          <option value="business_department">业务部门</option>
           <option value="all_authorized">全部终端</option>
         </select>
-        <select v-model="filterStatus" class="field-input compact" @change="load">
+        <select v-model="filterStatus" class="field-select compact" @change="load">
           <option value="">全部状态</option>
-          <option value="pending">待领取/等待</option>
+          <option value="pending">待领取</option>
           <option value="running">执行中</option>
           <option value="succeeded">已完成</option>
           <option value="empty">空队列</option>
@@ -322,7 +345,7 @@ onMounted(() => void load())
 
       <ErrorState v-if="error && !items.length" :message="error" @retry="load" />
 
-      <div v-else-if="items.length" class="table-wrap">
+      <div v-else-if="items.length" class="table-wrap table-scroll-y">
         <table>
           <thead>
             <tr>
@@ -346,8 +369,8 @@ onMounted(() => void load())
             >
               <td class="mono">{{ cmd.commandId.slice(0, 12) }}</td>
               <td>{{ cmd.type === 'FLUSH_PENDING' ? '强制清空' : '保留期对账' }}</td>
-              <td>{{ cmd.frozenTargetCount }} 台（{{ cmd.target.kind === 'all_authorized' ? '全部终端' : cmd.target.kind }}）</td>
-              <td><StatusBadge :status="cmd.status" :label="cmd.status" /></td>
+              <td>{{ cmd.frozenTargetCount }} 台（{{ remoteSyncTargetKindLabel(cmd.target.kind) }}）</td>
+              <td><StatusBadge :status="cmd.status" :label="remoteSyncStatusLabel(cmd.status)" /></td>
               <td class="tabular">{{ cmd.completedCount }} / {{ cmd.unverifiedCount }}</td>
               <td>{{ cmd.createdBy }}</td>
               <td class="mono nowrap">{{ formatDateTimeInTz(cmd.issuedAt, reportTimezone) }}</td>
@@ -372,6 +395,7 @@ onMounted(() => void load())
       :open="createOpen"
       :initial-preset="activePreset"
       :policy-enabled="policyStatus?.enabled"
+      :idle-grace-seconds="policyStatus?.idleGraceSeconds"
       @close="createOpen = false"
       @created="onCreated"
       @policy-changed="onPolicyChanged"
@@ -380,15 +404,74 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
-.page-stack { display: flex; flex-direction: column; gap: var(--space-4); }
-.policy-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--border-subtle, #e2e8f0); flex-wrap: wrap; }
-.policy-banner.is-on { background: #ecfdf5; border-color: #a7f3d0; }
-.policy-banner.is-off { background: #fffbeb; border-color: #fde68a; }
-.policy-banner-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
-.preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-.preset-card { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 10px; border: 1px solid var(--border-subtle, #e2e8f0); background: var(--surface-subtle, #f8fafc); cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
-.preset-card:hover { border-color: var(--accent-primary, #c0266a); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); background: var(--surface-card, #fff); }
-.preset-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
-.preset-tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-card, #fff); border: 1px solid var(--border-subtle, #e2e8f0); color: var(--text-secondary); white-space: nowrap; }
-.preset-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
+.policy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-default);
+  flex-wrap: wrap;
+}
+.policy-banner.is-on {
+  background: var(--status-success-soft);
+  border-color: var(--status-success-border);
+}
+.policy-banner.is-off {
+  background: var(--status-warn-soft);
+  border-color: var(--status-warn-border);
+}
+.policy-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.preset-card {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+}
+.preset-card:hover {
+  border-color: var(--brand-primary);
+  box-shadow: var(--shadow-sm);
+  background: var(--bg-card);
+}
+.preset-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.preset-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.preset-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
 </style>

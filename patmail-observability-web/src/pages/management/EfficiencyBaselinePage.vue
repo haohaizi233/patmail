@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useCatalog } from '../../composables/useCatalog'
+import { useConfirm } from '../../composables/useConfirm'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
+import { useToast } from '../../composables/useToast'
 import type { EfficiencyAnalyticsResponse } from '../../models/analytics'
 import { workflowLabel, type BaselineItem } from '../../services/api'
 import {
@@ -13,11 +17,13 @@ import {
   updateBaselineLifecycle,
 } from '../../services/analytics-api'
 import { CHART_COLORS } from '../../utils/chart-format'
+import { baselineStatusLabel } from '../../utils/domain-labels'
 import { formatHours, formatPercent } from '../../utils/number-format'
 import { DEFAULT_REPORT_TIMEZONE, formatDateInTimeZone } from '../../utils/report-date'
 import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -27,6 +33,10 @@ const { token } = useSession()
 const { canWriteBaselines } = usePermissions()
 const { catalogItems } = useCatalog()
 const { filters, queryParamsKey } = useDashboardFilters()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
+const { confirm } = useConfirm()
+const toast = useToast()
 
 const efficiency = ref<EfficiencyAnalyticsResponse | null>(null)
 const baselines = ref<BaselineItem[]>([])
@@ -59,6 +69,7 @@ watch(selectedCatalog, entry => {
 
 async function load(): Promise<void> {
   if (!token.value) return
+  const req = begin('baselines')
   loading.value = true
   error.value = ''
   try {
@@ -67,9 +78,10 @@ async function load(): Promise<void> {
         from: filters.value.from || undefined,
         to: filters.value.to || undefined,
         workflowId: filters.value.workflowId || undefined,
-      }),
-      fetchBaselines(token.value),
+      }, req.signal),
+      fetchBaselines(token.value, req.signal),
     ])
+    if (!req.isCurrent()) return
     efficiency.value = eff
     baselines.value = bl.items
     if (!form.value.workflowId && catalogItems.value.length) {
@@ -77,9 +89,10 @@ async function load(): Promise<void> {
       form.value.businessUnit = catalogItems.value[0].business_unit || ''
     }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载效能基线失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载效能基线失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
@@ -109,16 +122,26 @@ async function onCreate(): Promise<void> {
 
 async function setStatus(baselineId: string, status: string): Promise<void> {
   if (!token.value) return
+  if (status === 'deprecated') {
+    const ok = await confirm({
+      title: '确认停用效能基线',
+      message: '停用后该基线将不再用于新产生的工时核算，历史核算保留不变。',
+      confirmText: '确认停用',
+      variant: 'danger',
+    })
+    if (!ok) return
+  }
   error.value = ''
   try {
     await updateBaselineLifecycle(token.value, baselineId, { reviewStatus: status })
+    toast.success(status === 'approved' ? '已审批生效' : '已停用基线')
     await load()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '更新基线状态失败'
   }
 }
 
-watch(queryParamsKey, () => load())
+watch([queryParamsKey, globalVersion], () => load())
 onMounted(() => load())
 
 const sum = computed(() => efficiency.value?.summary ?? null)
@@ -126,6 +149,7 @@ const sum = computed(() => efficiency.value?.summary ?? null)
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && Boolean(efficiency)" />
     <ErrorState v-if="error && !efficiency" :message="error" @retry="load" />
     <div v-if="error && efficiency" class="alert-banner err">{{ error }}</div>
     <div v-if="msg" class="alert-banner info">{{ msg }}</div>
@@ -251,7 +275,7 @@ const sum = computed(() => efficiency.value?.summary ?? null)
               <td><code>{{ bl.business_unit }}</code></td>
               <td class="tabular"><strong>{{ bl.baseline_seconds_per_unit }}</strong></td>
               <td class="tabular">{{ bl.sample_size }}</td>
-              <td><StatusBadge :status="bl.review_status" :label="bl.review_status === 'approved' ? '已审批' : bl.review_status === 'deprecated' ? '已停用' : bl.review_status === 'pending_review' ? '待审核' : '草稿'" /></td>
+              <td><StatusBadge :status="bl.review_status" :label="baselineStatusLabel(bl.review_status)" /></td>
               <td class="mono muted nowrap">{{ bl.effective_from }} ~ {{ bl.effective_until || '长期' }}</td>
               <td v-if="canWriteBaselines" class="nowrap">
                 <button v-if="bl.review_status === 'draft'" type="button" class="btn sm ghost" @click="setStatus(bl.baseline_id, 'approved')">审批生效</button>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { SpanRecord } from '../../models/diagnostics'
 import { workflowLabel, type WorkflowRunItem } from '../../services/api'
@@ -21,6 +23,8 @@ type TraceTab = 'waterfall' | 'timeline' | 'business' | 'errors' | 'perf' | 'raw
 const route = useRoute()
 const router = useRouter()
 const { token } = useSession()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const activeTab = ref<TraceTab>('waterfall')
 const installationId = computed(() => String(route.params.installationId ?? route.query.installationId ?? ''))
@@ -54,8 +58,10 @@ const sanitizedPayload = computed(() =>
 
 async function loadTrace(): Promise<void> {
   if (!token.value) return
+  const req = begin('trace')
   if (!runId.value) {
-    const res = await fetchWorkflowRuns(token.value, { runGroup: 'counted', limit: 10 }).catch(() => null)
+    const res = await fetchWorkflowRuns(token.value, { runGroup: 'counted', limit: 10 }, req.signal).catch(() => null)
+    if (!req.isCurrent()) return
     recentRuns.value = res?.items ?? []
     spans.value = []
     runDetail.value = null
@@ -65,17 +71,19 @@ async function loadTrace(): Promise<void> {
   error.value = ''
   try {
     const [spRes, detRes] = await Promise.all([
-      fetchRunSpans(token.value, runId.value, installationId.value || undefined),
+      fetchRunSpans(token.value, runId.value, installationId.value || undefined, req.signal),
       installationId.value
-        ? fetchRunDetail(token.value, installationId.value, runId.value).catch(() => null)
+        ? fetchRunDetail(token.value, installationId.value, runId.value, req.signal).catch(() => null)
         : Promise.resolve(null),
     ])
+    if (!req.isCurrent()) return
     spans.value = spRes.items
     runDetail.value = detRes
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载运行链路失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载运行链路失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
@@ -87,7 +95,7 @@ function submitSearch(): void {
   else void router.push({ path: '/trace', query: { runId: r } })
 }
 
-watch([installationId, runId], () => {
+watch([installationId, runId, globalVersion], () => {
   searchInst.value = installationId.value
   searchRun.value = runId.value
   void loadTrace()

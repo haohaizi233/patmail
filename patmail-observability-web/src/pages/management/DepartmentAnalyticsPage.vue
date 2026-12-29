@@ -2,16 +2,22 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useDrilldown } from '../../composables/useDrilldown'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
+import { useTableSort } from '../../composables/useTableSort'
 import type { DepartmentAnalyticsResponse } from '../../models/analytics'
 import { fetchDepartmentAnalytics } from '../../services/analytics-api'
 import { CHART_COLORS } from '../../utils/chart-format'
+import { exportRowsToCsv } from '../../utils/csv-export'
 import { formatGroupIdentityLabel } from '../../utils/metric-semantics'
 import { formatPercent } from '../../utils/number-format'
 import StackedBarChart from '../../components/charts/StackedBarChart.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
+import SortableTh from '../../components/common/SortableTh.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -19,6 +25,8 @@ import MetricCard from '../../components/dashboard/MetricCard.vue'
 const { token } = useSession()
 const { filters, queryParamsKey } = useDashboardFilters()
 const { goTo } = useDrilldown()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const data = ref<DepartmentAnalyticsResponse | null>(null)
 const loading = ref(false)
@@ -26,30 +34,54 @@ const error = ref('')
 
 async function load(): Promise<void> {
   if (!token.value) return
+  const req = begin('departments')
   loading.value = true
   error.value = ''
   try {
-    data.value = await fetchDepartmentAnalytics(token.value, {
+    const res = await fetchDepartmentAnalytics(token.value, {
       from: filters.value.from || undefined,
       to: filters.value.to || undefined,
       workflowId: filters.value.workflowId || undefined,
       extensionVersion: filters.value.extensionVersion || undefined,
-    })
+    }, req.signal)
+    if (req.isCurrent()) data.value = res
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载部门分析失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载部门分析失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
-watch(queryParamsKey, () => load())
+watch([queryParamsKey, globalVersion], () => load())
 onMounted(() => load())
 
 const sum = computed(() => data.value?.summary ?? null)
+const deptItems = computed(() => data.value?.items ?? [])
+const { sortKey, sortDir, toggleSort, sortedItems } = useTableSort(deptItems, {
+  enrolled: d => d.enrolledTerminals,
+  active: d => d.activeTerminals,
+  workflows: d => d.workflowCount,
+  runs: d => d.runCount,
+  completedRate: d => d.completedRate,
+})
+
+function onExportCsv(): void {
+  exportRowsToCsv('patmail-departments', sortedItems.value, [
+    { label: '部门', value: d => d.displayName },
+    { label: '已接入终端', value: d => d.enrolledTerminals },
+    { label: '活跃终端', value: d => d.activeTerminals },
+    { label: '活跃账号', value: d => d.activeAccounts ?? 0 },
+    { label: '覆盖工作流', value: d => d.workflowCount },
+    { label: '有效执行', value: d => d.runCount },
+    { label: '完整完成率', value: d => formatPercent(d.completedRate) },
+  ])
+}
 </script>
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && Boolean(data)" />
     <ErrorState v-if="error && !data" :message="error" @retry="load" />
 
     <KpiGrid :columns="5">
@@ -101,27 +133,30 @@ const sum = computed(() => data.value?.summary ?? null)
     <section class="card">
       <div class="card-head">
         <h3 class="card-title">部门汇总明细</h3>
-        <span class="badge neutral">不含个人效率排行</span>
+        <div class="card-actions">
+          <span class="badge neutral">不含个人效率排行</span>
+          <button v-if="sortedItems.length" type="button" class="btn sm ghost" @click="onExportCsv">导出 CSV</button>
+        </div>
       </div>
       <LoadingSkeleton v-if="loading && !data" :rows="4" />
-      <div v-else-if="data && data.items.length" class="table-wrap">
+      <div v-else-if="sortedItems.length" class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>部门</th>
-              <th>已接入终端</th>
-              <th>活跃终端</th>
+              <SortableTh label="已接入终端" sort-key="enrolled" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="活跃终端" sort-key="active" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th>活跃账号</th>
               <th>活跃用户</th>
-              <th>覆盖工作流</th>
-              <th>有效执行</th>
-              <th>完整完成率</th>
+              <SortableTh label="覆盖工作流" sort-key="workflows" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="有效执行" sort-key="runs" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="完整完成率" sort-key="completedRate" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th>分单位产量</th>
               <th>完整性</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="dm in data.items" :key="dm.departmentId">
+            <tr v-for="dm in sortedItems" :key="dm.departmentId">
               <td><strong>{{ dm.displayName }}</strong></td>
               <td class="tabular">{{ dm.enrolledTerminals }}</td>
               <td class="tabular">{{ dm.activeTerminals }}</td>

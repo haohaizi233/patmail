@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useConfirm } from '../composables/useConfirm'
+import { usePermissions } from '../composables/usePermissions'
+import { useRefreshBus } from '../composables/useRefreshBus'
+import { useRequestCancellation } from '../composables/useRequestCancellation'
+import { useRuntimeConfig } from '../composables/useRuntimeConfig'
+import { useToast } from '../composables/useToast'
 import {
   apiGet,
   apiPost,
@@ -10,23 +16,43 @@ import {
   type PolicyVersionItem,
   type WorkflowCatalogEntry,
 } from '../services/api'
+import RefreshingBar from './common/RefreshingBar.vue'
+import PolicyCollectionCard, { type PolicyCollectionDraft } from './policy/PolicyCollectionCard.vue'
+import PolicyDiagnosticsCard from './policy/PolicyDiagnosticsCard.vue'
+import PolicyHistoryCard from './policy/PolicyHistoryCard.vue'
+import PolicyRolloutCard from './policy/PolicyRolloutCard.vue'
+import PolicySyncCard, { type PolicySyncDraft } from './policy/PolicySyncCard.vue'
+import PolicyWorkflowOverridesCard from './policy/PolicyWorkflowOverridesCard.vue'
+
+type OverrideMode = 'inherit' | 'enabled' | 'disabled'
 
 const props = defineProps<{ token: string }>()
 
-type OverrideMode = 'inherit' | 'enabled' | 'disabled'
+const { canWritePolicy, canWriteDiagnostics } = usePermissions()
+const { reportTimezone, loadRuntimeConfig } = useRuntimeConfig()
+const { emitRefresh, topicVersion } = useRefreshBus()
+const { begin } = useRequestCancellation()
+const { confirm } = useConfirm()
+const toast = useToast()
+
+const policyRefreshVer = topicVersion('policy')
 
 const versions = ref<PolicyVersionItem[]>([])
 const rollout = ref<PolicyRolloutItem[]>([])
 const diagnostics = ref<DiagnosticSessionItem[]>([])
 const catalog = ref<WorkflowCatalogEntry[]>([])
+const loading = ref(false)
+const publishing = ref(false)
 const statusMsg = ref('')
 const errorMsg = ref('')
-const workflowQuery = ref('')
-const rolloutFilter = ref<'all' | 'applied' | 'pending' | 'rejected' | 'offline' | 'revoked'>('all')
 const baselineRevision = ref<number>(0)
 const baselineSnapshot = ref<Record<string, unknown> | null>(null)
+const catalogStatus = ref<CatalogLoadStatus>('idle')
+const catalogErrorMsg = ref('')
+const notes = ref('')
+const workflowOverrides = ref<Record<string, OverrideMode>>({})
 
-const draft = ref({
+const collectionDraft = ref<PolicyCollectionDraft>({
   enabled: true,
   workflowLifecycle: true,
   stepLifecycle: true,
@@ -35,14 +61,17 @@ const draft = ref({
   wal: true,
   sampleRate: 0.25,
   slowThresholdMs: 3000,
+})
+
+const syncDraft = ref<PolicySyncDraft>({
   syncEnabled: true,
-  timezone: 'Asia/Shanghai',
+  timezone: reportTimezone.value,
   windowStart: '12:00',
   windowEnd: '14:00',
   jitterMinutes: 90,
   maxBatchEvents: 250,
   maxBatchBytes: 262144,
-  compression: 'gzip' as 'gzip' | 'none',
+  compression: 'gzip',
   catchUpMissedWindow: true,
   acknowledgedDays: 7,
   diagnosticDays: 7,
@@ -53,14 +82,6 @@ const draft = ref({
   remoteSyncEnabled: false,
   remoteSyncPollMinutes: 30,
   remoteSyncIdleGraceSeconds: 120,
-  workflowOverrides: {} as Record<string, OverrideMode>,
-  notes: '',
-})
-
-const diagForm = ref({
-  installationId: '',
-  workflowId: '',
-  durationMinutes: 30,
 })
 
 function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void {
@@ -78,13 +99,14 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
   const rs = (p.remoteSync ?? {}) as Record<string, unknown>
   const rawOverrides = (p.workflowOverrides ?? {}) as Record<string, { enabled?: boolean | null }>
 
-  const overrides: Record<string, OverrideMode> = {}
+  const nextOverrides: Record<string, OverrideMode> = {}
   for (const [wfId, val] of Object.entries(rawOverrides)) {
-    if (val?.enabled === true) overrides[wfId] = 'enabled'
-    else if (val?.enabled === false) overrides[wfId] = 'disabled'
+    if (val?.enabled === true) nextOverrides[wfId] = 'enabled'
+    else if (val?.enabled === false) nextOverrides[wfId] = 'disabled'
   }
+  workflowOverrides.value = nextOverrides
 
-  draft.value = {
+  collectionDraft.value = {
     enabled: typeof col.enabled === 'boolean' ? col.enabled : true,
     workflowLifecycle: typeof col.workflowLifecycle === 'boolean' ? col.workflowLifecycle : true,
     stepLifecycle: typeof col.stepLifecycle === 'boolean' ? col.stepLifecycle : true,
@@ -93,8 +115,11 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
     wal: typeof col.wal === 'boolean' ? col.wal : true,
     sampleRate: typeof perf.sampleRate === 'number' ? perf.sampleRate : 0.25,
     slowThresholdMs: typeof perf.slowThresholdMs === 'number' ? perf.slowThresholdMs : 3000,
+  }
+
+  syncDraft.value = {
     syncEnabled: typeof sync.enabled === 'boolean' ? sync.enabled : true,
-    timezone: typeof sync.timezone === 'string' ? sync.timezone : 'Asia/Shanghai',
+    timezone: typeof sync.timezone === 'string' ? sync.timezone : reportTimezone.value,
     windowStart: typeof sync.windowStart === 'string' ? sync.windowStart : '12:00',
     windowEnd: typeof sync.windowEnd === 'string' ? sync.windowEnd : '14:00',
     jitterMinutes: typeof sync.jitterMinutes === 'number' ? sync.jitterMinutes : 90,
@@ -111,9 +136,9 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
     remoteSyncEnabled: typeof rs.enabled === 'boolean' ? rs.enabled : false,
     remoteSyncPollMinutes: typeof rs.pollIntervalMinutes === 'number' ? rs.pollIntervalMinutes : 30,
     remoteSyncIdleGraceSeconds: typeof rs.idleGraceSeconds === 'number' ? rs.idleGraceSeconds : 120,
-    workflowOverrides: overrides,
-    notes: '',
   }
+
+  notes.value = ''
   baselineRevision.value = published.revision
   baselineSnapshot.value = JSON.parse(JSON.stringify(p)) as Record<string, unknown>
 }
@@ -121,109 +146,10 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
 const uniqueCatalog = computed(() => {
   const seen = new Map<string, WorkflowCatalogEntry>()
   for (const item of catalog.value) {
-    if (!seen.has(item.workflow_id)) {
-      seen.set(item.workflow_id, item)
-    }
+    if (!seen.has(item.workflow_id)) seen.set(item.workflow_id, item)
   }
   return [...seen.values()]
 })
-
-const filteredCatalog = computed(() => {
-  const q = workflowQuery.value.trim().toLowerCase()
-  if (!q) return uniqueCatalog.value
-  return uniqueCatalog.value.filter(
-    wf =>
-      wf.workflow_id.toLowerCase().includes(q) ||
-      wf.display_name.toLowerCase().includes(q) ||
-      wf.category_id.toLowerCase().includes(q),
-  )
-})
-
-const filteredRollout = computed(() => {
-  if (rolloutFilter.value === 'all') return rollout.value
-  if (rolloutFilter.value === 'offline') {
-    return rollout.value.filter(r => r.connectivityState === 'offline')
-  }
-  return rollout.value.filter(r => (r.policyApplicationState || r.state) === rolloutFilter.value)
-})
-
-const appliedCount = computed(
-  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'applied').length,
-)
-const pendingCount = computed(
-  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'pending').length,
-)
-const rejectedCount = computed(
-  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'rejected').length,
-)
-const offlineCount = computed(
-  () => rollout.value.filter(r => r.connectivityState === 'offline').length,
-)
-const revokedCount = computed(
-  () => rollout.value.filter(r => (r.policyApplicationState || r.state) === 'revoked').length,
-)
-const adoptionPct = computed(() =>
-  rollout.value.length > 0 ? Math.round((appliedCount.value / rollout.value.length) * 100) : 0,
-)
-
-function formatLocalTime(iso: string | null | undefined): string {
-  if (!iso) return '暂无连接'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-function appStateBadgeClass(state: string): string {
-  if (state === 'applied') return 'badge ok'
-  if (state === 'pending') return 'badge warn'
-  if (state === 'rejected' || state === 'revoked') return 'badge err'
-  return 'badge pc-badge-neutral'
-}
-
-function appStateLabel(state: string): string {
-  const map: Record<string, string> = {
-    applied: '已应用',
-    pending: '待应用',
-    rejected: '已拒绝',
-    revoked: '已吊销',
-  }
-  return map[state] ?? state
-}
-
-function connBadgeClass(state: string): string {
-  if (state === 'online') return 'badge ok'
-  if (state === 'offline') return 'badge err'
-  return 'badge pc-badge-neutral'
-}
-
-function connStateLabel(state: string): string {
-  const map: Record<string, string> = {
-    online: '在线',
-    offline: '离线',
-    unknown: '未知',
-  }
-  return map[state] ?? state
-}
-
-function versionBadgeClass(status: string): string {
-  if (status === 'published' || status === 'active') return 'badge ok'
-  if (status === 'draft') return 'badge warn'
-  if (status === 'revoked') return 'badge err'
-  return 'badge pc-badge-neutral'
-}
-
-function versionStatusLabel(status: string): string {
-  const map: Record<string, string> = {
-    published: '已发布',
-    superseded: '已替代',
-    draft: '草稿',
-    active: '生效中',
-    revoked: '已撤销',
-    expired: '已过期',
-  }
-  return map[status] ?? status
-}
 
 const changeSummary = computed(() => {
   const base = baselineSnapshot.value
@@ -231,47 +157,58 @@ const changeSummary = computed(() => {
   const diffs: string[] = []
   const col = (base.collection ?? {}) as Record<string, unknown>
   const sync = (base.sync ?? {}) as Record<string, unknown>
-  if (col.enabled !== draft.value.enabled) diffs.push(`全局采集: ${String(col.enabled)} → ${draft.value.enabled}`)
-  if (sync.enabled !== draft.value.syncEnabled) diffs.push(`上传开关: ${String(sync.enabled)} → ${draft.value.syncEnabled}`)
-  if (sync.windowStart !== draft.value.windowStart || sync.windowEnd !== draft.value.windowEnd) {
-    diffs.push(`上传窗口: ${String(sync.windowStart)}-${String(sync.windowEnd)} → ${draft.value.windowStart}-${draft.value.windowEnd}`)
+  const rs = (base.remoteSync ?? {}) as Record<string, unknown>
+  const ret = (base.retention ?? {}) as Record<string, unknown>
+  if (col.enabled !== collectionDraft.value.enabled) {
+    diffs.push(`全局采集: ${String(col.enabled)} → ${collectionDraft.value.enabled}`)
   }
-  if (sync.maxBatchEvents !== draft.value.maxBatchEvents) {
-    diffs.push(`每批事件数: ${String(sync.maxBatchEvents)} → ${draft.value.maxBatchEvents}`)
+  if (sync.enabled !== syncDraft.value.syncEnabled) {
+    diffs.push(`上传开关: ${String(sync.enabled)} → ${syncDraft.value.syncEnabled}`)
+  }
+  if (sync.windowStart !== syncDraft.value.windowStart || sync.windowEnd !== syncDraft.value.windowEnd) {
+    diffs.push(`上传窗口: ${String(sync.windowStart)}-${String(sync.windowEnd)} → ${syncDraft.value.windowStart}-${syncDraft.value.windowEnd}`)
+  }
+  if (sync.maxBatchEvents !== syncDraft.value.maxBatchEvents) {
+    diffs.push(`每批事件数: ${String(sync.maxBatchEvents)} → ${syncDraft.value.maxBatchEvents}`)
+  }
+  if (ret.acknowledgedDays !== syncDraft.value.acknowledgedDays) {
+    diffs.push(`保留天数: ${String(ret.acknowledgedDays)} → ${syncDraft.value.acknowledgedDays}`)
+  }
+  if (Boolean(rs.enabled) !== Boolean(syncDraft.value.remoteSyncEnabled)) {
+    diffs.push(`远程强制获取: ${String(Boolean(rs.enabled))} → ${syncDraft.value.remoteSyncEnabled}`)
   }
   const baseOv = (base.workflowOverrides ?? {}) as Record<string, { enabled?: boolean }>
-  for (const [id, mode] of Object.entries(draft.value.workflowOverrides)) {
+  for (const [id, mode] of Object.entries(workflowOverrides.value)) {
     const prev = baseOv[id]?.enabled === true ? 'enabled' : baseOv[id]?.enabled === false ? 'disabled' : 'inherit'
     if (prev !== mode) diffs.push(`工作流 ${id}: ${prev} → ${mode}`)
+  }
+  for (const id of Object.keys(baseOv)) {
+    if (!(id in workflowOverrides.value)) diffs.push(`工作流 ${id}: 移除覆盖 → inherit`)
   }
   return diffs
 })
 
 function setWorkflowOverride(workflowId: string, mode: OverrideMode): void {
-  const next = { ...draft.value.workflowOverrides }
+  const next = { ...workflowOverrides.value }
   if (mode === 'inherit') delete next[workflowId]
   else next[workflowId] = mode
-  draft.value.workflowOverrides = next
+  workflowOverrides.value = next
 }
-
-function getWorkflowOverride(workflowId: string): OverrideMode {
-  return draft.value.workflowOverrides[workflowId] ?? 'inherit'
-}
-
-const catalogStatus = ref<CatalogLoadStatus>('idle')
-const catalogErrorMsg = ref('')
 
 async function loadAll(preserveDraft = false): Promise<void> {
+  const req = begin('policy-all')
+  loading.value = true
   errorMsg.value = ''
   catalogStatus.value = 'loading'
   catalogErrorMsg.value = ''
   try {
     const [polRes, rollRes, diagRes, catRes] = await Promise.all([
-      apiGet<{ versions: PolicyVersionItem[] }>('/api/v1/policies', props.token),
-      apiGet<{ items: PolicyRolloutItem[] }>('/api/v1/policies/rollout', props.token),
-      apiGet<{ items: DiagnosticSessionItem[] }>('/api/v1/diagnostics/sessions', props.token),
-      fetchWorkflowCatalog(props.token, { force: true }),
+      apiGet<{ versions: PolicyVersionItem[] }>('/api/v1/policies', props.token, req.signal),
+      apiGet<{ items: PolicyRolloutItem[] }>('/api/v1/policies/rollout', props.token, req.signal),
+      apiGet<{ items: DiagnosticSessionItem[] }>('/api/v1/diagnostics/sessions', props.token, req.signal),
+      fetchWorkflowCatalog(props.token, { force: true, signal: req.signal }),
     ])
+    if (!req.isCurrent()) return
     versions.value = polRes.versions ?? []
     rollout.value = rollRes.items ?? []
     diagnostics.value = diagRes.items ?? []
@@ -279,24 +216,28 @@ async function loadAll(preserveDraft = false): Promise<void> {
     if (catRes.status === 'loaded' || catRes.status === 'empty') {
       catalog.value = catRes.items
     } else {
-      // Preserve last known catalog on error/forbidden; never overwrite unsaved overrides with empty list.
       catalogErrorMsg.value = catRes.error || (catRes.status === 'forbidden' ? '无目录查看权限 (403)' : '目录加载失败')
     }
     if (!preserveDraft) {
       hydrateDraftFromPolicy(versions.value.find(v => v.status === 'published'))
     }
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (!req.isCurrent()) return
     errorMsg.value = err instanceof Error ? err.message : '加载策略中心失败'
     catalogStatus.value = 'error'
     catalogErrorMsg.value = errorMsg.value
+  } finally {
+    if (req.isCurrent()) loading.value = false
   }
 }
 
 async function saveAndPublish(): Promise<void> {
+  if (!canWritePolicy.value || publishing.value) return
+  publishing.value = true
   statusMsg.value = ''
   errorMsg.value = ''
   try {
-    // R208: Detect concurrent revision changes before overwriting.
     const latestRes = await apiGet<{ versions: PolicyVersionItem[] }>('/api/v1/policies', props.token)
     const latestPublished = (latestRes.versions ?? []).find(v => v.status === 'published')
     if (latestPublished && latestPublished.revision !== baselineRevision.value) {
@@ -305,7 +246,7 @@ async function saveAndPublish(): Promise<void> {
     }
 
     const overridesPayload: Record<string, { enabled: boolean }> = {}
-    for (const [id, mode] of Object.entries(draft.value.workflowOverrides)) {
+    for (const [id, mode] of Object.entries(workflowOverrides.value)) {
       if (mode === 'enabled') overridesPayload[id] = { enabled: true }
       else if (mode === 'disabled') overridesPayload[id] = { enabled: false }
     }
@@ -317,61 +258,74 @@ async function saveAndPublish(): Promise<void> {
         scopeType: 'organization',
         scopeTarget: '*',
         collection: {
-          enabled: draft.value.enabled,
-          workflowLifecycle: draft.value.workflowLifecycle,
-          stepLifecycle: draft.value.stepLifecycle,
-          businessOutcomes: draft.value.businessOutcomes,
-          errors: draft.value.errors,
-          wal: draft.value.wal,
+          enabled: collectionDraft.value.enabled,
+          workflowLifecycle: collectionDraft.value.workflowLifecycle,
+          stepLifecycle: collectionDraft.value.stepLifecycle,
+          businessOutcomes: collectionDraft.value.businessOutcomes,
+          errors: collectionDraft.value.errors,
+          wal: collectionDraft.value.wal,
           performance: {
             enabled: true,
-            sampleRate: Number(draft.value.sampleRate),
-            slowThresholdMs: Number(draft.value.slowThresholdMs),
+            sampleRate: Number(collectionDraft.value.sampleRate),
+            slowThresholdMs: Number(collectionDraft.value.slowThresholdMs),
           },
         },
         sync: {
-          enabled: draft.value.syncEnabled,
-          timezone: draft.value.timezone,
-          windowStart: draft.value.windowStart,
-          windowEnd: draft.value.windowEnd,
-          jitterMinutes: Number(draft.value.jitterMinutes),
-          maxBatchEvents: Number(draft.value.maxBatchEvents),
-          maxBatchBytes: Number(draft.value.maxBatchBytes),
-          compression: draft.value.compression,
-          catchUpMissedWindow: draft.value.catchUpMissedWindow,
+          enabled: syncDraft.value.syncEnabled,
+          timezone: syncDraft.value.timezone,
+          windowStart: syncDraft.value.windowStart,
+          windowEnd: syncDraft.value.windowEnd,
+          jitterMinutes: Number(syncDraft.value.jitterMinutes),
+          maxBatchEvents: Number(syncDraft.value.maxBatchEvents),
+          maxBatchBytes: Number(syncDraft.value.maxBatchBytes),
+          compression: syncDraft.value.compression,
+          catchUpMissedWindow: syncDraft.value.catchUpMissedWindow,
         },
         retry: {
-          initialDelayMs: Number(draft.value.retryInitialDelayMs),
-          maxDelayMs: Number(draft.value.retryMaxDelayMs),
-          multiplier: Number(draft.value.retryMultiplier),
-          jitterRatio: Number(draft.value.retryJitterRatio),
+          initialDelayMs: Number(syncDraft.value.retryInitialDelayMs),
+          maxDelayMs: Number(syncDraft.value.retryMaxDelayMs),
+          multiplier: Number(syncDraft.value.retryMultiplier),
+          jitterRatio: Number(syncDraft.value.retryJitterRatio),
         },
         retention: {
-          acknowledgedDays: Number(draft.value.acknowledgedDays),
-          diagnosticDays: Number(draft.value.diagnosticDays),
+          acknowledgedDays: Number(syncDraft.value.acknowledgedDays),
+          diagnosticDays: Number(syncDraft.value.diagnosticDays),
         },
         remoteSync: {
-          enabled: Boolean(draft.value.remoteSyncEnabled),
-          pollIntervalMinutes: Number(draft.value.remoteSyncPollMinutes),
-          idleGraceSeconds: Number(draft.value.remoteSyncIdleGraceSeconds),
-          allowedCommandTypes: draft.value.remoteSyncEnabled
+          enabled: Boolean(syncDraft.value.remoteSyncEnabled),
+          pollIntervalMinutes: Number(syncDraft.value.remoteSyncPollMinutes),
+          idleGraceSeconds: Number(syncDraft.value.remoteSyncIdleGraceSeconds),
+          allowedCommandTypes: syncDraft.value.remoteSyncEnabled
             ? ['FLUSH_PENDING', 'RECONCILE_RETAINED']
             : ['FLUSH_PENDING'],
         },
         workflowOverrides: overridesPayload,
-        notes: draft.value.notes || undefined,
+        notes: notes.value || undefined,
       },
       props.token,
     )
     await apiPost('/api/v1/policies/enterprise-default/publish', { revision: created.revision }, props.token)
     statusMsg.value = `已发布企业策略 v${created.revision}`
+    toast.success(`已发布企业策略 v${created.revision}`)
     await loadAll(false)
+    void loadRuntimeConfig(props.token, { force: true, silent: true })
+    emitRefresh('policy')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '发布策略失败'
+    toast.error(errorMsg.value)
+  } finally {
+    publishing.value = false
   }
 }
 
 async function rollbackTo(targetRevision: number): Promise<void> {
+  const ok = await confirm({
+    title: '确认回滚企业策略',
+    message: `确定要将当前策略回滚到 v${targetRevision} 吗？系统会基于该历史版本生成一个全新的已发布版本。`,
+    confirmText: '确认回滚',
+    variant: 'danger',
+  })
+  if (!ok) return
   statusMsg.value = ''
   errorMsg.value = ''
   try {
@@ -381,26 +335,22 @@ async function rollbackTo(targetRevision: number): Promise<void> {
       props.token,
     )
     statusMsg.value = `已回滚至 v${targetRevision}（生成新版本 v${res.revision}）`
+    toast.success(statusMsg.value)
     await loadAll(false)
+    void loadRuntimeConfig(props.token, { force: true, silent: true })
+    emitRefresh('policy')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '回滚失败'
   }
 }
 
-async function startDiagnostic(): Promise<void> {
+async function startDiagnostic(payload: { installationId: string; workflowId: string; durationMinutes: number }): Promise<void> {
   statusMsg.value = ''
   errorMsg.value = ''
   try {
-    await apiPost(
-      '/api/v1/diagnostics/sessions',
-      {
-        installationId: diagForm.value.installationId.trim(),
-        workflowId: diagForm.value.workflowId.trim(),
-        durationMinutes: Number(diagForm.value.durationMinutes),
-      },
-      props.token,
-    )
+    await apiPost('/api/v1/diagnostics/sessions', payload, props.token)
     statusMsg.value = '已创建限时诊断会话（等待终端拉取并确认应用）'
+    toast.success(statusMsg.value)
     await loadAll(true)
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '创建诊断失败'
@@ -408,14 +358,26 @@ async function startDiagnostic(): Promise<void> {
 }
 
 async function revokeDiagnostic(sessionId: string): Promise<void> {
+  const ok = await confirm({
+    title: '撤销限时诊断会话',
+    message: `确定立即撤销诊断会话 ${sessionId} 吗？`,
+    confirmText: '确认撤销',
+    variant: 'danger',
+  })
+  if (!ok) return
   try {
     await apiPost(`/api/v1/diagnostics/sessions/${sessionId}/revoke`, {}, props.token)
     statusMsg.value = `已撤销诊断会话 ${sessionId}`
+    toast.success(statusMsg.value)
     await loadAll(true)
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '撤销失败'
   }
 }
+
+watch(policyRefreshVer, () => {
+  void loadAll(false)
+})
 
 onMounted(() => {
   void loadAll(false)
@@ -423,398 +385,80 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="pc-stack">
-    <!-- 顶部栏 -->
+  <section class="page-stack">
+    <RefreshingBar :active="loading && versions.length > 0" />
+
     <header class="card pc-header">
       <div class="pc-header-left">
-        <h2 class="pc-title">遥测策略中心</h2>
-        <span class="pc-version-pill">当前编辑基线 v{{ baselineRevision }}</span>
+        <h2 class="section-title">遥测策略中心</h2>
+        <span class="badge brand tabular">当前编辑基线 v{{ baselineRevision }}</span>
+        <span v-if="!canWritePolicy" class="badge neutral">只读权限</span>
       </div>
-      <button type="button" class="btn" @click="loadAll(false)">刷新并同步基线</button>
+      <button type="button" class="btn sm" :disabled="loading" @click="loadAll(false)">
+        {{ loading ? '同步中…' : '刷新并同步基线' }}
+      </button>
     </header>
 
-    <div v-if="statusMsg" class="pc-alert ok">{{ statusMsg }}</div>
-    <div v-if="errorMsg" class="pc-alert err">{{ errorMsg }}</div>
+    <div v-if="statusMsg" class="alert-banner ok" role="status">{{ statusMsg }}</div>
+    <div v-if="errorMsg" class="alert-banner err" role="alert">{{ errorMsg }}</div>
 
-    <!-- 采集策略 & 增量上传策略 -->
-    <div class="pc-grid-2">
-      <div class="card pc-section">
-        <div class="pc-card-head">
-          <h3 class="pc-card-title">采集策略</h3>
-          <span class="pc-card-sub">控制终端采集范围与采样阈值</span>
-        </div>
-
-        <label class="pc-switch pc-switch-master">
-          <span class="pc-switch-text">
-            <strong>全局普通业务日志采集开关</strong>
-            <small>关闭后所有工作流停止写入普通业务日志</small>
-          </span>
-          <input v-model="draft.enabled" type="checkbox" class="pc-switch-input" />
-          <span class="pc-switch-track" aria-hidden="true" />
-        </label>
-
-        <div class="pc-switch-grid">
-          <label class="pc-switch pc-switch-compact">
-            <span>工作流生命周期</span>
-            <input v-model="draft.workflowLifecycle" type="checkbox" class="pc-switch-input" />
-            <span class="pc-switch-track" aria-hidden="true" />
-          </label>
-          <label class="pc-switch pc-switch-compact">
-            <span>业务确认结果</span>
-            <input v-model="draft.businessOutcomes" type="checkbox" class="pc-switch-input" />
-            <span class="pc-switch-track" aria-hidden="true" />
-          </label>
-          <label class="pc-switch pc-switch-compact">
-            <span>错误与异常</span>
-            <input v-model="draft.errors" type="checkbox" class="pc-switch-input" />
-            <span class="pc-switch-track" aria-hidden="true" />
-          </label>
-          <label class="pc-switch pc-switch-compact">
-            <span>WAL 与恢复</span>
-            <input v-model="draft.wal" type="checkbox" class="pc-switch-input" />
-            <span class="pc-switch-track" aria-hidden="true" />
-          </label>
-        </div>
-
-        <div class="pc-form-grid">
-          <label class="pc-field">
-            <span>性能采样 (0-1)</span>
-            <input v-model.number="draft.sampleRate" type="number" step="0.05" min="0" max="1" class="pc-input" />
-          </label>
-          <label class="pc-field">
-            <span>慢请求阈值 (ms)</span>
-            <input v-model.number="draft.slowThresholdMs" type="number" min="100" class="pc-input" />
-          </label>
-        </div>
+    <div class="grid-12">
+      <div class="col-span-6">
+        <PolicyCollectionCard v-model="collectionDraft" :readonly="!canWritePolicy" />
       </div>
-
-      <div class="card pc-section">
-        <div class="pc-card-head">
-          <h3 class="pc-card-title">增量上传策略</h3>
-          <span class="pc-card-sub">午休窗口错峰批量上报与保留策略</span>
-        </div>
-
-        <label class="pc-switch pc-switch-master">
-          <span class="pc-switch-text">
-            <strong>启用上传</strong>
-            <small>允许终端在指定窗口内自动同步本地日志</small>
-          </span>
-          <input v-model="draft.syncEnabled" type="checkbox" class="pc-switch-input" />
-          <span class="pc-switch-track" aria-hidden="true" />
-        </label>
-
-        <div class="pc-form-grid">
-          <label class="pc-field">
-            <span>开始时间</span>
-            <input v-model="draft.windowStart" type="text" placeholder="12:00" class="pc-input" />
-          </label>
-          <label class="pc-field">
-            <span>结束时间</span>
-            <input v-model="draft.windowEnd" type="text" placeholder="14:00" class="pc-input" />
-          </label>
-          <label class="pc-field">
-            <span>错峰分钟</span>
-            <input v-model.number="draft.jitterMinutes" type="number" min="0" class="pc-input" />
-          </label>
-          <label class="pc-field">
-            <span>每批事件数</span>
-            <input v-model.number="draft.maxBatchEvents" type="number" min="1" max="1000" class="pc-input" />
-          </label>
-          <label class="pc-field">
-            <span>保留天数</span>
-            <input v-model.number="draft.acknowledgedDays" type="number" min="1" max="365" class="pc-input" />
-          </label>
-        </div>
+      <div class="col-span-6">
+        <PolicySyncCard v-model="syncDraft" :readonly="!canWritePolicy" />
       </div>
     </div>
 
-    <!-- 工作流级采集覆盖 -->
-    <div class="card pc-section">
-      <div class="pc-card-head pc-card-head-row">
-        <div>
-          <h3 class="pc-card-title">
-            工作流级采集覆盖
-            <span class="badge pc-badge-neutral pc-count-pill">{{ uniqueCatalog.length }}</span>
-          </h3>
-          <span class="pc-card-sub">三态覆盖：继承全局 / 允许 / 禁止</span>
-        </div>
-        <input
-          v-model="workflowQuery"
-          type="text"
-          placeholder="按工作流 ID、名称或分类筛选"
-          class="pc-input pc-search-input"
-        />
-      </div>
+    <PolicyWorkflowOverridesCard
+      :catalog="uniqueCatalog"
+      :catalog-status="catalogStatus"
+      :catalog-error-msg="catalogErrorMsg"
+      :overrides="workflowOverrides"
+      :readonly="!canWritePolicy"
+      @set-override="setWorkflowOverride"
+      @clear-all-overrides="workflowOverrides = {}"
+      @retry-catalog="loadAll(true)"
+    />
 
-      <div v-if="filteredCatalog.length" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>工作流</th>
-              <th>分类</th>
-              <th>来源</th>
-              <th style="width: 220px;">策略覆盖</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="wf in filteredCatalog" :key="wf.workflow_id">
-              <td>
-                <div class="pc-wf-name">{{ wf.display_name }}</div>
-                <div class="pc-mono pc-muted">{{ wf.workflow_id }}</div>
-              </td>
-              <td>{{ wf.category_id }}</td>
-              <td><span class="badge pc-badge-neutral">{{ wf.source }}</span></td>
-              <td>
-                <select
-                  class="pc-select"
-                  :value="getWorkflowOverride(wf.workflow_id)"
-                  @change="setWorkflowOverride(wf.workflow_id, ($event.target as HTMLSelectElement).value as OverrideMode)"
-                >
-                  <option value="inherit">继承全局 (inherit)</option>
-                  <option value="enabled">允许 (enabled)</option>
-                  <option value="disabled">禁止 (disabled)</option>
-                </select>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-else-if="catalogStatus === 'loading'" class="empty pc-empty-compact">正在加载工作流目录…</div>
-      <div v-else-if="catalogStatus === 'forbidden'" class="alert-banner warn">
-        无权查看工作流目录（HTTP 403），已保留现有编辑草稿。
-      </div>
-      <div v-else-if="catalogStatus === 'error'" class="alert-banner err">
-        工作流目录加载失败：{{ catalogErrorMsg || '请求异常' }}，已保留原有策略规则与草稿。
-        <button type="button" class="btn sm" style="margin-left: 8px;" @click="loadAll(true)">重试</button>
-      </div>
-      <div v-else-if="uniqueCatalog.length > 0 && filteredCatalog.length === 0" class="empty pc-empty-compact">
-        当前搜索无匹配工作流（已上报 {{ uniqueCatalog.length }} 项）
-      </div>
-      <div v-else class="empty pc-empty-compact">暂无已上报工作流目录（合法空目录，终端上报后自动展示）</div>
-    </div>
-
-    <!-- 待发布变更预览与发布栏 -->
-    <div class="card pc-publish-card">
+    <div v-if="canWritePolicy" class="card pc-publish-card">
       <div v-if="changeSummary.length" class="pc-diff-box">
         <span class="pc-diff-label">待发布变更预览</span>
         <div class="pc-diff-pills">
-          <span v-for="(diff, idx) in changeSummary" :key="idx" class="pc-diff-pill">{{ diff }}</span>
+          <span v-for="(diff, idx) in changeSummary" :key="idx" class="badge info">{{ diff }}</span>
         </div>
       </div>
       <div class="pc-publish-bar">
-        <input v-model="draft.notes" type="text" placeholder="发布说明（可选）" class="pc-input pc-publish-input" />
-        <button type="button" class="btn primary pc-publish-btn" @click="saveAndPublish">保存并发布新策略</button>
+        <input v-model="notes" type="text" placeholder="发布说明（可选）" class="field-input pc-publish-input" />
+        <button type="button" class="btn primary" :disabled="publishing" @click="saveAndPublish">
+          {{ publishing ? '发布中…' : '保存并发布新策略' }}
+        </button>
       </div>
     </div>
 
-    <!-- 限时开发者诊断 -->
-    <div class="card pc-section">
-      <div class="pc-card-head">
-        <h3 class="pc-card-title">限时开发者诊断</h3>
-        <span class="pc-card-sub">按终端与工作流临时开启高细粒度诊断会话</span>
-      </div>
-      <div class="pc-diag-bar">
-        <input
-          v-model="diagForm.installationId"
-          type="text"
-          placeholder="终端 ID (installationId)"
-          class="pc-input pc-diag-id"
-        />
-        <select v-if="uniqueCatalog.length" v-model="diagForm.workflowId" class="pc-select pc-diag-wf">
-          <option value="">选择工作流</option>
-          <option value="*">*（全局授权诊断）</option>
-          <option v-for="wf in uniqueCatalog" :key="wf.workflow_id" :value="wf.workflow_id">
-            {{ wf.display_name }} ({{ wf.workflow_id }})
-          </option>
-        </select>
-        <input v-else v-model="diagForm.workflowId" type="text" placeholder="工作流 ID" class="pc-input pc-diag-wf" />
-        <div class="pc-diag-duration">
-          <input
-            v-model.number="diagForm.durationMinutes"
-            type="number"
-            min="5"
-            max="240"
-            class="pc-input"
-            aria-label="诊断时长（分钟）"
-          />
-          <span class="pc-unit">分钟</span>
-        </div>
-        <button type="button" class="btn primary" @click="startDiagnostic">开启诊断</button>
-      </div>
+    <PolicyDiagnosticsCard
+      :catalog="uniqueCatalog"
+      :rollout="rollout"
+      :diagnostics="diagnostics"
+      :timezone="syncDraft.timezone || reportTimezone"
+      :can-write="canWriteDiagnostics"
+      @start="startDiagnostic"
+      @revoke="revokeDiagnostic"
+    />
 
-      <div v-if="diagnostics.length" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>会话</th>
-              <th>终端</th>
-              <th>工作流</th>
-              <th>状态</th>
-              <th>过期时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="d in diagnostics" :key="d.session_id">
-              <td class="pc-mono">{{ d.session_id }}</td>
-              <td class="pc-mono">{{ d.installation_id }}</td>
-              <td class="pc-mono">{{ d.workflow_id }}</td>
-              <td><span :class="versionBadgeClass(d.status)">{{ versionStatusLabel(d.status) }}</span></td>
-              <td class="pc-nowrap pc-muted">{{ formatLocalTime(d.expires_at) }}</td>
-              <td>
-                <button v-if="d.status === 'active'" type="button" class="btn pc-btn-sm pc-btn-danger" @click="revokeDiagnostic(d.session_id)">
-                  撤销
-                </button>
-                <span v-else class="pc-muted">-</span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <PolicyRolloutCard :rollout="rollout" :timezone="syncDraft.timezone || reportTimezone" />
 
-    <!-- 终端策略生效情况 -->
-    <div class="card pc-section">
-      <div class="pc-card-head pc-card-head-row">
-        <div>
-          <h3 class="pc-card-title">终端策略生效情况</h3>
-          <span class="pc-card-sub">各终端当前策略版本与最近心跳状态</span>
-        </div>
-        <select v-model="rolloutFilter" class="pc-select pc-filter-select">
-          <option value="all">全部状态</option>
-          <option value="applied">已应用</option>
-          <option value="pending">待应用</option>
-          <option value="rejected">已拒绝</option>
-          <option value="offline">离线</option>
-          <option value="revoked">已吊销</option>
-        </select>
-      </div>
-
-      <div class="pc-kpi-strip">
-        <div class="pc-kpi-item">
-          <span>目标终端</span>
-          <strong>{{ rollout.length }}</strong>
-        </div>
-        <div class="pc-kpi-item accent">
-          <span>应用率</span>
-          <strong>{{ adoptionPct }}%</strong>
-        </div>
-        <div class="pc-kpi-item ok">
-          <span>已应用</span>
-          <strong>{{ appliedCount }}</strong>
-        </div>
-        <div class="pc-kpi-item warn">
-          <span>待应用</span>
-          <strong>{{ pendingCount }}</strong>
-        </div>
-        <div class="pc-kpi-item err">
-          <span>拒绝</span>
-          <strong>{{ rejectedCount }}</strong>
-        </div>
-        <div class="pc-kpi-item">
-          <span>离线</span>
-          <strong>{{ offlineCount }}</strong>
-        </div>
-        <div class="pc-kpi-item">
-          <span>已吊销</span>
-          <strong>{{ revokedCount }}</strong>
-        </div>
-      </div>
-
-      <div v-if="filteredRollout.length" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>终端</th>
-              <th>部门</th>
-              <th>版本</th>
-              <th>当前策略</th>
-              <th>目标策略</th>
-              <th>应用状态</th>
-              <th>在线状态</th>
-              <th>错误原因</th>
-              <th>最近检查</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in filteredRollout" :key="r.installation_id">
-              <td class="pc-mono">{{ r.installation_id }}</td>
-              <td>{{ r.department_id || '-' }}</td>
-              <td class="pc-mono">{{ r.extension_version }}</td>
-              <td><span class="pc-rev-pill">v{{ r.applied_revision }}</span></td>
-              <td><span class="pc-rev-pill target">v{{ r.target_revision }}</span></td>
-              <td>
-                <span
-                  :class="appStateBadgeClass(r.policyApplicationState || r.state)"
-                  :title="r.policyApplicationState || r.state"
-                >
-                  {{ appStateLabel(r.policyApplicationState || r.state) }}
-                </span>
-              </td>
-              <td>
-                <span
-                  :class="connBadgeClass(r.connectivityState || 'unknown')"
-                  :title="r.connectivityState || 'unknown'"
-                >
-                  {{ connStateLabel(r.connectivityState || 'unknown') }}
-                </span>
-              </td>
-              <td class="pc-muted">{{ r.last_error || '-' }}</td>
-              <td class="pc-nowrap pc-muted" :title="r.last_checked_at || ''">{{ formatLocalTime(r.last_checked_at) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-else class="empty pc-empty-compact">暂无匹配终端记录</div>
-    </div>
-
-    <!-- 发布历史 -->
-    <div class="card pc-section">
-      <div class="pc-card-head">
-        <h3 class="pc-card-title">发布历史</h3>
-        <span class="pc-card-sub">历史策略版本审计与一键回滚</span>
-      </div>
-      <div v-if="versions.length" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>版本</th>
-              <th>状态</th>
-              <th>发布人</th>
-              <th>时间</th>
-              <th>说明</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="v in versions" :key="`${v.policy_id}-${v.revision}`">
-              <td><span class="pc-rev-pill">v{{ v.revision }}</span></td>
-              <td><span :class="versionBadgeClass(v.status)" :title="v.status">{{ versionStatusLabel(v.status) }}</span></td>
-              <td>{{ v.created_by }}</td>
-              <td class="pc-nowrap pc-muted">{{ formatLocalTime(v.published_at || v.created_at) }}</td>
-              <td>{{ v.notes || '-' }}</td>
-              <td>
-                <button v-if="v.status === 'superseded'" type="button" class="btn pc-btn-sm" @click="rollbackTo(v.revision)">
-                  回滚
-                </button>
-                <span v-else class="pc-muted">-</span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-else class="empty pc-empty-compact">暂无历史发布记录</div>
-    </div>
+    <PolicyHistoryCard
+      :versions="versions"
+      :timezone="syncDraft.timezone || reportTimezone"
+      :can-write="canWritePolicy"
+      @rollback="rollbackTo"
+    />
   </section>
 </template>
 
 <style scoped>
-.pc-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
 .pc-header {
   display: flex;
   justify-content: space-between;
@@ -831,232 +475,11 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 
-.pc-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.pc-version-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--primary-soft);
-  color: var(--primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.pc-alert {
-  padding: 10px 14px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.pc-alert.ok {
-  background: var(--ok-soft);
-  border: 1px solid #b7e3cb;
-  color: var(--ok);
-}
-
-.pc-alert.err {
-  background: var(--err-soft);
-  border: 1px solid #f2c0c0;
-  color: var(--err);
-}
-
-.pc-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-  gap: 16px;
-}
-
-.pc-section {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 18px;
-}
-
-.pc-card-head {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.pc-card-head-row {
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.pc-card-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.pc-card-sub {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.pc-switch {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
-  user-select: none;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #fafbfd;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-
-.pc-switch:hover {
-  border-color: #cbd3e3;
-  background: #f4f6fb;
-}
-
-.pc-switch-master {
-  padding: 12px 14px;
-  background: #fcf7fa;
-  border-color: #f1d4e2;
-}
-
-.pc-switch-master:hover {
-  background: #faeff5;
-  border-color: #e6b8cf;
-}
-
-.pc-switch-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pc-switch-text strong {
-  font-size: 13px;
-  color: var(--text);
-}
-
-.pc-switch-text small {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.pc-switch-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.pc-switch-compact {
-  padding: 9px 12px;
-  font-size: 13px;
-  color: var(--text);
-}
-
-.pc-switch-input {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-
-.pc-switch-track {
-  position: relative;
-  flex-shrink: 0;
-  width: 36px;
-  height: 20px;
-  border-radius: 999px;
-  background: #cfd6e3;
-  transition: background 0.18s ease;
-}
-
-.pc-switch-track::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
-  transition: transform 0.18s ease;
-}
-
-.pc-switch-input:checked + .pc-switch-track {
-  background: var(--primary);
-}
-
-.pc-switch-input:checked + .pc-switch-track::after {
-  transform: translateX(16px);
-}
-
-.pc-switch-input:focus-visible + .pc-switch-track {
-  outline: 2px solid var(--primary);
-  outline-offset: 2px;
-}
-
-.pc-form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.pc-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.pc-input,
-.pc-select {
-  height: 36px;
-  padding: 0 11px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #ffffff;
-  color: var(--text);
-  font-size: 13px;
-  font-family: inherit;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.pc-input:focus,
-.pc-select:focus {
-  outline: none;
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(201, 59, 123, 0.14);
-}
-
-.pc-search-input {
-  width: 280px;
-  max-width: 100%;
-}
-
 .pc-publish-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px 18px;
-  background: #fafbfe;
+  background: var(--bg-subtle);
 }
 
 .pc-diff-box {
@@ -1065,15 +488,15 @@ onMounted(() => {
   gap: 10px;
   flex-wrap: wrap;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: #f1f4fa;
-  border: 1px solid #dfe6f2;
+  border-radius: var(--radius-md);
+  background: var(--data-blue-soft);
+  border: 1px solid #c8d9fb;
   font-size: 12px;
 }
 
 .pc-diff-label {
   font-weight: 600;
-  color: #364561;
+  color: var(--text-primary);
   white-space: nowrap;
 }
 
@@ -1081,17 +504,6 @@ onMounted(() => {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.pc-diff-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: #ffffff;
-  border: 1px solid #d7dfec;
-  color: var(--text);
-  font-size: 12px;
 }
 
 .pc-publish-bar {
@@ -1104,168 +516,5 @@ onMounted(() => {
 .pc-publish-input {
   flex: 1;
   min-width: 220px;
-}
-
-.pc-publish-btn {
-  height: 36px;
-  padding: 0 18px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.pc-diag-bar {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-
-.pc-diag-id {
-  flex: 1.2;
-  min-width: 200px;
-}
-
-.pc-diag-wf {
-  flex: 1;
-  min-width: 180px;
-}
-
-.pc-diag-duration {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  width: 126px;
-}
-
-.pc-diag-duration .pc-input {
-  width: 100%;
-}
-
-.pc-unit {
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.pc-filter-select {
-  min-width: 132px;
-}
-
-.pc-kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
-  gap: 10px;
-}
-
-.pc-kpi-item {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: #fafbfd;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.pc-kpi-item span {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.pc-kpi-item strong {
-  font-size: 19px;
-  line-height: 1.1;
-  color: var(--text);
-}
-
-.pc-kpi-item.accent {
-  background: var(--primary-soft);
-  border-color: #f1d4e2;
-}
-.pc-kpi-item.accent strong { color: var(--primary); }
-
-.pc-kpi-item.ok {
-  background: var(--ok-soft);
-  border-color: #ccead9;
-}
-.pc-kpi-item.ok strong { color: var(--ok); }
-
-.pc-kpi-item.warn {
-  background: var(--warn-soft);
-  border-color: #f5dfb8;
-}
-.pc-kpi-item.warn strong { color: var(--warn); }
-
-.pc-kpi-item.err {
-  background: var(--err-soft);
-  border-color: #f4cbcb;
-}
-.pc-kpi-item.err strong { color: var(--err); }
-
-.pc-wf-name {
-  font-weight: 500;
-  color: var(--text);
-}
-
-.pc-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-}
-
-.pc-muted {
-  color: var(--muted);
-}
-
-.pc-nowrap {
-  white-space: nowrap;
-}
-
-.pc-rev-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: #eef1f7;
-  color: #364561;
-  font-size: 12px;
-  font-weight: 600;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-.pc-rev-pill.target {
-  background: var(--primary-soft);
-  color: var(--primary);
-}
-
-.pc-badge-neutral {
-  background: #eef1f7;
-  color: #4a5772;
-}
-
-.pc-count-pill {
-  font-size: 11px;
-  padding: 1px 7px;
-}
-
-.pc-empty-compact {
-  padding: 20px 12px;
-  font-size: 13px;
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  background: #fafbfd;
-}
-
-.pc-btn-sm {
-  padding: 4px 10px;
-  font-size: 12px;
-}
-
-.pc-btn-danger {
-  color: var(--err);
-  border-color: #efc4c4;
-}
-
-.pc-btn-danger:hover {
-  background: var(--err-soft);
 }
 </style>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
+import { useRefreshBus } from '../../composables/useRefreshBus'
+import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { VersionComparisonResponse } from '../../models/analytics'
 import { fetchVersionComparison } from '../../services/diagnostics-api'
@@ -14,6 +16,8 @@ import StatusBadge from '../../components/common/StatusBadge.vue'
 
 const { token } = useSession()
 const { filters, queryParamsKey } = useDashboardFilters()
+const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const data = ref<VersionComparisonResponse | null>(null)
 const loading = ref(false)
@@ -23,6 +27,7 @@ const targetVersion = ref('')
 
 async function load(): Promise<void> {
   if (!token.value) return
+  const req = begin('releases')
   loading.value = true
   error.value = ''
   try {
@@ -32,18 +37,20 @@ async function load(): Promise<void> {
       workflowId: filters.value.workflowId || undefined,
       baseVersion: baseVersion.value || undefined,
       targetVersion: targetVersion.value || undefined,
-    })
+    }, req.signal)
+    if (!req.isCurrent()) return
     data.value = res
     if (!baseVersion.value && res.baseVersion) baseVersion.value = res.baseVersion
     if (!targetVersion.value && res.targetVersion) targetVersion.value = res.targetVersion
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载版本回归失败'
+    if (err instanceof Error && err.name === 'AbortError') return
+    if (req.isCurrent()) error.value = err instanceof Error ? err.message : '加载版本回归失败'
   } finally {
-    loading.value = false
+    if (req.isCurrent()) loading.value = false
   }
 }
 
-watch(queryParamsKey, () => load())
+watch([queryParamsKey, globalVersion], () => load())
 onMounted(() => load())
 </script>
 

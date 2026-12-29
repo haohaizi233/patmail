@@ -2,17 +2,27 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
+import { useRefreshBus } from '../../composables/useRefreshBus'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { AccountDetailResponse } from '../../models/identity'
 import { fetchAccountDetail } from '../../services/identity-api'
+import { workflowLabel } from '../../services/api'
 import { CHART_COLORS } from '../../utils/chart-format'
+import {
+  confidenceLabel,
+  historySourceLabel,
+  historyStatusLabel,
+  sourceSystemBadgeClass,
+  sourceSystemLabel,
+} from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import StackedBarChart from '../../components/charts/StackedBarChart.vue'
 import CopyButton from '../../components/common/CopyButton.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -22,48 +32,12 @@ const router = useRouter()
 const { token } = useSession()
 const { filters, queryParamsKey, reportTimezone } = useDashboardFilters()
 const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const accountId = computed(() => String(route.params.accountId || ''))
 const loading = ref(false)
 const error = ref('')
 const detail = ref<AccountDetailResponse | null>(null)
-
-function sourceSystemLabel(source: string | null | undefined): string {
-  if (source === 'large') return '大客户'
-  if (source === 'sme') return '中小客户'
-  if (source === 'pcl') return 'PCL'
-  return source || '未知来源'
-}
-
-function sourceSystemBadgeClass(source: string | null | undefined): string {
-  if (source === 'large') return 'badge info'
-  if (source === 'sme') return 'badge brand'
-  if (source === 'pcl') return 'badge ok'
-  return 'badge neutral'
-}
-
-function historySourceLabel(src: string): string {
-  if (src === 'manual_admin') return '管理员修订'
-  if (src === 'directory_sync') return '目录同步'
-  if (src === 'client_observed') return '终端观测'
-  if (src === 'enrollment') return '设备登记'
-  return src || '—'
-}
-
-function confidenceLabel(conf: string): string {
-  if (conf === 'authoritative' || conf === 'high') return '高可信'
-  if (conf === 'medium') return '中可信'
-  if (conf === 'low') return '低可信'
-  return conf || '—'
-}
-
-function historyStatusLabel(status: string): string {
-  if (status === 'active' || status === 'resolved') return '生效中'
-  if (status === 'superseded' || status === 'closed') return '已替代'
-  if (status === 'conflict') return '冲突'
-  if (status === 'reverted') return '已撤回'
-  return status || '—'
-}
 
 async function load(): Promise<void> {
   if (!token.value || !accountId.value) return
@@ -90,7 +64,7 @@ async function load(): Promise<void> {
   }
 }
 
-watch([accountId, queryParamsKey], () => {
+watch([accountId, queryParamsKey, globalVersion], () => {
   void load()
 })
 
@@ -101,6 +75,7 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && Boolean(detail)" />
     <ErrorState v-if="error && !detail" :message="error" @retry="load" />
 
     <section class="card">
@@ -184,12 +159,13 @@ onMounted(() => {
           <template v-if="detail.workflowBreakdown.length">
             <div class="chart-box">
               <StackedBarChart
-                :labels="detail.workflowBreakdown.map(w => w.workflowId)"
+                :labels="detail.workflowBreakdown.map(w => workflowLabel(w.workflowId))"
                 :series="[
                   { name: '正常完成/其他', data: detail.workflowBreakdown.map(w => Math.max(0, w.executions - w.errorRuns)), color: CHART_COLORS.blue },
                   { name: '异常运行', data: detail.workflowBreakdown.map(w => w.errorRuns), color: CHART_COLORS.error },
                 ]"
-                height="220px"
+                :horizontal="detail.workflowBreakdown.length > 5"
+                height="240px"
               />
             </div>
             <div class="table-wrap" style="margin-top: 12px">
@@ -203,7 +179,12 @@ onMounted(() => {
                 </thead>
                 <tbody>
                   <tr v-for="wf in detail.workflowBreakdown" :key="wf.workflowId">
-                    <td class="mono">{{ wf.workflowId }}</td>
+                    <td>
+                      <div class="wf-cell">
+                        <strong>{{ workflowLabel(wf.workflowId) }}</strong>
+                        <small>{{ wf.workflowId }}</small>
+                      </div>
+                    </td>
                     <td class="tabular"><strong>{{ wf.executions }}</strong></td>
                     <td class="tabular" :class="{ 'err-num': wf.errorRuns > 0 }">{{ wf.errorRuns }}</td>
                   </tr>

@@ -2,25 +2,29 @@
 import { onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useDrilldown } from '../../composables/useDrilldown'
+import { useRefreshBus } from '../../composables/useRefreshBus'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { RunGroup } from '../../models/metrics'
 import { workflowLabel, type WorkflowRunItem } from '../../services/api'
 import { fetchWorkflowRuns } from '../../services/diagnostics-api'
+import { exportRowsToCsv } from '../../utils/csv-export'
 import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
 import { completenessLabelZh, runGroupLabelZh } from '../../utils/metric-semantics'
 import { maskInstallationId } from '../../utils/number-format'
-import CopyButton from '../../components/common/CopyButton.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import Pagination from '../../components/common/Pagination.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
+import TruncatedText from '../../components/common/TruncatedText.vue'
 
 const { token } = useSession()
 const { filters, queryParamsKey, reportTimezone, updateFilters } = useDashboardFilters()
 const { goToTrace } = useDrilldown()
 const { begin } = useRequestCancellation()
+const { globalVersion } = useRefreshBus()
 
 const runs = ref<WorkflowRunItem[]>([])
 const total = ref(0)
@@ -88,17 +92,33 @@ function onPageChange(nextOffset: number): void {
   void load()
 }
 
-watch(queryParamsKey, () => {
+watch([queryParamsKey, globalVersion], () => {
   statusInput.value = filters.value.status
   offset.value = 0
   void load()
 })
+
+function onExportCsv(): void {
+  exportRowsToCsv('patmail-workflow-runs', runs.value, [
+    { label: '工作流', value: r => workflowLabel(r.workflow_id) },
+    { label: 'Run ID', value: r => r.run_id },
+    { label: '终端', value: r => maskInstallationId(r.installation_id) },
+    { label: '状态', value: r => r.status },
+    { label: '开始时间', value: r => r.started_at },
+    { label: '耗时(ms)', value: r => r.duration_ms ?? '' },
+    { label: '已核验', value: r => r.item_verified },
+    { label: '失败', value: r => r.item_failed },
+    { label: '错误数', value: r => r.error_count },
+    { label: '版本', value: r => r.extension_version || '' },
+  ])
+}
 
 onMounted(() => load())
 </script>
 
 <template>
   <section class="card">
+    <RefreshingBar :active="loading && runs.length > 0" style="margin-bottom: 8px" />
     <div class="card-head">
       <div class="card-title-group">
         <h3 class="card-title">
@@ -107,6 +127,7 @@ onMounted(() => load())
         </h3>
         <span class="card-sub">互斥运行分组与可重叠异常标签分开展示；点击任意行进入 (installationId, runId) 复合链路追踪</span>
       </div>
+      <button v-if="runs.length" type="button" class="btn sm ghost" @click="onExportCsv">导出当前页 CSV</button>
     </div>
 
     <div class="group-bar">
@@ -208,8 +229,7 @@ onMounted(() => load())
               </div>
             </td>
             <td class="mono nowrap">
-              {{ r.run_id }}
-              <CopyButton :value="r.run_id" label="复制" />
+              <TruncatedText :text="r.run_id" mono max-width="170px" copyable />
             </td>
             <td class="mono muted">{{ maskInstallationId(r.installation_id) }}</td>
             <td><StatusBadge :status="r.status" /></td>

@@ -2,16 +2,20 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
+import { useRefreshBus } from '../../composables/useRefreshBus'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { AccountCoverageResponse, AccountSummaryItem } from '../../models/identity'
 import { fetchAccountCoverage, fetchAccounts } from '../../services/identity-api'
 import { CHART_COLORS } from '../../utils/chart-format'
+import { exportRowsToCsv } from '../../utils/csv-export'
+import { dedupCapabilityLabel, sourceSystemBadgeClass, sourceSystemLabel } from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import Pagination from '../../components/common/Pagination.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -22,6 +26,8 @@ const router = useRouter()
 const { token } = useSession()
 const { filters, queryParamsKey, reportTimezone } = useDashboardFilters()
 const { begin } = useRequestCancellation()
+const { globalVersion, topicVersion } = useRefreshBus()
+const identityVer = topicVersion('identity')
 
 const loading = ref(false)
 const error = ref('')
@@ -29,8 +35,10 @@ const coverage = ref<AccountCoverageResponse | null>(null)
 const items = ref<AccountSummaryItem[]>([])
 const total = ref(0)
 const page = ref(1)
+const searchText = ref('')
 const sourceSystemId = ref('')
 const businessDepartmentId = ref('')
+let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 const offset = computed(() => (page.value - 1) * PAGE_SIZE)
 
@@ -39,24 +47,8 @@ function fmtPct(v: number | null | undefined): string {
   return `${(v * 100).toFixed(1)}%`
 }
 
-function sourceSystemLabel(source: string | null | undefined): string {
-  if (source === 'large') return '大客户'
-  if (source === 'sme') return '中小客户'
-  if (source === 'pcl') return 'PCL'
-  return source || '未知来源'
-}
-
-function sourceSystemBadgeClass(source: string | null | undefined): string {
-  if (source === 'large') return 'badge info'
-  if (source === 'sme') return 'badge brand'
-  if (source === 'pcl') return 'badge ok'
-  return 'badge neutral'
-}
-
 function dedupLabel(cap: AccountSummaryItem['dedupCapability']): string {
-  if (cap === 'full') return '完整去重'
-  if (cap === 'partial') return '部分去重'
-  return '不可去重'
+  return dedupCapabilityLabel(cap)
 }
 
 function dedupStatus(cap: AccountSummaryItem['dedupCapability']): string {
@@ -70,9 +62,25 @@ function onPageChange(nextOffset: number): void {
 }
 
 function resetLocalFilters(): void {
+  searchText.value = ''
   sourceSystemId.value = ''
   businessDepartmentId.value = ''
   page.value = 1
+}
+
+function onExportCsv(): void {
+  exportRowsToCsv('patmail-accounts', items.value, [
+    { label: '账号别名', value: r => r.displayAlias },
+    { label: '账号ID', value: r => r.accountId },
+    { label: '来源系统', value: r => sourceSystemLabel(r.sourceSystemId) },
+    { label: '发生时部门', value: r => r.departmentsInRange.join(' / ') || '待识别部门' },
+    { label: '活跃终端', value: r => r.activeInstallations },
+    { label: '运行次数', value: r => r.executions },
+    { label: '异常运行', value: r => r.errorRuns },
+    { label: '核验记录(条)', value: r => r.verifiedRecords },
+    { label: '核验业务量(件)', value: r => r.verifiedItemCount ?? r.verifiedRecords },
+    { label: '唯一成果', value: r => r.uniqueOutcomes ?? '不可确定' },
+  ])
 }
 
 async function load(): Promise<void> {
@@ -96,6 +104,7 @@ async function load(): Promise<void> {
         token.value,
         {
           ...commonParams,
+          q: searchText.value.trim() || undefined,
           page: page.value,
           pageSize: PAGE_SIZE,
         },
@@ -117,6 +126,14 @@ async function load(): Promise<void> {
   }
 }
 
+watch(searchText, () => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    if (page.value !== 1) page.value = 1
+    else void load()
+  }, 300)
+})
+
 watch([sourceSystemId, businessDepartmentId], () => {
   if (page.value !== 1) {
     page.value = 1
@@ -125,7 +142,7 @@ watch([sourceSystemId, businessDepartmentId], () => {
   void load()
 })
 
-watch([page, queryParamsKey], () => {
+watch([page, queryParamsKey, globalVersion, identityVer], () => {
   void load()
 })
 
@@ -136,6 +153,7 @@ onMounted(() => {
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && items.length > 0" />
     <ErrorState v-if="error && !coverage && !items.length" :message="error" @retry="load" />
 
     <KpiGrid :columns="6">
@@ -206,6 +224,13 @@ onMounted(() => {
           <span class="card-sub">点击任意账号行查看工作流分布、历史部门变更与关联终端</span>
         </div>
         <div class="filter-bar" style="margin-bottom: 0">
+          <input
+            v-model="searchText"
+            class="field-input compact"
+            placeholder="搜索账号别名或 ID"
+            style="width: 180px"
+            @keyup.enter="load"
+          />
           <select v-model="sourceSystemId" class="field-select compact" aria-label="来源系统">
             <option value="">全部来源系统</option>
             <option value="large">大客户 (large)</option>
@@ -216,17 +241,18 @@ onMounted(() => {
             v-model="businessDepartmentId"
             class="field-input compact"
             placeholder="按业务部门 ID 筛选"
-            style="width: 190px"
+            style="width: 170px"
             @keyup.enter="load"
           />
           <button
-            v-if="sourceSystemId || businessDepartmentId"
+            v-if="searchText || sourceSystemId || businessDepartmentId"
             type="button"
             class="btn sm ghost"
             @click="resetLocalFilters"
           >
             重置
           </button>
+          <button v-if="items.length" type="button" class="btn sm ghost" @click="onExportCsv">导出 CSV</button>
           <button type="button" class="btn sm ghost" :disabled="loading" @click="load">刷新</button>
         </div>
       </div>

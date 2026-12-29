@@ -2,12 +2,16 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useDrilldown } from '../../composables/useDrilldown'
+import { useRefreshBus } from '../../composables/useRefreshBus'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
 import { useSession } from '../../composables/useSession'
 import type { WorkflowRankingItem, WorkflowRankingResponse } from '../../models/analytics'
 import { apiGet } from '../../services/api'
 import { fetchWorkflowRanking } from '../../services/analytics-api'
+import { adaptLegacyWorkflowRanking, type LegacyWorkflowMetricsItem } from '../../services/legacy-adapters'
 import { categoryColor, CHART_COLORS } from '../../utils/chart-format'
+import { exportRowsToCsv } from '../../utils/csv-export'
+import { workflowUsageStatusLabel } from '../../utils/domain-labels'
 import { formatDuration } from '../../utils/duration-format'
 import { formatGroupIdentityLabel } from '../../utils/metric-semantics'
 import { formatPercent } from '../../utils/number-format'
@@ -15,6 +19,7 @@ import BaseChart from '../../components/charts/BaseChart.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import RefreshingBar from '../../components/common/RefreshingBar.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
@@ -24,6 +29,8 @@ const { token } = useSession()
 const { filters, queryParamsKey } = useDashboardFilters()
 const { goToWorkflowDetail } = useDrilldown()
 const { begin } = useRequestCancellation()
+const { globalVersion, topicVersion } = useRefreshBus()
+const catalogVer = topicVersion('catalog')
 
 const data = ref<WorkflowRankingResponse | null>(null)
 const loading = ref(false)
@@ -61,45 +68,9 @@ async function load(): Promise<void> {
       data.value = res
       return
     }
-    const wfLegacy = await apiGet<{ items: Array<{ workflowId: string; categoryId: string; runCount: number; activeUsers: number; confirmedSuccessRate: number | null; avgDurationMs: number; p50DurationMs: number; p95DurationMs: number; errorCount: number }> }>('/api/v1/metrics/workflows', token.value, req.signal)
+    const wfLegacy = await apiGet<{ items: LegacyWorkflowMetricsItem[] }>('/api/v1/metrics/workflows', token.value, req.signal)
     if (!req.isCurrent()) return
-    data.value = {
-      organizationId: '',
-      reportTimezone: 'Asia/Shanghai',
-      generatedAt: new Date().toISOString(),
-      dataAsOf: null,
-      summary: { catalogCount: wfLegacy.items.length, activeCount: wfLegacy.items.filter(w => w.runCount > 0).length, measuredCount: 0, baselinedCount: 0, anomalousCount: 0, pendingConfigCount: 0 },
-      items: (wfLegacy.items ?? []).map(w => ({
-        workflowId: w.workflowId,
-        displayName: w.workflowId,
-        categoryId: w.categoryId,
-        status: w.runCount > 0 ? 'active_used' : 'registered_unused',
-        runCount: w.runCount,
-        activeTerminals: 0,
-        activeUsers: w.activeUsers,
-        groupIdentityMode: w.activeUsers > 0 ? 'pseudonymous_user' : 'terminal_only',
-        completedCount: 0,
-        partialCount: 0,
-        failedCount: 0,
-        otherCount: w.runCount,
-        completedRate: w.confirmedSuccessRate,
-        partialRate: null,
-        failedRate: null,
-        avgDurationMs: w.avgDurationMs,
-        p50DurationMs: w.p50DurationMs,
-        p95DurationMs: w.p95DurationMs,
-        errorAffectedRuns: w.errorCount,
-        errorCount: w.errorCount,
-        operationCount: 0,
-        volumeByUnit: [],
-        hasMeasurementConfig: false,
-        hasApprovedBaseline: false,
-        baselineWorkloadHours: null,
-        estimatedSavedHours: null,
-        comparisonDelta: null,
-        sufficientSample: w.runCount >= 10,
-      })),
-    }
+    data.value = adaptLegacyWorkflowRanking(wfLegacy.items ?? [])
   } catch (err) {
     if (!req.isCurrent()) return
     error.value = err instanceof Error ? err.message : '加载工作流效能失败'
@@ -108,8 +79,23 @@ async function load(): Promise<void> {
   }
 }
 
-watch(queryParamsKey, () => load())
+watch([queryParamsKey, globalVersion, catalogVer], () => load())
 onMounted(() => load())
+
+function onExportCsv(): void {
+  exportRowsToCsv('patmail-workflow-efficiency', filteredItems.value, [
+    { label: '工作流名称', value: r => r.displayName },
+    { label: '工作流ID', value: r => r.workflowId },
+    { label: '分类', value: r => r.categoryId },
+    { label: '状态', value: r => workflowUsageStatusLabel(r.status) },
+    { label: '有效执行', value: r => r.runCount },
+    { label: '活跃终端', value: r => r.activeTerminals },
+    { label: '完整完成率', value: r => formatPercent(r.completedRate) },
+    { label: '失败率', value: r => formatPercent(r.failedRate) },
+    { label: 'P50耗时', value: r => formatDuration(r.p50DurationMs) },
+    { label: 'P95耗时', value: r => formatDuration(r.p95DurationMs) },
+  ])
+}
 
 const categories = computed(() =>
   Array.from(new Set((data.value?.items ?? []).map(i => i.categoryId))).sort(),
@@ -136,6 +122,7 @@ const scatterOption = computed(() => {
   const cats = Array.from(new Set(active.map(i => i.categoryId)))
   return {
     tooltip: {
+      confine: true,
       backgroundColor: '#172033',
       borderWidth: 0,
       textStyle: { color: '#F8FAFC', fontSize: 12 },
@@ -145,7 +132,7 @@ const scatterOption = computed(() => {
         return `<b>${d.displayName}</b><br/>执行：${d.runCount} 次 · 终端：${d.activeTerminals} 台<br/>完整完成率：${formatPercent(d.completedRate)} · 失败率：${formatPercent(d.failedRate)}${d.sufficientSample ? '' : '<br/><span style="color:#FBBF24">样本不足（<10 次）</span>'}`
       },
     },
-    grid: { left: 48, right: 24, top: 28, bottom: 38 },
+    grid: { left: 16, right: 24, top: 28, bottom: 32, containLabel: true },
     xAxis: {
       type: 'value',
       name: '有效执行次数',
@@ -190,20 +177,13 @@ function onScatterClick(params: unknown): void {
 }
 
 function statusLabel(st: string): string {
-  const map: Record<string, string> = {
-    active_used: '本周期活跃',
-    registered_unused: '已注册未使用',
-    no_business_measurement: '无业务计量',
-    zero_output: '零业务产出',
-    archived: '已归档',
-    catalog_unknown: '目录未知',
-  }
-  return map[st] ?? st
+  return workflowUsageStatusLabel(st)
 }
 </script>
 
 <template>
   <div class="page-stack">
+    <RefreshingBar :active="loading && Boolean(data)" />
     <ErrorState v-if="error && !data" :message="error" @retry="load" />
 
     <KpiGrid :columns="6">
@@ -265,6 +245,7 @@ function statusLabel(st: string): string {
           <option value="failedCount">按失败次数</option>
           <option value="p95DurationMs">按 P95 耗时</option>
         </select>
+        <button v-if="filteredItems.length" type="button" class="btn sm ghost" @click="onExportCsv">导出 CSV</button>
       </div>
 
       <LoadingSkeleton v-if="loading && !data" :rows="6" />
