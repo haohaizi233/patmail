@@ -31,6 +31,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
 import { distDir } from './support/paths.mjs'
+import { buildActiveSyncWindow } from './support/sync-window.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
@@ -285,20 +286,6 @@ function countEventInDb(eventId, { isPg, basePgUrl, schemaName, dbPath }) {
   return Number(execFileSync(pythonBin, ['-c', script, dbPath, eventId], { encoding: 'utf8' }).trim())
 }
 
-function shanghaiHHMM(offsetMinutes = 0) {
-  const now = new Date(Date.now() + offsetMinutes * 60_000)
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(now)
-  const map = Object.fromEntries(parts.map(p => [p.type, p.value]))
-  const hh = String(Number(map.hour ?? '0') % 24).padStart(2, '0')
-  const mm = String(Number(map.minute ?? '0')).padStart(2, '0')
-  return { hh, mm, text: `${hh}:${mm}`, minutesOfDay: Number(hh) * 60 + Number(mm) }
-}
-
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'patmail-phase11-1-drill-')))
 const certDir = join(workDir, 'certs')
 mkdirSync(certDir, { recursive: true })
@@ -374,13 +361,11 @@ try {
   const adminTok = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', { username: 'p11-admin', password: 'P11PilotStrong!123' })).token
   const ctrlAdminTok = (await apiJson(baseUrl, 'POST', '/api/v1/auth/login', { username: 'p11-ctrl-admin', password: 'P11PilotStrong!123' })).token
 
-  const nowClock = shanghaiHHMM(0)
-  const winStart = nowClock.minutesOfDay >= 10 ? shanghaiHHMM(-10).text : '00:00'
-  const winEnd = nowClock.minutesOfDay <= 23 * 60 + 25 ? shanghaiHHMM(30).text : '23:59'
+  const syncWin = buildActiveSyncWindow({ beforeMinutes: 10, afterMinutes: 30 })
   const basePolicyBody = {
     policyId: 'enterprise-default',
     collection: { enabled: true, workflowLifecycle: true, stepLifecycle: true, businessOutcomes: true, errors: true, wal: true, performance: { enabled: true, sampleRate: 1, slowThresholdMs: 3000 } },
-    sync: { enabled: true, timezone: 'Asia/Shanghai', windowStart: winStart, windowEnd: winEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 262144, compression: 'gzip', catchUpMissedWindow: true },
+    sync: { enabled: true, timezone: syncWin.timezone, windowStart: syncWin.windowStart, windowEnd: syncWin.windowEnd, jitterMinutes: 0, maxBatchEvents: 250, maxBatchBytes: 262144, compression: 'gzip', catchUpMissedWindow: true },
   }
   const draft = await apiJson(baseUrl, 'POST', '/api/v1/policies/draft', basePolicyBody, adminTok)
   await apiJson(baseUrl, 'POST', '/api/v1/policies/enterprise-default/publish', { revision: draft.revision }, adminTok)

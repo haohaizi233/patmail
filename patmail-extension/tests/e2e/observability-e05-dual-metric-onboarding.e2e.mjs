@@ -35,6 +35,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extensionWorker, launchExtensionContext } from './support/browser.mjs'
 import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
+import { buildActiveSyncWindow } from './support/sync-window.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
@@ -51,20 +52,6 @@ function getFreePort() {
     })
     s.on('error', rej)
   })
-}
-
-function shanghaiHHMM(offsetMinutes = 0) {
-  const now = new Date(Date.now() + offsetMinutes * 60_000)
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(now)
-  const map = Object.fromEntries(parts.map(p => [p.type, p.value]))
-  const hh = String(Number(map.hour ?? '0') % 24).padStart(2, '0')
-  const mm = String(Number(map.minute ?? '0')).padStart(2, '0')
-  return { hh, mm, text: `${hh}:${mm}`, minutesOfDay: Number(hh) * 60 + Number(mm) }
 }
 
 async function waitForReady(baseUrl, timeoutMs = 25_000) {
@@ -479,9 +466,7 @@ const SyntheticObservabilityWorkflowPage = defineResilientAsyncComponent(() => i
     password: 'E05StrongPass123!',
   })).token
 
-  const nowClock = shanghaiHHMM(0)
-  const winStart = nowClock.minutesOfDay >= 10 ? shanghaiHHMM(-10).text : '00:00'
-  const winEnd = nowClock.minutesOfDay <= 23 * 60 + 35 ? shanghaiHHMM(20).text : '23:59'
+  const syncWin = buildActiveSyncWindow({ beforeMinutes: 10, afterMinutes: 20 })
   const draft = await apiJson(
     baseUrl,
     'POST',
@@ -499,9 +484,9 @@ const SyntheticObservabilityWorkflowPage = defineResilientAsyncComponent(() => i
       },
       sync: {
         enabled: true,
-        timezone: 'Asia/Shanghai',
-        windowStart: winStart,
-        windowEnd: winEnd,
+        timezone: syncWin.timezone,
+        windowStart: syncWin.windowStart,
+        windowEnd: syncWin.windowEnd,
         jitterMinutes: 0,
         maxBatchEvents: 250,
         maxBatchBytes: 262144,

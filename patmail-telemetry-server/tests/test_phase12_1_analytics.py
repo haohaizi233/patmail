@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -220,7 +221,7 @@ def test_fixture_a_f_occurred_at_vs_received_at_and_overview_deltas(managed_db_u
     assert td["series"][0]["totalRuns"] == 3
 
     # Wide range including today captures uploadSeries strictly by received_at
-    today_iso = datetime.now(UTC).date().isoformat()
+    today_iso = datetime.now(UTC).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
     wide_from = min("2026-12-27", today_iso)
     wide_to = max("2026-12-27", today_iso)
     tr_wide = client.get(f"/api/v1/analytics/trends?from={wide_from}&to={wide_to}&granularity=day", headers=_headers())

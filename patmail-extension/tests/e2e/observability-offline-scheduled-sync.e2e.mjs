@@ -22,6 +22,7 @@ import { extensionWorker, launchExtensionContext, waitForContentScript } from '.
 import { easyFixtureUrl, installEasyMock } from './support/easy-mock.mjs'
 import { buildTargetRunsFromItems, readBrowserTargetRunsFromIdb } from './support/independent-evidence.mjs'
 import { distDir, fixturePagePath } from './support/paths.mjs'
+import { buildActiveSyncWindow, buildMissedSyncWindow } from './support/sync-window.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../..')
 const repoRoot = resolve(extRoot, '..')
@@ -39,20 +40,6 @@ function getFreePort() {
     })
     s.on('error', rej)
   })
-}
-
-function shanghaiHHMM(offsetMinutes = 0) {
-  const now = new Date(Date.now() + offsetMinutes * 60_000)
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(now)
-  const map = Object.fromEntries(parts.map(p => [p.type, p.value]))
-  const hh = String(Number(map.hour ?? '0') % 24).padStart(2, '0')
-  const mm = String(Number(map.minute ?? '0')).padStart(2, '0')
-  return { hh, mm, text: `${hh}:${mm}`, minutesOfDay: Number(hh) * 60 + Number(mm) }
 }
 
 async function waitForReady(baseUrl, timeoutMs = 25_000) {
@@ -267,7 +254,7 @@ function startFastApi() {
   })
 }
 
-async function publishSyncWindowPolicy(adminToken, windowStart, windowEnd) {
+async function publishSyncWindowPolicy(adminToken, { timezone, windowStart, windowEnd }) {
   const draft = await apiJson(
     baseUrl,
     'POST',
@@ -285,7 +272,7 @@ async function publishSyncWindowPolicy(adminToken, windowStart, windowEnd) {
       },
       sync: {
         enabled: true,
-        timezone: 'Asia/Shanghai',
+        timezone,
         windowStart,
         windowEnd,
         jitterMinutes: 0,
@@ -337,10 +324,8 @@ try {
   // ---------------------------------------------------------------------------
   // Scenario 1 (AC730): In-window offline execution -> restart -> real chrome.alarms upload
   // ---------------------------------------------------------------------------
-  const nowClock = shanghaiHHMM(0)
-  const winStart = nowClock.minutesOfDay >= 10 ? shanghaiHHMM(-10).text : '00:00'
-  const winEnd = nowClock.minutesOfDay <= 23 * 60 + 35 ? shanghaiHHMM(20).text : '23:59'
-  await publishSyncWindowPolicy(adminToken, winStart, winEnd)
+  const activeWin = buildActiveSyncWindow({ beforeMinutes: 10, afterMinutes: 20 })
+  await publishSyncWindowPolicy(adminToken, activeWin)
   const enr1 = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-alarm-1' }, adminToken)
   const profile1 = makeProfile(workDir, 'profile-in-window')
 
@@ -439,7 +424,7 @@ try {
     serverProjection: actual1,
     durationMs: 0,
     fixtureId: 'alarm-in-window',
-    detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${winStart}-${winEnd} Asia/Shanghai, billing_workbook=${actual1.verified}, totalRuns=${actual1.totalRuns}, no manual sync)`,
+    detail: `Offline execute -> restart -> execute -> real chrome.alarms auto-upload (${activeWin.windowStart}-${activeWin.windowEnd} ${activeWin.timezone}, billing_workbook=${actual1.verified}, totalRuns=${actual1.totalRuns}, no manual sync)`,
   })
 
   // E06 + F2: Collect E2E-ALARM-IN-WINDOW right now BEFORE Scenario 2 adds a 3rd run.
@@ -468,9 +453,8 @@ try {
   // ---------------------------------------------------------------------------
   // Scenario 2 (AC731): Missed lunch-window automatic catch-up via real chrome.alarms
   // ---------------------------------------------------------------------------
-  const missedStart = nowClock.minutesOfDay >= 90 ? shanghaiHHMM(-90).text : '00:00'
-  const missedEnd = nowClock.minutesOfDay >= 90 ? shanghaiHHMM(-30).text : '00:01'
-  await publishSyncWindowPolicy(adminToken, missedStart, missedEnd)
+  const missedWin = buildMissedSyncWindow({ startOffsetMinutes: -90, endOffsetMinutes: -30 })
+  await publishSyncWindowPolicy(adminToken, missedWin)
   const enr2 = await apiJson(baseUrl, 'POST', '/api/v1/enrollment-tokens', { departmentId: 'dept-alarm-2' }, adminToken)
   const profile2 = makeProfile(workDir, 'profile-missed-window')
 
@@ -548,7 +532,7 @@ try {
     serverProjection: actual2,
     durationMs: 0,
     fixtureId: 'alarm-missed-window',
-    detail: `Missed window (${missedStart}-${missedEnd} Asia/Shanghai) auto catch-up via real chrome.alarms -> totalRuns=${actual2.totalRuns}, billing_workbook=${actual2.verified}, no manual sync`,
+    detail: `Missed window (${missedWin.windowStart}-${missedWin.windowEnd} ${missedWin.timezone}) auto catch-up via real chrome.alarms -> totalRuns=${actual2.totalRuns}, billing_workbook=${actual2.verified}, no manual sync`,
   })
 
   // Merge into browser-e2e-report.json
