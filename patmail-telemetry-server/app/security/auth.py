@@ -8,6 +8,7 @@ import json
 import math
 import re
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -228,6 +229,14 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "remote_sync:export",
     },
 }
+
+
+def resolve_role_permissions(roles: Iterable[str]) -> list[str]:
+    """Return deduplicated, sorted permission names granted to the given roles."""
+    perms: set[str] = set()
+    for role in roles:
+        perms.update(ROLE_PERMISSIONS.get(role, set()))
+    return sorted(perms)
 
 
 @dataclass(frozen=True)

@@ -569,13 +569,17 @@ class TelemetryRepository:
                     utc_now_iso(),
                 ),
             )
+            from app.security.auth import resolve_role_permissions
+
+            roles = json.loads(str(user["roles_json"] or "[]"))
             return {
                 "token": session_token,
                 "expiresAt": expires_at,
                 "userId": str(user["user_id"]),
                 "organizationId": str(user["organization_id"]),
-                "roles": json.loads(str(user["roles_json"] or "[]")),
+                "roles": roles,
                 "departmentIds": json.loads(str(user["department_ids_json"] or "[]")),
+                "permissions": resolve_role_permissions(roles),
             }
 
     def revoke_session(self, raw_token: str) -> bool:

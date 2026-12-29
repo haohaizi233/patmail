@@ -242,6 +242,7 @@ class LoginResponse(BaseModel):
     organizationId: str
     roles: list[str]
     departmentIds: list[str]
+    permissions: list[str] = Field(default_factory=list)
 
 
 class AdminUserCreate(BaseModel):

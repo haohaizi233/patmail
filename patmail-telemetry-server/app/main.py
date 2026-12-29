@@ -299,11 +299,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/auth/me")
     def auth_me(principal: AuthPrincipal = Depends(resolve_principal)) -> dict[str, Any]:
+        from app.security.auth import resolve_role_permissions
+
         return {
             "userId": principal.actor_id,
             "organizationId": principal.organization_id,
             "roles": list(principal.roles),
             "departmentIds": list(principal.department_ids),
+            "permissions": resolve_role_permissions(principal.roles),
         }
 
     @app.post("/api/v1/admin/users")
